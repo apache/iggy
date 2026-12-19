@@ -48,11 +48,11 @@ pub enum ScenarioType {
     Cold, // Same name - only first should succeed
 }
 
-pub fn barrier_on() -> bool {
+pub const fn barrier_on() -> bool {
     true
 }
 
-pub fn barrier_off() -> bool {
+pub const fn barrier_off() -> bool {
     false
 }
 
@@ -135,8 +135,9 @@ pub async fn run(
         (ResourceType::Partition, ScenarioType::Hot) => {
             execute_partitions_hot(harness, transport, use_barrier).await
         }
-        // Partitions don't have names, so Cold scenario doesn't apply
-        (ResourceType::Partition, ScenarioType::Cold) => vec![],
+        (ResourceType::Partition, ScenarioType::Cold) => {
+            unreachable!("partitions have no name to duplicate")
+        }
         (ResourceType::ConsumerGroup, ScenarioType::Hot) => {
             execute_consumer_groups_hot(harness, transport, use_barrier).await
         }
@@ -145,11 +146,9 @@ pub async fn run(
         }
     };
 
-    if !results.is_empty() {
-        validate_results(&results, scenario_type);
-        validate_server_state(harness, transport, resource_type, scenario_type).await;
-        cleanup_resources(&root_client, resource_type).await;
-    }
+    validate_results(&results, scenario_type);
+    validate_server_state(harness, transport, resource_type, scenario_type).await;
+    cleanup_resources(&root_client, resource_type).await;
 }
 
 /// Signs `CONCURRENT_CLIENTS` connections in at once: hot as one user per
@@ -190,7 +189,7 @@ async fn execute_users_hot(
             if let Some(b) = barrier {
                 b.wait().await;
             }
-            let username = format!("race-user-{}", client_id);
+            let username = format!("race-user-{client_id}");
             client
                 .create_user(
                     &username,
@@ -264,7 +263,7 @@ async fn execute_streams_hot(
             if let Some(b) = barrier {
                 b.wait().await;
             }
-            let stream_name = format!("race-stream-{}", client_id);
+            let stream_name = format!("race-stream-{client_id}");
             client
                 .create_stream(&stream_name, &StreamCreateOptions::default())
                 .await
@@ -327,7 +326,7 @@ async fn execute_topics_hot(
                 b.wait().await;
             }
             let stream_id = Identifier::named(TEST_STREAM_NAME).unwrap();
-            let topic_name = format!("race-topic-{}", client_id);
+            let topic_name = format!("race-topic-{client_id}");
             client
                 .create_topic(
                     &stream_id,
@@ -408,10 +407,7 @@ async fn execute_partitions_hot(
             }
             let stream_id = Identifier::named(TEST_STREAM_NAME).unwrap();
             let topic_id = Identifier::named(TEST_TOPIC_NAME).unwrap();
-            client
-                .create_partitions(&stream_id, &topic_id, 1)
-                .await
-                .map(|_| ())
+            client.create_partitions(&stream_id, &topic_id, 1).await
         }));
     }
 
@@ -440,7 +436,7 @@ async fn execute_consumer_groups_hot(
             }
             let stream_id = Identifier::named(TEST_STREAM_NAME).unwrap();
             let topic_id = Identifier::named(TEST_TOPIC_NAME).unwrap();
-            let group_name = format!("race-consumer-group-{}", client_id);
+            let group_name = format!("race-consumer-group-{client_id}");
             client
                 .create_consumer_group(&stream_id, &topic_id, &group_name)
                 .await
@@ -505,16 +501,14 @@ fn validate_results(results: &[OperationResult], scenario_type: ScenarioType) {
             );
             assert_eq!(
                 error_count, 0,
-                "Hot path: Expected 0 errors, but got {}",
-                error_count
+                "Hot path: Expected 0 errors, but got {error_count}"
             );
         }
         ScenarioType::Cold => {
             // Cold path: exactly 1 success, rest failures
             assert_eq!(
                 success_count, 1,
-                "Cold path: Expected exactly 1 success, but got {}. All results: {:?}",
-                success_count, results
+                "Cold path: Expected exactly 1 success, but got {success_count}. All results: {results:?}"
             );
             assert_eq!(
                 error_count,
@@ -536,8 +530,7 @@ fn validate_results(results: &[OperationResult], scenario_type: ScenarioType) {
                             | IggyError::ConsumerGroupNameAlreadyExists(_, _)
                             | IggyError::HttpResponseError(400, _)
                     ),
-                    "Expected 'already exists' error, got: {:?}",
-                    err
+                    "Expected 'already exists' error, got: {err:?}"
                 );
             }
         }
@@ -561,148 +554,153 @@ async fn validate_server_state(
 
     // Collect state from all clients
     match resource_type {
-        ResourceType::User => {
-            let mut user_states = Vec::new();
-            for client in &clients {
-                let state = validate_users_state(client, scenario_type).await;
-                user_states.push(state);
-            }
+        ResourceType::User => assert_same_users(&clients, scenario_type).await,
+        ResourceType::Stream => assert_same_streams(&clients, scenario_type).await,
+        ResourceType::Topic => assert_same_topics(&clients, scenario_type).await,
+        ResourceType::Partition => assert_same_partitions(&clients).await,
+        ResourceType::ConsumerGroup => assert_same_consumer_groups(&clients, scenario_type).await,
+    }
+}
 
-            // Verify all clients see the same state
-            let first_state = &user_states[0];
-            for (i, state) in user_states.iter().enumerate().skip(1) {
-                assert_eq!(
-                    state.len(),
-                    first_state.len(),
-                    "Client {} sees different number of users ({}) than client 0 ({})",
-                    i,
-                    state.len(),
-                    first_state.len()
-                );
+async fn assert_same_users(clients: &[IggyClient], scenario_type: ScenarioType) {
+    let mut user_states = Vec::new();
+    for client in clients {
+        let state = validate_users_state(client, scenario_type).await;
+        user_states.push(state);
+    }
 
-                // Sort and compare usernames to ensure same set
-                let mut first_usernames: Vec<_> = first_state.iter().map(|u| &u.username).collect();
-                let mut current_usernames: Vec<_> = state.iter().map(|u| &u.username).collect();
-                first_usernames.sort();
-                current_usernames.sort();
+    // Verify all clients see the same state
+    let first_state = &user_states[0];
+    for (i, state) in user_states.iter().enumerate().skip(1) {
+        assert_eq!(
+            state.len(),
+            first_state.len(),
+            "Client {} sees different number of users ({}) than client 0 ({})",
+            i,
+            state.len(),
+            first_state.len()
+        );
 
-                assert_eq!(
-                    current_usernames, first_usernames,
-                    "Client {} sees different users than client 0",
-                    i
-                );
-            }
-        }
-        ResourceType::Stream => {
-            let mut stream_states = Vec::new();
-            for client in &clients {
-                let state = validate_streams_state(client, scenario_type).await;
-                stream_states.push(state);
-            }
+        // Sort and compare usernames to ensure same set
+        let mut first_usernames: Vec<_> = first_state.iter().map(|u| &u.username).collect();
+        let mut current_usernames: Vec<_> = state.iter().map(|u| &u.username).collect();
+        first_usernames.sort();
+        current_usernames.sort();
 
-            // Verify all clients see the same state
-            let first_state = &stream_states[0];
-            for (i, state) in stream_states.iter().enumerate().skip(1) {
-                assert_eq!(
-                    state.len(),
-                    first_state.len(),
-                    "Client {} sees different number of streams ({}) than client 0 ({})",
-                    i,
-                    state.len(),
-                    first_state.len()
-                );
+        assert_eq!(
+            current_usernames, first_usernames,
+            "Client {i} sees different users than client 0"
+        );
+    }
+}
 
-                // Sort and compare stream names
-                let mut first_names: Vec<_> = first_state.iter().map(|s| &s.name).collect();
-                let mut current_names: Vec<_> = state.iter().map(|s| &s.name).collect();
-                first_names.sort();
-                current_names.sort();
+async fn assert_same_streams(clients: &[IggyClient], scenario_type: ScenarioType) {
+    let mut stream_states = Vec::new();
+    for client in clients {
+        let state = validate_streams_state(client, scenario_type).await;
+        stream_states.push(state);
+    }
 
-                assert_eq!(
-                    current_names, first_names,
-                    "Client {} sees different streams than client 0",
-                    i
-                );
-            }
-        }
-        ResourceType::Topic => {
-            let mut topic_states = Vec::new();
-            for client in &clients {
-                let state = validate_topics_state(client, scenario_type).await;
-                topic_states.push(state);
-            }
+    // Verify all clients see the same state
+    let first_state = &stream_states[0];
+    for (i, state) in stream_states.iter().enumerate().skip(1) {
+        assert_eq!(
+            state.len(),
+            first_state.len(),
+            "Client {} sees different number of streams ({}) than client 0 ({})",
+            i,
+            state.len(),
+            first_state.len()
+        );
 
-            // Verify all clients see the same state
-            let first_state = &topic_states[0];
-            for (i, state) in topic_states.iter().enumerate().skip(1) {
-                assert_eq!(
-                    state.len(),
-                    first_state.len(),
-                    "Client {} sees different number of topics ({}) than client 0 ({})",
-                    i,
-                    state.len(),
-                    first_state.len()
-                );
+        // Sort and compare stream names
+        let mut first_names: Vec<_> = first_state.iter().map(|s| &s.name).collect();
+        let mut current_names: Vec<_> = state.iter().map(|s| &s.name).collect();
+        first_names.sort();
+        current_names.sort();
 
-                // Sort and compare topic names
-                let mut first_names: Vec<_> = first_state.iter().map(|t| &t.name).collect();
-                let mut current_names: Vec<_> = state.iter().map(|t| &t.name).collect();
-                first_names.sort();
-                current_names.sort();
+        assert_eq!(
+            current_names, first_names,
+            "Client {i} sees different streams than client 0"
+        );
+    }
+}
 
-                assert_eq!(
-                    current_names, first_names,
-                    "Client {} sees different topics than client 0",
-                    i
-                );
-            }
-        }
-        ResourceType::Partition => {
-            let mut partition_counts = Vec::new();
-            for client in &clients {
-                let count = validate_partitions_state(client).await;
-                partition_counts.push(count);
-            }
+async fn assert_same_topics(clients: &[IggyClient], scenario_type: ScenarioType) {
+    let mut topic_states = Vec::new();
+    for client in clients {
+        let state = validate_topics_state(client, scenario_type).await;
+        topic_states.push(state);
+    }
 
-            let first_count = partition_counts[0];
-            for (i, count) in partition_counts.iter().enumerate().skip(1) {
-                assert_eq!(
-                    *count, first_count,
-                    "Client {} sees different partition count ({}) than client 0 ({})",
-                    i, count, first_count
-                );
-            }
-        }
-        ResourceType::ConsumerGroup => {
-            let mut group_states = Vec::new();
-            for client in &clients {
-                let state = validate_consumer_groups_state(client, scenario_type).await;
-                group_states.push(state);
-            }
+    // Verify all clients see the same state
+    let first_state = &topic_states[0];
+    for (i, state) in topic_states.iter().enumerate().skip(1) {
+        assert_eq!(
+            state.len(),
+            first_state.len(),
+            "Client {} sees different number of topics ({}) than client 0 ({})",
+            i,
+            state.len(),
+            first_state.len()
+        );
 
-            let first_state = &group_states[0];
-            for (i, state) in group_states.iter().enumerate().skip(1) {
-                assert_eq!(
-                    state.len(),
-                    first_state.len(),
-                    "Client {} sees different number of consumer groups ({}) than client 0 ({})",
-                    i,
-                    state.len(),
-                    first_state.len()
-                );
+        // Sort and compare topic names
+        let mut first_names: Vec<_> = first_state.iter().map(|t| &t.name).collect();
+        let mut current_names: Vec<_> = state.iter().map(|t| &t.name).collect();
+        first_names.sort();
+        current_names.sort();
 
-                let mut first_names: Vec<_> = first_state.iter().map(|g| &g.name).collect();
-                let mut current_names: Vec<_> = state.iter().map(|g| &g.name).collect();
-                first_names.sort();
-                current_names.sort();
+        assert_eq!(
+            current_names, first_names,
+            "Client {i} sees different topics than client 0"
+        );
+    }
+}
 
-                assert_eq!(
-                    current_names, first_names,
-                    "Client {} sees different consumer groups than client 0",
-                    i
-                );
-            }
-        }
+async fn assert_same_partitions(clients: &[IggyClient]) {
+    let mut partition_counts = Vec::new();
+    for client in clients {
+        let count = validate_partitions_state(client).await;
+        partition_counts.push(count);
+    }
+
+    let first_count = partition_counts[0];
+    for (i, count) in partition_counts.iter().enumerate().skip(1) {
+        assert_eq!(
+            *count, first_count,
+            "Client {i} sees different partition count ({count}) than client 0 ({first_count})"
+        );
+    }
+}
+
+async fn assert_same_consumer_groups(clients: &[IggyClient], scenario_type: ScenarioType) {
+    let mut group_states = Vec::new();
+    for client in clients {
+        let state = validate_consumer_groups_state(client, scenario_type).await;
+        group_states.push(state);
+    }
+
+    let first_state = &group_states[0];
+    for (i, state) in group_states.iter().enumerate().skip(1) {
+        assert_eq!(
+            state.len(),
+            first_state.len(),
+            "Client {} sees different number of consumer groups ({}) than client 0 ({})",
+            i,
+            state.len(),
+            first_state.len()
+        );
+
+        let mut first_names: Vec<_> = first_state.iter().map(|g| &g.name).collect();
+        let mut current_names: Vec<_> = state.iter().map(|g| &g.name).collect();
+        first_names.sort();
+        current_names.sort();
+
+        assert_eq!(
+            current_names, first_names,
+            "Client {i} sees different consumer groups than client 0"
+        );
     }
 }
 
@@ -732,8 +730,7 @@ async fn validate_users_state(client: &IggyClient, scenario_type: ScenarioType) 
             assert_eq!(
                 unique_ids.len(),
                 test_users.len(),
-                "Hot path: Found duplicate user IDs: {:?}",
-                ids
+                "Hot path: Found duplicate user IDs: {ids:?}"
             );
 
             // All users should have unique names
@@ -793,8 +790,7 @@ async fn validate_streams_state(client: &IggyClient, scenario_type: ScenarioType
             assert_eq!(
                 unique_ids.len(),
                 test_streams.len(),
-                "Hot path: Found duplicate stream IDs: {:?}",
-                ids
+                "Hot path: Found duplicate stream IDs: {ids:?}"
             );
 
             // All streams should have unique names
@@ -861,8 +857,7 @@ async fn validate_topics_state(client: &IggyClient, scenario_type: ScenarioType)
             assert_eq!(
                 unique_ids.len(),
                 test_topics.len(),
-                "Hot path: Found duplicate topic IDs: {:?}",
-                ids
+                "Hot path: Found duplicate topic IDs: {ids:?}"
             );
 
             // All topics should have unique names
@@ -906,7 +901,7 @@ async fn validate_partitions_state(client: &IggyClient) -> u32 {
         .expect("Test topic not found");
 
     // Expected: initial partition + CONCURRENT_CLIENTS added partitions (1 each)
-    let expected_partitions = PARTITIONS_COUNT + CONCURRENT_CLIENTS as u32;
+    let expected_partitions = PARTITIONS_COUNT + u32::try_from(CONCURRENT_CLIENTS).unwrap();
     assert_eq!(
         topic.partitions_count, expected_partitions,
         "Expected {} partitions (1 initial + {} added), but found {}",
@@ -948,8 +943,7 @@ async fn validate_consumer_groups_state(
             assert_eq!(
                 unique_ids.len(),
                 test_groups.len(),
-                "Hot path: Found duplicate consumer group IDs: {:?}",
-                ids
+                "Hot path: Found duplicate consumer group IDs: {ids:?}"
             );
 
             let names: std::collections::HashSet<&str> =

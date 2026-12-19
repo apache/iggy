@@ -276,6 +276,7 @@ async fn partition_with_old_record(
     let config = PartitionsConfig {
         messages_required_to_save: 100,
         size_of_messages_required_to_save: segment_size,
+        disk_io: server_common::disk_io::DiskIo::Buffered,
         validate_checksum: true,
         segment_size,
         preallocate_segments: false,

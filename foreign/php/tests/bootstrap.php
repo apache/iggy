@@ -258,8 +258,8 @@ function read_until(callable $read, mixed $expected, float $timeoutSeconds): mix
     }
 }
 
-if (!extension_loaded('iggy-php')) {
-    Assert::fail('The iggy-php extension is not loaded.');
+if (!extension_loaded('iggy_php')) {
+    Assert::fail('The iggy_php extension is not loaded.');
 }
 
 if (getenv('IGGY_SKIP_SERVER_WAIT') !== '1') {

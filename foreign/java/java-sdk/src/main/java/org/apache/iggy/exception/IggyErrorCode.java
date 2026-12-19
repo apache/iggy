@@ -22,6 +22,7 @@ package org.apache.iggy.exception;
 import org.apache.commons.lang3.StringUtils;
 
 import java.util.HashMap;
+import java.util.Locale;
 import java.util.Map;
 
 /**
@@ -166,6 +167,9 @@ public enum IggyErrorCode {
     CONSUMER_GROUP_PARTITION_NOT_OWNED(5009),
     TOO_MANY_CONSUMER_GROUPS(5010),
 
+    // Snapshot errors
+    SNAPSHOT_FILE_COMPLETION_FAILED(9000),
+
     // VSR protocol errors
     INCOMPATIBLE_PROTOCOL_VERSION(14003),
     SESSION_MISMATCH(14004),
@@ -205,8 +209,23 @@ public enum IggyErrorCode {
     CLUSTER_MOVE_TARGET_NOT_METADATA_VOTER(15044),
     CLUSTER_NODE_HOLDS_COPIES(15045),
     CLUSTER_VOTER_CERTIFICATE_UNPINNED(15046),
+    CLUSTER_METADATA_QUORUM_UNAVAILABLE(15047),
+    CLUSTER_CUT_COMMITTED(15048),
+    CLUSTER_METADATA_VOTER_REMOVED(15049),
     CLUSTER_STORE_CLAIM_HELD(15051),
     CLUSTER_STORE_OBJECTS_HELD(15052),
+    CLUSTER_ACTIVATION_REQUIRES_AUTH(15053),
+    CLUSTER_ACTIVATION_LEVEL_MISMATCH(15054),
+    CLUSTER_ACTIVATION_CANCELLATION_CLOSED(15055),
+    CLUSTER_STORE_AUTHORITY_UNKNOWN(15056),
+    CLUSTER_MIGRATED(15057),
+    CLUSTER_IMPORT_CLOSED(15058),
+    CLUSTER_MIGRATION_PRODUCER_STATE(15059),
+    CLUSTER_ATTESTATION_MISMATCH(15060),
+    CLUSTER_MIGRATION_UNSUPPORTED_PROFILE(15061),
+    CLUSTER_IMPORT_NOT_EMPTY(15062),
+    CLUSTER_MIGRATION_RECEIPT_MISMATCH(15063),
+    CLUSTER_IMPORT_SIGNATURE_INVALID(15064),
 
     // Unknown error code
     UNKNOWN(-1);
@@ -259,7 +278,7 @@ public enum IggyErrorCode {
             return fromCode(numericCode);
         } catch (NumberFormatException e) {
             try {
-                return valueOf(code.toUpperCase().replace(".", "_").replace(" ", "_"));
+                return valueOf(code.toUpperCase(Locale.ROOT).replace(".", "_").replace(" ", "_"));
             } catch (IllegalArgumentException ex) {
                 return UNKNOWN;
             }

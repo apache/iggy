@@ -21,7 +21,7 @@ mod a2a_jwt;
 mod cg;
 // Raw TCP framing (connect, hand-crafted frames, root register) for the
 // server suites that send what the SDK cannot.
-pub(crate) mod raw_tcp;
+pub mod raw_tcp;
 // Legacy login codes (LOGIN_USER / LOGIN_WITH_PAT) have no the server handler;
 // they must evict typed (MalformedLogin), not stall or reply empty-ok.
 mod legacy_login_vsr;
@@ -70,6 +70,9 @@ mod geo_link_flow_faults_fs;
 // did not pull, and a peer that adopts a trimmed topic starts at its first
 // offset.
 mod geo_link_flow_retention_fs;
+// geo_link topics that do not tier: two clusters without any object store, the
+// hold of the link on the origin's retention, and tiering turned on later.
+mod geo_link_untiered_fs;
 // Consumer positions of a geo_link topic whose messages the peer pulled: a
 // group or a plain consumer resumes in the peer after a failover.
 mod geo_link_flow_positions;
@@ -91,7 +94,7 @@ mod geo_peers;
 // Two clusters on fs: a peer's geo topic appears as a shadow stream, refuses
 // every client write, goes stale with the peer's store, and leaves after its
 // delete.
-pub(crate) mod geo_shadow_fs;
+pub mod geo_shadow_fs;
 // Two clusters on fs that read each other's bucket: both take sends to the
 // same geo topic, adopt each other's, stop and return, delete it, and never
 // write to the other's bucket.
@@ -125,7 +128,7 @@ mod geo_tiered_fs;
 mod geo_mode_faults_fs;
 // The geo topic scenarios on the `s3` backend, against Floci.
 mod geo_mode_faults_s3;
-pub(crate) mod tiered_storage_fs;
+pub mod tiered_storage_fs;
 // The sweep of the store root for the objects of deleted partitions.
 mod tiered_storage_orphans_fs;
 // A server on the `gcs` backend, against fake-gcs-server: the claim, a geo
@@ -136,7 +139,7 @@ mod tiered_storage_s3;
 mod topic_metrics_vsr;
 // Shared HTTP transport plumbing (session + verb helpers) for the raw-HTTP
 // server suites below.
-pub(crate) mod http_client;
+pub mod http_client;
 // Raw-HTTP data-plane contract against the server's shard-0 listener.
 mod http_vsr;
 // Raw-HTTP page keys of the list routes.
@@ -180,6 +183,9 @@ mod descriptor_exhaustion_vsr;
 // sample picks up writes the server cannot charge.
 mod disk_usage;
 mod general;
+// A server with the shared memory link on keeps its umask over the boot.
+#[cfg(target_os = "linux")]
+mod ipc_boot;
 // Boot gives every shard its share of the node repair ring budget, and the
 // shard tick reports it.
 mod partitions_limit_vsr;
@@ -196,8 +202,11 @@ mod message_retrieval;
 // The full restart matrix (consumer variants included) runs under the server:
 // a restarted replica rejoins via the view probe + journal repair.
 mod delete_segments;
+// A crash restart after `delete_segments` removed the segment that the WAL checkpoint
+// cursor ends must serve the data written past it.
+mod delete_segments_crash_recovery;
 mod external_auth;
-pub(crate) mod scenarios;
+pub mod scenarios;
 // Stream and topic lists return exactly the entries the caller may read.
 mod scoped_lists;
 // A password change, a deactivation and a token delete or expiry end exactly

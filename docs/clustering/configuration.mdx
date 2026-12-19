@@ -22,25 +22,29 @@ Consensus runs on a **fixed 10ms tick**. Every duration below is converted to wh
 
 | Setting | Default | Purpose |
 | --- | --- | --- |
-| `heartbeat_timeout` | `5s` | Backup liveness window: a replica that sees no primary traffic for this long starts a view change |
-| `commit_broadcast_interval` | `500ms` | How often the primary broadcasts its commit point. This broadcast is the cluster's liveness signal |
+| `commit_heartbeat_grid` | `100ms` | Cadence for batching commit heartbeats by peer |
+| `commit_busy_heartbeat_interval` | `500ms` | Heartbeat interval for groups whose commit point is advancing and for the metadata group |
+| `commit_busy_heartbeat_timeout` | `5s` | Busy backup timeout, quorum window for a busy primary and quiet period before a partition becomes idle |
+| `commit_idle_heartbeat_interval` | `1s` | Heartbeat interval for idle partitions |
+| `commit_idle_heartbeat_timeout` | `12s` | Idle backups use the larger of this timeout and the busy timeout |
 | `prepare_retransmit_interval` | `250ms` | Retry prepares that backups have not acknowledged |
 | `view_change_retransmit_interval` | `500ms` | Retry `StartViewChange` / `DoViewChange` while a view change is in progress |
 | `view_change_status_timeout` | `5s` | Escalate a view change that does not conclude within this window to a fresh election |
 | `request_start_view_retransmit_interval` | `1s` | How often a recovering replica re-requests the current view's `StartView` |
 | `view_probe_attempts_max` | `5` | Unanswered `RequestStartView` probes a recovering replica tolerates before falling back to an election |
-| `repair_retry_interval` | `1s` | How long a stalled journal-repair stream waits before re-requesting its remaining window |
-| `repair_gap_debounce_interval` | `1s` | How long a committed-history gap waits before opening a repair session. Floored at 500ms |
+| `repair_retry_interval` | `1s` | How long a stalled journal-repair stream waits before re-requesting its remaining window. A partition stream whose peer served frames and stays connected waits twice as long after each retry that brought nothing, up to 8 times this interval |
+| `repair_gap_debounce_interval` | `1s` | How long a committed-history gap waits before opening a repair session. Floored at 500ms. A partition backup whose prepares arrive in order and that the primary still probes neither opens nor retries a repair while its last answer to a probe is less than 3s old and its held prefix grew within 20s, because the primary replays the missing ops itself |
 | `repair_chunk_max` | `128` | Prepares a peer serves per repair round |
 
-Raise `heartbeat_timeout` on oversubscribed hosts where scheduling stalls fake primary death. Otherwise keep the defaults unless tests show a specific scheduling or network problem.
+All nodes must use the same five heartbeat settings or the replica handshake rejects the connection. When a backup's heartbeat expires, its shard can delay the local vote while other view changes are in progress. See [Diagnose a busy replica](/docs/server/monitoring#diagnose-a-busy-replica).
 
 ### Validation rules
 
 Boot-time validation enforces these constraints:
 
-- Every duration must be **nonzero**. The `0`, `disabled`, and `unlimited` sentinels all parse to a zero duration and are rejected. There's no way to switch the liveness window off.
-- `heartbeat_timeout` must be at least `2s` and at least 4x `commit_broadcast_interval`, so one delayed broadcast never trips an election on a healthy primary.
+- All durations in the table must be nonzero except `commit_idle_heartbeat_timeout`. Setting it to `0`, `disabled`, or `unlimited` makes idle backups use the busy timeout.
+- The heartbeat grid must be a whole multiple of the 10 ms shard tick. The busy interval must be a whole multiple of the grid, and the idle interval a whole multiple of the busy interval.
+- The busy timeout must be at least 2 seconds and at least four times each heartbeat interval. Neither timeout may exceed 4,294,967,295 ms.
 - `view_change_status_timeout` must be at least 4x `view_change_retransmit_interval`, so a few dropped view-change messages retransmit instead of escalating into a fresh cluster-wide election.
 - `view_probe_attempts_max` must be between 1 and 100.
 - `repair_chunk_max` must be between 1 and 1024, and strictly below `message_bus.peer_queue_capacity`: each repair frame rides the per-peer message-bus queue, and a full round above that capacity would overrun the queue and drop frames.
@@ -54,6 +58,44 @@ See [Multi-leader partitions](/docs/clustering/multi-leader) for primary placeme
 ## Superblock failure handling
 
 `superblock_wedged_fatal_timeout` defaults to `2m`. It controls how long repeated superblock persistence failures can continue before the process exits. The affected consensus group stays fenced while persistence is failing. `0`, `disabled`, or `unlimited` disables the process exit, leaving the group fenced. A nonzero value must be at least `30s`.
+
+## Overloaded nodes
+
+A node whose CPU is starved, for example by a CPU quota or a noisy neighbour, keeps its heartbeats inside the timeout, so its backups never replace it. Every request to a partition it leads then waits for it. Each shard therefore measures how late the 10ms consensus ticks of its message pump run, and judges them once per `window`. A shard is overloaded when every window of `entry_interval` was late. While any shard of a node is overloaded:
+
+- The node hands off its partition primaries to in-sync replicas at the pace of a failover. It keeps leading a partition unless enough eligible backups answer its heartbeats to form a view-change quorum with it. In a four-voter group the primary needs two such backups. The node repeats the pass every 5 seconds.
+  Each handoff refuses new requests for its partition until it ends. It waits half a second at most for accepted writes that are not committed yet, and the next primary commits the rest. It first applies every write it knows is committed and finishes the disk writes it started, which can take longer.
+- It refuses new partition primaries: from the rebalancer, from the handoff of a node that leaves and as the first primary of a new partition.
+- It stays a backup of every partition it stores, so durability does not change.
+- It keeps the metadata primary, if it holds it, and `GET /ready` still answers 200.
+
+The node takes primaries again once it recovered, and the rebalancer moves them back: one first, then about twice as many every 30 seconds while the node holds them all. The `pump_overloaded` gauge is 1 on each overloaded shard, and `pump_tick_lateness_seconds` shows how late the ticks run.
+
+These settings live under `[cluster.overload]`.
+
+| Setting | Default | Purpose |
+| --- | --- | --- |
+| `window` | `10s` | The span of one window. `0` turns the detection off |
+| `ticks_run_percent_min` | `70` | A window is late when fewer than this percentage of the ticks it holds ran. From 1 to 100 |
+| `tick_lateness_p99_max` | `250ms` | A window is also late when the 99th percentile of how late its ticks ran exceeds this. Nonzero |
+| `entry_interval` | `30s` | A shard is overloaded once every window of this span was late. At least `window`, and rounded up to whole windows |
+| `recovery_interval` | `60s` | An overloaded shard recovers once every window of this span ran enough ticks with a 99th percentile lateness of at most `recovery_tick_lateness_p99_max`. At least `window`, and rounded up to whole windows |
+| `recovery_tick_lateness_p99_max` | `10ms` | The lateness bound of a recovering shard. At most `tick_lateness_p99_max` |
+
+The environment variables are `IGGY_CLUSTER_OVERLOAD_WINDOW`, `IGGY_CLUSTER_OVERLOAD_TICKS_RUN_PERCENT_MIN`, `IGGY_CLUSTER_OVERLOAD_TICK_LATENESS_P99_MAX`, `IGGY_CLUSTER_OVERLOAD_ENTRY_INTERVAL`, `IGGY_CLUSTER_OVERLOAD_RECOVERY_INTERVAL` and `IGGY_CLUSTER_OVERLOAD_RECOVERY_TICK_LATENESS_P99_MAX`. Each node judges only itself, so the values may differ between nodes. Older server binaries refuse a TOML configuration that contains this section. Remove it before a rollback to one of them.
+
+`entry_interval` keeps a burst of work from moving primaries: a healthy node is through with it before every window of the interval was late. The longer the interval, the longer a node that is really too slow leads its partitions.
+
+The CPU time that a shard spends on the password checks of clients that sign in does not count. Many clients that sign in at once, for example after another node failed, keep the shards busy with these checks, and a handoff of partitions would not take that work off the node. On a starved node the checks also wait for the CPU. That wait counts, so clients that sign in all the time do not hide such a node.
+
+A node whose network is slow while its CPU keeps up runs its ticks on time, so this detection does not see it.
+
+A node can also lose its partition primaries in a view change it did not ask for, for example when its backups stop hearing its heartbeats while it still answers the metadata primary. Such a node is on probation for 4 minutes:
+
+- The rebalancer moves no primary to the node for 4 minutes after its next answer, if that answer says it is ready. Then it moves one first and about twice as many every 30 seconds while the node holds them all. Each time the node loses a moved primary, the rebalancer waits from 30 seconds, doubling up to 4 minutes, and starts with one again. A move that holds for 4 minutes ends the waits. A node that hands its primaries off because it is overloaded answers as not ready. Once it is ready again, primaries move back to it the same way, but without the first 4 minutes. The waits do not apply to a node that was down or cut off when it lost its primaries.
+- The node itself accepts a primary only for a partition whose commits it applied for the last 5 seconds without a gap of more than 1 second. A partition without traffic proves nothing about how the node copes under load, so the node takes no idle partition until 4 minutes after it saw the loss. A restart ends this probation.
+
+The `partition_primaries_lost_total` counter counts the primaries each shard lost this way.
 
 ## Coordinator placement
 
@@ -74,7 +116,9 @@ TCP, WebSocket and their TLS variants delegate new sockets round-robin across th
 
 ## Node roster
 
-`cluster.nodes` is the full roster of cluster members and is intended to be **byte-identical on every node**. The running node finds its own entry through the `--replica-id` CLI flag. Environment variables replace the entire `cluster.nodes` array rather than merging individual fields into TOML entries. If you configure any roster entry through environment variables, provide the complete roster that way.
+`cluster.nodes` lists the initial members. Use the same list on all nodes. To [scale a running cluster](/docs/clustering/deploy#scale-a-running-cluster), use admission and placement operations. The running node finds its own entry through the `--replica-id` CLI flag.
+
+Environment variables replace the entire `cluster.nodes` array rather than merging individual fields into TOML entries. If you configure any roster entry through environment variables, provide the complete roster that way.
 
 ```toml
 [[cluster.nodes]]
@@ -89,11 +133,21 @@ ports = { tcp = 8090, quic = 8080, http = 3000, websocket = 8093, tcp_replica = 
 
 Node name, unique within the roster and non-empty.
 
-### `ip`
+### `ip` and `hostname`
 
-The node's roster address. Replica-to-replica consensus traffic and follower-to-primary HTTP forwarding dial it, so it must be a **literal IPv4 or IPv6 address**. Hostnames and unspecified addresses (`0.0.0.0` or `::`) are rejected when the server resolves the roster at startup.
+Set exactly one per node. Use `ip` for a literal IPv4 or IPv6 address and `hostname` for a bare DNS name. Omit the other field entirely, including in environment overrides. For example, replace `ip` in the node above with `hostname = "iggy-n0.iggy.svc.cluster.local"` or use `IGGY_CLUSTER_NODES_0_HOSTNAME` in place of `IGGY_CLUSTER_NODES_0_IP`. A shared Service that selects multiple replicas cannot identify one peer.
 
-`ip` is **not the bind interface** for the client transports. `tcp`, `quic`, `http`, and `websocket` bind whatever their own `address` settings say. The roster supplies only their ports. The defaults bind loopback, so a cluster spread across hosts needs each transport's `address` set to `0.0.0.0` or the routable interface. The server warns at startup when a bind cannot serve the advertised `ip`.
+The server rejects unspecified addresses, names with ports or trailing dots, and numeric final labels. It validates the roster without DNS. Replica connections and HTTP relays resolve names on new connections using a bounded pool outside the shards. Temporary failures leave a replica disconnected until a retry. A DNS answer can change without rewriting the roster or restarting the dialer.
+
+Admission compares the canonical host spelling and port. It treats DNS names case-insensitively and normalizes IPv4-mapped IPv6 addresses. Two DNS aliases for the same listener still count as different names. Give each replica its own endpoint.
+
+On restart, a stored metadata formation takes precedence over the configured roster. The server logs a warning if the configured host differs. Editing the roster cannot rename a bound replica. You can change the DNS answer for its existing name.
+
+A pending lookup can span several reconnect periods while other peers keep retrying. Replica TCP dials share the remaining time across the returned addresses. When a name has multiple addresses, a new HTTP relay connection first checks TCP reachability within a two-second budget. The check sends no HTTP data. The relay uses the original hostname for TLS.
+
+A literal replica listener binds its IP. A DNS replica binds `0.0.0.0` or `::` according to the TCP listener's address family, on `ports.tcp_replica`. Restrict access to this port to cluster peers and enable `cluster.auth.enabled`. The server warns at startup if a wildcard replica listener has authentication disabled.
+
+Client transports bind the interfaces in their own `address` settings. Use a routable interface or wildcard for each enabled transport across hosts.
 
 ### `replica_id`
 
@@ -101,13 +155,13 @@ Numeric replica id for VSR consensus, `0`-based. Ids must be unique and strictly
 
 ### `ports`
 
-Per-node listener ports: `tcp`, `quic`, `http`, `websocket`, and `tcp_replica`. In cluster mode `ports` is the **single source of listener ports**: every enabled transport needs an explicit per-node port, otherwise the server refuses to start. `tcp` and `tcp_replica` are always required, even when client TCP is disabled. `tcp_replica` carries consensus traffic. Port `0` is rejected, and no two roster entries may claim the same `ip:port`.
+Per-node listener ports: `tcp`, `quic`, `http`, `websocket`, and `tcp_replica`. In cluster mode `ports` is the **single source of listener ports**: every enabled transport needs an explicit per-node port, otherwise the server refuses to start. `tcp` and `tcp_replica` are always required, even when client TCP is disabled. `tcp_replica` carries consensus traffic. Port `0` is rejected, and no two roster entries may claim the same `host:port`.
 
 ### `advertised_address`
 
-Optional client-facing address handed out in cluster metadata and leader redirects. Set it when `ip` is a private replica-network address unreachable by clients (Docker, Kubernetes, NAT). Accepts a literal IP or an RFC 1123 DNS hostname: ASCII letters, digits, `-` and `.`, no port, no trailing dot. When unset, clients receive `ip`.
+Optional client-facing address handed out in cluster metadata and leader redirects. Set it when the roster host is a private replica-network address unreachable by clients (Docker, Kubernetes, NAT). Accepts a literal IP or an RFC 1123 DNS hostname: ASCII letters, digits, `-` and `.`, no port, no trailing dot. When unset, clients receive the roster `hostname` or `ip`.
 
-Neither `advertised_address` nor `advertised_addresses` applies to a node admitted outside `cluster.nodes`. After its promotion to a metadata voter, cluster metadata and HTTP redirects hand clients the replica-plane IP of its admission, so that IP must be reachable by clients. See [Joining a running cluster](#joining-a-running-cluster).
+Neither `advertised_address` nor `advertised_addresses` applies to a node admitted outside `cluster.nodes`. After its promotion to a metadata voter, cluster metadata and HTTP redirects hand clients the host of its admission, so that host must be reachable by clients. See [Joining a running cluster](#joining-a-running-cluster).
 
 ### `advertised_addresses`
 
@@ -126,13 +180,13 @@ client_cidr = "10.0.0.0/16"            # in-VPC clients stay private
 address = "10.0.1.5"
 ```
 
-Clients whose transport-level peer IP falls inside `client_cidr` are handed `address` instead of the catch-all. The **longest matching prefix** wins. Clients matching no selector fall back to `advertised_address`, then `ip`. `address` takes the same forms as `advertised_address` (literal IP or hostname, never a port).
+Clients whose transport-level peer IP falls inside `client_cidr` are handed `address` instead of the catch-all. The **longest matching prefix** wins. Clients matching no selector fall back to `advertised_address`, then the roster `hostname` or `ip`. `address` takes the same forms as `advertised_address` (literal IP or hostname, never a port).
 
 Rules and caveats:
 
 - At most 16 selectors per node. Boot rejects duplicate `client_cidr` entries on one node (compared truncated, so `10.0.1.0/16` duplicates `10.0.0.0/16`) and any two nodes advertising one `host:port` to overlapping client sets.
 - Matching is **per address family**: `0.0.0.0/0` matches no IPv6 client and `::/0` matches no IPv4 client, so covering both families takes one selector per family. IPv4-mapped IPv6 CIDRs (`::ffff:10.0.0.0/104`) match like their IPv4 form only at prefix length 96 or longer.
-- Matching sees the transport-level peer address, so clients behind a proxy or load balancer match the proxy's network, not their own.
+- Matching sees the transport-level peer address, so clients behind a proxy or load balancer match the proxy's network, not their own. A client on the [shared memory link](/docs/server/shared-memory-link) matches with the address of its TCP connection.
 - Every `address` must be routable from inside its own `client_cidr`: leader-aware clients redial whatever address metadata advertises, and a selector pointing at an unreachable host strands them mid-redirect.
 - Prefer literal IPs over hostnames. Some SDKs resolve an advertised hostname and compare its addresses with the address their connection reached. Others compare only the spelling. A mismatch costs a reconnect on every fresh connect.
 - Every node must run the same server build, or stable releases that the [release compatibility table](/docs/server/upgrading#release-compatibility) lists. Do not mix 0.9 and 0.10 nodes during an upgrade.
@@ -155,18 +209,23 @@ secret = ""
 | Key | Default | Description |
 | --- | --- | --- |
 | `enabled` | `false` | Ask a seed for admission when `--replica-id` names a slot no roster entry lists. Requires `cluster.auth.enabled = true`. |
-| `seeds` | `[]` | Replica addresses (`ip:port`, literal IPs) of running members, tried in order. At least one, at most 32, no duplicates. |
+| `seeds` | `[]` | Replica addresses (`host:port` or `[IPv6]:port`) of running members, tried in order. At least one, at most 32, no duplicates. |
 | `operation_id` | `0` | Id of the admission operation created for this node. Must be nonzero. |
-| `endpoint` | `""` | This node's replica address (`ip:port`, literal IP). It must match the endpoint the operation names and must differ from every seed and roster address. |
+| `endpoint` | `""` | This node's replica address (`host:port` or `[IPv6]:port`). It must match the endpoint the operation names and must differ from every seed and active replica endpoint. |
 | `secret` | `""` | The admission secret, 64 hex characters. Set it through `IGGY_CLUSTER_JOIN_SECRET`. It is masked in logs and never written to `runtime/current_config.toml`. |
+
+For a DNS endpoint, choose a replica port distinct from the joiner's enabled TCP, HTTP and WebSocket ports. The replica listener binds the wildcard address. The server checks for conflicts before contacting a seed.
 
 Before its first attempt the node creates its storage identity in the data directory. It then dials the seeds over the replica port. The seed authenticates the link with the cluster secret, and the node sends its admission secret only after the seed proved it holds the cluster secret too.
 
-The first valid request binds the operation to this node's disk and is answered as pending, and the node asks again until the binding commits. A lost answer is safe: asking again with the same disk returns the same slot. Before the node saves the accepted slot, disk identity and voter endpoints in `join.record`, it checks that its configured voter IDs and replica endpoints match the seed's directory. When they differ, no record is written: correct `cluster.nodes`, keep the storage identity file, and start again with the same operation and secret. The node repeats the check against `join.record` on restart. After a voter endpoint changes, stop the learner, move `join.record` aside, keep the storage identity file, and rejoin with the original operation and secret. Local roster edits cannot promote the admitted disk to a voter.
+The first valid request binds the operation to this node's disk and is answered as pending, and the node asks again until the binding commits. A lost answer is safe: asking again with the same disk returns the same slot.
+Before the node saves the accepted slot, disk identity and voter endpoints in `join.record`, it checks that its configured voter IDs and replica endpoints match the seed's directory. When they differ, no record is written: correct `cluster.nodes`, keep the storage identity file, and start again with the same operation and secret.
+The node repeats the check against `join.record` on restart. A changed DNS answer leaves the endpoint unchanged. After a voter endpoint changes, stop the learner, move `join.record` aside, keep the storage identity file, and rejoin with the original operation and secret. Local roster edits cannot promote the admitted disk to a voter.
 
-After the metadata voters move, the authenticated join answer supplies the original formation, the current configuration epoch and its ordered voters, disk identities, replica endpoints and certificate pins. The joining disk stores these in `join.record` and uses them to catch up as a learner. Promotion requires a separate committed transition.
+After the metadata voters move, the authenticated join answer supplies the original formation, the released slots, the current configuration epoch and its ordered voters, disk identities, replica endpoints and certificate pins. The joining disk stores these in `join.record` and uses them to catch up as a learner. Promotion requires a separate committed transition.
 
-After admission the node restarts from `join.record` and needs no secret, so `cluster.join.secret` can be removed. Keep `cluster.join.enabled = true` and a nonzero `cluster.join.operation_id` on every restart. A disk with a different storage identity cannot use the operation. If the storage identity file is missing or disagrees with `join.record`, startup fails. `--fresh` deletes both files, after which the disk is a new one that the existing operation refuses.
+After admission the node restarts from `join.record` and needs no secret, so `cluster.join.secret` can be removed. Keep `cluster.join.enabled = true` and a nonzero `cluster.join.operation_id` on every restart. The server uses the operation saved in `join.record`.
+A disk with a different storage identity cannot use the operation. If the storage identity file is missing or disagrees with `join.record`, startup fails. `--fresh` deletes both files, after which the disk is a new one that the existing operation refuses.
 
 An admitted node cannot change its replica endpoint in this release. When `cluster.join.endpoint` differs from the endpoint in `join.record`, startup fails without contacting a seed.
 

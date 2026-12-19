@@ -29,6 +29,11 @@
 //! fairness bound has to survive that. What keeps them independent is that
 //! the arm cap moves no cursor, which is the property these runs pin.
 
+#![expect(
+    unused_results,
+    reason = "test code discards the results that it does not assert on"
+)]
+
 use super::{
     IggyNamespace, PARTITION_REPAIR_ARMS_PER_TICK_MAX, PARTITION_REPAIRS_INFLIGHT_MAX,
     PARTITION_WALKS_PER_TICK_MAX, rotate_sweep_to_cursor,

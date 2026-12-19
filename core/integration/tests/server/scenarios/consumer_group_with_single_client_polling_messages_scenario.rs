@@ -16,7 +16,7 @@
 // under the License.
 
 use crate::server::scenarios::{
-    CONSUMER_GROUP_NAME, MESSAGES_COUNT, PARTITIONS_COUNT, STREAM_NAME, TOPIC_NAME, cleanup,
+    CONSUMER_GROUP_NAME, GROUP_POLL_MESSAGES, PARTITIONS_COUNT, STREAM_NAME, TOPIC_NAME, cleanup,
     get_consumer_group, join_consumer_group,
 };
 use iggy::prelude::*;
@@ -83,13 +83,16 @@ async fn init_system(client: &IggyClient) {
     assert_eq!(consumer_group_info.members_count, 1);
     assert_eq!(consumer_group_info.members.len(), 1);
     let member = &consumer_group_info.members[0];
-    assert_eq!(member.partitions.len() as u32, PARTITIONS_COUNT);
+    assert_eq!(
+        u32::try_from(member.partitions.len()).unwrap(),
+        PARTITIONS_COUNT
+    );
     assert_eq!(member.partitions_count, PARTITIONS_COUNT);
 }
 
 async fn execute_using_messages_key_key(client: &IggyClient) {
     // 1. Send messages to the calculated partition ID on the server side by using entity ID as a key
-    for entity_id in 1..=MESSAGES_COUNT {
+    for entity_id in 1..=GROUP_POLL_MESSAGES {
         let message = IggyMessage::from_str(&create_message_payload(entity_id)).unwrap();
         let mut messages = vec![message];
         client
@@ -107,9 +110,9 @@ async fn execute_using_messages_key_key(client: &IggyClient) {
     // Hash-based partitioning distributes messages unpredictably across partitions, and the
     // test polls the partitions in turn, so we verify completeness rather than order.
     let consumer = Consumer::group(Identifier::named(CONSUMER_GROUP_NAME).unwrap());
-    let mut received_entity_ids = HashSet::new();
+    let mut remaining: HashSet<_> = (1..=GROUP_POLL_MESSAGES).collect();
 
-    for i in 1..=PARTITIONS_COUNT * MESSAGES_COUNT {
+    for i in 1..=PARTITIONS_COUNT * GROUP_POLL_MESSAGES {
         let polled_messages = client
             .poll_messages(
                 &Identifier::named(STREAM_NAME).unwrap(),
@@ -126,27 +129,17 @@ async fn execute_using_messages_key_key(client: &IggyClient) {
             let payload = from_utf8(&message.payload).unwrap();
             let entity_id = parse_entity_id_from_payload(payload);
             assert!(
-                (1..=MESSAGES_COUNT).contains(&entity_id),
-                "entity_id {} out of expected range 1..={}",
-                entity_id,
-                MESSAGES_COUNT
+                remaining.remove(&entity_id),
+                "duplicate or unexpected entity_id {entity_id}"
             );
-            received_entity_ids.insert(entity_id);
+        }
+        if remaining.is_empty() {
+            break;
         }
     }
 
-    assert_eq!(
-        received_entity_ids.len() as u32,
-        MESSAGES_COUNT,
-        "Expected {} unique messages, got {}",
-        MESSAGES_COUNT,
-        received_entity_ids.len()
-    );
-    let expected: HashSet<u32> = (1..=MESSAGES_COUNT).collect();
-    assert_eq!(
-        received_entity_ids, expected,
-        "Missing or duplicate messages"
-    );
+    assert!(remaining.is_empty(), "missing entity IDs: {remaining:?}");
+    assert_partitions_empty(client, &consumer).await;
 }
 
 fn parse_entity_id_from_payload(payload: &str) -> u32 {
@@ -163,7 +156,7 @@ fn create_message_payload(entity_id: u32) -> String {
 
 async fn execute_using_none_key(client: &IggyClient) {
     // 1. Send messages to the calculated partition ID on the server side (round-robin) by using none key
-    for entity_id in 1..=MESSAGES_COUNT * PARTITIONS_COUNT {
+    for entity_id in 1..=GROUP_POLL_MESSAGES * PARTITIONS_COUNT {
         let mut partition_id = entity_id % PARTITIONS_COUNT;
         if partition_id == 0 {
             partition_id = PARTITIONS_COUNT;
@@ -190,7 +183,7 @@ async fn execute_using_none_key(client: &IggyClient) {
     let consumer = Consumer::group(Identifier::named(CONSUMER_GROUP_NAME).unwrap());
     let mut partition_id = 1;
     let mut offset = 0;
-    for i in 1..=PARTITIONS_COUNT * MESSAGES_COUNT {
+    for i in 1..=PARTITIONS_COUNT * GROUP_POLL_MESSAGES {
         let polled_messages = client
             .poll_messages(
                 &Identifier::named(STREAM_NAME).unwrap(),
@@ -219,19 +212,23 @@ async fn execute_using_none_key(client: &IggyClient) {
         }
     }
 
+    assert_partitions_empty(client, &consumer).await;
+}
+
+async fn assert_partitions_empty(client: &IggyClient, consumer: &Consumer) {
     for partition_id in 0..PARTITIONS_COUNT {
         let polled_messages = client
             .poll_messages(
                 &Identifier::named(STREAM_NAME).unwrap(),
                 &Identifier::named(TOPIC_NAME).unwrap(),
                 partition_id,
-                &consumer,
+                consumer,
                 &PollingStrategy::next(),
                 single_committed_message(),
             )
             .await
             .unwrap();
-        assert!(polled_messages.messages.is_empty());
+        assert_eq!(polled_messages.messages, [] as [IggyMessage; 0]);
     }
 }
 

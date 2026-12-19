@@ -15,21 +15,32 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! The error that ends a gateway operation: a configuration the gateway cannot run with, an I/O
+//! failure, a failed Iggy call, or a Kafka frame that does not decode.
+
 use iggy_kafka_wire::KafkaWireError;
 use thiserror::Error;
 
 use crate::bridge::BridgeError;
 
+/// Why a gateway operation failed. When one ends a connection,
+/// [`Disconnect::from_error`](crate::observability::Disconnect::from_error) gives the close cause.
 #[derive(Debug, Error)]
 pub enum KafkaProtocolError {
+    /// A setting that the gateway cannot run with, such as a bad bind address or an unreadable
+    /// certificate. The message names the setting.
     #[error("invalid server configuration: {0}")]
     InvalidConfig(String),
+    /// A socket or file operation failed.
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
+    /// A call to Iggy failed.
     #[error("Iggy bridge error: {0}")]
     Bridge(#[from] BridgeError),
+    /// A Kafka frame or message that breaks the wire format: too large, too short, or
+    /// malformed.
     #[error(transparent)]
     Wire(#[from] KafkaWireError),
 }
 
-pub type Result<T> = std::result::Result<T, KafkaProtocolError>;
+pub(crate) type Result<T> = std::result::Result<T, KafkaProtocolError>;

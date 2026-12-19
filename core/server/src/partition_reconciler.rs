@@ -21,7 +21,7 @@
 //! repair step), it checks each namespace of its work set against committed
 //! `Streams` STM and local `IggyPartitions`:
 //! - non-owned namespaces: seed `shards_table` row pointing at owner.
-//! - owned namespaces: `build_partition_fresh` then enqueue
+//! - owned namespaces: load an existing copy or build a fresh one, then enqueue
 //!   `ReconcileOp::InsertOwned` for pump-side apply.
 //! - ghosts: two-phase tombstone, disk delete, `ConfirmRemove`.
 //!
@@ -35,7 +35,7 @@
 //!   deletes, which leave the partition as it was and feed only the group
 //!   offset sweep;
 //! - the namespaces the pump records for local changes that no commit
-//!   announces: every applied `ReconcileOp`, and every finished partition
+//!   announces: every mount or routing change, and every finished partition
 //!   install (`IggyShard::take_reconcile_needed`);
 //! - a full fill from committed metadata and every local structure: at boot,
 //!   and when the change feed lost entries the last pass did not read
@@ -56,7 +56,8 @@
 //! backoff, an incomplete trim) keeps it in the set for the next pass.
 //!
 //! A pass checks the work set in key order and stops after
-//! `DISK_VISITS_PER_PASS` builds or teardowns. The next pass resumes after
+//! `DISK_VISITS_PER_PASS` builds or teardowns. Boot can overlap the loads
+//! of existing copies, staging them in key order. The next pass resumes after
 //! the last namespace checked. A round over the work set ends after the last
 //! namespace the set held when the round started, and the next round starts
 //! again from the first namespace. New topics and streams take higher keys,
@@ -195,34 +196,32 @@ use crate::geo_passes::GeoPasses;
 use crate::incarnation_deletes::IncarnationDeletes;
 use crate::orphan_sweep::OrphanSweep;
 use crate::partition_helpers::{
-    GroupPlacement, StorageDates, build_partition_fresh, clear_history_pending,
-    record_partition_retirement_fence, record_storage_revision, refused_partition_view,
-    storage_revision,
+    FreshPartition, GroupPlacement, StorageDates, build_partition_fresh, clear_history_pending,
+    record_partition_retirement_fence, refused_partition_view,
 };
 use crate::peer_copy_sweep::PeerCopySweep;
 use crate::peer_manifests::NodePlace;
 use crate::retired_nodes;
 use crate::server_error::ServerError;
-use crate::shadow_topics::peer_log_of;
+use crate::shadow_topics::{attach_peer_log, peer_log_of};
 use crate::shell::{ServerShard, ShellBus, ShellShard};
-
-use crate::storage_identity;
 use crate::upload_sweep::UploadSweep;
 use ahash::{AHashMap, AHashSet};
 use configs::server::ServerConfig;
 use consensus::Consensus;
 use consensus::{MetadataHandle, PartitionsHandle, ReplicaSet, quorum_view_change};
-use futures::FutureExt;
+use futures::{FutureExt, StreamExt, stream};
 use iggy_binary_protocol::primitives::partition_history::PartitionContext;
-
 use iggy_binary_protocol::requests::cluster::ReportClusterTransitionRequest;
 use iggy_binary_protocol::{Operation, PrepareHeader, WireEncode};
-use iggy_common::{IggyError, IggyTimestamp, StreamEncryption, check_critical_options};
+use iggy_common::{
+    EncryptorKind, IggyError, IggyTimestamp, PartitionStats, StreamEncryption,
+    check_critical_options,
+};
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
-use message_bus::MessageBus;
+use message_bus::{IggyMessageBus, MessageBus};
 use metadata::impls::metadata::StreamsFrontend;
-
 use metadata::stm::cluster::MoveRecord;
 use metadata::stm::lifecycle::{
     CompleteLifecycleRequest, LIFECYCLE_COMPLETIONS_MAX, LifecycleCompletion, LifecycleFence,
@@ -234,7 +233,8 @@ use partitions::{
     delete_partitions_from_disk, read_created_revision,
 };
 use server_common::Message;
-use server_common::sharding::{IggyNamespace, ShardId};
+use server_common::PartitionRuntimeOptions;
+use server_common::sharding::{IggyNamespace, PartitionLocation, ShardId};
 use shard::MetadataSubmit;
 use shard::ReconcileOp;
 use shard::shards_table::{PartitionShards, ShardsTable};
@@ -254,10 +254,12 @@ use tracing::{debug, error, info, trace, warn};
 mod consumer_groups;
 mod copy_duties;
 mod prior_life;
+mod storage_revision;
 use consumer_groups::{partition_maintenance_request, reconcile_group_offsets};
 pub use consumer_groups::{reconcile_consumer_group_offsets, reconcile_pending_revocations};
 pub use copy_duties::{SourceCopyDuty, copy_duty, incoming_copy, left_behind_copy};
-use prior_life::{ChainWait, load_prior_life, recovery_plan_of, tail_page_reader};
+use prior_life::{ChainWait, PriorLife, load_prior_life, recovery_plan_of, tail_page_reader};
+use storage_revision::finish_storage_revision;
 
 const BACKOFF_BASE: Duration = Duration::from_secs(1);
 const BACKOFF_MAX: Duration = Duration::from_mins(1);
@@ -271,6 +273,10 @@ const VISITS_PER_YIELD: usize = 1_024;
 /// the next pass at once, so parked frames and lifecycle reports wait for at
 /// most this many builds.
 const DISK_VISITS_PER_PASS: usize = 64;
+
+/// Overlap one other existing copy with a stalled read. Each load can
+/// retain a WAL replay and open segment files until the pump adopts it.
+const BOOT_LOADS_PER_SHARD: usize = 2;
 
 /// How long a report of a cluster operation step waits before it repeats.
 const TRANSITION_REPORT_INTERVAL: Duration = Duration::from_millis(500);
@@ -441,12 +447,12 @@ pub struct ReconcilerCtx {
     /// change.
     stats_registry: Arc<StatsRegistry>,
     failure_state: RefCell<AHashMap<(IggyNamespace, FailureCause), FailureRecord>>,
-    /// Owned namespaces boot left unbuilt, whose files a delete committed
-    /// before any build must still remove.
-    unbuilt_owned: RefCell<AHashSet<IggyNamespace>>,
+    /// Keep the first known revision until the copy mounts or retires.
+    unbuilt_owned: RefCell<AHashMap<IggyNamespace, u64>>,
     /// The namespaces a pass must check. Ordered, so a capped pass resumes
     /// after the last namespace it checked.
     pending: RefCell<BTreeSet<IggyNamespace>>,
+    refused_targets: RefCell<BTreeSet<IggyNamespace>>,
     /// The last namespace a capped pass checked. `None` makes the next pass
     /// start a round from the first namespace.
     resume_after: Cell<Option<IggyNamespace>>,
@@ -529,11 +535,12 @@ impl ReconcilerCtx {
             replica_count,
             stats_registry,
             failure_state: RefCell::new(AHashMap::new()),
-            unbuilt_owned: RefCell::new(AHashSet::new()),
+            unbuilt_owned: RefCell::new(AHashMap::new()),
             pending: RefCell::new(BTreeSet::new()),
             resume_after: Cell::new(None),
             round_last: Cell::new(None),
             synced_revision: Cell::new(None),
+            refused_targets: RefCell::default(),
             storage_dates: Cell::new(None),
             storage_proof_failures: Cell::new(0),
             transition_reports: RefCell::new(AHashMap::new()),
@@ -555,15 +562,27 @@ impl ReconcilerCtx {
     }
 
     /// Record the owned namespaces boot did not build.
-    pub fn mark_unbuilt(&self, namespaces: impl IntoIterator<Item = IggyNamespace>) {
+    pub fn mark_unbuilt(&self, copies: impl IntoIterator<Item = (IggyNamespace, u64)>) {
         let mut unbuilt = self.unbuilt_owned.borrow_mut();
-        for namespace in namespaces {
+        for (namespace, revision) in copies {
             self.shard.plane.partitions().await_load(namespace);
-            unbuilt.insert(namespace);
+            let _: &mut u64 = unbuilt.entry(namespace).or_insert(revision);
         }
         self.shard
             .metrics()
             .set_partitions_awaiting_load(partitions_awaiting_load(self));
+    }
+
+    fn unmounted_here(&self, ns: IggyNamespace) -> bool {
+        self.partition_shards.shard_for(&ns) == self.shard.id
+            && !self.shard.plane.partitions().contains(&ns)
+    }
+
+    fn record_lookup_failure(&self, ns: IggyNamespace, epoch: u64, now: Instant) {
+        // A retry after ID reuse may find unmarked files from the first incarnation.
+        let _: &mut u64 = self.unbuilt_owned.borrow_mut().entry(ns).or_insert(epoch);
+        self.record_failure(ns, FailureCause::Add, now);
+        self.shard.metrics().record_partition_reconcile_failure();
     }
 
     /// Record the partitions boot left unbuilt because their segment chain is
@@ -583,8 +602,9 @@ impl ReconcilerCtx {
         let mut pending = self.pending.borrow_mut();
         let mut repair_only = self.repair_only.borrow_mut();
         for ns in namespaces {
-            pending.insert(ns);
-            repair_only.remove(&ns);
+            update_refusal(self, ns);
+            let _: bool = pending.insert(ns);
+            let _: bool = repair_only.remove(&ns);
         }
     }
 
@@ -596,7 +616,7 @@ impl ReconcilerCtx {
         let mut repair_only = self.repair_only.borrow_mut();
         for ns in namespaces {
             if pending.insert(ns) {
-                repair_only.insert(ns);
+                let _: bool = repair_only.insert(ns);
             }
         }
     }
@@ -714,7 +734,7 @@ impl ReconcilerCtx {
         if self.failure_state.borrow().is_empty() {
             return;
         }
-        self.failure_state.borrow_mut().remove(&(ns, cause));
+        let _: Option<FailureRecord> = self.failure_state.borrow_mut().remove(&(ns, cause));
     }
 
     fn record_failure(&self, ns: IggyNamespace, cause: FailureCause, now: Instant) {
@@ -995,7 +1015,7 @@ async fn reconcile_once(ctx: &ReconcilerCtx) -> bool {
 /// Install the empty history of a copy whose whole roster holds none, and clear
 /// the history mark of every copy that joined a view, so it may acknowledge.
 /// Walks only the copies inserted with an unsettled history, so a steady shard
-/// pays nothing.
+/// pays nothing. Only a change to the copy should wake a queued transfer.
 async fn allow_history_acknowledgements(ctx: &ReconcilerCtx) {
     let watched = settle_watched_history(ctx);
     if watched.is_empty() {
@@ -1003,8 +1023,8 @@ async fn allow_history_acknowledgements(ctx: &ReconcilerCtx) {
     }
     for &namespace in &watched {
         let partitions = ctx.shard.plane.partitions();
-        let Some((revision, incarnation)) = partitions
-            .with_partition(&namespace, |partition| {
+        let Some((revision, incarnation)) =
+            partitions.peek_by_ns(&namespace).and_then(|partition| {
                 (partition.requires_state_transfer()
                     && partition.consensus().roster_holds_no_history())
                 .then(|| {
@@ -1014,7 +1034,6 @@ async fn allow_history_acknowledgements(ctx: &ReconcilerCtx) {
                     )
                 })
             })
-            .flatten()
         else {
             continue;
         };
@@ -1041,7 +1060,7 @@ async fn allow_history_acknowledgements(ctx: &ReconcilerCtx) {
         watched
             .iter()
             .filter_map(|namespace| {
-                let partition = partitions.get_by_ns(namespace)?;
+                let partition = partitions.peek_by_ns(namespace)?;
                 let consensus = partition.consensus();
                 partitions::gains_history_record(
                     consensus.holds_history_record(),
@@ -1068,8 +1087,29 @@ async fn allow_history_acknowledgements(ctx: &ReconcilerCtx) {
 
 /// An empty inventory is authoritative only after the first verified metadata scan.
 fn partitions_awaiting_load(ctx: &ReconcilerCtx) -> Option<usize> {
-    let count = ctx.shard.plane.partitions().awaiting_load_count();
+    let partitions = ctx.shard.plane.partitions();
+    // A refused copy leaves the loader queue but still owes the deployment a mount.
+    for namespace in partitions.take_changed_tombstones() {
+        update_refusal(ctx, namespace);
+    }
+    let count = partitions.awaiting_load_count() + ctx.refused_targets.borrow().len();
     (count > 0 || ctx.synced_revision.get().is_some()).then_some(count)
+}
+
+fn update_refusal(ctx: &ReconcilerCtx, namespace: IggyNamespace) {
+    let partitions = ctx.shard.plane.partitions();
+    let assigned = ctx.partition_shards.shard_for(&namespace) == ctx.shard.id
+        && committed_target(ctx, namespace).is_some();
+    if assigned && partitions.is_tombstoned(&namespace) {
+        let _: bool = ctx.refused_targets.borrow_mut().insert(namespace);
+    } else {
+        let _: bool = ctx.refused_targets.borrow_mut().remove(&namespace);
+        if assigned {
+            partitions.await_load(namespace);
+        } else {
+            partitions.stop_awaiting_load(&namespace);
+        }
+    }
 }
 
 /// Drop from the watch the copies that settled or left, and return the rest.
@@ -1077,7 +1117,7 @@ fn settle_watched_history(ctx: &ReconcilerCtx) -> Vec<IggyNamespace> {
     let partitions = ctx.shard.plane.partitions();
     let mut watched = partitions.unsettled_history();
     watched.retain(|namespace| {
-        let unsettled = partitions.get_by_ns(namespace).is_some_and(|partition| {
+        let unsettled = partitions.peek_by_ns(namespace).is_some_and(|partition| {
             partition.requires_state_transfer() || !partition.consensus().holds_history_record()
         });
         if !unsettled {
@@ -1105,14 +1145,14 @@ async fn persist_retirements(ctx: &ReconcilerCtx) {
             return;
         }
     };
-    let occupants = ctx
+    let occupants_before_write = ctx
         .shard
         .plane
         .metadata()
         .mux_stm
         .streams()
         .read(|inner| retired_nodes::disk_occupants(&inner.cluster));
-    let next = retired.apply(changes.retire, changes.restore, &occupants);
+    let next = retired.apply(changes.retire, changes.restore, &occupants_before_write);
     if next == retired {
         return;
     }
@@ -1148,66 +1188,6 @@ async fn persist_retirements(ctx: &ReconcilerCtx) {
     }
 }
 
-async fn finish_storage_revision(ctx: &ReconcilerCtx) -> Result<Option<StorageDates>, ServerError> {
-    if !prove_storage_revision(ctx).await? {
-        return Ok(None);
-    }
-    if let Some(dates) = ctx.storage_dates.get() {
-        return Ok(Some(dates));
-    }
-    let mut dates = StorageDates::read(&ctx.config.get_system_path()).await?;
-    dates.incarnation = storage_identity::load(
-        Path::new(&ctx.config.get_system_path()),
-        ctx.cluster_id,
-        ctx.self_replica_id,
-    )
-    .await?
-    .map(|identity| identity.storage_incarnation);
-    ctx.storage_dates.set(Some(dates));
-    Ok(Some(dates))
-}
-
-async fn prove_storage_revision(ctx: &ReconcilerCtx) -> Result<bool, ServerError> {
-    let metadata = ctx.shard.plane.metadata();
-    let frontier = metadata.applied_frontier();
-    if frontier.storage_verified() {
-        return Ok(true);
-    }
-    let Some(consensus) = &metadata.consensus else {
-        return Ok(false);
-    };
-    if !consensus.is_normal()
-        || consensus.is_storage_recovering()
-        || consensus.is_transferring()
-        || consensus.view_log_unproven()
-        || consensus.needs_superblock_persist()
-    {
-        return Ok(false);
-    }
-    if consensus.is_learner() {
-        if consensus
-            .adopted_view_head()
-            .is_some_and(|(view, head)| view == consensus.view() && consensus.commit_min() >= head)
-        {
-            frontier.finish_storage_verification();
-            return Ok(true);
-        }
-        return Ok(false);
-    }
-    let system_path = ctx.config.get_system_path();
-    let Some(revision) = consensus
-        .storage_recovery_head()
-        .filter(|head| consensus.commit_min() >= *head)
-    else {
-        return Ok(false);
-    };
-    if storage_revision(&system_path).await? != Some(revision) {
-        record_storage_revision(&system_path, revision).await?;
-    }
-    frontier.finish_storage_verification();
-    Ok(true)
-}
-
 /// Folds into the work set what changed since the last pass. Returns whether
 /// a partition may have gone: a change removed one, or a full fill ran.
 async fn fold_changes(ctx: &ReconcilerCtx) -> bool {
@@ -1230,11 +1210,22 @@ async fn fold_changes(ctx: &ReconcilerCtx) -> bool {
             ctx.incarnation_deletes
                 .observe(&ctx.shard, &changes, IggyTimestamp::now());
         }
+        let mut unbuilt = ctx.unbuilt_owned.borrow_mut();
         ctx.add_announced(
             changes
                 .iter()
                 .filter(|change| needs_partition_check(change.kind))
-                .map(|change| change.namespace),
+                .map(|change| {
+                    let ns = change.namespace;
+                    // A batch can end at the delete, before the next use of these IDs.
+                    if ctx.unmounted_here(ns)
+                        && (change.kind == PartitionChangeKind::Removed
+                            || committed_target(ctx, ns).is_some())
+                    {
+                        let _: &mut u64 = unbuilt.entry(ns).or_insert(change.created_revision);
+                    }
+                    ns
+                }),
         );
     } else {
         // The lost changes can name any namespace, so a repair round under way
@@ -1395,6 +1386,10 @@ fn needs_partition_check(kind: PartitionChangeKind) -> bool {
 async fn fill_pending(ctx: &ReconcilerCtx, trigger: FullRoundTrigger) {
     let started_at = Instant::now();
     add_committed_targets(ctx, trigger).await;
+    ctx.refused_targets.borrow_mut().clear();
+    for namespace in ctx.shard.plane.partitions().tombstoned_namespaces() {
+        update_refusal(ctx, namespace);
+    }
     let local: Vec<IggyNamespace> = ctx
         .shard
         .plane
@@ -1424,7 +1419,7 @@ async fn fill_pending(ctx: &ReconcilerCtx, trigger: FullRoundTrigger) {
 /// the tombstones, the namespaces boot left unbuilt and the failed checks.
 fn rare_traces(ctx: &ReconcilerCtx) -> Vec<IggyNamespace> {
     let mut traces = ctx.shard.plane.partitions().tombstoned_namespaces();
-    traces.extend(ctx.unbuilt_owned.borrow().iter().copied());
+    traces.extend(ctx.unbuilt_owned.borrow().keys().copied());
     traces.extend(ctx.failure_state.borrow().keys().map(|(ns, _)| *ns));
     traces
 }
@@ -1466,6 +1461,7 @@ fn read_committed_targets(
     targets: &mut Vec<IggyNamespace>,
 ) -> Option<TreePosition> {
     let streams = ctx.shard.plane.metadata().mux_stm.streams();
+    let mut unbuilt = ctx.unbuilt_owned.borrow_mut();
     streams.read(|inner| {
         let mut budget = VISITS_PER_YIELD;
         let mut position = from;
@@ -1509,7 +1505,13 @@ fn read_committed_targets(
                         .member(ctx.self_replica_id)
                         .is_some()
                     {
-                        targets.push(IggyNamespace::new(stream.id, topic_id, partition.id));
+                        let ns = IggyNamespace::new(stream.id, topic_id, partition.id);
+                        // IDs can be reused between this read and the first disk visit.
+                        if ctx.unmounted_here(ns) {
+                            let _: &mut u64 =
+                                unbuilt.entry(ns).or_insert(partition.created_revision);
+                        }
+                        targets.push(ns);
                     }
                 }
             }
@@ -1532,8 +1534,9 @@ async fn visit_pending(
         ctx.round_last.set(ctx.pending.borrow().last().copied());
     }
     let round_last = ctx.round_last.get();
+    let mut loads = Vec::new();
     let mut visits = 0_usize;
-    loop {
+    let capped = loop {
         let next = {
             let pending = ctx.pending.borrow();
             last.map_or_else(
@@ -1543,8 +1546,7 @@ async fn visit_pending(
             .filter(|ns| round_last.is_some_and(|round_last| *ns <= round_last))
         };
         let Some(ns) = next else {
-            ctx.finish_round();
-            return false;
+            break false;
         };
         last = Some(ns);
         ctx.full_round.update(|round| {
@@ -1554,21 +1556,30 @@ async fn visit_pending(
             })
         });
         let actions = counters.actions();
-        if Box::pin(reconcile_namespace(ctx, dates, ns, counters)).await == Convergence::Converged {
-            ctx.pending.borrow_mut().remove(&ns);
+        if Box::pin(reconcile_namespace(ctx, dates, ns, counters, &mut loads)).await
+            == Convergence::Converged
+        {
+            let _: bool = ctx.pending.borrow_mut().remove(&ns);
         }
         if counters.actions() > actions {
             ctx.report_unannounced_repair(ns);
         }
         if counters.disk_visits >= DISK_VISITS_PER_PASS {
             ctx.resume_after.set(Some(ns));
-            return true;
+            break true;
         }
         visits += 1;
         if visits.is_multiple_of(VISITS_PER_YIELD) {
             yield_now().await;
         }
+    };
+    if !loads.is_empty() {
+        Box::pin(load_boot_copies(ctx, dates, loads, counters)).await;
     }
+    if !capped {
+        ctx.finish_round();
+    }
+    capped
 }
 
 /// Brings one namespace in line with committed metadata. Decides from
@@ -1579,12 +1590,13 @@ async fn reconcile_namespace(
     dates: StorageDates,
     ns: IggyNamespace,
     counters: &mut PassCounters,
+    loads: &mut Vec<BootLoad>,
 ) -> Convergence {
     if ctx.shard.plane.partitions().contains(&ns) {
-        ctx.unbuilt_owned.borrow_mut().remove(&ns);
+        let _: Option<u64> = ctx.unbuilt_owned.borrow_mut().remove(&ns);
     }
     match committed_target(ctx, ns) {
-        Some(target) => Box::pin(reconcile_target(ctx, dates, ns, target, counters)).await,
+        Some(target) => Box::pin(reconcile_target(ctx, dates, ns, target, counters, loads)).await,
         None => match source_copy_duty(ctx, ns) {
             SourceCopyDuty::Hold => Convergence::Pending,
             SourceCopyDuty::Release(record) => {
@@ -1613,9 +1625,26 @@ fn source_copy_duty(ctx: &ReconcilerCtx, ns: IggyNamespace) -> SourceCopyDuty {
 /// Reports that this node dropped its copy of the moved partition.
 fn report_release(ctx: &ReconcilerCtx, dates: StorageDates, record: &MoveRecord) {
     let Some(incarnation) = dates.incarnation else {
+        tracing::trace!(
+            target: "iggy.placement",
+            node = ctx.self_replica_id,
+            operation_id = record.operation_id,
+            namespace_raw = record.namespace,
+            "Source release waits for storage incarnation"
+        );
         return;
     };
-    if !transition_report_due(ctx, record.operation_id) {
+    let due = transition_report_due(ctx, record.operation_id);
+    tracing::trace!(
+        target: "iggy.placement",
+        node = ctx.self_replica_id,
+        operation_id = record.operation_id,
+        namespace_raw = record.namespace,
+        updated_op = record.updated_op,
+        due,
+        "Source release report"
+    );
+    if !due {
         return;
     }
     info!(
@@ -1629,18 +1658,17 @@ fn report_release(ctx: &ReconcilerCtx, dates: StorageDates, record: &MoveRecord)
     );
     ctx.shard
         .forward_metadata_submit(MetadataSubmit::ReportClusterTransition(
-            ReportClusterTransitionRequest::Released {
-                operation_id: record.operation_id,
-                node: ctx.self_replica_id,
-                incarnation: incarnation.into(),
-            },
+            record.release_report(ctx.self_replica_id, incarnation.into()),
         ));
 }
 
 /// Binds the disk of a static roster node in metadata, once, so a move can
 /// name it. Shard 0 reports for the node.
 fn report_static_disk(ctx: &ReconcilerCtx, dates: StorageDates) {
-    if ctx.shard.id != 0 || ctx.self_replica_id >= ctx.replica_count || ctx.replica_count < 2 {
+    if ctx.shard.id != 0
+        || ctx.self_replica_id >= ctx.replica_count
+        || (ctx.replica_count == 1 && ctx.shard.bus.release_activation_disk().is_none())
+    {
         return;
     }
     let Some(incarnation) = dates.incarnation else {
@@ -1699,7 +1727,7 @@ fn transition_report_due(ctx: &ReconcilerCtx, operation_id: u64) -> bool {
         .get(&operation_id)
         .is_none_or(|sent| now.saturating_duration_since(*sent) >= TRANSITION_REPORT_INTERVAL);
     if due {
-        reports.insert(operation_id, now);
+        let _: Option<Instant> = reports.insert(operation_id, now);
     }
     due
 }
@@ -1759,98 +1787,20 @@ async fn report_lifecycles(ctx: &ReconcilerCtx) {
 
 /// Checks a namespace this node stores against its committed incarnation:
 /// route it, build it, trim it, or replace a stale local incarnation.
-#[allow(clippy::too_many_lines)]
 async fn reconcile_target(
     ctx: &ReconcilerCtx,
     dates: StorageDates,
     ns: IggyNamespace,
     target: CommittedTarget,
     counters: &mut PassCounters,
+    loads: &mut Vec<BootLoad>,
 ) -> Convergence {
     let epoch = target.created_revision;
     let shard_id = ctx.shard.id;
     let partitions = ctx.shard.plane.partitions();
 
     if partitions.contains(&ns) {
-        // Tombstoned but still in the map. Two cases, told apart by
-        // whether teardown's disk delete succeeded:
-        //
-        //   * Succeeded -> a `ConfirmRemove` is in flight. The pump
-        //     drops the partition and clears the tombstone, records the
-        //     namespace for the next pass and wakes it. Building over a path
-        //     mid-unlink would race, so defer.
-        //   * Failed -> no `ConfirmRemove` enqueued, so the tombstone
-        //     never lifts. Paired with a same-key recreate landing `ns`
-        //     back in the target, this check would defer forever: the
-        //     partition is fenced permanently and every data-plane frame
-        //     dropped. Re-drive teardown to retry the delete.
-        //
-        // A recorded `FailureCause::Delete` is the authoritative "no
-        // ConfirmRemove in flight" signal (see
-        // [`ReconcilerCtx::has_failure`]).
-        if partitions.is_tombstoned(&ns) {
-            if !ctx.has_failure(ns, FailureCause::Delete) {
-                counters.deferred += 1;
-                trace!(
-                    shard = shard_id,
-                    ns_raw = ns.inner(),
-                    "additions: ns tombstoned + in-map; rebuild deferred to post-ConfirmRemove wake"
-                );
-                return Convergence::Pending;
-            }
-            trace!(
-                shard = shard_id,
-                ns_raw = ns.inner(),
-                "additions: ns tombstoned + in-map with failed disk delete; re-driving teardown to retry delete"
-            );
-            tear_down_owned_partition(ctx, ns, counters).await;
-            return Convergence::Pending;
-        }
-
-        // Staleness: the namespace tuple is built from reused slab
-        // keys, so a delete+recreate of the same (stream, topic,
-        // partition) yields an identical `ns` whose committed
-        // `created_revision` differs from the incarnation the local
-        // partition was built with. Such a partition carries stale
-        // segments/offsets/log. Tear it down; the post-ConfirmRemove
-        // wake rebuilds it fresh. The partition's own incarnation
-        // decides, as it does for every consensus frame: the routing row
-        // is a hint, and a lost row must not delete a live partition's
-        // data.
-        let local_epoch = partitions.with_partition(&ns, IggyPartition::created_revision);
-        if local_epoch != Some(epoch) {
-            trace!(
-                shard = shard_id,
-                ns_raw = ns.inner(),
-                target_epoch = epoch,
-                ?local_epoch,
-                "additions: stale incarnation (slab-key reuse); tearing down for rebuild"
-            );
-            counters.stale += 1;
-            tear_down_owned_partition(ctx, ns, counters).await;
-            return Convergence::Pending;
-        }
-        if !shards_table_has_epoch(ctx, ns, epoch) {
-            warn!(
-                shard = shard_id,
-                ns_raw = ns.inner(),
-                epoch,
-                "routing row of a live partition is missing or stale; rewriting it"
-            );
-            ctx.shard.enqueue_reconcile_op(ReconcileOp::InsertRouted {
-                namespace: ns,
-                owner: ShardId::new(shard_id),
-                epoch,
-            });
-            counters.rows_rewritten += 1;
-            return Convergence::Pending;
-        }
-        if let Some(convergence) = reconcile_left_behind(ctx, ns, counters).await {
-            return convergence;
-        }
-        enable_committed_tiering(ctx, ns, epoch);
-        apply_committed_geo_mode(ctx, ns);
-        return trim_to_watermark(ctx, ns, target.delete_watermark, counters);
+        return reconcile_mounted(ctx, ns, target, counters).await;
     }
 
     // Tombstoned without ever being materialised: a boot-time damage
@@ -1930,79 +1880,121 @@ async fn reconcile_target(
         return Convergence::Pending;
     }
 
-    // A stream, topic or partition that vanished since the target read is a
-    // committed removal, which the next check of this namespace handles.
-    let Some(PartitionBuildInputs {
-        stats: partition_stats,
-        runtime: topic_runtime,
-        metadata: partition_metadata,
-        stream_key,
-        encryption,
-        peer_log,
-        recovered_from,
-        transition,
-    }) = fetch_partition_build_inputs(ctx, ns)
-    else {
-        return Convergence::Pending;
-    };
-    let placement = match GroupPlacement::committed(
-        &partition_metadata,
-        transition.as_ref(),
-        ctx.replica_count,
-    ) {
-        Ok(placement) => placement,
-        Err(source) => {
-            ctx.record_failure(ns, FailureCause::Add, now);
-            ctx.shard.metrics().record_partition_reconcile_failure();
-            error!(
+    Box::pin(build_target(ctx, dates, ns, epoch, now, counters, loads)).await
+}
+
+/// Checks a namespace whose partition is in the map: re-drive the teardown
+/// of a tombstoned one, tear down a stale incarnation, rewrite a missing or
+/// stale routing row, or trim it to the committed watermark.
+async fn reconcile_mounted(
+    ctx: &ReconcilerCtx,
+    ns: IggyNamespace,
+    target: CommittedTarget,
+    counters: &mut PassCounters,
+) -> Convergence {
+    let epoch = target.created_revision;
+    let shard_id = ctx.shard.id;
+    let partitions = ctx.shard.plane.partitions();
+    // Tombstoned but still in the map. Two cases, told apart by
+    // whether teardown's disk delete succeeded:
+    //
+    //   * Succeeded -> a `ConfirmRemove` is in flight. The pump
+    //     drops the partition and clears the tombstone, records the
+    //     namespace for the next pass and wakes it. Building over a path
+    //     mid-unlink would race, so defer.
+    //   * Failed -> no `ConfirmRemove` enqueued, so the tombstone
+    //     never lifts. Paired with a same-key recreate landing `ns`
+    //     back in the target, this check would defer forever: the
+    //     partition is fenced permanently and every data-plane frame
+    //     dropped. Re-drive teardown to retry the delete.
+    //
+    // A recorded `FailureCause::Delete` is the authoritative "no
+    // ConfirmRemove in flight" signal (see
+    // [`ReconcilerCtx::has_failure`]).
+    if partitions.is_tombstoned(&ns) {
+        if !ctx.has_failure(ns, FailureCause::Delete) {
+            counters.deferred += 1;
+            trace!(
                 shard = shard_id,
                 ns_raw = ns.inner(),
-                error = %source,
-                "Partition {} has a committed configuration no group can run.",
-                ns.inner()
+                "additions: ns tombstoned + in-map; rebuild deferred to post-ConfirmRemove wake"
             );
             return Convergence::Pending;
         }
-    };
-    let topic_runtime = match topic_runtime {
-        Ok(topic_runtime) => topic_runtime,
-        Err(error) => {
-            ctx.record_failure(ns, FailureCause::Add, now);
-            ctx.shard.metrics().record_partition_reconcile_failure();
-            error!(
-                shard = shard_id,
-                stream_id = ns.stream_id(),
-                topic_id = ns.topic_id(),
-                partition_id = ns.partition_id(),
-                %error,
-                "Partition of topic {} cannot be built, its options hold critical state this node cannot read",
-                ns.topic_id()
-            );
-            return Convergence::Pending;
-        }
-    };
-    // An encrypted partition is built only with its own stream's key. A
-    // key that does not open here leaves the partition unbuilt, never
-    // served as plaintext or under another key.
-    let encryptor = match partitions.resolve_stream_encryptor(stream_key, &encryption) {
-        Ok(encryptor) => encryptor,
-        Err(error) => {
-            ctx.record_failure(ns, FailureCause::Add, now);
-            ctx.shard.metrics().record_partition_reconcile_failure();
-            error!(
-                shard = shard_id,
-                stream_id = ns.stream_id(),
-                topic_id = ns.topic_id(),
-                partition_id = ns.partition_id(),
-                kek_fingerprints = %partitions.key_context().kek_fingerprints().join(","),
-                %error,
-                "Partition of stream {} cannot be built, its key does not open on this node",
-                ns.stream_id()
-            );
-            return Convergence::Pending;
-        }
-    };
+        trace!(
+            shard = shard_id,
+            ns_raw = ns.inner(),
+            "additions: ns tombstoned + in-map with failed disk delete; re-driving teardown to retry delete"
+        );
+        tear_down_owned_partition(ctx, ns, counters).await;
+        return Convergence::Pending;
+    }
 
+    // Staleness: the namespace tuple is built from reused slab
+    // keys, so a delete+recreate of the same (stream, topic,
+    // partition) yields an identical `ns` whose committed
+    // `created_revision` differs from the incarnation the local
+    // partition was built with. Such a partition carries stale
+    // segments/offsets/log. Tear it down; the post-ConfirmRemove
+    // wake rebuilds it fresh. The partition's own incarnation
+    // decides, as it does for every consensus frame: the routing row
+    // is a hint, and a lost row must not delete a live partition's
+    // data.
+    let local_epoch = partitions.with_partition(&ns, IggyPartition::created_revision);
+    if local_epoch != Some(epoch) {
+        trace!(
+            shard = shard_id,
+            ns_raw = ns.inner(),
+            target_epoch = epoch,
+            ?local_epoch,
+            "additions: stale incarnation (slab-key reuse); tearing down for rebuild"
+        );
+        counters.stale += 1;
+        tear_down_owned_partition(ctx, ns, counters).await;
+        return Convergence::Pending;
+    }
+    if !shards_table_has_epoch(ctx, ns, epoch) {
+        warn!(
+            shard = shard_id,
+            ns_raw = ns.inner(),
+            epoch,
+            "routing row of a live partition is missing or stale; rewriting it"
+        );
+        ctx.shard.enqueue_reconcile_op(ReconcileOp::InsertRouted {
+            namespace: ns,
+            owner: ShardId::new(shard_id),
+            epoch,
+        });
+        counters.rows_rewritten += 1;
+        return Convergence::Pending;
+    }
+    if let Some(convergence) = reconcile_left_behind(ctx, ns, counters).await {
+        return convergence;
+    }
+    stage_topic_options(ctx, ns, epoch);
+    trim_to_watermark(ctx, ns, target.delete_watermark, counters)
+}
+
+/// Builds or loads the partition of `ns`, which this shard owns and has not
+/// mounted, and stages it for the pump to install.
+async fn build_target(
+    ctx: &ReconcilerCtx,
+    dates: StorageDates,
+    ns: IggyNamespace,
+    epoch: u64,
+    now: Instant,
+    counters: &mut PassCounters,
+    loads: &mut Vec<BootLoad>,
+) -> Convergence {
+    let shard_id = ctx.shard.id;
+    // A stream, topic or partition that vanished since the target read is a
+    // committed removal, which the next check of this namespace handles.
+    let Some(inputs) = fetch_partition_build_inputs(ctx, ns) else {
+        return Convergence::Pending;
+    };
+    let Some(checked) = checked_build_inputs(ctx, ns, inputs, now) else {
+        return Convergence::Pending;
+    };
     // A directory already on disk is a prior life of this namespace. The
     // usual shape: this replica applied the create before a crash, but its
     // WAL watermark trails the commit by one op, so boot saw no such
@@ -2014,15 +2006,32 @@ async fn reconcile_target(
     let partition_dir =
         ctx.config
             .get_partition_path(ns.stream_id(), ns.topic_id(), ns.partition_id());
-    let prior_life_on_disk = compio::fs::metadata(&partition_dir).await.is_ok();
+    let prior_life_on_disk = match compio::fs::metadata(&partition_dir).await {
+        Ok(_) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => {
+            ctx.record_lookup_failure(ns, epoch, now);
+            error!(
+                shard = shard_id,
+                namespace_raw = ns.inner(),
+                %error,
+                "Cannot check for an existing partition. Deferring the build."
+            );
+            return Convergence::Pending;
+        }
+    };
 
     // The target was read before this one, so a delete plus a recreate of
     // the same slab keys can commit in between. Everything below has to
     // describe the incarnation the row will carry, so the committed record
     // wins over the earlier read on both counts.
-    let created_revision = partition_metadata.created_revision;
-    let created_view = partition_metadata.created_view;
-    if created_revision != epoch {
+    let created_revision = checked.metadata.created_revision;
+    let queued = ctx.unbuilt_owned.borrow().get(&ns).copied();
+    let superseded = queued.is_some_and(|revision| revision != created_revision);
+    let defer = prior_life_on_disk
+        && (created_revision != epoch || superseded)
+        && defer_replacement(ctx, ns, epoch, &partition_dir, counters).await;
+    if created_revision != epoch || defer {
         trace!(
             shard = shard_id,
             ns_raw = ns.inner(),
@@ -2032,25 +2041,28 @@ async fn reconcile_target(
             "additions: recreate committed mid-pass; deferring the build to the next pass"
         );
         counters.deferred += 1;
-        // Skipping alone settles it unless the directory is unmarked. The
-        // loader deletes a directory marked by an older incarnation and
-        // keeps one marked by the committed or a newer one, which can hold
-        // data this replica served. An unmarked directory, from an older
-        // server, it would adopt as the NEW incarnation, so that prior life
-        // has to go first. Teardown tombstones until its `ConfirmRemove`
-        // lands, which is what holds the next pass off. A marker that
-        // cannot be read is left to that pass's loader.
-        if prior_life_on_disk && matches!(read_created_revision(&partition_dir).await, Ok(None)) {
-            tear_down_owned_partition(ctx, ns, counters).await;
-        }
         return Convergence::Pending;
+    }
+
+    if prior_life_on_disk {
+        if ctx
+            .full_round
+            .get()
+            .is_some_and(|round| round.trigger == FullRoundTrigger::Boot)
+        {
+            let _: Option<u64> = ctx.unbuilt_owned.borrow_mut().insert(ns, created_revision);
+            loads.push(BootLoad { ns, checked, now });
+            return Convergence::Pending;
+        }
+        let built = checked.load(ctx, dates, ns).await;
+        return settle_built(ctx, ns, built, checked, None, now, counters).await;
     }
 
     // A partition of a geo topic that a recovery restored starts from what
     // the recovery took of it, which every replica installs before it serves
     // a frame, so the group starts from one state. Committed metadata says
     // which partitions those are, so no replica depends on its own config.
-    let plan = match recovered_from.filter(|_| !prior_life_on_disk) {
+    let plan = match checked.recovered_from {
         None => None,
         Some(retired_cluster_uid) => match Box::pin(recovery_plan_of(
             ctx,
@@ -2074,46 +2086,257 @@ async fn reconcile_target(
         },
     };
 
-    let built = if prior_life_on_disk {
-        Box::pin(load_prior_life(
-            ctx,
-            dates,
-            ns,
-            &partition_stats,
-            &partition_metadata,
-            &placement,
-            topic_runtime,
-            partitions,
-        ))
-        .await
-        .map(|partition| partition.map(Box::new))
-    } else {
-        ctx.stop_waiting_for_chain(ns);
+    ctx.stop_waiting_for_chain(ns);
+    let built = checked.build_fresh(ctx, dates, ns).await;
+    settle_built(ctx, ns, built, checked, plan, now, counters).await
+}
+
+/// The loader checks marked files against the committed revision. It would
+/// adopt unmarked files from an older server as the replacement's data.
+async fn defer_replacement(
+    ctx: &ReconcilerCtx,
+    ns: IggyNamespace,
+    previous_revision: u64,
+    directory: &str,
+    counters: &mut PassCounters,
+) -> bool {
+    match read_created_revision(directory).await {
+        Ok(Some(_)) => return false,
+        Ok(None) => tear_down_owned_partition(ctx, ns, counters).await,
+        Err(error) => {
+            ctx.record_lookup_failure(ns, previous_revision, Instant::now());
+            error!(namespace_raw = ns.inner(), %error, "Cannot read the partition revision. Deferring the replacement.");
+        }
+    }
+    true
+}
+
+struct BootLoad {
+    ns: IggyNamespace,
+    checked: CheckedBuildInputs,
+    now: Instant,
+}
+
+/// The ordered work set visits each namespace once per round. Finish the
+/// pass's loads in that order before the next pass or aging parked
+/// frames. No load can outlive the pass or race a second build of its copy.
+async fn load_boot_copies(
+    ctx: &ReconcilerCtx,
+    dates: StorageDates,
+    loads: Vec<BootLoad>,
+    counters: &mut PassCounters,
+) {
+    enum Change {
+        Removed,
+        Recreated(IggyNamespace, u64),
+    }
+
+    let width = ctx
+        .config
+        .sharding
+        .partition_io_capacity
+        .clamp(1, BOOT_LOADS_PER_SHARD);
+    let mut pending = stream::iter(loads)
+        .map(|load| async move {
+            // A delete or a move can commit while earlier copies load.
+            let target = committed_target(ctx, load.ns).ok_or(Change::Removed)?;
+            if target.created_revision != load.checked.metadata.created_revision {
+                return Err(Change::Recreated(
+                    load.ns,
+                    load.checked.metadata.created_revision,
+                ));
+            }
+            let built = load.checked.load(ctx, dates, load.ns).await;
+            Ok((load, built))
+        })
+        .buffered(width);
+    while let Some(result) = pending.next().await {
+        let (BootLoad { ns, checked, now }, built) = match result {
+            Ok(loaded) => loaded,
+            Err(change) => {
+                counters.deferred += 1;
+                if let Change::Recreated(ns, revision) = change {
+                    let directory = ctx.config.get_partition_path(
+                        ns.stream_id(),
+                        ns.topic_id(),
+                        ns.partition_id(),
+                    );
+                    let _: bool = defer_replacement(ctx, ns, revision, &directory, counters).await;
+                }
+                continue;
+            }
+        };
+        if settle_built(ctx, ns, built, checked, None, now, counters).await
+            == Convergence::Converged
+        {
+            let _: bool = ctx.pending.borrow_mut().remove(&ns);
+        }
+    }
+}
+
+/// What one partition build reads from committed metadata, checked: see
+/// [`checked_build_inputs`].
+struct CheckedBuildInputs {
+    stats: Arc<PartitionStats>,
+    runtime: PartitionRuntimeOptions,
+    metadata: Partition,
+    placement: GroupPlacement,
+    encryptor: Option<Arc<EncryptorKind>>,
+    peer_log: Option<(String, iggy_object_store::ObjectPrefix)>,
+    recovered_from: Option<u128>,
+}
+
+impl CheckedBuildInputs {
+    async fn build_fresh(
+        &self,
+        ctx: &ReconcilerCtx,
+        dates: StorageDates,
+        ns: IggyNamespace,
+    ) -> Result<Option<Box<IggyPartition<Rc<IggyMessageBus>>>>, ServerError> {
         build_partition_fresh(
             ctx.config.as_ref(),
             dates,
-            partitions.config(),
-            ns,
-            partition_stats,
-            created_revision,
-            partition_metadata.created_op,
-            partition_metadata.created_at.as_micros(),
-            topic_runtime,
-            ctx.cluster_id,
-            ctx.self_replica_id,
-            placement,
-            created_view,
+            ctx.shard.plane.partitions().config(),
+            FreshPartition {
+                namespace: ns,
+                stats: Arc::clone(&self.stats),
+                created_revision: self.metadata.created_revision,
+                created_op: self.metadata.created_op,
+                created_at_us: self.metadata.created_at.as_micros(),
+                runtime_options: self.runtime,
+                cluster_id: ctx.cluster_id,
+                self_replica_id: ctx.self_replica_id,
+            },
+            self.placement,
+            self.metadata.created_view,
             Rc::clone(&ctx.shard.bus),
         )
         .await
         .map(|partition| Some(Box::new(partition)))
+    }
+
+    async fn load(
+        &self,
+        ctx: &ReconcilerCtx,
+        dates: StorageDates,
+        ns: IggyNamespace,
+    ) -> Result<Option<Box<IggyPartition<Rc<IggyMessageBus>>>>, ServerError> {
+        Box::pin(load_prior_life(PriorLife {
+            ctx,
+            dates,
+            ns,
+            partition_stats: &self.stats,
+            partition_metadata: &self.metadata,
+            placement: &self.placement,
+            topic_runtime: self.runtime,
+            partitions: ctx.shard.plane.partitions(),
+        }))
+        .await
+        .map(|partition| partition.map(Box::new))
+    }
+}
+
+/// Checks the build `inputs` of `ns`: a committed configuration that a group
+/// can run, topic options that this node can read, and a stream key that
+/// opens on this node. `None`, with the failure recorded, when one fails.
+fn checked_build_inputs(
+    ctx: &ReconcilerCtx,
+    ns: IggyNamespace,
+    inputs: PartitionBuildInputs,
+    now: Instant,
+) -> Option<CheckedBuildInputs> {
+    let shard_id = ctx.shard.id;
+    let partitions = ctx.shard.plane.partitions();
+    let placement = match GroupPlacement::committed(
+        &inputs.metadata,
+        inputs.transition.as_ref(),
+        ctx.replica_count,
+    ) {
+        Ok(placement) => placement,
+        Err(source) => {
+            ctx.record_failure(ns, FailureCause::Add, now);
+            ctx.shard.metrics().record_partition_reconcile_failure();
+            error!(
+                shard = shard_id,
+                ns_raw = ns.inner(),
+                error = %source,
+                "Partition {} has a committed configuration no group can run.",
+                ns.inner()
+            );
+            return None;
+        }
     };
+    let runtime = match inputs.runtime {
+        Ok(topic_runtime) => topic_runtime,
+        Err(error) => {
+            ctx.record_failure(ns, FailureCause::Add, now);
+            ctx.shard.metrics().record_partition_reconcile_failure();
+            error!(
+                shard = shard_id,
+                stream_id = ns.stream_id(),
+                topic_id = ns.topic_id(),
+                partition_id = ns.partition_id(),
+                %error,
+                "Partition of topic {} cannot be built, its options hold critical state this node cannot read",
+                ns.topic_id()
+            );
+            return None;
+        }
+    };
+    // An encrypted partition is built only with its own stream's key. A
+    // key that does not open here leaves the partition unbuilt, never
+    // served as plaintext or under another key.
+    let encryptor = match partitions.resolve_stream_encryptor(inputs.stream_key, &inputs.encryption)
+    {
+        Ok(encryptor) => encryptor,
+        Err(error) => {
+            ctx.record_failure(ns, FailureCause::Add, now);
+            ctx.shard.metrics().record_partition_reconcile_failure();
+            error!(
+                shard = shard_id,
+                stream_id = ns.stream_id(),
+                topic_id = ns.topic_id(),
+                partition_id = ns.partition_id(),
+                kek_fingerprints = %partitions.key_context().kek_fingerprints().join(","),
+                %error,
+                "Partition of stream {} cannot be built, its key does not open on this node",
+                ns.stream_id()
+            );
+            return None;
+        }
+    };
+    Some(CheckedBuildInputs {
+        stats: inputs.stats,
+        runtime,
+        metadata: inputs.metadata,
+        placement,
+        encryptor,
+        peer_log: inputs.peer_log,
+        recovered_from: inputs.recovered_from,
+    })
+}
+
+/// Stages a built partition for the pump to install, once it took its
+/// encryptor, the recovery plan of a restored geo topic and the peer log of
+/// a shadow topic. Records or reports why a build failed.
+async fn settle_built(
+    ctx: &ReconcilerCtx,
+    ns: IggyNamespace,
+    built: Result<Option<Box<IggyPartition<Rc<IggyMessageBus>>>>, ServerError>,
+    checked: CheckedBuildInputs,
+    plan: Option<StoredRecoveryPlan>,
+    now: Instant,
+    counters: &mut PassCounters,
+) -> Convergence {
+    let shard_id = ctx.shard.id;
+    let partitions = ctx.shard.plane.partitions();
+    let created_revision = checked.metadata.created_revision;
     // Boxed, so that the install's await below holds no whole partition in
     // this future.
     match built {
         Ok(Some(mut partition)) => {
-            partition.set_encryptor(encryptor);
-            partition.start_at_create_op(partition_metadata.created_op);
+            partition.set_encryptor(checked.encryptor);
+            partition.start_at_create_op(checked.metadata.created_op);
             let installed = match &plan {
                 None => Ok(()),
                 Some(StoredRecoveryPlan::Placed(plan)) => {
@@ -2147,19 +2370,17 @@ async fn reconcile_target(
                 );
                 return Convergence::Converged;
             }
-            if let Some((origin, prefix)) = peer_log
-                && let Err(error) = partition.follow_peer_log(origin, prefix)
-            {
+            if !attach_peer_log(&mut partition, ns, checked.peer_log) {
                 ctx.record_failure(ns, FailureCause::Add, now);
                 ctx.shard.metrics().record_partition_reconcile_failure();
-                error!(
-                    shard = shard_id,
-                    stream_id = ns.stream_id(),
-                    topic_id = ns.topic_id(),
-                    partition_id = ns.partition_id(),
-                    %error,
-                    "a partition of a shadow topic cannot follow its peer's log"
-                );
+                return Convergence::Pending;
+            }
+            if partitions.config().disk_io == server_common::disk_io::DiskIo::Direct
+                && partitions.reserve_mount(ns, &mut partition).is_err()
+            {
+                partitions.await_load(ns);
+                ctx.record_failure(ns, FailureCause::Add, now);
+                ctx.shard.metrics().record_partition_reconcile_failure();
                 return Convergence::Pending;
             }
             ctx.shard.enqueue_reconcile_op(ReconcileOp::InsertOwned {
@@ -2322,17 +2543,36 @@ async fn reconcile_ghost(
     //     guards.
     //   * Files without a partition or a tombstone: a namespace boot left
     //     unbuilt, or one a failed build left.
-    let unbuilt = ctx.unbuilt_owned.borrow().contains(&ns);
-    if partitions.contains(&ns)
+    let unbuilt = ctx.unbuilt_owned.borrow().contains_key(&ns);
+    if unbuilt && ctx.shard.has_staged_insert_owned(ns) {
+        // The pump must install the staged copy before teardown can drain its writers.
+        return Convergence::Pending;
+    }
+    let mut needs_teardown = partitions.contains(&ns)
         || partitions.is_tombstoned(&ns)
-        || unbuilt
-        || ctx.has_failure(ns, FailureCause::Add)
-    {
+        || ctx.has_failure(ns, FailureCause::Add);
+    if unbuilt && !needs_teardown {
+        // Removals reach nodes that never stored the partition. Only a
+        // confirmed absence can skip the fence and the parent directory sync.
+        let directory =
+            ctx.config
+                .get_partition_path(ns.stream_id(), ns.topic_id(), ns.partition_id());
+        if compio::fs::metadata(&directory)
+            .await
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        {
+            counters.disk_visits += 1;
+            let _: Option<u64> = ctx.unbuilt_owned.borrow_mut().remove(&ns);
+            settle_partition_stats(ctx, ns);
+        } else {
+            needs_teardown = true;
+        }
+    }
+    if needs_teardown {
         tear_down_owned_partition(ctx, ns, counters).await;
         // From its tombstone on, the teardown carries itself to the end. A
         // teardown refused before it keeps the marks for the next check.
         if partitions.is_tombstoned(&ns) {
-            ctx.unbuilt_owned.borrow_mut().remove(&ns);
             ctx.record_success(ns, FailureCause::Add);
         }
         return Convergence::Pending;
@@ -2401,10 +2641,15 @@ async fn tear_down_owned_partition(
     // tombstone yet. Idempotent on retry: already-tombstoned namespace
     // stays tombstoned; already-removed shards_table row is a no-op.
     let teardown = partitions.capture_teardown(&ns);
-    if !partitions.is_tombstoned(&ns) {
+    let newly_tombstoned = !partitions.is_tombstoned(&ns);
+    if newly_tombstoned {
         partitions.tombstone(ns);
     }
-    shards_table.remove(&ns);
+    let _: Option<u64> = ctx.unbuilt_owned.borrow_mut().remove(&ns);
+    let _: Option<PartitionLocation> = shards_table.remove(&ns);
+    if newly_tombstoned {
+        ctx.shard.note_partition_departed(ns);
+    }
 
     if let Some(teardown) = teardown
         && let Err(error) = teardown.drain().await
@@ -2457,8 +2702,8 @@ async fn tear_down_owned_partition(
 #[derive(Clone, Copy)]
 struct CommittedTarget {
     created_revision: u64,
-    /// The committed `TruncatePartition` watermark, `0` when never trimmed.
-    delete_watermark: u64,
+    /// The committed `TruncatePartition` watermark, `None` when never trimmed.
+    delete_watermark: Option<u64>,
 }
 
 /// The committed partition `ns` names when this node stores it. A partition
@@ -2477,7 +2722,7 @@ fn committed_target(ctx: &ReconcilerCtx, ns: IggyNamespace) -> Option<CommittedT
                     .is_some())
             .then_some(CommittedTarget {
                 created_revision: partition.created_revision,
-                delete_watermark: partition.deleted_up_to_offset,
+                delete_watermark: partition.delete_watermark(),
             })
         })
         .flatten()
@@ -2519,7 +2764,7 @@ async fn reconcile_left_behind(
         committed_voter_epoch,
     );
     if !left_behind {
-        ctx.stranded_copies.borrow_mut().remove(&ns);
+        let _: Option<Instant> = ctx.stranded_copies.borrow_mut().remove(&ns);
         return learner.then_some(Convergence::Pending);
     }
     let now = Instant::now();
@@ -2533,7 +2778,7 @@ async fn reconcile_left_behind(
         "The copy of partition {} was left behind by its move and is rebuilt as a copy of the target.",
         ns.inner()
     );
-    ctx.stranded_copies.borrow_mut().remove(&ns);
+    let _: Option<Instant> = ctx.stranded_copies.borrow_mut().remove(&ns);
     tear_down_owned_partition(ctx, ns, counters).await;
     Some(Convergence::Pending)
 }
@@ -2568,7 +2813,7 @@ struct PartitionBuildInputs {
     stats: Arc<iggy_common::PartitionStats>,
     /// `UnsupportedCriticalOption` when the topic holds critical state this
     /// build cannot read.
-    runtime: Result<iggy_common::TopicRuntimeOptions, IggyError>,
+    runtime: Result<PartitionRuntimeOptions, IggyError>,
     metadata: Partition,
     stream_key: StreamKeyIdentity,
     encryption: StreamEncryption,
@@ -2618,8 +2863,10 @@ fn fetch_partition_build_inputs(
                 topic.stats.clone(),
             ),
             // The resolved view, not the stored options alone: only the
-            // shadow record says that a shadow topic is a linked one.
-            runtime: check_critical_options(&topic.options).map(|()| topic.resolved.runtime),
+            // shadow record says that a shadow topic is a linked one, and
+            // only the import record that a topic holds imported batches.
+            runtime: check_critical_options(&topic.options)
+                .map(|()| inner.partition_runtime(topic, &partition)),
             stream_key: StreamKeyIdentity {
                 stream_id: stream.id,
                 created_op: stream.created_op,
@@ -2642,70 +2889,25 @@ fn shards_table_has_epoch(ctx: &ReconcilerCtx, ns: IggyNamespace, epoch: u64) ->
     ctx.shard.shards_table().epoch_for(ns) == Some(epoch)
 }
 
-/// Start the chain file of a live owned partition whose topic turned tiered
-/// storage on. The partition's I/O lane does the work, and a partition that
-/// keeps a chain already is left alone, so every pass can ask.
-fn enable_committed_tiering(ctx: &ReconcilerCtx, ns: IggyNamespace, created_revision: u64) {
-    let tiered = ctx.shard.plane.metadata().mux_stm.streams().read(|inner| {
+/// The pump can hold a mutable partition across state transfer I/O. Only
+/// inspect metadata here, even when deciding whether a change is needed.
+fn stage_topic_options(ctx: &ReconcilerCtx, ns: IggyNamespace, epoch: u64) {
+    let applicable = ctx.shard.plane.metadata().mux_stm.streams().read(|inner| {
         inner
             .items
             .get(ns.stream_id())
             .and_then(|stream| stream.topics.get(ns.topic_id()))
-            .is_some_and(|topic| topic.resolved.tiered_storage)
-    });
-    if !tiered {
-        return;
-    }
-    if let Some(partition) = ctx.shard.plane.partitions().get_mut_by_ns(&ns)
-        && !partition.is_tiered()
-    {
-        partition.enable_tiering(partitions::object_prefix(ns, created_revision));
-    }
-}
-
-/// Make a live owned partition of a geo topic write its next sends the way
-/// the topic's committed mode does: placed in the `geo` mode, whole in the
-/// `geo_tiered` mode. The batches it already holds keep their shape, and the
-/// partition reads and rewrites both, so the switch has no other step. Every
-/// pass can ask: a partition that writes the committed way is left alone,
-/// and one built after the commit took the mode when it was built.
-fn apply_committed_geo_mode(ctx: &ReconcilerCtx, ns: IggyNamespace) {
-    let committed = ctx.shard.plane.metadata().mux_stm.streams().read(|inner| {
-        inner
-            .items
-            .get(ns.stream_id())
-            .and_then(|stream| stream.topics.get(ns.topic_id()))
-            .filter(|topic| topic.resolved.runtime.geo_topic)
-            .filter(|topic| !topic.resolved.runtime.geo_link_origin)
-            .map(|topic| {
-                (
-                    topic.resolved.runtime.places_batches,
-                    topic.resolved.geo_mode.unwrap_or_default(),
-                )
+            .is_some_and(|topic| {
+                let runtime = topic.resolved.runtime;
+                topic.resolved.tiered_storage || (runtime.geo_topic && !runtime.geo_link_origin)
             })
     });
-    let Some((places_batches, geo_mode)) = committed else {
-        return;
-    };
-    if let Some(partition) = ctx.shard.plane.partitions().get_mut_by_ns(&ns)
-        && partition.peer_log().is_none()
-        && partition.places_batches() != places_batches
-    {
-        partition.set_places_batches(places_batches);
-        let created_revision = partition.created_revision();
-        info!(
-            stream_id = ns.stream_id(),
-            topic_id = ns.topic_id(),
-            partition_id = ns.partition_id(),
-            ns_raw = ns.inner(),
-            %geo_mode,
-            "geo topic partition writes its next sends in its new mode"
-        );
-        // A primary that now writes whole batches takes them at once, so
-        // the manifest that says it may hold them is not left to the next
-        // tick, which a recovery after a loss of every disk reads.
+    if applicable {
         ctx.shard
-            .request_publish_manifest(ns, created_revision, IggyTimestamp::now());
+            .enqueue_reconcile_op(ReconcileOp::RefreshTopicOptions {
+                namespace: ns,
+                epoch,
+            });
     }
 }
 
@@ -2720,12 +2922,12 @@ fn apply_committed_geo_mode(ctx: &ReconcilerCtx, ns: IggyNamespace) {
 fn trim_to_watermark(
     ctx: &ReconcilerCtx,
     ns: IggyNamespace,
-    watermark: u64,
+    watermark: Option<u64>,
     counters: &mut PassCounters,
 ) -> Convergence {
-    if watermark == 0 {
+    let Some(watermark) = watermark else {
         return Convergence::Converged;
-    }
+    };
     let trimmed = ctx
         .shard
         .plane
@@ -2821,7 +3023,7 @@ pub fn reconcile_partition_lifecycles<B, MJ, S, SB>(
                 });
                 match recent {
                     Some(sent_at) => {
-                        fence_sends.insert(key, sent_at);
+                        let _: Option<u64> = fence_sends.insert(key, sent_at);
                     }
                     None => due_fences.push((key, target.fence)),
                 }
@@ -2834,7 +3036,7 @@ pub fn reconcile_partition_lifecycles<B, MJ, S, SB>(
     });
     for ((metadata_op, namespace), fence) in due_fences {
         if submit_partition_fence(shard, namespace, fence) {
-            fence_sends.insert((metadata_op, namespace), now);
+            let _: Option<u64> = fence_sends.insert((metadata_op, namespace), now);
         }
     }
     *reports.fence_sends.borrow_mut() = fence_sends;
@@ -3125,7 +3327,7 @@ fn send_lifecycle_batch<B, MJ, S, SB>(
         let report_again = receiver.recv().await.unwrap_or(false);
         batch_in_flight.set(false);
         if report_again {
-            reporter.dispatch_metadata_commit_tick();
+            let _: bool = reporter.dispatch_metadata_commit_tick();
         }
     });
 }

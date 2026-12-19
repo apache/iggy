@@ -18,6 +18,7 @@
 mod link;
 
 use super::*;
+use crate::dispatch::test_support::assert_shadow_topic_at_frame_limit;
 use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssignment;
 use iggy_binary_protocol::requests::system::RetireGeoOriginRequest;
 use iggy_object_store::TopicGeoMode;
@@ -66,12 +67,18 @@ fn object(key: TopicKey, stream_name: &str, published_at: u64) -> TopicObject {
 fn view(objects: impl IntoIterator<Item = TopicObject>) -> BTreeMap<String, PeerView> {
     let view = PeerView {
         predecessors: Vec::new(),
+        restored_revision: None,
+        reused: BTreeSet::new(),
         accepted_successor: None,
         share: Share::All,
+        can_tier: false,
+        tiered: BTreeSet::new(),
         cluster_uid: Some(PEER_CLUSTER),
         stale: false,
         complete: true,
         missing_since: BTreeMap::new(),
+        not_recovered: BTreeSet::new(),
+        other_mode: BTreeSet::new(),
         objects: objects
             .into_iter()
             .map(|object| {
@@ -131,7 +138,20 @@ fn apply_plan<'a>(inner: &mut StreamsInner, peers: impl Into<Views<'a>>) {
         ShadowTopicRequest::AddPartitions { create, .. } => {
             create.partitions = assignments(create.request.partitions_count, 200);
         }
-        _ => {}
+        ShadowTopicRequest::CreateStream { .. }
+        | ShadowTopicRequest::RenameStream { .. }
+        | ShadowTopicRequest::RemoveStream { .. }
+        | ShadowTopicRequest::DetachTopic { .. }
+        | ShadowTopicRequest::RemoveTopic { .. }
+        | ShadowTopicRequest::RestoreStream { .. }
+        | ShadowTopicRequest::RestoreTopic { .. }
+        | ShadowTopicRequest::SetReadCache { .. }
+        | ShadowTopicRequest::FollowSuccessor { .. }
+        | ShadowTopicRequest::SetGeoMode { .. }
+        | ShadowTopicRequest::StartTiering { .. }
+        | ShadowTopicRequest::ProveTopics { .. }
+        | ShadowTopicRequest::FinishRecovery { .. }
+        | ShadowTopicRequest::RestorePartitions { .. } => {}
     }
     apply(inner, &proposal);
 }
@@ -221,6 +241,31 @@ fn given_a_live_object_of_a_new_stream_when_planning_should_create_its_shadow_st
             name: WireName::new(SHADOW_NAME).unwrap(),
         })
     );
+}
+
+#[compio::test]
+async fn given_a_one_kib_frame_when_adopting_should_fit_one_partition() {
+    const TOPIC_NAME_LEN: usize = 103;
+    let peers = view([TopicObject {
+        topic_name: "t".repeat(TOPIC_NAME_LEN),
+        ..counted(1)
+    }]);
+    let mut inner = StreamsInner::new();
+    let propose = |inner: &StreamsInner| {
+        plan(
+            inner,
+            &peers,
+            NOW,
+            GRACE,
+            Adoptions::Propose,
+            &Growths::default(),
+        )
+        .proposal
+        .unwrap()
+    };
+    let stream = propose(&inner);
+    apply(&mut inner, &stream);
+    Box::pin(assert_shadow_topic_at_frame_limit(stream, propose(&inner))).await;
 }
 
 #[test]
@@ -1403,10 +1448,10 @@ fn given_the_shadow_of_a_topic_that_places_batches_when_deriving_its_runtime_opt
 }
 
 /// A linked shadow topic holds the copy of the peer's log that the link
-/// appends to, so its partitions follow no log in the peer's store and
-/// tier their own.
+/// appends to, so its partitions follow no log in the peer's store. They
+/// tier their own only in a cluster that can.
 #[test]
-fn given_the_object_of_a_geo_link_topic_when_adopted_should_keep_a_tiered_log_of_its_own_and_follow_no_peer_log()
+fn given_the_object_of_a_geo_link_topic_when_adopted_should_keep_a_log_of_its_own_and_follow_no_peer_log()
  {
     let (inner, stream_id) = adopted_from(TopicObject {
         geo_mode: TopicGeoMode::GeoLink,
@@ -1421,7 +1466,7 @@ fn given_the_object_of_a_geo_link_topic_when_adopted_should_keep_a_tiered_log_of
     );
     let runtime = topic.resolved.runtime;
     assert!(runtime.geo_link_shadow);
-    assert!(runtime.tiered_storage);
+    assert!(!runtime.tiered_storage);
     assert!(!runtime.places_batches);
     assert!(!runtime.geo_topic);
     assert!(!runtime.geo_link_origin);
@@ -1518,4 +1563,23 @@ fn given_a_peer_that_switches_its_mode_when_planning_should_make_the_shadow_topi
         ..object(key(), "orders", 10)
     }]);
     assert_eq!(planned(&inner, &linked), None);
+}
+
+#[test]
+fn given_an_apply_gap_in_the_view_this_node_leads_when_passing_should_pause_and_keep_what_it_read()
+{
+    let leads = |caught_up, settled, claimed| Leadership {
+        caught_up,
+        settled,
+        claimed,
+        view: Some(4),
+    };
+
+    assert_eq!(leads(false, true, false).gate(Some(4)), Gate::Pause);
+    assert_eq!(leads(true, true, false).gate(Some(4)), Gate::Run);
+    assert_eq!(leads(true, true, false).gate(Some(3)), Gate::Restart);
+    assert_eq!(leads(false, true, false).gate(Some(3)), Gate::Stop);
+    assert_eq!(leads(false, true, false).gate(None), Gate::Stop);
+    assert_eq!(leads(false, false, false).gate(Some(4)), Gate::Stop);
+    assert_eq!(leads(true, true, true).gate(Some(4)), Gate::Stop);
 }

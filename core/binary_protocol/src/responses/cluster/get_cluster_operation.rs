@@ -18,13 +18,17 @@
 use crate::WireError;
 use crate::codec::{WireDecode, WireEncode, read_u8, read_u32_le, read_u64_le, read_u128_le};
 use crate::primitives::cluster::{
-    CLUSTER_OBSERVATION_SIZE, NO_NODE, PartitionStoreBlocker, WireClusterBlocker,
-    WireClusterObservation, WireClusterOperationKind, WireClusterOperationState,
-    WireGroupMovePhase, WireNodeStopKind, WirePlacementPhase, check_node_id, choices,
+    CLUSTER_OBSERVATION_SIZE, MIGRATION_DIGEST_SIZE, NO_NODE, PartitionStoreBlocker,
+    WireClusterBlocker, WireClusterObservation, WireClusterOperationKind,
+    WireClusterOperationState, WireGroupMovePhase, WireMigrationPhase, WireNodeStopKind,
+    WirePlacementPhase, check_node_id, choices, read_digest,
 };
 use crate::primitives::metadata_changes::{put_flag, read_flag};
 use crate::responses::page::PageResponse;
-use crate::version::{ROUTES_BY_EPOCH, pack_protocol_version};
+use crate::version::{
+    MIGRATION_PROTOCOL, PLACEMENT_STATUS_PROTOCOL, RELEASE_ACTIVATION_PROTOCOL, ROUTES_BY_EPOCH,
+    SUPERVISED_MIGRATION_PROTOCOL,
+};
 use bytes::{BufMut, Bytes, BytesMut};
 use std::borrow::Cow;
 
@@ -39,8 +43,11 @@ use std::borrow::Cow;
 /// [operation_id:8][request_id:16][kind:1][state:1][revision:8][node_id:1]
 /// [created_at_us:8][expires_at_us:8][updated_op:8][bound_incarnation:16]
 /// [blocker:1][observation][has_placement:1][placement]
-/// [has_metadata:1][metadata][page of ClusterGroupProgressResponse]
+/// [has_metadata:1][metadata][activation][migration][page of ClusterGroupProgressResponse]
 /// ```
+///
+/// The activation section is present only for a release activation and the
+/// migration section only for a migration export or import.
 ///
 /// No grant, verifier or secret is part of it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,8 +80,157 @@ pub struct ClusterOperationResponse {
     pub placement: Option<WirePlacementStatus>,
     /// Present for a change of the metadata voters.
     pub metadata: Option<WireMetadataTransitionStatus>,
+    /// Present for a release activation operation.
+    pub activation: Option<WireActivationStatus>,
+    /// Present for a migration export or import.
+    pub migration: Option<WireMigrationStatus>,
     /// One page of partition group progress, in ascending namespace order.
-    pub groups: PageResponse<ClusterGroupProgressResponse>,
+    pub groups: PageResponse<WireOperationGroup>,
+}
+
+/// Durable release activation status. The enclosing operation state indicates
+/// whether dispatch is pending, authorized, completed or cancelled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WireActivationStatus {
+    /// Behavior level before activation.
+    pub source_level: u32,
+    /// Behavior level requested for the frozen inventory.
+    pub target_level: u32,
+    /// Number of groups in the durable inventory.
+    pub groups_total: u64,
+    /// Groups with all required durable receipts.
+    pub groups_crossed: u64,
+    /// Activation history entries in use.
+    pub used_entries: u64,
+    /// Entries reserved to complete active work.
+    pub reserved_entries: u64,
+    /// Entries still available to reserve.
+    pub remaining_entries: u64,
+    /// Upper bound on bytes used by activation history.
+    pub used_bytes: u64,
+    /// Upper bound on bytes reserved to finish activation.
+    pub reserved_bytes: u64,
+    /// Bytes of unreserved activation capacity.
+    pub remaining_bytes: u64,
+    /// The participant whose evidence is still required.
+    pub blocker: Option<WireActivationBlocker>,
+}
+
+/// Durable migration status of one export or import.
+///
+/// Wire format:
+/// ```text
+/// [migration_id:16][generation:8][peer_cluster:16][phase:1][catalog_revision:8]
+/// [groups_total:8][groups_sealed:8][groups_unsealed:8][receipts_total:8][receipts_present:8]
+/// [manifest:32][target_root:32][evidence:32]
+/// [has_decision:1][decision:1][decision_op:8][decision_checksum:16][decision_digest:32]
+/// [has_blocker:1][reason:1][namespace:8][incarnation:8][configuration_epoch:8][node_id:1][disk:16]
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WireMigrationStatus {
+    /// Identity of the migration.
+    pub migration_id: u128,
+    /// Attempt of the migration.
+    pub generation: u64,
+    /// Destination of an export or source of an import.
+    pub peer_cluster: u128,
+    /// Where the operation stands.
+    pub phase: WireMigrationPhase,
+    /// Catalog revision the export froze, zero for an import.
+    pub catalog_revision: u64,
+    /// Partition groups in the frozen inventory.
+    pub groups_total: u64,
+    /// Groups with every durable seal receipt.
+    pub groups_sealed: u64,
+    /// Groups that reported their unseal after an abort.
+    pub groups_unsealed: u64,
+    /// Seal receipts the frozen inventory needs.
+    pub receipts_total: u64,
+    /// Seal receipts recorded.
+    pub receipts_present: u64,
+    /// Final manifest digest of an export, zero until sealed. Transfer manifest of an import.
+    pub manifest: [u8; MIGRATION_DIGEST_SIZE],
+    /// Target root of a grant or a prepared import, zero when none.
+    pub target_root: [u8; MIGRATION_DIGEST_SIZE],
+    /// Evidence digest of a grant or an opened import, zero when none.
+    pub evidence: [u8; MIGRATION_DIGEST_SIZE],
+    /// The committed decision of an export.
+    pub decision: Option<WireMigrationDecisionRecord>,
+    /// The participant whose receipt is still required.
+    pub blocker: Option<WireMigrationBlocker>,
+}
+
+/// The committed decision of an export.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WireMigrationDecisionRecord {
+    /// Whether the export granted or aborted.
+    pub grant: bool,
+    /// Metadata op that committed the decision.
+    pub op: u64,
+    /// Checksum of the decision prepare.
+    pub checksum: u128,
+    /// Digest of the decision record.
+    pub digest: [u8; MIGRATION_DIGEST_SIZE],
+}
+
+/// A participant receipt a migration still waits for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WireMigrationBlocker {
+    /// Why the participant cannot finish the export.
+    pub reason: WireMigrationBlockerReason,
+    /// Partition group of the participant.
+    pub namespace: u64,
+    /// Creation revision of the group.
+    pub incarnation: u64,
+    /// Frozen configuration epoch of the group.
+    pub configuration_epoch: u64,
+    /// Slot of the participant.
+    pub node_id: u8,
+    /// Disk bound to the slot.
+    pub disk: u128,
+}
+
+/// The receipt a migration participant still owes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WireMigrationBlockerReason {
+    /// A durable seal receipt.
+    Seal,
+    /// The unseal of the group after an abort.
+    Unseal,
+    /// Producer history on this copy cannot cross the migration.
+    ProducerState,
+    /// Participants reported conflicting retained offset ranges for the same seal.
+    RangeConflict,
+}
+
+const MIGRATION_HEAD_SIZE: usize = 16 + 8 + 16 + 1 + 8 + 8 * 5 + 3 * MIGRATION_DIGEST_SIZE;
+const MIGRATION_DECISION_SIZE: usize = 1 + 8 + 16 + MIGRATION_DIGEST_SIZE;
+const MIGRATION_BLOCKER_SIZE: usize = 1 + 8 + 8 + 8 + 1 + 16;
+
+/// Evidence that still blocks release activation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WireActivationBlocker {
+    /// Whether the coordinator waits for readiness or for a durable crossing.
+    pub reason: WireActivationBlockerReason,
+    /// Consensus group the participant must cross.
+    pub namespace: u64,
+    /// Creation revision of the affected group.
+    pub incarnation: u64,
+    /// Frozen configuration epoch of the group.
+    pub configuration_epoch: u64,
+    /// Slot of the required participant.
+    pub node_id: u8,
+    /// Disk identity bound to the slot.
+    pub storage_incarnation: u128,
+}
+
+/// The evidence still required from an activation participant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WireActivationBlockerReason {
+    /// Awaiting authenticated per-boot readiness.
+    Readiness,
+    /// Awaiting a durable receipt for the ordered barrier.
+    DurableCrossing,
 }
 
 /// Where a change of the metadata group's own voters stands.
@@ -82,8 +238,10 @@ pub struct ClusterOperationResponse {
 /// Wire format:
 /// ```text
 /// [phase:1][target_epoch:8][source_voters:4][target_voters:4][primary_node:1]
-/// [staged_nodes:4][cut_op:8][confirm_op:8]
+/// [staged_nodes:4][cut_op:8][confirm_op:8][required_voters:1][missing_voters:4]
 /// ```
+///
+/// Protocols before 0.12.7 end at `confirm_op` and read both voter fields as zero.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WireMetadataTransitionStatus {
     /// Current phase of the configuration change.
@@ -102,6 +260,12 @@ pub struct WireMetadataTransitionStatus {
     pub cut_op: u64,
     /// The first op of the target, 0 before it is confirmed.
     pub confirm_op: u64,
+    /// Live target voters the change needs to commit and elect, 0 when the
+    /// metadata primary finds enough of them.
+    pub required_voters: u8,
+    /// Bit `n` for each target voter the metadata primary has not freshly
+    /// confirmed, and for the target primary when it is not ready.
+    pub missing_voters: u32,
 }
 
 /// Where a placement operation stands, what it waits for and what the
@@ -205,6 +369,22 @@ pub struct ClusterGroupProgressResponse {
     pub movement: WireGroupMovement,
 }
 
+/// Group progress in the layout selected by the enclosing operation kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WireOperationGroup {
+    /// The observer's partition progress.
+    Partition(ClusterGroupProgressResponse),
+    /// The frozen group's checkpoint receipts and the observer's partition progress.
+    Activation {
+        /// Latest observation for this incarnation.
+        progress: ClusterGroupProgressResponse,
+        /// Committed barrier op, zero until recorded.
+        barrier_op: u64,
+        /// Every participant reported a durable checkpoint at the barrier.
+        crossed: bool,
+    },
+}
+
 /// The move of one group, all zero for a group that is not moving.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WireGroupMovement {
@@ -270,6 +450,7 @@ const GROUP_SIZE: usize = 8 + 8 + 4 + 8 + 8 + 1 + MOVEMENT_SIZE;
 const STOP_SIZE: usize = 1 + 1 + 1 + 16 + 4 + 8;
 const PLACEMENT_SIZE: usize = 1 + 8 + 4 + 4 + 8 + 4 + 8 + 8 + 8 + 8 + 1 + 8 + 1 + 1 + 1 + STOP_SIZE;
 const METADATA_SIZE: usize = 1 + 8 + 4 + 4 + 1 + 4 + 8 + 8;
+const METADATA_QUORUM_SIZE: usize = 1 + 4;
 
 /// Refuses a node id that is neither a node nor [`NO_NODE`].
 fn optional_node(node: u8, offset: usize) -> Result<u8, WireError> {
@@ -422,10 +603,22 @@ impl WireDecode for WirePlacementStatus {
 
 impl WireEncode for WireMetadataTransitionStatus {
     fn encoded_size(&self) -> usize {
-        METADATA_SIZE
+        METADATA_SIZE + METADATA_QUORUM_SIZE
     }
 
     fn encode(&self, buf: &mut BytesMut) {
+        self.encode_with_quorum(buf, true);
+    }
+}
+
+impl WireDecode for WireMetadataTransitionStatus {
+    fn decode(buf: &[u8]) -> Result<(Self, usize), WireError> {
+        Self::decode_with_quorum(buf, true)
+    }
+}
+
+impl WireMetadataTransitionStatus {
+    fn encode_with_quorum(&self, buf: &mut BytesMut, quorum: bool) {
         buf.put_u8(self.phase.as_u8());
         buf.put_u64_le(self.target_epoch);
         buf.put_u32_le(self.source_voters);
@@ -434,11 +627,22 @@ impl WireEncode for WireMetadataTransitionStatus {
         buf.put_u32_le(self.staged_nodes);
         buf.put_u64_le(self.cut_op);
         buf.put_u64_le(self.confirm_op);
+        if quorum {
+            buf.put_u8(self.required_voters);
+            buf.put_u32_le(self.missing_voters);
+        }
     }
-}
 
-impl WireDecode for WireMetadataTransitionStatus {
-    fn decode(buf: &[u8]) -> Result<(Self, usize), WireError> {
+    fn decode_with_quorum(buf: &[u8], quorum: bool) -> Result<(Self, usize), WireError> {
+        let (required_voters, missing_voters, length) = if quorum {
+            (
+                read_u8(buf, METADATA_SIZE)?,
+                read_u32_le(buf, METADATA_SIZE + 1)?,
+                METADATA_QUORUM_SIZE,
+            )
+        } else {
+            (0, 0, 0)
+        };
         Ok((
             Self {
                 phase: WireGroupMovePhase::from_code(read_u8(buf, 0)?)?,
@@ -449,9 +653,35 @@ impl WireDecode for WireMetadataTransitionStatus {
                 staged_nodes: read_u32_le(buf, 18)?,
                 cut_op: read_u64_le(buf, 22)?,
                 confirm_op: read_u64_le(buf, 30)?,
+                required_voters,
+                missing_voters,
             },
-            METADATA_SIZE,
+            METADATA_SIZE + length,
         ))
+    }
+}
+
+impl WireEncode for WireOperationGroup {
+    fn encoded_size(&self) -> usize {
+        match self {
+            Self::Partition(_) => GROUP_SIZE,
+            Self::Activation { .. } => GROUP_SIZE + 9,
+        }
+    }
+
+    fn encode(&self, buf: &mut BytesMut) {
+        match self {
+            Self::Partition(progress) => progress.encode(buf),
+            Self::Activation {
+                progress,
+                barrier_op,
+                crossed,
+            } => {
+                progress.encode(buf);
+                buf.put_u64_le(*barrier_op);
+                put_flag(buf, *crossed);
+            }
+        }
     }
 }
 
@@ -505,47 +735,334 @@ impl ClusterGroupProgressResponse {
     }
 }
 
+impl WireEncode for WireActivationStatus {
+    fn encoded_size(&self) -> usize {
+        73 + usize::from(self.blocker.is_some()) * 42
+    }
+
+    fn encode(&self, buf: &mut BytesMut) {
+        buf.put_u32_le(self.source_level);
+        buf.put_u32_le(self.target_level);
+        buf.put_u64_le(self.groups_total);
+        buf.put_u64_le(self.groups_crossed);
+        buf.put_u64_le(self.used_entries);
+        buf.put_u64_le(self.reserved_entries);
+        buf.put_u64_le(self.remaining_entries);
+        buf.put_u64_le(self.used_bytes);
+        buf.put_u64_le(self.reserved_bytes);
+        buf.put_u64_le(self.remaining_bytes);
+        put_flag(buf, self.blocker.is_some());
+        if let Some(blocker) = &self.blocker {
+            buf.put_u8(match blocker.reason {
+                WireActivationBlockerReason::Readiness => 1,
+                WireActivationBlockerReason::DurableCrossing => 2,
+            });
+            buf.put_u64_le(blocker.namespace);
+            buf.put_u64_le(blocker.incarnation);
+            buf.put_u64_le(blocker.configuration_epoch);
+            buf.put_u8(blocker.node_id);
+            buf.put_u128_le(blocker.storage_incarnation);
+        }
+    }
+}
+
+impl WireDecode for WireActivationStatus {
+    fn decode(buf: &[u8]) -> Result<(Self, usize), WireError> {
+        let blocker = if read_flag(buf, 72)? {
+            let reason = match read_u8(buf, 73)? {
+                1 => WireActivationBlockerReason::Readiness,
+                2 => WireActivationBlockerReason::DurableCrossing,
+                value => {
+                    return Err(WireError::UnknownDiscriminant {
+                        type_name: "WireActivationBlockerReason",
+                        value,
+                        offset: 73,
+                    });
+                }
+            };
+            let blocker = WireActivationBlocker {
+                reason,
+                namespace: read_u64_le(buf, 74)?,
+                incarnation: read_u64_le(buf, 82)?,
+                configuration_epoch: read_u64_le(buf, 90)?,
+                node_id: check_node_id(read_u8(buf, 98)?, 98)?,
+                storage_incarnation: read_u128_le(buf, 99)?,
+            };
+            if blocker.storage_incarnation == 0 {
+                return Err(WireError::Validation(Cow::Borrowed(
+                    "activation blocker disk is unbound",
+                )));
+            }
+            Some(blocker)
+        } else {
+            None
+        };
+        let status = Self {
+            source_level: read_u32_le(buf, 0)?,
+            target_level: read_u32_le(buf, 4)?,
+            groups_total: read_u64_le(buf, 8)?,
+            groups_crossed: read_u64_le(buf, 16)?,
+            used_entries: read_u64_le(buf, 24)?,
+            reserved_entries: read_u64_le(buf, 32)?,
+            remaining_entries: read_u64_le(buf, 40)?,
+            used_bytes: read_u64_le(buf, 48)?,
+            reserved_bytes: read_u64_le(buf, 56)?,
+            remaining_bytes: read_u64_le(buf, 64)?,
+            blocker,
+        };
+        if status.groups_total == 0
+            || status.groups_crossed > status.groups_total
+            || status.source_level == 0
+            || status.source_level >= status.target_level
+            || (status.groups_crossed == status.groups_total && status.blocker.is_some())
+        {
+            return Err(WireError::Validation(Cow::Borrowed(
+                "invalid release activation status",
+            )));
+        }
+        Ok((status, status.encoded_size()))
+    }
+}
+
+impl WireEncode for WireMigrationStatus {
+    fn encoded_size(&self) -> usize {
+        MIGRATION_HEAD_SIZE
+            + 1
+            + self.decision.map_or(0, |_| MIGRATION_DECISION_SIZE)
+            + 1
+            + self.blocker.map_or(0, |_| MIGRATION_BLOCKER_SIZE)
+    }
+
+    fn encode(&self, buf: &mut BytesMut) {
+        buf.put_u128_le(self.migration_id);
+        buf.put_u64_le(self.generation);
+        buf.put_u128_le(self.peer_cluster);
+        buf.put_u8(self.phase.as_u8());
+        buf.put_u64_le(self.catalog_revision);
+        buf.put_u64_le(self.groups_total);
+        buf.put_u64_le(self.groups_sealed);
+        buf.put_u64_le(self.groups_unsealed);
+        buf.put_u64_le(self.receipts_total);
+        buf.put_u64_le(self.receipts_present);
+        buf.put_slice(&self.manifest);
+        buf.put_slice(&self.target_root);
+        buf.put_slice(&self.evidence);
+        put_flag(buf, self.decision.is_some());
+        if let Some(decision) = &self.decision {
+            buf.put_u8(if decision.grant { 1 } else { 2 });
+            buf.put_u64_le(decision.op);
+            buf.put_u128_le(decision.checksum);
+            buf.put_slice(&decision.digest);
+        }
+        put_flag(buf, self.blocker.is_some());
+        if let Some(blocker) = &self.blocker {
+            buf.put_u8(match blocker.reason {
+                WireMigrationBlockerReason::Seal => 1,
+                WireMigrationBlockerReason::Unseal => 2,
+                WireMigrationBlockerReason::ProducerState => 3,
+                WireMigrationBlockerReason::RangeConflict => 4,
+            });
+            buf.put_u64_le(blocker.namespace);
+            buf.put_u64_le(blocker.incarnation);
+            buf.put_u64_le(blocker.configuration_epoch);
+            buf.put_u8(blocker.node_id);
+            buf.put_u128_le(blocker.disk);
+        }
+    }
+}
+
+impl WireMigrationStatus {
+    fn decode_for_kind(
+        buf: &[u8],
+        kind: WireClusterOperationKind,
+    ) -> Result<(Option<Self>, usize), WireError> {
+        if !kind.is_migration() {
+            return Ok((None, 0));
+        }
+        let (migration, size) = Self::decode(buf)?;
+        let import = matches!(
+            migration.phase,
+            WireMigrationPhase::Closed | WireMigrationPhase::Prepared | WireMigrationPhase::Opened
+        );
+        let revoked = kind == WireClusterOperationKind::MigrationImport
+            && migration.phase == WireMigrationPhase::Aborted
+            && migration.decision.is_none();
+        if !revoked && import != (kind == WireClusterOperationKind::MigrationImport) {
+            return Err(WireError::Validation(Cow::Borrowed(
+                "migration phase belongs to another operation kind",
+            )));
+        }
+        Ok((Some(migration), size))
+    }
+}
+
+impl WireDecode for WireMigrationStatus {
+    fn decode(buf: &[u8]) -> Result<(Self, usize), WireError> {
+        let mut position = MIGRATION_HEAD_SIZE;
+        let decision = if read_flag(buf, position)? {
+            let at = position + 1;
+            let grant = match read_u8(buf, at)? {
+                1 => true,
+                2 => false,
+                value => {
+                    return Err(WireError::UnknownDiscriminant {
+                        type_name: "WireMigrationDecisionRecord",
+                        value,
+                        offset: at,
+                    });
+                }
+            };
+            position += 1 + MIGRATION_DECISION_SIZE;
+            Some(WireMigrationDecisionRecord {
+                grant,
+                op: read_u64_le(buf, at + 1)?,
+                checksum: read_u128_le(buf, at + 9)?,
+                digest: read_digest(buf, at + 25)?,
+            })
+        } else {
+            position += 1;
+            None
+        };
+        let blocker = if read_flag(buf, position)? {
+            let at = position + 1;
+            let reason = match read_u8(buf, at)? {
+                1 => WireMigrationBlockerReason::Seal,
+                2 => WireMigrationBlockerReason::Unseal,
+                3 => WireMigrationBlockerReason::ProducerState,
+                4 => WireMigrationBlockerReason::RangeConflict,
+                value => {
+                    return Err(WireError::UnknownDiscriminant {
+                        type_name: "WireMigrationBlockerReason",
+                        value,
+                        offset: at,
+                    });
+                }
+            };
+            position += 1 + MIGRATION_BLOCKER_SIZE;
+            Some(WireMigrationBlocker {
+                reason,
+                namespace: read_u64_le(buf, at + 1)?,
+                incarnation: read_u64_le(buf, at + 9)?,
+                configuration_epoch: read_u64_le(buf, at + 17)?,
+                node_id: check_node_id(read_u8(buf, at + 25)?, at + 25)?,
+                disk: read_u128_le(buf, at + 26)?,
+            })
+        } else {
+            position += 1;
+            None
+        };
+        let status = Self {
+            migration_id: read_u128_le(buf, 0)?,
+            generation: read_u64_le(buf, 16)?,
+            peer_cluster: read_u128_le(buf, 24)?,
+            phase: WireMigrationPhase::from_code(read_u8(buf, 40)?)?,
+            catalog_revision: read_u64_le(buf, 41)?,
+            groups_total: read_u64_le(buf, 49)?,
+            groups_sealed: read_u64_le(buf, 57)?,
+            groups_unsealed: read_u64_le(buf, 65)?,
+            receipts_total: read_u64_le(buf, 73)?,
+            receipts_present: read_u64_le(buf, 81)?,
+            manifest: read_digest(buf, 89)?,
+            target_root: read_digest(buf, 121)?,
+            evidence: read_digest(buf, 153)?,
+            decision,
+            blocker,
+        };
+        if status.migration_id == 0
+            || status.generation == 0
+            || status.groups_sealed > status.groups_total
+            || status.groups_unsealed > status.groups_total
+            || status.receipts_present > status.receipts_total
+            || status.decision.is_some_and(|record| record.op == 0)
+            || status
+                .blocker
+                .is_some_and(|participant| participant.disk == 0)
+        {
+            return Err(WireError::Validation(Cow::Borrowed(
+                "invalid migration status",
+            )));
+        }
+        Ok((status, position))
+    }
+}
+
 impl WireEncode for ClusterOperationResponse {
     fn encoded_size(&self) -> usize {
         HEAD_SIZE
             + 2
             + self.placement.as_ref().map_or(0, WireEncode::encoded_size)
             + self.metadata.as_ref().map_or(0, WireEncode::encoded_size)
+            + self.activation.as_ref().map_or(0, WireEncode::encoded_size)
+            + self.migration.as_ref().map_or(0, WireEncode::encoded_size)
             + self.groups.encoded_size()
     }
 
     fn encode(&self, buf: &mut BytesMut) {
-        self.encode_status(buf, true);
+        self.encode_status(buf, true, true);
     }
 }
 
 impl WireDecode for ClusterOperationResponse {
     fn decode(buf: &[u8]) -> Result<(Self, usize), WireError> {
-        Self::decode_status(buf, true)
+        Self::decode_status(buf, true, true)
     }
 }
 
 impl ClusterOperationResponse {
+    fn needs_supervised_migration(&self) -> bool {
+        (self.kind == WireClusterOperationKind::MigrationImport
+            && self
+                .migration
+                .is_some_and(|status| status.phase == WireMigrationPhase::Aborted))
+            || self
+                .migration
+                .and_then(|status| status.blocker)
+                .is_some_and(|blocker| blocker.reason == WireMigrationBlockerReason::RangeConflict)
+    }
+
     /// Encode the negotiated layout, returning `None` if it cannot represent this operation.
     #[must_use]
     pub fn to_bytes_for_protocol(&self, version: u32) -> Option<Bytes> {
-        let extended = version & !ROUTES_BY_EPOCH >= pack_protocol_version(0, 12, 4);
-        if !extended && !self.legacy_admission() {
+        let extended = version & !ROUTES_BY_EPOCH >= PLACEMENT_STATUS_PROTOCOL;
+        if (!extended && !self.legacy_admission())
+            || (self.kind == WireClusterOperationKind::ReleaseActivation
+                && version & !ROUTES_BY_EPOCH < RELEASE_ACTIVATION_PROTOCOL)
+            || (self.kind.is_migration() && version & !ROUTES_BY_EPOCH < MIGRATION_PROTOCOL)
+            || (self.needs_supervised_migration()
+                && version & !ROUTES_BY_EPOCH < SUPERVISED_MIGRATION_PROTOCOL)
+        {
             return None;
         }
+        let quorum = version & !ROUTES_BY_EPOCH >= SUPERVISED_MIGRATION_PROTOCOL;
         let mut bytes = BytesMut::with_capacity(self.encoded_size());
-        self.encode_status(&mut bytes, extended);
+        self.encode_status(&mut bytes, extended, quorum);
         Some(bytes.freeze())
     }
 
     /// # Errors
     /// Returns a wire error for an invalid response in the negotiated layout.
     pub fn decode_for_protocol(buf: &[u8], version: u32) -> Result<Self, WireError> {
-        let extended = version & !ROUTES_BY_EPOCH >= pack_protocol_version(0, 12, 4);
-        let (status, _) = Self::decode_status(buf, extended)?;
+        let extended = version & !ROUTES_BY_EPOCH >= PLACEMENT_STATUS_PROTOCOL;
+        let quorum = version & !ROUTES_BY_EPOCH >= SUPERVISED_MIGRATION_PROTOCOL;
+        let (status, _) = Self::decode_status(buf, extended, quorum)?;
         if !extended && !status.legacy_admission() {
             return Err(WireError::Validation(Cow::Borrowed(
                 "unknown admission status for protocol 0.12.3",
+            )));
+        }
+        if status.kind == WireClusterOperationKind::ReleaseActivation
+            && version & !ROUTES_BY_EPOCH < RELEASE_ACTIVATION_PROTOCOL
+        {
+            return Err(WireError::Validation(Cow::Borrowed(
+                "release activation status requires a newer protocol",
+            )));
+        }
+        if (status.kind.is_migration() && version & !ROUTES_BY_EPOCH < MIGRATION_PROTOCOL)
+            || (status.needs_supervised_migration()
+                && version & !ROUTES_BY_EPOCH < SUPERVISED_MIGRATION_PROTOCOL)
+        {
+            return Err(WireError::Validation(Cow::Borrowed(
+                "migration status requires a newer protocol",
             )));
         }
         Ok(status)
@@ -568,7 +1085,7 @@ impl ClusterOperationResponse {
             )
     }
 
-    fn encode_status(&self, buf: &mut BytesMut, extended: bool) {
+    fn encode_status(&self, buf: &mut BytesMut, extended: bool, quorum: bool) {
         buf.put_u64_le(self.operation_id);
         buf.put_u128_le(self.request_id);
         buf.put_u8(self.kind.as_u8());
@@ -588,14 +1105,27 @@ impl ClusterOperationResponse {
             }
             put_flag(buf, self.metadata.is_some());
             if let Some(metadata) = &self.metadata {
-                metadata.encode(buf);
+                metadata.encode_with_quorum(buf, quorum);
             }
         }
-        self.groups
-            .encode_with(buf, |group, buf| group.encode_with_movement(buf, extended));
+        debug_assert_eq!(
+            self.activation.is_some(),
+            self.kind == WireClusterOperationKind::ReleaseActivation
+        );
+        if let Some(activation) = &self.activation {
+            activation.encode(buf);
+        }
+        debug_assert_eq!(self.migration.is_some(), self.kind.is_migration());
+        if let Some(migration) = &self.migration {
+            migration.encode(buf);
+        }
+        self.groups.encode_with(buf, |group, buf| match group {
+            WireOperationGroup::Partition(progress) => progress.encode_with_movement(buf, extended),
+            WireOperationGroup::Activation { .. } => group.encode(buf),
+        });
     }
 
-    fn decode_status(buf: &[u8], extended: bool) -> Result<(Self, usize), WireError> {
+    fn decode_status(buf: &[u8], extended: bool, quorum: bool) -> Result<(Self, usize), WireError> {
         let operation_id = read_u64_le(buf, 0)?;
         let request_id = read_u128_le(buf, 8)?;
         let kind = WireClusterOperationKind::from_code(read_u8(buf, 24)?)?;
@@ -626,16 +1156,49 @@ impl ClusterOperationResponse {
             None
         };
         let metadata = if read_flag_at(&mut position)? {
-            let (metadata, size) =
-                WireMetadataTransitionStatus::decode(buf.get(position..).unwrap_or_default())?;
+            let (metadata, size) = WireMetadataTransitionStatus::decode_with_quorum(
+                buf.get(position..).unwrap_or_default(),
+                quorum,
+            )?;
             position += size;
             Some(metadata)
         } else {
             None
         };
+        let activation = if kind == WireClusterOperationKind::ReleaseActivation {
+            let (activation, size) =
+                WireActivationStatus::decode(buf.get(position..).unwrap_or_default())?;
+            position += size;
+            Some(activation)
+        } else {
+            None
+        };
+        let (migration, migration_size) =
+            WireMigrationStatus::decode_for_kind(buf.get(position..).unwrap_or_default(), kind)?;
+        position += migration_size;
         let (groups, consumed) =
             PageResponse::decode_with(buf.get(position..).unwrap_or_default(), |bytes| {
-                ClusterGroupProgressResponse::decode_with_movement(bytes, extended)
+                let (progress, size) =
+                    ClusterGroupProgressResponse::decode_with_movement(bytes, extended)?;
+                if kind == WireClusterOperationKind::ReleaseActivation {
+                    let barrier_op = read_u64_le(bytes, size)?;
+                    let crossed = read_flag(bytes, size + 8)?;
+                    if crossed && barrier_op == 0 {
+                        return Err(WireError::Validation(Cow::Borrowed(
+                            "crossed activation group has no barrier",
+                        )));
+                    }
+                    Ok((
+                        WireOperationGroup::Activation {
+                            progress,
+                            barrier_op,
+                            crossed,
+                        },
+                        size + 9,
+                    ))
+                } else {
+                    Ok((WireOperationGroup::Partition(progress), size))
+                }
             })?;
         Ok((
             Self {
@@ -653,6 +1216,8 @@ impl ClusterOperationResponse {
                 observation,
                 placement,
                 metadata,
+                activation,
+                migration,
                 groups,
             },
             position + consumed,
@@ -750,8 +1315,10 @@ mod tests {
             },
             placement: None,
             metadata: None,
+            activation: None,
+            migration: None,
             groups: PageResponse {
-                items: vec![group()],
+                items: vec![WireOperationGroup::Partition(group())],
                 next: Some(WirePageCursor::Id(1)),
             },
         }
@@ -767,6 +1334,8 @@ mod tests {
             staged_nodes: 0b1000,
             cut_op: 90,
             confirm_op: 0,
+            required_voters: 3,
+            missing_voters: 0b1010,
         }
     }
 
@@ -791,8 +1360,104 @@ mod tests {
             blocker: WireClusterBlocker::NoEligibleDestination,
             placement: Some(placement()),
             metadata: None,
+            activation: None,
+            migration: None,
             groups: PageResponse {
-                items: vec![moving_group(), group()],
+                items: vec![
+                    WireOperationGroup::Partition(moving_group()),
+                    WireOperationGroup::Partition(group()),
+                ],
+                next: None,
+            },
+            ..response()
+        }
+    }
+
+    fn activation() -> ClusterOperationResponse {
+        ClusterOperationResponse {
+            kind: WireClusterOperationKind::ReleaseActivation,
+            state: WireClusterOperationState::InProgress,
+            blocker: WireClusterBlocker::None,
+            placement: None,
+            metadata: None,
+            activation: Some(WireActivationStatus {
+                source_level: 1,
+                target_level: 2,
+                groups_total: 3,
+                groups_crossed: 1,
+                used_entries: 4,
+                reserved_entries: 5,
+                remaining_entries: 6,
+                used_bytes: 2048,
+                reserved_bytes: 2560,
+                remaining_bytes: 3072,
+                blocker: Some(WireActivationBlocker {
+                    reason: WireActivationBlockerReason::DurableCrossing,
+                    namespace: 7,
+                    incarnation: 8,
+                    configuration_epoch: 9,
+                    node_id: 31,
+                    storage_incarnation: u128::MAX - 1,
+                }),
+            }),
+            groups: PageResponse {
+                items: vec![
+                    WireOperationGroup::Activation {
+                        progress: group(),
+                        barrier_op: 17,
+                        crossed: true,
+                    },
+                    WireOperationGroup::Activation {
+                        progress: group(),
+                        barrier_op: 0,
+                        crossed: false,
+                    },
+                ],
+                next: None,
+            },
+            ..response()
+        }
+    }
+
+    fn export() -> ClusterOperationResponse {
+        ClusterOperationResponse {
+            kind: WireClusterOperationKind::MigrationExport,
+            state: WireClusterOperationState::InProgress,
+            blocker: WireClusterBlocker::None,
+            placement: None,
+            metadata: None,
+            activation: None,
+            migration: Some(WireMigrationStatus {
+                migration_id: 0x11,
+                generation: 2,
+                peer_cluster: 0x33,
+                phase: WireMigrationPhase::Granted,
+                catalog_revision: 4,
+                groups_total: 3,
+                groups_sealed: 3,
+                groups_unsealed: 0,
+                receipts_total: 9,
+                receipts_present: 9,
+                manifest: [5; MIGRATION_DIGEST_SIZE],
+                target_root: [6; MIGRATION_DIGEST_SIZE],
+                evidence: [7; MIGRATION_DIGEST_SIZE],
+                decision: Some(WireMigrationDecisionRecord {
+                    grant: true,
+                    op: 8,
+                    checksum: u128::MAX - 1,
+                    digest: [9; MIGRATION_DIGEST_SIZE],
+                }),
+                blocker: Some(WireMigrationBlocker {
+                    reason: WireMigrationBlockerReason::Unseal,
+                    namespace: 10,
+                    incarnation: 11,
+                    configuration_epoch: 12,
+                    node_id: 31,
+                    disk: u128::MAX - 2,
+                }),
+            }),
+            groups: PageResponse {
+                items: Vec::new(),
                 next: None,
             },
             ..response()
@@ -800,10 +1465,200 @@ mod tests {
     }
 
     #[test]
+    fn given_a_producer_state_blocker_when_reading_status_should_preserve_the_reporting_disk() {
+        let mut status = export().migration.expect("migration");
+        status.blocker.as_mut().expect("participant").reason =
+            WireMigrationBlockerReason::ProducerState;
+        let bytes = status.to_bytes();
+        assert_eq!(bytes[bytes.len() - MIGRATION_BLOCKER_SIZE], 3);
+        assert_eq!(
+            WireMigrationStatus::decode_from(&bytes).expect("decode"),
+            status
+        );
+    }
+
+    #[test]
+    fn given_a_migration_result_when_reading_status_should_require_the_migration_protocol() {
+        let export = export();
+        let encoded = export.to_bytes();
+        let status = &encoded[HEAD_SIZE + 2..];
+        assert_eq!(encoded[24], 19);
+        assert_eq!(&status[..16], &0x11u128.to_le_bytes());
+        assert_eq!(status[40], 4);
+        assert_eq!(&status[89..121], &[5; MIGRATION_DIGEST_SIZE]);
+        assert_eq!(&status[185..187], &[1, 1]);
+        assert_eq!(&status[187..195], &8u64.to_le_bytes());
+        assert_eq!(&status[243..245], &[1, 2]);
+        assert_eq!(status[269], 31);
+        for protocol in [PLACEMENT_STATUS_PROTOCOL, RELEASE_ACTIVATION_PROTOCOL] {
+            assert!(export.to_bytes_for_protocol(protocol).is_none());
+            assert!(ClusterOperationResponse::decode_for_protocol(&encoded, protocol).is_err());
+        }
+        let negotiated = MIGRATION_PROTOCOL | ROUTES_BY_EPOCH;
+        assert_eq!(
+            export.to_bytes_for_protocol(negotiated),
+            Some(encoded.clone())
+        );
+        assert_eq!(
+            ClusterOperationResponse::decode_for_protocol(&encoded, negotiated).unwrap(),
+            export,
+        );
+        for length in 0..encoded.len() {
+            assert!(ClusterOperationResponse::decode(&encoded[..length]).is_err());
+        }
+    }
+
+    #[test]
+    fn given_a_revoked_import_when_reading_status_should_require_the_new_layout() {
+        let mut operation = export();
+        operation.kind = WireClusterOperationKind::MigrationImport;
+        operation.state = WireClusterOperationState::Cancelled;
+        let status = operation.migration.as_mut().unwrap();
+        status.phase = WireMigrationPhase::Aborted;
+        status.decision = None;
+        status.blocker = None;
+        assert!(
+            operation
+                .to_bytes_for_protocol(MIGRATION_PROTOCOL)
+                .is_none()
+        );
+        let bytes = operation
+            .to_bytes_for_protocol(SUPERVISED_MIGRATION_PROTOCOL)
+            .unwrap();
+        assert_eq!(
+            ClusterOperationResponse::decode_for_protocol(&bytes, SUPERVISED_MIGRATION_PROTOCOL)
+                .unwrap(),
+            operation
+        );
+        assert!(ClusterOperationResponse::decode_for_protocol(&bytes, MIGRATION_PROTOCOL).is_err());
+    }
+
+    #[test]
+    fn given_an_uncommitted_decision_or_unbound_blocker_when_decoding_should_reject_the_status() {
+        let status = export().migration.unwrap();
+        let mut uncommitted = status;
+        uncommitted.decision.as_mut().unwrap().op = 0;
+        let mut unbound = status;
+        unbound.blocker.as_mut().unwrap().disk = 0;
+        for invalid in [uncommitted, unbound] {
+            assert!(WireMigrationStatus::decode_from(&invalid.to_bytes()).is_err());
+        }
+    }
+
+    #[test]
+    fn given_an_unknown_migration_blocker_when_decoding_should_reject_the_status() {
+        let mut bytes = export().migration.unwrap().to_bytes().to_vec();
+        let reason = bytes.len() - MIGRATION_BLOCKER_SIZE;
+        bytes[reason] = u8::MAX;
+        assert!(WireMigrationStatus::decode_from(&bytes).is_err());
+    }
+
+    #[test]
+    fn given_a_phase_from_the_other_migration_kind_when_decoding_should_reject_it() {
+        let mut status = export();
+        status.kind = WireClusterOperationKind::MigrationImport;
+        assert!(ClusterOperationResponse::decode_from(&status.to_bytes()).is_err());
+        status.kind = WireClusterOperationKind::MigrationExport;
+        status.migration.as_mut().unwrap().phase = WireMigrationPhase::Opened;
+        assert!(ClusterOperationResponse::decode_from(&status.to_bytes()).is_err());
+    }
+
+    #[test]
+    fn given_a_migration_status_without_a_decision_or_blocker_when_round_tripping_should_keep_it() {
+        let mut status = export().migration.expect("migration status");
+        status.decision = None;
+        status.blocker = None;
+        status.phase = WireMigrationPhase::Closed;
+        let bytes = status.to_bytes();
+        assert_eq!(bytes.len(), MIGRATION_HEAD_SIZE + 2);
+        assert_eq!(
+            WireMigrationStatus::decode(&bytes).expect("decode"),
+            (status, bytes.len())
+        );
+        let mut unknown_phase = bytes.to_vec();
+        unknown_phase[40] = 7;
+        assert!(WireMigrationStatus::decode(&unknown_phase).is_err());
+    }
+
+    #[test]
+    fn given_an_activation_result_when_reading_status_should_require_the_new_client_protocol() {
+        let activation = activation();
+        let encoded = activation.to_bytes();
+        let status = &encoded[HEAD_SIZE + 2..HEAD_SIZE + 2 + 115];
+        assert_eq!(encoded[24], 18);
+        assert_eq!(&status[..8], &[1, 0, 0, 0, 2, 0, 0, 0]);
+        assert_eq!(&status[8..16], &3u64.to_le_bytes());
+        assert_eq!(&status[16..24], &1u64.to_le_bytes());
+        assert_eq!(&status[72..74], &[1, 2]);
+        assert_eq!(&status[74..82], &7u64.to_le_bytes());
+        assert_eq!(&status[82..90], &8u64.to_le_bytes());
+        assert_eq!(&status[90..98], &9u64.to_le_bytes());
+        assert_eq!(status[98], 31);
+        assert_eq!(&status[99..], &(u128::MAX - 1).to_le_bytes());
+        for protocol in [
+            crate::version::IGGY_PROTOCOL_VERSION_MIN,
+            PLACEMENT_STATUS_PROTOCOL,
+        ] {
+            assert!(activation.to_bytes_for_protocol(protocol).is_none());
+            assert!(ClusterOperationResponse::decode_for_protocol(&encoded, protocol).is_err());
+        }
+        let negotiated = RELEASE_ACTIVATION_PROTOCOL | ROUTES_BY_EPOCH;
+        assert_eq!(
+            activation.to_bytes_for_protocol(negotiated),
+            Some(encoded.clone())
+        );
+        assert_eq!(
+            ClusterOperationResponse::decode_for_protocol(&encoded, negotiated).unwrap(),
+            activation,
+        );
+    }
+
+    #[test]
+    fn given_an_activation_status_when_a_blocker_cannot_identify_an_outstanding_disk_should_refuse_it()
+     {
+        let status = activation().activation.unwrap();
+        let blocker = status.blocker.unwrap();
+        let mut unknown_reason = status.to_bytes().to_vec();
+        unknown_reason[73] = 3;
+        assert!(WireActivationStatus::decode_from(&unknown_reason).is_err());
+        for inconsistent in [
+            WireActivationStatus {
+                blocker: Some(WireActivationBlocker {
+                    storage_incarnation: 0,
+                    ..blocker
+                }),
+                ..status
+            },
+            WireActivationStatus {
+                groups_crossed: status.groups_total,
+                ..status
+            },
+            WireActivationStatus {
+                groups_crossed: status.groups_total + 1,
+                blocker: None,
+                ..status
+            },
+        ] {
+            assert!(WireActivationStatus::decode_from(&inconsistent.to_bytes()).is_err());
+        }
+    }
+
+    #[test]
+    fn given_an_activation_group_when_decoding_should_require_a_valid_crossing_flag_and_barrier() {
+        let bytes = activation().to_bytes();
+        let mut malformed = bytes.to_vec();
+        let last = malformed.last_mut().unwrap();
+        *last = 1;
+        assert!(ClusterOperationResponse::decode_from(&malformed).is_err());
+        *malformed.last_mut().unwrap() = 2;
+        assert!(ClusterOperationResponse::decode_from(&malformed).is_err());
+    }
+
+    #[test]
     fn given_a_legacy_protocol_when_reading_admission_should_use_the_original_paged_group_layout() {
         let admission = response();
-        let legacy = pack_protocol_version(0, 12, 3);
-        let current = pack_protocol_version(0, 12, 4);
+        let legacy = crate::version::IGGY_PROTOCOL_VERSION_MIN;
+        let current = PLACEMENT_STATUS_PROTOCOL;
         for version in [legacy, legacy | crate::ROUTES_BY_EPOCH] {
             let bytes = admission
                 .to_bytes_for_protocol(version)
@@ -872,7 +1727,7 @@ mod tests {
     #[test]
     fn given_a_metadata_transition_status_when_encoding_should_pin_the_offsets() {
         let bytes = metadata_status().to_bytes();
-        assert_eq!(bytes.len(), METADATA_SIZE);
+        assert_eq!(bytes.len(), METADATA_SIZE + METADATA_QUORUM_SIZE);
         assert_eq!(bytes[0], WireGroupMovePhase::CutCommitted.as_u8());
         assert_eq!(&bytes[1..9], &2u64.to_le_bytes());
         assert_eq!(&bytes[9..13], &0b0111u32.to_le_bytes());
@@ -881,18 +1736,79 @@ mod tests {
         assert_eq!(&bytes[18..22], &0b1000u32.to_le_bytes());
         assert_eq!(&bytes[22..30], &90u64.to_le_bytes());
         assert_eq!(&bytes[30..38], &0u64.to_le_bytes());
+        assert_eq!(bytes[38], 3);
+        assert_eq!(&bytes[39..43], &0b1010u32.to_le_bytes());
         assert_eq!(
             WireMetadataTransitionStatus::decode(&bytes).unwrap(),
-            (metadata_status(), METADATA_SIZE)
+            (metadata_status(), METADATA_SIZE + METADATA_QUORUM_SIZE)
         );
         let mut primary = bytes.to_vec();
         primary[17] = 32;
         assert!(WireMetadataTransitionStatus::decode(&primary).is_err());
+        assert!(WireMetadataTransitionStatus::decode(&bytes[..METADATA_SIZE + 4]).is_err());
+    }
+
+    #[test]
+    fn given_a_blocked_metadata_change_when_reading_status_should_carry_the_voters_only_from_0_12_7()
+     {
+        let blocked = ClusterOperationResponse {
+            blocker: WireClusterBlocker::UnavailableVoter,
+            ..metadata_change()
+        };
+        let metadata_at = HEAD_SIZE + 2;
+        for routes in [0, ROUTES_BY_EPOCH] {
+            let current = SUPERVISED_MIGRATION_PROTOCOL | routes;
+            let bytes = blocked
+                .to_bytes_for_protocol(current)
+                .expect("0.12.7 status");
+            assert_eq!(
+                bytes.len(),
+                metadata_at + METADATA_SIZE + METADATA_QUORUM_SIZE + 1 + 4
+            );
+            assert_eq!(bytes[metadata_at + METADATA_SIZE], 3);
+            assert_eq!(
+                &bytes[metadata_at + METADATA_SIZE + 1..metadata_at + METADATA_SIZE + 5],
+                &0b1010u32.to_le_bytes()
+            );
+            assert_eq!(
+                ClusterOperationResponse::decode_for_protocol(&bytes, current).unwrap(),
+                blocked
+            );
+
+            let mut legacy_layout = bytes[..metadata_at + METADATA_SIZE].to_vec();
+            legacy_layout
+                .extend_from_slice(&bytes[metadata_at + METADATA_SIZE + METADATA_QUORUM_SIZE..]);
+            let without_voters = ClusterOperationResponse {
+                metadata: Some(WireMetadataTransitionStatus {
+                    required_voters: 0,
+                    missing_voters: 0,
+                    ..metadata_status()
+                }),
+                ..blocked.clone()
+            };
+            for older in [
+                PLACEMENT_STATUS_PROTOCOL,
+                RELEASE_ACTIVATION_PROTOCOL,
+                MIGRATION_PROTOCOL,
+            ] {
+                let older = older | routes;
+                let encoded = blocked.to_bytes_for_protocol(older).expect("older status");
+                assert_eq!(&encoded[..], &legacy_layout[..]);
+                assert_eq!(
+                    without_voters.to_bytes_for_protocol(older),
+                    Some(encoded.clone())
+                );
+                assert_eq!(
+                    ClusterOperationResponse::decode_for_protocol(&encoded, older).unwrap(),
+                    without_voters
+                );
+            }
+        }
     }
 
     #[test]
     fn given_an_operation_when_round_tripping_should_keep_every_field() {
-        for response in [response(), evacuation(), metadata_change()] {
+        for response in [response(), evacuation(), metadata_change(), activation()] {
             let bytes = response.to_bytes();
             assert_eq!(bytes.len(), response.encoded_size());
             assert_eq!(bytes[24], response.kind.as_u8());
@@ -908,13 +1824,13 @@ mod tests {
         );
         assert_eq!(
             metadata_change().to_bytes().len(),
-            HEAD_SIZE + 2 + METADATA_SIZE + 1 + 4
+            HEAD_SIZE + 2 + METADATA_SIZE + METADATA_QUORUM_SIZE + 1 + 4
         );
     }
 
     #[test]
     fn given_a_truncated_or_padded_operation_when_decoding_should_refuse() {
-        for response in [response(), evacuation(), metadata_change()] {
+        for response in [response(), evacuation(), metadata_change(), activation()] {
             let mut bytes = response.to_bytes().to_vec();
             for length in 0..bytes.len() {
                 assert!(ClusterOperationResponse::decode(&bytes[..length]).is_err());

@@ -37,6 +37,7 @@ pub struct NodeConfig {
     pub advertised_address: Option<String>,
     /// Free space the node keeps on its data disk. While less is free, the
     /// node refuses new messages for the partitions it leads. `0` disables it.
+    /// While the data disk reports no size, as ramfs does, it refuses nothing.
     #[serde(default = "default_free_space_reserve")]
     #[config_env(leaf)]
     pub free_space_reserve: IggyByteSize,

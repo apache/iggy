@@ -16,6 +16,7 @@
 // under the License.
 
 use crate::executor::{TimerHandle, yield_once};
+use crate::storage::Crash;
 use clock::Clock;
 use iggy_binary_protocol::PrepareHeader;
 use iggy_common::{IggyTimestamp, variadic};
@@ -72,7 +73,10 @@ pub struct MemStorage {
     data: RefCell<Vec<u8>>,
 }
 
-#[allow(clippy::future_not_send)]
+#[expect(
+    clippy::unused_async_trait_impl,
+    reason = "the storage is a byte vector in memory, so a read or a write finishes at once"
+)]
 impl Storage for MemStorage {
     type Buffer = Vec<u8>;
 
@@ -98,6 +102,31 @@ impl Storage for MemStorage {
             buffer[..].copy_from_slice(&data[offset..end]);
         }
         Ok(buffer)
+    }
+}
+
+struct PendingAppend {
+    header: PrepareHeader,
+    offset: usize,
+    written_back: bool,
+    active: bool,
+}
+
+struct PendingSync<'a> {
+    entries: &'a RefCell<Vec<PendingAppend>>,
+    offset: usize,
+}
+
+impl Drop for PendingSync<'_> {
+    fn drop(&mut self) {
+        if let Some(entry) = self
+            .entries
+            .borrow_mut()
+            .iter_mut()
+            .find(|entry| entry.offset == self.offset)
+        {
+            entry.active = false;
+        }
     }
 }
 
@@ -128,6 +157,21 @@ pub struct SimJournal<S: Storage> {
     append_hold: Cell<bool>,
     #[cfg(test)]
     append_waiters: RefCell<Vec<Waker>>,
+    /// Appends waiting for their sync to complete, including cancelled ones.
+    /// A process restart discovers the writes in the page cache. Only writes
+    /// that reached disk survive power loss.
+    unsynced: RefCell<Vec<PendingAppend>>,
+    /// Durable entries hidden by unsynced writes rediscovered on a process restart.
+    cached: RefCell<HashMap<u64, Option<(PrepareHeader, usize)>>>,
+    /// Entries power losses took from the unsynced tail, for fault counts.
+    lost_to_power: Cell<usize>,
+    /// Appends park between their write and their sync while set. See
+    /// [`SimJournal::hold_syncs`].
+    sync_hold: Cell<bool>,
+    #[cfg(test)]
+    sync_delay: RefCell<Option<(TimerHandle, u64)>>,
+    #[cfg(test)]
+    sync_waiters: RefCell<Vec<Waker>>,
     /// Debug-only single-accessor tripwire. `entry` / `append` hold a
     /// [`JournalAccessGuard`] across their whole body, including the storage
     /// `.await`, so if a suspending storage tier ever let a second task touch
@@ -153,13 +197,26 @@ impl<S: Storage + Default> Default for SimJournal<S> {
             append_hold: Cell::new(false),
             #[cfg(test)]
             append_waiters: RefCell::new(Vec::new()),
+            unsynced: RefCell::new(Vec::new()),
+            cached: RefCell::default(),
+            lost_to_power: Cell::new(0),
+            sync_hold: Cell::new(false),
+            #[cfg(test)]
+            sync_delay: RefCell::new(None),
+            #[cfg(test)]
+            sync_waiters: RefCell::new(Vec::new()),
             #[cfg(debug_assertions)]
             accessing: Cell::new(false),
         }
     }
 }
 
-#[allow(clippy::missing_fields_in_debug)]
+#[expect(
+    clippy::missing_fields_in_debug,
+    reason = "the view prints the write offset and placeholders for the storage and the \
+              `UnsafeCell` maps, which `fmt` cannot read without an unsafe access, and leaves out \
+              the op watermarks and the test hooks"
+)]
 impl<S: Storage> std::fmt::Debug for SimJournal<S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SimJournal")
@@ -168,6 +225,36 @@ impl<S: Storage> std::fmt::Debug for SimJournal<S> {
             .field("offsets", &"<UnsafeCell>")
             .field("write_offset", &self.write_offset.get())
             .finish()
+    }
+}
+
+#[expect(
+    unsafe_code,
+    reason = "the maps are `UnsafeCell`s, so the journal is not `Sync` and only the thread that \
+              drives it reaches it; the insert holds no reference across an `.await` and every \
+              caller is done with any header reference before it changes the journal"
+)]
+impl<S: Storage> SimJournal<S> {
+    fn rewrite_from_index(&self) {
+        // The replacement WAL syncs indexed entries and omits unindexed writes,
+        // even those that reached the old file before cancellation.
+        self.cached.borrow_mut().clear();
+        self.unsynced.borrow_mut().clear();
+    }
+
+    /// Make a synced entry visible, as production indexes an entry after its fsync.
+    fn index(&self, header: PrepareHeader, offset: usize) {
+        let offsets = unsafe { &mut *self.offsets.get() };
+        if offsets
+            .get(&header.op)
+            .is_some_and(|existing| *existing > offset)
+        {
+            return;
+        }
+        unsafe { &mut *self.headers.get() }.insert(header.op, header);
+        offsets.insert(header.op, offset);
+        let head = self.last_op.get().map_or(header.op, |op| op.max(header.op));
+        self.last_op.set(Some(head));
     }
 }
 
@@ -199,7 +286,14 @@ impl Drop for JournalAccessGuard<'_> {
     }
 }
 
-#[allow(clippy::future_not_send)]
+#[expect(
+    unsafe_code,
+    reason = "the maps are `UnsafeCell`s, so the journal is not `Sync` and only the thread that \
+              drives it reaches it; each method here ends its references into the maps before it \
+              returns and holds none across an `.await`, and its `&mut` aliases no reference \
+              from `header` or `previous_header`, as every caller is done with one before it \
+              changes the journal"
+)]
 impl<S: Storage<Buffer = Vec<u8>>> Journal for SimJournal<S> {
     type Header = PrepareHeader;
     type Entry = Message<PrepareHeader>;
@@ -236,6 +330,10 @@ impl<S: Storage<Buffer = Vec<u8>>> Journal for SimJournal<S> {
     /// Drop the suffix, so a simulated backup whose entries disagree with a started
     /// view reconciles the way a real one does. Mirrors
     /// `PrepareJournal::truncate_from`, whose watermark stays put; here it never moves.
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "the journal drops the entries from its in-memory maps at once"
+    )]
     async fn remove_range(&self, ops: std::ops::RangeInclusive<u64>) -> std::io::Result<usize> {
         #[cfg(test)]
         if self.fail_next_truncate.replace(false) {
@@ -256,6 +354,10 @@ impl<S: Storage<Buffer = Vec<u8>>> Journal for SimJournal<S> {
             .copied()
             .filter(|op| ops.contains(op))
             .collect();
+        if doomed.is_empty() {
+            return Ok(0);
+        }
+        self.rewrite_from_index();
         for op in &doomed {
             headers.remove(op);
             offsets.remove(op);
@@ -321,6 +423,12 @@ impl<S: Storage<Buffer = Vec<u8>>> Journal for SimJournal<S> {
         Some(message)
     }
 
+    #[expect(
+        unsafe_code,
+        reason = "the returned reference points into `headers`, so it is sound only while the \
+                  caller changes no header before its last use; a search of the workspace finds \
+                  that every caller is done with the header before it changes the journal"
+    )]
     fn previous_header(&self, header: &Self::Header) -> Option<Self::HeaderRef<'_>> {
         if header.op == 0 {
             return None;
@@ -341,26 +449,76 @@ impl<S: Storage<Buffer = Vec<u8>>> Journal for SimJournal<S> {
             }
         })
         .await;
-        // Held across the write `.await`; see `entry` for the single-accessor
-        // invariant this tripwire guards.
+        let header = *entry.header();
+        let offset = {
+            // Held across the write `.await`; see `entry` for the single-accessor
+            // invariant this tripwire guards.
+            #[cfg(debug_assertions)]
+            let _access = JournalAccessGuard::new(&self.accessing);
+            let message_bytes = entry.into_frozen();
+            let offset = self.write_offset.get();
+            let bytes_written = self
+                .storage
+                .write_at(offset, message_bytes.as_slice().to_vec())
+                .await?;
+            self.write_offset.set(offset + bytes_written);
+            offset
+        };
+        self.unsynced.borrow_mut().push(PendingAppend {
+            header,
+            offset,
+            written_back: false,
+            active: true,
+        });
+        let _sync = PendingSync {
+            entries: &self.unsynced,
+            offset,
+        };
+        #[cfg(test)]
+        let delay = self.sync_delay.borrow().clone();
+        #[cfg(test)]
+        if let Some((timer, seed)) = delay {
+            let millis = 1 + (header.op.wrapping_mul(37) ^ seed) % 5;
+            timer.sleep(Duration::from_millis(millis)).await;
+        }
+        #[cfg(test)]
+        std::future::poll_fn(|context| {
+            if self.sync_hold.get() {
+                self.sync_waiters.borrow_mut().push(context.waker().clone());
+                Poll::Pending
+            } else {
+                Poll::Ready(())
+            }
+        })
+        .await;
+        {
+            let mut pending = self.unsynced.borrow_mut();
+            let Some(position) = pending.iter().position(|entry| entry.offset == offset) else {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "simulated process stopped during sync",
+                ));
+            };
+            pending.remove(position);
+            for entry in &mut *pending {
+                if entry.offset < offset {
+                    entry.written_back = true;
+                }
+            }
+        }
         #[cfg(debug_assertions)]
         let _access = JournalAccessGuard::new(&self.accessing);
-        let header = *entry.header();
-        let message_bytes = entry.into_frozen();
-        let offset = self.write_offset.get();
-
-        let bytes_written = self
-            .storage
-            .write_at(offset, message_bytes.as_slice().to_vec())
-            .await?;
-        unsafe { &mut *self.headers.get() }.insert(header.op, header);
-        unsafe { &mut *self.offsets.get() }.insert(header.op, offset);
-        self.write_offset.set(offset + bytes_written);
-        let head = self.last_op.get().map_or(header.op, |op| op.max(header.op));
-        self.last_op.set(Some(head));
+        self.cached.borrow_mut().clear();
+        self.index(header, offset);
         Ok(())
     }
 
+    #[expect(
+        unsafe_code,
+        reason = "the returned reference points into `headers`, so it is sound only while the \
+                  caller changes no header before its last use; a search of the workspace finds \
+                  that every caller is done with the header before it changes the journal"
+    )]
     fn header(&self, idx: usize) -> Option<Self::HeaderRef<'_>> {
         let headers = unsafe { &*self.headers.get() };
         headers.get(&(idx as u64))
@@ -375,15 +533,23 @@ impl<S: Storage<Buffer = Vec<u8>>> Journal for SimJournal<S> {
     ///
     /// The watermark moves last, as in `PrepareJournal::drain`: advancing it before
     /// the entries are gone would make live entries look evictable.
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "the journal drops the entries from its in-memory maps at once"
+    )]
     async fn drain(&self, ops: RangeInclusive<u64>) -> std::io::Result<usize> {
         #[cfg(debug_assertions)]
         let _guard = JournalAccessGuard::new(&self.accessing);
         let end_op = *ops.end();
         let headers = unsafe { &mut *self.headers.get() };
         let offsets = unsafe { &mut *self.offsets.get() };
+        self.rewrite_from_index();
         let held = headers.len();
         headers.retain(|op, _| !ops.contains(op));
         offsets.retain(|op, _| !ops.contains(op));
+        if self.last_op.get().is_some_and(|op| ops.contains(&op)) {
+            self.last_op.set(headers.keys().copied().max());
+        }
 
         if end_op > self.snapshot_op.get() {
             self.snapshot_op.set(end_op);
@@ -400,7 +566,129 @@ impl JournalHandle for SimJournal<MemStorage> {
     }
 }
 
+#[expect(
+    unsafe_code,
+    reason = "the maps are `UnsafeCell`s, so the journal is not `Sync` and only the thread that \
+              drives it reaches it; each method here is synchronous and ends its references into \
+              the maps before it returns, and no task holds a reference from `header` or \
+              `previous_header` across an `.await`, so the `&mut` of `forget_op` and \
+              `forget_body` aliases none"
+)]
 impl SimJournal<MemStorage> {
+    /// The stop of the process that drives this journal. Its unsynced entries
+    /// stay in the page cache through a process crash, so the restart's scan
+    /// indexes them, and are gone after a power loss. A torn tail entry is the
+    /// same loss, as recovery truncates it.
+    pub fn crash(&self, crash: Crash) {
+        self.sync_hold.set(false);
+        #[cfg(test)]
+        {
+            self.sync_waiters.borrow_mut().clear();
+            *self.sync_delay.borrow_mut() = None;
+        }
+        if self.unsynced.borrow().is_empty() && self.cached.borrow().is_empty() {
+            return;
+        }
+        let unsynced = std::mem::take(&mut *self.unsynced.borrow_mut());
+        #[cfg(debug_assertions)]
+        let _access = JournalAccessGuard::new(&self.accessing);
+        // SAFETY: the simulator stops the only accessor before it crashes this journal.
+        let (headers, offsets) = unsafe { (&mut *self.headers.get(), &mut *self.offsets.get()) };
+        let mut cached = self.cached.borrow_mut();
+        if crash == Crash::PowerLoss {
+            self.lost_to_power
+                .set(self.lost_to_power.get() + cached.len());
+            for (op, previous) in cached.drain() {
+                if let Some((header, offset)) = previous {
+                    headers.insert(op, header);
+                    offsets.insert(op, offset);
+                } else {
+                    headers.remove(&op);
+                    offsets.remove(&op);
+                }
+            }
+        }
+        for entry in unsynced {
+            let op = entry.header.op;
+            if offsets
+                .get(&op)
+                .is_some_and(|existing| *existing > entry.offset)
+            {
+                continue;
+            }
+            if entry.written_back {
+                cached.remove(&op);
+            } else if crash == Crash::PowerLoss {
+                self.lost_to_power.set(self.lost_to_power.get() + 1);
+                continue;
+            } else {
+                cached
+                    .entry(op)
+                    .or_insert_with(|| headers.get(&op).copied().zip(offsets.get(&op).copied()));
+            }
+            headers.insert(op, entry.header);
+            offsets.insert(op, entry.offset);
+        }
+        drop(cached);
+        self.last_op.set(headers.keys().copied().max());
+    }
+
+    /// Simulate background writeback of a still-unacknowledged prepare.
+    #[cfg(test)]
+    pub(crate) fn writeback(&self) {
+        self.cached.borrow_mut().clear();
+        for entry in &mut *self.unsynced.borrow_mut() {
+            entry.written_back = true;
+        }
+    }
+
+    /// Entries power losses took before their sync completed.
+    #[cfg(test)]
+    #[must_use]
+    pub const fn entries_lost_to_power(&self) -> usize {
+        self.lost_to_power.get()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn delay_syncs(&self, timer: TimerHandle, seed: u64) {
+        *self.sync_delay.borrow_mut() = Some((timer, seed));
+    }
+
+    /// Park every append from now on between its write and its sync, until
+    /// [`Self::release_syncs`]: the entry is on its way to disk but not
+    /// acknowledged.
+    #[cfg(test)]
+    pub fn hold_syncs(&self) {
+        self.sync_hold.set(true);
+    }
+
+    #[cfg(test)]
+    pub fn release_syncs(&self) {
+        self.sync_hold.set(false);
+        for waiter in self.sync_waiters.borrow_mut().drain(..) {
+            waiter.wake();
+        }
+    }
+
+    /// Whether appends park before their sync, which parks the pump that
+    /// awaits them too.
+    #[must_use]
+    pub fn syncs_held(&self) -> bool {
+        self.sync_hold.get() || self.unsynced.borrow().iter().any(|entry| entry.active)
+    }
+
+    /// Entries written whose sync has not completed.
+    #[cfg(test)]
+    #[must_use]
+    pub fn unsynced_entries(&self) -> usize {
+        self.unsynced
+            .borrow()
+            .iter()
+            .filter(|entry| !entry.written_back)
+            .count()
+            + self.cached.borrow().len()
+    }
+
     /// Highest op appended, `None` when empty. Survives a restart because the
     /// harness retains the whole journal behind an `Rc`.
     #[must_use]
@@ -424,6 +712,7 @@ impl SimJournal<MemStorage> {
     ///
     /// `last_op` is deliberately left alone: a hole below the head must not look like
     /// a shorter log, since that is the state a view change has to survive.
+    #[cfg(test)]
     pub fn forget_op(&self, op: u64) -> bool {
         #[cfg(debug_assertions)]
         let _guard = JournalAccessGuard::new(&self.accessing);
@@ -440,6 +729,7 @@ impl SimJournal<MemStorage> {
     /// Tests only, and the sibling of [`Self::forget_op`]: no drop pattern on
     /// a link produces this, because the header and the body land in the same
     /// append.
+    #[cfg(test)]
     pub fn forget_body(&self, op: u64) -> bool {
         #[cfg(debug_assertions)]
         let _guard = JournalAccessGuard::new(&self.accessing);
@@ -470,11 +760,13 @@ impl SimJournal<MemStorage> {
     }
 
     /// The committed frontier proved by the contiguous chain above the local checkpoint.
+    #[cfg(test)]
     #[must_use]
     pub fn recovery_commit_watermark(&self, solo: bool, checkpoint_op: u64) -> u64 {
         self.recovery_frontier(solo, checkpoint_op).0
     }
 
+    #[cfg(test)]
     #[must_use]
     pub fn recovery_chain_break(&self, solo: bool, checkpoint_op: u64) -> Option<u64> {
         self.recovery_frontier(solo, checkpoint_op).1
@@ -576,24 +868,26 @@ impl SimSuperblock {
 
     /// Make every subsequent write fail, a persistent write fault, so the durability
     /// gate withholds view-scoped sends. See `Self::fail_writes`.
+    #[cfg(test)]
     pub fn set_fail_writes(&self) {
         self.fail_writes.set(true);
     }
 
     /// Make every subsequent write suspend once before completing, so tasks that
     /// are ready at persist time interleave with it. See `Self::yield_writes`.
+    #[cfg(test)]
     pub fn set_yield_writes(&self) {
         self.yield_writes.set(true);
     }
 
     /// Make every subsequent write take `delay` on the clock of `timer`. See
     /// `Self::write_delay`.
+    #[cfg(test)]
     pub fn set_write_delay(&self, timer: TimerHandle, delay: Duration) {
         *self.write_delay.borrow_mut() = Some((timer, delay));
     }
 }
 
-#[allow(clippy::future_not_send)]
 impl SuperblockStore for SimSuperblock {
     async fn write(&self, payload: &[u8]) -> std::io::Result<()> {
         if self.fail_writes.get() {
@@ -610,6 +904,10 @@ impl SuperblockStore for SimSuperblock {
         Ok(())
     }
 
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "the superblock reads its latest record from memory at once"
+    )]
     async fn read_latest(&self) -> std::io::Result<SuperblockContents> {
         // RAM has no torn writes and the sim never injects an unreadable record, so
         // the payload is either present or was never written.
@@ -646,6 +944,174 @@ mod recovery_tests {
         };
         header.checksum = header.identity_checksum();
         message
+    }
+
+    #[test]
+    fn given_a_parked_append_when_written_back_should_wait_for_repoll_before_indexing() {
+        let journal = SimJournal::<MemStorage>::default();
+        journal.hold_syncs();
+        let mut append = Box::pin(journal.append(prepare(2, 1, 0)));
+        assert!(append.as_mut().now_or_never().is_none());
+        for _ in 0..2 {
+            journal.writeback();
+            assert!(journal.header(2).is_none());
+            assert!(journal.last_op().is_none());
+            assert_eq!(journal.unsynced_entries(), 0);
+        }
+        journal.release_syncs();
+        assert!(journal.syncs_held());
+        assert!(journal.header(2).is_none());
+        append.now_or_never().unwrap().unwrap();
+        assert!(!journal.syncs_held());
+        assert_eq!(journal.last_op(), Some(2));
+        journal.crash(Crash::PowerLoss);
+        assert!(journal.header(2).is_some());
+    }
+
+    #[test]
+    fn given_a_cancelled_append_when_restarting_should_recover_only_surviving_bytes() {
+        for crash in [Crash::Process, Crash::PowerLoss] {
+            for written_back in [false, true] {
+                for release in [false, true] {
+                    let journal = SimJournal::<MemStorage>::default();
+                    journal
+                        .append(prepare(1, 0, 0))
+                        .now_or_never()
+                        .unwrap()
+                        .unwrap();
+                    journal.hold_syncs();
+                    let mut append = Box::pin(journal.append(prepare(1, 0, 11)));
+                    assert!(append.as_mut().now_or_never().is_none());
+                    if written_back {
+                        journal.writeback();
+                    }
+                    if release {
+                        journal.release_syncs();
+                    }
+                    drop(append);
+                    journal.release_syncs();
+                    assert!(!journal.syncs_held());
+                    assert_eq!(journal.header(1).unwrap().parent, 0);
+                    journal.crash(crash);
+                    assert_eq!(
+                        journal.header(1).unwrap().parent,
+                        if written_back || crash == Crash::Process {
+                            11
+                        } else {
+                            0
+                        }
+                    );
+                    journal.crash(Crash::PowerLoss);
+                    assert_eq!(
+                        journal.header(1).unwrap().parent,
+                        if written_back { 11 } else { 0 }
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn given_overlapping_appends_when_syncs_finish_out_of_order_should_keep_the_later_write() {
+        let journal = SimJournal::<MemStorage>::default();
+        journal.hold_syncs();
+        let mut first = Box::pin(journal.append(prepare(2, 1, 11)));
+        let mut second = Box::pin(journal.append(prepare(2, 1, 12)));
+        assert!(first.as_mut().now_or_never().is_none());
+        assert!(second.as_mut().now_or_never().is_none());
+        journal.writeback();
+        journal.release_syncs();
+        second.now_or_never().unwrap().unwrap();
+        assert!(journal.syncs_held());
+        first.now_or_never().unwrap().unwrap();
+        assert!(!journal.syncs_held());
+        journal.crash(Crash::PowerLoss);
+        assert_eq!(journal.header(2).unwrap().parent, 12);
+    }
+
+    #[test]
+    fn given_an_unsynced_prepare_when_power_fails_after_restart_should_keep_only_written_back_data()
+    {
+        for writeback in [false, true] {
+            let journal = SimJournal::<MemStorage>::default();
+            journal
+                .append(prepare(1, 0, 0))
+                .now_or_never()
+                .unwrap()
+                .unwrap();
+            journal.hold_syncs();
+            assert!(journal.append(prepare(2, 1, 0)).now_or_never().is_none());
+            journal.crash(Crash::Process);
+            assert_eq!(journal.last_op(), Some(2));
+            journal.crash(Crash::Process);
+            if writeback {
+                journal.writeback();
+            }
+            journal.crash(Crash::PowerLoss);
+            assert_eq!(journal.last_op(), Some(if writeback { 2 } else { 1 }));
+            assert_eq!(journal.header(2).is_some(), writeback);
+        }
+    }
+
+    #[test]
+    fn given_a_cancelled_append_when_rewriting_the_journal_should_copy_only_indexed_entries() {
+        for crash in [Crash::Process, Crash::PowerLoss] {
+            for (drain, remove, rewritten) in REWRITES {
+                let journal = SimJournal::<MemStorage>::default();
+                let first = prepare(1, 0, 0);
+                let second = prepare(2, 1, first.header().checksum);
+                journal.append(first).now_or_never().unwrap().unwrap();
+                journal.hold_syncs();
+                assert!(journal.append(second).now_or_never().is_none());
+                journal.release_syncs();
+                journal.writeback();
+                assert!(journal.header(2).is_none());
+                rewrite(&journal, drain, remove);
+                journal.crash(crash);
+                assert_eq!(journal.header(2).is_none(), rewritten);
+                assert_eq!(journal.header(1).is_none(), remove == 1);
+            }
+        }
+    }
+
+    #[test]
+    fn given_cached_prepares_when_rewriting_the_journal_should_persist_each_survivor() {
+        for (drain, remove, durable) in REWRITES {
+            let journal = SimJournal::<MemStorage>::default();
+            let first = prepare(1, 0, 0);
+            let second = prepare(2, 1, first.header().checksum);
+            journal.append(first).now_or_never().unwrap().unwrap();
+            journal.hold_syncs();
+            assert!(journal.append(second.deep_copy()).now_or_never().is_none());
+            journal.crash(Crash::Process);
+            rewrite(&journal, drain, remove);
+            journal.crash(Crash::PowerLoss);
+            assert_eq!(journal.entries_lost_to_power(), usize::from(!durable));
+            assert_eq!(
+                journal.entry_sync(2).as_ref().map(Message::as_slice),
+                durable.then_some(second.as_slice())
+            );
+        }
+    }
+
+    const REWRITES: [(bool, u64, bool); 4] = [
+        (true, 0, true),
+        (true, 1, true),
+        (false, 1, true),
+        (false, 3, false),
+    ];
+
+    fn rewrite(journal: &SimJournal<MemStorage>, drain: bool, remove: u64) {
+        let removed = if drain {
+            journal.drain(0..=remove).now_or_never().unwrap().unwrap()
+        } else {
+            journal
+                .remove_range(remove..=remove)
+                .now_or_never()
+                .unwrap()
+                .unwrap()
+        };
+        assert_eq!(removed, usize::from(remove == 1));
     }
 
     #[test]

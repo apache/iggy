@@ -19,15 +19,6 @@
 //! share on the primary, apply at commit on every replica, and the snapshot
 //! that checkpoints and state transfer carry.
 
-use consensus::{Consensus, Pipeline};
-use iggy_binary_protocol::{Command, Operation, PrepareHeader, RoutedRequestHeader};
-use iggy_common::IggyError;
-use journal::superblock::SuperblockStore;
-use message_bus::{AUTO_COMMIT_CLIENT_ID, MessageBus, is_auto_commit_client};
-use server_common::Message;
-use tracing::{debug, error};
-
-#[cfg(any(test, feature = "simulator"))]
 use super::StateMachines;
 use super::{
     Applied, CommandEncodeError, CommandKind, MachineCommand, MachineId, PartitionStateMachine,
@@ -37,10 +28,36 @@ use crate::IggyPartition;
 use crate::geo_positions::GeoPositions;
 use crate::handover::Handover;
 use crate::long_term::LongTermLog;
+use crate::migration_import::{ImportFence, MIGRATION_IMPORT_FENCE};
+use crate::migration_seal::{
+    MIGRATION_SEAL, MIGRATION_SEAL_MACHINE, MIGRATION_UNSEAL, MigrationSeal,
+};
 use crate::peer_manifests::{FOLLOW_PEER_MANIFEST, PeerManifests};
+use crate::release_activation::{
+    RELEASE_ACTIVATION, RELEASE_ACTIVATION_MACHINE, ReleaseActivation, ReleaseActivationBarrier,
+};
 use crate::tiered_floor::TieredFloor;
 use crate::types::FatalCommit;
+use consensus::{Consensus, Pipeline};
+use iggy_binary_protocol::{Command, Operation, PrepareHeader, RoutedRequestHeader};
+use iggy_common::IggyError;
+use journal::superblock::SuperblockStore;
+use message_bus::{AUTO_COMMIT_CLIENT_ID, MessageBus, is_auto_commit_client};
+use server_common::Message;
+use tracing::{debug, error, warn};
 
+impl StateMachines {
+    pub(crate) fn register_builtins(&mut self) -> Result<(), RegistrationError> {
+        self.register(Box::new(TieredFloor::default()))?;
+        self.register(Box::new(LongTermLog::default()))?;
+        self.register(Box::new(PeerManifests::default()))?;
+        self.register(Box::new(GeoPositions::default()))?;
+        self.register(Box::new(Handover::default()))?;
+        self.register(Box::new(ReleaseActivation::default()))?;
+        self.register(Box::new(MigrationSeal::default()))?;
+        self.register(Box::new(ImportFence::default()))
+    }
+}
 impl<B, SB> IggyPartition<B, SB>
 where
     B: MessageBus,
@@ -73,11 +90,7 @@ where
     /// Returns an error when called twice, or after the partition restored or
     /// applied an op.
     pub fn register_builtin_state_machines(&mut self) -> Result<(), RegistrationError> {
-        self.register_state_machine(Box::new(TieredFloor::default()))?;
-        self.register_state_machine(Box::new(LongTermLog::default()))?;
-        self.register_state_machine(Box::new(PeerManifests::default()))?;
-        self.register_state_machine(Box::new(GeoPositions::default()))?;
-        self.register_state_machine(Box::new(Handover::default()))
+        self.state_machines.register_builtins()
     }
 
     /// Every registered machine, for a check of the registry itself.
@@ -99,9 +112,14 @@ where
     /// before that view started, and has not stopped on a fatal failure.
     #[must_use]
     pub fn state_machines_current(&self) -> bool {
+        self.consensus().is_primary() && self.local_state_machines_current()
+    }
+
+    /// Whether this replica applied its view and can report local history.
+    #[must_use]
+    pub fn local_state_machines_current(&self) -> bool {
         let consensus = self.consensus();
         self.fatal.is_none()
-            && consensus.is_primary()
             && consensus.is_normal()
             && !consensus.is_transferring()
             && consensus.applied_view_start()
@@ -169,6 +187,44 @@ where
                 "no state machine owns the command kind",
             ));
         }
+        if command.kind == RELEASE_ACTIVATION {
+            if !ReleaseActivationBarrier::from_command(command).is_some_and(|barrier| {
+                barrier.namespace == self.consensus().group()
+                    && barrier.incarnation == self.created_revision()
+                    && barrier.configuration_epoch == self.consensus().configuration_epoch()
+            }) {
+                return Some((
+                    IggyError::InvalidCommand,
+                    "release activation barrier does not match the partition configuration",
+                ));
+            }
+            if !self.release_activation_checkpoint_fits() {
+                return Some((
+                    IggyError::TransientNotAccepted,
+                    "release activation barrier does not fit its checkpoint",
+                ));
+            }
+        }
+        if (command.kind == MIGRATION_SEAL || command.kind == MIGRATION_UNSEAL)
+            && let Some(refusal) = self.migration_seal_command_refusal(command)
+        {
+            return Some((IggyError::InvalidCommand, refusal));
+        }
+        if command.kind == MIGRATION_IMPORT_FENCE {
+            // Queue promotion cannot revalidate the fence against earlier commits.
+            if !self.consensus().pipeline_is_empty()
+                || !self.pending_consumer_offset_commits.is_empty()
+                || self.local_request_must_queue()
+            {
+                return Some((
+                    IggyError::TransientNotAccepted,
+                    "import writes are still pending",
+                ));
+            }
+            if let Some(refusal) = self.import_fence_command_refusal(command) {
+                return Some((IggyError::InvalidCommand, refusal));
+            }
+        }
         if !self.state_machines_current() {
             return Some((
                 IggyError::TransientNotAccepted,
@@ -203,23 +259,8 @@ where
     }
 
     fn queued_commands(&self) -> usize {
-        self.consensus().with_pipeline(|pipeline| {
-            pipeline
-                .pending_requests()
-                .filter(|request| {
-                    request.message.header().operation == Operation::StateMachineCommand
-                })
-                .count()
-        })
-    }
-
-    /// Check a replicated command before journaling it. Ownership is not
-    /// checked here: a replica that does not own a kind its peers own is
-    /// misconfigured, which the apply turns into a stop instead of a stall.
-    pub(crate) fn check_replicated_command(body: &[u8]) -> Result<(), IggyError> {
-        MachineCommand::decode(body)
-            .map(|_| ())
-            .map_err(|_| IggyError::InvalidCommand)
+        self.consensus()
+            .with_pipeline(consensus::LocalPipeline::queued_command_count)
     }
 
     /// Whether the committed command at `header` is held and well formed, so
@@ -258,8 +299,44 @@ where
         let long_term_before = self.long_term_progress();
         let long_term_at_stake = self.long_term_objects_at_stake(command);
         let long_term_floor = self.long_term_floor();
-        match self.state_machines.apply(header.op, command) {
+        if command.kind == RELEASE_ACTIVATION
+            && header.op > self.state_machines.applied_op()
+            && !self.release_activation_checkpoint_fits()
+        {
+            warn!(
+                namespace_raw = header.group,
+                op = header.op,
+                generation = ReleaseActivationBarrier::from_command(command)
+                    .map(|barrier| barrier.generation),
+                "committed release activation barrier does not fit the partition checkpoint"
+            );
+            self.state_machines.advance_applied(header.op);
+            return true;
+        }
+        if header.op > self.state_machines.applied_op()
+            && ((command.kind == MIGRATION_SEAL && !self.migration_seal_checkpoint_fits())
+                || (command.kind == MIGRATION_IMPORT_FENCE && !self.import_fence_checkpoint_fits()))
+        {
+            warn!(
+                namespace_raw = header.group,
+                op = header.op,
+                "committed migration barrier does not fit the partition checkpoint"
+            );
+            self.state_machines.advance_applied(header.op);
+            return true;
+        }
+        let unseal_without_space = command.kind == MIGRATION_UNSEAL
+            && self.migration_seal().is_none()
+            && !self.migration_seal_checkpoint_fits();
+        match self.state_machines.apply_prepared(header, command) {
             Ok(Applied::Changed) => {
+                if unseal_without_space
+                    && let Some(machine) = self
+                        .state_machines
+                        .machine_mut::<MigrationSeal>(MIGRATION_SEAL_MACHINE)
+                {
+                    machine.note_unseal_without_space();
+                }
                 if let Some(advance) = advance {
                     self.note_tiered_advance(advance);
                 }
@@ -269,6 +346,21 @@ where
                 self.note_long_term_advance(long_term_floor);
                 if command.kind == FOLLOW_PEER_MANIFEST {
                     self.follow_committed_peer_manifest();
+                }
+                if command.kind == RELEASE_ACTIVATION {
+                    self.request_release_activation_checkpoint();
+                }
+                if command.kind == MIGRATION_SEAL {
+                    self.request_migration_seal_checkpoint();
+                }
+                if command.kind == MIGRATION_IMPORT_FENCE {
+                    if let Some(entries) =
+                        crate::migration_import::ImportFenceTarget::producers(command)
+                        && !entries.is_empty()
+                    {
+                        self.restore_producers(entries);
+                    }
+                    self.request_import_fence_checkpoint();
                 }
                 true
             }
@@ -326,6 +418,11 @@ where
         snapshot: Option<&StateMachineSnapshot>,
         op: u64,
     ) -> Result<(), StateMachineError> {
+        self.validate_release_activation_snapshot(snapshot, op)
+            .map_err(|source| StateMachineError::Restore {
+                id: RELEASE_ACTIVATION_MACHINE,
+                source,
+            })?;
         match snapshot {
             Some(snapshot) if snapshot.op() != op => Err(StateMachineError::SnapshotOp {
                 expected: op,
@@ -343,6 +440,7 @@ where
         snapshot: Option<&StateMachineSnapshot>,
         op: u64,
     ) -> Result<(), StateMachineError> {
+        self.check_machines_snapshot(snapshot, op)?;
         // The long-term floor and the log under it may both change here.
         self.long_term_backlog.forget();
         let Some(snapshot) = snapshot else {
@@ -350,12 +448,6 @@ where
             self.state_machines.advance_applied(op);
             return Ok(());
         };
-        if snapshot.op() != op {
-            return Err(StateMachineError::SnapshotOp {
-                expected: op,
-                found: snapshot.op(),
-            });
-        }
         self.state_machines.restore(snapshot)?;
         // The restored floor can stand above fresh objects the shard holds.
         self.note_long_term_floor_to_cache();

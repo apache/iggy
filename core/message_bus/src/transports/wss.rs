@@ -498,7 +498,10 @@ mod tests {
     use crate::transports::batch_test_support::{
         context_with_queued_frames, failed_write_batch_lens, shut_down_writes,
     };
-    use crate::transports::tls::{install_default_crypto_provider, self_signed_for_loopback};
+    use crate::transports::tls::{
+        client_config_builder, install_default_crypto_provider, self_signed_for_loopback,
+        server_config_builder,
+    };
     use async_channel::{Receiver, Sender, bounded};
     use compio::net::TcpListener;
     use iggy_binary_protocol::{Command, GenericHeader, HEADER_SIZE};
@@ -523,7 +526,8 @@ mod tests {
         ensure_provider();
         let creds = self_signed_for_loopback();
         let cert_chain = creds.cert_chain.clone();
-        let mut cfg = rustls::ServerConfig::builder()
+        let mut cfg = server_config_builder()
+            .expect("server config builder")
             .with_no_client_auth()
             .with_single_cert(cert_chain.clone(), creds.key_der)
             .expect("server config");
@@ -540,7 +544,8 @@ mod tests {
             roots.add(cert.clone()).expect("add cert");
         }
         Arc::new(
-            rustls::ClientConfig::builder()
+            client_config_builder()
+                .expect("client config builder")
                 .with_root_certificates(Arc::new(roots))
                 .with_no_client_auth(),
         )

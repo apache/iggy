@@ -46,6 +46,7 @@ use iggy_common::wire_conversions::{permissions_to_wire, resource_options_to_wir
 use iggy_common::{
     OptionsScope, ResourceOptions, project_shadow_origin, project_shadow_topic, public_options,
 };
+use message_bus::ClientKind;
 
 /// One change a committed operation made to public metadata.
 ///
@@ -157,9 +158,11 @@ impl StreamsInner {
 /// The user a record names as its actor. Absent for the root bootstrap, the
 /// expiry cleaner, rewraps and partition completions, which commit under
 /// client 0 or a server-internal client.
-pub(crate) fn change_actor(context: &ApplyContext) -> Option<u32> {
-    (context.client_id != 0 && !message_bus::is_server_internal_client(context.client_id))
-        .then_some(context.user_id)
+pub(crate) const fn change_actor(context: &ApplyContext) -> Option<u32> {
+    match ClientKind::of(context.client_id) {
+        ClientKind::External => Some(context.user_id),
+        ClientKind::Reserved | ClientKind::Completion | ClientKind::Shared => None,
+    }
 }
 
 /// The record of a Register that inserted its client, with the epoch the

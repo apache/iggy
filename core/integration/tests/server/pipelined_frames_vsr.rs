@@ -401,6 +401,10 @@ fn next_poll() -> PollMessagesRequest {
     }
 }
 
+#[expect(
+    unsafe_code,
+    reason = "`kill` takes only integers and touches no memory of this process"
+)]
 fn signal_node(harness: &TestHarness, node: usize, signal: libc::c_int) {
     let pid = harness.node(node).pid().expect("the node is running");
     // SAFETY: the signal targets a child owned by the harness and not yet reaped.

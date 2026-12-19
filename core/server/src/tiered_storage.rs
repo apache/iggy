@@ -46,8 +46,8 @@ use message_bus::IggyMessageBus;
 use partitions::{
     ExecutorDeleter, ExecutorFreshSweeper, ExecutorFreshUploader, ExecutorLongTermMerger,
     ExecutorLongTermWriter, ExecutorManifestPublisher, ExecutorSegmentVerifier,
-    ExecutorStoreViewReader, ExecutorTopicObjects, ExecutorUploader, ReadCache, ReadCacheSettings,
-    RemoteSegments,
+    ExecutorStoreViewReader, ExecutorTopicObjects, ExecutorUploader, LONG_TERM_SEGMENT_BYTES,
+    ReadCache, ReadCacheSettings, RemoteSegments,
 };
 use shard::tier_service::{
     ClassLimits, PartsPolicy, SecondAttempts, StoreCallPolicy, StoreWriter, TierService,
@@ -148,7 +148,7 @@ pub fn preflight(config: &TieredStorageConfig) -> Result<(), ServerError> {
             }
         }
     }
-    layout(config)?;
+    let _: KeyLayout = layout(config)?;
     Ok(())
 }
 
@@ -173,7 +173,7 @@ pub fn preflight_peer_copies(
                 "keep_copy needs a [tiered_storage] backend to hold the copy".to_owned(),
             ));
         }
-        layout(config)?
+        let _: KeyLayout = layout(config)?
             .peer_copy_root(&peer.origin)
             .map_err(|error| refuse(error.to_string()))?;
     }
@@ -278,14 +278,15 @@ async fn probe_conditional_writes<S: ObjectStore>(
 /// What the `[tiered_storage]` settings of `config` say a shard keeps of what
 /// it reads.
 #[must_use]
-pub fn read_cache_settings(config: &TieredStorageConfig) -> ReadCacheSettings {
-    ReadCacheSettings {
+pub fn read_cache(config: &TieredStorageConfig) -> Rc<ReadCache> {
+    let settings = ReadCacheSettings {
         cache_bytes: usize::try_from(config.read_cache_size.as_bytes_u64()).unwrap_or(usize::MAX),
         block_bytes: config.read_cache_block_size.as_bytes_u64(),
         read_ahead: config.read_ahead.as_bytes_u64(),
         read_ahead_fetches: usize::try_from(config.jobs.speculative_fetches).unwrap_or(usize::MAX),
         read_ahead_fetch_bytes: config.jobs.speculative_fetch_bytes.as_bytes_u64(),
-    }
+    };
+    ReadCache::with_demand_limit(settings, config.jobs.demand_fetch_bytes.as_bytes_u64())
 }
 
 /// Give `shard` a tier service over the configured store, and run the store
@@ -381,13 +382,30 @@ where
         config.fresh_upload_interval.get_duration(),
         usize::try_from(config.jobs.fresh_uploads).unwrap_or(usize::MAX),
     );
+    // The manifests, the topic objects, the long-term segments and the peer
+    // copies that stream through the node put in the same job class. A paced
+    // upload holds its slot for long, so it leaves them a slot and bytes.
+    shard.set_segment_upload_limits(
+        usize::try_from(config.jobs.uploads)
+            .unwrap_or(usize::MAX)
+            .saturating_sub(1),
+        config
+            .jobs
+            .upload_bytes
+            .as_bytes_u64()
+            .saturating_sub(LONG_TERM_SEGMENT_BYTES as u64),
+    );
     shard.set_long_term_backlog_limit(config.long_term_backlog_limit.as_bytes_u64());
     shard.set_rewrite_store_on_node(config.backend == TieredStorageBackend::Fs);
     shard.set_fresh_pending_bytes(
         config.fresh_pending_bytes.as_bytes_u64(),
         config.fresh_partition_pending_bytes.as_bytes_u64(),
     );
-    let cache = ReadCache::new(read_cache_settings(config));
+    let cache = shard
+        .plane
+        .partitions()
+        .read_cache()
+        .unwrap_or_else(|| read_cache(config));
     shard.plane.partitions().set_read_cache(Rc::clone(&cache));
     shard.plane.partitions().set_remote_segments(Rc::new(
         RemoteSegments::cached(service.clone(), layout.clone(), &cache)
@@ -403,7 +421,10 @@ where
         .applied_frontier()
         .set_tiered_storage_ready(true);
     TierHandlers::new(
-        Rc::new(ExecutorUploader::new(service.clone(), layout.clone())),
+        Rc::new(
+            ExecutorUploader::new(service.clone(), layout.clone())
+                .with_pace(shard.segment_upload_pace()),
+        ),
         Rc::new(ExecutorDeleter::new(service.clone(), layout.clone())),
         Rc::new(ExecutorManifestPublisher::new(
             service.clone(),
@@ -456,6 +477,7 @@ pub fn service_config(config: &TieredStorageConfig) -> TierServiceConfig {
         speculative_fetch: limits(jobs.speculative_fetches, Some(jobs.speculative_fetch_bytes)),
         delete: limits(jobs.deletes, None),
         housekeeping: limits(jobs.housekeeping, None),
+        peer_copy: limits(jobs.peer_copies, None),
         calls: StoreCallPolicy {
             request_timeout: config.request_timeout.get_duration(),
             progress_timeout,
@@ -634,7 +656,7 @@ pub fn identity_timeout(config: &TieredStorageConfig) -> Duration {
     config.request_timeout.get_duration().min(IDENTITY_TIMEOUT)
 }
 
-fn layout(config: &TieredStorageConfig) -> Result<KeyLayout, ServerError> {
+pub fn layout(config: &TieredStorageConfig) -> Result<KeyLayout, ServerError> {
     KeyLayout::new(&config.prefix).map_err(|source| ServerError::TieredStoragePrefix {
         prefix: config.prefix.clone(),
         source,
@@ -663,17 +685,33 @@ fn probe_verdict(
         ObjectStoreError::Auth(_) | ObjectStoreError::BucketNotFound(_) => {
             Err(ServerError::TieredStorageProbe { key, source: error })
         }
-        error if matches!(error.class(), ErrorClass::Transient) => {
-            warn!(
-                key,
-                %error,
-                "the object store failed the boot probe, so the node boots with \
-                 object_store_unreachable raised"
-            );
-            Ok(false)
-        }
-        // The store answered, so the store identity check judges the answer.
-        error => {
+        error @ (ObjectStoreError::NotFound { .. }
+        | ObjectStoreError::PreconditionFailed { .. }
+        | ObjectStoreError::Throttled(_)
+        | ObjectStoreError::Unavailable(_)
+        | ObjectStoreError::Transport(_)
+        | ObjectStoreError::NotSent(_)
+        | ObjectStoreError::ChecksumMismatch { .. }
+        | ObjectStoreError::UploadConflict { .. }
+        | ObjectStoreError::Archived { .. }
+        | ObjectStoreError::Malformed(_)
+        | ObjectStoreError::InvalidRange { .. }
+        | ObjectStoreError::InvalidKey { .. }
+        | ObjectStoreError::InvalidRequest(_)
+        | ObjectStoreError::Unsupported(_)
+        | ObjectStoreError::ReadOnly { .. }
+        | ObjectStoreError::Body(_)
+        | _) => {
+            if matches!(error.class(), ErrorClass::Transient) {
+                warn!(
+                    key,
+                    %error,
+                    "the object store failed the boot probe, so the node boots with \
+                     object_store_unreachable raised"
+                );
+                return Ok(false);
+            }
+            // The store answered, so the store identity check judges the answer.
             warn!(
                 key,
                 %error,
@@ -686,6 +724,12 @@ fn probe_verdict(
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code discards the results that it does not assert on and reuses names for each \
+              step"
+)]
 mod tests {
     use std::path::Path;
 
@@ -709,6 +753,20 @@ mod tests {
         assert_eq!(
             service_config(&TieredStorageConfig::default()),
             TierServiceConfig::default()
+        );
+    }
+
+    #[test]
+    fn given_peer_copies_when_mapping_should_give_the_class_of_peer_copies_that_many_jobs() {
+        let mut config = TieredStorageConfig::default();
+        config.jobs.peer_copies = 32;
+
+        assert_eq!(
+            service_config(&config).peer_copy,
+            ClassLimits {
+                jobs: 32,
+                bytes: None
+            }
         );
     }
 

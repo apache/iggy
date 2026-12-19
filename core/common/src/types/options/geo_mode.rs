@@ -102,11 +102,20 @@ impl GeoMode {
         matches!(self, Self::Geo)
     }
 
-    /// Whether a topic in this mode always tiers its sealed segments into
-    /// its cluster's own store, whatever `tiered_storage` its create names.
+    /// Whether a topic in this mode may tier its sealed segments into its
+    /// cluster's own store, as a normal topic may with `tiered_storage`. The
+    /// other modes keep long-term segments there instead.
+    #[must_use]
+    pub const fn may_tier(self) -> bool {
+        self.is_link()
+    }
+
+    /// Whether a topic in this mode always tiers its sealed segments. No mode
+    /// does: a `geo_link` topic tiers with `tiered_storage`.
+    #[deprecated(note = "no mode fixes tiered_storage, use may_tier")]
     #[must_use]
     pub const fn fixes_tiered_storage(self) -> bool {
-        matches!(self, Self::GeoLink)
+        false
     }
 
     /// Whether an update may switch a live topic from this mode to `target`.
@@ -187,13 +196,13 @@ mod tests {
     #[test]
     fn given_each_mode_when_asked_how_it_writes_should_place_batches_only_for_geo_and_tier_only_for_geo_link()
      {
-        for (mode, places_batches, fixes_tiered_storage, is_link) in [
+        for (mode, places_batches, may_tier, is_link) in [
             (GeoMode::Geo, true, false, false),
             (GeoMode::GeoTiered, false, false, false),
             (GeoMode::GeoLink, false, true, true),
         ] {
             assert_eq!(mode.places_batches(), places_batches, "{mode}");
-            assert_eq!(mode.fixes_tiered_storage(), fixes_tiered_storage, "{mode}");
+            assert_eq!(mode.may_tier(), may_tier, "{mode}");
             assert_eq!(mode.is_link(), is_link, "{mode}");
         }
     }

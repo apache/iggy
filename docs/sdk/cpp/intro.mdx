@@ -131,3 +131,31 @@ The typed `IggyBlockingClient` also provides resource management, readers, consu
 `IggyException::OperationId()` identifies retained uncertain operations. `ResolveOperation` retries a mutation with its retained identity, without returning the original payload. `AbandonOperation` frees local state without undoing the result. A lost committing poll reports `fetch_progress_uncertain` and blocks partition progress until abandonment.
 
 The generated bridge passes `ErrorInfo` by reference to each `Client` call that sends a request, `connect` included. `start_poll_messages` takes none, because `PendingPoll::wait` reports the error of its poll. Use a separate value for each concurrent call. `GetMetadataChanges` follows the metadata log, and `send_binary_request_to_replica` targets a node for supported non-replicated commands.
+
+## Geo topics and their shadow topics
+
+A geo topic exists in each datacenter under the same stream and topic name. The messages written in another datacenter are in a read-only shadow topic of the same name, such as `payments` in the stream `__shadow_dc-b_orders`. `GeoGroupConsumer` reads the topic in this cluster and each of its shadow topics as one consumer:
+
+```cpp
+auto consumer = client.GeoGroupConsumer(
+    "billing", iggy::Identifier::String("orders"), iggy::Identifier::String("payments"),
+    iggy::GeoConsumerOptions().SetSources(iggy::GeoSources::Both));
+while (running) {
+    try {
+        const auto received = consumer.Next(std::chrono::seconds(1));
+        if (!received) {
+            continue;
+        }
+        std::cout << "from " << received->Origin().Name().value_or("this datacenter") << '\n';
+        consumer.Commit(received->Checkpoint());
+    } catch (const iggy::GeoReadException &error) {
+        // The consumer reads on after an error of one topic.
+        std::cerr << "read error: " << error.what() << '\n';
+    }
+}
+consumer.Close();
+```
+
+`SetSources` selects the topic in this cluster, its shadow topics, or both, which is the default. `SetDiscoveryInterval` sets how often the consumer looks for shadow topics that appeared or went away, five seconds by default. A `ConsumerOptions` as the last argument applies to the consumer of each topic.
+
+Each topic is an ordinary group of the same name, with its own offsets and its own partition assignment. The consumer always creates a missing group on a shadow topic, whatever the `ConsumerOptions` say about the one on the topic in this cluster. `Commit` stores the checkpoint in the topic that handed it over. Order holds within one origin and partition only, and shadow messages arrive seconds after local ones. Pass the `Origin()` of a `GeoReadException` to `Seek` to move a stopped partition. It is `nullptr` when the search for shadow topics fails. When it reads the topic in this cluster, `GeoGroupConsumer` refuses a topic that is not a geo topic and a shadow stream. It always refuses an HTTP client. See [Geo topics](https://github.com/apache/iggy/blob/master/core/server/docs/GEO_TOPICS.md#consumers) for how positions move between datacenters.

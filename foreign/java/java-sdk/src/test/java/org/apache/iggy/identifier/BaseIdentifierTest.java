@@ -23,6 +23,7 @@ import org.apache.iggy.exception.IggyInvalidArgumentException;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -127,5 +128,17 @@ abstract class BaseIdentifierTest<T extends Identifier> {
         var identifier = ofName(name);
 
         assertThat(identifier.getSize()).isEqualTo(expectedSize);
+    }
+
+    @ParameterizedTest
+    @ValueSource(longs = {-1L, 4294967296L, 4294967303L})
+    void ofIdThrowsIggyInvalidArgumentExceptionWhenOutOfU32Range(Long id) {
+        assertThatThrownBy(() -> ofId(id)).isInstanceOf(IggyInvalidArgumentException.class);
+    }
+
+    @ParameterizedTest
+    @ValueSource(longs = {0L, 1L, 2L, 99999L, 4294967295L})
+    void ofIdAcceptsTheU32Bounds(long id) {
+        assertThat(ofId(id).getId()).isEqualTo(id);
     }
 }

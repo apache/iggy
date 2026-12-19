@@ -33,6 +33,7 @@ const (
 	GetMeCode                Code = 20
 	GetClientCode            Code = 21
 	GetClientsCode           Code = 22
+	GetIpcKeyCode            Code = 23
 	GetUserCode              Code = 31
 	GetUsersCode             Code = 32
 	CreateUserCode           Code = 33
@@ -82,6 +83,8 @@ const (
 	GetClusterMembersCode      Code = 700
 	GetClusterOperationCode    Code = 701
 	ManageClusterCode          Code = 702
+	AttestMigrationCode        Code = 703
+	ImportPartitionCode        Code = 704
 )
 
 //    internal const int GET_PERSONAL_ACCESS_TOKENS_CODE = 41;

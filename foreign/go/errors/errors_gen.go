@@ -3256,6 +3256,39 @@ func (e ClusterVoterCertificateUnpinned) Is(target error) bool {
 	return ok
 }
 
+type ClusterMetadataQuorumUnavailable struct{}
+
+func (e ClusterMetadataQuorumUnavailable) Error() string {
+	return "metadata voter change needs a live quorum and primary among its target voters"
+}
+func (e ClusterMetadataQuorumUnavailable) Code() Code { return 15047 }
+func (e ClusterMetadataQuorumUnavailable) Is(target error) bool {
+	_, ok := target.(ClusterMetadataQuorumUnavailable)
+	return ok
+}
+
+type ClusterCutCommitted struct{}
+
+func (e ClusterCutCommitted) Error() string {
+	return "cluster operation already committed its cut and continues to its target"
+}
+func (e ClusterCutCommitted) Code() Code { return 15048 }
+func (e ClusterCutCommitted) Is(target error) bool {
+	_, ok := target.(ClusterCutCommitted)
+	return ok
+}
+
+type ClusterMetadataVoterRemoved struct{}
+
+func (e ClusterMetadataVoterRemoved) Error() string {
+	return "cluster node disk was removed from the metadata group and stays fenced"
+}
+func (e ClusterMetadataVoterRemoved) Code() Code { return 15049 }
+func (e ClusterMetadataVoterRemoved) Is(target error) bool {
+	_, ok := target.(ClusterMetadataVoterRemoved)
+	return ok
+}
+
 type ClusterStoreClaimHeld struct{}
 
 func (e ClusterStoreClaimHeld) Error() string {
@@ -3275,6 +3308,136 @@ func (e ClusterStoreObjectsHeld) Error() string {
 func (e ClusterStoreObjectsHeld) Code() Code { return 15052 }
 func (e ClusterStoreObjectsHeld) Is(target error) bool {
 	_, ok := target.(ClusterStoreObjectsHeld)
+	return ok
+}
+
+type ClusterActivationRequiresAuth struct{}
+
+func (e ClusterActivationRequiresAuth) Error() string {
+	return "this operation requires authenticated replica links"
+}
+func (e ClusterActivationRequiresAuth) Code() Code { return 15053 }
+func (e ClusterActivationRequiresAuth) Is(target error) bool {
+	_, ok := target.(ClusterActivationRequiresAuth)
+	return ok
+}
+
+type ClusterActivationLevelMismatch struct{}
+
+func (e ClusterActivationLevelMismatch) Error() string {
+	return "this operation requires a different active cluster level"
+}
+func (e ClusterActivationLevelMismatch) Code() Code { return 15054 }
+func (e ClusterActivationLevelMismatch) Is(target error) bool {
+	_, ok := target.(ClusterActivationLevelMismatch)
+	return ok
+}
+
+type ClusterActivationCancellationClosed struct{}
+
+func (e ClusterActivationCancellationClosed) Error() string {
+	return "release activation cancellation closed when dispatch was authorized"
+}
+func (e ClusterActivationCancellationClosed) Code() Code { return 15055 }
+func (e ClusterActivationCancellationClosed) Is(target error) bool {
+	_, ok := target.(ClusterActivationCancellationClosed)
+	return ok
+}
+
+type ClusterStoreAuthorityUnknown struct{}
+
+func (e ClusterStoreAuthorityUnknown) Error() string {
+	return "no node claims the store root required for release activation"
+}
+func (e ClusterStoreAuthorityUnknown) Code() Code { return 15056 }
+func (e ClusterStoreAuthorityUnknown) Is(target error) bool {
+	_, ok := target.(ClusterStoreAuthorityUnknown)
+	return ok
+}
+
+type ClusterMigrated struct{}
+
+func (e ClusterMigrated) Error() string {
+	return "this cluster completed a migration. Connect to the destination cluster"
+}
+func (e ClusterMigrated) Code() Code { return 15057 }
+func (e ClusterMigrated) Is(target error) bool {
+	_, ok := target.(ClusterMigrated)
+	return ok
+}
+
+type ClusterImportClosed struct{}
+
+func (e ClusterImportClosed) Error() string { return "this cluster is closed for import" }
+func (e ClusterImportClosed) Code() Code    { return 15058 }
+func (e ClusterImportClosed) Is(target error) bool {
+	_, ok := target.(ClusterImportClosed)
+	return ok
+}
+
+type ClusterMigrationProducerState struct{}
+
+func (e ClusterMigrationProducerState) Error() string {
+	return "migration cannot preserve this cluster's idempotent producer state"
+}
+func (e ClusterMigrationProducerState) Code() Code { return 15059 }
+func (e ClusterMigrationProducerState) Is(target error) bool {
+	_, ok := target.(ClusterMigrationProducerState)
+	return ok
+}
+
+type ClusterAttestationMismatch struct{}
+
+func (e ClusterAttestationMismatch) Error() string {
+	return "migration attestation does not match the requested operation or challenge"
+}
+func (e ClusterAttestationMismatch) Code() Code { return 15060 }
+func (e ClusterAttestationMismatch) Is(target error) bool {
+	_, ok := target.(ClusterAttestationMismatch)
+	return ok
+}
+
+type ClusterMigrationUnsupportedProfile struct{}
+
+func (e ClusterMigrationUnsupportedProfile) Error() string {
+	return "export requires supported streams and persisted three-copy topics with at most 1000 partitions"
+}
+func (e ClusterMigrationUnsupportedProfile) Code() Code { return 15061 }
+func (e ClusterMigrationUnsupportedProfile) Is(target error) bool {
+	_, ok := target.(ClusterMigrationUnsupportedProfile)
+	return ok
+}
+
+type ClusterImportNotEmpty struct{}
+
+func (e ClusterImportNotEmpty) Error() string {
+	return "import requires an empty destination with no previous migration"
+}
+func (e ClusterImportNotEmpty) Code() Code { return 15062 }
+func (e ClusterImportNotEmpty) Is(target error) bool {
+	_, ok := target.(ClusterImportNotEmpty)
+	return ok
+}
+
+type ClusterMigrationReceiptMismatch struct{}
+
+func (e ClusterMigrationReceiptMismatch) Error() string {
+	return "migration receipt or manifest differs from the frozen inventory"
+}
+func (e ClusterMigrationReceiptMismatch) Code() Code { return 15063 }
+func (e ClusterMigrationReceiptMismatch) Is(target error) bool {
+	_, ok := target.(ClusterMigrationReceiptMismatch)
+	return ok
+}
+
+type ClusterImportSignatureInvalid struct{}
+
+func (e ClusterImportSignatureInvalid) Error() string {
+	return "import signature does not verify the prepared destination and grant evidence"
+}
+func (e ClusterImportSignatureInvalid) Code() Code { return 15064 }
+func (e ClusterImportSignatureInvalid) Is(target error) bool {
+	_, ok := target.(ClusterImportSignatureInvalid)
 	return ok
 }
 
@@ -3573,8 +3736,23 @@ var (
 	ErrClusterMoveTargetNotMetadataVoter          = ClusterMoveTargetNotMetadataVoter{}
 	ErrClusterNodeHoldsCopies                     = ClusterNodeHoldsCopies{}
 	ErrClusterVoterCertificateUnpinned            = ClusterVoterCertificateUnpinned{}
+	ErrClusterMetadataQuorumUnavailable           = ClusterMetadataQuorumUnavailable{}
+	ErrClusterCutCommitted                        = ClusterCutCommitted{}
+	ErrClusterMetadataVoterRemoved                = ClusterMetadataVoterRemoved{}
 	ErrClusterStoreClaimHeld                      = ClusterStoreClaimHeld{}
 	ErrClusterStoreObjectsHeld                    = ClusterStoreObjectsHeld{}
+	ErrClusterActivationRequiresAuth              = ClusterActivationRequiresAuth{}
+	ErrClusterActivationLevelMismatch             = ClusterActivationLevelMismatch{}
+	ErrClusterActivationCancellationClosed        = ClusterActivationCancellationClosed{}
+	ErrClusterStoreAuthorityUnknown               = ClusterStoreAuthorityUnknown{}
+	ErrClusterMigrated                            = ClusterMigrated{}
+	ErrClusterImportClosed                        = ClusterImportClosed{}
+	ErrClusterMigrationProducerState              = ClusterMigrationProducerState{}
+	ErrClusterAttestationMismatch                 = ClusterAttestationMismatch{}
+	ErrClusterMigrationUnsupportedProfile         = ClusterMigrationUnsupportedProfile{}
+	ErrClusterImportNotEmpty                      = ClusterImportNotEmpty{}
+	ErrClusterMigrationReceiptMismatch            = ClusterMigrationReceiptMismatch{}
+	ErrClusterImportSignatureInvalid              = ClusterImportSignatureInvalid{}
 )
 
 type Code uint32
@@ -3874,8 +4052,23 @@ const (
 	ClusterMoveTargetNotMetadataVoterCode          Code = 15044
 	ClusterNodeHoldsCopiesCode                     Code = 15045
 	ClusterVoterCertificateUnpinnedCode            Code = 15046
+	ClusterMetadataQuorumUnavailableCode           Code = 15047
+	ClusterCutCommittedCode                        Code = 15048
+	ClusterMetadataVoterRemovedCode                Code = 15049
 	ClusterStoreClaimHeldCode                      Code = 15051
 	ClusterStoreObjectsHeldCode                    Code = 15052
+	ClusterActivationRequiresAuthCode              Code = 15053
+	ClusterActivationLevelMismatchCode             Code = 15054
+	ClusterActivationCancellationClosedCode        Code = 15055
+	ClusterStoreAuthorityUnknownCode               Code = 15056
+	ClusterMigratedCode                            Code = 15057
+	ClusterImportClosedCode                        Code = 15058
+	ClusterMigrationProducerStateCode              Code = 15059
+	ClusterAttestationMismatchCode                 Code = 15060
+	ClusterMigrationUnsupportedProfileCode         Code = 15061
+	ClusterImportNotEmptyCode                      Code = 15062
+	ClusterMigrationReceiptMismatchCode            Code = 15063
+	ClusterImportSignatureInvalidCode              Code = 15064
 )
 
 func (c Code) String() string {
@@ -4468,10 +4661,40 @@ func (c Code) String() string {
 		return "ClusterNodeHoldsCopies"
 	case ClusterVoterCertificateUnpinnedCode:
 		return "ClusterVoterCertificateUnpinned"
+	case ClusterMetadataQuorumUnavailableCode:
+		return "ClusterMetadataQuorumUnavailable"
+	case ClusterCutCommittedCode:
+		return "ClusterCutCommitted"
+	case ClusterMetadataVoterRemovedCode:
+		return "ClusterMetadataVoterRemoved"
 	case ClusterStoreClaimHeldCode:
 		return "ClusterStoreClaimHeld"
 	case ClusterStoreObjectsHeldCode:
 		return "ClusterStoreObjectsHeld"
+	case ClusterActivationRequiresAuthCode:
+		return "ClusterActivationRequiresAuth"
+	case ClusterActivationLevelMismatchCode:
+		return "ClusterActivationLevelMismatch"
+	case ClusterActivationCancellationClosedCode:
+		return "ClusterActivationCancellationClosed"
+	case ClusterStoreAuthorityUnknownCode:
+		return "ClusterStoreAuthorityUnknown"
+	case ClusterMigratedCode:
+		return "ClusterMigrated"
+	case ClusterImportClosedCode:
+		return "ClusterImportClosed"
+	case ClusterMigrationProducerStateCode:
+		return "ClusterMigrationProducerState"
+	case ClusterAttestationMismatchCode:
+		return "ClusterAttestationMismatch"
+	case ClusterMigrationUnsupportedProfileCode:
+		return "ClusterMigrationUnsupportedProfile"
+	case ClusterImportNotEmptyCode:
+		return "ClusterImportNotEmpty"
+	case ClusterMigrationReceiptMismatchCode:
+		return "ClusterMigrationReceiptMismatch"
+	case ClusterImportSignatureInvalidCode:
+		return "ClusterImportSignatureInvalid"
 	default:
 		return "Unknown error code"
 	}
@@ -5067,10 +5290,40 @@ func FromCode(code Code) IggyError {
 		return ErrClusterNodeHoldsCopies
 	case ClusterVoterCertificateUnpinnedCode:
 		return ErrClusterVoterCertificateUnpinned
+	case ClusterMetadataQuorumUnavailableCode:
+		return ErrClusterMetadataQuorumUnavailable
+	case ClusterCutCommittedCode:
+		return ErrClusterCutCommitted
+	case ClusterMetadataVoterRemovedCode:
+		return ErrClusterMetadataVoterRemoved
 	case ClusterStoreClaimHeldCode:
 		return ErrClusterStoreClaimHeld
 	case ClusterStoreObjectsHeldCode:
 		return ErrClusterStoreObjectsHeld
+	case ClusterActivationRequiresAuthCode:
+		return ErrClusterActivationRequiresAuth
+	case ClusterActivationLevelMismatchCode:
+		return ErrClusterActivationLevelMismatch
+	case ClusterActivationCancellationClosedCode:
+		return ErrClusterActivationCancellationClosed
+	case ClusterStoreAuthorityUnknownCode:
+		return ErrClusterStoreAuthorityUnknown
+	case ClusterMigratedCode:
+		return ErrClusterMigrated
+	case ClusterImportClosedCode:
+		return ErrClusterImportClosed
+	case ClusterMigrationProducerStateCode:
+		return ErrClusterMigrationProducerState
+	case ClusterAttestationMismatchCode:
+		return ErrClusterAttestationMismatch
+	case ClusterMigrationUnsupportedProfileCode:
+		return ErrClusterMigrationUnsupportedProfile
+	case ClusterImportNotEmptyCode:
+		return ErrClusterImportNotEmpty
+	case ClusterMigrationReceiptMismatchCode:
+		return ErrClusterMigrationReceiptMismatch
+	case ClusterImportSignatureInvalidCode:
+		return ErrClusterImportSignatureInvalid
 	default:
 		return ErrError
 	}

@@ -32,9 +32,6 @@
 //! access log keeps every call with the cluster that made it, and the change
 //! log keeps the key of every put and delete that committed.
 
-// The clusters of a run share one thread, as the shards of a node do.
-#![allow(clippy::future_not_send)]
-
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::future::poll_fn;
@@ -82,8 +79,8 @@ pub struct BucketFaults {
 /// One call that reached a bucket, in the order the calls arrived.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Access {
-    pub cluster: ClusterId,
-    pub call: StoreCall,
+    pub(crate) cluster: ClusterId,
+    pub(crate) call: StoreCall,
 }
 
 /// A bucket that the clusters of a run share. A clone is another handle to
@@ -161,11 +158,6 @@ impl SimBucket {
         }
     }
 
-    #[must_use]
-    pub fn owner(&self) -> ClusterId {
-        self.shared.owner
-    }
-
     /// The faults that calls draw from now on.
     pub fn set_faults(&self, faults: BucketFaults) {
         self.shared.faults.set(faults);
@@ -228,6 +220,7 @@ impl SimBucket {
     }
 
     /// Every key, in byte order.
+    #[cfg(test)]
     #[must_use]
     pub fn keys(&self) -> Vec<String> {
         self.shared.objects.borrow().keys()
@@ -253,6 +246,7 @@ impl SimBucket {
     }
 
     /// Every call so far, in the order the calls arrived.
+    #[cfg(test)]
     #[must_use]
     pub fn accesses(&self) -> Vec<Access> {
         self.shared.accesses.borrow().clone()
@@ -314,11 +308,6 @@ impl Shared {
 }
 
 impl BucketHandle {
-    #[must_use]
-    pub const fn cluster(&self) -> ClusterId {
-        self.cluster
-    }
-
     /// Log `call`, draw its faults, and wait out its latency and any stall.
     /// The error is the one the call fails with before it reaches the
     /// objects.
@@ -570,6 +559,61 @@ mod tests {
 
         assert!(matches!(*put.borrow(), Some(Ok(_))));
         assert_eq!(bucket.keys(), ["a/b"]);
+    }
+
+    #[test]
+    fn given_a_lost_publication_reply_when_retiring_should_fence_the_delayed_retry() {
+        let mut executor = DetExecutor::new(0x5EED_0964);
+        let bucket = SimBucket::new(OWNER, 0x5EED_0964, BucketFaults::default());
+        let writer = bucket.handle(OWNER, executor.timer());
+        let key = "partition/manifest";
+        let initial = block_on(writer.put(key, body(b"capturing"), &PutOptions::default()))
+            .expect("an initial publication")
+            .etag
+            .expect("publication version");
+        let latency = Duration::from_secs(2);
+        bucket.set_faults(BucketFaults {
+            latency_min: latency,
+            latency_max: latency,
+            ..BucketFaults::default()
+        });
+        let replace = PutOptions {
+            mode: PutMode::IfMatch(initial),
+            ..PutOptions::default()
+        };
+        let delayed = spawned(&mut executor, async move {
+            writer.put(key, body(b"stale"), &replace).await
+        });
+        settle(&mut executor);
+        assert!(delayed.borrow().is_none());
+        bucket.set_faults(BucketFaults {
+            lost_answer_probability: 1.0,
+            ..BucketFaults::default()
+        });
+        let successor = owner_handle(&bucket);
+        let lost = block_on(successor.put(key, body(b"sealed"), &PutOptions::default()))
+            .expect_err("lost publication reply");
+        assert_eq!(lost.class(), ErrorClass::Transient);
+        assert_eq!(bucket.object(key), Some(Bytes::from_static(b"sealed")));
+        bucket.set_faults(BucketFaults::default());
+        let sealed = block_on(successor.head(key))
+            .expect("read the committed publication")
+            .etag;
+        let retire = PutOptions {
+            mode: PutMode::IfMatch(sealed),
+            ..PutOptions::default()
+        };
+        assert!(
+            block_on(successor.put(key, body(b"retired"), &retire))
+                .expect("commit retirement")
+                .etag
+                .is_some()
+        );
+        executor.advance_time(latency);
+        settle(&mut executor);
+        assert!(matches!(&*delayed.borrow(), Some(Err(_))));
+        assert_eq!(bucket.object(key), Some(Bytes::from_static(b"retired")));
+        assert_eq!(bucket.changes_since(0), [key, key, key]);
     }
 
     #[test]

@@ -16,10 +16,12 @@
 // under the License.
 
 use crate::{
-    AdmitClusterNode, CancelClusterAdmission, ClusterIdentity, ClusterMembers, ClusterMetadata,
-    ClusterMutation, ClusterOperation, ClusterOperationSelector, EvacuateClusterNode, IggyError,
-    MaintainClusterNode, MoveClusterPartition, PageQuery, PromoteMetadataVoters,
-    RedistributeClusterNodes, RemoveMetadataVoter, ReplaceClusterNode,
+    ActivateRelease, AdmitClusterNode, AttestMigration, BeginImport, BeginMigration,
+    CancelClusterOperation, ClusterIdentity, ClusterMembers, ClusterMetadata, ClusterMutation,
+    ClusterNodeId, ClusterOperation, ClusterOperationSelector, DecideMigration,
+    EvacuateClusterNode, IggyError, MaintainClusterNode, MigrationAttestation,
+    MoveClusterPartition, OpenImport, PageQuery, PrepareImport, PromoteMetadataVoters,
+    RedistributeClusterNodes, RemoveMetadataVoter, ReplaceClusterNode, SealMigration,
 };
 use async_trait::async_trait;
 
@@ -27,6 +29,10 @@ use async_trait::async_trait;
 ///
 /// Every mutation after [`Self::admit_cluster_node`] follows its retry rules
 /// and requires root or the global `manage_servers` permission.
+///
+/// Migration requests require client protocol 0.12.6 and a server that implements migration. Migration requires release level 2 and authenticated replica links.
+///
+/// Binary clients return [`IggyError::FeatureUnavailable`] locally when the negotiated protocol predates a requested migration or release activation. HTTP has no protocol negotiation, so an older server can return HTTP 404 for a missing route.
 #[async_trait]
 #[whichever::dispatchable]
 pub trait ClusterClient {
@@ -82,9 +88,22 @@ pub trait ClusterClient {
     ) -> Result<ClusterMutation, IggyError>;
     /// Cancel a pending admission and revoke its grant, or stop a placement
     /// operation from starting more moves. Moves already started run to completion.
+    #[expect(
+        deprecated,
+        reason = "forward to existing ClusterClient implementations"
+    )]
+    fn cancel_cluster_operation<'a>(
+        &'a self,
+        cancellation: &'a CancelClusterOperation,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<ClusterMutation, IggyError>> + Send + 'a>>
+    {
+        self.cancel_cluster_admission(cancellation)
+    }
+    /// Required cancellation method. The default [`Self::cancel_cluster_operation`] delegates here.
+    #[deprecated(note = "use cancel_cluster_operation")]
     async fn cancel_cluster_admission(
         &self,
-        cancellation: &CancelClusterAdmission,
+        cancellation: &CancelClusterOperation,
     ) -> Result<ClusterMutation, IggyError>;
     /// Start moving one partition to another ordered set of as many nodes.
     /// The mutation names the primary node of the target. A partition takes
@@ -123,10 +142,41 @@ pub trait ClusterClient {
         &self,
         request: &PromoteMetadataVoters,
     ) -> Result<ClusterMutation, IggyError>;
+    /// Start release activation. Reuse the same request and revision on uncertain retries.
+    /// Binary clients require protocol 0.12.5 or later.
+    async fn activate_release(
+        &self,
+        request: &ActivateRelease,
+    ) -> Result<ClusterMutation, IggyError>;
     /// Take one node out of the voters of the metadata group. The node stays
     /// a member of the cluster.
     async fn remove_metadata_voter(
         &self,
         request: &RemoveMetadataVoter,
     ) -> Result<ClusterMutation, IggyError>;
+    /// Start exporting this cluster to another one. A server with migration support freezes the catalog and refuses idempotent producer batches until the export ends.
+    async fn begin_migration(&self, request: &BeginMigration)
+    -> Result<ClusterMutation, IggyError>;
+    /// Seal every partition of an export. Application writes stop on every node.
+    async fn seal_migration(&self, request: &SealMigration) -> Result<ClusterMutation, IggyError>;
+    /// Grant a sealed export to its target, or abort it and unseal every partition.
+    async fn decide_migration(
+        &self,
+        request: &DecideMigration,
+    ) -> Result<ClusterMutation, IggyError>;
+    /// Close an empty cluster to every user but root, ready to import.
+    async fn begin_import(&self, request: &BeginImport) -> Result<ClusterMutation, IggyError>;
+    /// Record that an import holds the whole manifest of its source.
+    async fn prepare_import(&self, request: &PrepareImport) -> Result<ClusterMutation, IggyError>;
+    /// Open a prepared import to every user.
+    async fn open_import(&self, request: &OpenImport) -> Result<ClusterMutation, IggyError>;
+    /// Ask the node `node_id` for its keyed attestation of an export decision.
+    /// Each voter answers for itself and the request is never forwarded. Over
+    /// HTTP the connected node answers, and a reply from another node returns
+    /// [`IggyError::InvalidIdentifier`].
+    async fn attest_migration(
+        &self,
+        node_id: ClusterNodeId,
+        request: &AttestMigration,
+    ) -> Result<MigrationAttestation, IggyError>;
 }

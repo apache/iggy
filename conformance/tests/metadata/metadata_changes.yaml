@@ -84,6 +84,33 @@ tests:
           status: ok
           records:
             - {kind: topic_created, stream_id: {$$ref: stream_id}, name: events}
+      # A topic record carries the creation op of its stream.
+      - object: client0
+        name: get_metadata_changes
+        arguments: {start: {after: {$$ref: cursor}}, groups: [streams, topics], limit: 100}
+        eventually: 10s
+        expect_result:
+          status: ok
+          records:
+            - kind: stream_created
+              stream_id: {$$ref: stream_id}
+              op: {$$capture: created_op}
+              stream_created_op: {$$ref: created_op}
+            - {kind: topic_created, stream_id: {$$ref: stream_id}, stream_created_op: {$$ref: created_op}}
+      # The purge before the next test would delete this stream in two phases, and the record of
+      # that delete could land after the cursor of the next test. This delete waits for the record.
+      - object: admin
+        name: delete_stream
+        arguments: {stream_id: {$$ref: stream_id}}
+      - object: client0
+        name: get_metadata_changes
+        arguments: {start: {after: {$$ref: cursor}}, groups: [streams], limit: 100}
+        eventually: 10s
+        expect_result:
+          status: ok
+          records:
+            - {kind: stream_created, stream_id: {$$ref: stream_id}}
+            - {kind: stream_deleted, stream_id: {$$ref: stream_id}}
 
   - description: Record a two-phase delete at its completion.
     create_entities:
@@ -110,11 +137,17 @@ tests:
         expect_result:
           status: ok
           records:
-            - {kind: stream_created, stream_id: {$$ref: stream_id}}
+            - kind: stream_created
+              stream_id: {$$ref: stream_id}
+              op: {$$capture: created_op}
+              stream_created_op: {$$ref: created_op}
             - kind: stream_deleted
               stream_id: {$$ref: stream_id}
+              stream_created_op: {$$ref: created_op}
               op: {$$capture: deleted_op}
-              requested_op: {$$lte: {$$ref: deleted_op}}
+              # Only an integer below deleted_op matches. The matcher has no strict bound and no conjunction,
+              # so the expectation rejects a value that is not an integer or is at or above deleted_op.
+              requested_op: {$$not: {$$any: [{$$not: {$$type: integer}}, {$$gte: {$$ref: deleted_op}}]}}
 
   - description: Keyed stream changes carry fingerprints and no key.
     create_entities:

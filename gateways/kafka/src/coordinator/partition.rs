@@ -158,7 +158,7 @@ impl Drop for Flight {
             if let Entry::Occupied(mut count) = counts.entry(key) {
                 *count.get_mut() -= 1;
                 if *count.get() == 0 {
-                    count.remove();
+                    let _: usize = count.remove();
                 }
             }
         }
@@ -232,7 +232,7 @@ pub async fn claim(
             }
             for logged in records {
                 next = logged.offset + 1;
-                apply_logged(&mut state, partition, &logged)?;
+                let _: Option<Applied> = apply_logged(&mut state, partition, &logged)?;
             }
         }
     }
@@ -329,8 +329,14 @@ impl PartitionLog {
             read: Notify::new(),
             stop: parent.child_token(),
         });
-        tokio::spawn(Arc::clone(&log).read_on(Arc::clone(&link), claimed.next, stopped.clone()));
-        tokio::spawn(Arc::clone(&log).write_on(link, queue, stopped));
+        drop(tokio::spawn(Arc::clone(&log).read_on(
+            Arc::clone(&link),
+            claimed.next,
+            stopped.clone(),
+        )));
+        drop(tokio::spawn(
+            Arc::clone(&log).write_on(link, queue, stopped),
+        ));
         info!(
             partition,
             claim = claimed.claim,
@@ -349,7 +355,8 @@ impl PartitionLog {
         self.stop.cancel();
         let pending: Vec<Waiter> = self.pending().drain().map(|(_, waiter)| waiter).collect();
         for waiter in pending {
-            let _ = waiter.done.send(Err(ERROR_NOT_COORDINATOR));
+            // An appender stops waiting at its deadline, and then no one reads the answer.
+            let _: Option<()> = waiter.done.send(Err(ERROR_NOT_COORDINATOR)).ok();
         }
         self.read.notify_waiters();
     }
@@ -476,12 +483,32 @@ impl PartitionLog {
             };
             let payload = match record.encode() {
                 Ok(payload) if payload.len() <= max_record => payload,
+                Ok(payload) if matches!(record.body, Body::Group { .. }) => {
+                    // The leader of the next generation sends assignments of the same size, so
+                    // the group rebalances until a variable changes.
+                    warn!(
+                        partition = self.partition,
+                        bytes = payload.len(),
+                        max_record_bytes = max_record,
+                        payload_limit = MAX_PAYLOAD_SIZE,
+                        group = record.body.group_id().unwrap_or_default(),
+                        "a consumer group does not fit one coordinator log record; refusing its \
+                         generation. The record holds the subscription and assignment of every \
+                         member: lower IGGY_KAFKA_MAX_GROUP_ROSTER_BYTES or \
+                         IGGY_KAFKA_MAX_FRAME_SIZE, which bound them, or raise \
+                         IGGY_KAFKA_IGGY_MAX_MESSAGE_SIZE with Iggy's message size, up to Iggy's \
+                         payload limit"
+                    );
+                    return Err(ERROR_UNKNOWN_SERVER_ERROR);
+                }
                 Ok(payload) => {
                     warn!(
                         partition = self.partition,
                         bytes = payload.len(),
+                        max_record_bytes = max_record,
                         group = record.body.group_id().unwrap_or_default(),
-                        "a coordinator log record is over Iggy's message size; refusing it"
+                        "a coordinator log record is over Iggy's message size; refusing it. \
+                         IGGY_KAFKA_IGGY_MAX_MESSAGE_SIZE sets the message size"
                     );
                     return Err(ERROR_UNKNOWN_SERVER_ERROR);
                 }
@@ -571,11 +598,14 @@ impl PartitionLog {
         // Also after a cancel of the parent token, as in `write_on`.
         self.stop();
         if let Some(stop) = stop {
-            let _ = stopped.send(Stopped {
-                partition: self.partition,
-                claim: self.claim,
-                stop,
-            });
+            // Fails only once the lease loop ended, which it does when `leasing` is cancelled.
+            let _: Option<()> = stopped
+                .send(Stopped {
+                    partition: self.partition,
+                    claim: self.claim,
+                    stop,
+                })
+                .ok();
         }
     }
 
@@ -597,6 +627,7 @@ impl PartitionLog {
             if state.checkpoint != NO_CHECKPOINT {
                 self.checkpoint.store(state.checkpoint, Ordering::Release);
             }
+            // An appender stops waiting at its deadline, so a send below can find no receiver.
             let waiter = self.pending().remove(&logged.id);
             match applied {
                 Some(Applied::Claimed { claim, node_id }) if claim > self.claim => {
@@ -605,7 +636,7 @@ impl PartitionLog {
                         claim, node_id, "another gateway claimed the coordinator log partition"
                     );
                     if let Some(waiter) = waiter {
-                        let _ = waiter.done.send(Err(ERROR_NOT_COORDINATOR));
+                        let _: Option<()> = waiter.done.send(Err(ERROR_NOT_COORDINATOR)).ok();
                     }
                     stop = Some(Stop::Claimed { node_id });
                     break;
@@ -614,7 +645,7 @@ impl PartitionLog {
                 // this gateway is never answered as written when it does not count.
                 Some(Applied::Void) if waiter.is_some() => {
                     if let Some(waiter) = waiter {
-                        let _ = waiter.done.send(Err(ERROR_NOT_COORDINATOR));
+                        let _: Option<()> = waiter.done.send(Err(ERROR_NOT_COORDINATOR)).ok();
                     }
                     let node_id = state.owner.map_or(0, |(_, node_id)| node_id);
                     stop = Some(Stop::Claimed { node_id });
@@ -622,7 +653,7 @@ impl PartitionLog {
                 }
                 _ => {
                     if let Some(waiter) = waiter {
-                        let _ = waiter.done.send(Ok(logged.offset));
+                        let _: Option<()> = waiter.done.send(Ok(logged.offset)).ok();
                     }
                 }
             }
@@ -690,17 +721,21 @@ impl PartitionLog {
             .into_iter()
             .chain(std::iter::from_fn(|| queue.try_recv().ok()));
         for append in unsent {
-            let _ = append.done.send(Err(ERROR_NOT_COORDINATOR));
+            // An appender stops waiting at its deadline, and then no one reads the answer.
+            let _: Option<()> = append.done.send(Err(ERROR_NOT_COORDINATOR)).ok();
         }
         // Also after a cancel of the parent token, which stops the partition without a call to
         // `stop`: the appends that wait for the reader get an answer.
         self.stop();
         if let Some(stop) = stop {
-            let _ = stopped.send(Stopped {
-                partition: self.partition,
-                claim: self.claim,
-                stop,
-            });
+            // Fails only once the lease loop ended, which it does when `leasing` is cancelled.
+            let _: Option<()> = stopped
+                .send(Stopped {
+                    partition: self.partition,
+                    claim: self.claim,
+                    stop,
+                })
+                .ok();
         }
     }
 
@@ -772,7 +807,8 @@ impl PartitionLog {
         }
         drop(pending);
         for (_, waiter) in waiters {
-            let _ = waiter.done.send(Err(ERROR_NOT_COORDINATOR));
+            // An appender stops waiting at its deadline, and then no one reads the answer.
+            let _: Option<()> = waiter.done.send(Err(ERROR_NOT_COORDINATOR)).ok();
         }
         false
     }
@@ -801,7 +837,7 @@ impl PartitionLog {
         loop {
             let read = self.read.notified();
             tokio::pin!(read);
-            read.as_mut().enable();
+            let _: bool = read.as_mut().enable();
             if !self.is_serving() {
                 return Err(WriteError::Lost);
             }
@@ -856,7 +892,8 @@ impl PartitionLog {
             self.await_read(&sent).await?;
         }
         let end = Body::CheckpointEnd { begin };
-        self.append_now(link, vec![self.record(end, checkpoint)?])
+        let _: u64 = self
+            .append_now(link, vec![self.record(end, checkpoint)?])
             .await?;
         debug!(
             partition = self.partition,
@@ -1021,6 +1058,10 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code discards the results that it does not assert on"
+)]
 mod tests {
     use super::*;
 

@@ -15,6 +15,13 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code discards the results that it does not assert on and reuses names for each \
+              step"
+)]
+
 use super::*;
 use crate::dispatch::test_support::{
     FIRST_BOOT, SpyBus, create_one_partition, create_reader_request, prepare_message, test_shard,
@@ -360,6 +367,7 @@ fn committed_tree(partitions: u32) -> StreamsInner {
                     members: Vec::new(),
                 })
                 .collect(),
+            initial_segments_count: 1,
         },
     );
     commit(
@@ -699,6 +707,27 @@ fn given_a_page_block_partitions_cannot_serve_when_paging_should_refuse_it() {
     );
 }
 
+#[test]
+fn given_a_partition_newer_than_the_applied_op_when_paging_should_refuse_the_page() {
+    let mut streams = topic_with_partitions(2);
+    let stream = streams.items.make_mut(0, 0).unwrap();
+    stream.topics[0].partitions[1].created_op = 9;
+    let request = || GetPartitionsRequest {
+        stream_id: WireIdentifier::numeric(0),
+        topic_id: WireIdentifier::numeric(0),
+        page: WirePageQuery::default(),
+    };
+
+    assert_eq!(
+        partitions_page(&streams, request(), 8, 1).map(|page| page.items.len()),
+        Err(IggyError::TransientNotAccepted)
+    );
+    assert_eq!(
+        partitions_page(&streams, request(), 9, 1).map(|page| page.items.len()),
+        Ok(2)
+    );
+}
+
 /// Applies one fixture request at `micros`, as a commit does.
 fn apply_at<R: StateHandler>(request: &R, state: &mut R::State, micros: u64) {
     let reply = request.apply(state, IggyTimestamp::from(micros));
@@ -724,6 +753,7 @@ fn create_topic(name: &str) -> CreateTopicWithAssignmentsRequest {
         },
         derived_options: WireOptions::empty(),
         partitions: Vec::new(),
+        initial_segments_count: 1,
     }
 }
 

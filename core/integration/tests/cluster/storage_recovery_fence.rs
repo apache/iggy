@@ -506,7 +506,7 @@ async fn given_a_lost_voter_when_a_restarted_voter_retires_it_should_commit_and_
 
 /// Create a one-partition topic while only the nodes in `builders` can create
 /// partition directories, so no other node initializes the partition.
-async fn create_partition_on(harness: &mut TestHarness, builders: &[usize]) -> Vec<PathBuf> {
+async fn create_partition_on(harness: &TestHarness, builders: &[usize]) -> Vec<PathBuf> {
     let streams_dirs: Vec<PathBuf> = (0..harness.cluster_size())
         .filter(|node| !builders.contains(node))
         .map(|node| harness.node(node).data_path().join("streams"))
@@ -578,7 +578,7 @@ async fn restart_voters(harness: &mut TestHarness, streams_dirs: &[PathBuf], wip
         .expect("restart every voter");
 }
 
-async fn assert_takes_writes(harness: &mut TestHarness) {
+async fn assert_takes_writes(harness: &TestHarness) {
     let client = harness.tcp_root_client().await.expect("root client");
     let stream_name = Identifier::named(STREAM_NAME).expect("stream name");
     let topic_name = Identifier::named(TOPIC_NAME).expect("topic name");

@@ -938,6 +938,7 @@ fn deferred_reply_limit(max_bytes: u32) -> usize {
 fn typed_refusal(body: &str) -> Option<IggyError> {
     let id = error_id(body)?;
     [
+        IggyError::FeatureUnavailable,
         IggyError::RequestTooOld,
         IggyError::HistoryUnavailable,
         IggyError::LifecycleBusy,
@@ -949,6 +950,13 @@ fn typed_refusal(body: &str) -> Option<IggyError> {
         IggyError::ClusterRevisionChanged,
         IggyError::ClusterRequestMismatch,
         IggyError::ClusterOperationActive,
+        IggyError::ClusterMigrated,
+        IggyError::ClusterImportClosed,
+        IggyError::ClusterMigrationProducerState,
+        IggyError::ClusterMigrationUnsupportedProfile,
+        IggyError::ClusterImportNotEmpty,
+        IggyError::ClusterMigrationReceiptMismatch,
+        IggyError::ClusterImportSignatureInvalid,
         IggyError::ClusterOperationNotFound,
         IggyError::ClusterNodeConflict,
         IggyError::ClusterHistoryFull,
@@ -974,8 +982,15 @@ fn typed_refusal(body: &str) -> Option<IggyError> {
         IggyError::ClusterMoveTargetNotMetadataVoter,
         IggyError::ClusterNodeHoldsCopies,
         IggyError::ClusterVoterCertificateUnpinned,
+        IggyError::ClusterMetadataQuorumUnavailable,
+        IggyError::ClusterCutCommitted,
+        IggyError::ClusterMetadataVoterRemoved,
         IggyError::ClusterStoreClaimHeld,
         IggyError::ClusterStoreObjectsHeld,
+        IggyError::ClusterActivationRequiresAuth,
+        IggyError::ClusterActivationLevelMismatch,
+        IggyError::ClusterActivationCancellationClosed,
+        IggyError::ClusterStoreAuthorityUnknown,
     ]
     .into_iter()
     .find(|error| error.as_code() == id)
@@ -1211,6 +1226,7 @@ mod tests {
     #[test]
     fn typed_refusals_survive_http_decoding() {
         for error in [
+            IggyError::FeatureUnavailable,
             IggyError::RequestTooOld,
             IggyError::HistoryUnavailable,
             IggyError::LifecycleBusy,
@@ -1222,6 +1238,13 @@ mod tests {
             IggyError::ClusterRevisionChanged,
             IggyError::ClusterRequestMismatch,
             IggyError::ClusterOperationActive,
+            IggyError::ClusterMigrated,
+            IggyError::ClusterImportClosed,
+            IggyError::ClusterMigrationProducerState,
+            IggyError::ClusterMigrationUnsupportedProfile,
+            IggyError::ClusterImportNotEmpty,
+            IggyError::ClusterMigrationReceiptMismatch,
+            IggyError::ClusterImportSignatureInvalid,
             IggyError::ClusterOperationNotFound,
             IggyError::ClusterNodeConflict,
             IggyError::ClusterHistoryFull,
@@ -1247,8 +1270,15 @@ mod tests {
             IggyError::ClusterMoveTargetNotMetadataVoter,
             IggyError::ClusterNodeHoldsCopies,
             IggyError::ClusterVoterCertificateUnpinned,
+            IggyError::ClusterMetadataQuorumUnavailable,
+            IggyError::ClusterCutCommitted,
+            IggyError::ClusterMetadataVoterRemoved,
             IggyError::ClusterStoreClaimHeld,
             IggyError::ClusterStoreObjectsHeld,
+            IggyError::ClusterActivationRequiresAuth,
+            IggyError::ClusterActivationLevelMismatch,
+            IggyError::ClusterActivationCancellationClosed,
+            IggyError::ClusterStoreAuthorityUnknown,
         ] {
             let body = format!(r#"{{"id":{},"reason":"unavailable"}}"#, error.as_code());
             let status = if matches!(
@@ -1256,6 +1286,21 @@ mod tests {
                 IggyError::ClusterOperationNotFound | IggyError::ClusterNodeUnknown
             ) {
                 StatusCode::NOT_FOUND
+            } else if matches!(
+                error,
+                IggyError::ClusterActivationRequiresAuth
+                    | IggyError::ClusterActivationLevelMismatch
+                    | IggyError::ClusterActivationCancellationClosed
+                    | IggyError::ClusterStoreAuthorityUnknown
+                    | IggyError::ClusterMigrated
+                    | IggyError::ClusterImportClosed
+                    | IggyError::ClusterMigrationProducerState
+                    | IggyError::ClusterMigrationUnsupportedProfile
+                    | IggyError::ClusterImportNotEmpty
+                    | IggyError::ClusterMigrationReceiptMismatch
+                    | IggyError::ClusterImportSignatureInvalid
+            ) {
+                StatusCode::CONFLICT
             } else {
                 StatusCode::BAD_REQUEST
             };

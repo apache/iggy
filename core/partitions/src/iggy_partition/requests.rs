@@ -20,6 +20,7 @@ use super::{
     committed_reply_body, segment_holding,
 };
 use crate::journal::MessageLookup;
+use crate::migration_import::IMPORTED_OFFSET_GENERATION;
 use consensus::{
     Consensus, LocalRequestOrder, PartitionDiagEvent, Pipeline, PlaneKind, ReplicaLogContext,
     RequestLogEvent, Sequencer, SimEventKind, build_reply_from_request, emit_partition_diag,
@@ -76,12 +77,7 @@ where
                     .segment_indexes(segment_index)
                     .and_then(|cache| cache.offset_lower_bound(*offset));
                 let position = entry.map_or(0, |index| index.position);
-                let entry_offset = entry.map(|index| index.offset).or_else(|| {
-                    segments
-                        .get(segment_index)
-                        .map(|segment| segment.start_offset)
-                });
-                (segment_index, position, entry_offset)
+                (segment_index, position, entry.map(|index| index.offset))
             }
             MessageLookup::Timestamp { timestamp, .. } => {
                 // Resolve the starting SEGMENT from segment metadata, not from
@@ -505,7 +501,7 @@ where
             Some("send does not carry what the partition's segments hold")
         } else if self.peer_log.is_some() && sends {
             Some("send to a partition that follows another cluster's log")
-        } else if sends && linked != self.linked {
+        } else if sends && ((!linked && self.imports_open()) || !self.holds_batches_from(linked)) {
             Some("send does not come from where the partition's log does")
         } else {
             None
@@ -521,11 +517,18 @@ where
             .await;
             return ControlFlow::Break(());
         }
-        if let Some(refusal) = self.handover_refusal(message) {
+        let coordination_refusal = self
+            .handover_refusal(message)
+            .map(|refusal| (IggyError::TransientNotAccepted, refusal))
+            .or_else(|| {
+                self.migration_seal_refusal(message)
+                    .map(|refusal| (IggyError::ClusterOperationActive, refusal))
+            });
+        if let Some((error, refusal)) = coordination_refusal {
             Self::send_partition_deny_or_log(
                 consensus,
                 message.header(),
-                IggyError::TransientNotAccepted.as_code(),
+                error.as_code(),
                 refusal,
                 reply.take(),
             )
@@ -1296,6 +1299,22 @@ where
         ControlFlow::Continue(message)
     }
 
+    fn offset_request_range_error(
+        &self,
+        header: &RoutedRequestHeader,
+        kind: ConsumerKind,
+        offset: u64,
+    ) -> Option<IggyError> {
+        if header.owner_generation == IMPORTED_OFFSET_GENERATION
+            && is_auto_commit_client(header.client)
+            && self.takes_imports()
+            && self.mint_frontier() == 0
+        {
+            return None;
+        }
+        self.store_offset_range_error(kind, offset)
+    }
+
     /// Deny a delete of a missing consumer offset and a store of an offset out
     /// of range.
     async fn refuse_invalid_offset_change(
@@ -1348,7 +1367,8 @@ where
         if matches!(message.header().operation, Operation::StoreConsumerOffset)
             && !offset_blocked
             && let Some((kind, _, Some(requested_offset), _)) = consumer_offset
-            && let Some(error) = self.store_offset_range_error(kind, requested_offset)
+            && let Some(error) =
+                self.offset_request_range_error(message.header(), kind, requested_offset)
         {
             emit_partition_diag(
                 tracing::Level::WARN,
@@ -1479,11 +1499,13 @@ where
             if !linked && !self.admit_producer_batch(&message, reply).await {
                 return ControlFlow::Break(());
             }
+            self.admit_request_floor(&message, reply).await?;
             if let Some((kind, consumer_id, Some(_), _)) = consumer_offset
                 && !self
                     .admit_consumer_offset_key(message.header(), kind, consumer_id, reply)
                     .await
             {
+                self.log.journal().inner.release_drained_floor();
                 return ControlFlow::Break(());
             }
 
@@ -1541,7 +1563,7 @@ where
             // Taken before the preflight so a refusal answers the parked waiter
             // instead of waking it with `Canceled`.
             let mut reply_sender = request.take_reply_sender();
-            match self
+            if let ControlFlow::Break(refusal) = self
                 .screen_queued_request(
                     &request,
                     &header,
@@ -1551,9 +1573,11 @@ where
                 )
                 .await
             {
-                ControlFlow::Break(QueueRefusal::Stop) => break,
-                ControlFlow::Break(QueueRefusal::Next) => continue,
-                ControlFlow::Continue(()) => {}
+                self.log.journal().inner.release_drained_floor();
+                match refusal {
+                    QueueRefusal::Stop => break,
+                    QueueRefusal::Next => continue,
+                }
             }
             consecutive_denials = 0;
             if queued_install.is_some() {
@@ -1702,6 +1726,17 @@ where
                 .await,
             );
         }
+        // A rejected or duplicate send must not raise the high-water mark
+        // while older entries still occupy the journal.
+        if header.operation == Operation::SendMessages
+            && self
+                .admit_request_floor(&request.message, reply_sender)
+                .await
+                .is_break()
+        {
+            self.release_send_space();
+            return ControlFlow::Break(Self::record_promotion_denial(consecutive_denials));
+        }
         ControlFlow::Continue(())
     }
 
@@ -1735,12 +1770,14 @@ where
         }
         if self.persistence.as_ref().is_some_and(|persistence| {
             !persistence.has_capacity(Self::prepared_request_size(&request.message))
-        }) {
+        }) || (header.operation != Operation::SendMessages
+            && !self.reserve_request_floor(&request.message))
+        {
             return ControlFlow::Break(
                 self.deny_queued_request(
                     header,
                     IggyError::TransientNotAccepted.as_code(),
-                    "queued request exceeds partition WAL capacity",
+                    "queued request exceeds partition journal capacity",
                     reply_sender.take(),
                     consecutive_denials,
                 )
@@ -1800,7 +1837,7 @@ where
         let validation = offset.map_or_else(
             || self.ensure_consumer_offset_exists(kind, consumer_id),
             |offset| {
-                self.store_offset_range_error(kind, offset)
+                self.offset_request_range_error(header, kind, offset)
                     .map_or(Ok(()), Err)
             },
         );
@@ -1925,6 +1962,32 @@ where
         if self.queued_requests_ready() {
             self.drain_request_queue_into_prepares(1).await;
         }
+    }
+
+    pub(super) fn reserve_request_floor(&self, message: &Message<RoutedRequestHeader>) -> bool {
+        self.log
+            .journal()
+            .inner
+            .reserve_request_floor(message, Self::prepared_request_size(message))
+    }
+
+    async fn admit_request_floor(
+        &self,
+        message: &Message<RoutedRequestHeader>,
+        reply: &mut Option<consensus::Sender<Message<ReplyHeader>>>,
+    ) -> ControlFlow<()> {
+        if self.reserve_request_floor(message) {
+            return ControlFlow::Continue(());
+        }
+        Self::send_partition_deny_or_log(
+            self.consensus(),
+            message.header(),
+            IggyError::TransientNotAccepted.as_code(),
+            "partition repair floor backpressure reply failed",
+            reply.take(),
+        )
+        .await;
+        ControlFlow::Break(())
     }
 
     /// Bytes of the prepare that `project` builds. An offset prepare is sized

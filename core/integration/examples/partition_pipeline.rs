@@ -15,6 +15,24 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Load test of a two-topic pipeline on a local cluster. Producers write an
+//! input topic at a fixed rate, one worker per partition moves each message
+//! to an output topic, and `FANOUT` readers each read every output
+//! partition. It prints latency histograms and rates as JSON lines.
+//! Environment variables such as `NODES`, `PARTITIONS` and `INPUT_RATE` set
+//! the workload.
+
+#![expect(
+    clippy::expect_used,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    clippy::panic,
+    clippy::shadow_unrelated,
+    clippy::unwrap_used,
+    unused_results,
+    reason = "the example stops at the first broken assumption, discards the results that it does not check and reuses names for each step"
+)]
+
 use std::collections::{BTreeMap, HashMap};
 use std::env;
 use std::time::Duration;
@@ -258,6 +276,10 @@ async fn producer(
     let mut samples = Samples::default();
     for seq in 0..work.count(partition) {
         let ordinal = work.ordinal(partition, seq);
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "the schedule is a pacing estimate, and each cast rounds by less than one part in 2^52"
+        )]
         let scheduled = Duration::from_secs_f64(ordinal as f64 / work.rate as f64);
         sleep_until(clock + scheduled).await;
         let origin = micros(clock);
@@ -265,7 +287,7 @@ async fn producer(
         send(&client, INPUT, partition, &mut batch).await;
         let ack = micros(clock);
         samples.input_acknowledgements += u64::from(work.measured(ack));
-        let due = scheduled.as_micros() as u64;
+        let due = u64::try_from(scheduled.as_micros()).unwrap();
         if work.measured(due) {
             samples.record("producer_schedule_delay", origin.saturating_sub(due));
         }
@@ -431,7 +453,7 @@ async fn consumer(
         }
     }
     for (partition, seen) in offsets.into_iter().enumerate() {
-        assert_eq!(seen, work.count(partition as u32));
+        assert_eq!(seen, work.count(u32::try_from(partition).unwrap()));
     }
     reader.close().await.unwrap();
     samples
@@ -445,83 +467,14 @@ async fn main() {
         .try_init();
     let work = Workload::from_env();
     let nodes = number("NODES", 3);
-    let shards = number("SHARDS", 4);
-    let server = TestServerConfig::builder()
-        .extra_envs(HashMap::from([(
-            "IGGY_SHARDING_CPU_ALLOCATION".into(),
-            shards.to_string(),
-        )]))
-        .maybe_executable_path(env::var("SERVER_BINARY").ok())
-        .build();
-    let mut harness = TestHarness::builder()
-        .cluster_nodes(nodes)
-        .server(server)
-        .build()
-        .unwrap();
-    harness.start().await.unwrap();
+    let mut harness = start_cluster(nodes).await;
     let admin = harness.root_client().await.unwrap();
-    let stream = admin
-        .create_stream("pipeline", &StreamCreateOptions::default())
-        .await
-        .unwrap();
-    assert_eq!(stream.id, STREAM);
-    let mut primaries = BTreeMap::new();
-    for (name, id) in [("input", INPUT), ("output", OUTPUT)] {
-        let topic = admin
-            .create_topic(
-                &Identifier::numeric(STREAM).unwrap(),
-                name,
-                &TopicCreateOptions {
-                    partitions_count: Some(work.partitions),
-                    ..TopicCreateOptions::default()
-                },
-            )
-            .await
-            .unwrap();
-        assert_eq!(topic.id, id);
-        for partition in 0..work.partitions {
-            let primary = partition_primary(
-                &admin,
-                &Identifier::numeric(STREAM).unwrap(),
-                &Identifier::numeric(id).unwrap(),
-                partition,
-            )
-            .await
-            .unwrap();
-            primaries.insert((id, partition), primary);
-            println!(
-                "{}",
-                json!({"topic":name,"partition":partition,"primary":primary})
-            );
-        }
-    }
+    let primaries = create_topics(&admin, work).await;
     for node in 0..nodes {
         eprintln!("node {node} pid {:?}", harness.node(node).pid());
     }
     let (begin, signal) = watch::channel(None);
-    let mut actors = JoinSet::new();
-    for partition in 0..work.partitions {
-        let client = harness.root_client().await.unwrap();
-        let go = signal.clone();
-        actors.spawn(async move { vec![(partition, producer(client, partition, work, go).await)] });
-        let client = harness.root_client().await.unwrap();
-        let reader = read_from(&client, INPUT, [partition], format!("worker-{partition}")).await;
-        let go = signal.clone();
-        actors.spawn(async move {
-            vec![(partition, worker(client, reader, partition, work, go).await)]
-        });
-    }
-    for copy in 0..work.fanout {
-        let client = harness.root_client().await.unwrap();
-        let reader = read_from(
-            &client,
-            OUTPUT,
-            0..work.partitions,
-            format!("fanout-{copy}"),
-        )
-        .await;
-        actors.spawn(consumer(reader, work, signal.clone()));
-    }
+    let mut actors = spawn_actors(&harness, work, &signal).await;
     let clock = Instant::now();
     begin.send_replace(Some(clock));
     let mut partitions = BTreeMap::<u32, Samples>::new();
@@ -546,14 +499,119 @@ async fn main() {
             json!({"partition":partition, "stages": samples.summary()})
         );
     }
+    verify_topics(&admin, &harness, work, &primaries).await;
+    print_summary(work, &aggregate, completed);
+    harness.stop().await.unwrap();
+}
+
+/// A started cluster of `nodes` nodes with `SHARDS` shards each.
+async fn start_cluster(nodes: usize) -> TestHarness {
+    let shards = number("SHARDS", 4);
+    let server = TestServerConfig::builder()
+        .extra_envs(HashMap::from([(
+            "IGGY_SHARDING_CPU_ALLOCATION".into(),
+            shards.to_string(),
+        )]))
+        .maybe_executable_path(env::var("SERVER_BINARY").ok())
+        .build();
+    let mut harness = TestHarness::builder()
+        .cluster_nodes(nodes)
+        .server(server)
+        .build()
+        .unwrap();
+    harness.start().await.unwrap();
+    harness
+}
+
+/// Creates the stream and both topics, and returns the primary of each
+/// `(topic, partition)`.
+async fn create_topics(admin: &IggyClient, work: Workload) -> BTreeMap<(u32, u32), u8> {
+    let stream = admin
+        .create_stream("pipeline", &StreamCreateOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(stream.id, STREAM);
+    let mut primaries = BTreeMap::new();
+    for (name, id) in [("input", INPUT), ("output", OUTPUT)] {
+        let topic = admin
+            .create_topic(
+                &Identifier::numeric(STREAM).unwrap(),
+                name,
+                &TopicCreateOptions {
+                    partitions_count: Some(work.partitions),
+                    ..TopicCreateOptions::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(topic.id, id);
+        for partition in 0..work.partitions {
+            let primary = partition_primary(
+                admin,
+                &Identifier::numeric(STREAM).unwrap(),
+                &Identifier::numeric(id).unwrap(),
+                partition,
+            )
+            .await
+            .unwrap();
+            primaries.insert((id, partition), primary);
+            println!(
+                "{}",
+                json!({"topic":name,"partition":partition,"primary":primary})
+            );
+        }
+    }
+    primaries
+}
+
+/// A producer and a worker per input partition and `fanout` readers of the
+/// output, each on its own client, all waiting for `signal`.
+async fn spawn_actors(
+    harness: &TestHarness,
+    work: Workload,
+    signal: &watch::Receiver<Option<Instant>>,
+) -> JoinSet<Vec<(u32, Samples)>> {
+    let mut actors = JoinSet::new();
+    for partition in 0..work.partitions {
+        let client = harness.root_client().await.unwrap();
+        let go = signal.clone();
+        actors.spawn(async move { vec![(partition, producer(client, partition, work, go).await)] });
+        let client = harness.root_client().await.unwrap();
+        let reader = read_from(&client, INPUT, [partition], format!("worker-{partition}")).await;
+        let go = signal.clone();
+        actors.spawn(async move {
+            vec![(partition, worker(client, reader, partition, work, go).await)]
+        });
+    }
+    for copy in 0..work.fanout {
+        let client = harness.root_client().await.unwrap();
+        let reader = read_from(
+            &client,
+            OUTPUT,
+            0..work.partitions,
+            format!("fanout-{copy}"),
+        )
+        .await;
+        actors.spawn(consumer(reader, work, signal.clone()));
+    }
+    actors
+}
+
+/// Both topics hold every message, and no partition changed its primary.
+async fn verify_topics(
+    admin: &IggyClient,
+    harness: &TestHarness,
+    work: Workload,
+    primaries: &BTreeMap<(u32, u32), u8>,
+) {
     for id in [INPUT, OUTPUT] {
         let stream = Identifier::numeric(STREAM).unwrap();
         let topic = Identifier::numeric(id).unwrap();
         let state = wait_for_topic(
-            &admin,
+            admin,
             &stream,
             &topic,
-            backup_commit_budget(&harness),
+            backup_commit_budget(harness),
             |topic| {
                 topic
                     .partitions
@@ -565,18 +623,25 @@ async fn main() {
         assert_eq!(state.partitions.len(), work.partitions as usize);
         for partition in state.partitions {
             assert_eq!(partition.messages_count, work.count(partition.id));
-            let primary = partition_primary(&admin, &stream, &topic, partition.id)
+            let primary = partition_primary(admin, &stream, &topic, partition.id)
                 .await
                 .unwrap();
             assert_eq!(primary, primaries[&(id, partition.id)], "primary changed");
         }
     }
+}
+
+/// Prints the totals and rates of the run as one JSON line.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "the rates are report figures, and each cast rounds a count by less than one part in 2^52"
+)]
+fn print_summary(work: Workload, aggregate: &Samples, completed: f64) {
     let total = (work.warmup + work.duration) * work.rate;
     let measured = aggregate
         .latency
         .get("input_ack")
-        .map(|histogram| histogram.bins.values().sum::<u64>())
-        .unwrap_or_default();
+        .map_or_default(|histogram| histogram.bins.values().sum::<u64>());
     let seconds = work.duration as f64;
     println!(
         "{}",
@@ -600,7 +665,6 @@ async fn main() {
             "completion_seconds_including_drain": completed
         })
     );
-    harness.stop().await.unwrap();
 }
 
 #[cfg(test)]

@@ -25,12 +25,13 @@
 use super::COMPONENT;
 use super::cluster::STATE_CHUNK_HEADER_LEN;
 use super::partition::{CONCURRENT_SERVED_SEGMENTS, SEGMENT_SIZE_OVERSHOOT_BYTES};
-use super::server::ServerConfig;
+use super::server::{QUIC_ADDRESS, ServerConfig};
 use crate::common::http::HMAC_JWT_ALGORITHMS;
 use crate::common::validators::SEGMENT_MAX_SIZE_BYTES;
 use crate::{ConfigEnvMappings, ConfigurationError};
 use err_trail::ErrContext;
 use iggy_common::{IggyExpiry, MAX_MESSAGE_SIZE_UPPER_BYTES, Validatable};
+use server_common::disk_io::DiskIo;
 use server_common::sharding::{
     CONSUMER_SESSION_REPORT_TIMEOUT, LIST_CLIENTS_GATHER_TIMEOUT, MIN_COMMIT_BATCH_FRAME_SIZE,
     MIN_CONSUMER_SESSION_HEARTBEAT_SIZE,
@@ -49,7 +50,18 @@ const WS_DEFAULT_WRITE_BUFFER_SIZE: u64 = 128 * 1024;
 
 impl Validatable<ConfigurationError> for ServerConfig {
     fn validate(&self) -> Result<(), ConfigurationError> {
-        self.validate_sections()?;
+        self.validate_formation(0)
+    }
+}
+
+impl ServerConfig {
+    /// Validate a durable formation. Only a proven release can free a historical
+    /// replica endpoint for a joiner. The formation itself is still checked in full.
+    ///
+    /// # Errors
+    /// Returns the first invalid setting or unresolved roster conflict.
+    pub fn validate_formation(&self, released_slots: u32) -> Result<(), ConfigurationError> {
+        self.validate_sections(released_slots)?;
         self.validate_http()?;
         self.validate_cluster_ports()?;
 
@@ -70,6 +82,9 @@ impl Validatable<ConfigurationError> for ServerConfig {
         self.validate_websocket_limits()?;
         self.quic.validate().error(|e: &ConfigurationError| {
             format!("{COMPONENT} (error: {e}) - failed to validate quic config")
+        })?;
+        self.ipc.validate().error(|e: &ConfigurationError| {
+            format!("{COMPONENT} (error: {e}) - failed to validate ipc config")
         })?;
         self.validate_session_timeouts()
     }
@@ -109,7 +124,7 @@ fn served_transfer_slots(config: &ServerConfig) -> (u64, u64) {
 
 impl ServerConfig {
     /// Validate each section on its own, in boot order.
-    fn validate_sections(&self) -> Result<(), ConfigurationError> {
+    fn validate_sections(&self, released_slots: u32) -> Result<(), ConfigurationError> {
         self.memory_pool
             .validate()
             .error(|e: &ConfigurationError| {
@@ -133,9 +148,11 @@ impl ServerConfig {
         self.sharding.validate().error(|e: &ConfigurationError| {
             format!("{COMPONENT} (error: {e}) - failed to validate sharding config")
         })?;
-        self.cluster.validate().error(|e: &ConfigurationError| {
-            format!("{COMPONENT} (error: {e}) - failed to validate cluster config")
-        })?;
+        self.cluster
+            .validate_formation(released_slots)
+            .error(|e: &ConfigurationError| {
+                format!("{COMPONENT} (error: {e}) - failed to validate cluster config")
+            })?;
         self.node.validate().error(|e: &ConfigurationError| {
             format!("{COMPONENT} (error: {e}) - failed to validate node config")
         })?;
@@ -147,6 +164,9 @@ impl ServerConfig {
         self.partition.validate().error(|e: &ConfigurationError| {
             format!("{COMPONENT} (error: {e}) - failed to validate partition config")
         })?;
+        if self.partition.disk_io == DiskIo::Direct {
+            self.tiered_storage.validate_direct_cache()?;
+        }
         self.logging.validate().error(|e: &ConfigurationError| {
             format!("{COMPONENT} (error: {e}) - failed to validate logging config")
         })?;
@@ -539,6 +559,9 @@ impl ServerConfig {
             }
         }
 
+        let join_endpoint = (self.cluster.enabled && self.cluster.join.enabled)
+            .then(|| self.cluster.join.endpoint_address())
+            .transpose()?;
         let mut warnings = Vec::new();
         for listener in self.client_listeners() {
             if !listener.enabled {
@@ -546,6 +569,22 @@ impl ServerConfig {
             }
             let bind = parse_bind_address(listener.key, listener.address)?;
             let ip = bind.ip().to_canonical();
+
+            // A DNS endpoint binds the wildcard. Detect collisions before a seed
+            // can bind the admission to this disk.
+            if let Some(replica) = &join_endpoint
+                && listener.key != QUIC_ADDRESS
+                && bind.port() == replica.port()
+                && replica
+                    .socket()
+                    .is_none_or(|addr| ip.is_unspecified() || addr.ip().to_canonical() == ip)
+            {
+                eprintln!(
+                    "{COMPONENT} - cluster.join.endpoint {replica} conflicts with {} {bind}",
+                    listener.key
+                );
+                return Err(ConfigurationError::InvalidConfigurationValue);
+            }
 
             if ip.is_loopback() && is_container {
                 let env_var =
@@ -705,6 +744,26 @@ mod tests {
             config.validate().is_err(),
             "an artifact budget under segment maximum + one frame must refuse boot"
         );
+    }
+
+    #[test]
+    fn given_an_invalid_ipc_section_when_validating_should_reject() {
+        for key in ["chunk_size = \"0\"", "chunk_size = \"4 GiB\""] {
+            let config = config_with_override(&format!("[ipc]\n{key}\n"));
+            assert!(config.validate().is_err(), "[ipc] {key} must refuse boot");
+        }
+    }
+
+    /// The link is on by default, and the boot keeps it off without the TCP
+    /// listener and on a system that is not Linux. So neither case may refuse
+    /// boot.
+    #[test]
+    fn given_the_link_on_without_the_tcp_listener_when_validating_should_accept() {
+        let config = config_with_override("[tcp]\nenabled = false\n[ipc]\nenabled = true\n");
+
+        config
+            .validate()
+            .expect("the boot keeps the link off without the TCP listener");
     }
 
     #[test]
@@ -1335,7 +1394,8 @@ mod tests {
         ClusterNodeConfig {
             rack: None,
             name: format!("node-{replica_id}"),
-            ip: "127.0.0.1".to_string(),
+            ip: Some("127.0.0.1".to_string()),
+            hostname: None,
             advertised_address: None,
             advertised_addresses: Vec::new(),
             replica_id,
@@ -1356,6 +1416,40 @@ mod tests {
         cfg.cluster.name = "test-cluster".to_string();
         cfg.cluster.nodes = nodes;
         cfg
+    }
+
+    #[test]
+    fn validate_join_rejects_replica_conflicts_with_enabled_tcp_listeners() {
+        let mut cfg = clustered_http_config(Vec::new());
+        cfg.cluster.auth.enabled = true;
+        cfg.cluster.auth.shared_secret = "0123456789abcdef0123456789abcdef".to_string();
+        cfg.cluster.join.enabled = true;
+        cfg.cluster.join.operation_id = 1;
+        cfg.cluster.join.seeds = vec!["seed.example:9090".to_string()];
+        cfg.tcp.enabled = true;
+        cfg.tcp.address = "0.0.0.0:8090".to_string();
+        cfg.http.address = "127.0.0.1:3000".to_string();
+        cfg.websocket.enabled = true;
+        cfg.websocket.address = "0.0.0.0:8092".to_string();
+        cfg.quic.enabled = true;
+        cfg.quic.address = "0.0.0.0:8080".to_string();
+
+        for endpoint in ["joiner.example:8080", "127.0.0.2:3000"] {
+            cfg.cluster.join.endpoint = endpoint.to_string();
+            assert!(cfg.validate().is_ok(), "{endpoint} should be available");
+        }
+        for endpoint in [
+            "joiner.example:8090",
+            "joiner.example:8092",
+            "127.0.0.1:8090",
+            "127.0.0.1:3000",
+            "joiner.example:3000",
+        ] {
+            cfg.cluster.join.endpoint = endpoint.to_string();
+            assert!(cfg.validate().is_err(), "{endpoint} should conflict");
+        }
+        cfg.http.enabled = false;
+        assert!(cfg.validate().is_ok());
     }
 
     // Keyless cluster+http boots: forwarding degrades to off instead of

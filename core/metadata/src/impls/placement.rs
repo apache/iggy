@@ -22,8 +22,11 @@ use crate::stm::stream::{
     Partition, PartitionChangeKind, Streams, StreamsInner, find_partition, primary_of,
 };
 use ahash::AHashMap;
-use consensus::{ReplicaSet, quorum_view_change};
+use consensus::{ReplicaSet, quorum_replication, quorum_view_change};
 use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssignment;
+use iggy_binary_protocol::requests::cluster::{
+    ManageClusterResolvedRequest, WireClusterAction, WireImportCatalog, WireImportStep,
+};
 use iggy_binary_protocol::requests::partitions::CreatePartitionsWithAssignmentsRequest;
 use iggy_binary_protocol::requests::topics::CreateTopicWithAssignmentsRequest;
 use iggy_binary_protocol::{Operation, PrepareHeader, WireDecode};
@@ -54,6 +57,10 @@ pub(super) struct PlacementState {
     visible: Option<VisibleCounts>,
     reservations: AHashMap<(u64, u128), PlacementCounts>,
     eligible: Option<(u32, Vec<bool>)>,
+    /// Voters known to be staying even though they decline new primaries.
+    followers: u32,
+    /// A remote refusal can also mean shutdown or incomplete recovery.
+    unconfirmed: u32,
     /// A readiness coordinator has reported. A metadata plane without one has
     /// no evidence to wait for and counts every node as ready.
     readiness_reported: bool,
@@ -173,37 +180,57 @@ impl PlacementState {
     /// the racks `admitted` names, a new name taking a new domain.
     pub(super) fn racks_with<'a>(
         &self,
-        admitted: impl Iterator<Item = (u8, &'a str)>,
+        admitted: impl Iterator<Item = (u8, Option<&'a str>)>,
     ) -> Vec<Option<u32>> {
         let mut racks = self.racks.clone();
         let mut names = self.rack_names.clone();
         for (node, name) in admitted {
-            let domain = names
-                .iter()
-                .position(|known| known == name)
-                .unwrap_or_else(|| {
-                    names.push(name.to_owned());
-                    names.len() - 1
-                });
             let index = usize::from(node);
             if racks.len() <= index {
                 racks.resize(index + 1, None);
             }
-            racks[index] = u32::try_from(domain).ok();
+            racks[index] = name.and_then(|name| {
+                let domain = names
+                    .iter()
+                    .position(|known| known == name)
+                    .unwrap_or_else(|| {
+                        names.push(name.to_owned());
+                        names.len() - 1
+                    });
+                u32::try_from(domain).ok()
+            });
         }
         racks
     }
 
-    pub(super) fn observe_replicas(&mut self, view: u32, eligible: &[bool]) {
+    pub(super) fn placement_racks(&self, inner: &StreamsInner) -> Vec<Option<u32>> {
+        self.racks_with(
+            inner
+                .cluster
+                .bound_nodes()
+                .map(|admission| (admission.slot.get(), admission.rack.as_deref())),
+        )
+    }
+
+    pub(super) fn observe_replicas(
+        &mut self,
+        view: u32,
+        eligible: &[bool],
+        followers: u32,
+        unconfirmed: u32,
+    ) {
         self.readiness_reported = true;
         self.eligible = (!eligible.is_empty()).then(|| (view, eligible.to_vec()));
+        self.followers = followers;
+        self.unconfirmed = unconfirmed;
+        self.last_scan = None;
     }
 
     pub(super) fn observe(&mut self, streams: &Streams, reports: &[PartitionPlacementView]) {
         let () = streams.read(|inner| {
             for report in reports {
                 let namespace = report.namespace;
-                let Some(partition) = committed_partition(inner, namespace) else {
+                let Some(partition) = inner.committed_partition(namespace) else {
                     continue;
                 };
                 if partition.created_revision != report.created_revision
@@ -232,6 +259,14 @@ impl PlacementState {
                     }
                     self.track(namespace, previous, -1);
                 }
+                if observed.report.view > partition.view_floor() {
+                    inner.stats_registry.directory().require_view(
+                        namespace.inner(),
+                        report.created_revision,
+                        report.configuration_epoch,
+                        observed.report.view,
+                    );
+                }
                 self.track(namespace, observed, 1);
                 let _: Option<ObservedView> = self.observations.insert(namespace, observed);
                 self.observed_generation += 1;
@@ -240,16 +275,22 @@ impl PlacementState {
     }
 
     pub(super) fn committed_counts(&mut self, streams: &Streams, nodes: u8) -> PlacementCounts {
-        streams.read(|inner| {
-            self.retire_removed(inner);
-            let mut counts = self.counts(inner, node_slots(inner, nodes));
-            counts.draining = draining_nodes(inner);
-            if let Some(configuration) = inner.cluster.metadata_configuration() {
-                counts.draining |= node_mask(ReplicaSet::all(counts.nodes()).nodes())
-                    & !node_mask(&configuration.members);
-            }
-            counts
-        })
+        streams.read(|inner| self.counts_for_placement(inner, nodes))
+    }
+
+    pub(super) fn counts_for_placement(
+        &mut self,
+        inner: &StreamsInner,
+        nodes: u8,
+    ) -> PlacementCounts {
+        self.retire_removed(inner);
+        let mut counts = self.counts(inner, node_slots(inner, nodes));
+        counts.draining = inner.cluster.draining_nodes();
+        if let Some(configuration) = inner.cluster.metadata_configuration() {
+            counts.draining |= node_mask(ReplicaSet::all(counts.nodes()).nodes())
+                & !node_mask(&configuration.members);
+        }
+        counts
     }
 
     pub(super) fn primary_rebalance_candidate(
@@ -260,21 +301,21 @@ impl PlacementState {
         after: Option<IggyNamespace>,
         inflight: &BTreeMap<IggyNamespace, PartitionPrimaryTransfer>,
     ) -> Option<PartitionPrimaryTransfer> {
-        let replica_count = usize::from(replicas);
-        let available = eligible.iter().filter(|&&available| available).count();
-        if available < 2 || available <= replica_count / 2 {
+        let required = (usize::from(replicas) / 2 + 1).max(2);
+        let ready = eligible.iter().filter(|&&available| available).count();
+        if ready + usize::from(self.followers | self.unconfirmed != 0) < required {
             return None;
         }
         streams.read(|inner| {
-            let replicas = node_slots(inner, replicas);
-            if eligible.len() != usize::from(replicas) {
+            let nodes = node_slots(inner, replicas);
+            if eligible.len() != usize::from(nodes) {
                 return None;
             }
             self.retire_removed(inner);
             // The memo holds the pick with no move in flight. A round of
             // picks changes `inflight` with each one, so none of them repeats.
             if !inflight.is_empty() {
-                return self.pick(inner, replicas, eligible, after, inflight);
+                return self.pick(inner, nodes, eligible, ready >= required, after, inflight);
             }
             let inputs = ScanInputs {
                 revision: inner.revision,
@@ -282,14 +323,14 @@ impl PlacementState {
                 replicas,
                 eligible: eligible.to_vec(),
                 after,
-                draining: draining_nodes(inner),
+                draining: inner.cluster.draining_nodes(),
             };
             if let Some((scanned, plan)) = &self.last_scan
                 && *scanned == inputs
             {
                 return *plan;
             }
-            let plan = self.pick(inner, replicas, eligible, after, inflight);
+            let plan = self.pick(inner, nodes, eligible, ready >= required, after, inflight);
             self.last_scan = Some((inputs, plan));
             plan
         })
@@ -330,11 +371,22 @@ impl PlacementState {
     /// `InvalidReplicationFactor` for a factor of zero or above the node count,
     /// `TransientNotAccepted` when no node is ready to lead or, once a
     /// coordinator reports, while it has no readiness for this view.
+    #[cfg(test)]
     pub(super) fn select(
         &self,
         counts: &mut PlacementCounts,
         view: u32,
         replication_factor: Option<u8>,
+    ) -> Result<(Vec<u8>, u32), IggyError> {
+        self.select_with_racks(counts, view, replication_factor, &self.racks)
+    }
+
+    pub(super) fn select_with_racks(
+        &self,
+        counts: &mut PlacementCounts,
+        view: u32,
+        replication_factor: Option<u8>,
+        racks: &[Option<u32>],
     ) -> Result<(Vec<u8>, u32), IggyError> {
         let nodes = counts.nodes();
         if replication_factor.is_some_and(|factor| factor == 0 || factor > nodes) {
@@ -364,10 +416,9 @@ impl PlacementState {
             counts.record(None, u32::from(primary));
             return Ok((Vec::new(), u32::from(primary)));
         };
-        // A copy in a rack the partition already uses does not survive that
-        // rack's loss, so each follower goes to an unused rack while one holds
-        // a ready node.
-        let rack = |node: u8| self.racks.get(usize::from(node)).copied().flatten();
+        // Prefer a healthy follower over a peer that may be leaving, then
+        // spread copies across racks within each readiness class.
+        let rack = |node: u8| racks.get(usize::from(node)).copied().flatten();
         let mut members = vec![primary];
         let mut used_racks: Vec<u32> = rack(primary).into_iter().collect();
         let mut candidates: Vec<u8> = (0..nodes)
@@ -380,9 +431,29 @@ impl PlacementState {
                 .min_by_key(|&(_, &node)| {
                     let (primaries, replicas) = load(node);
                     let shares_rack = rack(node).is_some_and(|rack| used_racks.contains(&rack));
-                    (!ready(node), shares_rack, replicas, primaries, node)
+                    let can_lead = ready(node);
+                    let bit = node_mask(&[node]);
+                    let unconfirmed = !can_lead && self.followers & bit == 0;
+                    let offline = unconfirmed && self.unconfirmed & bit == 0;
+                    (
+                        offline,
+                        unconfirmed,
+                        shares_rack,
+                        !can_lead,
+                        replicas,
+                        primaries,
+                        node,
+                    )
                 })
-                .ok_or(IggyError::InvalidReplicationFactor)?;
+                .ok_or(IggyError::TransientNotAccepted)?;
+            // A remote refusal can mean either a full receiver or a node
+            // leaving. A rack preference cannot decide the write quorum.
+            if members.len() < quorum_replication(factor)
+                && !ready(follower)
+                && self.followers & node_mask(&[follower]) == 0
+            {
+                return Err(IggyError::TransientNotAccepted);
+            }
             let _: u8 = candidates.swap_remove(index);
             used_racks.extend(rack(follower));
             members.push(follower);
@@ -431,7 +502,7 @@ impl PlacementState {
 
     #[expect(
         clippy::wildcard_enum_match_arm,
-        reason = "only the three `Operation`s named here add partitions, and every other \
+        reason = "only the `Operation`s named here add partitions, and every other \
                   operation of the protocol reserves nothing"
     )]
     pub(super) fn remember(
@@ -440,6 +511,18 @@ impl PlacementState {
         replicas: u8,
     ) -> Result<Option<u64>, IggyError> {
         let partitions = match prepare.header().operation {
+            Operation::ManageClusterResolved => {
+                let request = ManageClusterResolvedRequest::decode_from(prepare.body())
+                    .map_err(|_| IggyError::InvalidCommand)?;
+                let WireClusterAction::ImportCatalog(WireImportCatalog {
+                    step: WireImportStep::Topic(topic),
+                    ..
+                }) = request.request.action
+                else {
+                    return Ok(None);
+                };
+                topic.partitions
+            }
             Operation::CreateTopicWithAssignments => {
                 CreateTopicWithAssignmentsRequest::decode_from(prepare.body())
                     .map_err(|_| IggyError::InvalidCommand)?
@@ -469,7 +552,10 @@ impl PlacementState {
                     | ShadowTopicRequest::RestoreStream { .. }
                     | ShadowTopicRequest::SetReadCache { .. }
                     | ShadowTopicRequest::FollowSuccessor { .. }
-                    | ShadowTopicRequest::SetGeoMode { .. } => Vec::new(),
+                    | ShadowTopicRequest::SetGeoMode { .. }
+                    | ShadowTopicRequest::StartTiering { .. }
+                    | ShadowTopicRequest::ProveTopics { .. }
+                    | ShadowTopicRequest::FinishRecovery { .. } => Vec::new(),
                 }
             }
             _ => return Ok(None),
@@ -519,6 +605,7 @@ impl PlacementState {
         inner: &StreamsInner,
         nodes: u8,
         eligible: &[bool],
+        ready_quorum: bool,
         after: Option<IggyNamespace>,
         inflight: &BTreeMap<IggyNamespace, PartitionPrimaryTransfer>,
     ) -> Option<PartitionPrimaryTransfer> {
@@ -559,18 +646,17 @@ impl PlacementState {
             self.classes = Some((nodes, self.observed_classes(nodes)));
         }
         let (_, classes) = self.classes.as_ref()?;
-        let ready = |node: u8| eligible.get(usize::from(node)).copied().unwrap_or(false);
+        let ready = |node: u8| eligible.get(usize::from(node)) == Some(&true);
         let count = |node: u8| counts.get(usize::from(node)).copied().unwrap_or(u64::MAX);
-        let draining = draining_nodes(inner);
+        let draining = inner.cluster.draining_nodes();
         let drains = |node: u8| draining & node_mask(&[node]) != 0;
         let mut moves: Vec<_> = classes
             .iter()
             .filter_map(|(&(source, members), namespaces)| {
-                if !ready(source) {
-                    return None;
-                }
-                let ready_members = members.nodes().iter().filter(|node| ready(**node)).count();
-                if ready_members < quorum_view_change(members.len()) {
+                // Only the source probe can confirm the missing vote.
+                if (!ready_quorum && ready(source))
+                    || !self.can_hand_off(source, &members, eligible)
+                {
                     return None;
                 }
                 let target = members
@@ -596,7 +682,7 @@ impl PlacementState {
             {
                 return None;
             }
-            let report = self.matching_view(namespace, committed_partition(inner, namespace)?)?;
+            let report = self.matching_view(namespace, inner.committed_partition(namespace)?)?;
             Some(PartitionPrimaryTransfer {
                 namespace,
                 created_revision: report.created_revision,
@@ -623,6 +709,22 @@ impl PlacementState {
                 };
                 lowest(after_cursor).or_else(|| lowest((Bound::Unbounded, Bound::Unbounded)))
             })
+    }
+
+    /// Only the source gets a separate probe proving it can hand off this
+    /// partition before the coordinator issues a grant.
+    fn can_hand_off(&self, source: u8, members: &ReplicaSet, eligible: &[bool]) -> bool {
+        let ready = |node: u8| eligible.get(usize::from(node)) == Some(&true);
+        let reachable = (self.followers | self.unconfirmed) & node_mask(&[source]) != 0;
+        if !ready(source) && !reachable {
+            return false;
+        }
+        let voters = members
+            .nodes()
+            .iter()
+            .filter(|&&node| node == source || ready(node))
+            .count();
+        voters >= quorum_view_change(members.len())
     }
 
     /// Finds the hidden topics and counts the visible primaries again, unless
@@ -752,11 +854,13 @@ impl PlacementState {
             }
         } else {
             self.observations.retain(|&namespace, observed| {
-                committed_partition(inner, namespace).is_some_and(|partition| {
-                    partition.created_revision == observed.report.created_revision
-                        && partition.members == observed.members
-                        && partition.view_floor() == observed.view_floor
-                })
+                inner
+                    .committed_partition(namespace)
+                    .is_some_and(|partition| {
+                        partition.created_revision == observed.report.created_revision
+                            && partition.members == observed.members
+                            && partition.view_floor() == observed.view_floor
+                    })
             });
             self.moved = None;
             self.classes = None;
@@ -843,26 +947,12 @@ impl ObservedView {
     }
 }
 
-/// Bit `n` for each node that takes no new partition and hands off its
-/// primaries: an evacuated or replaced node, or one in maintenance.
 fn node_slots(inner: &StreamsInner, static_nodes: u8) -> u8 {
     inner
         .cluster
         .metadata_configuration()
         .and_then(|voters| voters.members.iter().max())
         .map_or(static_nodes, |node| node + 1)
-}
-
-fn draining_nodes(inner: &StreamsInner) -> u32 {
-    inner.cluster.leaving_nodes() | inner.cluster.maintained_nodes()
-}
-
-fn committed_partition(inner: &StreamsInner, namespace: IggyNamespace) -> Option<&Partition> {
-    inner
-        .items
-        .get(namespace.stream_id())
-        .and_then(|stream| stream.topics.get(namespace.topic_id()))
-        .and_then(|topic| find_partition(&topic.partitions, namespace.partition_id()))
 }
 
 /// The topics a pending lifecycle intent blocks, found from the intents

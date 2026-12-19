@@ -17,6 +17,7 @@
 
 use crate::server::scenarios::create_client;
 use iggy::prelude::Identifier;
+use iggy::prelude::IggyClient;
 use iggy::prelude::IggyError;
 use iggy::prelude::PersonalAccessTokenExpiry;
 use iggy::prelude::TransportProtocol;
@@ -43,27 +44,7 @@ pub async fn run(harness: &TestHarness) {
     assert_eq!(identity_info.user_id, 0);
 
     // 4. List all users
-    let users = client.get_users().await.unwrap();
-    assert_eq!(users.len(), 1);
-
-    // 5. Get user details
-    let user = users.first().unwrap();
-    assert_eq!(user.id, 0);
-    assert!(user.created_at.as_micros() > 0);
-    assert_eq!(user.username, DEFAULT_ROOT_USERNAME);
-    assert_eq!(user.status, UserStatus::Active);
-
-    let user = client
-        .get_user(&Identifier::named(DEFAULT_ROOT_USERNAME).unwrap())
-        .await
-        .unwrap()
-        .expect("Failed to get user");
-
-    assert_eq!(user.id, 0);
-    assert!(user.created_at.as_micros() > 0);
-    assert_eq!(user.username, DEFAULT_ROOT_USERNAME);
-    assert_eq!(user.status, UserStatus::Active);
-    assert!(user.permissions.is_some());
+    assert_root_is_only_user(&client).await;
 
     // 6. Create a new user
     let test_user = "user";
@@ -151,6 +132,79 @@ pub async fn run(harness: &TestHarness) {
 
     assert!(change_password.is_err());
 
+    assert_personal_access_token_flow(&client, test_user, updated_test_password).await;
+
+    // 19. Login as root user again
+    login_root(&client).await.expect("login failed");
+
+    // 20. Trying to create a new user with the same username should fail
+    let create_duplicated_user = client
+        .create_user(
+            test_user,
+            test_password,
+            UserStatus::Active,
+            None,
+            &UserCreateOptions::default(),
+        )
+        .await;
+
+    assert!(create_duplicated_user.is_err());
+
+    // 21. Update user details
+    let updated_test_user = "user2";
+
+    rename_and_restrict_user(&client, test_user, updated_test_user).await;
+
+    // 23. Deleting another user should be allowed
+    client
+        .delete_user(&Identifier::named(updated_test_user).unwrap())
+        .await
+        .unwrap();
+
+    // 24. Trying to delete the root user should fail
+    let delete_root_user = client
+        .delete_user(&Identifier::named(DEFAULT_ROOT_USERNAME).unwrap())
+        .await;
+
+    assert!(delete_root_user.is_err());
+
+    assert_clean_system(&client).await;
+
+    // 25. Logout
+    client.logout_user().await.unwrap();
+
+    // 26. Trying to perform any secured operation after logout should fail
+    let get_users = client.get_users().await;
+    assert!(get_users.is_err());
+}
+
+/// The user list holds only the root user, and its details match.
+async fn assert_root_is_only_user(client: &IggyClient) {
+    let users = client.get_users().await.unwrap();
+    assert_eq!(users.len(), 1);
+
+    // 5. Get user details
+    let user = users.first().unwrap();
+    assert_eq!(user.id, 0);
+    assert!(user.created_at.as_micros() > 0);
+    assert_eq!(user.username, DEFAULT_ROOT_USERNAME);
+    assert_eq!(user.status, UserStatus::Active);
+
+    let user = client
+        .get_user(&Identifier::named(DEFAULT_ROOT_USERNAME).unwrap())
+        .await
+        .unwrap()
+        .expect("Failed to get user");
+
+    assert_eq!(user.id, 0);
+    assert!(user.created_at.as_micros() > 0);
+    assert_eq!(user.username, DEFAULT_ROOT_USERNAME);
+    assert_eq!(user.status, UserStatus::Active);
+    assert!(user.permissions.is_some());
+}
+
+/// Two tokens of the user sign it in, and deleting the token of the session ends that session.
+async fn assert_personal_access_token_flow(client: &IggyClient, username: &str, password: &str) {
     let pat_name1 = "test_token_1";
     let pat_name2 = "test_token_2";
 
@@ -163,14 +217,14 @@ pub async fn run(harness: &TestHarness) {
         .await
         .unwrap();
 
-    assert!(!raw_pat1.token.is_empty());
+    assert_ne!(raw_pat1.token, "");
 
     let raw_pat2 = client
         .create_personal_access_token(pat_name2, PersonalAccessTokenExpiry::NeverExpire)
         .await
         .unwrap();
 
-    assert!(!raw_pat2.token.is_empty());
+    assert_ne!(raw_pat2.token, "");
 
     // 14. Get personal access tokens and verify that the token is there
     let personal_access_tokens = client.get_personal_access_tokens().await.unwrap();
@@ -217,37 +271,18 @@ pub async fn run(harness: &TestHarness) {
         ),
         "deleting the token must end the session it opened, got {refused:?}"
     );
-    client
-        .login_user(test_user, updated_test_password)
-        .await
-        .unwrap();
+    client.login_user(username, password).await.unwrap();
     let personal_access_tokens = client.get_personal_access_tokens().await.unwrap();
     assert!(personal_access_tokens.is_empty());
+}
 
-    // 19. Login as root user again
-    login_root(&client).await.expect("login failed");
-
-    // 20. Trying to create a new user with the same username should fail
-    let create_duplicated_user = client
-        .create_user(
-            test_user,
-            test_password,
-            UserStatus::Active,
-            None,
-            &UserCreateOptions::default(),
-        )
-        .await;
-
-    assert!(create_duplicated_user.is_err());
-
-    // 21. Update user details
-    let updated_test_user = "user2";
-
+/// Renames and deactivates the user, then grants it only read and message permissions.
+async fn rename_and_restrict_user(client: &IggyClient, username: &str, new_username: &str) {
     client
         .update_user(
-            &Identifier::named(test_user).unwrap(),
+            &Identifier::named(username).unwrap(),
             &UserUpdateOptions {
-                username: Some(updated_test_user.to_owned()),
+                username: Some(new_username.to_owned()),
                 status: Some(UserStatus::Inactive),
                 ..UserUpdateOptions::default()
             },
@@ -258,7 +293,7 @@ pub async fn run(harness: &TestHarness) {
     // 22. Update user permissions
     client
         .update_permissions(
-            &Identifier::named(updated_test_user).unwrap(),
+            &Identifier::named(new_username).unwrap(),
             Some(Permissions {
                 global: GlobalPermissions {
                     manage_servers: false,
@@ -277,26 +312,4 @@ pub async fn run(harness: &TestHarness) {
         )
         .await
         .unwrap();
-
-    // 23. Deleting another user should be allowed
-    client
-        .delete_user(&Identifier::named(updated_test_user).unwrap())
-        .await
-        .unwrap();
-
-    // 24. Trying to delete the root user should fail
-    let delete_root_user = client
-        .delete_user(&Identifier::named(DEFAULT_ROOT_USERNAME).unwrap())
-        .await;
-
-    assert!(delete_root_user.is_err());
-
-    assert_clean_system(&client).await;
-
-    // 25. Logout
-    client.logout_user().await.unwrap();
-
-    // 26. Trying to perform any secured operation after logout should fail
-    let get_users = client.get_users().await;
-    assert!(get_users.is_err());
 }

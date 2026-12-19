@@ -20,8 +20,9 @@ use crate::placement_plan::group_movement;
 use crate::stm::lifecycle::apply_with_lifecycle_completion;
 use crate::stm::placement_operation::PlacementKind;
 use crate::stm::shadow::{ShadowRetention, ShadowTopic};
+use crate::stm::snapshot::Snapshotable;
 use crate::stm::store_duties::{StoreClaim, StoreRelease};
-use crate::stm::stream::{Partition, PartitionChangeKind, PlacementIndex};
+use crate::stm::stream::{Partition, PartitionChangeKind, PlacementIndex, Streams};
 use iggy_binary_protocol::primitives::cluster::WireNodeEndpoint;
 use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssignment;
 use iggy_binary_protocol::requests::cluster::{WirePlacementStep, WirePromoteMetadataVoters};
@@ -154,6 +155,34 @@ fn given_an_expiry_past_the_longest_grant_when_admitting_should_refuse_and_chang
     let longest = admission_request(1, 0, None, START_US + MAX_ADMISSION_TTL_US);
     let committed = reply(&state.manage(&longest, &StreamsInner::new(), &client(10), at(START_US)));
     assert_eq!(committed.operation_id, 10);
+}
+
+#[test]
+fn given_a_replica_host_when_admitting_should_store_its_canonical_form() {
+    for (host, canonical) in [
+        ("Node.Example.org", "node.example.org"),
+        ("[2001:DB8::1]", "2001:db8::1"),
+        ("::ffff:10.0.0.9", "10.0.0.9"),
+    ] {
+        let mut state = ClusterState::default();
+        let request = admission_from(1, 0, None, host);
+        let committed =
+            reply(&state.manage(&request, &StreamsInner::new(), &client(10), at(START_US)));
+        let admission = state.admission(committed.operation_id).unwrap();
+        assert_eq!(admission.endpoint.ip, canonical);
+
+        let mut snapshot = Streams::default().to_snapshot();
+        snapshot.cluster = state.clone();
+        snapshot
+            .cluster
+            .admissions
+            .get_mut(&committed.operation_id)
+            .unwrap()
+            .endpoint
+            .ip = host.to_owned();
+        let restored = Streams::from_snapshot(snapshot).unwrap();
+        assert_eq!(restored.read(|inner| inner.cluster.clone()), state);
+    }
 }
 
 #[test]
@@ -830,6 +859,10 @@ fn given_a_partition_when_moving_should_record_its_target_and_mark_the_partition
             acked_nodes: 0,
             released_nodes: 0,
             store_checks: BTreeMap::new(),
+            waived_nodes: 0,
+            abandonment: None,
+            retained_donors: BTreeMap::new(),
+            superseded_by: None,
             created_at_us: START_US,
             updated_op: 20,
             staged_nodes: 0,
@@ -880,6 +913,7 @@ fn given_a_partition_of_a_geo_or_shadow_topic_when_moving_should_admit_it() {
         deleted_at: None,
         retention: ShadowRetention::default(),
         geo_mode: GeoMode::default(),
+        ..ShadowTopic::default()
     });
     for mut inner in [geo, shadow, movable()] {
         reply(&move_partition(&mut inner, 20, 0, &[0, 1, 3], 3));
@@ -1680,6 +1714,11 @@ fn given_a_dynamic_metadata_group_when_removing_a_middle_voter_should_keep_the_o
     publish(&mut inner, removal, &[], 9);
     assert_eq!(inner.cluster.metadata_configuration(), Some(&shrunk.target));
     inner.cluster.validate().unwrap();
+    let request = movement(40, inner.cluster.revision, 0, &[0, 1, 31], 0);
+    assert_eq!(
+        admit_move(&inner, &request),
+        Err(IggyError::ClusterNodeStorageUnknown)
+    );
 
     let mut solo = learner_fixture();
     // The fixture's partitions left nodes 0 and 1.
@@ -1827,6 +1866,34 @@ fn given_a_voter_with_copies_or_store_duties_when_removing_it_should_refuse_unti
 }
 
 #[test]
+fn given_an_epoch_zero_source_on_an_admitted_voter_when_releasing_should_use_the_bound_disk() {
+    let mut inner = movable();
+    partition_mut(&mut inner, 0).members = Some(ReplicaSet::new(&[3]).unwrap());
+    reply(&move_partition(&mut inner, 20, 0, &[1], 1));
+    assert_eq!(inner.cluster.moves[&20].source.epoch, 0);
+    assert_eq!(report(&mut inner, cut(90, 0), 21).code, 0);
+    assert_eq!(report(&mut inner, confirm(91, 0b10), 22).code, 0);
+    let legacy = ReportClusterTransitionRequest::Released {
+        operation_id: 20,
+        node: 3,
+        incarnation: 0x13,
+    };
+    assert_refused(
+        &report(&mut inner, legacy, 23),
+        ReportClusterTransitionResult::TransitionMismatch,
+    );
+    let source = inner.cluster.moves[&20].clone();
+    let release = |incarnation| source.release_report(3, incarnation);
+    assert_refused(
+        &report(&mut inner, release(0x55), 23),
+        ReportClusterTransitionResult::TransitionMismatch,
+    );
+    assert_eq!(report(&mut inner, release(0x13), 24).code, 0);
+    assert_eq!(inner.cluster.moves[&20].phase, MovePhase::Completed);
+    assert!(partition(&inner, 0).transition.is_none());
+}
+
+#[test]
 fn given_a_partition_move_to_a_learner_when_its_cut_reports_should_refuse_until_the_learner_votes()
 {
     let mut inner = learner_fixture();
@@ -1901,6 +1968,200 @@ fn given_a_cut_view_when_picking_the_target_view_should_take_the_first_view_the_
     assert_eq!(target_view_after(u32::MAX - 1, &[0, 1, 3], 3), None);
 }
 
+pub fn admit_move(
+    inner: &StreamsInner,
+    request: &ManageClusterResolvedRequest,
+) -> Result<(), IggyError> {
+    let WireClusterAction::MovePartition(movement) = &request.request.action else {
+        panic!("expected a partition move");
+    };
+    inner.cluster.admit_move(request, movement, inner)
+}
+
+#[test]
+fn given_disjoint_voters_when_confirming_a_move_should_publish_in_order_and_hold_sources_until_every_target_acks()
+ {
+    let promoted: Vec<_> = (3..=6).chain(25..=31).collect();
+    let mut base = with_bound_slots(promoted.iter().copied().skip(1));
+    let disk = |node: u8| 0x10 + u128::from(node);
+    let staged: Vec<_> = promoted.iter().map(|&node| (node, disk(node))).collect();
+    reply(&promote(&mut base, 100, &promoted, 0));
+    publish(&mut base, 100, &staged, 0);
+    for (factor, writes, elections, witnesses) in [
+        (1_u8, 1, 1, 1),
+        (2, 2, 2, 2),
+        (3, 2, 2, 2),
+        (4, 2, 3, 3),
+        (5, 3, 3, 3),
+        (7, 3, 5, 4),
+    ] {
+        assert_eq!(consensus::quorum_replication(factor), writes);
+        assert_eq!(consensus::quorum_view_change(factor), elections);
+        let mut inner = base.clone();
+        let source: Vec<_> = (0..factor).collect();
+        let target: Vec<_> = (0..factor).map(|index| 31 - index).collect();
+        let partition_disks = |nodes: &[u8]| {
+            nodes
+                .iter()
+                .map(|&node| StorageIncarnation::from(disk(node)))
+                .collect::<Vec<_>>()
+        };
+        let current = partition_mut(&mut inner, 0);
+        current.members = Some(ReplicaSet::new(&source).unwrap());
+        current.configuration_epoch = 1;
+        current.incarnations = partition_disks(&source);
+        inner.placement_index = PlacementIndex::build(&inner.items);
+        reply(&move_partition(&mut inner, 110, 0, &target, 31));
+        let namespace = IggyNamespace::new(0, 0, 0).inner();
+        let boundary = ReportClusterTransitionRequest::CutCommitted {
+            operation_id: 110,
+            namespace,
+            partition_incarnation: PARTITION_INCARNATION,
+            source_epoch: 1,
+            cut_op: 90,
+            cut_checksum: 0x1234,
+            cut_view: 5,
+        };
+        assert_eq!(report(&mut inner, boundary, 111).code, 0);
+        let ack = |node| ReportClusterTransitionRequest::Confirmed {
+            operation_id: 110,
+            namespace,
+            partition_incarnation: PARTITION_INCARNATION,
+            target_epoch: 2,
+            confirm_op: 91,
+            acked_nodes: node_mask(&[node]),
+        };
+        let release = |node, incarnation| ReportClusterTransitionRequest::Released {
+            operation_id: 110,
+            node,
+            incarnation,
+        };
+        assert_refused(
+            &report(&mut inner, ack(0), 112),
+            ReportClusterTransitionResult::InvalidCommand,
+        );
+        for (index, &node) in target.iter().enumerate() {
+            let count = index + 1;
+            let op = 113 + 2 * u64::try_from(index).unwrap();
+            assert_eq!(report(&mut inner, ack(node), op).code, 0);
+            let status = group_movement(&inner.cluster.moves[&110]);
+            assert_eq!(status.witnesses_needed, factor);
+            assert_eq!(status.witnesses_present, node_mask(&target[..count]));
+            assert_eq!(status.missing_nodes, node_mask(&target[count..]));
+            let configuration = partition(&inner, 0).configuration(3).unwrap();
+            let installed = if count < witnesses { &source } else { &target };
+            assert_eq!(configuration.members().nodes(), installed);
+            assert_eq!(configuration.incarnations(), partition_disks(installed));
+            if count < target.len() {
+                let before = inner.cluster.clone();
+                assert_refused(
+                    &report(&mut inner, release(0, disk(0)), op + 1),
+                    ReportClusterTransitionResult::TransitionOutOfOrder,
+                );
+                assert_eq!(inner.cluster, before);
+            }
+        }
+        assert_refused(
+            &report(&mut inner, release(0, disk(31)), 130),
+            ReportClusterTransitionResult::TransitionMismatch,
+        );
+        for &node in &source {
+            assert_eq!(
+                report(&mut inner, release(node, disk(node)), 131 + u64::from(node)).code,
+                0
+            );
+            assert_eq!(
+                partition(&inner, 0).transition.is_none(),
+                node + 1 == factor
+            );
+        }
+        assert_eq!(inner.cluster.moves[&110].phase, MovePhase::Completed);
+        inner.cluster.validate().unwrap();
+    }
+}
+
+#[test]
+fn given_all_slots_bound_when_reusing_slot_31_should_fence_the_previous_disk_and_preserve_promotion_order()
+ {
+    let mut inner = with_bound_slots(4..=31);
+    let full = inner.cluster.clone();
+    let request = admission_from(100, full.revision, None, "10.1.0.32");
+    assert_refused(
+        &apply_at(&mut inner, &request, client(100)),
+        ManageClusterResult::NodeConflict,
+    );
+    assert_eq!(inner.cluster, full);
+    let release = resolved_request(
+        101,
+        full.revision,
+        WireClusterAction::EvacuateNode { node: 31 },
+    );
+    reply(&apply_at(&mut inner, &release, client(101)));
+    inner
+        .advance_placement(101, 101, WirePlacementStep::Settle, 102, START_US)
+        .unwrap();
+    let request = admission_from(103, inner.cluster.revision, None, "10.1.0.32");
+    assert_eq!(
+        reply(&apply_at(&mut inner, &request, client(103))).node_id,
+        31
+    );
+    for operation in [82, 103] {
+        assert_refused(
+            &inner
+                .cluster
+                .bind(&bind(operation, 0x2f), &server(104), at(START_US)),
+            BindClusterNodeResult::AdmissionRefused,
+        );
+    }
+    reply(
+        &inner
+            .cluster
+            .bind(&bind(103, 0x100), &server(105), at(START_US)),
+    );
+    reply(&promote(&mut inner, 106, &[31, 19, 3], 31));
+    publish(&mut inner, 106, &[(31, 0x100), (19, 0x23), (3, 0x13)], 0);
+    let installed = inner.cluster.metadata_configuration.as_ref().unwrap();
+    assert_eq!(installed.members, [0, 1, 2, 31, 19, 3]);
+    assert_eq!(
+        installed.incarnations,
+        disks(&[0x10, 0x11, 0x12, 0x100, 0x23, 0x13])
+    );
+    inner.cluster.validate().unwrap();
+}
+
+#[test]
+fn given_the_last_metadata_epoch_when_promoting_or_removing_should_refuse_without_changing_the_voters()
+ {
+    let mut inner = movable();
+    bound_learner(&mut inner, 20, 31, 0x2f, "10.1.0.31");
+    inner.cluster.metadata_configuration.as_mut().unwrap().epoch = u64::MAX - 1;
+    let before = inner.cluster.clone();
+    assert_refused(
+        &promote(&mut inner, 22, &[31], 0),
+        ManageClusterResult::ConfigurationEpochExhausted,
+    );
+    assert_eq!(inner.cluster, before);
+    assert_refused(
+        &remove_voter(&mut inner, 23, 3, 0),
+        ManageClusterResult::ConfigurationEpochExhausted,
+    );
+    assert_eq!(inner.cluster, before);
+}
+
+fn with_bound_slots(slots: impl Iterator<Item = u8>) -> StreamsInner {
+    let mut inner = learner_fixture();
+    for slot in slots {
+        bound_learner(
+            &mut inner,
+            20 + 2 * u64::from(slot),
+            slot,
+            0x10 + u128::from(slot),
+            &format!("10.1.0.{slot}"),
+        );
+    }
+    inner
+}
+
 pub fn resolved_request(
     request_id: u128,
     expected_revision: u64,
@@ -1968,7 +2229,7 @@ pub fn cancel(
     resolved_request(
         request_id,
         expected_revision,
-        WireClusterAction::CancelAdmission { operation_id },
+        WireClusterAction::CancelOperation { operation_id },
     )
 }
 
@@ -2011,6 +2272,7 @@ pub fn learner_fixture() -> StreamsInner {
                 members: Vec::new(),
             })
             .collect(),
+        initial_segments_count: 1,
     };
     assert_eq!(apply_at(&mut inner, &topic, server(2)).code, 0);
     assert_eq!(partition(&inner, 0).created_revision, PARTITION_INCARNATION);
@@ -2049,7 +2311,7 @@ pub fn move_partition(
     apply_at(inner, &request, client(op))
 }
 
-fn movement(
+pub fn movement(
     request_id: u128,
     expected_revision: u64,
     partition_id: u32,
@@ -2159,6 +2421,10 @@ pub fn stored_move(
         acked_nodes: 0,
         released_nodes: 0,
         store_checks: BTreeMap::new(),
+        waived_nodes: 0,
+        abandonment: None,
+        retained_donors: BTreeMap::new(),
+        superseded_by: None,
         created_at_us: START_US,
         updated_op: operation_id,
         staged_nodes: 0,
@@ -2166,7 +2432,13 @@ pub fn stored_move(
 }
 
 /// Admit `slot` at `op` from `ip` and bind it to `incarnation` at `op + 1`.
-fn bound_learner(inner: &mut StreamsInner, op: u64, slot: u8, incarnation: u128, ip: &str) {
+pub(super) fn bound_learner(
+    inner: &mut StreamsInner,
+    op: u64,
+    slot: u8,
+    incarnation: u128,
+    ip: &str,
+) {
     let mut admission = admission_request(
         u128::from(op),
         inner.cluster.revision,
@@ -2207,7 +2479,12 @@ pub fn promote(inner: &mut StreamsInner, op: u64, nodes: &[u8], primary_node: u8
 }
 
 /// Removes `node` at `op`, with request id `op`.
-fn remove_voter(inner: &mut StreamsInner, op: u64, node: u8, primary_node: u8) -> ApplyReply {
+pub(in crate::stm) fn remove_voter(
+    inner: &mut StreamsInner,
+    op: u64,
+    node: u8,
+    primary_node: u8,
+) -> ApplyReply {
     let request = resolved_request(
         u128::from(op),
         inner.cluster.revision,
@@ -2218,7 +2495,7 @@ fn remove_voter(inner: &mut StreamsInner, op: u64, node: u8, primary_node: u8) -
 
 /// Stage `staged` at `operation_id + 1`, cut at `+ 3` in `cut_view` and
 /// confirm at `+ 4`.
-fn publish(
+pub(in crate::stm) fn publish(
     inner: &mut StreamsInner,
     operation_id: u64,
     staged_nodes: &[(u8, u128)],
@@ -2238,7 +2515,11 @@ fn publish(
     assert_eq!(report(inner, confirm, cut_op + 1).code, 0);
 }
 
-fn staged(operation_id: u64, node: u8, incarnation: u128) -> ReportClusterTransitionRequest {
+pub(super) fn staged(
+    operation_id: u64,
+    node: u8,
+    incarnation: u128,
+) -> ReportClusterTransitionRequest {
     ReportClusterTransitionRequest::MetadataStaged {
         operation_id,
         node,
@@ -2246,7 +2527,7 @@ fn staged(operation_id: u64, node: u8, incarnation: u128) -> ReportClusterTransi
     }
 }
 
-fn metadata_cut(
+pub(super) fn metadata_cut(
     operation_id: u64,
     source_epoch: u64,
     target_digest: u128,
@@ -2260,7 +2541,7 @@ fn metadata_cut(
     }
 }
 
-fn metadata_confirm(
+pub(super) fn metadata_confirm(
     operation_id: u64,
     target_epoch: u64,
     cut_op: u64,
@@ -2287,6 +2568,7 @@ pub fn client(op: u64) -> ApplyContext {
         session: 1,
         request: 1,
         user_id: ADMIN,
+        ..ApplyContext::default()
     }
 }
 

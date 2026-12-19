@@ -53,7 +53,7 @@ use futures::{FutureExt, pin_mut};
 use hyper::rt::Executor;
 use hyper_util::server::conn::auto::Builder;
 use hyper_util::service::TowerToHyperService;
-use message_bus::transports::tls::{TlsServerCredentials, load_pem};
+use message_bus::transports::tls::{TlsServerCredentials, load_pem, server_config_builder};
 use message_bus::{ConnectionCap, ConnectionPermit, ShutdownToken};
 use tower_http::add_extension::AddExtension;
 use tracing::{debug, error};
@@ -207,7 +207,11 @@ impl<F: Future<Output = ()> + 'static> Executor<F> for LocalExecutor {
 fn build_server_config(
     credentials: TlsServerCredentials,
 ) -> Result<Arc<rustls::ServerConfig>, ServerError> {
-    let mut config = rustls::ServerConfig::builder()
+    let mut config = server_config_builder()
+        .map_err(|error| ServerError::ListenerCredentials {
+            transport: "http.tls",
+            source: std::io::Error::other(format!("http TLS protocol versions: {error}")),
+        })?
         .with_no_client_auth()
         .with_single_cert(credentials.cert_chain, credentials.key_der)
         .map_err(|error| ServerError::ListenerCredentials {
@@ -271,7 +275,7 @@ fn spawn_handshake(
             Ok(Ok(tls)) => {
                 // Drop on send error: the channel is closed only at
                 // shutdown, when the serve loop is already tearing down.
-                let _ = handshaken.send((tls, peer, permit)).await;
+                let _: Option<()> = handshaken.send((tls, peer, permit)).await.ok();
             }
             Ok(Err(error)) => debug!(%peer, %error, "server HTTPS handshake failed"),
             Err(_elapsed) => {

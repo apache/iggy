@@ -34,6 +34,7 @@ import yaml
 REPO_ROOT = Path(__file__).resolve().parents[2]
 RESTORE = REPO_ROOT / "scripts/ci/restore-runtime.sh"
 SERVER_START = "./.github/actions/utils/server-start"
+NO_QUORUM_START = "./.github/actions/utils/server-start-no-quorum"
 DOWNLOAD_RUNTIME = "./.github/actions/utils/download-runtime"
 SETUP_RUST = "./.github/actions/utils/setup-rust"
 CONFORMANCE_ACTION = REPO_ROOT / ".github/actions/conformance/pre-merge/action.yml"
@@ -446,7 +447,8 @@ class RuntimeSelection(unittest.TestCase):
     def test_nextest_config_change_runs_miri(self):
         outputs = self.select([".config/nextest.toml"])
         plan = json.loads(outputs["rust_plan"])
-        self.assertIn("miri", [entry["task"] for entry in plan["checks"]])
+        miri = [entry for entry in plan["checks"] if entry["task"] == "miri"]
+        self.assertEqual([(entry["partition"], entry["partitions"]) for entry in miri], [(1, 2), (2, 2)])
 
     def test_runtime_restore_change_exercises_real_consumers(self):
         outputs = self.select(["scripts/ci/restore-runtime.sh"])
@@ -469,12 +471,87 @@ class RuntimeSelection(unittest.TestCase):
         self.assertEqual([entry["task"] for entry in runtime_plan["checks"]], ["test-storage-compat"])
         plan = json.loads(outputs["rust_plan"])
         self.assertFalse({"test", "test-storage-compat"} & {entry["task"] for entry in plan["checks"]})
+        self.assert_scaling_partitions(plan)
+
+    def assert_scaling_partitions(self, plan):
+        self.assertEqual(
+            [entry for entry in plan["checks"] if entry["task"] == "test-scaling-compat"],
+            [{"component": "rust-scaling-compat", "task": "test-scaling-compat", "partition": part}
+             for part in ("storage", "upgrade")],
+        )
+
+    def test_scaling_compatibility_inputs_select_the_check(self):
+        for path in (
+            "scripts/ci/scaling-compat.sh",
+            "core/integration/tests/server/geo_grow_partitions_fs.rs",
+            "core/integration/tests/server/mod.rs",
+            "core/integration/tests/server/raw_tcp.rs",
+            "core/sdk/src/session_owner.rs",
+            "core/object_store/src/lib.rs",
+            "core/upgrade/src/catalog.rs",
+            "core/integration/tests/cluster/release_chain.rs",
+            "core/integration/tests/cluster/release_chain/ledger.rs",
+        ):
+            with self.subTest(path=path):
+                plan = json.loads(self.select([path])["rust_plan"])
+                self.assert_scaling_partitions(plan)
+
+    def test_upgrade_tool_change_selects_rust_tests_and_lint_without_the_storage_check(self):
+        identity_plan = json.loads(self.select(["core/upgrade/tests/build_identity.rs"])["rust_plan"])
+        self.assertNotIn("test-scaling-compat", [entry["task"] for entry in identity_plan["checks"]])
+        outputs = self.select(["core/upgrade/src/lib.rs"])
+        self.assertEqual(outputs["runtime"], "true")
+        runtime_plan = json.loads(outputs["rust_runtime_plan"])
+        self.assertTrue(runtime_plan["tests"])
+        self.assertEqual(runtime_plan["checks"], [])
+        tasks = {entry["task"] for entry in json.loads(outputs["rust_plan"])["checks"]}
+        self.assertLessEqual({"check", "fmt", "clippy", "sort", "doctest", "machete"}, tasks)
+
+    def test_simulator_change_selects_rust_tests_without_scaling_compatibility(self):
+        outputs = self.select(["core/simulator/src/lib.rs"])
+        self.assertTrue(json.loads(outputs["rust_runtime_plan"])["tests"])
+        plan = json.loads(outputs["rust_plan"])
+        self.assertNotIn("test-scaling-compat", [entry["task"] for entry in plan["checks"]])
 
     def test_swift_only_change_builds_server_for_e2e(self):
         self.assertEqual(self.select(["foreign/swift/Sources/Iggy/IggyClient.swift"])["runtime"], "true")
 
     def test_unrelated_documentation_does_not_build_server(self):
         self.assertEqual(self.select(["docs/unrelated.md"])["runtime"], "false")
+
+    def test_helm_task_count_includes_chart_validation_release_and_smoke(self):
+        result, outputs = self.detect(["helm/charts/iggy/values.yaml"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(", 3 tasks to run", result.stdout)
+        self.assertIn(("helm-release", "validate"), self.tasks(outputs["other_matrix"]))
+
+    def test_helm_release_inputs_validate_without_smoke(self):
+        for path in (
+            "scripts/ci/package-helm.py",
+            "scripts/ci/test-helm-release.py",
+            "scripts/prepare-helm-release.py",
+            ".github/workflows/helm.yml",
+            ".github/workflows/publish.yml",
+            "core/server/Cargo.toml",
+            "core/web_ui/Cargo.toml",
+            "gateways/kafka/Cargo.toml",
+            "helm/README.md",
+        ):
+            with self.subTest(path=path):
+                outputs = self.select([path])
+                self.assertIn(("helm-release", "validate"), self.tasks(outputs["other_matrix"]))
+                self.assertNotIn(("helm", "smoke"), self.tasks(outputs["helm_smoke_matrix"]))
+
+    def test_helm_smoke_reuses_runtime_only_when_another_task_builds_it(self):
+        for extra in ([], ["core/server/src/main.rs"]):
+            with self.subTest(extra=extra):
+                outputs = self.select(["helm/charts/iggy/values.yaml", *extra])
+                self.assertEqual(outputs["runtime"], "true" if extra else "false")
+                (smoke,) = json.loads(outputs["helm_smoke_matrix"])["include"]
+                self.assertEqual(smoke, {"component": "helm", "task": "smoke", "prebuilt": bool(extra)})
+                other = self.tasks(outputs["other_matrix"])
+                self.assertIn(("helm", "validate"), other)
+                self.assertNotIn(("helm", "smoke"), other)
 
     def test_stack_middle_layer_runs_rust_lint_only(self):
         files = ["core/server/src/main.rs", "foreign/python/src/lib.rs", "helm/values.yaml"]
@@ -548,10 +625,15 @@ class RuntimeConsumers(unittest.TestCase):
         self.assertLess(runtime, corpus)
 
     def test_every_server_start_follows_a_runtime_download(self):
+        # server-start-no-quorum starts the binary that its caller downloads.
+        wrapper = Path(NO_QUORUM_START.removeprefix("./"), "action.yml")
         for path, steps in step_lists():
+            if path == wrapper:
+                continue
             uses = [step.get("uses") for step in steps]
-            if SERVER_START in uses:
-                self.assertIn(DOWNLOAD_RUNTIME, uses[:uses.index(SERVER_START)], path)
+            start = next((index for index, use in enumerate(uses) if use in (SERVER_START, NO_QUORUM_START)), None)
+            if start is not None:
+                self.assertIn(DOWNLOAD_RUNTIME, uses[:start], path)
 
     def test_every_rust_cache_restore_precedes_the_runtime_binaries(self):
         # A partial hit of the Rust cache deletes the files in target/debug,
@@ -719,9 +801,11 @@ class PublishSelection(unittest.TestCase):
         self.git("commit", "--allow-empty", "-m", "Release candidate B")
         self.git("remote", "add", "origin", str(self.remote))
         self.git("push", "origin", "HEAD:refs/heads/master")
+        self.config = yaml.safe_load((REPO_ROOT / ".github/config/publish.yml").read_text())["components"]
         self.tags = {
             "rust-common": "common-0.9.0-edge.1",
             "rust-binary-protocol": "binary-protocol-0.9.0-edge.1",
+            "rust-ipc": "ipc-0.9.0-edge.1",
             "rust-sdk": "iggy-0.9.0-edge.1",
             "rust-cli": "cli-0.9.0-edge.1",
             "sdk-python": "python-sdk-0.9.0rc1",
@@ -753,11 +837,11 @@ class PublishSelection(unittest.TestCase):
         (self.checkout / "scripts/extract-version.sh").write_text(
             'case "$1:$2" in\n' + "\n".join(extractor) + "\n*) exit 1 ;;\nesac\n")
         workflow = yaml.safe_load((REPO_ROOT / ".github/workflows/publish.yml").read_text())
-        config = yaml.safe_load((REPO_ROOT / ".github/config/publish.yml").read_text())["components"]
         step = next(step for step in workflow["jobs"]["plan"]["steps"] if step.get("id") == "mk")
         script = step["with"]["script"]
         values = {
-            "steps.cfg.outputs.components_b64": base64.b64encode(json.dumps(config).encode()).decode(),
+            "steps.cfg.outputs.components_b64": base64.b64encode(json.dumps(self.config).encode()).decode(),
+            "inputs.use_latest_ci": "false",
             "inputs.publish_crates": ",".join(key for key in self.tags if key.startswith("rust-")),
             "inputs.publish_dockerhub": docker,
             "inputs.publish_other": ",".join(key.removeprefix("sdk-") for key in self.tags if key.startswith("sdk-")),
@@ -795,7 +879,7 @@ const console = { log() {} };
     def test_partial_release_keeps_only_unreleased_crates_and_sdks(self):
         self.release("rust-sdk", "sdk-python")
         outputs = self.outputs()
-        self.assertEqual(set(outputs["crates"].split(",")), {"rust-common", "rust-binary-protocol", "rust-cli"})
+        self.assertEqual(set(outputs["crates"].split(",")), {"rust-common", "rust-binary-protocol", "rust-ipc", "rust-cli"})
         self.assertEqual({target["key"] for target in json.loads(outputs["targets"])["include"]},
                          (set(self.tags) - {"rust-sdk", "sdk-python"}) | {"rust-server"})
 
@@ -829,6 +913,22 @@ const console = { log() {} };
         result = self.plan()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("does not appear to be a git repository", result.stderr)
+        self.assertEqual(result.stdout, "")
+
+    def test_missing_php_config_rejects_the_entire_publish_plan(self):
+        self.tags = {"sdk-go": self.tags["sdk-go"], "sdk-php": "php-sdk-1.2.3"}
+        del self.config["sdk-php"]
+        result = self.plan(automatic=False, docker="")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("sdk-php release definition", result.stderr)
+        self.assertEqual(result.stdout, "")
+
+    def test_php_requires_a_manual_release_without_the_edge_docker_tag(self):
+        self.tags = {"sdk-php": "php-sdk-1.2.3"}
+        self.assertEqual(self.outputs(automatic=False, docker="")["has_php"], "true")
+        result = self.plan()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("create_edge_docker_tag=false", result.stderr)
         self.assertEqual(result.stdout, "")
 
 
@@ -938,10 +1038,10 @@ else:
         workflow = yaml.safe_load((REPO_ROOT / ".github/workflows/coverage-baseline.yml").read_text())
         script = next(step["run"] for step in workflow["jobs"]["fallback"]["steps"] if step["id"] == "select")
         cases = [
-            (["rust", "node"], [], ["rust", "rust-bdd", "node", "node-e2e"]),
-            (["rust", "node"], ["rust", "node"], ["kafka", "rust-bdd", "node-e2e"]),
-            (["rust"], ["rust", "rust-bdd"], ["kafka"]),
-            (["rust"], ["rust-bdd"], ["rust"]),
+            (["rust", "node"], [], ["rust", "node", "node-e2e"]),
+            (["rust", "node"], ["rust", "node"], ["kafka", "node-e2e"]),
+            (["rust"], ["rust"], ["kafka"]),
+            (["rust"], ["node"], ["rust"]),
             (["node", "java"], ["node", "node-e2e", "java"], []),
         ]
         for gates, uploaded, expected in cases:
@@ -991,12 +1091,12 @@ else:
         report = self.root / "codecov.json"
         report.write_text("coverage")
         bundle = self.root / "bundle"
-        result = run("bash", str(REPLAY), "bundle", str(bundle), "rust-bdd", "1", "true",
+        result = run("bash", str(REPLAY), "bundle", str(bundle), "rust", "1", "true",
                      f"{report},{self.root / 'missing.lcov'}", env=self.env)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("missing.lcov is missing", result.stdout)
         self.assertEqual((bundle / "manifest").read_text(),
-                         f"flag=rust-bdd\ntree={self.tree}\nparts=1\ncomplete=false\n")
+                         f"flag=rust\ntree={self.tree}\nparts=1\ncomplete=false\n")
         self.assertEqual((bundle / "1/codecov.json").read_text(), "coverage")
 
     def test_untrusted_bundles_are_neither_evaluated_nor_followed(self):

@@ -140,7 +140,7 @@ pub struct CreateTopic {
     #[schemars(description = "compression algorithm (optional, can be one of 'none', 'gzip')")]
     pub compression_algorithm: Option<String>,
 
-    #[schemars(description = "message expiry (optional)")]
+    #[schemars(description = "message expiry like '7 days' or 'unlimited' (optional)")]
     pub message_expiry: Option<String>,
 
     #[schemars(description = "maximum size (optional)")]
@@ -261,7 +261,7 @@ pub struct PollMessages {
     #[schemars(
         description = "polling strategy (optional, one of 'offset', 'first', 'last', 'next', \
                        'timestamp'; defaults to 'offset'; 'next' resumes from the stored consumer \
-                       offset and always auto-commits; unknown values fall back to 'offset')"
+                       offset and always auto-commits; an unknown value is refused)"
     )]
     pub strategy: Option<String>,
 
@@ -302,7 +302,7 @@ pub struct SendMessages {
     #[schemars(
         description = "partitioning (optional, one of 'balanced', 'key', 'partition'; defaults to \
                        'balanced'; 'key' requires messages_key, 'partition' uses partition_id; \
-                       unknown values fall back to 'balanced')"
+                       an unknown value is refused)"
     )]
     pub partitioning: Option<String>,
 
@@ -332,10 +332,14 @@ pub struct GetClient {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct Snapshot {
-    #[schemars(description = "compression (optional, string)")]
+    #[schemars(
+        description = "compression (optional, one of 'stored', 'deflated', 'bzip2', 'zstd', 'lzma', 'xz'; defaults to 'deflated'; an unknown value is refused)"
+    )]
     pub compression: Option<String>,
 
-    #[schemars(description = "types")]
+    #[schemars(
+        description = "snapshot types (optional, any of 'filesystem_overview', 'process_list', 'resource_usage', 'test', 'server_logs', 'server_config', 'all'; defaults to all types; an unknown type is refused; 'all' together with any other type, including a second 'all', is rejected)"
+    )]
     pub types: Option<Vec<String>>,
 }
 
@@ -431,7 +435,9 @@ pub struct CreatePersonalAccessToken {
     #[schemars(description = "personal access token name")]
     pub name: String,
 
-    #[schemars(description = "personal access token expiry(optional)")]
+    #[schemars(
+        description = "personal access token expiry like '7 days' or 'unlimited' (optional; when omitted, the token never expires)"
+    )]
     pub expiry: Option<String>,
 }
 

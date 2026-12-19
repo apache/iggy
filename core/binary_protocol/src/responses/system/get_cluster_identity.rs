@@ -16,7 +16,9 @@
 // under the License.
 
 use crate::WireError;
-use crate::codec::{WireDecode, WireEncode, read_str, read_u8, read_u32_le, read_u128_le};
+use crate::codec::{
+    WireDecode, WireEncode, read_str, read_u8, read_u32_le, read_u64_le, read_u128_le,
+};
 use bytes::{BufMut, BytesMut};
 
 /// `GetClusterIdentity` response: what tells this cluster apart from every
@@ -125,6 +127,57 @@ impl WireDecode for ClusterIdentityResponse {
     }
 }
 
+/// [`ClusterIdentityResponse`] as a peer cluster reads it over its link.
+///
+/// Wire format:
+/// ```text
+/// [ClusterIdentityResponse][restored_revision:8 LE]?
+/// ```
+///
+/// Every server answers `GetClusterIdentity` with it. A client decodes the
+/// identity in front and skips the rest. A reply that ends after the identity
+/// says no `restored_revision`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerIdentityResponse {
+    /// What tells the cluster apart from every other one.
+    pub identity: ClusterIdentityResponse,
+    /// The highest revision that a topic which the last origin recovery
+    /// restored can have. The cluster created every `geo_link` topic above
+    /// it since. `None` when no recovery says it.
+    pub restored_revision: Option<u64>,
+}
+
+impl WireEncode for PeerIdentityResponse {
+    fn encoded_size(&self) -> usize {
+        self.identity.encoded_size() + self.restored_revision.map_or(0, |_| 8)
+    }
+
+    fn encode(&self, buf: &mut BytesMut) {
+        self.identity.encode(buf);
+        if let Some(restored_revision) = self.restored_revision {
+            buf.put_u64_le(restored_revision);
+        }
+    }
+}
+
+impl WireDecode for PeerIdentityResponse {
+    fn decode(buf: &[u8]) -> Result<(Self, usize), WireError> {
+        let (identity, mut pos) = ClusterIdentityResponse::decode(buf)?;
+        let mut restored_revision = None;
+        if buf.len() > pos {
+            restored_revision = Some(read_u64_le(buf, pos)?);
+            pos += 8;
+        }
+        Ok((
+            Self {
+                identity,
+                restored_revision,
+            },
+            pos,
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -212,5 +265,31 @@ mod tests {
         let marker = bytes.len() - 4 - 17;
         bytes[marker] = 2;
         assert!(ClusterIdentityResponse::decode(&bytes).is_err());
+    }
+
+    #[test]
+    fn given_a_peer_identity_when_decoded_should_keep_the_revision_and_still_read_as_an_identity() {
+        for restored_revision in [None, Some(0), Some(u64::MAX)] {
+            let response = PeerIdentityResponse {
+                identity: ClusterIdentityResponse {
+                    predecessors: vec![7],
+                    ..identity(Some(9))
+                },
+                restored_revision,
+            };
+            let bytes = response.to_bytes();
+            assert_eq!(bytes.len(), response.encoded_size());
+            assert_eq!(
+                PeerIdentityResponse::decode(&bytes).unwrap(),
+                (response.clone(), bytes.len())
+            );
+            assert_eq!(
+                ClusterIdentityResponse::decode_from(&bytes).unwrap(),
+                response.identity
+            );
+        }
+        let plain = identity(Some(9));
+        let decoded = PeerIdentityResponse::decode_from(&plain.to_bytes()).unwrap();
+        assert_eq!((decoded.identity, decoded.restored_revision), (plain, None));
     }
 }

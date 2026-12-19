@@ -76,8 +76,9 @@ use crate::replica::auth::{
     self, ChannelBinding, DirectoryBinding, HandshakeStatus, HeartbeatTimings, LinkExtension,
     LinkPlacement, ReplicaAuth, Transcript,
 };
-use crate::replica::directory::PeerDirectory;
+use crate::replica::directory::{PeerDirectory, roster_slot_available};
 use crate::{GenericHeader, Message};
+use aws_lc_rs::digest::{SHA256, digest};
 use compio::io::{AsyncRead, AsyncWrite};
 use iggy_binary_protocol::{Command, HEADER_SIZE};
 use iggy_common::{IggyError, StorageIncarnation};
@@ -157,14 +158,34 @@ impl ReplicaHandshakeCtx {
         peer: u8,
     ) -> Option<(StorageIncarnation, StorageIncarnation)> {
         let own = directory.self_incarnation();
-        let other = directory
-            .peer(peer)
+        let (peers, released) = directory.snapshot();
+        let other = peers
+            .iter()
+            .find(|entry| entry.slot == peer)
             .map(|peer| peer.storage_incarnation)
             .or_else(|| {
-                (peer < self.replica_count && directory.released_slots() & (1 << peer) == 0)
+                (peer < self.replica_count && roster_slot_available(released, peer))
                     .then_some(StorageIncarnation::UNBOUND)
             })?;
         Some((own, other))
+    }
+
+    /// Build a [`crate::replica::join_handshake::JoinerCtx`] from this
+    /// handshake context when cluster auth is enabled.
+    #[must_use]
+    pub fn joiner_ctx(&self) -> Option<crate::replica::join_handshake::JoinerCtx> {
+        let auth = self.auth.clone()?;
+        Some(crate::replica::join_handshake::JoinerCtx {
+            cluster_id: self.cluster_id,
+            binary_identity: self.binary_identity,
+            compatible_releases: std::rc::Rc::clone(&self.compatible_releases),
+            heartbeat: self.heartbeat,
+            auth,
+            tls: self
+                .tls
+                .as_ref()
+                .map(|tls| std::sync::Arc::clone(&tls.client)),
+        })
     }
 
     fn listed(&self, identity: &[u8; auth::IDENTITY_LEN]) -> Option<&CompatibleRelease> {
@@ -253,10 +274,7 @@ impl ReplicaTlsCtx {
         peer: Option<&[rustls::pki_types::CertificateDer<'_>]>,
     ) -> Option<[u8; 32]> {
         let leaf = peer?.first()?;
-        ring::digest::digest(&ring::digest::SHA256, leaf.as_ref())
-            .as_ref()
-            .try_into()
-            .ok()
+        digest(&SHA256, leaf.as_ref()).as_ref().try_into().ok()
     }
 
     pub(crate) fn certificate_matches_slot(
@@ -265,25 +283,23 @@ impl ReplicaTlsCtx {
         digest: Option<[u8; 32]>,
         directory: &PeerDirectory,
     ) -> bool {
-        if let Some(pin) = directory
-            .peer(slot)
-            .and_then(|peer| peer.certificate)
-            .or_else(|| {
-                self.voter_certificates
-                    .get(usize::from(slot))
-                    .copied()
-                    .flatten()
-            })
-        {
+        let (peers, released) = directory.snapshot();
+        let pin = match peers.iter().find(|entry| entry.slot == slot) {
+            Some(peer) => peer.certificate,
+            None if roster_slot_available(released, slot) => self
+                .voter_certificates
+                .get(usize::from(slot))
+                .copied()
+                .flatten(),
+            None => return false,
+        };
+        if let Some(pin) = pin {
             return Some(pin) == digest;
         }
         self.voter_certificates.is_empty()
             || digest.is_some_and(|digest| {
                 !self.voter_certificates.contains(&Some(digest))
-                    && !directory
-                        .peers()
-                        .iter()
-                        .any(|peer| peer.certificate == Some(digest))
+                    && !peers.iter().any(|peer| peer.certificate == Some(digest))
             })
     }
 }

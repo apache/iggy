@@ -355,6 +355,12 @@ impl PartitionStateMachine for PeerManifests {
         Applied::Changed
     }
 
+    fn snapshot_size(&self) -> usize {
+        self.applied
+            .as_ref()
+            .map_or(0, PartitionManifest::encoded_size)
+    }
+
     fn snapshot_into(&self, out: &mut Vec<u8>) {
         if let Some(applied) = &self.applied {
             out.extend_from_slice(&applied.encode());
@@ -479,14 +485,14 @@ where
     /// manifest, and on every replica but a primary that applied the view it
     /// started.
     #[must_use]
-    pub fn peer_copy_wanted(
-        &self,
-        source: Option<&PartitionManifest>,
-    ) -> Option<PartitionManifest> {
+    pub fn peer_copy_wanted<'a>(
+        &'a self,
+        source: Option<&'a PartitionManifest>,
+    ) -> Option<&'a PartitionManifest> {
         if self.peer_log().is_none() || !self.state_machines_current() {
             return None;
         }
-        source.or_else(|| self.committed_peer_manifest()).cloned()
+        source.or_else(|| self.committed_peer_manifest())
     }
 
     /// Bring the peer log to the committed manifest. Every replica runs it

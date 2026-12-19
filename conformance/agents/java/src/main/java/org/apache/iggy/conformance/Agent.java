@@ -65,6 +65,7 @@ public final class Agent {
             "metadata_changes",
             "connection_info",
             "cluster_metadata",
+            "cluster_scaling",
             "wire_operation_ids");
 
     private static final Logger log = LoggerFactory.getLogger(Agent.class);

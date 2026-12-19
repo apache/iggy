@@ -7,7 +7,7 @@ Replicas use dedicated TCP listeners and 256-byte headers. Client listeners reje
 
 ## Transport
 
-The roster supplies each node's `tcp_replica` port and literal IP address. Lower replica IDs dial higher IDs. Each pair can use several links, which distribute traffic across shards. The default frame limit is 64 MiB through `message_bus.max_message_size`.
+The roster supplies each node's `tcp_replica` port and literal IP address or DNS hostname. Lower replica IDs dial higher IDs. Each pair can use several links, which distribute traffic across shards. The default frame limit is 64 MiB through `message_bus.max_message_size`.
 
 Each connection starts with an eight-byte placement preamble before TLS and the replica handshake:
 
@@ -35,7 +35,7 @@ A node can admit a later release that explicitly lists it. The table is compiled
 
 ### Join link
 
-A node admitted outside the static roster binds its disk to its admission over a join link to a seed. Shard 0 of the seed serves the link itself, answers one bind request and closes it, so it never becomes a replica link. A seed serves at most four join links at a time and drops the others. With `[cluster.tls]` the link runs inside TLS after the preamble, and the joiner checks that the seed's certificate names the seed's IP address. Integers are little-endian.
+A node admitted outside the static roster binds its disk to its admission over a join link to a seed. Shard 0 of the seed serves the link itself, answers one bind request and closes it, so it never becomes a replica link. A seed serves at most four join links at a time and drops the others. With `[cluster.tls]` the link runs inside TLS after the preamble, and the joiner checks that the seed's certificate names the configured seed host. Integers are little-endian.
 
 The joiner's ReplicaHello carries replica byte 255 and, as on a replica link, its nonce, build identity and heartbeat timings. Its body starts with a 32-byte JoinHello block, followed by the build identities the joiner lists:
 
@@ -53,21 +53,21 @@ The joiner sends its admission secret only after the seed's MAC verified, and th
 [length: u32][body: length bytes][mac: 32 bytes]
 ```
 
-The frame MAC is a keyed BLAKE3 hash under the replica authentication key of the tag `apache-iggy replica-join frame v1`, the handshake transcript, a direction byte (1 from the joiner, 2 from the seed), the body length as a u64 and the body. The bind request body has 52 bytes:
+The frame MAC is a keyed BLAKE3 hash under the replica authentication key of the tag `apache-iggy replica-join frame v1`, the handshake transcript, a direction byte (1 from the joiner, 2 from the seed), the body length as a u64 and the body. The bind request body occupies at most 290 bytes.
 
 ```text
-[secret: 32 bytes][slot: u8][endpoint: 19 bytes]
+[secret: 32 bytes][slot: u8][endpoint: variable]
 ```
 
-An endpoint is `[family: u8][address: 16 bytes][port: u16]` with family 4 or 6, and an IPv4 address fills the first four address bytes and leaves the rest zero. `slot` is the joiner's `--replica-id`. The operation and the storage incarnation come from the JoinHello block.
+An IP endpoint is `[family: u8][address: 16 bytes][port: u16]` with family 4 or 6. An IPv4 address fills the first four bytes and leaves the rest zero. A DNS endpoint is `[0: u8][length: u8][name: ASCII bytes][port: u16]`. Names occupy 1 to 253 bytes. The port must be nonzero. `slot` is the joiner's `--replica-id`. The operation and the storage incarnation come from the JoinHello block.
 
 The answer body starts with a kind byte. Kind 0 means the binding is not committed yet, has no further bytes, and the joiner asks again later. Kind 2 is a refusal followed by a reason byte: 1 unknown operation, 2 secret mismatch, 3 operation bound to another disk, 4 expired, 5 cancelled, 6 the seed cannot decide admissions now, 7 endpoint mismatch, and 8 slot mismatch followed by the slot the operation reserved. Kind 1 accepts the binding:
 
 ```text
-[slot: u8][endpoint: 19 bytes][directory_revision: u64][member_count: u8][members]
+[slot: u8][endpoint: variable][directory_revision: u64][member_count: u8][members]
 ```
 
-Each member is `[slot: u8][storage_incarnation: u128][endpoint: 19 bytes]`. A kind 1 answer lists up to 32 distinct slots and occupies at most 1182 bytes. Once the metadata voters change, kind 3 appends the configuration epoch (u64), voter count (u8), one record per ordered voter, and the original formation as a JSON array. Each voter record contains the slot, disk identity, replica endpoint, a one-byte certificate presence flag and a 32-byte SHA-256 digest. The digest is zero when the flag is zero.
+Each member is `[slot: u8][storage_incarnation: u128][endpoint: variable]`. A kind 1 answer lists up to 32 distinct slots and occupies at most 9036 bytes. Once the metadata voters change, kind 3 appends the released roster slot mask (u32, bit per slot), configuration epoch (u64), voter count (u8), one record per ordered voter, and the original formation as a JSON array. Each voter record contains the slot, disk identity, replica endpoint, a one-byte certificate presence flag and a 32-byte SHA-256 digest. The digest is zero when the flag is zero.
 
 ## Command discriminants
 
@@ -112,6 +112,7 @@ The `command` byte is at offset 60. This is the complete registry, including cli
 | 34 | `SegmentDelete` |
 | 35 | `CommitReply` |
 | 36 | `PrepareProgress` |
+| 37 | `ActivationReadiness` |
 
 Reserved and unused ping/pong forms do not establish a session. Reply and Eviction are client-bound and rejected on replica ingress. A replica Request uses the internal routed-request header, including its group and metadata watermark.
 
@@ -135,7 +136,9 @@ Partition incarnation fields fence an old partition history. Consumer ownership 
 
 ## Frame integrity
 
-Replica control frames use an XxHash3-64 frame seal widened to u128. Prepare and RepairPrepare use a prepare identity hash, and a parent identity links the history. Metadata prepare bodies have their own seal. Message batches carry their batch checksums. The prepare identity covers the whole header except `checksum`, `view` and `configuration_epoch`, so a prepare keeps its identity when a later view or configuration re-sends it. These unkeyed hashes detect corruption, not a malicious peer. Authentication and TLS provide separate protection.
+Replica control frames use an XxHash3-64 frame seal widened to u128. Prepare and RepairPrepare use a prepare identity hash, and a parent identity links the history. Metadata prepare bodies have their own seal. Message batches carry their batch checksums.
+
+The prepare identity covers the whole header except `checksum`, `view` and `configuration_epoch`, so a prepare keeps its identity when a later view or configuration re-sends it. These unkeyed hashes detect corruption, not a malicious peer. Authentication and TLS provide separate protection.
 
 ## Header layouts
 
@@ -225,7 +228,7 @@ Each batched `CommitReplyEntry` is 40 bytes. Offsets are relative to the start o
 | 30 | 2 | Reserved, zero |
 | 32 | 8 | Configuration epoch |
 
-Bit 0 (`STORAGE_RECOVERING`) excludes the sender from handoff. Bit 1 (`ACKS_FENCED`) excludes it from the write quorum. Bit 2 (`LEAVING`) excludes a departing sender from handoff while its heartbeat still counts toward quorum if it can acknowledge. Receivers reject unknown bits.
+Bit 0 (`STORAGE_RECOVERING`) excludes the sender from handoff. Bit 1 (`ACKS_FENCED`) excludes it from the write quorum. Bit 2 (`LEAVING`) declines a primary handoff, including during overload or primary probation. Bit 3 (`COPY_UNAVAILABLE`) excludes a partition copy from in-sync reports while it lacks known commits, needs repair or transfer, or its node is shutting down. Bits 2 and 3 allow the reply to count toward write quorum unless bit 1 is set. Receivers reject unknown bits.
 
 ### PrepareProgressHeader
 
@@ -415,20 +418,42 @@ A partition can elect with an empty history after every voter reports a missing 
 
 ## Repair and state transfer
 
-RequestPrepares asks for a retained operation range. RepairPrepare sends the original prepares. RepairDone terminates the stream, and RangeEvicted reports history that is no longer retained. Requests are bounded by `repair_chunk_max` and the peer queue capacity. A metadata voter behind a configuration cut can request its next source operation from a voter that entered the target. For that single operation the donor returns the full source prepare in the body of a sealed RepairDone, identifying the sender and request nonce. The receiver verifies the source epoch, contiguous op and parent identity before journal replay.
+RequestPrepares asks for a retained operation range. RepairPrepare sends the original prepares. RepairDone terminates the stream, and RangeEvicted reports history that is no longer retained. Requests are bounded by `repair_chunk_max` and the peer queue capacity.
+
+A metadata voter behind a configuration cut can request its next source operation from a voter that entered the target. For that single operation the donor returns the full source prepare in the body of a sealed RepairDone, identifying the sender and request nonce. The receiver verifies the source epoch, contiguous op and parent identity before journal replay.
 
 State transfer handles larger gaps. RequestStateTransfer obtains a manifest, then RequestStateChunk and StateChunk transfer artifacts. The receiver checks each complete artifact against its manifest length and checksum before using it. The manifest has magic `ISM1`, a u32 entry count, a u8 entry length and a trailing XxHash3-64 checksum. Entries contain kind, frontier, length and checksum.
 
-Server 0.10.0 uses replica wire revision 1, writes metadata snapshot format 15, reads formats 14 and 15, and transfers the client table as `ICT5`. Server 0.10.1-edge.2 builds use revisions 4, 5, 6 and 7. Server 0.10.1-edge.3 builds use revisions 8, 9 and 10. Server 0.10.1-edge.4 builds use revisions 12 and 13. No build uses revision 11: it was reserved for the `geo_link` change, which landed after 12 as revision 13. The revision 13 build uses the formats below.
+Server 0.10.0 uses replica wire revision 1, writes metadata snapshot format 15, reads formats 14 and 15, and transfers the client table as `ICT5`. Server 0.10.1-edge.2 builds use revisions 4, 5, 6 and 7. Server 0.10.1-edge.3 builds use revisions 8, 9 and 10. Server 0.10.1-edge.4 builds use revisions 12 through 17. Servers 0.10.1-edge.9 and 0.10.1-edge.10 use revision 17. Server 0.10.1-edge.11 and 0.10.1-edge.12 use revision 18.
+
+Server 0.10.1-edge.13 adds migration support on revision 19. Server 0.10.1-edge.14 uses revision 20. Check the build identity before selecting a restart path.
+
+No build uses revision 11. It was reserved for the `geo_link` change, which landed after 12 as revision 13. Revision 20 uses the formats below.
 
 | Kind | Artifact | Current format |
 | --- | --- | --- |
-| 0 | Metadata snapshot | MessagePack version 25, readers accept 21 through 25 |
+| 0 | Metadata snapshot | MessagePack version 25 for ordinary state, 28 with move or membership transition records, 29 after activation, and 30 once a migration record exists. Readers accept 21 through 30 |
 | 1 | Client table | `ICT6` |
 | 2 | Segment log | Canonical batch records |
-| 3 | Consumer offsets and partition state | `ICO1` version 9, readers accept 8 and 9 |
+| 3 | Consumer offsets and partition state | `ICO1` version 9 for ordinary state, 11 with handover state, and 12 after activation. Readers accept 8 through 12 |
 | 4 | Segment chain | The `remote.chain` of a tiered partition, reduced to its trim point and the latest record of every segment, with the offer's `commit_op` as its frontier |
 | 5 | Metadata stream segment | The payload of one segment file that the snapshot lists, with the segment id as its frontier |
+
+Revision 20 adds move abandonment, deadline aborts, producer state in import fences and signed preparation on top of revision 19 migration records and partition seals. See [Upgrading](/docs/server/upgrading#upgrade-from-replica-wire-revision-18-to-20).
+
+Revision 18 adds bit 3 to the `CommitReplyEntry` flags. Revision 17 rejects that bit. The two revisions keep the same transfer formats and require a [coordinated restart](/docs/server/upgrading#upgrade-from-replica-wire-revision-17-to-18).
+
+Revision 17 records the initial segment count in `CreateTopicWithAssignments` for client requests. Older entries omit the count and replay with zero segments per partition. `AdoptTopic` and `RestoreTopic` still omit the count because they use only the status code. Revision 16 cannot replay entries that include the count. See [Upgrading](/docs/server/upgrading#upgrade-from-replica-wire-revision-16-to-17).
+
+Revision 16 checks the disk bound at admission when a promoted node releases a source copy at epoch zero. Revision 15 cannot replay this release report. See [Upgrading](/docs/server/upgrading#upgrade-from-replica-wire-revision-15-to-16).
+
+Revision 15 requires a coordinated restart from revision 14. It adds DNS replica endpoints and the released slot mask. Back up each disk before upgrading. The server reads version 1 of `join.record`, `metadata.bootstrap` and `metadata.formation`. It writes version 2 for new join and bootstrap records and DNS formations. Older servers require the pre-upgrade backup to roll back.
+
+Revision 14 requires a coordinated restart from revision 13. The client protocol adds release activation status at 0.12.5. The manage-cluster action kind is 18. Transition kinds 25 through 28 record dispatch authorization, a durable crossing, publication and the metadata barrier, respectively.
+
+Replica command 37 carries readiness challenges and replies on the current authenticated metadata link. Its sealed header identifies the sender and view. Its 92-byte body contains the generation (8 bytes), challenge (16), inventory digest (32), target level (4), boot identity (16) and disk identity (16). Both identities are zero in a challenge.
+
+The partition barrier uses command kind 12 and machine ID 6. Once the corresponding barrier crosses, metadata snapshots use format 26 and partition checkpoints use format 10.
 
 The offset artifact also retains partition history, retry state and producer state. These internal readability windows do not provide migration from a 0.9 data directory. Use the [upgrade procedure](/docs/server/upgrading).
 

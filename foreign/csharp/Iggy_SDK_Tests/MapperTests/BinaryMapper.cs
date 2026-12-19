@@ -1174,6 +1174,7 @@ public sealed class BinaryMapper
     [InlineData(2, ClientTransport.Quic)]
     [InlineData(3, ClientTransport.Http)]
     [InlineData(4, ClientTransport.WebSocket)]
+    [InlineData(5, ClientTransport.Ipc)]
     [InlineData(9, ClientTransport.Unknown)]
     public void MapClient_MapsEveryWireTransport(byte wire, ClientTransport expected)
     {

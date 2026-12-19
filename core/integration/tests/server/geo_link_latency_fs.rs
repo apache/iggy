@@ -153,8 +153,7 @@ async fn observe(
                 },
             )
             .await
-            .map(|polled| polled.messages)
-            .unwrap_or_default();
+            .map_or_else(|_| Vec::new(), |polled| polled.messages);
         let now = Instant::now();
         for message in polled {
             assert_eq!(message.header.offset, next, "the shadow serves in order");

@@ -49,7 +49,7 @@ pub trait ConsumerClient: Send + Sync {
         }
     }
 
-    /// Starts each partition at offset 0 after warmup. Explicit offsets avoid a race between
+    /// Replays the configured offsets after warmup. Explicit offsets avoid a race between
     /// separate store and delete requests when a consumer group transfers a partition.
     async fn reset_offsets(&mut self) -> Result<(), IggyError>;
 }

@@ -334,6 +334,7 @@ impl IggyClient {
     /// - `max_pending_operation_bytes`: positive usize. Frozen mutation headers and bodies. Default: `67108864` (64 MiB).
     /// - `heartbeat_interval`: [`NonZeroIggyDuration`]. Client heartbeat period. Default: `5s`.
     /// - `nodelay`: `bool`. Disable Nagle's algorithm (`TCP_NODELAY`). Default: `false`.
+    /// - `ipc`: bool. Allow the client to move a connection to a server on the same host to the shared memory link. Default: `false`.
     ///
     /// ```no_run
     /// use iggy::prelude::*;
@@ -1077,6 +1078,32 @@ impl IggyClient {
             ClientWrapper::WebSocket(client) => {
                 client.send_raw_to_replica(code, payload, replica_id).await
             }
+            ClientWrapper::Http(_) | ClientWrapper::Iggy(_) => Err(IggyError::FeatureUnavailable),
+        })
+    }
+
+    /// Attempt a non-replicated request once on the selected replica. A caller
+    /// coordinating several replicas can advance to the next one on a refusal.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::send_binary_request_to_replica`], returning a transient error
+    /// immediately when the attempt would need a retry. If the replica has
+    /// no ready link, the call can return [`IggyError::TransientNotAccepted`]
+    /// without sending the command. It does not wait for a link to become ready.
+    pub async fn send_binary_request_to_replica_once(
+        &self,
+        code: u32,
+        payload: Bytes,
+        replica_id: u8,
+    ) -> Result<Bytes, IggyError> {
+        if SESSION_CONTROL_CODES.contains(&code) {
+            return Err(IggyError::InvalidCommand);
+        }
+        super::with_client!(self, client => match &*client {
+            ClientWrapper::Tcp(client) => client.driver.send_to_replica_once(code, payload, replica_id).await,
+            ClientWrapper::Quic(client) => client.driver.send_to_replica_once(code, payload, replica_id).await,
+            ClientWrapper::WebSocket(client) => client.driver.send_to_replica_once(code, payload, replica_id).await,
             ClientWrapper::Http(_) | ClientWrapper::Iggy(_) => Err(IggyError::FeatureUnavailable),
         })
     }

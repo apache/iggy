@@ -15,11 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use iggy_common::{IggyByteSize, IggyDuration, IggyExpiry, IggyTimestamp};
-use message_bus::IggyMessageBus;
-use server_common::SegmentStorage;
-use std::time::Duration;
-
+use crate::migration_seal::{MIGRATION_SEAL, MigrationSealTarget};
 use crate::{
     IggyPartition, Segment, SegmentRemoval,
     iggy_partition::{
@@ -27,6 +23,10 @@ use crate::{
         nth_oldest_sealed_end,
     },
 };
+use iggy_common::{IggyByteSize, IggyDuration, IggyExpiry, IggyTimestamp};
+use message_bus::IggyMessageBus;
+use server_common::SegmentStorage;
+use std::time::Duration;
 
 fn segment(end_offset: u64, max_timestamp: u64, size: u64, sealed: bool) -> Segment {
     let mut segment = Segment::new(0, IggyByteSize::from(0u64));
@@ -302,4 +302,66 @@ async fn removal_spends_the_per_pass_budget_and_resumes_on_the_next_pass() {
         "a run that ends on the budget has nothing left to re-stage"
     );
     assert_eq!(segments_len(&exact), 1, "only the active segment survives");
+}
+
+#[compio::test]
+async fn given_a_deferred_trim_when_sealing_should_discard_the_removal() {
+    let mut partition = partition_with_sealed_run(2);
+    partition.register_builtin_state_machines().unwrap();
+    let target = MigrationSealTarget {
+        operation_id: 17,
+        namespace: partition.consensus().group(),
+        incarnation: partition.created_revision(),
+        configuration_epoch: partition.consensus().configuration_epoch(),
+    };
+    let through = MESSAGES_PER_SEGMENT - 1;
+    partition.maintenance.retention = Some(through);
+    assert!(partition.retention_is_ready(through));
+    let seal = partition
+        .command_request(MIGRATION_SEAL, &target.encode(), 1)
+        .unwrap();
+    partition.on_request(seal, None).await;
+    partition.consensus().advance_commit_max(1);
+    partition.commit_journal(&super::repair_config()).await;
+    assert!(partition.migration_seal().is_some());
+    assert!(!partition.retention_is_ready(through));
+    assert_eq!(partition.maintenance.retention, None);
+    assert_eq!(partition.log.segments().len(), 3);
+}
+
+#[compio::test]
+async fn given_two_matching_replicas_when_only_one_trims_should_refuse_the_missing_prefix() {
+    let mut copies = (0..2)
+        .map(|_| partition_with_sealed_run(2))
+        .collect::<Vec<_>>();
+    for copy in &mut copies {
+        copy.offset.store(19, std::sync::atomic::Ordering::Release);
+        copy.dirty_offset
+            .store(19, std::sync::atomic::Ordering::Relaxed);
+        copy.set_offset_space_used(true);
+        assert_eq!(
+            (copy.migration_start_offset(), copy.migration_end_offset()),
+            (0, 20)
+        );
+    }
+    let removal = copies[1]
+        .clean_expired_segments(
+            IggyTimestamp::now(),
+            IggyExpiry::NeverExpire,
+            Some(BYTES_PER_SEGMENT),
+        )
+        .await;
+    assert_eq!(removal.segments, 1);
+    for copy in &mut copies {
+        let _removal = copy
+            .clean_expired_segments(IggyTimestamp::now(), IggyExpiry::NeverExpire, None)
+            .await;
+    }
+    assert_eq!(copies[0].migration_coverage(0), Some(0));
+    assert_eq!(copies[1].migration_coverage(0), None);
+    for copy in &copies {
+        assert_eq!(copy.migration_coverage(10), Some(10));
+        assert_eq!(copy.migration_end_offset(), 20);
+        assert_eq!(copy.migration_coverage(21), None);
+    }
 }

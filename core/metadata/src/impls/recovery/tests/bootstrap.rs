@@ -299,3 +299,116 @@ fn given_an_admitted_learner_when_restoring_should_check_the_group_without_grant
         })
     ));
 }
+
+#[compio::test]
+async fn given_a_bootstrap_record_when_inspecting_should_resolve_the_role_and_prefix_that_recovery_resolves()
+ {
+    let (entering, state) = cut_bootstrap();
+    let target = entering.target;
+    let retiring = MetadataBootstrap {
+        node: 2,
+        ..entering.clone()
+    };
+    for (bootstrap, entered, expected) in [
+        (
+            entering.clone(),
+            true,
+            MetadataRestore::Voter {
+                configuration: target,
+                entry_view: None,
+            },
+        ),
+        (
+            entering,
+            false,
+            MetadataRestore::Voter {
+                configuration: target,
+                entry_view: Some(5),
+            },
+        ),
+        (retiring, false, MetadataRestore::Retiring),
+    ] {
+        let node = bootstrap.node;
+        let dir = tempdir().expect("directory");
+        let metadata_dir = dir.path().join("metadata");
+        std::fs::create_dir_all(&metadata_dir).expect("metadata directory");
+        {
+            let superblock = PingPongSuperblock::open(&metadata_dir)
+                .await
+                .expect("superblock");
+            let state = VsrState {
+                replica_id: node,
+                commit_max: 4,
+                ..state.clone()
+            };
+            superblock
+                .write(&state.to_bytes())
+                .await
+                .expect("superblock write");
+            let journal = PrepareJournal::open(&metadata_dir.join("journal.wal"), 0)
+                .await
+                .expect("journal");
+            let cut = ReportClusterTransitionRequest::MetadataCut {
+                operation_id: 20,
+                source_epoch: 1,
+                target_digest: bootstrap.target_digest(),
+                cut_view: 4,
+            }
+            .to_bytes();
+            journal.append(make_prepare(1, 32)).await.expect("op 1");
+            journal
+                .append(make_report_prepare(2, 1, &cut))
+                .await
+                .expect("cut");
+            let mut next = make_prepare_with_commit(3, 1, 32);
+            if entered {
+                bytemuck::checked::from_bytes_mut::<PrepareHeader>(
+                    &mut next.as_mut_slice()[..HEADER_SIZE],
+                )
+                .configuration_epoch = 2;
+            }
+            journal.append(next).await.expect("op 3");
+            journal
+                .append(make_prepare_with_commit(4, if entered { 3 } else { 1 }, 32))
+                .await
+                .expect("op 4");
+            journal.storage_ref().fsync().await.expect("fsync");
+        }
+        let identity = MetadataRecoveryIdentity::Bootstrapped(Box::new(BootstrappedIdentity {
+            identity: ReplicaIdentity {
+                replica_id: node,
+                ..CLUSTERED
+            },
+            storage: StorageIncarnation::from(100 + u128::from(node)),
+            bootstrap,
+        }));
+
+        let inspection = inspect_recovery::<TestStm>(
+            dir.path(),
+            identity.clone(),
+            journal::prepare_journal::DEFAULT_SLOT_COUNT,
+            CLIENTS_TABLE_MAX,
+            ChangeLogCapacities::default(),
+        )
+        .await
+        .expect("inspection");
+        let recovered = recover::<TestStm>(
+            dir.path(),
+            identity,
+            journal::prepare_journal::DEFAULT_SLOT_COUNT,
+            CLIENTS_TABLE_MAX,
+            |_| {},
+            ChangeLogCapacities::default(),
+        )
+        .await
+        .expect("recovery");
+        assert_eq!(inspection.restore, expected, "node {node}");
+        assert_eq!(recovered.restore, expected, "node {node}");
+        assert_eq!(inspection.last_journaled_op, recovered.last_journaled_op);
+        assert_eq!(
+            Some(inspection.applied_op),
+            recovered.last_applied_op,
+            "node {node}"
+        );
+    }
+}

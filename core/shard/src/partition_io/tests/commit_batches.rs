@@ -16,6 +16,7 @@
 // under the License.
 
 use super::*;
+use crate::metadata_transfer::TransferTargetReply;
 
 /// Frames the shard sent to peer nodes, as `(peer, frame)`.
 type SentFrames = Rc<RefCell<Vec<(u8, Message<GenericHeader>)>>>;
@@ -311,7 +312,6 @@ async fn given_manual_ticks_when_a_group_starts_should_send_heartbeats_on_the_gr
     );
 }
 
-#[allow(clippy::future_not_send)]
 async fn shard_tick(owner: &IoTestShard, scratch: &mut Vec<IggyNamespace>) {
     owner.tick_metadata().await;
     let _ = owner.tick_partitions(scratch).await;
@@ -542,14 +542,16 @@ async fn given_a_transfer_descriptor_above_the_bus_cap_when_answering_a_request_
 
         owner
             .send_state_transfer_target(
-                consensus.cluster(),
-                consensus.replica(),
-                consensus.members(),
-                TransferPeer::Member(REQUESTER),
-                NONCE,
-                METADATA_GROUP,
-                consensus.partition_incarnation(),
-                consensus.configuration_epoch(),
+                TransferTargetReply {
+                    cluster: consensus.cluster(),
+                    self_id: consensus.replica(),
+                    members: consensus.members(),
+                    target: TransferPeer::Member(REQUESTER),
+                    nonce: NONCE,
+                    namespace: METADATA_GROUP,
+                    partition_incarnation: consensus.partition_incarnation(),
+                    configuration_epoch: consensus.configuration_epoch(),
+                },
                 crate::TransferDescriptor::available(&manifest, COMMIT_OP, VIEW, COMMIT_MAX),
             )
             .await;
@@ -713,6 +715,7 @@ fn given_a_shadow_topic_when_its_peer_changes_the_read_cache_should_read_with_it
                 members: Vec::new(),
             })
             .collect(),
+        initial_segments_count: 1,
     };
     apply_shadow_topic(
         &owner,
@@ -722,6 +725,8 @@ fn given_a_shadow_topic_when_its_peer_changes_the_read_cache_should_read_with_it
             create: Box::new(create),
             retention: ShadowRetention::default(),
             geo_mode: iggy_common::GeoMode::Geo,
+            origin_tiers: false,
+            published: false,
         },
     );
     let namespace = IggyNamespace::new(1, 3, 1);

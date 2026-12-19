@@ -26,13 +26,14 @@ use compio::runtime::JoinHandle;
 use futures::channel::oneshot;
 use iggy_binary_protocol::codes::{BIND_SESSION_CODE, PING_CODE};
 use iggy_binary_protocol::consensus::{Command, HEADER_SIZE};
-use iggy_binary_protocol::requests::system::bind_session::BindSessionRequest;
+use iggy_binary_protocol::requests::system::bind_session::{BindSessionRequest, SessionIdentity};
 use iggy_binary_protocol::responses::messages::fetch_messages::{
     FETCH_SECTION_HEADER_SIZE, FETCH_SECTIONS_COUNT_SIZE, FetchMessagesResponse,
     FetchMessagesSectionHeader,
 };
 use iggy_binary_protocol::responses::users::login_register::LoginRegisterResponse;
-use iggy_binary_protocol::version::IGGY_PROTOCOL_VERSION;
+use iggy_binary_protocol::version::IGGY_PROTOCOL_VERSION_MIN;
+use iggy_binary_protocol::version::server_protocol;
 use iggy_binary_protocol::{
     ClientVersionInfo, PartitionContext, RequestHeader, STATUS_OK, WireDecode, WireName,
 };
@@ -125,7 +126,10 @@ impl Connection {
             LinkError::Unreachable
         })?;
         let bound = loop {
-            let identity = session.borrow().identity();
+            let (fence, identity) = {
+                let session = session.borrow();
+                (session.fence(), session.identity())
+            };
             let Some(identity) = identity else {
                 break register(&mut read, &mut write, settings, &session).await?;
             };
@@ -138,11 +142,11 @@ impl Connection {
                 // a new one on this connection.
                 Err(
                     LinkError::Permission(IggyError::Unauthenticated) | LinkError::NotCommitted,
-                ) => session.borrow_mut().reset(identity.session)?,
+                ) => session.borrow_mut().reset(fence, identity.session)?,
                 Err(LinkError::Transient(IggyError::TransientNotAccepted))
                     if session.borrow_mut().note_bind_behind() =>
                 {
-                    session.borrow_mut().reset(identity.session)?;
+                    session.borrow_mut().reset(fence, identity.session)?;
                 }
                 Err(error) => return Err(error),
             }
@@ -160,7 +164,7 @@ impl Connection {
         let (returned_slots, free_slots) = async_channel::bounded(settings.max_in_flight);
         for _ in 0..settings.max_in_flight {
             // The channel holds exactly this many slots.
-            let _ = returned_slots.try_send(());
+            let _: Option<()> = returned_slots.try_send(()).ok();
         }
         let reader = compio::runtime::spawn(read_replies(read, Rc::clone(&shared)));
         let writer = compio::runtime::spawn(write_frames(
@@ -181,6 +185,11 @@ impl Connection {
 
     pub(crate) fn is_closed(&self) -> bool {
         self.shared.closed.borrow().is_some()
+    }
+
+    pub(crate) fn close(&self) {
+        self.shared.close(&LinkError::ConnectionLost);
+        let _: bool = self.outbound.close();
     }
 
     /// The session this connection is bound to.
@@ -225,7 +234,7 @@ impl Connection {
         context.stamp(&mut header);
         stamp_header(&mut frame, &header);
         let (reply, answered) = oneshot::channel();
-        shared
+        let _: Option<Pending> = shared
             .pending
             .borrow_mut()
             .insert(request_id, Pending { expect, reply });
@@ -247,7 +256,7 @@ struct Slot<'a>(&'a async_channel::Sender<()>);
 
 impl Drop for Slot<'_> {
     fn drop(&mut self) {
-        let _ = self.0.try_send(());
+        let _: Option<()> = self.0.try_send(()).ok();
     }
 }
 
@@ -270,10 +279,11 @@ impl Drop for PendingGuard<'_> {
         // timeout of the request. Best effort: without room in the queue the
         // peer ends the wait on its own.
         if unanswered && let Some(cancellation) = self.cancellation {
-            let _ = self
+            let _: Option<()> = self
                 .connection
                 .outbound
-                .try_send(bytemuck::bytes_of(&cancellation).to_vec());
+                .try_send(bytemuck::bytes_of(&cancellation).to_vec())
+                .ok();
         }
     }
 }
@@ -290,7 +300,7 @@ impl Shared {
         };
         debug!(address = %self.address, %error, waiting = pending.len(), "peer connection closed");
         for (_, waiting) in pending {
-            let _ = waiting.reply.send(Err(error.clone()));
+            let _: Option<()> = waiting.reply.send(Err(error.clone())).ok();
         }
     }
 
@@ -360,7 +370,10 @@ async fn read_reply(read: &mut ReadHalf, shared: &Shared) -> Result<(), LinkErro
     if head.command == Command::Eviction {
         let error = eviction_error(buffer.as_slice());
         warn!(address = %shared.address, %error, "the peer ended the session");
-        shared.session.borrow_mut().reset(shared.bound.session)?;
+        shared
+            .session
+            .borrow_mut()
+            .reset(shared.bound.fence, shared.bound.session)?;
         return Err(error.into());
     }
     if let Some(commit) = head.metadata_commit() {
@@ -375,11 +388,11 @@ async fn read_reply(read: &mut ReadHalf, shared: &Shared) -> Result<(), LinkErro
             let sections = match read_fetch(read, &head, targets, limit).await {
                 Ok(sections) => sections,
                 Err(error) => {
-                    let _ = reply.send(Err(error.clone()));
+                    let _: Option<()> = reply.send(Err(error.clone())).ok();
                     return Err(error);
                 }
             };
-            let _ = reply.send(Ok(Reply::Fetch(sections)));
+            let _: Option<()> = reply.send(Ok(Reply::Fetch(sections))).ok();
         }
         Some(pending) => {
             if head.size > MAX_MESSAGE_SIZE {
@@ -389,7 +402,7 @@ async fn read_reply(read: &mut ReadHalf, shared: &Shared) -> Result<(), LinkErro
                 .read_more(buffer, head.body_len())
                 .await
                 .map_err(|_| LinkError::ConnectionLost)?;
-            let _ = pending.reply.send(Ok(Reply::Frame { head, frame }));
+            let _: Option<()> = pending.reply.send(Ok(Reply::Frame { head, frame })).ok();
         }
         // No caller waits for the reply to a ping, nor for one that came
         // after its caller left.
@@ -494,16 +507,20 @@ async fn register(
     settings: &PeerLinkSettings,
     session: &RefCell<Session>,
 ) -> Result<Bound, LinkError> {
-    let (client_id, bind_secret, identifier) = {
+    let declared = IGGY_PROTOCOL_VERSION_MIN;
+    let (fence, client_id, bind_secret, identifier, metadata_watermark) = {
         let session = session.borrow();
         (
+            session.fence(),
             session.client_id(),
             session.bind_secret(),
             session.register_identifier(),
+            session.metadata_watermark(),
         )
     };
-    let (code, payload) = sign_in_request(&settings.credentials, version_info()?, bind_secret)
-        .map_err(SettingsError::Credentials)?;
+    let (code, payload) =
+        sign_in_request(&settings.credentials, version_info(declared)?, bind_secret)
+            .map_err(SettingsError::Credentials)?;
     let mut frame = payload_frame(&payload);
     let mut header = RequestHeader::for_request(code, client_id, REGISTER_REQUEST_ID, 0, &payload)
         .map_err(LinkError::InvalidRequest)?;
@@ -514,17 +531,29 @@ async fn register(
     loop {
         let reply = exchange(read, write, frame.clone(), REGISTER_REQUEST_ID).await;
         match reply {
-            Ok(payload) => {
-                let registered = LoginRegisterResponse::decode_from(&payload)?;
+            Ok(response) => {
+                let registered = LoginRegisterResponse::decode_from(&response)?;
                 if registered.session == 0 {
                     return Err(LinkError::malformed("the peer registered session zero"));
                 }
-                let bound = Bound {
+                let identity = SessionIdentity {
+                    client_id,
                     session: registered.session,
-                    user_id: registered.user_id,
+                    metadata_watermark,
                 };
-                session.borrow_mut().bind(bound);
-                return Ok(bound);
+                let negotiated = negotiate_binding(
+                    read,
+                    write,
+                    session,
+                    identity,
+                    declared,
+                    registered.server_protocol_version,
+                )
+                .await?;
+                return session
+                    .borrow_mut()
+                    .bind_at(fence, registered.session, registered.user_id, negotiated)
+                    .ok_or(LinkError::SessionChanged);
             }
             // Not committed, so the same registration goes again and still
             // registers one session.
@@ -544,17 +573,76 @@ async fn bind(
     write: &mut WriteHalf,
     session: &RefCell<Session>,
 ) -> Result<Bound, LinkError> {
-    let (identity, bound, request, request_id) = {
-        let mut session = session.borrow_mut();
+    let (identity, bound) = {
+        let session = session.borrow();
         let (Some(identity), Some(bound)) = (session.identity(), session.bound()) else {
             return Err(LinkError::Permission(IggyError::Unauthenticated));
         };
-        let request = BindSessionRequest {
-            version_info: version_info()?,
-            identity,
-            bind_secret: session.bind_secret(),
-        };
-        (identity, bound, request, session.next_request_id())
+        (identity, bound)
+    };
+    let mut declared = bound.protocol;
+    let reply = match bind_version(read, write, session, identity, declared).await {
+        Err(LinkError::Rejected(IggyError::IncompatibleProtocolVersion(..)))
+            if declared != IGGY_PROTOCOL_VERSION_MIN =>
+        {
+            declared = IGGY_PROTOCOL_VERSION_MIN;
+            bind_version(read, write, session, identity, declared).await?
+        }
+        result => result?,
+    };
+    let protocol = negotiate_binding(
+        read,
+        write,
+        session,
+        identity,
+        declared,
+        reply.server_protocol_version,
+    )
+    .await?;
+    if session
+        .borrow()
+        .bound()
+        .is_none_or(|current| !current.same_session(bound))
+    {
+        return Err(LinkError::SessionChanged);
+    }
+    Ok(Bound { protocol, ..bound })
+}
+
+async fn negotiate_binding(
+    read: &mut ReadHalf,
+    write: &mut WriteHalf,
+    session: &RefCell<Session>,
+    identity: SessionIdentity,
+    declared: u32,
+    maximum: u32,
+) -> Result<u32, LinkError> {
+    let negotiated = server_protocol(maximum);
+    if negotiated != declared {
+        let _: LoginRegisterResponse =
+            bind_version(read, write, session, identity, negotiated).await?;
+    }
+    Ok(negotiated)
+}
+
+async fn bind_version(
+    read: &mut ReadHalf,
+    write: &mut WriteHalf,
+    session: &RefCell<Session>,
+    identity: SessionIdentity,
+    protocol_version: u32,
+) -> Result<LoginRegisterResponse, LinkError> {
+    let (bind_secret, request_id) = {
+        let mut session = session.borrow_mut();
+        if session.client_id() != identity.client_id {
+            return Err(LinkError::SessionChanged);
+        }
+        (session.bind_secret(), session.next_request_id())
+    };
+    let request = BindSessionRequest {
+        version_info: version_info(protocol_version)?,
+        identity,
+        bind_secret,
     };
     let mut frame = request_frame(&request);
     let header = RequestHeader::for_request(
@@ -567,19 +655,18 @@ async fn bind(
     .map_err(LinkError::InvalidRequest)?;
     stamp_header(&mut frame, &header);
     let payload = exchange(read, write, Vec::from(frame), request_id).await?;
-    decode_session_binding(&identity, &payload)?;
-    Ok(bound)
+    Ok(decode_session_binding(&identity, &payload)?)
 }
 
 /// One request and its reply on a connection that no task reads yet.
 async fn exchange(
     read: &mut ReadHalf,
     write: &mut WriteHalf,
-    frame: Vec<u8>,
+    request_frame: Vec<u8>,
     request_id: u64,
 ) -> Result<Vec<u8>, LinkError> {
     write
-        .write_frame(frame)
+        .write_frame(request_frame)
         .await
         .map_err(|_| LinkError::ConnectionLost)?;
     loop {
@@ -602,9 +689,9 @@ async fn exchange(
     }
 }
 
-fn version_info() -> Result<ClientVersionInfo, LinkError> {
+fn version_info(protocol_version: u32) -> Result<ClientVersionInfo, LinkError> {
     Ok(ClientVersionInfo {
-        protocol_version: IGGY_PROTOCOL_VERSION,
+        protocol_version,
         sdk_name: WireName::new(CLIENT_NAME)?,
         sdk_version: WireName::new(env!("CARGO_PKG_VERSION"))?,
     })

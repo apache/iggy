@@ -455,8 +455,8 @@ impl MetadataChanges {
     }
 
     /// Reads the JSON body `GET /metadata/changes` returns.
-    pub fn from_json(json: String) -> PhpResult<Self> {
-        serde_json::from_str(&json)
+    pub fn from_json(json: &str) -> PhpResult<Self> {
+        serde_json::from_str(json)
             .map(|inner| Self { inner })
             .map_err(|_| to_php_exception(IggyError::InvalidJsonResponse))
     }
@@ -506,7 +506,7 @@ impl MetadataChanges {
 
     /// More entries remain after `next`, or another state page exists.
     #[php(getter, change_case = "snake_case")]
-    pub fn has_more(&self) -> bool {
+    pub const fn has_more(&self) -> bool {
         self.inner.has_more
     }
 
@@ -554,7 +554,7 @@ impl MetadataChangeRecord {
 
     /// Position of the record within `op`.
     #[php(getter)]
-    pub fn ordinal(&self) -> u32 {
+    pub const fn ordinal(&self) -> u32 {
         self.inner.ordinal
     }
 
@@ -572,7 +572,7 @@ impl MetadataChangeRecord {
 
     /// The acting user, null for server actions.
     #[php(getter, change_case = "snake_case")]
-    pub fn actor_user_id(&self) -> Option<u32> {
+    pub const fn actor_user_id(&self) -> Option<u32> {
         self.inner.actor_user_id
     }
 
@@ -616,25 +616,20 @@ impl MetadataChangeCursor {
     /// Builds a cursor from its fields: 128-bit values as decimal strings, `op` as an int or
     /// a decimal string.
     #[php(constructor)]
-    pub fn __construct(
-        log_id: String,
-        op: &Zval,
-        checksum: String,
-        ordinal: u32,
-    ) -> PhpResult<Self> {
+    pub fn __construct(log_id: &str, op: &Zval, checksum: &str, ordinal: u32) -> PhpResult<Self> {
         Ok(Self {
             inner: RustMetadataChangeCursor {
-                log_id: decimal_u128(&log_id, "log_id")?,
+                log_id: decimal_u128(log_id, "log_id")?,
                 op: unsigned_argument(op, "op")?,
-                checksum: decimal_u128(&checksum, "checksum")?,
+                checksum: decimal_u128(checksum, "checksum")?,
                 ordinal,
             },
         })
     }
 
     /// Reads a cursor from its `mc1_` text. Anything else throws `Invalid command` (code 3).
-    pub fn parse(text: String) -> PhpResult<Self> {
-        RustMetadataChangeCursor::from_str(&text)
+    pub fn parse(text: &str) -> PhpResult<Self> {
+        RustMetadataChangeCursor::from_str(text)
             .map(|inner| Self { inner })
             .map_err(to_php_exception)
     }
@@ -660,7 +655,7 @@ impl MetadataChangeCursor {
 
     /// Position of the record within `op`.
     #[php(getter)]
-    pub fn ordinal(&self) -> u32 {
+    pub const fn ordinal(&self) -> u32 {
         self.inner.ordinal
     }
 
@@ -673,8 +668,8 @@ impl MetadataChangeCursor {
 impl MetadataCurrentPageToken {
     /// Reads a page token from its `cs1_` text. Anything else throws `Invalid command`
     /// (code 3).
-    pub fn parse(text: String) -> PhpResult<Self> {
-        RustMetadataCurrentPageToken::from_str(&text)
+    pub fn parse(text: &str) -> PhpResult<Self> {
+        RustMetadataCurrentPageToken::from_str(text)
             .map(|inner| Self { inner })
             .map_err(to_php_exception)
     }
@@ -719,21 +714,21 @@ impl MetadataCurrentPageToken {
 #[php_impl]
 impl MetadataChangeStart {
     /// The oldest operation the requested groups still hold completely.
-    pub fn earliest() -> Self {
+    pub const fn earliest() -> Self {
         Self {
             inner: RustMetadataChangeStart::Earliest,
         }
     }
 
     /// No records, only a cursor at the newest retained record.
-    pub fn latest() -> Self {
+    pub const fn latest() -> Self {
         Self {
             inner: RustMetadataChangeStart::Latest,
         }
     }
 
     /// The records after `cursor`.
-    pub fn after(cursor: &MetadataChangeCursor) -> Self {
+    pub const fn after(cursor: &MetadataChangeCursor) -> Self {
         Self {
             inner: RustMetadataChangeStart::After(cursor.inner),
         }
@@ -751,7 +746,7 @@ impl MetadataChangeStart {
 impl MetadataStreamChange {
     /// Stream id. Ids are reused after a delete.
     #[php(getter, change_case = "snake_case")]
-    pub fn stream_id(&self) -> u32 {
+    pub const fn stream_id(&self) -> u32 {
         self.inner.stream_id
     }
 
@@ -795,7 +790,7 @@ impl MetadataStreamChange {
 
     /// The server could not read the stream's stored options. Keep the previous values.
     #[php(getter, change_case = "snake_case")]
-    pub fn options_unreadable(&self) -> bool {
+    pub const fn options_unreadable(&self) -> bool {
         matches!(self.inner.options, MetadataOptions::Unreadable)
     }
 }
@@ -803,7 +798,7 @@ impl MetadataStreamChange {
 #[php_impl]
 impl MetadataStreamDeleted {
     #[php(getter, change_case = "snake_case")]
-    pub fn stream_id(&self) -> u32 {
+    pub const fn stream_id(&self) -> u32 {
         self.inner.stream_id
     }
 
@@ -832,7 +827,7 @@ impl MetadataStreamDeleted {
 #[php_impl]
 impl MetadataTopicChange {
     #[php(getter, change_case = "snake_case")]
-    pub fn stream_id(&self) -> u32 {
+    pub const fn stream_id(&self) -> u32 {
         self.inner.stream_id
     }
 
@@ -842,7 +837,7 @@ impl MetadataTopicChange {
     }
 
     #[php(getter, change_case = "snake_case")]
-    pub fn topic_id(&self) -> u32 {
+    pub const fn topic_id(&self) -> u32 {
         self.inner.topic_id
     }
 
@@ -864,7 +859,7 @@ impl MetadataTopicChange {
     }
 
     #[php(getter, change_case = "snake_case")]
-    pub fn partitions_count(&self) -> u32 {
+    pub const fn partitions_count(&self) -> u32 {
         self.inner.partitions_count
     }
 
@@ -889,7 +884,7 @@ impl MetadataTopicChange {
 
     /// The server could not read the topic's stored options. Keep the previous values.
     #[php(getter, change_case = "snake_case")]
-    pub fn options_unreadable(&self) -> bool {
+    pub const fn options_unreadable(&self) -> bool {
         matches!(self.inner.options, MetadataOptions::Unreadable)
     }
 }
@@ -897,7 +892,7 @@ impl MetadataTopicChange {
 #[php_impl]
 impl MetadataTopicItem {
     #[php(getter, change_case = "snake_case")]
-    pub fn stream_id(&self) -> u32 {
+    pub const fn stream_id(&self) -> u32 {
         self.inner.stream_id
     }
 
@@ -907,7 +902,7 @@ impl MetadataTopicItem {
     }
 
     #[php(getter, change_case = "snake_case")]
-    pub fn topic_id(&self) -> u32 {
+    pub const fn topic_id(&self) -> u32 {
         self.inner.topic_id
     }
 
@@ -947,7 +942,7 @@ impl MetadataTopicItem {
 
     /// The server could not read the topic's stored options.
     #[php(getter, change_case = "snake_case")]
-    pub fn options_unreadable(&self) -> bool {
+    pub const fn options_unreadable(&self) -> bool {
         matches!(self.inner.options, MetadataOptions::Unreadable)
     }
 }
@@ -955,7 +950,7 @@ impl MetadataTopicItem {
 #[php_impl]
 impl MetadataTopicDeleted {
     #[php(getter, change_case = "snake_case")]
-    pub fn stream_id(&self) -> u32 {
+    pub const fn stream_id(&self) -> u32 {
         self.inner.stream_id
     }
 
@@ -965,7 +960,7 @@ impl MetadataTopicDeleted {
     }
 
     #[php(getter, change_case = "snake_case")]
-    pub fn topic_id(&self) -> u32 {
+    pub const fn topic_id(&self) -> u32 {
         self.inner.topic_id
     }
 
@@ -994,7 +989,7 @@ impl MetadataTopicDeleted {
 #[php_impl]
 impl MetadataPartitionsChanged {
     #[php(getter, change_case = "snake_case")]
-    pub fn stream_id(&self) -> u32 {
+    pub const fn stream_id(&self) -> u32 {
         self.inner.stream_id
     }
 
@@ -1004,7 +999,7 @@ impl MetadataPartitionsChanged {
     }
 
     #[php(getter, change_case = "snake_case")]
-    pub fn topic_id(&self) -> u32 {
+    pub const fn topic_id(&self) -> u32 {
         self.inner.topic_id
     }
 
@@ -1015,7 +1010,7 @@ impl MetadataPartitionsChanged {
 
     /// The partition count after the change.
     #[php(getter, change_case = "snake_case")]
-    pub fn partitions_count(&self) -> u32 {
+    pub const fn partitions_count(&self) -> u32 {
         self.inner.partitions_count
     }
 
@@ -1035,7 +1030,7 @@ impl MetadataPartitionsChanged {
 #[php_impl]
 impl MetadataPartitionsItem {
     #[php(getter, change_case = "snake_case")]
-    pub fn stream_id(&self) -> u32 {
+    pub const fn stream_id(&self) -> u32 {
         self.inner.stream_id
     }
 
@@ -1045,7 +1040,7 @@ impl MetadataPartitionsItem {
     }
 
     #[php(getter, change_case = "snake_case")]
-    pub fn topic_id(&self) -> u32 {
+    pub const fn topic_id(&self) -> u32 {
         self.inner.topic_id
     }
 
@@ -1055,7 +1050,7 @@ impl MetadataPartitionsItem {
     }
 
     #[php(getter, change_case = "snake_case")]
-    pub fn partitions_count(&self) -> u32 {
+    pub const fn partitions_count(&self) -> u32 {
         self.inner.partitions_count
     }
 }
@@ -1063,7 +1058,7 @@ impl MetadataPartitionsItem {
 #[php_impl]
 impl MetadataConsumerGroupCreated {
     #[php(getter, change_case = "snake_case")]
-    pub fn stream_id(&self) -> u32 {
+    pub const fn stream_id(&self) -> u32 {
         self.inner.stream_id
     }
 
@@ -1073,7 +1068,7 @@ impl MetadataConsumerGroupCreated {
     }
 
     #[php(getter, change_case = "snake_case")]
-    pub fn topic_id(&self) -> u32 {
+    pub const fn topic_id(&self) -> u32 {
         self.inner.topic_id
     }
 
@@ -1083,7 +1078,7 @@ impl MetadataConsumerGroupCreated {
     }
 
     #[php(getter, change_case = "snake_case")]
-    pub fn group_id(&self) -> u32 {
+    pub const fn group_id(&self) -> u32 {
         self.inner.group_id
     }
 
@@ -1094,7 +1089,7 @@ impl MetadataConsumerGroupCreated {
 
     /// The topic's consumer group count after the change.
     #[php(getter, change_case = "snake_case")]
-    pub fn consumer_groups_count(&self) -> u32 {
+    pub const fn consumer_groups_count(&self) -> u32 {
         self.inner.consumer_groups_count
     }
 }
@@ -1102,7 +1097,7 @@ impl MetadataConsumerGroupCreated {
 #[php_impl]
 impl MetadataConsumerGroupDeleted {
     #[php(getter, change_case = "snake_case")]
-    pub fn stream_id(&self) -> u32 {
+    pub const fn stream_id(&self) -> u32 {
         self.inner.stream_id
     }
 
@@ -1112,7 +1107,7 @@ impl MetadataConsumerGroupDeleted {
     }
 
     #[php(getter, change_case = "snake_case")]
-    pub fn topic_id(&self) -> u32 {
+    pub const fn topic_id(&self) -> u32 {
         self.inner.topic_id
     }
 
@@ -1122,7 +1117,7 @@ impl MetadataConsumerGroupDeleted {
     }
 
     #[php(getter, change_case = "snake_case")]
-    pub fn group_id(&self) -> u32 {
+    pub const fn group_id(&self) -> u32 {
         self.inner.group_id
     }
 
@@ -1133,7 +1128,7 @@ impl MetadataConsumerGroupDeleted {
 
     /// The topic's consumer group count after the change.
     #[php(getter, change_case = "snake_case")]
-    pub fn consumer_groups_count(&self) -> u32 {
+    pub const fn consumer_groups_count(&self) -> u32 {
         self.inner.consumer_groups_count
     }
 
@@ -1147,7 +1142,7 @@ impl MetadataConsumerGroupDeleted {
 #[php_impl]
 impl MetadataConsumerGroupItem {
     #[php(getter, change_case = "snake_case")]
-    pub fn stream_id(&self) -> u32 {
+    pub const fn stream_id(&self) -> u32 {
         self.inner.stream_id
     }
 
@@ -1157,7 +1152,7 @@ impl MetadataConsumerGroupItem {
     }
 
     #[php(getter, change_case = "snake_case")]
-    pub fn topic_id(&self) -> u32 {
+    pub const fn topic_id(&self) -> u32 {
         self.inner.topic_id
     }
 
@@ -1167,7 +1162,7 @@ impl MetadataConsumerGroupItem {
     }
 
     #[php(getter, change_case = "snake_case")]
-    pub fn group_id(&self) -> u32 {
+    pub const fn group_id(&self) -> u32 {
         self.inner.group_id
     }
 
@@ -1180,7 +1175,7 @@ impl MetadataConsumerGroupItem {
 #[php_impl]
 impl MetadataMemberJoined {
     #[php(getter, change_case = "snake_case")]
-    pub fn stream_id(&self) -> u32 {
+    pub const fn stream_id(&self) -> u32 {
         self.inner.stream_id
     }
 
@@ -1190,7 +1185,7 @@ impl MetadataMemberJoined {
     }
 
     #[php(getter, change_case = "snake_case")]
-    pub fn topic_id(&self) -> u32 {
+    pub const fn topic_id(&self) -> u32 {
         self.inner.topic_id
     }
 
@@ -1200,12 +1195,12 @@ impl MetadataMemberJoined {
     }
 
     #[php(getter, change_case = "snake_case")]
-    pub fn group_id(&self) -> u32 {
+    pub const fn group_id(&self) -> u32 {
         self.inner.group_id
     }
 
     #[php(getter, change_case = "snake_case")]
-    pub fn member_id(&self) -> u32 {
+    pub const fn member_id(&self) -> u32 {
         self.inner.member_id
     }
 
@@ -1216,7 +1211,7 @@ impl MetadataMemberJoined {
     }
 
     #[php(getter, change_case = "snake_case")]
-    pub fn members_count(&self) -> u32 {
+    pub const fn members_count(&self) -> u32 {
         self.inner.members_count
     }
 
@@ -1230,7 +1225,7 @@ impl MetadataMemberJoined {
 #[php_impl]
 impl MetadataMemberLeft {
     #[php(getter, change_case = "snake_case")]
-    pub fn stream_id(&self) -> u32 {
+    pub const fn stream_id(&self) -> u32 {
         self.inner.stream_id
     }
 
@@ -1240,7 +1235,7 @@ impl MetadataMemberLeft {
     }
 
     #[php(getter, change_case = "snake_case")]
-    pub fn topic_id(&self) -> u32 {
+    pub const fn topic_id(&self) -> u32 {
         self.inner.topic_id
     }
 
@@ -1250,12 +1245,12 @@ impl MetadataMemberLeft {
     }
 
     #[php(getter, change_case = "snake_case")]
-    pub fn group_id(&self) -> u32 {
+    pub const fn group_id(&self) -> u32 {
         self.inner.group_id
     }
 
     #[php(getter, change_case = "snake_case")]
-    pub fn member_id(&self) -> u32 {
+    pub const fn member_id(&self) -> u32 {
         self.inner.member_id
     }
 
@@ -1266,7 +1261,7 @@ impl MetadataMemberLeft {
     }
 
     #[php(getter, change_case = "snake_case")]
-    pub fn members_count(&self) -> u32 {
+    pub const fn members_count(&self) -> u32 {
         self.inner.members_count
     }
 
@@ -1279,7 +1274,7 @@ impl MetadataMemberLeft {
 #[php_impl]
 impl MetadataPartitionHandedOver {
     #[php(getter, change_case = "snake_case")]
-    pub fn stream_id(&self) -> u32 {
+    pub const fn stream_id(&self) -> u32 {
         self.inner.stream_id
     }
 
@@ -1289,7 +1284,7 @@ impl MetadataPartitionHandedOver {
     }
 
     #[php(getter, change_case = "snake_case")]
-    pub fn topic_id(&self) -> u32 {
+    pub const fn topic_id(&self) -> u32 {
         self.inner.topic_id
     }
 
@@ -1299,18 +1294,18 @@ impl MetadataPartitionHandedOver {
     }
 
     #[php(getter, change_case = "snake_case")]
-    pub fn group_id(&self) -> u32 {
+    pub const fn group_id(&self) -> u32 {
         self.inner.group_id
     }
 
     #[php(getter, change_case = "snake_case")]
-    pub fn partition_id(&self) -> u32 {
+    pub const fn partition_id(&self) -> u32 {
         self.inner.partition_id
     }
 
     /// The new owner, null when the last member left.
     #[php(getter, change_case = "snake_case")]
-    pub fn member_id(&self) -> Option<u32> {
+    pub const fn member_id(&self) -> Option<u32> {
         self.inner.member_id
     }
 }
@@ -1318,7 +1313,7 @@ impl MetadataPartitionHandedOver {
 #[php_impl]
 impl MetadataMemberItem {
     #[php(getter, change_case = "snake_case")]
-    pub fn stream_id(&self) -> u32 {
+    pub const fn stream_id(&self) -> u32 {
         self.inner.stream_id
     }
 
@@ -1328,7 +1323,7 @@ impl MetadataMemberItem {
     }
 
     #[php(getter, change_case = "snake_case")]
-    pub fn topic_id(&self) -> u32 {
+    pub const fn topic_id(&self) -> u32 {
         self.inner.topic_id
     }
 
@@ -1338,12 +1333,12 @@ impl MetadataMemberItem {
     }
 
     #[php(getter, change_case = "snake_case")]
-    pub fn group_id(&self) -> u32 {
+    pub const fn group_id(&self) -> u32 {
         self.inner.group_id
     }
 
     #[php(getter, change_case = "snake_case")]
-    pub fn member_id(&self) -> u32 {
+    pub const fn member_id(&self) -> u32 {
         self.inner.member_id
     }
 
@@ -1364,7 +1359,7 @@ impl MetadataMemberItem {
 impl MetadataUserChange {
     /// User id. Ids are reused after a delete.
     #[php(getter, change_case = "snake_case")]
-    pub fn user_id(&self) -> u32 {
+    pub const fn user_id(&self) -> u32 {
         self.inner.user_id
     }
 
@@ -1418,7 +1413,7 @@ impl MetadataUserChange {
 
     /// The server could not read the user's stored options.
     #[php(getter, change_case = "snake_case")]
-    pub fn options_unreadable(&self) -> bool {
+    pub const fn options_unreadable(&self) -> bool {
         matches!(self.inner.options, MetadataOptions::Unreadable)
     }
 }
@@ -1426,7 +1421,7 @@ impl MetadataUserChange {
 #[php_impl]
 impl MetadataUserIdentity {
     #[php(getter, change_case = "snake_case")]
-    pub fn user_id(&self) -> u32 {
+    pub const fn user_id(&self) -> u32 {
         self.inner.user_id
     }
 
@@ -1444,7 +1439,7 @@ impl MetadataUserIdentity {
 #[php_impl]
 impl MetadataUserPermissionsUpdated {
     #[php(getter, change_case = "snake_case")]
-    pub fn user_id(&self) -> u32 {
+    pub const fn user_id(&self) -> u32 {
         self.inner.user_id
     }
 
@@ -1477,7 +1472,7 @@ impl MetadataUserPermissionsUpdated {
 #[php_impl]
 impl MetadataTokenChange {
     #[php(getter, change_case = "snake_case")]
-    pub fn user_id(&self) -> u32 {
+    pub const fn user_id(&self) -> u32 {
         self.inner.user_id
     }
 
@@ -1501,7 +1496,7 @@ impl MetadataTokenChange {
 #[php_impl]
 impl MetadataTokenDeleted {
     #[php(getter, change_case = "snake_case")]
-    pub fn user_id(&self) -> u32 {
+    pub const fn user_id(&self) -> u32 {
         self.inner.user_id
     }
 
@@ -1524,7 +1519,7 @@ impl MetadataTokenDeleted {
 #[php_impl]
 impl MetadataSession {
     #[php(getter, change_case = "snake_case")]
-    pub fn user_id(&self) -> u32 {
+    pub const fn user_id(&self) -> u32 {
         self.inner.user_id
     }
 
@@ -1549,7 +1544,7 @@ impl MetadataSession {
 #[php_impl]
 impl MetadataSessionClosed {
     #[php(getter, change_case = "snake_case")]
-    pub fn user_id(&self) -> u32 {
+    pub const fn user_id(&self) -> u32 {
         self.inner.user_id
     }
 
@@ -1929,18 +1924,16 @@ fn option_kinds_view(options: &MetadataOptions) -> PhpResult<Option<ZBox<ZendHas
 
 /// An unsigned 64-bit value as an int, or as a decimal string above `PHP_INT_MAX`.
 fn unsigned(value: u64) -> PhpResult<Zval> {
-    match i64::try_from(value) {
-        Ok(number) => number.into_zval(false),
-        Err(_) => value.to_string().into_zval(false),
-    }
-    .map_err(to_php_exception)
+    i64::try_from(value)
+        .map_or_else(
+            |_| value.to_string().into_zval(false),
+            |number| number.into_zval(false),
+        )
+        .map_err(to_php_exception)
 }
 
 fn optional_unsigned(value: Option<u64>) -> PhpResult<Zval> {
-    match value {
-        Some(value) => unsigned(value),
-        None => Ok(Zval::new()),
-    }
+    value.map_or_else(|| Ok(Zval::new()), unsigned)
 }
 
 fn decimal_u128(text: &str, field: &str) -> PhpResult<u128> {

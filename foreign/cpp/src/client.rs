@@ -19,6 +19,7 @@ use crate::{
     RUNTIME,
     consumer::Consumer as ConsumerHandle,
     ffi,
+    geo_consumer::GeoConsumer,
     messages::{Checkpoint, Continuation},
     pending_poll::PendingPoll,
     reader::PartitionReader,
@@ -27,8 +28,8 @@ use crate::{
 use bytes::Bytes;
 use iggy::prelude::{
     AutoLogin as RustAutoLogin, Client as IggyConnectionClient, ClusterClient, Consumer,
-    ConsumerGroupClient, ConsumerOffsetClient, Identifier as RustIdentifier,
-    IggyClient as RustIggyClient, IggyClientBuilder as RustIggyClientBuilder,
+    ConsumerGroupClient, ConsumerOffsetClient, GeoSources, Identifier as RustIdentifier,
+    IggyClient as RustIggyClient, IggyClientBuilder as RustIggyClientBuilder, IggyConsumerBuilder,
     IggyDuration as RustIggyDuration, IggyMessage, MessageClient,
     NonZeroIggyDuration as RustNonZeroIggyDuration, OptionsScope as RustOptionsScope,
     PartitionClient, Partitioning, Permissions as RustPermissions, PersonalAccessTokenClient,
@@ -98,7 +99,7 @@ impl PollRequest {
     }
 }
 
-fn opt_partition(partition_id: u32) -> Option<u32> {
+const fn opt_partition(partition_id: u32) -> Option<u32> {
     if partition_id == ANY_PARTITION_ID {
         None
     } else {
@@ -113,16 +114,20 @@ struct HttpErrorBody {
 }
 
 impl ffi::ErrorInfo {
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "only these SDK errors carry the data exposed by this binding"
+    )]
     pub(crate) fn record(&mut self, error: &IggyError) {
         self.code = error.as_code();
-        self.kind = error.as_string().to_owned();
+        error.as_string().clone_into(&mut self.kind);
         // HTTP reports an option refusal only in its body, binary transports by the error itself.
         if let IggyError::HttpResponseError(_, body) = error
             && let Ok(body) = serde_json::from_str::<HttpErrorBody>(body)
             && is_option_error(&IggyError::from_code(body.id))
         {
             self.code = body.id;
-            self.kind = IggyError::from_code_as_string(body.id).to_owned();
+            IggyError::from_code_as_string(body.id).clone_into(&mut self.kind);
         }
         let operation = error.operation_id();
         self.has_operation_id = operation.is_some();
@@ -232,6 +237,10 @@ pub fn new_connection(config: ffi::IggyClientConfig) -> Result<*mut Client, Stri
     })))
 }
 
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "the C++ bridge transfers ownership of these arguments"
+)]
 pub fn from_connection_string(connection_string: String) -> Result<*mut Client, String> {
     // QUIC creates its endpoint before a blocking API call enters the runtime.
     let _guard = RUNTIME.enter();
@@ -243,6 +252,10 @@ pub fn from_connection_string(connection_string: String) -> Result<*mut Client, 
     })))
 }
 
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "the C++ bridge transfers ownership of these arguments"
+)]
 impl Client {
     pub fn resolve_operation(
         &self,
@@ -456,7 +469,6 @@ impl Client {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn send_messages(
         &self,
         stream_id: ffi::Identifier,
@@ -526,7 +538,10 @@ impl Client {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the C++ bridge exposes these arguments separately"
+    )]
     pub fn poll_messages(
         &self,
         stream_id: ffi::Identifier,
@@ -545,7 +560,7 @@ impl Client {
             stream_id,
             topic_id,
             partition_id,
-            consumer_kind,
+            &consumer_kind,
             consumer_id,
             &strategy,
             options,
@@ -553,7 +568,10 @@ impl Client {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the C++ bridge exposes these arguments separately"
+    )]
     pub fn poll_messages_from(
         &self,
         stream_id: ffi::Identifier,
@@ -570,7 +588,7 @@ impl Client {
             stream_id,
             topic_id,
             partition_id,
-            consumer_kind,
+            &consumer_kind,
             consumer_id,
             &continuation.0,
             options,
@@ -578,19 +596,22 @@ impl Client {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the C++ bridge exposes these arguments separately"
+    )]
     fn poll(
         &self,
         stream_id: ffi::Identifier,
         topic_id: ffi::Identifier,
         partition_id: u32,
-        consumer_kind: String,
+        consumer_kind: &str,
         consumer_id: ffi::Identifier,
         strategy: &PollingStrategy,
         options: ffi::PollOptions,
         error_info: &mut ffi::ErrorInfo,
     ) -> Result<ffi::PolledMessages, String> {
-        let request = PollRequest::new(stream_id, topic_id, &consumer_kind, consumer_id, options)?;
+        let request = PollRequest::new(stream_id, topic_id, consumer_kind, consumer_id, options)?;
         RUNTIME.block_on(async {
             let polled = self
                 .inner
@@ -609,7 +630,10 @@ impl Client {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the C++ bridge exposes these arguments separately"
+    )]
     pub fn start_poll_messages(
         &self,
         stream_id: ffi::Identifier,
@@ -650,16 +674,65 @@ impl Client {
     ) -> Result<Box<ConsumerHandle>, String> {
         *error_info = ffi::ErrorInfo::default();
         let fail = |error: String| format!("Could not build consumer '{name}': {error}");
-        let rust_stream_id = RustIdentifier::try_from(stream_id).map_err(fail)?;
-        let rust_topic_id = RustIdentifier::try_from(topic_id).map_err(fail)?;
+        let mut consumer = self
+            .consumer_builder(&name, stream_id, topic_id, group, options)
+            .map_err(fail)?
+            .build();
+        RUNTIME
+            .block_on(consumer.init())
+            .inspect_err(|error| error_info.record(error))
+            .map_err(|error| fail(error.to_string()))?;
+        Ok(Box::new(ConsumerHandle::new(consumer)))
+    }
+
+    pub fn geo_consumer(
+        &self,
+        name: String,
+        stream_id: ffi::Identifier,
+        topic_id: ffi::Identifier,
+        geo_options: ffi::GeoConsumerOptions,
+        options: ffi::ConsumerOptions,
+        error_info: &mut ffi::ErrorInfo,
+    ) -> Result<Box<GeoConsumer>, String> {
+        *error_info = ffi::ErrorInfo::default();
+        let fail = |error: String| format!("Could not build geo consumer '{name}': {error}");
+        let mut builder = self
+            .consumer_builder(&name, stream_id, topic_id, true, options)
+            .map_err(fail)?
+            .with_shadows()
+            .sources(GeoSources::try_from(geo_options.sources).map_err(fail)?);
+        if geo_options.has_discovery_interval {
+            let interval = Duration::from_micros(geo_options.discovery_interval_micros);
+            let interval =
+                RustNonZeroIggyDuration::new(interval).map_err(|error| fail(error.to_string()))?;
+            builder = builder.discovery_interval(interval);
+        }
+        let mut consumer = builder.build();
+        RUNTIME
+            .block_on(consumer.init())
+            .inspect_err(|error| error_info.record(error))
+            .map_err(|error| fail(error.to_string()))?;
+        Ok(Box::new(GeoConsumer::new(consumer)))
+    }
+
+    fn consumer_builder(
+        &self,
+        name: &str,
+        stream_id: ffi::Identifier,
+        topic_id: ffi::Identifier,
+        group: bool,
+        options: ffi::ConsumerOptions,
+    ) -> Result<IggyConsumerBuilder, String> {
+        let rust_stream_id = RustIdentifier::try_from(stream_id)?;
+        let rust_topic_id = RustIdentifier::try_from(topic_id)?;
         // The builders take names, so the stream and topic identifiers replace them.
         let builder = if group {
-            self.inner.consumer_group(&name, &name, &name)
+            self.inner.consumer_group(name, name, name)
         } else {
-            self.inner.consumer(&name, &name, &name)
+            self.inner.consumer(name, name, name)
         };
         let mut builder = builder
-            .map_err(|error| fail(error.to_string()))?
+            .map_err(|error| error.to_string())?
             .stream(rust_stream_id)
             .topic(rust_topic_id);
         if !group {
@@ -669,12 +742,10 @@ impl Client {
             builder = builder.do_not_create_consumer_group_if_not_exists();
         }
         if options.has_start {
-            builder =
-                builder.polling_strategy(PollingStrategy::try_from(options.start).map_err(fail)?);
+            builder = builder.polling_strategy(PollingStrategy::try_from(options.start)?);
         }
         if options.has_poll_options {
-            builder =
-                builder.poll_options(PollOptions::try_from(options.poll_options).map_err(fail)?);
+            builder = builder.poll_options(PollOptions::try_from(options.poll_options)?);
         }
         if options.has_prefetch_bytes {
             builder = builder.prefetch_bytes(options.prefetch_bytes);
@@ -685,12 +756,7 @@ impl Client {
         if options.allow_replay {
             builder = builder.allow_replay();
         }
-        let mut consumer = builder.build();
-        RUNTIME
-            .block_on(consumer.init())
-            .inspect_err(|error| error_info.record(error))
-            .map_err(|error| fail(error.to_string()))?;
-        Ok(Box::new(ConsumerHandle::new(consumer)))
+        Ok(builder)
     }
 
     pub fn reader(
@@ -836,9 +902,9 @@ impl Client {
         let rust_stream_id = RustIdentifier::try_from(stream_id).map_err(|error| {
             format!("Could not get topics page: invalid stream identifier: {error}")
         })?;
-        let stream_id = &rust_stream_id;
+        let stream = &rust_stream_id;
         read_page(query, |query| async move {
-            self.inner.get_topics_page(stream_id, &query).await
+            self.inner.get_topics_page(stream, &query).await
         })
         .inspect_err(|error| error_info.record(error))
         .map_err(|error| format!("Could not get topics page on stream '{rust_stream_id}': {error}"))
@@ -978,10 +1044,10 @@ impl Client {
         let rust_topic_id = RustIdentifier::try_from(topic_id).map_err(|error| {
             format!("Could not get partitions page: invalid topic identifier: {error}")
         })?;
-        let (stream_id, topic_id) = (&rust_stream_id, &rust_topic_id);
+        let (stream, topic) = (&rust_stream_id, &rust_topic_id);
         read_page(query, |query| async move {
             self.inner
-                .get_partitions_page(stream_id, topic_id, &query)
+                .get_partitions_page(stream, topic, &query)
                 .await
         })
         .inspect_err(|error| error_info.record(error))
@@ -1131,10 +1197,10 @@ impl Client {
         let rust_topic_id = RustIdentifier::try_from(topic_id).map_err(|error| {
             format!("Could not get consumer groups page: invalid topic identifier: {error}")
         })?;
-        let (stream_id, topic_id) = (&rust_stream_id, &rust_topic_id);
+        let (stream, topic) = (&rust_stream_id, &rust_topic_id);
         read_page(query, |query| async move {
             self.inner
-                .get_consumer_groups_page(stream_id, topic_id, &query)
+                .get_consumer_groups_page(stream, topic, &query)
                 .await
         })
         .inspect_err(|error| error_info.record(error))
@@ -1209,7 +1275,10 @@ impl Client {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the C++ bridge exposes these arguments separately"
+    )]
     pub fn store_consumer_offset(
         &self,
         stream_id: ffi::Identifier,
@@ -1768,7 +1837,10 @@ impl Client {
         .map_err(|error| format!("Could not get users page: {error}"))
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the C++ bridge exposes these arguments separately"
+    )]
     pub fn create_user(
         &self,
         username: String,
@@ -2073,7 +2145,7 @@ where
     RUNTIME.block_on(read(query)).map(P::from)
 }
 
-fn is_option_error(error: &IggyError) -> bool {
+const fn is_option_error(error: &IggyError) -> bool {
     matches!(
         error,
         IggyError::UnsupportedOptionKey(_)
@@ -2089,6 +2161,10 @@ fn is_option_error(error: &IggyError) -> bool {
     )
 }
 
+#[expect(
+    unsafe_code,
+    reason = "the caller transfers the pointer returned by Box::into_raw exactly once"
+)]
 pub unsafe fn delete_connection(client: *mut Client) {
     if !client.is_null() {
         unsafe {
@@ -2098,6 +2174,10 @@ pub unsafe fn delete_connection(client: *mut Client) {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "tests inspect the final state and stop at the first broken assumption"
+)]
 mod tests {
     use super::*;
     use crate::messages::default_poll_options;

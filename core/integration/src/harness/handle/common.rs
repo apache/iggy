@@ -15,17 +15,23 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Process helpers that the handles of the harness share: binary lookup, log
+//! capture, liveness checks and the SIGTERM then SIGKILL stop.
+
 use std::env;
 use std::fs;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::harness::error::TestBinaryError;
 
+/// How many health probes a handle sends before it gives up. The MCP handle
+/// uses three times as many.
 pub const DEFAULT_HEALTH_CHECK_RETRIES: u32 = 1000;
+/// The pause between two health probes, in milliseconds.
 pub const DEFAULT_HEALTH_CHECK_INTERVAL_MS: u64 = 20;
 /// How long a graceful stop waits after SIGTERM before it sends SIGKILL.
 pub const SIGTERM_TIMEOUT: Duration = Duration::from_secs(5);
@@ -38,6 +44,11 @@ const CARGO_BIN_EXE_PREFIX: &str = "CARGO_BIN_EXE_";
 /// another package is looked up in every ancestor directory of the test binary: cargo puts final
 /// binaries in `target/<profile>/` and test binaries below it, at a depth that changes between
 /// cargo versions (`deps/` before 1.100, `build/<package>/<hash>/out/` since then).
+///
+/// # Errors
+///
+/// When the path of the test binary cannot be read, or no ancestor directory
+/// holds the binary ([`io::ErrorKind::NotFound`]).
 pub fn cargo_bin_path(name: &str) -> io::Result<PathBuf> {
     if let Some(path) = env::var_os(format!("{CARGO_BIN_EXE_PREFIX}{name}")) {
         return Ok(PathBuf::from(path));
@@ -70,17 +81,24 @@ pub(crate) fn cargo_bin_command(name: &str) -> Result<Command, TestBinaryError> 
 }
 
 /// Collect stdout and stderr logs from file paths.
+#[must_use]
 pub fn collect_logs(
     stdout_path: &Option<PathBuf>,
     stderr_path: &Option<PathBuf>,
 ) -> (String, String) {
+    read_logs(stdout_path.as_deref(), stderr_path.as_deref())
+}
+
+/// [`collect_logs`] over borrowed paths.
+pub(crate) fn read_logs(
+    stdout_path: Option<&Path>,
+    stderr_path: Option<&Path>,
+) -> (String, String) {
     let stdout = stdout_path
-        .as_ref()
         .and_then(|p| fs::read_to_string(p).ok())
         .unwrap_or_else(|| "[No stdout log]".to_string());
 
     let stderr = stderr_path
-        .as_ref()
         .and_then(|p| fs::read_to_string(p).ok())
         .unwrap_or_else(|| "[No stderr log]".to_string());
 
@@ -94,6 +112,7 @@ pub fn collect_logs(
 /// panicked; the report also drowns at the tail of the full log dump. Stderr
 /// is quiet in normal operation, so returning it whole keeps the decisive
 /// lines together with any abort context around them.
+#[must_use]
 pub fn stderr_panic_report(stderr_path: &Option<PathBuf>) -> Option<String> {
     let stderr = stderr_path
         .as_ref()
@@ -125,41 +144,50 @@ pub fn dump_logs_on_panic(
 ) {
     if std::thread::panicking() {
         let (stdout, stderr) = collect_logs(stdout_path, stderr_path);
-        eprintln!("{} stdout:\n{}", binary_name, stdout);
-        eprintln!("{} stderr:\n{}", binary_name, stderr);
+        eprintln!("{binary_name} stdout:\n{stdout}");
+        eprintln!("{binary_name} stderr:\n{stderr}");
     }
 }
 
 /// Check if a process is alive by PID.
 #[cfg(target_os = "linux")]
+#[must_use]
 pub fn is_process_alive(pid: u32) -> bool {
-    let stat_path = format!("/proc/{}/stat", pid);
-    match fs::read_to_string(&stat_path) {
-        Ok(content) => {
-            if let Some(state_start) = content.rfind(')') {
-                let state = content[state_start + 1..].trim().chars().next();
-                !matches!(state, Some('Z') | Some('X'))
-            } else {
-                false
-            }
-        }
-        Err(_) => false,
-    }
+    let stat_path = format!("/proc/{pid}/stat");
+    fs::read_to_string(&stat_path).is_ok_and(|content| {
+        content.rfind(')').is_some_and(|state_start| {
+            let state = content[state_start + 1..].trim().chars().next();
+            !matches!(state, Some('Z' | 'X'))
+        })
+    })
 }
 
+/// Checks whether the caller can signal the process without sending a signal.
 #[cfg(all(unix, not(target_os = "linux")))]
+#[must_use]
+#[expect(
+    unsafe_code,
+    reason = "`kill` with signal 0 takes only integers and sends no signal: it only checks that the process exists"
+)]
 pub fn is_process_alive(pid: u32) -> bool {
     unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
 }
 
-/// Reap a dead child by PID and describe how it exited: normal exit code,
-/// or terminating signal plus whether a core was dumped. `waitpid` only
-/// succeeds from the spawning process; returns None when the child is
-/// still running or was already reaped by another waiter.
+/// Reap a dead child by PID and describe how it exited.
+///
+/// The description names the exit code, or the terminating signal and
+/// whether a core was dumped. `waitpid` only succeeds from the spawning
+/// process; returns None when the child is still running or was already
+/// reaped by another waiter.
 #[cfg(unix)]
+#[must_use]
+#[expect(
+    unsafe_code,
+    reason = "`status` is a live local, so `waitpid` writes its result through a valid pointer"
+)]
 pub fn reap_exit_status(pid: u32) -> Option<String> {
     let mut status: libc::c_int = 0;
-    let reaped = unsafe { libc::waitpid(pid as libc::pid_t, &mut status, libc::WNOHANG) };
+    let reaped = unsafe { libc::waitpid(pid as libc::pid_t, &raw mut status, libc::WNOHANG) };
     if reaped != pid as libc::pid_t {
         return None;
     }
@@ -179,6 +207,8 @@ pub fn reap_exit_status(pid: u32) -> Option<String> {
 /// A child after [`graceful_kill`], ready for final cleanup
 /// (`wait_with_output`).
 pub struct GracefulKill {
+    /// The child after the stop. `wait_with_output` waits for it, reaps it and
+    /// reads its pipes.
     pub child: Child,
     /// The child outlived the SIGTERM grace period and got SIGKILL.
     pub killed_after_timeout: bool,
@@ -189,6 +219,7 @@ pub struct GracefulKill {
 
 /// Gracefully stop a child process: SIGTERM, wait up to
 /// [`SIGTERM_TIMEOUT`], then SIGKILL.
+#[must_use]
 pub fn graceful_kill(child: Child) -> GracefulKill {
     send_sigterm(&child);
     wait_or_kill(child, Instant::now() + SIGTERM_TIMEOUT)
@@ -196,6 +227,10 @@ pub fn graceful_kill(child: Child) -> GracefulKill {
 
 /// The first half of [`graceful_kill`], for callers that signal several
 /// processes before waiting for any of them.
+#[expect(
+    unsafe_code,
+    reason = "`kill` takes only integers and touches no memory of this process"
+)]
 pub fn send_sigterm(child: &Child) {
     unsafe {
         libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
@@ -204,6 +239,7 @@ pub fn send_sigterm(child: &Child) {
 
 /// The second half of [`graceful_kill`]: wait for a child that already got
 /// SIGTERM until `deadline`, then SIGKILL it.
+#[must_use]
 pub fn wait_or_kill(mut child: Child, deadline: Instant) -> GracefulKill {
     // Polls once even past the deadline: a caller that waited for other
     // children first may reach this one after it already exited in time.
@@ -228,6 +264,10 @@ pub fn wait_or_kill(mut child: Child, deadline: Instant) -> GracefulKill {
         }
     }
 
+    #[expect(
+        unsafe_code,
+        reason = "`kill` takes only integers and touches no memory of this process"
+    )]
     unsafe {
         libc::kill(child.id() as libc::pid_t, libc::SIGKILL);
     }

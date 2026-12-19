@@ -411,7 +411,7 @@ func loadFixture(t *testing.T) fixtureFile {
 }
 
 func checkConstants(t *testing.T, constants fixtureConstants) {
-	assert.Equal(t, constants.ProtocolVersion.Packed, vsr.ProtocolVersion, constants.ProtocolVersion.Text)
+	assert.Equal(t, constants.ProtocolVersion.Packed, vsr.PlacementStatusProtocol, constants.ProtocolVersion.Text)
 	assert.Equal(t, uint32(ierror.CannotModifyRootUserCode), constants.ErrorCodes["cannot_modify_root_user"])
 
 	codes := map[string]command.Code{

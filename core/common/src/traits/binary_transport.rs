@@ -17,7 +17,7 @@
 
 use crate::{
     ClientState, Credentials, DiagnosticEvent, Identifier, IggyError, NonZeroIggyDuration,
-    PartitionContext,
+    PartitionContext, Partitioning,
 };
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -51,7 +51,7 @@ tokio::task_local! {
 /// The caller sign-in shared by every request of one public operation.
 /// The owner is stable across session recovery and distinguishes nested clients.
 #[doc(hidden)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BinaryOperationLineage {
     owner: u128,
     lineage: u64,
@@ -74,6 +74,26 @@ impl BinaryOperationLineage {
     pub const fn lineage(self) -> u64 {
         self.lineage
     }
+}
+
+/// What cached routes tell a send about the partition count of its topic. A key is never mapped
+/// with a count that can be old: its write would learn the new count only after the pick, and the
+/// next write of the key would go to another partition.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoutedCount {
+    Known(u32),
+    /// The lookup of this route tells the count.
+    Idle(IdleRoute),
+    /// Only the topic details tell the count.
+    Unknown,
+}
+
+/// The partition of a key that has no route in use. Its write needs the same lookup.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct IdleRoute {
+    pub partition_id: u32,
 }
 
 pin_project! {
@@ -251,15 +271,30 @@ pub trait BinaryTransport {
     ) -> Result<Bytes, IggyError>
     where
         Self: Sync;
-    /// The partition count from the newest usable route for this topic.
+    /// What the cached routes of the topic tell a send with `partitioning` about the partition
+    /// count.
     #[doc(hidden)]
     fn routed_partition_count(
         &self,
         _stream_id: &Identifier,
         _topic_id: &Identifier,
-    ) -> Option<u32> {
-        None
+        _partitioning: &Partitioning,
+    ) -> RoutedCount {
+        RoutedCount::Unknown
     }
+
+    /// The partition count of the topic after a lookup of the route of `partition_id`, unless
+    /// the cached one is usable.
+    #[doc(hidden)]
+    async fn partition_count_by_route(
+        &self,
+        _stream_id: &Identifier,
+        _topic_id: &Identifier,
+        _partition_id: u32,
+    ) -> Result<u32, IggyError> {
+        Err(IggyError::FeatureUnavailable)
+    }
+
     /// Route a poll with bounded server wait and response size.
     async fn send_poll_with_response_and_options(
         &self,
@@ -519,13 +554,17 @@ pub fn decode_session_binding(
 mod tests {
     use super::*;
     use crate::{
-        AutoCommit, Client, CommitPolicy, Consumer, ConsumerGroupClientState, DeferredPollOptions,
-        MIN_DEFERRED_POLL_REPLY_MARGIN_US, MessageClient, PollOptions, PollingKind,
-        PollingStrategy, fetch_binary_messages, sync_group_assignment,
+        ActivateRelease, AttestMigration, AutoCommit, BeginImport, BeginMigration, Client,
+        ClusterClient, ClusterNodeId, ClusterRequestId, CommitPolicy, Consumer,
+        ConsumerGroupClientState, DeferredPollOptions, MIN_DEFERRED_POLL_REPLY_MARGIN_US,
+        MessageClient, MigrationId, PollOptions, PollingKind, PollingStrategy,
+        fetch_binary_messages, sync_group_assignment,
     };
     use bytes::BytesMut;
-    use iggy_binary_protocol::codes::SYNC_CONSUMER_GROUP_CODE;
-    use iggy_binary_protocol::codes::{GET_PARTITION_ROUTE_CODE, PING_CODE, SEND_MESSAGES_CODE};
+    use iggy_binary_protocol::codes::{
+        ATTEST_MIGRATION_CODE, GET_PARTITION_ROUTE_CODE, MANAGE_CLUSTER_CODE, PING_CODE,
+        SEND_MESSAGES_CODE, SYNC_CONSUMER_GROUP_CODE,
+    };
     use iggy_binary_protocol::requests::consumer_offsets::{
         DeleteConsumerOffsetRequest, StoreConsumerOffsetRequest,
     };
@@ -536,6 +575,9 @@ mod tests {
     use iggy_binary_protocol::responses::messages::{
         FetchMessagesResponse, FetchMessagesSection, FetchMessagesSectionHeader,
         PollMessagesResponseHeader,
+    };
+    use iggy_binary_protocol::version::{
+        MIGRATION_PROTOCOL, PLACEMENT_STATUS_PROTOCOL, RELEASE_ACTIVATION_PROTOCOL, ROUTES_BY_EPOCH,
     };
     use iggy_binary_protocol::{
         AckLevel, STATUS_OK, WireConsumer, WireIdentifier, WirePartitioning, WirePollingStrategy,
@@ -562,6 +604,7 @@ mod tests {
     /// Keeps the provided `send_raw_with_response`, the behavior under test.
     #[derive(Debug, Default)]
     struct Recorder {
+        protocol: Option<u32>,
         calls: Mutex<Vec<Call>>,
         state: Arc<ConsumerGroupClientState>,
         sync: Mutex<Option<SyncPublication>>,
@@ -643,6 +686,15 @@ mod tests {
                 .to_bytes());
             }
             Ok(Bytes::from_static(RECEIPT))
+        }
+
+        async fn send_raw_to_replica(
+            &self,
+            code: u32,
+            payload: Bytes,
+            _replica_id: u8,
+        ) -> Result<Bytes, IggyError> {
+            self.send_raw_with_response(code, payload).await
         }
 
         async fn send_offset_write_with_response(
@@ -743,6 +795,14 @@ mod tests {
         fn sdk_version(&self) -> &'static str {
             "0.0.0"
         }
+
+        fn sdk_version_info(&self) -> Result<iggy_binary_protocol::ClientVersionInfo, IggyError> {
+            let mut info = crate::rust_sdk_version_info(self.sdk_version())?;
+            if let Some(version) = self.protocol {
+                info.protocol_version = version;
+            }
+            Ok(info)
+        }
     }
 
     #[async_trait]
@@ -758,6 +818,80 @@ mod tests {
         }
         async fn subscribe_events(&self) -> async_broadcast::Receiver<DiagnosticEvent> {
             async_broadcast::broadcast(1).1
+        }
+    }
+
+    #[tokio::test]
+    async fn given_an_older_protocol_when_activating_or_migrating_should_refuse_before_sending() {
+        let request_id = ClusterRequestId::try_from(1).unwrap();
+        let migration_id = MigrationId::try_from(2).unwrap();
+        let activate = ActivateRelease {
+            request_id,
+            expected_revision: 1,
+            source_level: 1,
+            target_level: 2,
+        };
+        let export = BeginMigration {
+            verifier: None,
+            request_id,
+            expected_revision: 1,
+            migration_id,
+            generation: 1,
+            target_cluster: 3u128.into(),
+        };
+        let import = BeginImport {
+            request_id,
+            expected_revision: 1,
+            migration_id,
+            generation: 1,
+            source_cluster: 4u128.into(),
+            manifest: [5; 32].into(),
+            verification_key: [6; 32].into(),
+        };
+        let node = ClusterNodeId::try_from(1).unwrap();
+        let attest = AttestMigration {
+            operation_id: 7,
+            challenge: [8; 32].into(),
+        };
+        for version in [
+            PLACEMENT_STATUS_PROTOCOL,
+            RELEASE_ACTIVATION_PROTOCOL,
+            MIGRATION_PROTOCOL,
+        ] {
+            for capability in [0, ROUTES_BY_EPOCH] {
+                let client = Recorder {
+                    protocol: Some(version | capability),
+                    ..Recorder::default()
+                };
+                let activation = client.activate_release(&activate).await;
+                if version < RELEASE_ACTIVATION_PROTOCOL {
+                    assert_eq!(activation, Err(IggyError::FeatureUnavailable));
+                    assert_eq!(client.take_calls(), Vec::new());
+                } else {
+                    assert!(matches!(
+                        client.take_calls().as_slice(),
+                        [Call::Raw(MANAGE_CLUSTER_CODE, ..)]
+                    ));
+                }
+                let begin = client.begin_migration(&export).await;
+                let install = client.begin_import(&import).await;
+                let proof = client.attest_migration(node, &attest).await;
+                if version < MIGRATION_PROTOCOL {
+                    assert_eq!(begin, Err(IggyError::FeatureUnavailable));
+                    assert_eq!(install, Err(IggyError::FeatureUnavailable));
+                    assert_eq!(proof, Err(IggyError::FeatureUnavailable));
+                    assert_eq!(client.take_calls(), Vec::new());
+                } else {
+                    assert!(matches!(
+                        client.take_calls().as_slice(),
+                        [
+                            Call::Raw(MANAGE_CLUSTER_CODE, ..),
+                            Call::Raw(MANAGE_CLUSTER_CODE, ..),
+                            Call::Raw(ATTEST_MIGRATION_CODE, ..),
+                        ]
+                    ));
+                }
+            }
         }
     }
 

@@ -40,7 +40,7 @@ struct TestPartitionCreateCmd {
 }
 
 impl TestPartitionCreateCmd {
-    fn new(
+    const fn new(
         stream_name: String,
         topic_name: String,
         partitions_count: u32,
@@ -63,14 +63,14 @@ impl TestPartitionCreateCmd {
 
         // Use actual stream ID if available, otherwise use stream name as fallback
         if let Some(stream_id) = self.actual_stream_id {
-            command.push(format!("{}", stream_id));
+            command.push(format!("{stream_id}"));
         } else {
             command.push(self.stream_name.clone());
         }
 
         // Use actual topic ID if available, otherwise use topic name as fallback
         if let Some(topic_id) = self.actual_topic_id {
-            command.push(format!("{}", topic_id));
+            command.push(format!("{topic_id}"));
         } else {
             command.push(self.topic_name.clone());
         }
@@ -117,22 +117,19 @@ impl IggyCmdTestCase for TestPartitionCreateCmd {
     }
 
     fn verify_command(&self, command_state: Assert) {
-        let stream_id = if let Some(stream_id) = self.actual_stream_id {
-            format!("{}", stream_id)
-        } else {
-            self.stream_name.clone()
-        };
+        let stream_id = self.actual_stream_id.map_or_else(
+            || self.stream_name.clone(),
+            |stream_id| format!("{stream_id}"),
+        );
 
-        let topic_id = if let Some(topic_id) = self.actual_topic_id {
-            format!("{}", topic_id)
-        } else {
-            self.topic_name.clone()
-        };
+        let topic_id = self
+            .actual_topic_id
+            .map_or_else(|| self.topic_name.clone(), |topic_id| format!("{topic_id}"));
 
         let mut partitions = String::from("partition");
         if self.new_partitions > 1 {
             partitions.push('s');
-        };
+        }
 
         let message = format!(
             "Executing create {} {partitions} for topic with ID: {} and stream with ID: {}\nCreated {} {partitions} for topic with ID: {} and stream with ID: {}\n",
@@ -185,7 +182,7 @@ pub async fn should_be_successful() {
             String::from("main"),
             String::from("sync"),
             1,
-            Default::default(),
+            CompressionAlgorithm::default(),
             1,
         ))
         .await;
@@ -194,7 +191,7 @@ pub async fn should_be_successful() {
             String::from("stream"),
             String::from("topic"),
             3,
-            Default::default(),
+            CompressionAlgorithm::default(),
             2,
         ))
         .await;
@@ -203,7 +200,7 @@ pub async fn should_be_successful() {
             String::from("development"),
             String::from("probe"),
             0,
-            Default::default(),
+            CompressionAlgorithm::default(),
             4,
         ))
         .await;
@@ -212,7 +209,7 @@ pub async fn should_be_successful() {
             String::from("production"),
             String::from("test"),
             4,
-            Default::default(),
+            CompressionAlgorithm::default(),
             1,
         ))
         .await;
@@ -221,13 +218,12 @@ pub async fn should_be_successful() {
 #[tokio::test]
 #[parallel]
 pub async fn should_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::help_message();
+    let iggy_cmd_test = IggyCmdTest::help_message();
 
-    iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
-            vec!["partition", "create", "--help"],
-            format!(
-                r#"Create partitions for the specified topic ID
+    iggy_cmd_test.execute_test_for_help_command(&TestHelpCmd::new(
+        vec!["partition", "create", "--help"],
+        format!(
+            r"Create partitions for the specified topic ID
 and stream ID based on the given count.
 
 Stream ID can be specified as a stream name or ID
@@ -258,22 +254,20 @@ Arguments:
 Options:
   -h, --help
           Print help (see a summary with '-h')
-"#,
-            ),
-        ))
-        .await;
+",
+        ),
+    ));
 }
 
 #[tokio::test]
 #[parallel]
 pub async fn should_short_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::default();
+    let iggy_cmd_test = IggyCmdTest::default();
 
-    iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
-            vec!["partition", "create", "-h"],
-            format!(
-                r#"Create partitions for the specified topic ID
+    iggy_cmd_test.execute_test_for_help_command(&TestHelpCmd::new(
+        vec!["partition", "create", "-h"],
+        format!(
+            r"Create partitions for the specified topic ID
 and stream ID based on the given count.
 
 {USAGE_PREFIX} partition create <STREAM_ID> <TOPIC_ID> <PARTITIONS_COUNT>
@@ -285,8 +279,7 @@ Arguments:
 
 Options:
   -h, --help  Print help (see more with '--help')
-"#,
-            ),
-        ))
-        .await;
+",
+        ),
+    ));
 }

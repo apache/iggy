@@ -15,6 +15,17 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! The shard runtime of the Iggy server. Each core runs one [`IggyShard`]:
+//! a message pump that owns the partitions of the shard, and on shard 0 the
+//! metadata plane. It routes frames between the shards and serves partition
+//! I/O, polls, state transfers, tiered storage and metrics.
+
+#![expect(
+    clippy::future_not_send,
+    reason = "every shard and its partitions live on one compio shard thread, and their \
+              futures hold `Rc`, `Cell` and `RefCell` state that never crosses threads"
+)]
+
 pub mod builder;
 pub mod commit_batch;
 pub mod config;
@@ -47,11 +58,12 @@ mod long_term_retention;
 mod long_term_rewrites;
 mod manifest_publishes;
 mod object_deletes;
+pub mod overload;
 mod peer_copies;
 pub use peer_copies::{
-    CopyFallback, ExecutorPeerCopyStore, FinishedPeerCopy, PEER_COPY_SLOTS, PeerCopyStore,
-    PeerCopyTarget, REMOVAL_CHECK_BOUND, REMOVAL_CHECK_INTERVAL, REMOVAL_MARKER_BODY,
-    SERVER_SIDE_COPY_RETRY, ServerSideCopy, removal_fence,
+    ComposeFallback, CopyFallback, ExecutorPeerCopyStore, FinishedPeerCopy, PEER_COPY_SLOTS,
+    PeerCopyStore, PeerCopyTarget, REMOVAL_CHECK_BOUND, REMOVAL_CHECK_INTERVAL,
+    REMOVAL_MARKER_BODY, SERVER_SIDE_COPY_RETRY, ServerSideCopy, StoredPeerCopy, removal_fence,
 };
 pub mod link_holds;
 pub mod link_pulls;
@@ -59,9 +71,15 @@ pub mod peer_links;
 mod peer_manifest_follows;
 pub mod peers;
 
+/// Requests sent between the shards during a migration.
+pub mod migration_frame;
+/// Migration import steps that the shard owning a partition runs.
+pub mod migration_import;
+mod migration_seal;
 mod placement_coordinator;
 mod poll;
 mod primary_rebalance;
+mod release_activation;
 mod retirement;
 pub mod rewrite_pacing;
 mod router;
@@ -70,31 +88,16 @@ mod segment_verifies;
 mod sender_binding;
 mod served_reads;
 pub mod shards_table;
+mod store_handoff;
 mod store_view_reads;
 #[cfg(test)]
 mod test_support;
 pub mod tier_service;
 mod topic_object_checks;
-pub use peer_manifest_follows::{FinishedPeerManifestRead, ListedPeerManifest};
 mod upload_pacing;
 
+use bytes::Bytes;
 pub use config::CoordinatorConfig;
-pub use host::{NoopHost, ShardHost};
-pub use poll::deferred::{
-    ANY_MESSAGE, CommitGate, DeferredPollContext, DeferredPollRequest, KNOWN_BYTES_SLACK,
-    OversizedTurn, PollQuotaIdentity, ReadinessTarget, ReadinessWait, ReadinessWatch, ReadyTarget,
-    ServedState, WatchedState,
-};
-
-pub use poll::{ConsumerAttachment, PollCompleted};
-/// How often the replication gauges and partition reports refresh.
-pub use primary_rebalance::PROBE_INTERVAL as PARTITION_REPORT_INTERVAL;
-pub use primary_rebalance::{PROBE_TIMEOUT, PeerObservation, PeerReachability};
-
-pub use retirement::{RetirementChanges, node_bit, nodes_in};
-pub use router::CONSENSUS_TICK_INTERVAL;
-pub use sender_binding::FrameOrigin;
-
 use consensus::{
     Consensus, ConsensusClock, DVC_HEADERS_MAX, DvcSuffix, MergedLog, MuxPlane, Pipeline,
     Sequencer, VsrAction, VsrConsensus, dvc_blank,
@@ -102,16 +105,34 @@ use consensus::{
 #[cfg(feature = "simulator")]
 use consensus::{LocalPipeline, ReplicaSet};
 use futures::FutureExt;
+pub use host::{NoopHost, ShardHost};
 use iggy_binary_protocol::primitives::partition_status::PartitionStatusEntry;
-
 use iggy_binary_protocol::requests::cluster::ReportClusterTransitionRequest;
+pub use peer_manifest_follows::{FinishedPeerManifestRead, ListedPeerManifest};
+pub use poll::deferred::{
+    ANY_MESSAGE, CommitGate, DeferredPollContext, DeferredPollRequest, KNOWN_BYTES_SLACK,
+    OversizedTurn, PollQuotaIdentity, ReadinessTarget, ReadinessWait, ReadinessWatch, ReadyTarget,
+    ServedState, WatchedState,
+};
+pub use poll::{ConsumerAttachment, PollCompleted};
+/// How often the replication gauges and partition reports refresh.
+pub use primary_rebalance::PROBE_INTERVAL as PARTITION_REPORT_INTERVAL;
+pub use primary_rebalance::{
+    ClusterDiscovery, MOVE_HOLD_INTERVAL, MOVE_WATCH_INTERVAL, PROBE_TIMEOUT, PeerObservation,
+    PeerReachability, SHED_PASS_INTERVAL, SUSTAINED_UNREACHABLE_ROUNDS,
+};
+pub use retirement::{RetirementChanges, node_bit, nodes_in};
+pub use router::CONSENSUS_TICK_INTERVAL;
+pub use sender_binding::FrameOrigin;
 
+#[cfg(test)]
+use iggy_binary_protocol::Command;
 use iggy_binary_protocol::responses::system::GetMetadataChangesResponse;
 use iggy_binary_protocol::{
-    CHECKSUM_UNSEALED, Command, ConsumerSession, ConsumerSessionHeartbeatHeader,
-    ForwardCompletionHeader, ForwardLogoutResultHeader, ForwardRegisterResultHeader, GenericHeader,
-    PrepareHeader, RequestPreparesHeader, RequestStateTransferHeader, RoutedRequestHeader,
-    SegmentDeleteHeader, StateChunkHeader,
+    CHECKSUM_UNSEALED, ConsumerSession, ConsumerSessionHeartbeatHeader, ForwardCompletionHeader,
+    ForwardLogoutResultHeader, ForwardRegisterResultHeader, GenericHeader, PrepareHeader,
+    RequestPreparesHeader, RequestStateTransferHeader, RoutedRequestHeader, SegmentDeleteHeader,
+    StateChunkHeader,
 };
 use iggy_common::variadic;
 use iggy_common::{EncryptorKind, IggyError, IggyExpiry, IggyTimestamp, MetadataChangesQuery};
@@ -125,24 +146,18 @@ use message_bus::{BusMessage, ConnectionPermit, MessageBus, ReplicaLinkId, Share
 use metadata::IggyMetadata;
 use metadata::impls::metadata::{PartitionPlacementView, StreamsFrontend, metadata_wal_head};
 use metadata::stm::StateMachine;
-
 use metadata::{BoundSession, MetadataSubmitError};
-
 use partitions::{IggyPartition, IggyPartitions, PollFragments, PollingArgs, PollingConsumer};
-
+use server_common::disk_io::BytePermit;
 use server_common::sharding::{IggyNamespace, ShardId};
-
 use server_common::{MESSAGE_ALIGN, Message, MessageBag, iobuf::Frozen};
 use shards_table::{PartitionShards, ShardsTable};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::future::Future;
-use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
-
 use std::ops::RangeInclusive;
 use std::rc::Rc;
 use std::sync::Arc;
-
 use std::time::{Duration, Instant};
 
 mod commits;
@@ -153,6 +168,10 @@ mod metadata_ticks;
 mod metadata_transfer;
 mod parked_frames;
 mod partition_reads;
+mod partition_release_activation;
+pub use partition_release_activation::{
+    enforce_published_partition_release, published_partition_release_floor,
+};
 mod partition_targets;
 mod partition_transfer_install;
 mod partition_transfer_serve;
@@ -163,6 +182,7 @@ mod ticks;
 mod view_changes;
 mod view_fences;
 mod vsr_dispatch;
+mod warn_pace;
 
 use view_fences::{
     anchor_view_fence_from_start_view, anchor_view_fence_from_view_log, fence_view_window_below,
@@ -173,30 +193,43 @@ use vsr_dispatch::{
     dispatch_partition_wire_actions_batched, dispatch_vsr_actions, read_settings_of,
     send_replayed_prepare,
 };
+use warn_pace::WarnPace;
 
+/// The consensus planes of a shard, metadata and partitions, behind one mux
+/// that hands each frame to the plane of its group.
 pub type ShardPlane<B, J, S, M, SB = PingPongSuperblock> =
     MuxPlane<variadic!(IggyMetadata<VsrConsensus<B>, J, S, M, SB>, IggyPartitions<B, SB>)>;
 
+/// The id and the name that a shard is built with.
 pub struct ShardIdentity {
+    /// The index of the shard on its node. Senders and inboxes are indexed by it.
     pub id: u16,
+    /// A name for the shard, chosen by the caller.
     pub name: String,
 }
 
 impl ShardIdentity {
+    /// The identity of the shard with index `id` on its node.
     #[must_use]
     pub const fn new(id: u16, name: String) -> Self {
         Self { id, name }
     }
 }
 
+/// What every partition consensus group of a shard shares: the cluster, this
+/// replica, the bus and the clock.
 pub struct PartitionConsensusConfig<B>
 where
     B: MessageBus,
 {
+    /// The cluster id that every frame of the groups carries.
     pub cluster_id: u128,
     /// Cluster-wide VSR replica id; independent of `IggyShard::id`.
     pub self_replica_id: u8,
+    /// Replicas in the cluster. A group without a member set of its own has all
+    /// of them as members.
     pub replica_count: u8,
+    /// The bus that every group sends on.
     pub bus: B,
     /// Time source handed to every partition consensus group built from
     /// this config (`init_partition`, simulator-only). Production groups
@@ -231,6 +264,9 @@ pub struct PartitionMaterialisation {
 
 #[cfg(feature = "simulator")]
 impl PartitionMaterialisation {
+    /// The materialisation of the incarnation created at `epoch` in
+    /// `created_view`. `first_initialization` says that this replica builds it
+    /// for the first time.
     #[must_use]
     pub const fn new(epoch: u64, created_view: u32, first_initialization: bool) -> Self {
         Self {
@@ -244,18 +280,22 @@ impl PartitionMaterialisation {
         }
     }
 
+    /// Caps the consumer offset keys of the partition at `consumer_offsets_max`.
     #[must_use]
     pub const fn with_consumer_offsets_max(mut self, consumer_offsets_max: usize) -> Self {
         self.consumer_offsets_max = consumer_offsets_max;
         self
     }
 
+    /// Runs the group with `members`. `None` keeps every node.
     #[must_use]
     pub const fn with_members(mut self, members: Option<ReplicaSet>) -> Self {
         self.members = members;
         self
     }
 
+    /// Sets the metadata op that created the incarnation, see
+    /// `IggyPartition::start_at_create_op`.
     #[must_use]
     pub const fn with_created_op(mut self, created_op: u64) -> Self {
         self.created_op = created_op;
@@ -332,11 +372,14 @@ impl PartitionMaterialisation {
 /// system a chance to catch a misorder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReplicaTopology {
+    /// The cluster-wide VSR replica id of this node.
     pub self_replica_id: u8,
+    /// Replicas in the cluster.
     pub replica_count: u8,
 }
 
 impl ReplicaTopology {
+    /// Replica `self_replica_id` of a cluster of `replica_count`.
     #[must_use]
     pub const fn new(self_replica_id: u8, replica_count: u8) -> Self {
         Self {
@@ -350,6 +393,7 @@ impl<B> PartitionConsensusConfig<B>
 where
     B: MessageBus,
 {
+    /// [`Self::with_clock`] on the system clock.
     #[must_use]
     pub fn new(cluster_id: u128, topology: ReplicaTopology, bus: B) -> Self {
         Self::with_clock(cluster_id, topology, bus, ConsensusClock::system())
@@ -418,13 +462,24 @@ struct ParkedVote {
 /// Logout preserves them so its caller can distinguish an unknown outcome
 /// from a request that never entered the primary pipeline.
 pub enum MetadataSubmit {
+    /// A shard other than shard 0 hands a client `DeleteSegments` to shard 0,
+    /// which asks the primary node of the partition for the offset that the
+    /// delete truncates to.
     ResolveSegmentDelete {
+        /// The partition.
         namespace: IggyNamespace,
+        /// Oldest sealed segments that the client asked to delete.
         count: u32,
+        /// The revision that created the partition, which names its incarnation.
         created_revision: u64,
+        /// Lowest committed metadata op that the partition primary needs before it
+        /// resolves the query.
         minimum_metadata_op: u64,
+        /// Gets the offset below which sealed segments go, or the refusal.
         reply: Sender<Result<u64, IggyError>>,
     },
+    /// A `SegmentDelete` query that another node sent. Shard 0 resolves it and
+    /// answers that node.
     ForwardedSegmentDelete(Message<SegmentDeleteHeader>),
     /// The primary of a tiered partition decided that retention removes its
     /// segments up to `up_to_offset`. Shard 0 commits that as a
@@ -432,10 +487,12 @@ pub enum MetadataSubmit {
     /// relays it to the node that does otherwise. No reply: the next timed
     /// pass decides again.
     RetentionTruncate {
+        /// The tiered partition.
         namespace: IggyNamespace,
         /// The incarnation the offset was read from. Slab ids are reused
         /// after a delete, so the namespace alone can name a later partition.
         created_revision: u64,
+        /// Retention removes the segments up to this offset.
         up_to_offset: u64,
     },
     /// A step of a cluster operation that this node observed. Shard 0 commits
@@ -444,9 +501,14 @@ pub enum MetadataSubmit {
     ReportClusterTransition(ReportClusterTransitionRequest),
     /// Replica-link liveness report routed to shard 0; no proposal or reply.
     ConsumerSessionHeartbeat(Message<ConsumerSessionHeartbeatHeader>),
+    /// A home shard asks shard 0 to check the binding credential of a session
+    /// against the client table, which lives on shard 0 only.
     BindSession {
+        /// The VSR client id that the session was registered under.
         vsr_client_id: u128,
+        /// The register epoch of the session. Zero names the first registration.
         session: u64,
+        /// The binding credential that the client presented.
         secret: iggy_binary_protocol::requests::users::login_register::BindSecret,
         /// The owner, the epoch, the attachment and the token the session was
         /// opened with, see `ClientTable::bind_session`.
@@ -460,12 +522,19 @@ pub enum MetadataSubmit {
     MetadataCurrentState {
         /// Boxed so the inbox slot every frame pays for stays small.
         query: Box<MetadataChangesQuery>,
+        /// The user that the page is read for.
         user_id: u32,
+        /// Gets the page, or the refusal.
         reply: Sender<Result<GetMetadataChangesResponse, IggyError>>,
     },
+    /// A peer shard asks shard 0 to commit the `Register` of a login that the
+    /// peer authenticated.
     Register {
+        /// The VSR client id of the connection.
         vsr_client_id: u128,
+        /// The user that the login authenticated.
         user_id: u32,
+        /// The register request of the login.
         registration: iggy_binary_protocol::requests::users::login_register::RegisterRequest,
         /// The committed bind, or the submit error verbatim. The error must
         /// survive the hop: the ownership refusal is TERMINAL, and flattening it
@@ -483,8 +552,11 @@ pub enum MetadataSubmit {
     /// what bounds a forward at one hop: a node that has since lost
     /// primaryship answers `NotPrimary`, and the client's SDK replays.
     ForwardedRegister {
+        /// The VSR client id of the connection on the backup.
         vsr_client_id: u128,
+        /// The user that the backup authenticated.
         user_id: u32,
+        /// The register request of the login.
         registration: iggy_binary_protocol::requests::users::login_register::RegisterRequest,
         /// Correlation the origin minted; echoed verbatim in the result.
         nonce: u128,
@@ -498,16 +570,27 @@ pub enum MetadataSubmit {
     /// A backup owns a bound client connection and asks the metadata primary
     /// to commit its Logout. The result returns over the replica interconnect.
     ForwardedLogout {
+        /// The consensus client id whose table entry the logout removes.
         vsr_client_id: u128,
+        /// The register epoch that the logout ends.
         session: u64,
+        /// The request number of the client, or the synthetic id of a disconnect.
         request: u64,
+        /// Correlation that the backup minted; echoed in the result.
         nonce: u128,
+        /// Replica that the result frame goes back to.
         origin_replica: u8,
     },
+    /// A peer shard asks shard 0 to commit the `Logout` of a session that one of
+    /// its connections held.
     Logout {
+        /// The consensus client id whose table entry the logout removes.
         vsr_client_id: u128,
+        /// The register epoch that the logout ends.
         session: u64,
+        /// The request number of the client, or the synthetic id of a disconnect.
         request: u64,
+        /// Gets the committed op, or the submit error verbatim.
         reply: Sender<Result<u64, MetadataSubmitError>>,
     },
     /// A peer (home) shard relays a client's replicated request to shard 0
@@ -517,7 +600,9 @@ pub enum MetadataSubmit {
     /// `vsr -> transport` mapping, which shard 0 cannot reconstruct from the
     /// consensus client id.
     ClientRequest {
+        /// The request as the client sent it.
         request: Message<GenericHeader>,
+        /// Gets the committed reply, or `None` on a transient submit failure.
         reply: Sender<Option<Message<GenericHeader>>>,
     },
     /// A shard's partition reconciler reports the committed partition fences
@@ -532,8 +617,11 @@ pub enum MetadataSubmit {
     /// dropped frame drops `reply`, which reads as `false`. The reconciler
     /// keeps one batch in flight and resends while the intent stays pending.
     CompleteLifecycle {
+        /// The committed partition fences of the intent.
         request: metadata::stm::lifecycle::CompleteLifecycleRequest,
+        /// The shard whose reconciler reports.
         reporter: u16,
+        /// Gets `true` when the reconciler reports again at once, see above.
         reply: Sender<bool>,
     },
     /// A shard's partition reconciler asks shard 0 to complete a cooperative
@@ -542,11 +630,17 @@ pub enum MetadataSubmit {
     /// with no client session. Fire-and-forget + idempotent -- `reply` carries
     /// the commit op (or `None` on a transient submit failure) for logging only.
     CompleteRevocation {
+        /// Stream of the partition.
         stream_id: u32,
+        /// Topic of the partition.
         topic_id: u32,
+        /// The partition whose handoff completed.
         partition_id: u32,
+        /// The owner installation that the partition made durable.
         installation: iggy_binary_protocol::requests::partitions::InstallConsumerGroupOwnerRequest,
+        /// The partition op that made the installation durable. Never `0`.
         partition_op: u64,
+        /// Gets the commit op, or `None` on a transient submit failure.
         reply: Sender<Option<u64>>,
     },
     /// A peer shard asks whether the local metadata consensus considers
@@ -555,16 +649,31 @@ pub enum MetadataSubmit {
     /// its consensus state and replies. Used by the ext-auth guard to
     /// allow callouts only on the primary in normal status.
     IsMetadataPrimary {
+        /// Gets `true` when this node is the normal-status metadata primary.
         reply: Sender<bool>,
     },
     /// A home shard asks what shard 0 observes of the metadata group, for a
     /// cluster membership read. Shard 0 runs `rule` for `user_id` again
     /// right before it answers.
     ClusterEvidence {
+        /// The user that the read is for.
         user_id: u32,
+        /// The permission check that shard 0 runs for `user_id`.
         rule: fn(&metadata::permissioner::Permissioner, u32) -> Result<(), IggyError>,
+        /// Only operation reads need placement evidence.
+        with_placement: bool,
+        /// Gets what shard 0 observes, or the refusal.
         reply: Sender<Result<metadata::cluster_evidence::ClusterEvidence, IggyError>>,
     },
+    /// A home shard asks shard 0 for its metadata consensus state and peer
+    /// observations, so cluster discovery matches shard 0 on every shard.
+    ClusterDiscovery {
+        /// Gets shard 0's current discovery state.
+        reply: Sender<ClusterDiscovery>,
+    },
+    /// A home shard asks shard 0, which holds the metadata consensus, for
+    /// this node's migration attestation. Shard 0 checks `user_id` again.
+    AttestMigration(migration_frame::Attestation),
 }
 
 /// One connected client's identity, as seen by the shard that homes it.
@@ -581,29 +690,46 @@ pub struct ConnectedClientInfo {
     /// connection to its consumer-group memberships (stored by VSR id, not
     /// transport id).
     pub vsr_client_id: Option<u128>,
+    /// The user that the client logged in as; `None` pre-login.
     pub user_id: Option<u32>,
+    /// The transport that the client connected over.
     pub transport: ClientTransportKind,
+    /// The socket address of the client.
     pub address: std::net::SocketAddr,
     /// SDK identity from the login version prefix; `None` pre-login.
     /// In-memory only: the `get_clients` wire response is shared with the
     /// legacy server, so exposing these on the wire is a follow-up.
     pub sdk_name: Option<String>,
+    /// SDK version from the login version prefix; `None` pre-login.
     pub sdk_version: Option<String>,
     /// Packed protocol version, see `iggy_binary_protocol::ProtocolVersion`.
     pub protocol_version: Option<u32>,
 }
 
+/// What a shard answers to [`LifecycleFrame::ListClients`], and where.
 #[derive(Debug)]
 pub enum ListClientsReply {
+    /// The clients whose connections the shard homes.
     Clients(Sender<Vec<ConnectedClientInfo>>),
+    /// The consumer sessions of the connections that the shard homes.
     Sessions(Sender<Vec<ConsumerSession>>),
     /// The number of connected clients only, for the readers that need no
     /// client details.
     Count(Sender<usize>),
+    /// Ask the owning shard for the TCP peer of an IPC upgrade.
+    BoundTcpAddress {
+        /// The transport id returned with the key.
+        connection_id: u128,
+        /// The VSR id of the client.
+        client_id: u128,
+        /// Gets the address only if the connection is still bound to this client.
+        reply: Sender<Option<std::net::SocketAddr>>,
+    },
 }
 
 /// Best-effort client list plus whether every shard answered.
 pub struct GatheredClients<T = ConnectedClientInfo> {
+    /// What the shards that answered sent, together.
     pub clients: Vec<T>,
     /// False if any shard rejected the request or failed to reply before the deadline.
     pub complete: bool,
@@ -614,61 +740,92 @@ pub struct GatheredClients<T = ConnectedClientInfo> {
 /// see [`IggyShard::partition_read`].
 #[derive(Debug)]
 pub enum PartitionRead {
+    /// The configuration epoch, the view and the primary of the group of the
+    /// partition. The owner holds the read while the partition cannot serve it
+    /// yet, see [`PARTITION_BUILD_HOLD`].
     Primary,
     /// As `Primary`, but the owner never holds it. For a caller that waits in
     /// a loop of its own, and must see that the group has no primary yet. A
     /// primary on this node that cannot serve yet counts as none, and so does
     /// that of an older incarnation of the ids.
     PrimaryNow,
+    /// A poll that can wait on the owner for messages, see [`DeferredPollRequest`].
     DeferredPoll(Box<DeferredPollRequest>),
     /// Whether the replica holds a whole retirement batch retired; see
     /// [`partitions::IggyPartition::sessions_retired`]. Shared because every
     /// partition a walk visits reads the same batch.
     SessionsRetired {
+        /// The ended sessions of the batch, sorted by client id.
         ended: Arc<[iggy_binary_protocol::requests::system::SessionIdentity]>,
+        /// The sessions of `ended` that ended at or below this metadata op count.
         retired_through: u64,
+        /// The incarnation asked about. Another incarnation answers `NotFound`.
         created_revision: u64,
     },
     /// Arm the incarnation's session gate for `debt_op` and report whether it
     /// is paid; see [`partitions::IggyPartition::observe_retirement_debt`].
     RetirementDebt {
+        /// The incarnation asked about. Another incarnation answers `NotFound`.
         created_revision: u64,
+        /// The op that the session gate is armed for.
         debt_op: u64,
     },
     /// A bound poll. A group read is served only to the partition's installed
     /// owner.
     PollOnPrimary {
+        /// The consumer whose messages the poll reads.
         consumer: PollingConsumer,
+        /// Where the poll starts, how many messages it returns and whether it
+        /// stores the offset.
         args: PollingArgs,
+        /// The session of the consumer, which the owner checks before it accepts
+        /// the progress of the poll.
         attachment: poll::ConsumerAttachment,
     },
     /// An HTTP poll with no bound session, served only by the primary.
     UnboundPollOnPrimary {
+        /// The consumer whose messages the poll reads.
         consumer: PollingConsumer,
+        /// Where the poll starts, how many messages it returns and whether it
+        /// stores the offset.
         args: PollingArgs,
+        /// The user that the HTTP request authenticated as.
         user_id: u32,
+        /// What the credential of the request proved about the account of `user_id`.
         credential: iggy_binary_protocol::requests::users::login_register::CredentialProof,
+        /// The metadata identity that the poll was admitted against. The owner
+        /// refuses a poll whose identity no longer holds.
         metadata: metadata::stm::stream::PollMetadata,
     },
     /// A read with no owner check. In production only plain consumers use it.
     /// Tests and the simulator also read groups through it.
     Poll {
+        /// The consumer whose messages the read returns.
         consumer: PollingConsumer,
+        /// Where the read starts, how many messages it returns and whether it
+        /// stores the offset.
         args: PollingArgs,
+        /// The metadata identity that the read was admitted against. The owner
+        /// refuses a read whose identity no longer holds; `None` skips the check.
         metadata: Option<metadata::stm::stream::PollMetadata>,
     },
+    /// The stored offset of a consumer, with no primary check.
     ConsumerOffset {
+        /// The consumer whose offset is read.
         consumer: PollingConsumer,
     },
+    /// The stored offset of a consumer, served only by the primary.
     ConsumerOffsetOnPrimary {
         /// None means the named group does not exist, so no offset can exist.
         consumer: Option<PollingConsumer>,
+        /// The metadata identity that the read was admitted against.
         metadata: metadata::stm::stream::PollMetadata,
     },
     /// [`Self::ConsumerOffsetOnPrimary`] for each of `reads`, partitions that
     /// the receiving shard owns, in one frame. See
     /// [`IggyShard::consumer_offsets_on_primary`].
     ConsumerOffsetsOnPrimary {
+        /// One read per partition.
         reads: Vec<ConsumerOffsetRead>,
         /// The owner holds the frame for a partition that cannot serve yet,
         /// and not past this moment. On the bus clock, in microseconds.
@@ -676,7 +833,9 @@ pub enum PartitionRead {
     },
     /// An external group's stored offset. Not a `PollingConsumer`: the kind is never polled.
     ExternalGroupOffsetOnPrimary {
+        /// The group whose offset is read.
         group: ExternalGroupRead,
+        /// The metadata identity that the read was admitted against.
         metadata: metadata::stm::stream::PollMetadata,
     },
     /// Cooperative-rebalance classification: the group's last-polled and
@@ -684,12 +843,14 @@ pub enum PartitionRead {
     /// in-flight partition (committed < last-polled) from a never-polled/drained
     /// one. `group_id` is the monotonic consumer-group id (offset key).
     GroupOffsetState {
+        /// The monotonic id of the consumer group, its offset key.
         group_id: u64,
     },
     /// Resolve a client `DeleteSegments` count into a concrete truncation
     /// offset: the `end_offset` of the `count`-th oldest sealed segment. Run on
     /// the owning shard, which alone holds the partition's segment state.
     ResolveSegmentDeleteOffset {
+        /// Oldest sealed segments that the client asked to delete.
         count: u32,
     },
 }
@@ -725,7 +886,17 @@ impl PartitionRead {
             Self::PollOnPrimary { consumer, .. }
             | Self::UnboundPollOnPrimary { consumer, .. }
             | Self::Poll { consumer, .. } => Some(*consumer),
-            _ => None,
+            Self::Primary
+            | Self::PrimaryNow
+            | Self::DeferredPoll(_)
+            | Self::SessionsRetired { .. }
+            | Self::RetirementDebt { .. }
+            | Self::ConsumerOffset { .. }
+            | Self::ConsumerOffsetOnPrimary { .. }
+            | Self::ConsumerOffsetsOnPrimary { .. }
+            | Self::ExternalGroupOffsetOnPrimary { .. }
+            | Self::GroupOffsetState { .. }
+            | Self::ResolveSegmentDeleteOffset { .. } => None,
         }
     }
 
@@ -767,9 +938,11 @@ pub struct ReadHold {
 /// [`PartitionRead::ConsumerOffsetOnPrimary`] names it.
 #[derive(Debug, Clone, Copy)]
 pub struct ConsumerOffsetRead {
+    /// The partition.
     pub namespace: IggyNamespace,
     /// None means the named group does not exist, so no offset can exist.
     pub consumer: Option<PollingConsumer>,
+    /// The metadata identity that the read was admitted against.
     pub metadata: metadata::stm::stream::PollMetadata,
 }
 
@@ -790,20 +963,33 @@ pub enum PartitionReadReply {
     /// The partition group's configuration epoch and view on this replica and
     /// the node id of that view's primary.
     Primary {
+        /// The configuration epoch of the group on this replica.
         configuration_epoch: u64,
+        /// The view of the group on this replica.
         view: u32,
+        /// The node id of the primary of `view`.
         primary: u8,
     },
+    /// Reply to [`PartitionRead::SessionsRetired`].
     SessionsRetired(partitions::BatchRetirement),
+    /// Reply to [`PartitionRead::RetirementDebt`].
     RetirementDebt(partitions::RetirementDebtStatus),
     /// Permanent failure of this incarnation. It is not a retirement proof
     /// until the caller durably fences the incarnation against future serving.
     SessionRetirementFailed {
+        /// The incarnation that failed.
         created_revision: u64,
     },
+    /// Reply to a poll: the messages that it read.
     Poll {
+        /// The incarnation, the owner generation and the metadata frontier that
+        /// the messages were read in.
         context: iggy_binary_protocol::primitives::partition_history::PartitionContext,
+        /// The messages that the poll read, in offset order.
         fragments: PollFragments,
+        /// Reservation for a direct poll's head when no records carry it.
+        empty_permit: Option<Arc<BytePermit>>,
+        /// The highest offset of the partition when the poll read it.
         current_offset: u64,
         /// The owning partition's encryptor, captured with the fragments.
         encryptor: Option<Arc<EncryptorKind>>,
@@ -812,8 +998,11 @@ pub enum PartitionReadReply {
         /// a deferred poll sets it, and not for an empty read of another kind.
         next_offset: Option<u64>,
     },
+    /// Reply to a read of a stored consumer offset.
     ConsumerOffset {
+        /// The stored offset, `None` when the consumer has none.
         stored: Option<u64>,
+        /// The highest offset of the partition.
         current_offset: u64,
     },
     /// Reply to [`PartitionRead::ConsumerOffsetsOnPrimary`]: the reply to
@@ -835,7 +1024,9 @@ pub enum PartitionReadReply {
     /// Reply to [`PartitionRead::GroupOffsetState`]: the group's last-polled and
     /// committed offsets on this partition (each `None` if absent).
     GroupOffsetState {
+        /// The offset that the group polled last, `None` when absent.
         last_polled: Option<u64>,
+        /// The offset that the group committed, `None` when absent.
         committed: Option<u64>,
     },
     /// Reply to [`PartitionRead::ResolveSegmentDeleteOffset`]: the resolved
@@ -847,8 +1038,11 @@ pub enum PartitionReadReply {
     /// so they do not make an offset transient. A committed-but-unflushed
     /// resident tail does NOT make the no-op transient.
     SegmentDeleteOffset {
+        /// The truncation offset, `None` when there is no sealed segment to delete.
         up_to_offset: Option<u64>,
+        /// Whether the answer is transient, see above.
         lagging: bool,
+        /// The incarnation that answered.
         created_revision: u64,
     },
     /// The owning shard has no materialised partition for the namespace
@@ -860,8 +1054,12 @@ pub enum PartitionReadReply {
     /// wait did not end at admission, `parked` names the waiter that the
     /// origin must cancel.
     Ready {
+        /// The evaluator shard.
         shard: u16,
+        /// The waiter that the origin must cancel, `None` when the wait ended at
+        /// admission.
         parked: Option<u64>,
+        /// The targets that hold a message at their start point.
         partitions: Vec<ReadyTarget>,
     },
 }
@@ -879,9 +1077,13 @@ impl Drop for ParkedReadiness<'_> {
     fn drop(&mut self) {
         for (shard, waiter) in &self.waiters {
             if let Some(sender) = self.senders.get(usize::from(*shard)) {
-                let _ = sender.try_send(ShardFrame::lifecycle(LifecycleFrame::ReadinessCancel {
-                    waiter: *waiter,
-                }));
+                // A cancel that the inbox refuses is lost: the evaluator drops
+                // the waiter later, see the type doc.
+                let _: Option<()> = sender
+                    .try_send(ShardFrame::lifecycle(LifecycleFrame::ReadinessCancel {
+                        waiter: *waiter,
+                    }))
+                    .ok();
             }
         }
     }
@@ -905,6 +1107,9 @@ const PARTITION_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_se
 /// poll that reaches it returns the messages it has, or asks for a retry.
 const COLD_POLL_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
 const _: () = assert!(COLD_POLL_BUDGET.as_millis() * 2 <= PARTITION_READ_TIMEOUT.as_millis());
+// A poll that gave up on readahead still has to fetch the bytes itself.
+const _: () =
+    assert!(partitions::READ_AHEAD_WAIT_MAX.as_millis() * 2 <= COLD_POLL_BUDGET.as_millis());
 
 /// How long the owner shard holds a read of a partition that cannot serve it
 /// yet: one that it has not built or builds again, or a primary that still
@@ -962,7 +1167,6 @@ pub struct PartitionSubmitRefused;
 /// Uses [`MessageBus::sleep`] (virtual under the simulator, wall-clock in
 /// production) rather than `compio::time::timeout`, which panics outside a
 /// compio runtime and so cannot run under the deterministic executor.
-#[allow(clippy::future_not_send)]
 pub async fn bus_timeout<B, F>(bus: &B, budget: std::time::Duration, future: F) -> Option<F::Output>
 where
     B: MessageBus,
@@ -1064,11 +1268,14 @@ impl TaggedSender {
         }
     }
 
+    /// The connection gauges of the target shard, shared by every clone of
+    /// this sender.
     #[must_use]
     pub const fn placement(&self) -> &Arc<coordinator::ShardPlacement> {
         &self.placement
     }
 
+    /// The id of the shard whose receivers this sender feeds.
     #[must_use]
     pub const fn shard_id(&self) -> u16 {
         self.shard_id
@@ -1113,24 +1320,40 @@ impl std::ops::Deref for TaggedSender {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum ShardCtorError {
+    /// The default partition I/O limits cannot hold the largest legal job.
     #[error(transparent)]
     PartitionIoLimits(#[from] PartitionIoLimitsError),
+    /// A sender sits at an index other than the id of its shard.
     #[error(
         "senders[{index}] carries shard_id {actual}; inter-shard vec must be in canonical \
          order (senders[i].shard_id() == i)"
     )]
     SenderOrderingInvalid {
+        /// The index of the sender.
         index: usize,
+        /// The shard id that the index needs.
         expected: u16,
+        /// The shard id that the sender carries.
         actual: u16,
     },
     #[error("shard count {count} does not fit in u16; inter-shard frame addressing is u16-indexed")]
-    ShardCountOverflow { count: usize },
+    /// More senders than a `u16` shard id can address.
+    ShardCountOverflow {
+        /// The number of senders.
+        count: usize,
+    },
     #[error(
         "shard-0 coordinator senders length {senders} does not match total_shards {total_shards} \
          (total_shards must be >= 1 and equal senders.len())"
     )]
-    CoordinatorSendersMismatch { senders: usize, total_shards: u16 },
+    /// The coordinator got a sender count other than `total_shards`, or no
+    /// shard at all.
+    CoordinatorSendersMismatch {
+        /// The number of senders.
+        senders: usize,
+        /// The shard count that the coordinator was given.
+        total_shards: u16,
+    },
 }
 
 /// Validate the canonical ordering `senders[i].shard_id() == i`.
@@ -1167,7 +1390,11 @@ pub(crate) fn validate_sender_ordering(senders: &[TaggedSender]) -> Result<(), S
 /// nonzero nonce, since boot draws the incarnation at random with the low bit
 /// set. It must: the client ids shard 0 mints stay unique across boots only
 /// through this nonce.
-#[allow(clippy::cast_possible_truncation)]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the nonce is the low 64 bits of the incarnation, which boot draws at random with \
+              the low bit set"
+)]
 fn boot_nonce<B: MessageBus>(consensus: Option<&VsrConsensus<B>>) -> u64 {
     consensus.map_or(0, VsrConsensus::incarnation) as u64
 }
@@ -1207,9 +1434,13 @@ pub enum LifecycleFrame {
     /// dropped unprocessed (shutdown, pump drain abort, router panic before
     /// `install_*_fd`) closes the dup instead of leaking it.
     ReplicaInboundSetup {
+        /// The accepted socket, owned so that a dropped frame closes it.
         fd: DupedFd,
+        /// The handshake slot that shard 0 took, echoed in the done frame.
         slot: u64,
+        /// The replica link that the preamble named.
         link: ReplicaLinkId,
+        /// When the preamble read and the handshake must have ended.
         deadline: Instant,
     },
     /// Shard 0 dialed `link` to a higher-id peer and delegates the raw
@@ -1220,7 +1451,9 @@ pub enum LifecycleFrame {
     /// pending-dial entry clears and the reconnect sweep may redial on
     /// failure.
     ReplicaOutboundSetup {
+        /// The dialed socket, owned so that a dropped frame closes it.
         fd: DupedFd,
+        /// The replica link that shard 0 dialed.
         link: ReplicaLinkId,
     },
     /// Owning shard -> shard 0: a delegated inbound handshake finished
@@ -1228,7 +1461,9 @@ pub enum LifecycleFrame {
     /// the bundle of the peer. Lost acks are covered by the slot's
     /// deadline expiry and the next reconnect sweep on shard 0.
     ReplicaInboundHandshakeDone {
+        /// The slot from the setup frame.
         slot: u64,
+        /// The link of the handshake.
         link: ReplicaLinkId,
     },
     /// Owning shard -> shard 0: a delegated outbound handshake finished
@@ -1236,6 +1471,7 @@ pub enum LifecycleFrame {
     /// refreshes the bundle of the peer. Lost acks are covered by the
     /// entry's deadline expiry and the next reconnect sweep on shard 0.
     ReplicaOutboundHandshakeDone {
+        /// The link of the handshake.
         link: ReplicaLinkId,
     },
     /// Owning shard -> shard 0: an installed replica link closed. A close
@@ -1243,12 +1479,14 @@ pub enum LifecycleFrame {
     /// A lost report is covered by the next reconnect sweep, which finds
     /// the link missing.
     ReplicaLinkClosed {
+        /// The link that closed.
         link: ReplicaLinkId,
     },
     /// Shard 0 -> owning shard: close `link`, whose bundle tore down. The
     /// owner closes it only while it holds the link in that epoch. A lost
     /// request is sent again by the next bundle refresh.
     ReplicaLinkClose {
+        /// The link to close.
         link: ReplicaLinkId,
     },
     /// Shard 0 distributes an inbound SDK client TCP connection fd to the
@@ -1258,8 +1496,11 @@ pub enum LifecycleFrame {
     /// node's connection cap. It travels with the fd, so a frame dropped
     /// unprocessed frees the slot with the socket.
     ClientConnectionSetup {
+        /// The accepted client socket.
         fd: DupedFd,
+        /// The client id, the peer address and the transport of the connection.
         meta: ClientConnMeta,
+        /// The slot of the socket in the connection cap of the node.
         permit: ConnectionPermit,
     },
     /// Shard 0 distributes an inbound SDK WebSocket client's pre-upgrade
@@ -1283,31 +1524,51 @@ pub enum LifecycleFrame {
     /// [`LifecycleFrame::PartitionRead`]) carries the channel its reply
     /// returns on, and shard 0 writes that reply to the connection.
     ClientWsConnectionSetup {
+        /// The accepted client socket, before the upgrade.
         fd: DupedFd,
+        /// The client id, the peer address and the transport of the connection.
         meta: ClientConnMeta,
+        /// The slot of the socket in the connection cap of the node.
         permit: ConnectionPermit,
     },
     /// Delegate TCP-TLS before reading TLS bytes. The destination wraps the
     /// fd on its runtime and owns the handshake and connection tasks.
     ClientTcpTlsConnectionSetup {
+        /// The accepted client socket, before the TLS handshake.
         fd: DupedFd,
+        /// The client id, the peer address and the transport of the connection.
         meta: ClientConnMeta,
+        /// The TLS configuration of the listener.
         config: SharedTlsServerConfig,
+        /// The slot of the socket in the connection cap of the node.
         permit: ConnectionPermit,
     },
     /// Delegate WSS before either handshake. The listener's configuration
     /// travels with the socket; all TLS and WebSocket state stays local to
     /// the destination runtime.
     ClientWssConnectionSetup {
+        /// The accepted client socket, before either handshake.
         fd: DupedFd,
+        /// The client id, the peer address and the transport of the connection.
         meta: ClientConnMeta,
+        /// The TLS configuration of the listener.
         config: SharedTlsServerConfig,
+        /// The slot of the socket in the connection cap of the node.
         permit: ConnectionPermit,
     },
+    /// Shard 0 hands the shard a frame about shared memory clients: the
+    /// setup of a client whose handshake shard 0 accepted, or the node of
+    /// a client process that is dead. Shard 0 refuses the client of a
+    /// dropped setup, so that client stays on TCP. Shard 0 sends a dropped
+    /// node-dead frame again on its next sweep.
+    #[cfg(target_os = "linux")]
+    Ipc(message_bus::installer::ipc::IpcFrame),
     /// A non-owning shard forwards a replica send to the owning shard's
     /// local bus; the owning shard then takes the fast path.
     ForwardReplicaSend {
+        /// The replica to send to.
         replica_id: u8,
+        /// The frame to send.
         msg: Frozen<MESSAGE_ALIGN>,
     },
     /// A deny a synchronous caller staged for its own shard's pump to send by
@@ -1316,7 +1577,9 @@ pub enum LifecycleFrame {
     /// takes a reply only addressed to its installation. Only a bus that
     /// delivers by id, such as the raw simulator, answers with it.
     ForwardClientSend {
+        /// The transport client id to send to.
         client_id: u128,
+        /// The deny to send.
         msg: BusMessage,
     },
     /// A peer shard hands a metadata consensus submit (login/logout) to
@@ -1331,14 +1594,18 @@ pub enum LifecycleFrame {
     /// shard knows only its own connections). See
     /// [`IggyShard::list_all_clients`].
     ListClients {
+        /// What the shard answers, and where.
         reply: ListClientsReply,
     },
     /// Execute a partition read (message poll / consumer-offset lookup) on
     /// the shard that owns `namespace` and push the result back over
     /// `reply`. See [`IggyShard::partition_read`].
     PartitionRead {
+        /// The partition to read.
         namespace: IggyNamespace,
+        /// What to read.
         read: PartitionRead,
+        /// Gets the result.
         reply: Sender<PartitionReadReply>,
         /// The limits of a hold of the read. Its requester sets them from a
         /// budget of its own, and an owner that hands a held read back to
@@ -1354,32 +1621,42 @@ pub enum LifecycleFrame {
     ReadinessWait {
         /// Boxed, because inline it outgrows `MAX_SHARD_FRAME_SIZE`.
         wait: Box<ReadinessWait>,
+        /// Gets the answers of the evaluator.
         reply: Sender<PartitionReadReply>,
+        /// The watching shard and the sequence of its watch. `None` starts no watch.
         watch: Option<ReadinessWatch>,
     },
     /// Drop a parked readiness waiter that its origin no longer needs.
     ReadinessCancel {
+        /// The id of the parked waiter.
         waiter: u64,
     },
     /// The owner `from` pushes the state of partitions that the receiving
     /// shard watches.
     ReadinessUpdate {
+        /// The owner shard that pushes.
         from: u16,
+        /// The state of each pushed partition.
         states: Vec<WatchedState>,
     },
     /// The shard `from` ends its watches of partitions that the receiving
     /// shard owns. A refused unwatch keeps its mirrors, so the next sweep or
     /// push repeats it.
     ReadinessUnwatch {
+        /// The shard that ends its watches.
         from: u16,
+        /// Each partition and the sequence of its watch.
         watches: Vec<(IggyNamespace, u64)>,
     },
     /// The shard `from` holds a parked wait on `watches` of the receiving
     /// shard, or no longer does. Only a shard with a parked wait gets the
     /// pushes of the commits.
     ReadinessInterest {
+        /// The watching shard.
         from: u16,
+        /// Each partition and the sequence of its watch.
         watches: Vec<(IggyNamespace, u64)>,
+        /// Whether `from` holds a parked wait on them.
         parked: bool,
     },
     /// Admit a partition write (`SendMessages` / consumer-offset write) on
@@ -1390,8 +1667,13 @@ pub enum LifecycleFrame {
     /// connection-owning shard, which writes it to the socket it holds.
     /// See [`IggyShard::partition_submit`].
     PartitionSubmit {
+        /// The client request.
         request: Message<RoutedRequestHeader>,
+        /// Gets the committed reply or a deny, `None` when the request ends with no
+        /// reply.
         reply: Sender<Option<Message<GenericHeader>>>,
+        /// The session of the consumer whose progress the request writes, checked
+        /// by the owner before it admits the write.
         attachment: Option<ConsumerAttachment>,
     },
     /// Shard 0 broadcasts after a partition-shaped metadata commit; wakes
@@ -1401,8 +1683,16 @@ pub enum LifecycleFrame {
     /// Serving views that changed, with the statuses of the partitions this
     /// node leads. A status with no node in sync retracts one this node
     /// stopped leading.
-    PartitionPlacementViews(Vec<PartitionPlacementView>, Vec<PartitionStatusEntry>),
+    PartitionPlacementViews(
+        Vec<PartitionPlacementView>,
+        Vec<PartitionStatusEntry>,
+        Instant,
+    ),
+    /// A rebalance probe or grant for a partition of this shard, which the
+    /// metadata owner checked first.
     PrimaryRebalance(Box<primary_rebalance::LocalRebalance>),
+    /// The persistence writer of a partition changed its WAL. The pump hands the
+    /// completion to the partition.
     PartitionPersistenceCompleted(partitions::PersistenceCompletion),
     /// Wake marker for the reconciler-to-pump funnel. Pump drains the
     /// shard's `reconcile_queue` on receipt; tail drain on every frame
@@ -1414,9 +1704,13 @@ pub enum LifecycleFrame {
     /// `now`; the pump only mutates. Local and unreplicated — each replica
     /// trims its own log (divergence is invisible: reads hit the primary).
     CleanPartition {
+        /// The partition to clean.
         namespace: IggyNamespace,
+        /// The time that expiry is measured against.
         now: IggyTimestamp,
+        /// The message expiry of the topic.
         message_expiry: IggyExpiry,
+        /// The size limit of the topic, `None` for no limit.
         max_bytes: Option<u64>,
     },
     /// Per-shard pass over a partition of a tiered topic: the primary works
@@ -1427,22 +1721,30 @@ pub enum LifecycleFrame {
     /// `CleanPartition`, plus the watermark already committed, so a decision
     /// that commits nothing new is dropped on the pump.
     RetainPartition {
+        /// The tiered partition.
         namespace: IggyNamespace,
         /// The incarnation the policy was read for. Slab ids are reused after
         /// a delete, so by the time the pump takes the frame the namespace
         /// can name a recreated partition with another policy.
         created_revision: u64,
+        /// The time that expiry is measured against.
         now: IggyTimestamp,
+        /// The message expiry of the topic.
         message_expiry: IggyExpiry,
+        /// The size limit of the topic, `None` for no limit.
         max_bytes: Option<u64>,
-        committed_up_to: u64,
+        /// The truncation watermark that metadata already committed, `None`
+        /// while nothing was trimmed.
+        committed_up_to: Option<u64>,
     },
     /// Reconciler-staged enforcement of a committed `TruncatePartition`
     /// watermark: delete sealed segments up to `up_to_offset` on the pump,
     /// serialized with reads. Each replica applies the committed offset
     /// locally and idempotently.
     TruncatePartition {
+        /// The partition to truncate.
         namespace: IggyNamespace,
+        /// The committed watermark.
         up_to_offset: u64,
     },
     /// Per-shard pass over a partition of a tiered topic: evict the sealed
@@ -1451,8 +1753,11 @@ pub enum LifecycleFrame {
     /// unreplicated, like `CleanPartition`: each replica reclaims its own
     /// disk.
     EvictPartition {
+        /// The tiered partition.
         namespace: IggyNamespace,
+        /// The time of the pass.
         now: IggyTimestamp,
+        /// How much of the partition stays on local disk.
         envelope: partitions::LocalEnvelope,
     },
     /// Per-shard pass over a partition of a tiered topic: start the upload of
@@ -1461,19 +1766,21 @@ pub enum LifecycleFrame {
     /// the segment and the partition is not waiting out a failed upload. Does
     /// nothing on a shard without an uploader.
     UploadSegments {
+        /// The tiered partition.
         namespace: IggyNamespace,
         /// The incarnation the pass was staged for. Slab ids are reused after
         /// a delete, so by the time the pump takes the frame the namespace
         /// can name a recreated partition that `committed_up_to` says
         /// nothing about.
         created_revision: u64,
-        /// Whether the pass also sends the floor advance that a stored
-        /// segment still owes. The pass that follows a finished upload leaves
-        /// it out, since that advance was sent a moment ago.
-        resend_advance: bool,
-        /// The truncation watermark metadata holds, on the pass the timer
-        /// task stages. Any other pass has no metadata to read it from, and
-        /// leaves the partition with the last one a timed pass brought.
+        /// Whether the timer task staged the pass. Such a pass also sends the
+        /// floor advance that a stored segment still owes, which a pass that
+        /// follows a finished upload leaves out, since that advance was sent
+        /// a moment ago.
+        timed: bool,
+        /// The truncation watermark metadata holds, `None` while nothing was
+        /// trimmed. Only a timed pass reads it: any other one leaves the
+        /// partition with the last one that a timed pass brought.
         committed_up_to: Option<u64>,
     },
     /// The result of an upload that an [`Self::UploadSegments`] pass started,
@@ -1488,13 +1795,17 @@ pub enum LifecycleFrame {
     /// partition stored, when this replica is the primary, the job is due,
     /// and the shard has a verifier and a free slot for it.
     DeleteObjects {
+        /// The tiered partition.
         namespace: IggyNamespace,
         /// The incarnation the pass was staged for, as on
         /// [`Self::UploadSegments`]: `committed_up_to` bounds what a sweep
         /// may delete, and says nothing about a recreated partition.
         created_revision: u64,
+        /// The time of the pass.
         now: IggyTimestamp,
-        committed_up_to: u64,
+        /// The truncation watermark that metadata holds, `None` while nothing
+        /// was trimmed.
+        committed_up_to: Option<u64>,
     },
     /// The result of a job that a [`Self::DeleteObjects`] pass started, sent
     /// by the task that ran it.
@@ -1504,9 +1815,11 @@ pub enum LifecycleFrame {
     /// manifest changed. The timer task stamps `now`. Does nothing on a shard
     /// without a publisher.
     PublishManifest {
+        /// The tiered partition.
         namespace: IggyNamespace,
         /// The incarnation the pass was staged for.
         created_revision: u64,
+        /// The time of the pass.
         now: IggyTimestamp,
     },
     /// The result of a publish that a [`Self::PublishManifest`] pass started,
@@ -1524,6 +1837,7 @@ pub enum LifecycleFrame {
     /// command of a stored segment again. Does nothing on a shard without a
     /// writer.
     RewriteSegments {
+        /// The partition that places its batches.
         namespace: IggyNamespace,
         /// The incarnation the pass was staged for.
         created_revision: u64,
@@ -1537,6 +1851,7 @@ pub enum LifecycleFrame {
     /// at a `now` of its own. Does nothing on another shard or on one
     /// without a sweeper.
     SweepFreshObjects {
+        /// The time of the sweep.
         now: IggyTimestamp,
     },
     /// The listing that a [`Self::SweepFreshObjects`] pass started, sent by
@@ -1545,6 +1860,7 @@ pub enum LifecycleFrame {
     /// The first shard asks every shard which fresh objects its partitions
     /// still name, for the sweep `sweep`.
     ReportFreshObjects {
+        /// The sweep that asks.
         sweep: u64,
     },
     /// A shard's answer to [`Self::ReportFreshObjects`], sent to the first
@@ -1558,6 +1874,7 @@ pub enum LifecycleFrame {
     /// does not take messages yet. The timer task stamps `now`. Does nothing
     /// on a shard without topic objects.
     CheckTopicObjects {
+        /// The time of the pass.
         now: IggyTimestamp,
     },
     /// The result of a read that a [`Self::CheckTopicObjects`] pass started,
@@ -1568,26 +1885,38 @@ pub enum LifecycleFrame {
     /// reads each one its partition has not committed, on the partitions
     /// whose primary this replica is.
     PeerManifestsListed {
+        /// The geo peer whose listing found the manifests.
         origin: String,
+        /// The time of the pass.
         now: IggyTimestamp,
+        /// The manifests that the listing found.
         manifests: Vec<ListedPeerManifest>,
     },
     /// The result of a read that a [`Self::PeerManifestsListed`] pass
     /// started, sent by the task that ran it.
     PeerManifestRead(Box<FinishedPeerManifestRead>),
+    /// A migration import step for a partition this shard owns, see
+    /// [`IggyShard::migration_import`].
+    MigrationImport(migration_frame::PartitionImport),
     /// The pull of a linked shadow partition parked batches for the pump
-    /// under `ticket`, see [`link_pulls::LinkHandovers`]. The pump proposes
+    /// under `ticket`, see `link_pulls::LinkHandovers`. The pump proposes
     /// them while this replica leads the partition's log.
     LinkedHandover {
+        /// Identifies the batches parked on this shard until dispatch.
         ticket: u64,
     },
     /// Shard 0 hands the shard the shadow partitions it owns whose primary
     /// this node is, of the geo peers that keep a copy. The shard runs a
     /// copy pass on each whose primary this replica is.
     PeerCopyPass {
+        /// The time of the pass.
         now: IggyTimestamp,
+        /// The shadow partitions to run a copy pass on.
         targets: Vec<PeerCopyTarget>,
     },
+    /// A copy pass in flight read or stored a version of the copy manifest of
+    /// its shadow partition, which the partition may serve at once.
+    PeerCopyStored(StoredPeerCopy),
     /// The result of a pass that a [`Self::PeerCopyPass`] started, sent by
     /// the task that ran it.
     PeerCopyFinished(Box<FinishedPeerCopy>),
@@ -1596,11 +1925,15 @@ pub enum LifecycleFrame {
     /// primary commits what the retention of the topic in the peer removes
     /// from the committed manifest.
     RetainRetiredPeer {
+        /// The shadow partition.
         namespace: IggyNamespace,
         /// The incarnation the retention was read for.
         created_revision: u64,
+        /// The time that expiry is measured against.
         now: IggyTimestamp,
+        /// The message expiry of the topic in the peer.
         message_expiry: IggyExpiry,
+        /// The size limit of the topic in the peer, `None` for no limit.
         max_bytes: Option<u64>,
     },
     /// Shard 0 asks the shard for the consumer group positions of its geo
@@ -1608,13 +1941,17 @@ pub enum LifecycleFrame {
     /// `scope` by stream and topic id, or of every log. The primaries here
     /// propose to fold what their groups committed first.
     ReportGeoPositions {
+        /// The round to answer.
         round: u64,
+        /// The topics to report, by stream and topic id. `None` reports every log.
         scope: Option<Vec<(usize, usize)>>,
     },
     /// The folds that a [`Self::ReportGeoPositions`] proposed ended: answer
     /// the round with the partitions' positions now.
     ReportGeoPositionsFolded {
+        /// The round to answer.
         round: u64,
+        /// The topics to report, by stream and topic id. `None` reports every log.
         scope: Option<Vec<(usize, usize)>>,
     },
     /// A shard's answer to [`Self::ReportGeoPositions`], sent to shard 0.
@@ -1628,6 +1965,7 @@ pub enum LifecycleFrame {
     /// A group poll waits for the position of its name to be bound to it:
     /// fold the groups of the partition of `namespace` now.
     NoteGeoPositions {
+        /// The partition whose groups to fold.
         namespace: IggyNamespace,
     },
     /// A consumer group's own offset store committed on a geo or shadow
@@ -1637,12 +1975,15 @@ pub enum LifecycleFrame {
     /// A shard holds commits of `topics`, by stream and topic id: shard 0
     /// starts a round of them when it may.
     GeoCommitsWaiting {
+        /// The topics with held commits.
         topics: Vec<(usize, usize)>,
     },
     /// Shard 0 tells a shard whose report to `round` carried held commits
     /// which logs' objects the store took in that round.
     GeoPositionsPublished {
+        /// The round of the report.
         round: u64,
+        /// The logs whose objects the store took.
         stored: Vec<iggy_object_store::GeoLog>,
     },
     /// The result of a merge of long-term segments that the pump's tick
@@ -1654,11 +1995,15 @@ pub enum LifecycleFrame {
     /// removes from that log and commits it as a trim. The timer task
     /// resolves the same inputs as for `CleanPartition`.
     RetainLongTerm {
+        /// The partition that places its batches.
         namespace: IggyNamespace,
         /// The incarnation the policy was read for.
         created_revision: u64,
+        /// The time that expiry is measured against.
         now: IggyTimestamp,
+        /// The message expiry of the topic.
         message_expiry: IggyExpiry,
+        /// The size limit of the topic, `None` for no limit.
         max_bytes: Option<u64>,
         /// What the partition keeps of its segments at or below the
         /// long-term floor. `None` keeps them until the trim point passes.
@@ -1668,82 +2013,82 @@ pub enum LifecycleFrame {
 
 /// What the task merging long-term segments hands back to the pump.
 pub struct FinishedSegmentMerge {
-    pub namespace: IggyNamespace,
+    pub(crate) namespace: IggyNamespace,
     /// The incarnation that started the merge. Slab ids are reused after a
     /// delete, so the namespace alone can name a later partition.
-    pub created_revision: u64,
+    pub(crate) created_revision: u64,
     /// The partition's number for the merge.
-    pub id: u64,
-    pub outcome: partitions::MergeOutcome,
+    pub(crate) id: u64,
+    pub(crate) outcome: partitions::MergeOutcome,
 }
 
 /// What the task rewriting a segment hands back to the pump.
 pub struct FinishedSegmentRewrite {
-    pub namespace: IggyNamespace,
+    pub(crate) namespace: IggyNamespace,
     /// The incarnation that started the rewrite. Slab ids are reused after a
     /// delete, so the namespace alone can name a later partition.
-    pub created_revision: u64,
+    pub(crate) created_revision: u64,
     /// The partition's number for the rewrite.
-    pub id: u64,
-    pub outcome: partitions::RewriteOutcome,
+    pub(crate) id: u64,
+    pub(crate) outcome: partitions::RewriteOutcome,
 }
 
 /// What the task reading a geo topic's object hands back to the pump.
 pub struct FinishedTopicObjectCheck {
-    pub namespace: IggyNamespace,
+    pub(crate) namespace: IggyNamespace,
     /// The incarnation that started the read.
-    pub created_revision: u64,
+    pub(crate) created_revision: u64,
     /// The partition's number for the read.
-    pub id: u64,
-    pub outcome: partitions::TopicObjectOutcome<iggy_object_store::TopicRead>,
+    pub(crate) id: u64,
+    pub(crate) outcome: partitions::TopicObjectOutcome<iggy_object_store::TopicRead>,
 }
 
 /// What the task publishing a manifest hands back to the pump.
 pub struct FinishedManifestPublish {
-    pub namespace: IggyNamespace,
+    pub(crate) namespace: IggyNamespace,
     /// The incarnation that started the publish. Slab ids are reused after a
     /// delete, so the namespace alone can name a later partition.
-    pub created_revision: u64,
+    pub(crate) created_revision: u64,
     /// The partition's number for the publish.
-    pub id: u64,
-    pub outcome: partitions::ManifestPublishOutcome,
+    pub(crate) id: u64,
+    pub(crate) outcome: partitions::ManifestPublishOutcome,
 }
 
 /// What the task running a verify job hands back to the pump.
 pub struct FinishedSegmentVerify {
-    pub namespace: IggyNamespace,
+    pub(crate) namespace: IggyNamespace,
     /// The incarnation that started the job. Slab ids are reused after a
     /// delete, so the namespace alone can name a later partition.
-    pub created_revision: u64,
+    pub(crate) created_revision: u64,
     /// The shard's grant of the verifier that ran the job.
-    pub grant: u64,
+    pub(crate) grant: u64,
     /// The partition's number for the job.
-    pub id: u64,
-    pub outcome: partitions::SegmentVerifyOutcome,
+    pub(crate) id: u64,
+    pub(crate) outcome: partitions::SegmentVerifyOutcome,
 }
 
 /// What the task running an object-delete job hands back to the pump.
 pub struct FinishedObjectDelete {
-    pub namespace: IggyNamespace,
+    pub(crate) namespace: IggyNamespace,
     /// The incarnation that started the job. Slab ids are reused after a
     /// delete, so the namespace alone can name a later partition.
-    pub created_revision: u64,
+    pub(crate) created_revision: u64,
     /// The partition's number for the job.
-    pub id: u64,
-    pub outcome: partitions::ObjectDeleteOutcome,
+    pub(crate) id: u64,
+    pub(crate) outcome: partitions::ObjectDeleteOutcome,
 }
 
 /// What the task running a segment upload hands back to the pump.
 pub struct FinishedSegmentUpload {
-    pub namespace: IggyNamespace,
+    pub(crate) namespace: IggyNamespace,
     /// The incarnation that started the upload. Slab ids are reused after a
     /// delete, so the namespace alone can name a later partition.
-    pub created_revision: u64,
+    pub(crate) created_revision: u64,
     /// The attempt the partition started. A segment is started again after a
     /// cancelled upload, so the record alone can name a later attempt.
-    pub attempt: partitions::SegmentUploadAttempt,
-    pub record: partitions::segment_chain::SegmentRecord,
-    pub outcome: partitions::UploadOutcome,
+    pub(crate) attempt: partitions::SegmentUploadAttempt,
+    pub(crate) record: partitions::segment_chain::SegmentRecord,
+    pub(crate) outcome: partitions::UploadOutcome,
 }
 
 /// Reconciler-staged partition mutation.
@@ -1760,15 +2105,28 @@ where
     /// `Partition::created_revision`, stored on the routing row so a later
     /// reconcile pass can detect a slab-key-reused stale partition.
     InsertOwned {
+        /// The partition.
         namespace: IggyNamespace,
+        /// The built partition.
         partition: Box<IggyPartition<B, SB>>,
+        /// The committed `created_revision` of the partition, see above.
         epoch: u64,
     },
     /// Seed a routing row for a partition owned by a peer shard. The owner
     /// also rewrites its own row this way when a live partition lost it.
     InsertRouted {
+        /// The partition.
         namespace: IggyNamespace,
+        /// The shard that owns the partition.
         owner: ShardId,
+        /// The committed `created_revision` of the partition.
+        epoch: u64,
+    },
+    /// Apply committed tiering and geo mode to a mounted partition.
+    RefreshTopicOptions {
+        /// The partition.
+        namespace: IggyNamespace,
+        /// The committed `created_revision` when the refresh was staged.
         epoch: u64,
     },
     /// Final phase of teardown: drop the `IggyPartition` value and clear
@@ -1776,24 +2134,15 @@ where
     /// `shards_table` row synchronously *before* awaiting the disk delete
     /// (writers are fenced via [`IggyPartitions::is_tombstoned`]), so by
     /// the time this op runs the disk hierarchy is already gone.
-    ConfirmRemove { namespace: IggyNamespace },
+    ConfirmRemove {
+        /// The partition to drop.
+        namespace: IggyNamespace,
+    },
     /// Drop a routing row (peer's partition gone from committed metadata).
-    RemoveRouted { namespace: IggyNamespace },
-}
-
-impl<B, SB> ReconcileOp<B, SB>
-where
-    B: MessageBus,
-{
-    #[must_use]
-    pub const fn namespace(&self) -> IggyNamespace {
-        match self {
-            Self::InsertOwned { namespace, .. }
-            | Self::InsertRouted { namespace, .. }
-            | Self::ConfirmRemove { namespace }
-            | Self::RemoveRouted { namespace } => *namespace,
-        }
-    }
+    RemoveRouted {
+        /// The partition whose row to drop.
+        namespace: IggyNamespace,
+    },
 }
 
 /// Inter-shard channel envelope.
@@ -1819,14 +2168,19 @@ pub enum ShardFrame {
     /// `bytemuck::checked::try_from_bytes` plus the header's `validate()` on
     /// bytes this process validated one hop ago.
     Consensus {
+        /// The shard that the sender addressed, see above.
         target_shard: u16,
+        /// The classified consensus message.
         message: MessageBag,
     },
     /// A consensus message from a replica link, bound to the link's node by the
     /// owning pump before any handler runs.
     Replica {
+        /// The shard that the sender addressed, as on [`Self::Consensus`].
         target_shard: u16,
+        /// The classified consensus message.
         message: MessageBag,
+        /// The node of the link that the frame arrived on, and when it was queued.
         origin: FrameOrigin,
     },
     /// A connection setup or cross-shard forward frame. Drop recovery
@@ -2094,9 +2448,8 @@ pub const SERVED_SEGMENT_CACHE_BYTES_DEFAULT: u64 =
 /// with it.
 const CONCURRENT_SERVED_SEGMENTS: u64 = 2;
 
-/// Concurrent partition transfers this shard will run as a RECEIVER. A
-/// whole-node rejoin arms one per lagging partition. Capped-out arms retry
-/// via the scheduled re-arm sweep.
+/// Concurrent partition receives per shard and across all shards sharing
+/// the node's transfer reserve. Boot can lower the node limit further.
 pub const PARTITION_TRANSFERS_INFLIGHT_MAX: usize = 4;
 
 /// Shard-wide cache of segment payloads loaded to serve partition chunks,
@@ -2119,7 +2472,7 @@ struct ServedSegmentCache {
 /// One resident payload, its last-use sequence (the LRU key), and the sweep
 /// reading at that use (the age key).
 struct CachedSegmentPayload {
-    payload: Rc<Vec<u8>>,
+    payload: Bytes,
     last_use: u64,
     last_use_sweep: u64,
 }
@@ -2199,17 +2552,17 @@ impl ServedSegmentCache {
         }
     }
 
-    fn get(&mut self, namespace: u64, checksum: u64) -> Option<Rc<Vec<u8>>> {
+    fn get(&mut self, namespace: u64, checksum: u64) -> Option<Bytes> {
         self.use_seq += 1;
         let use_seq = self.use_seq;
         let sweeps = self.sweeps;
         let cached = self.entries.get_mut(&(namespace, checksum))?;
         cached.last_use = use_seq;
         cached.last_use_sweep = sweeps;
-        Some(Rc::clone(&cached.payload))
+        Some(cached.payload.clone())
     }
 
-    fn insert(&mut self, namespace: u64, checksum: u64, payload: Rc<Vec<u8>>, budget: u64) {
+    fn insert(&mut self, namespace: u64, checksum: u64, payload: Bytes, budget: u64) {
         let incoming = payload.len() as u64;
         // Credited BEFORE the eviction scan: re-inserting an existing key frees
         // its own slot, and charging that only afterwards evicted neighbours to
@@ -2236,7 +2589,7 @@ impl ServedSegmentCache {
         self.use_seq += 1;
         // The key was removed above, so this never replaces an entry whose bytes
         // still need crediting back.
-        self.entries.insert(
+        let _: Option<CachedSegmentPayload> = self.entries.insert(
             (namespace, checksum),
             CachedSegmentPayload {
                 payload,
@@ -2335,39 +2688,18 @@ enum ChunkReply {
     },
 }
 
-/// Shard ticks between two lines of one paced warning: ten seconds of
-/// [`CONSENSUS_TICK_INTERVAL`] ticks.
-const WARN_PACE_TICKS: u64 = 1_000;
-
-/// Rate limit for one recurring warning: at most one line per
-/// [`WARN_PACE_TICKS`]. Paced by shard ticks rather than wall-clock time, so a
-/// simulator replay logs the same lines.
-#[derive(Clone, Copy, Debug, Default)]
-struct WarnPace {
-    logged_at: Option<u64>,
-}
-
-impl WarnPace {
-    /// Whether a line may print at `tick`. Admitting one starts the next quiet
-    /// window.
-    fn admit(&mut self, tick: u64) -> bool {
-        if self
-            .logged_at
-            .is_some_and(|logged_at| tick.saturating_sub(logged_at) < WARN_PACE_TICKS)
-        {
-            return false;
-        }
-        self.logged_at = Some(tick);
-        true
-    }
-}
-
+/// One shard of a node: its consensus planes, the partitions that it owns
+/// and the channels to the other shards. Its message pump
+/// ([`Self::run_message_pump`]) is the only writer of its state.
 pub struct IggyShard<B, MJ, S, M, T = (), SB = PingPongSuperblock>
 where
     B: MessageBus,
 {
+    /// The index of the shard on its node.
     pub id: u16,
+    /// The name from [`ShardIdentity`].
     pub name: String,
+    /// The metadata and the partitions consensus planes.
     pub plane: ShardPlane<B, MJ, S, M, SB>,
 
     /// Handle to the local bus. Retained alongside the bus owned by every
@@ -2432,6 +2764,8 @@ where
     /// refused request. Free slots go to the front of this queue, and a group
     /// that stops asking ages out on the clock of an abandoned build.
     partition_transfer_waiters: RefCell<Vec<(u64, u32)>>,
+    /// Bounds how long rotating reservations can leave a serving slot idle.
+    partition_transfer_claim_deadline: Cell<Option<u64>>,
     /// Partition transfer requests that wait for their plan pin, keyed like
     /// `state_transfer_offers`. The tick answers each one. [`BTreeMap`], not
     /// `HashMap`: the tick answers in key order, so a replay stays
@@ -2503,7 +2837,6 @@ where
     /// Stored for `init_partition` (simulator-only). Production materialises
     /// VSR replicas through `partition_helpers::build_partition_fresh`, which
     /// passes the topology + cluster id directly.
-    #[cfg_attr(not(any(test, feature = "simulator")), allow(dead_code))]
     partition_consensus: PartitionConsensusConfig<B>,
 
     /// Shard 0 coordinator, supplied at construction. Holds client placement
@@ -2511,8 +2844,9 @@ where
     /// and in single-shard tests that bypass the coordinator.
     coordinator: Option<Rc<crate::coordinator::ShardZeroCoordinator>>,
 
-    /// Observability counters shared with the metrics registry.
-    metrics: crate::metrics::ShardMetrics,
+    /// Observability counters shared with the metrics registry. Boxed, as
+    /// building a shard moves it through futures by value.
+    metrics: Box<crate::metrics::ShardMetrics>,
 
     /// Late-bound `MetadataCommitTick` handler. `None` until reconciler
     /// wires it; pre-wire ticks drop with a metric bump.
@@ -2529,9 +2863,10 @@ where
     /// upload pass takes them from here.
     undelivered_segment_uploads: Rc<RefCell<Vec<FinishedSegmentUpload>>>,
 
-    /// What holds an upload back on this shard: the byte budget every upload
-    /// draws from, and the wait of each partition whose upload failed.
-    upload_pacing: RefCell<upload_pacing::UploadPacing>,
+    /// What holds an upload back on this shard: the slots and the read budget
+    /// that its uploads share, and the wait of each partition whose upload
+    /// failed. Boxed, so the futures that hold a shard by value stay small.
+    upload_pacing: Box<RefCell<upload_pacing::UploadPacing>>,
 
     /// Late-bound deleter of the objects of removed segments. `None` on a
     /// shard without an object store, where every delete pass is a no-op. No
@@ -2729,6 +3064,12 @@ where
     /// plane would alias; one sweep stale at worst.
     partition_repairs_inflight: Cell<usize>,
 
+    /// Partitions of this shard whose view change runs or whose primary
+    /// transfer waits for its drain, whoever started it. Republished by every
+    /// partition sweep, which visits each of them, and incremented as a
+    /// handoff starts one, for [`PARTITION_VIEW_CHANGES_INFLIGHT_MAX`].
+    partition_view_moves_inflight: Cell<usize>,
+
     /// Live gap debounce in consensus ticks: how long a group holds a hole
     /// before the tick opens a repair session for it. Shared by both planes.
     /// Defaults to [`partitions::REPAIR_RETRY_TICKS`]; the server overrides it
@@ -2746,6 +3087,7 @@ where
     partition_sleep_check_cursor: Cell<usize>,
     partition_missed_wakeup_warn: Cell<WarnPace>,
     primary_handoff: RefCell<primary_rebalance::PrimaryHandoff>,
+    pump_overload: overload::PumpOverload,
     replication_replay_cursor: Cell<Option<(u64, u8)>>,
     /// Namespaces whose report to shard 0 changed, oldest first, each once:
     /// [`partitions::SentReport::queued`] marks the queued ones.
@@ -2753,8 +3095,12 @@ where
     /// Retractions of removed partitions, sent ahead of the queue above.
     partition_retractions: RefCell<VecDeque<PartitionStatusEntry>>,
     primary_rebalance: RefCell<primary_rebalance::PrimaryRebalance>,
+    /// Serializes fresh metadata target probes so overlapping callers never overwrite each other's challenge.
+    target_probe_lock: futures::lock::Mutex<()>,
     /// Shard 0 of the metadata primary: the placement steps it proposed.
     placement_coordinator: RefCell<placement_coordinator::PlacementCoordinator>,
+    release_activation: RefCell<release_activation::ReleaseActivationCoordinator>,
+    migration_seal: RefCell<migration_seal::MigrationSealCoordinator>,
     /// Shard 0: reports of the partitions this node leads, for metadata replies.
     partition_status_outbox: primary_rebalance::PartitionStatusOutbox,
     /// Shard 0: when stale directory reports were last dropped.
@@ -3140,17 +3486,6 @@ impl ParkedVote {
     }
 }
 
-impl ParkedFrame {
-    fn footprint(&self) -> usize {
-        parked_footprint(self.message.as_slice().len())
-    }
-
-    /// No client on this node: nothing to answer, nothing recovers it.
-    fn is_replicated(&self) -> bool {
-        self.message.header().command != Command::Request
-    }
-}
-
 /// One staged frame classified for re-delivery.
 ///
 /// `reply` is the submit channel the frame parked with, if any: it decides which
@@ -3307,7 +3642,6 @@ const MAX_PARKED_PASSES: u32 = 3;
 
 /// Broadcast a `StartView` for the current view, answering a replica that
 /// still heartbeats an older view (see `CommitOutcome::RespondStartView`).
-#[allow(clippy::future_not_send)]
 async fn respond_start_view<B, P, J>(consensus: &VsrConsensus<B, P>)
 where
     B: MessageBus,
@@ -3373,7 +3707,7 @@ fn rebuild_pipeline_entries<B, P>(
             consensus.observe_prepare_timestamp(header.timestamp);
             let mut entry = consensus::PipelineEntry::new(header);
             if local_ack(&header) {
-                entry.add_ack(self_id);
+                let _: usize = entry.add_ack(self_id);
             }
             Some(entry)
         })
@@ -3489,7 +3823,7 @@ where
     {
         // The suffix starts at the commit point, so only later ops still need proof.
         let mut tail = commit..=*unproven.end();
-        tail.next();
+        let _: Option<u64> = tail.next();
         tail
     } else {
         unproven
@@ -3848,18 +4182,6 @@ where
     }
 }
 
-/// [`SentReport::counters`](partitions::SentReport::counters) of `status`. The compare needs the
-/// same keys on every call: `DefaultHasher` has fixed keys, a `RandomState` does not.
-fn counters_hash(status: &PartitionStatusEntry) -> u64 {
-    BuildHasherDefault::<DefaultHasher>::default().hash_one((
-        status.commit,
-        status.current_offset,
-        status.messages_count,
-        status.size_bytes,
-        status.segments_count,
-    ))
-}
-
 /// Floor under the gap detector's debounce, in ticks.
 ///
 /// The debounce reads `[cluster] repair_gap_debounce_interval`, and
@@ -3882,7 +4204,10 @@ pub const REPAIR_GAP_DEBOUNCE_TICKS_MIN: u32 = 50;
 /// The flags are independent readings of one instant, not states of one
 /// machine, and the exhaustive predicate test below enumerates them as such, so
 /// the lint's two-variant enums would only rename `true` and `false`.
-#[allow(clippy::struct_excessive_bools)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "the flags are independent readings of one instant, not states of one machine"
+)]
 #[derive(Debug, Clone, Copy)]
 struct GapProbe {
     normal: bool,
@@ -4360,13 +4685,13 @@ fn build_dvc_suffix(
     }
 
     let len = usize::try_from(op - low + 1).unwrap_or(DVC_HEADERS_MAX);
-    let mut headers = Vec::with_capacity(len);
+    let mut suffix_headers = Vec::with_capacity(len);
     let mut nack_bitset = 0u128;
     let mut present_bitset = 0u128;
     for (index, entry_op) in (low..=op).rev().enumerate() {
         let resident = header_at(entry_op);
         if let Some(header) = resident.filter(|_| !unproven.contains(&entry_op)) {
-            headers.push(header);
+            suffix_headers.push(header);
             // A header in the index means the entry is in the WAL at a known
             // offset, the same condition `on_request_prepares` serves from.
             present_bitset |= 1u128 << index;
@@ -4383,9 +4708,9 @@ fn build_dvc_suffix(
             })
         {
             // No present bit: this replica cannot serve the body yet.
-            headers.push(*header);
+            suffix_headers.push(*header);
         } else {
-            headers.push(dvc_blank(entry_op));
+            suffix_headers.push(dvc_blank(entry_op));
             if entry_op > commit && resident.is_none() {
                 nack_bitset |= 1u128 << index;
             } else if entry_op <= commit {
@@ -4410,7 +4735,7 @@ fn build_dvc_suffix(
             }
         }
     }
-    DvcSuffix::new(headers, nack_bitset, present_bitset)
+    DvcSuffix::new(suffix_headers, nack_bitset, present_bitset)
 }
 
 /// An applied op whose history the view contradicts, or `None` when the view
@@ -4515,7 +4840,6 @@ enum MetadataViewLogStep {
     PersistFirst,
 }
 
-#[allow(clippy::future_not_send)]
 async fn reconcile_metadata_view_log<B, J>(
     shard: u16,
     consensus: &VsrConsensus<B>,
@@ -4642,7 +4966,6 @@ where
         .map(|_| above_head)
 }
 
-#[allow(clippy::future_not_send)]
 async fn reconcile_partition_view_divergence<B, SB>(
     shard: u16,
     partition: &mut IggyPartition<B, SB>,
@@ -4722,7 +5045,6 @@ async fn reconcile_partition_view_divergence<B, SB>(
 
 /// Run the view-log proof again after a prepare, repaired or live, that can
 /// close its gap.
-#[allow(clippy::future_not_send)]
 async fn prove_partition_view_log_again<B, SB>(shard: u16, partition: &mut IggyPartition<B, SB>)
 where
     B: MessageBus,
@@ -4732,9 +5054,6 @@ where
     reconcile_partition_view_divergence(shard, partition, pending.as_ref()).await;
     anchor_view_fence_from_view_log(partition, pending.as_ref()).await;
 }
-
-#[cfg(test)]
-mod warn_pace_tests;
 
 #[cfg(test)]
 mod persist_gate_tests;

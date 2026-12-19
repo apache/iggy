@@ -16,7 +16,7 @@
 // under the License.
 
 use crate::client_wrappers::client_wrapper::ClientWrapper;
-use crate::clients::reader::membership::Membership;
+use crate::clients::reader::membership::{Membership, RejoinCheck};
 use crate::clients::reader::progress::{Progress, same_incarnation_and_owner};
 use crate::clients::reader::{Config, Hold, PartitionReader, ReadError, Shared};
 use crate::clients::reader_builder::ReaderBuilder;
@@ -453,6 +453,18 @@ impl IggyConsumer {
         self.state.progress.reader()
     }
 
+    /// As [`PartitionReader::end_wait`].
+    pub(crate) fn end_wait(&self) -> bool {
+        self.reader.as_ref().is_some_and(PartitionReader::end_wait)
+    }
+
+    /// As [`Membership::check_rejoins`].
+    pub(crate) fn check_rejoins(&self, check: RejoinCheck) {
+        if let Some(membership) = &self.membership {
+            membership.check_rejoins(check);
+        }
+    }
+
     /// Whether the client is up or comes back without the caller.
     pub(crate) async fn client_can_recover(&self) -> bool {
         self.client.read().await.can_recover().await
@@ -723,9 +735,6 @@ impl IggyConsumer {
         let init_retries = self.init_retries.unwrap_or_default();
         let interval = self.init_retry_interval;
 
-        let mut timer = time::interval(interval.get_duration());
-        let _: time::Instant = timer.tick().await;
-
         let client = self.client.read().await;
         let mut stream = client.get_stream(stream_id).await?;
         let mut topic = client.get_topic(stream_id, topic_id).await?;
@@ -750,23 +759,21 @@ impl IggyConsumer {
                 warn!(
                     "Stream: {stream_id} does not exist. Retrying ({retries}/{init_retries}) in {interval}...",
                 );
-                let _: time::Instant = timer.tick().await;
-                stream = client.get_stream(stream_id).await?;
+            } else {
+                warn!(
+                    "Topic: {topic_id} does not exist in stream: {stream_id}. Retrying ({retries}/{init_retries}) in {interval}...",
+                );
             }
+            // A sleep, not an interval timer, which would fire the ticks that a slow lookup
+            // missed back to back.
+            time::sleep(interval.get_duration()).await;
 
             if stream.is_none() {
-                continue;
+                stream = client.get_stream(stream_id).await?;
             }
-
-            topic = client.get_topic(stream_id, topic_id).await?;
-            if topic.is_some() {
-                break;
+            if stream.is_some() {
+                topic = client.get_topic(stream_id, topic_id).await?;
             }
-
-            warn!(
-                "Topic: {topic_id} does not exist in stream: {stream_id}. Retrying ({retries}/{init_retries}) in {interval}...",
-            );
-            let _: time::Instant = timer.tick().await;
         }
 
         let Some(stream) = stream else {

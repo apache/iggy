@@ -18,7 +18,8 @@
 use crate::shell::ServerShard;
 use ahash::AHashSet;
 use configs::server::ServerConfig;
-use consensus::MetadataHandle;
+use consensus::{BootstrapEndpoint, GroupConfiguration, MetadataBootstrap, MetadataHandle};
+use iggy_common::ReplicaEndpoint;
 use iggy_common::{ClusterOperationState, StorageIncarnation};
 use message_bus::replica::auth;
 use message_bus::replica::join::{
@@ -29,7 +30,6 @@ use message_bus::{DirectoryPeer, MessageBus};
 use metadata::impls::metadata::StreamsFrontend;
 use metadata::stm::cluster::{AdmissionRecord, ClusterState, NodeBinding};
 use std::cell::RefCell;
-use std::net::SocketAddr;
 use std::rc::{Rc, Weak};
 use tracing::{info, warn};
 
@@ -50,7 +50,7 @@ enum Assessment {
     /// The operation is bound to the presenting disk.
     Accept {
         slot: u8,
-        endpoint: SocketAddr,
+        endpoint: ReplicaEndpoint,
     },
     /// The operation waits for a disk and the request may bind it.
     Bind,
@@ -58,12 +58,12 @@ enum Assessment {
 }
 
 impl Assessment {
-    const fn at_seed(self, caught_up_primary: bool) -> Self {
+    fn at_seed(self, caught_up_primary: bool) -> Self {
         match self {
             Self::Bind | Self::Refuse(_) if !caught_up_primary => {
                 Self::Refuse(JoinRefusal::Unavailable)
             }
-            assessment => assessment,
+            assessment @ (Self::Accept { .. } | Self::Bind | Self::Refuse(_)) => assessment,
         }
     }
 }
@@ -98,7 +98,7 @@ impl ServerJoinAuthority {
                 .metadata()
                 .submit_bind_node_in_process(operation_id, storage_incarnation, certificate)
                 .await;
-            binds_in_flight.borrow_mut().remove(&operation_id);
+            let _: bool = binds_in_flight.borrow_mut().remove(&operation_id);
             match outcome {
                 Ok(NodeBinding::Bound(binding)) => info!(
                     operation_id,
@@ -122,7 +122,11 @@ impl ServerJoinAuthority {
 }
 
 impl JoinAuthority for ServerJoinAuthority {
-    fn decide(&self, request: &JoinRequest, certificate: Option<[u8; 32]>) -> JoinDecision {
+    fn decide(
+        &self,
+        request: &JoinRequest,
+        presented_certificate: Option<[u8; 32]>,
+    ) -> JoinDecision {
         let Some(shard) = self.shard.upgrade() else {
             return JoinDecision::Refused(JoinRefusal::Unavailable);
         };
@@ -132,17 +136,64 @@ impl JoinAuthority for ServerJoinAuthority {
             return JoinDecision::Refused(JoinRefusal::Unavailable);
         }
         let streams = metadata.mux_stm.streams();
+        if request.operation_id == 0 {
+            if !metadata.is_caught_up_primary() {
+                return JoinDecision::Refused(JoinRefusal::Unavailable);
+            }
+            return streams.read(|inner| {
+                let certificate = |slot: u8| {
+                    shard
+                        .bus
+                        .replica_handshake_ctx()
+                        .and_then(|ctx| ctx.tls.as_deref())
+                        .and_then(|tls| {
+                            tls.voter_certificates
+                                .get(usize::from(slot))
+                                .copied()
+                                .flatten()
+                        })
+                };
+                let expected = inner
+                    .cluster
+                    .admissions
+                    .values()
+                    .rev()
+                    .find(|bound| {
+                        bound.slot.get() == request.slot
+                            && bound.bound_incarnation == request.storage_incarnation
+                    })
+                    .and_then(|bound| bound.certificate)
+                    .or_else(|| certificate(request.slot));
+                if expected.is_some() && expected != presented_certificate {
+                    return JoinDecision::Refused(JoinRefusal::Consumed);
+                }
+                removal_evidence(
+                    &inner.cluster,
+                    self.cluster_id,
+                    &self.static_members,
+                    request.slot,
+                    request.storage_incarnation,
+                    certificate,
+                )
+                .map_or(
+                    JoinDecision::Refused(JoinRefusal::UnknownOperation),
+                    JoinDecision::Removed,
+                )
+            });
+        }
         let record = streams.admission(request.operation_id);
-        if record
-            .as_ref()
-            .is_some_and(|entry| entry.certificate.is_some() && entry.certificate != certificate)
-        {
+        if record.as_ref().is_some_and(|entry| {
+            entry.certificate.is_some() && entry.certificate != presented_certificate
+        }) {
             return JoinDecision::Refused(JoinRefusal::Consumed);
         }
         match assess(record.as_ref(), request, self.cluster_id, now_us)
             .at_seed(metadata.is_caught_up_primary())
         {
-            Assessment::Accept { slot, endpoint } => streams.read(|inner| {
+            Assessment::Accept {
+                slot: accepted_slot,
+                endpoint,
+            } => streams.read(|inner| {
                 let certificate = |slot: u8| {
                     shard
                         .bus
@@ -159,7 +210,7 @@ impl JoinAuthority for ServerJoinAuthority {
                     &inner.cluster,
                     &self.static_members,
                     self.formation.as_deref(),
-                    slot,
+                    accepted_slot,
                     endpoint,
                     certificate,
                 )
@@ -170,11 +221,70 @@ impl JoinAuthority for ServerJoinAuthority {
             }),
             Assessment::Refuse(refusal) => JoinDecision::Refused(refusal),
             Assessment::Bind => {
-                self.submit_bind(Rc::clone(&shard), request, certificate);
+                self.submit_bind(Rc::clone(&shard), request, presented_certificate);
                 JoinDecision::Pending
             }
         }
     }
+}
+
+/// Returns encoded committed [`MetadataBootstrap`] evidence proving that
+/// `(slot, disk)` was removed from the metadata group, or `None` when the
+/// cluster has no committed removal matching that exact slot and disk.
+fn removal_evidence(
+    cluster: &ClusterState,
+    cluster_id: u128,
+    static_members: &[DirectoryMember],
+    slot: u8,
+    disk: StorageIncarnation,
+    certificate: impl Fn(u8) -> Option<[u8; 32]>,
+) -> Option<Vec<u8>> {
+    let record = cluster.metadata_removal_of(slot, disk)?;
+    let source = GroupConfiguration::try_from(&record.source).ok()?;
+    let target = GroupConfiguration::try_from(&record.target).ok()?;
+    let mut endpoints: Vec<BootstrapEndpoint> = record
+        .target
+        .members
+        .iter()
+        .copied()
+        .zip(record.target.incarnations.iter().copied())
+        .filter_map(|(target_slot, incarnation)| {
+            let (endpoint, cert) = cluster
+                .bound_nodes()
+                .find(|admission| admission.slot.get() == target_slot)
+                .and_then(|admission| {
+                    Some((admission.endpoint.replica_target()?, admission.certificate))
+                })
+                .or_else(|| {
+                    static_members
+                        .iter()
+                        .find(|peer| {
+                            peer.slot == target_slot
+                                && cluster.released_slots() & (1 << target_slot) == 0
+                        })
+                        .map(|peer| (peer.endpoint.clone(), certificate(target_slot)))
+                })?;
+            Some(BootstrapEndpoint {
+                slot: target_slot,
+                endpoint,
+                storage_incarnation: incarnation,
+                certificate: cert,
+            })
+        })
+        .collect();
+    endpoints.sort_by_key(|endpoint| endpoint.slot);
+    let bootstrap = MetadataBootstrap {
+        cluster: cluster_id,
+        node: slot,
+        operation_id: record.operation_id,
+        source,
+        target,
+        primary: record.primary_node,
+        phase: record.phase,
+        directory_revision: record.operation_id,
+        endpoints,
+    };
+    Some(bootstrap.to_bytes())
 }
 
 pub(super) fn static_members(config: &ServerConfig) -> Vec<DirectoryMember> {
@@ -218,13 +328,8 @@ fn assess(
     if request.slot != reserved {
         return Assessment::Refuse(JoinRefusal::SlotMismatch { admitted: reserved });
     }
-    let endpoint = record.endpoint.replica_endpoint();
-    if endpoint
-        != Some(SocketAddr::new(
-            request.endpoint.ip().to_canonical(),
-            request.endpoint.port(),
-        ))
-    {
+    let endpoint = record.endpoint.replica_target();
+    if endpoint.as_ref() != Some(&request.endpoint) {
         return Assessment::Refuse(JoinRefusal::EndpointMismatch);
     }
     match (state, endpoint) {
@@ -238,26 +343,32 @@ fn assess(
     }
 }
 
-/// The acceptance of `slot`: the directory revision and every other member
-/// with its disk and replica endpoint.
+/// The acceptance of `joiner_slot`: the directory revision and every other
+/// member with its disk and replica endpoint.
 fn acceptance(
     state: &ClusterState,
     static_members: &[DirectoryMember],
     formation: Option<&[u8]>,
-    slot: u8,
-    endpoint: SocketAddr,
+    joiner_slot: u8,
+    endpoint: ReplicaEndpoint,
     certificate: impl Fn(u8) -> Option<[u8; 32]>,
 ) -> Option<JoinAcceptance> {
+    let released_slots = state.released_slots();
     let admitted = state.bound_nodes().filter_map(|admission| {
         Some(DirectoryMember {
             slot: admission.slot.get(),
             storage_incarnation: admission.bound_incarnation,
-            endpoint: admission.endpoint.replica_endpoint()?,
+            endpoint: admission.endpoint.replica_target()?,
         })
     });
     let mut members: Vec<DirectoryMember> = admitted
-        .chain(static_members.iter().copied())
-        .filter(|member| member.slot != slot)
+        .chain(
+            static_members
+                .iter()
+                .filter(|member| released_slots & (1 << member.slot) == 0)
+                .cloned(),
+        )
+        .filter(|member| member.slot != joiner_slot)
         .collect();
     members.sort_by_key(|member| member.slot);
     members.dedup_by_key(|member| member.slot);
@@ -275,15 +386,14 @@ fn acceptance(
                 Some(DirectoryPeer {
                     slot,
                     storage_incarnation,
-                    endpoint: admission
-                        .and_then(|admission| admission.endpoint.replica_endpoint())
-                        .unwrap_or(member.endpoint),
+                    endpoint: member.endpoint.clone(),
                     certificate: admission
                         .map_or_else(|| certificate(slot), |admission| admission.certificate),
                 })
             })
             .collect::<Option<Vec<_>>>()?;
         Some(JoinVoters {
+            released_slots,
             formation: formation?.to_vec(),
             epoch: group.epoch,
             members: voters,
@@ -293,7 +403,7 @@ fn acceptance(
     };
     Some(JoinAcceptance {
         configuration,
-        slot,
+        slot: joiner_slot,
         endpoint,
         directory_revision: state.revision,
         members,
@@ -303,9 +413,15 @@ fn acceptance(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use consensus::BootstrapPhase;
     use iggy_common::{ClusterNodeEndpoint, ClusterNodeId, JoinGrantSecret, JoinGrantVerifier};
-    use metadata::stm::cluster::AdmissionState;
+    use message_bus::replica::auth::{
+        ChannelBinding, JoinFrameSender, LinkExtension, LinkPlacement, ReplicaAuth, Transcript,
+    };
+    use message_bus::replica::join::{JOIN_DIALER_ID, JoinHello};
+    use metadata::stm::cluster::{AdmissionState, MetadataTransitionRecord, StoredConfiguration};
     use std::collections::BTreeMap;
+    use std::net::SocketAddr;
     use std::str::FromStr;
 
     const CLUSTER: u128 = 0x00C0_FFEE;
@@ -448,7 +564,9 @@ mod tests {
             .map(|slot| DirectoryMember {
                 slot,
                 storage_incarnation: StorageIncarnation::UNBOUND,
-                endpoint: SocketAddr::from(([10, 0, 0, slot], 8071)),
+                endpoint: SocketAddr::from(([10, 0, 0, slot], 8071))
+                    .try_into()
+                    .unwrap(),
             })
             .collect();
         let mut other = record(AdmissionState::Bound, OTHER_DISK);
@@ -484,5 +602,167 @@ mod tests {
             endpoint: "10.0.0.5:8071".parse().expect("endpoint"),
         });
         assert_eq!(accepted.members, expected);
+    }
+
+    #[test]
+    fn given_removals_across_slot_reuse_when_an_old_disk_asks_should_answer_with_its_own_removal_only()
+     {
+        let members = static_members();
+        let mut state = ClusterState {
+            static_bindings: BTreeMap::from([(0, disk(0x10)), (1, disk(0x11)), (2, disk(0x12))]),
+            ..ClusterState::default()
+        };
+        let evidence = |cluster: &ClusterState, disk_id: u128| {
+            removal_evidence(cluster, CLUSTER, &members, 2, disk(disk_id), |_| None)
+                .map(|bytes| MetadataBootstrap::decode(&bytes).expect("evidence decodes"))
+        };
+        insert(
+            &mut state,
+            20,
+            (0, &[0, 1, 2], &[]),
+            (&[0, 1], &[0x10, 0x11]),
+        );
+        let static_removal = evidence(&state, 0x12).expect("the static disk left at op 20");
+        assert_eq!(static_removal.operation_id, 20);
+        assert_eq!(u64::from(static_removal.source.epoch()), 0);
+        assert!(static_removal.target.members().member(2).is_none());
+        assert_eq!(
+            evidence(&state, 0x99),
+            None,
+            "another disk was never removed"
+        );
+        assert_eq!(evidence(&state, 0), None, "an unbound disk proves nothing");
+
+        insert(
+            &mut state,
+            30,
+            (1, &[0, 1], &[0x10, 0x11]),
+            (&[0, 1, 2], &[0x10, 0x11, 0x22]),
+        );
+        assert_eq!(evidence(&state, 0x22), None, "the new occupant votes");
+        assert_eq!(
+            evidence(&state, 0x12).map(|proof| proof.operation_id),
+            Some(20),
+            "slot reuse keeps the removal of the old disk"
+        );
+
+        insert(
+            &mut state,
+            40,
+            (2, &[0, 1, 2], &[0x10, 0x11, 0x22]),
+            (&[0, 1], &[0x10, 0x11]),
+        );
+        insert(
+            &mut state,
+            50,
+            (3, &[0, 1], &[0x10, 0x11]),
+            (&[0, 1, 5], &[0x10, 0x11, 0x15]),
+        );
+        assert_eq!(
+            evidence(&state, 0x22).map(|proof| proof.operation_id),
+            Some(40)
+        );
+        assert_eq!(
+            evidence(&state, 0x12).map(|proof| proof.operation_id),
+            Some(20),
+            "an old epoch disk still gets its own removal after later transitions"
+        );
+
+        let _pruned = state.metadata_transitions.remove(&20);
+        assert_eq!(
+            evidence(&state, 0x12),
+            None,
+            "missing retained evidence keeps the old disk fenced"
+        );
+        let mut open = state.clone();
+        if let Some(record) = open.metadata_transitions.get_mut(&40) {
+            record.phase = BootstrapPhase::Authorized;
+        }
+        assert_eq!(
+            evidence(&open, 0x22),
+            None,
+            "an uncut transition proves no removal"
+        );
+    }
+
+    #[test]
+    fn given_a_removal_answer_when_replayed_to_a_new_restart_challenge_or_another_disk_should_not_verify()
+     {
+        let auth = ReplicaAuth::new(SECRET_HEX.as_bytes());
+        let challenge = |nonce_d: u8, storage_incarnation: u128| Transcript {
+            hello_hash: blake3::hash(b"join hello"),
+            binary_identity: [7; auth::IDENTITY_LEN],
+            placement: LinkPlacement { links: 0, link: 0 },
+            cluster_id: CLUSTER,
+            dialer_id: JOIN_DIALER_ID,
+            acceptor_id: 0,
+            nonce_d: [nonce_d; auth::NONCE_LEN],
+            nonce_a: [0x55; auth::NONCE_LEN],
+            binding: ChannelBinding::Plaintext,
+            extension: Some(LinkExtension::Join(JoinHello {
+                operation_id: 0,
+                storage_incarnation,
+            })),
+        };
+        let answer = b"removed at op 20";
+        let boot = challenge(1, 0x12);
+        let mac = auth.join_frame_mac(&boot, JoinFrameSender::Seed, answer);
+
+        assert!(auth.verify_join_frame_mac(&boot, JoinFrameSender::Seed, answer, &mac));
+        assert!(
+            !auth.verify_join_frame_mac(&challenge(2, 0x12), JoinFrameSender::Seed, answer, &mac),
+            "a later boot draws a new nonce, so an answer captured earlier is refused"
+        );
+        assert!(
+            !auth.verify_join_frame_mac(&challenge(1, 0x22), JoinFrameSender::Seed, answer, &mac),
+            "an answer for one disk never verifies for another"
+        );
+    }
+
+    fn insert(
+        state: &mut ClusterState,
+        operation_id: u64,
+        (epoch, source, source_disks): (u64, &[u8], &[u128]),
+        (target, target_disks): (&[u8], &[u128]),
+    ) {
+        let stored = |stored_epoch, members: &[u8], disks: &[u128]| StoredConfiguration {
+            epoch: stored_epoch,
+            members: members.to_vec(),
+            incarnations: disks.iter().copied().map(disk).collect(),
+        };
+        let _previous = state.metadata_transitions.insert(
+            operation_id,
+            MetadataTransitionRecord {
+                operation_id,
+                request_id: u128::from(operation_id),
+                source: stored(epoch, source, source_disks),
+                target: stored(epoch + 1, target, target_disks),
+                primary_node: 0,
+                staged_nodes: 0,
+                phase: BootstrapPhase::Confirmed {
+                    cut_op: operation_id + 3,
+                    target_view: 1,
+                    confirm_op: operation_id + 4,
+                },
+                created_at_us: 0,
+                updated_op: operation_id + 4,
+            },
+        );
+    }
+
+    fn static_members() -> Vec<DirectoryMember> {
+        (0..3)
+            .map(|slot| DirectoryMember {
+                slot,
+                storage_incarnation: StorageIncarnation::UNBOUND,
+                endpoint: SocketAddr::from(([10, 0, 0, slot], 8071))
+                    .try_into()
+                    .expect("endpoint"),
+            })
+            .collect()
+    }
+
+    fn disk(incarnation: u128) -> StorageIncarnation {
+        StorageIncarnation::from(incarnation)
     }
 }

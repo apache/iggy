@@ -40,6 +40,16 @@ iggy://iggy:iggy@127.0.0.1:8090?reconnection_retries=5&reconnection_interval=5s&
 
 The option keys differ per transport (for example QUIC uses `reconnection_max_retries` and `reconnection_reestablish_after` where TCP uses `reconnection_retries` and `reestablish_after`). Unknown keys are rejected as hard errors. See [Connection Strings](/docs/sdk/connection-strings) for the full per-transport option tables and defaults.
 
+### Signing in on a cluster
+
+The server address of a TCP, QUIC or WebSocket client can name several nodes of one cluster, separated by commas, in a connection string or in `server_address`:
+
+```text
+iggy://iggy:iggy@10.0.0.1:8090,10.0.0.2:8090,10.0.0.3:8090
+```
+
+The client tries the nodes in that order, then the nodes of the last cluster roster it read. A node that refuses the connection, or does not accept it within 2 s, gives the next node its turn. A node that accepts the connection gets at most 5 s for the sign-in while another node follows, so a node that is too busy to answer costs the client a few seconds, not its session. The last node to try gets the whole operation deadline. An explicit `login_user` or `login_with_personal_access_token` moves on the same way. After the first sign-in the client reads the roster of the cluster and connects to every node, so the list only needs nodes that can sign the client in. With a single address and no roster yet, there is no other node to try.
+
 Unless you need client-side encryption, a custom `Partitioner`, or other settings outside the connection-string options, you should be good to go with the connection string. On the other hand, you can always make use of `IggyClientBuilder::from_connection_string()` to extend the options on top of the provided connection string.
 
 The `IggyClient` internally wraps its transport in an `IggyRwLock`, but the client itself does not implement `Clone`. Share an `Arc<IggyClient>` across tasks. Cloning the `Arc` keeps the same client and connection. Typically, it's a good idea to create a separate connection for producing and consuming, but it's not a requirement.
@@ -82,18 +92,22 @@ The `background` mode buffers messages and sends them from shard workers, tradin
 | Field | Default | Description |
 |-------|---------|-------------|
 | `num_shards` | `1` | Number of shard workers running in parallel |
-| `sharding` | `OrderedSharding` | Routes each send to a worker. `OrderedSharding` keeps a stream/topic pair on one sequential worker. `BalancedSharding` round-robins across workers for maximum throughput and can reorder sends |
+| `sharding` | `OrderedSharding` | Routes each send to a worker. `OrderedSharding` keeps a stream/topic pair on one worker, which writes each partition in order. `BalancedSharding` round-robins across workers for maximum throughput and can reorder sends |
 | `linger_time` | `1ms` | How long a shard may wait before flushing an incomplete batch |
 | `batch_size` | 1 MiB | Per-worker flush threshold in bytes. `0` disables this trigger |
 | `batch_length` | `1000` | Per-worker flush threshold in **queued sends**, not individual messages. `0` disables this trigger |
 | `failure_mode` | `Block` | Behavior when the byte budget is exhausted: `Block`, `BlockWithTimeout(duration)`, or `FailImmediately` |
 | `max_buffer_size` | 32 MiB | Budget for message bytes buffered or in flight across all workers. `0` disables this budget |
-| `max_in_flight` | `1` | Maximum concurrent writes across workers. Each worker remains sequential. `0` uses the semaphore's maximum capacity |
+| `max_in_flight` | `0` | Maximum concurrent writes across workers. `0` sets no bound. `1` writes one request at a time for the whole producer |
 | `error_callback` | `LogErrorCallback` | Async callback invoked on errors the producer cannot recover from |
+
+A worker writes one request at a time per partition, in order, and different partitions concurrently. A partition that answers late, for example because its primary runs on an overloaded node, holds up only the sends that go to it, and a `balanced` send goes to the next partition that has no send in flight or waiting. A keyed send that saw another partition count of its topic than the keyed sends before it waits for them, so the sends of one key keep their order when partitions are added or removed. When the partition of a `balanced` or keyed send is removed, the send moves to another partition, ahead of the later sends that wait there. The order also holds between `send_to` calls that name one topic by number and by name. Sends that wait for a partition are merged into one request of up to `batch_size` bytes. A worker writes a send alone, with no other write to its topic in flight, when it cannot tell the partition before the write: over HTTP with `balanced` or keyed partitioning, and with a custom partitioner combined with an encryptor.
+
+A background write that a replica refused, so that nothing of it was stored, goes out again after a pause until the partition accepts it. A write whose outcome stays unknown at its deadline is replayed under its original request id until a replay proves that it committed, so it is never stored twice. It goes to `error_callback` only when the server refuses the replay for good or the session that holds the request is lost. An idempotent producer then still sends the chunk again with its producer section. The write keeps its partition busy meanwhile, so the sends after it in that partition wait and keep their order. Once `shutdown()` starts, a write that fails reports its error to `error_callback` at once, and so do the sends that wait behind it in its partition, so shutdown ends within one operation deadline of the last write. Over HTTP, a write that still has no answer by then fails with `TransientNotCommitted`, because the server can still store it. The sends that a worker writes alone can go to different partitions, so it still tries the ones behind a failed one, and each partition that refuses one can add a deadline. When the server picks the partition, the worker tries them for one more deadline after the first refusal or missing answer.
 
 `batch_size` and `batch_length` are flush triggers checked after adding a send. The final send can take the buffer past the byte threshold. The linger deadline starts when an empty buffer receives a send. The first trigger reached causes a flush. Each worker also has a bounded queue, which can make dispatch wait independently of `failure_mode`. A send larger than the entire byte budget fails under every backpressure mode. Nonzero `max_buffer_size` and `max_in_flight` values must not exceed `tokio::sync::Semaphore::MAX_PERMITS`. Constructing the dispatcher with a larger value panics.
 
-Stop all senders, then call `producer.shutdown().await` to drain background queues and wait for writes and error callbacks. Dropping the producer without shutdown can lose buffered messages. Shutdown does not turn failed writes into successful ones. The default error callback logs and drops failed sends.
+Stop all senders, then call `producer.shutdown().await` to drain background queues and wait for writes and error callbacks. A refused write keeps its buffer space while it retries, so a send that waits for space can wait as long. When tasks share the producer, call `producer.end_write_retries()` before you wait for them to finish. Dropping the producer without shutdown can lose buffered messages. Shutdown does not turn failed writes into successful ones. The default error callback logs and drops failed sends.
 
 ### Send confirmations
 
@@ -210,7 +224,7 @@ outcome?;
 
 The options set before `with_shadows()` apply to the consumer of each topic. Each topic is an ordinary group of the same name, with its own offsets and its own partition assignment. `commit(checkpoint)` stores the checkpoint in the topic that yielded it. Order holds within one origin and partition only, and shadow messages arrive seconds after local ones. A topic without messages does not hold back the others. `init()` waits for no shadow topic to join its group. The joins share the client's requests, so a slow join can delay the other joins, but not the topics already read.
 
-A message carries `origin`: the `shadow_origin` of its shadow stream, or no name for the topic in this cluster. A read error is a `GeoReadError` that names the origin and the stream of the topic. Pass its origin to `seek(origin, partition_id, strategy)` to move a stopped partition. The consumer finds only the shadow streams the user may read, and reports a shadow topic it cannot open once. The geo consumers of one client share a listing of the streams that is younger than half their `discovery_interval`. Only a consumer group on a binary transport can read shadow topics this way, and `init()` refuses a topic in this cluster that is not a geo topic, or a shadow stream as the stream of the consumer. See [Geo topics](https://github.com/apache/iggy/blob/master/core/server/docs/GEO_TOPICS.md#consumers) for how positions move between datacenters.
+A message carries `origin`: the `shadow_origin` of its shadow stream, or no name for the topic in this cluster. A read error is a `GeoReadError` that names the origin and the stream of the topic. Both are `None` when the search for shadow topics fails. Pass its origin to `seek(origin, partition_id, strategy)` to move a stopped partition. The consumer finds only the shadow streams the user may read, and reports a shadow topic it cannot open once. The geo consumers of one client share a listing of the streams that is younger than half their `discovery_interval`. Only a consumer group on a binary transport can read shadow topics this way, and `init()` refuses a topic in this cluster that is not a geo topic, or a shadow stream as the stream of the consumer. See [Geo topics](https://github.com/apache/iggy/blob/master/core/server/docs/GEO_TOPICS.md#consumers) for how positions move between datacenters.
 
 ## Idempotent producer
 
@@ -231,5 +245,7 @@ Each chunk carries a producer ID, epoch and per-partition sequence. This is sepa
 ## Raw requests
 
 `send_binary_request(code, payload)` sends a raw request through a binary transport. `send_binary_request_to_replica(code, payload, replica_id)` targets a replica. Session-management commands remain restricted so a raw call cannot replace the client's session state. HTTP returns `FeatureUnavailable` for binary calls.
+
+Use `send_binary_request_to_replica_once(code, payload, replica_id)` for a single attempt at a non-replicated request. If the selected replica has no ready link, the method can return `TransientNotAccepted` without sending the command. It does not wait for reconnection or retry. Use `send_binary_request_to_replica` when you want the client to retry within the deadline.
 
 `send_http_request(method, path, body)` sends an HTTP request and returns its raw body. Binary transports return `FeatureUnavailable` for that call. Use typed APIs for commands whose route, ownership or recovery identity the SDK must manage.

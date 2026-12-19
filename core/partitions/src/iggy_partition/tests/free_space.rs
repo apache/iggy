@@ -16,11 +16,13 @@
 // under the License.
 
 use super::*;
-use crate::FreeSpaceReserve;
+use crate::{DiskSample, FreeSpaceReserve, RepairRingBudget};
+use futures::FutureExt;
 use iggy_binary_protocol::{
     PrepareHeader, RoutedRequestHeader, requests::partitions::TransitionPartitionHistoryRequest,
 };
 use iggy_common::IggyError;
+use server_common::disk_io::{BLOCK_SIZE, DiskIo};
 use server_common::{DiskUsage, Message};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -29,6 +31,16 @@ const RESERVE_BYTES: u64 = 1 << 30;
 
 const USED_BYTES: u64 = 1 << 40;
 
+/// A disk that reports a size, which any value above 0 is.
+const TOTAL_BYTES: u64 = 2 * USED_BYTES;
+
+const fn sized(free: u64) -> DiskSample {
+    DiskSample {
+        total: TOTAL_BYTES,
+        free,
+    }
+}
+
 /// Free space that leaves room for the sends of a test above the reserve.
 const ROOMY_BYTES: u64 = 2 * RESERVE_BYTES;
 
@@ -36,9 +48,8 @@ const ROOMY_BYTES: u64 = 2 * RESERVE_BYTES;
 static USAGE: DiskUsage = DiskUsage::new();
 
 fn reserve_with(free_bytes: u64) -> Arc<FreeSpaceReserve> {
-    USAGE.rebase(|| Some(((), USED_BYTES)));
     let reserve = Arc::new(FreeSpaceReserve::new(RESERVE_BYTES, &USAGE));
-    reserve.observe(free_bytes, USED_BYTES);
+    reserve.observe(sized(free_bytes), 0);
     reserve
 }
 
@@ -81,7 +92,7 @@ async fn given_a_short_data_disk_when_the_primary_gets_messages_should_refuse_th
     );
     assert_eq!(reserve.refused_requests(), 1);
 
-    reserve.observe(ROOMY_BYTES, USED_BYTES);
+    reserve.observe(sized(ROOMY_BYTES), 0);
     partition.on_request(send_request(&partition), None).await;
     assert_eq!(partition.consensus.sequencer().current_sequence(), 1);
     assert_eq!(reserve.refused_requests(), 1);
@@ -90,6 +101,36 @@ async fn given_a_short_data_disk_when_the_primary_gets_messages_should_refuse_th
         0,
         "without a WAL the admitted send leaves nothing pending"
     );
+}
+
+/// A remount with size=0 lifts the size of a tmpfs under a running server,
+/// and the partition keeps the reserve it took at creation.
+#[compio::test]
+async fn given_a_short_data_disk_when_it_loses_its_size_should_accept_messages() {
+    let (mut partition, _) = recording_partition_at(0, 3);
+    partition.runtime_options.durability = iggy_common::Durability::Replicated;
+    let reserve = short_reserve();
+    partition.set_free_space_reserve(Some(Arc::clone(&reserve)));
+    let (sender, refusal) = consensus::oneshot_channel();
+    partition
+        .on_request(send_request(&partition), Some(sender))
+        .await;
+    // Not awaited: a wrongly admitted send waits for acks this fixture never
+    // sends, and the test would hang instead of failing.
+    let refusal = refusal
+        .now_or_never()
+        .expect("a refusal answers at once")
+        .unwrap();
+    assert_eq!(
+        refusal.header().status,
+        IggyError::TransientNotAccepted.as_code()
+    );
+
+    reserve.observe(DiskSample { total: 0, free: 0 }, 0);
+    partition.on_request(send_request(&partition), None).await;
+
+    assert_eq!(partition.consensus.sequencer().current_sequence(), 1);
+    assert_eq!(reserve.refused_requests(), 1);
 }
 
 /// The refusal says that nothing was admitted. A retry of a send that is
@@ -257,6 +298,46 @@ async fn given_a_send_waiting_in_one_wal_when_another_partition_gets_messages_sh
     assert_eq!(other.consensus.sequencer().current_sequence(), 1);
 }
 
+#[compio::test]
+async fn refused_queued_send_leaves_repair_room_for_another_partition() {
+    let (mut partition, _) = recording_partition_at(0, 3);
+    partition.set_disk_io(DiskIo::Direct);
+    let budget = Rc::new(RepairRingBudget::new(4 * BLOCK_SIZE));
+    let journal = &partition.log.journal().inner;
+    journal
+        .attach_ring_budget(Rc::clone(&budget), partition.namespace())
+        .unwrap();
+    journal
+        .append(checksummed_segment_prepare(1, 0, 0, b"old").into_frozen())
+        .await
+        .unwrap();
+    let reserve = short_reserve();
+    partition.set_free_space_reserve(Some(Arc::clone(&reserve)));
+    let queued = checksumless_send_request(partition.namespace(), 128);
+    assert!(queued.as_slice().len() > BLOCK_SIZE);
+    assert!(
+        partition
+            .consensus
+            .push_queued_request(consensus::RequestEntry::with_sender(queued, None))
+            .is_ok()
+    );
+    partition.drain_request_queue_into_prepares(1).await;
+    assert_eq!(partition.consensus.request_queue_len(), 0);
+    assert_eq!(reserve.refused_requests(), 1);
+    let (mut other, _) =
+        recording_partition_in(IggyNamespace::new(1, 1, 1), 0, 3, LocalPipeline::new());
+    other.set_disk_io(DiskIo::Direct);
+    let journal = &other.log.journal().inner;
+    journal
+        .attach_ring_budget(budget, other.namespace())
+        .unwrap();
+    let payload = vec![1; BLOCK_SIZE];
+    journal
+        .append(checksummed_segment_prepare(1, 0, 0, &payload).into_frozen())
+        .await
+        .unwrap();
+}
+
 /// A send can wait in the request queue while the disk falls short. It is
 /// checked again before it becomes a prepare.
 #[compio::test]
@@ -277,7 +358,7 @@ async fn given_a_queued_send_when_the_data_disk_falls_short_should_refuse_it_bef
             .is_ok()
     );
 
-    reserve.observe(RESERVE_BYTES - 1, USED_BYTES);
+    reserve.observe(sized(RESERVE_BYTES - 1), 0);
     partition.drain_request_queue_into_prepares(1).await;
 
     assert_eq!(partition.consensus.sequencer().current_sequence(), 0);
@@ -287,7 +368,7 @@ async fn given_a_queued_send_when_the_data_disk_falls_short_should_refuse_it_bef
     );
     assert_eq!(reserve.refused_requests(), 1);
 
-    reserve.observe(ROOMY_BYTES, USED_BYTES);
+    reserve.observe(sized(ROOMY_BYTES), 0);
     assert!(
         partition
             .consensus

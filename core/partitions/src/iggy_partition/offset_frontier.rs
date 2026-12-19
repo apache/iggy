@@ -37,7 +37,6 @@ use journal::superblock::{
 };
 use message_bus::MessageBus;
 use server_common::Message;
-
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
 
@@ -407,6 +406,11 @@ where
         self.offset_space.committed_seeded
     }
 
+    /// Whether any idempotent producer state is committed.
+    pub(crate) fn holds_producers(&self) -> bool {
+        self.producers.entries().next().is_some()
+    }
+
     /// Whether this partition ever stamped an offset, i.e. whether its offset
     /// counters describe a real offset space rather than an untouched zero. The
     /// one bit separating a partition holding one message at offset 0 from one
@@ -531,7 +535,7 @@ where
         self.consumer_group_owners = consumer_group_owners;
         self.history_transition = history_transition;
         self.owner_retirement = owner_retirement;
-        self.producers = producers;
+        self.install_producers(producers);
         if let Some(capacity) = retry_capacity {
             self.dedup
                 .install_watermarks(capacity, retry_protection)
@@ -606,7 +610,7 @@ where
             && matches!(persistence.certified_log_view(), None | Some(0));
         // As the open path fences the missing history of a barred member.
         if empty_wal
-            && self.consensus.replica_count() > 1
+            && (self.consensus.replica_count() > 1 || self.consensus.is_learner())
             && !self.consensus.recovery_election_allowed()
         {
             self.materialization_missing = true;
@@ -618,6 +622,7 @@ where
         if !self.materialization_missing && persistence.recovered_frontier() {
             self.consensus.set_recovery_election_allowed(true);
         }
+        self.log.journal_mut().inner.track_replay(&persistence, &[]);
         self.persistence = Some(persistence);
         self.report_wal_backlog_to_reserve();
         self.start_persistence();
@@ -933,7 +938,8 @@ where
         let body = message
             .as_slice()
             .get(std::mem::size_of::<RoutedRequestHeader>()..message.header().size as usize)?;
-        let count = stored_header(body).ok()?.message_count;
+        let stored = stored_header(body).ok()?;
+        let count = stored.message_count;
         // The batch's LAST offset, not one past it: the claim adds the exclusive
         // successor and the lease itself, so a ceiling one too high wastes an
         // offset on every claim and overstates what a crash can lose.

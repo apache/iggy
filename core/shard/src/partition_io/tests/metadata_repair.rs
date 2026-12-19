@@ -16,12 +16,106 @@
 // under the License.
 
 use super::*;
-
 use journal::prepare_journal::DEFAULT_SLOT_COUNT;
 use journal::superblock::PingPongSuperblock;
 use metadata::change_log::ChangeLogCapacities;
 use metadata::impls::METADATA_DIR;
 use metadata::impls::recovery::{METADATA_JOURNAL_FILE, ReplicaIdentity, recover};
+
+#[compio::test]
+async fn given_an_adopted_head_without_its_body_when_repairing_the_cut_should_prove_it_before_replay()
+ {
+    const PEER: u8 = 1;
+    let directory = tempfile::tempdir().unwrap();
+    let journal = PrepareJournal::open(&directory.path().join(METADATA_JOURNAL_FILE), 0)
+        .await
+        .unwrap();
+    let entries = metadata_prepares(3, 1);
+    for prepare in &entries[..2] {
+        journal.append(prepare.clone()).await.unwrap();
+    }
+    let (mut owner, _inbox) = crate::partition_placement_tests::owner(0);
+    let group = VsrConsensus::new(
+        1,
+        0,
+        3,
+        METADATA_GROUP,
+        Rc::clone(&owner.bus),
+        LocalPipeline::new(),
+    );
+    group.init_as_backup();
+    group.sequencer().set_sequence(2);
+    group.set_last_prepare_checksum(entries[1].header().checksum);
+    group.certify_view_log(2, entries[1].header().checksum);
+    let metadata = &mut owner.plane.inner_mut().0;
+    metadata.consensus = Some(group);
+    metadata.journal = Some(journal);
+    let metadata = owner.plane.metadata();
+    let group = metadata.consensus.as_ref().unwrap();
+    group.advance_commit_max(1);
+    metadata.commit_journal().await;
+    group.restore_adopted_view(Some(&consensus::AdoptedView {
+        view: 1,
+        group: METADATA_GROUP,
+        partition_incarnation: 0,
+        op_head: 3,
+        commit_max: 3,
+        headers: vec![*entries[2].header()],
+    }));
+    group.resume_adopted_view();
+    assert!(group.view_log_unproven());
+    assert_eq!(group.commit_min(), 1);
+    let next = Rc::new(Cell::new(None));
+    let requested = Rc::clone(&next);
+    owner
+        .bus
+        .set_replica_forward_fn(Box::new(move |peer, _, frame| {
+            assert_eq!(peer, PEER);
+            let request = Message::<RequestPreparesHeader>::try_from(Owned::copy_from_slice(
+                frame.as_slice(),
+            ))
+            .unwrap();
+            let header = request.header();
+            assert_eq!(header.from_op, header.to_op);
+            requested.set(Some((header.from_op, header.nonce)));
+            Ok(())
+        }));
+    connect_replica_on(&owner.bus, PEER, 1);
+    owner.request_metadata_cut_history(group, PEER).await;
+    let (op, nonce) = next.take().unwrap();
+    assert_eq!(op, 3);
+    let stale = cut_reply(PEER, nonce ^ 1, &entries[2]);
+    owner.install_metadata_cut_history(&stale, PEER).await;
+    assert_eq!(group.commit_min(), 1);
+    assert!(group.view_log_unproven());
+    let reply = cut_reply(PEER, nonce, &entries[2]);
+    owner.install_metadata_cut_history(&reply, PEER).await;
+    assert_eq!(group.commit_min(), 3);
+    assert!(!group.view_log_unproven());
+    assert_eq!(next.take().unwrap().0, 4);
+}
+
+fn cut_reply(
+    peer: u8,
+    nonce: u128,
+    entry: &Message<PrepareHeader>,
+) -> Message<RepairRangeReplyHeader> {
+    let size = HEADER_SIZE + entry.as_slice().len();
+    let mut reply = Message::<RepairRangeReplyHeader>::new(size);
+    reply.as_mut_slice()[HEADER_SIZE..].copy_from_slice(entry.as_slice());
+    reply.transmute_header(|_, header: &mut RepairRangeReplyHeader| {
+        header.command = Command::RepairDone;
+        header.cluster = 1;
+        header.group = METADATA_GROUP;
+        header.replica = peer;
+        header.configuration_epoch = 1;
+        header.nonce = nonce;
+        header.op = entry.header().op;
+        header.size = u32::try_from(size).unwrap();
+        header.checksum_body = crate::control_body_checksum(entry.as_slice());
+        header.seal();
+    })
+}
 
 #[compio::test]
 async fn given_conflicting_cut_history_when_repaired_should_reopen_the_prefix_and_commit_again() {
@@ -94,21 +188,7 @@ async fn given_conflicting_cut_history_when_repaired_should_reopen_the_prefix_an
         }));
     connect_replica_on(&owner.bus, PEER, 1);
     owner.request_metadata_cut_history(group, PEER).await;
-    let size = HEADER_SIZE + replacement.as_slice().len();
-    let mut reply = Message::<RepairRangeReplyHeader>::new(size);
-    reply.as_mut_slice()[HEADER_SIZE..].copy_from_slice(replacement.as_slice());
-    let reply = reply.transmute_header(|_, header: &mut RepairRangeReplyHeader| {
-        header.command = Command::RepairDone;
-        header.cluster = 1;
-        header.group = METADATA_GROUP;
-        header.replica = PEER;
-        header.configuration_epoch = 1;
-        header.nonce = nonce.take().unwrap();
-        header.op = 2;
-        header.size = u32::try_from(size).unwrap();
-        header.checksum_body = crate::control_body_checksum(replacement.as_slice());
-        header.seal();
-    });
+    let reply = cut_reply(PEER, nonce.take().unwrap(), &replacement);
     owner.install_metadata_cut_history(&reply, PEER).await;
     assert_eq!(
         (group.commit_min(), group.sequencer().current_sequence()),
@@ -179,7 +259,6 @@ async fn given_conflicting_cut_history_when_repaired_should_reopen_the_prefix_an
 }
 
 #[compio::test]
-#[allow(clippy::too_many_lines)]
 async fn given_delayed_old_repair_when_a_probe_announces_an_appending_head_should_not_commit_it() {
     const REPLICAS: u8 = 5;
     const OLD_PRIMARY: usize = 0;
@@ -564,7 +643,6 @@ struct ServedMetadataRepair {
     _directory: tempfile::TempDir,
 }
 
-#[allow(clippy::future_not_send, clippy::too_many_lines)]
 async fn served_metadata_repair() -> ServedMetadataRepair {
     const REPLICAS: u8 = 3;
     const PRIMARY: usize = 0;
@@ -576,49 +654,7 @@ async fn served_metadata_repair() -> ServedMetadataRepair {
     let frames: Vec<MetadataFrames> = (0..REPLICAS)
         .map(|_| Rc::new(RefCell::new(Vec::new())))
         .collect();
-    let mut owners = Vec::new();
-    for replica in 0..REPLICAS {
-        let bus = Rc::new(IggyMessageBus::new(0));
-        let captured = Rc::clone(&frames[usize::from(replica)]);
-        bus.set_replica_forward_fn(Box::new(move |target, _, frame| {
-            let message =
-                Message::<GenericHeader>::try_from(Owned::copy_from_slice(frame.as_slice()))
-                    .unwrap();
-            captured.borrow_mut().push((target, message));
-            Ok(())
-        }));
-        for peer in (0..REPLICAS).filter(|peer| *peer != replica) {
-            crate::test_support::connect_replica_on(&bus, peer, 1);
-        }
-        let (mut owner, inbox_owner) = test_owner(&bus, None);
-        let consensus = VsrConsensus::new(
-            1,
-            replica,
-            REPLICAS,
-            METADATA_GROUP,
-            Rc::clone(&bus),
-            LocalPipeline::new(),
-        );
-        consensus.set_incarnation(u128::from(replica) + 1);
-        consensus.init();
-        consensus.mark_superblock_durable(0, 0);
-        let journal =
-            PrepareJournal::open(&directory.path().join(format!("metadata-{replica}.wal")), 0)
-                .await
-                .unwrap();
-        owner.plane.inner_mut().0 = IggyMetadata::new(
-            Some(consensus),
-            Some(journal),
-            None,
-            None,
-            IoTestMetadata::new((
-                UsersInner::new().into(),
-                (StreamsInner::default().into(), ()),
-            )),
-            None,
-        );
-        owners.push((owner, inbox_owner));
-    }
+    let owners = metadata_owners(REPLICAS, &directory, &frames).await;
     let (mut owners, inboxes): (Vec<_>, Vec<_>) = owners.into_iter().unzip();
     let metadata = |replica: usize| &owners[replica].plane.inner().0;
     let consensus = |replica| metadata(replica).consensus.as_ref().unwrap();
@@ -692,6 +728,60 @@ async fn served_metadata_repair() -> ServedMetadataRepair {
         _inboxes: inboxes,
         _directory: directory,
     }
+}
+
+/// One shard per replica, each with a metadata plane over its own WAL in
+/// `directory`. The bus of each shard captures the frames that it sends in
+/// its entry of `frames`.
+async fn metadata_owners(
+    replicas: u8,
+    directory: &tempfile::TempDir,
+    frames: &[MetadataFrames],
+) -> Vec<(IoTestShard, TaggedSender)> {
+    let mut owners = Vec::new();
+    for replica in 0..replicas {
+        let bus = Rc::new(IggyMessageBus::new(0));
+        let captured = Rc::clone(&frames[usize::from(replica)]);
+        bus.set_replica_forward_fn(Box::new(move |target, _, frame| {
+            let message =
+                Message::<GenericHeader>::try_from(Owned::copy_from_slice(frame.as_slice()))
+                    .unwrap();
+            captured.borrow_mut().push((target, message));
+            Ok(())
+        }));
+        for peer in (0..replicas).filter(|peer| *peer != replica) {
+            crate::test_support::connect_replica_on(&bus, peer, 1);
+        }
+        let consensus = VsrConsensus::new(
+            1,
+            replica,
+            replicas,
+            METADATA_GROUP,
+            Rc::clone(&bus),
+            LocalPipeline::new(),
+        );
+        consensus.set_incarnation(u128::from(replica) + 1);
+        consensus.init();
+        consensus.mark_superblock_durable(0, 0);
+        let journal =
+            PrepareJournal::open(&directory.path().join(format!("metadata-{replica}.wal")), 0)
+                .await
+                .unwrap();
+        let (mut owner, inbox_owner) = test_owner(&bus, None);
+        owner.plane.inner_mut().0 = IggyMetadata::new(
+            Some(consensus),
+            Some(journal),
+            None,
+            None,
+            IoTestMetadata::new((
+                UsersInner::new().into(),
+                (StreamsInner::default().into(), ()),
+            )),
+            None,
+        );
+        owners.push((owner, inbox_owner));
+    }
+    owners
 }
 
 /// A repaired metadata prepare appends only under `journal_gate`, so a WAL
@@ -890,7 +980,6 @@ async fn given_a_proven_view_log_when_reconciling_under_held_journal_writes_shou
 
 type MetadataFrames = Rc<RefCell<Vec<(u8, Message<GenericHeader>)>>>;
 
-#[allow(clippy::future_not_send)]
 async fn deliver_metadata_frames(
     owners: &[IoTestShard],
     frames: &[MetadataFrames],

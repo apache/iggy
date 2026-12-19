@@ -164,7 +164,7 @@ impl OrphanSweep {
 
     /// Drop what the sweeps found and cancel the sweep in flight.
     pub fn stop(&self) {
-        self.drop_findings();
+        let _: bool = self.drop_findings();
     }
 
     /// [`Self::stop`]. Returns whether anything was dropped.
@@ -232,7 +232,7 @@ impl Committed {
         for (stream_id, stream) in &inner.items {
             for (topic_id, topic) in &stream.topics {
                 for partition in &topic.partitions {
-                    incarnations.insert(ObjectPrefix {
+                    let _: bool = incarnations.insert(ObjectPrefix {
                         stream_id: stream_id as u64,
                         topic_id: topic_id as u64,
                         partition_id: partition.id as u64,
@@ -365,7 +365,7 @@ impl Sweep {
                 break;
             }
         }
-        self.deleter()?;
+        let _: Rc<dyn ObjectDeleter> = self.deleter()?;
         Ok((claim, listing))
     }
 

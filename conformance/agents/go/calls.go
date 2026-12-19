@@ -646,6 +646,18 @@ func (a *agent) call(ctx context.Context, entity, method string, raw json.RawMes
 		}
 		info := cli.GetConnectionInfo()
 		return result(connectionInfoResult{ServerAddress: info.ServerAddress})
+	case "get_cluster_identity", "get_cluster_members_page", "get_cluster_operation",
+		"admit_cluster_node",
+		"cancel_cluster_operation",
+		"move_cluster_partition",
+		"evacuate_cluster_node",
+		"redistribute_cluster_nodes",
+		"replace_cluster_node",
+		"maintain_cluster_node",
+		"promote_metadata_voters",
+		"remove_metadata_voter",
+		"activate_release":
+		return clusterCall(ctx, cli, method, raw)
 	case "get_cluster_metadata":
 		if err := decode(raw, &noArgs{}); err != nil {
 			return argumentError(err)

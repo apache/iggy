@@ -40,6 +40,7 @@ Components:
   rust-sdk             core/sdk + workspace dep + python iggy dep
   rust-common          core/common + workspace dep
   rust-binary-protocol core/binary_protocol + workspace dep
+  rust-ipc             core/ipc + workspace dep
   rust-server          core/server
   rust-cli             core/cli + workspace dep
   rust-mcp             core/ai/mcp
@@ -55,8 +56,9 @@ Components:
   sdk-go               foreign/go/contracts/version.go
   sdk-csharp           foreign/csharp/Iggy_SDK/Iggy_SDK.csproj
   sdk-java             foreign/java/gradle.properties
+  sdk-php              foreign/php/Cargo.toml
   sdk-swift            foreign/swift/Sources/Iggy/Iggy.swift + regenerated golden vectors
-  web-ui               web/package.json
+  web-ui               core/web_ui/Cargo.toml
 
 Version flags (exactly one required):
   --patch       Bump patch version (0.9.3 -> 0.9.4)
@@ -83,8 +85,8 @@ Examples:
 EOF
 }
 
-RUST_COMPONENTS="rust-sdk rust-common rust-binary-protocol rust-server rust-cli rust-mcp rust-kafka-gateway rust-bench rust-bench-dashboard-frontend rust-bench-dashboard-server rust-bench-report"
-SDK_COMPONENTS="sdk-python sdk-node sdk-go sdk-csharp sdk-java sdk-swift"
+RUST_COMPONENTS="rust-sdk rust-common rust-binary-protocol rust-ipc rust-server rust-cli rust-mcp rust-kafka-gateway rust-bench rust-bench-dashboard-frontend rust-bench-dashboard-server rust-bench-report"
+SDK_COMPONENTS="sdk-python sdk-node sdk-go sdk-csharp sdk-java sdk-php sdk-swift"
 ALL_COMPONENTS="${RUST_COMPONENTS} ${SDK_COMPONENTS} web-ui"
 
 # Returns "file:format" lines per component.
@@ -104,6 +106,10 @@ get_version_files() {
         rust-binary-protocol)
             echo "core/binary_protocol/Cargo.toml:cargo"
             echo "Cargo.toml:cargo-ws-dep:iggy_binary_protocol"
+            ;;
+        rust-ipc)
+            echo "core/ipc/Cargo.toml:cargo"
+            echo "Cargo.toml:cargo-ws-dep:iggy_ipc"
             ;;
         rust-server)
             echo "core/server/Cargo.toml:cargo"
@@ -146,11 +152,14 @@ get_version_files() {
         sdk-java)
             echo "foreign/java/gradle.properties:gradle"
             ;;
+        sdk-php)
+            echo "foreign/php/Cargo.toml:cargo"
+            ;;
         sdk-swift)
             echo "${SWIFT_VERSION_FILE}:swift"
             ;;
         web-ui)
-            echo "web/package.json:json"
+            echo "core/web_ui/Cargo.toml:cargo"
             ;;
         *)
             echo -e "${RED}Unknown component: ${component}${NC}" >&2
@@ -322,7 +331,7 @@ read_current_version() {
 
 # Portable sed -i wrapper (works on both GNU and BSD/macOS sed).
 sedi() {
-    if sed --version 2>/dev/null | grep -q 'GNU'; then
+    if [[ $(sed --version 2>/dev/null) == *GNU* ]]; then
         sed -i "$@"
     else
         sed -i '' "$@"
@@ -611,8 +620,11 @@ cmd_bump() {
         else
             echo ""
             echo "Next steps:"
-            echo "  cargo generate-lockfile"
-            local git_add="  git add Cargo.lock"
+            local git_add="  git add"
+            if [[ "$component" != sdk-php ]]; then
+                echo "  cargo generate-lockfile"
+                git_add+=" Cargo.lock"
+            fi
             for f in "${unique_files[@]}"; do
                 git_add+=" ${f}"
             done

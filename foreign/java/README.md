@@ -38,7 +38,7 @@ See [Maven Central](https://central.sonatype.com/artifact/org.apache.iggy/iggy) 
 
 ### Snapshot Versions
 
-This checkout builds `0.10.3-SNAPSHOT`. After a snapshot is published, use the following configuration to resolve it from the ASF snapshot repository.
+This checkout builds `0.10.5-SNAPSHOT`. After a snapshot is published, use the following configuration to resolve it from the ASF snapshot repository.
 
 **Gradle:**
 
@@ -51,7 +51,7 @@ repositories {
 }
 
 dependencies {
-    implementation 'org.apache.iggy:iggy:0.10.3-SNAPSHOT'
+    implementation 'org.apache.iggy:iggy:0.10.5-SNAPSHOT'
 }
 ```
 
@@ -72,18 +72,16 @@ dependencies {
     <dependency>
         <groupId>org.apache.iggy</groupId>
         <artifactId>iggy</artifactId>
-        <version>0.10.3-SNAPSHOT</version>
+        <version>0.10.5-SNAPSHOT</version>
     </dependency>
 </dependencies>
 ```
 
 ### Source checkout
 
-The source checkout uses client protocol 0.12.4. Build it with a matching server.
-`CommandCode.System.ATTACH_CONSUMER_SESSION` (code 14) was removed. Use
-`CommandCode.System.BIND_SESSION` (code 15), which requires the registered
-session's private bind secret. Auxiliary poll connections reuse that session
-instead of logging in independently.
+The source checkout uses client protocol 0.12.5. Build it with a matching server. The client uses `GetPartitionEpochRoute` (command 110) when it negotiates epoch routing. With protocol 0.12.3, it uses `GetPartitionRoute` (command 105) for static routes.
+
+`CommandCode.System.ATTACH_CONSUMER_SESSION` (code 14) was removed. Use `CommandCode.System.BIND_SESSION` (code 15), which requires the registered session's private bind secret. Auxiliary poll connections reuse that session instead of logging in independently.
 
 Transport loss retains the logical identity and reconnect uses `BindSession`.
 A definitive stale or unauthenticated bind reply permits a fresh Register, and
@@ -607,6 +605,8 @@ The blocking client builds a blocking reader with `org.apache.iggy.client.blocki
 ### Consumer
 
 An `IggyConsumer` hands over one message at a time from a reader. Under `Auto` with `PROCESSING`, a message counts when the next one is asked for, or after its handler succeeds in `consume`. A handler that fails leaves its message uncounted and ends `consume` with its error. During a `seek`, the consumer holds the messages of its partition back. A seek that moves drops them, and a failed one hands them over.
+
+When a partition leaves the assignment or the membership is lost, the consumer drops its held messages under `Manual` and `Auto`, and still hands them over under `OnRead`. After a lost membership the reader reads again from the stored offset once a sync grants the partition.
 
 ```java
 IggyConsumer consumer = IggyConsumer.build(client.reader(streamId, topicId, Consumer.group(groupId))

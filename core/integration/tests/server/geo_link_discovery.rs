@@ -29,6 +29,7 @@ use integration::harness::{
 };
 use tokio::time::{Instant, sleep};
 
+use super::geo_link_flow_fs::{scrape, series};
 use super::http_client::HttpClient;
 
 const STREAM: &str = "orders";
@@ -300,6 +301,25 @@ async fn given_a_geo_link_topic_that_grows_on_its_origin_when_a_link_only_peer_l
 }
 
 #[tokio::test]
+async fn given_a_geo_link_topic_created_without_partitions_when_it_grows_should_be_adopted_over_the_link()
+ {
+    let pair = started(GeoClusterPair::builder().link_only()).await;
+    let topic_id = create_topic_of(pair.a(), 0).await;
+
+    let client = pair.a().root_client().await.expect("a client");
+    client
+        .create_partitions(
+            &named(STREAM),
+            &Identifier::numeric(topic_id).unwrap(),
+            PARTITIONS,
+        )
+        .await
+        .expect("add the first partitions");
+
+    wait_for_shadow_partitions(pair.b(), topic_id, PARTITIONS).await;
+}
+
+#[tokio::test]
 async fn given_a_geo_link_topic_that_grows_on_its_origin_when_a_peer_reads_only_its_bucket_should_add_the_partitions()
  {
     let pair = started(GeoClusterPair::builder()).await;
@@ -332,6 +352,11 @@ async fn started(builder: GeoClusterPairBuilder) -> GeoClusterPair {
 /// Creates the stream, unless it exists, and the geo topic of `cluster`,
 /// and returns the topic's id.
 async fn create_topic(cluster: &GeoCluster) -> u32 {
+    create_topic_of(cluster, PARTITIONS).await
+}
+
+/// [`create_topic`] with `partitions` partitions.
+async fn create_topic_of(cluster: &GeoCluster, partitions: u32) -> u32 {
     let client = cluster.root_client().await.expect("a client");
     if client
         .get_stream(&named(STREAM))
@@ -345,7 +370,7 @@ async fn create_topic(cluster: &GeoCluster) -> u32 {
             .expect("create the stream");
     }
     cluster
-        .create_geo_topic(&client, &named(STREAM), TOPIC, PARTITIONS)
+        .create_geo_topic(&client, &named(STREAM), TOPIC, partitions)
         .await
         .unwrap_or_else(|error| panic!("{} creates its geo topic: {error}", cluster.origin()))
         .id
@@ -437,33 +462,6 @@ async fn wait_for_link_state(cluster: &GeoCluster, state: &str) {
         );
         sleep(POLL_INTERVAL).await;
     }
-}
-
-async fn scrape(http: &HttpClient) -> String {
-    let response = http.get("/metrics").await;
-    assert!(
-        response.status().is_success(),
-        "/metrics scrape failed: {}",
-        response.status()
-    );
-    response.text().await.expect("the metrics text")
-}
-
-/// The value of the series `name` with every label of `labels`. Every
-/// shard exports the node's gauges, so any shard's series holds it.
-fn series(exposition: &str, name: &str, labels: &[(&str, &str)]) -> Option<u64> {
-    let prefix = format!("{name}{{");
-    let wanted: Vec<String> = labels
-        .iter()
-        .map(|(label, value)| format!("{label}=\"{value}\""))
-        .collect();
-    exposition
-        .lines()
-        .filter(|line| line.starts_with(&prefix))
-        .find(|line| wanted.iter().all(|label| line.contains(label.as_str())))
-        .and_then(|line| line.rsplit(' ').next())
-        .and_then(|value| value.parse::<f64>().ok())
-        .map(|value| value as u64)
 }
 
 fn named(name: &str) -> Identifier {

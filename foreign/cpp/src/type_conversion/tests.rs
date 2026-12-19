@@ -15,6 +15,11 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    clippy::shadow_unrelated,
+    unused_results,
+    reason = "tests inspect the final state and stop at the first broken assumption"
+)]
 use super::*;
 use iggy::prelude::{
     Checkpoint as RustCheckpoint, HeaderKey, HeaderValue, IggyTimestamp, OptionValue,
@@ -173,6 +178,10 @@ fn given_optional_bridge_fields_when_converting_should_preserve_presence() {
         .is_err()
     );
 
+    assert_encryption_key_presence();
+}
+
+fn assert_encryption_key_presence() {
     let key: Vec<u8> = (0..32).collect();
     let keyless = ffi::StreamCreateOptions {
         has_encryption_key: false,
@@ -337,7 +346,10 @@ fn given_stream_projection_when_converting_should_split_provenance() {
     assert!(stream.has_encryption_key_source);
     assert!(stream.encryption_key_source == ffi::StreamEncryptionSource::None);
     assert!(!stream.has_encryption_key_fingerprint);
-    assert!(stream.encryption_kek_fingerprints.is_empty());
+    assert_eq!(
+        stream.encryption_kek_fingerprints,
+        [] as [std::string::String; 0]
+    );
     assert!(!stream.has_shadow_origin);
 }
 
@@ -999,12 +1011,16 @@ fn bridged_update_options(input: &Value) -> ffi::TopicUpdateOptions {
 /// A numeric fixture identifier as `Identifier::Numeric`, a text one as
 /// `Identifier::String`.
 fn fixture_identifier(value: &Value) -> RustIdentifier {
-    match value.as_u64() {
-        Some(id) => RustIdentifier::numeric(u32::try_from(id).expect("id fits"))
-            .expect("numeric identifier"),
-        None => RustIdentifier::named(value.as_str().expect("identifier text"))
-            .expect("named identifier"),
-    }
+    value.as_u64().map_or_else(
+        || {
+            RustIdentifier::named(value.as_str().expect("identifier text"))
+                .expect("named identifier")
+        },
+        |id| {
+            RustIdentifier::numeric(u32::try_from(id).expect("id fits"))
+                .expect("numeric identifier")
+        },
+    )
 }
 
 /// A decimal string of the fixture, `None` when the key is absent.

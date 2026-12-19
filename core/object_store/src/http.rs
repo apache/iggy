@@ -129,7 +129,7 @@ fn with_sources(error: &dyn Error) -> String {
 /// A TLS config that trusts no authority, for a client that dials only plain
 /// http.
 fn plain_http_tls_config() -> Result<rustls::ClientConfig, ObjectStoreError> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     Ok(rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|error| ObjectStoreError::Transport(error.to_string()))?
@@ -153,6 +153,33 @@ pub mod test_endpoints {
     use std::net::{TcpListener, TcpStream};
     use std::sync::{Arc, Mutex, mpsc};
     use std::time::Duration;
+
+    use compio::runtime::Runtime;
+
+    use crate::contract::shard_runtime;
+
+    /// How long a runtime goes on after its last request.
+    const CLOSING_TIME: Duration = Duration::from_millis(20);
+
+    thread_local! {
+        static RUNTIME: TestRuntime = TestRuntime(shard_runtime());
+    }
+
+    /// The runtime of the test on this thread, which ends with the thread.
+    struct TestRuntime(Runtime);
+
+    impl Drop for TestRuntime {
+        // The ring shuts a socket down by its number. A shutdown left behind
+        // by its runtime hits the next socket of the process with that number.
+        fn drop(&mut self) {
+            self.0.block_on(compio::time::sleep(CLOSING_TIME));
+        }
+    }
+
+    /// The output of `call`, run on the one runtime of the test.
+    pub fn run<T>(call: impl Future<Output = T>) -> T {
+        RUNTIME.with(|runtime| runtime.0.block_on(call))
+    }
 
     /// An `http` endpoint on this host where nothing listens, so a connect
     /// is refused.

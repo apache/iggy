@@ -76,6 +76,7 @@ const MAX_WARNED_NAMES: usize = 1024;
 /// `CreateTopics` without one gets too.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct AutoTopicCreationConfig {
+    /// Whether a `Metadata` lookup of a missing topic starts creating it, when the request allows it.
     pub enabled: bool,
 }
 
@@ -121,12 +122,12 @@ impl AutoTopicCreator {
         let partitions = bridge.topic_defaults().partition_count();
         let cancel = self.cancel.clone();
         let warnings = Arc::clone(&self.warnings);
-        self.tasks.spawn(async move {
+        drop(self.tasks.spawn(async move {
             tokio::select! {
                 () = cancel.cancelled() => {}
                 () = create(&bridge, &claim.name, partitions, &warnings) => {}
             }
-        });
+        }));
         true
     }
 
@@ -136,7 +137,7 @@ impl AutoTopicCreator {
     pub(crate) async fn shutdown(&self, deadline: Duration) -> bool {
         let cancelled = !self.tasks.is_empty();
         self.cancel.cancel();
-        self.tasks.close();
+        let _: bool = self.tasks.close();
         if tokio::time::timeout(deadline, self.tasks.wait())
             .await
             .is_err()
@@ -230,13 +231,14 @@ impl FailureWarnings {
             warned.retain(|_, warned_at| recent(warned_at));
         }
         if warned.len() < MAX_WARNED_NAMES {
-            warned.insert(Arc::from(kafka_topic), now);
+            let _: Option<Instant> = warned.insert(Arc::from(kafka_topic), now);
         }
         true
     }
 
     fn forget(&self, kafka_topic: &str) {
-        self.0
+        let _: Option<Instant> = self
+            .0
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(kafka_topic);
@@ -257,7 +259,7 @@ impl InFlight {
             return None;
         }
         let name: Arc<str> = Arc::from(kafka_topic);
-        held.insert(Arc::clone(&name));
+        let _: bool = held.insert(Arc::clone(&name));
         drop(held);
         Some(Self {
             names: Arc::clone(names),
@@ -268,7 +270,8 @@ impl InFlight {
 
 impl Drop for InFlight {
     fn drop(&mut self) {
-        self.names
+        let _: bool = self
+            .names
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&self.name);
@@ -276,6 +279,10 @@ impl Drop for InFlight {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code discards the results that it does not assert on"
+)]
 mod tests {
     use super::*;
     use crate::group::{GroupCoordinator, GroupCoordinatorConfig};

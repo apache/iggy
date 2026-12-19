@@ -11,7 +11,8 @@ Foundation layer for [apache/iggy#3421](https://github.com/apache/iggy/issues/34
 > DeleteTopics, CreatePartitions and both alter APIs run as the bridge's own Iggy user**: with the
 > bridge on and `IGGY_KAFKA_SASL_ENABLED` off (the default), any client that can reach this port
 > can create topics (up to 1000 partitions each), grow them by up to 1000 partitions per topic per
-> request (100 topics per request), delete topics and their data, or lower a topic's
+> request (100 topics per request, `IGGY_KAFKA_MAX_TOPICS_PER_ADMIN_REQUEST`), delete topics and
+> their data, or lower a topic's
 > `retention.ms` or `retention.bytes` far enough that the cleaner drops sealed segments, deleting
 > data. With
 > `IGGY_KAFKA_AUTO_CREATE_TOPICS_ENABLED=true` and no listener that names principals, any client
@@ -90,6 +91,9 @@ In 0.2.0, a `CreateTopics` with `num_partitions=-1` created 1 partition whatever
 held. Now it creates that many, so a deployment that sets the variable to 6 gets 6 partitions
 where it got 1.
 
+The six `IGGY_KAFKA_MAX_*` variables of [Limits](#limits-4530) are new. Their defaults are the
+caps of 0.2.0.
+
 ## Run
 
 ```bash
@@ -139,6 +143,12 @@ Default bind: a `PLAINTEXT` listener on `127.0.0.1:9093`. Environment variables:
 | `IGGY_KAFKA_TOPIC_PARTITIONS` | `1` | Kafka's `num.partitions`: the partitions of each topic created without a count, by auto-creation or by a `CreateTopics` that sends `-1`. At most 1000. The broker `DescribeConfigs` reports it as `num.partitions`, so a client can read the count before the topic exists. Needs `IGGY_KAFKA_BRIDGE_ENABLED=true`. Give every gateway the same value |
 | `IGGY_KAFKA_AUTO_CREATE_TOPICS_PARTITIONS` | unset | The former name of `IGGY_KAFKA_TOPIC_PARTITIONS`. It still sets the same count, with auto-creation on or off. The gateway refuses to start when the two names hold different counts |
 | `IGGY_KAFKA_HTTP_ADDR` | unset (the image sets `0.0.0.0:9096`) | IP and port of the HTTP endpoint of `/metrics`, `/ready` and `/live`. Unset means no endpoint. It has no authentication, so bind it where only a scraper and an orchestrator reach it. See [Metrics and health](#metrics-and-health) |
+| `IGGY_KAFKA_MAX_GROUPS` | `1000` | Consumer groups this gateway holds at once. The cap applies to new groups, so a gateway that takes over groups can hold more. A new group past the cap gets `COORDINATOR_NOT_AVAILABLE` (15, retriable). Give every gateway the same value. See [Limits](#limits-4530) |
+| `IGGY_KAFKA_MAX_MEMBERS_PER_GROUP` | `1000` | Members of one group, as Kafka's `group.max.size`, at most 4096. A new member past the cap gets `GROUP_MAX_SIZE_REACHED` (81). Give every gateway the same value |
+| `IGGY_KAFKA_MAX_TOTAL_MEMBERS` | `10000` | Members of all groups together. The cap applies to new members, so a gateway that takes over groups can hold more. A new member past the cap gets `COORDINATOR_NOT_AVAILABLE` (15). Give every gateway the same value |
+| `IGGY_KAFKA_MAX_MEMBER_BLOB_BYTES` | `65536` | Bytes of one member in a JoinGroup, and of each assignment in a SyncGroup. A JoinGroup counts the metadata of every protocol it lists, one for each assignor, with their names, the protocol type and the instance id. A larger one gets `INVALID_REQUEST` (42). A large Kafka Streams application can need more. Give every gateway the same value |
+| `IGGY_KAFKA_MAX_GROUP_ROSTER_BYTES` | `4194304` | Largest member list that the leader of a group gets in its JoinGroup response, in bytes. The list holds the id, instance id and subscription of each member. A member that makes it larger gets `GROUP_MAX_SIZE_REACHED` (81). Give every gateway the same value |
+| `IGGY_KAFKA_MAX_TOPICS_PER_ADMIN_REQUEST` | `100` | Topics that one CreateTopics, CreatePartitions, DeleteTopics, DescribeConfigs, AlterConfigs or IncrementalAlterConfigs request can name, at most 4096. A repeated name counts once, except in DeleteTopics. A larger request gets `POLICY_VIOLATION` (44) for each resource and changes nothing. One request also holds at most 4096 array elements, so a request with nested entries reaches fewer topics. See [Limits](#limits-4530). Give every gateway the same value |
 
 ## Metrics and health
 
@@ -406,6 +416,8 @@ Limits:
   completed generation in Iggy, so another gateway or a restarted one takes the group over with
   its members ([docs/CONSUMER_GROUPS.md](docs/CONSUMER_GROUPS.md#more-than-one-gateway)).
 - Classic protocol only. A consumer with `group.protocol=consumer` (KIP-848) fails.
+- The gateway caps the number of groups and members, and the bytes of each member. A large Kafka
+  Streams application can need a higher member cap. See [Limits](#limits-4530).
 - With the coordinator log, the offsets of a group without members expire 7 days after its last
   commit or after its last member left, whichever is later, in Iggy and in the log
   (`IGGY_KAFKA_OFFSETS_RETENTION_MINUTES`). Without the log, they never expire. `kafka-consumer-groups.sh --delete` and `--delete-offsets` delete them at any time
@@ -637,7 +649,7 @@ IGGY_KAFKA_SASL_ENABLED=true IGGY_KAFKA_IGGY_ADDR=127.0.0.1:8090 \
 ```
 
 Transport security to Iggy is configured separately from the Kafka side, because the two protect
-different hops. These variables cover every connection the gateway makes to Iggy, the credential
+different hops. The TLS variables cover every connection the gateway makes to Iggy, the credential
 check's and the bridge's alike, and are refused while neither SASL nor the bridge is on:
 
 | Variable | Default | Description |
@@ -645,6 +657,24 @@ check's and the bridge's alike, and are refused while neither SASL nor the bridg
 | `IGGY_KAFKA_IGGY_TLS_ENABLED` | `false` | Encrypt the gateway's connections to Iggy (`true` or `false`, nothing else). Required if the Iggy server only accepts TLS, otherwise the bridge fails to connect and every verification fails as unreachable |
 | `IGGY_KAFKA_IGGY_TLS_DOMAIN` | derived from the address | Name checked against the Iggy server certificate |
 | `IGGY_KAFKA_IGGY_TLS_CA_FILE` | SDK bundled roots | PEM roots to trust. Note the SDK does not use the system trust store |
+| `IGGY_KAFKA_IGGY_IPC_ENABLED` | `true` on Linux without `IGGY_KAFKA_IGGY_TLS_ENABLED=true`, `false` otherwise | Bridge clients only. Move the connection to the Iggy server on the same host to its shared memory link (`true` or `false`, nothing else). Linux only |
+
+On the host of the Iggy server, each bridge client signs in over TCP and then moves to the shared
+memory link. It stays on TCP when the server runs on another host, runs with the link off or runs
+as another OS user, and when a container does not share `/dev/shm` and `/tmp/iceoryx2` with the
+server. The SDK logs an info line for each connection that moves to the link or stays on TCP. To
+see these lines in the gateway log, set `RUST_LOG=info,iggy::links=info`. The link does not
+encrypt. With `IGGY_KAFKA_IGGY_TLS_ENABLED=true`, the bridge stays on TLS unless you also set
+`IGGY_KAFKA_IGGY_IPC_ENABLED=true`. The SASL credential check always uses TCP.
+
+Each bridge client on the link takes a pool in `/dev/shm`: 768 KiB on the side of the gateway and
+960 KiB on the side of the server, at the default `ipc.chunk_size` of the server (64 KiB). The
+gateway opens one client for each producer session (`IGGY_KAFKA_PRODUCE_SESSIONS`), one for each
+fetch slot (`IGGY_KAFKA_FETCH_SLOTS`) and a few shared clients. With the defaults and all clients
+open, the pools take about 440 MiB of `/dev/shm`. The kernel counts each pool toward the memory
+limit of the process that owns it. For other chunk sizes and for the free space that a setup
+needs, see [shared memory sizing](../../docs/server/shared-memory-link.mdx#memory). At start,
+the gateway logs the value of `IGGY_KAFKA_IGGY_IPC_ENABLED` that it uses.
 
 Client side, for example with `kcat`:
 
@@ -843,23 +873,33 @@ Limits:
   After that, Fetch polls it and the log warns once. Counters that drift read the same way.
   `ListOffsets` answers 6 for it all along, and warns too.
 - A Produce through the gateway wakes a waiting Fetch of that topic at once. That includes a
-  Produce that ends during the Fetch's first read.
+  Produce that ends during the Fetch's first read. Where record waits cover each partition that the
+  Fetch waits on in that topic, a wait reads the records of the Produce and hands them over, so the
+  Fetch neither probes nor polls. If those waits end with no records of the topic after the
+  Produce, as when a wait fails, the Fetch probes the topic then.
 - Any other write, through another gateway or by a native Iggy client, wakes a waiting Fetch as
   soon as Iggy commits it. The gateway holds waits in Iggy for the next record of the partitions
   that Fetches wait on, from the offsets that they read from: one wait for each group of those
   partitions with the same Iggy primary. A record wakes only the Fetches that wait on its
-  partition. A gateway holds at most `IGGY_KAFKA_RECORD_WAITS` (32) of these record waits, on 1
-  more Iggy client. The waits that the Fetches of one connection start take at most 8 places, a
-  quarter of that limit, so a consumer of many topics leaves room for the others. A group stays
-  until no Fetch waits on its partitions for 2 s.
-- A record wait reads the record that ends it, and the Fetch that it wakes reads that record
-  again. Iggy has no wait that answers with an offset only. So a wait names only the partitions
-  where a Fetch waits for a new record, not the ones where the Fetches have records to read.
+  partition. A gateway holds at most `IGGY_KAFKA_RECORD_WAITS` (128) of these record waits, on
+  Iggy clients of 32 waits each. The waits that the Fetches of one connection start take at most
+  32 places, a quarter of that limit, so a consumer of many topics leaves room for the others. A
+  group stays until no Fetch waits on its partitions for 2 s. A topic of one partition needs one
+  wait. With consumers of more topics than that limit, the topics past it see such writes at probe
+  rounds, as the last item of this list describes.
+- A record wait reads the records that end it, up to 1,000 records and 1 MiB. Iggy returns the
+  first record whatever its size, so a wait reads more when that record alone is larger. The wait
+  hands its records to the Fetches that it wakes from an offset among them. Those Fetches serve
+  them with no poll of their own, but in a read slot, as a poll. A Fetch that waits for
+  `min_bytes` keeps the records of one wait after the other, up to its `max_bytes`, and to the
+  `partition_max_bytes` and 1,000 records of each partition. It polls for the rest. A wait names
+  only the partitions where a Fetch waits for a new record, not the ones where the Fetches have
+  records to read.
 - Record waits count against Iggy's quota of deferred polls, which the long polls of native
-  clients share: `sharding.deferred_poll_max_pending_per_session` (64) for the record-wait client,
-  and `sharding.deferred_poll_max_pending` (1024) for each shard. If native long polls get
-  `DeferredPollCapacityExceeded`, lower `IGGY_KAFKA_RECORD_WAITS`. With `0`, every waiting Fetch
-  keeps to its probe rounds.
+  clients share: `sharding.deferred_poll_max_pending_per_session` (64) for each record-wait
+  client, which holds 32, and `sharding.deferred_poll_max_pending` (1024) for each shard. If native
+  long polls get `DeferredPollCapacityExceeded`, lower `IGGY_KAFKA_RECORD_WAITS`. With `0`, every
+  waiting Fetch keeps to its probe rounds.
 - A topic without a record wait, or whose wait fails, sees such a write at a probe round. A round
   probes up to 100 topics of the Fetch, one after another. The next round starts one probe
   interval, 100 ms, after the last one ended, and a probe that started up to 100 ms before it
@@ -881,7 +921,7 @@ Limits:
 | `IGGY_KAFKA_TOPIC_MAP_PATH` | unset | Path to a topic-mapping TOML file (see below); omit to use only the default rule |
 | `IGGY_KAFKA_IGGY_MAX_MESSAGE_SIZE` | `64MiB` | Iggy's `message_bus.max_message_size`. Set both together. Larger partitions answer 10 |
 | `IGGY_KAFKA_FETCH_SLOTS` | `4` | Fetch requests that read from Iggy at once, each on an Iggy client of its own. From `1` to `256`, since each client takes an Iggy session |
-| `IGGY_KAFKA_RECORD_WAITS` | `32` | Waits in Iggy for the next record of the topics that Fetches wait on, all on one Iggy client. They wake a Fetch as soon as a write through another gateway or by a native Iggy client commits. From `0` to `64`. `0` turns them off, and a waiting Fetch then sees such a write at its next probe round. They count against Iggy's quota of deferred polls, which native long polls share |
+| `IGGY_KAFKA_RECORD_WAITS` | `128` | Waits in Iggy for the next record of the topics that Fetches wait on, on Iggy clients of 32 waits each. They wake a Fetch as soon as a write through another gateway or by a native Iggy client commits. From `0` to `1024`. `0` turns them off, and a waiting Fetch then sees such a write at its next probe round. A topic of one partition needs one wait. They count against Iggy's quota of deferred polls, which native long polls share |
 | `IGGY_KAFKA_PRODUCE_SESSIONS` | `256` | Producers that get an Iggy client of their own. The rest share one. `0`: all share one |
 | `IGGY_KAFKA_PRODUCE_SESSION_IDLE_SECS` | `600` | An unused Produce client closes after this long |
 | `IGGY_KAFKA_IDEMPOTENT_PRODUCERS` | `true` | Passes the producer of an idempotent batch to Iggy, so each batch lands once. Iggy clients from before the 0.10.0 release cannot poll such a batch, so upgrade every consumer of the topics first, or set `false`. See [docs/IDEMPOTENCE.md](docs/IDEMPOTENCE.md) |
@@ -1086,7 +1126,8 @@ With auto-creation off, the default, nothing changes: a missing topic is answere
   `IGGY_KAFKA_FETCH_SLOTS` (4) more, one per read slot, and a `ListOffsets` request with lookups
   by time borrows one of those slots. The re-checks of stalled partitions run on the same clients,
   at most 32 at once on each, with no slot. Topic probes use 1
-  more. Record waits use 1 more, opened at the first one. With auto topic creation on, creations
+  more. Record waits use 1 more for each 32 waits in use, each opened at its first wait. With
+  auto topic creation on, creations
   use 1 more, opened at the first one.
   Offset calls use 8 more: a commit client and a read client per offset slot. Reading Iggy's
   metadata change log uses 1 more, opened at startup. It reads the log every 250 ms. The listing of
@@ -1115,9 +1156,8 @@ With auto-creation off, the default, nothing changes: a missing topic is answere
 Fetches share topic probes: one `get_topic` per topic at a time, for all consumers together, on
 the probe client. A caught-up consumer of a busy topic can start one per Fetch. A waiting Fetch
 costs about 10 `get_topic` calls per second per topic. `ListOffsets` probes on that client too.
-Each record that a record wait sees costs one new wait and no probe: the wait gives the end of
-the partition to the Fetches that it wakes. The wait reads that record, and the Fetches read it
-again.
+Each batch that a record wait sees costs one new wait and no probe or poll: the wait gives the
+end of the partition and its records to the Fetches that it wakes.
 
 ### Error mapping
 
@@ -1196,6 +1236,108 @@ creates are resizable, and geo topics can add partitions.
 The other three decide when a Kafka record goes into the envelope instead of being stored
 natively. See [docs/OFFSET_STORAGE.md](docs/OFFSET_STORAGE.md) and
 [docs/BRIDGE_MAPPING.md](docs/BRIDGE_MAPPING.md).
+
+## Limits ([#4530](https://github.com/apache/iggy/issues/4530))
+
+Some gateway limits are lower than the Kafka values, so the gateway refuses some requests that
+Kafka accepts. When a limit refuses a request, the gateway log names the variable that raises it.
+
+| Limit | Gateway default | Variable | Kafka |
+| --- | --- | --- | --- |
+| Request frame | 8 MiB | `IGGY_KAFKA_MAX_FRAME_SIZE` | 100 MiB, `socket.request.max.bytes` |
+| Array elements of one request: topics, partitions, replica ids, configuration entries and keys together | 4096 | None | No cap |
+| Consumer groups | 1000 | `IGGY_KAFKA_MAX_GROUPS` | No cap |
+| Members of one group | 1000 | `IGGY_KAFKA_MAX_MEMBERS_PER_GROUP`, at most 4096 | No cap by default, `group.max.size` |
+| Members of all groups | 10,000 | `IGGY_KAFKA_MAX_TOTAL_MEMBERS` | No cap |
+| One member: its JoinGroup, or one assignment | 64 KiB | `IGGY_KAFKA_MAX_MEMBER_BLOB_BYTES` | No cap of its own. A classic group is one record of `__consumer_offsets`, so the whole group must fit `message.max.bytes`, about 1 MiB |
+| Member list that a group leader gets | 4 MiB | `IGGY_KAFKA_MAX_GROUP_ROSTER_BYTES` | The same record limit as above |
+| Topics in one admin request | 100 | `IGGY_KAFKA_MAX_TOPICS_PER_ADMIN_REQUEST`, at most 4096 | No cap |
+| Partitions of a new topic, or partitions that one CreatePartitions adds to a topic | 1000 | None. It is the Iggy cap, `TooManyPartitions` | No cap |
+| Group id | 246 bytes | None. The Iggy group `kafka.cg.<group>` holds the offsets, and an Iggy name holds at most 255 bytes | 32,767 bytes, the protocol string limit |
+| Messages of one partition in one Fetch | 1000 | None | Limited by bytes only, `max.partition.fetch.bytes` |
+
+### Group caps
+
+The group caps are admission limits. The gateway checks them as a group or a member joins, and
+as a group leader sends the assignments. A member stays until its session expires, so the caps
+bound the memory of the groups that the gateway holds at one time.
+
+Each member keeps its subscription and its assignment, at most 2 x the member cap. With the
+coordinator log, the gateway also keeps a copy of each stored generation, so a member takes at
+most 4 x the member cap. At the defaults, 10,000 members take at most about 1.2 GiB without the
+log, and about 2.4 GiB with it.
+
+This bound is for a steady state, in which groups leave no faster than the gateway removes them
+from the coordinator log. A group that empties frees its member slots at once, and new members
+can take them. Its stored generation stays until the gateway writes its removal to Iggy. The
+gateway writes removals every 5 seconds, and again at the next try while Iggy refuses a write.
+Until then, each member of the group keeps up to 2 x the member cap. So add 2 x the member cap
+for each member of a group that left and is not removed yet.
+
+A gateway that takes over groups from another gateway restores them with all their members. It
+does not check its caps then, so its groups can go past the caps and past this bound. Size
+`IGGY_KAFKA_MAX_GROUPS` and `IGGY_KAFKA_MAX_TOTAL_MEMBERS` for all the groups that one gateway
+can take over. Past these caps, a new group or member gets `COORDINATOR_NOT_AVAILABLE` (15), and
+the client tries again until enough groups leave.
+
+Give every gateway the same caps, and raise a cap on every gateway before clients rely on it. A
+gateway with lower caps can take over a group that is over them. Past
+`IGGY_KAFKA_MAX_MEMBERS_PER_GROUP`, the members of the group can rejoin, but a new member gets
+`GROUP_MAX_SIZE_REACHED` (81) until the group is below the cap. The byte caps also stop a member
+that rejoins. A JoinGroup or an assignment over the member cap gets `INVALID_REQUEST` (42). A
+JoinGroup that leaves the member list over the roster cap gets `GROUP_MAX_SIZE_REACHED` (81). The
+Java client stops on both, so the next rebalance of the group can fail. If a restored group is
+over the caps, the gateway warns.
+
+The member cap counts the metadata of every protocol in one JoinGroup, with the protocol names,
+the protocol type and the instance id. A Java consumer sends its subscription once for each
+assignor in `partition.assignment.strategy`. With the two default assignors, a subscription can
+hold about half the cap. A Kafka Streams application sends one protocol.
+
+When you raise the member cap, also check these limits:
+
+- A request must fit `IGGY_KAFKA_MAX_FRAME_SIZE`. The SyncGroup request of a group leader holds
+  the assignments of all members.
+- A group has at most 4096 members. The SyncGroup request of the leader holds one assignment
+  for each member, and one request holds at most 4096 array elements.
+- With the coordinator log, the state of a group is one Iggy message. Its payload must fit
+  `IGGY_KAFKA_IGGY_MAX_MESSAGE_SIZE` less 4 KiB for the send frame and 64 bytes for the message
+  header. Iggy also limits a payload to 64,000,000 bytes. So at the default 64 MiB, a group
+  holds at most 64,000,000 bytes, about 61 MiB, and a larger message size does not raise it. A
+  larger generation gets `UNKNOWN_SERVER_ERROR` (-1), the group rebalances, and the gateway warns.
+- The member list must fit `IGGY_KAFKA_MAX_GROUP_ROSTER_BYTES`.
+
+### Admin requests
+
+`IGGY_KAFKA_MAX_TOPICS_PER_ADMIN_REQUEST` counts the topics of one request this way:
+
+| API | What the cap counts | Array elements of the request |
+| --- | --- | --- |
+| CreateTopics | Each topic name once. A repeated name gets `INVALID_REQUEST` (42) | Topics, manual assignments, replica ids and configuration entries |
+| CreatePartitions | Each topic name once. A repeated name gets `INVALID_REQUEST` (42) | Topics, manual assignments and broker ids |
+| DeleteTopics | Each name, repeats included | Names |
+| DescribeConfigs | Each topic name once, and each broker resource | Resources and configuration keys |
+| AlterConfigs and IncrementalAlterConfigs | Each topic name once | Resources and configuration entries |
+
+A request over the cap gets `POLICY_VIOLATION` (44) for each resource and changes nothing. A
+repeated name in CreatePartitions keeps its `INVALID_REQUEST` (42).
+
+One request holds at most 4096 array elements, and no variable raises this. The gateway counts
+them before it reads the request, so a request with nested entries reaches fewer topics than the
+cap. For example, an AlterConfigs request with one entry for each topic reaches 2048 topics. The
+gateway warns about a request with more elements and does not read it. CreateTopics,
+DescribeConfigs, AlterConfigs and IncrementalAlterConfigs answer with one `INVALID_REQUEST` (42)
+result for a resource with an empty name. CreatePartitions and DeleteTopics answer with an empty
+result list, because their responses have no error code outside the results.
+
+A DescribeConfigs response holds at most `IGGY_KAFKA_MAX_FRAME_SIZE` bytes. With documentation
+and synonyms, the answer for one topic takes about 6 KB. The gateway answers the resources in
+request order while the response fits. The other resources get `POLICY_VIOLATION`
+(44), and the gateway warns.
+
+Fetch costs more bandwidth and CPU than Kafka does, but it returns the same records. It sends
+one uncompressed batch per partition, where Kafka sends the batches as they are stored. It opens
+no fetch sessions (KIP-227), so each Fetch request names all of its partitions again.
 
 ## Wire fixture tool
 

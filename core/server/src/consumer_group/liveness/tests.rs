@@ -15,6 +15,13 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code discards the results that it does not assert on and reuses names for each \
+              step"
+)]
+
 use super::*;
 use crate::consumer_group::lease::Unprovable;
 use crate::dispatch::test_support::{
@@ -194,6 +201,7 @@ async fn membership_epochs_do_not_replace_the_durable_session_registry() {
             consensus_group_id: 2,
             members: Vec::new(),
         }],
+        initial_segments_count: 1,
     };
     let group = CreateConsumerGroupRequest {
         stream_id: WireIdentifier::numeric(0),
@@ -438,15 +446,15 @@ async fn shard_with_members_on_partitions(
     partitions_count: u32,
 ) -> (tempfile::TempDir, Rc<TestShard>) {
     let dir = tempfile::tempdir().unwrap();
+    // Opened first, so the future holds no shard by value while it waits.
+    let journal = PrepareJournal::open(&dir.path().join("journal.wal"), 0)
+        .await
+        .unwrap();
     let mut shard = Rc::try_unwrap(super::super::tests::partition_read_shard(1))
         .ok()
         .unwrap();
     let metadata = shard.plane.metadata_mut();
-    metadata.journal = Some(
-        PrepareJournal::open(&dir.path().join("journal.wal"), 0)
-            .await
-            .unwrap(),
-    );
+    metadata.journal = Some(journal);
     metadata.client_table = RefCell::new(ClientTable::new(count));
     let consensus = metadata.consensus.as_ref().unwrap();
     consensus.restore_commit_state(SESSION, SESSION);
@@ -471,6 +479,7 @@ async fn shard_with_members_on_partitions(
                 members: Vec::new(),
             })
             .collect(),
+        initial_segments_count: 1,
     };
     let create_group = CreateConsumerGroupRequest {
         stream_id: WireIdentifier::numeric(0),
@@ -1092,6 +1101,7 @@ async fn given_retirement_budget_expires_during_finalization_when_logging_in_sho
 #[compio::test]
 async fn given_failed_partition_when_retiring_should_allow_new_sessions() {
     let (directory, shard) = shard_with_members(1).await;
+    shard.bus.frozen_timers.set(true);
     let metadata = shard.plane.metadata();
     let namespace = server_common::sharding::IggyNamespace::new(0, 0, 0);
     let created_revision = metadata
@@ -1150,6 +1160,7 @@ async fn given_failed_partition_when_retiring_should_allow_new_sessions() {
 #[compio::test]
 async fn given_failed_fence_write_when_retiring_should_retain_session_until_retry() {
     let (directory, shard) = shard_with_members(1).await;
+    shard.bus.frozen_timers.set(true);
     let system_path = directory.path().to_str().unwrap();
     let metadata = shard.plane.metadata();
     assert!(
@@ -1186,6 +1197,12 @@ async fn given_failed_fence_write_when_retiring_should_retain_session_until_retr
         retire_sessions(&shard, &tracker, &receiver, &shutdown, TIMEOUT, system_path),
     )
     .await;
+    assert_eq!(
+        crate::partition_helpers::partition_retirement_fence(system_path, namespace)
+            .await
+            .unwrap(),
+        Some(created_revision)
+    );
     assert_eq!(metadata.client_table.borrow().count(), 0);
 }
 
@@ -1359,7 +1376,10 @@ async fn given_a_recorded_debt_when_paying_should_retire_the_finalized_session_a
             .get_by_ns(&namespace)
             .unwrap()
             .observe_retirement_debt(1),
-        RetirementDebtStatus::Unpaid(Some(vec![(STRANDED, STRANDED_SESSION)]))
+        RetirementDebtStatus::Unpaid(Some(RetirementSlice {
+            sessions: vec![(STRANDED, STRANDED_SESSION)],
+            pending: Vec::new(),
+        }))
     );
     metadata.mux_stm.streams().record_retirement_debt(
         &[RetirementDebt {
@@ -1390,7 +1410,7 @@ async fn given_a_recorded_debt_when_paying_should_retire_the_finalized_session_a
     );
     assert_eq!(
         partition.observe_retirement_debt(DEBT_OP + 1),
-        RetirementDebtStatus::Unpaid(Some(Vec::new())),
+        RetirementDebtStatus::Unpaid(Some(RetirementSlice::default())),
         "the finalized session left the retry slice"
     );
     let tracker = tracker.borrow();
@@ -1398,6 +1418,55 @@ async fn given_a_recorded_debt_when_paying_should_retire_the_finalized_session_a
     assert_eq!(
         tracker.retirement_debts.paid.get(&namespace),
         Some(&(created_revision, DEBT_OP))
+    );
+    assert_eq!(
+        shard.metrics().retirement_debts_paid_value() + partitions.take_retirement_debts_paid(),
+        1,
+        "counted by the next shard tick"
+    );
+}
+
+#[test]
+fn given_a_finalized_session_with_a_request_in_flight_when_paying_should_wait_for_its_commit() {
+    const DEBT_OP: u64 = 9;
+    const FINALIZED: u128 = CLIENT + 1;
+    const LIVE: u128 = CLIENT + 2;
+    const LIVE_SESSION: u64 = DEBT_OP + 1;
+    let session_epoch = |client_id: u128| (client_id == LIVE).then_some(LIVE_SESSION);
+    let slice = |pending: Vec<(u128, u64)>| RetirementSlice {
+        sessions: vec![(LIVE, 1), (FINALIZED, 1)],
+        pending,
+    };
+    let retired = |client_id: u128| SessionIdentity {
+        client_id,
+        session: 1,
+        metadata_watermark: DEBT_OP,
+    };
+
+    assert_eq!(
+        retired_identities(
+            slice(vec![(LIVE, LIVE_SESSION), (FINALIZED, 1)]),
+            DEBT_OP,
+            DEBT_OP,
+            session_epoch
+        ),
+        None,
+        "a request of a finalized session commits before the payment can forget it"
+    );
+    assert_eq!(
+        retired_identities(slice(vec![(LIVE, 1)]), DEBT_OP, DEBT_OP, session_epoch),
+        None,
+        "the old session of a client that signed in again is finalized"
+    );
+    assert_eq!(
+        retired_identities(
+            slice(vec![(LIVE, LIVE_SESSION)]),
+            DEBT_OP,
+            DEBT_OP,
+            session_epoch
+        ),
+        Some(vec![retired(FINALIZED), retired(LIVE)]),
+        "a request of a live session does not hold off the payment"
     );
 }
 

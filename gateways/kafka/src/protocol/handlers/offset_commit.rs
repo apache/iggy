@@ -72,7 +72,7 @@ use crate::protocol::handlers::{
     offset_refusal_cause, respond_or_close,
 };
 
-pub const RANGE: ApiVersionRange = ApiVersionRange {
+pub(crate) const RANGE: ApiVersionRange = ApiVersionRange {
     api_key: API_KEY_OFFSET_COMMIT,
     min_version: 2,
     max_version: 9,
@@ -92,6 +92,8 @@ const REFUSAL_WARN_EVERY: Duration = Duration::from_mins(1);
 /// When a refused commit last warned, in seconds since the Unix epoch.
 static REFUSAL_WARNED_AT: AtomicU64 = AtomicU64::new(0);
 
+/// Answers one `OffsetCommit` request: checks the committer against its group, then stores each
+/// offset in Iggy. A `principal` commits only to topics that it may read in Iggy.
 pub async fn handle(
     state: &GatewayState,
     connection: &ConnectionState,
@@ -250,7 +252,7 @@ async fn read_codes(
     calls: &OffsetCalls,
 ) -> Vec<i16> {
     let mut codes = vec![ERROR_NONE; request.topics.len()];
-    let ids: Vec<core::result::Result<Option<(u32, u32)>, BridgeError>> = if bridge
+    let ids_per_topic: Vec<core::result::Result<Option<(u32, u32)>, BridgeError>> = if bridge
         .offset_group_source()
         == OffsetGroupSource::ChangeLog
     {
@@ -267,7 +269,7 @@ async fn read_codes(
         )
         .await
     };
-    for (topic_at, ids) in wanted.iter().zip(ids) {
+    for (topic_at, ids) in wanted.iter().zip(ids_per_topic) {
         codes[*topic_at] = match ids {
             Ok(Some((stream, topic))) if reads.covers(stream, topic) => ERROR_NONE,
             Ok(Some(_)) => ERROR_GROUP_AUTHORIZATION_FAILED,
@@ -330,26 +332,26 @@ struct Planned<'a> {
     index: u32,
 }
 
-/// Stores each offset of `planned` in Iggy and appends it to the coordinator log, with its
+/// Stores each offset of `plans` in Iggy and appends it to the coordinator log, with its
 /// metadata. A partition gets the log's code when the append fails, since the commit counts only
 /// in the log.
 async fn commit_logged(
     bridge: &IggyBridge,
     coordination: &Coordination,
     request: &OffsetCommitRequest,
-    planned: &[Planned<'_>],
+    plans: &[Planned<'_>],
     mut topics: Vec<OffsetCommitResponseTopic>,
     calls: &OffsetCalls,
 ) -> Vec<OffsetCommitResponseTopic> {
     let group = request.group_id.0.as_str();
     let shapes = request_shapes(request, &bridge.topic_shapes().borrow());
     let (checked, unchecked): (Vec<&Planned<'_>>, Vec<&Planned<'_>>) =
-        planned.iter().partition(|planned| {
+        plans.iter().partition(|planned| {
             shapes[planned.at.0].is_some_and(|shape| planned.index < shape.partitions)
         });
     let commit_timestamp_ms = unix_millis();
     let ((), logged) = tokio::join!(
-        store_in_iggy(bridge, request, planned, calls, &mut topics),
+        store_in_iggy(bridge, request, plans, calls, &mut topics),
         log_offsets(
             coordination,
             group,
@@ -494,18 +496,18 @@ fn plan<'a>(
     (topics, planned)
 }
 
-/// Stores the offset of each partition of `planned` in Iggy, and puts each failure's code in
+/// Stores the offset of each partition of `plans` in Iggy, and puts each failure's code in
 /// `topics`. The slots run at once, each one partition at a time, and a partition that the
 /// deadline leaves out answers 14 and makes no call.
 async fn store_in_iggy(
     bridge: &IggyBridge,
     request: &OffsetCommitRequest,
-    planned: &[Planned<'_>],
+    plans: &[Planned<'_>],
     calls: &OffsetCalls,
     topics: &mut [OffsetCommitResponseTopic],
 ) {
     let group = request.group_id.0.as_str();
-    let commits: Vec<_> = planned
+    let commits: Vec<_> = plans
         .iter()
         .map(|planned| {
             let (topic_at, partition_at) = planned.at;
@@ -516,7 +518,7 @@ async fn store_in_iggy(
     let results = bridge.commit_group_offsets(group, &commits, calls).await;
     let mut refused = 0_usize;
     let mut first_refusal = None;
-    for (planned, result) in planned.iter().zip(results) {
+    for (planned, result) in plans.iter().zip(results) {
         let Err(error) = result else {
             continue;
         };
@@ -567,8 +569,8 @@ fn code_of(topics: &[OffsetCommitResponseTopic], planned: &Planned<'_>) -> i16 {
     topics[topic_at].partitions[partition_at].error_code
 }
 
-fn set_code(topics: &mut [OffsetCommitResponseTopic], planned: &[&Planned<'_>], code: i16) {
-    for planned in planned {
+fn set_code(topics: &mut [OffsetCommitResponseTopic], plans: &[&Planned<'_>], code: i16) {
+    for planned in plans {
         let (topic_at, partition_at) = planned.at;
         topics[topic_at].partitions[partition_at].error_code = code;
     }
@@ -613,6 +615,12 @@ pub fn encode_response(version: i16, topics: Vec<OffsetCommitResponseTopic>) -> 
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::shadow_unrelated,
+    unused_results,
+    reason = "test code discards the results that it does not assert on and reuses names from one \
+              step to the next"
+)]
 mod tests {
     use std::collections::BTreeMap;
     use std::sync::Arc;

@@ -53,6 +53,9 @@ import java.util.function.Function;
  *       and {@link #shutdown()} moves the offset back to the last message handed over.
  * </ul>
  *
+ * <p>When a partition leaves the assignment, the consumer drops its held messages under {@code Manual} and
+ * {@code Auto}, as it does after a lost membership. Under {@code OnRead} it still hands them over.
+ *
  * <p>One caller at a time calls {@link #next()} or runs {@link #consume}.
  */
 public final class IggyConsumer {
@@ -67,7 +70,7 @@ public final class IggyConsumer {
     private CompletableFuture<ReceivedMessage> waiting;
     // The wait of an IggyGeoConsumer for a held message, which hands nothing over.
     private CompletableFuture<Void> arrival;
-    private CompletableFuture<PolledMessages> reading;
+    private CompletableFuture<PartitionReader.Entry> reading;
     private boolean waitingProcesses;
     private volatile boolean stopping;
     private CompletableFuture<Void> loop = CompletableFuture.completedFuture(null);
@@ -111,7 +114,7 @@ public final class IggyConsumer {
      */
     synchronized Optional<ReceivedMessage> poll() {
         countUncounted();
-        dropSpent();
+        dropUndeliverable();
         if (stopping || held.isEmpty()) {
             return Optional.empty();
         }
@@ -302,7 +305,7 @@ public final class IggyConsumer {
             waiting.completeExceptionally(new IggyClientException("The consumer is shut down"));
             return;
         }
-        dropSpent();
+        dropUndeliverable();
         if (!held.isEmpty()) {
             CompletableFuture<ReceivedMessage> result = waiting;
             waiting = null;
@@ -324,7 +327,7 @@ public final class IggyConsumer {
             arrival.completeExceptionally(new IggyClientException("The consumer is shut down"));
             return;
         }
-        dropSpent();
+        dropUndeliverable();
         if (!held.isEmpty()) {
             CompletableFuture<Void> ready = arrival;
             arrival = null;
@@ -342,15 +345,24 @@ public final class IggyConsumer {
         reading.whenComplete(this::receiveBatch);
     }
 
-    private void dropSpent() {
-        while (!held.isEmpty()
-                && held.peekFirst().index == held.peekFirst().batch.messages().size()) {
+    /**
+     * Drops the batches at the head of {@link #held} that have no message to hand over. Under Manual and Auto these
+     * include the batches of an earlier generation: the owner after it reads from the stored offset, so their messages
+     * would arrive twice. Under OnRead the server already stored them, so they are still handed over.
+     */
+    private void dropUndeliverable() {
+        while (!held.isEmpty() && !deliverable(held.peekFirst())) {
             held.pollFirst();
         }
     }
 
+    private boolean deliverable(Held next) {
+        return next.index < next.batch.messages().size()
+                && (reader.commitsOnRead() || next.generation == reader.partitionGeneration(next.batch.partitionId()));
+    }
+
     /** The reader hands a batch of a sought partition over before it applies the seek, so the batch waits for it. */
-    private synchronized void receiveBatch(PolledMessages next, Throwable error) {
+    private synchronized void receiveBatch(PartitionReader.Entry next, Throwable error) {
         reading = null;
         if (error != null) {
             if (waiting != null) {
@@ -361,7 +373,7 @@ public final class IggyConsumer {
             }
             return;
         }
-        Parked kept = parked.get(next.partitionId());
+        Parked kept = parked.get(next.partition());
         if (kept != null) {
             kept.batches().add(new Held(next));
         } else {
@@ -397,7 +409,7 @@ public final class IggyConsumer {
                 batch.messages().get(at),
                 checkpoint,
                 at == batch.messages().size() - 1);
-        reader.deliverMessage(checkpoint);
+        reader.deliverMessage(checkpoint, next.generation);
         if (after == CommitAfter.DELIVERY) {
             reader.countDelivered(checkpoint, 1, message.endsBatch());
         }
@@ -413,13 +425,15 @@ public final class IggyConsumer {
         }
     }
 
-    /** A batch and the index of its next message to hand over. */
+    /** A batch, the generation that read it, and the index of its next message to hand over. */
     private static final class Held {
         private final PolledMessages batch;
+        private final long generation;
         private int index;
 
-        private Held(PolledMessages batch) {
-            this.batch = batch;
+        private Held(PartitionReader.Entry entry) {
+            this.batch = entry.batch();
+            this.generation = entry.generation();
         }
     }
 

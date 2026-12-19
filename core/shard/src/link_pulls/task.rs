@@ -384,6 +384,8 @@ pub struct TopicPull<L: LinkedLogs> {
     group: String,
     cluster_uid: u128,
     partitions: BTreeMap<u32, Pulled>,
+    /// Whether the topic tiers in the origin, as the last refresh read it.
+    tiers: bool,
     events: FuturesUnordered<LocalBoxFuture<'static, Event>>,
     routing: bool,
     creating_group: bool,
@@ -415,6 +417,7 @@ impl<L: LinkedLogs> TopicPull<L> {
             fenced,
             cluster_uid,
             partitions: BTreeMap::new(),
+            tiers: false,
             events: FuturesUnordered::new(),
             routing: false,
             creating_group: false,
@@ -424,7 +427,6 @@ impl<L: LinkedLogs> TopicPull<L> {
         }
     }
 
-    #[allow(clippy::future_not_send)]
     pub async fn run(mut self, token: ShutdownToken) {
         info!(
             target: "shard",
@@ -533,6 +535,11 @@ impl<L: LinkedLogs> TopicPull<L> {
         let depth = self.reads_in_flight();
         let metrics = &self.metrics;
         self.partitions.retain(|partition_id, pulled| {
+            // The origin can start to tier at any time, which changes what
+            // the partition may read and not which partition it is.
+            if let Some(member) = wanted.get(partition_id) {
+                pulled.member.source.tiers = member.source.tiers;
+            }
             let keep = wanted
                 .get(partition_id)
                 .is_some_and(|member| *member == pulled.member);
@@ -542,7 +549,8 @@ impl<L: LinkedLogs> TopicPull<L> {
             keep
         });
         for (partition_id, member) in wanted {
-            self.partitions
+            let _: &mut Pulled = self
+                .partitions
                 .entry(partition_id)
                 .or_insert_with(|| Pulled {
                     label: LinkedPartitionLabel {
@@ -566,6 +574,10 @@ impl<L: LinkedLogs> TopicPull<L> {
                     reported: None,
                 });
         }
+        self.tiers = self
+            .partitions
+            .values()
+            .any(|pulled| pulled.member.source.tiers);
     }
 
     /// Take the answers that the partitions are free to handle, then start
@@ -740,25 +752,30 @@ impl<L: LinkedLogs> TopicPull<L> {
             };
             let mut by_node: BTreeMap<u8, Vec<ReadTarget>> = BTreeMap::new();
             let mut unrouted = Vec::new();
-            for target in targets {
+            let keys = targets.into_iter().map(|target| {
                 let key = PartitionKey {
                     stream_id: stream_id.clone(),
                     topic_id: topic_id.clone(),
                     partition_id: target.partition_id,
                 };
-                match link.link().partition_route(&key).await {
-                    Ok(route) => by_node
-                        .entry(route.primary_replica)
-                        .or_default()
-                        .push(target),
-                    // The read reports the error of the partition.
-                    Err(_) => unrouted.push(target),
-                }
-            }
+                (target, key)
+            });
+            link.link()
+                .route_partitions(keys, |target, route| {
+                    match route {
+                        Ok(route) => by_node
+                            .entry(route.primary_replica)
+                            .or_default()
+                            .push(target),
+                        // The read reports the error of the partition.
+                        Err(_) => unrouted.push(target),
+                    }
+                })
+                .await;
             let mut groups: Vec<Vec<ReadTarget>> = by_node
                 .into_values()
-                .flat_map(|targets| {
-                    targets
+                .flat_map(|node_targets| {
+                    node_targets
                         .chunks(per_read)
                         .map(<[ReadTarget]>::to_vec)
                         .collect::<Vec<_>>()
@@ -772,11 +789,16 @@ impl<L: LinkedLogs> TopicPull<L> {
         }));
     }
 
-    /// The origin's bucket, while this node reads it as the cluster that the
-    /// shadow topic was adopted from and a partition decides where it reads
-    /// next.
+    /// The origin's bucket, while the topic tiers there, this node reads it
+    /// as the cluster that the shadow topic was adopted from and a partition
+    /// decides where it reads next.
     fn readable_bucket(&self) -> Option<PeerBucket> {
-        if !self.partitions.values().any(Pulled::decides_read) {
+        if !self.tiers
+            || !self
+                .partitions
+                .values()
+                .any(|pulled| pulled.member.source.tiers && pulled.decides_read())
+        {
             return None;
         }
         self.logs
@@ -861,7 +883,7 @@ impl<L: LinkedLogs> TopicPull<L> {
         read: SegmentRead,
         result: Result<SegmentChunk, BucketReadError>,
     ) {
-        let Some(pulled) = self.partitions.get(&partition_id) else {
+        let Some(pulled) = self.partitions.get_mut(&partition_id) else {
             return;
         };
         if pulled.phase != Phase::Reading {
@@ -872,9 +894,6 @@ impl<L: LinkedLogs> TopicPull<L> {
             .linked_log(pulled.member.namespace, pulled.member.created_revision)
         else {
             return self.stop(partition_id);
-        };
-        let Some(pulled) = self.partitions.get_mut(&partition_id) else {
-            return;
         };
         if next != read.after_gap.unwrap_or(read.from) {
             // The shadow moved since the read started.
@@ -989,7 +1008,7 @@ impl<L: LinkedLogs> TopicPull<L> {
     fn fail_reads(&mut self, reads: impl Iterator<Item = (u32, u64)>) {
         for (partition_id, seq) in reads {
             if let Some(pulled) = self.partitions.get_mut(&partition_id) {
-                pulled.pipeline.answer(seq, Answer::Failed);
+                let _: bool = pulled.pipeline.answer(seq, Answer::Failed);
             }
         }
     }
@@ -1009,7 +1028,7 @@ impl<L: LinkedLogs> TopicPull<L> {
         targets: Vec<(u32, u64)>,
         result: Result<Vec<FetchedPartition>, LinkError>,
     ) {
-        let fetched = match result {
+        let partitions = match result {
             Ok(fetched) => fetched,
             // An origin that does not know the chained kinds refuses the
             // whole request when it decodes it.
@@ -1035,14 +1054,14 @@ impl<L: LinkedLogs> TopicPull<L> {
             return self.fail_reads(targets.into_iter());
         }
         if !self.plain_reads() {
-            if fetched.iter().any(refuses_chains) {
+            if partitions.iter().any(refuses_chains) {
                 return self.read_plainly(Instant::now());
             }
             self.chain_refusals = 0;
         }
         // A partition that brought messages ended the wait of the others.
-        let waited = !fetched.iter().any(|partition| partition.status.is_ok());
-        let mut answered: BTreeMap<u32, FetchedPartition> = fetched
+        let waited = !partitions.iter().any(|partition| partition.status.is_ok());
+        let mut answered: BTreeMap<u32, FetchedPartition> = partitions
             .into_iter()
             .map(|partition| (partition.partition_id, partition))
             .collect();
@@ -1051,7 +1070,7 @@ impl<L: LinkedLogs> TopicPull<L> {
                 .remove(&partition_id)
                 .unwrap_or_else(|| unanswered(partition_id));
             if let Some(pulled) = self.partitions.get_mut(&partition_id) {
-                pulled
+                let _: bool = pulled
                     .pipeline
                     .answer(seq, Answer::Fetched { fetched, waited });
             }
@@ -1102,7 +1121,7 @@ impl<L: LinkedLogs> TopicPull<L> {
             // shadow, so the next one starts a chain at its end.
             pulled.pipeline.reset();
             if expected != requested {
-                let _ = pulled.follow.on_fetched(next, requested, fetched);
+                let _: Step = pulled.follow.on_fetched(next, requested, fetched);
             }
             return self.after(partition_id, NextRead::Now);
         }
@@ -1118,17 +1137,17 @@ impl<L: LinkedLogs> TopicPull<L> {
             pulled.follow.on_fetched(next, requested, fetched)
         };
         self.note_step(partition_id, &step);
-        let Some(pulled) = self.partitions.get_mut(&partition_id) else {
+        let Some(partition) = self.partitions.get_mut(&partition_id) else {
             return;
         };
         if step.handovers.is_empty() {
             return self.after(partition_id, step.next);
         }
-        pulled.pending = step.handovers;
-        pulled.pending_source = Source::Link;
+        partition.pending = step.handovers;
+        partition.pending_source = Source::Link;
         // A batch that failed its checksums ends a step after the ones
         // before it, which go to the pump first.
-        pulled.then = step.next;
+        partition.then = step.next;
         self.hand_over(partition_id);
     }
 
@@ -1337,9 +1356,6 @@ impl<L: LinkedLogs> TopicPull<L> {
                 return;
             }
         };
-        let Some(pulled) = self.partitions.get_mut(&partition_id) else {
-            return;
-        };
         pulled.phase = Phase::Waiting { room: false };
         self.push_wake(partition_id, wait);
     }
@@ -1400,7 +1416,7 @@ impl<L: LinkedLogs> TopicPull<L> {
         offset: u64,
         read: Option<(VerifiedLink, Result<Probed, LinkError>)>,
     ) {
-        let Some(pulled) = self.partitions.get(&partition_id) else {
+        let Some(pulled) = self.partitions.get_mut(&partition_id) else {
             return;
         };
         if pulled.phase != Phase::Reading {
@@ -1422,9 +1438,6 @@ impl<L: LinkedLogs> TopicPull<L> {
         else {
             return self.stop(partition_id);
         };
-        let Some(pulled) = self.partitions.get_mut(&partition_id) else {
-            return;
-        };
         let next_read = pulled.follow.on_probed(next, offset, answer);
         self.after(partition_id, next_read);
     }
@@ -1443,11 +1456,12 @@ impl<L: LinkedLogs> TopicPull<L> {
         );
         self.metrics
             .set_geo_link_pull_state(&pulled.label, PullState::Fenced);
-        self.fenced
+        let _: bool = self
+            .fenced
             .borrow_mut()
             .insert(FencedKey::of(&pulled.member));
         // The gauge keeps showing the fence, so the series stays.
-        self.partitions.remove(&partition_id);
+        let _: Option<Pulled> = self.partitions.remove(&partition_id);
     }
 
     /// Stop pulling a partition whose log this replica no longer leads.

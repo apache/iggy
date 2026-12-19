@@ -31,6 +31,7 @@ use iggy_common::{ConsumerKind, IggyByteSize, IggyError, IggyExpiry, IggyTimesta
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
 use server_common::SegmentStorage;
+use server_common::disk_io::DiskIo;
 use server_common::iobuf::Frozen;
 use std::collections::VecDeque;
 use std::rc::Rc;
@@ -55,29 +56,7 @@ where
         if batch_count == 0 || !self.log.has_segments() {
             return Ok(None);
         }
-        let bodies_written = self
-            .persistence
-            .as_ref()
-            .filter(|persistence| persistence.segment_checkpoint().is_some())
-            .map(|persistence| {
-                let segment = self.log.active_segment();
-                persistence
-                    .validate_segment_prefix(
-                        &frozen_batches,
-                        segment.start_offset,
-                        segment
-                            .size
-                            .as_bytes_u64()
-                            .checked_add(written)
-                            .ok_or(IggyError::CannotWriteToFile)?,
-                        self.durability().is_persisted(),
-                    )
-                    .map_err(|error| {
-                        warn!(target: "partitions::iggy_partition", %error, "cannot expose the segment prefix");
-                        IggyError::CannotSyncFile
-                    })
-            })
-            .transpose()?;
+        let bodies_written = self.validated_segment_bytes(&frozen_batches, written)?;
         let messages_writer = self
             .log
             .messages_writers()
@@ -151,6 +130,37 @@ where
             digest,
         };
         Ok(Some(job))
+    }
+
+    fn validated_segment_bytes(
+        &self,
+        frozen_batches: &[Frozen<4096>],
+        written: u64,
+    ) -> Result<Option<u64>, IggyError> {
+        let Some(persistence) = self
+            .persistence
+            .as_ref()
+            .filter(|wal| wal.segment_checkpoint().is_some())
+        else {
+            if self.disk_io() == DiskIo::Direct {
+                warn!(target: "partitions::iggy_partition", namespace_raw = self.namespace().inner(),
+                    "direct segment writes require a WAL segment checkpoint");
+                return Err(IggyError::CannotWriteToFile);
+            }
+            return Ok(None);
+        };
+        let segment = self.log.active_segment();
+        let position = segment
+            .size
+            .as_bytes_u64()
+            .checked_add(written)
+            .ok_or(IggyError::CannotWriteToFile)?;
+        persistence.validate_segment_prefix(frozen_batches, segment.start_offset, position, self.durability().is_persisted())
+            .map(Some)
+            .map_err(|error| {
+                warn!(target: "partitions::iggy_partition", %error, "cannot expose the segment prefix");
+                IggyError::CannotSyncFile
+            })
     }
 
     /// The digest a save `written` bytes into its chunk feeds: the chain's for
@@ -504,8 +514,14 @@ where
         // the remote segments together, which the primary commits as a
         // truncation. A replica that expired segments by itself could drop
         // one that was never uploaded. The origin's manifests alone trim the
-        // log of a partition that follows another cluster's.
-        if self.is_tiered() || self.peer_log.is_some() {
+        // log of a partition that follows another cluster's. The primary of
+        // a `geo_link` partition decides too, tiered or not, because the
+        // peers that pull it hold its retention.
+        if self.commits_retention()
+            || self.peer_log.is_some()
+            || self.migration_seal().is_some()
+            || self.imports_open()
+        {
             return SegmentRemoval::default();
         }
         // Its segments hold placed batches, whose size and age say nothing
@@ -533,7 +549,8 @@ where
     /// Nothing is removed here. The caller commits the offset as a
     /// truncation, which is what removes the segments on every replica.
     ///
-    /// `None` on a partition without a chain, and on every replica but a
+    /// `None` on a partition that neither keeps a chain nor serves a
+    /// `geo_link` topic of this cluster, and on every replica but a
     /// primary that applied the view it started: a backup's segment list can
     /// trail the primary's, and one decision per partition is what keeps the
     /// replicas and the store on the same front.
@@ -565,7 +582,7 @@ where
         cap: LinkHoldCap,
     ) -> Option<HeldRetention> {
         let consensus = &self.consensus;
-        if !self.is_tiered()
+        if !self.commits_retention()
             || !consensus.is_primary()
             || !consensus.is_normal()
             || consensus.is_transferring()
@@ -804,7 +821,7 @@ where
     }
 
     pub(super) fn retention_is_ready(&mut self, through: u64) -> bool {
-        if self.log.segments().len() < 2 {
+        if self.migration_seal().is_some() || self.log.segments().len() < 2 {
             self.maintenance.retention = None;
             return false;
         }
@@ -836,6 +853,10 @@ where
     }
 
     pub(super) fn capture_segment_removal(&mut self) -> Option<crate::PartitionIoJob<SB>> {
+        if self.migration_seal().is_some() {
+            self.maintenance.retention = None;
+            return None;
+        }
         let (segment, storage) = self.log.retire_front()?;
         self.log
             .journal()
@@ -1132,6 +1153,12 @@ where
             .map(|pending| pending.prefix)
     }
 
+    /// Whether the primary commits what retention removes from this
+    /// partition, instead of each replica expiring its own segments.
+    const fn commits_retention(&self) -> bool {
+        self.is_tiered() || self.runtime_options.geo_link_origin
+    }
+
     /// Whether this partition keeps a chain.
     #[must_use]
     pub const fn is_tiered(&self) -> bool {
@@ -1182,7 +1209,7 @@ where
     /// partition. Uploads and floor advances are judged against the highest
     /// one taken, so a pass that cannot read metadata still judges against a
     /// watermark that was committed.
-    pub fn note_committed_truncation(&mut self, committed_up_to: u64) {
+    pub fn note_committed_truncation(&mut self, committed_up_to: Option<u64>) {
         self.committed_truncation = self.committed_truncation.max(committed_up_to);
     }
 
@@ -1200,7 +1227,7 @@ where
     /// replica but a primary that applied the view it started, as for
     /// [`Self::total_retention_end`].
     #[must_use]
-    pub fn trim_point_to_commit(&self, committed_up_to: u64) -> Option<u64> {
+    pub fn trim_point_to_commit(&self, committed_up_to: Option<u64>) -> Option<u64> {
         let consensus = &self.consensus;
         if !self.is_tiered()
             || !consensus.is_primary()
@@ -1212,6 +1239,6 @@ where
         }
         let trim_point = self.chain_trim_point()?;
         let above_floor = self.tiered_floor().is_none_or(|floor| trim_point > floor);
-        (above_floor && trim_point > committed_up_to).then_some(trim_point)
+        (above_floor && Some(trim_point) > committed_up_to).then_some(trim_point)
     }
 }

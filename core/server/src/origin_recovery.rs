@@ -72,7 +72,7 @@ use iggy_common::{
 };
 use iggy_object_store::{
     KeyLayout, MAX_KEYS_PER_REQUEST, ManifestError, ObjectPrefix, ObjectStore, ObjectStoreError,
-    PartitionManifest, PutBody, PutMode, PutOptions, RecoveredCutover, RecoveryRead,
+    PartitionManifest, PutBody, PutMode, PutOptions, PutOutcome, RecoveredCutover, RecoveryRead,
     RecoveryRecord, StoreIdentity, TopicCompression, TopicGeoMode, TopicKey, TopicObject,
     TopicObjectError, TopicRead, TopicState, UserMetadata,
 };
@@ -1077,7 +1077,7 @@ async fn store_report<S: ObjectStore>(
         crc32c: None,
         ..PutOptions::default()
     };
-    store
+    let _: PutOutcome = store
         .put(
             &layout.recovery_report_key(retired_cluster_uid),
             PutBody::from_bytes(bytes),
@@ -1087,7 +1087,8 @@ async fn store_report<S: ObjectStore>(
     Ok(())
 }
 
-/// Restore every stream, then every topic in the order of its revision.
+/// Restore every stream, then every topic in the order of its revision, and
+/// record the recovery.
 async fn restore_metadata(
     shard: &ServerShard,
     retired_cluster_uid: u128,
@@ -1123,7 +1124,15 @@ async fn restore_metadata(
     {
         submit(shard, request).await?;
     }
-    Ok(())
+    // Last, so a peer follows this cluster only once it holds every topic
+    // that the store had, and also when the store had none.
+    submit(
+        shard,
+        ShadowTopicRequest::FinishRecovery {
+            source: restored_source(origin, retired_cluster_uid, 0),
+        },
+    )
+    .await
 }
 
 fn restored_source(origin: &str, retired_cluster_uid: u128, stream_id: u64) -> ShadowStream {
@@ -1251,6 +1260,8 @@ fn restored_topic(
             TopicGeoMode::GeoTiered => GeoMode::GeoTiered,
             TopicGeoMode::GeoLink => GeoMode::GeoLink,
         }),
+        // Only a `geo_link` topic that tiers has an object.
+        tiered_storage: (object.geo_mode == TopicGeoMode::GeoLink).then_some(true),
         // The only duration of the topic that its object records.
         geo_durations: GeoTopicDurations {
             tombstone_grace: (object.tombstone_grace != 0)
@@ -1272,6 +1283,7 @@ fn restored_topic(
         },
         derived_options: WireOptions::empty(),
         partitions: Vec::new(),
+        initial_segments_count: 0,
     })
 }
 
@@ -1364,8 +1376,14 @@ fn log_report(report: &RecoveryReport, key: &str) {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::shadow_unrelated,
+    unused_results,
+    reason = "test code reuses names and discards results it does not assert on"
+)]
 mod tests {
     use super::*;
+    use crate::dispatch::test_support::assert_shadow_topic_at_frame_limit;
     use futures::executor::block_on;
     use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssignment;
     use iggy_object_store::MemoryStore;
@@ -1686,6 +1704,29 @@ mod tests {
         );
     }
 
+    #[compio::test]
+    async fn given_a_one_kib_frame_when_restoring_should_fit_one_partition() {
+        const TOPIC_NAME_LEN: usize = 102;
+        let topic = RetiredTopic {
+            topic_name: "t".repeat(TOPIC_NAME_LEN),
+            partition_count: 1,
+            ..object(3, "orders", 10)
+        };
+        let stream = ShadowTopicRequest::RestoreStream {
+            source: restored_source(&topic.origin, RETIRED, topic.key.stream_id),
+            name: WireName::new(&topic.stream_name).unwrap(),
+        };
+        let restore = next_restoration(
+            &StreamsInner::new(),
+            RETIRED,
+            &topic.origin,
+            std::slice::from_ref(&topic),
+        )
+        .unwrap()
+        .unwrap();
+        Box::pin(assert_shadow_topic_at_frame_limit(stream, restore)).await;
+    }
+
     #[test]
     fn given_a_topic_of_more_partitions_than_one_create_takes_when_restoring_should_add_the_rest_in_batches()
      {
@@ -1773,7 +1814,22 @@ mod tests {
                     steps.push(("partitions", target.topic_id));
                     create.partitions = assign(create.request.partitions_count, &mut next_group);
                 }
-                other => panic!("a restore of a topic: {other:?}"),
+                other @ (ShadowTopicRequest::CreateStream { .. }
+                | ShadowTopicRequest::RenameStream { .. }
+                | ShadowTopicRequest::RemoveStream { .. }
+                | ShadowTopicRequest::AdoptTopic { .. }
+                | ShadowTopicRequest::DetachTopic { .. }
+                | ShadowTopicRequest::RemoveTopic { .. }
+                | ShadowTopicRequest::RestoreStream { .. }
+                | ShadowTopicRequest::SetReadCache { .. }
+                | ShadowTopicRequest::FollowSuccessor { .. }
+                | ShadowTopicRequest::SetGeoMode { .. }
+                | ShadowTopicRequest::StartTiering { .. }
+                | ShadowTopicRequest::ProveTopics { .. }
+                | ShadowTopicRequest::FinishRecovery { .. }
+                | ShadowTopicRequest::AddPartitions { .. }) => {
+                    panic!("a restore of a topic: {other:?}")
+                }
             }
             let reply = request.apply(&mut inner, IggyTimestamp::from(2));
             assert_eq!(reply.code, 0, "{request:?}");

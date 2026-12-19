@@ -15,6 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use crate::GroupConfiguration;
+use crate::LearnerSet;
+use crate::is_empty_vote;
 use crate::oneshot::{self, Receiver, Sender};
 use crate::peer_incarnations::PeerIncarnations;
 use crate::vsr_timeout::{HeartbeatSchedule, TimeoutManager};
@@ -30,19 +33,13 @@ use iggy_binary_protocol::{
 };
 use iggy_common::IggyTimestamp;
 use iggy_common::calculate_checksum;
-use message_bus::IggyMessageBus;
-use message_bus::MessageBus;
-
+use message_bus::{ClientKind, IggyMessageBus, MessageBus};
 use server_common::Message;
-
 use server_common::poll::AutoCommitReservation;
-
-use crate::GroupConfiguration;
-use crate::LearnerSet;
-use crate::is_empty_vote;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashSet, VecDeque};
 use std::num::NonZeroU64;
+use std::ops::{Deref, DerefMut};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -565,10 +562,9 @@ where
         }
         let pending: HashSet<_> = pipeline
             .pending_client_ids()
-            .filter(|candidate| {
-                *candidate != 0
-                    && !message_bus::is_auto_commit_client(*candidate)
-                    && !table.contains(*candidate)
+            .filter(|candidate| match ClientKind::of(*candidate) {
+                ClientKind::Reserved | ClientKind::Shared => false,
+                ClientKind::External | ClientKind::Completion => !table.contains(*candidate),
             })
             .collect();
         pending.contains(&client) || table.count() + pending.len() < capacity
@@ -620,6 +616,37 @@ pub enum PrepareRollback {
     TailMismatch,
 }
 
+/// A queued request whose operation can change during an in-place update.
+pub struct QueuedRequestMut<'queue> {
+    entry: &'queue mut RequestEntry,
+    queued_commands: &'queue Cell<Option<usize>>,
+    other_commands: Option<usize>,
+}
+
+impl Deref for QueuedRequestMut<'_> {
+    type Target = RequestEntry;
+
+    fn deref(&self) -> &Self::Target {
+        self.entry
+    }
+}
+
+impl DerefMut for QueuedRequestMut<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.entry
+    }
+}
+
+impl Drop for QueuedRequestMut<'_> {
+    fn drop(&mut self) {
+        let command = self.entry.message.header().operation == Operation::StateMachineCommand;
+        self.queued_commands.set(
+            self.other_commands
+                .map(|count| count + usize::from(command)),
+        );
+    }
+}
+
 /// Two-queue pipeline: in-flight prepares + buffered requests.
 #[derive(Debug)]
 pub struct LocalPipeline {
@@ -627,6 +654,8 @@ pub struct LocalPipeline {
     prepare_queue: VecDeque<PipelineEntry>,
     /// Requests awaiting a prepare slot; cap [`Self::request_queue_max`].
     request_queue: VecDeque<RequestEntry>,
+    /// Recount lazily after a retain or an update whose guard never returned.
+    queued_commands: Cell<Option<usize>>,
     /// Depth bound for `prepare_queue`; [`PIPELINE_PREPARE_QUEUE_MAX`]
     /// unless the operator overrode it (`[metadata]` in the server
     /// config).
@@ -683,6 +712,7 @@ impl LocalPipeline {
         Self {
             prepare_queue: VecDeque::new(),
             request_queue: VecDeque::new(),
+            queued_commands: Cell::new(Some(0)),
             prepare_queue_max,
             request_queue_max,
         }
@@ -749,13 +779,42 @@ impl LocalPipeline {
         if self.request_queue_full() {
             return Err(entry);
         }
+        if entry.message.header().operation == Operation::StateMachineCommand {
+            self.queued_commands
+                .update(|count| count.map(|value| value + 1));
+        }
         self.request_queue.push_back(entry);
         Ok(())
     }
 
     /// Pop request-queue head. Called when a prepare commits and frees a slot.
     pub fn pop_request(&mut self) -> Option<RequestEntry> {
-        self.request_queue.pop_front()
+        let entry = self.request_queue.pop_front()?;
+        if entry.message.header().operation == Operation::StateMachineCommand {
+            self.queued_commands
+                .update(|count| count.map(|value| value - 1));
+        }
+        Some(entry)
+    }
+
+    /// Whether a state machine command is parked behind the prepare queue.
+    #[must_use]
+    pub fn has_queued_commands(&self) -> bool {
+        self.queued_command_count() != 0
+    }
+
+    /// The number of state machine commands parked behind the prepare queue.
+    #[must_use]
+    pub fn queued_command_count(&self) -> usize {
+        self.queued_commands.get().unwrap_or_else(|| {
+            let count = self
+                .request_queue
+                .iter()
+                .filter(|entry| entry.message.header().operation == Operation::StateMachineCommand)
+                .count();
+            self.queued_commands.set(Some(count));
+            count
+        })
     }
 
     /// The parked requests, oldest first.
@@ -767,11 +826,22 @@ impl LocalPipeline {
     pub fn last_request_mut(
         &mut self,
         mut matches: impl FnMut(&RequestEntry) -> bool,
-    ) -> Option<&mut RequestEntry> {
-        self.request_queue
+    ) -> Option<QueuedRequestMut<'_>> {
+        let entry = self
+            .request_queue
             .iter_mut()
             .rev()
-            .find(|request| matches(request))
+            .find(|request| matches(request))?;
+        let command = entry.message.header().operation == Operation::StateMachineCommand;
+        let other_commands = self
+            .queued_commands
+            .take()
+            .map(|count| count - usize::from(command));
+        Some(QueuedRequestMut {
+            entry,
+            queued_commands: &self.queued_commands,
+            other_commands,
+        })
     }
 
     /// The oldest parked request.
@@ -977,6 +1047,7 @@ impl LocalPipeline {
     pub fn clear(&mut self) {
         self.prepare_queue = VecDeque::new();
         self.request_queue = VecDeque::new();
+        self.queued_commands.set(Some(0));
     }
 
     /// Drop reply senders on all prepare entries; receivers wake with
@@ -993,6 +1064,7 @@ impl LocalPipeline {
     /// Removed entries drop their reply senders and automatic commit reservations.
     /// Prepare entries are unaffected.
     pub fn retain_requests(&mut self, mut keep: impl FnMut(&RequestEntry) -> bool) {
+        self.queued_commands.set(None);
         self.request_queue.retain(|request| keep(request));
     }
 
@@ -1005,6 +1077,7 @@ impl LocalPipeline {
     /// `is_primary() && is_normal()` and panics the shard pump.
     pub fn clear_request_queue(&mut self) {
         self.request_queue.clear();
+        self.queued_commands.set(Some(0));
     }
 }
 
@@ -1433,6 +1506,8 @@ struct CommitAnnouncements {
 
 #[derive(Debug, Clone, Copy, Default)]
 struct ReplicaCommitProgress {
+    /// The latest heartbeat send tick and whether its reply confirmed a usable copy.
+    service_reply: Option<(u64, bool)>,
     /// Highest op the replica acknowledged in this view.
     acked: u64,
     /// Highest commit point sent to the replica in this view.
@@ -1444,6 +1519,21 @@ struct ReplicaCommitProgress {
 }
 
 impl ReplicaCommitProgress {
+    fn record_service_reply(&mut self, sent: u64, serving: bool) {
+        // A delayed reply cannot revive a copy that has since been fenced or disconnected.
+        if self
+            .service_reply
+            .is_none_or(|(last, _)| sent > last || (sent == last && !serving))
+        {
+            self.service_reply = Some((sent, serving));
+        }
+    }
+
+    fn recently_serving(self, now: u64, window: u64) -> bool {
+        self.service_reply
+            .is_some_and(|(sent, serving)| serving && sent.saturating_add(window) > now)
+    }
+
     /// Whether the replica acked an op up to `eager` that no `Commit` sent to
     /// it covers.
     fn owes(self, eager: u64) -> bool {
@@ -1500,16 +1590,16 @@ impl CommitAnnouncements {
             .is_some_and(|(_, since)| now.saturating_sub(since) >= lag_max)
     }
 
-    /// Whether a replica other than `own` trails the commit point at `now`
-    /// for less than `lag_max` microseconds, so that time alone makes it
-    /// [`Self::lagging`].
-    fn lag_pending(&self, own: u8, now: u64, lag_max: u64) -> bool {
+    /// When time alone next moves a trailing peer out of the in-sync set.
+    fn lag_deadline(&self, own: u8, now: u64, lag_max: u64) -> Option<u64> {
         self.replicas
             .iter()
             .enumerate()
             .filter(|(replica, _)| *replica != usize::from(own))
             .filter_map(|(_, progress)| progress.behind)
-            .any(|(_, since)| now.saturating_sub(since) < lag_max)
+            .map(|(_, since)| since.saturating_add(lag_max))
+            .filter(|deadline| *deadline > now)
+            .min()
     }
 
     fn record_broadcast(&mut self, commit: u64) {
@@ -1573,6 +1663,14 @@ where
     // * `replica.log_view ≥ replica.log_view_durable`
     // * `replica.log_view = 0` when replica_count=1.
     log_view: Cell<u32>,
+    /// Current configuration epoch, mirrored from `installed` so const gates
+    /// can compare it against [`Self::configuration_epoch_durable`] without
+    /// borrowing `installed`.
+    configuration_epoch: Cell<u64>,
+    /// The configuration epoch last made durable in the superblock.
+    /// A newly entered epoch must persist before this replica sends any
+    /// view-scoped message in it.
+    configuration_epoch_durable: Cell<u64>,
     /// The `view` last made durable in the superblock. `view_durable <= view`; a
     /// view-scoped message must not leave until they are equal, or a crash could
     /// recover an older view than one this replica already acted in (split brain).

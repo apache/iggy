@@ -181,7 +181,7 @@ impl ReadPipeline {
 
     /// The oldest answer, once it came back.
     pub fn take(&mut self) -> Option<Taken> {
-        self.reads.front()?.answer.as_ref()?;
+        let _: &Answer = self.reads.front()?.answer.as_ref()?;
         let read = self.reads.pop_front()?;
         let answer = read.answer?;
         let requested = match (read.after, self.last_end) {
@@ -193,7 +193,7 @@ impl ReadPipeline {
                 self.grows = true;
                 fetched.next_offset.max(requested)
             }
-            _ => requested,
+            Answer::Fetched { .. } | Answer::Failed => requested,
         };
         self.last_end = Some(end);
         Some(Taken {

@@ -311,14 +311,16 @@ impl Group {
                 },
             )
             .await
-            .map(|polled| {
-                polled
-                    .messages
-                    .iter()
-                    .map(|message| message.header.offset)
-                    .collect()
-            })
-            .unwrap_or_default()
+            .map_or_else(
+                |_| Vec::new(),
+                |polled| {
+                    polled
+                        .messages
+                        .iter()
+                        .map(|message| message.header.offset)
+                        .collect()
+                },
+            )
     }
 
     async fn poll(&self, client: &IggyClient, count: u32) -> Vec<u64> {
@@ -431,14 +433,16 @@ impl Reader {
                 },
             )
             .await
-            .map(|polled| {
-                polled
-                    .messages
-                    .iter()
-                    .map(|message| message.header.offset)
-                    .collect()
-            })
-            .unwrap_or_default();
+            .map_or_else(
+                |_| Vec::new(),
+                |polled| {
+                    polled
+                        .messages
+                        .iter()
+                        .map(|message| message.header.offset)
+                        .collect()
+                },
+            );
         if polled.is_empty() {
             sleep(RETRY).await;
         }

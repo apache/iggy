@@ -34,7 +34,7 @@ pub use chain_rebuild::{
     ChainLoss, ChainLost, ChainLostReason, ExecutorStoreViewReader, LocalFront,
     MANIFEST_CROSS_CHECK_BYTES_MAX, ManifestRead, RebuildFailure, RebuildInput, RebuiltFront,
     StoreView, StoreViewOutcome, StoreViewReader, StoreViewRequest, StoredLog, chain_loss,
-    rebuild_front,
+    read_store_view, rebuild_front,
 };
 mod consumer_offset_capacity;
 mod free_space;
@@ -45,6 +45,8 @@ mod iggy_index_reader;
 mod iggy_index_writer;
 mod iggy_partition;
 mod iggy_partitions;
+/// Read-only checks of one partition copy, for a stopped replica.
+pub mod inspection;
 pub mod install_backup;
 mod io;
 mod journal;
@@ -55,10 +57,14 @@ pub use linked_append::{
 };
 mod log;
 mod messages_writer;
+/// Stored batches rebuilt from another cluster's messages, and the checks of an import request.
+pub mod migration_import;
+pub mod migration_seal;
 mod offset_recovery;
 pub mod offset_storage;
 mod partition_storage;
 mod peer_copy;
+pub mod release_activation;
 pub use peer_copy::PeerCopyReads;
 mod peer_log;
 pub mod peer_manifests;
@@ -68,12 +74,14 @@ pub use peer_log::{
 };
 mod persistence;
 mod poll_plan;
+mod primary_flow;
 pub mod producer_state;
 mod repair_memory;
 pub use persistence::FileSyncBarrier;
 pub(crate) use persistence::PersistenceDrain;
 pub use persistence::{
-    PartitionPersistence, PersistenceCompletion, PersistenceMetrics, PersistenceNotifier,
+    APPEND_BATCH_WAL_BYTES_MAX, PartitionPersistence, PersistenceCompletion, PersistenceMetrics,
+    PersistenceNotifier,
 };
 pub use repair_memory::{RepairMemoryBudget, RepairRingBudget, RepairRingShed, RepairRingUsage};
 mod index_files;
@@ -84,7 +92,7 @@ mod remote_blocks;
 pub(crate) use remote_blocks::PartitionLeft;
 pub use remote_blocks::{
     FRESH_CACHE_BYTES, LIMIT_BLOCKS_MIN, OWN_STORE, PartitionReadSettings, READ_AHEAD_START_BLOCKS,
-    ReadCache, ReadCacheSettings, ReadGate, RemoteReadMetrics, StoreSlot,
+    READ_AHEAD_WAIT_MAX, ReadCache, ReadCacheSettings, ReadGate, RemoteReadMetrics, StoreSlot,
 };
 mod remote_segments;
 pub use remote_segments::{ExecutorObjects, RemoteObjects, RemoteRange, RemoteSegments};
@@ -143,7 +151,7 @@ mod topic_object;
 pub use segment_chain::object_prefix;
 pub use segment_upload::{
     ExecutorUploader, MEMORY_PIECE_LEN, SegmentUpload, SegmentUploadAttempt, SegmentUploader,
-    StartedSegmentUpload, UploadError, UploadOutcome, memory_body, upload_segment,
+    StartedSegmentUpload, UploadError, UploadOutcome, UploadPace, memory_body, upload_segment,
 };
 mod segment_verify;
 pub use segment_verify::{
@@ -192,7 +200,7 @@ pub use wal_storage::{InjectedFile, InjectedStorage, WalFile, WalStorage};
 #[cfg(not(feature = "simulator"))]
 pub type WalStorage = ::journal::durable_storage::DiskStorage;
 
-pub use free_space::{FreeSpaceChange, FreeSpaceReserve};
+pub use free_space::{DiskSample, FreeSpaceChange, FreeSpaceReserve, TransferSlots};
 use iggy_binary_protocol::PrepareHeader;
 use iggy_common::IggyError;
 pub use iggy_index::IggyIndex;
@@ -201,10 +209,12 @@ pub use iggy_index_writer::IggyIndexWriter;
 #[cfg(any(test, feature = "simulator"))]
 pub use iggy_partition::SegmentEviction;
 pub use iggy_partition::{
-    BatchRetirement, CheckpointDelays, CheckpointTrigger, HeldRetention, HoldEffect, IggyPartition,
-    LinkHoldCap, LocalEnvelope, RetirementDebtStatus, SegmentRemoval, copy_has_prior_life,
+    BatchRetirement, CATCH_UP_TRAFFIC_GAP_MAX, CATCH_UP_TRAIL_MAX, CatchUp, CheckpointDelays,
+    CheckpointTrigger, HeldRetention, HoldEffect, IggyPartition, LinkHoldCap, LocalEnvelope,
+    PrimaryTenure, RetirementDebtStatus, RetirementSlice, SegmentRemoval, TenureReading,
+    UploadDemand, copy_has_prior_life,
 };
-pub use iggy_partitions::{GaugeShare, IggyPartitions, SentReport, Sleeper};
+pub use iggy_partitions::{GaugeShare, IggyPartitions, SentReport, Sleeper, WakeAt};
 pub(crate) use io::PartitionIoVerdict;
 pub use io::{
     CapturedPartitionIo, MaterializationIoJob, MaterializationIoResult, PARTITION_IO_DRAIN_TIMEOUT,
@@ -214,9 +224,10 @@ pub use io::{
     largest_legal_job_charge,
 };
 pub use journal::{
-    BodyPosition, EVICTED_RING_BYTES_MAX, EVICTED_RING_CAPACITY, EvictedHeader, ReleasedBodies,
-    ReleasedRead,
+    BodyPosition, EVICTED_RING_BYTES_MAX, EVICTED_RING_CAPACITY, EvictedHeader, PollWindowMetrics,
+    ReleasedBodies, ReleasedRead,
 };
+pub use primary_flow::{PRIMARY_FLOW_ANSWER_TICKS, PRIMARY_FLOW_STALL_TICKS};
 pub use view_fence::ViewWindowVerdict;
 
 /// Offsets a partition claims in its superblock ahead of the mint counter
@@ -248,11 +259,14 @@ pub use partition_storage::{
     read_created_revision, read_revision_record, recover_consumer_offsets,
     recover_consumer_offsets_with_storage, write_created_revision, write_revision_record,
 };
-pub use poll_plan::{DISK_POLL_CHUNK_MAX, DISK_POLL_CHUNK_MIN, PollPlan, PollReadResult};
+pub use poll_plan::{
+    DISK_POLL_CHUNK_MAX, DISK_POLL_CHUNK_MIN, PollPlan, PollReadResult, ReservedPollReply,
+};
 pub use segment::{Segment, SegmentLocation};
 pub use segment_recovery::{
-    PartitionRecoveryError, PartitionRecoveryRefusal, RecoveredLog, RecoveredSegment,
-    holds_neither_chain_nor_log, load_long_term_segments, load_persisted_segments,
+    PartitionRecoveryError, PartitionRecoveryRefusal, RecoveredLog, RecoveredSegment, SegmentFiles,
+    SegmentInspection, SegmentInspectionError, SegmentRepair, holds_neither_chain_nor_log,
+    inspect_segments, load_long_term_segments, load_persisted_segments,
     load_persisted_segments_with_checkpoint, load_placed_segments, load_tiered_segments,
     read_gap_start,
 };
@@ -264,8 +278,8 @@ pub(crate) use types::PollQueryResult;
 pub use types::{
     AppendResult, COMMIT_WALK_OPS_MAX, ConsumerGroupOffsets, ConsumerOffsets, FatalCommit,
     Fragment, PartitionOffsets, PartitionPathLayout, PartitionsConfig, PollFragments, PollingArgs,
-    PollingConsumer, REPAIR_MAX_STALL_RETRIES, REPAIR_RETRY_TICKS, RepairConclusion, RepairIngest,
-    RepairSession,
+    PollingConsumer, REPAIR_MAX_STALL_RETRIES, REPAIR_RETRY_BACKOFF_SHIFT_MAX, REPAIR_RETRY_TICKS,
+    RepairConclusion, RepairIngest, RepairSession,
 };
 
 /// A partition's message log, named so a caller can carry one across a rebuild.

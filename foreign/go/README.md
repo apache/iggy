@@ -332,11 +332,9 @@ confirms replication, while `persisted` also waits for the required replicas
 to persist the message data. An empty confirmation list is a valid success
 but does not by itself prove that new messages were appended.
 
-In a cluster, sends, polls, and consumer offset operations use the authoritative
-partition route (`GetPartitionRoute`, command 105). Metadata and membership
-operations use the metadata primary. Every replica link binds the same session,
-so partition routing preserves consumer-group membership. Route aliases share
-view and refusal fences; route and topic caches have bounded capacity.
+This SDK uses binary client protocol 0.12.5. The client uses `GetPartitionEpochRoute` (command 110) when it negotiates epoch routing. With protocol 0.12.3, it uses `GetPartitionRoute` (command 105) for static routes.
+
+In a cluster, sends, polls, and consumer offset operations use the authoritative partition route. Metadata and membership operations use the metadata primary. Every replica link binds the same session, so partition routing preserves consumer-group membership. Route aliases share view and refusal fences. Route and topic caches have bounded capacity.
 
 Use SDKs and servers from the same protocol generation and fresh storage for
 this wire-contract cutover. The server refuses the previous storage format;
@@ -403,6 +401,9 @@ It regroups after a primary moves, keeps a prefetch, and stays usable after an e
 
 A standalone consumer names its partitions with `reader.WithPartitions`.
 A consumer group reader joins its group, follows its assignment and leaves the group in `Close`.
+The server refuses the join of a missing group with `ierror.ErrConsumerGroupIdNotFound` (5000), also for a group that the caller names.
+The reader reports it as `ierror.ErrConsumerGroupNameNotFound` (5003), as the Rust SDK does, and the error still wraps the refusal of the server.
+If the group disappears later, the join after the lost membership fails the same way, and `Next` returns that error in a `reader.ReadError`.
 A join or a leave with an unknown outcome blocks the metadata writes of the client, also the writes of the application.
 So the reader abandons such a join at once, and `Close` abandons such a leave.
 If the first join has an unknown outcome, `reader.NewPartitionReader` returns the error.
@@ -510,7 +511,56 @@ err = consumer.Consume(ctx, func(ctx context.Context, message reader.ReceivedMes
 err = consumer.Shutdown(ctx)
 ```
 
+### Geo consumer
+
+`reader.NewIggyGeoConsumer` reads a [geo topic](../../core/server/docs/GEO_TOPICS.md#consumers) and its shadow topics as one consumer. Each topic has its own group of the same name, with its own offsets. The group must exist on the topic in this cluster, and the consumer creates it on the shadow topics. A `reader.GeoReceivedMessage` names the `Origin` of its message, and a `*reader.GeoReadError` the origin and the stream of the topic that failed, after which the consumer reads on.
+
+```go
+consumer, err := reader.NewIggyGeoConsumer(ctx, client, stream, topic, iggcon.NewGroupConsumer(group),
+    reader.GeoOptions{Sources: reader.GeoSourcesBoth})
+if err != nil {
+    return err
+}
+defer consumer.Shutdown(context.WithoutCancel(ctx))
+for message, err := range consumer.Messages(ctx) {
+    var readError *reader.GeoReadError
+    if errors.As(err, &readError) {
+        // The consumer reads on after an error of one topic.
+        log.Printf("read error: %v", readError)
+        continue
+    }
+    if err != nil {
+        return err
+    }
+    if err := consumer.Commit(ctx, message.Checkpoint); err != nil {
+        return err
+    }
+}
+```
+
 `SendBinaryRequest` sends codes 106 and 109 as they are and refuses code 108. External implementations, wrappers and mocks of `contracts.Client` implement `PollMessages` with its options.
+
+## Payload encryption
+
+`client.WithEncryptor` encrypts the payload and the user headers of each message before `SendMessages` sends it, and decrypts them after `PollMessages` returns them. The server stores only ciphertext.
+
+`iggcon.NewAes256GcmEncryptor` takes a 32-byte key, and `iggcon.NewAes256GcmEncryptorFromBase64` takes it in standard base64. Its output is the 12-byte nonce, then the ciphertext with its 16-byte tag, as the Rust SDK writes it. With the same key and without S2 compression, each SDK reads what the other encrypts. With S2, the Go client compresses the encrypted payload, and the Rust SDK cannot decrypt it.
+
+```go
+encryptor, err := iggcon.NewAes256GcmEncryptor(key)
+if err != nil {
+    log.Fatal(err)
+}
+iggyClient, err := client.NewIggyClient(client.WithTcp(tcp.WithServerAddress(address)),
+    client.WithEncryptor(encryptor))
+if err != nil {
+    log.Fatal(err)
+}
+```
+
+Encryption adds 28 bytes to the payload and 28 to the user headers. A message that ends up above `iggcon.MaxPayloadSize` or `iggcon.MaxUserHeadersSize` fails the send with `errors.ErrTooBigMessagePayload` or `errors.ErrTooBigUserHeaders`. `SendMessages` sets the missing message ids in the batch it gets, so a second send of the batch keeps them.
+
+A message that does not decrypt fails the poll with `errors.ErrCannotDecryptData`. With an encryptor, `PollMessages` refuses `iggcon.OnReadCommit()` with `errors.ErrInvalidConfiguration`, because the server would store the offset of a batch before the client decrypts it. A `reader.PartitionReader` and a `reader.IggyConsumer` cannot read through a client with an encryptor and fail with `errors.ErrFeatureUnavailable`.
 
 ## Testing
 
@@ -531,6 +581,14 @@ IGGY_TCP_ADDRESS=127.0.0.1:8090 go test ./tests
 
 Add `IGGY_TCP_TLS_ENABLED=true` to run the TLS cases against a server started
 with `IGGY_TCP_TLS_ENABLED=true` and the certificate pair in `core/certs`.
+
+The TCP suite in `tests/tcp_test` also needs the root credentials. It skips
+when `IGGY_TCP_TLS_ENABLED` is `true`, because its client dials plaintext:
+
+```bash
+IGGY_TCP_ADDRESS=127.0.0.1:8090 IGGY_ROOT_USERNAME=iggy IGGY_ROOT_PASSWORD=iggy \
+  go test ./tests/tcp_test
+```
 
 From the repository root, the integration harness builds a three-node fixture,
 seeds messages, moves metadata leadership independently of the partition

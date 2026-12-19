@@ -55,6 +55,7 @@ use metadata::stm::stream::Streams;
 use server_common::Message;
 use server_common::sharding::IggyNamespace;
 
+use crate::dispatch::import::ReadEffect;
 use crate::shell::{ShellBus, ShellShard};
 
 /// Run a read's `rule` only while the connection's session is still attached.
@@ -238,6 +239,7 @@ pub(in crate::dispatch) fn authorize_partition_read<B, MJ, S, SB>(
     stream_id: &WireIdentifier,
     topic_id: &WireIdentifier,
     user_id: Option<u32>,
+    effect: ReadEffect,
     rule: impl FnOnce(&Permissioner, u32, usize, usize) -> Result<(), IggyError>,
 ) -> Option<u32>
 where
@@ -250,12 +252,11 @@ where
     let Some(user_id) = user_id else {
         return Some(IggyError::Unauthenticated.as_code());
     };
-    let (stream_id, topic_id) = shard
-        .plane
-        .metadata()
-        .mux_stm
-        .streams()
-        .resolve_topic_ids(stream_id, topic_id)?;
+    let streams = shard.plane.metadata().mux_stm.streams();
+    let (stream_id, topic_id) = match effect.topic(streams, user_id, stream_id, topic_id) {
+        Ok(resolved) => resolved?,
+        Err(error) => return Some(error.as_code()),
+    };
     shard
         .plane
         .metadata()
@@ -571,13 +572,14 @@ mod tests {
     };
     use iggy_binary_protocol::COMMAND_TABLE;
     use iggy_binary_protocol::codes::{
-        BIND_SESSION_CODE, CANCEL_DEFERRED_REQUEST_CODE, CREATE_STREAM_CODE, FETCH_MESSAGES_CODE,
-        GET_CLIENT_CODE, GET_CLIENTS_CODE, GET_CLUSTER_MEMBERS_CODE, GET_CLUSTER_OPERATION_CODE,
-        GET_CONSUMER_OFFSET_CODE, GET_ME_CODE, GET_METADATA_CHANGES_CODE,
-        GET_PARTITION_EPOCH_ROUTE_CODE, GET_PARTITION_ROUTE_CODE, GET_SNAPSHOT_FILE_CODE,
-        LOGIN_REGISTER_CODE, LOGIN_REGISTER_WITH_PAT_CODE, LOGIN_USER_CODE,
-        LOGIN_WITH_PERSONAL_ACCESS_TOKEN_CODE, LOGOUT_USER_CODE, PING_CODE, POLL_MESSAGES_CODE,
-        POLL_MESSAGES_DEFERRED_CODE, SYNC_CONSUMER_GROUP_CODE,
+        ATTEST_MIGRATION_CODE, BIND_SESSION_CODE, CANCEL_DEFERRED_REQUEST_CODE, CREATE_STREAM_CODE,
+        FETCH_MESSAGES_CODE, GET_CLIENT_CODE, GET_CLIENTS_CODE, GET_CLUSTER_MEMBERS_CODE,
+        GET_CLUSTER_OPERATION_CODE, GET_CONSUMER_OFFSET_CODE, GET_IPC_KEY_CODE, GET_ME_CODE,
+        GET_METADATA_CHANGES_CODE, GET_PARTITION_EPOCH_ROUTE_CODE, GET_PARTITION_ROUTE_CODE,
+        GET_SNAPSHOT_FILE_CODE, IMPORT_PARTITION_CODE, LOGIN_REGISTER_CODE,
+        LOGIN_REGISTER_WITH_PAT_CODE, LOGIN_USER_CODE, LOGIN_WITH_PERSONAL_ACCESS_TOKEN_CODE,
+        LOGOUT_USER_CODE, PING_CODE, POLL_MESSAGES_CODE, POLL_MESSAGES_DEFERRED_CODE,
+        SYNC_CONSUMER_GROUP_CODE,
     };
     use iggy_binary_protocol::requests::consumer_offsets::{
         DeleteConsumerOffsetRequest, StoreConsumerOffsetRequest,
@@ -637,6 +639,7 @@ mod tests {
             (GET_CLUSTER_METADATA_CODE, unauthenticated, allow),
             (GET_CLUSTER_IDENTITY_CODE, unauthenticated, allow),
             (GET_ME_CODE, invalid_command, invalid_command),
+            (GET_IPC_KEY_CODE, invalid_command, invalid_command),
             (GET_CLIENT_CODE, invalid_command, invalid_command),
             (GET_CLIENTS_CODE, invalid_command, invalid_command),
             (GET_USER_CODE, allow, allow),
@@ -687,6 +690,8 @@ mod tests {
             (GET_METADATA_CHANGES_CODE, invalid_command, invalid_command),
             (GET_CLUSTER_MEMBERS_CODE, invalid_command, invalid_command),
             (GET_CLUSTER_OPERATION_CODE, invalid_command, invalid_command),
+            (ATTEST_MIGRATION_CODE, invalid_command, invalid_command),
+            (IMPORT_PARTITION_CODE, invalid_command, invalid_command),
             (GET_GEO_POSITIONS_CODE, unauthenticated, allow),
             (GET_SHADOW_PARTITION_CODE, unauthenticated, allow),
         ]

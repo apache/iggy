@@ -86,6 +86,8 @@ const USERNAME_2: &str = "user2";
 const USERNAME_3: &str = "user3";
 const CONSUMER_KIND: ConsumerKind = ConsumerKind::Consumer;
 const MESSAGES_COUNT: u32 = 1337;
+// Cross the 8-bit offset boundary and leave an uneven number of keys for three partitions.
+const GROUP_POLL_MESSAGES: u32 = 257;
 
 const MESSAGE_PAYLOAD_SIZE_BYTES: u64 = 57;
 // The server accounts the actual on-disk batch framing: one 256-byte
@@ -106,7 +108,10 @@ const fn batch_size(messages_count: u64) -> u64 {
 fn create_messages(messages_count: u64) -> Vec<IggyMessage> {
     (0..messages_count)
         .map(|offset| {
-            let payload = Bytes::from(vec![0xD; MESSAGE_PAYLOAD_SIZE_BYTES as usize]);
+            let payload = Bytes::from(vec![
+                0xD;
+                usize::try_from(MESSAGE_PAYLOAD_SIZE_BYTES).unwrap()
+            ]);
             IggyMessage::builder()
                 .id(u128::from(offset) + 1)
                 .payload(payload)
@@ -237,7 +242,7 @@ async fn poll_until_expected_count(
                 &Consumer::default(),
                 &next,
                 PollOptions {
-                    count: expected_count - messages.len() as u32,
+                    count: expected_count - u32::try_from(messages.len()).unwrap(),
                     max_bytes: POLL_REPLY_MAX_BYTES,
                     ..PollOptions::default()
                 },

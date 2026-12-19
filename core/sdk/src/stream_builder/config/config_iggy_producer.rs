@@ -24,8 +24,95 @@ use std::time::Duration;
 
 const DEFAULT_LINGER_TIME: Duration = Duration::from_millis(5);
 
-/// The settings of a producer that [`IggyStreamProducer`](crate::stream_builder::IggyStreamProducer)
-/// builds, and of the stream and topic that it can create.
+/// Describes the producer that [`IggyStreamProducer`] and [`IggyStream`] build.
+///
+/// The value is a plain description. It never talks to the server, and changing it later has no
+/// effect on a producer that is built already.
+///
+/// # Creating a configuration
+///
+/// | Constructor | Use it for |
+/// | --- | --- |
+/// | [`builder()`](Self::builder) | naming every field you set |
+/// | [`from_stream_topic()`](Self::from_stream_topic) | one stream and one topic, defaults elsewhere |
+/// | [`new()`](Self::new) | provide fields as arguments |
+/// | [`default()`](Self::default) | the stream `test_stream` and the topic `test_topic`, for examples and tests |
+///
+/// The builder requires every field that is not an [`Option`] and carries no
+/// `#[builder(default)]`, so it requires [`stream_name()`](Self::stream_name),
+/// [`topic_name()`](Self::topic_name), [`topic_partitions_count()`](Self::topic_partitions_count),
+/// [`batch_length()`](Self::batch_length), [`linger_time()`](Self::linger_time) and
+/// [`partitioning()`](Self::partitioning). [`topic_durability()`](Self::topic_durability) is the
+/// one field the builder itself defaults.
+///
+/// # Fields and defaults
+///
+/// The defaults below are what [`default()`](Self::default) sets.
+/// [`from_stream_topic()`](Self::from_stream_topic) takes the stream, the topic,
+/// [`batch_length()`](Self::batch_length) and [`linger_time()`](Self::linger_time) from its
+/// arguments, and sets the rest the same way.
+///
+/// | Field | Default | Controls |
+/// | --- | --- | --- |
+/// | [`stream_name()`](Self::stream_name), [`topic_name()`](Self::topic_name) | `test_stream`, `test_topic` | where messages are appended |
+/// | [`topic_partitions_count()`](Self::topic_partitions_count) | 1 | partitions of a topic the build creates |
+/// | [`topic_durability()`](Self::topic_durability) | [`Durability::Replicated`] | durability of a topic the build creates |
+/// | [`batch_length()`](Self::batch_length) | 100 | messages per request |
+/// | [`linger_time()`](Self::linger_time) | 5 milliseconds | smallest gap between sequential send calls |
+/// | [`partitioning()`](Self::partitioning) | [`Partitioning::balanced()`] | which partition a batch lands in |
+/// | [`encryptor()`](Self::encryptor) | none | encrypting payloads and user headers |
+///
+/// [`topic_partitions_count()`](Self::topic_partitions_count) applies to a topic that the build
+/// creates. An existing topic keeps the partitions it has.
+///
+/// [`encryptor()`](Self::encryptor) replaces the encryptor of the [`IggyClient`] for this
+/// producer. A consumer needs the same key to read those messages back.
+///
+/// # Examples
+///
+/// One topic, with the defaults for everything else:
+///
+/// ```rust
+/// use iggy::prelude::*;
+///
+/// # fn main() -> Result<(), IggyError> {
+/// let config = IggyProducerConfig::from_stream_topic(
+///     "my-stream",
+///     "my-topic",
+///     100,
+///     IggyDuration::new_from_secs(1),
+/// )?;
+///
+/// assert_eq!(config.topic_partitions_count(), 1);
+/// # Ok(())
+/// # }
+/// ```
+///
+/// Ten partitions, every message keyed to one of them:
+///
+/// ```rust
+/// use iggy::prelude::*;
+///
+/// # fn main() -> Result<(), IggyError> {
+/// let config = IggyProducerConfig::builder()
+///     .stream_name("my-stream")
+///     .topic_name("my-topic")
+///     .topic_partitions_count(10)
+///     .batch_length(100)
+///     .linger_time(IggyDuration::new_from_secs(1))
+///     .partitioning(Partitioning::messages_key_str("my-key")?)
+///     .build();
+///
+/// assert_eq!(config.topic_partitions_count(), 10);
+/// # Ok(())
+/// # }
+/// ```
+///
+/// [`Durability::Replicated`]: crate::prelude::Durability::Replicated
+/// [`IggyClient`]: crate::prelude::IggyClient
+/// [`IggyStream`]: crate::prelude::IggyStream
+/// [`IggyStreamProducer`]: crate::prelude::IggyStreamProducer
+/// [`Partitioning::balanced()`]: crate::prelude::Partitioning::balanced
 #[derive(Builder, Debug, Clone)]
 #[builder(on(String, into))]
 pub struct IggyProducerConfig {
@@ -43,7 +130,7 @@ pub struct IggyProducerConfig {
     batch_length: u32,
     /// Minimum gap between sequential direct sends, measured from the previous successful send.
     linger_time: IggyDuration,
-    /// Specifies to which partition the messages should be sent.
+    /// Strategy that defines to which partition the messages should be sent.
     partitioning: Partitioning,
     /// Sets a optional client side encryptor for encrypting the messages' payloads. Currently only `Aes256Gcm` is supported.
     /// Note, this is independent of server side encryption meaning you can add client encryption, server encryption, or both.
@@ -66,21 +153,30 @@ impl Default for IggyProducerConfig {
 }
 
 impl IggyProducerConfig {
-    /// Creates a new `IggyProducerConfig` with all fields defined.
+    /// Return a new instance of a `IggyProducerConfig`.
     ///
-    /// # Args
+    /// # Examples
     ///
-    /// * `stream_name` - The stream name.
-    /// * `topic_name` - The topic name.
-    /// * `topic_partitions_count` - The number of partitions to create.
-    /// * `batch_length` - The max number of messages to send in a batch.
-    /// * `linger_time` - The interval between messages sent.
-    /// * `partitioning` - The partitioning strategy to use.
-    /// * `encryptor` - The encryptor to use.
+    /// Describe a topic with three partitions:
     ///
-    /// Returns:
-    /// A new `IggyProducerConfig`.
+    /// ```rust
+    /// use iggy::prelude::*;
     ///
+    /// # fn main() -> Result<(), IggyError> {
+    /// let config = IggyProducerConfig::new(
+    ///     "my-stream".to_string(),
+    ///     "my-topic".to_string(),
+    ///     3,
+    ///     100,
+    ///     IggyDuration::new_from_secs(1),
+    ///     Partitioning::balanced(),
+    ///     None,
+    /// );
+    ///
+    /// assert_eq!(config.batch_length(), 100);
+    /// # Ok(())
+    /// # }
+    /// ```
     #[must_use]
     pub fn new(
         stream_name: String,
@@ -103,22 +199,35 @@ impl IggyProducerConfig {
         }
     }
 
-    /// Creates a new `IggyProducerConfig` from the given stream and topic names, along with the
-    /// max batch size and the send interval.
+    /// Names one stream, one topic, `batch_length` and `linger_time`. The rest defaults.
     ///
-    /// # Args
+    /// The topic gets one partition, balanced partitioning and no encryptor.
     ///
-    /// * `stream` - The stream name.
-    /// * `topic` - The topic name.
-    /// * `batch_length` - The max number of messages to send in a batch.
-    /// * `linger_time` - The interval between messages sent.
+    /// # Examples
     ///
-    /// Returns:
-    /// A new `IggyProducerConfig`.
+    /// Describe one topic with 100 messages per request:
+    ///
+    /// ```rust
+    /// use iggy::prelude::*;
+    ///
+    /// # fn main() -> Result<(), IggyError> {
+    /// let config = IggyProducerConfig::from_stream_topic(
+    ///     "my-stream",
+    ///     "my-topic",
+    ///     100,
+    ///     IggyDuration::new_from_secs(1),
+    /// )?;
+    ///
+    /// assert_eq!(config.stream_name(), "my-stream");
+    /// assert_eq!(config.partitioning(), &Partitioning::balanced());
+    /// # Ok(())
+    /// # }
+    /// ```
     ///
     /// # Errors
     ///
-    /// The error of [`Identifier::named`] when `stream` or `topic` is not a valid name.
+    /// Returns [`IggyError::InvalidIdentifier`] when `stream` or `topic` is not a valid
+    /// identifier.
     pub fn from_stream_topic(
         stream: &str,
         topic: &str,
@@ -143,31 +252,31 @@ impl IggyProducerConfig {
 }
 
 impl IggyProducerConfig {
-    /// The name of the stream that the producer writes.
+    /// Returns the name of the stream that messages are appended to.
     #[must_use]
     pub fn stream_name(&self) -> &str {
         &self.stream_name
     }
 
-    /// The name of the topic that the producer writes.
+    /// Returns the name of the topic that messages are appended to.
     #[must_use]
     pub fn topic_name(&self) -> &str {
         &self.topic_name
     }
 
-    /// The most messages in one send request. Zero uses the SDK maximum.
+    /// Returns how many messages one request carries at most. Zero means the SDK maximum.
     #[must_use]
     pub const fn batch_length(&self) -> u32 {
         self.batch_length
     }
 
-    /// The shortest gap between two sends.
+    /// Returns the smallest gap the producer keeps between sequential send calls.
     #[must_use]
     pub const fn linger_time(&self) -> IggyDuration {
         self.linger_time
     }
 
-    /// The partitions that the messages go to.
+    /// Returns the strategy that decides which partition a batch of messages lands in.
     #[must_use]
     pub const fn partitioning(&self) -> &Partitioning {
         &self.partitioning
@@ -180,19 +289,20 @@ impl IggyProducerConfig {
         self
     }
 
-    /// The message durability of a topic that the build creates.
+    /// Returns the durability that a topic created by the build gets. An existing topic keeps
+    /// its own.
     #[must_use]
     pub const fn topic_durability(&self) -> Durability {
         self.topic_durability
     }
 
-    /// The partition count of a topic that the build creates.
+    /// Returns how many partitions a topic created by the build gets.
     #[must_use]
     pub const fn topic_partitions_count(&self) -> u32 {
         self.topic_partitions_count
     }
 
-    /// The client-side encryption of payloads and user headers, if set.
+    /// Returns the encryptor for payloads and user headers, if there is one.
     #[must_use]
     pub fn encryptor(&self) -> Option<Arc<EncryptorKind>> {
         self.encryptor.clone()

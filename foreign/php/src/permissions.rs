@@ -35,7 +35,7 @@ const GLOBAL: &str = "global";
 const STREAMS: &str = "streams";
 const TOPICS: &str = "topics";
 
-pub(crate) fn permissions_array(permissions: &Permissions) -> PhpResult<ZBox<ZendHashTable>> {
+pub fn permissions_array(permissions: &Permissions) -> PhpResult<ZBox<ZendHashTable>> {
     let mut array = ZendHashTable::new();
     let global = flags_array(global_flags(&mut permissions.global.clone()))?;
     array.insert(GLOBAL, global).map_err(to_php_exception)?;
@@ -50,7 +50,7 @@ pub(crate) fn permissions_array(permissions: &Permissions) -> PhpResult<ZBox<Zen
 
 /// Reads the arrays that [`permissions_array`] returns. A flag that an array leaves out is false.
 /// An unknown name is refused, so that a misspelled flag does not pass unnoticed.
-pub(crate) fn permissions_from_array(array: &ZendHashTable) -> PhpResult<Permissions> {
+pub fn permissions_from_array(array: &ZendHashTable) -> PhpResult<Permissions> {
     let mut permissions = Permissions::default();
     for (key, value) in entries(array)? {
         match key.to_string().as_str() {
@@ -99,7 +99,7 @@ fn topic_permissions(array: &ZendHashTable) -> PhpResult<TopicPermissions> {
 
 // One table per level serves both directions. It borrows the flags as mutable to set them, so
 // `permissions_array` reads a copy.
-fn global_flags(global: &mut GlobalPermissions) -> [(&'static str, &mut bool); 10] {
+const fn global_flags(global: &mut GlobalPermissions) -> [(&'static str, &mut bool); 10] {
     [
         ("manage_servers", &mut global.manage_servers),
         ("read_servers", &mut global.read_servers),
@@ -114,7 +114,7 @@ fn global_flags(global: &mut GlobalPermissions) -> [(&'static str, &mut bool); 1
     ]
 }
 
-fn stream_flags(stream: &mut StreamPermissions) -> [(&'static str, &mut bool); 6] {
+const fn stream_flags(stream: &mut StreamPermissions) -> [(&'static str, &mut bool); 6] {
     [
         ("manage_stream", &mut stream.manage_stream),
         ("read_stream", &mut stream.read_stream),
@@ -125,7 +125,7 @@ fn stream_flags(stream: &mut StreamPermissions) -> [(&'static str, &mut bool); 6
     ]
 }
 
-fn topic_flags(topic: &mut TopicPermissions) -> [(&'static str, &mut bool); 4] {
+const fn topic_flags(topic: &mut TopicPermissions) -> [(&'static str, &mut bool); 4] {
     [
         ("manage_topic", &mut topic.manage_topic),
         ("read_topic", &mut topic.read_topic),
@@ -191,20 +191,20 @@ fn read_grants<T>(
         return Ok(None);
     }
     let mut grants = BTreeMap::new();
-    for (key, value) in entries(section(value, name)?)? {
+    for (key, entry) in entries(section(value, name)?)? {
         let id = match key {
             ArrayKey::Long(id) => u32::try_from(id).ok(),
-            _ => None,
+            ArrayKey::String(_) | ArrayKey::Str(_) | ArrayKey::ZendString(_) => None,
         }
         .ok_or_else(|| {
             to_php_exception(format!(
                 "'{name}' must be keyed by id, and '{key}' is no id"
             ))
         })?;
-        let flags = value
+        let flags = entry
             .array()
             .ok_or_else(|| to_php_exception(format!("'{name}' must hold an array for each id")))?;
-        grants.insert(id as usize, grant(flags)?);
+        let _: Option<T> = grants.insert(id as usize, grant(flags)?);
     }
     Ok((!grants.is_empty()).then_some(grants))
 }

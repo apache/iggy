@@ -134,7 +134,6 @@ async fn given_a_promoted_next_poll_when_store_queues_should_keep_its_progress_g
     assert_held_poll_promotes(WirePollingStrategy::next(), true).await;
 }
 
-#[allow(clippy::too_many_lines)]
 async fn assert_held_poll_promotes(strategy: WirePollingStrategy, store_follows: bool) {
     const POLL_REQUEST: u64 = 1;
     const PING_REQUEST: u64 = 2;
@@ -152,34 +151,7 @@ async fn assert_held_poll_promotes(strategy: WirePollingStrategy, store_follows:
     let shard_handle = Rc::new(RefCell::new(Some(Rc::downgrade(&shard))));
     let host = ServerHost::new(&bus, &shard_handle, Arc::new(ServerConfig::default()));
     bind_root_session(&shard, host.sessions()).await;
-    let body = PollMessagesRequest {
-        consumer: WireConsumer::consumer(WireIdentifier::numeric(1)),
-        stream_id: WireIdentifier::numeric(0),
-        topic_id: WireIdentifier::numeric(0),
-        partition_id: Some(0),
-        strategy,
-        count: 1,
-        auto_commit: false,
-    }
-    .to_bytes();
-    let mut poll = wire_request(
-        Operation::NonReplicated,
-        ROOT_CLIENT,
-        ROOT_SESSION,
-        POLL_REQUEST,
-        &body,
-    );
-    let header = bytemuck::checked::from_bytes_mut::<RequestHeader>(
-        &mut poll.as_mut_slice()[..size_of::<RequestHeader>()],
-    );
-    header.reserved[..4].copy_from_slice(&POLL_MESSAGES_CODE.to_le_bytes());
-    header.partition_incarnation = shard
-        .plane
-        .metadata()
-        .mux_stm
-        .streams()
-        .created_revision_for_namespace(namespace)
-        .unwrap();
+    let poll = with_incarnation(&shard, namespace, root_poll(POLL_REQUEST, strategy));
     let spawned_before = bus.spawned.get();
     host.on_client_request(ROOT_TRANSPORT, poll.into_generic());
     settle().await;
@@ -201,32 +173,7 @@ async fn assert_held_poll_promotes(strategy: WirePollingStrategy, store_follows:
     );
 
     if store_follows {
-        let body = StoreConsumerOffsetRequest {
-            consumer: WireConsumer::consumer(WireIdentifier::numeric(1)),
-            stream_id: WireIdentifier::numeric(0),
-            topic_id: WireIdentifier::numeric(0),
-            partition_id: Some(0),
-            offset: 7,
-            ack: AckLevel::Quorum,
-        }
-        .to_bytes();
-        let mut store = wire_request(
-            Operation::StoreConsumerOffset,
-            ROOT_CLIENT,
-            ROOT_SESSION,
-            STORE_REQUEST,
-            &body,
-        );
-        bytemuck::checked::from_bytes_mut::<RequestHeader>(
-            &mut store.as_mut_slice()[..size_of::<RequestHeader>()],
-        )
-        .partition_incarnation = shard
-            .plane
-            .metadata()
-            .mux_stm
-            .streams()
-            .created_revision_for_namespace(namespace)
-            .unwrap();
+        let store = with_incarnation(&shard, namespace, root_offset_store(STORE_REQUEST));
         host.on_client_request(ROOT_TRANSPORT, store.into_generic());
     }
 
@@ -372,7 +319,6 @@ async fn given_a_queued_deferred_poll_when_a_cancel_names_another_request_should
 /// does. A poll admitted after its own cancellation would park and commit
 /// with nothing left to abort it, so only that cancellation may keep it
 /// from its owner.
-#[allow(clippy::too_many_lines)]
 async fn assert_cancel_of_queued_deferred_poll(cancel_names_the_poll: bool) {
     const POLL_REQUEST: u64 = 3;
     let cancelled = if cancel_names_the_poll {
@@ -402,9 +348,11 @@ async fn assert_cancel_of_queued_deferred_poll(cancel_names_the_poll: bool) {
         enqueue_client_request(
             &bus,
             &shard_handle,
-            &sessions,
-            &server_config,
-            &queues,
+            ClientDispatch {
+                sessions: &sessions,
+                server_config: &server_config,
+                queues: &queues,
+            },
             &active,
             ROOT_TRANSPORT,
             message,
@@ -426,17 +374,7 @@ async fn assert_cancel_of_queued_deferred_poll(cancel_names_the_poll: bool) {
     enqueue(held_get_me(1, UNAPPLIED_OP));
     enqueue(held_get_me(2, UNAPPLIED_OP));
     settle().await;
-    let mut poll = root_deferred_poll(POLL_REQUEST, true);
-    bytemuck::checked::from_bytes_mut::<RequestHeader>(
-        &mut poll.as_mut_slice()[..size_of::<RequestHeader>()],
-    )
-    .partition_incarnation = shard
-        .plane
-        .metadata()
-        .mux_stm
-        .streams()
-        .created_revision_for_namespace(namespace)
-        .unwrap();
+    let poll = with_incarnation(&shard, namespace, root_deferred_poll(POLL_REQUEST, true));
     enqueue(poll.into_generic());
     assert!(poll_queued(), "the full cap keeps the poll queued");
 
@@ -483,6 +421,72 @@ async fn assert_cancel_of_queued_deferred_poll(cancel_names_the_poll: bool) {
         replies, expected,
         "a cancelled committing poll answers once, and the cancellation gets no reply of its own"
     );
+}
+
+/// A poll of partition 0 by the root session, sent as `request`.
+fn root_poll(request: u64, strategy: WirePollingStrategy) -> Message<RequestHeader> {
+    let body = PollMessagesRequest {
+        consumer: WireConsumer::consumer(WireIdentifier::numeric(1)),
+        stream_id: WireIdentifier::numeric(0),
+        topic_id: WireIdentifier::numeric(0),
+        partition_id: Some(0),
+        strategy,
+        count: 1,
+        auto_commit: false,
+    }
+    .to_bytes();
+    let mut poll = wire_request(
+        Operation::NonReplicated,
+        ROOT_CLIENT,
+        ROOT_SESSION,
+        request,
+        &body,
+    );
+    let header = bytemuck::checked::from_bytes_mut::<RequestHeader>(
+        &mut poll.as_mut_slice()[..size_of::<RequestHeader>()],
+    );
+    header.reserved[..4].copy_from_slice(&POLL_MESSAGES_CODE.to_le_bytes());
+    poll
+}
+
+/// A consumer offset store of partition 0 by the root session, sent as
+/// `request`.
+fn root_offset_store(request: u64) -> Message<RequestHeader> {
+    let body = StoreConsumerOffsetRequest {
+        consumer: WireConsumer::consumer(WireIdentifier::numeric(1)),
+        stream_id: WireIdentifier::numeric(0),
+        topic_id: WireIdentifier::numeric(0),
+        partition_id: Some(0),
+        offset: 7,
+        ack: AckLevel::Quorum,
+    }
+    .to_bytes();
+    wire_request(
+        Operation::StoreConsumerOffset,
+        ROOT_CLIENT,
+        ROOT_SESSION,
+        request,
+        &body,
+    )
+}
+
+/// `message` with the incarnation of the partition at `namespace`.
+fn with_incarnation(
+    shard: &TestShard,
+    namespace: IggyNamespace,
+    mut message: Message<RequestHeader>,
+) -> Message<RequestHeader> {
+    bytemuck::checked::from_bytes_mut::<RequestHeader>(
+        &mut message.as_mut_slice()[..size_of::<RequestHeader>()],
+    )
+    .partition_incarnation = shard
+        .plane
+        .metadata()
+        .mux_stm
+        .streams()
+        .created_revision_for_namespace(namespace)
+        .unwrap();
+    message
 }
 
 /// A deferred poll of partition 0 by the root session, sent as `request`.

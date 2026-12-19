@@ -102,17 +102,17 @@ impl UploadSweep {
             self.stop();
             return;
         };
-        let mut state = self.state.borrow_mut();
-        if state.running.is_some() || now.as_micros() < state.next_sweep_at {
+        let mut sweep_state = self.state.borrow_mut();
+        if sweep_state.running.is_some() || now.as_micros() < sweep_state.next_sweep_at {
             return;
         }
         let interval = u64::try_from(sweep_interval(grace).as_micros()).unwrap_or(u64::MAX);
-        state.next_sweep_at = now.as_micros().saturating_add(interval);
+        sweep_state.next_sweep_at = now.as_micros().saturating_add(interval);
         let scope = TierScope::new();
         let token = scope.token();
-        state.running = Some(scope);
-        let start = state.cursor.clone();
-        drop(state);
+        sweep_state.running = Some(scope);
+        let start = sweep_state.cursor.clone();
+        drop(sweep_state);
         let state = Rc::clone(&self.state);
         // Through the bus, not the runtime directly: the simulator supplies
         // its own executor.

@@ -21,6 +21,8 @@ use metadata::stm::cluster::{MovePhase, MoveRecord, node_mask};
 /// partition move.
 #[derive(Debug, PartialEq, Eq)]
 pub enum SourceCopyDuty {
+    /// The node owes the move nothing: the move is not confirmed, the node
+    /// is no source-only node of it, or it reported its release already.
     None,
     /// A target node has not witnessed its copy yet, so this copy may be the
     /// one that still holds the history.
@@ -34,16 +36,32 @@ pub enum SourceCopyDuty {
 #[must_use]
 pub fn copy_duty(record: MoveRecord, self_node: u8) -> SourceCopyDuty {
     let node = node_mask(&[self_node]);
-    if !matches!(record.phase, MovePhase::Confirmed { .. })
-        || record.source_only_nodes() & node == 0
-        || record.released_nodes & node != 0
-    {
+    if record.source_only_nodes() & node == 0 || record.released_nodes & node != 0 {
         return SourceCopyDuty::None;
     }
-    if record.acked_nodes != node_mask(&record.target.members) {
-        return SourceCopyDuty::Hold;
+    match record.phase {
+        MovePhase::Confirmed { .. } => {
+            if record.targets_settled() {
+                SourceCopyDuty::Release(Box::new(record))
+            } else {
+                SourceCopyDuty::Hold
+            }
+        }
+        MovePhase::Staging
+        | MovePhase::Cancelling
+        | MovePhase::CutCommitted { .. }
+        | MovePhase::Abandoned
+            if record.holds_retained_donors()
+                && record.retained_donors.contains_key(&self_node) =>
+        {
+            SourceCopyDuty::Hold
+        }
+        MovePhase::Staging
+        | MovePhase::Cancelling
+        | MovePhase::CutCommitted { .. }
+        | MovePhase::Completed
+        | MovePhase::Abandoned => SourceCopyDuty::None,
     }
-    SourceCopyDuty::Release(Box::new(record))
 }
 
 /// Whether `node` holds a copy for `record` before the target configuration
@@ -52,13 +70,15 @@ pub fn copy_duty(record: MoveRecord, self_node: u8) -> SourceCopyDuty {
 pub fn incoming_copy(record: &MoveRecord, node: u8) -> bool {
     matches!(
         record.phase,
-        MovePhase::Staging | MovePhase::CutCommitted { .. }
+        MovePhase::Staging | MovePhase::Cancelling | MovePhase::CutCommitted { .. }
     ) && record.target.members.contains(&node)
 }
 
 /// Whether a move left this copy behind: a learner past its staging, or a
 /// voter of the committed configuration at an epoch below it, with or
 /// without the move that passed it.
+///
+/// Keep the source-epoch learner through a committed singleton cut. It holds the only target copy until the new voter confirms.
 #[must_use]
 pub fn left_behind_copy(
     record: Option<&MoveRecord>,
@@ -67,7 +87,13 @@ pub fn left_behind_copy(
     committed_voter_epoch: Option<u64>,
 ) -> bool {
     if learner {
-        return record.is_none_or(|record| record.phase != MovePhase::Staging);
+        return record.is_none_or(|record| {
+            record.phase != MovePhase::Staging
+                && record.phase != MovePhase::Cancelling
+                && !(matches!(record.phase, MovePhase::CutCommitted { .. })
+                    && record.target.members.len() == 1
+                    && epoch == record.source.epoch)
+        });
     }
     committed_voter_epoch.is_some_and(|committed| epoch < committed)
 }

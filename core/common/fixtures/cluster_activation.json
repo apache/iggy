@@ -1,0 +1,81 @@
+{
+  "binary": {
+    "client_protocol": 12293,
+    "activate_release_command": 702,
+    "activate_release_request": "efcdab8967452301efcdab89674523010100000000002000120100000002000000",
+    "activate_release_response": "020000000000200002000000000020000000",
+    "operation_status_command": 701,
+    "operation_status_response": "0200000000002000efcdab8967452301efcdab8967452301120808000000000020000064000000000000000000000000000000080000000000200000000000000000000000000000000000000200000000000000000000000001690000000000000000000100000002000000030000000000000001000000000000000400000000000000050000000000000006000000000000000008000000000000000a000000000000000c00000000000001020700000000000000080000000000000009000000000000001ffeffffffffffffffffffffffffffffff0000000000",
+    "unrepresentable_status_error": 99,
+    "incapable_data_error": 98,
+    "epoch_route_command": 110,
+    "legacy_route_command": 105
+  },
+  "http": {
+    "activate": {
+      "method": "POST",
+      "path": "/cluster/activations",
+      "request": {
+        "request_id": "0123456789abcdef0123456789abcdef",
+        "expected_revision": 9007199254740993,
+        "source_level": 1,
+        "target_level": 2
+      },
+      "response": {
+        "operation_id": 9007199254740994,
+        "revision": 9007199254740994,
+        "node_id": 0,
+        "existing": false
+      }
+    },
+    "status": {
+      "method": "GET",
+      "path": "/cluster/operations/9007199254740994?consistency=linearizable",
+      "response": {
+        "operation_id": 9007199254740994,
+        "request_id": "0123456789abcdef0123456789abcdef",
+        "kind": "release_activation",
+        "state": "in_progress",
+        "revision": 9007199254741000,
+        "node_id": 0,
+        "created_at": 100,
+        "expires_at": 0,
+        "updated_op": 9007199254741000,
+        "bound_incarnation": "00000000000000000000000000000000",
+        "blocker": "none",
+        "observation": {
+          "observer": 0,
+          "observer_role": "primary",
+          "metadata_view": 2,
+          "configuration_epoch": 0,
+          "served_at": 105
+        },
+        "placement": null,
+        "metadata": null,
+        "activation": {
+          "source_level": 1,
+          "target_level": 2,
+          "groups_total": 3,
+          "groups_crossed": 1,
+          "used_entries": 4,
+          "reserved_entries": 5,
+          "remaining_entries": 6,
+          "used_bytes": 2048,
+          "reserved_bytes": 2560,
+          "remaining_bytes": 3072,
+          "blocker": {
+            "reason": "durable_crossing",
+            "namespace": 7,
+            "incarnation": 8,
+            "configuration_epoch": 9,
+            "node_id": 31,
+            "storage_incarnation": "fffffffffffffffffffffffffffffffe"
+          }
+        },
+        "groups": {
+          "items": []
+        }
+      }
+    }
+  }
+}

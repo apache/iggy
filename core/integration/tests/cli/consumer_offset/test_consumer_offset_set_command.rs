@@ -41,8 +41,11 @@ struct TestConsumerOffsetSetCmd {
 }
 
 impl TestConsumerOffsetSetCmd {
-    #[allow(clippy::too_many_arguments)]
-    fn new(
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each argument sets one field of the test case, so a params struct would repeat the case struct"
+    )]
+    const fn new(
         consumer_id: u32,
         consumer_name: String,
         stream_id: u32,
@@ -289,10 +292,10 @@ pub async fn should_be_successful() {
 #[tokio::test]
 #[parallel]
 pub async fn should_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::help_message();
+    let iggy_cmd_test = IggyCmdTest::help_message();
 
     iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
+        .execute_test_for_help_command(&TestHelpCmd::new(
             vec!["consumer-offset", "set", "--help"],
             format!(
                 r#"Set the offset of a consumer for a given partition on the server
@@ -351,16 +354,16 @@ Options:
 "#,
             ),
         ))
-        .await;
+        ;
 }
 
 #[tokio::test]
 #[parallel]
 pub async fn should_short_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::help_message();
+    let iggy_cmd_test = IggyCmdTest::help_message();
 
     iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
+        .execute_test_for_help_command(&TestHelpCmd::new(
             vec!["consumer-offset", "set", "-h"],
             format!(
                 r#"Set the offset of a consumer for a given partition on the server
@@ -381,5 +384,5 @@ Options:
 "#,
             ),
         ))
-        .await;
+        ;
 }

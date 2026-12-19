@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use crate::prepare_repair::{PreparesRequest, RepairRangeReply};
 use crate::{IggyShard, MetadataStm, control_body_checksum, control_suffix_body_verified};
 use consensus::{
     BootstrapPhase, MetadataHandle, Sequencer, StateTransferStage, VsrConsensus,
@@ -28,6 +29,7 @@ use iggy_binary_protocol::{
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
 use message_bus::MessageBus;
+use metadata::CommitWalkStop;
 use metadata::impls::metadata::StreamsFrontend;
 use server_common::Message;
 use server_common::iobuf::Owned;
@@ -41,12 +43,37 @@ pub struct CutPull {
     pub(super) transfer_epoch: Option<u64>,
 }
 
+impl CutPull {
+    fn accepts<B: MessageBus>(
+        self,
+        consensus: &VsrConsensus<B>,
+        envelope: &RepairRangeReplyHeader,
+        sender: u8,
+    ) -> bool {
+        (self.op, self.node, self.nonce) == (envelope.op, sender, envelope.nonce)
+            && envelope.replica == sender
+            && consensus.members().member(sender).is_some()
+            && matches!(
+                envelope.command,
+                Command::RepairDone | Command::RangeEvicted
+            )
+            && envelope.cluster == consensus.cluster()
+            && envelope.group == consensus.group()
+            && envelope.partition_incarnation == 0
+            && envelope.configuration_epoch > consensus.configuration_epoch()
+    }
+}
+
 impl<B: MessageBus, MJ, S, M, T, SB: SuperblockStore> IggyShard<B, MJ, S, M, T, SB> {
     pub(super) fn request_metadata_cut_history<'a>(
         &'a self,
         consensus: &'a VsrConsensus<B>,
         node: u8,
-    ) -> LocalBoxFuture<'a, ()> {
+    ) -> LocalBoxFuture<'a, ()>
+    where
+        MJ: JournalHandle,
+        MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    {
         Box::pin(async move {
             let Some(member) = consensus.members().member(node) else {
                 return;
@@ -63,7 +90,11 @@ impl<B: MessageBus, MJ, S, M, T, SB: SuperblockStore> IggyShard<B, MJ, S, M, T, 
             }) {
                 return;
             }
-            let op = consensus.commit_min().saturating_add(1);
+            self.reconcile_metadata_view_divergence().await;
+            let Some(journal) = self.plane.metadata().journal.as_ref() else {
+                return;
+            };
+            let op = next_cut_op(consensus, journal.handle());
             let now = self.ticks();
             if self.metadata_cut_pull.get().is_some_and(|pull| {
                 pull.op == op
@@ -79,15 +110,17 @@ impl<B: MessageBus, MJ, S, M, T, SB: SuperblockStore> IggyShard<B, MJ, S, M, T, 
                 sent_at: now,
                 transfer_epoch: None,
             }));
-            self.send_request_prepares(
+            self.send_exact_prepares_request(
                 consensus,
-                member,
-                nonce,
-                op,
-                op,
-                consensus.group(),
-                0,
-                None,
+                PreparesRequest {
+                    target: member,
+                    nonce,
+                    from_op: op,
+                    to_op: op,
+                    namespace: consensus.group(),
+                    partition_incarnation: 0,
+                    held_below_hole: None,
+                },
             )
             .await;
         })
@@ -123,10 +156,16 @@ impl<B: MessageBus, MJ, S, M, T, SB: SuperblockStore> IggyShard<B, MJ, S, M, T, 
                     .metadata_transitions
                     .values()
                     .rev()
-                    .find(|r| r.source.epoch == request.configuration_epoch)
+                    .find(|r| {
+                        r.source.epoch == request.configuration_epoch
+                            && matches!(
+                                r.phase,
+                                BootstrapPhase::Cut { .. } | BootstrapPhase::Confirmed { .. }
+                            )
+                    })
                     .is_some_and(|record| {
                         let cut = match record.phase {
-                            BootstrapPhase::Authorized => return false,
+                            BootstrapPhase::Authorized | BootstrapPhase::Cancelled => return false,
                             BootstrapPhase::Cut { cut_op, .. }
                             | BootstrapPhase::Confirmed { cut_op, .. } => cut_op,
                         };
@@ -142,27 +181,27 @@ impl<B: MessageBus, MJ, S, M, T, SB: SuperblockStore> IggyShard<B, MJ, S, M, T, 
             let Some(journal) = metadata.journal.as_ref().map(JournalHandle::handle) else {
                 return;
             };
-            let Some(header) = usize::try_from(request.from_op)
+            let Some(prepare_header) = usize::try_from(request.from_op)
                 .ok()
                 .and_then(|op| journal.header(op).map(|h| *h))
             else {
                 if request.from_op <= journal.snapshot_op() {
-                    self.send_repair_range_reply(
-                        consensus.cluster(),
-                        consensus.node_id(),
+                    self.send_repair_range_reply(RepairRangeReply {
+                        cluster: consensus.cluster(),
+                        self_id: consensus.node_id(),
                         node,
-                        Command::RangeEvicted,
-                        request.nonce,
-                        request.from_op,
-                        request.group,
-                        0,
-                        consensus.configuration_epoch(),
-                    )
+                        command: Command::RangeEvicted,
+                        nonce: request.nonce,
+                        op: request.from_op,
+                        namespace: request.group,
+                        partition_incarnation: 0,
+                        configuration_epoch: consensus.configuration_epoch(),
+                    })
                     .await;
                 }
                 return;
             };
-            let Some(prepare) = journal.entry(&header).await else {
+            let Some(prepare) = journal.entry(&prepare_header).await else {
                 return;
             };
             let size = HEADER_SIZE + prepare.as_slice().len();
@@ -183,14 +222,17 @@ impl<B: MessageBus, MJ, S, M, T, SB: SuperblockStore> IggyShard<B, MJ, S, M, T, 
                 header.checksum_body = control_body_checksum(prepare.as_slice());
                 header.seal();
             });
-            let _ = self
+            // A lost reply is not sent again here: a later frame of the newer
+            // epoch makes the requester ask again once its pull is older than
+            // `request_start_view_ticks`.
+            let _: Option<()> = self
                 .bus
                 .send_to_replica(node, reply.into_generic().into_frozen())
-                .await;
+                .await
+                .ok();
         })
     }
 
-    #[allow(clippy::future_not_send)]
     async fn start_cut_transfer(&self, consensus: &VsrConsensus<B>, sender: u8, epoch: u64) {
         let Some(peer) = consensus.members().member(sender) else {
             return;
@@ -205,7 +247,6 @@ impl<B: MessageBus, MJ, S, M, T, SB: SuperblockStore> IggyShard<B, MJ, S, M, T, 
         self.arm_metadata_transfer(consensus, peer).await;
     }
 
-    #[allow(clippy::too_many_lines)]
     pub(super) fn install_metadata_cut_history<'a>(
         &'a self,
         reply: &'a Message<RepairRangeReplyHeader>,
@@ -222,23 +263,17 @@ impl<B: MessageBus, MJ, S, M, T, SB: SuperblockStore> IggyShard<B, MJ, S, M, T, 
                 return;
             };
             let envelope = reply.header();
-            let previous = consensus.commit_min();
-            if self.metadata_cut_pull.get().is_none_or(|pull| {
-                (pull.op, pull.node, pull.nonce) != (envelope.op, sender, envelope.nonce)
-            }) {
+            let Some(journal) = metadata.journal.as_ref().map(JournalHandle::handle) else {
                 return;
-            }
-            if envelope.replica != sender
-                || consensus.members().member(sender).is_none()
-                || !matches!(
-                    envelope.command,
-                    Command::RepairDone | Command::RangeEvicted
-                )
-                || envelope.cluster != consensus.cluster()
-                || envelope.group != consensus.group()
-                || envelope.partition_incarnation != 0
-                || envelope.configuration_epoch <= consensus.configuration_epoch()
-                || envelope.op != previous.saturating_add(1)
+            };
+            let committed = consensus.commit_min();
+            let authorized = || {
+                self.metadata_cut_pull
+                    .get()
+                    .is_some_and(|pull| pull.accepts(consensus, envelope, sender))
+            };
+            if !authorized()
+                || envelope.op != next_cut_op(consensus, journal)
                 || !consensus.pipeline_is_empty()
                 || matches!(
                     consensus.state_transfer_stage(),
@@ -259,27 +294,18 @@ impl<B: MessageBus, MJ, S, M, T, SB: SuperblockStore> IggyShard<B, MJ, S, M, T, 
                 return;
             };
             let header = *prepare.header();
-            let Some(journal) = metadata.journal.as_ref().map(JournalHandle::handle) else {
-                return;
-            };
-            let parent = if previous == 0 {
-                Some(0)
-            } else {
-                usize::try_from(previous)
-                    .ok()
-                    .and_then(|op| journal.header(op).map(|h| h.checksum))
-                    .or_else(|| {
-                        (consensus.sequencer().current_sequence() == previous)
-                            .then(|| consensus.last_prepare_checksum())
-                    })
-            };
+            let previous = header.op - 1;
+            let parent = cut_parent(consensus, journal, previous);
             if parent != Some(header.parent) {
                 return;
             }
             {
                 let _guard = metadata.hold_journal_writes().await;
-                if consensus.commit_min() != previous
+                if !authorized()
+                    || consensus.commit_min() != committed
                     || consensus.configuration_epoch() != header.configuration_epoch
+                    || next_cut_op(consensus, journal) != header.op
+                    || cut_parent(consensus, journal, previous) != Some(header.parent)
                 {
                     return;
                 }
@@ -313,11 +339,55 @@ impl<B: MessageBus, MJ, S, M, T, SB: SuperblockStore> IggyShard<B, MJ, S, M, T, 
             }
             consensus.note_journal_mutation();
             consensus.advance_commit_max(header.op);
-            metadata.commit_journal().await;
-            if consensus.commit_min() == header.op {
+            self.reconcile_metadata_view_divergence().await;
+            let _: CommitWalkStop = metadata.commit_journal().await;
+            if next_cut_op(consensus, journal) != header.op {
                 self.request_metadata_cut_history(consensus, sender).await;
             }
         })
+    }
+}
+
+/// A restart can leave the journal one body short of an adopted view and
+/// several ops ahead of the applied watermark. The commit walk cannot advance
+/// until the view is proven, so fetch its first missing body before replay.
+fn next_cut_op<B, J>(consensus: &VsrConsensus<B>, journal: &J) -> u64
+where
+    B: MessageBus,
+    J: Journal<Header = PrepareHeader>,
+{
+    let next = consensus.commit_min().saturating_add(1);
+    let Some(missing) = consensus.view_log_repair_op() else {
+        return next;
+    };
+    (next..missing)
+        .find(|op| {
+            usize::try_from(*op)
+                .ok()
+                .is_none_or(|slot| journal.header(slot).is_none())
+        })
+        .unwrap_or(missing)
+}
+
+/// The checksum that the cut prepare after `previous` must name as its
+/// parent: zero at the start of the log, else the journaled header at
+/// `previous`, else the last prepare checksum while the sequencer stands at
+/// `previous`.
+fn cut_parent<B, J>(consensus: &VsrConsensus<B>, journal: &J, previous: u64) -> Option<u128>
+where
+    B: MessageBus,
+    J: Journal<Header = PrepareHeader>,
+{
+    if previous == 0 {
+        Some(0)
+    } else {
+        usize::try_from(previous)
+            .ok()
+            .and_then(|op| journal.header(op).map(|h| h.checksum))
+            .or_else(|| {
+                (consensus.sequencer().current_sequence() == previous)
+                    .then(|| consensus.last_prepare_checksum())
+            })
     }
 }
 

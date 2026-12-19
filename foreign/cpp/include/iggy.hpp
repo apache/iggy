@@ -31,6 +31,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <ostream>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -52,6 +53,491 @@
 #include "lib.rs.h"
 
 namespace iggy {
+
+/** @brief Advertised node addresses. A zero client port disables that transport. */
+struct ClusterNodeEndpoint {
+    std::string name{};
+    std::string ip{};
+    std::uint16_t tcp{};
+    std::uint16_t quic{};
+    std::uint16_t http{};
+    std::uint16_t websocket{};
+    std::uint16_t replica{};
+    static ClusterNodeEndpoint FromFfi(ffi::ClusterNodeEndpoint value);
+    [[nodiscard]] ffi::ClusterNodeEndpoint ToFfi() const;
+};
+
+/** @brief Role of the metadata replica serving a read. */
+using ClusterObserverRole = ffi::ClusterObserverRole;
+/** @brief Whether the observer has a recent answer from the member. */
+using ClusterReachability = ffi::ClusterReachability;
+/** @brief The step waiting for a participant during release activation. */
+using ClusterActivationBlockerReason = ffi::ClusterActivationBlockerReason;
+/** @brief Current stage of a placement operation. */
+using ClusterPlacementPhase = ffi::ClusterPlacementPhase;
+/** @brief An action available to the operator. */
+using ClusterOperationChoice = ffi::ClusterOperationChoice;
+/** @brief Progress of a group configuration change. */
+using ClusterGroupMovePhase = ffi::ClusterGroupMovePhase;
+/** @brief Storage condition preventing a move. */
+using ClusterStoreBlockerReason = ffi::ClusterStoreBlockerReason;
+/** @brief First condition holding up the operation. */
+using ClusterOperationBlocker = ffi::ClusterOperationBlocker;
+
+/** @brief Metadata view and epoch observed by the node serving the read. */
+struct ClusterObservation {
+    std::uint8_t observer{};
+    ClusterObserverRole observer_role{};
+    std::uint32_t metadata_view{};
+    std::uint64_t configuration_epoch{};
+    std::uint64_t served_at{};  ///< Unix time in microseconds when the observer served the reply.
+    static ClusterObservation FromFfi(ffi::ClusterObservation value);
+};
+
+/** @brief The observer's latest reachability and readiness evidence for a member. */
+struct MemberObservation {
+    ClusterReachability reachability{};
+    bool ready{};
+    std::optional<std::uint64_t> answer_age{};  ///< Microseconds since the latest answer, absent without an answer.
+    static MemberObservation FromFfi(ffi::MemberObservation value);
+};
+
+/** @brief Requested role in the metadata group. */
+using ClusterMemberIntent = ffi::ClusterMemberIntent;
+/** @brief Current role in the committed metadata configuration. */
+using ClusterCommittedRole = ffi::ClusterCommittedRole;
+/** @brief Distinguishes durable removal from a live stop assessment. */
+using ClusterNodeStopKind = ffi::ClusterNodeStopKind;
+/** @brief The requested membership, placement or release change. */
+using ClusterOperationKind = ffi::ClusterOperationKind;
+/** @brief Lifecycle state of a cluster operation. */
+using ClusterOperationState = ffi::ClusterOperationState;
+
+/** @brief The intended and committed roles of a node and its bound disk. */
+struct ClusterMember {
+    std::uint8_t node_id{};
+    ClusterNodeEndpoint endpoint{};
+    std::optional<std::string> rack{};
+    ClusterMemberIntent intent{};
+    ClusterCommittedRole committed_role{};
+    std::string storage_incarnation{};
+    MemberObservation observation{};
+    static ClusterMember FromFfi(ffi::ClusterMember value);
+};
+
+/** @brief One page of members. Supply next as the cursor until it is absent. */
+struct ClusterMemberPage {
+    std::vector<ClusterMember> items{};
+    std::optional<std::string> next{};
+    static ClusterMemberPage FromFfi(ffi::ClusterMemberPage value);
+};
+
+/** @brief Membership revision, observer evidence and one page of nodes. */
+struct ClusterMembers {
+    std::string cluster_id{};
+    std::uint64_t revision{};
+    ClusterObservation observation{};
+    std::optional<std::uint64_t> active_operation{};
+    ClusterMemberPage members{};
+    static ClusterMembers FromFfi(ffi::ClusterMembers value);
+};
+
+/** @brief The replica or storage group holding up release activation. */
+struct ClusterActivationBlocker {
+    ClusterActivationBlockerReason reason{};
+    std::uint64_t namespace_id{};
+    std::uint64_t incarnation{};
+    std::uint64_t configuration_epoch{};
+    std::uint8_t node_id{};
+    std::string storage_incarnation{};
+    static ClusterActivationBlocker FromFfi(ffi::ClusterActivationBlocker value);
+};
+
+/** @brief Release levels, barrier progress and remaining activation capacity. */
+struct ClusterActivationStatus {
+    std::uint32_t source_level{};
+    std::uint32_t target_level{};
+    std::uint64_t groups_total{};
+    std::uint64_t groups_crossed{};
+    std::uint64_t used_entries{};
+    std::uint64_t reserved_entries{};
+    std::uint64_t remaining_entries{};
+    std::uint64_t used_bytes{};
+    std::uint64_t reserved_bytes{};
+    std::uint64_t remaining_bytes{};
+    std::optional<ClusterActivationBlocker> blocker{};
+    static ClusterActivationStatus FromFfi(ffi::ClusterActivationStatus value);
+};
+
+/** @brief A removal receipt has incarnation and decided_op. A stop assessment has safe, primaries and revision. */
+struct ClusterNodeStop {
+    ClusterNodeStopKind kind{};
+    std::uint8_t node_id{};
+    std::optional<std::string> incarnation{};
+    std::optional<std::uint64_t> decided_op{};
+    std::optional<bool> safe{};
+    std::optional<std::uint32_t> primaries{};
+    std::optional<std::uint64_t> revision{};
+    static ClusterNodeStop FromFfi(ffi::ClusterNodeStop value);
+};
+
+/** @brief Placement progress, available actions and any stop assessment or removal receipt. */
+struct ClusterPlacementStatus {
+    ClusterPlacementPhase phase{};
+    std::uint64_t operation_revision{};
+    std::vector<std::uint8_t> subject_nodes{};
+    std::vector<std::uint8_t> awaiting_voters{};
+    std::uint64_t groups_remaining{};
+    std::uint32_t moves_in_flight{};
+    std::uint64_t moves_started{};
+    std::uint64_t moves_completed{};
+    std::uint64_t moves_abandoned{};
+    std::uint64_t last_progress_op{};
+    std::optional<std::uint64_t> blocked_group{};
+    std::optional<std::uint8_t> blocked_node{};
+    std::vector<ClusterOperationChoice> choices{};
+    bool cancellable{};
+    std::optional<ClusterNodeStop> stop{};
+    static ClusterPlacementStatus FromFfi(ffi::ClusterPlacementStatus value);
+};
+
+/** @brief The old and new metadata voters and their transition progress. */
+struct ClusterMetadataTransition {
+    ClusterGroupMovePhase phase{};
+    std::uint64_t target_epoch{};
+    std::vector<std::uint8_t> source_voters{};
+    std::vector<std::uint8_t> target_voters{};
+    std::uint8_t primary_node{};
+    std::vector<std::uint8_t> staged_nodes{};
+    std::uint64_t cut_op{};
+    std::uint64_t confirm_op{};
+    static ClusterMetadataTransition FromFfi(ffi::ClusterMetadataTransition value);
+};
+
+/** @brief A storage problem. Only an unreadable segment has a start offset. */
+struct ClusterStoreBlocker {
+    std::uint8_t node{};
+    ClusterStoreBlockerReason reason{};
+    std::optional<std::uint64_t> start_offset{};
+    static ClusterStoreBlocker FromFfi(ffi::ClusterStoreBlocker value);
+};
+
+/** @brief The target configuration and missing acknowledgements for a partition move. */
+struct ClusterGroupMovement {
+    ClusterGroupMovePhase phase{};
+    std::uint64_t operation_id{};
+    std::uint64_t target_epoch{};
+    std::vector<std::uint8_t> target_nodes{};
+    std::optional<std::uint8_t> primary_node{};
+    std::uint64_t cut_op{};
+    std::uint64_t confirm_op{};
+    std::uint8_t witnesses_needed{};
+    std::vector<std::uint8_t> witnesses_present{};
+    std::vector<std::uint8_t> missing_nodes{};
+    std::vector<std::uint8_t> released_nodes{};
+    std::optional<ClusterStoreBlocker> store_blocker{};
+    static ClusterGroupMovement FromFfi(ffi::ClusterGroupMovement value);
+};
+
+/** @brief The activation barrier for one group and whether it crossed that barrier. */
+struct ClusterGroupActivation {
+    std::uint64_t barrier_op{};
+    bool crossed{};
+    static ClusterGroupActivation FromFfi(ffi::ClusterGroupActivation value);
+};
+
+/** @brief Observed position of a group and its movement or release activation progress. */
+struct ClusterGroupProgress {
+    std::uint64_t namespace_id{};
+    std::uint64_t created_revision{};
+    std::uint32_t view{};
+    std::uint64_t commit{};
+    std::uint64_t age{};  ///< Microseconds since the latest progress report.
+    bool stale{};
+    std::optional<ClusterGroupMovement> movement{};
+    std::optional<ClusterGroupActivation> activation{};
+    static ClusterGroupProgress FromFfi(ffi::ClusterGroupProgress value);
+};
+
+/** @brief Group progress in namespace order. Follow next even when items is empty. */
+struct ClusterGroupPage {
+    std::vector<ClusterGroupProgress> items{};
+    std::optional<std::string> next{};
+    static ClusterGroupPage FromFfi(ffi::ClusterGroupPage value);
+};
+
+/** @brief The durable status of one cluster operation and one page of its groups. */
+struct ClusterOperation {
+    std::uint64_t operation_id{};
+    std::string request_id{};
+    ClusterOperationKind kind{};
+    ClusterOperationState state{};
+    std::uint64_t revision{};
+    std::uint8_t node_id{};
+    std::uint64_t created_at{};  ///< Unix time in microseconds when the operation began.
+    std::uint64_t expires_at{};  ///< Grant expiry as Unix time in microseconds, zero for non-admissions.
+    std::uint64_t updated_op{};
+    std::string bound_incarnation{};
+    ClusterOperationBlocker blocker{};
+    ClusterObservation observation{};
+    std::optional<ClusterPlacementStatus> placement{};
+    std::optional<ClusterMetadataTransition> metadata{};
+    std::optional<ClusterActivationStatus> activation{};
+    ClusterGroupPage groups{};
+    static ClusterOperation FromFfi(ffi::ClusterOperation value);
+};
+
+/** @brief A mutation receipt. An identical retry returns the original operation ID and sets existing. */
+struct ClusterMutation {
+    std::uint64_t operation_id{};
+    std::uint64_t revision{};
+    std::uint8_t node_id{};
+    bool existing{};
+    static ClusterMutation FromFfi(ffi::ClusterMutation value);
+};
+
+/** @brief Select the active operation or look up a specific operation ID or request ID. */
+class ClusterOperationSelector {
+  public:
+    static ClusterOperationSelector Active() { return ClusterOperationSelector(Kind::Active, 0, {}); }
+    static ClusterOperationSelector Operation(std::uint64_t id) {
+        return ClusterOperationSelector(Kind::Operation, id, {});
+    }
+    static ClusterOperationSelector Request(std::string id) {
+        return ClusterOperationSelector(Kind::Request, 0, std::move(id));
+    }
+    [[nodiscard]] ffi::ClusterOperationSelector ToFfi() const;
+
+  private:
+    using Kind = ffi::ClusterSelectorKind;
+    ClusterOperationSelector(Kind kind, std::uint64_t operation_id, std::string request_id)
+        : kind_(kind), operation_id_(operation_id), request_id_(std::move(request_id)) {}
+    Kind kind_;
+    std::uint64_t operation_id_;
+    std::string request_id_;
+};
+
+/** @brief Admit a learner with a cluster-bound grant verifier. An absent requested_slot selects a free slot. */
+struct AdmitClusterNode {
+    std::string request_id{};
+    std::uint64_t expected_revision{};
+    std::optional<std::uint8_t> requested_slot{};
+    ClusterNodeEndpoint endpoint{};
+    std::optional<std::string> rack{};
+    std::string grant_verifier{};
+    std::uint64_t expires_at{};  ///< Grant expiry as Unix time in microseconds.
+    [[nodiscard]] ffi::AdmitClusterNode ToFfi() const;
+};
+
+/** @brief Cancel a pending operation or close a maintenance window by operation ID. */
+struct CancelClusterOperation {
+    std::string request_id{};
+    std::uint64_t expected_revision{};
+    std::uint64_t operation_id{};
+    CancelClusterOperation(std::string request_id, std::uint64_t expected_revision, std::uint64_t operation_id)
+        : request_id(std::move(request_id)), expected_revision(expected_revision), operation_id(operation_id) {}
+    [[nodiscard]] ffi::CancelClusterOperation ToFfi() const;
+};
+
+/** @brief Move a partition to target_nodes and designate its first primary. */
+struct MoveClusterPartition {
+    std::string request_id{};
+    std::uint64_t expected_revision{};
+    std::uint32_t stream_id{};
+    std::uint32_t topic_id{};
+    std::uint32_t partition_id{};
+    std::vector<std::uint8_t> target_nodes{};
+    std::uint8_t primary_node{};
+
+    MoveClusterPartition(std::string request_id,
+                         std::uint64_t expected_revision,
+                         std::uint32_t stream_id,
+                         std::uint32_t topic_id,
+                         std::uint32_t partition_id,
+                         std::vector<std::uint8_t> target_nodes,
+                         std::uint8_t primary_node)
+        : request_id(std::move(request_id)),
+          expected_revision(expected_revision),
+          stream_id(stream_id),
+          topic_id(topic_id),
+          partition_id(partition_id),
+          target_nodes(std::move(target_nodes)),
+          primary_node(primary_node) {}
+    [[nodiscard]] ffi::MoveClusterPartition ToFfi() const;
+};
+
+/** @brief Move a node's copies away before releasing its disk. */
+struct EvacuateClusterNode {
+    std::string request_id{};
+    std::uint64_t expected_revision{};
+    std::uint8_t node_id{};
+
+    EvacuateClusterNode(std::string request_id, std::uint64_t expected_revision, std::uint8_t node_id)
+        : request_id(std::move(request_id)), expected_revision(expected_revision), node_id(node_id) {}
+    [[nodiscard]] ffi::EvacuateClusterNode ToFfi() const;
+};
+
+/** @brief Spread copies over the specified nodes in ascending node ID order. */
+struct RedistributeClusterNodes {
+    std::string request_id{};
+    std::uint64_t expected_revision{};
+    std::vector<std::uint8_t> node_ids{};
+
+    RedistributeClusterNodes(std::string request_id,
+                             std::uint64_t expected_revision,
+                             std::vector<std::uint8_t> node_ids)
+        : request_id(std::move(request_id)), expected_revision(expected_revision), node_ids(std::move(node_ids)) {}
+    [[nodiscard]] ffi::RedistributeClusterNodes ToFfi() const;
+};
+
+/** @brief Move the departing node's copies to the designated empty spare. */
+struct ReplaceClusterNode {
+    std::string request_id{};
+    std::uint64_t expected_revision{};
+    std::uint8_t node_id{};
+    std::uint8_t spare_node_id{};
+
+    ReplaceClusterNode(std::string request_id,
+                       std::uint64_t expected_revision,
+                       std::uint8_t node_id,
+                       std::uint8_t spare_node_id)
+        : request_id(std::move(request_id)),
+          expected_revision(expected_revision),
+          node_id(node_id),
+          spare_node_id(spare_node_id) {}
+    [[nodiscard]] ffi::ReplaceClusterNode ToFfi() const;
+};
+
+/** @brief Open a maintenance window. Check the operation's stop assessment before stopping the node. */
+struct MaintainClusterNode {
+    std::string request_id{};
+    std::uint64_t expected_revision{};
+    std::uint8_t node_id{};
+
+    MaintainClusterNode(std::string request_id, std::uint64_t expected_revision, std::uint8_t node_id)
+        : request_id(std::move(request_id)), expected_revision(expected_revision), node_id(node_id) {}
+    [[nodiscard]] ffi::MaintainClusterNode ToFfi() const;
+};
+
+/** @brief Promote bound learners to metadata voters and name the first primary. */
+struct PromoteMetadataVoters {
+    std::string request_id{};
+    std::uint64_t expected_revision{};
+    std::vector<std::uint8_t> nodes{};
+    std::uint8_t primary_node{};
+
+    PromoteMetadataVoters(std::string request_id,
+                          std::uint64_t expected_revision,
+                          std::vector<std::uint8_t> nodes,
+                          std::uint8_t primary_node)
+        : request_id(std::move(request_id)),
+          expected_revision(expected_revision),
+          nodes(std::move(nodes)),
+          primary_node(primary_node) {}
+    [[nodiscard]] ffi::PromoteMetadataVoters ToFfi() const;
+};
+
+/** @brief Remove a metadata voter and designate a remaining voter as primary. */
+struct RemoveMetadataVoter {
+    std::string request_id{};
+    std::uint64_t expected_revision{};
+    std::uint8_t node{};
+    std::uint8_t primary_node{};
+
+    RemoveMetadataVoter(std::string request_id,
+                        std::uint64_t expected_revision,
+                        std::uint8_t node,
+                        std::uint8_t primary_node)
+        : request_id(std::move(request_id)),
+          expected_revision(expected_revision),
+          node(node),
+          primary_node(primary_node) {}
+    [[nodiscard]] ffi::RemoveMetadataVoter ToFfi() const;
+};
+
+/** @brief Activate the target release level from the expected source level. */
+struct ActivateRelease {
+    std::string request_id{};
+    std::uint64_t expected_revision{};
+    std::uint32_t source_level{};
+    std::uint32_t target_level{};
+    ActivateRelease(std::string request_id,
+                    std::uint64_t expected_revision,
+                    std::uint32_t source_level,
+                    std::uint32_t target_level)
+        : request_id(std::move(request_id)),
+          expected_revision(expected_revision),
+          source_level(source_level),
+          target_level(target_level) {}
+    [[nodiscard]] ffi::ActivateRelease ToFfi() const;
+};
+
+/** @brief The cluster name, optional geo origin and unique identifier. */
+struct ClusterIdentity {
+    std::string name;
+    std::optional<std::string> geo_origin;
+    std::optional<absl::uint128> cluster_uid;
+    static ClusterIdentity FromFfi(ffi::ClusterIdentity value);
+};
+
+/** @brief An advertised replica and its transport ports, role and status. */
+struct ClusterNode {
+    std::uint8_t replica_id{};
+    std::string name;
+    std::string ip;
+    std::uint16_t tcp{}, quic{}, http{}, websocket{};
+    std::string role;
+    std::string status;
+};
+
+/** @brief The answering server's view of the cluster roster. */
+struct ClusterMetadata {
+    std::string name;
+    std::vector<ClusterNode> nodes;
+    static ClusterMetadata FromFfi(ffi::ClusterMetadata value);
+};
+
+/** @brief Generates a nonzero request ID of 32 hexadecimal digits.
+ * @throws IggyException if the random source fails.
+ */
+std::string GenerateClusterRequestId();
+
+/** @brief A move-only join secret. Stream output redacts its value. */
+class JoinGrantSecret {
+  public:
+    JoinGrantSecret(const JoinGrantSecret &)                = delete;
+    JoinGrantSecret &operator=(const JoinGrantSecret &)     = delete;
+    JoinGrantSecret(JoinGrantSecret &&) noexcept            = default;
+    JoinGrantSecret &operator=(JoinGrantSecret &&) noexcept = default;
+
+    /** @brief Returns 64 lowercase hex digits for the joining node.
+     * @throws IggyException if the secret was moved from.
+     */
+    [[nodiscard]] std::string ExposeHex() const;
+    friend std::ostream &operator<<(std::ostream &out, const JoinGrantSecret &) {
+        return out << "JoinGrantSecret(<redacted>)";
+    }
+
+  private:
+    friend JoinGrantSecret GenerateJoinGrantSecret();
+    friend std::string DeriveJoinGrantVerifier(std::string_view, const JoinGrantSecret &);
+    explicit JoinGrantSecret(rust::Box<ffi::JoinGrantSecret> inner) : inner_(std::move(inner)) {}
+    [[nodiscard]] const ffi::JoinGrantSecret &Handle() const;
+    rust::Box<ffi::JoinGrantSecret> inner_;
+};
+
+/** @brief Generates a one-time join secret.
+ * @throws IggyException if the random source fails.
+ */
+JoinGrantSecret GenerateJoinGrantSecret();
+/** @brief Derives a verifier for the 32-digit hexadecimal cluster ID.
+ * @throws IggyException if the ID is malformed or the secret was moved from.
+ */
+std::string DeriveJoinGrantVerifier(std::string_view cluster_id, const JoinGrantSecret &secret);
+/** @brief Derives a verifier from the hexadecimal cluster ID and 64-digit hexadecimal secret.
+ * @throws IggyException if either argument is malformed.
+ */
+std::string DeriveJoinGrantVerifier(std::string_view cluster_id, std::string_view secret);
 
 class Consumer;
 class ConsumerOffsetInfo;
@@ -144,8 +630,8 @@ inline std::chrono::microseconds GeoTopicDuration(std::chrono::microseconds dura
  *
  * Code() and Kind() are available only when a call forwards a typed Rust SDK
  * error, as IggyBlockingClient documents. C++ or bridge-local argument errors
- * leave Code() empty and Kind() empty, except the metadata change calls and
- * the page calls, which report invalid input with the kind each one documents.
+ * leave Code() empty and Kind() empty, except for metadata changes, page
+ * queries and cluster requests, which report the SDK error code and kind.
  * OperationId() is present only for operation_uncertain, lane_blocked,
  * operation_not_retained, partition_lane_blocked and fetch_progress_uncertain
  * errors and preserves the full unsigned 64-bit ID. BlockedPartitionId() is
@@ -1449,7 +1935,7 @@ constexpr std::string_view to_string(const TopicType topic_type) {
 enum class GeoMode : std::uint8_t {
     Geo,        ///< A batch goes to the object store before it commits.
     GeoTiered,  ///< A batch is replicated first, and sealed segments are uploaded later.
-    GeoLink,    ///< Like GeoTiered, and the other datacenters pull it over a link between the clusters.
+    GeoLink,    ///< A batch is replicated first, and the other datacenters pull it over a link.
 };
 
 constexpr std::string_view to_string(const GeoMode geo_mode) {
@@ -3903,12 +4389,12 @@ class TopicCreateOptions final {
      * @brief Sets how a geo topic writes its messages.
      * @param geo_mode GeoMode::Geo uploads a batch to the object store before
      *        it commits. GeoMode::GeoTiered replicates it first and uploads
-     *        sealed segments later. GeoMode::GeoLink does the same, and the
-     *        other datacenters pull the messages over a link between the
+     *        sealed segments later. GeoMode::GeoLink replicates it first, and
+     *        the other datacenters pull the messages over a link between the
      *        clusters.
      * @return Reference to this options object.
-     * @note GeoMode::GeoLink needs a `[geo] origin` on the cluster, and fixes
-     *       tiered storage to on. Every mode fixes both durability policies
+     * @note GeoMode::GeoLink needs a `[geo] origin` on the cluster, and alone
+     *       takes tiered storage. Every mode fixes both durability policies
      *       to Durability::Persisted. A topic update switches a geo topic
      *       between GeoMode::Geo and GeoMode::GeoTiered. The server refuses
      *       any mode on a normal topic.
@@ -7266,6 +7752,7 @@ class Checkpoint final {
     friend class PartitionReader;
     friend class ReceivedMessage;
     friend class IggyConsumer;
+    friend class IggyGeoConsumer;
     friend class IggyBlockingClient;
 
     rust::Box<ffi::Checkpoint> inner_;
@@ -7301,6 +7788,7 @@ class Continuation final {
     friend class PolledMessages;
     friend class PartitionReader;
     friend class IggyConsumer;
+    friend class IggyGeoConsumer;
     friend class ReadException;
     friend class IggyBlockingClient;
 
@@ -7353,7 +7841,7 @@ class PolledMessages final {
  * @brief A failed read of a PartitionReader. The reader stays usable after it
  *        and retries by itself.
  */
-class ReadException final : public IggyException {
+class ReadException : public IggyException {
   public:
     /** @return The partition of the error, or `std::nullopt` for an error of the whole reader. */
     [[nodiscard]] std::optional<std::uint32_t> PartitionId() const noexcept { return partition_id_; }
@@ -7385,9 +7873,10 @@ class ReadException final : public IggyException {
      */
     [[nodiscard]] std::optional<std::pair<std::uint64_t, std::uint64_t>> Lost() const noexcept { return lost_; }
 
-  private:
+  protected:
     ReadException(const std::string &message, ffi::ReadErrorInfo &error);
 
+  private:
     friend class PartitionReader;
     friend class IggyConsumer;
     // The unit tests have no server to fail a read, so they build one through this class.
@@ -7587,6 +8076,7 @@ class ReceivedMessage final {
     // Copies the checkpoint, since a Box cannot leave a rust::Vec.
     explicit ReceivedMessage(ffi::ReceivedMessage &received);
 
+    friend class GeoReceivedMessage;
     friend class IggyConsumer;
 
     std::uint32_t partition_id_;
@@ -7736,6 +8226,209 @@ class IggyConsumer final {
     friend class IggyBlockingClient;
 
     rust::Box<ffi::Consumer> consumer_;
+};
+
+/**
+ * @brief The topics of a geo topic that an IggyGeoConsumer reads.
+ */
+enum class GeoSources : std::uint8_t {
+    /** The topic in this cluster and each of its shadow topics. */
+    Both,
+    /** Only the topic in this cluster: the messages written in this datacenter. */
+    LocalOnly,
+    /** Only the shadow topics: the messages written in the other datacenters. */
+    ShadowsOnly,
+};
+
+/**
+ * @brief Where a message of an IggyGeoConsumer was written: the topic in this
+ *        cluster, or the shadow topic that serves the log of another datacenter.
+ */
+class GeoOrigin final {
+  public:
+    GeoOrigin(const GeoOrigin &other) : inner_(other.inner_->copy()) {}
+    GeoOrigin(GeoOrigin &&) noexcept = default;
+    GeoOrigin &operator=(const GeoOrigin &other) {
+        if (this != &other) {
+            inner_ = other.inner_->copy();
+        }
+        return *this;
+    }
+    GeoOrigin &operator=(GeoOrigin &&) noexcept = default;
+    ~GeoOrigin()                                = default;
+
+    /**
+     * @return The origin of the datacenter that wrote the message, or
+     *         `std::nullopt` for the topic in this cluster, because a client
+     *         cannot read the origin of the cluster it is connected to.
+     */
+    [[nodiscard]] std::optional<std::string> Name() const {
+        return IsLocal() ? std::nullopt : std::make_optional(std::string(inner_->name()));
+    }
+
+    [[nodiscard]] bool IsLocal() const { return inner_->is_local(); }
+
+    [[nodiscard]] bool IsShadow() const { return !IsLocal(); }
+
+    friend bool operator==(const GeoOrigin &left, const GeoOrigin &right) { return left.inner_->equals(*right.inner_); }
+    friend bool operator!=(const GeoOrigin &left, const GeoOrigin &right) { return !(left == right); }
+
+  private:
+    explicit GeoOrigin(rust::Box<ffi::GeoOrigin> inner) : inner_(std::move(inner)) {}
+
+    friend class GeoReadException;
+    friend class GeoReceivedMessage;
+    friend class IggyGeoConsumer;
+
+    rust::Box<ffi::GeoOrigin> inner_;
+};
+
+/**
+ * @brief A failed read of one topic of an IggyGeoConsumer, or of its search for
+ *        shadow topics. The consumer stays usable after it, and the other
+ *        topics read on.
+ */
+class GeoReadException final : public ReadException {
+  public:
+    /**
+     * @return The origin of the topic of the error, to pass to
+     *         IggyGeoConsumer::Seek(), or `nullptr` for an error of the consumer
+     *         itself, such as a listing of the streams that failed.
+     */
+    [[nodiscard]] const GeoOrigin *Origin() const noexcept { return origin_.get(); }
+
+    /** @return The stream of that topic, which can be a shadow stream. `nullptr` when Origin() is. */
+    [[nodiscard]] const std::string *Stream() const noexcept { return stream_.get(); }
+
+  private:
+    GeoReadException(const std::string &message, ffi::GeoReadErrorInfo &error);
+
+    friend class IggyGeoConsumer;
+    friend class ReadExceptionTestPeer;
+
+    // Shared, so that copying the exception cannot throw.
+    std::shared_ptr<const GeoOrigin> origin_;
+    std::shared_ptr<const std::string> stream_;
+};
+
+/**
+ * @brief One message that an IggyGeoConsumer handed over. Its offset, its
+ *        partition and the order hold within one origin.
+ */
+class GeoReceivedMessage final {
+  public:
+    [[nodiscard]] std::uint32_t PartitionId() const noexcept { return received_.PartitionId(); }
+
+    /** @return The offset of the newest message of the partition when it was polled. */
+    [[nodiscard]] std::uint64_t CurrentOffset() const noexcept { return received_.CurrentOffset(); }
+
+    [[nodiscard]] const IggyMessagePolled &Message() const noexcept { return received_.Message(); }
+
+    /** @return The position after the message, to commit or mark it. */
+    [[nodiscard]] const ::iggy::Checkpoint &Checkpoint() const noexcept { return received_.Checkpoint(); }
+
+    [[nodiscard]] const GeoOrigin &Origin() const noexcept { return origin_; }
+
+  private:
+    explicit GeoReceivedMessage(ffi::GeoReceivedMessage &received);
+
+    friend class IggyGeoConsumer;
+
+    ReceivedMessage received_;
+    GeoOrigin origin_;
+};
+
+/**
+ * @brief The settings of an IggyGeoConsumer that an IggyConsumer does not have.
+ */
+class GeoConsumerOptions final {
+  public:
+    GeoConsumerOptions() = default;
+
+    /** @param sources The topics to read. Default GeoSources::Both. */
+    GeoConsumerOptions &SetSources(GeoSources sources) noexcept {
+        sources_ = sources;
+        return *this;
+    }
+
+    /**
+     * @param interval How often the consumer looks for shadow topics that appeared or went away. Default five seconds.
+     * @throws IggyException when @p interval is not positive.
+     */
+    GeoConsumerOptions &SetDiscoveryInterval(std::chrono::microseconds interval) {
+        if (interval <= std::chrono::microseconds::zero()) {
+            throw IggyException("Discovery interval must be positive");
+        }
+        discovery_interval_ = interval;
+        return *this;
+    }
+
+  private:
+    [[nodiscard]] ffi::GeoConsumerOptions ToFfi() const;
+
+    friend class IggyBlockingClient;
+
+    GeoSources sources_ = GeoSources::Both;
+    std::optional<std::chrono::microseconds> discovery_interval_;
+};
+
+/**
+ * @brief Reads a geo topic and its shadow topics as one consumer, through one
+ *        consumer group name.
+ *
+ * IggyBlockingClient::GeoGroupConsumer() builds one. Each topic is a separate
+ * log with its own group of that name, its own offsets and its own partition
+ * assignment. Order holds within one origin and partition only. The consumer
+ * starts reading a shadow topic that appears and stops reading one that is gone
+ * during its calls of Next().
+ *
+ * Its calls are safe from several threads and run one at a time. Destroying it
+ * stops its work without waiting and stores nothing: call Close().
+ */
+class IggyGeoConsumer final {
+  public:
+    IggyGeoConsumer(IggyGeoConsumer &&) noexcept            = default;
+    IggyGeoConsumer &operator=(IggyGeoConsumer &&) noexcept = default;
+    IggyGeoConsumer(const IggyGeoConsumer &)                = delete;
+    IggyGeoConsumer &operator=(const IggyGeoConsumer &)     = delete;
+
+    /**
+     * @brief Waits up to `timeout` for the next message of any topic, as IggyConsumer::Next() does.
+     * @return The message, or `std::nullopt` when the time ran out.
+     * @throws GeoReadException for a failed read of one topic or a failed search for shadow topics, and after Close().
+     */
+    std::optional<GeoReceivedMessage> Next(std::chrono::microseconds timeout);
+
+    /**
+     * @brief Stores the offset of a checkpoint in the topic that handed it over, as IggyConsumer::Commit() does.
+     * @throws IggyException also for a checkpoint of a shadow topic that is gone.
+     */
+    void Commit(const Checkpoint &checkpoint);
+
+    /** @brief Counts a checkpoint under CommitPolicy::Auto, as IggyConsumer::Mark() does. */
+    void Mark(const Checkpoint &checkpoint);
+
+    /**
+     * @brief Sets the next read position of a partition in the topic of @p origin, as IggyConsumer::Seek() does.
+     *
+     * Take the origin from the GeoReadException that stopped the partition.
+     * @throws IggyException also when the consumer reads no topic of @p origin.
+     */
+    void Seek(const GeoOrigin &origin, std::uint32_t partition_id, const PollingStrategy &start);
+    void Seek(const GeoOrigin &origin, std::uint32_t partition_id, const Continuation &continuation);
+
+    /**
+     * @brief Closes the consumer of each topic, as IggyConsumer::Close() does. A second call does nothing.
+     * @throws IggyException with the first error. Every topic closes whatever the others return.
+     */
+    void Close();
+
+  private:
+    explicit IggyGeoConsumer(rust::Box<ffi::GeoConsumer> consumer) : consumer_(std::move(consumer)) {}
+
+    friend class IggyBlockingClient;
+
+    rust::Box<ffi::GeoConsumer> consumer_;
 };
 
 /**
@@ -7978,6 +8671,69 @@ class IggyBlockingClient final {
      * @throws IggyException if the client handle is unavailable.
      */
     ConnectionInfo GetConnectionInfo();
+
+    /**
+     * @brief Returns the stable identity of the cluster.
+     * @throws IggyException if the read fails.
+     */
+    ClusterIdentity GetClusterIdentity();
+
+    /**
+     * @brief Returns the advertised replica roster.
+     * @throws IggyException if the read fails.
+     */
+    ClusterMetadata GetClusterMetadata();
+
+    /**
+     * @brief Returns one page of members. Use the revision for subsequent mutations.
+     * @throws IggyException if the read fails.
+     */
+    ClusterMembers GetClusterMembersPage(const PageQuery &query = {});
+
+    /**
+     * @brief Returns the selected operation with one page of group progress.
+     * @throws IggyException if the read fails.
+     */
+    ClusterOperation GetClusterOperation(const ClusterOperationSelector &selector, const PageQuery &query = {});
+
+    /**
+     * @name Cluster mutations
+     *
+     * Use the revision from GetClusterMembersPage(). When retrying a request after losing its reply,
+     * reuse the original request ID, revision and arguments to recover its receipt.
+     * @throws IggyException if input is invalid, the revision changed or the operation fails.
+     * @{
+     */
+    /** @brief Admit a learner with a cluster-bound grant verifier. */
+    ClusterMutation AdmitClusterNode(const AdmitClusterNode &request);
+
+    /** @brief Cancel a pending operation or close a maintenance window by operation ID. */
+    ClusterMutation CancelClusterOperation(const CancelClusterOperation &request);
+
+    /** @brief Move a partition to target_nodes and designate its first primary. */
+    ClusterMutation MoveClusterPartition(const MoveClusterPartition &request);
+
+    /** @brief Move a node's copies away before releasing its disk. */
+    ClusterMutation EvacuateClusterNode(const EvacuateClusterNode &request);
+
+    /** @brief Spread copies over the specified nodes in ascending node ID order. */
+    ClusterMutation RedistributeClusterNodes(const RedistributeClusterNodes &request);
+
+    /** @brief Move the departing node's copies to the designated empty spare. */
+    ClusterMutation ReplaceClusterNode(const ReplaceClusterNode &request);
+
+    /** @brief Open a maintenance window. */
+    ClusterMutation MaintainClusterNode(const MaintainClusterNode &request);
+
+    /** @brief Promote bound learners to metadata voters and name the first primary. */
+    ClusterMutation PromoteMetadataVoters(const PromoteMetadataVoters &request);
+
+    /** @brief Remove a metadata voter and designate a remaining voter as primary. */
+    ClusterMutation RemoveMetadataVoter(const RemoveMetadataVoter &request);
+
+    /** @brief Activate the target release level from the expected source level. */
+    ClusterMutation ActivateRelease(const ActivateRelease &request);
+    /** @} */
 
     /**
      * @brief Authenticates with a username and password.
@@ -8806,6 +9562,27 @@ class IggyBlockingClient final {
                                const Identifier &stream,
                                const Identifier &topic,
                                const ConsumerOptions &options = ConsumerOptions());
+
+    /**
+     * @brief Builds and initializes a member of the consumer group `name` that
+     *        reads a geo topic together with its shadow topics, the topics in
+     *        this cluster that serve the logs of the other datacenters.
+     *
+     * @p stream and @p topic name the topic in this cluster. @p options apply
+     * to the consumer of each topic. The call waits for the group of the topic
+     * in this cluster and not for those of the shadow topics. It always
+     * creates a missing group on a shadow topic.
+     *
+     * @throws IggyException with invalid_configuration (2) when the consumer
+     *         reads the topic in this cluster and that is not a geo topic or
+     *         its stream is a shadow stream, with feature_unavailable (5) over
+     *         HTTP, and for the errors of GroupConsumer().
+     */
+    IggyGeoConsumer GeoGroupConsumer(const std::string &name,
+                                     const Identifier &stream,
+                                     const Identifier &topic,
+                                     const GeoConsumerOptions &geo_options = GeoConsumerOptions(),
+                                     const ConsumerOptions &options        = ConsumerOptions());
 
     /**
      * @brief Retrieves the stored offset for a consumer or consumer group.

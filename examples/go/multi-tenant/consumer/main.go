@@ -45,7 +45,7 @@ const (
 )
 
 func main() {
-	serverAddr, tcpOptions := common.ServerOptions()
+	serverAddr, tcpOptions := common.ServerOptions(common.DefaultServerAddress)
 	tenantsCount := common.TenantsFromEnv()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
@@ -155,6 +155,9 @@ func existingStream(ctx context.Context, cli iggcon.Client, name string) (*iggco
 	stream, err := cli.GetStream(ctx, identifier)
 	if err != nil {
 		return nil, fmt.Errorf("stream %q is not available (%v): run the multi-tenant producer first", name, err)
+	}
+	if stream == nil {
+		return nil, fmt.Errorf("stream %q does not exist: run the multi-tenant producer first", name)
 	}
 	return stream, nil
 }

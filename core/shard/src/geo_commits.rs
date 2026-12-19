@@ -52,6 +52,7 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 use std::time::Duration;
 
 use consensus::{MetadataHandle, PartitionsHandle, build_deny_reply_from_request_header};
@@ -65,6 +66,7 @@ use iggy_object_store::GeoLog;
 use journal::superblock::SuperblockStore;
 use message_bus::{MessageBus, is_auto_commit_client};
 use metadata::impls::metadata::StreamsFrontend;
+use partitions::TopicObjects;
 use server_common::Message;
 use server_common::sharding::IggyNamespace;
 
@@ -128,8 +130,8 @@ impl<R> Default for HeldCommits<R> {
 /// offsets, and the id of its group or of the plain consumer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HeldReader {
-    pub kind: ConsumerKind,
-    pub id: u32,
+    pub(crate) kind: ConsumerKind,
+    pub(crate) id: u32,
 }
 
 struct Held<R> {
@@ -164,18 +166,19 @@ impl<R> HeldCommits<R> {
     }
 
     #[must_use]
-    pub fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.partitions.is_empty()
     }
 
+    #[cfg(test)]
     #[must_use]
-    pub fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.partitions.values().map(Vec::len).sum()
     }
 
     #[must_use]
-    pub fn holds(&self, namespace: &IggyNamespace) -> bool {
-        self.partitions.contains_key(namespace)
+    pub(crate) fn holds(&self, namespace: IggyNamespace) -> bool {
+        self.partitions.contains_key(&namespace)
     }
 
     /// The partitions with a commit that `round` does not cover, which wait
@@ -248,7 +251,7 @@ impl<R> HeldCommits<R> {
                             continue;
                         }
                         commit.covered = None;
-                        again.insert(*namespace);
+                        let _: bool = again.insert(*namespace);
                     }
                     _ => {}
                 }
@@ -405,22 +408,23 @@ impl RoundPacing {
         match pace.publish_interval {
             Some(interval) => {
                 let due_at = now.saturating_add(interval);
-                self.publish_at
+                let _: &mut u64 = self
+                    .publish_at
                     .entry(topic)
                     .and_modify(|at| *at = (*at).min(due_at))
                     .or_insert(due_at);
             }
             None => {
-                self.publish_at.remove(&topic);
+                let _: Option<u64> = self.publish_at.remove(&topic);
             }
         }
         if !matches!(pace.offset_upload_interval, Some(Some(_))) {
-            self.held_started_at.remove(&topic);
+            let _: Option<u64> = self.held_started_at.remove(&topic);
         }
         if pace == TopicPace::default() {
-            self.paces.remove(&topic);
+            let _: Option<TopicPace> = self.paces.remove(&topic);
         } else {
-            self.paces.insert(topic, pace);
+            let _: Option<TopicPace> = self.paces.insert(topic, pace);
         }
     }
 
@@ -538,14 +542,14 @@ impl RoundPacing {
     /// A round that starts at `now` carries the held commits of `topics`.
     fn carry(&mut self, now: u64, topics: &[(usize, usize)]) {
         for topic in topics {
-            self.waiting.remove(topic);
+            let _: bool = self.waiting.remove(topic);
             match self
                 .paces
                 .get(topic)
                 .and_then(|pace| pace.offset_upload_interval)
             {
                 Some(Some(_)) => {
-                    self.held_started_at.insert(*topic, now);
+                    let _: Option<u64> = self.held_started_at.insert(*topic, now);
                 }
                 Some(None) => {}
                 None => self.last_started_at = Some(now),
@@ -558,7 +562,7 @@ impl RoundPacing {
     fn published(&mut self, now: u64, topics: &[(usize, usize)]) {
         for topic in topics {
             if let Some(interval) = self.paces.get(topic).and_then(|pace| pace.publish_interval) {
-                self.publish_at.insert(*topic, now.saturating_add(interval));
+                let _: Option<u64> = self.publish_at.insert(*topic, now.saturating_add(interval));
             }
         }
     }
@@ -582,7 +586,9 @@ impl HeldReply {
             )
             .into_generic(),
         };
-        let _ = self.reply.try_send(Some(message));
+        // The only send on this channel of one slot: an error means that the
+        // requester stopped waiting.
+        let _: Option<()> = self.reply.try_send(Some(message)).ok();
     }
 }
 
@@ -617,7 +623,9 @@ impl GeoCommitHold {
     /// uncertain, and the client replays it.
     pub fn keep(self, committed: Message<ReplyHeader>, reply: SubmitReply) {
         if committed.header().status != 0 {
-            let _ = reply.try_send(Some(committed.into_generic()));
+            // The only send on this channel of one slot: an error means that
+            // the requester stopped waiting.
+            let _: Option<()> = reply.try_send(Some(committed.into_generic())).ok();
             return;
         }
         let refused = reply.clone();
@@ -636,7 +644,10 @@ impl GeoCommitHold {
                 &self.request,
                 IggyError::TransientNotCommitted.as_code(),
             );
-            let _ = refused.try_send(Some(uncertain.into_generic()));
+            // The only send on this channel of one slot, as the refused frame
+            // took the held reply with it: an error means that the requester
+            // stopped waiting.
+            let _: Option<()> = refused.try_send(Some(uncertain.into_generic())).ok();
         }
     }
 }
@@ -684,10 +695,10 @@ where
             Some(interval) if interval.is_zero() => return None,
             Some(_) => {}
             None => {
-                settings.offset_upload_interval?;
+                let _: Duration = settings.offset_upload_interval?;
             }
         }
-        self.topic_objects()?;
+        let _: Rc<dyn TopicObjects> = self.topic_objects()?;
         let store = StoreConsumerOffsetRequest::decode_from(request.body()).ok()?;
         if store.ack != AckLevel::Quorum {
             return None;
@@ -713,7 +724,8 @@ where
             },
             _ => return None,
         };
-        self.plane
+        let _: GeoLog = self
+            .plane
             .metadata()
             .mux_stm
             .streams()
@@ -786,7 +798,7 @@ where
             let mut asked = self.geo_commits.asked.borrow_mut();
             match scope {
                 Some(topics) => topics.iter().for_each(|topic| {
-                    asked.remove(topic);
+                    let _: bool = asked.remove(topic);
                 }),
                 None => asked.clear(),
             }
@@ -798,7 +810,7 @@ where
         let partitions = self.plane.partitions();
         let mut covered = 0;
         for reported in led {
-            if !held.holds(&reported.namespace) {
+            if !held.holds(reported.namespace) {
                 continue;
             }
             let Some(partition) = partitions.get_by_ns(&reported.namespace) else {
@@ -964,6 +976,10 @@ fn micros(duration: Duration) -> u64 {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code discards the results that it does not assert on"
+)]
 mod tests {
     use super::*;
 

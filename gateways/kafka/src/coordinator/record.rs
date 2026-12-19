@@ -59,52 +59,84 @@ pub struct Record {
     /// The offset where the last checkpoint that the writer saw complete begins, or
     /// [`NO_CHECKPOINT`]. A load starts there.
     pub checkpoint: u64,
+    /// What the record says.
     pub body: Body,
 }
 
+/// What one record of a coordinator log partition says. Each variant has a kind byte of its own.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Body {
     /// `node_id` claims the partition with the claim number of the record. The first claim with
     /// the highest number owns it.
-    Claim { node_id: u16 },
+    Claim {
+        /// The node id of the gateway that claims.
+        node_id: u16,
+    },
     /// Every live group and offset of the partition follows, up to [`Body::CheckpointEnd`]. Names
     /// its writer, since a load that starts here reads no claim before it.
-    CheckpointBegin { node_id: u16 },
+    CheckpointBegin {
+        /// The node id of the gateway that writes the checkpoint.
+        node_id: u16,
+    },
     /// The checkpoint that began at offset `begin` is complete.
-    CheckpointEnd { begin: u64 },
+    CheckpointEnd {
+        /// The offset of the checkpoint's [`Body::CheckpointBegin`].
+        begin: u64,
+    },
     /// The state of a group after a rebalance, or `None` once it has no members.
     Group {
+        /// The Kafka group id.
         group_id: String,
+        /// The group after the rebalance.
         snapshot: Option<GroupSnapshot>,
     },
     /// The offset a group committed for one partition, or `None` once it is deleted.
     Offset {
+        /// The Kafka group id.
         group_id: String,
+        /// The Kafka topic of the partition.
         topic: String,
+        /// The Kafka partition index.
         partition: i32,
+        /// The committed offset.
         committed: Option<CommittedOffset>,
     },
     /// Every offset of the group is deleted.
-    GroupOffsetsDeleted { group_id: String },
+    GroupOffsetsDeleted {
+        /// The Kafka group id.
+        group_id: String,
+    },
     /// Iggy deleted the topic incarnation `incarnation`, so every offset committed to it, in every
     /// group, is gone. An offset of a later topic of that name stays, as Kafka keeps one by topic
     /// id.
-    TopicOffsetsDeleted { topic: String, incarnation: u64 },
+    TopicOffsetsDeleted {
+        /// The Kafka topic name.
+        topic: String,
+        /// The op of Iggy's metadata log that created the deleted topic, as
+        /// [`CommittedOffset::topic_incarnation`] names it.
+        incarnation: u64,
+    },
     /// The group had no members and no commit for the retention period, so the log drops its
     /// offsets. The owner deletes them in Iggy before it appends this.
-    GroupOffsetsExpired { group_id: String },
+    GroupOffsetsExpired {
+        /// The Kafka group id.
+        group_id: String,
+    },
     /// A checkpoint's mark that the log holds every offset of the group, as after
     /// [`Body::GroupOffsetsDeleted`]. The group's offsets follow it. It removes none, so a load
     /// that replays a checkpoint cut short keeps the offsets the checkpoint did not reach.
-    GroupOffsetsComplete { group_id: String },
+    GroupOffsetsComplete {
+        /// The Kafka group id.
+        group_id: String,
+    },
 }
 
 /// One committed offset, with what Kafka keeps beside it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommittedOffset {
-    pub offset: i64,
-    pub leader_epoch: i32,
-    pub metadata: Option<String>,
+    pub(crate) offset: i64,
+    pub(crate) leader_epoch: i32,
+    pub(crate) metadata: Option<String>,
     /// When the offset was committed, or when its group lost its last member after that
     /// (`GroupOffsets::emptied_at`). Expiry counts the retention from the newest of a group.
     pub commit_timestamp_ms: i64,
@@ -118,21 +150,31 @@ pub struct CommittedOffset {
 /// reads to route `FindCoordinator` and to name partition leaders.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Announcement {
-    pub partition: u32,
-    pub claim: u64,
-    pub node_id: u16,
+    pub(crate) partition: u32,
+    pub(crate) claim: u64,
+    pub(crate) node_id: u16,
 }
 
+/// Why a coordinator log record does not encode or decode. A `&'static str` names the field.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum RecordError {
+    /// The bytes end before the field.
     #[error("the record ends before its {0}")]
     Truncated(&'static str),
+    /// The string field is not UTF-8.
     #[error("the record's {0} is not UTF-8")]
     NotUtf8(&'static str),
+    /// The field is longer than its length prefix can count.
     #[error("the record's {0} does not fit its length prefix")]
     TooLong(&'static str),
+    /// A record of a newer format, or of a kind that this gateway does not know.
     #[error("the record has format {version} and kind {kind}, which only a newer gateway reads")]
-    Unreadable { version: u8, kind: u8 },
+    Unreadable {
+        /// The format version byte of the record.
+        version: u8,
+        /// The kind byte of the record.
+        kind: u8,
+    },
 }
 
 impl Record {
@@ -306,7 +348,7 @@ impl Body {
 
 impl Announcement {
     #[must_use]
-    pub fn encode(&self) -> Bytes {
+    pub(crate) fn encode(&self) -> Bytes {
         let mut buf = BytesMut::with_capacity(1 + 1 + 4 + 8 + 2);
         buf.put_u8(FORMAT_VERSION);
         buf.put_u8(KIND_ANNOUNCEMENT);
@@ -324,7 +366,7 @@ impl Announcement {
     ///
     /// [`RecordError::Truncated`] when an announcement is cut short.
     pub fn decode(mut bytes: &[u8]) -> Result<Option<Self>, RecordError> {
-        get_u8(&mut bytes, "version")?;
+        let _: u8 = get_u8(&mut bytes, "version")?;
         if get_u8(&mut bytes, "kind")? != KIND_ANNOUNCEMENT {
             return Ok(None);
         }

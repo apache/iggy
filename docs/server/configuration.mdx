@@ -67,13 +67,15 @@ Prefer setting them through their environment variables (`IGGY_HTTP_JWT_ENCODING
 
 ## Command-line flags
 
-`iggy-server` accepts these five startup options, plus `--help` (`-h`) and `--version` (`-V`):
+`iggy-server` accepts the following startup options, plus `--help` (`-h`) and `--version` (`-V`).
 
 | Flag | Description |
 |------|-------------|
-| `--fresh`, `-f` | Delete the configured data directory (`local_data` by default, see `IGGY_PATH`) before boot and start on empty state. In cluster mode this wipes **this replica only**. It rejoins and refills by state transfer from the others. Wiping a quorum at the same time can destroy committed data. Do not put `--fresh` in a service unit: it would re-transfer the whole dataset on every restart. |
+| `--fresh`, `-f` | Empty `IGGY_PATH` (default `local_data`) before boot, keeping the directory or mount point. This wipes **this replica only** and creates a new disk identity. A static voter can receive transferred data while metadata still names its original disk. Recover the [verified disk or a consistent backup](/docs/server/storage-engine#storage-identity-and-revision). Wiping a quorum can destroy committed data. Never put `--fresh` in a service unit. |
 | `--with-default-root-credentials` | Set `IGGY_ROOT_USERNAME` and `IGGY_ROOT_PASSWORD` to `iggy` unless they are already present in the environment. These values initialize the root user only at first creation. Development only. |
 | `--replica-id <N>` | Identify this node within `cluster.nodes`. Required when `cluster.enabled = true`. The value must match exactly one `replica_id` in the roster, unless `cluster.join.enabled = true`: then a value no roster entry lists names the slot this node's admission reserved. See [Joining a running cluster](/docs/clustering/configuration#joining-a-running-cluster). |
+| `--storage-preflight` | Inspect the metadata snapshot, committed WAL tail, disk binding, filesystem store claim and assigned partition copies without writing to disk. The check also refuses disks retired by completed placements or released admissions. Check encryption keys and non-filesystem object stores separately. See [storage preflight](/docs/server/upgrading#storage-preflight). |
+| `--build-identity` | Print the format version, server version, replica wire revision, client protocol range, storage marker, metadata snapshot and partition checkpoint formats, compatible releases, migration capabilities, highest activation level and persisted magics of this binary as one JSON line, then exit without reading configuration or storage. The supervisor checks the release catalog. Within one release, a roll also requires matching executable digests. |
 | `--lost-voter <N>` | Retire voter `N`, whose disk will not return, so this restarted voter rejoins without it. Repeat it for each lost voter. Every other live voter must agree and refuses that node until it restarts with an empty data directory. An operation that only the lost voters and lost writes of this node held is gone. Do not put `--lost-voter` in a service unit. See [Retire a lost voter](/docs/clustering/deploy#retire-a-lost-voter). |
 | `--list-config-env-vars` | Print the supported configuration environment-variable names and templates, then exit without starting the server. See [Environment variables](#environment-variables). |
 
@@ -117,7 +119,7 @@ The tables below list every section with its shipped defaults. In cluster mode, 
 | `enabled` | `true` | Serve the HTTP REST API. |
 | `address` | `"127.0.0.1:3000"` | Bind address and port. |
 | `max_request_size` | `"2 MB"` | Maximum request body size, at most `"256 MiB"`. Keep it at or below `message_bus.max_message_size` for multi-replica topics so an admitted batch fits replica frames. |
-| `web_ui` | `false` | Serve the embedded Web UI at `/ui`. Requires the `iggy-web` feature and static assets built with `npm --prefix web ci` and `npm --prefix web run build:static` before compiling the server. Without the feature, `true` logs a warning. Missing assets return 404. |
+| `web_ui` | `false` | Serve the embedded Web UI at `/ui`. Requires the `iggy-web` feature and static assets built before compiling the server: with `npm --prefix web ci` and `npm --prefix web run build:static` for 0.10.0, or with `./scripts/build-web-ui.sh` on master (edge builds). Without the feature, `true` logs a warning. Missing assets return 404. |
 
 HTTP sessions hold live server-side session state (they count against `metadata.clients_table_max`). Consumer group management (create, get, delete) is available over HTTP. Group membership (join, leave) is not and needs a stateful transport.
 
@@ -280,6 +282,19 @@ The `self_signed` flag doesn't mean the same thing everywhere:
 
 Ephemeral certificates **change on every start** and are meant for loopback development, not production.
 
+### `[ipc]`
+
+Shared memory link for local clients. It serves clients on the same host, under the same OS user, that link the same iceoryx2 release. A client that cannot use the link stays on TCP.
+
+| Key | Default | Description |
+|-----|---------|-------------|
+| `enabled` | `true` | Open the shared memory link at boot. The link stays off, and the server logs a warning, on a system that is not Linux and with `tcp.enabled = false` (a client joins the link through its TCP connection). If iceoryx2 fails at boot, the server does not start. See [Requirements](/docs/server/shared-memory-link#requirements). |
+| `chunk_size` | `"64 KiB"` | Size of one shared memory chunk. Greater than zero and below `"4 GiB"`. |
+
+`chunk_size` is validated also while `enabled = false`.
+
+See [Shared memory link](/docs/server/shared-memory-link) for the requirements, the memory use and the files of the link.
+
 ### Root data path and runtime
 
 | Key | Default | Description |
@@ -336,8 +351,8 @@ The pool has 28 buckets with buffer sizes from 4 KiB to 512 MiB.
 ### `[data_maintenance.messages]`
 
 | Key | Default | Description |
-|-----|---------|-------------|
-| `cleaner_enabled` | `true` | Run the segment cleaner. It deletes the oldest **sealed** segments of topics with a finite `message_expiry` or `max_topic_size`, per partition, best-effort. The active segment is never touched, and stored consumer/group offsets can hold back deletion. |
+| --- | ------- | ----------- |
+| `cleaner_enabled` | `true` | Run the segment cleaner. It deletes the oldest **sealed** segments of topics with a finite `message_expiry` or `max_topic_size`, per partition. For local storage, it can trigger sealing of a nonempty active segment once its newest message expires. Stored consumer and consumer-group offsets can hold back deletion. |
 | `interval` | `"1 m"` | Cleaner run interval. |
 
 ### `[heartbeat]`
@@ -367,7 +382,7 @@ Server OTLP export is unavailable in this revision: `grpc` prevents startup, and
 ### `[sharding]`
 
 | Key | Default | Description |
-|-----|---------|-------------|
+| --- | ------- | ----------- |
 | `cpu_allocation` | `"numa:auto"` | Number of shards and their CPU affinity. See syntaxes below. |
 | `pin_cores` | `true` | Pin shard threads to dedicated cores, drawn from the process's allowed CPU set (cooperates with systemd `AllowedCPUs=` and container cpusets). Set `false` on hosts where the server shares cores with other workloads. |
 | `inbox_capacity` | `65536` | Per-shard inbox capacity for consensus, connection setup and reconciliation. |
@@ -376,10 +391,11 @@ Server OTLP export is unavailable in this revision: `grpc` prevents startup, and
 | `deferred_poll_max_wait` | `"30 s"` | Server cap on a requested wait, at most 600 seconds. |
 | `deferred_poll_max_pending` | `1024` | Maximum parked requests per shard. |
 | `deferred_poll_max_pending_per_session` | `64` | Maximum parked requests per session, or HTTP user without a binary session. |
-| `deferred_poll_max_read_bytes` | `"16 MiB"` | Read budget cap. A first message larger than the reply budget can return alone. |
-| `deferred_poll_max_inflight_bytes` | `"64 MiB"` | Combined deferred-read reservations per shard, at most 1 GiB. |
+| `deferred_poll_max_read_bytes` | `"16 MiB"` | Cap on the reservation of one read. A first message larger than the reply budget can return alone. |
+| `deferred_poll_max_inflight_bytes` | `"64 MiB"` | Combined deferred-read reservations per shard, at most 1 GiB. A read reserves three equal parts of at least 1 MiB each, and at most `deferred_poll_max_read_bytes` together. A part is the `max_bytes` of the poll. When `min_count` is at most 1 and the poll does not start at a timestamp, a part is its message count at the mean message size of the partition, if that is less, and the poll reads again with its `max_bytes` when the first batch needs more. Reads past it wait, and `deferred_poll_read_waits_total` counts them. Raise it when consumers of tiered or shadow topics fall behind while that counter grows. |
 | `partition_io_capacity` | `16` | Active partition file jobs and results awaiting acceptance per shard, from 1 through 256. |
 | `partition_io_bytes_max` | Derived | Admission ceiling for retained file-job allocations. Omission selects the largest legal job charge, slightly above 4 GiB per shard. |
+| `shutdown_primary_handoff_timeout` | `"15 s"` | Time for a clustered node to hand off partition primaries before the drain, outside the join timeout. Zero skips the handoff. A second stop signal ends it early. At most 600 seconds. |
 | `shutdown_drain_timeout` | `"10 s"` | Per-shard bus drain budget on shutdown. Slow-fsync hosts may need more. |
 | `shutdown_poll_interval` | `"50 ms"` | Poll cadence for the shutdown flag. Must be less than or equal to `shutdown_drain_timeout`. |
 | `shutdown_join_timeout` | `"30 s"` | Hard deadline for joining shard threads at exit. A wedged shard is abandoned with an error log. Must be at least `shutdown_drain_timeout`. |
@@ -390,8 +406,11 @@ Valid `cpu_allocation` syntaxes:
 - `"all"`: one shard per available CPU core
 - a number, e.g. `4`: four shards on the first four CPUs in the process's allowed set when `pin_cores` is enabled
 - a range, e.g. `"5..8"`: three shards on cores 5, 6, 7
-- `"numa:auto"`: all NUMA nodes and cores, NUMA-aware
+- `"numa:auto"`: all NUMA nodes, with `cores=0` and `no_ht=true`
+- `"numa:cores=4;no_ht=true"`: four cores on each NUMA node, one thread per core
 - `"numa:nodes=0,1;cores=4;no_ht=true"`: NUMA nodes 0 and 1, four cores each, no hyperthreads
+
+Omit `nodes` to select all NUMA nodes. A `cores` value of `0` uses the first selected node's core count for every selected node.
 
 ### `[metadata]`
 
@@ -412,7 +431,9 @@ Partition storage and consensus tunables share this table. Unlike `[metadata]` (
 
 `durability`, `consumer_offset_durability`, segment size, preallocation, and the message/byte flush thresholds are [topic creation options](/docs/server/topic-options). `wal_bytes_max` sizes the persistence machinery without selecting the topic's completion policy.
 
-At boot, the server uses the smaller of host RAM and the cgroup memory limit to size partition budgets. It reserves 25% for the rest of the process. In cluster mode, it also reserves memory for concurrent received transfers before sizing the remaining budgets. Receive concurrency targets half the available host or cgroup memory, with at least one slot and at most four per owning shard.
+At boot, the server uses the smaller of host RAM and the cgroup memory limit to size partition budgets. It reserves 25% for the rest of the process. In cluster mode, the receive budget targets half of that host or cgroup limit, with at least one slot and at most four per owning shard. The server logs this memory budget in slots as `transfer_slots`.
+
+At runtime the node receives at most four transfers at once across all shards, or fewer if `transfer_slots` is lower. Shards take turns fetching missing copies from the same source.
 
 The remaining memory limits both `journal_memory_node_bytes_max` and `wal_reload_node_bytes_max` to 50% each. It limits `repair_memory_bytes_max` to 25% and `transfer_served_cache_bytes_max` to 25% divided by the number of owning shards. Smaller configured values stay unchanged. Boot logs each reduction with its configured and effective values. These budgets do not impose a hard limit on total process memory.
 
@@ -425,8 +446,9 @@ This fallback preserves startup for small workloads. It does not guarantee that 
 | Key | Default | Description |
 |-----|---------|-------------|
 | `prepare_queue_depth` | `32` | Uncommitted produce and consumer-offset ops in flight per partition. Submits past it spill into a request queue of twice this depth. Once both are full the server rejects the request with `TransientNotAccepted`. A lost rejection reply can still make the client wait for its timeout. Must be between 1 and 127. |
+| `disk_io` | `"buffered"` | Set to `"direct"` on Linux to bypass the page cache for all topics' segment bodies and partition WAL data. The environment override is `IGGY_PARTITION_DISK_IO`. |
 | `validate_checksum` | `true` | Re-hash batches read from segment storage and report a mismatch instead of serving them. |
-| `wal_bytes_max` | `"256 MiB"` | Active WAL plus queued/in-flight prepare budget per multi-replica partition when either topic policy is `persisted`. A 4 KiB multiple, from 128 MiB + 8 KiB through 4 GiB. Checkpointing reclaims history only after materialized state is synchronized. Temporary rewrites require extra disk space. Environment override: `IGGY_PARTITION_WAL_BYTES_MAX`. |
+| `wal_bytes_max` | `"256 MiB"` | Active WAL plus queued and in-flight prepare budget per disk-backed partition under both durability policies. A 4 KiB multiple, from 128 MiB + 8 KiB through 4 GiB. Checkpointing reclaims history only after materialized state is synchronized. Temporary rewrites require extra disk space. The environment override is `IGGY_PARTITION_WAL_BYTES_MAX`. |
 | `journal_memory_node_bytes_max` | `"8 GiB"` | Node-wide journal memory budget. Boot lowers it to fit available memory. |
 | `wal_reload_node_bytes_max` | `"4 GiB"` | Node-wide budget for WAL-backed data reloaded at restart. Boot lowers it to fit available memory. |
 | `repair_memory_bytes_max` | `"1 GiB"` | Node-wide budget shared by unproven repair walks and snapshot repair tails. |
@@ -434,10 +456,30 @@ This fallback preserves startup for small workloads. It does not guarantee that 
 | `dedup_clients_max` | `4096` | Initial slots for session-qualified retry protection per partition. A full table rejects new writers with `TransientNotAccepted`. Ordered session retirement releases slots. The first committed operation fixes this capacity, from 1 through 65536. |
 | `consumer_offsets_max` | `4096` | Durable offset keys admitted per partition, counted separately for standalone consumers and groups. Existing keys remain writable at the limit. New keys are rejected with `TooManyConsumerOffsets`. Between 1 and 262144. |
 | `offset_reservation_lease` | `65536` | Offsets reserved ahead in the superblock for single-replica partitions. Crash recovery skips the unused reservation to avoid reusing acknowledged offsets. Multi-replica groups ignore it. Between 1 and 16777216. |
-| `evicted_ring_capacity` | `65536` | Maximum repair entries per replicated partition. At most 65536 entries. Single-replica partitions retain none. |
+| `evicted_ring_capacity` | `65536` | Maximum entries per repair ring, up to 65536. Single-replica partitions in direct mode use a separate ring for recent polls only. |
 | `evicted_ring_bytes_max` | `"64 MiB"` | Byte ceiling for the repair ring. Older batches can leave memory and be read from disk. At most 256 MiB. |
 | `transfer_served_cache_bytes_max` | `"2176 MiB"` | Byte budget, **per shard**, for segment payloads kept resident to serve state-transfer chunk requests. Before boot-time lowering, the default fits two sealed segments at the 1 GiB ceiling, each with one max-message overshoot. Serving concurrency is `floor(this / max(transfer_artifact_bytes_max, 1 GiB + 64 MiB))`, minimum one. Boot logs the effective cap and warns when it drops below two. At most `"64 GiB"`. |
-| `transfer_artifact_bytes_max` | `"1088 MiB"` | Allocation ceiling for one received state-transfer artifact. Up to four transfers run per owning shard, subject to the node-wide receive limit set at boot. Boot enforces the floor `1 GiB + message_bus.max_message_size`. The shipped value sits exactly at it. Raising `message_bus.max_message_size` alone therefore refuses boot: raise this by the same amount in the same edit. At most `"64 GiB"`. |
+| `transfer_artifact_bytes_max` | `"1088 MiB"` | Allocation ceiling for one received state-transfer artifact. All shards share the node's receive limit. Boot enforces the floor `1 GiB + message_bus.max_message_size`. The shipped value sits exactly at it. If you raise `message_bus.max_message_size`, raise this value by the same amount in the same edit. At most `"64 GiB"`. |
+
+#### Direct I/O
+
+Direct I/O is experimental. Set `disk_io = "direct"` under `[partition]` and restart the node. The setting covers every topic, including existing topics, on that node. Replicas may use different modes. Index files, WAL frontiers, metadata, consumer offsets, staging writes and filesystem object stores stay buffered. The disk and transfer formats are unchanged.
+
+Use Linux 6.5 or newer, or a kernel with backports of [`cachestat`](https://man7.org/linux/man-pages/man2/cachestat.2.html) and [`STATX_DIOALIGN`](https://man7.org/linux/man-pages/man2/statx.2.html). At startup the server probes the nearest existing directory of the streams path. It checks direct I/O alignment, filesystem block size, a 4 KiB write and read, and page residency. Startup fails if any check fails. The probe covers one filesystem. Keep subdirectories on the same supported volume and avoid buffered access to live data files, including through hard links.
+
+After a buffered run, recovery replays any cached partition data before it syncs the files, evicts the pages and opens direct handles. A direct append can leave up to 4095 bytes of zero padding in the active segment. Recovery in either mode removes the padding after it verifies the WAL. On the first buffered restart, a warning about discarded unpublished bytes can refer to this padding. Switching modes requires no data conversion.
+
+An append that shares the last block with an earlier batch rewrites the block with the same prefix. Recovery assumes that a power loss preserves the old or new contents of each sector. Checksums detect damaged published records but cannot reconstruct them. At a segment roll, a clean page that remains cached after the final sync increments `direct_io_cached_pages_total`. Recovery still requires eviction before it switches a file to direct I/O.
+
+Direct reads use the shard's `[tiered_storage]` cache even with `backend = "none"`. Each shard separately limits demand reads, speculative reads and blocks held by active polls. In both disk modes, `jobs.demand_fetch_bytes` also limits the blocks that readers can hold across waits. Remote misses queue for that budget in request order. When that queue fills, local misses can bypass the cache under the local disk budget. An oversized append or demand read runs alone.
+
+Append buffers and immediate poll replies each have a 64 MiB budget per shard. Direct polls target half the reply budget, with room for a larger first message. Polls that wait for an object store share half the budget during the read. A poll can exceed the reply budget temporarily only when it runs alone. A single snapshot entry can use up to 8 KiB extra for overhead. A placed read can hold its first batch alongside its snapshot. A large copy can hold up to 128 MiB plus 8 KiB for the source, destination and framing. The completed binary reply must fit the 64 MiB budget. HTTP encodes the JSON in chunks and retains the charge until the transport releases the last chunk.
+
+A byte limit can shorten a poll. A `Last` poll starts at the first offset in the requested final range. If the reply ends early, continue from the offset after the last returned message.
+
+The server reserves space for repair history and recoverable checkpoints within each owning shard's share of `journal_memory_node_bytes_max`. This includes single-replica checkpoints even when the shard releases all recent poll data. If a recovered partition cannot fit its history, the server defers that partition and retries with backoff. Check the effective journal budget in the startup log if a partition stays unavailable.
+
+Boot logs the effective node and shard budgets and warns if their node total exceeds available memory. Allow additional memory for each active partition's WAL group, each partial segment block, bulk jobs, transfers, network encoding and the files that remain buffered.
 
 ### `[message_bus]`
 
@@ -446,10 +488,10 @@ Tunables for the internal bus that ships consensus traffic between replicas and 
 | Key | Default | Description |
 |-----|---------|-------------|
 | `max_batch` | `256` | Messages coalesced into one `writev(2)` call. Hard upper bound 512 (`IOV_MAX/2` on Linux). |
-| `max_message_size` | `"64 MiB"` | Wire-level cap on a single framed message, at most `"256 MiB"`. Values above `"64 MiB"` exceed the Go SDK's frame limit. Coupled to `partition.transfer_artifact_bytes_max` and `websocket.max_message_size` (see those keys). |
+| `max_message_size` | `"64 MiB"` | Wire-level cap on a single framed message, at most `"256 MiB"`. Topic creation fails with `TooBigMessagePayload` if the replicated request, including the header, resolved options and partition assignments, exceeds this limit. Values above `"64 MiB"` exceed the Go SDK's frame limit. Coupled to `partition.transfer_artifact_bytes_max` and `websocket.max_message_size` (see those keys). |
 | `peer_queue_capacity` | `4096` | Per-peer message queue capacity. `cluster.repair_chunk_max` must stay below it. |
 | `replica_read_buffer_size` | `"32 KiB"` | Replica socket read buffer for batching small frames. |
-| `connections_max` | Half the open-file limit | Node-wide client connection cap when omitted. An explicit positive value overrides it. |
+| `connections_max` | Half the open-file limit | Node-wide client connection cap when omitted. An explicit positive value overrides it. One shared memory link counts as 15 connections, because the server holds 15 file descriptors for each link. |
 | `client_queue_capacity` | `256` | Queue capacity for client traffic. |
 | `client_write_stall_timeout` | `"30 s"` | Deadline for a stalled client write. |
 | `client_request_queue_bytes_max` | `"256 MiB"` | Byte budget for queued client requests. |
@@ -490,46 +532,54 @@ The keys below bound and retry the calls that each shard sends to the store. A c
 | `put_attempt_answer_timeout` | `"5 s"` | The same for a create-only put, when the store gives no answer for this long after the last piece. From 100 ms to 1 h. |
 | `second_attempt_after` | `"300 ms"` | A create-only put whose body the node holds in memory, such as the upload of a fresh object, gets a second attempt on another connection once it has run this long plus `second_attempt_after_per_mib` for each MiB. The first attempt to store the object wins and the other is dropped. The `fs` backend sends none, since a slow put there means a busy volume. `"disabled"` sends none. Otherwise from 1 ms to 1 h. |
 | `second_attempt_after_per_mib` | `"60 ms"` | What each MiB of the body adds to `second_attempt_after`. With it, about the 99th percentile of a put of each size measured on GCS, so about one put in a hundred costs a second request. Up to 1 h. |
+| `jobs.uploads` | `2` | Uploads of sealed segments, manifests and geo copies that stream through the node that run at once on one shard. Sealed segments take one slot less than there are, at least one and at most 8, and leave 64 MiB of `jobs.upload_bytes`, so the other puts do not wait behind them: keep it at 2 or more, and `jobs.upload_bytes` at least 64 MiB above the largest segment. That one is larger than the segment size, by up to `message_bus.max_message_size`, because a segment ends with the whole batch that fills it. A larger segment still uploads, but other puts may wait until it ends. A shard reads sealed segments from the disk a quarter faster than its partitions fill new ones, twice that for a partition with more than one segment waiting, and at least 16 MiB/s in all. At least 1. |
 | `jobs.second_attempts` | `4` | Second attempts that run at once on one shard. They take no slot of `jobs.fresh_uploads`, and a slow put that finds none free waits for its first attempt. At least 1. |
 | `part_size` | `"8 MiB"` | A long-term segment of at least twice this goes up in parts on `s3` and `gcs`, and one request then creates the object whole and create-only, with a CRC32C of all of it that the store checks: a multipart upload with a full object CRC32C on S3, temporary objects under `<prefix>/meta/uploads/` and a compose on GCS, through a temporary composite whose CRC32C the node checks first. Only an `https` endpoint of Google takes uploads in parts. Every other put goes whole, such as a fresh object that producers wait for. GCS composes at most 32 parts, so a part takes at least a 32nd of its object there. On GCS, a bucket with soft delete on keeps deleted objects billable for its retention, 7 days by default, so each long-term segment stored in parts is billed about twice for that time. Turning soft delete off on the bucket, or `part_size = "0"`, avoids it. A store that refuses multipart uploads makes the node put every object whole from then on. `"0"` puts every object whole. Otherwise from 5 MiB to 5 GiB. |
-| `jobs.parts_in_flight` | `8` | Parts of uploads in parts that run at once on one shard. An upload with no part in flight sends one even when they are all taken. At least 1. |
+| `jobs.parts_in_flight` | `8` | Parts of uploads in parts that run at once on one shard, and the part copies of the merged segments that the node builds from its copy of a geo peer with `keep_copy`. An upload or a build with no part in flight sends one even when they are all taken. At least 1. |
+| `jobs.peer_copies` | `8` | Jobs of the copies of geo peers with `keep_copy` that run at once in each tier service of a shard: its service of this cluster's store and its service of each peer's store have this many each. In this cluster's store a job is one copy inside the store, a GCS rewrite or an S3 `CopyObject`, or the build of one merged segment from the copy, whose part copies also count in `jobs.parts_in_flight`. It holds no byte of the node and keeps its slot until the store answers, so these slots are their own and never wait behind segment uploads. In a peer's store a job is one object that streams through the node, with all the reads of it, and its put also takes a slot of `jobs.uploads`. The setting caps jobs, not requests: the small reads and the manifest writes of the copies have a few slots of their own, and a slow manifest write can send a second request that counts in `jobs.second_attempts`. At least 1. |
 | `abandoned_upload_grace` | `"1 h"` | How old an upload in parts that never completed must be before shard 0 of the metadata primary removes it, every hour or every grace when that is shorter, while the store identity check passes. An upload in parts gives up at half the grace, so the sweep never meets a live one. `"disabled"` turns the sweep off and leaves uploads in parts without a deadline. Otherwise at least 30 min, so the half that covers clock skew takes the 15 minutes that S3 accepts. On S3 the sweep needs `s3:ListBucketMultipartUploads` on the bucket (`arn:aws:s3:::<bucket>`) and `s3:AbortMultipartUpload` on its objects (`arn:aws:s3:::<bucket>/*`). Without them it removes nothing, and S3 keeps charging for the parts of every abandoned upload unless a bucket lifecycle rule aborts incomplete multipart uploads. |
 
-The keys below set how each shard reads back from object stores: its own store and the stores of its geo peers.
+The keys below control each shard's reads from its own object store, its geo peers' stores and local segments in direct mode.
 
 | Key | Default | Description |
 |-----|---------|-------------|
-| `read_cache_size` | `"64 MiB"` | Bytes of what one shard reads from object stores that it keeps in memory. The same budget holds the fresh objects the shard uploads for geo topics, in up to seven eighths of it. Each shard has its own cache, so a node uses up to this times its number of shards. `"0"` keeps nothing that reads fetch and turns readahead off. The shard then holds what it uploads in a fixed 64 MiB of its own. Otherwise at least 8 blocks of `read_cache_block_size`. |
-| `read_cache_block_size` | `"256 KiB"` | The piece of a segment that the cache fetches and keeps. From `"64 KiB"` to `"1 MiB"`. |
+| `read_cache_size` | `"64 MiB"` | Per-shard budget shared by direct local reads and object-store reads. Fresh uploads for geo topics can use up to seven eighths. `"0"` disables retention of reads and readahead. Fresh uploads then have a separate 64 MiB budget. Otherwise use at least 8 blocks of `read_cache_block_size`. |
+| `read_cache_block_size` | `"256 KiB"` | The piece of a segment that the cache fetches and keeps. From `"64 KiB"` to `"1 MiB"`. Direct mode requires a multiple of 4096 bytes even with the cache disabled. |
 | `read_ahead` | `"2 MiB"` | Bytes that a shard fetches past the last poll when polls read a segment in order. `"0"` turns readahead off. Otherwise at least 2 blocks, and at most an eighth of `read_cache_size`. |
 
-Readahead takes the speculative fetch caps of `[tiered_storage.jobs]`: at most `speculative_fetches` (default `4`) fetches at once, each at most `speculative_fetch_bytes` (default `"32 MiB"`). A readahead fetch starts only while no fetch that a poll waits for is queued. The server checks these keys while the cache is on, on a node with a `backend` or with geo peers, whose reads go through the same cache.
+Readahead takes `jobs.speculative_fetches` slots per shard (default `4`). Each store counts its own: the node's own store, with the copies of peers it keeps and local segments, and each geo peer's store. Object-store readahead waits for queued demand fetches and limits each request to `jobs.speculative_fetch_bytes` (default `"32 MiB"`). A poll that reaches bytes that a started readahead fetch is reading waits for it instead of fetching them again, until 1 s after it started, and for at most half of the time that the poll has left.
+
+Local readahead uses a separate queue. The same byte limit applies to all local readahead in flight on a shard. If one block exceeds the limit, it runs alone. Direct mode requires positive values for both limits and for `jobs.demand_fetch_bytes`, even without a backend. Only object-store requests use `jobs.demand_fetches`.
 
 ### `[node]`
 
-This node's own client-facing identity. The address is read only while `cluster.enabled = false`: in cluster mode the roster answers the same question per node, so the address itself is ignored and the server says so at startup. The key is still validated in every mode, so a malformed value refuses boot even with `cluster.enabled = true`.
+This node's own client-facing identity, and the free space it keeps on its data disk. `advertised_address` is read only while `cluster.enabled = false`: in cluster mode the roster answers the same question per node, so the address itself is ignored and the server says so at startup. `advertised_address` is still validated in every mode, so a malformed value refuses boot even with `cluster.enabled = true`.
 
 | Key | Default | Description |
 |-----|---------|-------------|
 | `advertised_address` | unset | The address clients dial, published in cluster metadata. A literal IP or a DNS hostname. Left unset, the server derives it from the bind address of the first enabled listener. That fails when the listener binds a wildcard, and the server refuses to start rather than publish an address no client can use. Declaring the unspecified address (`0.0.0.0`, `::`) is refused for the same reason. |
+| `free_space_reserve` | `"1 GiB"` | Free space the node keeps on the disk of its data directory. While less is free, the node refuses new messages for the partitions it leads with a transient error that SDKs retry, and accepts them again once space returns. `"0"` disables the reserve. While the data disk reports no size, as ramfs and a tmpfs mounted with `size=0` do, the reserve refuses nothing. With `"0"`, the metrics `data_disk_free_bytes`, `data_disk_free_space_reserve_bytes`, `data_disk_below_free_space_reserve` and `messages_refused_for_free_space_total` are absent. While the disk reports no size, `data_disk_below_free_space_reserve` is 0 and `data_disk_free_bytes` is absent, as it is before the first sample of the disk. An alert on a missing `data_disk_free_bytes` must allow for both. `/metrics` exports these metrics only to a token with the `read_servers` or `manage_servers` permission. A scrape with any other token gets HTTP 200 without them, so alerts on them need a token with one of the two. |
 
 ### `[cluster]`
 
-Cluster mode is configured here but documented in [Clustering](/docs/clustering/vsr). The section contains:
+See [Consensus timing](/docs/clustering/configuration#consensus-timing) for the heartbeat schedule and validation rules.
 
 | Key | Default | One-liner |
-|-----|---------|-----------|
+| --- | ------- | --------- |
 | `enabled` | `false` | Participate in a cluster. Requires `--replica-id` at launch. |
 | `name` | `"iggy-cluster"` | Permanent cluster identity, hashed into every superblock on first boot. Renaming against existing data refuses start. |
-| `heartbeat_timeout` | `"5s"` | Primary liveness window. A silent primary triggers a view change. At least `"2s"` and at least 4 x `commit_broadcast_interval`. |
-| `commit_broadcast_interval` | `"500ms"` | How often the primary broadcasts its commit point. This is the liveness signal. |
+| `commit_heartbeat_grid` | `"100ms"` | Cadence for batching commit heartbeats. |
+| `commit_busy_heartbeat_interval` | `"500ms"` | Heartbeat interval for busy partitions and metadata. |
+| `commit_busy_heartbeat_timeout` | `"5s"` | Busy backup timeout and quorum window for a busy primary. |
+| `commit_idle_heartbeat_interval` | `"1s"` | Heartbeat interval for idle partitions. |
+| `commit_idle_heartbeat_timeout` | `"12s"` | Idle backups wait for the larger of this timeout and the busy timeout before voting. |
 | `prepare_retransmit_interval` | `"250ms"` | Retransmit cadence for unacknowledged prepares. |
 | `view_change_retransmit_interval` | `"500ms"` | Retransmit cadence during a view change. |
 | `view_change_status_timeout` | `"5s"` | Backstop for a stalled view change. Escalates to a fresh election. At least 4 x `view_change_retransmit_interval`. |
 | `request_start_view_retransmit_interval` | `"1s"` | Re-request cadence for the current view's StartView. |
 | `view_probe_attempts_max` | `5` | Unanswered probes a recovering replica tolerates before electing on its recovered log. Between 1 and 100. |
-| `repair_retry_interval` | `"1s"` | Re-request cadence for a stalled journal-repair stream. |
-| `repair_gap_debounce_interval` | `"1s"` | How long a committed journal gap waits before repair starts, floored at 500 ms. Nonzero. Separate from retries of an already-open repair stream. |
+| `repair_retry_interval` | `"1s"` | Re-request cadence for a stalled journal-repair stream. A partition stream whose peer served frames and stays connected waits twice as long after each retry that brought nothing, up to 8 times this interval. |
+| `repair_gap_debounce_interval` | `"1s"` | How long a committed journal gap waits before repair starts, floored at 500 ms. Nonzero. Separate from retries of an already-open repair stream. A partition backup whose prepares arrive in order and that the primary still probes neither opens nor retries a repair while its last answer to a probe is less than 3 s old and its held prefix grew within 20 s, because the primary replays the missing ops itself. |
 | `repair_chunk_max` | `128` | Prepares served per repair round. Must stay strictly below `message_bus.peer_queue_capacity`. Between 1 and 1024. |
 | `superblock_wedged_fatal_timeout` | `"2m"` | Exit if a metadata or partition superblock remains unwritable past this window. `"0"` leaves it fenced indefinitely. Nonzero values must be at least `"30s"`. |
 | `default_replication_factor` | `"all"` | Copies per partition for new topics that omit `replication_factor`. Accepts `all` or 1 through 32, within cluster membership. |
@@ -541,5 +591,7 @@ Sub-sections:
 - `[cluster.auth]`: replica-to-replica authentication (PSK plus BLAKE3 keyed-MAC handshake). `shared_secret` must be at least 32 bytes of CSPRNG output, identical on every node. Prefer `IGGY_CLUSTER_AUTH_SHARED_SECRET`. `previous_shared_secret` enables rolling key rotation.
 - `[cluster.coordinator]`: `skip_shard_zero_for_replicas = true` and `skip_shard_zero_for_clients = false` control connection placement when more than one shard runs. Omitting `replica_connections_per_peer` sizes replica links from the shard count and cluster roster. An explicit value overrides automatic sizing. All nodes must use the same effective count. `skip_shard_zero_for_partitions = false` keeps partitions off shard 0 when enabled. See [Coordinator placement](/docs/clustering/configuration#coordinator-placement).
 - `[cluster.tls]`: TLS 1.3 on the replica port. Requires `cluster.auth.enabled`. `cert_file` is presented by the acceptor, and by the dialer too when `voter_certificate_sha256` is set. `voter_certificate_sha256 = []` by default. With CA TLS, list each voter certificate's SHA-256 fingerprint at its replica ID to bind voter IDs to their certificates in both directions. See [replica authentication](/docs/clustering/security#joining-nodes).
+- `[cluster.overload]`: when a node counts as too slow to lead partitions. `window = "10s"` (`"0"` turns the detection off), `ticks_run_percent_min = 70`, `tick_lateness_p99_max = "250ms"`, `entry_interval = "30s"`, `recovery_interval = "60s"` and `recovery_tick_lateness_p99_max = "10ms"`. An overloaded node hands off the partition primaries it leads and takes none until it recovered. See [Overloaded nodes](/docs/clustering/configuration#overloaded-nodes).
 - `[cluster.join]`: admission of a node that no roster entry lists. `enabled = false`, `seeds = []`, `operation_id = 0`, `endpoint = ""` and `secret = ""` (prefer `IGGY_CLUSTER_JOIN_SECRET`). Requires `cluster.auth.enabled`. See [Joining a running cluster](/docs/clustering/configuration#joining-a-running-cluster).
-- `[[cluster.nodes]]`: the full roster, byte-identical on every node. Each entry has `name`, `ip`, `replica_id`, and `ports` (`tcp`, `quic`, `http`, `websocket`, `tcp_replica`). In cluster mode `ports` is the single source of listener ports: `tcp` and `tcp_replica` ports are always required, and every other enabled transport also needs an explicit per-node port or the server refuses to start. `advertised_address` and per-CIDR `advertised_addresses` selectors control what clients are told to dial.
+- Under `[cluster.migration]`, set `attestation_key_file` to the path of a file containing 64 hexadecimal characters (32 bytes). Generate a separate key per node with `openssl rand -hex 32` and restrict access to the file. The server reads the key once at boot. An all-zero key is invalid. The default empty path disables attestation on that node.
+- `[[cluster.nodes]]` lists the same initial roster on each node. Each entry needs `name`, either `ip` or `hostname`, `replica_id` and `ports`. Set `tcp` and `tcp_replica` plus the port of each enabled transport (`quic`, `http`, `websocket`). Use `advertised_address` and `advertised_addresses` to tell clients where to connect. See [Cluster configuration](/docs/clustering/configuration) and [Scale a running cluster](/docs/clustering/deploy#scale-a-running-cluster).

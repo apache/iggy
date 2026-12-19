@@ -32,19 +32,19 @@ use crate::workload::shadow::Shadow;
 pub use metadata::stm::result::CreateTopicResult as Outcome;
 
 #[derive(Debug, Clone)]
-pub struct Input {
-    pub stream: String,
-    pub name: String,
-    pub partitions_count: u32,
+pub(crate) struct Input {
+    pub(crate) stream: String,
+    pub(crate) name: String,
+    pub(crate) partitions_count: u32,
 }
 
-pub const OUTCOMES: &[Outcome] = &[
+pub(crate) const OUTCOMES: &[Outcome] = &[
     Outcome::Ok,
     Outcome::StreamNotFound,
     Outcome::NameAlreadyExists,
 ];
 
-pub fn sample(
+pub(crate) fn sample(
     shadow: &mut Shadow,
     outcome: Outcome,
     prng: &mut Xoshiro256PlusPlus,
@@ -97,7 +97,7 @@ pub fn sample(
 }
 
 #[must_use]
-pub fn build_message(client: &SimClient, input: &Input) -> Message<RoutedRequestHeader> {
+pub(crate) fn build_message(client: &SimClient, input: &Input) -> Message<RoutedRequestHeader> {
     client.create_topic(&input.stream, &input.name, input.partitions_count)
 }
 
@@ -111,13 +111,21 @@ pub const fn classify_reply(code: u32) -> Outcome {
 }
 
 #[must_use]
-pub fn predicted_effect(input: &Input, outcome: Outcome) -> Effect {
+pub(crate) fn predicted_effect(input: &Input, outcome: Outcome) -> Effect {
     match outcome {
         Outcome::Ok => Effect::AddTopic {
             stream: input.stream.clone(),
             name: input.name.clone(),
             partitions: input.partitions_count,
         },
-        _ => Effect::None,
+        Outcome::FeatureUnavailable
+        | Outcome::StreamNotFound
+        | Outcome::ShadowStreamReadOnly
+        | Outcome::NameAlreadyExists
+        | Outcome::InvalidReplicationFactor
+        | Outcome::InvalidPartitionsCount
+        | Outcome::TooManyTopics
+        | Outcome::PartitionIdSpaceExhausted
+        | Outcome::InvalidOptionValue => Effect::None,
     }
 }

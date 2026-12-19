@@ -36,7 +36,7 @@ struct TestUserDeleteCmd {
 }
 
 impl TestUserDeleteCmd {
-    fn new(
+    const fn new(
         username: String,
         password: String,
         status: UserStatus,
@@ -135,13 +135,12 @@ pub async fn should_be_successful() {
 #[tokio::test]
 #[parallel]
 pub async fn should_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::help_message();
+    let iggy_cmd_test = IggyCmdTest::help_message();
 
-    iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
-            vec!["user", "delete", "--help"],
-            format!(
-                r"Delete user with given ID
+    iggy_cmd_test.execute_test_for_help_command(&TestHelpCmd::new(
+        vec!["user", "delete", "--help"],
+        format!(
+            r"Delete user with given ID
 
 The user ID can be specified as either a username or an ID
 
@@ -161,21 +160,19 @@ Options:
   -h, --help
           Print help (see a summary with '-h')
 ",
-            ),
-        ))
-        .await;
+        ),
+    ));
 }
 
 #[tokio::test]
 #[parallel]
 pub async fn should_short_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::default();
+    let iggy_cmd_test = IggyCmdTest::default();
 
-    iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
-            vec!["user", "delete", "-h"],
-            format!(
-                r#"Delete user with given ID
+    iggy_cmd_test.execute_test_for_help_command(&TestHelpCmd::new(
+        vec!["user", "delete", "-h"],
+        format!(
+            r"Delete user with given ID
 
 {USAGE_PREFIX} user delete <USER_ID>
 
@@ -184,8 +181,7 @@ Arguments:
 
 Options:
   -h, --help  Print help (see more with '--help')
-"#,
-            ),
-        ))
-        .await;
+",
+        ),
+    ));
 }

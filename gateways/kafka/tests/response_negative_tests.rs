@@ -15,6 +15,16 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Tests the error responses that the `CreateTopics`, `Fetch`, `ListOffsets` and `Produce`
+//! handlers encode, with the shape of each version.
+#![expect(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    unused_results,
+    reason = "test code stops at the first broken assumption and discards the results that it \
+              does not assert on"
+)]
+
 #[path = "common/codec.rs"]
 mod codec;
 

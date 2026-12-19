@@ -20,6 +20,7 @@
 use super::common::drain_rejected_registration;
 use crate::lifecycle::{FusedShutdown, InstanceToken, Shutdown, ShutdownToken};
 use crate::replica::auth::{ChannelBinding, EXPORTER_LABEL, EXPORTER_LEN, LinkPlacement};
+use crate::replica::directory::roster_slot_available;
 use crate::replica::handshake::ReplicaTlsCtx;
 use crate::replica::handshake::{self, ReplicaHandshakeCtx};
 use crate::replica::listener::MessageHandler;
@@ -331,16 +332,18 @@ pub fn install_replica_outbound(
                         .await
                     }
                     Some(tls) => {
-                        let directory = bus.peer_directory();
-                        let name = tls
-                            .peer_names
-                            .get(&peer_id)
-                            .filter(|_| directory.released_slots() & (1 << peer_id) == 0);
-                        let Some(peer_name) = name.cloned().or_else(|| {
-                            directory
-                                .peer(peer_id)
-                                .map(|directory_peer| directory_peer.endpoint.ip().into())
-                        }) else {
+                        let (peers, released) = bus.peer_directory().snapshot();
+                        let name = match peers.iter().find(|entry| entry.slot == peer_id) {
+                            Some(occupant) => rustls::pki_types::ServerName::try_from(
+                                occupant.endpoint.host().to_string(),
+                            )
+                            .ok(),
+                            None if roster_slot_available(released, peer_id) => {
+                                tls.peer_names.get(&peer_id).cloned()
+                            }
+                            None => None,
+                        };
+                        let Some(peer_name) = name else {
                             warn!(
                                 peer = %peer,
                                 "no TLS peer name for replica id; dropping dialed connection"
@@ -711,7 +714,7 @@ fn spawn_replica_dispatch(
         });
 
         replica_dispatch_loop(
-            peer_id,
+            link,
             in_rx,
             &on_message,
             &bus_token_dispatch,
@@ -763,13 +766,14 @@ fn spawn_replica_dispatch(
 /// this loop without waiting for the transport to drop its
 /// `Sender<Message>`.
 async fn replica_dispatch_loop(
-    replica_id: u8,
+    link: ReplicaLinkId,
     in_rx: Receiver<Message<GenericHeader>>,
     on_message: &MessageHandler,
     token: &ShutdownToken,
     conn_token: &ShutdownToken,
     aborted: &Cell<bool>,
 ) {
+    let replica_id = link.replica;
     loop {
         futures::select! {
             () = token.wait().fuse() => {
@@ -788,7 +792,7 @@ async fn replica_dispatch_loop(
                 if aborted.get() {
                     return;
                 }
-                on_message(replica_id, msg);
+                on_message(link, msg);
             }
         }
     }

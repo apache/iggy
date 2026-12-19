@@ -15,6 +15,14 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! End-to-end tests of the `iggy-bench` binary against a real server: rate
+//! limits, consumer group warmup, saved reports and run directories.
+
+#![expect(
+    unused_results,
+    reason = "test code discards the results that it does not assert on"
+)]
+
 use std::fs;
 
 use iggy::prelude::*;
@@ -201,8 +209,8 @@ async fn given_populated_topic_when_warming_consumer_group_should_replay_without
             &server_address,
         ]);
         command.timeout(BENCH_WAIT_TIMEOUT).assert().success();
-        let (stdout, stderr) = harness.server().collect_logs();
-        for log in [stdout, stderr] {
+        let logs: [String; 2] = harness.server().collect_logs().into();
+        for log in logs {
             assert!(
                 !log.lines()
                     .any(|line| (line.contains("DeleteConsumerOffset")

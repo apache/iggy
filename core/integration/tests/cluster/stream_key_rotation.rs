@@ -212,7 +212,7 @@ async fn given_rewrap_when_persisting_should_store_identical_metadata_on_every_r
     let data_paths: Vec<_> = harness
         .all_servers()
         .iter()
-        .map(|server| server.data_path())
+        .map(integration::harness::ServerHandle::data_path)
         .collect();
     disk::wait_for_log_convergence(&data_paths).await;
     harness.stop().await.unwrap();
@@ -228,7 +228,7 @@ async fn seed(harness: &TestHarness) {
     let data_paths: Vec<_> = harness
         .all_servers()
         .iter()
-        .map(|server| server.data_path())
+        .map(integration::harness::ServerHandle::data_path)
         .collect();
     disk::wait_for_log_convergence(&data_paths).await;
 }
@@ -253,6 +253,8 @@ async fn create_with_message(client: &IggyClient, name: &str, seed: Option<u8>) 
                 partitions_count: Some(1),
                 message_expiry: Some(IggyExpiry::NeverExpire),
                 messages_required_to_save: Some(1),
+                // The live ciphertext snapshot needs a published WAL tail to exclude direct I/O padding.
+                durability: Durability::Persisted,
                 ..TopicCreateOptions::default()
             },
         )

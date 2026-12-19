@@ -48,7 +48,7 @@ struct TestConsumerGroupListCmd {
 }
 
 impl TestConsumerGroupListCmd {
-    fn new(
+    const fn new(
         stream_name: String,
         topic_name: String,
         consumer_group_name: String,
@@ -70,14 +70,14 @@ impl TestConsumerGroupListCmd {
 
         // Use actual stream ID if available, otherwise use stream name as fallback
         if let Some(stream_id) = self.actual_stream_id {
-            command.push(format!("{}", stream_id));
+            command.push(format!("{stream_id}"));
         } else {
             command.push(self.stream_name.clone());
         }
 
         // Use actual topic ID if available, otherwise use topic name as fallback
         if let Some(topic_id) = self.actual_topic_id {
-            command.push(format!("{}", topic_id));
+            command.push(format!("{topic_id}"));
         } else {
             command.push(self.topic_name.clone());
         }
@@ -134,17 +134,14 @@ impl IggyCmdTestCase for TestConsumerGroupListCmd {
     }
 
     fn verify_command(&self, command_state: Assert) {
-        let stream_id = if let Some(stream_id) = self.actual_stream_id {
-            format!("{}", stream_id)
-        } else {
-            self.stream_name.clone()
-        };
+        let stream_id = self.actual_stream_id.map_or_else(
+            || self.stream_name.clone(),
+            |stream_id| format!("{stream_id}"),
+        );
 
-        let topic_id = if let Some(topic_id) = self.actual_topic_id {
-            format!("{}", topic_id)
-        } else {
-            self.topic_name.clone()
-        };
+        let topic_id = self
+            .actual_topic_id
+            .map_or_else(|| self.topic_name.clone(), |topic_id| format!("{topic_id}"));
 
         let start_message = format!(
             "Executing list consumer groups for stream with ID: {} and topic with ID: {} in {} mode",
@@ -275,13 +272,13 @@ fn seed_consumer_groups(client: &dyn Client) -> BoxFuture<'_, ()> {
 #[tokio::test]
 #[parallel]
 pub async fn should_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::help_message();
+    let iggy_cmd_test = IggyCmdTest::help_message();
 
     iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
+        .execute_test_for_help_command(&TestHelpCmd::new(
             vec!["consumer-group", "list", "--help"],
             format!(
-                r#"List all consumer groups for given stream ID and topic ID
+                r"List all consumer groups for given stream ID and topic ID
 
 Stream ID can be specified as a stream name or ID
 Topic ID can be specified as a topic name or ID
@@ -337,22 +334,22 @@ Options:
 
   -h, --help
           Print help (see a summary with '-h')
-"#,
+",
             ),
         ))
-        .await;
+        ;
 }
 
 #[tokio::test]
 #[parallel]
 pub async fn should_short_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::default();
+    let iggy_cmd_test = IggyCmdTest::default();
 
     iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
+        .execute_test_for_help_command(&TestHelpCmd::new(
             vec!["consumer-group", "list", "-h"],
             format!(
-                r#"List all consumer groups for given stream ID and topic ID
+                r"List all consumer groups for given stream ID and topic ID
 
 {USAGE_PREFIX} consumer-group list [OPTIONS] <STREAM_ID> <TOPIC_ID>
 
@@ -368,8 +365,8 @@ Options:
       --after <CURSOR>         Print the rows after this cursor
       --name <TEXT>            Print only the rows whose name holds this text (case-sensitive)
   -h, --help                   Print help (see more with '--help')
-"#,
+",
             ),
         ))
-        .await;
+        ;
 }

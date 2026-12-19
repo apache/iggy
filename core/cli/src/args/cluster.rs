@@ -16,10 +16,11 @@
 // under the License.
 
 use crate::args::common::{ListMode, PageArgs};
-use clap::{Args, Subcommand};
+use clap::{ArgGroup, Args, Subcommand};
 use iggy_binary_protocol::primitives::cluster::CLUSTER_NODE_SLOTS;
 use iggy_common::{
-    ClusterNodeId, ClusterRequestId, IggyDuration, JoinGrantSecret, MAX_ADMISSION_TTL_US,
+    AdvertisedAddress, ClusterNodeId, ClusterRequestId, ClusterUid, IggyDuration, JoinGrantSecret,
+    MAX_ADMISSION_TTL_US, MigrationDigest, MigrationId, MigrationSignature, ReplicaEndpointError,
 };
 use std::net::IpAddr;
 
@@ -131,6 +132,116 @@ pub enum ClusterAction {
     ///  iggy cluster remove-voter 2 --primary 0
     #[clap(verbatim_doc_comment)]
     RemoveVoter(ClusterRemoveVoterArgs),
+    /// Activate a release behavior level
+    ActivateRelease(ClusterActivateReleaseArgs),
+    /// Export this cluster to another cluster
+    ///
+    /// Examples
+    ///  iggy cluster migration begin 000000000000000000000000000000bb 1 --verifier VERIFIER
+    ///  iggy cluster migration seal 12 --deadline-us 1800000000000000
+    ///  iggy cluster migration grant 12 --evidence DIGEST --final-manifest DIGEST --target-root DIGEST --proof SIGNATURE
+    ///  iggy cluster migration abort 12
+    ///  iggy cluster migration attest 12 CHALLENGE --node 1
+    #[clap(verbatim_doc_comment, subcommand)]
+    Migration(ClusterMigrationAction),
+}
+
+/// The steps of a migration export.
+#[derive(Debug, Clone, Subcommand)]
+pub enum ClusterMigrationAction {
+    /// Freeze the catalog and start an export to the target cluster
+    Begin(ClusterMigrationBeginArgs),
+    /// Seal every partition of an export, stopping application writes
+    Seal(ClusterMigrationSealArgs),
+    /// Grant a sealed export to the prepared target cluster
+    Grant(ClusterMigrationGrantArgs),
+    /// Abort an export and unseal every partition
+    Abort(ClusterMigrationStepArgs),
+    /// Ask the replica selected by --node to attest the decision it applied
+    Attest(ClusterMigrationAttestArgs),
+}
+
+/// Arguments for the start of an export.
+#[derive(Debug, Clone, Args)]
+#[command(group = ArgGroup::new("migration_retry").arg("request_id").requires("migration_id"))]
+pub struct ClusterMigrationBeginArgs {
+    /// Ed25519 public key for the preparation proof, 64 hex characters
+    #[clap(long)]
+    pub(crate) verifier: MigrationDigest,
+    /// Uid of the target cluster, 32 hex characters
+    pub(crate) target_cluster: ClusterUid,
+    /// Attempt number, above every finished attempt of this cluster
+    pub(crate) generation: u64,
+    /// Identity of the migration, 32 hex characters, generated when absent
+    #[clap(long)]
+    pub(crate) migration_id: Option<MigrationId>,
+    #[clap(flatten)]
+    pub(crate) retry: ClusterMigrationRetryArgs,
+}
+
+/// Arguments for sealing an export.
+#[derive(Debug, Clone, Args)]
+pub struct ClusterMigrationSealArgs {
+    /// Id of the export operation
+    pub(crate) operation_id: u64,
+    /// Absolute write-pause deadline in Unix microseconds
+    #[clap(long)]
+    pub(crate) deadline_us: Option<u64>,
+    #[clap(flatten)]
+    pub(crate) retry: ClusterMigrationRetryArgs,
+}
+
+/// Arguments for a step on one export.
+#[derive(Debug, Clone, Args)]
+pub struct ClusterMigrationStepArgs {
+    /// Id of the export operation
+    pub(crate) operation_id: u64,
+    #[clap(flatten)]
+    pub(crate) retry: ClusterMigrationRetryArgs,
+}
+
+/// Arguments for the grant of an export.
+#[derive(Debug, Clone, Args)]
+pub struct ClusterMigrationGrantArgs {
+    /// Signature of the destination preparation, 128 hex characters
+    #[clap(long)]
+    pub(crate) proof: MigrationSignature,
+    /// Id of the export operation
+    pub(crate) operation_id: u64,
+    /// Digest of the archived grant evidence, 64 hex characters
+    #[clap(long)]
+    pub(crate) evidence: MigrationDigest,
+    /// Final manifest digest recorded when the export sealed, 64 hex characters
+    #[clap(long)]
+    pub(crate) final_manifest: MigrationDigest,
+    /// Root the target recomputed from its readback, 64 hex characters
+    #[clap(long)]
+    pub(crate) target_root: MigrationDigest,
+    #[clap(flatten)]
+    pub(crate) retry: ClusterMigrationRetryArgs,
+}
+
+/// Arguments for an attestation request.
+#[derive(Debug, Clone, Args)]
+pub struct ClusterMigrationAttestArgs {
+    /// Id of the export operation
+    pub(crate) operation_id: u64,
+    /// Fresh nonzero challenge of the verifier, 64 hex characters
+    pub(crate) challenge: MigrationDigest,
+    /// Node that attests, one of the metadata voters
+    #[clap(long, value_parser = node_id)]
+    pub(crate) node: ClusterNodeId,
+}
+
+/// The identity of an earlier attempt to repeat.
+#[derive(Debug, Clone, Args)]
+pub struct ClusterMigrationRetryArgs {
+    /// Request id of an earlier attempt to repeat, 32 hex characters
+    #[clap(short, long, requires = "expected_revision")]
+    pub(crate) request_id: Option<ClusterRequestId>,
+    /// Revision of that earlier attempt
+    #[clap(long)]
+    pub(crate) expected_revision: Option<u64>,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -171,13 +282,24 @@ impl ClusterOperationArgs {
     }
 }
 
+fn admission_host(text: &str) -> Result<String, ReplicaEndpointError> {
+    let host = AdvertisedAddress::replica_host(text)?;
+    // The request fingerprint includes the old CLI's IpAddr spelling, even
+    // for IPv4-mapped IPv6. The server canonicalizes the stored endpoint.
+    Ok(text
+        .parse::<IpAddr>()
+        .map_or_else(|_| host.to_string(), |ip| ip.to_string()))
+}
+
 #[derive(Debug, Clone, Args)]
 pub struct ClusterAdmitArgs {
     /// Name of the joining node
     pub(crate) name: String,
-    /// Replica plane address of the joining node, a literal IP
-    pub(crate) ip: IpAddr,
+    /// Replica plane host of the joining node, a literal IP or DNS name
+    #[clap(value_parser = admission_host)]
+    pub(crate) host: String,
     /// Replica port of the joining node
+    #[clap(value_parser = clap::value_parser!(u16).range(1..))]
     pub(crate) replica_port: u16,
     /// TCP client port, 0 when not served
     #[clap(long, default_value_t = 0)]
@@ -303,6 +425,17 @@ pub struct ClusterRemoveVoterArgs {
     pub(crate) request_id: Option<ClusterRequestId>,
 }
 
+/// Arguments for a release activation request.
+#[derive(Debug, Clone, Args)]
+pub struct ClusterActivateReleaseArgs {
+    pub(crate) source_level: u32,
+    pub(crate) target_level: u32,
+    #[clap(long)]
+    pub(crate) expected_revision: u64,
+    #[clap(short, long)]
+    pub(crate) request_id: Option<ClusterRequestId>,
+}
+
 fn node_id(value: &str) -> Result<ClusterNodeId, String> {
     let node = value.parse::<u8>().map_err(|error| error.to_string())?;
     ClusterNodeId::try_from(node).map_err(|_| format!("a node id is below {CLUSTER_NODE_SLOTS}"))
@@ -315,6 +448,8 @@ pub struct ClusterCancelArgs {
     /// Request id of an earlier attempt to repeat, 32 hex characters
     #[clap(short, long)]
     pub(crate) request_id: Option<ClusterRequestId>,
+    #[clap(long)]
+    pub(crate) expected_revision: Option<u64>,
 }
 
 #[cfg(test)]
@@ -416,11 +551,32 @@ mod tests {
     }
 
     #[test]
+    fn given_mapped_ipv6_when_retrying_admit_should_keep_the_original_wire_host() {
+        let action = parse(&[
+            "admit",
+            "joiner",
+            "::ffff:a00:9",
+            "8091",
+            "--request-id",
+            REQUEST_ID,
+            "--secret",
+            SECRET,
+            "--expires-at",
+            "1",
+        ])
+        .unwrap();
+        let ClusterAction::Admit(args) = action else {
+            panic!("expected cluster admit");
+        };
+        assert_eq!(args.host, "::ffff:10.0.0.9");
+    }
+
+    #[test]
     fn given_request_id_secret_and_expiry_when_parsing_admit_should_keep_the_retry() {
         let action = parse(&[
             "admit",
             "joiner",
-            "10.0.0.9",
+            "Joiner.Example.org",
             "8091",
             "--request-id",
             REQUEST_ID,
@@ -434,6 +590,7 @@ mod tests {
             panic!("expected cluster admit, got {action:?}");
         };
 
+        assert_eq!(args.host, "joiner.example.org");
         assert_eq!(
             (
                 args.request_id.map(|id| id.to_string()),
@@ -451,7 +608,8 @@ mod tests {
     #[test]
     fn given_invalid_admission_inputs_when_parsing_should_fail_before_login() {
         for args in [
-            vec!["admit", "node", "host", "8091"],
+            vec!["admit", "node", "bad..host", "8091"],
+            vec!["admit", "node", "host", "0"],
             vec!["admit", "node", "127.0.0.1", "8091", "--slot", "32"],
             vec!["operation", "--request-id", "invalid"],
             vec!["cancel", "42", "--request-id", "invalid"],
@@ -563,6 +721,152 @@ mod tests {
             &["promote-voters", "--primary", "0"],
             &["remove-voter", "2"],
             &["remove-voter", "32", "--primary", "0"],
+        ] {
+            assert!(parse(refused).is_err(), "{refused:?} must not parse");
+        }
+    }
+
+    #[test]
+    fn given_a_release_activation_retry_when_parsing_should_keep_its_request_and_revision() {
+        let action = parse(&[
+            "activate-release",
+            "1",
+            "2",
+            "--request-id",
+            REQUEST_ID,
+            "--expected-revision",
+            "42",
+        ])
+        .expect("activation retry");
+        let ClusterAction::ActivateRelease(args) = action else {
+            panic!("expected release activation, got {action:?}");
+        };
+        assert_eq!(
+            (args.source_level, args.target_level, args.expected_revision),
+            (1, 2, 42)
+        );
+        assert_eq!(args.request_id.expect("request ID").to_string(), REQUEST_ID);
+        assert!(parse(&["activate-release", "1", "2", "--request-id", REQUEST_ID]).is_err());
+    }
+
+    #[test]
+    fn given_a_migration_begin_retry_when_parsing_should_require_the_original_migration_id() {
+        const TARGET: &str = "000000000000000000000000000000bb";
+        const VERIFIER: &str = "0101010101010101010101010101010101010101010101010101010101010101";
+        let retry = [
+            "migration",
+            "begin",
+            TARGET,
+            "1",
+            "--verifier",
+            VERIFIER,
+            "--request-id",
+            REQUEST_ID,
+            "--expected-revision",
+            "11",
+        ];
+        assert_eq!(
+            parse(&retry).expect_err("missing migration id").kind(),
+            ErrorKind::MissingRequiredArgument
+        );
+        assert!(parse(&[retry.as_slice(), &["--migration-id", REQUEST_ID]].concat()).is_ok());
+        assert!(
+            parse(
+                &[
+                    retry.as_slice(),
+                    &["--migration-id", "00000000000000000000000000000000"]
+                ]
+                .concat()
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn given_migration_steps_when_parsing_should_keep_the_operation_and_its_retry_identity() {
+        const TARGET: &str = "000000000000000000000000000000bb";
+        const DIGEST: &str = "0101010101010101010101010101010101010101010101010101010101010101";
+        const PROOF: &str = "02020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202";
+        let begin_action = parse(&["migration", "begin", TARGET, "3", "--verifier", DIGEST])
+            .expect("a begin parses");
+        let ClusterAction::Migration(ClusterMigrationAction::Begin(begin)) = begin_action else {
+            panic!("expected migration begin, got {begin_action:?}");
+        };
+        assert_eq!(begin.target_cluster.to_string(), TARGET);
+        assert_eq!(begin.verifier.to_string(), DIGEST);
+        assert_eq!(begin.generation, 3);
+        assert!(begin.migration_id.is_none());
+        assert!(begin.retry.request_id.is_none());
+
+        let seal_action = parse(&[
+            "migration",
+            "seal",
+            "12",
+            "--deadline-us",
+            "1800000000000000",
+            "--request-id",
+            REQUEST_ID,
+            "--expected-revision",
+            "42",
+        ])
+        .expect("a seal retry parses");
+        let ClusterAction::Migration(ClusterMigrationAction::Seal(seal)) = seal_action else {
+            panic!("expected migration seal, got {seal_action:?}");
+        };
+        assert_eq!(
+            (
+                seal.operation_id,
+                seal.deadline_us,
+                seal.retry.expected_revision
+            ),
+            (12, Some(1_800_000_000_000_000), Some(42))
+        );
+
+        let grant_action = parse(&[
+            "migration",
+            "grant",
+            "12",
+            "--evidence",
+            DIGEST,
+            "--final-manifest",
+            DIGEST,
+            "--target-root",
+            DIGEST,
+            "--proof",
+            PROOF,
+        ])
+        .expect("a grant parses");
+        let ClusterAction::Migration(ClusterMigrationAction::Grant(grant)) = grant_action else {
+            panic!("expected migration grant, got {grant_action:?}");
+        };
+        assert_eq!(grant.target_root.to_string(), DIGEST);
+        assert_eq!(grant.proof.to_string(), PROOF);
+
+        let attest_action = parse(&["migration", "attest", "12", DIGEST, "--node", "1"])
+            .expect("an attestation parses");
+        let ClusterAction::Migration(ClusterMigrationAction::Attest(attest)) = attest_action else {
+            panic!("expected migration attest, got {attest_action:?}");
+        };
+        assert_eq!((attest.operation_id, u8::from(attest.node)), (12, 1));
+
+        for refused in [
+            &["migration", "begin", "bb", "3", "--verifier", DIGEST][..],
+            &["migration", "begin", TARGET, "3"],
+            &["migration", "seal", "12", "--request-id", REQUEST_ID],
+            &["migration", "grant", "12", "--evidence", DIGEST],
+            &[
+                "migration",
+                "grant",
+                "12",
+                "--evidence",
+                DIGEST,
+                "--final-manifest",
+                DIGEST,
+                "--target-root",
+                DIGEST,
+            ],
+            &["migration", "attest", "12", "01", "--node", "1"],
+            &["migration", "attest", "12", DIGEST],
         ] {
             assert!(parse(refused).is_err(), "{refused:?} must not parse");
         }

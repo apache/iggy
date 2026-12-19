@@ -737,6 +737,7 @@ fn create_topic_in_view(inner: &mut StreamsInner, view: u32) {
                 initial_view: view,
                 members: Vec::new(),
             }],
+            initial_segments_count: 1,
         },
         inner,
         IggyTimestamp::now(),
@@ -1328,8 +1329,7 @@ async fn checkpoint_at<C, J, S>(
 ) -> Result<u128, SnapshotError> {
     let capture = capture_at(metadata, op);
     let coordinator = metadata.coordinator.as_ref().unwrap();
-    coordinator
-        .persist_capture(capture, false)
+    Box::pin(coordinator.persist_capture(capture, false))
         .await
         .map(|(checksum, _)| checksum)
 }
@@ -1507,6 +1507,7 @@ fn commit_topic(mux: &TestMux, op: u64, stream_id: u32, name: &str) {
             consensus_group_id: CATALOG_FIRST_GROUP + op,
             members: Vec::new(),
         }],
+        initial_segments_count: 1,
     };
     commit_at(
         mux,

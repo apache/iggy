@@ -342,6 +342,7 @@ final class Canonical {
             case Stopping -> "stopping";
             case Unreachable -> "unreachable";
             case Maintenance -> "maintenance";
+            case Unknown -> "unknown";
         };
     }
 

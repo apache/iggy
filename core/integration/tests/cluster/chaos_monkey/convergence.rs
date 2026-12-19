@@ -175,7 +175,6 @@ async fn partition_views(
 /// Waits until the nodes reach the end state that `end_state_problems`
 /// describes. Returns the first readable node's view, and whether the nodes
 /// converged, so the log checks trust that view only then.
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn wait_for_convergence(
     verifiers: &[(usize, IggyClient)],
     reader: &IggyClient,
@@ -217,7 +216,7 @@ pub(super) async fn wait_for_convergence(
             report
                 .record(
                     "node_view",
-                    json!({
+                    &json!({
                         "node": node,
                         "view": view.as_ref().ok(),
                         "error": view.as_ref().err().map(ToString::to_string),
@@ -228,7 +227,7 @@ pub(super) async fn wait_for_convergence(
         report
             .record(
                 "stored_offsets",
-                json!({
+                &json!({
                     "offsets": stored.as_ref().ok(),
                     "error": stored.as_ref().err().map(ToString::to_string),
                 }),
@@ -237,7 +236,7 @@ pub(super) async fn wait_for_convergence(
         report
             .record(
                 "check",
-                json!({
+                &json!({
                     "name": "convergence",
                     "outcome": if problems.is_empty() { "passed" } else { "failed" },
                     "nodes": verifiers.len(),

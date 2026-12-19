@@ -33,8 +33,10 @@ use crate::stm::segment::SEGMENT_FILE_PREFIX;
 use crate::stm::segment::{SegmentCounts, SegmentEncoder, StreamSegmentRef};
 
 use crate::stm::snapshot::{
-    CaptureEncoder, FillSnapshot, MetadataCapture, MetadataSnapshot, PersistStage,
-    SNAPSHOT_FORMAT_VERSION, Snapshot, SnapshotError, peek_sequence_number,
+    ACTIVATED_SNAPSHOT_FORMAT_VERSION, CaptureEncoder, FillSnapshot,
+    MIGRATION_SNAPSHOT_FORMAT_VERSION, MOVEMENT_SNAPSHOT_FORMAT_VERSION, MetadataCapture,
+    MetadataSnapshot, PersistStage, SNAPSHOT_FORMAT_VERSION, Snapshot, SnapshotError,
+    peek_sequence_number,
 };
 use crate::stm::stream::{Streams, StreamsInner, TruncatePartitionRequest};
 use crate::stm::user::{CreatePersonalAccessTokenRequest, Users};
@@ -44,8 +46,8 @@ use compio::BufResult;
 use compio::io::AsyncWriteAtExt;
 use consensus::{
     CLIENTS_TABLE_MAX, ClientTable, ClientTableSnapshot, CommitReply, FatalReason, Pipeline,
-    PipelineEntry, PrepareRollback, RESERVED_CLIENT_ID, Sequencer, VsrConsensus,
-    build_reply_message, build_reply_message_with, build_result_rejection_reply, fatal,
+    PipelineEntry, PrepareRollback, Sequencer, VsrConsensus, build_reply_message,
+    build_reply_message_with, build_result_rejection_reply, fatal,
 };
 use futures::channel::oneshot;
 use futures::lock::Mutex;
@@ -85,7 +87,7 @@ use journal::superblock::{
     SUPERBLOCK_RETRY_BACKOFF_MAX_SHIFT, SuperblockStore,
 };
 use journal::{Journal, JournalHandle};
-use message_bus::MessageBus;
+use message_bus::{ClientKind, MessageBus};
 use server_common::Message;
 use server_common::fatal::NoteDescriptorExhaustion;
 use server_common::iobuf::Frozen;
@@ -110,7 +112,7 @@ use std::rc::{Rc, Weak};
 use std::sync::Arc;
 #[cfg(any(test, feature = "simulator"))]
 use std::task::Poll;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tracing::{debug, error, warn};
 use twox_hash::XxHash3_64;
 
@@ -179,7 +181,7 @@ pub type CheckpointSpawner = Rc<dyn Fn(CheckpointJob)>;
 /// once the metadata it came from is gone.
 pub struct CheckpointJob {
     lease: OwnedLocalGateGuard,
-    capture: MetadataCapture,
+    capture: Option<MetadataCapture>,
     capture_time: Duration,
     /// Whether a requester held an offer of the snapshot that this job
     /// replaces. The job then leaves the WAL in place, see
@@ -1092,6 +1094,7 @@ impl Snapshot for IggySnapshot {
         snapshot.created_at = created_at;
 
         stm.fill_snapshot(&mut snapshot)?;
+        snapshot.stamp_activation_floor();
 
         Ok(Self {
             snapshot,
@@ -1216,6 +1219,7 @@ pub struct SnapshotCoordinator<M> {
     /// No job starts while `commit_min` is below this op, see
     /// [`CHECKPOINT_JOB_RETRY_DIVISOR`].
     job_retry_op: Cell<u64>,
+    activation_retry: Cell<Option<(Instant, Duration)>>,
     /// Timings of the durable checkpoint at this op, taken by the side that trims
     /// the WAL to it and logs its completion.
     untrimmed_timings: Cell<Option<(u64, CheckpointTimings)>>,
@@ -1259,6 +1263,7 @@ impl<M> SnapshotCoordinator<M> {
             superblock_checkpoint_op: Cell::new(0),
             failed_jobs: Cell::new(0),
             job_retry_op: Cell::new(0),
+            activation_retry: Cell::new(None),
             untrimmed_timings: Cell::new(None),
         }
     }
@@ -1354,8 +1359,14 @@ impl<M> SnapshotCoordinator<M> {
         // sound because each replica holds the same streams at one op.
         let floor = (!self.checkpoint_segments.borrow().is_empty()
             && !self.listed_segment_unreadable.get()
-            && self.checkpoint_format_version.get() == SNAPSHOT_FORMAT_VERSION)
-            .then_some(reference.0);
+            && matches!(
+                self.checkpoint_format_version.get(),
+                SNAPSHOT_FORMAT_VERSION
+                    | MOVEMENT_SNAPSHOT_FORMAT_VERSION
+                    | ACTIVATED_SNAPSHOT_FORMAT_VERSION
+                    | MIGRATION_SNAPSHOT_FORMAT_VERSION
+            ))
+        .then_some(reference.0);
         let mut capture = (self.capture)(stm, commit_op, created_at, floor)?;
         capture.reference = reference;
         // Fold in the client table and the change log, which the capture does not
@@ -1421,21 +1432,6 @@ impl<M> SnapshotCoordinator<M> {
             verify_checkpoint_streams(&self.snapshot_path(), checkpoint_op, every_stream);
         }
         written
-    }
-
-    /// Back off job starts after a job failed with `commit_min` committed.
-    /// Counted from the failure, not from the capture: the commits during a
-    /// slow write would otherwise use the backoff up.
-    fn record_failed_job(&self, commit_min: u64, slot_count: u64) {
-        self.failed_jobs.set(self.failed_jobs.get() + 1);
-        self.hold_next_job_back(commit_min, slot_count);
-    }
-
-    /// Let no job start until `slot_count / CHECKPOINT_JOB_RETRY_DIVISOR`
-    /// more ops are committed above `commit_min`.
-    fn hold_next_job_back(&self, commit_min: u64, slot_count: u64) {
-        self.job_retry_op
-            .set(commit_min.saturating_add(slot_count / CHECKPOINT_JOB_RETRY_DIVISOR));
     }
 
     /// Drain the snapshotted prefix below `last_op` to reclaim WAL space. Runs
@@ -1834,14 +1830,7 @@ where
     let reply = build_reply_message_with(&header, apply.reply_body_len(), |dst| {
         apply.write_reply_body(dst);
     });
-    if table_mutations_allowed
-        && header.client != RESERVED_CLIENT_ID
-        && !message_bus::is_auto_commit_client(header.client)
-        && !matches!(
-            header.operation,
-            Operation::CompleteConsumerGroupRevocation | Operation::CompleteLifecycle
-        )
-    {
+    if table_mutations_allowed && caches_commit_reply(header.client, header.operation) {
         let outcome =
             client_table
                 .borrow_mut()
@@ -2653,6 +2642,15 @@ impl<C, J, S, M, SB> IggyMetadata<C, J, S, M, SB> {
     {
         let header = *prepare.header();
         let op = header.op;
+        if header.operation == Operation::ManageClusterResolved {
+            let uid = self
+                .change_log
+                .read(crate::change_log::ChangeLog::log_id)
+                .flatten();
+            if let Err(error) = self.mux_stm.streams().bind_migration_log(uid) {
+                panic!("cannot bind committed metadata log at op={op}: {error}");
+            }
+        }
         let committed = if self.client_table_mutation_allowed(op) {
             apply_committed_prepare(
                 &*self.mux_stm,
@@ -3740,13 +3738,23 @@ fn log_commit_reply_outcome(outcome: CommitReply, client_id: u128, op: u64) {
     }
 }
 
+pub(crate) const fn caches_commit_reply(client_id: u128, operation: Operation) -> bool {
+    match ClientKind::of(client_id) {
+        ClientKind::Reserved | ClientKind::Shared => false,
+        ClientKind::Completion | ClientKind::External => !matches!(
+            operation,
+            Operation::CompleteConsumerGroupRevocation | Operation::CompleteLifecycle
+        ),
+    }
+}
+
 /// Refusal reply for a replayed request whose committed answer carried a
 /// secret the cache cannot reproduce; `None` when the cached reply is safe to
 /// replay verbatim.
 ///
 /// Only `CreatePersonalAccessToken` qualifies today. Its raw secret is
-/// deliberately never replicated (minting inside the apply would re-roll
-/// `ring::rand` per replica and diverge the token index; see
+/// deliberately never replicated (minting inside the apply would give
+/// each replica a different token index, see
 /// `CreatePersonalAccessTokenRequest::apply`), so the committed reply is
 /// `ApplyReply::ok(Bytes::new())` and the cache holds no token. The secret
 /// existed only on the wire of the original reply, spliced in by
@@ -3830,42 +3838,19 @@ const fn is_admission_refusal(error: &IggyError) -> bool {
     matches!(
         error,
         IggyError::TransientNotAccepted
+            | IggyError::Unauthorized
+            | IggyError::ClusterOperationActive
+            | IggyError::ClusterNodeStorageUnknown
+            | IggyError::ClusterMetadataVoterRemoved
+            | IggyError::ClusterSpareInUse
+            | IggyError::ClusterVoterCertificateUnpinned
+            | IggyError::InvalidReplicationFactor
             | IggyError::FeatureUnavailable
             | IggyError::InvalidConfiguration
+            | IggyError::TooBigMessagePayload
             | IggyError::PartitionsLimitReached
             | IggyError::PersonalAccessTokensLimitReached(..)
     )
-}
-
-/// Headers that `keep` selects among the ops prepared after `commit_min`,
-/// oldest first. Refuses while one of those ops is missing from the pipeline:
-/// it could be a create that the caller has to count.
-fn pending_headers<B, P>(
-    consensus: &VsrConsensus<B, P>,
-    keep: impl Fn(&PrepareHeader) -> bool,
-) -> Result<Vec<PrepareHeader>, IggyError>
-where
-    B: MessageBus,
-    P: Pipeline<Entry = PipelineEntry>,
-{
-    consensus.with_pipeline(|pipeline| {
-        let committed = consensus.commit_min();
-        let sequence = consensus.sequencer().current_sequence();
-        if sequence < committed || sequence - committed > pipeline.prepare_queue_max() as u64 {
-            return Err(IggyError::TransientNotAccepted);
-        }
-        let mut headers = Vec::new();
-        for op in committed.saturating_add(1)..=sequence {
-            let header = pipeline
-                .entry_by_op(op)
-                .ok_or(IggyError::TransientNotAccepted)?
-                .header;
-            if keep(&header) {
-                headers.push(header);
-            }
-        }
-        Ok(headers)
-    })
 }
 
 /// `requested` more partitions on top of the `held` ones, committed or in

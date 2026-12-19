@@ -52,7 +52,7 @@ impl From<PageOrder> for RustPageOrder {
 
 /// The query of a page method. A bad cursor or query fails here, at the call,
 /// so every transport raises the same invalid command code before any I/O.
-pub(crate) fn validated_page_query(
+pub fn validated_page_query(
     order: Option<PageOrder>,
     descending: bool,
     limit: Option<u32>,
@@ -74,7 +74,7 @@ pub(crate) fn validated_page_query(
 
 /// [`validated_page_query`] with the name filter of the lists of named
 /// entities.
-pub(crate) fn validated_named_page_query(
+pub fn validated_named_page_query(
     order: Option<PageOrder>,
     descending: bool,
     limit: Option<u32>,
@@ -140,6 +140,10 @@ list_page!(
 list_page!(UsersPage, UserInfo, RustUserInfo, "get_users_page");
 
 #[cfg(test)]
+#[expect(
+    clippy::shadow_unrelated,
+    reason = "tests inspect the final state and stop at the first broken assumption"
+)]
 mod tests {
     use super::*;
     use iggy::prelude::{Identifier, IggyError};

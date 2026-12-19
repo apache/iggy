@@ -19,7 +19,7 @@ use crate::change_log::{
     ChangeLogCapacities, ChangeLogError, MetadataChangeLog, change_actor, session_closed,
     session_registered, session_revoked,
 };
-use crate::impls::metadata::{IggySnapshot, Revocation, temporary_path};
+use crate::impls::metadata::{IggySnapshot, Revocation, caches_commit_reply, temporary_path};
 use crate::stm::authz::{GatedApply, reject_stale_session};
 use crate::stm::segment::{
     SEGMENT_FILE_PREFIX, SEGMENT_ID_HEX_DIGITS, SEGMENT_ID_RADIX, StreamSegmentRef,
@@ -51,6 +51,9 @@ use server_common::sharding::METADATA_GROUP;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+mod unproven;
+pub use unproven::UnprovenAssignments;
+
 /// The metadata write-ahead log under [`super::METADATA_DIR`].
 pub const METADATA_JOURNAL_FILE: &str = "journal.wal";
 
@@ -77,6 +80,15 @@ pub enum RecoveryError {
         path: PathBuf,
         /// The first op whose entry does not connect.
         op: u64,
+    },
+    /// A solo replica has no peer that can supply the missing commits.
+    SoloCommitGap {
+        /// The inspected metadata WAL.
+        path: PathBuf,
+        /// Highest commit recorded in the superblock.
+        commit_max: u64,
+        /// Highest commit proven by the snapshot and WAL.
+        watermark: u64,
     },
     /// Opening or reading the durable superblock failed. `dir` is the metadata
     /// directory holding [`journal::superblock::SLOT_FILE_NAMES`]: `compio` attaches no
@@ -361,6 +373,15 @@ impl fmt::Display for RecoveryError {
                 "solo metadata journal {} does not connect at op {op}, refusing boot without changing the WAL",
                 path.display()
             ),
+            Self::SoloCommitGap {
+                path,
+                commit_max,
+                watermark,
+            } => write!(
+                f,
+                "solo metadata superblock commit_max {commit_max} exceeds the WAL watermark {watermark} in {}",
+                path.display()
+            ),
             Self::Superblock { dir, source } => write!(
                 f,
                 "recovery superblock error in {} ({} / {}): {source}",
@@ -400,24 +421,9 @@ impl fmt::Display for RecoveryError {
                  refusing boot",
                 dir.display()
             ),
-            Self::SuperblockUnreadable {
-                dir,
-                version: Some(version),
-            } => write!(
-                f,
-                "superblock in {} present but its format version {version} is unrecognized by \
-                 this build (a downgrade, or a corrupt version field): refusing boot",
-                dir.display()
-            ),
-            Self::SuperblockUnreadable { dir, version: None } => write!(
-                f,
-                "superblock present but a copy holds bytes that do not verify (bit-rot or a \
-                 checksum failure), so its latest generation cannot be established: refusing \
-                 boot; inspect {} and {} in {}",
-                SLOT_FILE_NAMES[0],
-                SLOT_FILE_NAMES[1],
-                dir.display()
-            ),
+            Self::SuperblockUnreadable { dir, version } => {
+                format_unreadable_superblock(f, dir, *version)
+            }
             Self::SuperblockIdentityMismatch {
                 dir,
                 field,
@@ -451,6 +457,30 @@ impl fmt::Display for RecoveryError {
     }
 }
 
+fn format_unreadable_superblock(
+    f: &mut fmt::Formatter<'_>,
+    dir: &Path,
+    version: Option<u16>,
+) -> fmt::Result {
+    match version {
+        Some(version) => write!(
+            f,
+            "superblock in {} present but its format version {version} is unrecognized by \
+                 this build (a downgrade, or a corrupt version field): refusing boot",
+            dir.display()
+        ),
+        None => write!(
+            f,
+            "superblock present but a copy holds bytes that do not verify (bit-rot or a \
+                 checksum failure), so its latest generation cannot be established: refusing \
+                 boot; inspect {} and {} in {}",
+            SLOT_FILE_NAMES[0],
+            SLOT_FILE_NAMES[1],
+            dir.display()
+        ),
+    }
+}
+
 impl std::error::Error for RecoveryError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
@@ -468,6 +498,7 @@ impl std::error::Error for RecoveryError {
             | Self::SuperblockUnreadable { .. }
             | Self::SuperblockIdentityMismatch { .. }
             | Self::MetadataRepairPending { .. }
+            | Self::SoloCommitGap { .. }
             | Self::DisconnectedSoloJournal { .. } => None,
         }
     }
@@ -547,7 +578,8 @@ pub struct RecoveredMetadata<M> {
     /// committed suffix: registers carry their own commit op as the epoch, so
     /// replay reads fences out of the log rather than deriving them from replay
     /// order, and replies re-cache byte-identically (`build_reply_message*` reads
-    /// only the prepare header + deterministic apply output). Sessions whose
+    /// only the prepare header and apply output, and an operation whose reply
+    /// depends on build state records that state in its body). Sessions whose
     /// register fell below the snapshot floor come back from the checkpoint's
     /// folded table, watermarks included.
     pub client_table: ClientTable,
@@ -621,6 +653,158 @@ pub fn replay_prefix(headers: &[PrepareHeader], snapshot_op: u64, solo: bool) ->
     }
 }
 
+/// Committed metadata available to offline storage preflight.
+pub struct RecoveryInspection<M> {
+    /// Last snapshot on disk, if one has been written.
+    pub snapshot: Option<IggySnapshot>,
+    /// Change log identity established by the first committed prepare.
+    pub log_id: Option<u128>,
+    /// The metadata role that [`recover`] resolves from the same disk.
+    pub restore: MetadataRestore,
+    /// The snapshot state advanced in memory by the prefix [`recover`] replays.
+    pub mux_stm: M,
+    /// The last replayed op, or the snapshot op when replay applied none.
+    pub applied_op: u64,
+    /// Highest durable op above the snapshot within the replay limit.
+    pub last_journaled_op: Option<u64>,
+    /// Candidate local assignments beyond `applied_op`, never applied to the recovered state.
+    pub unproven: UnprovenAssignments,
+    /// The repair boot would make to a torn final entry, if present.
+    pub wal_repair: Option<String>,
+    /// First uncertified journal operation that boot discards.
+    pub truncate_from: Option<u64>,
+    /// Files absent from the trusted snapshot that boot attempts to remove.
+    pub unlisted_segments: Vec<PathBuf>,
+}
+
+/// Apply a stopped replica's committed WAL prefix in memory, writing nothing.
+///
+/// # Errors
+/// Returns the first invalid checkpoint, identity, WAL boundary, cut or replayed prepare.
+pub async fn inspect_recovery<M>(
+    data_dir: &Path,
+    identity: MetadataRecoveryIdentity,
+    journal_slots: usize,
+    clients_table_max: usize,
+    change_log_capacities: ChangeLogCapacities,
+) -> Result<RecoveryInspection<M>, RecoveryError>
+where
+    M: StateMachine<Input = Message<PrepareHeader>, Error = IggyError>
+        + GatedApply
+        + RestoreSnapshot<MetadataSnapshot>
+        + Default,
+{
+    let dir = data_dir.join(super::METADATA_DIR);
+    let (snapshot, checksum) = load_snapshot(&dir)?;
+    let snapshot_op = snapshot.as_ref().map_or(0, IggySnapshot::sequence_number);
+    let recovered_state = decode_superblock(PingPongSuperblock::inspect(&dir).await, &dir)?;
+    let mut restore = check_recovered_identity(recovered_state.as_ref(), &identity, &dir)?;
+    verify_checkpoint_pairing(recovered_state.as_ref(), snapshot_op, checksum, &dir)?;
+    let mut client_table = restore_client_table(snapshot.as_ref(), clients_table_max)?;
+    let (mux_stm, change_log) =
+        restore_state_machine(snapshot.as_ref(), |_| {}, change_log_capacities)?;
+
+    let path = dir.join(METADATA_JOURNAL_FILE);
+    let (journal, wal_repair) =
+        PrepareJournal::open_read_only(&path, snapshot_op, journal_slots).await?;
+    let solo = match &identity {
+        MetadataRecoveryIdentity::Voter(voter) => voter.is_solo(),
+        MetadataRecoveryIdentity::Bootstrapped(record) => record.identity.is_solo(),
+        MetadataRecoveryIdentity::AdmittedLearner(..) => false,
+    };
+    // Recovery truncates entries of a view this replica never proved.
+    let truncate_from = match journal_history(&journal, recovered_state.as_ref(), solo) {
+        HistoryRecovery::Certified { truncate_from, .. } => truncate_from,
+        HistoryRecovery::Unproven => None,
+    };
+    let unlisted_segments = unlisted_segment_files(
+        &dir,
+        snapshot.as_ref().map_or_default(IggySnapshot::segments),
+    )?;
+    let headers: Vec<PrepareHeader> = journal
+        .iter_headers_from(snapshot_op)
+        .into_iter()
+        .filter(|header| truncate_from.is_none_or(|from| header.op < from))
+        .collect();
+    let prefix = replay_prefix(&headers, snapshot_op, solo);
+    let log_id = inspected_log_id(snapshot.as_ref(), &prefix);
+    let (headers_to_replay, commit_watermark, replay_limit) = replay_bounds(
+        &journal,
+        &prefix,
+        &mut restore,
+        &identity,
+        snapshot_op,
+        &dir,
+    )
+    .await?;
+    check_replay_prefix(
+        prefix.chain_break_op,
+        headers_to_replay,
+        commit_watermark,
+        snapshot_op,
+        solo,
+        &path,
+        recovered_state.as_ref(),
+    )?;
+    if solo
+        && let Some(state) = &recovered_state
+        && state.commit_max > commit_watermark
+    {
+        return Err(RecoveryError::SoloCommitGap {
+            path,
+            commit_max: state.commit_max,
+            watermark: commit_watermark,
+        });
+    }
+    let last_journaled_op = headers
+        .last()
+        .map(|header| header.op)
+        .filter(|op| *op > snapshot_op)
+        .map(|op| replay_limit.map_or(op, |limit| op.min(limit)));
+    let applied_op = replay_committed(
+        &journal,
+        headers_to_replay,
+        commit_watermark,
+        &mut client_table,
+        &mux_stm,
+        &change_log,
+    )
+    .await?
+    .unwrap_or(snapshot_op);
+    let node = match &identity {
+        MetadataRecoveryIdentity::Voter(voter)
+        | MetadataRecoveryIdentity::AdmittedLearner(voter, _) => voter.replica_id,
+        MetadataRecoveryIdentity::Bootstrapped(record) => record.identity.replica_id,
+    };
+    let unproven =
+        UnprovenAssignments::collect(&journal, &headers, node, applied_op, last_journaled_op)
+            .await?;
+    Ok(RecoveryInspection {
+        snapshot,
+        log_id,
+        restore,
+        mux_stm,
+        applied_op,
+        last_journaled_op,
+        unproven,
+        wal_repair,
+        truncate_from,
+        unlisted_segments,
+    })
+}
+
+fn inspected_log_id(snapshot: Option<&IggySnapshot>, prefix: &ReplayPrefix<'_>) -> Option<u128> {
+    snapshot
+        .and_then(|snapshot| snapshot.snapshot().change_log.log_id)
+        .or_else(|| {
+            prefix
+                .headers
+                .first()
+                .filter(|header| header.op == 1 && prefix.commit_watermark >= 1)
+                .map(|header| header.checksum)
+        })
+}
+
 /// Recover metadata state from disk.
 ///
 /// 1. Load snapshot from `{data_dir}/metadata/snapshot.bin` if present
@@ -686,9 +870,9 @@ where
     // Validate protection before opening storage that may repair a torn WAL.
     let mut client_table = restore_client_table(snapshot.as_ref(), clients_table_max)?;
 
-    let (superblock, recovered_state) =
-        open_superblock(&metadata_dir, identity, &recovery_identity).await?;
-    let mut restore = restore_role(recovered_state.as_ref(), &recovery_identity, &metadata_dir)?;
+    let (superblock, recovered_state) = open_superblock(&metadata_dir).await?;
+    let mut restore =
+        check_recovered_identity(recovered_state.as_ref(), &recovery_identity, &metadata_dir)?;
 
     // Second of the snapshot's two integrity checks, and the one the superblock owns.
     // Ordering, precisely: `IggySnapshot::load` verified the snapshot's own trailer
@@ -800,7 +984,7 @@ where
 /// snapshot and the checksum of its bytes on disk, or `(None, 0)` when the
 /// directory holds no snapshot.
 fn load_snapshot(metadata_dir: &Path) -> Result<(Option<IggySnapshot>, u128), RecoveryError> {
-    let snapshot_path = metadata_dir.join("snapshot.bin");
+    let snapshot_path = metadata_dir.join(super::SNAPSHOT_FILE_NAME);
     // The checksum is over the bytes on disk, so the pairing cross-check below holds
     // across a schema change: see `IggySnapshot::load`.
     //
@@ -814,13 +998,9 @@ fn load_snapshot(metadata_dir: &Path) -> Result<(Option<IggySnapshot>, u128), Re
     }
 }
 
-/// Open the durable superblock, read the last VSR state and check that it
-/// belongs to this replica, for [`recover`]. The state is `None` for an empty
-/// superblock.
+/// Open the durable superblock and read the last VSR state for [`recover`].
 async fn open_superblock(
     metadata_dir: &Path,
-    identity: ReplicaIdentity,
-    recovery_identity: &MetadataRecoveryIdentity,
 ) -> Result<(PingPongSuperblock, Option<VsrState>), RecoveryError> {
     // Open the durable superblock and read the last VSR state. Recovery owns this so
     // it can verify the snapshot against the superblock's checkpoint pairing BEFORE
@@ -841,56 +1021,7 @@ async fn open_superblock(
     // persist-before-send gate guarantees this replica never externalized a view it
     // cannot re-derive by re-probing, so it recovers `(view, log_view)` from the
     // WAL/init path with no split-brain risk.
-    let recovered_state =
-        match superblock
-            .read_latest()
-            .await
-            .map_err(|source| RecoveryError::Superblock {
-                dir: metadata_dir.to_path_buf(),
-                source,
-            })? {
-            SuperblockContents::Present(bytes) => {
-                // A checksum-clean record that does not decode is a durability violation,
-                // not absent state: refuse boot rather than infer a stale view.
-                Some(VsrState::try_from(bytes.as_slice()).map_err(|source| {
-                    RecoveryError::SuperblockUndecodable {
-                        dir: metadata_dir.to_path_buf(),
-                        source,
-                    }
-                })?)
-            }
-            SuperblockContents::Unreadable { version } => {
-                return Err(RecoveryError::SuperblockUnreadable {
-                    dir: metadata_dir.to_path_buf(),
-                    version,
-                });
-            }
-            SuperblockContents::Empty => None,
-        };
-
-    // The superblock is the only on-disk identity in the metadata directory, and the
-    // wire handshake cannot stand in for it: both peers derive `cluster` from the
-    // configured cluster name, so it never sees a foreign disk.
-    if let Some(state) = recovered_state.as_ref() {
-        // A bootstrapped node's superblock may count the source's voters.
-        let expected_count = match recovery_identity {
-            MetadataRecoveryIdentity::Bootstrapped(_) => state.replica_count,
-            MetadataRecoveryIdentity::Voter(_) | MetadataRecoveryIdentity::AdmittedLearner(..) => {
-                identity.replica_count
-            }
-        };
-        let expected = ReplicaIdentity {
-            replica_count: expected_count,
-            ..identity
-        };
-        verify_identity(state, expected, metadata_dir)?;
-        state
-            .validate_group(server_common::sharding::METADATA_GROUP, 0)
-            .map_err(|source| RecoveryError::SuperblockUndecodable {
-                dir: metadata_dir.to_path_buf(),
-                source,
-            })?;
-    }
+    let recovered_state = decode_superblock(superblock.read_latest().await, metadata_dir)?;
     Ok((superblock, recovered_state))
 }
 
@@ -940,17 +1071,7 @@ async fn open_journal(
 ) -> Result<(PrepareJournal, HistoryRecovery), RecoveryError> {
     let journal = PrepareJournal::open_with_slots(journal_path, watermark, journal_slots).await?;
 
-    let history = HistoryRecovery::new(recovered_state, solo, |op| {
-        usize::try_from(op)
-            .ok()
-            .and_then(|slot| journal.header(slot))
-            .map(|header| header.checksum)
-    });
-    let history = recovered_state
-        .and_then(|state| state.adopted_view.as_ref())
-        .map_or(history, |adopted| {
-            history.retain_adopted_suffix(adopted, journal.iter_headers_from(0))
-        });
+    let history = journal_history(&journal, recovered_state, solo);
     if let HistoryRecovery::Certified {
         truncate_from: Some(from),
         ..
@@ -981,6 +1102,25 @@ async fn open_journal(
         );
     }
     Ok((journal, history))
+}
+
+/// What the WAL of `journal` proves about the log of the recorded view.
+fn journal_history(
+    journal: &PrepareJournal,
+    recovered_state: Option<&VsrState>,
+    solo: bool,
+) -> HistoryRecovery {
+    let history = HistoryRecovery::new(recovered_state, solo, |op| {
+        usize::try_from(op)
+            .ok()
+            .and_then(|slot| journal.header(slot))
+            .map(|header| header.checksum)
+    });
+    recovered_state
+        .and_then(|state| state.adopted_view.as_ref())
+        .map_or(history, |adopted| {
+            history.retain_adopted_suffix(adopted, journal.iter_headers_from(0))
+        })
 }
 
 /// Drop the entry view of `restore` when the disk proves that this node
@@ -1310,6 +1450,13 @@ where
     // WAL replay must recompute authorization denials identically to the
     // primary/backup commit paths, so it goes through the same gate.
     let prepared_at = IggyTimestamp::from(header.timestamp);
+    if header.operation == Operation::ManageClusterResolved {
+        mux_stm.bind_migration_log(
+            change_log
+                .read(crate::change_log::ChangeLog::log_id)
+                .flatten(),
+        )?;
+    }
     let mut reply = reject_stale_session(header, client_table, |user_id, token_id| {
         mux_stm.holds_live_token(user_id, token_id, prepared_at)
     })
@@ -1336,14 +1483,8 @@ where
             .changes
             .extend(mux_stm.end_memberships(&client_ids, header, actor));
     }
-    // Every client commit must restore its original receipt before admission.
-    if header.client != consensus::client_table::RESERVED_CLIENT_ID
-        && !message_bus::is_auto_commit_client(header.client)
-        && !matches!(
-            header.operation,
-            Operation::CompleteConsumerGroupRevocation | Operation::CompleteLifecycle
-        )
-    {
+    // Every client commit must restore its original receipt.
+    if caches_commit_reply(header.client, header.operation) {
         let cached = build_reply_message_with(header, reply.reply_body_len(), |dst| {
             reply.write_reply_body(dst);
         });
@@ -1367,6 +1508,53 @@ where
     );
     change_log.append(header, reply.changes)?;
     Ok(())
+}
+
+fn decode_superblock(
+    contents: std::io::Result<SuperblockContents>,
+    dir: &Path,
+) -> Result<Option<VsrState>, RecoveryError> {
+    match contents.map_err(|source| RecoveryError::Superblock {
+        dir: dir.to_owned(),
+        source,
+    })? {
+        SuperblockContents::Present(bytes) => VsrState::try_from(bytes.as_slice())
+            .map(Some)
+            .map_err(|source| RecoveryError::SuperblockUndecodable {
+                dir: dir.to_owned(),
+                source,
+            }),
+        SuperblockContents::Unreadable { version } => Err(RecoveryError::SuperblockUnreadable {
+            dir: dir.to_owned(),
+            version,
+        }),
+        SuperblockContents::Empty => Ok(None),
+    }
+}
+
+fn check_recovered_identity(
+    recovered: Option<&VsrState>,
+    identity: &MetadataRecoveryIdentity,
+    dir: &Path,
+) -> Result<MetadataRestore, RecoveryError> {
+    if let Some(state) = recovered {
+        let expected = match identity {
+            MetadataRecoveryIdentity::Bootstrapped(bootstrapped) => ReplicaIdentity {
+                replica_count: state.replica_count,
+                ..bootstrapped.identity
+            },
+            MetadataRecoveryIdentity::Voter(identity)
+            | MetadataRecoveryIdentity::AdmittedLearner(identity, _) => *identity,
+        };
+        verify_identity(state, expected, dir)?;
+        state.validate_group(METADATA_GROUP, 0).map_err(|source| {
+            RecoveryError::SuperblockUndecodable {
+                dir: dir.to_owned(),
+                source,
+            }
+        })?;
+    }
+    restore_role(recovered, identity, dir)
 }
 
 /// The bootstrap record of a node that restores the source and enters the
@@ -1677,16 +1865,7 @@ pub fn remove_unlisted_segment_files(
     // sync left a root that a power loss can still revert. The removal trusts
     // the root that was loaded, so that root must be durable first.
     std::fs::File::open(metadata_dir)?.sync_all()?;
-    let listed: AHashSet<String> = listed.iter().map(StreamSegmentRef::file_name).collect();
-    for entry in std::fs::read_dir(metadata_dir)? {
-        let name = entry?.file_name();
-        let Some(name) = name.to_str() else {
-            continue;
-        };
-        if !is_segment_write_file_name(name) || listed.contains(name) {
-            continue;
-        }
-        let path = metadata_dir.join(name);
+    for path in unlisted_segment_files(metadata_dir, listed)? {
         match std::fs::remove_file(&path) {
             Ok(()) => {
                 tracing::info!(path = %path.display(), "an unlisted segment file was removed");
@@ -1699,6 +1878,27 @@ pub fn remove_unlisted_segment_files(
     // No second directory sync: a power loss can bring back a removed file, and
     // the next boot removes it again.
     Ok(())
+}
+
+fn unlisted_segment_files(
+    metadata_dir: &Path,
+    listed: &[StreamSegmentRef],
+) -> std::io::Result<Vec<PathBuf>> {
+    let mut paths = Vec::new();
+    let listed: AHashSet<String> = listed.iter().map(StreamSegmentRef::file_name).collect();
+    for entry in std::fs::read_dir(metadata_dir)? {
+        let name = entry?.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !is_segment_write_file_name(name) || listed.contains(name) {
+            continue;
+        }
+        let path = metadata_dir.join(name);
+        paths.push(path);
+    }
+    paths.sort_unstable();
+    Ok(paths)
 }
 
 /// Whether `name` is the name of a segment file or of the temporary file of

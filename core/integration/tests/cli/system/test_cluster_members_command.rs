@@ -90,7 +90,7 @@ impl IggyCmdTestCase for TestClusterMembersRunCmd {
 pub async fn should_print_pages() {
     let mut iggy_cmd_test = IggyCmdTest::with_cluster(TestServerConfig::default(), CLUSTER_NODES);
     iggy_cmd_test.setup().await;
-    let next = Arc::new(Mutex::new(None));
+    let cursor = Arc::new(Mutex::new(None));
     for run in [
         ListRun::new("cluster members -l list --limit 1", &["node-0"], true),
         ListRun::new(
@@ -107,7 +107,7 @@ pub async fn should_print_pages() {
         iggy_cmd_test
             .execute_test(TestClusterMembersRunCmd {
                 run,
-                next: Arc::clone(&next),
+                next: Arc::clone(&cursor),
             })
             .await;
     }

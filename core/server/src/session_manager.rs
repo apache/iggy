@@ -70,6 +70,14 @@ pub struct ConnectionContext {
     pub protocol_version: u32,
 }
 
+/// The VSR session that a connection binds to: the client id, the session, and
+/// the user that the session acts for.
+pub struct SessionBinding {
+    pub client_id: u128,
+    pub session: u64,
+    pub user_id: u32,
+}
+
 /// A binding is local to a connection; several connections can share a session.
 #[derive(Debug, Clone)]
 pub enum ConnectionState {
@@ -182,21 +190,22 @@ impl SessionManager {
         transport: ClientTransportKind,
         now: Instant,
     ) {
-        self.connections
-            .entry(connection_id)
-            .or_insert_with(|| Connection {
-                address,
-                transport,
-                state: ConnectionState::Connected,
-                last_heartbeat: now,
-                sdk: None,
-                protocol_version: 0,
-                metadata_watermark: 0,
-                frontier_wait_expired_at: None,
-                consumer_session: None,
-                deferred_requests: AHashMap::new(),
-                fetch_chains: FetchChains::default(),
-            });
+        let _: &mut Connection =
+            self.connections
+                .entry(connection_id)
+                .or_insert_with(|| Connection {
+                    address,
+                    transport,
+                    state: ConnectionState::Connected,
+                    last_heartbeat: now,
+                    sdk: None,
+                    protocol_version: 0,
+                    metadata_watermark: 0,
+                    frontier_wait_expired_at: None,
+                    consumer_session: None,
+                    deferred_requests: AHashMap::new(),
+                    fetch_chains: FetchChains::default(),
+                });
     }
 
     /// The request funnel's per-frame view of a connection: stamp the
@@ -301,7 +310,11 @@ impl SessionManager {
         if let Some(conn) = self.connections.remove(&connection_id) {
             for entry in conn.deferred_requests.into_values() {
                 if let Some(gate) = &entry.commit_gate {
-                    let _ = gate.cancel();
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "a lost cancel means that a read already passed the gate, but the connection is removed and its request is aborted next either way"
+                    )]
+                    let _: bool = gate.cancel();
                 }
                 entry.abort.abort();
             }
@@ -336,7 +349,7 @@ impl SessionManager {
             .connections
             .get_mut(&connection_id)
             .ok_or(IggyError::StaleClient)?;
-        connection.deferred_requests.insert(
+        let _: Option<DeferredRequestEntry> = connection.deferred_requests.insert(
             request_id,
             DeferredRequestEntry {
                 wire_request_id,
@@ -429,7 +442,7 @@ impl SessionManager {
         if running.reads >= limits.max_pending_per_session || bytes > limits.max_inflight_bytes {
             return None;
         }
-        manager.fetch_reads.insert(
+        let _: Option<FetchReads> = manager.fetch_reads.insert(
             key,
             FetchReads {
                 reads: running.reads + 1,
@@ -443,13 +456,14 @@ impl SessionManager {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn bind_authenticated_connection(
         &mut self,
         connection_id: u128,
-        client_id: u128,
-        session: u64,
-        user_id: u32,
+        SessionBinding {
+            client_id,
+            session,
+            user_id,
+        }: SessionBinding,
         attachment: SessionAttachment,
         metadata_watermark: u64,
         now: Instant,
@@ -624,6 +638,19 @@ impl SessionManager {
         self.connections.len()
     }
 
+    /// A deferred poll can keep another TCP connection of this client alive.
+    /// Only the connection that requested the key can supply the peer address.
+    #[must_use]
+    pub fn bound_tcp_address(&self, connection_id: u128, client_id: u128) -> Option<SocketAddr> {
+        let conn = self.connections.get(&connection_id)?;
+        let bound = matches!(conn.state, ConnectionState::Bound { client_id: bound, .. } if bound == client_id);
+        let tcp = matches!(
+            conn.transport,
+            ClientTransportKind::Tcp | ClientTransportKind::TcpTls
+        );
+        (bound && tcp).then_some(conn.address)
+    }
+
     pub fn iter_consumer_sessions(
         &self,
         timeout: std::time::Duration,
@@ -682,7 +709,8 @@ impl Drop for DeferredRequestGuard {
             .connections
             .get_mut(&self.connection_id)
         {
-            connection.deferred_requests.remove(&self.request_id);
+            let _: Option<DeferredRequestEntry> =
+                connection.deferred_requests.remove(&self.request_id);
         }
     }
 }
@@ -736,7 +764,7 @@ impl Drop for FetchReadGuard {
         running.reads -= 1;
         running.bytes = running.bytes.saturating_sub(self.cost);
         if running.reads == 0 {
-            manager.fetch_reads.remove(&self.key);
+            let _: Option<FetchReads> = manager.fetch_reads.remove(&self.key);
         }
     }
 }
@@ -768,6 +796,12 @@ fn record_from(connection_id: u128, conn: &Connection) -> ConnectedClientInfo {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code discards the results that it does not assert on and reuses names for each \
+              step"
+)]
 mod tests {
     use futures::FutureExt;
 
@@ -819,9 +853,11 @@ mod tests {
         sessions
             .bind_authenticated_connection(
                 connection,
-                CLIENT,
-                EPOCH,
-                USER,
+                SessionBinding {
+                    client_id: CLIENT,
+                    session: EPOCH,
+                    user_id: USER,
+                },
                 attachment,
                 EPOCH,
                 std::time::Instant::now(),
@@ -905,6 +941,83 @@ mod tests {
             },
         );
         assert_eq!(mgr.iter_clients().count(), 1);
+    }
+
+    /// Opens a connection on port `port`, bound to the client of `binding` if
+    /// one is given.
+    fn open(
+        sessions: &mut SessionManager,
+        port: u16,
+        transport: ClientTransportKind,
+        binding: Option<(&mut ClientTable, u128)>,
+    ) {
+        let connection = u128::from(port);
+        sessions.ensure_connection(connection, addr(port), transport, Instant::now());
+        if let Some((table, client)) = binding {
+            let attachment = table.attach_session(client, EPOCH, USER).unwrap();
+            sessions
+                .bind_authenticated_connection(
+                    connection,
+                    SessionBinding {
+                        client_id: client,
+                        session: EPOCH,
+                        user_id: USER,
+                    },
+                    attachment,
+                    EPOCH,
+                    Instant::now(),
+                )
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn given_mixed_connections_when_finding_tcp_address_should_match_only_bound_tcp() {
+        let other_client = CLIENT + 1;
+        let mut table = registry(CLIENT, USER, EPOCH);
+        let mut other_table = registry(other_client, USER, EPOCH);
+        let mut sessions = SessionManager::new();
+        open(
+            &mut sessions,
+            1,
+            ClientTransportKind::Ipc,
+            Some((&mut table, CLIENT)),
+        );
+        open(&mut sessions, 2, ClientTransportKind::Tcp, None);
+        let other = Some((&mut other_table, other_client));
+        open(&mut sessions, 3, ClientTransportKind::Tcp, other);
+        open(
+            &mut sessions,
+            4,
+            ClientTransportKind::Ws,
+            Some((&mut table, CLIENT)),
+        );
+
+        open(
+            &mut sessions,
+            5,
+            ClientTransportKind::TcpTls,
+            Some((&mut table, CLIENT)),
+        );
+
+        open(
+            &mut sessions,
+            6,
+            ClientTransportKind::Tcp,
+            Some((&mut table, CLIENT)),
+        );
+
+        for id in 1..=4 {
+            assert_eq!(
+                sessions.bound_tcp_address(id, CLIENT),
+                None,
+                "connection {id}"
+            );
+        }
+        assert_eq!(sessions.bound_tcp_address(5, CLIENT), Some(addr(5)));
+        assert_eq!(sessions.bound_tcp_address(6, CLIENT), Some(addr(6)));
+        assert_eq!(sessions.remove_connection(6), Some((CLIENT, EPOCH)));
+        assert_eq!(sessions.bound_tcp_address(6, CLIENT), None);
     }
 
     #[test]
@@ -998,9 +1111,11 @@ mod tests {
         sessions
             .bind_authenticated_connection(
                 1,
-                CLIENT,
-                EPOCH,
-                USER,
+                SessionBinding {
+                    client_id: CLIENT,
+                    session: EPOCH,
+                    user_id: USER,
+                },
                 attachment.clone(),
                 EPOCH + 5,
                 std::time::Instant::now(),
@@ -1009,12 +1124,14 @@ mod tests {
         assert!(matches!(
             sessions.bind_authenticated_connection(
                 1,
-                CLIENT + 1,
-                EPOCH,
-                USER,
+                SessionBinding {
+                    client_id: CLIENT + 1,
+                    session: EPOCH,
+                    user_id: USER,
+                },
                 attachment,
                 EPOCH,
-                std::time::Instant::now()
+                std::time::Instant::now(),
             ),
             Err(IggyError::AlreadyAuthenticated)
         ));
@@ -1035,12 +1152,14 @@ mod tests {
         assert!(matches!(
             sessions.bind_authenticated_connection(
                 1,
-                CLIENT,
-                EPOCH,
-                USER,
+                SessionBinding {
+                    client_id: CLIENT,
+                    session: EPOCH,
+                    user_id: USER,
+                },
                 attachment.clone(),
                 EPOCH,
-                std::time::Instant::now()
+                std::time::Instant::now(),
             ),
             Err(IggyError::Unauthenticated)
         ));
@@ -1054,12 +1173,14 @@ mod tests {
         assert!(matches!(
             sessions.bind_authenticated_connection(
                 1,
-                CLIENT,
-                EPOCH,
-                USER,
+                SessionBinding {
+                    client_id: CLIENT,
+                    session: EPOCH,
+                    user_id: USER,
+                },
                 attachment,
                 EPOCH,
-                std::time::Instant::now()
+                std::time::Instant::now(),
             ),
             Err(IggyError::Unauthenticated)
         ));
@@ -1115,9 +1236,11 @@ mod tests {
         sessions
             .bind_authenticated_connection(
                 1,
-                CLIENT,
-                EPOCH,
-                USER,
+                SessionBinding {
+                    client_id: CLIENT,
+                    session: EPOCH,
+                    user_id: USER,
+                },
                 attachment,
                 EPOCH,
                 std::time::Instant::now(),
@@ -1191,9 +1314,11 @@ mod tests {
         sessions
             .bind_authenticated_connection(
                 1,
-                CLIENT + 1,
-                EPOCH + 2,
-                USER + 1,
+                SessionBinding {
+                    client_id: CLIENT + 1,
+                    session: EPOCH + 2,
+                    user_id: USER + 1,
+                },
                 attachment,
                 EPOCH + 2,
                 std::time::Instant::now(),

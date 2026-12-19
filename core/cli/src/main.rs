@@ -23,10 +23,16 @@ mod error;
 mod logging;
 
 use crate::args::{
-    Command, IggyConsoleArgs, client::ClientAction, cluster::ClusterAction,
-    consumer_group::ConsumerGroupAction, consumer_offset::ConsumerOffsetAction,
-    permissions::PermissionsArgs, personal_access_token::PersonalAccessTokenAction,
-    stream::StreamAction, topic::TopicAction,
+    Command, IggyConsoleArgs,
+    client::ClientAction,
+    cluster::{ClusterAction, ClusterMigrationAction},
+    connector::{ConnectorAction, ConnectorConfigAction, ConnectorKind},
+    consumer_group::ConsumerGroupAction,
+    consumer_offset::ConsumerOffsetAction,
+    permissions::PermissionsArgs,
+    personal_access_token::PersonalAccessTokenAction,
+    stream::StreamAction,
+    topic::TopicAction,
 };
 use crate::credentials::IggyCredentials;
 use crate::error::{CmdToolError, IggyCmdError};
@@ -43,10 +49,13 @@ use clap::Parser;
 use iggy::client_provider::{self, ClientProviderConfig};
 use iggy::clients::client::IggyClient;
 use iggy::prelude::{
-    Aes256GcmEncryptor, ClientError, ClusterNodeEndpoint, EncryptorKind, MetadataChangesQuery,
-    PersonalAccessTokenExpiry, StreamUpdateOptions, TopicUpdateOptions, TransportProtocol,
+    Aes256GcmEncryptor, AttestMigration, ClientError, ClusterNodeEndpoint, EncryptorKind,
+    MetadataChangesQuery, MigrationDecision, PersonalAccessTokenExpiry, StreamUpdateOptions,
+    TopicUpdateOptions, TransportProtocol,
 };
-use iggy_cli::commands::binary_context::common::{ContextManager, validate_transport};
+use iggy_cli::commands::binary_context::common::{
+    ContextConfig, ContextManager, validate_transport,
+};
 use iggy_cli::commands::binary_context::create_context::CreateContextCmd;
 use iggy_cli::commands::binary_context::delete_context::DeleteContextCmd;
 use iggy_cli::commands::binary_context::show_context::ShowContextCmd;
@@ -65,7 +74,20 @@ use iggy_cli::commands::{
         get_cluster_members::GetClusterMembersCmd,
         get_cluster_metadata::GetClusterMetadataCmd,
         get_cluster_operation::GetClusterOperationCmd,
+        migrate_cluster::{AttestClusterMigrationCmd, ClusterMigrationStep, MigrateClusterCmd},
         place_cluster_partitions::{ClusterPlacement, PlaceClusterPartitionsCmd},
+    },
+    binary_connectors::{
+        client::{ConnectorEndpoint, ConnectorKind as ApiConnectorKind},
+        config::{
+            ActivateConnectorConfigCmd, CreateConnectorConfigCmd, DeleteConnectorConfigCmd,
+            GetConnectorConfigCmd, GetConnectorConfigsCmd, GetConnectorPluginConfigCmd,
+        },
+        get_connector::GetConnectorCmd,
+        get_connectors::GetConnectorsCmd,
+        get_transforms::GetTransformsCmd,
+        restart_connector::RestartConnectorCmd,
+        stats::GetConnectorStatsCmd,
     },
     binary_consumer_groups::{
         create_consumer_group::CreateConsumerGroupCmd,
@@ -126,6 +148,21 @@ use main_login_session::{
     LoginCmd, LoginSessionExpiry, LogoutCmd, SessionAction, SessionStatusCmd, ensure_default_store,
 };
 
+const fn connector_kind(kind: ConnectorKind) -> ApiConnectorKind {
+    match kind {
+        ConnectorKind::Sink => ApiConnectorKind::Sinks,
+        ConnectorKind::Source => ApiConnectorKind::Sources,
+    }
+}
+
+fn connector_endpoint(cli_options: &CliOptions) -> ConnectorEndpoint {
+    ConnectorEndpoint {
+        api_url: cli_options.connectors_api_url.clone(),
+        api_key: cli_options.connectors_api_key.clone(),
+        tls_ca_file: cli_options.connectors_tls_ca_file.clone(),
+    }
+}
+
 fn get_command(
     command: Command,
     cli_options: &CliOptions,
@@ -158,6 +195,7 @@ fn get_command(
         Command::Message(command) => message_command(command),
         Command::ConsumerOffset(command) => consumer_offset_command(command),
         Command::Context(command) => context_command(command),
+        Command::Connector(command) => connector_command(command, cli_options),
         #[cfg(feature = "login-session")]
         Command::Login(login_args) => Box::new(LoginCmd::new(
             server_address.to_string(),
@@ -341,6 +379,10 @@ fn client_command(command: ClientAction) -> Box<dyn CliCommand> {
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Cluster subcommands share one exhaustive dispatch table"
+)]
 fn cluster_command(command: ClusterAction, cli_options: &CliOptions) -> Box<dyn CliCommand> {
     match command {
         ClusterAction::Metadata(args) => {
@@ -358,7 +400,7 @@ fn cluster_command(command: ClusterAction, cli_options: &CliOptions) -> Box<dyn 
         ClusterAction::Admit(args) => Box::new(AdmitClusterNodeCmd::new(
             ClusterNodeEndpoint {
                 name: args.name.clone(),
-                ip: args.ip.to_string(),
+                ip: args.host,
                 tcp: args.tcp_port,
                 quic: args.quic_port,
                 http: args.http_port,
@@ -381,6 +423,7 @@ fn cluster_command(command: ClusterAction, cli_options: &CliOptions) -> Box<dyn 
         ClusterAction::Cancel(args) => Box::new(CancelClusterAdmissionCmd::new(
             args.operation_id,
             args.request_id,
+            args.expected_revision,
             cli_options.quiet,
         )),
         ClusterAction::Move(args) => Box::new(PlaceClusterPartitionsCmd::new(
@@ -433,7 +476,73 @@ fn cluster_command(command: ClusterAction, cli_options: &CliOptions) -> Box<dyn 
             args.request_id,
             cli_options.quiet,
         )),
+        ClusterAction::ActivateRelease(args) => Box::new(PlaceClusterPartitionsCmd::new(
+            ClusterPlacement::ActivateRelease {
+                source_level: args.source_level,
+                target_level: args.target_level,
+                expected_revision: args.expected_revision,
+            },
+            args.request_id,
+            cli_options.quiet,
+        )),
+        ClusterAction::Migration(action) => migration_command(action, cli_options.quiet),
     }
+}
+
+fn migration_command(action: ClusterMigrationAction, quiet: bool) -> Box<dyn CliCommand> {
+    let (step, retry) = match action {
+        ClusterMigrationAction::Begin(args) => (
+            ClusterMigrationStep::Begin {
+                verifier: args.verifier,
+                target_cluster: args.target_cluster,
+                generation: args.generation,
+                migration_id: args.migration_id,
+            },
+            args.retry,
+        ),
+        ClusterMigrationAction::Seal(args) => (
+            ClusterMigrationStep::Seal {
+                operation_id: args.operation_id,
+                deadline_us: args.deadline_us,
+            },
+            args.retry,
+        ),
+        ClusterMigrationAction::Grant(args) => (
+            ClusterMigrationStep::Decide {
+                proof: Some(args.proof),
+                operation_id: args.operation_id,
+                decision: MigrationDecision::Grant {
+                    evidence: args.evidence,
+                    final_manifest: args.final_manifest,
+                    target_root: args.target_root,
+                },
+            },
+            args.retry,
+        ),
+        ClusterMigrationAction::Abort(args) => (
+            ClusterMigrationStep::Decide {
+                proof: None,
+                operation_id: args.operation_id,
+                decision: MigrationDecision::Abort,
+            },
+            args.retry,
+        ),
+        ClusterMigrationAction::Attest(args) => {
+            return Box::new(AttestClusterMigrationCmd::new(
+                args.node,
+                AttestMigration {
+                    operation_id: args.operation_id,
+                    challenge: args.challenge,
+                },
+            ));
+        }
+    };
+    Box::new(MigrateClusterCmd::new(
+        step,
+        retry.request_id,
+        retry.expected_revision,
+        quiet,
+    ))
 }
 
 fn geo_command(command: GeoAction) -> Box<dyn CliCommand> {
@@ -521,12 +630,78 @@ fn context_command(command: ContextAction) -> Box<dyn CliCommand> {
         ContextAction::Use(use_args) => Box::new(UseContextCmd::new(use_args.context_name)),
         ContextAction::Create(create_args) => {
             let context_name = create_args.context_name.clone();
-            Box::new(CreateContextCmd::new(context_name, create_args.into()))
+            let config: ContextConfig = (*create_args).into();
+            Box::new(CreateContextCmd::new(context_name, config))
         }
         ContextAction::Delete(delete_args) => {
             Box::new(DeleteContextCmd::new(delete_args.context_name))
         }
         ContextAction::Show(show_args) => Box::new(ShowContextCmd::new(show_args.context_name)),
+    }
+}
+
+fn connector_command(command: ConnectorAction, cli_options: &CliOptions) -> Box<dyn CliCommand> {
+    match command {
+        ConnectorAction::List(args) => Box::new(GetConnectorsCmd::new(
+            connector_kind(args.kind),
+            args.list_mode.into(),
+            connector_endpoint(cli_options),
+        )),
+        ConnectorAction::Get(args) => Box::new(GetConnectorCmd::new(
+            connector_kind(args.kind),
+            args.key,
+            connector_endpoint(cli_options),
+        )),
+        ConnectorAction::Transforms(args) => Box::new(GetTransformsCmd::new(
+            connector_kind(args.kind),
+            args.key,
+            connector_endpoint(cli_options),
+        )),
+        ConnectorAction::Restart(args) => Box::new(RestartConnectorCmd::new(
+            connector_kind(args.kind),
+            args.key,
+            connector_endpoint(cli_options),
+        )),
+        ConnectorAction::Stats => {
+            Box::new(GetConnectorStatsCmd::new(connector_endpoint(cli_options)))
+        }
+        ConnectorAction::Config(action) => match action {
+            ConnectorConfigAction::List(args) => Box::new(GetConnectorConfigsCmd::new(
+                connector_kind(args.kind),
+                args.key,
+                connector_endpoint(cli_options),
+            )),
+            ConnectorConfigAction::Get(args) => Box::new(GetConnectorConfigCmd::new(
+                connector_kind(args.kind),
+                args.key,
+                args.version,
+                connector_endpoint(cli_options),
+            )),
+            ConnectorConfigAction::Plugin(args) => Box::new(GetConnectorPluginConfigCmd::new(
+                connector_kind(args.kind),
+                args.key,
+                args.format,
+                connector_endpoint(cli_options),
+            )),
+            ConnectorConfigAction::Create(args) => Box::new(CreateConnectorConfigCmd::new(
+                connector_kind(args.kind),
+                args.key,
+                args.file,
+                connector_endpoint(cli_options),
+            )),
+            ConnectorConfigAction::Delete(args) => Box::new(DeleteConnectorConfigCmd::new(
+                connector_kind(args.kind),
+                args.key,
+                args.version,
+                connector_endpoint(cli_options),
+            )),
+            ConnectorConfigAction::Activate(args) => Box::new(ActivateConnectorConfigCmd::new(
+                connector_kind(args.kind),
+                args.key,
+                args.version,
+                connector_endpoint(cli_options),
+            )),
+        },
     }
 }
 
@@ -658,4 +833,102 @@ async fn run() -> Result<(), IggyCmdError> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod connector_command_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn explain(args: &[&str]) -> String {
+        let args =
+            IggyConsoleArgs::try_parse_from(std::iter::once("iggy").chain(args.iter().copied()))
+                .unwrap();
+        let command = args.command.unwrap();
+        get_command(command, &args.cli, "").explain()
+    }
+
+    #[test]
+    fn should_build_the_command_for_each_connector_subcommand() {
+        let cases = [
+            (
+                vec!["connector", "list", "sink"],
+                "list sinks in table mode",
+            ),
+            (
+                vec!["connector", "list", "source", "-l", "list"],
+                "list sources in list mode",
+            ),
+            (vec!["connector", "get", "sink", "k"], "get sink k"),
+            (
+                vec!["connector", "transforms", "source", "k"],
+                "get transforms of source k",
+            ),
+            (vec!["connector", "restart", "sink", "k"], "restart sink k"),
+            (
+                vec!["connector", "stats"],
+                "get connectors runtime statistics",
+            ),
+            (
+                vec!["connector", "config", "list", "sink", "k"],
+                "list configurations of sink k",
+            ),
+            (
+                vec!["connector", "config", "get", "sink", "k"],
+                "get active configuration of sink k",
+            ),
+            (
+                vec!["connector", "config", "get", "source", "k", "-v", "2"],
+                "get configuration version 2 of source k",
+            ),
+            (
+                vec!["connector", "config", "plugin", "sink", "k"],
+                "get plugin configuration of sink k",
+            ),
+            (
+                vec!["connector", "config", "create", "sink", "k"],
+                "create configuration for sink k",
+            ),
+            (
+                vec!["connector", "config", "delete", "sink", "k", "-v", "3"],
+                "delete configuration version 3 of sink k",
+            ),
+            (
+                vec!["connector", "config", "activate", "source", "k", "-v", "3"],
+                "activate configuration version 3 of source k",
+            ),
+        ];
+
+        for (args, expected) in cases {
+            assert_eq!(explain(&args), expected, "for {args:?}");
+        }
+    }
+
+    #[test]
+    fn should_take_endpoint_from_the_cli_options() {
+        let args = IggyConsoleArgs::try_parse_from([
+            "iggy",
+            "--connectors-api-url",
+            "https://runtime:8081",
+            "--connectors-api-key",
+            "secret",
+            "--connectors-tls-ca-file",
+            "ca.pem",
+            "connector",
+            "stats",
+        ])
+        .unwrap();
+
+        let endpoint = connector_endpoint(&args.cli);
+
+        assert_eq!(endpoint.api_url.as_deref(), Some("https://runtime:8081"));
+        assert_eq!(endpoint.api_key.as_deref(), Some("secret"));
+        assert_eq!(endpoint.tls_ca_file, Some(PathBuf::from("ca.pem")));
+    }
+
+    #[test]
+    fn should_map_kinds_to_routes() {
+        assert_eq!(connector_kind(ConnectorKind::Sink).path(), "sinks");
+        assert_eq!(connector_kind(ConnectorKind::Source).path(), "sources");
+    }
 }

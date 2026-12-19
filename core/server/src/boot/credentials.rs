@@ -21,7 +21,7 @@ use crate::boot::topology::TcpTopology;
 use crate::replica_credentials::replica_tls_client;
 use crate::server_error::ServerError;
 use crate::shell::ShellShard;
-use configs::cluster::{ClusterConfig, ClusterTlsConfig};
+use configs::cluster::{ClusterConfig, ClusterNodeConfig, ClusterTlsConfig};
 use configs::server::ServerConfig;
 use consensus::{BootstrapEndpoint, MetadataBootstrap, MetadataHandle, RESERVED_CLIENT_ID};
 use futures::{FutureExt, pin_mut, select};
@@ -43,7 +43,8 @@ use message_bus::lifecycle::ShutdownToken;
 use message_bus::replica::handshake::ReplicaTlsCtx;
 use message_bus::replica::io as replica_io;
 use message_bus::transports::tls::{
-    REPLICA_ALPN, TlsServerCredentials, load_ca_pem, load_pem, self_signed_for_loopback,
+    REPLICA_ALPN, TlsServerCredentials, default_crypto_provider, load_ca_pem, load_pem,
+    self_signed_for_loopback,
 };
 use metadata::impls::metadata::{IggySnapshot, StreamsFrontend};
 use metadata::impls::recovery::RecoveryError;
@@ -72,7 +73,6 @@ pub(in crate::boot) type RootCredentials = CreateUserRequest;
 ///
 /// # Errors
 /// Returns an error if a standalone primary needs credentials or root creation is rejected.
-#[allow(clippy::future_not_send, clippy::too_many_lines)]
 pub async fn initialize_root_user<B, J, S, SB, Sleep>(
     shard: &Rc<ShellShard<B, J, S, SB>>,
     root_credentials: Option<&CreateUserRequest>,
@@ -185,6 +185,11 @@ where
 ///
 /// Mutates the process environment, so the caller must still be
 /// single-threaded.
+#[expect(
+    unsafe_code,
+    reason = "`env::set_var` is sound only while the process is single-threaded, which the \
+              caller promises by this function's safety contract"
+)]
 pub unsafe fn apply_default_root_credentials(enabled: bool) {
     if !enabled {
         return;
@@ -223,11 +228,14 @@ pub(in crate::boot) fn resolve_root_credentials(
     let persisted_root = validate_root_journal(&metadata_path)?;
     let is_solo = !config.cluster.enabled || config.cluster.nodes.len() == 1;
     let seed_required = is_solo && !persisted_root;
-    let username = env::var(IGGY_ROOT_USERNAME_ENV).ok();
-    let password = env::var(IGGY_ROOT_PASSWORD_ENV).ok();
+    let env_username = env::var(IGGY_ROOT_USERNAME_ENV).ok();
+    let env_password = env::var(IGGY_ROOT_PASSWORD_ENV).ok();
 
-    let credentials =
-        validate_root_credentials(seed_required, username.as_deref(), password.as_deref())?;
+    let credentials = validate_root_credentials(
+        seed_required,
+        env_username.as_deref(),
+        env_password.as_deref(),
+    )?;
     credentials
         .map(|(username, password)| {
             let username =
@@ -361,9 +369,8 @@ fn validate_credential_length(
 /// uses mutual TLS. Both modes also run the replica PSK handshake.
 ///
 /// Both rustls configs are TLS 1.3 only with the [`REPLICA_ALPN`]
-/// protocol pinned. The dialer's SNI / certificate-verify name for each
-/// peer is the roster entry's `ip` field (a hostname or IP literal, the
-/// same string the connector dials).
+/// protocol pinned. Peers verify the configured replica host even when
+/// DNS returns a different address on the next dial.
 pub(in crate::boot) fn load_replica_tls_ctx(
     config: &ServerConfig,
     topology: &TcpTopology,
@@ -383,24 +390,23 @@ pub(in crate::boot) fn load_replica_tls_ctx(
     }
     let credentials = if tls.self_signed {
         warn_ignored_certificate_files("cluster.tls", &tls.cert_file, &tls.key_file);
-        let admitted_ip = topology
-            .admission
-            .as_ref()
-            .map(|record| record.endpoint.ip().to_string());
-        let san = config
-            .cluster
-            .nodes
-            .iter()
-            .find(|node| node.replica_id == topology.self_replica_id)
-            .map(|node| node.ip.as_str())
-            .or(admitted_ip.as_deref())
-            .ok_or_else(|| {
-                credential_error(std::io::Error::other(format!(
-                    "replica id {} not present in cluster.nodes",
-                    topology.self_replica_id
-                )))
-            })?;
-        let (cert_chain, key_der) = server_common::generate_self_signed_certificate(san)
+        let san = if let Some(record) = &topology.admission {
+            record.endpoint.host().to_string()
+        } else {
+            let node = config
+                .cluster
+                .nodes
+                .iter()
+                .find(|node| node.replica_id == topology.self_replica_id)
+                .ok_or_else(|| {
+                    credential_error(std::io::Error::other(format!(
+                        "replica id {} not present in cluster.nodes",
+                        topology.self_replica_id
+                    )))
+                })?;
+            static_tls_host(node)?
+        };
+        let (cert_chain, key_der) = server_common::generate_self_signed_certificate(&san)
             .map_err(|error| credential_error(std::io::Error::other(error.to_string())))?;
         TlsServerCredentials {
             cert_chain,
@@ -410,14 +416,18 @@ pub(in crate::boot) fn load_replica_tls_ctx(
         load_pem(Path::new(&tls.cert_file), Path::new(&tls.key_file)).map_err(credential_error)?
     };
 
-    let builder = rustls::ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13]);
+    let provider = default_crypto_provider();
+    let builder = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|error| credential_error(std::io::Error::other(error)))?;
     let builder = if tls.voter_certificate_sha256.is_empty() {
         builder.with_no_client_auth()
     } else {
         let roots = load_ca_pem(Path::new(&tls.ca_file)).map_err(credential_error)?;
-        let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
-            .build()
-            .map_err(|error| credential_error(std::io::Error::other(error)))?;
+        let verifier =
+            rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
+                .build()
+                .map_err(|error| credential_error(std::io::Error::other(error)))?;
         builder.with_client_cert_verifier(verifier)
     };
     let mut server = builder
@@ -439,16 +449,17 @@ pub(in crate::boot) fn load_replica_tls_ctx(
         .nodes
         .iter()
         .map(|node| {
-            let name = ServerName::try_from(node.ip.clone()).map_err(|error| {
+            let host = static_tls_host(node)?;
+            let name = ServerName::try_from(host.as_str()).map_err(|error| {
                 credential_error(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
                     format!(
-                        "cluster node '{}' ip '{}' is not a valid TLS server name: {error}",
-                        node.name, node.ip
+                        "cluster node '{}' host '{host}' is not a valid TLS server name: {error}",
+                        node.name
                     ),
                 ))
             })?;
-            Ok((node.replica_id, name))
+            Ok((node.replica_id, name.to_owned()))
         })
         .collect::<Result<HashMap<_, _>, ServerError>>()?;
 
@@ -470,6 +481,13 @@ pub(in crate::boot) fn load_replica_tls_ctx(
             })
             .collect::<Result<Vec<_>, ServerError>>()?,
     }))
+}
+
+// A mapped IPv6 SAN carries 16 octets even when the dial address
+// canonicalizes to IPv4. Verify the literal the certificate was issued for.
+fn static_tls_host(node: &ClusterNodeConfig) -> Result<String, ServerError> {
+    let host = node.replica_host().map_err(ServerError::Config)?;
+    Ok(node.ip.clone().unwrap_or_else(|| host.to_string()))
 }
 
 fn restored_replica_tls(
@@ -603,6 +621,27 @@ fn warn_ignored_certificate_files(section: &str, cert_file: &str, key_file: &str
 mod tests {
     use super::*;
     use iggy_binary_protocol::{Command, HEADER_SIZE};
+    use message_bus::transports::tls::install_default_crypto_provider;
+
+    #[test]
+    fn given_a_mapped_ipv6_peer_when_loading_tls_should_preserve_the_original_ip_family() {
+        install_default_crypto_provider();
+        let mut config: ServerConfig = toml::from_str(include_str!("../../config.toml")).unwrap();
+        config.cluster.enabled = true;
+        config.cluster.tls.enabled = true;
+        config.cluster.tls.self_signed = true;
+        let literal = "::ffff:10.0.0.9";
+        config.cluster.nodes[0].ip = Some(literal.into());
+        let topology = crate::boot::topology::resolve_tcp_topology(&config, Some(0), None).unwrap();
+        let tls = load_replica_tls_ctx(&config, &topology, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(tls.peer_names[&0], ServerName::try_from(literal).unwrap());
+        assert_eq!(
+            topology.replica_listen_addr.unwrap().ip().to_string(),
+            "10.0.0.9"
+        );
+    }
 
     #[test]
     fn given_a_bootstrap_pin_when_restarting_should_restore_it_even_with_an_empty_pin_table() {
@@ -617,13 +656,13 @@ mod tests {
         cluster.tls.enabled = true;
         cluster.tls.self_signed = false;
         assert_eq!(
-            restored_replica_tls(&cluster, &[endpoint])
+            restored_replica_tls(&cluster, std::slice::from_ref(&endpoint))
                 .expect("restored")
                 .voter_certificate_sha256[3],
             "09".repeat(32)
         );
         cluster.tls.self_signed = true;
-        assert!(restored_replica_tls(&cluster, &[endpoint]).is_err());
+        assert!(restored_replica_tls(&cluster, std::slice::from_ref(&endpoint)).is_err());
     }
 
     #[test]

@@ -18,11 +18,15 @@
 use super::{
     COMMIT_WALK_OPS_MAX, CommitWalkStop, IggyMetadata, StreamsFrontend, build_prepare_message,
     resolve_acting_user_id, resolve_manage_cluster, resolve_replication_factor,
-    resolve_update_resource,
+    resolve_update_resource, validate_partitions_limit,
 };
-use crate::stm::StateMachine;
 use crate::stm::cluster::AdmissionState;
+use crate::stm::import::{
+    IMPORT_REPLICATION_FACTOR, import_partitions_to_assign, import_topic_is_retry,
+    imported_consensus_group_ceiling, set_import_assignments,
+};
 use crate::stm::shadow::ShadowTopicRequest;
+use crate::stm::{StateMachine, partitions_per_prepare};
 use consensus::{
     Pipeline, PipelineEntry, Project, VsrConsensus, replicate_prepare,
     send_prepare_ok as send_prepare_ok_common,
@@ -42,6 +46,7 @@ use iggy_binary_protocol::requests::topics::{
 use iggy_binary_protocol::{
     Command, Operation, PrepareHeader, ReplyHeader, RoutedRequestHeader, WireDecode, WireEncode,
 };
+use iggy_common::defaults::DEFAULT_ROOT_USER_ID;
 use iggy_common::wire_conversions::{resource_options_from_wire, resource_options_to_wire};
 use iggy_common::{
     HeaderKey, IggyError, OptionAdmissionContext, OptionKey, OptionOperation, OptionValue,
@@ -175,43 +180,7 @@ where
                 Ok(build_prepare_message(consensus, &header, operation, &body))
             }
             Operation::ManageCluster => {
-                let request = ManageClusterRequest::decode_from(request_body)
-                    .map_err(|_| IggyError::InvalidCommand)?;
-                if let (Some(pinned), WireClusterAction::PromoteMetadataVoters(promotion)) =
-                    (self.pinned_slots.get(), &request.action)
-                    && self.mux_stm.streams().read(|inner| {
-                        promotion.nodes.iter().any(|node| {
-                            inner
-                                .cluster
-                                .admissions
-                                .values()
-                                .find(|entry| {
-                                    entry.slot.get() == *node
-                                        && entry.state == AdmissionState::Bound
-                                })
-                                .map_or_else(
-                                    || {
-                                        pinned & 1_u32.checked_shl(u32::from(*node)).unwrap_or(0)
-                                            == 0
-                                    },
-                                    |entry| entry.certificate.is_none(),
-                                )
-                        })
-                    })
-                {
-                    return Err(IggyError::ClusterVoterCertificateUnpinned);
-                }
-                let roster = self
-                    .static_roster
-                    .get()
-                    .unwrap_or_else(|| consensus.replica_count());
-                let body = resolve_manage_cluster(request, roster).to_bytes();
-                Ok(build_prepare_message(
-                    consensus,
-                    &header,
-                    Operation::ManageClusterResolved,
-                    &body,
-                ))
+                self.project_manage_cluster(consensus, &header, request_body)
             }
             _ => Ok(message.project(consensus)),
         }?;
@@ -224,6 +193,168 @@ where
             .borrow_mut()
             .remember(&prepare, consensus.replica_count())?;
         Ok(prepare)
+    }
+
+    fn project_manage_cluster(
+        &self,
+        consensus: &VsrConsensus<B, P>,
+        header: &RoutedRequestHeader,
+        request_body: &[u8],
+    ) -> Result<Message<PrepareHeader>, IggyError> {
+        self.mux_stm
+            .users()
+            .authorize(|permissions| permissions.manage_cluster(header.user_id))?;
+        let (_, _, kind) = ManageClusterRequest::decode_header(request_body)
+            .map_err(|_| IggyError::InvalidCommand)?;
+        if kind.is_migration() && header.user_id != DEFAULT_ROOT_USER_ID {
+            return Err(IggyError::Unauthorized);
+        }
+        let request = ManageClusterRequest::decode_from(request_body)
+            .map_err(|_| IggyError::InvalidCommand)?;
+        if let WireClusterAction::BeginMigration { verifier: None, .. } = &request.action
+            && !self
+                .mux_stm
+                .streams()
+                .read(|inner| inner.cluster.has_request(request.request_id))
+        {
+            return Err(IggyError::InvalidCommand);
+        }
+        if let (Some(pinned), WireClusterAction::PromoteMetadataVoters(promotion)) =
+            (self.pinned_slots.get(), &request.action)
+            && self.mux_stm.streams().read(|inner| {
+                !inner.cluster.has_request(request.request_id)
+                    && promotion.nodes.iter().any(|node| {
+                        inner
+                            .cluster
+                            .admissions
+                            .values()
+                            .find(|entry| {
+                                entry.slot.get() == *node && entry.state == AdmissionState::Bound
+                            })
+                            .map_or_else(
+                                || pinned & 1_u32.checked_shl(u32::from(*node)).unwrap_or(0) == 0,
+                                |entry| entry.certificate.is_none(),
+                            )
+                    })
+            })
+        {
+            return Err(IggyError::ClusterVoterCertificateUnpinned);
+        }
+        let mut request = request;
+        self.upgrade_legacy_manage_action(&mut request);
+        let roster = self
+            .static_roster
+            .get()
+            .unwrap_or_else(|| consensus.replica_count());
+        let mut resolved = resolve_manage_cluster(request, roster);
+        if let Some(partitions_count) =
+            import_partitions_to_assign(&resolved, consensus.message_bus().max_message_size())?
+            && !self
+                .mux_stm
+                .streams()
+                .read(|state| import_topic_is_retry(state, &resolved))
+        {
+            let limit = self.partitions_max.get();
+            if limit != 0 {
+                let committed =
+                    u64::try_from(self.mux_stm.streams().partition_count()).unwrap_or(u64::MAX);
+                validate_partitions_limit(limit, partitions_count, committed)?;
+                let pending = self.pending_partitions()?;
+                validate_partitions_limit(
+                    limit,
+                    partitions_count,
+                    committed.saturating_add(pending),
+                )
+                .map_err(|_| IggyError::TransientNotAccepted)?;
+            }
+            let partitions = self.assign_partitions(
+                consensus.view(),
+                partitions_count,
+                Some(IMPORT_REPLICATION_FACTOR),
+            )?;
+            set_import_assignments(&mut resolved, partitions);
+        }
+        if let WireClusterAction::MovePartition(movement) = &resolved.request.action {
+            self.check_pending_placement_changes()?;
+            self.mux_stm
+                .streams()
+                .read(|inner| inner.cluster.admit_move(&resolved, movement, inner))?;
+        } else if matches!(
+            resolved.request.action,
+            WireClusterAction::ReplaceNode { .. }
+                | WireClusterAction::EvacuateNode { .. }
+                | WireClusterAction::PromoteMetadataVoters(_)
+                | WireClusterAction::RedistributeNodes { .. }
+        ) {
+            self.check_pending_placement_changes()?;
+            self.mux_stm
+                .streams()
+                .read(|inner| inner.cluster.admit_placement(&resolved, inner))?;
+        }
+        let body = resolved.to_bytes();
+        Ok(build_prepare_message(
+            consensus,
+            header,
+            Operation::ManageClusterResolved,
+            &body,
+        ))
+    }
+
+    /// Rewrites newly admitted legacy `CancelAdmission` and `DecideMigration`
+    /// actions to their revision-20 variants so WAL replay applies the new
+    /// rules deterministically while keeping retries of pre-upgrade requests
+    /// matched against their stored records.
+    fn upgrade_legacy_manage_action(&self, request: &mut ManageClusterRequest) {
+        match &request.action {
+            WireClusterAction::CancelAdmission { operation_id } => {
+                let operation_id = *operation_id;
+                let keep_legacy = self
+                    .mux_stm
+                    .streams()
+                    .read(|inner| inner.cluster.matches_legacy_request(request));
+                if !keep_legacy {
+                    request.action = WireClusterAction::CancelOperation { operation_id };
+                }
+            }
+            WireClusterAction::DecideMigration {
+                proof,
+                operation_id,
+                decision,
+            } => {
+                let (proof, operation_id, decision) = (*proof, *operation_id, *decision);
+                let keep_legacy = self.mux_stm.streams().read(|inner| {
+                    inner
+                        .cluster
+                        .migration
+                        .operation_of_request(request.request_id)
+                        .is_some()
+                });
+                if !keep_legacy {
+                    request.action = WireClusterAction::DecideSignedMigration {
+                        proof,
+                        operation_id,
+                        decision,
+                    };
+                }
+            }
+            WireClusterAction::AdmitNode(_)
+            | WireClusterAction::CancelOperation { .. }
+            | WireClusterAction::MovePartition(_)
+            | WireClusterAction::EvacuateNode { .. }
+            | WireClusterAction::RedistributeNodes { .. }
+            | WireClusterAction::ReplaceNode { .. }
+            | WireClusterAction::MaintainNode { .. }
+            | WireClusterAction::PromoteMetadataVoters(_)
+            | WireClusterAction::RemoveMetadataVoter { .. }
+            | WireClusterAction::ActivateRelease { .. }
+            | WireClusterAction::BeginMigration { .. }
+            | WireClusterAction::SealMigration { .. }
+            | WireClusterAction::DecideSignedMigration { .. }
+            | WireClusterAction::BeginImport { .. }
+            | WireClusterAction::PrepareImport { .. }
+            | WireClusterAction::OpenImport { .. }
+            | WireClusterAction::ImportCatalog(_) => {}
+        }
     }
 
     /// Project a `CreateTopic` request into a `CreateTopicWithAssignments`
@@ -315,22 +446,30 @@ where
         validate_local_retention(&stored)?;
         validate_read_cache(&stored)?;
         let derived_options = resource_options_to_wire(&derived, OptionsProvenance::All)?;
-        let partitions = self.assign_partitions(
-            consensus.view(),
-            request.partitions_count,
-            Some(replication_factor),
-        )?;
-        let body = PersistedCreateTopicRequest {
+        let mut create = PersistedCreateTopicRequest {
             request,
             derived_options,
-            partitions,
+            partitions: Vec::new(),
+            initial_segments_count: iggy_common::MATERIALIZED_SEGMENTS_FLOOR,
+        };
+        let capacity = partitions_per_prepare(
+            &create,
+            usize::from(replication_factor),
+            consensus.message_bus().max_message_size(),
+        );
+        if capacity.is_none_or(|limit| create.request.partitions_count as usize > limit) {
+            return Err(IggyError::TooBigMessagePayload);
         }
-        .to_bytes();
+        create.partitions = self.assign_partitions(
+            consensus.view(),
+            create.request.partitions_count,
+            Some(replication_factor),
+        )?;
         Ok(build_prepare_message(
             consensus,
             header,
             Operation::CreateTopicWithAssignments,
-            &body,
+            &create.to_bytes(),
         ))
     }
 
@@ -604,13 +743,21 @@ where
                     | ShadowTopicRequest::RestoreStream { .. }
                     | ShadowTopicRequest::SetReadCache { .. }
                     | ShadowTopicRequest::FollowSuccessor { .. }
-                    | ShadowTopicRequest::SetGeoMode { .. } => return,
+                    | ShadowTopicRequest::SetGeoMode { .. }
+                    | ShadowTopicRequest::StartTiering { .. }
+                    | ShadowTopicRequest::ProveTopics { .. }
+                    | ShadowTopicRequest::FinishRecovery { .. } => return,
                 };
                 if let Some(highest_consensus_group_id) = partitions
                     .iter()
                     .map(|partition| partition.consensus_group_id)
                     .max()
                 {
+                    self.allocator.observe(highest_consensus_group_id);
+                }
+            }
+            Operation::ManageClusterResolved => {
+                if let Some(highest_consensus_group_id) = imported_consensus_group_ceiling(body) {
                     self.allocator.observe(highest_consensus_group_id);
                 }
             }

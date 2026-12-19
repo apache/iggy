@@ -37,7 +37,7 @@ use rand::RngExt;
 use rand_xoshiro::Xoshiro256PlusPlus;
 use rand_xoshiro::rand_core::SeedableRng;
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::rc::Rc;
@@ -45,13 +45,13 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
-pub use time::{SimInstant, TimerHandle};
+pub use time::TimerHandle;
 
 /// Ready on the second poll; the first re-queues the task behind every other
 /// ready task, exactly like a wake arriving mid-await. Lets a task give the
 /// executor a turn without parking on a timer, which would only wake it at
 /// the next step.
-pub(crate) struct YieldOnce(bool);
+pub struct YieldOnce(bool);
 
 impl Future for YieldOnce {
     type Output = ();
@@ -67,7 +67,7 @@ impl Future for YieldOnce {
     }
 }
 
-pub(crate) const fn yield_once() -> YieldOnce {
+pub const fn yield_once() -> YieldOnce {
     YieldOnce(false)
 }
 
@@ -87,12 +87,21 @@ pub struct TaskId {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunOutcome {
     /// No task is ready: every live task waits on a wake (channel or timer).
-    Quiescent { polls: u32 },
+    Quiescent {
+        /// Task polls this call made.
+        polls: u32,
+    },
     /// The poll budget ran out with tasks still ready. In the simulator this
     /// is always a bug (livelock); callers should panic with the seed.
-    BudgetExhausted { polls: u32 },
+    BudgetExhausted {
+        /// Task polls this call made, equal to the budget.
+        polls: u32,
+    },
 }
 
+/// The executor that polls every task of a simulation on one thread. It picks
+/// the next ready task with a PRNG seeded from the run seed, so the schedule
+/// replays from the seed and the wake history.
 pub struct DetExecutor {
     /// Task slab; slots are recycled through `free` with bumped generations.
     /// Index-addressed everywhere.
@@ -112,6 +121,10 @@ pub struct DetExecutor {
     /// Task ids of detached spawns keyed by owning replica, so a crash can
     /// abort a replica's in-flight dispatch tasks alongside its pump.
     spawned: BTreeMap<u8, Vec<TaskId>>,
+    /// Replicas whose tasks wait unpolled, see [`Self::set_replica_paused`].
+    paused: BTreeSet<u8>,
+    /// Ready tasks of paused replicas, in the order the pick met them.
+    parked: Vec<TaskId>,
     live: usize,
     poll_seq: u64,
     trace_hash: u64,
@@ -119,7 +132,7 @@ pub struct DetExecutor {
 
 impl DetExecutor {
     #[must_use]
-    pub fn new(seed: u64) -> Self {
+    pub(crate) fn new(seed: u64) -> Self {
         Self {
             tasks: Vec::new(),
             free: Vec::new(),
@@ -131,6 +144,8 @@ impl DetExecutor {
             timer: TimerHandle::new(),
             spawns: Rc::new(PendingSpawns::default()),
             spawned: BTreeMap::new(),
+            paused: BTreeSet::new(),
+            parked: Vec::new(),
             live: 0,
             poll_seq: 0,
             trace_hash: FNV_OFFSET,
@@ -146,6 +161,51 @@ impl DetExecutor {
     /// Panics if more than `u32::MAX` slots would be needed.
     pub fn spawn(&mut self, future: impl Future<Output = ()> + 'static) -> TaskId {
         self.spawn_boxed(Box::pin(future), None)
+    }
+
+    /// [`Self::spawn`] for a task of `replica`, which
+    /// [`Self::set_replica_paused`] pauses with the replica.
+    pub fn spawn_owned(
+        &mut self,
+        replica: u8,
+        future: impl Future<Output = ()> + 'static,
+    ) -> TaskId {
+        self.spawn_boxed(Box::pin(future), Some(replica))
+    }
+
+    /// Stop polling the tasks of `replica`, or poll them again. A task of a
+    /// paused replica that turns ready waits, with every wake it gets, until
+    /// the replica resumes: its CPU is gone while time runs on.
+    pub fn set_replica_paused(&mut self, replica: u8, paused: bool) {
+        if paused {
+            let _: bool = self.paused.insert(replica);
+            return;
+        }
+        if !self.paused.remove(&replica) {
+            return;
+        }
+        // A task aborted while parked, by a crash of its replica, has no
+        // owner any more and leaves the list.
+        for id in std::mem::take(&mut self.parked) {
+            match self.owner_of(id) {
+                Some(owner) if owner == replica => self.ready.push(id),
+                Some(_) => self.parked.push(id),
+                None => {}
+            }
+        }
+    }
+
+    /// Whether [`Self::set_replica_paused`] paused `replica`.
+    #[must_use]
+    pub fn replica_paused(&self, replica: u8) -> bool {
+        self.paused.contains(&replica)
+    }
+
+    fn owner_of(&self, id: TaskId) -> Option<u8> {
+        match self.tasks.get(id.index as usize) {
+            Some(Slot::Occupied(state)) if state.generation == id.generation => state.owner,
+            _ => None,
+        }
     }
 
     /// Spawn an already-boxed future. Shared by [`Self::spawn`] and the
@@ -251,6 +311,14 @@ impl DetExecutor {
             // tasks (bounded by live pumps + in-flight dispatch tasks), so the
             // O(R) shift is cheap.
             let id = self.ready.remove(pick);
+            if !self.paused.is_empty()
+                && self
+                    .owner_of(id)
+                    .is_some_and(|owner| self.paused.contains(&owner))
+            {
+                self.parked.push(id);
+                continue;
+            }
             if self.poll_task(id) {
                 polls += 1;
             }
@@ -275,13 +343,8 @@ impl DetExecutor {
         self.timer.clone()
     }
 
-    /// Current virtual time.
-    #[must_use]
-    pub fn now(&self) -> SimInstant {
-        self.timer.now()
-    }
-
     /// Number of tasks that have been spawned and not yet finished/aborted.
+    #[cfg(test)]
     #[must_use]
     pub const fn live_tasks(&self) -> usize {
         self.live
@@ -411,10 +474,11 @@ struct TaskState {
     waker: Waker,
     /// Taken out during poll so no executor borrow spans user code.
     future: Option<Pin<Box<dyn Future<Output = ()>>>>,
-    /// Owning replica for a bus-spawned detached task (`None` for a direct
-    /// [`DetExecutor::spawn`]). Lets [`DetExecutor::vacate`] prune the id from
-    /// `spawned` on completion, keeping the per-replica vec bounded to live
-    /// tasks rather than every off-pump task the replica ever spawned.
+    /// Owning replica for a bus-spawned detached task or a pump (`None` for a
+    /// direct [`DetExecutor::spawn`]). Lets [`DetExecutor::vacate`] prune the
+    /// id from `spawned` on completion, keeping the per-replica vec bounded to
+    /// live tasks rather than every off-pump task the replica ever spawned,
+    /// and lets a paused replica park its tasks.
     owner: Option<u8>,
 }
 
@@ -484,6 +548,10 @@ fn fnv1a_fold(mut hash: u64, value: u64) -> u64 {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::let_underscore_untyped,
+    reason = "the simulator is test code and stops at the first broken assumption"
+)]
 mod tests {
     use super::*;
     use std::cell::Cell;
@@ -773,6 +841,29 @@ mod tests {
         );
         // A replica with no tracked spawns is a no-op.
         executor.abort_replica_spawned(2);
+    }
+
+    #[test]
+    fn resume_drops_parked_tasks_of_a_paused_replica_that_crashed() {
+        let mut executor = DetExecutor::new(37);
+        executor.set_replica_paused(1, true);
+        executor.set_replica_paused(2, true);
+        let resumed = executor.spawn_owned(1, async {});
+        let crashed = executor.spawn_owned(2, std::future::pending());
+        assert!(matches!(
+            executor.run_until_stalled(100),
+            RunOutcome::Quiescent { polls: 0 }
+        ));
+        assert_eq!(executor.parked.len(), 2);
+        assert!(executor.abort(crashed));
+
+        executor.set_replica_paused(1, false);
+
+        assert!(
+            executor.parked.is_empty(),
+            "the aborted task of the paused replica stays parked"
+        );
+        assert_eq!(executor.ready, vec![resumed]);
     }
 
     #[test]

@@ -27,7 +27,7 @@ use iggy_binary_protocol::{
 use iggy_binary_protocol::{PrimaryRebalanceKind, SegmentDeleteKind};
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
-use message_bus::MessageBus;
+use message_bus::{MessageBus, ReplicaLinkId};
 use metadata::impls::metadata::StreamsFrontend;
 use partitions::IggyPartition;
 use server_common::sharding::{IggyNamespace, METADATA_GROUP};
@@ -36,9 +36,12 @@ use server_common::{Message, MessageBag};
 /// The node a frame's replica link authenticated, and when the frame was queued.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FrameOrigin {
+    /// The node that the replica link authenticated.
     pub link_node: u8,
     /// [`consensus::configuration_installs`] when the router queued it.
     pub queued_at: u64,
+    /// Installed connection that delivered the frame, when carried by the transport.
+    pub link: Option<ReplicaLinkId>,
 }
 
 /// Where a frame from a replica link goes once it is bound to its sender.
@@ -62,7 +65,12 @@ where
     SB: SuperblockStore,
 {
     /// Deliver a frame from a replica link once it is bound to its sender.
-    #[allow(clippy::future_not_send)]
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "`MessageBag` has 25 variants; only the frames that cross a metadata \
+                  configuration epoch take a cut history path, and every other frame goes on \
+                  to the binding"
+    )]
     pub(crate) async fn on_replica_frame(&self, message: MessageBag, origin: FrameOrigin) {
         if self.refuses_retired_sender(&message, origin.link_node) {
             return;
@@ -110,11 +118,14 @@ where
                         inner
                             .cluster
                             .removed_metadata_voter(origin.link_node)
-                            .is_some_and(|record| record.source.epoch == epoch)
+                            .is_some_and(|record| epoch <= record.source.epoch)
                     });
                     if leaving {
                         let probe = consensus.storage_view_probe().into_generic().into_frozen();
-                        let _ = self.bus.send_to_replica(origin.link_node, probe).await;
+                        // Each later frame of the leaving node gets a probe of
+                        // its own, so a lost one is not sent again.
+                        let _: Option<()> =
+                            self.bus.send_to_replica(origin.link_node, probe).await.ok();
                     }
                 }
                 _ => {}
@@ -123,6 +134,12 @@ where
         let Some(delivery) = self.bind_replica_frame(&message, origin) else {
             return;
         };
+        if self
+            .consume_release_activation_frame(&message, origin)
+            .await
+        {
+            return;
+        }
         let Some(message) = self.without_stale_commit_entries(message, origin.queued_at) else {
             return;
         };
@@ -130,26 +147,8 @@ where
             Delivery::LearnerPull => {
                 self.on_learner_pull(message, origin.link_node).await;
             }
-            // The binding checked the member index the frame names.
             Delivery::Group => {
-                let provenance = if let MessageBag::Prepare(prepare) = &message
-                    && prepare.header().operation.is_partition()
-                    && self.group_consensus(prepare.header().group).is_none()
-                {
-                    let namespace = IggyNamespace::from_raw(prepare.header().group);
-                    Some(ParkProvenance {
-                        origin: Some(origin),
-                        epoch: self
-                            .plane
-                            .metadata()
-                            .mux_stm
-                            .streams()
-                            .created_revision_for_namespace(namespace),
-                        passes: 0,
-                    })
-                } else {
-                    None
-                };
+                let provenance = self.parked_prepare_origin(&message, origin);
                 self.dispatch_message(message, provenance).await;
             }
             Delivery::RefusedProbe { members, view } => {
@@ -159,6 +158,30 @@ where
                 }
             }
         }
+    }
+
+    fn parked_prepare_origin(
+        &self,
+        message: &MessageBag,
+        origin: FrameOrigin,
+    ) -> Option<ParkProvenance> {
+        let MessageBag::Prepare(prepare) = message else {
+            return None;
+        };
+        let header = prepare.header();
+        if !header.operation.is_partition() || self.group_consensus(header.group).is_some() {
+            return None;
+        }
+        Some(ParkProvenance {
+            origin: Some(origin),
+            epoch: self
+                .plane
+                .metadata()
+                .mux_stm
+                .streams()
+                .created_revision_for_namespace(IggyNamespace::from_raw(header.group)),
+            passes: 0,
+        })
     }
 }
 
@@ -171,6 +194,11 @@ where
     /// voter frame must name the member index its link's node holds, so no
     /// node can vote or acknowledge in another member's slot. A learner may
     /// only pull. Frames that name a node id must name the link's node.
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "`MessageBag` has 25 variants; only a `Prepare` binds to the primary of its \
+                  view, and every other voter frame to the member index that it names"
+    )]
     pub(crate) fn bind_replica_frame(
         &self,
         message: &MessageBag,
@@ -203,12 +231,7 @@ where
         }
         if let Some(epoch) = message.sender_epoch() {
             let local = consensus.configuration_epoch();
-            let metadata = self
-                .plane
-                .metadata()
-                .consensus
-                .as_ref()
-                .is_some_and(|metadata| metadata.group() == group);
+            let metadata = group == METADATA_GROUP;
             if metadata
                 && epoch < local
                 && let MessageBag::PrepareProgress(probe) = message
@@ -232,13 +255,18 @@ where
                     })
                 });
             }
-            // A node that missed the metadata cut repairs up to it from the
-            // voters that already entered the next epoch.
+            // A node that missed the metadata cut (including a removed source
+            // voter learning its removal) repairs up to it from the voters that
+            // already entered a newer epoch.
             if metadata && epoch < local && is_learner_pull(message) {
-                return consensus
-                    .role_of(link_node)
-                    .is_some()
-                    .then_some(Delivery::LearnerPull);
+                let allowed = consensus.role_of(link_node).is_some()
+                    || self.plane.metadata().mux_stm.streams().read(|inner| {
+                        inner
+                            .cluster
+                            .removed_metadata_voter(link_node)
+                            .is_some_and(|record| epoch <= record.source.epoch)
+                    });
+                return allowed.then_some(Delivery::LearnerPull);
             }
             if metadata
                 && epoch > local
@@ -284,6 +312,11 @@ where
         delivery
     }
 
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "`MessageBag` has 25 variants, and only the two frames of a state transfer \
+                  answer a cut pull"
+    )]
     fn cut_transfer_reply(
         &self,
         consensus: &VsrConsensus<B>,
@@ -323,6 +356,12 @@ where
                 })
     }
 
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "`MessageBag` has 25 variants; the control frames that name a node id are \
+                  bound here, a request is always bound, and every other frame is left to its \
+                  group (`None`)"
+    )]
     fn control_frame_is_bound(&self, message: &MessageBag, origin: FrameOrigin) -> Option<bool> {
         let link_node = origin.link_node;
         let (sender, learner_allowed) = match message {
@@ -337,6 +376,7 @@ where
                 frame.header().replica,
                 Some(frame.header().kind == SegmentDeleteKind::Query),
             ),
+            MessageBag::ActivationReadiness(frame) => (frame.header().0.replica, Some(true)),
             MessageBag::ForwardRegister(frame) => (frame.header().replica, Some(true)),
             MessageBag::ForwardLogout(frame) => (frame.header().replica, Some(true)),
             MessageBag::ForwardRegisterResult(frame) => (frame.header().replica, Some(false)),
@@ -374,6 +414,11 @@ where
 
     /// `message` without the batch entries of groups that installed a
     /// configuration after it was queued, `None` when none is left.
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "`MessageBag` has 25 variants, and only the two batch frames carry entries \
+                  of several groups"
+    )]
     pub(crate) fn without_stale_commit_entries(
         &self,
         message: MessageBag,

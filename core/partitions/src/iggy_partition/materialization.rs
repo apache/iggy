@@ -266,33 +266,13 @@ where
                     .is_some_and(|entry| peek_operation(entry) == Operation::RollSegment)
         });
         if roll_requested {
-            let segment_is_empty = segment.size.as_bytes_u64() == 0;
-            let next_offset = segment
-                .end_offset
-                .checked_add(1)
-                .ok_or(IggyError::CannotWriteToFile)?;
-            let pending = self
-                .materialization
-                .as_mut()
-                .expect("materialization exists");
-            pending.next_entry += 1;
-            if segment_is_empty {
-                // The WAL treats consecutive rolls at an empty tail as one
-                // boundary. Consume the marker without creating another
-                // empty segment, so materialization keeps the same layout.
-                return Ok(MaterializationStep::Progress);
-            }
-            pending.phase = MaterializationPhase::Rotate {
-                start_offset: next_offset,
-                after_gap: false,
-            };
-            return Ok(MaterializationStep::Ready);
+            return self.materialize_roll();
         }
         if let Some(start_offset) =
             self.next_batch_starts_after_gap(inspected.next_entry, inspected.prefix_len)?
         {
             if self.holds_log_in_memory() {
-                self.start_segment_after_gap(start_offset);
+                self.start_in_memory_segment(start_offset, true);
                 return Ok(MaterializationStep::Progress);
             }
             self.materialization
@@ -342,6 +322,40 @@ where
             return Ok(MaterializationStep::Complete);
         }
         self.stage_materialization_chunk(inspected.next_entry, inspected.prefix_len)
+    }
+
+    #[expect(
+        clippy::expect_used,
+        reason = "the caller found a pending materialization before dispatching its next step"
+    )]
+    fn materialize_roll(&mut self) -> Result<MaterializationStep, IggyError> {
+        let segment = self.log.active_segment();
+        let in_memory = self.holds_log_in_memory();
+        let segment_is_empty = segment.size.as_bytes_u64() == 0;
+        let next_offset = segment
+            .end_offset
+            .checked_add(1)
+            .ok_or(IggyError::CannotWriteToFile)?;
+        let pending = self
+            .materialization
+            .as_mut()
+            .expect("materialization exists");
+        pending.next_entry += 1;
+        if segment_is_empty {
+            // The WAL treats consecutive rolls at an empty tail as one
+            // boundary. Consume the marker without creating another
+            // empty segment, so materialization keeps the same layout.
+            return Ok(MaterializationStep::Progress);
+        }
+        if in_memory {
+            self.start_in_memory_segment(next_offset, false);
+            return Ok(MaterializationStep::Progress);
+        }
+        pending.phase = MaterializationPhase::Rotate {
+            start_offset: next_offset,
+            after_gap: false,
+        };
+        Ok(MaterializationStep::Ready)
     }
 
     /// Plans the chunk that starts at `next_entry`. A chunk with no index is
@@ -810,7 +824,9 @@ where
         chunk: MaterializationChunk,
     ) -> Result<(), IggyError> {
         let index = chunk.index.ok_or(IggyError::CannotWriteToFile)?;
-        if let Some(persistence) = &self.persistence {
+        if let Some(persistence) = &self.persistence
+            && !self.holds_log_in_memory()
+        {
             persistence.mark_segment_dirty(self.log.active_segment().start_offset);
         }
         self.log.ensure_indexes();
@@ -914,7 +930,7 @@ where
                     }
                 }
                 CommitStep::Publish => {
-                    self.finish_pending_commit().await;
+                    self.finish_pending_commit(config).await;
                     return;
                 }
             }

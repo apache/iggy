@@ -70,6 +70,40 @@ pub struct BenchmarkConsumerOptions {
     /// size and the protocol header sizes, so it would never match the `legacy` value of
     /// older reports and would split their history.
     pub max_bytes: Option<u32>,
+    /// Explicit offsets for a low-level pinned consumer on preloaded data.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offsets: Option<BenchmarkOffsets>,
+}
+
+/// How a pinned consumer chooses the first offset of each poll.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "offset_pattern", rename_all = "snake_case")]
+pub enum BenchmarkOffsets {
+    /// Follow the continuation returned by the previous poll.
+    Sequential {
+        /// First offset after setup and warmup.
+        start_offset: u64,
+    },
+    /// Draw an independent uniform offset from the preloaded range.
+    Random {
+        /// Inclusive lower bound.
+        start_offset: u64,
+        /// Seed of the first consumer. Each subsequent consumer increments it.
+        seed: u64,
+    },
+}
+
+impl std::fmt::Display for BenchmarkOffsets {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Sequential { start_offset } => {
+                write!(formatter, "sequential from {start_offset}")
+            }
+            Self::Random { start_offset, seed } => {
+                write!(formatter, "random from {start_offset} (seed {seed})")
+            }
+        }
+    }
 }
 
 /// Client flags of all transports.
@@ -83,13 +117,17 @@ pub struct BenchmarkClientOptions {
     pub reuse_streams: bool,
 }
 
-/// TCP client flags. Both are `false` for the other transports, which have no such flags.
+/// TCP client flags. All are `false` for the other transports, which have no such flags.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct BenchmarkTcpOptions {
     /// `--nodelay`: Nagle's algorithm is off.
     pub nodelay: bool,
     /// `--tls`: the connection is encrypted.
     pub tls: bool,
+    /// `--ipc` as passed, so the bench asked for the shared memory link. Absent in reports written
+    /// before the bench had the flag, which all ran over TCP.
+    #[serde(default)]
+    pub ipc: bool,
 }
 
 /// Completion policy of messages or consumer offsets.
@@ -157,6 +195,7 @@ impl BenchmarkOptions {
                 max_wait_us: LEGACY_MAX_WAIT_US,
                 min_count: LEGACY_MIN_COUNT,
                 max_bytes: None,
+                offsets: None,
             }),
         };
         Self {
@@ -176,6 +215,7 @@ impl BenchmarkOptions {
             tcp: BenchmarkTcpOptions {
                 nodelay: false,
                 tls: false,
+                ipc: false,
             },
         }
     }

@@ -308,7 +308,6 @@ pub mod client_provider;
 pub mod client_wrappers;
 /// `IggyClient` and the producers, consumers and readers that it builds.
 pub mod clients;
-/// Runs a handler on each message of a consumer.
 pub mod consumer_ext;
 mod diagnostic_events;
 mod driver;
@@ -320,8 +319,6 @@ pub mod prelude;
 pub mod quic;
 pub mod session;
 mod session_owner;
-/// Builds a producer and a consumer from one configuration, and creates their stream and topic
-/// on request.
 pub mod stream_builder;
 /// The client over TCP, with TLS on request.
 pub mod tcp;
