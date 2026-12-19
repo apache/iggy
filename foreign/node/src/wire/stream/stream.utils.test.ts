@@ -156,6 +156,21 @@ describe('deserializeToStream', () => {
     assert.equal(stream.encryptionKeyFingerprint, 'ee55');
   });
 
+  it('takes the explicit value when both blocks carry the same key', () => {
+    // The server writes each key into one block only, so no real response looks
+    // like this. The case is here to pin the tie-break the two decoders share,
+    // which they resolved in opposite directions before.
+    const record = streamRecord(
+      ORDERS,
+      [{ key: 'encryption_key_source', value: HeaderValue.String(EncryptionKeySource.Stream) }],
+      [{ key: 'encryption_key_source', value: HeaderValue.String(EncryptionKeySource.Server) }]
+    );
+
+    const { data: stream } = deserializeToStream(record);
+
+    assert.equal(stream.encryptionKeySource, EncryptionKeySource.Stream);
+  });
+
   it('counts the name in bytes, not characters', () => {
     const record = streamRecord({ ...ORDERS, name: 'caf\u00e9' });
 
