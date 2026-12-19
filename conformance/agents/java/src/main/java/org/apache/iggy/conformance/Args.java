@@ -28,7 +28,6 @@ import org.apache.iggy.message.CommitPolicy;
 import org.apache.iggy.message.HeaderKey;
 import org.apache.iggy.message.HeaderValue;
 import org.apache.iggy.message.Message;
-import org.apache.iggy.message.MessageHeader;
 import org.apache.iggy.message.MessageId;
 import org.apache.iggy.message.Partitioning;
 import org.apache.iggy.message.PollingStrategy;
@@ -329,18 +328,7 @@ final class Args {
         byte[] payload = has("payload") ? text("payload").getBytes(StandardCharsets.UTF_8) : hex("payload_hex");
         // Id 0 lets the SDK pick the id.
         BigInteger id = has("id") ? u128(text("id")) : BigInteger.ZERO;
-        MessageHeader header = new MessageHeader(
-                BigInteger.ZERO,
-                MessageId.from(id),
-                BigInteger.ZERO,
-                BigInteger.ZERO,
-                BigInteger.ZERO,
-                0L,
-                (long) payload.length,
-                BigInteger.ZERO);
-        Message message = new Message(header, payload, Map.of());
-        Map<HeaderKey, HeaderValue> headers = headers("headers");
-        return headers.isEmpty() ? message : message.withUserHeaders(headers);
+        return Message.of(MessageId.from(id), payload, headers("headers"));
     }
 
     /** A list of {@code {key: {kind, value}, value: {kind, value}}}, since a key has a kind of its own. */

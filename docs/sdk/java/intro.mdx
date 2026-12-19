@@ -102,6 +102,8 @@ public class Producer {
 
 Creation uses `StreamOptions` and `TopicOptions`. Updates use `StreamUpdate`, `TopicUpdate` and `UserUpdate`. Their builders send only named fields and explicit reset keys. Compression and other creation-only options cannot change later.
 
+> Unreleased: `Message.of` gives a new message the current time in microseconds as its origin timestamp, as in the Rust SDK. `Message.of(id, payload, userHeaders)` creates a message with an id and a byte payload. In `0.10.0` the origin timestamp of a new message is 0.
+
 ### Consumer
 
 ```java
