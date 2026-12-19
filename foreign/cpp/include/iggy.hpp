@@ -9620,10 +9620,14 @@ class IggyBlockingClient final {
      *        maximum `std::uint32_t` value is rejected because it is reserved
      *        by the FFI representation.
      * @return Partition state and the stored consumer offset, or std::nullopt
-     *         when no offset has been stored.
+     *         when no offset has been stored, also for a consumer group that
+     *         does not exist. Over HTTP, also when the stream, topic or
+     *         partition does not exist, because the server answers each of
+     *         them with the same status, 404.
      * @throws IggyException if an identifier or partition is invalid; the
-     *         resource does not exist; the client is unauthenticated; the
-     *         caller lacks permission; or the request fails.
+     *         stream, topic or partition does not exist, except over HTTP; the
+     *         client is unauthenticated; the caller lacks permission; or the
+     *         request fails.
      */
     std::optional<ConsumerOffsetInfo> GetConsumerOffset(const Consumer &consumer,
                                                         const Identifier &stream,
