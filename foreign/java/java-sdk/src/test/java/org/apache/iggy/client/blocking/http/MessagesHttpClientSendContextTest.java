@@ -22,7 +22,10 @@ package org.apache.iggy.client.blocking.http;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpHandler;
 import com.sun.net.httpserver.HttpServer;
+import org.apache.hc.core5.http.HttpHeaders;
 import org.apache.hc.core5.http.HttpStatus;
+import org.apache.iggy.exception.IggyInvalidArgumentException;
+import org.apache.iggy.exception.IggyMalformedResponseException;
 import org.apache.iggy.exception.IggyServerException;
 import org.apache.iggy.identifier.StreamId;
 import org.apache.iggy.identifier.TopicId;
@@ -34,6 +37,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
@@ -68,12 +72,14 @@ class MessagesHttpClientSendContextTest {
     private static final String DELETE_STREAM = "DELETE /streams/1";
     private static final String STORE_OFFSET = "PUT /streams/1/topics/2/consumer-offsets";
     private static final String DELETE_OFFSET = "DELETE /streams/1/topics/2/consumer-offsets/7";
+    private static final String DELETE_SEGMENTS = "DELETE /streams/1/topics/2/partitions/0";
     private static final org.apache.iggy.consumergroup.Consumer CONSUMER =
             org.apache.iggy.consumergroup.Consumer.of(7L);
     // A context with incarnation 0 that names an owner and an op, which the server refuses with HistoryUnavailable.
     private static final PartitionContext ZERO_INCARNATION =
             new PartitionContext(BigInteger.ZERO, BigInteger.valueOf(9), BigInteger.valueOf(100));
     private static final int TRANSIENT_NOT_COMMITTED = 57;
+    private static final int TRANSIENT_NOT_ACCEPTED = 58;
     private static final int FETCH_PROGRESS_UNCERTAIN = 14010;
     private static final int HISTORY_UNAVAILABLE = 87;
     private static final int UNAUTHORIZED = 41;
@@ -393,6 +399,89 @@ class MessagesHttpClientSendContextTest {
         }
     }
 
+    @Test
+    void shouldNotDeleteTheNextSegmentAfterALostReply() throws IOException {
+        try (var server = new FakeServer();
+                var client = new IggyHttpClient(server.url())) {
+            var sealed = new ConcurrentLinkedQueue<>(List.of("oldest", "next"));
+            server.scriptedAnswers.add(exchange -> {
+                sealed.remove();
+                exchange.close();
+            });
+            server.scriptedAnswers.add(exchange -> {
+                sealed.remove();
+                FakeServer.reply(exchange, HttpStatus.SC_NO_CONTENT, "");
+            });
+
+            assertThatThrownBy(() -> client.partitions().deleteSegments(1L, 2L, 0L, 1L))
+                    .isInstanceOfSatisfying(
+                            IggyServerException.class,
+                            error -> assertThat(error.getRawErrorCode()).isEqualTo(TRANSIENT_NOT_COMMITTED));
+            assertThat(server.requests).containsExactly(DELETE_SEGMENTS);
+            assertThat(sealed).containsExactly("next");
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(
+            ints = {HttpStatus.SC_SERVICE_UNAVAILABLE, HttpStatus.SC_GATEWAY_TIMEOUT, HttpStatus.SC_TOO_MANY_REQUESTS})
+    void shouldNotResendASegmentDeleteAfterAnHttpError(int status) throws IOException {
+        try (var server = new FakeServer();
+                var client = new IggyHttpClient(server.url())) {
+            server.scriptedAnswers.add(exchange -> FakeServer.reply(
+                    exchange, status, FakeServer.error(TRANSIENT_NOT_ACCEPTED, "transient_not_accepted")));
+            int expected = status == HttpStatus.SC_TOO_MANY_REQUESTS ? TRANSIENT_NOT_ACCEPTED : TRANSIENT_NOT_COMMITTED;
+
+            assertThatThrownBy(() -> client.partitions().deleteSegments(STREAM, TOPIC, 0L, 1L))
+                    .isInstanceOfSatisfying(
+                            IggyServerException.class,
+                            error -> assertThat(error.getRawErrorCode()).isEqualTo(expected));
+            assertThat(server.requests).containsExactly(DELETE_SEGMENTS);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {HttpStatus.SC_SEE_OTHER, HttpStatus.SC_TEMPORARY_REDIRECT})
+    void shouldNotFollowASegmentDeleteRedirect(int status) throws IOException {
+        try (var server = new FakeServer();
+                var client = new IggyHttpClient(server.url())) {
+            server.scriptedAnswers.add(exchange -> {
+                exchange.getResponseHeaders()
+                        .set(HttpHeaders.LOCATION, "/streams/1/topics/2/partitions/1?segments_count=1");
+                FakeServer.reply(exchange, status, "");
+            });
+            server.scriptedAnswers.add(exchange -> FakeServer.reply(exchange, HttpStatus.SC_OK, ""));
+
+            assertThatThrownBy(() -> client.partitions().deleteSegments(STREAM, TOPIC, 0L, 1L))
+                    .isInstanceOf(IggyMalformedResponseException.class)
+                    .hasMessageContaining("HTTP " + status);
+            assertThat(server.requests).containsExactly(DELETE_SEGMENTS);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"0", "007", "+1", "4294967295"})
+    void shouldRejectNumericNamesBeforeASegmentDelete(String name) throws IOException {
+        try (var server = new FakeServer();
+                var client = new IggyHttpClient(server.url())) {
+            assertThatThrownBy(() -> client.partitions().deleteSegments(StreamId.of(name), TOPIC, 0L, 1L))
+                    .isInstanceOf(IggyInvalidArgumentException.class);
+            assertThatThrownBy(() -> client.partitions().deleteSegments(STREAM, TopicId.of(name), 0L, 1L))
+                    .isInstanceOf(IggyInvalidArgumentException.class);
+            assertThat(server.requests).isEmpty();
+        }
+    }
+
+    @Test
+    void shouldEscapeEachNameInTheSegmentDeletePath() throws IOException {
+        try (var server = new FakeServer();
+                var client = new IggyHttpClient(server.url())) {
+            client.partitions().deleteSegments(StreamId.of("sales west"), TopicId.of("retail/eu"), 0L, 1L);
+
+            assertThat(server.requests).containsExactly("DELETE /streams/sales%20west/topics/retail%2Feu/partitions/0");
+        }
+    }
+
     private static void deleteOffset(IggyHttpClient client) {
         client.consumerOffsets().deleteConsumerOffset(STREAM, TOPIC, Optional.of(1L), CONSUMER);
     }
@@ -485,7 +574,7 @@ class MessagesHttpClientSendContextTest {
 
         private void receive(HttpExchange exchange) throws IOException {
             String request =
-                    exchange.getRequestMethod() + " " + exchange.getRequestURI().getPath();
+                    exchange.getRequestMethod() + " " + exchange.getRequestURI().getRawPath();
             byte[] body = exchange.getRequestBody().readAllBytes();
             requests.add(request);
             if (request.equals(POLL_MESSAGES) || request.equals(POST_DEFERRED_POLL)) {

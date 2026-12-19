@@ -19,6 +19,7 @@
 
 package org.apache.iggy.client.blocking;
 
+import org.apache.iggy.exception.IggyOperationNotSupportedException;
 import org.apache.iggy.identifier.StreamId;
 import org.apache.iggy.identifier.TopicId;
 import org.apache.iggy.partition.Partition;
@@ -38,6 +39,27 @@ public interface PartitionsClient {
     }
 
     void deletePartitions(StreamId streamId, TopicId topicId, Long partitionsCount);
+
+    /**
+     * Requests deletion by numeric ID. Success confirms the metadata commit. Replicas can remove segments later.
+     * See {@link #deleteSegments(StreamId, TopicId, Long, Long)} for HTTP retry and offset rules.
+     */
+    default void deleteSegments(Long streamId, Long topicId, Long partitionId, Long segmentsCount) {
+        deleteSegments(StreamId.of(streamId), TopicId.of(topicId), partitionId, segmentsCount);
+    }
+
+    /**
+     * Requests deletion of up to {@code segmentsCount} of the oldest sealed segments. Requires the same
+     * permission as {@code updateTopic}. Success confirms the metadata commit. Replicas can remove segments
+     * later as consumers advance. External group offsets do not protect messages from deletion.
+     *
+     * <p>HTTP rejects names that the server reads as numeric IDs. Do not retry after
+     * {@code TRANSIENT_NOT_COMMITTED} (57). The first request can still take effect.
+     */
+    default void deleteSegments(StreamId streamId, TopicId topicId, Long partitionId, Long segmentsCount) {
+        throw new IggyOperationNotSupportedException(
+                "deleteSegments", getClass().getSimpleName());
+    }
 
     /** Gets one page of partitions. A query that breaks the page rules fails with an invalid command error. */
     Page<Partition> getPartitionsPage(StreamId streamId, TopicId topicId, PageQuery query);
