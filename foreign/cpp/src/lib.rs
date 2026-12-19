@@ -2238,7 +2238,7 @@ mod ffi {
         /// `login_user` does with a password.
         fn login_with_personal_access_token(
             self: &Client,
-            token: String,
+            token: &str,
             error_info: &mut ErrorInfo,
         ) -> Result<LoginInfo>;
 

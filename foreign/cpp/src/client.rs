@@ -1793,14 +1793,14 @@ impl Client {
 
     pub fn login_with_personal_access_token(
         &self,
-        token: String,
+        token: &str,
         error_info: &mut ffi::ErrorInfo,
     ) -> Result<ffi::LoginInfo, String> {
         *error_info = ffi::ErrorInfo::default();
         RUNTIME.block_on(async {
             let identity = self
                 .inner
-                .login_with_personal_access_token(&token)
+                .login_with_personal_access_token(token)
                 .await
                 .inspect_err(|error| error_info.record(error))
                 .map_err(|error| format!("Could not login with personal access token: {error}"))?;
