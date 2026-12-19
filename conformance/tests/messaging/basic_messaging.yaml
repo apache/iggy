@@ -173,5 +173,7 @@ tests:
         expect_result:
           messages:
             - payload: stamped
-              # 2020-09-13 in microseconds: a time in milliseconds or seconds stays below it.
-              origin_timestamp: {$$gte: 1600000000000000}
+              # From 2020-09-13 to 2286-11-20 in microseconds. A time in seconds or milliseconds stays
+              # below the range, and a time in nanoseconds or ticks above it. The matcher has no
+              # conjunction, so the expectation rejects a value below the range or at or above its end.
+              origin_timestamp: {$$not: {$$any: [{$$not: {$$gte: 1600000000000000}}, {$$gte: 10000000000000000}]}}
