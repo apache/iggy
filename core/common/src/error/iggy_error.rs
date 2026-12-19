@@ -971,7 +971,10 @@ pub enum IggyError {
     CannotModifyRootUser = 4108,
     /// The free space on the data disk of the partition primary, minus the
     /// space this batch needs, would be below `[node] free_space_reserve`, so
-    /// the primary refuses the batch. Nothing was written, so a resend is safe.
+    /// the primary refuses the batch. The partition commits nothing of it, so a
+    /// resend is safe. A topic in the `geo` mode stores the batch in the object
+    /// store before this check, so an origin recovery with
+    /// `[geo] recover_unproven` can take back the refused batch and its resend.
     /// The refusal lasts until space is freed or the reserve is lowered.
     #[error(
         "Free space on the data disk would fall below [node] free_space_reserve with this batch; retry after backoff on the same replica"
