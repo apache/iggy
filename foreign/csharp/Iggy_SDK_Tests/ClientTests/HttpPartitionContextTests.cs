@@ -73,6 +73,8 @@ public sealed class HttpPartitionContextTests
     [InlineData("")]
     [InlineData("""{"id":58,"code":"transient_not_accepted","reason":"The request was not accepted"}""")]
     [InlineData("""{"id":87,"code":"history_unavailable","reason":"replaced"}""")]
+    [InlineData("""{"id":57,"id":4109,"code":"free_space_reserve_reached"}""")]
+    [InlineData("""{"id":4109,"code":"other"}""")]
     public async Task given_a_507_without_error_4109_when_sending_should_report_an_unknown_outcome(string body)
     {
         var handler = new TopicHandler(Original) { SendRefusal = body };

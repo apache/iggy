@@ -18,6 +18,7 @@
 using System.Net;
 using System.Net.Http.Headers;
 using System.Text;
+using Apache.Iggy.Exceptions;
 using Apache.Iggy.IggyClient.Implementations;
 
 namespace Apache.Iggy.Tests.ClientTests;
@@ -60,6 +61,9 @@ public sealed class TransientHttpRetryHandlerTests
     [InlineData(TransientNotAccepted)]
     [InlineData("""{"id":"4109"}""")]
     [InlineData("""{"id":null}""")]
+    [InlineData("""{"id":57,"id":4109,"code":"free_space_reserve_reached"}""")]
+    [InlineData("""{"id":4109,"code":"other"}""")]
+    [InlineData("""{"id":4109}""")]
     public async Task given_a_send_answered_with_a_507_that_is_not_the_servers_should_not_send_it_again(string body)
     {
         var server = new RecordingHandler(
@@ -110,12 +114,91 @@ public sealed class TransientHttpRetryHandlerTests
         Assert.Equal([SendBody], server.Bodies);
     }
 
+    [Fact]
+    public async Task given_a_send_answered_with_a_507_whose_body_ends_early_should_report_an_unknown_outcome()
+    {
+        var server = new ContentHandler(
+            (HttpStatusCode.InsufficientStorage, () => new FailingContent()),
+            (HttpStatusCode.Created, () => null));
+        using var client = new HttpClient(new TransientHttpRetryHandler(server));
+
+        await Assert.ThrowsAsync<VsrRequestOutcomeUnknownException>(() =>
+            client.SendAsync(Send(), TestContext.Current.CancellationToken));
+        Assert.Equal(1, server.Requests);
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.ServiceUnavailable)]
+    [InlineData(HttpStatusCode.TooManyRequests)]
+    public async Task given_a_refusal_whose_body_stalls_should_send_it_again(HttpStatusCode status)
+    {
+        var server = new ContentHandler(
+            (status, () => new StalledContent()),
+            (HttpStatusCode.Created, () => null));
+        using var client = new HttpMessageInvoker(new TransientHttpRetryHandler(server));
+
+        using var response = await client.SendAsync(Send(), TestContext.Current.CancellationToken)
+            .WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+
+        Assert.Equal(HttpStatusCode.Created, response.StatusCode);
+        Assert.Equal(2, server.Requests);
+    }
+
     private static HttpRequestMessage Send()
     {
         return new HttpRequestMessage(HttpMethod.Post, SendUri)
         {
             Content = new StringContent(SendBody, Encoding.UTF8, "application/json")
         };
+    }
+
+    /// <summary>Answers each request with the next scripted status and content, without a Retry-After.</summary>
+    private sealed class ContentHandler(params (HttpStatusCode Status, Func<HttpContent?> Content)[] answers)
+        : HttpMessageHandler
+    {
+        internal int Requests { get; private set; }
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            var (status, content) = answers[Requests++];
+            var response = new HttpResponseMessage(status) { RequestMessage = request };
+            if (content() is { } body)
+            {
+                response.Content = body;
+            }
+
+            return Task.FromResult(response);
+        }
+    }
+
+    /// <summary>A body whose connection closes before it arrives.</summary>
+    private sealed class FailingContent : HttpContent
+    {
+        protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context)
+        {
+            throw new HttpRequestException(HttpRequestError.ResponseEnded, "the body ended early");
+        }
+
+        protected override bool TryComputeLength(out long length)
+        {
+            length = 0;
+            return false;
+        }
+    }
+
+    /// <summary>A body that never arrives.</summary>
+    private sealed class StalledContent : HttpContent
+    {
+        protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context)
+        {
+            return Task.Delay(Timeout.Infinite);
+        }
+
+        protected override bool TryComputeLength(out long length)
+        {
+            length = 0;
+            return false;
+        }
     }
 
     /// <summary>Answers each request with the next scripted status and body, and records the body it got.</summary>
