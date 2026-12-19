@@ -63,6 +63,98 @@ async fn the_two_slot_frontier_shares_no_magic_with_the_single_block_layout() {
     );
 }
 
+#[compio::test]
+async fn a_visible_seal_commit_must_be_stabilized_before_replay_can_use_it() {
+    const BODY_BYTES: usize = 4096;
+    let partition = tempdir().unwrap();
+    let directory = partition.path().join("prepares-7");
+    let storage = FaultyStorage::default();
+    let open = || PartitionPrepareJournal::open_with_storage(&directory, 42, 7, storage.clone());
+    let mut journal = open().await.unwrap();
+    journal
+        .enable_segment_storage(SegmentPosition::default(), (2 * BODY_BYTES) as u64, None)
+        .await
+        .unwrap();
+    let first = segment_prepare(1, 0, 0, BODY_BYTES);
+    let first_checksum = first.header().checksum;
+    let second = segment_prepare(2, first_checksum, 1, BODY_BYTES);
+    let second_checksum = second.header().checksum;
+    journal.append(first.into_frozen()).await.unwrap();
+    journal.checkpoint(1).await.unwrap();
+    journal.append(second.into_frozen()).await.unwrap();
+    journal.cleanup_obsolete().await;
+
+    let frontier = directory.join(FRONTIER_FILE_NAME);
+    let before = std::fs::read(&frontier).unwrap();
+    assert!(
+        before
+            .as_chunks::<PARTITION_WAL_BLOCK_SIZE>()
+            .0
+            .iter()
+            .all(|slot| &slot[..8] == STATE_MAGIC)
+    );
+    storage.fail_next_directory_sync(&directory);
+    let error = journal.protect_seal_commit(2).await.unwrap_err();
+    assert_eq!(error.kind(), INJECTED_FAULT);
+    drop(journal);
+
+    // An old executable must refuse both slots; it cannot replay a proof
+    // it doesn't understand or fall back to the old checkpoint.
+    let visible = std::fs::read(&frontier).unwrap();
+    for slot in visible.as_chunks::<PARTITION_WAL_BLOCK_SIZE>().0 {
+        assert_eq!(&slot[..8], SEAL_COMMIT_STATE_MAGIC);
+        assert_eq!(JournalState::decode(slot).unwrap().0.seal_commit_op, 2);
+    }
+    storage.fail_next_directory_sync(&directory);
+    assert!(matches!(open().await, Err(error) if error.kind() == INJECTED_FAULT));
+    let mut journal = open().await.unwrap();
+    assert_eq!(journal.seal_commit_op(), 2);
+    assert!(journal.discard_unacknowledged_tail(2).await.is_err());
+    journal.checkpoint(2).await.unwrap();
+    drop(journal);
+    let compatible = std::fs::read(&frontier).unwrap();
+    assert!(
+        compatible
+            .as_chunks::<PARTITION_WAL_BLOCK_SIZE>()
+            .0
+            .iter()
+            .all(|slot| &slot[..8] == STATE_MAGIC)
+    );
+    let (data, length) =
+        PartitionPrepareJournal::published_data_file(&directory, &compatible).unwrap();
+    let mut torn = std::fs::read(&data).unwrap();
+    torn.extend_from_slice(&[0; PARTITION_WAL_BLOCK_SIZE / 2]);
+    std::fs::write(&data, torn).unwrap();
+    let mut journal = open().await.unwrap();
+    assert_eq!(std::fs::metadata(data).unwrap().len(), length);
+    assert_eq!(journal.seal_commit_op(), 0);
+    assert_eq!(journal.checkpoint_op(), 2);
+    assert!(journal.truncate_from(2).await.is_err());
+
+    // A durable replacement establishes a different chain at its own cut.
+    // The previous chain's seal must not block an accepted storage recovery.
+    let third = segment_prepare(3, second_checksum, 2, BODY_BYTES);
+    journal.append(third.into_frozen()).await.unwrap();
+    journal.protect_seal_commit(3).await.unwrap();
+    let initial = journal.segment_checkpoint().unwrap();
+    journal
+        .reset_with_segment_checkpoint(
+            2,
+            Some(second_checksum),
+            None,
+            initial,
+            (2 * BODY_BYTES) as u64,
+            None,
+            SegmentBodies::Whole,
+        )
+        .await
+        .unwrap();
+    drop(journal);
+    let journal = open().await.unwrap();
+    assert_eq!(journal.seal_commit_op(), 0);
+    assert_eq!(journal.head(), 2);
+}
+
 /// The published frontier names the last op and its checksum. Recovery
 /// must refuse a frontier that gets either one wrong while the other holds.
 #[compio::test]

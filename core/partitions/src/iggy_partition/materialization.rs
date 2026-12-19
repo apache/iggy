@@ -234,6 +234,31 @@ where
         journal.committed_prefix_len(self.consensus.commit_min(), through)
     }
 
+    /// Prove that this prefix can be written without changing the active segment.
+    /// Used only while a checkpoint is staging, so ordinary commits do not plan
+    /// their materialization twice.
+    pub(super) fn materialization_may_rotate(&self, prefix_len: usize) -> bool {
+        if prefix_len == 0 {
+            return false;
+        }
+        let segment = self.log.active_segment();
+        if segment.size >= segment.max_size
+            || !matches!(self.next_batch_starts_after_gap(0, prefix_len), Ok(None))
+        {
+            return true;
+        }
+        !self
+            .plan_materialization_chunk(0, prefix_len, None)
+            .is_ok_and(|chunk| {
+                chunk.end_entry == prefix_len
+                    && segment
+                        .size
+                        .as_bytes_u64()
+                        .saturating_add(chunk.info.size.as_bytes_u64())
+                        < segment.max_size.as_bytes_u64()
+            })
+    }
+
     #[expect(
         clippy::expect_used,
         reason = "`materialization` was present at the top, and every call before each `expect` \
@@ -733,7 +758,7 @@ where
                     pending.prefix_len,
                 );
                 if let Some(seal) = seal {
-                    job.wait_for_pin(seal);
+                    job.wait_for_seal_barrier(seal);
                     self.start_persistence();
                 }
                 self.materialization
@@ -757,36 +782,54 @@ where
         let persistence = self.persistence.as_ref()?;
         let checkpoint = persistence.segment_checkpoint()?;
         // Tiering can publish a seal later, even if this rotation has no
-        // chain yet. A singleton never rewinds its suffix.
-        let full = persistence.segment_checkpoint_is_full() && target.segment_size >= max_size;
-        let retires_reservation = target.retires_empty
-            && target.planted_after_gap
-            && persistence.segment_checkpoint_is_reserved()
-            && self.log.segments().len() > 1;
+        // chain yet. A checkpoint past the segment, or a full checkpoint
+        // that cannot take another batch, already protects it.
+        let full = checkpoint.start_offset == target.segment_start
+            && persistence.segment_checkpoint_is_full()
+            && target.segment_size >= max_size;
+        if full || checkpoint.start_offset > target.segment_start {
+            return None;
+        }
+        let replicated = self.consensus.replica_count() > 1;
+        let can_retire_reservation = target.planted_after_gap && self.log.segments().len() > 1;
         let next_offset = if target.retires_empty {
             target.segment_start
         } else {
             target.segment_end.checked_add(1)?
         };
-        let exact =
-            checkpoint.length == target.segment_size && checkpoint.next_offset == next_offset;
-        // Only a queued checkpoint can advance a shorter prefix before this
-        // rotation. The WAL writer compares the exact boundary after it.
-        if self.consensus.replica_count() == 1
-            || full
-            || checkpoint.start_offset != target.segment_start
-            || checkpoint.length > target.segment_size
-            || checkpoint.next_offset > next_offset
-            || (!exact && !self.persistence_checkpoint_pending())
-            || (target.retires_empty && !retires_reservation)
-        {
+        let exact = checkpoint.start_offset == target.segment_start
+            && checkpoint.length == target.segment_size
+            && checkpoint.next_offset == next_offset;
+        let could_reach_seal = checkpoint.start_offset < target.segment_start
+            || (checkpoint.start_offset == target.segment_start
+                && checkpoint.length <= target.segment_size
+                && checkpoint.next_offset <= next_offset);
+        // A queued rewrite can advance from an earlier segment or from a
+        // shorter prefix. The WAL writer checks the exact boundary in order.
+        let checkpoint_pending = self.persistence_checkpoint_pending();
+        let pin = replicated
+            && could_reach_seal
+            && (exact || checkpoint_pending)
+            && (!target.retires_empty
+                || (can_retire_reservation
+                    && (checkpoint_pending || persistence.segment_checkpoint_is_reserved())));
+        let through_op = self.log.journal().inner.with_entries(|entries| {
+            entries
+                .range(..prefix_len)
+                .rev()
+                .find(|entry| {
+                    matches!(
+                        peek_operation(entry),
+                        Operation::SendMessages | Operation::RollSegment
+                    )
+                })
+                .map_or(0, peek_op)
+        });
+        // Singletons replay their entire durable suffix; replicas also need
+        // proof that this part of their suffix is not replaceable.
+        if !replicated && persistence.is_durable_through(through_op) {
             return None;
         }
-        let through_op = self
-            .log
-            .journal()
-            .inner
-            .with_entries(|entries| entries.get(prefix_len - 1).map_or(0, peek_op));
         let gap_directory = if target.planted_after_gap {
             self.partition_dir()
         } else {
@@ -794,12 +837,19 @@ where
         };
         Some(crate::io::SealSuccessorBarrier {
             persistence: Rc::clone(persistence),
-            completed: persistence.pin_seal_successor(
-                SegmentPosition {
-                    start_offset: target.segment_start,
-                    length: target.segment_size,
-                    next_offset,
-                    ..Default::default()
+            completed: persistence.prepare_seal(
+                if replicated {
+                    crate::persistence::SealProtection::Replicated {
+                        segment: SegmentPosition {
+                            start_offset: target.segment_start,
+                            length: target.segment_size,
+                            next_offset,
+                            ..Default::default()
+                        },
+                        try_pin: pin,
+                    }
+                } else {
+                    crate::persistence::SealProtection::Singleton
                 },
                 target.planted_start,
                 through_op,

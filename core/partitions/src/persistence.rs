@@ -393,6 +393,7 @@ pub struct PartitionPersistence<S: DurableStorage = crate::WalStorage> {
     written_head: Cell<u64>,
     durable_head: Cell<u64>,
     checkpoint: Cell<u64>,
+    seal_commit_op: Cell<u64>,
     checkpoint_checksum: Cell<Option<u128>>,
     certified_log_view: Cell<Option<u32>>,
     requested_log_view: Cell<Option<(u32, u64, u128)>>,
@@ -648,6 +649,18 @@ struct AcceptedPrepares {
 }
 
 impl AcceptedPrepares {
+    fn recovered(base: u64, prepares: &[Message<PrepareHeader>]) -> Self {
+        let mut checksums = VecDeque::with_capacity(prepares.len());
+        checksums.extend(
+            prepares
+                .iter()
+                .map(Message::header)
+                .filter(|header| header.op > base)
+                .map(|header| header.checksum),
+        );
+        Self { base, checksums }
+    }
+
     /// The last accepted op, or the base when none is.
     fn head(&self) -> u64 {
         u64::try_from(self.checksums.len()).map_or(u64::MAX, |count| self.base + count)
@@ -673,6 +686,14 @@ impl AcceptedPrepares {
     }
 }
 
+pub enum SealProtection {
+    Singleton,
+    Replicated {
+        segment: SegmentPosition,
+        try_pin: bool,
+    },
+}
+
 enum Mutation<S: DurableStorage> {
     EnableSegments {
         epoch: u64,
@@ -687,9 +708,9 @@ enum Mutation<S: DurableStorage> {
         epoch: u64,
         next_offset: u64,
     },
-    PinSealSuccessor {
+    PrepareSeal {
         epoch: u64,
-        segment: SegmentPosition,
+        protection: SealProtection,
         planted_start: u64,
         through_op: u64,
         max_size: u64,
@@ -893,20 +914,10 @@ impl<S: DurableStorage + Clone> PartitionPersistence<S> {
         )
         .await?;
         let prepares = merge_recovered_logs(&mut logs).await?;
-        let mut accepted = AcceptedPrepares {
-            base: logs.data.checkpoint_op(),
-            checksums: VecDeque::with_capacity(prepares.len()),
-        };
-        accepted.checksums.extend(
-            prepares
-                .iter()
-                .map(Message::header)
-                .filter(|header| header.op > accepted.base)
-                .map(|header| header.checksum),
-        );
-        let head = accepted.head();
         let journal = &logs.data;
         let checkpoint = journal.checkpoint_op();
+        let accepted = AcceptedPrepares::recovered(checkpoint, &prepares);
+        let head = accepted.head();
         let checkpoint_checksum = journal.checkpoint_checksum();
         let certified_log_view = logs.certified_log_view();
         let retained_bytes = logs.retained_bytes();
@@ -924,6 +935,7 @@ impl<S: DurableStorage + Clone> PartitionPersistence<S> {
             written_head: Cell::new(head),
             durable_head: Cell::new(head),
             checkpoint: Cell::new(checkpoint),
+            seal_commit_op: Cell::new(journal.seal_commit_op()),
             checkpoint_checksum: Cell::new(checkpoint_checksum),
             certified_log_view: Cell::new(certified_log_view),
             requested_log_view: Cell::new(None),
@@ -1149,26 +1161,24 @@ impl<S: DurableStorage> PartitionPersistence<S> {
             });
     }
 
-    pub(crate) fn pin_seal_successor(
+    pub(crate) fn prepare_seal(
         &self,
-        segment: SegmentPosition,
+        protection: SealProtection,
         planted_start: u64,
         through_op: u64,
         max_size: u64,
         gap_directory: Option<String>,
     ) -> futures::channel::oneshot::Receiver<()> {
         let (completed, wait) = futures::channel::oneshot::channel();
-        self.queue
-            .borrow_mut()
-            .push_back(Mutation::PinSealSuccessor {
-                epoch: self.epoch.get(),
-                segment,
-                planted_start,
-                through_op,
-                max_size,
-                gap_directory,
-                completed,
-            });
+        self.queue.borrow_mut().push_back(Mutation::PrepareSeal {
+            epoch: self.epoch.get(),
+            protection,
+            planted_start,
+            through_op,
+            max_size,
+            gap_directory,
+            completed,
+        });
         wait
     }
 
@@ -1572,7 +1582,7 @@ impl<S: DurableStorage> PartitionPersistence<S> {
                 Mutation::Barrier { .. } => true,
                 Mutation::EnableSegments { .. }
                 | Mutation::ReanchorSegments { .. }
-                | Mutation::PinSealSuccessor { .. }
+                | Mutation::PrepareSeal { .. }
                 | Mutation::CertifyView { .. }
                 | Mutation::Sync { .. }
                 | Mutation::Truncate { .. }
@@ -1756,9 +1766,10 @@ impl<S: DurableStorage> PartitionPersistence<S> {
         prepares
             .iter()
             .filter(|message| message.header().op != checkpoint)
-            .fold(checkpoint, |commit, message| {
-                commit.max(message.header().commit.min(head))
-            })
+            .fold(
+                checkpoint.max(self.seal_commit_op.get()),
+                |commit, message| commit.max(message.header().commit.min(head)),
+            )
     }
 
     /// The highest op the WAL accepted.
@@ -1942,7 +1953,7 @@ impl<S: DurableStorage> PartitionPersistence<S> {
                 | Mutation::Sync { epoch }
                 | Mutation::EnableSegments { epoch, .. }
                 | Mutation::ReanchorSegments { epoch, .. }
-                | Mutation::PinSealSuccessor { epoch, .. }
+                | Mutation::PrepareSeal { epoch, .. }
                 | Mutation::Truncate { epoch, .. }
                 | Mutation::Barrier { epoch, .. }
                 | Mutation::Checkpoint { epoch, .. }
@@ -2045,6 +2056,7 @@ impl<S: DurableStorage> PartitionPersistence<S> {
                 .checkpoint(journal.checkpoint_op());
         }
         self.checkpoint.set(journal.checkpoint_op());
+        self.seal_commit_op.set(journal.seal_commit_op());
         self.checkpoint_checksum.set(journal.checkpoint_checksum());
         if advanced {
             self.notify();
@@ -2078,8 +2090,8 @@ impl<S: DurableStorage> PartitionPersistence<S> {
             Mutation::ReanchorSegments { next_offset, .. } => {
                 logs.data.reanchor_segment_storage(next_offset).await
             }
-            Mutation::PinSealSuccessor {
-                segment,
+            Mutation::PrepareSeal {
+                protection,
                 planted_start,
                 through_op,
                 max_size,
@@ -2087,27 +2099,60 @@ impl<S: DurableStorage> PartitionPersistence<S> {
                 completed,
                 ..
             } => {
-                logs.data
-                    .pin_seal_successor(
-                        segment,
-                        planted_start,
-                        through_op,
-                        max_size,
-                        |next| async move {
-                            let directory = gap_directory.ok_or_else(|| {
-                                io::Error::other(
-                                    "cannot anchor a WAL gap without a partition directory",
+                if let SealProtection::Replicated {
+                    segment,
+                    try_pin: true,
+                } = protection
+                {
+                    logs.data
+                        .pin_seal_successor(
+                            segment,
+                            planted_start,
+                            through_op,
+                            max_size,
+                            |next| async move {
+                                let directory = gap_directory.ok_or_else(|| {
+                                    io::Error::other(
+                                        "cannot anchor a WAL gap without a partition directory",
+                                    )
+                                })?;
+                                crate::segment_anchor::anchor_wal_gap(
+                                    &directory,
+                                    segment,
+                                    next.start_offset,
                                 )
-                            })?;
-                            crate::segment_anchor::anchor_wal_gap(
-                                &directory,
-                                segment,
-                                next.start_offset,
-                            )
-                            .await
-                        },
-                    )
-                    .await?;
+                                .await
+                            },
+                        )
+                        .await?;
+                }
+                let protected_by_checkpoint = match protection {
+                    SealProtection::Singleton => false,
+                    SealProtection::Replicated { segment, .. } => {
+                        logs.data.segment_checkpoint().is_some_and(|checkpoint| {
+                            checkpoint.start_offset > segment.start_offset
+                                || (checkpoint.start_offset == segment.start_offset
+                                    && checkpoint.length >= max_size
+                                    && logs.data.segment_checkpoint_is_full())
+                        })
+                    }
+                };
+                if !protected_by_checkpoint {
+                    if logs.written_head() < through_op {
+                        return Err(io::Error::other("seal successor is absent from the WAL"));
+                    }
+                    if logs.durable_head() < through_op
+                        && let Some(commands) = logs.commands.as_mut()
+                    {
+                        commands.sync().await?;
+                    }
+                    match protection {
+                        SealProtection::Singleton => logs.data.sync().await?,
+                        SealProtection::Replicated { .. } => {
+                            logs.data.protect_seal_commit(through_op).await?;
+                        }
+                    }
+                }
                 if epoch == self.epoch.get() && !self.retired.get() {
                     let _receiver_dropped = completed.send(());
                 }

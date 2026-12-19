@@ -398,7 +398,9 @@ async fn given_busy_history_when_an_anchor_breaks_the_window_should_not_append_i
     partition.consensus().set_log_view(view);
     partition.consensus().restore_commit_state(0, 1);
     partition.fence_view_window(1, None);
-    partition.maintenance.flush_through = Some(1);
+    // A flush through the applied point can own history on the next turn;
+    // one waiting on apply cannot hold the repair it needs.
+    partition.maintenance.flush_through = Some(partition.consensus.commit_min());
     assert!(partition.history_is_busy());
     let canonical = checksummed_segment_prepare(1, 0, 7, b"canonical");
     let anchor = checksummed_segment_prepare(2, canonical.header().checksum, 0, b"anchor")

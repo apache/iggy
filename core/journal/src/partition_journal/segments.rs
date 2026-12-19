@@ -600,6 +600,8 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             || checkpoint.length != segment.length
             || checkpoint.next_offset != segment.next_offset
             || checkpoint.length >= segments.max_size.max(max_size)
+            || (checkpoint.length == 0
+                && segments.reserved_generation != Some(segments.checkpoint.generation))
         {
             return Ok(());
         }
@@ -750,14 +752,42 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         F: std::future::Future<Output = io::Result<()>>,
     {
         let start = successor.position.start_offset;
+        let previous = segments.checkpoint.position;
+        let old_next = previous.next_offset;
+        if empty && successor.generation == segments.next_generation {
+            segments.next_generation = segments
+                .next_generation
+                .checked_add(1)
+                .ok_or_else(|| invalid("segment generation exhausted"))?;
+        }
+        segments.checkpoint = successor;
+        // The gap advances the append point, but it does not commit offsets.
+        segments.reserved_generation = gap_op.map(|_| successor.generation);
+        if !segments.valid() {
+            return Err(invalid("invalid durable segment boundaries"));
+        }
+        let state = JournalState {
+            segment_storage: Some(segments),
+            ..self.state
+        };
         let public = self.segment_directory()?.join(format!("{start:020}.log"));
         let retained = successor.path(&self.directory);
+        let mismatched_links =
+            || invalid("committed segment successor has missing or mismatched links");
+        if previous.length == 0 {
+            self.check_empty_segment_successor(previous.start_offset)
+                .await?;
+        }
         if empty {
             self.check_empty_segment_successor(start).await?;
             self.check_empty_public_segment(&retained).await?;
-            if successor.generation == segments.next_generation {
-                segments.next_generation += 1;
+            if self.storage.exists(&public).await?
+                && self.storage.exists(&retained).await?
+                && !self.storage.same_file(&retained, &public).await?
+            {
+                return Err(mismatched_links());
             }
+            self.poisoned = true;
             let reserve = (self.preallocate_segments && successor.key() == segments.tail.key())
                 .then_some(segments.max_size);
             self.open_segment_file(successor.generation, start, 0, reserve)
@@ -770,21 +800,18 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             }
         }
         if !self.storage.same_file(&retained, &public).await? {
-            return Err(invalid(
-                "committed segment successor has missing or mismatched links",
-            ));
+            return Err(mismatched_links());
         }
+        // From here an error can leave an anchor or link changed without a
+        // corresponding frontier. Reopen before attempting any other writes.
+        self.poisoned = true;
         if gap_op.is_some() {
             anchor_gap(successor.position).await?;
         }
         // A later cut can lose the commit witness but cannot reopen the seal.
-        let previous = segments.checkpoint.position;
-        let old_next = previous.next_offset;
         if previous.length == 0 {
             // The old slot can still restore this empty name from its
             // generation. Keep its anchor until the rotation retires it.
-            self.check_empty_segment_successor(previous.start_offset)
-                .await?;
             let old_public = self
                 .segment_directory()?
                 .join(format!("{old_next:020}.log"));
@@ -793,34 +820,10 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
                 .sync_directory(self.segment_directory()?)
                 .await?;
         }
-        segments.checkpoint = successor;
-        // The gap advances the append point, but it does not commit offsets.
-        segments.reserved_generation = gap_op.map(|_| successor.generation);
-        let state = JournalState {
-            segment_storage: Some(segments),
-            ..self.state
-        };
-        if !segments.valid() {
-            return Err(invalid("invalid durable segment boundaries"));
-        }
         // A pin adds no prepare that could reconstruct it from the previous
         // slot. Replace both atomically so even a crash before sealing cannot
         // leave a rebooted writer with a fallback cursor behind a future seal.
-        self.poisoned = true;
-        self.sync_unpublished_records().await?;
-        let path = self.directory.join(super::FRONTIER_FILE_NAME);
-        self.frontier_sequence = Self::install_frontier(
-            &self.storage,
-            &self.directory,
-            &path,
-            state,
-            self.frontier_sequence,
-        )
-        .await?;
-        self.frontier = self.storage.open(&path, OpenMode::ReadWrite).await?;
-        self.state = state;
-        self.durable_head = state.head;
-        self.retain_active_segment_file();
+        self.replace_frontier(state).await?;
         if let Some(op) = gap_op {
             // Roll records store no offset. Match what an open will derive
             // from the new checkpoint if a rewrite runs before the next open.
@@ -1590,6 +1593,8 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         paths
     }
 
+    /// A roll without a body or tail at its offset names a fresh generation.
+    /// The rewrite must reserve it and make both names durable before publication.
     pub(super) fn segment_boundary(&self, through_op: u64) -> Option<SegmentCursor> {
         let segments = self.state.segment_storage?;
         self.entries
@@ -1613,7 +1618,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
                         placed: entry.placed,
                     });
                 }
-                if entry.reference.is_none()
+                if entry.operation == Operation::RollSegment
                     && let Some(next_offset) = entry.next_offset
                     && next_offset >= segments.checkpoint.position.next_offset
                 {
@@ -1624,34 +1629,67 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
                                 next.reference
                                     .filter(|reference| reference.start_offset == next_offset)
                             });
-                    if let Some(reference) = next_segment {
-                        return Some(SegmentCursor {
-                            generation: reference.generation,
-                            position: SegmentPosition {
-                                start_offset: next_offset,
-                                length: 0,
-                                next_offset,
-                                first_timestamp: 0,
-                            },
-                            placed: segments.bodies == SegmentBodies::Placed,
-                        });
-                    }
-                    if segments.tail.position.start_offset == next_offset {
-                        return Some(SegmentCursor {
-                            generation: segments.tail.generation,
-                            position: SegmentPosition {
-                                start_offset: next_offset,
-                                length: 0,
-                                next_offset,
-                                first_timestamp: 0,
-                            },
-                            placed: segments.bodies == SegmentBodies::Placed,
-                        });
-                    }
+                    let generation = if let Some(reference) = next_segment {
+                        reference.generation
+                    } else if segments.tail.position.start_offset == next_offset {
+                        segments.tail.generation
+                    } else if segments.checkpoint.position.start_offset == next_offset {
+                        return Some(segments.checkpoint);
+                    } else {
+                        // A speculative gap can skip this empty roll. Its
+                        // prepare still defines the boundary, but neither
+                        // the prepare nor a body names an inode for it.
+                        segments.next_generation
+                    };
+                    return Some(SegmentCursor {
+                        generation,
+                        position: SegmentPosition {
+                            start_offset: next_offset,
+                            length: 0,
+                            next_offset,
+                            first_timestamp: 0,
+                        },
+                        placed: segments.bodies == SegmentBodies::Placed,
+                    });
                 }
                 None
             })
             .or(Some(segments.checkpoint))
+    }
+
+    pub(super) async fn retain_empty_roll_checkpoint(
+        &mut self,
+        cursor: SegmentCursor,
+    ) -> io::Result<()> {
+        let start = cursor.position.start_offset;
+        let public = self.segment_directory()?.join(format!("{start:020}.log"));
+        let retained = cursor.path(&self.directory);
+        self.check_empty_segment_successor(start).await?;
+        self.unlink_obsolete_segment(&retained).await?;
+        let has_retained = self.storage.exists(&retained).await?;
+        if has_retained && !self.storage.exists(&public).await? {
+            self.check_empty_public_segment(&retained).await?;
+            self.storage.hard_link(&retained, &public).await?;
+        }
+        let file = self
+            .storage
+            .open_data(&public, OpenMode::CreateOrOpen)
+            .await?;
+        if file.length().await? != 0 {
+            return Err(would_replace_segment(&public));
+        }
+        if !has_retained {
+            self.storage.hard_link(&public, &retained).await?;
+        }
+        if !self.storage.same_file(&retained, &public).await? {
+            return Err(invalid(
+                "empty roll checkpoint has mismatched segment links",
+            ));
+        }
+        file.sync().await?;
+        // A prior attempt may have made the names visible without syncing them.
+        self.segment_links_dirty = true;
+        Ok(())
     }
 
     pub(super) async fn recover_segment_files(

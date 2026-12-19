@@ -651,11 +651,53 @@ where
             && (self.maintenance.shutdown.is_none() || self.holds_shutdown_for_checkpoint())
             && self.maintenance.checkpoint.is_none()
             && !self.checkpoint_waits_for_commit()
+            && (!self.has_rewindable_segment_wal()
+                || !self.materialization_overtook_checkpoint(through_op))
             && !self.checkpoint_waits_for_advances()
             && persistence.needs_checkpoint()
             && through_op > persistence.checkpoint_op()
             && through_op <= persistence.head())
         .then_some(through_op)
+    }
+
+    fn has_rewindable_segment_wal(&self) -> bool {
+        self.consensus.replica_count() > 1
+            && self
+                .persistence
+                .as_ref()
+                .is_some_and(|persistence| persistence.segment_checkpoint().is_some())
+    }
+
+    fn materialization_overtook_checkpoint(&self, through: u64) -> bool {
+        // A seal may already be on disk while its rotation I/O is in flight.
+        // A finished flush can also lead commit_min; the journal records its
+        // evicted prefix, or the pending commit still holds the eviction.
+        self.log.journal().inner.evicted_through() > through
+            || self
+                .materialization
+                .as_ref()
+                .is_some_and(|running| running.through_op > through)
+            || self
+                .pending_commit
+                .as_ref()
+                .is_some_and(|pending| pending.materialize || pending.evictable != 0)
+    }
+
+    /// A later flush must not seal a boundary an unqueued checkpoint can still
+    /// land on. Once enqueued, rotations order their pin behind the WAL rewrite.
+    pub(super) fn checkpoint_staging_precedes(&self, through: u64) -> bool {
+        let staged = match self.maintenance.checkpoint.as_ref() {
+            Some(
+                PendingCheckpoint::Receipts(op, _)
+                | PendingCheckpoint::ReceiptsWriting(op)
+                | PendingCheckpoint::Flush(op)
+                | PendingCheckpoint::Index(op)
+                | PendingCheckpoint::Syncing(op)
+                | PendingCheckpoint::Enqueue(op, _),
+            ) => *op,
+            _ => return false,
+        };
+        through > staged && self.has_rewindable_segment_wal()
     }
 
     /// Starts a checkpoint if one is due. Returns why it started.

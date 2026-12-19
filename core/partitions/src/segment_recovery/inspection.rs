@@ -279,22 +279,25 @@ pub async fn inspect_wal_segments(
     });
     let mut inspection = inspect_plan(&load, files, &evidence, plan).await?;
     if let (Some(roll), Some(prior)) = (roll, checkpoint) {
+        let directory = Path::new(&directory);
         if let Some(index) = checkpoint_index {
-            replace_projected_file(
-                storage,
-                Path::new(&directory),
-                &format!("{:020}.index", prior.start_offset),
-                &index,
-            )
-            .await
-            .map_err(|_| PartitionRecoveryError::from(IggyError::CannotWriteToFile))?;
+            let name = format!("{:020}.index", prior.start_offset);
+            replace_projected_file(storage, directory, &name, &index)
+                .await
+                .map_err(|error| {
+                    tracing::error!(path = %directory.join(&name).display(), %error, "cannot replace a projected checkpoint index");
+                    PartitionRecoveryError::from(IggyError::CannotWriteToFile)
+                })?;
         }
         let next = roll.publish(&load, wal).await?;
-        let index = Path::new(&directory).join(format!("{:020}.index", next.start_offset));
+        let index = directory.join(format!("{:020}.index", next.start_offset));
         let _: journal::read_only_storage::ReadOnlyFile = storage
             .open(&index, OpenMode::Create)
             .await
-            .map_err(|_| PartitionRecoveryError::from(IggyError::CannotWriteToFile))?;
+            .map_err(|error| {
+                tracing::error!(path = %index.display(), %error, "cannot create a projected successor index");
+                PartitionRecoveryError::from(IggyError::CannotWriteToFile)
+            })?;
         inspection.local_segments += 1;
         inspection.repairs.push(SegmentRepair::MoveWalTail {
             from: prior.start_offset,

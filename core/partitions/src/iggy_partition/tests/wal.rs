@@ -863,8 +863,10 @@ async fn pending_wal_prefix_keeps_pipeline_replies_and_does_not_partially_flush(
         partition.runtime_options.consumer_offset_durability = iggy_common::Durability::Persisted;
         let first = checksummed_segment_prepare(1, 0, 0, b"first");
         let second = checksummed_segment_prepare(2, first.header().checksum, 1, b"second");
+        // Keep the fitting prefix independent of rotation: sealing waits
+        // for the writer, which this test deliberately leaves unpolled.
         let segment_size =
-            IggyByteSize::from((first.as_slice().len() - size_of::<PrepareHeader>()) as u64);
+            IggyByteSize::from(2 * (first.as_slice().len() - size_of::<PrepareHeader>()) as u64);
         partition.runtime_options.segment_size = Some(segment_size);
         partition.log.active_segment_mut().max_size = segment_size;
         partition.open_persistence().await.unwrap();
@@ -1263,7 +1265,8 @@ async fn given_busy_wal_writer_when_retaining_a_checkpointed_segment_should_not_
         writer.await;
         writer = hold_wal_writer(&persistence);
         commit_on_heartbeat(&mut partition, &config, op).await;
-        settle_partition_io(&mut partition, &config).await;
+        futures::join!(writer, settle_partition_io(&mut partition, &config));
+        writer = hold_wal_writer(&persistence);
     }
     assert_eq!(layout(&partition), vec![(0, 1, true), (2, 2, false)]);
 
@@ -1373,7 +1376,8 @@ async fn check_released_bodies(disk_io: DiskIo) {
         writer.await;
         writer = hold_wal_writer(&persistence);
         commit_on_heartbeat(&mut partition, &config, op).await;
-        settle_partition_io(&mut partition, &config).await;
+        futures::join!(writer, settle_partition_io(&mut partition, &config));
+        writer = hold_wal_writer(&persistence);
     }
     assert_eq!(
         partition.log.journal().inner.repair_retained_from(),

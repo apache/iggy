@@ -1296,6 +1296,53 @@ async fn replace_restored_checkpoint(
 #[compio::test]
 async fn given_a_started_checkpoint_on_the_io_lane_when_a_commit_flushes_ops_below_it_should_evict_them_before_the_wal_rewrite()
  {
+    Box::pin(assert_commit_evicts_before_checkpoint(false)).await;
+}
+
+#[compio::test]
+async fn given_a_speculatively_full_segment_when_a_checkpoint_stages_should_still_flush_a_fitting_prefix()
+ {
+    Box::pin(assert_commit_evicts_before_checkpoint(true)).await;
+}
+
+#[compio::test]
+async fn given_a_staged_checkpoint_and_a_forced_roll_flush_when_resuming_should_apply_before_eviction()
+ {
+    let root = tempfile::tempdir().unwrap();
+    let (config, mut partition) = Box::pin(replica_with_prepare_history(root.path(), 1)).await;
+    partition.runtime_options.messages_required_to_save = Some(2);
+    dispatch_io(&partition);
+    let persistence = Rc::clone(partition.persistence.as_ref().unwrap());
+    let parent = replicate_send(&mut partition, 1, 0).await;
+    Box::pin(commit_on_heartbeat(&mut partition, &config, 1)).await;
+    Box::pin(settle_partition_io(&mut partition, &config)).await;
+    assert_eq!(partition.consensus().commit_min(), 1);
+    persistence.request_checkpoint();
+    assert!(partition.checkpoint_persistence(&config).await.is_some());
+
+    let parent = replicate_send(&mut partition, 2, parent).await;
+    partition
+        .on_replicate(roll_segment_prepare(3, parent))
+        .await;
+    persistence.drain().await.unwrap();
+    Box::pin(commit_on_heartbeat(&mut partition, &config, 3)).await;
+    assert!(!partition.has_pending_commit());
+    assert!(!partition.flush_committed_messages(&config).await.unwrap());
+    for _ in 0..8 {
+        Box::pin(settle_partition_io(&mut partition, &config)).await;
+        persistence.drain().await.unwrap();
+    }
+    assert_eq!(partition.consensus().commit_min(), 3);
+    assert!(partition.flush_committed_messages(&config).await.unwrap());
+    assert_eq!(partition.log.segments().len(), 2);
+
+    persistence.request_checkpoint();
+    assert!(partition.checkpoint_persistence(&config).await.is_some());
+    assert!(step_checkpoint(&mut partition, &config, 32).await);
+    assert_eq!(persistence.checkpoint_op(), 3);
+}
+
+async fn assert_commit_evicts_before_checkpoint(speculatively_full: bool) {
     // The checkpoint covers ops 1 and 2. Op 3 fills the flush threshold, so
     // its commit flushes and evicts all three.
     const THROUGH: u64 = 2;
@@ -1321,6 +1368,11 @@ async fn given_a_started_checkpoint_on_the_io_lane_when_a_commit_flushes_ops_bel
     persistence.request_checkpoint();
     assert!(partition.checkpoint_persistence(&config).await.is_some());
     replicate_send(&mut partition, LAST, parent).await;
+    if speculatively_full {
+        let segment = partition.log.active_segment_mut();
+        assert!(segment.size < segment.max_size);
+        segment.current_position = segment.max_size.as_bytes_u64();
+    }
     Box::pin(commit_on_heartbeat(&mut partition, &config, LAST)).await;
     assert!(
         partition.has_pending_commit(),
@@ -1346,6 +1398,7 @@ async fn given_a_started_checkpoint_on_the_io_lane_when_a_commit_flushes_ops_bel
     }
     assert_eq!(partition.consensus().commit_min(), LAST, "the commit ended");
     assert_eq!(partition.log.journal().inner.resident_count(), 0);
+    assert_eq!(partition.log.segments().len(), 1);
 
     assert!(step_checkpoint(&mut partition, &config, STEPS_MAX).await);
     assert_eq!(persistence.checkpoint_op(), THROUGH);
@@ -1552,6 +1605,46 @@ async fn given_reopened_uncommitted_roll_segment_when_truncated_and_checkpointed
     let prepares = wal.prepares().await.unwrap();
     assert_eq!(prepares.len(), 1);
     assert_eq!(prepares[0].as_slice(), replacement_two.as_slice());
+}
+
+#[compio::test]
+async fn an_offer_waiting_for_the_flush_does_not_block_commit_application() {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut partition, _) = recording_partition_at(1, 3);
+    let mut config = repair_config();
+    config.messages_required_to_save = u32::MAX;
+    partition.set_partition_dir(directory.path().to_str().unwrap().to_owned());
+    partition.log.retire_front().unwrap();
+    partition.install_empty_segment(&config, 0).await.unwrap();
+    let prepare = checksummed_segment_prepare(1, 0, 0, b"committed");
+    let expected = prepare.as_slice()[size_of::<PrepareHeader>()..].to_vec();
+    partition
+        .append_repaired_send_messages(prepare)
+        .await
+        .unwrap();
+    partition.consensus.sequencer().set_sequence(1);
+    partition.consensus.advance_commit_max(1);
+    partition.set_io_notifier(
+        Rc::new(|_, _| {}),
+        crate::largest_legal_job_charge().unwrap(),
+    );
+    assert!(!partition.flush_committed_messages(&config).await.unwrap());
+    assert!(
+        partition
+            .request_transfer_plan(&config)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(partition.consensus.commit_min(), 0);
+
+    settle_partition_io(&mut partition, &config).await;
+    assert_eq!(partition.consensus.commit_min(), 1);
+    assert_eq!(partition.flush_completed_through, Some(1));
+    assert_eq!(
+        std::fs::read(directory.path().join("00000000000000000000.log")).unwrap(),
+        expected
+    );
 }
 
 fn roll_segment_prepare(op: u64, parent: u128) -> Message<PrepareHeader> {

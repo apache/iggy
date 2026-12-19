@@ -161,15 +161,24 @@ impl SegmentLoad<'_> {
             let file = storage
                 .open(&logical, OpenMode::Read)
                 .await
-                .map_err(|_| IggyError::CannotReadFile)?;
-            let size = file.length().await.map_err(|_| IggyError::CannotReadFile)?;
+                .map_err(|error| {
+                    tracing::error!(path = %logical.display(), %error, "cannot open a projected log");
+                    IggyError::CannotReadFile
+                })?;
+            let size = file.length().await.map_err(|error| {
+                tracing::error!(path = %logical.display(), %error, "cannot determine the projected log length");
+                IggyError::CannotReadFile
+            })?;
             if size == 0 {
                 // An empty WAL tail may exist only in the overlay.
                 return Ok((logical.to_string_lossy().into_owned(), size));
             }
             let backing = storage
                 .backing_path(&logical)
-                .map_err(|_| IggyError::CannotReadFile)?;
+                .map_err(|error| {
+                    tracing::error!(path = %logical.display(), %error, "cannot resolve a projected log");
+                    IggyError::CannotReadFile
+                })?;
             return Ok((backing.to_string_lossy().into_owned(), size));
         }
         let path = format!("{}/{name}", self.identity.partition_path);

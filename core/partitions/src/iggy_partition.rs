@@ -932,6 +932,7 @@ struct PendingPartitionMaintenance {
     /// The last op of the commit that found a flush due while a checkpoint
     /// synced the files that the flush writes.
     flush_after_checkpoint: Option<u64>,
+    flush_needs_drain: bool,
     flush_drain: Option<crate::PersistenceDrain>,
     transfer_flush: bool,
     shutdown: Option<PartitionShutdownPhase>,
@@ -949,6 +950,7 @@ impl PendingPartitionMaintenance {
     const IDLE: Self = Self {
         flush_through: None,
         flush_after_checkpoint: None,
+        flush_needs_drain: false,
         flush_drain: None,
         transfer_flush: false,
         shutdown: None,
@@ -967,6 +969,7 @@ impl PendingPartitionMaintenance {
         let Self {
             flush_through,
             flush_after_checkpoint,
+            flush_needs_drain,
             flush_drain,
             transfer_flush,
             shutdown,
@@ -980,6 +983,7 @@ impl PendingPartitionMaintenance {
         } = self;
         flush_through.is_none()
             && flush_after_checkpoint.is_none()
+            && !*flush_needs_drain
             && flush_drain.is_none()
             && !*transfer_flush
             && shutdown.is_none()

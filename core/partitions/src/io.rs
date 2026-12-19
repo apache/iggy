@@ -628,7 +628,7 @@ pub struct SegmentIoJob {
     pub(crate) deferred: Option<Box<RotationIo>>,
 }
 
-/// A rotation's pending proof in the serialized WAL writer.
+/// A rotation's pending durable successor proof in the serialized WAL writer.
 pub struct SealSuccessorBarrier {
     pub(crate) persistence: Rc<crate::PartitionPersistence>,
     pub(crate) completed: futures::channel::oneshot::Receiver<()>,
@@ -1656,7 +1656,7 @@ impl TransferFileJob {
 }
 
 impl SegmentIoJob {
-    pub(crate) fn wait_for_pin(&mut self, seal: SealSuccessorBarrier) {
+    pub(crate) fn wait_for_seal_barrier(&mut self, seal: SealSuccessorBarrier) {
         self.deferred.get_or_insert_with(Box::default).seal = Some(seal);
     }
 

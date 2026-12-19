@@ -103,6 +103,187 @@ async fn given_a_committed_gap_when_pinning_its_successor_should_keep_the_replay
 }
 
 #[compio::test]
+async fn given_a_durable_gap_after_a_roll_when_first_checkpointing_the_roll_should_not_reopen_its_predecessor()
+ {
+    let partition = tempdir().unwrap();
+    let directory = partition.path().join("prepares-7");
+    let storage = FaultyStorage::default();
+    let mut journal =
+        PartitionPrepareJournal::open_with_storage(&directory, 42, 7, storage.clone())
+            .await
+            .unwrap();
+    journal
+        .enable_segment_storage(SegmentPosition::default(), SEGMENT_BYTES, None)
+        .await
+        .unwrap();
+    let first = linked_prepare(1, 0, 0, LinkedStart::Next);
+    let roll = roll_segment_prepare(2, first.header().checksum);
+    let roll_checksum = roll.header().checksum;
+    let gap = linked_prepare(3, roll_checksum, 100, AFTER_GAP);
+    journal.append(first.clone().into_frozen()).await.unwrap();
+    let sealed = journal.state.segment_storage.unwrap().tail.position;
+    journal.append(roll.clone().into_frozen()).await.unwrap();
+    let rolled = journal.state.segment_storage.unwrap().tail;
+    journal.append(gap.clone().into_frozen()).await.unwrap();
+    assert_eq!(journal.durable_op(), 3);
+    assert_eq!(journal.checkpoint_op(), 0);
+    assert_eq!(
+        journal
+            .segment_reference(gap.header())
+            .unwrap()
+            .start_offset,
+        100
+    );
+
+    let predecessor = partition.path().join("00000000000000000000.log");
+    let old_body = &first.as_slice()[size_of::<PrepareHeader>()..];
+    assert_eq!(sealed.start_offset, 0);
+    assert_eq!(sealed.next_offset, 1);
+    assert_eq!(sealed.length, BODY_BYTES as u64);
+    assert_eq!(std::fs::read(&predecessor).unwrap(), old_body);
+    let empty = partition.path().join("00000000000000000001.log");
+    assert!(!empty.exists());
+    assert!(!segment_path(&directory, rolled.generation, 1).exists());
+
+    storage.synced_directories.borrow_mut().clear();
+    journal.checkpoint(2).await.unwrap();
+    assert_eq!(
+        PartitionPrepareJournal::published_segment_checkpoint(&published_frontier(&directory)),
+        Some(rolled.position),
+        "checkpoint must not publish the sealed predecessor at offset zero"
+    );
+    let checkpoint = journal.state.segment_storage.unwrap().checkpoint;
+    let retained = segment_path(&directory, checkpoint.generation, 1);
+    assert!(storage.same_file(&empty, &retained).await.unwrap());
+    {
+        let synced = storage.synced_directories.borrow();
+        assert!(synced.iter().any(|path| path == partition.path()));
+        assert!(synced.contains(&directory));
+    }
+    journal.cleanup_obsolete().await;
+    // Materialization can retire the public empty name at a gap. Keep only
+    // the WAL link to prove the checkpoint can bring that name back.
+    storage.remove_file(&empty).await.unwrap();
+    storage.sync_directory(partition.path()).await.unwrap();
+    drop(journal);
+    storage.lose_power();
+    assert!(!empty.exists());
+
+    let frontier = std::fs::read(directory.join(FRONTIER_FILE_NAME)).unwrap();
+    let overlay = crate::read_only_storage::ReadOnlyStorage::new(partition.path()).unwrap();
+    let inspection = PartitionPrepareJournal::open_with_storage(&directory, 42, 7, overlay.clone())
+        .await
+        .unwrap();
+    assert_eq!(inspection.segment_checkpoint(), Some(rolled.position));
+    assert!(overlay.same_file(&empty, &retained).await.unwrap());
+    assert!(!empty.exists(), "preflight must not restore the disk name");
+    assert_eq!(
+        std::fs::read(directory.join(FRONTIER_FILE_NAME)).unwrap(),
+        frontier
+    );
+    drop(inspection);
+
+    let mut journal = PartitionPrepareJournal::open_with_segment_guard(
+        &directory,
+        42,
+        7,
+        storage.clone(),
+        WalOpenOptions::default(),
+        1,
+        &|position, _| {
+            assert_ne!(
+                position, sealed,
+                "reopen must not use the old seal as its checkpoint"
+            );
+            false
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(journal.checkpoint_op(), 2);
+    assert_eq!(journal.checkpoint_checksum(), Some(roll_checksum));
+    assert_eq!(journal.durable_op(), 3);
+    assert!(storage.same_file(&empty, &retained).await.unwrap());
+    let prepares = journal.prepares().await.unwrap();
+    assert_eq!(prepares.len(), 2);
+    assert_eq!(prepares[0].as_slice(), roll.as_slice());
+    assert_eq!(prepares[1].as_slice(), gap.as_slice());
+    journal.truncate_from(3).await.unwrap();
+    assert_eq!(journal.durable_op(), 2);
+    assert_eq!(journal.state.segment_storage.unwrap().tail, checkpoint);
+    assert!(storage.same_file(&empty, &retained).await.unwrap());
+    assert_eq!(std::fs::metadata(&empty).unwrap().len(), 0);
+
+    let replacement = linked_prepare(3, roll_checksum, 1, LinkedStart::Next);
+    journal
+        .append(replacement.clone().into_frozen())
+        .await
+        .unwrap();
+    let reference = journal.segment_reference(replacement.header()).unwrap();
+    assert_eq!(
+        (
+            reference.generation,
+            reference.start_offset,
+            reference.position
+        ),
+        (checkpoint.generation, 1, 0)
+    );
+    drop(journal);
+    storage.lose_power();
+    let journal = PartitionPrepareJournal::open_with_storage(&directory, 42, 7, storage)
+        .await
+        .unwrap();
+    assert_eq!(journal.segment_checkpoint(), Some(rolled.position));
+    assert_eq!(
+        journal.segment_reference(replacement.header()),
+        Some(reference)
+    );
+    assert_eq!(std::fs::read(predecessor).unwrap(), old_body);
+    assert_eq!(
+        segment_names(partition.path()),
+        ["00000000000000000000.log", "00000000000000000001.log"]
+    );
+}
+
+#[compio::test]
+async fn given_a_gap_after_an_uncheckpointed_roll_when_its_link_barrier_fails_should_not_publish_the_roll()
+ {
+    let partition = tempdir().unwrap();
+    let directory = partition.path().join("prepares-7");
+    let storage = FaultyStorage::default();
+    let open = || PartitionPrepareJournal::open_with_storage(&directory, 42, 7, storage.clone());
+    let mut journal = open().await.unwrap();
+    journal
+        .enable_segment_storage(SegmentPosition::default(), SEGMENT_BYTES, None)
+        .await
+        .unwrap();
+    let first = linked_prepare(1, 0, 0, LinkedStart::Next);
+    let roll = roll_segment_prepare(2, first.header().checksum);
+    let gap = linked_prepare(3, roll.header().checksum, 100, AFTER_GAP);
+    journal.append(first.into_frozen()).await.unwrap();
+    journal.append(roll.into_frozen()).await.unwrap();
+    let rolled = journal.state.segment_storage.unwrap().tail.position;
+    journal.append(gap.into_frozen()).await.unwrap();
+    drop(journal);
+
+    let mut journal = open().await.unwrap();
+    let path = directory.join(FRONTIER_FILE_NAME);
+    let frontier = std::fs::read(&path).unwrap();
+    storage.fail_next_directory_sync(partition.path());
+    let error = journal.checkpoint(2).await.unwrap_err();
+    assert_eq!(error.kind(), INJECTED_FAULT);
+    assert_eq!(std::fs::read(&path).unwrap(), frontier);
+    drop(journal);
+    storage.lose_power();
+
+    let mut journal = open().await.unwrap();
+    assert_eq!(journal.checkpoint_op(), 0);
+    assert_eq!(journal.durable_op(), 3);
+    journal.checkpoint(2).await.unwrap();
+    assert_eq!(journal.segment_checkpoint(), Some(rolled));
+}
+
+#[compio::test]
 async fn given_a_pinned_roll_when_the_latest_frontier_is_unreadable_should_keep_the_pin() {
     let partition = tempdir().unwrap();
     let directory = partition.path().join("prepares-7");
@@ -131,6 +312,38 @@ async fn given_a_pinned_roll_when_the_latest_frontier_is_unreadable_should_keep_
     assert_eq!(journal.checkpoint_op(), 1);
     assert_eq!(journal.head(), 2);
     assert_eq!(journal.segment_checkpoint(), Some(pin));
+}
+
+#[compio::test]
+async fn given_mismatched_empty_roll_links_when_restored_should_allow_retry_without_reopening() {
+    let partition = tempdir().unwrap();
+    let directory = partition.path().join("prepares-7");
+    let mut journal = owned_journal(partition.path()).await;
+    let first = linked_prepare(1, 0, 0, LinkedStart::Next);
+    let roll = roll_segment_prepare(2, first.header().checksum);
+    journal.append(first.into_frozen()).await.unwrap();
+    journal.checkpoint(1).await.unwrap();
+    let checkpoint = journal.segment_checkpoint().unwrap();
+    journal.append(roll.into_frozen()).await.unwrap();
+    let generation = journal.state.segment_storage.unwrap().tail.generation;
+    let retained = segment_path(&directory, generation, 1);
+    let public = partition.path().join("00000000000000000001.log");
+    std::fs::write(&retained, []).unwrap();
+    std::fs::write(&public, []).unwrap();
+
+    let error = journal
+        .pin_seal_successor(checkpoint, 1, 2, SEGMENT_BYTES, |_| async { Ok(()) })
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(journal.segment_checkpoint(), Some(checkpoint));
+    std::fs::remove_file(&public).unwrap();
+    std::fs::hard_link(retained, public).unwrap();
+    journal
+        .pin_seal_successor(checkpoint, 1, 2, SEGMENT_BYTES, |_| async { Ok(()) })
+        .await
+        .unwrap();
+    assert_eq!(journal.segment_checkpoint().unwrap().start_offset, 1);
 }
 
 #[compio::test]
@@ -305,6 +518,60 @@ async fn given_a_gap_marking_another_boundary_when_pinning_should_keep_the_old_c
         .unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     assert_eq!(journal.segment_checkpoint(), before);
+}
+
+#[compio::test]
+async fn given_a_successor_beyond_the_tail_when_pinning_should_not_write_its_anchor() {
+    let partition = tempdir().unwrap();
+    let (mut journal, gap) = reopened_gap_successor(partition.path(), false, 1).await;
+    let mut segments = journal.state.segment_storage.unwrap();
+    // Model a candidate whose committed prepare and proposed cursor disagree
+    // with the segment boundary. The prepare and both file names still exist.
+    segments.tail = segments.checkpoint;
+    journal.state.segment_storage = Some(segments);
+    let checkpoint = journal.segment_checkpoint();
+    let directory = partition.path().join("prepares-7");
+    let frontier = published_frontier(&directory);
+    let anchor = partition.path().join("00000000000000000100.index");
+    let error = journal
+        .pin_committed_successor(gap.header().op, |_| async {
+            std::fs::write(&anchor, b"anchor")
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert!(!anchor.exists());
+    assert_eq!(journal.segment_checkpoint(), checkpoint);
+    assert_eq!(published_frontier(&directory), frontier);
+    assert!(!journal.poisoned);
+}
+
+#[compio::test]
+async fn given_a_failed_gap_anchor_when_pinning_should_require_reopening() {
+    let partition = tempdir().unwrap();
+    let (mut journal, gap) = reopened_gap_successor(partition.path(), false, 1).await;
+    let before = journal.segment_checkpoint();
+    let error = journal
+        .pin_committed_successor(gap.header().op, |_| async {
+            Err(io::Error::from(INJECTED_FAULT))
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), INJECTED_FAULT);
+    assert_eq!(journal.segment_checkpoint(), before);
+    assert!(journal.poisoned);
+    drop(journal);
+
+    let directory = partition.path().join("prepares-7");
+    let mut journal = PartitionPrepareJournal::open(&directory, 42, 7)
+        .await
+        .unwrap();
+    assert_eq!(journal.segment_checkpoint(), before);
+    let position = journal
+        .pin_committed_successor(gap.header().op, |_| async { Ok(()) })
+        .await
+        .unwrap();
+    assert_eq!(position.start_offset, 100);
 }
 
 #[compio::test]

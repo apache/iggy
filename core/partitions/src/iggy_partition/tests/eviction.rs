@@ -924,12 +924,9 @@ async fn given_an_evicted_segment_when_checkpointing_after_a_reboot_should_not_n
     );
     let persistence = Rc::clone(partition.persistence.as_ref().unwrap());
     let before = persistence.checkpoint_op();
-    Box::pin(commit_on_heartbeat(
-        &mut partition,
-        &config,
-        uncheckpointed + 1,
-    ))
-    .await;
+    // Sealing the second segment persisted its commit before the reboot.
+    assert_eq!(partition.consensus().commit_max(), uncheckpointed + 1);
+    partition.commit_journal(&config).await;
     Box::pin(settle_partition_io(&mut partition, &config)).await;
 
     persistence.request_checkpoint();

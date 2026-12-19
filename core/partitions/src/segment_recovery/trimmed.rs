@@ -192,17 +192,18 @@ async fn verify_trimmed_local_segment(
     if size == 0 {
         return Ok(());
     }
-    if let Some((storage, directory)) = load.overlay
-        && !storage
-            .preserves_prefix(
-                &directory.join(format!("{start_offset:020}.log")),
-                std::path::Path::new(&messages_path),
-                size,
-            )
+    if let Some((storage, directory)) = load.overlay {
+        let logical = directory.join(format!("{start_offset:020}.log"));
+        let preserves_prefix = storage
+            .preserves_prefix(&logical, std::path::Path::new(&messages_path), size)
             .await
-            .map_err(|_| super::IggyError::CannotReadFile)?
-    {
-        return Err(refusal());
+            .map_err(|error| {
+                tracing::error!(path = %logical.display(), backing = %messages_path, %error, "cannot compare a projected log to its backing file");
+                super::IggyError::CannotReadFile
+            })?;
+        if !preserves_prefix {
+            return Err(refusal());
+        }
     }
     let messages = open_messages_file(identity, &messages_path).await?;
     let mut scanner = FileScanner::new(&messages, size, scratch);
