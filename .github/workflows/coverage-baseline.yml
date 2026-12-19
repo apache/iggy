@@ -69,11 +69,12 @@ jobs:
       go: ${{ steps.affected.outputs.go }}
       cpp: ${{ steps.affected.outputs.cpp }}
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # The gate diffs against the pre-push tip, which a shallow clone
           # does not have.
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Compute affected gates
         id: affected
@@ -100,7 +101,9 @@ jobs:
       # is empty and every gated language job runs.
       flags: ${{ steps.save.outcome == 'success' && steps.plan.outputs.flags || '[]' }}
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Plan replay
         id: plan
@@ -117,7 +120,7 @@ jobs:
         id: save
         if: steps.plan.outcome == 'success' && steps.plan.outputs.flags != '' && steps.plan.outputs.flags != '[]'
         continue-on-error: true
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: codecov-replay
           path: ${{ runner.temp }}/codecov-replay
@@ -147,10 +150,12 @@ jobs:
       matrix:
         flag: ${{ fromJSON(needs.replay.outputs.flags) }}
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Download replayed coverage
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: codecov-replay
           path: codecov-replay
@@ -174,7 +179,7 @@ jobs:
         if: env.CODECOV_TOKEN != ''
         env:
           CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
-        uses: ./.github/actions/utils/codecov-upload
+        uses: $/.github/actions/utils/codecov-upload
         with:
           flag: ${{ matrix.flag }}
           files: ${{ steps.files.outputs.files }}
@@ -217,7 +222,7 @@ jobs:
     if: >-
       !cancelled() && needs.fallback.result == 'success' &&
       contains(toJSON(needs.detect.outputs), 'true')
-    uses: ./.github/workflows/_build_ci_artifacts.yml
+    uses: $/.github/workflows/_build_ci_artifacts.yml
     with:
       task: runtime
       archive-runtime: ${{ needs.fallback.outputs.tests != '[]' }}
@@ -228,7 +233,7 @@ jobs:
     name: Rust test artifacts
     needs: [detect, fallback]
     if: ${{ !cancelled() && needs.fallback.result == 'success' && needs.detect.outputs.rust == 'true' }}
-    uses: ./.github/workflows/_build_ci_artifacts.yml
+    uses: $/.github/workflows/_build_ci_artifacts.yml
     with:
       task: test-build
       test-scope: ${{ contains(fromJSON(needs.fallback.outputs.tests), 'kafka') && 'kafka' || 'workspace' }}
@@ -244,7 +249,7 @@ jobs:
       contains(fromJSON(needs.fallback.outputs.tests), 'rust')
     permissions:
       contents: read
-    uses: ./.github/workflows/_rust_tests.yml
+    uses: $/.github/workflows/_rust_tests.yml
     with:
       timeout-minutes: 120
     secrets:
@@ -262,7 +267,7 @@ jobs:
       contains(fromJSON(needs.fallback.outputs.tests), 'kafka')
     permissions:
       contents: read
-    uses: ./.github/workflows/_rust_tests.yml
+    uses: $/.github/workflows/_rust_tests.yml
     with:
       partitions: "[1]"
     secrets:
@@ -277,17 +282,19 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup Java
-        uses: ./.github/actions/utils/setup-java
+        uses: $/.github/actions/utils/setup-java
 
       - name: Download runtime binaries
-        uses: ./.github/actions/utils/download-runtime
+        uses: $/.github/actions/utils/download-runtime
 
       - name: Start Iggy server
         id: iggy
-        uses: ./.github/actions/utils/server-start
+        uses: $/.github/actions/utils/server-start
         with:
           bin: target/debug/iggy-server
           encryption-enabled: "true"
@@ -303,13 +310,13 @@ jobs:
 
       - name: Stop Iggy server
         if: always()
-        uses: ./.github/actions/utils/server-stop
+        uses: $/.github/actions/utils/server-stop
         with:
           pid-file: ${{ steps.iggy.outputs.pid_file }}
           log-file: ${{ steps.iggy.outputs.log_file }}
 
       - name: Upload to Codecov
-        uses: ./.github/actions/utils/codecov-upload
+        uses: $/.github/actions/utils/codecov-upload
         with:
           flag: java
           files: foreign/java/build/reports/jacoco/aggregate/jacocoAggregated.xml
@@ -324,17 +331,19 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup .NET
-        uses: actions/setup-dotnet@v6.1.0
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: |
             8.0.x
             10.0.x
 
       - name: Download runtime binaries
-        uses: ./.github/actions/utils/download-runtime
+        uses: $/.github/actions/utils/download-runtime
         with:
           install-system-dependencies: "false"
 
@@ -401,7 +410,7 @@ jobs:
 
       - name: Upload to Codecov
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        uses: ./.github/actions/utils/codecov-upload
+        uses: $/.github/actions/utils/codecov-upload
         with:
           flag: csharp
           files: foreign/csharp/reports/unit/net8.0/coverage.cobertura.xml,foreign/csharp/reports/unit/net10.0/coverage.cobertura.xml,foreign/csharp/reports/integration/net8.0/coverage.cobertura.xml,foreign/csharp/reports/integration/net10.0/coverage.cobertura.xml
@@ -416,16 +425,18 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup Rust
-        uses: ./.github/actions/utils/setup-rust
+        uses: $/.github/actions/utils/setup-rust
         with:
           save-cache: "false"
           free-disk-space: "false"
 
       - name: Download runtime binaries
-        uses: ./.github/actions/utils/download-runtime
+        uses: $/.github/actions/utils/download-runtime
 
       - name: Build server Docker image for TLS tests
         run: |
@@ -442,19 +453,19 @@ jobs:
 
       - name: Start Iggy server
         id: iggy
-        uses: ./.github/actions/utils/server-start
+        uses: $/.github/actions/utils/server-start
         with:
           bin: target/debug/iggy-server
           encryption-enabled: "true"
           encryption-key: "/rvT1xP4V8u1EAhk4xDdqzqM2UOPXyy9XYkl4uRShgE="
 
       - name: Setup Python
-        uses: actions/setup-python@v7.1.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
 
       - name: Install cargo-llvm-cov
-        uses: taiki-e/install-action@v2.90.12
+        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
         with:
           tool: cargo-llvm-cov
 
@@ -481,6 +492,9 @@ jobs:
         shell: bash
 
       - name: Run tests
+        env:
+          STEPS_IGGY_OUTPUTS_TCP_ADDRESS: ${{ steps.iggy.outputs.tcp_address }}
+          STEPS_IGGY_OUTPUTS_HTTP_ADDRESS: ${{ steps.iggy.outputs.http_address }}
         run: |
           cd foreign/python
 
@@ -488,8 +502,8 @@ jobs:
           # duplicated literals, so a future default change here can't silently
           # desync from what the server actually started with. QUIC and WebSocket
           # stay literals below because server-start exposes no output for them.
-          tcp_port="${{ steps.iggy.outputs.tcp_address }}"
-          http_port="${{ steps.iggy.outputs.http_address }}"
+          tcp_port="${STEPS_IGGY_OUTPUTS_TCP_ADDRESS}"
+          http_port="${STEPS_IGGY_OUTPUTS_HTTP_ADDRESS}"
           tcp_port="${tcp_port##*:}"
           http_port="${http_port##*:}"
 
@@ -506,7 +520,7 @@ jobs:
 
       - name: Stop Iggy server
         if: always()
-        uses: ./.github/actions/utils/server-stop
+        uses: $/.github/actions/utils/server-stop
         with:
           pid-file: ${{ steps.iggy.outputs.pid_file }}
           log-file: ${{ steps.iggy.outputs.log_file }}
@@ -531,7 +545,7 @@ jobs:
         shell: bash
 
       - name: Upload to Codecov
-        uses: ./.github/actions/utils/codecov-upload
+        uses: $/.github/actions/utils/codecov-upload
         with:
           flag: python
           files: reports/python-coverage.lcov
@@ -546,15 +560,17 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Run PHP SDK tests with coverage
-        uses: ./.github/actions/php/pre-merge
+        uses: $/.github/actions/php/pre-merge
         with:
           task: test
 
       - name: Upload to Codecov
-        uses: ./.github/actions/utils/codecov-upload
+        uses: $/.github/actions/utils/codecov-upload
         with:
           flag: php
           files: reports/php-coverage.lcov
@@ -570,19 +586,23 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup Node.js
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24"
           package-manager-cache: false
 
-      - name: Pin npm to 11 to match Dependabot lockfile format
-        run: npm install -g npm@11
+      - name: Install pinned npm 12
+        run: | # zizmor: ignore[github-env] -- Only the locked npm tool under the runner-owned workspace enters PATH.
+          npm ci --prefix .github/tools/npm
+          echo "$GITHUB_WORKSPACE/.github/tools/npm/node_modules/.bin" >> "$GITHUB_PATH"
 
       - name: Download runtime binaries
-        uses: ./.github/actions/utils/download-runtime
+        uses: $/.github/actions/utils/download-runtime
 
       - name: Install netcat
         run: ./scripts/ci/apt-install.sh netcat-openbsd
@@ -594,7 +614,7 @@ jobs:
 
       - name: Start Iggy server
         id: iggy
-        uses: ./.github/actions/utils/server-start
+        uses: $/.github/actions/utils/server-start
         with:
           bin: target/debug/iggy-server
           encryption-enabled: "true"
@@ -615,20 +635,20 @@ jobs:
 
       - name: Stop Iggy server
         if: always()
-        uses: ./.github/actions/utils/server-stop
+        uses: $/.github/actions/utils/server-stop
         with:
           pid-file: ${{ steps.iggy.outputs.pid_file }}
           log-file: ${{ steps.iggy.outputs.log_file }}
 
       - name: Upload unit coverage to Codecov
-        uses: ./.github/actions/utils/codecov-upload
+        uses: $/.github/actions/utils/codecov-upload
         with:
           flag: node
           files: reports/node-coverage/unit/lcov.info
           token: ${{ secrets.CODECOV_TOKEN }}
 
       - name: Upload e2e coverage to Codecov
-        uses: ./.github/actions/utils/codecov-upload
+        uses: $/.github/actions/utils/codecov-upload
         with:
           flag: node-e2e
           files: reports/node-coverage/e2e/lcov.info
@@ -643,19 +663,21 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup Go
-        uses: ./.github/actions/utils/setup-go
+        uses: $/.github/actions/utils/setup-go
 
       - name: Download runtime binaries
-        uses: ./.github/actions/utils/download-runtime
+        uses: $/.github/actions/utils/download-runtime
 
       # The Go SDK speaks the VSR wire protocol, so its coverage run needs the
       # VSR server rather than the legacy one.
       - name: Start Iggy server
         id: iggy
-        uses: ./.github/actions/utils/server-start
+        uses: $/.github/actions/utils/server-start
         with:
           bin: target/debug/iggy-server
           encryption-enabled: "true"
@@ -710,13 +732,13 @@ jobs:
 
       - name: Stop Iggy server
         if: always()
-        uses: ./.github/actions/utils/server-stop
+        uses: $/.github/actions/utils/server-stop
         with:
           pid-file: ${{ steps.iggy.outputs.pid_file }}
           log-file: ${{ steps.iggy.outputs.log_file }}
 
       - name: Upload to Codecov
-        uses: ./.github/actions/utils/codecov-upload
+        uses: $/.github/actions/utils/codecov-upload
         with:
           flag: go
           files: reports/go-coverage.out
@@ -731,15 +753,17 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Run C++ SDK tests with coverage
-        uses: ./.github/actions/cpp-bazel/pre-merge
+        uses: $/.github/actions/cpp-bazel/pre-merge
         with:
           task: test
 
       - name: Upload to Codecov
-        uses: ./.github/actions/utils/codecov-upload
+        uses: $/.github/actions/utils/codecov-upload
         with:
           flag: cpp
           files: reports/cpp-coverage.lcov
@@ -752,7 +776,7 @@ jobs:
     permissions:
       contents: read
       issues: read
-    uses: ./.github/workflows/_rust.yml
+    uses: $/.github/workflows/_rust.yml
     with:
       plan: >-
         {"checks":[
@@ -768,10 +792,12 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup Rust
-        uses: ./.github/actions/utils/setup-rust
+        uses: $/.github/actions/utils/setup-rust
         with:
           save-cache: "true"
 

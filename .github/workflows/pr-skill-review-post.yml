@@ -45,7 +45,7 @@ name: PR Skill Review Post
 # and findings past the cap, move into the review body.
 
 on:
-  workflow_run:
+  workflow_run: # zizmor: ignore[dangerous-triggers] -- Requires issue_comment origin and revalidates artifact identities through the API.
     workflows: ["PR Skill Review Run"]
     types: [completed]
 
@@ -79,7 +79,7 @@ jobs:
     steps:
       - name: Download the run output
         continue-on-error: true
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: review-out
           run-id: ${{ github.event.workflow_run.id }}
@@ -87,7 +87,7 @@ jobs:
           path: out/
 
       - name: Post the outcome
-        uses: actions/github-script@v9
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           RUN_URL: ${{ github.event.workflow_run.html_url }}
           CONCLUSION: ${{ github.event.workflow_run.conclusion }}

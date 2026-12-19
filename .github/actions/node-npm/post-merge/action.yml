@@ -31,14 +31,16 @@ runs:
   using: "composite"
   steps:
     - name: Setup Node.js
-      uses: actions/setup-node@v7
+      uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
       with:
         node-version: "24"
         registry-url: "https://registry.npmjs.org"
         package-manager-cache: false
 
     - name: Install OIDC-compatible npm
-      run: npm install -g npm@12.0.1
+      run: | # zizmor: ignore[github-env] -- Only the locked npm tool under the runner-owned workspace enters PATH.
+        npm ci --prefix .github/actions/node-npm/post-merge
+        echo "$GITHUB_WORKSPACE/.github/actions/node-npm/post-merge/node_modules/.bin" >> "$GITHUB_PATH"
       shell: bash
 
     - name: Install dependencies
@@ -70,18 +72,21 @@ runs:
       shell: bash
 
     - name: Prepare package version
+      env:
+        INPUTS_VERSION: ${{ inputs.version }}
+        INPUTS_DRY_RUN: ${{ inputs.dry_run }}
       run: |
         cd foreign/node
 
         # Get current version from package.json
         CURRENT_VERSION=$(node -p "require('./package.json').version")
-        NEW_VERSION="${{ inputs.version }}"
+        NEW_VERSION="${INPUTS_VERSION}"
 
         echo "Current package.json version: $CURRENT_VERSION"
         echo "Target version: $NEW_VERSION"
 
         if [ "$CURRENT_VERSION" != "$NEW_VERSION" ]; then
-          if [ "${{ inputs.dry_run }}" = "false" ]; then
+          if [ "${INPUTS_DRY_RUN}" = "false" ]; then
             echo "Updating version to $NEW_VERSION..."
             npm version "$NEW_VERSION" --no-git-tag-version --allow-same-version
           else
@@ -131,11 +136,13 @@ runs:
         # Check if files to be published exist
         echo ""
         echo "Files to be published:"
-        # npm pack might output non-JSON lines before the JSON, so we need to extract only the JSON part
-        npm pack --dry-run --json 2>/dev/null | tail -1 | jq -r '.[0].files[].path' 2>/dev/null | head -20 || echo "  (Unable to list files, but continuing...)"
+        npm pack --dry-run --json 2>/dev/null | jq -r '[.[] | .files[].path][:20][]' 2>/dev/null || echo "  (Unable to list files, but continuing...)"
       shell: bash
 
     - name: Publish to npm
+      env:
+        INPUTS_VERSION: ${{ inputs.version }}
+        INPUTS_DRY_RUN: ${{ inputs.dry_run }}
       run: |
         cd foreign/node
 
@@ -144,7 +151,7 @@ runs:
         # `latest` hijacks it from the stable release, so route prereleases
         # to a channel tag derived from the prerelease identifier (edge, rc,
         # ...) and reserve `latest` for stable versions.
-        VERSION="${{ inputs.version }}"
+        VERSION="${INPUTS_VERSION}"
         if [[ "$VERSION" == *-* ]]; then
           pre="${VERSION#*-}"
           DIST_TAG="${pre%%.*}"
@@ -153,7 +160,7 @@ runs:
         fi
         echo "npm dist-tag: $DIST_TAG"
 
-        if [ "${{ inputs.dry_run }}" = "true" ]; then
+        if [ "${INPUTS_DRY_RUN}" = "true" ]; then
           echo "🔍 Dry run - would publish to npm:"
           echo ""
 
@@ -165,16 +172,16 @@ runs:
           node -e "
             const pkg = require('./package.json');
             console.log('  Name: ' + pkg.name);
-            console.log('  Version: ${{ inputs.version }}');
+            console.log('  Version: ' + process.env.INPUTS_VERSION);
             console.log('  Registry: https://registry.npmjs.org');
           "
 
           echo ""
           echo "After publishing, users could install with:"
-          echo "  npm install apache-iggy@${{ inputs.version }}"
+          echo "  npm install apache-iggy@${INPUTS_VERSION}"
           echo ""
           echo "Or add to package.json:"
-          echo '  "apache-iggy": "^${{ inputs.version }}"'
+          printf '  "apache-iggy": "^%s"\n' "$INPUTS_VERSION"
         else
           echo "📦 Publishing to npm registry..."
           echo "Version: $VERSION (dist-tag: $DIST_TAG)"
@@ -186,16 +193,16 @@ runs:
             echo ""
             echo "✅ Successfully published to npm"
             echo ""
-            echo "Package: apache-iggy@${{ inputs.version }}"
+            echo "Package: apache-iggy@${INPUTS_VERSION}"
             echo "Registry: https://registry.npmjs.org/apache-iggy"
             echo ""
             echo "Users can now install with:"
-            echo "  npm install apache-iggy@${{ inputs.version }}"
+            echo "  npm install apache-iggy@${INPUTS_VERSION}"
             echo ""
             echo "Or add to package.json:"
-            echo '  "apache-iggy": "^${{ inputs.version }}"'
+            printf '  "apache-iggy": "^%s"\n' "$INPUTS_VERSION"
             echo ""
-            echo "View on npm: https://www.npmjs.com/package/apache-iggy/v/${{ inputs.version }}"
+            echo "View on npm: https://www.npmjs.com/package/apache-iggy/v/${INPUTS_VERSION}"
           else
             echo "❌ Publishing failed"
             exit 1

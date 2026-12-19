@@ -32,8 +32,6 @@ on:
 
 permissions:
   contents: read
-  security-events: write
-  pull-requests: write
 
 jobs:
   run:
@@ -53,7 +51,9 @@ jobs:
     timeout-minutes: 60
     steps:
       - name: Checkout code
-        uses: actions/checkout@v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       # Python SDK
       - name: Set up Docker Buildx for Python
@@ -62,13 +62,13 @@ jobs:
 
       - name: Run Python SDK task
         if: matrix.component == 'sdk-python'
-        uses: ./.github/actions/python-maturin/pre-merge
+        uses: $/.github/actions/python-maturin/pre-merge
         with:
           task: ${{ matrix.task }}
 
       - name: Upload Python coverage to Codecov
         if: matrix.component == 'sdk-python' && matrix.task == 'test'
-        uses: ./.github/actions/utils/codecov-upload
+        uses: $/.github/actions/utils/codecov-upload
         with:
           flag: python
           files: reports/python-coverage.lcov
@@ -77,13 +77,13 @@ jobs:
       # PHP SDK
       - name: Run PHP SDK task
         if: matrix.component == 'sdk-php'
-        uses: ./.github/actions/php/pre-merge
+        uses: $/.github/actions/php/pre-merge
         with:
           task: ${{ matrix.task }}
 
       - name: Upload PHP coverage to Codecov
         if: matrix.component == 'sdk-php' && matrix.task == 'test'
-        uses: ./.github/actions/utils/codecov-upload
+        uses: $/.github/actions/utils/codecov-upload
         with:
           flag: php
           files: reports/php-coverage.lcov
@@ -92,7 +92,7 @@ jobs:
       # Node SDK
       - name: Run Node SDK task
         if: matrix.component == 'sdk-node'
-        uses: ./.github/actions/node-npm/pre-merge
+        uses: $/.github/actions/node-npm/pre-merge
         with:
           task: ${{ matrix.task }}
 
@@ -101,7 +101,7 @@ jobs:
           matrix.component == 'sdk-node' &&
           (matrix.task == 'test' ||
           matrix.task == 'e2e')
-        uses: ./.github/actions/utils/codecov-upload
+        uses: $/.github/actions/utils/codecov-upload
         with:
           flag: >-
             ${{ matrix.task == 'test' && 'node' ||
@@ -115,13 +115,13 @@ jobs:
       # Go SDK
       - name: Run Go SDK task
         if: matrix.component == 'sdk-go'
-        uses: ./.github/actions/go/pre-merge
+        uses: $/.github/actions/go/pre-merge
         with:
           task: ${{ matrix.task }}
 
       - name: Upload Go coverage to Codecov
         if: matrix.component == 'sdk-go' && (matrix.task == 'test' || matrix.task == 'e2e')
-        uses: ./.github/actions/utils/codecov-upload
+        uses: $/.github/actions/utils/codecov-upload
         with:
           name: go-${{ matrix.task }}
           flag: go
@@ -133,34 +133,34 @@ jobs:
       # Java SDK
       - name: Run Java SDK task
         if: matrix.component == 'sdk-java'
-        uses: ./.github/actions/java-gradle/pre-merge
+        uses: $/.github/actions/java-gradle/pre-merge
         with:
           task: ${{ matrix.task }}
 
       # C# SDK
       - name: Run C# SDK task
         if: matrix.component == 'sdk-csharp'
-        uses: ./.github/actions/csharp-dotnet/pre-merge
+        uses: $/.github/actions/csharp-dotnet/pre-merge
         with:
           task: ${{ matrix.task }}
 
       # C++ SDK
       - name: Run C++ SDK Task
         if: matrix.component == 'sdk-cpp'
-        uses: ./.github/actions/cpp-bazel/pre-merge
+        uses: $/.github/actions/cpp-bazel/pre-merge
         with:
           task: ${{ matrix.task }}
 
       # Swift SDK
       - name: Run Swift SDK task
         if: matrix.component == 'sdk-swift'
-        uses: ./.github/actions/swift/pre-merge
+        uses: $/.github/actions/swift/pre-merge
         with:
           task: ${{ matrix.task }}
 
       - name: Upload C++ coverage to Codecov
         if: matrix.component == 'sdk-cpp' && matrix.task == 'test'
-        uses: ./.github/actions/utils/codecov-upload
+        uses: $/.github/actions/utils/codecov-upload
         with:
           flag: cpp
           files: reports/cpp-coverage.lcov
@@ -168,7 +168,7 @@ jobs:
 
       - name: Upload Java coverage to Codecov
         if: matrix.component == 'sdk-java' && matrix.task == 'test'
-        uses: ./.github/actions/utils/codecov-upload
+        uses: $/.github/actions/utils/codecov-upload
         with:
           flag: java
           files: reports/java-coverage/jacocoAggregated.xml
@@ -176,7 +176,7 @@ jobs:
 
       - name: Upload C# coverage to Codecov
         if: matrix.component == 'sdk-csharp' && (matrix.task == 'test' || startsWith(matrix.task, 'e2e'))
-        uses: ./.github/actions/utils/codecov-upload
+        uses: $/.github/actions/utils/codecov-upload
         with:
           name: csharp-${{ matrix.task }}
           flag: csharp
@@ -188,7 +188,7 @@ jobs:
       # Helm chart testing
       - name: Setup Helm test tools
         if: matrix.component == 'helm' || matrix.component == 'helm-release'
-        uses: ./.github/actions/utils/setup-helm-tools
+        uses: $/.github/actions/utils/setup-helm-tools
         with:
           install-kind: ${{ matrix.task == 'smoke' }}
           install-helm-docs: ${{ matrix.task == 'validate' }}
@@ -198,7 +198,7 @@ jobs:
       - name: Restore Helm smoke runtime binaries
         id: helm-runtime
         if: matrix.component == 'helm' && matrix.task == 'smoke' && matrix.prebuilt
-        uses: ./.github/actions/utils/download-runtime
+        uses: $/.github/actions/utils/download-runtime
         with:
           install-system-dependencies: "false"
 
@@ -249,7 +249,7 @@ jobs:
       # Upload reports
       - name: Upload reports
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.component }}-${{ matrix.task }}-reports-${{ github.run_id }}-${{ github.run_attempt }}
           path: |

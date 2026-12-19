@@ -60,7 +60,7 @@ runs:
   using: "composite"
   steps:
     - name: Setup Rust
-      uses: ./.github/actions/utils/setup-rust
+      uses: $/.github/actions/utils/setup-rust
       with:
         # Test and Miri jobs execute nextest.
         install-nextest: ${{ startsWith(inputs.task, 'miri') || inputs.task == 'test' || startsWith(inputs.task, 'test-') }}
@@ -103,13 +103,13 @@ runs:
 
     - name: Install cargo-machete
       if: inputs.task == 'machete'
-      uses: taiki-e/install-action@v2
+      uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
       with:
         tool: cargo-machete
 
     - name: Install cargo-deny
       if: inputs.task == 'deny'
-      uses: taiki-e/install-action@v2
+      uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
       with:
         tool: cargo-deny@0.22.0
 
@@ -273,7 +273,7 @@ runs:
 
     - name: Download runtime binaries
       if: inputs.task == 'test' || inputs.task == 'test-storage-compat'
-      uses: ./.github/actions/utils/download-runtime
+      uses: $/.github/actions/utils/download-runtime
       with:
         restore: "false"
 

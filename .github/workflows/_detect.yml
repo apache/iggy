@@ -80,6 +80,7 @@ on:
 
 permissions:
   contents: read
+  pull-requests: read
 
 jobs:
   detect:
@@ -106,9 +107,10 @@ jobs:
       helm_smoke_matrix: ${{ steps.mk.outputs.helm_smoke_matrix }}
       other_matrix: ${{ steps.mk.outputs.other_matrix }}
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Get changed files (PR or push)
         id: changed
@@ -153,11 +155,14 @@ jobs:
 
       - name: Build matrices
         id: mk
-        uses: actions/github-script@v9
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          COMPONENTS_JSON: ${{ steps.config.outputs.components }}
+          CHANGED_FILES_JSON: ${{ steps.changed.outputs.all_files || '[]' }}
         with:
           script: |
-            const componentsJson = `${{ steps.config.outputs.components }}`;
-            const changedFilesJson = `${{ steps.changed.outputs.all_files || '[]' }}`;
+            const componentsJson = process.env.COMPONENTS_JSON;
+            const changedFilesJson = process.env.CHANGED_FILES_JSON;
 
             let componentsCfg = { components: {} };
             try { componentsCfg = JSON.parse(componentsJson); } catch {}
@@ -356,8 +361,7 @@ jobs:
               else if (name.startsWith('examples-')) {
                 groups.examples.push(...entries);
               }
-              // Not in Other: _test.yml has write scopes, and the docs job runs
-              // npm packages from apache/iggy-website.
+              // Not in Other: the docs job runs npm packages from apache/iggy-website.
               else if (name === 'docs') groups.docs.push(...entries);
               else if (name === 'shell-scripts') groups.other.push(...entries);
               else if (name === 'ci-workflows') groups.other.push(...entries);

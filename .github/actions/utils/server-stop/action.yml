@@ -38,11 +38,16 @@ runs:
   using: "composite"
   steps:
     - shell: bash
+      env:
+        INPUTS_PID: ${{ inputs.pid }}
+        INPUTS_PID_FILE: ${{ inputs.pid-file }}
+        INPUTS_LOG_FILE: ${{ inputs.log-file }}
+        INPUTS_KILL_TIMEOUT_SECONDS: ${{ inputs.kill-timeout-seconds }}
       run: |
         set -euo pipefail
-        PID_INPUT="${{ inputs.pid }}"
-        PID_FILE="${{ inputs.pid-file }}"
-        LOG_FILE="${{ inputs.log-file }}"
+        PID_INPUT="${INPUTS_PID}"
+        PID_FILE="${INPUTS_PID_FILE}"
+        LOG_FILE="${INPUTS_LOG_FILE}"
         if [[ -z "$PID_INPUT" && -n "$PID_FILE" && -f "$PID_FILE" ]]; then
           PID_INPUT="$(cat "$PID_FILE" || true)"
         fi
@@ -54,7 +59,7 @@ runs:
         if ps -p "$PID_INPUT" > /dev/null 2>&1; then
           kill "$PID_INPUT" || true
           stopped=false
-          for _ in $(seq 1 ${{ inputs.kill-timeout-seconds }}); do
+          for _ in $(seq 1 "${INPUTS_KILL_TIMEOUT_SECONDS}"); do
             if ! ps -p "$PID_INPUT" > /dev/null 2>&1; then
               stopped=true
               break

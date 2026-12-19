@@ -82,21 +82,26 @@ runs:
   steps:
     - id: prep
       shell: bash
+      env:
+        INPUT_LOG_FILE: ${{ inputs.log-file }}
+        INPUT_PID_FILE: ${{ inputs.pid-file }}
       run: |
         set -euo pipefail
         : "${RUNNER_TEMP:?}"
-        LOG_FILE="${{ inputs.log-file || '' }}"
-        PID_FILE="${{ inputs.pid-file || '' }}"
+        LOG_FILE="$INPUT_LOG_FILE"
+        PID_FILE="$INPUT_PID_FILE"
         [ -n "$LOG_FILE" ] || LOG_FILE="$RUNNER_TEMP/iggy-server.log"
         [ -n "$PID_FILE" ] || PID_FILE="$RUNNER_TEMP/iggy-server.pid"
-        echo "LOG_FILE=$LOG_FILE" >> "$GITHUB_ENV"
-        echo "PID_FILE=$PID_FILE" >> "$GITHUB_ENV"
+        echo "log_file=$LOG_FILE" >> "$GITHUB_OUTPUT"
+        echo "pid_file=$PID_FILE" >> "$GITHUB_OUTPUT"
 
     - id: busy
       shell: bash
+      env:
+        INPUTS_TCP_ADDRESS: ${{ inputs.tcp_address }}
       run: |
         set -euo pipefail
-        TCP_ADDRESS="${{ inputs.tcp_address }}"
+        TCP_ADDRESS="${INPUTS_TCP_ADDRESS}"
         HOST="${TCP_ADDRESS%:*}"
         PORT="${TCP_ADDRESS##*:}"
         # true if socket is already open
@@ -105,50 +110,66 @@ runs:
         else
           if timeout 1 bash -lc ":</dev/tcp/$HOST/$PORT" 2>/dev/null; then busy=1; else busy=0; fi
         fi
-        echo "BUSY=$busy" >> "$GITHUB_ENV"
+        echo "busy=$busy" >> "$GITHUB_OUTPUT"
 
-    - if: env.BUSY == '1' && inputs.fail-if-busy == 'true'
+    - if: steps.busy.outputs.busy == '1' && inputs.fail-if-busy == 'true'
       shell: bash
+      env:
+        INPUTS_TCP_ADDRESS: ${{ inputs.tcp_address }}
       run: |
-        echo "Port ${{ inputs.tcp_address }} is already in use." >&2
+        echo "Port ${INPUTS_TCP_ADDRESS} is already in use." >&2
         exit 1
 
     - name: Start server
       shell: bash
       working-directory: ${{ inputs.working-directory }}
+      env:
+        INPUTS_BIN: ${{ inputs.bin }}
+        INPUTS_TCP_ADDRESS: ${{ inputs.tcp_address }}
+        INPUTS_HTTP_ADDRESS: ${{ inputs.http_address }}
+        INPUTS_ENCRYPTION_KEY: ${{ inputs.encryption-key }}
+        INPUTS_ENCRYPTION_ENABLED: ${{ inputs.encryption-enabled }}
+        INPUTS_REPLICA_ID: ${{ inputs.replica-id }}
+        LOG_FILE: ${{ steps.prep.outputs.log_file }}
+        PID_FILE: ${{ steps.prep.outputs.pid_file }}
       run: |
         set -euo pipefail
-        [[ -n "${{ inputs.bin }}" ]] || { echo "::error::Input required and not supplied: bin"; exit 1; }
-        [[ -x "${{ inputs.bin }}" ]] || { echo "::error::Binary not found or not executable: ${{ inputs.bin }}"; exit 1; }
-        export IGGY_TCP_ADDRESS="${{ inputs.tcp_address }}"
-        export IGGY_HTTP_ADDRESS="${{ inputs.http_address }}"
+        [[ -n "${INPUTS_BIN}" ]] || { echo "::error::Input required and not supplied: bin"; exit 1; }
+        [[ -x "${INPUTS_BIN}" ]] || { echo "::error::Binary not found or not executable: ${INPUTS_BIN}"; exit 1; }
+        export IGGY_TCP_ADDRESS="${INPUTS_TCP_ADDRESS}"
+        export IGGY_HTTP_ADDRESS="${INPUTS_HTTP_ADDRESS}"
         export IGGY_ROOT_USERNAME="iggy"
         export IGGY_ROOT_PASSWORD="iggy"
-        if [[ -n "${{ inputs.encryption-key }}" ]]; then
-          export IGGY_ENCRYPTION_KEY="${{ inputs.encryption-key }}"
+        if [[ -n "${INPUTS_ENCRYPTION_KEY}" ]]; then
+          export IGGY_ENCRYPTION_KEY="${INPUTS_ENCRYPTION_KEY}"
         fi
-        if [[ "${{ inputs.encryption-enabled }}" == "true" ]]; then
-          [[ -n "${{ inputs.encryption-key }}" ]] || { echo "::error::encryption-enabled requires encryption-key"; exit 1; }
+        if [[ "${INPUTS_ENCRYPTION_ENABLED}" == "true" ]]; then
+          [[ -n "${INPUTS_ENCRYPTION_KEY}" ]] || { echo "::error::encryption-enabled requires encryption-key"; exit 1; }
           export IGGY_ENCRYPTION_ENABLED="true"
         fi
         CLI_ARGS=()
-        if [[ -n "${{ inputs.replica-id }}" ]]; then
-          CLI_ARGS+=(--replica-id "${{ inputs.replica-id }}")
+        if [[ -n "${INPUTS_REPLICA_ID}" ]]; then
+          CLI_ARGS+=(--replica-id "${INPUTS_REPLICA_ID}")
         fi
         export LLVM_PROFILE_FILE="$RUNNER_TEMP/iggy-server-%h-%p-%m.profraw"
-        nohup "${{ inputs.bin }}" "${CLI_ARGS[@]}" >"$LOG_FILE" 2>&1 &
+        nohup "${INPUTS_BIN}" "${CLI_ARGS[@]}" >"$LOG_FILE" 2>&1 &
         echo $! > "$PID_FILE"
         echo "Started server PID $(cat "$PID_FILE") → logs: $LOG_FILE"
         echo "Server configured with TCP=$IGGY_TCP_ADDRESS, HTTP=$IGGY_HTTP_ADDRESS, encryption=${IGGY_ENCRYPTION_ENABLED:-false}"
 
     - name: Wait for readiness
       shell: bash
+      env:
+        INPUTS_TCP_ADDRESS: ${{ inputs.tcp_address }}
+        INPUTS_WAIT_TIMEOUT_SECONDS: ${{ inputs.wait-timeout-seconds }}
+        LOG_FILE: ${{ steps.prep.outputs.log_file }}
+        PID_FILE: ${{ steps.prep.outputs.pid_file }}
       run: |
         set -euo pipefail
-        TCP_ADDRESS="${{ inputs.tcp_address }}"
+        TCP_ADDRESS="${INPUTS_TCP_ADDRESS}"
         HOST="${TCP_ADDRESS%:*}"
         PORT="${TCP_ADDRESS##*:}"
-        DEADLINE=$(( $(date +%s) + ${{ inputs.wait-timeout-seconds }} ))
+        DEADLINE=$(( $(date +%s) + INPUTS_WAIT_TIMEOUT_SECONDS ))
         until (( $(date +%s) > DEADLINE )); do
           if command -v nc >/dev/null 2>&1; then
             nc -z "$HOST" "$PORT" 2>/dev/null && ready=1 || ready=0
@@ -162,7 +183,7 @@ runs:
           sleep 1
         done
         if [[ "${ready:-0}" != "1" ]]; then
-          echo "Server did not become ready within ${{ inputs.wait-timeout-seconds }}s." >&2
+          echo "Server did not become ready within ${INPUTS_WAIT_TIMEOUT_SECONDS}s." >&2
           echo "---- last 100 lines of log ----"
           tail -n 100 "$LOG_FILE" || true
           kill "$(cat "$PID_FILE")" 2>/dev/null || true
@@ -171,6 +192,9 @@ runs:
 
     - id: out
       shell: bash
+      env:
+        LOG_FILE: ${{ steps.prep.outputs.log_file }}
+        PID_FILE: ${{ steps.prep.outputs.pid_file }}
       run: |
         echo "pid=$(cat "$PID_FILE")" >> "$GITHUB_OUTPUT"
         echo "pid_file=$PID_FILE" >> "$GITHUB_OUTPUT"

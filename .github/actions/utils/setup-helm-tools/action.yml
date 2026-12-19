@@ -84,13 +84,15 @@ runs:
         KIND_CHECKSUM: ${{ inputs.kind-checksum }}
         HELM_DOCS_VERSION: ${{ inputs.helm-docs-version }}
         HELM_DOCS_CHECKSUM: ${{ inputs.helm-docs-checksum }}
+        INPUTS_INSTALL_KIND: ${{ inputs.install-kind }}
+        INPUTS_INSTALL_HELM_DOCS: ${{ inputs.install-helm-docs }}
       run: |
         set -euo pipefail
         args=()
-        if [[ "${{ inputs.install-kind }}" == "true" ]]; then
+        if [[ "${INPUTS_INSTALL_KIND}" == "true" ]]; then
           args+=(--install-kind)
         fi
-        if [[ "${{ inputs.install-helm-docs }}" == "true" ]]; then
+        if [[ "${INPUTS_INSTALL_HELM_DOCS}" == "true" ]]; then
           args+=(--install-helm-docs)
         fi
         scripts/ci/setup-helm-tools.sh "${args[@]}"
