@@ -498,7 +498,7 @@ PolledMessages polled = client.messages()
     .get();
 ```
 
-`CommitPolicy.manual()` (the default) stores nothing, and the application stores a `Checkpoint` with `storeConsumerPosition`. `CommitPolicy.onRead()` makes the server store the offset of the last message it returns as part of the read, in one round trip. While the primary stays up a message is delivered at most once. A failover before the store replicates can deliver the last batch again.
+`CommitPolicy.manual()` (the default) stores nothing, and the application stores a `Checkpoint` with `storeConsumerPosition` and deletes the offset of its partition with `deleteConsumerPosition`. `CommitPolicy.onRead()` makes the server store the offset of the last message it returns as part of the read, in one round trip. While the primary stays up a message is delivered at most once. A failover before the store replicates can deliver the last batch again.
 
 A poll of one partition refuses `CommitPolicy.auto(...)` with `INVALID_CONFIGURATION` (2), because it has nothing to count. A reader and a consumer accept it.
 
@@ -661,7 +661,7 @@ A call that spells the stream or topic differently and carries no context does n
 
 The HTTP client accepts a plain consumer only, because the server refuses a consumer group over HTTP. An interrupt of the calling thread ends a poll that stores nothing, also while it waits for the reply headers.
 
-The HTTP client sends a poll or an offset store whose context is all zero without a context. It sends any other context as it is, so the server refuses a context with incarnation 0 with `HISTORY_UNAVAILABLE` (87).
+The HTTP client sends a poll or an offset store whose context is all zero without a context. It sends any other context as it is, so the server refuses a context with incarnation 0 with `HISTORY_UNAVAILABLE` (87). An HTTP delete carries no context, so `deleteConsumerPosition` over HTTP deletes the offset of the partition that the server holds.
 
 ## Exception Handling
 

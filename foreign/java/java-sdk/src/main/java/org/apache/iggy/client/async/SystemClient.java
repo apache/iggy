@@ -40,6 +40,7 @@ import org.apache.iggy.system.Stats;
 import org.apache.iggy.system.SystemSnapshotType;
 
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 
 /**
@@ -138,9 +139,9 @@ public interface SystemClient {
      * Gets information about a specific client asynchronously.
      *
      * @param clientId The ID of the client to retrieve
-     * @return A CompletableFuture containing client details
+     * @return A CompletableFuture containing client details, or empty when no client has this ID
      */
-    CompletableFuture<ClientInfoDetails> getClient(Long clientId);
+    CompletableFuture<Optional<ClientInfoDetails>> getClient(Long clientId);
 
     /**
      * Gets a list of all connected clients asynchronously.

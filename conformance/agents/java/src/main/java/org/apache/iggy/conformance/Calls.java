@@ -153,6 +153,13 @@ final class Calls {
                         .deletePartitions(streamId(args), topicId(args), args.u32("partitions_count")));
                 yield null;
             }
+            case "delete_segments" -> {
+                Args args = Args.of(raw, "stream_id", "topic_id", "partition_id", "segments_count");
+                call.await(() -> client.partitions()
+                        .deleteSegments(
+                                streamId(args), topicId(args), args.u32("partition_id"), args.u32("segments_count")));
+                yield null;
+            }
             case "get_partitions_page" -> {
                 Args args = Args.of(raw, "stream_id", "topic_id", "order", "descending", "limit", "cursor");
                 yield Canonical.page(
@@ -268,6 +275,13 @@ final class Calls {
                         .storeConsumerPosition(streamId(args), topicId(args), args.consumer("consumer"), checkpoint));
                 yield null;
             }
+            case "delete_consumer_position" -> {
+                Args args = Args.of(raw, "consumer", "stream_id", "topic_id", "checkpoint");
+                Checkpoint checkpoint = checkpoint(entity, args);
+                call.await(() -> client.consumerOffsets()
+                        .deleteConsumerPosition(streamId(args), topicId(args), args.consumer("consumer"), checkpoint));
+                yield null;
+            }
             case "build_reader" ->
                 buildReader(
                         call,
@@ -322,8 +336,9 @@ final class Calls {
             }
             case "get_client" -> {
                 Args args = Args.of(raw, "client_id");
-                yield Canonical.clientInfoDetails(
-                        call.await(() -> client.system().getClient(args.u32("client_id"))));
+                yield call.await(() -> client.system().getClient(args.u32("client_id")))
+                        .<JsonNode>map(Canonical::clientInfoDetails)
+                        .orElse(null);
             }
             case "get_clients" -> {
                 Args.of(raw);
