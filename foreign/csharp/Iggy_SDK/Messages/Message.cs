@@ -78,13 +78,18 @@ public class Message
     /// <param name="id">Message ID.</param>
     /// <param name="payload">Message payload.</param>
     /// <param name="userHeaders">User defined headers.</param>
+    /// <remarks>
+    ///     The origin timestamp is the current time in microseconds. The producer sets this creation time, and the
+    ///     server only stores it.
+    /// </remarks>
     [SetsRequiredMembers]
     public Message(UInt128 id, ReadOnlyMemory<byte> payload, Dictionary<HeaderKey, HeaderValue>? userHeaders = null)
     {
         Header = new MessageHeader
         {
             PayloadLength = payload.Length,
-            Id = id
+            Id = id,
+            OriginTimestamp = DateTimeOffsetUtils.ToUnixTimeMicroSeconds(DateTimeOffset.UtcNow)
         };
         Payload = payload;
         UserHeaders = userHeaders;
