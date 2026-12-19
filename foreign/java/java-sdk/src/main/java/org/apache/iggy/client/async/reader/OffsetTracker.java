@@ -52,6 +52,11 @@ import static org.apache.iggy.client.async.reader.ReaderSupport.unwrap;
  */
 final class OffsetTracker {
     private final ConcurrentMap<Long, BigInteger> storedOffsets = new ConcurrentHashMap<>();
+    private final boolean onRead;
+
+    OffsetTracker(boolean onRead) {
+        this.onRead = onRead;
+    }
 
     /** The tracked offset of {@code partitionId}, or empty if none is tracked. */
     Optional<BigInteger> getStoredOffset(long partitionId) {
@@ -63,7 +68,7 @@ final class OffsetTracker {
      * stores, deletes and committing reads leave on the server.
      */
     ReaderTransport getReaderTransportWithOffsetTracker(ReaderTransport transport) {
-        return new TrackingTransport(transport, storedOffsets);
+        return new OffsetTrackingTransport(transport, storedOffsets);
     }
 
     /**
@@ -71,13 +76,12 @@ final class OffsetTracker {
      * and one to offset 0 left the server without an offset. Other targets wrote nothing.
      */
     void recordMove(long partitionId, PollingStrategy target) {
-        if (target.kind() != PollingKind.Offset) {
-            return;
-        }
-        if (target.value().signum() > 0) {
-            storedOffsets.put(partitionId, target.value().subtract(BigInteger.ONE));
-        } else {
-            storedOffsets.remove(partitionId);
+        if (onRead && target.kind() == PollingKind.Offset) {
+            if (target.value().signum() > 0) {
+                storedOffsets.put(partitionId, target.value().subtract(BigInteger.ONE));
+            } else {
+                storedOffsets.remove(partitionId);
+            }
         }
     }
 
@@ -90,7 +94,7 @@ final class OffsetTracker {
      */
     Runnable recordHandOver(PolledMessages batch) {
         Checkpoint last = batch.checkpoint().orElse(null);
-        if (last == null) {
+        if (!onRead || last == null) {
             return () -> {};
         }
 
@@ -133,11 +137,11 @@ final class OffsetTracker {
     }
 
     /** Sends each request through {@code transport} and records what its writes and committing reads stored. */
-    private static final class TrackingTransport implements ReaderTransport {
+    private static final class OffsetTrackingTransport implements ReaderTransport {
         private final ReaderTransport transport;
         private final ConcurrentMap<Long, BigInteger> storedOffsets;
 
-        TrackingTransport(ReaderTransport transport, ConcurrentMap<Long, BigInteger> storedOffsets) {
+        OffsetTrackingTransport(ReaderTransport transport, ConcurrentMap<Long, BigInteger> storedOffsets) {
             this.transport = transport;
             this.storedOffsets = storedOffsets;
         }
@@ -153,11 +157,11 @@ final class OffsetTracker {
         }
 
         /**
-         * Records the end of each section of a committing read that returned messages, then completes with the reply,
-         * so the reader never hands over a batch before its offset is recorded. The end is recorded even when the
-         * server already held a higher offset. A cancel of the returned future cancels the read of the transport,
-         * which decides whether the cancel won. A cancelled or failed read records nothing, even when the server
-         * stored before it answered.
+         * Records the end of each section of a committing read that returned messages, then completes
+         * with the reply, so the reader never hands over a batch before its offset is recorded. The end
+         * is recorded even when the server already held a higher offset. A cancel of the returned
+         * future cancels the read of the transport, which decides whether the cancel won. A cancelled
+         * or failed read records nothing, even when the server stored before it answered.
          */
         @Override
         public CompletableFuture<List<FetchedMessages>> read(
@@ -205,10 +209,11 @@ final class OffsetTracker {
         }
 
         /**
-         * Forgets the offset once the delete completes, unless the server refused it, since a delete with an unknown
-         * outcome or a cancel can have landed. Only the value tracked when the delete was sent is forgotten. A value
-         * recorded while the delete was in flight stays: it came from a later read, or from a batch handed over during
-         * the seek, which the seek clears once its delete succeeds or ends with an unknown outcome.
+         * Forgets the offset once the delete completes, unless the server refused it, since a delete
+         * with an unknown outcome or a cancel can have landed. Only the value tracked when the delete
+         * was sent is forgotten. A value recorded while the delete was in flight stays: it came from a
+         * later read, or from a batch handed over during the seek, which the seek clears once its
+         * delete succeeds or ends with an unknown outcome.
          */
         @Override
         public CompletableFuture<Void> delete(long partition, PartitionContext context) {

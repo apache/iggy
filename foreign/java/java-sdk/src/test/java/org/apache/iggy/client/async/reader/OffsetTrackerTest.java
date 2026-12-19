@@ -57,7 +57,7 @@ class OffsetTrackerTest {
     private static final Map<Long, PollingStrategy> FROM_NEXT = Map.of(1L, PollingStrategy.next());
 
     private final FakeTransport transport = new FakeTransport(false);
-    private final OffsetTracker tracker = new OffsetTracker();
+    private final OffsetTracker tracker = new OffsetTracker(false);
     private final ReaderTransport trackedTransport = tracker.getReaderTransportWithOffsetTracker(transport);
 
     /** A refused section, an empty one and one whose outcome stayed unknown stored nothing. */

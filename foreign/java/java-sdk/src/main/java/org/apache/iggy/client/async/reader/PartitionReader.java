@@ -223,7 +223,7 @@ public final class PartitionReader implements AutoCloseable {
             PollOptions options,
             int slots,
             Duration retryInterval) {
-        this.offsetTracker = new OffsetTracker();
+        this.offsetTracker = new OffsetTracker(options.commitsOnRead());
         this.transport = this.offsetTracker.getReaderTransportWithOffsetTracker(transport);
         this.standalonePartitions = standalonePartitions;
         this.start = start;
@@ -824,8 +824,8 @@ public final class PartitionReader implements AutoCloseable {
             if (target.value().signum() > 0) {
                 partition.position = PollingStrategy.next();
             }
-            offsetTracker.recordMove(partition.id, target);
         }
+        offsetTracker.recordMove(partition.id, target);
     }
 
     private void endSeek(Partition partition, Seek seek, Throwable error) {
@@ -1366,9 +1366,7 @@ public final class PartitionReader implements AutoCloseable {
      */
     private void lose(Partition partition, long now) {
         remember(partition, expected(partition), partition.context);
-        if (partitions.get(partition.id) == partition) {
-            offsetTracker.forgetDelivered(partition.id, partition.delivered);
-        }
+        offsetTracker.forgetDelivered(partition.id, partition.delivered);
         partition.retryAt = now + retryIntervalNanos;
     }
 
@@ -1705,7 +1703,7 @@ public final class PartitionReader implements AutoCloseable {
                 }
                 continue;
             }
-            Runnable undoHandoverRecord = onRead ? offsetTracker.recordHandOver(entry.batch) : () -> {};
+            Runnable undoHandoverRecord = offsetTracker.recordHandOver(entry.batch);
             if (!waiter.complete(entry.batch)) {
                 undoHandoverRecord.run();
                 queue.addFirst(entry);
