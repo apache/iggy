@@ -957,6 +957,37 @@ struct ClientTransportTests {
         await client.shutdown()
     }
 
+    /// A send that waits for the exchange lock until its deadline after a
+    /// free-space refusal sent nothing more, so it ends with that refusal.
+    @Test func aSendBelowTheFreeSpaceReserveThatWaitsForTheConnectionPastItsDeadlineEndsWithTheRefusal() async throws {
+        let server = try await FakeVSRServer.started()
+        defer { Task { await server.stop() } }
+        await server.respond { request in
+            switch request.code {
+            case CommandCode.sendMessages.rawValue: .status(IggyErrorCode.freeSpaceReserveReached.rawValue)
+            case CommandCode.ping.rawValue: .stall
+            default: FakeVSRServer.defaultReply(request, address: server.address)
+            }
+        }
+        let client = makeClient(server, requestTimeout: .seconds(1))
+        try await client.connect()
+        let send = Task {
+            try await client.sendBatch(streamID: 1, topicID: 2, partitioning: .partition(1), messages: ["a"])
+        }
+        #expect(await eventually { await server.requests.contains { $0.code == CommandCode.sendMessages.rawValue } })
+        // The ping starts well after the send, so it holds the exchange lock
+        // past the deadline of the send and times out only after it.
+        try await Task.sleep(for: .milliseconds(300))
+        let ping = Task { try await client.ping() }
+
+        await expectCode(.freeSpaceReserveReached) {
+            try await send.value
+        }
+
+        _ = await ping.result
+        await client.shutdown()
+    }
+
     /// The pause after a free-space refusal runs outside the exchange lock,
     /// so another call of the same client goes out meanwhile.
     @Test func aSendBelowTheFreeSpaceReserveLetsOtherCallsOfTheClientThrough() async throws {
