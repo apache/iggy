@@ -237,8 +237,9 @@ class PartitionReaderLastStoredOffsetTest {
     /**
      * The reply of a read that stored up to 5 was lost. It can have stored past the delivered 1, so as in the Rust SDK
      * the 1 is forgotten. The next read from the next offset returns no messages and stores nothing, then the gap read
-     * hands 2 to 5 over without a store, and that batch counts once its caller gets it. No read from the next offset
-     * returned messages since, so the loss stays open, and as in the Rust SDK the close stores the delivered 5 again.
+     * hands 2 to 5 over without a store, and that batch counts once its caller gets it. That batch holds all that the
+     * lost read stored, so the close has nothing to move back and stores nothing, as in the Rust SDK, where the end of
+     * the catch-up closes the lost read.
      */
     @Test
     void shouldReportWhatALostReadStoredOnceTheGapReadHandsItOverUnderOnRead() throws Exception {
@@ -263,7 +264,7 @@ class PartitionReaderLastStoredOffsetTest {
             reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         }
 
-        assertThat(transport.stores).containsExactly(new Store(1, 5));
+        assertThat(transport.stores).isEmpty();
         assertThat(reader.lastStoredOffset(1L)).contains(BigInteger.valueOf(5));
         assertMatchesTheServer(transport, reader, 1L);
     }
