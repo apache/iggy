@@ -19,7 +19,7 @@
 //! return the canonical form of the result.
 
 use super::forms::ConvertError;
-use super::{RustAgent, sdk_error};
+use super::{AgentClient, Polled, RustAgent, sdk_error};
 use crate::api::{
     AbandonOperationArgs, ActivateReleaseArgs, AdmitClusterNodeArgs, BinaryRequestArgs,
     BinaryRequestToReplicaArgs, BuildConsumerArgs, BuildReaderArgs, CancelClusterOperationArgs,
@@ -44,8 +44,8 @@ use crate::canonical::{
     ConsumerGroupResult, ConsumerGroupSummaryResult, ConsumerOffsetResult, IdentityResult,
     MessageResult, OptionSpecResult, PageResult, PartitionResult, PersonalAccessTokenResult,
     PolledMessagesResult, RawPersonalAccessTokenResult, RawResult, ReceivedMessageResult,
-    SnapshotResult, StatsResult, StreamDetailsResult, StreamResult, TopicDetailsResult,
-    TopicResult, UserDetailsResult, UserResult,
+    StatsResult, StreamDetailsResult, StreamResult, TopicDetailsResult, TopicResult,
+    UserDetailsResult, UserResult,
 };
 use crate::protocol::Reply;
 use crate::wire;
@@ -72,24 +72,31 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::str::FromStr;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 
 /// The budget of a resolution that does not name one, the SDK's own budget.
 const DEFAULT_RESOLVE_DEADLINE: Duration = Duration::from_secs(30);
 
+/// The answer of a call, and the poll that it made, which the caller keeps
+/// once it takes the answer.
 pub(super) async fn call(
     agent: &RustAgent,
     entity: &str,
     method_name: &str,
     args: Value,
     save_as: Option<String>,
-) -> Reply {
+) -> (Reply, Option<Polled>) {
     let Ok(method) = Method::from_str(method_name) else {
-        return Reply::Unsupported(format!("the method {method_name}"));
+        return (
+            Reply::Unsupported(format!("the method {method_name}")),
+            None,
+        );
     };
-    let outcome = if let Some(client) = agent.client(entity) {
-        client_call(agent, entity, &client, method, args, save_as).await
+    let mut polled = None;
+    let outcome = if let Some(owner) = agent.client(entity) {
+        client_call(agent, entity, &owner, method, args, save_as, &mut polled).await
     } else if let Some(reader) = agent.reader(entity) {
         reader_call(&reader, method, args).await
     } else if let Some(consumer) = agent.consumer(entity) {
@@ -97,13 +104,14 @@ pub(super) async fn call(
     } else {
         Err(Reply::Failure(format!("no entity {entity:?}")))
     };
-    match outcome.unwrap_or_else(|reply| reply) {
+    let reply = match outcome.unwrap_or_else(|reply| reply) {
         Reply::Result(mut value) => {
             wire::to_text(&mut value, method.result_fields());
             Reply::Result(value)
         }
         other @ (Reply::Error(_) | Reply::Unsupported(_) | Reply::Failure(_)) => other,
-    }
+    };
+    (reply, polled)
 }
 
 async fn consumer_call(
@@ -170,11 +178,13 @@ fn read_error(failure: &ReadError) -> Reply {
 async fn client_call(
     agent: &RustAgent,
     entity: &str,
-    client: &IggyClient,
+    owner: &Arc<AgentClient>,
     method: Method,
     args: Value,
     save_as: Option<String>,
+    polled: &mut Option<Polled>,
 ) -> Result<Reply, Reply> {
+    let client = &owner.iggy;
     let value = match method {
         Method::Connect => connect(client, args).await?,
         Method::Disconnect => disconnect(client, args).await?,
@@ -198,19 +208,15 @@ async fn client_call(
         Method::DeleteSegments => delete_segments(client, args).await?,
         Method::GetPartitionsPage => get_partitions_page(client, args).await?,
         Method::SendMessages => send_messages(client, args).await?,
-        Method::PollMessages => poll_messages(agent, entity, client, args).await?,
+        Method::PollMessages => poll_messages(owner, args, polled).await?,
         Method::CreateConsumerGroup => create_consumer_group(client, args).await?,
         Method::GetConsumerGroup => get_consumer_group(client, args).await?,
         Method::DeleteConsumerGroup => delete_consumer_group(client, args).await?,
         Method::StoreConsumerOffset => store_consumer_offset(client, args).await?,
         Method::GetConsumerOffset => get_consumer_offset(client, args).await?,
         Method::DeleteConsumerOffset => delete_consumer_offset(client, args).await?,
-        Method::StoreConsumerPosition => {
-            store_consumer_position(agent, entity, client, args).await?
-        }
-        Method::DeleteConsumerPosition => {
-            delete_consumer_position(agent, entity, client, args).await?
-        }
+        Method::StoreConsumerPosition => store_consumer_position(entity, owner, args).await?,
+        Method::DeleteConsumerPosition => delete_consumer_position(entity, owner, args).await?,
         Method::GetConsumerGroups => get_consumer_groups(client, args).await?,
         Method::GetConsumerGroupsPage => get_consumer_groups_page(client, args).await?,
         Method::JoinConsumerGroup => join_consumer_group(client, args).await?,
@@ -325,14 +331,12 @@ async fn get_streams(client: &IggyClient, args: Value) -> Result<Value, Reply> {
 async fn get_streams_page(client: &IggyClient, args: Value) -> Result<Value, Reply> {
     let args: NamedPageArgs = decode(args)?;
     let query = named_page_query(
-        page_query(
-            args.order,
-            args.descending,
-            args.limit,
-            args.cursor.as_deref(),
-        )?,
+        args.order,
+        args.descending,
+        args.limit,
+        args.cursor.as_deref(),
         args.name,
-    );
+    )?;
     let page = client.get_streams_page(&query).await.map_err(sdk)?;
     json(&PageResult {
         items: page
@@ -412,14 +416,12 @@ async fn get_topics(client: &IggyClient, args: Value) -> Result<Value, Reply> {
 async fn get_topics_page(client: &IggyClient, args: Value) -> Result<Value, Reply> {
     let args: TopicsPageArgs = decode(args)?;
     let query = named_page_query(
-        page_query(
-            args.order,
-            args.descending,
-            args.limit,
-            args.cursor.as_deref(),
-        )?,
+        args.order,
+        args.descending,
+        args.limit,
+        args.cursor.as_deref(),
         args.name,
-    );
+    )?;
     let page = client
         .get_topics_page(&identifier(&args.stream_id)?, &query)
         .await
@@ -564,10 +566,9 @@ async fn send_messages(client: &IggyClient, args: Value) -> Result<Value, Reply>
 }
 
 async fn poll_messages(
-    agent: &RustAgent,
-    entity: &str,
-    client: &IggyClient,
+    owner: &Arc<AgentClient>,
     args: Value,
+    polled: &mut Option<Polled>,
 ) -> Result<Value, Reply> {
     let args: PollMessagesArgs = decode(args)?;
     let options = PollOptions {
@@ -579,7 +580,8 @@ async fn poll_messages(
         min_count: args.min_count.unwrap_or(1),
         ..PollOptions::default()
     };
-    let polled = client
+    let batch = owner
+        .iggy
         .poll_messages(
             &identifier(&args.stream_id)?,
             &identifier(&args.topic_id)?,
@@ -590,8 +592,11 @@ async fn poll_messages(
         )
         .await
         .map_err(sdk)?;
-    let result = json(&PolledMessagesResult::try_from(&polled)?);
-    agent.keep_poll(entity, polled);
+    let result = json(&PolledMessagesResult::try_from(&batch)?);
+    *polled = Some(Polled {
+        client: Arc::clone(owner),
+        batch,
+    });
     result
 }
 
@@ -682,18 +687,18 @@ async fn delete_consumer_offset(client: &IggyClient, args: Value) -> Result<Valu
 }
 
 async fn store_consumer_position(
-    agent: &RustAgent,
     entity: &str,
-    client: &IggyClient,
+    owner: &AgentClient,
     args: Value,
 ) -> Result<Value, Reply> {
     let args: ConsumerPositionArgs = decode(args)?;
-    client
+    owner
+        .iggy
         .store_consumer_position(
             &consumer(Some(&args.consumer))?,
             &identifier(&args.stream_id)?,
             &identifier(&args.topic_id)?,
-            &checkpoint(agent, entity, &args.checkpoint)?,
+            &checkpoint(entity, owner, &args.checkpoint)?,
         )
         .await
         .map_err(sdk)?;
@@ -701,18 +706,18 @@ async fn store_consumer_position(
 }
 
 async fn delete_consumer_position(
-    agent: &RustAgent,
     entity: &str,
-    client: &IggyClient,
+    owner: &AgentClient,
     args: Value,
 ) -> Result<Value, Reply> {
     let args: ConsumerPositionArgs = decode(args)?;
-    client
+    owner
+        .iggy
         .delete_consumer_position(
             &consumer(Some(&args.consumer))?,
             &identifier(&args.stream_id)?,
             &identifier(&args.topic_id)?,
-            &checkpoint(agent, entity, &args.checkpoint)?,
+            &checkpoint(entity, owner, &args.checkpoint)?,
         )
         .await
         .map_err(sdk)?;
@@ -736,14 +741,12 @@ async fn get_consumer_groups(client: &IggyClient, args: Value) -> Result<Value, 
 async fn get_consumer_groups_page(client: &IggyClient, args: Value) -> Result<Value, Reply> {
     let args: ConsumerGroupsPageArgs = decode(args)?;
     let query = named_page_query(
-        page_query(
-            args.order,
-            args.descending,
-            args.limit,
-            args.cursor.as_deref(),
-        )?,
+        args.order,
+        args.descending,
+        args.limit,
+        args.cursor.as_deref(),
         args.name,
-    );
+    )?;
     let page = client
         .get_consumer_groups_page(
             &identifier(&args.stream_id)?,
@@ -972,7 +975,7 @@ async fn snapshot(client: &IggyClient, args: Value) -> Result<Value, Reply> {
         )
         .await
         .map_err(sdk)?;
-    json(&SnapshotResult {
+    json(&RawResult {
         payload_hex: hex::encode(&snapshot.0),
     })
 }
@@ -1041,14 +1044,12 @@ async fn get_users(client: &IggyClient, args: Value) -> Result<Value, Reply> {
 async fn get_users_page(client: &IggyClient, args: Value) -> Result<Value, Reply> {
     let args: NamedPageArgs = decode(args)?;
     let query = named_page_query(
-        page_query(
-            args.order,
-            args.descending,
-            args.limit,
-            args.cursor.as_deref(),
-        )?,
+        args.order,
+        args.descending,
+        args.limit,
+        args.cursor.as_deref(),
         args.name,
-    );
+    )?;
     let page = client.get_users_page(&query).await.map_err(sdk)?;
     json(&PageResult {
         items: page
@@ -1378,8 +1379,17 @@ fn page_query(
     Ok(query)
 }
 
-const fn named_page_query(page: PageQuery, name: Option<String>) -> NamedPageQuery {
-    NamedPageQuery { page, name }
+fn named_page_query(
+    order: PageOrderArg,
+    descending: bool,
+    limit: Option<u32>,
+    cursor: Option<&str>,
+    name: Option<String>,
+) -> Result<NamedPageQuery, Reply> {
+    Ok(NamedPageQuery {
+        page: page_query(order, descending, limit, cursor)?,
+        name,
+    })
 }
 
 fn cluster_request_id(text: &str) -> Result<ClusterRequestId, Reply> {
@@ -1499,13 +1509,16 @@ fn consumer(consumer: Option<&ConsumerArg>) -> Result<Consumer, Reply> {
     })
 }
 
-fn checkpoint(agent: &RustAgent, entity: &str, arg: &CheckpointArg) -> Result<Checkpoint, Reply> {
-    agent.checkpoint(entity, arg.message).ok_or_else(|| {
-        Reply::Failure(format!(
-            "the last poll of {entity} has no message {}",
-            arg.message
-        ))
-    })
+fn checkpoint(entity: &str, owner: &AgentClient, arg: &CheckpointArg) -> Result<Checkpoint, Reply> {
+    let index = usize::try_from(arg.message).ok();
+    index
+        .and_then(|index| owner.checkpoint(index))
+        .ok_or_else(|| {
+            Reply::Failure(format!(
+                "the last poll of {entity} has no message {}",
+                arg.message
+            ))
+        })
 }
 
 fn strategy(strategy: Strategy) -> PollingStrategy {

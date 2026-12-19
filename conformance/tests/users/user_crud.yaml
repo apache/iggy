@@ -52,7 +52,7 @@ tests:
         name: get_users
         expect_result:
           $$unordered:
-            - {username: {$$type: string}}
+            - {username: {$$ref: root_username}, status: active}
             - {id: {$$ref: reader_id}, username: user-crud-reader, status: active, created_at: {$$type: integer}}
 
   - description: A user reads back the permissions that an update gave it.

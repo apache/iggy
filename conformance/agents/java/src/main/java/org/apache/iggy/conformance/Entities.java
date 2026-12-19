@@ -83,8 +83,10 @@ final class Entities {
                 kept -> kept.value().shutdown());
     }
 
-    void keepPoll(String entity, PolledMessages polled) {
-        polls.put(entity, polled);
+    /** Keeps the batch of a poll for the checkpoints of later calls. A cancelled poll keeps nothing. */
+    void keepPoll(Call call, String entity, PolledMessages polled) {
+        PolledMessages unused = call.register(polled, () -> polls.put(entity, polled));
+        call.checkNotCancelled();
     }
 
     /**

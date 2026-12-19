@@ -189,7 +189,7 @@ pub struct ConsumerGroupSummaryResult {
     pub members_count: u32,
 }
 
-/// The reply of a raw request.
+/// The bytes of the reply of a raw request, or of a snapshot archive, as hex.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RawResult {
@@ -381,13 +381,6 @@ pub struct CacheMetricsResult {
     pub hit_ratio: f64,
 }
 
-/// The archive of a snapshot, as hex.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SnapshotResult {
-    pub payload_hex: String,
-}
-
 /// One page of a list. `next` is the cursor of the next page as its text,
 /// or null on the last page. The field is never absent.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -512,7 +505,6 @@ mod tests {
         trace::<ClientInfoResult>(&numbers);
         trace::<ClientInfoDetailsResult>(&numbers);
         trace::<StatsResult>(&numbers);
-        trace::<SnapshotResult>(&numbers);
         trace::<PageResult<StreamResult>>(&numbers);
         trace::<PageResult<PartitionResult>>(&numbers);
         let numbers = numbers.into_inner();

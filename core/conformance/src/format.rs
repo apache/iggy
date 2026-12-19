@@ -84,6 +84,10 @@ pub(crate) struct Requirements {
     pub transports: Vec<Transport>,
     #[serde(default)]
     pub capabilities: Vec<String>,
+    /// A server that belongs to the run, for a test that counts what the whole
+    /// server holds.
+    #[serde(default)]
+    pub disposable: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]

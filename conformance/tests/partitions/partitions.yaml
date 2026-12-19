@@ -105,9 +105,10 @@ tests:
           messages:
             - {payload: first}
             - {payload: second}
+      # Swapped, the arguments would name partition 2, which does not exist.
       - object: client0
         name: delete_segments
-        arguments: {stream_id: orders, topic_id: events, partition_id: 0, segments_count: 1}
+        arguments: {stream_id: orders, topic_id: events, partition_id: 0, segments_count: 2}
       - object: client0
         name: get_topic
         arguments: {stream_id: orders, topic_id: events}
@@ -119,3 +120,14 @@ tests:
         name: poll_messages
         arguments: {stream_id: orders, topic_id: events, partition_id: 0, strategy: {offset: 0}, count: 10}
         expect_result: {count: 2}
+
+  # A sealed segment needs a batch of at least 1 MiB, the smallest segment size
+  # of a topic. A delete that fails shows that the call reaches the server.
+  - description: A delete of segments in a partition that does not exist fails.
+    create_entities:
+      - client: {id: client0}
+    operations:
+      - object: client0
+        name: delete_segments
+        arguments: {stream_id: orders, topic_id: events, partition_id: 5, segments_count: 1}
+        expect_error: {name: partition_not_found}

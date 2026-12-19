@@ -31,14 +31,6 @@ initial_data:
     arguments: {stream_id: pager-alpha, name: first, partitions_count: 3, message_expiry: never}
   - name: create_topic
     arguments: {stream_id: pager-alpha, name: second, partitions_count: 1, message_expiry: never}
-  - name: create_consumer_group
-    arguments: {stream_id: pager-alpha, topic_id: first, name: group-one}
-  - name: create_consumer_group
-    arguments: {stream_id: pager-alpha, topic_id: first, name: group-two}
-  - name: create_user
-    arguments: {username: pager-reader, password: reader-password}
-  - name: create_user
-    arguments: {username: pager-writer, password: writer-password}
 
 tests:
   - description: The streams come in pages of the limit, and the cursor of a page leads to the next.
@@ -109,6 +101,12 @@ tests:
     create_entities:
       - client: {id: client0}
     operations:
+      - object: admin
+        name: create_consumer_group
+        arguments: {stream_id: pager-alpha, topic_id: first, name: group-one}
+      - object: admin
+        name: create_consumer_group
+        arguments: {stream_id: pager-alpha, topic_id: first, name: group-two}
       - object: client0
         name: get_consumer_groups_page
         arguments: {stream_id: pager-alpha, topic_id: first, limit: 1}
@@ -128,6 +126,12 @@ tests:
     create_entities:
       - client: {id: client0}
     operations:
+      - object: admin
+        name: create_user
+        arguments: {username: pager-reader, password: reader-password}
+      - object: admin
+        name: create_user
+        arguments: {username: pager-writer, password: writer-password}
       - object: client0
         name: get_users_page
         arguments: {name: pager}

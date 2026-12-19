@@ -130,6 +130,7 @@ A requirement set has these fields. A field that a set does not name always matc
 | `topology` | `single`, `no_quorum` or `cluster`. The run must have that deployment. |
 | `transports` | The transports on which the test can run, such as `[tcp]`. |
 | `capabilities` | The agent capabilities that the test needs, such as `[reader]`. |
+| `disposable` | `true` for a test that counts what the whole server holds. The run must have `--disposable`. |
 
 When no set matches, the test is a skip and the report gives the reason.
 
@@ -281,6 +282,7 @@ A reply succeeds only with a zero `status`. If its operation has a result sectio
 | `{$$gte: 1}`, `{$$lte: 9}` | A number at or above, or at or below, the bound. The bound can be a capture, such as `{$$lte: {$$ref: op}}`. |
 | `{$$unordered: [a, b]}` | A list of the same length in any order. |
 | `{$$contains: [a]}` | A list that has a distinct item for each expectation. |
+| `{$$zip: {name: a}}` | Hex text of a ZIP archive. Each member that the operand names exists, and its content, read as text, matches the expectation. |
 | `{$$capture: name}` | Any value but null. The test keeps it under the name. |
 | `{$$ref: name}` | The captured value. In `arguments`, the captured value replaces the operator. A name that nothing captured is an error of the test, also under `$$not`. |
 
@@ -363,9 +365,9 @@ The argument forms are:
 | `max_topic_size` | `unlimited`, `server_default`, or bytes |
 | `partitioning` | `balanced`, `{partition_id: 0}` or `{messages_key: text}` |
 | `messages` | A list of `{id, payload}` or `{id, payload_hex}`, with optional `headers: [{key: {kind, value}, value: {kind, value}}]`. `id` is decimal text. |
-| `consumer` | `{consumer: 1}` or `{group: readers}`. Without it the consumer is `{consumer: 0}`, the default of the Rust SDK. |
+| `consumer` | `{consumer: 1}` or `{group: readers}`. `poll_messages` and `build_reader` can leave it out, and the consumer is then `{consumer: 0}`, the default of the Rust SDK. The offset and position methods require it. |
 | `strategy`, `start` | `first`, `last`, `next`, `{offset: 0}` or `{timestamp: microseconds}` |
-| `checkpoint` | `{message: N}`: the checkpoint of message N, counted from 0, of the last `poll_messages` answer of the same client. An SDK builds a checkpoint only from a read, so the agent keeps the last poll result of each client until `reset`. |
+| `checkpoint` | `{message: N}`: the checkpoint of message N, counted from 0, of the last `poll_messages` answer of the same client. An SDK builds a checkpoint only from a read, so the agent keeps the last poll result of each client until `reset`. Once the agent answers a `cancel`, the cancelled poll changes no checkpoint. |
 | `commit` | `manual` (the default), `on_read`, or `after_processing`: a commit of each message once the caller takes the next one, and of the last one on close |
 | `reset` | Option keys to reset to their server defaults, such as `[max_topic_size]` |
 | `group` | The name of a consumer group that exists. `build_consumer` joins it and never creates it. The consumer builders of the SDKs take a group by its name. |

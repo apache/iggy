@@ -475,11 +475,9 @@ const METHODS: Record<string, Method> = {
   },
   snapshot: {
     args: ['compression', 'snapshot_types'],
-    run: async ({ client, args }) => ({
-      payload_hex: (await client.system.snapshot({
-        compression: snapshotCompression(args.compression), snapshotTypes: snapshotTypes(args.snapshot_types)
-      })).toString('hex')
-    })
+    run: async ({ client, args }) => rawView(await client.system.snapshot({
+      compression: snapshotCompression(args.compression), snapshotTypes: snapshotTypes(args.snapshot_types)
+    }))
   },
   create_user: {
     args: ['username', 'password', 'status', 'permissions'],

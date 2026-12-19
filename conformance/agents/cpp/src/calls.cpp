@@ -328,7 +328,8 @@ Json PollMessages(const ClientCall &call, Args &args) {
         });
     });
     auto view   = PolledJson(polled);
-    call.last_poll.Keep(std::move(polled));
+    // A cancel that the agent answered while the batch converted leaves the checkpoints alone.
+    call.cancelled.RunRead([&] { call.last_poll.Keep(std::move(polled)); });
     return view;
 }
 

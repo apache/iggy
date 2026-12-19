@@ -94,3 +94,23 @@ tests:
         name: login_with_personal_access_token
         arguments: {token: {$$ref: secret}}
         expect_error: {name: invalid_personal_access_token}
+
+  # The next two tests create no token, so an SDK without the create still
+  # runs its sign-in with a token and its delete of a token.
+  - description: A token that the server never issued signs no client in.
+    create_entities:
+      - client: {id: client1, login: none}
+    operations:
+      - object: client1
+        name: login_with_personal_access_token
+        arguments: {token: conformance-unknown-token}
+        expect_error: {name: invalid_personal_access_token}
+
+  - description: A delete of a token name that the user does not have fails.
+    create_entities:
+      - client: {id: owner, login: {username: token-owner, password: owner-password}}
+    operations:
+      - object: owner
+        name: delete_personal_access_token
+        arguments: {name: missing}
+        expect_error: {name: resource_not_found}

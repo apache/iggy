@@ -511,7 +511,7 @@ final class Calls {
                         args.consumer("consumer"),
                         args.strategy("strategy"),
                         options));
-        entities.keepPoll(entity, polled);
+        entities.keepPoll(call, entity, polled);
         return Canonical.polled(polled);
     }
 

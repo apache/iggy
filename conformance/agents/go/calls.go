@@ -853,7 +853,7 @@ func (a *agent) call(ctx context.Context, entity, method string, raw json.RawMes
 		if err != nil {
 			return sdkError(err)
 		}
-		return result(snapshotResult{PayloadHex: hex.EncodeToString(archive)})
+		return result(rawResult{PayloadHex: hex.EncodeToString(archive)})
 	case "create_user":
 		var args createUserArgs
 		if err := decode(raw, &args); err != nil {

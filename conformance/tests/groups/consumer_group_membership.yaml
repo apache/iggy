@@ -138,8 +138,8 @@ tests:
           members_count: 2
           members:
             $$unordered:
-              - {partitions_count: 1}
-              - {partitions_count: 1}
+              - {partitions_count: 1, partitions: [0]}
+              - {partitions_count: 1, partitions: [1]}
       - object: client1
         name: leave_consumer_group
         arguments: {stream_id: orders, topic_id: events, group_id: readers}

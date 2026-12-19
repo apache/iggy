@@ -26,7 +26,7 @@ use crate::canonical::{
     ClientInfoDetailsResult, ClientInfoResult, ClusterMetadataResult, ConnectionInfoResult,
     ConsumerGroupResult, ConsumerGroupSummaryResult, ConsumerOffsetResult, IdentityResult,
     OptionSpecResult, PageResult, PartitionResult, PersonalAccessTokenResult, PolledMessagesResult,
-    RawPersonalAccessTokenResult, RawResult, ReceivedMessageResult, SnapshotResult, StatsResult,
+    RawPersonalAccessTokenResult, RawResult, ReceivedMessageResult, StatsResult,
     StreamDetailsResult, StreamResult, TopicDetailsResult, TopicResult, UserDetailsResult,
     UserResult,
 };
@@ -634,7 +634,7 @@ impl Method {
             Self::Next if kind == EntityKind::Consumer => {
                 decode_result::<ReceivedMessageResult>(result)
             }
-            Self::SendBinaryRequest | Self::SendBinaryRequestToReplica => {
+            Self::SendBinaryRequest | Self::SendBinaryRequestToReplica | Self::Snapshot => {
                 decode_result::<RawResult>(result)
             }
             Self::DescribeOptions => decode_result::<Vec<OptionSpecResult>>(result),
@@ -642,7 +642,6 @@ impl Method {
             Self::GetClient => decode_result::<Option<ClientInfoDetailsResult>>(result),
             Self::GetClients => decode_result::<Vec<ClientInfoResult>>(result),
             Self::GetStats => decode_result::<StatsResult>(result),
-            Self::Snapshot => decode_result::<SnapshotResult>(result),
             Self::CreateUser => decode_result::<UserDetailsResult>(result),
             Self::GetUser => decode_result::<Option<UserDetailsResult>>(result),
             Self::GetUsers => decode_result::<Vec<UserResult>>(result),
