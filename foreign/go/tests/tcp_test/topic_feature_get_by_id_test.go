@@ -45,7 +45,7 @@ var _ = ginkgo.Describe("GET TOPIC BY ID:", func() {
 			client := createAuthorizedConnection()
 			defer closeClient(client)
 
-			itShouldNotFindTopic(randomU32Identifier(), randomU32Identifier(), client)
+			itShouldNotFindTopic(nonExistingStreamIdentifier(client), randomU32Identifier(), client)
 		})
 
 		ginkgo.Context("and tries to get non-existing topic", func() {
