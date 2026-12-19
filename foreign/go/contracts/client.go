@@ -313,8 +313,10 @@ type Client interface {
 	DeleteConsumerPosition(ctx context.Context, consumer Consumer, streamId Identifier, topicId Identifier, position ConsumerPosition) error
 
 	// GetConsumerGroup get the info about a specific consumer group by unique ID or name for the given stream and topic by unique IDs or names.
-	// If the group does not exist, it returns a nil group and no error, as
-	// the Rust SDK returns None.
+	// If the stream and the topic exist but the group does not, it returns a
+	// nil group and no error, as the Rust SDK returns None. A missing stream
+	// returns ierror.ErrStreamIdNotFound and a missing topic returns
+	// ierror.ErrTopicIdNotFound.
 	// Authentication is required, and the permission to read the streams or topics.
 	GetConsumerGroup(
 		ctx context.Context,

@@ -836,12 +836,14 @@ func TestClientCatalog_FindsNoMissingShadowTopic(t *testing.T) {
 
 func TestClientCatalog_CreatesAMissingGroup(t *testing.T) {
 	client := &nilTopicClient{}
-	consumer := iggcon.Consumer{Kind: iggcon.ConsumerKindGroup, Id: identifier(t, 3)}
-	catalog := &clientCatalog{client: client, consumer: consumer, group: "readers"}
+	name, err := iggcon.NewIdentifier("readers")
+	require.NoError(t, err)
+	catalog := &clientCatalog{client: client, consumer: iggcon.NewGroupConsumer(name), group: "readers"}
 
-	err := catalog.createGroup(context.Background(), identifier(t, 1), identifier(t, 2))
+	err = catalog.createGroup(context.Background(), identifier(t, 1), identifier(t, 2))
 
 	require.NoError(t, err)
+	assert.Equal(t, []string{"readers"}, client.groupReads)
 	assert.Equal(t, []string{"readers"}, client.createdGroups)
 }
 
@@ -850,6 +852,7 @@ type nilTopicClient struct {
 	iggcon.Client
 	stream        iggcon.Stream
 	topicReads    int
+	groupReads    []string
 	createdGroups []string
 }
 
@@ -863,8 +866,13 @@ func (c *nilTopicClient) GetTopic(context.Context, iggcon.Identifier, iggcon.Ide
 }
 
 func (c *nilTopicClient) GetConsumerGroup(
-	context.Context, iggcon.Identifier, iggcon.Identifier, iggcon.Identifier,
+	_ context.Context, _, _, groupId iggcon.Identifier,
 ) (*iggcon.ConsumerGroupDetails, error) {
+	name, err := groupId.String()
+	if err != nil {
+		return nil, err
+	}
+	c.groupReads = append(c.groupReads, name)
 	return nil, nil
 }
 
