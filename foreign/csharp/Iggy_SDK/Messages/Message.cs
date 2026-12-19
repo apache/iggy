@@ -79,8 +79,8 @@ public class Message
     /// <param name="payload">Message payload.</param>
     /// <param name="userHeaders">User defined headers.</param>
     /// <remarks>
-    ///     The origin timestamp is the current time in microseconds. The producer sets this creation time, and the
-    ///     server only stores it.
+    ///     The origin timestamp is the current time in microseconds. Over TCP the server stores it as the producer
+    ///     set it. Over HTTP the SDK does not send it, and the server sets the time at which it reads the request.
     /// </remarks>
     [SetsRequiredMembers]
     public Message(UInt128 id, ReadOnlyMemory<byte> payload, Dictionary<HeaderKey, HeaderValue>? userHeaders = null)
