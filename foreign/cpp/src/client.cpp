@@ -326,7 +326,7 @@ LoginInfo IggyBlockingClient::Login(std::string username, std::string password) 
     });
 }
 
-LoginInfo IggyBlockingClient::LoginWithPersonalAccessToken(std::string token) {
+LoginInfo IggyBlockingClient::LoginWithPersonalAccessToken(const std::string &token) {
     return RethrowAsIggyException([this, &token](ffi::ErrorInfo &error_info) {
         return LoginInfo::FromFfi(Handle()->login_with_personal_access_token(token, error_info));
     });

@@ -114,6 +114,8 @@ HTTP reports `feature_unavailable` for `ResolveOperation`, and its
 
 `IggyBlockingClient::LoginWithPersonalAccessToken` signs a connected client in with a personal access token, as `Login` does with a password. It returns the identity of the owner of the token. `Builder::WithPersonalAccessToken` instead signs in with the token at each `Connect`.
 
+Over TCP, QUIC and WebSocket, a token or a password that the server rejects in `LoginWithPersonalAccessToken` or `Login` also stops the automatic login. A reconnect or another `Connect` then leaves the client signed out, also with credentials from the `Builder` or the connection string. Call `Login` or `LoginWithPersonalAccessToken` again to sign in.
+
 The blocking wrapper populates `IggyException::Code()` and `Kind()` for a Rust SDK
 error from every method that sends a request, from `PendingPoll::Wait`, and from
 the calls of `PartitionReader` and `IggyConsumer`.

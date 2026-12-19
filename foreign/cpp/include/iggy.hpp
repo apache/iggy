@@ -8765,7 +8765,7 @@ class IggyBlockingClient final {
      *         that was deleted or that expired.
      * @see Builder::WithPersonalAccessToken()
      */
-    LoginInfo LoginWithPersonalAccessToken(std::string token);
+    LoginInfo LoginWithPersonalAccessToken(const std::string &token);
 
     /**
      * @brief Ends the current authenticated session.
