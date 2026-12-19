@@ -37,7 +37,26 @@
 #include "tests/e2e/test_helpers.hpp"
 
 class LowLevelE2E_Client : public E2ETestFixture {};
-class E2E_Client : public E2ETestFixture {};
+class E2E_Client : public E2ETestFixture {
+  protected:
+    static void AssertSessionRemoved(iggy::IggyBlockingClient &observer, const std::uint32_t client_id) {
+        constexpr auto removal_timeout       = std::chrono::seconds(5);
+        constexpr auto removal_poll_interval = std::chrono::milliseconds(10);
+        const auto deadline                  = std::chrono::steady_clock::now() + removal_timeout;
+        bool removed                         = false;
+        do {
+            const auto clients = observer.GetClients();
+            removed            = std::none_of(clients.begin(), clients.end(),
+                                              [client_id](const auto &client) { return client.ClientId() == client_id; });
+            if (removed) {
+                break;
+            }
+            std::this_thread::sleep_for(removal_poll_interval);
+        } while (std::chrono::steady_clock::now() < deadline);
+        ASSERT_TRUE(removed);
+        ASSERT_FALSE(observer.GetClient(client_id).has_value());
+    }
+};
 
 TEST_F(LowLevelE2E_Client, ConnectAndLogin) {
     RecordProperty("description",
@@ -2120,21 +2139,7 @@ TEST_F(E2E_Client, GetClientsReflectsSessionRemovalAfterShutdown) {
     const auto first_client_id = first_client.GetMe().ClientId();
 
     ASSERT_NO_THROW(first_client.Shutdown());
-    constexpr auto removal_timeout       = std::chrono::seconds(5);
-    constexpr auto removal_poll_interval = std::chrono::milliseconds(10);
-    const auto deadline                  = std::chrono::steady_clock::now() + removal_timeout;
-    bool removed                         = false;
-    do {
-        const auto clients = second_client.GetClients();
-        removed            = std::none_of(clients.begin(), clients.end(),
-                                          [first_client_id](const auto &client) { return client.ClientId() == first_client_id; });
-        if (removed) {
-            break;
-        }
-        std::this_thread::sleep_for(removal_poll_interval);
-    } while (std::chrono::steady_clock::now() < deadline);
-    ASSERT_TRUE(removed);
-    ASSERT_FALSE(second_client.GetClient(first_client_id).has_value());
+    AssertSessionRemoved(second_client, first_client_id);
 }
 
 TEST_F(E2E_Client, GetClientsReflectsSessionRemovalAfterDisconnect) {
@@ -2146,21 +2151,7 @@ TEST_F(E2E_Client, GetClientsReflectsSessionRemovalAfterDisconnect) {
     const auto first_client_id = first_client.GetMe().ClientId();
 
     ASSERT_NO_THROW(first_client.Disconnect());
-    constexpr auto removal_timeout       = std::chrono::seconds(5);
-    constexpr auto removal_poll_interval = std::chrono::milliseconds(10);
-    const auto deadline                  = std::chrono::steady_clock::now() + removal_timeout;
-    bool removed                         = false;
-    do {
-        const auto clients = second_client.GetClients();
-        removed            = std::none_of(clients.begin(), clients.end(),
-                                          [first_client_id](const auto &client) { return client.ClientId() == first_client_id; });
-        if (removed) {
-            break;
-        }
-        std::this_thread::sleep_for(removal_poll_interval);
-    } while (std::chrono::steady_clock::now() < deadline);
-    ASSERT_TRUE(removed);
-    ASSERT_FALSE(second_client.GetClient(first_client_id).has_value());
+    AssertSessionRemoved(second_client, first_client_id);
 }
 
 TEST_F(E2E_Client, GetClientsReflectsLoggedOutSessionAsUnauthenticated) {
@@ -2174,21 +2165,7 @@ TEST_F(E2E_Client, GetClientsReflectsLoggedOutSessionAsUnauthenticated) {
     // session is not tracked), unlike the legacy server which kept it visible
     // without a user id.
     ASSERT_NO_THROW(first_client.Logout());
-    constexpr auto removal_timeout       = std::chrono::seconds(5);
-    constexpr auto removal_poll_interval = std::chrono::milliseconds(10);
-    const auto deadline                  = std::chrono::steady_clock::now() + removal_timeout;
-    bool removed                         = false;
-    do {
-        const auto clients = second_client.GetClients();
-        removed            = std::none_of(clients.begin(), clients.end(),
-                                          [first_client_id](const auto &client) { return client.ClientId() == first_client_id; });
-        if (removed) {
-            break;
-        }
-        std::this_thread::sleep_for(removal_poll_interval);
-    } while (std::chrono::steady_clock::now() < deadline);
-    ASSERT_TRUE(removed);
-    ASSERT_FALSE(second_client.GetClient(first_client_id).has_value());
+    AssertSessionRemoved(second_client, first_client_id);
 }
 
 TEST_F(LowLevelE2E_Client, LoginWithoutConnect) {
@@ -2955,22 +2932,25 @@ TEST_F(E2E_Client, GetClientsIsStableAcrossBackToBackCalls) {
 }
 
 TEST_F(E2E_Client, GetClientsMatchesGetClientForReturnedIds) {
-    RecordProperty("description", "Returns list entries that agree with GetClient for each returned client id.");
+    RecordProperty("description", "Returns list entries that agree with GetClient for the two clients of the test.");
     auto first_client  = GetLoggedInHighLevelClient();
     auto second_client = GetLoggedInHighLevelClient();
 
     const auto clients = first_client.GetClients();
-    ASSERT_GE(clients.size(), 2u);
 
-    for (const auto &client : clients) {
-        SCOPED_TRACE(client.ClientId());
-        const auto details = first_client.GetClient(client.ClientId()).value();
+    for (const std::uint32_t client_id : {first_client.GetMe().ClientId(), second_client.GetMe().ClientId()}) {
+        SCOPED_TRACE(client_id);
+        const auto listed = std::find_if(clients.begin(), clients.end(),
+                                         [client_id](const auto &client) { return client.ClientId() == client_id; });
+        ASSERT_NE(listed, clients.end());
+        const auto details = first_client.GetClient(client_id);
+        ASSERT_TRUE(details.has_value());
 
-        EXPECT_EQ(details.ClientId(), client.ClientId());
-        EXPECT_EQ(details.UserId(), client.UserId());
-        EXPECT_EQ(details.Address(), client.Address());
-        EXPECT_EQ(details.Transport(), client.Transport());
-        EXPECT_EQ(details.ConsumerGroupsCount(), client.ConsumerGroupsCount());
+        EXPECT_EQ(details->ClientId(), listed->ClientId());
+        EXPECT_EQ(details->UserId(), listed->UserId());
+        EXPECT_EQ(details->Address(), listed->Address());
+        EXPECT_EQ(details->Transport(), listed->Transport());
+        EXPECT_EQ(details->ConsumerGroupsCount(), listed->ConsumerGroupsCount());
     }
 }
 

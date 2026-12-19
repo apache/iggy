@@ -22,6 +22,7 @@
 // of iggy.hpp has no SendMessages, Ping or raw requests, and the two cannot share a connection.
 
 #include <iomanip>
+#include <limits>
 #include <map>
 #include <sstream>
 #include <string>
@@ -365,10 +366,20 @@ Json DeleteConsumerGroup(const ClientCall &call, Args &args) {
     return nullptr;
 }
 
+// The consumer offset calls of the bridge read the partition u32::MAX as no partition, and the server then uses
+// partition 0, so the SDK cannot name that partition.
+std::uint32_t OffsetPartition(const Json &value) {
+    const auto partition = Unsigned32(value, "partition_id");
+    if (partition == std::numeric_limits<std::uint32_t>::max()) {
+        throw Unsupported("the partition_id " + std::to_string(partition) + ", which the bridge reads as no partition");
+    }
+    return partition;
+}
+
 Json StoreConsumerOffset(const ClientCall &call, Args &args) {
     auto stream          = Identifier(args.Required("stream_id"));
     auto topic           = Identifier(args.Required("topic_id"));
-    const auto partition = Unsigned32(args.Required("partition_id"), "partition_id");
+    const auto partition = OffsetPartition(args.Required("partition_id"));
     auto consumer        = Consumer(&args.Required("consumer"));
     const auto offset    = WireUnsigned(args.Required("offset"), "offset");
     args.Finish();
@@ -382,7 +393,7 @@ Json StoreConsumerOffset(const ClientCall &call, Args &args) {
 Json GetConsumerOffset(const ClientCall &call, Args &args) {
     auto stream          = Identifier(args.Required("stream_id"));
     auto topic           = Identifier(args.Required("topic_id"));
-    const auto partition = Unsigned32(args.Required("partition_id"), "partition_id");
+    const auto partition = OffsetPartition(args.Required("partition_id"));
     auto consumer        = Consumer(&args.Required("consumer"));
     args.Finish();
     const auto found = Sdk([&](ffi::ErrorInfo &info) {
@@ -395,7 +406,7 @@ Json GetConsumerOffset(const ClientCall &call, Args &args) {
 Json DeleteConsumerOffset(const ClientCall &call, Args &args) {
     auto stream          = Identifier(args.Required("stream_id"));
     auto topic           = Identifier(args.Required("topic_id"));
-    const auto partition = Unsigned32(args.Required("partition_id"), "partition_id");
+    const auto partition = OffsetPartition(args.Required("partition_id"));
     auto consumer        = Consumer(&args.Required("consumer"));
     args.Finish();
     Sdk([&](ffi::ErrorInfo &info) {

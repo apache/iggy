@@ -37,13 +37,6 @@
 # reason = "GetStream returns error 1009 for a missing stream"
 
 [[skip]]
-sdk = "cpp"
-test = "tokens/personal_access_tokens.yaml#A token that the server never issued signs no client in."
-operation = 0
-issue = "https://github.com/apache/iggy/issues/5422"
-reason = "The bridge has no sign-in with a token for a connected client"
-
-[[skip]]
 sdk = "php"
 test = "groups/consumer_group_membership.yaml#A client that joins a group becomes its only member and owns every partition."
 operation = 0
