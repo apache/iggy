@@ -55,7 +55,7 @@ func (c *fakeClient) SendMessages(context.Context, iggcon.Identifier, iggcon.Ide
 	return &iggcon.SendMessagesResponse{}, nil
 }
 
-// GetClient decodes the empty reply of a missing client, as the SDK does.
+// GetClient decodes an empty reply, which panics inside the SDK.
 func (c *fakeClient) GetClient(context.Context, uint32) (*iggcon.ClientInfoDetails, error) {
 	return binaryserialization.DeserializeClient(nil), nil
 }

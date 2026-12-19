@@ -462,7 +462,7 @@ func readLengthPrefixed(payload []byte, position int, field string) ([]byte, int
 func DeserializeTopic(payload []byte) (*iggcon.TopicDetails, error) {
 	topic, position, err := DeserializeToTopic(payload, 0)
 	if err != nil {
-		return &iggcon.TopicDetails{}, err
+		return nil, err
 	}
 
 	// The header's count delimits the entries, so a body short of it is
