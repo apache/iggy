@@ -17,20 +17,23 @@
 
 mod canaries;
 mod observation;
+mod roster;
+pub use observation::rolling_inventory;
 mod store;
 mod swap;
 
+use self::canaries::Observations;
+use self::roster::{has_stored_roster, stored_roster};
 pub(super) use self::swap::stage_swap;
 use self::swap::{Capacity, check_quiescent, swap_paths, validate_swaps};
-
-use self::canaries::Observations;
 use super::{
     BackupCopy, BackupRecord, BackupSettings, Canary, CanaryLedger, CoordinatedPlan, IdentityProof,
     Ledger, LedgerEntry, PinnedBuild, PlannedSlot, RecoveryRecord, RehearsalReport, RestartError,
     RestartExecutor, RestoreOutcome, StartReport, recovery_point, recovery_record_path,
 };
 use crate::assessment::{DeploymentObservation, VolumeCapacity};
-use crate::cluster_control::{ClusterEndpoint, Credentials};
+use crate::cluster_control::{ClusterControl, ClusterEndpoint, Credentials, SdkClusterControl};
+use crate::deployment::TlsSettings;
 use crate::ids::{ClusterLifetime, Digest, MetadataPosition, NodeSlot, PlanGeneration};
 use crate::journal::{IntendedEffect, PlanState};
 use crate::selection::{
@@ -39,11 +42,11 @@ use crate::selection::{
 };
 use crate::staging::{self, StagingError, StagingRequest};
 use crate::supervisor::{
-    BOOT_LOG_BOUNDARY, ExecutorError, ExecutorRefusal, ProcessIdentity, ProcessState, SlotLaunch,
-    StopReport, Supervisor, SupervisorError, digest_file,
+    BOOT_LOG_BOUNDARY, ExecutableImage, ExecutorError, ExecutorRefusal, ProcessIdentity,
+    ProcessState, ServiceCredentials, SlotLaunch, StopReport, Supervisor, SupervisorError,
+    digest_file,
 };
 use async_trait::async_trait;
-use iggy::prelude::IdentityInfo;
 use serde::{Deserialize, Serialize};
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
@@ -68,8 +71,6 @@ const PREFLIGHT_FLAG: &str = "--storage-preflight";
 const WIRE_LOG_FIELD: &str = "replica_wire_revision=";
 const APPLIED_OP: &str = "applied op ";
 const CHECKPOINT_OP: &str = "checkpoint op ";
-const LOGIN_PATH: &str = "/users/login";
-const STATS_PATH: &str = "/stats";
 const COPY_WORKERS: usize = 4;
 const REHEARSAL_ATTEMPTS: usize = 3;
 const CLONE_PORTS: &str = "ports.json";
@@ -104,18 +105,6 @@ pub struct LocalRestartExecutor {
     settings: RestartSettings,
     control: Supervisor,
     builds: BTreeMap<(Digest, Option<PathBuf>), Supervisor>,
-    http: reqwest::Client,
-}
-
-#[derive(Serialize)]
-struct Login<'credentials> {
-    username: &'credentials str,
-    password: &'credentials str,
-}
-
-#[derive(Deserialize)]
-struct ProcessStats {
-    process_id: u32,
 }
 
 #[derive(Deserialize)]
@@ -200,12 +189,11 @@ impl LocalRestartExecutor {
         Ok(Self::with_control(settings, control))
     }
 
-    fn with_control(settings: RestartSettings, control: Supervisor) -> Self {
+    const fn with_control(settings: RestartSettings, control: Supervisor) -> Self {
         Self {
             settings,
             control,
             builds: BTreeMap::new(),
-            http: reqwest::Client::new(),
         }
     }
 
@@ -240,7 +228,20 @@ impl LocalRestartExecutor {
         for build in [source, target] {
             for mut launch in launches_for(&self.settings.launches, build) {
                 resolve_environment(&mut launch)?;
-                let _roster = rehearsal_roster(&launch, self.control.slots().collect())?;
+                let _roster = rehearsal_roster(
+                    &launch,
+                    self.control.slots().collect(),
+                    self.settings
+                        .endpoints
+                        .iter()
+                        .find(|endpoint| endpoint.slot == launch.slot),
+                )?;
+                if has_stored_roster(&launch.data_directory) && build.identity.key.wire.0 < 20 {
+                    return Err(unavailable(
+                        "the selected server cannot isolate stored voter endpoints".to_owned(),
+                    )
+                    .into());
+                }
             }
         }
         let mut slots = BTreeMap::new();
@@ -497,10 +498,25 @@ impl LocalRestartExecutor {
         target: &PinnedBuild,
         backup: &BackupSettings,
     ) -> Result<(), ExecutorError> {
+        if source.identity.key.wire.0 < 18 || target.identity.key.wire.0 < 20 {
+            let _auditor = historical_auditor()?;
+        }
         for build in [source, target] {
             for mut launch in launches_for(&self.settings.launches, build) {
                 resolve_environment(&mut launch)?;
-                let _roster = rehearsal_roster(&launch, self.control.slots().collect())?;
+                let _roster = rehearsal_roster(
+                    &launch,
+                    self.control.slots().collect(),
+                    self.settings
+                        .endpoints
+                        .iter()
+                        .find(|endpoint| endpoint.slot == launch.slot),
+                )?;
+                if has_stored_roster(&launch.data_directory) && build.identity.key.wire.0 < 20 {
+                    return Err(unavailable(
+                        "the selected server cannot isolate stored voter endpoints".to_owned(),
+                    ));
+                }
             }
         }
         self.check_stores(source, target, &backup.object_stores)
@@ -533,11 +549,41 @@ impl LocalRestartExecutor {
                 .get(&endpoint.slot)
                 .ok_or_else(|| unavailable(format!("no clone ports for {}", endpoint.slot)))?;
             endpoint.tcp = format!("127.0.0.1:{}", own.tcp);
-            endpoint.http = Some(format!("http://127.0.0.1:{}", own.http));
+            let https = endpoint
+                .http
+                .as_ref()
+                .is_some_and(|url| url.starts_with("https://"));
+            if https && endpoint.http_tls.is_none() {
+                let name = endpoint
+                    .http
+                    .as_ref()
+                    .and_then(|base| reqwest::Url::parse(base).ok())
+                    .and_then(|url| url.host_str().map(str::to_owned))
+                    .ok_or_else(|| unavailable("invalid rehearsal HTTPS identity".into()))?;
+                endpoint.http_tls = Some(TlsSettings {
+                    server_name: name,
+                    ca_file: None,
+                });
+            }
+            let scheme = if https { "https" } else { "http" };
+            endpoint.http = Some(format!("{scheme}://127.0.0.1:{}", own.http));
         }
         for launch in &mut settings.launches {
             store::isolate(launch, root, stores)?;
-            isolate_nodes(launch, ports)?;
+            if ports.len() == 32 {
+                let _previous = launch.environment.insert(
+                    "__IGGY_REHEARSAL_PORTS".into(),
+                    root.join(CLONE_PORTS).display().to_string(),
+                );
+            }
+            isolate_nodes(
+                launch,
+                ports,
+                settings
+                    .endpoints
+                    .iter()
+                    .find(|endpoint| endpoint.slot == launch.slot),
+            )?;
         }
         Ok(settings)
     }
@@ -595,14 +641,44 @@ impl LocalRestartExecutor {
             .checked_add(swap::growth(plan)?)
             .ok_or_else(swap::overflow)?;
         prepare_clones(&templates, backup, root, reserve).await?;
-        let (ports, mut listeners) = reserve_ports(self.control.slots())?;
+        let dynamic = self
+            .settings
+            .launches
+            .iter()
+            .any(|entry| has_stored_roster(&entry.data_directory));
+        let (ports, mut listeners) = if dynamic {
+            reserve_ports((0..32).map(NodeSlot))?
+        } else {
+            reserve_ports(self.control.slots())?
+        };
+        store_ports(root, &ports)?;
         let settings = self.isolated(build, root, &plan.backup.object_stores, &ports)?;
         let launches = settings.launches.clone();
         let isolated = Self::new(settings)?;
-        let metadata = clone_preflight(&launches, check, self.settings.boot_budget).await?;
+        let auditor = (matches!(check, LedgerCheck::Stable) && build.identity.key.wire.0 < 18)
+            .then(historical_auditor)
+            .transpose()?
+            .map(|id| (id.path, id.digest));
+        let planned_copies: BTreeMap<NodeSlot, usize> = launches
+            .iter()
+            .map(|launch| {
+                (
+                    launch.slot,
+                    super::planned_copies_for_slot(plan, launch.slot),
+                )
+            })
+            .collect();
+        let metadata = clone_preflight(
+            &launches,
+            &planned_copies,
+            check,
+            self.settings.boot_budget,
+            build.digest,
+            auditor,
+        )
+        .await?;
         let mut supervisor = Supervisor::new(launches.clone())?;
         let mut processes = BTreeMap::new();
-        store_ports(root, &ports)?;
         for launch in &launches {
             drop(listeners.remove(&launch.slot));
             let process = match supervisor.start(launch.slot, &build.executable, build.digest) {
@@ -668,10 +744,20 @@ impl LocalRestartExecutor {
                 if Instant::now() >= deadline {
                     break Err(refused(ExecutorRefusal::StartFailed, last_failure.clone()));
                 }
-                let result = match self
-                    .observe_set(supervisor, launches, wire, processes, &mut observed)
-                    .await
-                {
+                let observation = match SdkClusterControl::new(
+                    self.settings.endpoints.clone(),
+                    self.settings.credentials.clone(),
+                    self.settings.call_timeout,
+                ) {
+                    Ok(control) => {
+                        Self::observe_set(
+                            &control, supervisor, launches, wire, processes, &observed,
+                        )
+                        .await
+                    }
+                    Err(error) => Err(Observation::Pending(error.to_string())),
+                };
+                let result = match observation {
                     Ok(()) => self.read_ledger(canaries, &mut observed, check).await,
                     Err(error) => Err(error),
                 };
@@ -705,13 +791,20 @@ impl LocalRestartExecutor {
     }
 
     async fn observe_set(
-        &self,
+        control: &impl ClusterControl,
         supervisor: &mut Supervisor,
         launches: &[SlotLaunch],
         wire: u32,
         processes: &BTreeMap<NodeSlot, ProcessIdentity>,
-        observed: &mut Observations,
+        observed: &Observations,
     ) -> Result<(), Observation> {
+        let pending =
+            |error: crate::cluster_control::ControlError| Observation::Pending(error.to_string());
+        let members = control.members().await.map_err(pending)?;
+        let floor = control
+            .applied_position(members.observer)
+            .await
+            .map_err(pending)?;
         for (slot, process) in processes {
             if supervisor
                 .probe(process)
@@ -722,9 +815,6 @@ impl LocalRestartExecutor {
                     "process {} of {slot} exited after its start",
                     process.pid.0
                 )));
-            }
-            if observed.ready.contains(slot) {
-                continue;
             }
             let launch = launches
                 .iter()
@@ -745,66 +835,22 @@ impl LocalRestartExecutor {
                     }
                 }
             }
-            let endpoint = self
-                .settings
-                .endpoints
-                .iter()
-                .find(|endpoint| endpoint.slot == *slot)
-                .and_then(|endpoint| endpoint.http.clone())
-                .ok_or_else(|| Observation::Fatal(format!("{slot} has no HTTP address")))?;
-            match self.process_id(&endpoint).await {
-                Ok(pid) if pid == process.pid.0 => {
-                    let _first = observed.ready.insert(*slot);
-                }
-                Ok(pid) => {
-                    return Err(Observation::Fatal(format!(
-                        "{slot} answered from process {pid}, not the started {}",
-                        process.pid.0
-                    )));
-                }
-                Err(detail) => {
-                    return Err(Observation::Pending(format!(
-                        "{slot} served no stats: {detail}"
-                    )));
-                }
+            let proof = control
+                .rejoin_evidence(*slot, floor, process.pid.0)
+                .await
+                .map_err(pending)?;
+            if !proof.partitions_settled() {
+                return Err(Observation::Pending(format!(
+                    "{slot} has unsettled partition copies: {proof:?}"
+                )));
             }
         }
+        if !members.primary || control.members().await.map_err(pending)? != members {
+            return Err(Observation::Pending(
+                "metadata leadership or membership changed during verification".into(),
+            ));
+        }
         Ok(())
-    }
-
-    async fn process_id(&self, base: &str) -> Result<u32, String> {
-        let identity: IdentityInfo = self
-            .http
-            .post(format!("{base}{LOGIN_PATH}"))
-            .timeout(self.settings.call_timeout)
-            .json(&Login {
-                username: &self.settings.credentials.username,
-                password: self.settings.credentials.password(),
-            })
-            .send()
-            .await
-            .and_then(reqwest::Response::error_for_status)
-            .map_err(|error| error.to_string())?
-            .json()
-            .await
-            .map_err(|error| error.to_string())?;
-        let token = identity
-            .access_token
-            .map(|token| token.token)
-            .ok_or_else(|| "the login returned no token".to_owned())?;
-        let stats: ProcessStats = self
-            .http
-            .get(format!("{base}{STATS_PATH}"))
-            .timeout(self.settings.call_timeout)
-            .bearer_auth(token)
-            .send()
-            .await
-            .and_then(reqwest::Response::error_for_status)
-            .map_err(|error| error.to_string())?
-            .json()
-            .await
-            .map_err(|error| error.to_string())?;
-        Ok(stats.process_id)
     }
 
     async fn stop_clones(&self, supervisor: &mut Supervisor) -> Result<(), ExecutorError> {
@@ -892,6 +938,30 @@ impl LocalRestartExecutor {
 
 #[async_trait]
 impl RestartExecutor for LocalRestartExecutor {
+    async fn recover_stop(
+        &mut self,
+        plan: &CoordinatedPlan,
+        slot: NodeSlot,
+    ) -> Result<(), ExecutorError> {
+        let report = self
+            .preflight(
+                slot,
+                &plan.source,
+                super::planned_copies_for_slot(plan, slot),
+            )
+            .await?;
+        super::preflight::verify_recovery(&report, slot, plan).map_err(unavailable)
+    }
+
+    async fn verify_stopped(
+        &mut self,
+        plan: &CoordinatedPlan,
+        backup: &BackupRecord,
+    ) -> Result<(), ExecutorError> {
+        check_quiescent(plan, None)?;
+        verify_originals(plan, backup).await
+    }
+
     async fn prepare_rehearsal(
         &mut self,
         plan: &CoordinatedPlan,
@@ -1197,9 +1267,33 @@ impl RestartExecutor for LocalRestartExecutor {
         &mut self,
         slot: NodeSlot,
         build: &PinnedBuild,
+        planned_copies: usize,
     ) -> Result<String, ExecutorError> {
         let launch = self.supervisor_for(build)?.launch(slot)?.clone();
-        run_preflight(&launch, self.settings.boot_budget).await
+        let report = run_preflight(
+            &launch,
+            self.settings.boot_budget,
+            build.digest,
+            planned_copies,
+        )
+        .await?;
+        if build.identity.key.wire.0 >= 20 || !report.contains("Replica ") {
+            return Ok(report);
+        }
+        let auditor = historical_auditor()?;
+        let mut audit = launch;
+        audit.executable = auditor.path;
+        let evidence = run_preflight(
+            &audit,
+            self.settings.boot_budget,
+            auditor.digest,
+            planned_copies,
+        )
+        .await?;
+        Ok(format!(
+            "{report}\nIGGY_PREFLIGHT_AUDIT {}\n{evidence}",
+            auditor.digest
+        ))
     }
 
     async fn reconcile(&mut self, selection: &Selection) -> Result<Reconciliation, SelectionError> {
@@ -1692,7 +1786,11 @@ fn launch_config(launch: &SlotLaunch) -> Result<toml::Table, ExecutorError> {
         .map_err(|_| unavailable(format!("invalid server configuration for {}", launch.slot)))
 }
 
-fn check_transports(launch: &SlotLaunch, config: &toml::Table) -> Result<(), ExecutorError> {
+fn check_transports(
+    launch: &SlotLaunch,
+    config: &toml::Table,
+    endpoint: Option<&ClusterEndpoint>,
+) -> Result<(), ExecutorError> {
     for (transport, variable) in [
         ("http", "IGGY_HTTP_TLS_ENABLED"),
         ("tcp", "IGGY_TCP_TLS_ENABLED"),
@@ -1707,7 +1805,17 @@ fn check_transports(launch: &SlotLaunch, config: &toml::Table) -> Result<(), Exe
             },
             |value| !value.eq_ignore_ascii_case("false"),
         );
-        if tls {
+        let required = endpoint.is_some_and(|endpoint| {
+            if transport == "http" {
+                endpoint
+                    .http
+                    .as_ref()
+                    .is_some_and(|base| base.starts_with("https://"))
+            } else {
+                endpoint.tcp_tls.is_some()
+            }
+        });
+        if tls != required {
             return Err(unavailable(format!(
                 "cannot verify {} over {} during rehearsal",
                 launch.slot,
@@ -1725,21 +1833,12 @@ fn check_transports(launch: &SlotLaunch, config: &toml::Table) -> Result<(), Exe
 fn rehearsal_roster(
     launch: &SlotLaunch,
     mut slots: BTreeSet<NodeSlot>,
+    endpoint: Option<&ClusterEndpoint>,
 ) -> Result<Vec<RosterNode>, ExecutorError> {
     let config = launch_config(launch)?;
-    for name in ["metadata.formation", "metadata.bootstrap", "join.record"] {
-        let record = launch.data_directory.join(name);
-        if record
-            .try_exists()
-            .map_err(|error| unavailable(error.to_string()))?
-        {
-            return Err(unavailable(format!(
-                "cannot isolate the stored cluster roster in {}",
-                record.display()
-            )));
-        }
-    }
-    check_transports(launch, &config)?;
+    let stored = stored_roster(launch)?;
+    let dynamic = has_stored_roster(&launch.data_directory);
+    check_transports(launch, &config, endpoint)?;
     if config
         .get("geo")
         .and_then(|geo| geo.get("peers"))
@@ -1761,7 +1860,9 @@ fn rehearsal_roster(
         ))
     };
     let env = &launch.environment;
-    let roster: Vec<RosterNode> = if env.keys().any(|key| key.starts_with(NODE_PREFIX)) {
+    let roster: Vec<RosterNode> = if let Some(nodes) = stored {
+        nodes
+    } else if env.keys().any(|key| key.starts_with(NODE_PREFIX)) {
         let mut entries = Vec::new();
         let indices: BTreeSet<_> = env
             .keys()
@@ -1796,6 +1897,15 @@ fn rehearsal_roster(
             .map_err(|_| invalid())?
     };
     let mut names = BTreeSet::new();
+    if dynamic || slots.len() == 32 {
+        slots = roster
+            .iter()
+            .map(|member| NodeSlot(member.replica_id))
+            .collect();
+        if slots.iter().any(|slot| slot.0 >= 32) || slots.is_empty() {
+            return Err(invalid());
+        }
+    }
     if roster.iter().any(|entry| {
         entry.name.trim().is_empty()
             || !names.insert(&entry.name)
@@ -1807,8 +1917,12 @@ fn rehearsal_roster(
     Ok(roster)
 }
 
-fn isolate_nodes(launch: &mut SlotLaunch, ports: &Ports) -> Result<(), ExecutorError> {
-    let roster = rehearsal_roster(launch, ports.keys().copied().collect())?;
+fn isolate_nodes(
+    launch: &mut SlotLaunch,
+    ports: &Ports,
+    endpoint: Option<&ClusterEndpoint>,
+) -> Result<(), ExecutorError> {
+    let roster = rehearsal_roster(launch, ports.keys().copied().collect(), endpoint)?;
     let own = ports
         .get(&launch.slot)
         .ok_or_else(|| unavailable(format!("missing ports for {}", launch.slot)))?;
@@ -1926,15 +2040,35 @@ fn clone_launches(
 
 async fn clone_preflight(
     launches: &[SlotLaunch],
+    planned_copies: &BTreeMap<NodeSlot, usize>,
     check: LedgerCheck<'_>,
     budget: Duration,
+    expected: Digest,
+    auditor: Option<(PathBuf, Digest)>,
 ) -> Result<MetadataPosition, ExecutorError> {
     // Only the source reports supply the recovery point. Each real disk still runs the target preflight.
     if !matches!(check, LedgerCheck::Stable) {
         return Ok(MetadataPosition(0));
     }
-    let positions = run_jobs(launches.to_vec(), move |launch| async move {
-        Ok(metadata_position(&run_preflight(&launch, budget).await?))
+    let jobs: Vec<_> = launches
+        .iter()
+        .cloned()
+        .map(|launch| {
+            let copies = planned_copies.get(&launch.slot).copied().unwrap_or(0);
+            (launch, copies, auditor.clone())
+        })
+        .collect();
+    let positions = run_jobs(jobs, move |(launch, copies, job_auditor)| async move {
+        let report = run_preflight(&launch, budget, expected, copies).await?;
+        if let Some((executable, digest)) = job_auditor
+            && !report.contains(APPLIED_OP)
+            && report.contains("Replica ")
+        {
+            let mut audit = launch;
+            audit.executable = executable;
+            return metadata_position(&run_preflight(&audit, budget, digest, copies).await?);
+        }
+        metadata_position(&report)
     })
     .await?;
     Ok(positions.into_iter().max().unwrap_or(MetadataPosition(0)))
@@ -2064,9 +2198,50 @@ fn back_up_tree(
     })
 }
 
-async fn run_preflight(launch: &SlotLaunch, budget: Duration) -> Result<String, ExecutorError> {
+fn historical_auditor() -> Result<crate::supervisor::ExecutableIdentity, ExecutorError> {
+    let path = std::env::var_os("CARGO_BIN_EXE_iggy-server").map_or_else(
+        || {
+            std::env::current_exe()
+                .map(|binary| binary.with_file_name("iggy-server"))
+                .map_err(|error| unavailable(error.to_string()))
+        },
+        |path| Ok(PathBuf::from(path)),
+    )?;
+    let auditor = Supervisor::executable_identity(&path)?;
+    if auditor.release
+        != crate::catalog::candidate_identity().map_err(|error| unavailable(error.to_string()))?
+    {
+        return Err(unavailable(
+            "the current server must verify historical preflight reports".to_owned(),
+        ));
+    }
+    Ok(auditor)
+}
+
+const PREFLIGHT_REPORT_BASE_BYTES: usize = 1024 * 1024;
+const PREFLIGHT_REPORT_BYTES_PER_COPY: usize = 1024;
+
+const fn preflight_report_cap(planned_copies: usize) -> usize {
+    PREFLIGHT_REPORT_BASE_BYTES
+        .saturating_add(planned_copies.saturating_mul(PREFLIGHT_REPORT_BYTES_PER_COPY))
+}
+
+async fn run_preflight(
+    launch: &SlotLaunch,
+    budget: Duration,
+    expected: Digest,
+    planned_copies: usize,
+) -> Result<String, ExecutorError> {
     let failed = |error: io::Error| refused(ExecutorRefusal::StartFailed, error.to_string());
-    let mut child = Command::new(&launch.executable)
+    let image = ExecutableImage::load(&launch.executable, Some(expected))?;
+    let credentials = ServiceCredentials::planned(launch)?;
+    let mut command = Command::new(&image.path);
+    if credentials.uid != rustix::process::geteuid().as_raw()
+        || credentials.gid != rustix::process::getegid().as_raw()
+    {
+        let _credentials = command.uid(credentials.uid).gid(credentials.gid);
+    }
+    let mut child = command
         .args(&launch.arguments)
         .arg(PREFLIGHT_FLAG)
         .env_clear()
@@ -2089,6 +2264,10 @@ async fn run_preflight(launch: &SlotLaunch, budget: Duration) -> Result<String, 
         .ok_or_else(|| unavailable("no preflight stderr".into()))?;
     let mut out = Vec::new();
     let mut err = Vec::new();
+    let cap = preflight_report_cap(planned_copies);
+    let read_limit = u64::try_from(cap).unwrap_or(u64::MAX).saturating_add(1);
+    let mut stdout = tokio::io::AsyncReadExt::take(&mut stdout, read_limit);
+    let mut stderr = tokio::io::AsyncReadExt::take(&mut stderr, read_limit);
     let read = async {
         tokio::try_join!(
             child.wait(),
@@ -2134,16 +2313,16 @@ async fn run_preflight(launch: &SlotLaunch, budget: Duration) -> Result<String, 
             ),
         ));
     }
-    Ok(text
-        .lines()
-        .find(|line| line.contains("preflight passed"))
-        .unwrap_or_else(|| text.trim())
-        .trim()
-        .to_owned())
+    if text.len() > cap || !text.contains("preflight passed") {
+        return Err(unavailable(
+            "missing or oversized storage preflight report".into(),
+        ));
+    }
+    Ok(text.trim().to_owned())
 }
 
 /// The applied operation a preflight report names, or its checkpoint on builds that report none.
-fn metadata_position(report: &str) -> MetadataPosition {
+fn metadata_position(report: &str) -> Result<MetadataPosition, ExecutorError> {
     let number_after = |marker: &str| {
         report.find(marker).and_then(|start| {
             report[start + marker.len()..]
@@ -2152,11 +2331,12 @@ fn metadata_position(report: &str) -> MetadataPosition {
                 .and_then(|digits| digits.parse().ok())
         })
     };
-    MetadataPosition(
-        number_after(APPLIED_OP)
-            .or_else(|| number_after(CHECKPOINT_OP))
-            .unwrap_or(0),
-    )
+    number_after(APPLIED_OP)
+        .or_else(|| number_after(CHECKPOINT_OP))
+        .map(MetadataPosition)
+        .ok_or_else(|| {
+            unavailable("preflight omitted the applied metadata position and checkpoint".into())
+        })
 }
 
 /// The replica wire revision the newest boot in `log` reported.
@@ -2220,327 +2400,7 @@ const fn refused(kind: ExecutorRefusal, detail: String) -> ExecutorError {
     ExecutorError::Refused { kind, detail }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+mod set_tests;
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use tempfile::TempDir;
-
-    #[test]
-    fn given_an_implicit_configuration_when_cloning_should_pin_the_live_choice() {
-        let root = TempDir::new().unwrap();
-        let data = root.path().join("node");
-        let rehearsal = root.path().join("rehearsal");
-        fs::create_dir(&data).unwrap();
-        fs::create_dir_all(rehearsal.join("core/server")).unwrap();
-        fs::write(
-            rehearsal.join("core/server/config.toml"),
-            "[tiered_storage]\nbackend='fs'\npath='/production'",
-        )
-        .unwrap();
-        let build = PinnedBuild {
-            executable: root.path().join("server"),
-            digest: Digest::of(b"target"),
-            identity: crate::catalog::candidate_identity().unwrap(),
-            proof: IdentityProof::Reported,
-            configuration: None,
-        };
-        let launch = SlotLaunch {
-            slot: NodeSlot(0),
-            executable: build.executable.clone(),
-            data_directory: data.clone(),
-            working_directory: data,
-            log_file: root.path().join("log"),
-            environment: BTreeMap::from([
-                (DATA_PATH_VARIABLE.into(), ".".into()),
-                ("IGGY_LOGGING_PATH".into(), "/production/logs".into()),
-            ]),
-            configuration: None,
-            arguments: Vec::new(),
-        };
-        let base = [launch];
-        let embedded = clone_launches(&base, &build, &rehearsal).unwrap();
-        assert_eq!(embedded[0].environment[CONFIG_PATH_VARIABLE], "/dev/null");
-        assert_eq!(
-            Path::new(&embedded[0].environment["IGGY_LOGGING_PATH"]),
-            rehearsal.join("logs-0")
-        );
-        fs::create_dir_all(root.path().join("core/server")).unwrap();
-        let live = root.path().join("core/server/config.toml");
-        fs::write(&live, "[tiered_storage]\nbackend='fs'\npath='/planned'").unwrap();
-        let clones = clone_launches(&base, &build, &rehearsal).unwrap();
-        assert_eq!(
-            Path::new(&clones[0].environment[CONFIG_PATH_VARIABLE]),
-            live
-        );
-        assert_eq!(
-            store::configured_store(&clones[0])
-                .unwrap()
-                .unwrap()
-                .directory,
-            PathBuf::from("/planned/iggy")
-        );
-    }
-
-    #[tokio::test]
-    async fn given_two_clone_sets_when_rehearsing_should_only_preflight_the_source() {
-        let root = TempDir::new().unwrap();
-        let launch = |slot, op| SlotLaunch {
-            slot: NodeSlot(slot),
-            executable: PathBuf::from("/bin/echo"),
-            data_directory: root.path().to_owned(),
-            working_directory: root.path().to_owned(),
-            log_file: root.path().join("log"),
-            environment: BTreeMap::new(),
-            configuration: None,
-            arguments: vec![format!("preflight passed, applied op {op}")],
-        };
-        let mut launches = [launch(0, 9), launch(1, 21), launch(2, 4)];
-        let budget = Duration::from_secs(5);
-        let metadata = clone_preflight(&launches, LedgerCheck::Stable, budget)
-            .await
-            .unwrap();
-        assert_eq!(metadata, MetadataPosition(21));
-        launches[0].executable = root.path().join("absent");
-        let target = LedgerCheck::Exact(&Ledger::default());
-        let _position = clone_preflight(&launches, target, budget).await.unwrap();
-        assert!(
-            clone_preflight(&launches, LedgerCheck::Stable, budget)
-                .await
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn given_a_new_boot_when_waiting_for_the_wire_revision_should_ignore_the_previous_boot() {
-        let directory = TempDir::new().expect("log directory");
-        let log = directory.path().join("server.log");
-        let previous = format!(
-            "{WIRE_LOG_FIELD}15\n{BOOT_LOG_BOUNDARY}\n{}",
-            ".".repeat(65_536)
-        );
-        fs::write(&log, &previous).expect("old boot");
-        assert_eq!(logged_wire(&log), None);
-        fs::write(&log, format!("{previous}\n{WIRE_LOG_FIELD}16\n")).expect("new boot");
-        assert_eq!(logged_wire(&log), Some(16));
-    }
-}
-
-#[cfg(test)]
-mod backup_tests {
-    use super::*;
-    use std::os::unix::fs::symlink;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use tempfile::TempDir;
-
-    #[test]
-    fn given_a_linked_parent_when_validating_a_restore_should_accept_the_original_disk() {
-        let root = TempDir::new().unwrap();
-        let data = root.path().join("data");
-        let alias = root.path().join("alias");
-        fs::create_dir(&data).unwrap();
-        fs::create_dir(data.join("node")).unwrap();
-        symlink(&data, &alias).unwrap();
-        let copy = back_up_tree(&alias.join("node"), &root.path().join("backup"), 0).unwrap();
-        let slots = BTreeMap::from([(NodeSlot(0), copy)]);
-        let record = BackupRecord {
-            recovery_point: recovery_point(&slots, &[]),
-            slots,
-            object_stores: Vec::new(),
-        };
-        validate_swaps(&record, 0).unwrap();
-        let link = root.path().join("live");
-        symlink(data.join("node"), &link).unwrap();
-        let mut linked = record;
-        let linked_copy = linked.slots.get_mut(&NodeSlot(0)).unwrap();
-        linked_copy.source.clone_from(&link);
-        assert!(
-            stage_swap(
-                &linked_copy.generation,
-                linked_copy.manifest,
-                &link,
-                PlanGeneration(1),
-                0
-            )
-            .is_err()
-        );
-        assert!(matches!(
-            validate_swaps(&linked, 0),
-            Err(RestartError::InvalidPlan(_))
-        ));
-    }
-
-    #[test]
-    fn given_hostnames_or_geo_peers_when_cloning_should_replace_the_roster_or_refuse() {
-        let root = TempDir::new().unwrap();
-        let config = root.path().join("config.toml");
-        fs::write(
-            &config,
-            "[[cluster.nodes]]\nname='file'\nreplica_id=0\nhostname='node.local'\nrack='rack-a'",
-        )
-        .unwrap();
-        let mut launch = SlotLaunch {
-            slot: NodeSlot(0),
-            executable: root.path().join("server"),
-            data_directory: root.path().to_owned(),
-            working_directory: root.path().to_owned(),
-            log_file: root.path().join("log"),
-            environment: BTreeMap::new(),
-            configuration: Some(config.clone()),
-            arguments: Vec::new(),
-        };
-        let (ports, _listeners) = reserve_ports([NodeSlot(0)].into_iter()).unwrap();
-        isolate_nodes(&mut launch, &ports).unwrap();
-        assert_eq!(launch.environment["IGGY_CLUSTER_NODES_0_NAME"], "file");
-        assert_eq!(launch.environment["IGGY_CLUSTER_NODES_0_RACK"], "rack-a");
-        let _removed = launch.environment.remove("IGGY_CLUSTER_NODES_0_IP");
-        let _hostname = launch.environment.insert(
-            "IGGY_CLUSTER_NODES_0_HOSTNAME".to_owned(),
-            "node.local".to_owned(),
-        );
-        isolate_nodes(&mut launch, &ports).unwrap();
-        assert!(
-            !launch
-                .environment
-                .contains_key("IGGY_CLUSTER_NODES_0_HOSTNAME")
-        );
-        assert_eq!(launch.environment["IGGY_CLUSTER_NODES_0_IP"], "127.0.0.1");
-        let _peer = launch.environment.insert(
-            "IGGY_GEO_PEERS_0_LINK_ADDRESS".to_owned(),
-            "remote".to_owned(),
-        );
-        assert!(isolate_nodes(&mut launch, &ports).is_err());
-        let _removed_peer = launch.environment.remove("IGGY_GEO_PEERS_0_LINK_ADDRESS");
-        fs::write(&config, "[[geo.peers]]\nname='remote'").unwrap();
-        assert!(isolate_nodes(&mut launch, &ports).is_err());
-    }
-
-    #[tokio::test]
-    async fn given_a_file_job_failure_when_aborting_should_drain_in_flight_workers() {
-        let completed = Arc::new(AtomicUsize::new(0));
-        let jobs = (0..COPY_WORKERS)
-            .map(|index| (index, Arc::clone(&completed)))
-            .collect();
-        let result = run_file_jobs(jobs, |(index, counter)| {
-            if index == 0 {
-                return Err(unavailable("worker stopped".to_owned()));
-            }
-            let _count = counter.fetch_add(1, Ordering::Relaxed);
-            Ok(index)
-        })
-        .await;
-        assert!(result.is_err());
-        assert_eq!(completed.load(Ordering::Relaxed), COPY_WORKERS - 1);
-    }
-
-    #[test]
-    fn given_changed_backup_bytes_when_staging_a_restore_should_refuse_before_replacing_the_disk() {
-        let root = TempDir::new().unwrap();
-        let data = root.path().join("data");
-        let backup = root.path().join("backup");
-        fs::create_dir(&data).unwrap();
-        fs::write(data.join("wal"), b"before").unwrap();
-        let copy = back_up_tree(&data, &backup, 0).unwrap();
-        fs::write(backup.join("wal"), b"change").unwrap();
-        let restore = stage_swap(&backup, copy.manifest, &data, PlanGeneration(1), 0);
-        assert!(matches!(restore, Err(ExecutorError::Refused { .. })));
-        assert_eq!(fs::read(data.join("wal")).unwrap(), b"before");
-    }
-
-    #[test]
-    fn given_extra_staged_files_when_resuming_should_refuse_before_a_swap() {
-        let root = TempDir::new().unwrap();
-        let data = root.path().join("data");
-        let backup = root.path().join("backup");
-        fs::create_dir(&data).unwrap();
-        fs::write(data.join("wal"), b"before").unwrap();
-        let copy = back_up_tree(&data, &backup, 0).unwrap();
-        let prepare = || stage_swap(&backup, copy.manifest, &data, PlanGeneration(1), 0);
-        let swap = prepare().unwrap();
-        fs::write(swap.staged.join("extra"), b"unexpected").unwrap();
-        assert!(prepare().is_err());
-        assert_eq!(fs::read(data.join("wal")).unwrap(), b"before");
-        assert!(!swap.kept.exists());
-    }
-
-    #[test]
-    fn given_a_recreated_target_when_installing_should_preserve_both_directories() {
-        let root = TempDir::new().unwrap();
-        let target = root.path().join("data");
-        let backup = root.path().join("backup");
-        fs::create_dir(&target).unwrap();
-        fs::write(target.join("wal"), b"cutoff").unwrap();
-        let copy = back_up_tree(&target, &backup, 0).unwrap();
-        fs::write(target.join("wal"), b"later").unwrap();
-        let prepare = || stage_swap(&backup, copy.manifest, &target, PlanGeneration(1), 0);
-        let swap = prepare().unwrap();
-        let kept = swap.kept.clone();
-        let staged = swap.staged.clone();
-        fs::rename(&target, &kept).unwrap();
-        fs::create_dir(&target).unwrap();
-        assert!(swap.install(|| Ok(())).is_err());
-        assert!(prepare().is_err());
-        assert_eq!(fs::read(kept.join("wal")).unwrap(), b"later");
-        assert_eq!(fs::read(staged.join("wal")).unwrap(), b"cutoff");
-        assert!(!target.join("wal").exists());
-        fs::write(target.join("unexpected"), b"foreign").unwrap();
-        assert!(prepare().is_err());
-        fs::remove_dir_all(&target).unwrap();
-        for _ in 0..2 {
-            assert_eq!(prepare().unwrap().install(|| Ok(())).unwrap(), kept);
-        }
-        assert_eq!(fs::read(target.join("wal")).unwrap(), b"cutoff");
-    }
-
-    #[test]
-    fn given_staged_corruption_when_installing_should_keep_the_original() {
-        let root = TempDir::new().unwrap();
-        let target = root.path().join("data");
-        fs::create_dir(&target).unwrap();
-        fs::write(target.join("wal"), b"cutoff").unwrap();
-        let backup = root.path().join("backup");
-        let copy = back_up_tree(&target, &backup, 0).unwrap();
-        fs::write(target.join("wal"), b"later").unwrap();
-        let swap = stage_swap(&backup, copy.manifest, &target, PlanGeneration(1), 0).unwrap();
-        fs::write(swap.staged.join("wal"), b"change").unwrap();
-        assert!(swap.install(|| Ok(())).is_err());
-        assert_eq!(fs::read(target.join("wal")).unwrap(), b"later");
-    }
-
-    #[test]
-    fn given_conflicting_settings_when_rehearsing_should_honor_the_child_environment() {
-        let root = TempDir::new().unwrap();
-        let config = root.path().join("config.toml");
-        fs::write(
-            &config,
-            "[[cluster.nodes]]\nname='file'\nreplica_id=0\n[tcp.tls]\nenabled=true",
-        )
-        .unwrap();
-        fs::write(root.path().join(".env"), "IGGY_PATH=wrong\nIGGY_TCP_TLS_ENABLED=false\nIGGY_TCP_TLS_ENABLED=true\nIGGY_TELEMETRY_ENABLED=true\n").unwrap();
-        let mut launch = SlotLaunch {
-            slot: NodeSlot(0),
-            executable: root.path().join("server"),
-            data_directory: root.path().to_owned(),
-            working_directory: root.path().to_owned(),
-            log_file: root.path().join("log"),
-            environment: BTreeMap::new(),
-            configuration: Some(config),
-            arguments: Vec::new(),
-        };
-        let (ports, _listeners) = reserve_ports([NodeSlot(0)].into_iter()).unwrap();
-        let mut clone = launch.clone();
-        resolve_environment(&mut clone).unwrap();
-        assert_eq!(clone.environment["IGGY_TCP_TLS_ENABLED"], "false");
-        assert_eq!(clone.environment["IGGY_TELEMETRY_ENABLED"], "true");
-        isolate_nodes(&mut clone, &ports).unwrap();
-        assert_eq!(clone.environment["IGGY_TELEMETRY_ENABLED"], "false");
-        assert!(launch.environment.is_empty());
-        let _explicit = launch
-            .environment
-            .insert("IGGY_TCP_TLS_ENABLED".to_owned(), "true".to_owned());
-        resolve_environment(&mut launch).unwrap();
-        assert!(isolate_nodes(&mut launch, &ports).is_err());
-        let _default = launch.environment.remove("IGGY_TCP_TLS_ENABLED");
-        assert!(isolate_nodes(&mut launch, &ports).is_err());
-    }
-}
+mod tests;

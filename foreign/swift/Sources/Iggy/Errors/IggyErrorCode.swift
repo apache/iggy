@@ -327,6 +327,9 @@ public enum IggyErrorCode: UInt32, Sendable, Hashable, CaseIterable, Codable {
     case clusterMoveTargetNotMetadataVoter = 15044
     case clusterNodeHoldsCopies = 15045
     case clusterVoterCertificateUnpinned = 15046
+    case clusterMetadataQuorumUnavailable = 15047
+    case clusterCutCommitted = 15048
+    case clusterMetadataVoterRemoved = 15049
     case clusterStoreClaimHeld = 15051
     case clusterStoreObjectsHeld = 15052
     case clusterActivationRequiresAuth = 15053
@@ -647,6 +650,9 @@ extension IggyErrorCode {
         case .clusterMoveTargetNotMetadataVoter: "cluster_move_target_not_metadata_voter"
         case .clusterNodeHoldsCopies: "cluster_node_holds_copies"
         case .clusterVoterCertificateUnpinned: "cluster_voter_certificate_unpinned"
+        case .clusterMetadataQuorumUnavailable: "cluster_metadata_quorum_unavailable"
+        case .clusterCutCommitted: "cluster_cut_committed"
+        case .clusterMetadataVoterRemoved: "cluster_metadata_voter_removed"
         case .clusterStoreClaimHeld: "cluster_store_claim_held"
         case .clusterStoreObjectsHeld: "cluster_store_objects_held"
         case .clusterActivationRequiresAuth: "cluster_activation_requires_auth"

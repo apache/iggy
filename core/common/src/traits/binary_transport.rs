@@ -832,6 +832,7 @@ mod tests {
             target_level: 2,
         };
         let export = BeginMigration {
+            verifier: None,
             request_id,
             expected_revision: 1,
             migration_id,

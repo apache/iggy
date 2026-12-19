@@ -205,7 +205,6 @@ use crate::retired_nodes;
 use crate::server_error::ServerError;
 use crate::shadow_topics::{attach_peer_log, peer_log_of};
 use crate::shell::{ServerShard, ShellBus, ShellShard};
-
 use crate::upload_sweep::UploadSweep;
 use ahash::{AHashMap, AHashSet};
 use configs::server::ServerConfig;
@@ -213,7 +212,6 @@ use consensus::Consensus;
 use consensus::{MetadataHandle, PartitionsHandle, ReplicaSet, quorum_view_change};
 use futures::{FutureExt, StreamExt, stream};
 use iggy_binary_protocol::primitives::partition_history::PartitionContext;
-
 use iggy_binary_protocol::requests::cluster::ReportClusterTransitionRequest;
 use iggy_binary_protocol::{Operation, PrepareHeader, WireEncode};
 use iggy_common::{
@@ -224,7 +222,6 @@ use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
 use message_bus::{IggyMessageBus, MessageBus};
 use metadata::impls::metadata::StreamsFrontend;
-
 use metadata::stm::cluster::MoveRecord;
 use metadata::stm::lifecycle::{
     CompleteLifecycleRequest, LIFECYCLE_COMPLETIONS_MAX, LifecycleCompletion, LifecycleFence,
@@ -2644,11 +2641,15 @@ async fn tear_down_owned_partition(
     // tombstone yet. Idempotent on retry: already-tombstoned namespace
     // stays tombstoned; already-removed shards_table row is a no-op.
     let teardown = partitions.capture_teardown(&ns);
-    if !partitions.is_tombstoned(&ns) {
+    let newly_tombstoned = !partitions.is_tombstoned(&ns);
+    if newly_tombstoned {
         partitions.tombstone(ns);
     }
     let _: Option<u64> = ctx.unbuilt_owned.borrow_mut().remove(&ns);
     let _: Option<PartitionLocation> = shards_table.remove(&ns);
+    if newly_tombstoned {
+        ctx.shard.note_partition_departed(ns);
+    }
 
     if let Some(teardown) = teardown
         && let Err(error) = teardown.drain().await

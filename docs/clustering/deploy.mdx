@@ -176,7 +176,7 @@ Ask any node for the cluster state with the CLI:
   cluster metadata
 ```
 
-The response lists the cluster name, nodes, client endpoints, and current roles. `cluster m` is a shorthand for `cluster metadata`. Its status column comes from configuration, not from observation: every configured node reads `healthy`.
+The response lists the cluster name, nodes, client endpoints, and current roles. `cluster m` is a shorthand for `cluster metadata`. The answering node reports itself as `healthy`, `starting` or `maintenance`. The metadata primary reports each peer from its latest authenticated probe as `healthy`, `maintenance` or `unreachable`, and as `unknown` without a current probe. A backup reports every peer as `unknown`, and an admitted node outside the roster also reads `unknown`. A binary client older than protocol 0.12.7 reads `healthy` in place of `unknown`.
 
 ## Check cluster members
 
@@ -220,7 +220,23 @@ Keep the departing node online. Make sure that the remaining nodes can hold ever
 | Replace node 2 with an unused, bound node 3 | `iggy cluster replace 2 3` | After the operation completes with a removal receipt for node 2 and its disk |
 | Restart node 3 temporarily | `iggy cluster maintain 3` | Keep its disk. Wait for a fresh safe stop assessment before stopping the process. |
 
-Evacuation and replacement move copies before removing the old metadata vote. Removing a vote alone leaves the node in the cluster. If an operation stalls, read its [placement status](/docs/sdk/cluster-placement#read-the-status). Cancelling stops new moves. Moves already in progress finish and completed moves stay in effect.
+Evacuation and replacement move copies before removing the old metadata vote. Removing a vote alone fences the old disk. It does not release the admission or authorize reuse of the slot. Complete evacuation or replacement and keep the receipt. A returning disk can learn of its removal from the surviving voters over an authenticated connection. The server preserves that disk's data and stops. Keep the disk offline if the surviving voters cannot confirm its removal.
+
+If the operation stalls, read its [placement status](/docs/sdk/cluster-placement#read-the-status). Cancelling the placement stops new moves. Completed moves stay in effect. To cancel one pending move, use that move's operation ID. The source voters must still be able to commit the decision.
+
+### Check the next voter group
+
+Make sure the intended first primary can participate. Both the write quorum and the election quorum must remain available. A quorum is the minimum number of voters needed to decide. A replacement can add a spare before removing the old voter. Check the intermediate group too.
+
+| Voters after the next change | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Minimum available voters for both quorums | 1 | 2 | 2 | 3 | 3 | 4 | 5 | 6 |
+
+If one of three voters is offline, removing either healthy voter leaves one of the two remaining voters available. The primary refuses this change. Restore the offline voter or evacuate it while both healthy voters can commit. If the quorum disappears after the old voters close, recover the required original disks. A timeout cannot undo the decision.
+
+### Finish store duties
+
+A departing node can still own the store claim or a namespace of objects. Wait for a verified successor to take over each duty. A missed probe cannot release a claim. A delegated namespace can keep a slot reserved until a complete sweep finds no remaining objects. If the operation reports `store_duty`, restore access to the same store and check the claim and the successor's readiness before retrying.
 
 Before releasing a disk, match the [removal receipt](/docs/sdk/cluster-placement#stop-a-node) to its node ID and storage incarnation. A maintenance assessment can expire even if the membership revision stays the same. After maintenance, wait for the same disk to rejoin and close the window with `iggy cluster cancel <id>`.
 
@@ -239,6 +255,8 @@ Start every configured metadata voter for the first bootstrap. The first electio
 For rolling restart checks, quorum requirements and recovery of a refused copy, follow [Release compatibility](/docs/server/upgrading#release-compatibility).
 
 ## Retire a lost voter
+
+`--lost-voter` cannot lower the quorum required by the committed configuration. In a two-voter group both disks must be available. Recover a quorum of authoritative histories before resuming writes. If that is impossible, preserve all disks and establish a separate recovery point with the old writers fenced.
 
 A restarted voter rejoins only after every other voter of its groups answered it. If one voter is lost for good while another restarts, the restarted one waits for the lost one and logs `Node 1 waits for nodes [2]`. Restart the waiting voter with the ID of the lost one:
 

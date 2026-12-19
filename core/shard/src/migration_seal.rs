@@ -43,6 +43,7 @@ const REPEAT_INTERVAL: Duration = Duration::from_millis(250);
 pub struct MigrationSealCoordinator {
     pass: Option<(u64, bool, Instant)>,
     partition_slot: usize,
+    unseal_ack_retry: Option<Instant>,
 }
 
 /// What this shard does next for one frozen partition it hosts.
@@ -140,17 +141,19 @@ where
                         }
                         if operation.import().is_some() {
                             Some(SealStep::Fence { node, target })
-                        } else if partitions
-                            .get_by_ns(&namespace)
-                            .is_some_and(|copy| copy.migration_has_producers(target))
-                        {
+                        } else if partitions.get_by_ns(&namespace).is_some_and(|copy| {
+                            copy.migration_has_producers(target)
+                                && (!state.cluster.migration.transfers_producers()
+                                    || copy.migration_producers().is_none())
+                        }) {
                             (group.producer_slots & bit == 0)
                                 .then_some(SealStep::ProducerState { node, target })
                         } else {
                             Some(SealStep::Seal { node, target })
                         }
                     } else {
-                        group.unsealed_op.is_none().then_some(SealStep::Unseal {
+                        let bit = 1u32.checked_shl(u32::from(member.slot)).unwrap_or(0);
+                        (group.unsealed_slots & bit == 0).then_some(SealStep::Unseal {
                             node: member.slot,
                             target,
                         })
@@ -173,6 +176,61 @@ where
                 SealStep::Unseal { node, target } => {
                     self.migration_unseal_partition(node, target).await;
                 }
+            }
+        }
+        self.report_pending_unseal_acks(disk);
+    }
+
+    fn report_pending_unseal_acks(&self, disk: iggy_common::StorageIncarnation) {
+        let Some(node) = self
+            .plane
+            .metadata()
+            .consensus
+            .as_ref()
+            .map(consensus::VsrConsensus::node_id)
+        else {
+            return;
+        };
+        let now = self.bus.monotonic_now();
+        {
+            let mut coordinator = self.migration_seal.borrow_mut();
+            if coordinator
+                .unseal_ack_retry
+                .is_some_and(|retry| now < retry)
+            {
+                return;
+            }
+            coordinator.unseal_ack_retry = Some(now + REPEAT_INTERVAL);
+        }
+        let pending = self
+            .plane
+            .metadata()
+            .mux_stm
+            .streams()
+            .read(|state| state.cluster.migration.pending_unseal_acks(node, disk));
+        let partitions = self.plane.partitions();
+        for (operation_id, key) in pending {
+            let namespace = IggyNamespace::from_raw(key.namespace);
+            let Some(partition) = partitions.get_by_ns(&namespace) else {
+                continue;
+            };
+            if !partition.state_machines_current() {
+                continue;
+            }
+            if let Some(unsealed) = partition
+                .migration_unsealed()
+                .filter(|unsealed| unsealed.operation_id >= operation_id)
+            {
+                self.forward_metadata_submit(MetadataSubmit::ReportClusterTransition(
+                    ReportClusterTransitionRequest::MigrationUnsealed {
+                        operation_id,
+                        namespace: key.namespace,
+                        incarnation: key.incarnation,
+                        configuration_epoch: key.configuration_epoch,
+                        node,
+                        unseal_op: unsealed.op,
+                    },
+                ));
             }
         }
     }

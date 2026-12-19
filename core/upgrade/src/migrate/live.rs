@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::control::{self, Inventory, MigrationError, Plan, Result, Settings};
+use super::control::{self, Inventory, MigrationError, Plan, Result, RevocationState, Settings};
 use super::{
     AttestationVerifier, AttestationVoter, MigrationEffect as Effect, MigrationIntent,
     MigrationOutcome as Outcome,
@@ -35,12 +35,12 @@ use crate::supervisor::{Supervisor, digest_file};
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use iggy::prelude::{
     AttestMigration, BeginImport, BeginMigration, Client, ClusterClient, ClusterCommittedRole,
-    ClusterIdentity, ClusterMembers, ClusterMigrationDecision, ClusterMigrationPhase as Phase,
-    ClusterMigrationStatus, ClusterMutation, ClusterNodeId, ClusterObserverRole,
-    ClusterOperationKind, ClusterOperationSelector, ClusterRequestId, ClusterUid, DecideMigration,
-    Identifier, IggyClient, IggyClientBuilder, IggyError, IggyExpiry, MaxTopicSize,
-    MigrationAttestation, MigrationDecision, MigrationDigest, MigrationOpening, OpenImport,
-    PageQuery, PrepareImport, SealMigration, StreamClient, SystemClient, TopicClient,
+    ClusterIdentity, ClusterMembers, ClusterMigrationBlockerReason, ClusterMigrationDecision,
+    ClusterMigrationPhase as Phase, ClusterMigrationStatus, ClusterMutation, ClusterNodeId,
+    ClusterObserverRole, ClusterOperationKind, ClusterOperationSelector, ClusterRequestId,
+    ClusterUid, DecideMigration, Identifier, IggyClient, IggyError, IggyExpiry, MaxTopicSize,
+    MigrationAttestation, MigrationDecision, MigrationDigest, MigrationOpening, MigrationSignature,
+    OpenImport, PageQuery, PrepareImport, SealMigration, StreamClient, SystemClient, TopicClient,
     TopicResolvedOptions, UserClient,
 };
 use iggy_binary_protocol::requests::cluster::import_catalog::{
@@ -57,7 +57,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::sync::OnceCell;
-use tokio::time::{sleep, timeout};
+use tokio::time::{Instant, sleep, timeout};
 use zeroize::Zeroizing;
 
 const KEY: &str = "IGGY_CLUSTER_MIGRATION_ATTESTATION_KEY_FILE";
@@ -71,6 +71,10 @@ pub(super) trait World {
         Ok(())
     }
     async fn capture_revision(&mut self, plan: &Plan) -> Result<u64>;
+    /// Realtime of the current source metadata primary.
+    async fn source_clock(&mut self, plan: &Plan) -> Result<Duration>;
+    /// The decision the source committed for this transfer, `None` while undecided.
+    async fn source_decision(&mut self, plan: &Plan) -> Result<Option<Outcome>>;
     async fn perform(&mut self, plan: &Plan, intent: &MigrationIntent) -> Result<Outcome>;
 }
 
@@ -116,6 +120,39 @@ impl World for Deployments<'_> {
         Ok(members.revision)
     }
 
+    async fn source_clock(&mut self, plan: &Plan) -> Result<Duration> {
+        self.check_source(plan)?;
+        let client = self.source_client(plan).await?;
+        let members = client
+            .get_cluster_members_page(&PageQuery::default())
+            .await?;
+        if members.observation.observer_role != ClusterObserverRole::Primary {
+            return Err(MigrationError::Pending);
+        }
+        Ok(Duration::from_micros(
+            members.observation.served_at.as_micros(),
+        ))
+    }
+
+    async fn source_decision(&mut self, plan: &Plan) -> Result<Option<Outcome>> {
+        let operation_id = plan.source_operation()?;
+        // A committed decision stays readable after a later membership change.
+        let (client, identity, _) = primary(self.source).await?;
+        if identity.cluster_uid.map(u128::from) != Some(plan.plan.source.uid.0) {
+            return Err(MigrationError::Changed(
+                "the source cluster identity no longer matches the capture",
+            ));
+        }
+        let status = migration_status(&client, operation_id, plan, Side::Source).await?;
+        if !matches!(
+            status.phase,
+            Phase::Aborting | Phase::Aborted | Phase::Granted
+        ) {
+            return Ok(None);
+        }
+        settle(&client, operation_id, plan, &status).await.map(Some)
+    }
+
     async fn perform(&mut self, plan: &Plan, intent: &MigrationIntent) -> Result<Outcome> {
         let effect = intent.effect;
         let request = ClusterRequestId::try_from(intent.request.0)?;
@@ -143,6 +180,7 @@ impl World for Deployments<'_> {
                 let source = self.link(plan, Side::Source).await?;
                 check_topics(source.client()).await?;
                 let manifest = export_manifest(source, plan.identity(), &mapping).await?;
+                source.check_coverage(&manifest).await?;
                 let capture = phase(
                     source.client(),
                     source.binding().operation_id,
@@ -162,10 +200,12 @@ impl World for Deployments<'_> {
                 let operation_id = plan.source_operation()?;
                 let exported = self.manifest(plan)?;
                 let source = self.link(plan, Side::Source).await?;
+                source.check_coverage(&exported).await?;
                 let client = source.client();
                 let _operation = submit(client, request, async |expected_revision| {
                     client
                         .seal_migration(&SealMigration {
+                            deadline_us: intent.deadline_us,
                             request_id: request,
                             expected_revision,
                             operation_id,
@@ -187,23 +227,19 @@ impl World for Deployments<'_> {
             }
             Effect::Grant | Effect::Abort => self.decide(plan, request, effect).await,
             Effect::Attest => self.certify(plan).await,
-            Effect::SelectSource => Ok(Outcome::Source),
+            Effect::SelectSource => {
+                if plan.target_operation().is_ok() {
+                    self.archive_revocation(plan)?;
+                    if let Err(error) = self.revoke_target(plan).await {
+                        tracing::warn!(%error,"The source aborted. Resume to deliver the signed destination revocation");
+                    }
+                }
+                Ok(Outcome::Source)
+            }
             Effect::SelectTarget => Ok(Outcome::Target),
             Effect::Open => self.open(plan, request).await,
             Effect::Verify => {
-                let operation_id = plan.target_operation()?;
-                let status = phase(
-                    self.target_client(plan).await?,
-                    operation_id,
-                    plan,
-                    Phase::Opened,
-                )
-                .await?;
-                if status.evidence != plan.grant_digest()? || status.target_root != plan.root()? {
-                    return Err(MigrationError::Changed(
-                        "opened target has different evidence or data",
-                    ));
-                }
+                self.verify_opened(plan).await?;
                 Ok(Outcome::Verified(control::now()?))
             }
             Effect::Retire => self.retire(plan).await,
@@ -212,9 +248,141 @@ impl World for Deployments<'_> {
 }
 
 impl<'a> Deployments<'a> {
+    fn archive_revocation(&self, plan: &Plan) -> Result<()> {
+        if control::read_revocation(&self.directory, plan)?.is_some() {
+            return Ok(());
+        }
+        let statement = MigrationOpening::revocation(
+            plan.plan.id,
+            plan.generation.0,
+            plan.plan.source.uid.0.into(),
+            plan.plan.target.uid.0.into(),
+            plan.target_operation()?,
+            self.manifest(plan)?.digest.0.into(),
+        );
+        let seed = control::signing_key(&self.directory, &plan.plan)?;
+        let signature = MigrationSignature::sign_preparation(&seed, &statement)?;
+        control::write_revocation(&self.directory, plan, RevocationState::Pending, signature)
+    }
+
+    pub(super) async fn revoke_target(&self, plan: &Plan) -> Result<()> {
+        let revocation =
+            control::read_revocation(&self.directory, plan)?.ok_or(MigrationError::Missing)?;
+        if revocation.state == RevocationState::Delivered {
+            return Ok(());
+        }
+        self.submit_revocation(plan, revocation.signature).await?;
+        control::write_revocation(
+            &self.directory,
+            plan,
+            RevocationState::Delivered,
+            revocation.signature,
+        )
+    }
+
+    async fn submit_revocation(&self, plan: &Plan, proof: MigrationSignature) -> Result<()> {
+        let operation_id = plan.target_operation()?;
+        let target = control::aborted_destination(plan)?;
+        control::check_guard(&self.directory, plan, &target.journal, plan.plan.target.uid)?;
+        let (client, identity, _) = primary(&target).await?;
+        check_retirement_uid(plan, identity.cluster_uid)?;
+        let status = migration_status(&client, operation_id, plan, Side::Target).await?;
+        if status.phase == Phase::Aborted {
+            return Ok(());
+        }
+        if !matches!(status.phase, Phase::Closed | Phase::Prepared) {
+            return Err(MigrationError::Changed(
+                "the abort conflicts with the destination decision",
+            ));
+        }
+        let step = plan
+            .migration
+            .iter()
+            .find(|step| step.intent.effect == Effect::SelectSource)
+            .ok_or(MigrationError::Missing)?;
+        let request = ClusterRequestId::try_from(step.intent.request.0)?;
+        let _operation = submit(&client, request, async |expected_revision| {
+            client
+                .decide_migration(&DecideMigration {
+                    request_id: request,
+                    expected_revision,
+                    operation_id,
+                    decision: MigrationDecision::Abort,
+                    proof: Some(proof),
+                })
+                .await
+        })
+        .await?;
+        if migration_status(&client, operation_id, plan, Side::Target)
+            .await?
+            .phase
+            != Phase::Aborted
+        {
+            return Err(MigrationError::Pending);
+        }
+        Ok(())
+    }
+
+    async fn current_target(&self, plan: &Plan) -> Result<(IggyClient, ClusterMigrationStatus)> {
+        let target = self
+            .destination
+            .as_ref()
+            .ok_or(MigrationError::Missing)?
+            .target;
+        let (client, identity, _) = primary(target).await?;
+        check_retirement_uid(plan, identity.cluster_uid)?;
+        if client.get_me().await?.user_id != Some(DEFAULT_ROOT_USER_ID) {
+            return Err(MigrationError::InvalidProfile(
+                "migration requires the root account",
+            ));
+        }
+        let status =
+            migration_status(&client, plan.target_operation()?, plan, Side::Target).await?;
+        Ok((client, status))
+    }
+
+    pub(super) async fn verify_opened(&self, plan: &Plan) -> Result<()> {
+        let (_, status) = self.current_target(plan).await?;
+        check_opened(plan, self.manifest(plan)?.digest.0.into(), &status)
+    }
+
+    async fn prepared_target(&self, plan: &Plan) -> Result<IggyClient> {
+        let target = self
+            .destination
+            .as_ref()
+            .ok_or(MigrationError::Missing)?
+            .target;
+        let (client, inventory) = connect(target).await?;
+        if inventory != plan.plan.target {
+            return Err(MigrationError::Changed(
+                "prepared destination inventory changed",
+            ));
+        }
+        let status =
+            migration_status(&client, plan.target_operation()?, plan, Side::Target).await?;
+        let manifest = self.manifest(plan)?;
+        if status.phase != Phase::Prepared
+            || status.groups_total != manifest.totals.partitions
+            || status.groups_total != status.groups_sealed
+            || status.receipts_present != status.receipts_total
+            || status.target_root != plan.root()?
+            || status.manifest != manifest.digest.0.into()
+        {
+            return Err(MigrationError::Changed(
+                "destination preparation no longer matches the transfer",
+            ));
+        }
+        Ok(client)
+    }
+
     async fn open(&self, plan: &Plan, request: ClusterRequestId) -> Result<Outcome> {
         let transfer = &plan.plan;
         let operation_id = plan.target_operation()?;
+        let (_, status) = self.current_target(plan).await?;
+        if status.phase == Phase::Opened {
+            check_opened(plan, self.manifest(plan)?.digest.0.into(), &status)?;
+            return Ok(Outcome::Opened);
+        }
         let evidence = plan.grant_digest()?;
         let manifest = self.manifest(plan)?;
         let record = self.final_manifest(plan, &manifest)?;
@@ -231,8 +399,8 @@ impl<'a> Deployments<'a> {
         };
         let seed = control::signing_key(&self.directory, transfer)?;
         let signature = opening.sign(&seed)?;
-        let client = self.target_client(plan).await?;
-        let _operation = submit(client, request, async |expected_revision| {
+        let client = self.prepared_target(plan).await?;
+        let _operation = submit(&client, request, async |expected_revision| {
             client
                 .open_import(&OpenImport {
                     request_id: request,
@@ -295,7 +463,9 @@ impl<'a> Deployments<'a> {
                     Some(revision) => revision,
                     None => client.get_cluster_members_page(&page).await?.revision,
                 };
+                let key = control::signing_key(&self.directory, &plan.plan)?;
                 let begin = BeginMigration {
+                    verifier: Some(MigrationOpening::verification_key(&key)?),
                     request_id: request,
                     expected_revision,
                     migration_id: plan.plan.id,
@@ -398,7 +568,7 @@ impl<'a> Deployments<'a> {
         let archive = self.file(plan, "final");
         let operation_id = plan.target_operation()?;
         let copying = matches!(effect, Effect::Copy | Effect::Finish);
-        if copying {
+        if copying || effect == Effect::Fence {
             let _source = self.link(plan, Side::Source).await?;
         }
         let _target = self.link(plan, Side::Target).await?;
@@ -419,9 +589,15 @@ impl<'a> Deployments<'a> {
                 if remaining > limit {
                     return Err(MigrationError::CopyLagging { remaining, limit });
                 }
+                check_pause_work(&importer, source).await?;
                 return Ok(Outcome::Copied);
             }
             let record = importer.finish_transfer(source, &mapping).await?;
+            tracing::info!(
+                payload_bytes = record.totals.payload_bytes,
+                messages = record.totals.messages,
+                "Sealed transfer is ready for readback"
+            );
             control::archive(&archive, &record.encode())?;
             return Ok(Outcome::Finished {
                 manifest: record.digest,
@@ -446,7 +622,10 @@ impl<'a> Deployments<'a> {
             let _status = phase(client, operation_id, plan, Phase::Prepared).await?;
             return Ok(Outcome::Prepared);
         }
-        let root = target.verify_fenced(&manifest, &record).await?;
+        let source = self.source_link.as_ref().ok_or(MigrationError::Missing)?;
+        let (root, producer_root) = target
+            .verify_with_producers(&manifest, &record, source)
+            .await?;
         let prepared = phase(client, operation_id, plan, Phase::Prepared).await?;
         if prepared.groups_total != prepared.groups_sealed
             || prepared.receipts_present != prepared.receipts_total
@@ -467,6 +646,7 @@ impl<'a> Deployments<'a> {
             record.digest,
             record.root,
             root,
+            producer_root,
             prepared,
         ))?);
         Ok(Outcome::Fenced(evidence))
@@ -479,27 +659,62 @@ impl<'a> Deployments<'a> {
         effect: Effect,
     ) -> Result<Outcome> {
         let operation_id = plan.source_operation()?;
-        let decision = if effect == Effect::Grant {
-            MigrationDecision::Grant {
-                evidence: plan.evidence()?,
-                final_manifest: plan.seal()?,
-                target_root: plan.root()?,
-            }
-        } else {
-            MigrationDecision::Abort
-        };
-        let client = self.source_client(plan).await?;
-        let aborting = effect == Effect::Abort
-            && matches!(
-                migration_status(client, operation_id, plan, Side::Source)
-                    .await?
-                    .phase,
-                Phase::Aborting | Phase::Aborted
-            );
-        if !aborting {
-            let _operation = submit(client, request, async |expected_revision| {
+        let (client, inventory) = connect(self.source).await?;
+        if inventory != plan.plan.source {
+            return Err(MigrationError::Changed(
+                "source inventory no longer matches the capture",
+            ));
+        }
+        let mut status = migration_status(&client, operation_id, plan, Side::Source).await?;
+        if !matches!(
+            status.phase,
+            Phase::Aborting | Phase::Aborted | Phase::Granted
+        ) {
+            let decision = if effect == Effect::Grant {
+                if plan.cancel_requested
+                    || status.phase != Phase::Sealed
+                    || status.manifest != plan.seal()?
+                    || self.prepared_target(plan).await.is_err()
+                {
+                    return Ok(Outcome::Withheld);
+                }
+                drop(control::signing_key(&self.directory, &plan.plan)?);
+                MigrationDecision::Grant {
+                    evidence: plan.evidence()?,
+                    final_manifest: plan.seal()?,
+                    target_root: plan.root()?,
+                }
+            } else {
+                MigrationDecision::Abort
+            };
+            let proof = if let MigrationDecision::Grant {
+                evidence,
+                final_manifest,
+                target_root,
+            } = decision
+            {
+                let manifest = self.manifest(plan)?;
+                let final_record = self.final_manifest(plan, &manifest)?;
+                let statement = MigrationOpening {
+                    migration_id: plan.plan.id,
+                    generation: plan.generation.0,
+                    source_cluster: plan.plan.source.uid.0.into(),
+                    target_cluster: plan.plan.target.uid.0.into(),
+                    manifest: final_manifest,
+                    operation_id,
+                    target_root,
+                    fence_root: final_record.fence_root()?,
+                    evidence,
+                };
+                let seed = control::signing_key(&self.directory, &plan.plan)?;
+                Some(MigrationSignature::sign_preparation(&seed, &statement)?)
+            } else {
+                None
+            };
+            let submitted = submit(&client, request, async |expected_revision| {
                 client
                     .decide_migration(&DecideMigration {
+                        proof,
                         request_id: request,
                         expected_revision,
                         operation_id,
@@ -507,34 +722,17 @@ impl<'a> Deployments<'a> {
                     })
                     .await
             })
-            .await?;
+            .await;
+            status = migration_status(&client, operation_id, plan, Side::Source).await?;
+            if !matches!(
+                status.phase,
+                Phase::Aborting | Phase::Aborted | Phase::Granted
+            ) {
+                let _operation = submitted?;
+                return Err(MigrationError::Pending);
+            }
         }
-        let status = phase(
-            client,
-            operation_id,
-            plan,
-            if effect == Effect::Grant {
-                Phase::Granted
-            } else {
-                Phase::Aborted
-            },
-        )
-        .await?;
-        let record = status.decision.ok_or(MigrationError::Changed(
-            "the source returned no migration decision",
-        ))?;
-        if record.grant != (effect == Effect::Grant)
-            || record.digest != plan.decision_digest(record)?
-        {
-            return Err(MigrationError::Changed(
-                "the source decision or digest did not match the request",
-            ));
-        }
-        Ok(if record.grant {
-            Outcome::Granted(record)
-        } else {
-            Outcome::Aborted(record)
-        })
+        settle(&client, operation_id, plan, &status).await
     }
 
     async fn certify(&self, plan: &Plan) -> Result<Outcome> {
@@ -690,25 +888,8 @@ impl<'a> Deployments<'a> {
             })
             .ok_or(MigrationError::Missing)?;
         self.check_source(transfer)?;
-        let target = self
-            .destination
-            .as_ref()
-            .ok_or(MigrationError::Missing)?
-            .target;
-        let (client, identity, _) = primary(target).await?;
-        check_retirement_uid(transfer, identity.cluster_uid)?;
-        let status = phase(
-            &client,
-            transfer.target_operation()?,
-            transfer,
-            Phase::Opened,
-        )
-        .await?;
-        if status.evidence != transfer.grant_digest()? || status.target_root != transfer.root()? {
-            return Err(MigrationError::Changed(
-                "the destination no longer serves the granted data",
-            ));
-        }
+        let (_, status) = self.current_target(transfer).await?;
+        check_opened(transfer, self.manifest(transfer)?.digest.0.into(), &status)?;
         self.archive_disks(plan)
     }
 
@@ -783,6 +964,27 @@ impl<'a> Deployments<'a> {
     }
 }
 
+async fn check_pause_work(importer: &Importer<'_, '_>, source: &ClusterLink<'_>) -> Result<()> {
+    let start = Instant::now();
+    let work = timeout(control::PAUSE_BUDGET, importer.pause_work(source))
+        .await
+        .map_err(|_| {
+            MigrationError::Changed(
+                "preliminary readback exceeds the pause budget. Keep the source writable",
+            )
+        })??;
+    let measured = start.elapsed();
+    tracing::info!(
+        remaining_bytes = work.iter().fold(0u64, |total, entry| total
+            .saturating_add(entry.suffix_bytes)),
+        readback_bytes = work.iter().fold(0u64, |total, entry| total
+            .saturating_add(entry.readback_bytes)),
+        elapsed_ms = measured.as_millis(),
+        "Measured migration work before sealing"
+    );
+    control::check_pause_estimate(measured, &work, control::PAUSE_BUDGET)
+}
+
 fn check_retirement_path(path: &Path) -> Result<()> {
     if is_mount_point(path).map_err(control::io_at(path))? {
         return Err(control::io_at(path)(io::Error::other(
@@ -820,7 +1022,7 @@ impl Plan {
         }
     }
 
-    fn grant_digest(&self) -> Result<MigrationDigest> {
+    pub(super) fn grant_digest(&self) -> Result<MigrationDigest> {
         let decision = self
             .outcomes()
             .find_map(|outcome| {
@@ -855,7 +1057,7 @@ impl Plan {
             .ok_or(MigrationError::Missing)
     }
 
-    fn root(&self) -> Result<MigrationDigest> {
+    pub(super) fn root(&self) -> Result<MigrationDigest> {
         self.outcomes()
             .find_map(|value| {
                 let Outcome::Finished { root, .. } = value else {
@@ -1251,6 +1453,24 @@ async fn session<'a>(
         .await
 }
 
+/// Refuse a destination whose opened import is not the one this grant names.
+pub(super) fn check_opened(
+    plan: &Plan,
+    manifest: MigrationDigest,
+    status: &ClusterMigrationStatus,
+) -> Result<()> {
+    if status.phase != Phase::Opened
+        || status.evidence != plan.grant_digest()?
+        || status.target_root != plan.root()?
+        || status.manifest != manifest
+    {
+        return Err(MigrationError::Changed(
+            "opened target has different evidence, manifest or data",
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn check_retirement_uid(transfer: &Plan, actual: Option<ClusterUid>) -> Result<()> {
     if actual.map(u128::from) != Some(transfer.plan.target.uid.0) {
         return Err(MigrationError::Changed(
@@ -1307,11 +1527,7 @@ async fn primary(deployment: &Deployment) -> Result<(IggyClient, ClusterIdentity
     let credentials = deployment.credentials()?;
     let mut reason = String::from("no endpoints configured");
     for entry in &deployment.slots {
-        let client = IggyClientBuilder::new()
-            .with_tcp()
-            .with_server_address(entry.tcp.clone())
-            .with_reconnection_max_retries(Some(0))
-            .build()?;
+        let client = entry.client()?;
         let login = async {
             client.connect().await?;
             let _identity = client
@@ -1390,27 +1606,83 @@ async fn wait_for_seal(
     }
 }
 
+/// Wait for a committed abort to unseal every group and check the decision against the journal.
+async fn settle(
+    client: &IggyClient,
+    operation_id: u64,
+    plan: &Plan,
+    status: &ClusterMigrationStatus,
+) -> Result<Outcome> {
+    let refreshed;
+    let status = if status.phase == Phase::Aborting {
+        refreshed = phase(client, operation_id, plan, Phase::Aborted).await?;
+        &refreshed
+    } else {
+        status
+    };
+    if status.phase == Phase::Aborted && status.groups_unsealed != status.groups_total {
+        return Err(MigrationError::Pending);
+    }
+    let record = status.decision.ok_or(MigrationError::Changed(
+        "the source returned no migration decision",
+    ))?;
+    if record.grant != (status.phase == Phase::Granted)
+        || record.digest != plan.decision_digest(record)?
+    {
+        return Err(MigrationError::Changed(
+            "the source decision or digest did not match the request",
+        ));
+    }
+    Ok(if record.grant {
+        Outcome::Granted(record)
+    } else {
+        Outcome::Aborted(record)
+    })
+}
+
 async fn migration_status(
     client: &IggyClient,
     id: u64,
     plan: &Plan,
     side: Side,
 ) -> Result<ClusterMigrationStatus> {
-    let (peer, kind) = match side {
-        Side::Source => (plan.plan.target.uid, ClusterOperationKind::MigrationExport),
-        Side::Target => (plan.plan.source.uid, ClusterOperationKind::MigrationImport),
-    };
     let operation = client
         .get_cluster_operation(
             ClusterOperationSelector::Operation(id),
             &PageQuery::default(),
         )
         .await?;
-    let status = operation.migration.ok_or(MigrationError::Changed(
+    if operation.observation.observer_role != ClusterObserverRole::Primary {
+        return Err(MigrationError::Pending);
+    }
+    matching_status(
+        plan,
+        side,
+        id,
+        operation.operation_id,
+        operation.kind,
+        operation.migration.as_ref(),
+    )
+}
+
+/// Refuse an operation of another transfer, attempt or peer, such as one a restored cluster holds.
+pub(super) fn matching_status(
+    plan: &Plan,
+    side: Side,
+    id: u64,
+    operation_id: u64,
+    kind: ClusterOperationKind,
+    status: Option<&ClusterMigrationStatus>,
+) -> Result<ClusterMigrationStatus> {
+    let (peer, expected_kind) = match side {
+        Side::Source => (plan.plan.target.uid, ClusterOperationKind::MigrationExport),
+        Side::Target => (plan.plan.source.uid, ClusterOperationKind::MigrationImport),
+    };
+    let status = status.ok_or(MigrationError::Changed(
         "operation is missing its migration status",
     ))?;
-    if operation.operation_id != id
-        || operation.kind != kind
+    if operation_id != id
+        || kind != expected_kind
         || status.migration_id != plan.plan.id
         || status.generation != plan.generation.0
         || u128::from(status.peer_cluster) != peer.0
@@ -1419,7 +1691,7 @@ async fn migration_status(
             "operation, migration id, generation or peer differs from the journal",
         ));
     }
-    Ok(status)
+    Ok(*status)
 }
 
 async fn phase(
@@ -1436,6 +1708,15 @@ async fn phase(
     timeout(Duration::from_secs(60), async {
         loop {
             let status = migration_status(client, id, plan, side).await?;
+            if expected == Phase::Sealed
+                && status.blocker.is_some_and(|blocker| {
+                    blocker.reason == ClusterMigrationBlockerReason::RangeConflict
+                })
+            {
+                return Err(MigrationError::Changed(
+                    "source replicas disagree on the sealed range",
+                ));
+            }
             if status.phase == expected {
                 return Ok(status);
             }

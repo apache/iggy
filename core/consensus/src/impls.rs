@@ -15,6 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use crate::GroupConfiguration;
+use crate::LearnerSet;
+use crate::is_empty_vote;
 use crate::oneshot::{self, Receiver, Sender};
 use crate::peer_incarnations::PeerIncarnations;
 use crate::vsr_timeout::{HeartbeatSchedule, TimeoutManager};
@@ -31,14 +34,8 @@ use iggy_binary_protocol::{
 use iggy_common::IggyTimestamp;
 use iggy_common::calculate_checksum;
 use message_bus::{ClientKind, IggyMessageBus, MessageBus};
-
 use server_common::Message;
-
 use server_common::poll::AutoCommitReservation;
-
-use crate::GroupConfiguration;
-use crate::LearnerSet;
-use crate::is_empty_vote;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashSet, VecDeque};
 use std::num::NonZeroU64;
@@ -1666,6 +1663,14 @@ where
     // * `replica.log_view ≥ replica.log_view_durable`
     // * `replica.log_view = 0` when replica_count=1.
     log_view: Cell<u32>,
+    /// Current configuration epoch, mirrored from `installed` so const gates
+    /// can compare it against [`Self::configuration_epoch_durable`] without
+    /// borrowing `installed`.
+    configuration_epoch: Cell<u64>,
+    /// The configuration epoch last made durable in the superblock.
+    /// A newly entered epoch must persist before this replica sends any
+    /// view-scoped message in it.
+    configuration_epoch_durable: Cell<u64>,
     /// The `view` last made durable in the superblock. `view_durable <= view`; a
     /// view-scoped message must not leave until they are equal, or a crash could
     /// recover an older view than one this replica already acted in (split brain).

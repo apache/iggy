@@ -24,17 +24,18 @@
               and drops the values that it does not check with `let _`"
 )]
 
-use std::cell::{Cell, Ref, RefCell};
-use std::collections::BTreeMap;
-use std::io;
-use std::ops::RangeInclusive;
-use std::path::{Path, PathBuf};
-use std::rc::Rc;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::task::{Wake, Waker};
-use std::time::Duration;
-
+use crate::commit_batch::{QueuedCommit, encode_commit_batch};
+use crate::host::NoopHost;
+use crate::metrics::{ShardMetrics, frame_drop_reason, frame_drop_variant};
+use crate::shards_table::{PapayaShardsTable, ShardsTable};
+use crate::test_support::{advance_and_tick, connect_replica_on};
+use crate::{
+    IggyShard, LifecycleFrame, PARTITION_REPAIRS_INFLIGHT_MAX,
+    PARTITION_VIEW_CHANGE_VOTES_PER_TICK_MAX, PARTITION_VIEW_CHANGES_INFLIGHT_MAX,
+    PartitionConsensusConfig, REPAIR_GAP_DEBOUNCE_TICKS_MIN, Receiver, ReconcileOp,
+    ReplicaTopology, ShardFrame, ShardIdentity, TaggedSender, channel, next_stalled_repair_peer,
+    next_transfer_peer, shard_channel,
+};
 use consensus::{
     ArtifactProgress, Consensus, ConsensusClock, DvcSuffix, GroupConfiguration, HeartbeatSchedule,
     Learner, LearnerSet, LocalPipeline, MetadataHandle, PartitionsHandle, Pipeline, Plane,
@@ -93,19 +94,16 @@ use server_common::send_messages::{
 };
 use server_common::sharding::{IggyNamespace, PartitionLocation, ShardId};
 use server_common::{Message, MessageBag, SegmentStorage};
-
-use crate::commit_batch::{QueuedCommit, encode_commit_batch};
-use crate::host::NoopHost;
-use crate::metrics::{ShardMetrics, frame_drop_reason, frame_drop_variant};
-use crate::shards_table::{PapayaShardsTable, ShardsTable};
-use crate::test_support::{advance_and_tick, connect_replica_on};
-use crate::{
-    IggyShard, LifecycleFrame, PARTITION_REPAIRS_INFLIGHT_MAX,
-    PARTITION_VIEW_CHANGE_VOTES_PER_TICK_MAX, PARTITION_VIEW_CHANGES_INFLIGHT_MAX,
-    PartitionConsensusConfig, REPAIR_GAP_DEBOUNCE_TICKS_MIN, Receiver, ReconcileOp,
-    ReplicaTopology, ShardFrame, ShardIdentity, TaggedSender, channel, next_stalled_repair_peer,
-    next_transfer_peer, shard_channel,
-};
+use std::cell::{Cell, Ref, RefCell};
+use std::collections::BTreeMap;
+use std::io;
+use std::ops::RangeInclusive;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::task::{Wake, Waker};
+use std::time::Duration;
 
 mod commit_batches;
 mod control_frames;
@@ -116,6 +114,7 @@ mod released_bodies;
 mod repair_donors;
 mod repair_rings;
 mod transfer_rearm;
+mod transfer_stall;
 mod view_adoption;
 
 const SEGMENT_BYTES: u64 = 1024 * 1024;

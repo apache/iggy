@@ -54,9 +54,11 @@ pub struct PlacementContext {
     pub available: u32,
     /// A node that declines primaries still contributes to rack diversity.
     pub(crate) reachable: u32,
-    /// Only an unreachable node can have its release waived. A negative
-    /// readiness reply or missing evidence in a new view is insufficient.
+    /// Nodes whose latest probe timed out or failed in the current metadata view.
     pub(crate) unreachable: u32,
+    /// Bit `n` for each node that missed enough probe rounds to be classified
+    /// as sustained unreachable (distinct from unknown or a single missed probe).
+    pub sustained_unreachable: u32,
     /// The rack of each node, by node id.
     pub racks: Vec<Option<u32>>,
     /// Partitions each node leads, by node id.
@@ -198,11 +200,12 @@ pub fn plan_slice(
     if inner.placement_settlement(record).is_some() {
         return PlacementPlan::Step(WirePlacementStep::Settle);
     }
-    // A leaving node that no longer answers holds no confirmed move back.
+    // Only a leaving node proven sustained unreachable (not merely unknown or
+    // transiently silent) may be waived on a confirmed move.
     if let Some(node) = record
         .kind
         .leaving_node()
-        .filter(|node| context.unreachable & node_mask(&[*node]) != 0)
+        .filter(|node| context.sustained_unreachable & node_mask(&[*node]) != 0)
         && let Some(move_id) = inner
             .cluster
             .moves
@@ -210,7 +213,22 @@ pub fn plan_slice(
             .find(|movement| movement.waits_for(node))
             .map(|movement| movement.operation_id)
     {
-        return PlacementPlan::Step(WirePlacementStep::WaiveLeavingNode { move_id, node });
+        return PlacementPlan::Step(WirePlacementStep::WaiveMoveWait { move_id, node });
+    }
+    if record.phase == PlacementPhase::Moving
+        && let Some(from) = record.kind.leaving_node()
+        && let Some(movement) = inner
+            .cluster
+            .moves
+            .values()
+            .find(|movement| movement.waived_target(from))
+    {
+        if record.inflight.len() >= MAX_PLACEMENT_MOVES_IN_FLIGHT
+            && !record.inflight.contains(&movement.operation_id)
+        {
+            return PlacementPlan::Blocked(blocked(WireClusterBlocker::AwaitingMoves, None, None));
+        }
+        return plan_waived_target_replacement(inner, record, movement, from, context);
     }
     match record.phase {
         PlacementPhase::AwaitingMetadataMembership { include, exclude } => {
@@ -824,7 +842,7 @@ fn next_merged_group(
 #[must_use]
 pub fn group_movement(record: &MoveRecord) -> WireGroupMovement {
     let (phase, cut_op, confirm_op) = match record.phase {
-        MovePhase::Staging => (WireGroupMovePhase::Staging, 0, 0),
+        MovePhase::Staging | MovePhase::Cancelling => (WireGroupMovePhase::Staging, 0, 0),
         MovePhase::CutCommitted { cut_op, .. } => (WireGroupMovePhase::CutCommitted, cut_op, 0),
         MovePhase::Confirmed {
             cut_op, confirm_op, ..
@@ -844,7 +862,9 @@ pub fn group_movement(record: &MoveRecord) -> WireGroupMovement {
         witnesses_needed: u8::try_from(record.target.members.len()).unwrap_or(u8::MAX),
         witnesses_present: record.acked_nodes,
         missing_nodes: match record.phase {
-            MovePhase::Staging => record.incoming_nodes() & !record.staged_nodes,
+            MovePhase::Staging | MovePhase::Cancelling => {
+                record.incoming_nodes() & !record.staged_nodes
+            }
             _ if record.is_active() => target_nodes & !record.acked_nodes,
             MovePhase::CutCommitted { .. }
             | MovePhase::Confirmed { .. }
@@ -871,6 +891,7 @@ pub fn metadata_transition_status(
         BootstrapPhase::Confirmed {
             cut_op, confirm_op, ..
         } => (WireGroupMovePhase::Confirmed, cut_op, confirm_op),
+        BootstrapPhase::Cancelled => (WireGroupMovePhase::Abandoned, 0, 0),
     };
     WireMetadataTransitionStatus {
         phase,
@@ -881,6 +902,81 @@ pub fn metadata_transition_status(
         staged_nodes: record.staged_nodes,
         cut_op,
         confirm_op,
+        required_voters: 0,
+        missing_voters: 0,
+    }
+}
+
+fn plan_waived_target_replacement(
+    inner: &StreamsInner,
+    record: &PlacementRecord,
+    movement: &MoveRecord,
+    from: u8,
+    context: &PlacementContext,
+) -> PlacementPlan {
+    if inner.cluster.moves.len() >= MAX_CLUSTER_OPERATIONS
+        && inner.cluster.oldest_prunable_move().is_none()
+    {
+        return PlacementPlan::Blocked(blocked(WireClusterBlocker::HistoryFull, None, None));
+    }
+    let namespace = IggyNamespace::from_raw(movement.namespace);
+    let Some(group) = inner
+        .placement_group(namespace, record.static_roster)
+        .filter(|group| {
+            group.partition_incarnation == movement.partition_incarnation
+                && group.transition == Some(movement.operation_id)
+        })
+    else {
+        return PlacementPlan::Blocked(blocked(
+            WireClusterBlocker::GroupBusy,
+            Some(movement.namespace),
+            None,
+        ));
+    };
+    let copies = inner.copies_per_node(record.static_roster);
+    let reserved = reserved_copies(inner);
+    let excluded = inner.cluster.draining_nodes() | inner.cluster.retired_static_slots();
+    let eligible = inner.cluster.storage_nodes(record.static_roster) & !excluded;
+    let racks = RackLayout::new(&context.racks);
+    let load = |node: u8| {
+        let index = usize::from(node);
+        copies.get(index).copied().unwrap_or_default()
+            + reserved.get(index).copied().unwrap_or_default()
+    };
+    let share = inner.fair_share(record.static_roster, 0);
+    let Some((_, mut candidates)) = move_candidates(&record.kind, &group, eligible, share, &load)
+    else {
+        return PlacementPlan::Blocked(blocked(
+            WireClusterBlocker::NoEligibleDestination,
+            Some(movement.namespace),
+            Some(from),
+        ));
+    };
+    let source = racks.spread(node_mask(&group.members));
+    candidates.retain(|&to| {
+        eligible & node_mask(&[to]) != 0 && racks.after_move(source, from, to).is_some()
+    });
+    let mut cleared = group;
+    cleared.transition = None;
+    match group_step(
+        &cleared,
+        source.members,
+        from,
+        candidates,
+        excluded,
+        context,
+        &load,
+    ) {
+        Ok(WirePlacementStep::Move { to, primary, .. }) => {
+            PlacementPlan::Step(WirePlacementStep::ReplaceWaivedTarget {
+                move_id: movement.operation_id,
+                from,
+                to,
+                primary,
+            })
+        }
+        Ok(step) => PlacementPlan::Step(step),
+        Err(blocker) => PlacementPlan::Blocked(blocker),
     }
 }
 
@@ -1425,7 +1521,7 @@ fn reserved_copies(inner: &StreamsInner) -> [u64; SLOTS] {
     for record in inner.cluster.moves.values().filter(|record| {
         matches!(
             record.phase,
-            MovePhase::Staging | MovePhase::CutCommitted { .. }
+            MovePhase::Staging | MovePhase::Cancelling | MovePhase::CutCommitted { .. }
         )
     }) {
         let source = node_mask(&record.source.members);

@@ -34,8 +34,9 @@ use crate::stm::segment::{SegmentCounts, SegmentEncoder, StreamSegmentRef};
 
 use crate::stm::snapshot::{
     ACTIVATED_SNAPSHOT_FORMAT_VERSION, CaptureEncoder, FillSnapshot,
-    MIGRATION_SNAPSHOT_FORMAT_VERSION, MetadataCapture, MetadataSnapshot, PersistStage,
-    SNAPSHOT_FORMAT_VERSION, Snapshot, SnapshotError, peek_sequence_number,
+    MIGRATION_SNAPSHOT_FORMAT_VERSION, MOVEMENT_SNAPSHOT_FORMAT_VERSION, MetadataCapture,
+    MetadataSnapshot, PersistStage, SNAPSHOT_FORMAT_VERSION, Snapshot, SnapshotError,
+    peek_sequence_number,
 };
 use crate::stm::stream::{Streams, StreamsInner, TruncatePartitionRequest};
 use crate::stm::user::{CreatePersonalAccessTokenRequest, Users};
@@ -1361,6 +1362,7 @@ impl<M> SnapshotCoordinator<M> {
             && matches!(
                 self.checkpoint_format_version.get(),
                 SNAPSHOT_FORMAT_VERSION
+                    | MOVEMENT_SNAPSHOT_FORMAT_VERSION
                     | ACTIVATED_SNAPSHOT_FORMAT_VERSION
                     | MIGRATION_SNAPSHOT_FORMAT_VERSION
             ))

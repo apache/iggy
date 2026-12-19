@@ -1168,7 +1168,9 @@ fn given_a_pending_grant_when_takeover_demands_the_lost_disk_should_stall() {
     let spec = deep_decision().disabling(Guard::ResumePendingGrant);
     let root = observer_lost(&spec);
     let report = explore_from(&spec, &root, Stop::Never);
-    assert_stall(&report, 8, Prerequisite::CoordinatorDown);
+    assert_stall(&report, 9, Prerequisite::CoordinatorDown);
+    let (_, trace) = report.dead_end_trace.as_ref().expect("stall trace");
+    assert!(trace.contains(&Action::ExpirePause));
     let crash = Action::CrashCoordinator;
     let down = Model { spec: &spec }
         .apply(&root, crash, &mut false)

@@ -10240,7 +10240,7 @@ dependencies = [
 
 [[package]]
 name = "server"
-version = "0.10.1-edge.13"
+version = "0.10.1-edge.14"
 dependencies = [
  "ahash",
  "arc-swap",
@@ -10549,6 +10549,7 @@ dependencies = [
 name = "simulator"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "blake3",
  "bytemuck",
  "bytes",
@@ -10574,6 +10575,7 @@ dependencies = [
  "shard",
  "strum 0.28.0",
  "tempfile",
+ "tokio",
  "tracing",
  "tracing-subscriber",
  "twox-hash",

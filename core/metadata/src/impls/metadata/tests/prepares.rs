@@ -846,11 +846,15 @@ fn given_a_membership_change_when_preparing_should_replicate_it_with_the_static_
             .err(),
         Some(IggyError::TransientNotAccepted)
     );
+    let expected = ManageClusterRequest {
+        action: WireClusterAction::CancelOperation { operation_id: 12 },
+        ..request
+    };
     assert_eq!(
         ManageClusterResolvedRequest::decode_from(prepare.body()).unwrap(),
         ManageClusterResolvedRequest {
             static_roster: 0b111,
-            request,
+            request: expected,
         }
     );
 }

@@ -65,11 +65,11 @@ A bound learner follows the metadata group without voting in it. Promote learner
 | Operation | Rust and Python method | HTTP route | What it does |
 | --- | --- | --- | --- |
 | Promotion | `promote_metadata_voters` | `POST /cluster/metadata/voters` | Appends bound learners to the current voter set. |
-| Removal | `remove_metadata_voter` | `POST /cluster/metadata/voters/remove` | Takes one voter out of the group. The node stays a member of the cluster. |
+| Removal | `remove_metadata_voter` | `POST /cluster/metadata/voters/remove` | Removes the vote and fences the old disk. Its admission can remain bound. |
 
 Both name `primary_node`, the voter that leads the new configuration first, and both carry a request identity and an expected revision like every membership change. One change of the metadata voters runs at a time, and a second one fails with `ClusterOperationActive`.
 
-A promoted node that is not a bound learner fails with `ClusterNotBoundLearner`, one that already votes with `ClusterNodeConflict`, and one whose disk is not recorded with `ClusterNodeStorageUnknown`. Removing a node that does not vote fails with `ClusterNotMetadataVoter`, and removing the last voter with `ClusterMetadataGroupTooSmall`. A `primary_node` outside the new voters fails with `ClusterMetadataPrimaryNotInTarget`.
+A promoted node that is not a bound learner fails with `ClusterNotBoundLearner`, one that already votes with `ClusterNodeConflict`, and one whose disk is not recorded with `ClusterNodeStorageUnknown`. Removing a node that does not vote fails with `ClusterNotMetadataVoter`, and removing the last voter with `ClusterMetadataGroupTooSmall`. The metadata primary refuses any voter change with `ClusterMetadataQuorumUnavailable` (15047) when it cannot freshly confirm enough target voters to replicate and elect, its designated primary included. The current voters keep committing. Bring the missing voters back and retry, or cancel the change. A `primary_node` outside the new voters fails with `ClusterMetadataPrimaryNotInTarget`.
 
 The first change also fails with `ClusterNodeStorageUnknown` until every static roster node has started this release and recorded its disk, because those disks fix the roster size the cluster formed with.
 
@@ -77,7 +77,11 @@ If a static voter loses its disk, stop replacement writers and preserve all copi
 
 `get_cluster_operation` reports each change with kind `metadata_membership`. A client on binary protocol 0.12.3 reads only admissions and gets `ReplyNeedsNewerProtocol` (99) for a metadata voter change.
 
-The operation's `metadata` field holds the phase (`staging`, `cut_committed` or `confirmed`), the voters before and after, the target primary and the promoted nodes that staged. The operation is `in_progress` until the metadata group confirms the target configuration and `completed` after. A node's `committed_role` shows the result.
+The operation's `metadata` field shows the source and target voters, the target primary and the promoted nodes that staged. During `staging`, the source still owns the group. The metadata primary checks that the next voter group can write and elect a primary. It refuses an unsafe request with `ClusterMetadataQuorumUnavailable` (15047) or holds an authorized change before the cut with blocker `unavailable_voter`. On binary protocol 0.12.7 and over HTTP, `metadata.quorum` names `required_voters` and `missing_voters` while the metadata primary observes a shortfall, and is omitted when the target quorum is ready or when a backup answers. Older binary clients still receive the `unavailable_voter` blocker without the extra quorum fields. Restore contact with the missing voters and read status again.
+
+To cancel an authorized change, call `cancel_cluster_operation` with the voter change's operation ID, a new request ID and the current revision. A committed cancellation leaves the old voter set in force and stops a placement waiting for that change. If the cut committed first, the cancellation fails with `ClusterCutCommitted` (15048) and the new group must confirm. Wait for the operation to become `completed` and check each `committed_role`. A timeout cannot settle a race between cancellation and the cut.
+
+An initial roster slot keeps its original disk binding until the cluster releases that slot. An admitted node also has an admission grant. A removed disk cannot regain its vote through promotion, even while its admission remains bound. A promotion of that disk returns `ClusterMetadataVoterRemoved` (15049) and changes nothing. Complete evacuation or replacement before admitting a fresh disk under a new grant.
 
 To scale out, admit the node and wait for it to bind its disk. Promote it explicitly or let [redistribution](/docs/sdk/cluster-placement) promote it before moving partitions. To scale in, evacuate the node. Evacuation moves its copies and removes its metadata vote last. Wait for the removal receipt before releasing the disk.
 
@@ -105,13 +109,13 @@ Rust implementations of `ClusterClient` must add `begin_migration`, `seal_migrat
 
 Rust signers must set `target_cluster` in `MigrationOpening` to the destination cluster UID. Read both UIDs with `get_cluster_identity`. They must be distinct and nonzero. A new cluster can reuse a name or endpoint.
 
-Client protocol 0.12.6 adds migration export and import operations. The Go, Node.js, C# and Java binary clients negotiate at most 0.12.5. If a binary read selects a migration operation, the server returns `ReplyNeedsNewerProtocol` (99) to those clients.
+Client protocol 0.12.6 adds migration export and import operations, and 0.12.7 adds supervised migration fields, `RangeConflict` blockers, `Unknown` peer status and metadata target quorum details. The Go, Node.js, C# and Java binary clients negotiate at most 0.12.5. If a binary read selects a migration operation, the server returns `ReplyNeedsNewerProtocol` (99) to those clients.
 
 Over HTTP, Java reports a migration kind as `UNKNOWN` and C# reports it as `Unknown`. Python and C++ expose `Unknown`, PHP returns the string `"unknown"` and Swift exposes `.unknown`. Update exhaustive switches and matches before upgrading those SDKs.
 
 Rust recognizes both migration kinds. It maps an unrecognized HTTP kind to `ClusterOperationKind::Unknown` and an unrecognized migration blocker reason to `ClusterMigrationBlockerReason::Unknown`. Binary decoding rejects unknown kinds and reasons.
 
-The Rust binary client returns `FeatureUnavailable` before sending migration requests below protocol 0.12.6 or release activation requests below 0.12.5. HTTP has no protocol negotiation. An older server can return HTTP 404 for an unsupported route. In attestation JSON, `storage_incarnation` identifies the responding disk.
+The Rust binary client returns `FeatureUnavailable` before sending supervised migration requests (`verifier`, `deadline_us`, `proof`) below protocol 0.12.7, other migration requests below protocol 0.12.6, or release activation requests below 0.12.5. HTTP has no protocol negotiation. An older server can return HTTP 404 for an unsupported route. In attestation JSON, `storage_incarnation` identifies the responding disk.
 
 ## Export a cluster
 
@@ -121,27 +125,29 @@ Finish scaling before capture. Keep the original voter slots, disk identities, c
 
 A topic with a different replica count fails with `InvalidReplicationFactor`. Before freezing the catalog, the source rejects encrypted streams, tiered storage, geo topics, shadow topics and long-term logs. It also rejects a topic with more than 1,000 partitions or 4,096 consumer groups, or a stream with more than 65,536 vacant IDs below its ID. These cases return `ClusterMigrationUnsupportedProfile` (15061). A generation at or below a finished attempt fails with `ClusterOperationFinished`.
 
-Call the Rust methods `begin_migration`, `seal_migration` and `decide_migration`, or send `POST /cluster/migrations`, `POST /cluster/migrations/seal` and `POST /cluster/migrations/decisions`. Each request carries a request ID and the expected revision and follows the retry rules below. Only the Rust SDK and HTTP have these methods. Binary clients need protocol 0.12.6 to read migration status.
+Call the Rust methods `begin_migration`, `seal_migration` and `decide_migration`, or send `POST /cluster/migrations`, `POST /cluster/migrations/seal` and `POST /cluster/migrations/decisions`. Each request carries a request ID and the expected revision and follows the retry rules below. Only the Rust SDK and HTTP have these methods. Binary clients need protocol 0.12.6 to read migration status and protocol 0.12.7 for supervised migration fields and `RangeConflict` blockers.
 
-A partition with retained idempotent producer history cannot migrate. The receiving server checks only its own copies before admitting a new export or seal and returns `ClusterMigrationProducerState` (15059) when it finds such history. An in-flight producer batch may still commit. If a partition retains producer state when it seals, its replicas withhold their receipts. Abort the export to resume service. Waiting for the partition to become idle does not discard its deduplication history.
+Use root for every migration action. Protocol 0.12.7 adds a preparation verification key, a pause deadline and a signed proof. Pass the Ed25519 public key in `BeginMigration.verifier`. Keep the private key with the supervisor. An export without a verifier can abort, but it cannot grant authority.
 
-From `begin_migration`, every catalog, user and token change returns `ClusterOperationActive`. This includes password and permission changes, updates to streams and topics, segment deletion and partition truncation. Idempotent sends return `ClusterMigrationProducerState` (15059) during capture. Other sends and offset commits continue.
+From `begin_migration`, every catalog, user and token change returns `ClusterOperationActive`. This includes password and permission changes, updates to streams and topics, segment deletion and partition truncation. Ordinary sends and offset commits continue.
 
-A partition stored on other nodes may still hold producer history. A `ProducerState` blocker during sealing identifies the copy. Abort the export and address the retained history before trying again.
+A supervised export preserves the original offsets, producer epochs, retry windows and expiry timestamps. It accepts up to 60 KiB of encoded producer state per partition. An export without this support can return `ClusterMigrationProducerState` (15059). A `ProducerState` blocker identifies a copy that cannot supply a seal receipt. Waiting for an idle producer does not discard its history.
+
+Before sealing, check the retained range on every source replica. If the range differs, repair the missing prefix or abort. A `RangeConflict` during sealing names the conflicting replica. Clients that cannot decode the blocker receive `ReplyNeedsNewerProtocol`.
 
 Pause clients before sealing. From `seal_migration`, the server refuses application writes, including polls and fetches that commit offsets. Reads without an offset commit remain possible. A shard checks up to 16 local partition slots per tick and reports a receipt only after a durable checkpoint. Allow for several passes over all slots, checkpoint I/O and replication before the export reaches `Sealed`.
 
 Offset commits can still change during capture. Copy each offset table once, after the source seals.
 
-Before issuing a grant request, you can abort the export. If a grant reply is lost, resolve the original request before taking any other action. An abort during capture lets ordinary sends and offset commits continue while each partition confirms the abort. Once sealing starts, writes resume only after all partitions unseal.
+Set `SealMigration.deadline_us` to the absolute deadline in Unix microseconds. The current primary can request an abort at expiry. A pending grant request alone cannot establish the decision. If a grant reply is lost, resolve the original request before taking any other action. An abort during capture lets ordinary sends and offset commits continue while each partition confirms the abort. Once sealing starts, writes resume only after all partitions unseal.
 
-After the final copy, grant the export with its sealed manifest, the evidence digest and the target root. A grant permanently transfers authority to the destination. The source returns `ClusterMigrated` (15057) for writes and new cluster changes, including membership and release activation. Direct clients to the destination after it opens.
+After the final copy, read the fenced destination and compare it with the source. Supply the sealed manifest, evidence digest, target root and `DecideMigration.proof`. Sign the preparation with `MigrationSignature::sign_preparation` and the original key. A grant permanently transfers authority to the destination. The source returns `ClusterMigrated` (15057) for writes and new cluster changes, including membership and release activation. Direct clients to the destination after it opens.
 
 After a grant or abort, `attest_migration(node_id, &request)` asks one source voter for proof of its decision. For HTTP, send `POST /cluster/migrations/attest` directly to each voter. Each voter authenticates its own reply with keyed BLAKE3 and the key from `cluster.migration.attestation_key_file`. A voter without a key returns `FeatureUnavailable`.
 
 ## Import a cluster
 
-Use an empty destination with three metadata voters and authenticated replica links. Keep application clients away from the destination until it opens. The closed and prepared phases block application traffic with `ClusterImportClosed` (15058). Some catalog and routing reads remain available under their usual permissions. Only root can install the catalog, messages and offsets and read back the imported partition data.
+Use an empty destination with three metadata voters and authenticated replica links. Keep application clients away from the destination until it opens. The closed and prepared phases block application traffic with `ClusterImportClosed` (15058). Some catalog and routing reads remain available under their usual permissions. Only root can install the catalog, messages and offsets and read back the imported partition data. A signed abort closes the destination generation permanently, including after a restart.
 
 Use a root connection over TCP, QUIC or WebSocket for the transfer. Neither `ImportCatalog` nor `ImportPartition` has an HTTP route or a dedicated SDK method. In Rust, use `IggyClient::send_binary_request` with `ManageCluster` (702) for the `ImportCatalog` action. Send `ImportPartition` (704) to the partition primary with `IggyClient::send_binary_request_to_replica`. If it returns `NotPrimary`, refresh the primary before retrying.
 
@@ -163,7 +169,7 @@ For a manual transfer, keep the signing key with the independent verifier throug
 
 See [Migration status and requests](/docs/binary-protocol/commands#migration-status-and-requests) for the attestation, decision digest, fence root and signed statement.
 
-There is no destination abort. Before a grant, if the transfer cannot be completed, abort the source export and confirm it is writable again. Keep the partial destination offline and provision an empty destination for a new attempt. After a grant, preserve the destination, signing key and certificate. Complete the same opening even if the source is unavailable. Never restart the source as a writer.
+Before a grant, if the transfer cannot be completed, abort the source export and confirm it is writable again. Then revoke the destination while it is closed or prepared. Sign `MigrationOpening::revocation` for the migration ID, generation, source and destination UIDs, destination operation and manifest digest with the signing key. Send it as the proof of `decide_migration` with `MigrationDecision::Abort` and the destination operation ID. A revoked destination refuses a saved opening for that generation. Keep the partial destination offline and provision an empty destination for a new attempt. After a grant, preserve the destination, signing key and certificate. Complete the same opening even if the source is unavailable. Never restart the source as a writer.
 
 ## Retry a membership change
 

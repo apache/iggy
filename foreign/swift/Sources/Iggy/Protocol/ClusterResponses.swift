@@ -58,7 +58,7 @@ extension Responses {
                 throw IggyError(.invalidFormat)
             }
             let placement = try extended && reader.flag() ? reader.placementStatus() : nil
-            let metadata = try extended && reader.flag() ? reader.metadataTransition() : nil
+            let metadata = try extended && reader.flag() ? reader.metadataTransition(version: version) : nil
             let activation = activating ? try reader.activationStatus() : nil
             if kind == .unknown { try reader.skipMigrationStatus() }
             let groups = try page(body[reader.offset...]) { try $0.groupProgress(extended: extended, activating: activating) }
@@ -179,10 +179,15 @@ private extension ByteReader {
         }
     }
 
-    mutating func metadataTransition() throws -> ClusterMetadataTransition {
-        try ClusterMetadataTransition(
+    mutating func metadataTransition(version: ProtocolVersion) throws -> ClusterMetadataTransition {
+        let transition = try ClusterMetadataTransition(
             phase: code(), targetEpoch: readUInt64(), sourceVoters: nodes(), targetVoters: nodes(), primaryNode: node(), stagedNodes: nodes(),
             cutOp: readUInt64(), confirmOp: readUInt64())
+        if version >= .supervisedMigration {
+            _ = try readUInt8()
+            _ = try readUInt32()
+        }
+        return transition
     }
 
     mutating func activationStatus() throws -> ClusterActivationStatus {

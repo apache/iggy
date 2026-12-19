@@ -1051,6 +1051,7 @@ fn import_shard(bus: &SpyBus) -> (Rc<TestShard>, Receiver<ShardFrame>) {
         created_at_us: 0,
         updated_op: 1,
         role: MigrationRole::Import(ImportRecord {
+            aborted: None,
             phase: ImportPhase::Closed,
             manifest: [1; 32],
             verification_key: [2; 32],

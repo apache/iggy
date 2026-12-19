@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+mod orphan;
 use crate::assessment::{
     Assessment, DeploymentObservation, GroupEvidence, GroupRevision, SlotHealth, SlotObservation,
     SlotRole, Supervision,
@@ -38,6 +39,7 @@ use crate::supervisor::{
     ExecutorError, ExecutorRefusal, ProcessIdentity, ProcessState, SelectedExecutable, SlotExecutor,
 };
 use iggy::prelude::ClusterOperationState;
+use orphan::Maintenance;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -181,6 +183,31 @@ pub enum RollingError {
     /// A recorded step lacks what its kind needs.
     #[error("the recorded step is incomplete: {0}")]
     IncompleteStep(&'static str),
+    /// Closing an orphan window requires exclusive local supervision.
+    #[error("closing an orphan window requires exclusive local supervision, not {actual}")]
+    SupervisionRequired {
+        /// Supervision mode configured for this controller.
+        actual: Supervision,
+    },
+    /// A rolling plan is already open in the journal.
+    #[error("rolling plan generation {} is already open", .0.0)]
+    PlanOpen(PlanGeneration),
+    /// The observed orphan maintenance window did not match the expected fingerprint.
+    #[error("orphan window fingerprint {actual} does not match expected {expected}")]
+    OrphanFingerprintMismatch {
+        /// Fingerprint supplied by the caller.
+        expected: String,
+        /// Fingerprint currently observed on the cluster.
+        actual: Digest,
+    },
+    /// A metadata voter is not reachable while closing an orphan maintenance window.
+    #[error("metadata voter {slot} is {health}")]
+    VoterUnavailable {
+        /// Slot of the unavailable voter.
+        slot: NodeSlot,
+        /// Observed health of that voter.
+        health: NodeHealth,
+    },
     /// The cluster could not be observed while planning.
     #[error(transparent)]
     Cluster(#[from] ControlError),
@@ -192,6 +219,9 @@ pub enum RollingError {
 /// What the controller saw before it planned.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Survey {
+    pub(crate) maintenance: Option<Maintenance>,
+    /// Partition groups observed twice under the same metadata primary.
+    pub partitions: Vec<GroupEvidence>,
     /// Absent if a running build predates release evidence.
     pub release_state: Option<ReleaseState>,
     /// The metadata log lifetime.
@@ -209,6 +239,17 @@ pub struct Survey {
 }
 
 impl Survey {
+    fn pending_operations(&self) -> Vec<String> {
+        self.members
+            .active_operation
+            .map(|operation| {
+                self.maintenance
+                    .map_or_else(|| operation.to_string(), |window| window.to_string())
+            })
+            .into_iter()
+            .collect()
+    }
+
     /// Check the running and proposed builds against their catalog entries.
     ///
     /// # Errors
@@ -699,7 +740,38 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
             return Gate::Wait(format!("{node} is not ready"));
         }
         if let Some(operation) = members.active_operation {
-            return Gate::Wait(format!("{operation} is active"));
+            let detail = match self.cluster.operation(operation).await {
+                Ok(window) => format!(
+                    "{operation} on {} at revision {} belongs to request {:?}, disk {:?}",
+                    window.slot,
+                    window.revision,
+                    window.request,
+                    members
+                        .members
+                        .iter()
+                        .find(|member| member.slot == window.slot)
+                        .map(|member| member.disk)
+                ),
+                Err(error) => format!("{operation} is active, cannot confirm its owner ({error})"),
+            };
+            return Gate::Wait(detail);
+        }
+        let groups = match self.cluster.partition_groups(&members).await {
+            Ok(groups) => groups,
+            Err(error) => return Gate::Wait(error.to_string()),
+        };
+        for group in groups {
+            if group.voters.contains(&slot)
+                && (group.voters.len() < 3
+                    || group.eligible != group.voters
+                    || !group.unobserved.is_empty()
+                    || group.busy.is_some())
+            {
+                return Gate::Wait(format!(
+                    "{} cannot lose {slot}, voters {:?}, eligible {:?}",
+                    group.namespace, group.voters, group.eligible
+                ));
+            }
         }
         match self.cluster.release_state(&members).await {
             Ok(state) if state == plan.plan.release_state && state.pending_activation.is_none() => {
@@ -1009,11 +1081,15 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
         let slot = intent.target.slot;
         let process = current_process(&plan, slot)?;
         let operation = Self::stop_window(intent, &process)?;
+        let _authority = match self.executor.lock_dispatch(slot) {
+            Ok(held) => held,
+            Err(error) => return self.supervisor_halt(slot, &error),
+        };
         let deadline = Instant::now() + self.policy.request_budget;
         let mut launch_checked = !uncertain;
         loop {
             match self.probe_until(&process, deadline).await {
-                Ok(ProcessState::Exited) => return self.stopped(intent, false, true),
+                Ok(ProcessState::Exited) => return self.stopped(intent, None),
                 Ok(ProcessState::Running) => {}
                 Err(error) => return self.supervisor_halt(slot, &error),
             }
@@ -1123,7 +1199,7 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
         let observe = async {
             loop {
                 match self.executor.probe(process).await {
-                    Ok(ProcessState::Exited) => return self.stopped(intent, false, true),
+                    Ok(ProcessState::Exited) => return self.stopped(intent, None),
                     Ok(ProcessState::Running) | Err(ExecutorError::Uncertain(_)) => {
                         self.pause().await;
                     }
@@ -1207,13 +1283,14 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
         )
     }
 
-    fn stopped(
-        &mut self,
-        intent: &StepIntent,
-        forced: bool,
-        reconciled: bool,
-    ) -> Result<(), RollingError> {
-        self.finish(intent, StepOutcome::Stopped { forced, reconciled })
+    fn stopped(&mut self, intent: &StepIntent, forced: Option<bool>) -> Result<(), RollingError> {
+        self.finish(
+            intent,
+            StepOutcome::Stopped {
+                forced,
+                reconciled: forced.is_none(),
+            },
+        )
     }
 
     fn supervisor_halt(
@@ -1286,9 +1363,32 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
             "Stopping process {} of {slot} gracefully.",
             process.pid.0
         );
-        match self.executor.stop(process).await {
+        let outcome = match self.executor.begin_stop(process).await {
+            Ok(None) => {
+                let operation = Self::stop_window(intent, process)?;
+                let plan = self.open_plan()?;
+                if self.take_cancel_marker()?
+                    || self.supervision != Supervision::ExclusiveLocal
+                    || self.cluster.process_id(slot).await != Ok(process.pid.0)
+                    || self
+                        .executor
+                        .verify_disk(slot, intent.target.disk)
+                        .await
+                        .is_err()
+                    || !matches!(self.stop_gate(&plan, slot, operation).await, Gate::Open(_))
+                {
+                    self.halt(Some(slot),RecoveryCause::StopOutcomeUnknown,RecoveryChoice::ReconcileStopThenResume,
+                        format!("{slot} exceeded the grace period after dispatch. Confirm the original process exit and maintenance authority before recovery."))?;
+                    return Ok(true);
+                }
+                self.executor.escalate(process).await
+            }
+            Ok(Some(report)) => Ok(report),
+            Err(error) => Err(error),
+        };
+        match outcome {
             Ok(report) => {
-                self.stopped(intent, report.forced, false)?;
+                self.stopped(intent, Some(report.forced))?;
                 Ok(true)
             }
             Err(ExecutorError::Uncertain(detail)) => {
@@ -2152,6 +2252,21 @@ pub async fn survey<C: ClusterControl, E: SlotExecutor>(
     cluster: &C,
     executor: &mut E,
 ) -> Result<Survey, RollingError> {
+    for attempt in 0..3 {
+        match survey_once(cluster, executor).await {
+            Err(RollingError::Cluster(ControlError::RevisionChanged)) if attempt < 2 => {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            result => return result,
+        }
+    }
+    Err(ControlError::RevisionChanged.into())
+}
+
+async fn survey_once<C: ClusterControl, E: SlotExecutor>(
+    cluster: &C,
+    executor: &mut E,
+) -> Result<Survey, RollingError> {
     let members = cluster.members().await?;
     let lifetime = cluster.lifetime().await?;
     let mut processes = BTreeMap::new();
@@ -2212,7 +2327,18 @@ pub async fn survey<C: ClusterControl, E: SlotExecutor>(
             let _: Option<ControlError> = missing_evidence.insert(slot, error);
         }
     }
+    let partitions = cluster.partition_groups(&members).await?;
+    let maintenance = if let Some(operation) = members.active_operation {
+        let view = cluster.operation(operation).await?;
+        processes
+            .get(&view.slot)
+            .and_then(|process| Maintenance::observe(&members, &view, process.boot, lifetime))
+    } else {
+        None
+    };
     Ok(Survey {
+        maintenance,
+        partitions,
         release_state: match cluster.release_state(&members).await {
             Ok(state) => Some(state),
             Err(ControlError::Evidence(ControlFailure::ReleaseState(_))) => None,
@@ -2227,8 +2353,7 @@ pub async fn survey<C: ClusterControl, E: SlotExecutor>(
     })
 }
 
-/// The assessment input of a surveyed deployment. Partition groups are not
-/// listed: the server's own per-copy verdict authorizes each stop.
+/// The metadata and partition evidence observed before planning a roll.
 #[must_use]
 pub fn deployment_observation(survey: &Survey) -> DeploymentObservation {
     let racks: BTreeSet<&String> = survey
@@ -2301,21 +2426,25 @@ pub fn deployment_observation(survey: &Survey) -> DeploymentObservation {
         replica_auth: survey.release_state.is_some_and(|state| state.replica_auth),
         lifetime: survey.lifetime,
         slots,
-        committed_groups: BTreeMap::from([(METADATA_NAMESPACE, revision)]),
-        groups: vec![GroupEvidence {
+        committed_groups: std::iter::once((METADATA_NAMESPACE, revision))
+            .chain(
+                survey
+                    .partitions
+                    .iter()
+                    .map(|group| (group.namespace, group.revision)),
+            )
+            .collect(),
+        groups: std::iter::once(GroupEvidence {
             namespace: METADATA_NAMESPACE,
             revision,
             voters,
             eligible,
             unobserved: survey.missing_evidence.keys().copied().collect(),
             busy: None,
-        }],
-        pending_operations: survey
-            .members
-            .active_operation
-            .map(|operation| operation.to_string())
-            .into_iter()
-            .collect(),
+        })
+        .chain(survey.partitions.iter().cloned())
+        .collect(),
+        pending_operations: survey.pending_operations(),
         volumes: Vec::new(),
         recovery_point: None,
     }

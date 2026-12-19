@@ -115,10 +115,12 @@ where
     };
     match import.step {
         WireImportPartitionStep::Fence {
+            producers,
             start_offset,
             next_offset,
         } => {
             let step = MigrationImportStep::Fence {
+                producers,
                 operation_id: import.operation_id,
                 start_offset,
                 next_offset,
@@ -129,34 +131,26 @@ where
                 | MigrationImportReply::Resent { .. }
                 | MigrationImportReply::Installed { .. }
                 | MigrationImportReply::End { .. }
+                | MigrationImportReply::Producers(_)
                 | MigrationImportReply::Offsets(_) => Err(IggyError::ShardCommunicationError),
             }
         }
-        WireImportPartitionStep::ReadEnd => {
-            match shard
-                .migration_import(namespace, MigrationImportStep::ReadEnd)
-                .await
-            {
-                MigrationImportReply::End {
-                    start_offset,
-                    next_offset,
-                } => {
-                    let start_offset = start_offset.max(floor);
-                    if start_offset > next_offset {
-                        return Err(IggyError::ClusterRequestMismatch);
-                    }
-                    Ok(ImportPartitionResponse::End {
-                        start_offset,
-                        next_offset,
-                        deleted_up_to_offset,
-                    })
-                }
-                MigrationImportReply::Rejected(error) => Err(error),
-                MigrationImportReply::Appended { .. }
-                | MigrationImportReply::Resent { .. }
-                | MigrationImportReply::Installed { .. }
-                | MigrationImportReply::Offsets(_) => Err(IggyError::ShardCommunicationError),
-            }
+        WireImportPartitionStep::ReadProducers => producer_reply(
+            shard
+                .migration_import(namespace, MigrationImportStep::ReadProducers)
+                .await,
+        ),
+        WireImportPartitionStep::ReadEnd | WireImportPartitionStep::ReadLocalRange => {
+            let step = if matches!(import.step, WireImportPartitionStep::ReadLocalRange) {
+                MigrationImportStep::ReadLocalRange(floor)
+            } else {
+                MigrationImportStep::ReadEnd
+            };
+            range_reply(
+                shard.migration_import(namespace, step).await,
+                floor,
+                deleted_up_to_offset,
+            )
         }
         WireImportPartitionStep::ReadGroupCounter => Err(IggyError::ClusterRequestMismatch),
         WireImportPartitionStep::Messages(messages) => {
@@ -177,6 +171,7 @@ where
                 MigrationImportReply::End { .. }
                 | MigrationImportReply::Appended { .. }
                 | MigrationImportReply::Resent { .. }
+                | MigrationImportReply::Producers(_)
                 | MigrationImportReply::Offsets(_) => Err(IggyError::ShardCommunicationError),
             }
         }
@@ -189,12 +184,54 @@ where
                     Ok(ImportPartitionResponse::Offsets(offsets.into()))
                 }
                 MigrationImportReply::Rejected(error) => Err(error),
-                MigrationImportReply::End { .. }
+                MigrationImportReply::Producers(_)
+                | MigrationImportReply::End { .. }
                 | MigrationImportReply::Appended { .. }
                 | MigrationImportReply::Resent { .. }
                 | MigrationImportReply::Installed { .. } => Err(IggyError::ShardCommunicationError),
             }
         }
+    }
+}
+
+fn producer_reply(reply: MigrationImportReply) -> Result<ImportPartitionResponse, IggyError> {
+    match reply {
+        MigrationImportReply::Producers(table) => Ok(ImportPartitionResponse::Producers(table)),
+        MigrationImportReply::Rejected(error) => Err(error),
+        MigrationImportReply::Appended { .. }
+        | MigrationImportReply::Resent { .. }
+        | MigrationImportReply::Installed { .. }
+        | MigrationImportReply::Offsets(_)
+        | MigrationImportReply::End { .. } => Err(IggyError::ShardCommunicationError),
+    }
+}
+
+fn range_reply(
+    reply: MigrationImportReply,
+    floor: u64,
+    deleted_up_to_offset: u64,
+) -> Result<ImportPartitionResponse, IggyError> {
+    match reply {
+        MigrationImportReply::End {
+            start_offset,
+            next_offset,
+        } => {
+            let start_offset = start_offset.max(floor);
+            if start_offset > next_offset {
+                return Err(IggyError::ClusterRequestMismatch);
+            }
+            Ok(ImportPartitionResponse::End {
+                start_offset,
+                next_offset,
+                deleted_up_to_offset,
+            })
+        }
+        MigrationImportReply::Rejected(error) => Err(error),
+        MigrationImportReply::Appended { .. }
+        | MigrationImportReply::Resent { .. }
+        | MigrationImportReply::Installed { .. }
+        | MigrationImportReply::Producers(_)
+        | MigrationImportReply::Offsets(_) => Err(IggyError::ShardCommunicationError),
     }
 }
 
@@ -276,6 +313,7 @@ fn import_admission(
     let WireImportPartitionStep::Fence {
         start_offset,
         next_offset,
+        ..
     } = import.step
     else {
         return Ok(forward);
@@ -355,6 +393,7 @@ where
         MigrationImportReply::Rejected(error) => return Err(error),
         MigrationImportReply::End { .. }
         | MigrationImportReply::Installed { .. }
+        | MigrationImportReply::Producers(_)
         | MigrationImportReply::Offsets(_) => {
             return Err(IggyError::ShardCommunicationError);
         }
@@ -388,6 +427,7 @@ where
         MigrationImportReply::Rejected(error) => Err(error),
         MigrationImportReply::End { .. }
         | MigrationImportReply::Installed { .. }
+        | MigrationImportReply::Producers(_)
         | MigrationImportReply::Offsets(_) => Err(IggyError::ShardCommunicationError),
     }
 }

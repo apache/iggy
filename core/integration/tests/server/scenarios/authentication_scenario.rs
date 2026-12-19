@@ -778,6 +778,40 @@ async fn given_a_standalone_server_when_migrating_should_enforce_permissions_on_
         .expect("server");
     harness.start().await.expect("boot");
     let tcp = harness.tcp_root_client().await.expect("TCP root");
+    let http = harness.http_root_client().await.expect("HTTP root");
+    let digest = MigrationDigest::from([1; MIGRATION_DIGEST_LEN]);
+    for client in [&tcp, &http] {
+        assert_migration_mutations_refused(client, 1, digest, &IggyError::FeatureUnavailable).await;
+        let attestation = client
+            .attest_migration(
+                ClusterNodeId::try_from(0).expect("node"),
+                &AttestMigration {
+                    operation_id: 1,
+                    challenge: digest,
+                },
+            )
+            .await;
+        assert_eq!(
+            &attestation.expect_err("root attestation refused on standalone"),
+            &IggyError::FeatureUnavailable
+        );
+    }
+    let catalog = ManageClusterRequest {
+        request_id: 1,
+        expected_revision: 0,
+        action: WireClusterAction::ImportCatalog(WireImportCatalog {
+            operation_id: 1,
+            generation: 1,
+            step: WireImportStep::Users(WireImportUsers { users: Vec::new() }),
+        }),
+    };
+    let root_catalog = tcp
+        .send_binary_request(MANAGE_CLUSTER_CODE, catalog.to_bytes())
+        .await;
+    assert_eq!(
+        &root_catalog.expect_err("root catalog import refused on standalone"),
+        &IggyError::FeatureUnavailable
+    );
     for (username, manage_servers, expected) in [
         (METADATA_READER_USERNAME, false, IggyError::Unauthorized),
         (
@@ -823,7 +857,7 @@ async fn assert_migration_refusal(
     let operation_id = 1;
     let digest = MigrationDigest::from([1; MIGRATION_DIGEST_LEN]);
     for client in [tcp, http] {
-        assert_migration_mutations_refused(client, operation_id, digest, expected).await;
+        assert_migration_mutations_refused(client, operation_id, digest, root_only).await;
         let attestation = client
             .attest_migration(
                 ClusterNodeId::try_from(0).expect("node"),
@@ -878,6 +912,7 @@ async fn assert_migration_mutations_refused(
     let replies = [
         client
             .begin_migration(&BeginMigration {
+                verifier: None,
                 request_id: request_id(),
                 expected_revision,
                 migration_id,
@@ -887,6 +922,7 @@ async fn assert_migration_mutations_refused(
             .await,
         client
             .seal_migration(&SealMigration {
+                deadline_us: None,
                 request_id: request_id(),
                 expected_revision,
                 operation_id,
@@ -894,6 +930,7 @@ async fn assert_migration_mutations_refused(
             .await,
         client
             .decide_migration(&DecideMigration {
+                proof: None,
                 request_id: request_id(),
                 expected_revision,
                 operation_id,

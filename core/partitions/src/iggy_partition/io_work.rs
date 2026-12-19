@@ -27,8 +27,10 @@ use crate::placed_read::prepare_allocation;
 use crate::poll_plan::PartitionDirResolution;
 use crate::state_transfer::{PartitionTransferUnavailable, TransferPlanSlot};
 use crate::types::{COMMIT_WALK_OPS_MAX, FatalCommit};
+use consensus::Consensus;
 use iggy_binary_protocol::{Operation, PrepareHeader};
 use iggy_common::{ConsumerKind, IggyError};
+use journal::Journal;
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
 use server_common::Message;
@@ -37,9 +39,6 @@ use server_common::sharding::IggyNamespace;
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
-
-use consensus::Consensus;
-use journal::Journal;
 use tracing::warn;
 
 /// How long a primary transfer waits for the prepares in the pipeline to
@@ -1624,6 +1623,13 @@ where
                 operation: Some(Operation::SendMessages),
             });
         }
+    }
+
+    /// Whether this partition is backed by an on-disk directory rather than
+    /// purely in-memory storage.
+    #[must_use]
+    pub const fn has_partition_dir(&self) -> bool {
+        self.partition_dir.is_some()
     }
 
     pub(crate) fn partition_dir(&self) -> Option<String> {

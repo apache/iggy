@@ -22,7 +22,7 @@ use crate::journal::{
 use crate::migration::PARALLEL_PARTITIONS;
 use crate::migration::export::{
     CatalogSide, ClusterLink, PartitionExport, Readback, TransferError, UserMapping,
-    export_manifest, export_offsets, logical_root, read_catalog, readback,
+    export_manifest, export_offsets, logical_root, read_catalog, readback, readback_partitions,
 };
 use crate::migration::records::{
     ChunkChain, ChunkMessage, ChunkVerdict, FinalManifest, FinalPartition, FinalTotals,
@@ -30,6 +30,7 @@ use crate::migration::records::{
     PartitionId, PartitionKey, RecordError, StreamId, TopicId, UserEntry,
 };
 use crate::migration::roots::RootBuilder;
+use bytes::Bytes;
 use futures_util::stream::{self, FuturesUnordered, StreamExt, TryStreamExt};
 use iggy_binary_protocol::codes::MANAGE_CLUSTER_CODE;
 use iggy_binary_protocol::requests::cluster::import_catalog::MAX_IMPORTED_USERS;
@@ -70,6 +71,26 @@ pub struct Importer<'l, 'c> {
 }
 
 type ChunkPositions = BTreeMap<(PartitionKey, u64), u64>;
+
+/// Bytes one partition adds to the write pause, measured before sealing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PartitionWork {
+    /// The partition.
+    pub key: PartitionKey,
+    /// Suffix bytes still to copy once the source seals.
+    pub suffix_bytes: u64,
+    /// Payload bytes the fenced readback verifies.
+    pub readback_bytes: u64,
+}
+
+impl PartitionWork {
+    /// Readback plus the suffix read from the source and written to the destination.
+    #[must_use]
+    pub const fn pause_bytes(&self) -> u64 {
+        self.readback_bytes
+            .saturating_add(self.suffix_bytes.saturating_mul(2))
+    }
+}
 
 const PROGRESS_VERSION: u8 = 1;
 const CHECKPOINT_CHUNKS: u64 = 16;
@@ -417,6 +438,41 @@ impl<'l, 'c> Importer<'l, 'c> {
         }
     }
 
+    pub(crate) async fn pause_work(
+        &self,
+        source: &ClusterLink<'_>,
+    ) -> Result<Vec<PartitionWork>, TransferError> {
+        let mut suffixes = BTreeMap::new();
+        for chain in self.chains.values() {
+            let descriptor = source.read_descriptor(chain.key()).await?;
+            let mut export =
+                PartitionExport::resume(source, self.manifest, chain, descriptor.retained)?;
+            let mut suffix = 0u64;
+            while let Some(chunk) = export.next_chunk().await? {
+                suffix = suffix
+                    .checked_add(chunk.payload_bytes())
+                    .ok_or(TransferError::ManifestMismatch)?;
+            }
+            let _previous = suffixes.insert(chain.key(), suffix);
+        }
+        let (_, readback) =
+            readback_partitions(self.link, &self.manifest.catalog, None, Readback::Unfenced)
+                .await?;
+        readback
+            .into_iter()
+            .map(|(key, readback_bytes)| {
+                Ok(PartitionWork {
+                    key,
+                    suffix_bytes: suffixes
+                        .get(&key)
+                        .copied()
+                        .ok_or(TransferError::ForeignRecord { key })?,
+                    readback_bytes,
+                })
+            })
+            .collect()
+    }
+
     async fn copy_partitions(
         &mut self,
         source: &ClusterLink<'_>,
@@ -681,7 +737,7 @@ impl<'l, 'c> Importer<'l, 'c> {
     /// # Errors
     /// Refuses a conflicting fence or missing receipt.
     pub async fn fence(&self, record: &FinalManifest) -> Result<(), TransferError> {
-        self.link.fence_record(self.manifest, record).await
+        self.link.fence_record(self.manifest, record, None).await
     }
 
     async fn store_offsets(
@@ -765,6 +821,7 @@ impl<'l, 'c> Importer<'l, 'c> {
                 ImportPartitionResponse::Installed { .. }
                 | ImportPartitionResponse::Offsets(_)
                 | ImportPartitionResponse::End { .. }
+                | ImportPartitionResponse::Producers(_)
                 | ImportPartitionResponse::GroupCounter { .. } => {
                     return Err(TransferError::UnexpectedReply { key });
                 }
@@ -795,8 +852,35 @@ impl ClusterLink<'_> {
         manifest: &Manifest,
         record: &FinalManifest,
     ) -> Result<Digest, TransferError> {
-        self.fence_record(manifest, record).await?;
+        self.fence_record(manifest, record, None).await?;
         self.verify_record(manifest, record, Readback::Fenced).await
+    }
+
+    pub(crate) async fn verify_with_producers(
+        &self,
+        manifest: &Manifest,
+        record: &FinalManifest,
+        source: &ClusterLink<'_>,
+    ) -> Result<(Digest, Digest), TransferError> {
+        self.fence_record(manifest, record, Some(source)).await?;
+        let root = self
+            .verify_record(manifest, record, Readback::Fenced)
+            .await?;
+        let mut hash = blake3::Hasher::new_derive_key("apache.iggy sealed producer tables v1");
+        let _header = hash.update(&record.digest.0);
+        for entry in &record.partitions {
+            let expected = source.producers(entry.key).await?;
+            let actual = self.producers(entry.key).await?;
+            if actual != expected {
+                return Err(TransferError::ManifestMismatch);
+            }
+            let _table = hash
+                .update(&entry.key.stream.0.to_le_bytes())
+                .update(&entry.key.topic.0.to_le_bytes())
+                .update(&entry.key.partition.0.to_le_bytes())
+                .update(blake3::hash(&actual).as_bytes());
+        }
+        Ok((root, Digest(*hash.finalize().as_bytes())))
     }
 
     async fn verify_record(
@@ -818,16 +902,22 @@ impl ClusterLink<'_> {
         &self,
         manifest: &Manifest,
         record: &FinalManifest,
+        source: Option<&ClusterLink<'_>>,
     ) -> Result<(), TransferError> {
         record.validate(manifest)?;
         let mut started = stream::iter(record.partitions.iter().zip(&manifest.partitions))
-            .map(|(entry, source)| async move {
+            .map(|(entry, original)| async move {
                 let expected = PartitionDescriptor {
                     key: entry.key,
                     retained: entry.retained,
-                    deleted_up_to_offset: source.deleted_up_to_offset,
+                    deleted_up_to_offset: original.deleted_up_to_offset,
                 };
-                let complete = self.start_fence(expected, false).await?;
+                let producers = if let Some(source) = source {
+                    source.producers(entry.key).await?
+                } else {
+                    Bytes::new()
+                };
+                let complete = self.start_fence(expected, false, producers).await?;
                 Ok::<_, TransferError>((expected, complete))
             })
             .buffer_unordered(PARALLEL_PARTITIONS);
@@ -840,7 +930,12 @@ impl ClusterLink<'_> {
         stream::iter(pending)
             .map(Ok::<_, TransferError>)
             .try_for_each_concurrent(PARALLEL_PARTITIONS, |expected| async move {
-                self.start_fence(expected, true).await.map(drop)
+                let producers = if let Some(source) = source {
+                    source.producers(expected.key).await?
+                } else {
+                    Bytes::new()
+                };
+                self.start_fence(expected, true, producers).await.map(drop)
             })
             .await
     }

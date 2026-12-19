@@ -212,8 +212,13 @@ async fn given_two_clients_and_a_new_sign_in_when_taking_producer_ids_should_nev
         .next_producer_id()
         .await
         .expect("an id of the second");
-    assert_ne!(first_id >> 20, second_id >> 20, "each session owns a range");
-    assert_eq!(first.next_producer_id().await, Ok(first_id + 1));
+    let first_next = first
+        .next_producer_id()
+        .await
+        .expect("a second id of the first");
+    assert_ne!(first_id, second_id, "two clients draw distinct ids");
+    assert_ne!(first_id, first_next, "one client draws distinct ids");
+    assert_ne!(second_id, first_next);
 
     first.logout_user().await.expect("sign out");
     first
@@ -225,9 +230,13 @@ async fn given_two_clients_and_a_new_sign_in_when_taking_producer_ids_should_nev
         .await
         .expect("an id of the new session");
     assert!(
-        renewed >> 20 > (first_id >> 20).max(second_id >> 20),
-        "a new session starts a range above every earlier one"
+        ![first_id, first_next, second_id].contains(&renewed),
+        "a new session never repeats an earlier id"
     );
+    for id in [first_id, first_next, second_id, renewed] {
+        assert_ne!(id, 0);
+        assert!(BatchProducer::new(id, 0, 0).is_some());
+    }
 
     let producer = BatchProducer::new(renewed, 0, 0).expect("an id within the field limits");
     assert_eq!(send(&first, producer, &["a"]).await, Some(0));

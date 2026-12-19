@@ -17,10 +17,9 @@
 
 #[cfg(any(test, feature = "simulator"))]
 use super::TaggedSender;
-use super::{IggyShard, LifecycleFrame, MetadataSubmit, ReconcileOp, ShardFrame};
-
 #[cfg(any(test, feature = "simulator"))]
 use super::validate_sender_ordering;
+use super::{IggyShard, LifecycleFrame, MetadataSubmit, ReconcileOp, ShardFrame};
 #[cfg(any(test, feature = "simulator"))]
 use crate::shards_table::PartitionShards;
 use crate::shards_table::ShardsTable;
@@ -470,6 +469,7 @@ where
                     self.retract_removed_partition(namespace);
                     let removed = partitions.remove(&namespace);
                     partitions.untombstone(&namespace);
+                    self.note_partition_departed(namespace);
                     // A topic created then deleted before its `InsertOwned`
                     // pass never drains parked frames the normal way; reclaim
                     // them here so they cannot leak across many create-delete
@@ -510,6 +510,7 @@ where
                 }
                 ReconcileOp::RemoveRouted { namespace } => {
                     let _: Option<PartitionLocation> = self.shards_table.remove(&namespace);
+                    self.note_partition_departed(namespace);
                     self.discard_parked_partition_frames(namespace);
                 }
             }

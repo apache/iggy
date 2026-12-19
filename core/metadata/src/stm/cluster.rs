@@ -42,9 +42,7 @@ use consensus::{
     metadata_target_digest, target_view_after,
 };
 use iggy_binary_protocol::consensus::RESULT_COUNT_LEN;
-use iggy_binary_protocol::primitives::cluster::{
-    CLUSTER_NODE_SLOTS, PartitionStoreBlocker, WireClusterTransitionKind,
-};
+use iggy_binary_protocol::primitives::cluster::{CLUSTER_NODE_SLOTS, PartitionStoreBlocker};
 use iggy_binary_protocol::requests::cluster::{
     BindClusterNodeRequest, ManageClusterRequest, ManageClusterResolvedRequest,
     ReportClusterTransitionRequest, WireAdmitNode, WireClusterAction, WireMovePartition,
@@ -62,6 +60,10 @@ use server_common::sharding::IggyNamespace;
 use std::collections::{BTreeMap, BTreeSet};
 use std::mem;
 use std::ops::Bound::{Excluded, Unbounded};
+
+mod membership;
+mod moves;
+pub use membership::{MetadataTargetQuorumError, metadata_target_quorum_check};
 
 /// Most admission operations kept, most partition moves and most placement
 /// operations. A full history drops its oldest finished record with its
@@ -227,6 +229,22 @@ pub struct MoveRecord {
     /// why the check could not complete, `None` once it did.
     #[serde(default)]
     pub store_checks: BTreeMap<u8, Option<PartitionStoreBlocker>>,
+    /// Bit `n` for each leaving node whose wait was waived because it is
+    /// sustained unreachable. Never counted as a durable target witness in
+    /// `acked_nodes` or as a proven disk drop in `released_nodes`.
+    #[serde(default)]
+    pub waived_nodes: u32,
+    /// The deciding source op and checksum when the source explicitly cancelled this move.
+    #[serde(default)]
+    pub abandonment: Option<(u64, u128)>,
+    /// Retained source-only donors inherited from a superseded move whose target
+    /// had a waived node, mapped from node slot to its source disk incarnation.
+    #[serde(default)]
+    pub retained_donors: BTreeMap<u8, StorageIncarnation>,
+    /// Replacement move id that superseded this confirmed move after a target
+    /// node was waived.
+    #[serde(default)]
+    pub superseded_by: Option<u64>,
 }
 
 /// Where a partition move stands.
@@ -235,6 +253,9 @@ pub enum MovePhase {
     /// The source configuration serves the partition while the target nodes
     /// copy it.
     Staging,
+    /// The source partition log must resolve the pending cancellation and
+    /// any competing cut.
+    Cancelling,
     /// The source configuration committed its last op at `cut_op`.
     CutCommitted {
         /// The last committed op of the source configuration.
@@ -375,12 +396,12 @@ impl ClusterState {
             .map(|_| self.static_bindings.len())
     }
 
-    /// The transition of the metadata group that has not confirmed, at most one.
+    /// The transition of the metadata group that is still open, at most one.
     #[must_use]
     pub fn metadata_transition(&self) -> Option<&MetadataTransitionRecord> {
         self.metadata_transitions
             .values()
-            .find(|record| !record.is_confirmed())
+            .find(|record| record.is_open())
     }
 
     /// The newest cut or confirmed change of the metadata voters that names
@@ -389,8 +410,10 @@ impl ClusterState {
     #[must_use]
     pub fn removed_metadata_voter(&self, node: u8) -> Option<&MetadataTransitionRecord> {
         let record = self.metadata_transitions.values().rev().find(|record| {
-            record.phase != BootstrapPhase::Authorized
-                && (record.target.members.contains(&node) || record.source.members.contains(&node))
+            matches!(
+                record.phase,
+                BootstrapPhase::Cut { .. } | BootstrapPhase::Confirmed { .. }
+            ) && (record.target.members.contains(&node) || record.source.members.contains(&node))
         })?;
         (!record.target.members.contains(&node)
             && !self
@@ -400,6 +423,41 @@ impl ClusterState {
                     admission.slot.get() == node && admission.state == AdmissionState::Bound
                 }))
         .then_some(record)
+    }
+
+    /// The newest cut or confirmed change of the metadata voters that names
+    /// disk `disk` at slot `node`, when it removed that disk. A later disk in
+    /// the slot or later transitions do not hide the removal of an older disk.
+    #[must_use]
+    pub fn metadata_removal_of(
+        &self,
+        node: u8,
+        disk: StorageIncarnation,
+    ) -> Option<&MetadataTransitionRecord> {
+        let names = |configuration: &StoredConfiguration| {
+            configuration
+                .members
+                .iter()
+                .position(|member| *member == node)
+                .and_then(|index| {
+                    if configuration.epoch == 0 {
+                        self.static_binding(node)
+                    } else {
+                        configuration.incarnations.get(index).copied()
+                    }
+                })
+                == Some(disk)
+        };
+        if !disk.is_bound() {
+            return None;
+        }
+        let record = self.metadata_transitions.values().rev().find(|record| {
+            matches!(
+                record.phase,
+                BootstrapPhase::Cut { .. } | BootstrapPhase::Confirmed { .. }
+            ) && (names(&record.source) || names(&record.target))
+        })?;
+        (!names(&record.target)).then_some(record)
     }
 
     /// Whether `node` votes in the metadata group. While the static roster
@@ -414,6 +472,40 @@ impl ClusterState {
             },
             |configuration| configuration.members.contains(&node),
         )
+    }
+
+    /// Whether `node` is currently eligible as a partition-move target voter
+    /// on disk `expected`: it must vote in the metadata group, carry no active
+    /// removal fence or departing metadata transition, and match `expected`.
+    ///
+    /// # Errors
+    /// Returns a static diagnostic describing the exact eligibility blocker.
+    pub fn target_voter_eligible(
+        &self,
+        node: u8,
+        expected: StorageIncarnation,
+    ) -> Result<(), &'static str> {
+        if !self.is_metadata_voter(node) {
+            return Err("a target member is not a metadata voter yet");
+        }
+        if self.removed_metadata_voter(node).is_some() {
+            return Err("a target member was removed from the metadata group");
+        }
+        if self
+            .metadata_transition()
+            .is_some_and(|transition| !transition.target.members.contains(&node))
+        {
+            return Err("a target member is departing in an active metadata transition");
+        }
+        let current = self
+            .bound_nodes()
+            .find(|admission| admission.slot.get() == node)
+            .map(|admission| admission.bound_incarnation)
+            .or_else(|| self.static_binding(node));
+        if current != Some(expected) {
+            return Err("a target member's bound disk identity changed");
+        }
+        Ok(())
     }
 
     /// The metadata group committed its cut and its target has not confirmed,
@@ -455,10 +547,7 @@ impl ClusterState {
         if self.migration.granted() {
             return ApplyReply::err(ManageClusterResult::Migrated);
         }
-        if self.metadata_sealed()
-            || self.activation.active().is_some()
-            || self.migration.active().is_some()
-        {
+        if self.blocks_ordinary_manage(&request.action) {
             return ApplyReply::err(ManageClusterResult::OperationActive);
         }
         let (metadata_op, now_us) = (context.metadata_op, timestamp.as_micros());
@@ -468,6 +557,7 @@ impl ClusterState {
             | WireClusterAction::BeginMigration { .. }
             | WireClusterAction::SealMigration { .. }
             | WireClusterAction::DecideMigration { .. }
+            | WireClusterAction::DecideSignedMigration { .. }
             | WireClusterAction::BeginImport { .. }
             | WireClusterAction::PrepareImport { .. }
             | WireClusterAction::OpenImport { .. }
@@ -475,13 +565,11 @@ impl ClusterState {
             WireClusterAction::AdmitNode(admission) => {
                 self.admit(request.request_id, admission, roster, metadata_op, now_us)
             }
-            WireClusterAction::CancelAdmission { operation_id }
-                if self.placements.contains_key(operation_id) =>
-            {
-                self.cancel_placement(*operation_id, metadata_op)
-            }
             WireClusterAction::CancelAdmission { operation_id } => {
-                self.cancel(*operation_id, metadata_op, now_us)
+                self.cancel_admission(*operation_id, metadata_op, now_us)
+            }
+            WireClusterAction::CancelOperation { operation_id } => {
+                self.cancel_operation(*operation_id, metadata_op, now_us)
             }
             WireClusterAction::MovePartition(movement) => self.start_move(
                 request.request_id,
@@ -534,6 +622,21 @@ impl ClusterState {
         self.operation_reply(operation_id, false)
     }
 
+    fn blocks_ordinary_manage(&self, action: &WireClusterAction) -> bool {
+        // Legacy `CancelAdmission` stays blocked when sealed for replay determinism;
+        // `CancelOperation` reaches the cut transition itself and answers its phase.
+        let cancels_the_cut = matches!(
+            action,
+            WireClusterAction::CancelOperation { operation_id }
+                if self
+                    .metadata_transition()
+                    .is_some_and(|record| record.operation_id == *operation_id)
+        );
+        (self.metadata_sealed() && !cancels_the_cut)
+            || self.activation.active().is_some()
+            || self.migration.active().is_some()
+    }
+
     fn manage_activation(
         &mut self,
         resolved: &ManageClusterResolvedRequest,
@@ -558,6 +661,7 @@ impl ClusterState {
         let cancels_activation = matches!(
             request.action,
             WireClusterAction::CancelAdmission { operation_id }
+                | WireClusterAction::CancelOperation { operation_id }
                 if self.activation.operation(operation_id).is_some()
         );
         if !cancels_activation
@@ -590,7 +694,8 @@ impl ClusterState {
                 resolved.static_roster,
                 timestamp.as_micros(),
             ),
-            WireClusterAction::CancelAdmission { operation_id } => {
+            WireClusterAction::CancelAdmission { operation_id }
+            | WireClusterAction::CancelOperation { operation_id } => {
                 self.activation
                     .cancel(operation_id, activation_request, metadata_op)
             }
@@ -605,6 +710,7 @@ impl ClusterState {
             | WireClusterAction::BeginMigration { .. }
             | WireClusterAction::SealMigration { .. }
             | WireClusterAction::DecideMigration { .. }
+            | WireClusterAction::DecideSignedMigration { .. }
             | WireClusterAction::BeginImport { .. }
             | WireClusterAction::PrepareImport { .. }
             | WireClusterAction::OpenImport { .. }
@@ -738,14 +844,17 @@ impl ClusterState {
         cut: Cut,
         metadata_op: u64,
     ) -> Result<(), ReportClusterTransitionResult> {
-        let targets_vote = self
+        let target = &self
             .moves
             .get(&operation_id)
             .ok_or(ReportClusterTransitionResult::OperationNotFound)?
-            .target
-            .members
-            .iter()
-            .all(|node| self.is_metadata_voter(*node));
+            .target;
+        let targets_vote = target.members.len() == target.incarnations.len()
+            && target
+                .members
+                .iter()
+                .zip(&target.incarnations)
+                .all(|(&node, &disk)| self.target_voter_eligible(node, disk).is_ok());
         let record = self
             .moves
             .get_mut(&operation_id)
@@ -762,11 +871,12 @@ impl ClusterState {
             .ok_or(ReportClusterTransitionResult::InvalidCommand)?;
         match record.phase {
             // A target enters once the cut commits, and only a metadata voter
-            // may vote in a partition group.
-            MovePhase::Staging if !targets_vote => {
+            // may vote in a partition group. If a cut won the source partition
+            // log race against cancellation (`Cancelling`), the cut prevails.
+            MovePhase::Staging | MovePhase::Cancelling if !targets_vote => {
                 return Err(ReportClusterTransitionResult::MoveTargetNotMetadataVoter);
             }
-            MovePhase::Staging => {}
+            MovePhase::Staging | MovePhase::Cancelling => {}
             MovePhase::CutCommitted {
                 cut_op,
                 cut_checksum,
@@ -966,7 +1076,7 @@ impl ClusterState {
             BootstrapPhase::Confirmed {
                 cut_op: committed, ..
             } if committed == cut_op => return Ok(()),
-            BootstrapPhase::Authorized => {
+            BootstrapPhase::Authorized | BootstrapPhase::Cancelled => {
                 return Err(ReportClusterTransitionResult::TransitionOutOfOrder);
             }
             BootstrapPhase::Cut { .. } | BootstrapPhase::Confirmed { .. } => {
@@ -1138,7 +1248,37 @@ impl ClusterState {
         Ok(metadata_op)
     }
 
-    fn cancel(
+    fn cancel_admission(
+        &mut self,
+        operation_id: u64,
+        metadata_op: u64,
+        now_us: u64,
+    ) -> Result<u64, ManageClusterResult> {
+        if self.placements.contains_key(&operation_id) {
+            return self.cancel_placement(operation_id, metadata_op);
+        }
+        self.cancel_pending_admission(operation_id, metadata_op, now_us)
+    }
+
+    fn cancel_operation(
+        &mut self,
+        operation_id: u64,
+        metadata_op: u64,
+        now_us: u64,
+    ) -> Result<u64, ManageClusterResult> {
+        if self.placements.contains_key(&operation_id) {
+            return self.cancel_placement(operation_id, metadata_op);
+        }
+        if self.metadata_transitions.contains_key(&operation_id) {
+            return self.cancel_metadata_transition(operation_id, metadata_op);
+        }
+        if self.moves.contains_key(&operation_id) {
+            return self.cancel_move(operation_id, metadata_op);
+        }
+        self.cancel_pending_admission(operation_id, metadata_op, now_us)
+    }
+
+    fn cancel_pending_admission(
         &mut self,
         operation_id: u64,
         metadata_op: u64,
@@ -1160,7 +1300,18 @@ impl ClusterState {
         Ok(operation_id)
     }
 
-    pub(crate) fn has_request(&self, request_id: u128) -> bool {
+    /// Whether `request` already committed under its exact legacy action encoding.
+    #[must_use]
+    pub(crate) fn matches_legacy_request(&self, request: &ManageClusterRequest) -> bool {
+        self.requests
+            .get(&request.request_id)
+            .is_some_and(|record| record.fingerprint == request_fingerprint(request))
+    }
+
+    /// Whether `request_id` was already recorded by an admission, placement,
+    /// move, metadata transition, activation, or migration operation.
+    #[must_use]
+    pub fn has_request(&self, request_id: u128) -> bool {
         self.requests.contains_key(&request_id)
             || self.activation.operation_of_request(request_id).is_some()
             || self.migration.operation_of_request(request_id).is_some()
@@ -1214,6 +1365,7 @@ impl ClusterState {
             }
             WireClusterAction::AdmitNode(_)
             | WireClusterAction::CancelAdmission { .. }
+            | WireClusterAction::CancelOperation { .. }
             | WireClusterAction::MovePartition(_)
             | WireClusterAction::RedistributeNodes { .. }
             | WireClusterAction::MaintainNode { .. }
@@ -1222,6 +1374,7 @@ impl ClusterState {
             | WireClusterAction::BeginMigration { .. }
             | WireClusterAction::SealMigration { .. }
             | WireClusterAction::DecideMigration { .. }
+            | WireClusterAction::DecideSignedMigration { .. }
             | WireClusterAction::BeginImport { .. }
             | WireClusterAction::PrepareImport { .. }
             | WireClusterAction::OpenImport { .. }
@@ -1291,8 +1444,38 @@ impl ClusterState {
         metadata_op: u64,
         now_us: u64,
     ) -> Result<u64, ManageClusterResult> {
+        self.start_move_with_donors(
+            request_id,
+            movement,
+            static_roster,
+            partitions,
+            metadata_op,
+            now_us,
+            None,
+            BTreeMap::new(),
+        )
+    }
+
+    /// Start moving a partition while optionally superseding a confirmed move
+    /// whose target had a waived node, carrying forward its unreleased source
+    /// donors so they stay held until the replacement move's targets settle.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal helper shared by direct moves and waived-target replacements"
+    )]
+    pub(crate) fn start_move_with_donors(
+        &mut self,
+        request_id: u128,
+        movement: &WireMovePartition,
+        static_roster: u32,
+        partitions: &StreamsInner,
+        metadata_op: u64,
+        now_us: u64,
+        superseding: Option<u64>,
+        retained_donors: BTreeMap<u8, StorageIncarnation>,
+    ) -> Result<u64, ManageClusterResult> {
         let subject = partitions.move_subject(movement, static_roster)?;
-        if subject.transition.is_some() {
+        if subject.transition != superseding {
             return Err(ManageClusterResult::OperationActive);
         }
         // A source no group can run, such as an unsorted static member list,
@@ -1309,6 +1492,13 @@ impl ClusterState {
         }
         if target_members.member(movement.primary_node).is_none() {
             return Err(ManageClusterResult::MovePrimaryNotInTarget);
+        }
+        if self.metadata_transition().is_some_and(|change| {
+            change.source.members.iter().any(|node| {
+                movement.target_nodes.contains(node) && !change.target.members.contains(node)
+            })
+        }) {
+            return Err(ManageClusterResult::OperationActive);
         }
         let incarnations = movement
             .target_nodes
@@ -1348,6 +1538,13 @@ impl ClusterState {
             self.requests
                 .retain(|_, record| record.operation_id != oldest);
         }
+        if let Some(superseded_id) = superseding
+            && let Some(superseded) = self.moves.get_mut(&superseded_id)
+        {
+            superseded.phase = MovePhase::Completed;
+            superseded.superseded_by = Some(metadata_op);
+            superseded.updated_op = metadata_op;
+        }
         let record = MoveRecord {
             operation_id: metadata_op,
             request_id,
@@ -1360,6 +1557,10 @@ impl ClusterState {
             acked_nodes: 0,
             released_nodes: 0,
             store_checks: BTreeMap::new(),
+            waived_nodes: 0,
+            abandonment: None,
+            retained_donors,
+            superseded_by: None,
             created_at_us: now_us,
             updated_op: metadata_op,
             staged_nodes: 0,
@@ -1394,6 +1595,9 @@ impl ClusterState {
             {
                 return Err(ManageClusterResult::NotBoundLearner);
             }
+            if self.removed_metadata_voter(*node).is_some() {
+                return Err(ManageClusterResult::MetadataVoterRemoved);
+            }
         }
         let mut members = source.members.clone();
         members.extend_from_slice(&promotion.nodes);
@@ -1421,8 +1625,10 @@ impl ClusterState {
             .is_some_and(|copies| *copies > 0)
             || self.moves.values().any(|record| {
                 record.is_active()
-                    && (node_mask(&record.source.members) | node_mask(&record.target.members)) & bit
+                    && ((node_mask(&record.source.members) | node_mask(&record.target.members))
+                        & bit
                         != 0
+                        || record.retained_donors.contains_key(&node))
             })
     }
 
@@ -1541,7 +1747,7 @@ impl ClusterState {
                 .metadata_transitions
                 .values()
                 .find(|record| {
-                    record.is_confirmed()
+                    !record.is_open()
                         && !record.source.members.iter().any(|node| {
                             self.removed_metadata_voter(*node)
                                 .is_some_and(|removal| removal.operation_id == record.operation_id)
@@ -1593,7 +1799,7 @@ impl ClusterState {
         let open = self
             .metadata_transitions
             .values()
-            .filter(|record| !record.is_confirmed())
+            .filter(|record| record.is_open())
             .count();
         let consistent = open <= 1
             && self
@@ -1762,31 +1968,65 @@ impl MoveRecord {
     pub const fn is_active(&self) -> bool {
         matches!(
             self.phase,
-            MovePhase::Staging | MovePhase::CutCommitted { .. } | MovePhase::Confirmed { .. }
+            MovePhase::Staging
+                | MovePhase::Cancelling
+                | MovePhase::CutCommitted { .. }
+                | MovePhase::Confirmed { .. }
         )
     }
 
-    /// Bit `n` for each node the source configuration holds and the target
-    /// does not.
+    /// Bit `n` for each node the source configuration (or a superseded move's
+    /// retained donors) holds and the target does not.
     #[must_use]
     pub fn source_only_nodes(&self) -> u32 {
-        node_mask(&self.source.members) & !node_mask(&self.target.members)
+        let donors = self
+            .retained_donors
+            .keys()
+            .copied()
+            .fold(0u32, |mask, node| mask | node_mask(&[node]));
+        (node_mask(&self.source.members) | donors) & !node_mask(&self.target.members)
+    }
+
+    /// Whether `node` is a waived target of this confirmed move that still
+    /// needs replacement before the move's unreleased source donors can drop.
+    #[must_use]
+    pub fn waived_target(&self, node: u8) -> bool {
+        matches!(self.phase, MovePhase::Confirmed { .. })
+            && !self.targets_settled()
+            && self.target.members.contains(&node)
+            && self.waived_nodes & node_mask(&[node]) != 0
+    }
+
+    /// Each target disk must witness its copy before the last source donor goes.
+    #[must_use]
+    pub fn targets_settled(&self) -> bool {
+        let target_nodes = node_mask(&self.target.members);
+        target_nodes != 0 && self.acked_nodes & target_nodes == target_nodes
+    }
+
+    /// Whether every source-only node either released its copy or was waived.
+    #[must_use]
+    pub fn sources_settled(&self) -> bool {
+        let source_only = self.source_only_nodes();
+        (self.released_nodes | self.waived_nodes) & source_only == source_only
     }
 
     /// Whether this confirmed move still waits for `node`: its target ack,
-    /// or, once every other target node acked, its source release.
+    /// or, once every other target node settled, its source release.
     #[must_use]
     pub fn waits_for(&self, node: u8) -> bool {
         if !matches!(self.phase, MovePhase::Confirmed { .. }) {
             return false;
         }
         let bit = node_mask(&[node]);
+        if self.waived_nodes & bit != 0 {
+            return false;
+        }
         let target_nodes = node_mask(&self.target.members);
         if target_nodes & bit != 0 {
             return self.acked_nodes & bit == 0;
         }
-        self.source_only_nodes() & !self.released_nodes & bit != 0
-            && self.acked_nodes == target_nodes
+        self.source_only_nodes() & !self.released_nodes & bit != 0 && self.targets_settled()
     }
 
     /// Bit `n` for each node the target adds.
@@ -1818,7 +2058,14 @@ impl MoveRecord {
     }
 
     /// Epoch zero carries no disks. An admission can bind a slot outside the original roster or replace a static disk.
-    fn source_incarnation(&self, node: u8, cluster: &ClusterState) -> Option<StorageIncarnation> {
+    pub(crate) fn source_incarnation(
+        &self,
+        node: u8,
+        cluster: &ClusterState,
+    ) -> Option<StorageIncarnation> {
+        if let Some(incarnation) = self.retained_donors.get(&node).copied() {
+            return Some(incarnation);
+        }
         if self.source.epoch == 0 {
             return cluster.storage_incarnation(node, node_mask(&self.source.members));
         }
@@ -1839,18 +2086,38 @@ impl MoveRecord {
         };
         let target_nodes = node_mask(&self.target.members);
         let source_only = self.source_only_nodes();
+        let all_members = target_nodes | source_only;
         let configured = self.source.epoch.checked_add(1) == Some(self.target.epoch)
             && source.members().len() == target.members().len()
             && self.source.members != self.target.members
             && target.members().member(self.primary_node).is_some()
             && self.acked_nodes & !target_nodes == 0
             && self.released_nodes & !source_only == 0
+            && self.abandonment.is_none_or(|(op, checksum)| {
+                self.phase == MovePhase::Abandoned && op > 0 && checksum != 0
+            })
+            && self.waived_nodes & !all_members == 0
+            && self.waived_nodes & self.acked_nodes == 0
+            && self.waived_nodes & self.released_nodes == 0
+            && self.retained_donors.iter().all(|(&node, incarnation)| {
+                node < CLUSTER_NODE_SLOTS
+                    && incarnation.is_bound()
+                    && !self.source.members.contains(&node)
+                    && !self.target.members.contains(&node)
+            })
+            && self.superseded_by.is_none_or(|by| {
+                self.phase == MovePhase::Completed
+                    && by > self.operation_id
+                    && self.waived_nodes & target_nodes != 0
+            })
             && self.store_checks.keys().all(|node| {
                 self.target.members.contains(node) || self.source.members.contains(node)
             });
         configured
             && match self.phase {
-                MovePhase::Staging => self.acked_nodes == 0 && self.released_nodes == 0,
+                MovePhase::Staging | MovePhase::Cancelling => {
+                    self.acked_nodes == 0 && self.released_nodes == 0 && self.waived_nodes == 0
+                }
                 MovePhase::CutCommitted {
                     cut_op,
                     cut_view,
@@ -1859,6 +2126,7 @@ impl MoveRecord {
                 } => {
                     !is_quorum(self.acked_nodes, &self.target.members)
                         && self.released_nodes == 0
+                        && self.waived_nodes == 0
                         && cut_op.checked_add(1).is_some()
                         && target_view_after(cut_view, &self.target.members, self.primary_node)
                             == Some(target_view)
@@ -1869,13 +2137,15 @@ impl MoveRecord {
                     cut_op.checked_add(1) == Some(confirm_op)
                         && is_quorum(self.acked_nodes, &self.target.members)
                         && source_only != 0
-                        && self.released_nodes != source_only
-                        && (self.released_nodes == 0 || self.acked_nodes == target_nodes)
+                        && !self.sources_settled()
+                        && ((self.released_nodes == 0 && (self.waived_nodes & source_only) == 0)
+                            || self.targets_settled())
                 }
                 MovePhase::Completed => {
-                    self.released_nodes == source_only
-                        && is_quorum(self.acked_nodes, &self.target.members)
-                        && (source_only == 0 || self.acked_nodes == target_nodes)
+                    is_quorum(self.acked_nodes, &self.target.members)
+                        && (self.superseded_by.is_some()
+                            || (self.sources_settled()
+                                && (source_only == 0 || self.targets_settled())))
                 }
                 MovePhase::Abandoned => true,
             }
@@ -1899,6 +2169,21 @@ impl MetadataTransitionRecord {
     #[must_use]
     pub const fn is_confirmed(&self) -> bool {
         matches!(self.phase, BootstrapPhase::Confirmed { .. })
+    }
+
+    /// Whether the transition was cancelled before cutting.
+    #[must_use]
+    pub const fn is_cancelled(&self) -> bool {
+        matches!(self.phase, BootstrapPhase::Cancelled)
+    }
+
+    /// Whether the transition is still active (authorized or cut, not terminal).
+    #[must_use]
+    pub const fn is_open(&self) -> bool {
+        matches!(
+            self.phase,
+            BootstrapPhase::Authorized | BootstrapPhase::Cut { .. }
+        )
     }
 
     /// Bit `n` for each node the target holds and the source does not.
@@ -1932,7 +2217,7 @@ impl MetadataTransitionRecord {
             && self.staged_nodes & !promoted == 0;
         configured
             && match self.phase {
-                BootstrapPhase::Authorized => true,
+                BootstrapPhase::Authorized | BootstrapPhase::Cancelled => true,
                 BootstrapPhase::Cut {
                     cut_op,
                     cut_view,
@@ -2170,6 +2455,21 @@ impl StateHandler for ReportClusterTransitionRequest {
                 },
                 metadata_op,
             ),
+            Self::MoveAbandoned {
+                operation_id,
+                namespace,
+                partition_incarnation,
+                source_epoch,
+                abandon_op,
+                abandon_checksum,
+            } => state.report_move_abandoned(
+                operation_id,
+                namespace,
+                partition_incarnation,
+                source_epoch,
+                (abandon_op, abandon_checksum),
+                metadata_op,
+            ),
             Self::Confirmed {
                 operation_id,
                 namespace,
@@ -2253,9 +2553,7 @@ impl StateHandler for ReportClusterTransitionRequest {
                 blocker,
                 metadata_op,
             ),
-            Self::StoreDuty { node, duty } => {
-                state.cluster.record_store_duty(node, duty, metadata_op)
-            }
+            Self::StoreDuty { node, duty } => state.record_store_duty(node, duty, metadata_op),
             Self::AdvancePlacement {
                 operation_id,
                 expected_revision,
@@ -2325,6 +2623,11 @@ impl StateHandler for ReportClusterTransitionRequest {
                     .cluster
                     .activation_report(generation, metadata_op, result)
             }
+            Self::MigrationExpired { .. } => {
+                state
+                    .cluster
+                    .expire_migration(self, &context, timestamp.as_micros())
+            }
             Self::MigrationSealed { .. }
             | Self::MigrationUnsealed { .. }
             | Self::MigrationProducerState { .. } => {
@@ -2393,19 +2696,35 @@ impl StreamsInner {
             } => (cut_op, cut_checksum, target_view),
             MovePhase::Confirmed { confirm_op, .. } if confirm_op == confirmation.op => {
                 let acked_nodes = movement.acked_nodes | confirmation.acked_nodes;
-                if acked_nodes != movement.acked_nodes
+                let waived_nodes = movement.waived_nodes & !acked_nodes;
+                if (acked_nodes != movement.acked_nodes || waived_nodes != movement.waived_nodes)
                     && let Some(record) = self.cluster.moves.get_mut(&operation_id)
                 {
                     record.acked_nodes = acked_nodes;
+                    record.waived_nodes = waived_nodes;
+                    let completed = record.targets_settled() && record.sources_settled();
+                    if completed {
+                        record.phase = MovePhase::Completed;
+                    }
                     record.updated_op = metadata_op;
+                    let partition = (
+                        IggyNamespace::from_raw(record.namespace),
+                        record.partition_incarnation,
+                    );
                     self.cluster.revision = metadata_op;
+                    if completed {
+                        self.set_partition_transition(partition.0, partition.1, None);
+                    }
                 }
                 return Ok(());
             }
             MovePhase::Confirmed { .. } => {
                 return Err(ReportClusterTransitionResult::TransitionMismatch);
             }
-            MovePhase::Staging | MovePhase::Completed | MovePhase::Abandoned => {
+            MovePhase::Staging
+            | MovePhase::Cancelling
+            | MovePhase::Completed
+            | MovePhase::Abandoned => {
                 return Err(ReportClusterTransitionResult::TransitionOutOfOrder);
             }
         };
@@ -2455,110 +2774,6 @@ impl StreamsInner {
             target_view,
             (!completed).then_some(operation_id),
         );
-        Ok(())
-    }
-
-    /// Count leaving node `node`, which no longer answers, as having acked
-    /// the target of move `operation_id` or released its source copy. Its
-    /// disk leaves the cluster, so the move need not wait for it.
-    pub(crate) fn waive_leaving_node(
-        &mut self,
-        operation_id: u64,
-        node: u8,
-        metadata_op: u64,
-    ) -> Result<(), ReportClusterTransitionResult> {
-        let record = self
-            .cluster
-            .moves
-            .get_mut(&operation_id)
-            .ok_or(ReportClusterTransitionResult::OperationNotFound)?;
-        if !record.waits_for(node) {
-            return Err(ReportClusterTransitionResult::TransitionOutOfOrder);
-        }
-        let bit = node_mask(&[node]);
-        if record.target.members.contains(&node) {
-            record.acked_nodes |= bit;
-        } else {
-            record.released_nodes |= bit;
-        }
-        let completed = record.released_nodes == record.source_only_nodes();
-        if completed {
-            record.phase = MovePhase::Completed;
-        }
-        record.updated_op = metadata_op;
-        let partition = (
-            IggyNamespace::from_raw(record.namespace),
-            record.partition_incarnation,
-        );
-        self.cluster.revision = metadata_op;
-        if completed {
-            self.set_partition_transition(partition.0, partition.1, None);
-        }
-        Ok(())
-    }
-
-    /// Record that source-only node `node` dropped its copy of the moved
-    /// partition. The last release completes the move. The same release again
-    /// changes nothing.
-    fn release_source_node(
-        &mut self,
-        operation_id: u64,
-        node: u8,
-        incarnation: u128,
-        kind: WireClusterTransitionKind,
-        metadata_op: u64,
-    ) -> Result<(), ReportClusterTransitionResult> {
-        let movement = self
-            .cluster
-            .moves
-            .get(&operation_id)
-            .ok_or(ReportClusterTransitionResult::OperationNotFound)?;
-        let source_only = movement.source_only_nodes();
-        let released = node_mask(&[node]);
-        let expected = if kind == WireClusterTransitionKind::Released && movement.source.epoch == 0
-        {
-            self.cluster.static_binding(node)
-        } else {
-            movement.source_incarnation(node, &self.cluster)
-        };
-        if source_only & released == 0 || expected != Some(StorageIncarnation::from(incarnation)) {
-            return Err(ReportClusterTransitionResult::TransitionMismatch);
-        }
-        match movement.phase {
-            MovePhase::Confirmed { .. } | MovePhase::Completed
-                if movement.released_nodes & released != 0 =>
-            {
-                return Ok(());
-            }
-            // A dropped source copy is gone for good, so every target node
-            // must store the target configuration first.
-            MovePhase::Confirmed { .. }
-                if movement.acked_nodes == node_mask(&movement.target.members) => {}
-            MovePhase::Staging
-            | MovePhase::CutCommitted { .. }
-            | MovePhase::Confirmed { .. }
-            | MovePhase::Completed
-            | MovePhase::Abandoned => {
-                return Err(ReportClusterTransitionResult::TransitionOutOfOrder);
-            }
-        }
-        let released_nodes = movement.released_nodes | released;
-        let completed = released_nodes == source_only;
-        let partition = (
-            IggyNamespace::from_raw(movement.namespace),
-            movement.partition_incarnation,
-        );
-        if let Some(record) = self.cluster.moves.get_mut(&operation_id) {
-            record.released_nodes = released_nodes;
-            if completed {
-                record.phase = MovePhase::Completed;
-            }
-            record.updated_op = metadata_op;
-        }
-        self.cluster.revision = metadata_op;
-        if completed {
-            self.set_partition_transition(partition.0, partition.1, None);
-        }
         Ok(())
     }
 }
@@ -2620,3 +2835,9 @@ fn request_fingerprint(request: &ManageClusterRequest) -> [u8; 32] {
               each step, and ignores the result of a `write!` to a `String`, which cannot fail"
 )]
 pub(crate) mod tests;
+
+#[cfg(test)]
+mod membership_tests;
+
+#[cfg(test)]
+mod refinement_tests;
