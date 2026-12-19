@@ -33,6 +33,7 @@ use std::mem;
 use std::pin::{Pin, pin};
 use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
+use std::time::Duration;
 
 use futures::future::{self, Either, FutureExt, LocalBoxFuture};
 
@@ -52,8 +53,8 @@ pub enum TierJobClass {
     FreshUpload,
     /// Readahead and chunk hydration that no poll waits for yet.
     SpeculativeFetch,
-    /// Object deletes, on their own quota so that deletion keeps pace with
-    /// uploads.
+    /// Object deletes and eviction checks, on their own quota so cleanup
+    /// keeps pace with uploads.
     Delete,
     /// Verify passes, manifests and the orphan sweep, which run when the shard
     /// is idle.
@@ -318,6 +319,11 @@ pub trait TierExecutor {
     /// The store that jobs get. The tier service can wrap its provider here,
     /// for example to watch the progress of an upload.
     type Store: ObjectStore + 'static;
+
+    /// Extra time that the job's provider needs to verify an object's body.
+    fn verification_read_budget(&self, _size: u64) -> Duration {
+        Duration::ZERO
+    }
 
     /// Submits `job` under the class and scope of `request`.
     ///

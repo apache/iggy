@@ -545,6 +545,64 @@ fn given_damaged_body_when_reading_should_return_it_as_it_is() {
     assert_eq!(head.crc32c, Some(crc32c::crc32c(b"body")));
 }
 
+#[test]
+fn given_a_body_with_a_short_final_chunk_when_verifying_should_check_its_exact_bytes() {
+    let (directory, store) = store();
+    let key = "a/object";
+    let mut body = vec![1; 2 * WRITE_LEN + 7];
+    body[WRITE_LEN..2 * WRITE_LEN].fill(2);
+    body[2 * WRITE_LEN..].fill(3);
+    let checksum = crc32c::crc32c(&body);
+    let size = body.len() as u64;
+
+    shard_runtime().block_on(async {
+        store
+            .put(key, PutBody::from_bytes(body), &PutOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            store.head_verified(key, size).await.unwrap().crc32c,
+            Some(checksum)
+        );
+
+        let path = directory.path().join(key);
+        let mut bytes = std::fs::read(&path).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        std::fs::write(&path, bytes).unwrap();
+        assert_eq!(store.head(key).await.unwrap().crc32c, Some(checksum));
+        assert!(is_malformed(&store.head_verified(key, size).await));
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn given_a_replaced_file_with_preserved_header_and_mtime_should_refuse_the_old_revision() {
+    let (directory, store) = store();
+    let path = directory.path().join("a/object");
+    shard_runtime().block_on(async {
+        put(&store, "a/object", b"body").await;
+        let verified = store.open_object("a/object").await.unwrap();
+        verified.verify_body("a/object").await.unwrap();
+        let mut bytes = std::fs::read(&path).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        let temporary = directory.path().join("a/replacement");
+        std::fs::write(&temporary, bytes).unwrap();
+        std::fs::File::open(&temporary)
+            .unwrap()
+            .set_modified(verified.last_modified)
+            .unwrap();
+        std::fs::rename(temporary, &path).unwrap();
+
+        let current = store.open_object("a/object").await.unwrap();
+        assert_eq!(
+            current.header.etag.to_string(),
+            verified.header.etag.to_string()
+        );
+        assert_eq!(current.last_modified, verified.last_modified);
+        assert!(!verified.same_version(&current));
+    });
+}
+
 /// A put syncs the directories of its key once per store, then its scratch
 /// file. It publishes the scratch file, then syncs its directory.
 #[test]

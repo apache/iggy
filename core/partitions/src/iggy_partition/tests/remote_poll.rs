@@ -32,8 +32,8 @@ use futures::future::LocalBoxFuture;
 use iggy_binary_protocol::batch::BatchHeader;
 use iggy_common::{IggyTimestamp, PollingStrategy};
 use iggy_object_store::{
-    KeyLayout, MemoryStore, ObjectRange, ObjectStore, ObjectStoreError, PutBody, PutOptions,
-    SegmentKey, SegmentObject,
+    KeyLayout, MemoryStore, ObjectMeta, ObjectRange, ObjectStore, ObjectStoreError, PutBody,
+    PutOptions, SegmentKey, SegmentObject,
 };
 use server_common::SegmentStorage;
 use std::cell::{Cell, RefCell};
@@ -66,10 +66,9 @@ async fn put(store: &MemoryStore, key: &str, bytes: Vec<u8>) {
         .unwrap();
 }
 
-/// Store the `.log` and the `.index` of every sealed segment, as an upload
-/// leaves them.
-async fn upload(store: &MemoryStore, directory: &Path) {
-    for start_offset in SEALED {
+/// Store the real `.log` and `.index` files; `MemoryStore` computes their CRC32Cs.
+pub(super) async fn upload_sealed_objects(store: &MemoryStore, directory: &Path, starts: &[u64]) {
+    for &start_offset in starts {
         for object in SegmentObject::ALL {
             let file = directory.join(format!("{start_offset:020}.{}", object.extension()));
             put(
@@ -170,13 +169,13 @@ async fn uploaded_partition() -> (
     let local = Box::pin(polled_all(&mut partition)).await;
     assert_eq!(local[0].0, Some(RECEIVER_OPS - 1));
     let store = Rc::new(MemoryStore::new());
-    upload(&store, directory.path()).await;
+    upload_sealed_objects(&store, directory.path(), &SEALED).await;
     confirm(&mut partition, &SEALED);
     (directory, partition, store, local)
 }
 
-pub(super) fn attach(
-    partition: &mut IggyPartition<IggyMessageBus>,
+pub(super) fn attach<B: MessageBus>(
+    partition: &mut IggyPartition<B>,
     objects: Rc<dyn RemoteObjects>,
 ) {
     partition.set_remote_segments(Rc::new(RemoteSegments::new(objects, layout())));
@@ -244,6 +243,13 @@ impl RemoteObjects for Counted {
     ) -> LocalBoxFuture<'a, Result<ObjectRange, ObjectStoreError>> {
         self.gets.set(self.gets.get() + 1);
         ObjectStore::get_range(&*self.store, key, range).boxed_local()
+    }
+
+    fn head<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> LocalBoxFuture<'a, Result<ObjectMeta, ObjectStoreError>> {
+        ObjectStore::head(&*self.store, key).boxed_local()
     }
 }
 
@@ -508,7 +514,7 @@ async fn given_a_segment_evicted_after_planning_when_a_warm_walk_reaches_it_shou
         Box::pin(tiered_partition(&segment_records(RECEIVER_OPS), 0)).await;
     let local = Box::pin(polled(&mut partition, PollingStrategy::offset(0))).await;
     let outage = Rc::new(Outage::default());
-    upload(&outage.store, directory.path()).await;
+    upload_sealed_objects(&outage.store, directory.path(), &SEALED).await;
     confirm(&mut partition, &SEALED);
     attach(&mut partition, outage.clone());
     let warm = plan(&mut partition, PollingStrategy::offset(0));
@@ -586,8 +592,10 @@ async fn given_a_damaged_block_in_the_read_cache_when_the_object_is_whole_again_
 
 #[compio::test]
 async fn given_remote_segments_without_a_store_when_polling_should_ask_for_a_retry() {
-    let (directory, mut partition, _store, _local) = Box::pin(uploaded_partition()).await;
+    let (directory, mut partition, store, _local) = Box::pin(uploaded_partition()).await;
+    attach(&mut partition, store);
     Box::pin(evict_sealed(&mut partition, directory.path())).await;
+    partition.clear_remote_segments();
 
     assert_eq!(
         Box::pin(failed(&mut partition, PollingStrategy::offset(0))).await,
@@ -651,9 +659,10 @@ async fn given_a_failing_store_when_polling_should_map_the_error_to_its_class() 
         ),
     ];
     for (error, expected) in cases {
-        let (directory, mut partition, _store, _local) = Box::pin(uploaded_partition()).await;
-        attach(&mut partition, Rc::new(Failing(error)));
+        let (directory, mut partition, store, _local) = Box::pin(uploaded_partition()).await;
+        attach(&mut partition, store);
         Box::pin(evict_sealed(&mut partition, directory.path())).await;
+        attach(&mut partition, Rc::new(Failing(error)));
 
         // Only a failure for good is shown to a poll whose reply has no status.
         let result = plan(&mut partition, PollingStrategy::offset(0))
@@ -685,14 +694,15 @@ async fn read_failed_for_good(partition: &mut IggyPartition<IggyMessageBus>) -> 
 
 #[compio::test]
 async fn given_a_read_the_store_failed_for_good_when_completing_should_check_its_history_first() {
-    let (directory, mut partition, _store, _local) = Box::pin(uploaded_partition()).await;
+    let (directory, mut partition, store, _local) = Box::pin(uploaded_partition()).await;
+    attach(&mut partition, store);
+    Box::pin(evict_sealed(&mut partition, directory.path())).await;
     attach(
         &mut partition,
         Rc::new(Failing(|key| ObjectStoreError::NotFound {
             key: key.to_owned(),
         })),
     );
-    Box::pin(evict_sealed(&mut partition, directory.path())).await;
     // The history the read captured is still served, so its failure stands.
     let current = Box::pin(read_failed_for_good(&mut partition)).await;
     assert_eq!(
@@ -754,6 +764,13 @@ impl RemoteObjects for Outage {
         }
         .boxed_local()
     }
+
+    fn head<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> LocalBoxFuture<'a, Result<ObjectMeta, ObjectStoreError>> {
+        ObjectStore::head(&self.store, key).boxed_local()
+    }
 }
 
 /// A tiered partition whose sealed segments are evicted to a store that can
@@ -768,7 +785,7 @@ async fn partition_on_outage() -> (
         Box::pin(tiered_partition(&segment_records(RECEIVER_OPS), 0)).await;
     let local = Box::pin(polled_all(&mut partition)).await;
     let outage = Rc::new(Outage::default());
-    upload(&outage.store, directory.path()).await;
+    upload_sealed_objects(&outage.store, directory.path(), &SEALED).await;
     confirm(&mut partition, &SEALED);
     attach(&mut partition, outage.clone());
     Box::pin(evict_sealed(&mut partition, directory.path())).await;
@@ -1152,6 +1169,13 @@ impl RemoteObjects for Gated {
             ObjectStore::get_range(&*self.store, key, range).await
         }
         .boxed_local()
+    }
+
+    fn head<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> LocalBoxFuture<'a, Result<ObjectMeta, ObjectStoreError>> {
+        ObjectStore::head(&*self.store, key).boxed_local()
     }
 }
 

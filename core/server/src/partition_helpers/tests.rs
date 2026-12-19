@@ -48,6 +48,7 @@ use std::process::Stdio;
 
 mod disk_records;
 mod frontier_rebuilds;
+mod legacy_wal_recovery;
 mod placement;
 mod retention_recovery;
 mod superblocks;
@@ -2528,6 +2529,32 @@ async fn given_a_recorded_reservation_when_building_fresh_should_plant_at_the_ap
         RESERVED,
         "a rebuild resumes ON its recorded reservation, so re-claiming here would \
          burn a lease block and two fsyncs per rebuild"
+    );
+
+    let namespace = IggyNamespace::new(1, 1, 0);
+    let loaded = Box::pin(load_partition(
+        PartitionLoad {
+            config: &config,
+            dates: StorageDates::read(&config.get_system_path()).await.unwrap(),
+            namespace,
+            partition_stats: Arc::new(PartitionStats::default()),
+            partition_metadata: &Partition::new(0, namespace.inner(), IggyTimestamp::now(), 0, 0),
+            topic_runtime: TopicRuntimeOptions::default().into(),
+            cluster_id: CLUSTER,
+            self_replica_id: 0,
+        },
+        &solo_partitions_config(&config),
+        ReplicaSet::all(1),
+        Rc::new(IggyMessageBus::new(0)),
+        None,
+    ))
+    .await
+    .expect("reopen the rebuilt partition and its WAL");
+    assert_eq!(loaded.mint_frontier(), RESERVED);
+    assert_eq!(
+        loaded.offset_frontier(),
+        0,
+        "an empty WAL checkpoint at a reservation does not commit any offsets"
     );
 }
 

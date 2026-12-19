@@ -257,6 +257,9 @@ where
     /// equal.
     #[must_use]
     pub fn serves_state_transfer(&self) -> bool {
+        if self.fatal().is_some() || self.read_history_is_changing() {
+            return false;
+        }
         if self.has_io_dispatcher() {
             consensus::is_settled_primary(self.consensus())
         } else {
@@ -558,13 +561,14 @@ where
                 ),
             });
         }
+        let offsets = self.offsets_wire_snapshot()?;
         Ok(TransferPlan {
             commit_op: self.consensus().commit_min(),
             segments,
             // The same pass decides which segments send bytes and which the
             // chain marks remote, so the two never name one segment twice.
-            chain: self.segment_chain_snapshot(&without_log),
-            offsets: self.offsets_wire_snapshot()?,
+            chain: self.segment_chain_snapshot(&without_log, offsets.next_offset),
+            offsets,
         })
     }
 
@@ -580,12 +584,16 @@ where
             (Some(remote), Some(prefix)) if !on_disk.is_empty() => {
                 let check = StoredFrontCheck::default();
                 let held = Rc::clone(&check.held);
+                let scope = check.scope.token();
                 let remote = Rc::clone(remote);
-                // Off the frame body: the store's answer takes a network round
-                // trip, and the build's next round reads it.
+                // An abandoned offer must stop reading at the store as well.
                 self.consensus().message_bus().spawn(async move {
-                    let front = remote.stored_front(prefix, on_disk).await;
-                    *held.borrow_mut() = Some(front);
+                    if let Ok(front) = scope
+                        .run_until_cancelled(remote.stored_front(prefix, on_disk))
+                        .await
+                    {
+                        *held.borrow_mut() = Some(front);
+                    }
                 });
                 check
             }

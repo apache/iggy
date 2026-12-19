@@ -868,6 +868,21 @@ where
         self.retried("HEAD", key, || self.provider.head(key)).await
     }
 
+    async fn head_verified(&self, key: &str, size: u64) -> Result<ObjectMeta, ObjectStoreError> {
+        let budget = self
+            .policy
+            .request_timeout
+            .saturating_add(self.verification_read_budget(size));
+        self.retried_unbounded("VERIFY", key, || {
+            self.bounded_by("VERIFY", budget, self.provider.head_verified(key, size))
+        })
+        .await
+    }
+
+    fn verification_read_budget(&self, size: u64) -> Duration {
+        self.provider.verification_read_budget(size)
+    }
+
     async fn delete(&self, keys: &[String]) -> Result<DeleteOutcome, ObjectStoreError> {
         let _mutation = self.admit_mutation()?;
         let first = keys.first().map_or("", String::as_str);

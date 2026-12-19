@@ -23,6 +23,7 @@
 //! has only the reads, so no call that it forwards can write.
 
 use std::ops::Range;
+use std::time::Duration;
 
 use futures::FutureExt;
 use futures::future::LocalBoxFuture;
@@ -84,6 +85,14 @@ impl ObjectStore for ReadOnlyStore {
         self.reader.head(key).await
     }
 
+    async fn head_verified(&self, key: &str, size: u64) -> Result<ObjectMeta, ObjectStoreError> {
+        self.reader.head_verified(key, size).await
+    }
+
+    fn verification_read_budget(&self, size: u64) -> Duration {
+        self.reader.verification_read_budget(size)
+    }
+
     fn delete(
         &self,
         keys: &[String],
@@ -137,6 +146,14 @@ trait ObjectReader {
     fn head<'a>(&'a self, key: &'a str)
     -> LocalBoxFuture<'a, Result<ObjectMeta, ObjectStoreError>>;
 
+    fn head_verified<'a>(
+        &'a self,
+        key: &'a str,
+        size: u64,
+    ) -> LocalBoxFuture<'a, Result<ObjectMeta, ObjectStoreError>>;
+
+    fn verification_read_budget(&self, size: u64) -> Duration;
+
     fn list<'a>(
         &'a self,
         request: &'a ListRequest<'a>,
@@ -160,6 +177,18 @@ impl<S: ObjectStore> ObjectReader for Reads<S> {
         key: &'a str,
     ) -> LocalBoxFuture<'a, Result<ObjectMeta, ObjectStoreError>> {
         self.0.head(key).boxed_local()
+    }
+
+    fn head_verified<'a>(
+        &'a self,
+        key: &'a str,
+        size: u64,
+    ) -> LocalBoxFuture<'a, Result<ObjectMeta, ObjectStoreError>> {
+        self.0.head_verified(key, size).boxed_local()
+    }
+
+    fn verification_read_budget(&self, size: u64) -> Duration {
+        self.0.verification_read_budget(size)
     }
 
     fn list<'a>(

@@ -64,6 +64,7 @@ fn meta(size: u64, crc32c: Option<u32>, metadata: UserMetadata) -> ObjectMeta {
         size,
         etag: "etag".to_owned(),
         last_modified: SystemTime::UNIX_EPOCH,
+        filesystem_revision: None,
         metadata,
         crc32c,
     }

@@ -118,7 +118,15 @@ enum Entry {
     Removed,
     /// A directory the inspection created, which hides the disk below it.
     Directory,
+    /// A name bound by the overlay, not necessarily present on disk.
     File(Rc<RefCell<Inode>>),
+    /// An inode adopted without changing its on-disk directory entry.
+    DiskFile(Rc<RefCell<Inode>>),
+}
+
+enum FileIdentity {
+    Disk((u64, u64)),
+    Prospective(Rc<RefCell<Inode>>),
 }
 
 /// What a path resolves to.
@@ -282,10 +290,9 @@ impl ReadOnlyStorage {
             (Some(Entry::Directory), Some(metadata)) if metadata.is_dir() => {
                 std::fs::read_dir(path).map_or(true, |mut entries| entries.next().is_some())
             }
-            (Some(Entry::Directory | Entry::File(_)), None) | (Some(Entry::Directory), Some(_)) => {
-                true
-            }
-            (Some(Entry::File(inode)), Some(metadata)) => {
+            (Some(Entry::Directory | Entry::File(_) | Entry::DiskFile(_)), None)
+            | (Some(Entry::Directory), Some(_)) => true,
+            (Some(Entry::File(inode) | Entry::DiskFile(inode)), Some(metadata)) => {
                 let inode = inode.borrow();
                 inode.disk_identity != Some((metadata.dev(), metadata.ino()))
                     || !inode.writes.is_empty()
@@ -296,7 +303,7 @@ impl ReadOnlyStorage {
     }
 
     /// Whether `target` names the same file as `inode`.
-    fn same_file(&self, target: &Path, inode: &Rc<RefCell<Inode>>) -> io::Result<bool> {
+    fn names_inode(&self, target: &Path, inode: &Rc<RefCell<Inode>>) -> io::Result<bool> {
         Ok(match self.find(target)? {
             Found::File(other) => {
                 Rc::ptr_eq(&other, inode)
@@ -313,6 +320,43 @@ impl ReadOnlyStorage {
         })
     }
 
+    fn file_identity(&self, key: &Path) -> io::Result<Option<FileIdentity>> {
+        match self.overlay_entry(key)? {
+            Some(Entry::File(inode)) => {
+                let disk_identity = inode.borrow().disk_identity;
+                return Ok(Some(disk_identity.map_or_else(
+                    || FileIdentity::Prospective(inode),
+                    FileIdentity::Disk,
+                )));
+            }
+            Some(Entry::Removed | Entry::Directory) => return Ok(None),
+            Some(Entry::DiskFile(_)) | None => {}
+        }
+        // A cached open follows the final symlink, but a name comparison must not.
+        let metadata = match std::fs::symlink_metadata(key) {
+            Ok(metadata) => Some(metadata),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
+        let final_is_symlink = metadata.as_ref().is_some_and(std::fs::Metadata::is_symlink);
+        // Even a missing name can be reached through a directory outside the root.
+        for (index, ancestor) in key.ancestors().enumerate() {
+            match std::fs::canonicalize(ancestor) {
+                Ok(canonical) => {
+                    self.check_canonical_inside(&canonical)?;
+                    break;
+                }
+                // An unresolvable final symlink is still not a regular file.
+                Err(_) if index == 0 && final_is_symlink => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(metadata
+            .filter(std::fs::Metadata::is_file)
+            .map(|metadata| FileIdentity::Disk((metadata.dev(), metadata.ino()))))
+    }
+
     fn record(&self, change: PlannedChange) {
         self.overlay.borrow_mut().changes.push(change);
     }
@@ -327,25 +371,35 @@ impl ReadOnlyStorage {
         }
     }
 
-    /// What `key` resolves to: the nearest entry of the overlay, then the disk.
-    fn find(&self, key: &Path) -> io::Result<Found> {
+    /// A projected entry or a hidden disk name, if the overlay has one.
+    fn overlay_entry(&self, key: &Path) -> io::Result<Option<Entry>> {
         let overlay = self.overlay.borrow();
         if let Some(entry) = overlay.entries.get(key) {
-            return Ok(match entry {
-                Entry::Removed => Found::Absent,
-                Entry::Directory => Found::Directory,
-                Entry::File(inode) => Found::File(Rc::clone(inode)),
-            });
+            return Ok(Some(entry.clone()));
         }
-        let hidden = key
+        match key
             .ancestors()
             .skip(1)
             .take_while(|ancestor| ancestor.starts_with(&overlay.root))
-            .find_map(|ancestor| overlay.entries.get(ancestor))
-            .is_some_and(|entry| matches!(entry, Entry::Removed | Entry::Directory));
-        drop(overlay);
-        if hidden {
-            return Ok(Found::Absent);
+            .find_map(|ancestor| overlay.entries.get_key_value(ancestor))
+        {
+            Some((_, Entry::Removed | Entry::Directory)) => Ok(Some(Entry::Removed)),
+            Some((path, Entry::File(_))) => Err(io::Error::new(
+                io::ErrorKind::NotADirectory,
+                format!("{} is not a directory", path.display()),
+            )),
+            Some((_, Entry::DiskFile(_))) | None => Ok(None),
+        }
+    }
+
+    /// What `key` resolves to: the nearest entry of the overlay, then the disk.
+    fn find(&self, key: &Path) -> io::Result<Found> {
+        if let Some(entry) = self.overlay_entry(key)? {
+            return Ok(match entry {
+                Entry::Removed => Found::Absent,
+                Entry::Directory => Found::Directory,
+                Entry::File(inode) | Entry::DiskFile(inode) => Found::File(inode),
+            });
         }
         match std::fs::symlink_metadata(key) {
             Ok(_) => {
@@ -363,11 +417,14 @@ impl ReadOnlyStorage {
 
     /// Refuse a disk path that resolves outside the root.
     fn check_inside(&self, key: &Path) -> io::Result<()> {
-        let canonical = std::fs::canonicalize(key)?;
+        self.check_canonical_inside(&std::fs::canonicalize(key)?)
+    }
+
+    fn check_canonical_inside(&self, canonical: &Path) -> io::Result<()> {
         if canonical.starts_with(&self.overlay.borrow().canonical_root) {
             Ok(())
         } else {
-            Err(outside(&canonical))
+            Err(outside(canonical))
         }
     }
 
@@ -395,7 +452,7 @@ impl ReadOnlyStorage {
                             }))
                         }),
                 );
-                self.set(key, Entry::File(Rc::clone(&inode)));
+                self.set(key, Entry::DiskFile(Rc::clone(&inode)));
                 Ok(inode)
             }
             Found::Directory => Err(io::Error::new(
@@ -597,7 +654,7 @@ impl DurableStorage for ReadOnlyStorage {
             ));
         }
         // Renaming one name of a file onto another changes nothing.
-        if self.same_file(&target, &inode)? {
+        if self.names_inode(&target, &inode)? {
             return Ok(());
         }
         self.require_parent(&target)?;
@@ -645,6 +702,20 @@ impl DurableStorage for ReadOnlyStorage {
         Ok(!matches!(self.find(&key)?, Found::Absent))
     }
 
+    async fn same_file(&self, left: &Path, right: &Path) -> io::Result<bool> {
+        let left = self.key(left)?;
+        let right = self.key(right)?;
+        let left = self.file_identity(&left)?;
+        let right = self.file_identity(&right)?;
+        Ok(match (left, right) {
+            (Some(FileIdentity::Disk(left)), Some(FileIdentity::Disk(right))) => left == right,
+            (Some(FileIdentity::Prospective(left)), Some(FileIdentity::Prospective(right))) => {
+                Rc::ptr_eq(&left, &right)
+            }
+            _ => false,
+        })
+    }
+
     async fn entries(&self, path: &Path) -> io::Result<Vec<StorageEntry>> {
         let key = self.key(path)?;
         let fresh = {
@@ -678,7 +749,7 @@ impl DurableStorage for ReadOnlyStorage {
                 Entry::Directory => {
                     let _: Option<bool> = names.insert(name.to_os_string(), true);
                 }
-                Entry::File(_) => {
+                Entry::File(_) | Entry::DiskFile(_) => {
                     let _: Option<bool> = names.insert(name.to_os_string(), false);
                 }
             }

@@ -169,6 +169,52 @@ pub async fn write_anchor(partition_dir: &str, anchor: SegmentAnchor) -> io::Res
     crate::state_transfer::fsync_dir(partition_dir).await
 }
 
+/// Persist the gap before a zero-byte WAL checkpoint hides its first batch.
+pub(crate) async fn anchor_wal_gap(
+    partition_dir: &str,
+    previous: journal::partition_journal::SegmentPosition,
+    planted_start: u64,
+) -> io::Result<()> {
+    match plan_wal_gap_anchor(partition_dir, previous, planted_start).await? {
+        Some(anchor) => write_anchor(partition_dir, anchor).await,
+        None => Ok(()),
+    }
+}
+
+pub(crate) async fn plan_wal_gap_anchor(
+    partition_dir: &str,
+    previous: journal::partition_journal::SegmentPosition,
+    planted_start: u64,
+) -> io::Result<Option<SegmentAnchor>> {
+    let (sealed_start, sealed_end) = if previous.length > 0 {
+        (previous.start_offset, previous.next_offset - 1)
+    } else {
+        let prior = read_anchor(partition_dir, previous.start_offset)
+            .await?
+            .filter(|prior| prior.planted_start == previous.start_offset)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "an empty WAL reservation has no predecessor anchor",
+                )
+            })?;
+        (prior.sealed_start, prior.sealed_end)
+    };
+    let anchor = SegmentAnchor {
+        planted_start,
+        sealed_start,
+        sealed_end,
+    };
+    match read_anchor(partition_dir, planted_start).await? {
+        Some(existing) if existing == anchor => Ok(None),
+        Some(_) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "a different anchor already describes the WAL gap successor",
+        )),
+        None => Ok(Some(anchor)),
+    }
+}
+
 /// Read the anchor beside the segment starting at `start_offset`.
 ///
 /// `Ok(None)` when the file is absent, is not exactly [`ANCHOR_ENCODED_LEN`]

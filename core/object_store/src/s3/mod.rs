@@ -550,6 +550,7 @@ impl ObjectStore for S3Store {
             size: header_number(headers, &CONTENT_LENGTH)?,
             etag: etag(headers)?,
             last_modified: header_time(headers)?,
+            filesystem_revision: None,
             metadata: user_metadata(headers),
             crc32c: header_crc32c(headers)?,
         })

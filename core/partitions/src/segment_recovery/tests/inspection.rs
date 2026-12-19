@@ -46,6 +46,48 @@ async fn given_intact_segments_when_inspecting_should_verify_every_batch_and_pla
 }
 
 #[compio::test]
+async fn given_an_empty_tail_only_in_the_wal_overlay_when_inspecting_should_keep_the_served_frontier()
+ {
+    let fixture = Fixture::new();
+    let before = fixture.files();
+    let storage = ReadOnlyStorage::new(Path::new(&fixture.directory)).unwrap();
+    let start_offset = 10;
+    let _: journal::read_only_storage::ReadOnlyFile = storage
+        .open(
+            Path::new(&fixture.messages_path(start_offset)),
+            journal::durable_storage::OpenMode::Create,
+        )
+        .await
+        .unwrap();
+    let inspection = inspect_segments(
+        &fixture.config,
+        IggyNamespace::new(STREAM_ID, TOPIC_ID, PARTITION_ID),
+        &fixture.directory,
+        false,
+        Some(SegmentPosition {
+            start_offset,
+            next_offset: start_offset,
+            ..Default::default()
+        }),
+        SegmentFiles::Logs,
+        &storage,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        (
+            inspection.local_segments,
+            inspection.messages,
+            inspection.next_offset
+        ),
+        (3, 10, Some(10))
+    );
+    assert_eq!(inspection.verified_prefixes.len(), 2);
+    assert_eq!(fixture.files(), before);
+}
+
+#[compio::test]
 async fn given_direct_io_when_inspecting_should_verify_unaligned_batches_without_mutation() {
     let mut fixture = Fixture::new();
     if !direct_test_supported(Path::new(&fixture.directory)).await {

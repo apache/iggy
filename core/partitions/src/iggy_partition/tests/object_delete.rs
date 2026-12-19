@@ -16,7 +16,7 @@
 // under the License.
 
 use super::eviction::{KEEP_NOTHING, confirm, evict};
-use super::remote_poll::layout;
+use super::remote_poll::{attach, layout};
 use super::segment_chain::{PREFIX, tiered_partition};
 use super::segment_upload::Recording;
 use super::*;
@@ -56,7 +56,7 @@ pub(super) enum Deletes {
 /// keys it does not hold.
 #[derive(Default)]
 pub(super) struct Faulty {
-    pub(super) inner: MemoryStore,
+    pub(super) inner: Rc<MemoryStore>,
     pub(super) deletes: RefCell<Deletes>,
     pub(super) delete_calls: RefCell<Vec<usize>>,
     lists_also: RefCell<Vec<String>>,
@@ -1043,6 +1043,7 @@ async fn given_segments_still_in_the_list_when_passes_run_should_never_delete_th
     }
     // The `.log` of the first two leaves the disk, and the third stays.
     confirm(&mut partition, &[0, 2]);
+    attach(&mut partition, Rc::clone(&store(&deleter).inner) as _);
     Box::pin(evict(&mut partition, 3, KEEP_NOTHING)).await;
     truncate(&mut partition, 1).await;
     assert_eq!(

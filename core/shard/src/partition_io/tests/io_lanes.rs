@@ -1019,6 +1019,7 @@ async fn given_stopping_owner_when_transfer_work_arrives_should_preserve_pending
                     buf: bytes.clone(),
                 })],
                 target_accepted: true,
+                hash_seals: false,
                 idle_ticks: 0,
                 spill: None,
                 scan: None,

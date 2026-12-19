@@ -21,8 +21,8 @@
 )]
 
 use super::{
-    Chain, ChainError, ChainRecord, EvictionFailure, EvictionJob, HEADER_SIZE, HashSource,
-    LiveChain, ObjectPrefix, RECORD_SIZE, SegmentChain, SegmentDigest, SegmentHashes,
+    Chain, ChainError, ChainRecord, EmptyFrontTrim, EvictionFailure, EvictionJob, HEADER_SIZE,
+    HashSource, LiveChain, ObjectPrefix, RECORD_SIZE, SegmentChain, SegmentDigest, SegmentHashes,
     SegmentRecord, append_record, chain_path, create_chain, decode_chain, encode_header,
     hash_segment_file, read_chain,
 };
@@ -341,6 +341,47 @@ fn given_a_floor_advance_when_encoded_should_decode_to_the_same_record() {
     let stray = HEADER_SIZE + 40;
     bytes[stray] = 1;
     assert_eq!(decode_chain(&bytes).unwrap().records, Vec::new());
+}
+
+#[test]
+fn reanchor_only_extends_an_existing_trim_over_an_empty_front() {
+    let load = |records: &[ChainRecord]| {
+        let chain = decode_chain(&chain_bytes(records)).unwrap();
+        SegmentChain::load(String::new(), LiveChain::new(&chain), None)
+    };
+    let trim = ChainRecord::TrimPoint(9);
+    let retired = ChainRecord::Sealed(segment(0, HashSource::CommitPath));
+    let chain = load(&[retired, trim]);
+    assert!(matches!(
+        chain.prepare_empty_front_trim(10, 100, Some(9)),
+        Ok(EmptyFrontTrim::Append(append)) if append.record == ChainRecord::TrimPoint(99)
+    ));
+    assert!(chain.prepare_empty_front_trim(11, 100, None).is_err());
+    assert!(chain.prepare_empty_front_trim(10, 100, Some(20)).is_err());
+    assert!(chain.prepare_empty_front_trim(0, 9, None).is_err());
+    assert!(matches!(
+        load(&[]).prepare_empty_front_trim(0, 100, None),
+        Ok(EmptyFrontTrim::Untracked)
+    ));
+    assert!(matches!(
+        load(&[ChainRecord::TrimPoint(99)]).prepare_empty_front_trim(10, 100, None),
+        Ok(EmptyFrontTrim::Covered)
+    ));
+    for live in [
+        ChainRecord::Sealed(segment(20, HashSource::Disk)),
+        ChainRecord::Remote(segment(20, HashSource::Disk)),
+        ChainRecord::Advanced(crate::tiered_floor::AdvanceTieredFloor {
+            start: 20,
+            up_to: 29,
+            hash: [7; 32],
+        }),
+    ] {
+        assert!(
+            load(&[trim, live])
+                .prepare_empty_front_trim(10, 100, None)
+                .is_err()
+        );
+    }
 }
 
 #[test]

@@ -19,15 +19,42 @@ use super::{
     IggyPartition, LocalEnvelope, ObjectDeletes, RunningObjectDelete,
     TIERING_RETRY_BACKOFF_BASE_MICROS, TIERING_RETRY_BACKOFF_MAX_SHIFT,
 };
-use crate::PartitionsConfig;
 use crate::segment::{Segment, SegmentLocation};
+use crate::segment_chain::SegmentRecord;
+use crate::{PartitionsConfig, RemoteSegments};
 use consensus::Consensus;
 use iggy_common::{IggyError, IggyTimestamp};
+use iggy_object_store::{ObjectPrefix, TierScope};
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
 use server_common::SegmentStorage;
-use std::time::Duration;
+use server_common::poll::PollHistoryId;
+use std::cell::Cell;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
 use tracing::{debug, error, warn};
+
+// A result waiting on file-lane admission is not an indefinite permission to unlink.
+const EVICTION_PROOF_MAX_AGE: Duration = Duration::from_secs(5);
+
+pub(super) struct EvictionCheck {
+    record: SegmentRecord,
+    prefix: ObjectPrefix,
+    history: PollHistoryId,
+    store: Rc<RemoteSegments>,
+    answer: Rc<Cell<Option<Result<Instant, ()>>>>,
+    _scope: TierScope,
+}
+
+impl EvictionCheck {
+    fn fresh(&self, verified_at: Instant) -> bool {
+        self.store
+            .runtime()
+            .now()
+            .saturating_duration_since(verified_at)
+            < EVICTION_PROOF_MAX_AGE
+    }
+}
 
 const MICROS_PER_SEC: u64 = 1_000_000;
 
@@ -776,8 +803,11 @@ where
 
     /// Keep what the topic says stays on local disk, for the evictions that a
     /// floor advance stages between two passes of the segment cleaner.
-    pub const fn set_local_envelope(&mut self, envelope: Option<LocalEnvelope>) {
-        self.local_envelope = envelope;
+    pub fn set_local_envelope(&mut self, envelope: Option<LocalEnvelope>) {
+        if self.local_envelope != envelope {
+            self.local_envelope = envelope;
+            self.stop_eviction();
+        }
     }
 
     /// Hand the I/O lane the segments that may leave the disk now: sealed,
@@ -790,12 +820,31 @@ where
         let Some(through) = self.eviction_end(now, floor, envelope) else {
             return;
         };
+        self.queue_eviction(through);
+        self.notify_io();
+    }
+
+    pub(super) fn queue_eviction(&mut self, through: u64) {
         self.maintenance.eviction = Some(
             self.maintenance
                 .eviction
                 .map_or(through, |previous| previous.max(through)),
         );
-        self.notify_io();
+    }
+
+    pub(super) fn stop_eviction(&mut self) {
+        if self.maintenance.eviction.is_some() {
+            self.maintenance.eviction = None;
+        }
+        self.eviction_check = None;
+    }
+
+    pub(super) fn eviction_needs_turn(&self) -> bool {
+        self.maintenance.eviction.is_some()
+            && self
+                .eviction_check
+                .as_deref()
+                .is_none_or(|check| check.answer.get().is_some())
     }
 
     /// Whether the tiering job that is ready lets other work go first. It
@@ -968,6 +1017,10 @@ where
     }
 
     pub(super) fn eviction_is_ready(&mut self, through: u64) -> bool {
+        if self.is_shutting_down() {
+            self.stop_eviction();
+            return false;
+        }
         let segments = self.log.segments();
         let slot = self.first_local_slot();
         let next = segments
@@ -981,7 +1034,7 @@ where
                     })
             });
         let Some(segment) = next else {
-            self.maintenance.eviction = None;
+            self.stop_eviction();
             return false;
         };
         let (start_offset, end_offset) = (segment.start_offset, segment.end_offset);
@@ -1009,7 +1062,108 @@ where
             .partition_point(|segment| segment.location == SegmentLocation::Remote)
     }
 
-    pub(super) fn capture_segment_eviction(&self) -> Option<crate::PartitionIoJob<SB>> {
+    fn eviction_target(&self) -> Option<(ObjectPrefix, SegmentRecord, &Rc<RemoteSegments>)> {
+        let start = self
+            .log
+            .segments()
+            .get(self.first_local_slot())?
+            .start_offset;
+        Some((
+            self.object_prefix()?,
+            self.sealed_segment_record(start)?,
+            self.remote_segments()?,
+        ))
+    }
+
+    fn current_eviction_check(&self) -> Option<&EvictionCheck> {
+        let check = self.eviction_check.as_deref()?;
+        let (prefix, record, store) = self.eviction_target()?;
+        (check.prefix == prefix
+            && check.record == record
+            && check.history == self.poll_history
+            && Rc::ptr_eq(&check.store, store))
+        .then_some(check)
+    }
+
+    /// Confirm the copy outside the file lane. An advance can outlive the
+    /// object, including when a transfer sends bytes because the store lost it.
+    pub(super) fn drive_eviction_check(&mut self) -> bool {
+        let Some(through) = self.maintenance.eviction else {
+            return false;
+        };
+        if !self.eviction_is_ready(through) {
+            return false;
+        }
+        if let Some(check) = self.current_eviction_check() {
+            match check.answer.get() {
+                None => return false,
+                Some(Ok(verified_at)) if check.fresh(verified_at) => return true,
+                Some(Ok(_)) => {} // File-lane admission waited too long; check again.
+                Some(Err(())) => {
+                    self.stop_eviction();
+                    return false;
+                }
+            }
+        }
+
+        let Some((prefix, record, store)) = self.eviction_target() else {
+            self.stop_eviction();
+            return false;
+        };
+        let history = self.poll_history;
+        let store = Rc::clone(store);
+        let scope = TierScope::new();
+        let token = scope.token();
+        let answer = Rc::new(Cell::new(None));
+        let report = Rc::clone(&answer);
+        let read = Rc::clone(&store);
+        let wake = self.io_wake();
+        self.eviction_check = Some(Box::new(EvictionCheck {
+            prefix,
+            record,
+            history,
+            store,
+            answer,
+            _scope: scope,
+        }));
+        self.consensus().message_bus().spawn(async move {
+            if let Ok(confirmed) = token
+                .run_until_cancelled(read.confirms_eviction(prefix, &record))
+                .await
+            {
+                report.set(Some(confirmed.then(|| read.runtime().now()).ok_or(())));
+                wake();
+            }
+        });
+        false
+    }
+
+    pub(super) fn capture_segment_eviction(&mut self) -> Option<crate::PartitionIoJob<SB>> {
+        let through = self.maintenance.eviction?;
+        if !self.eviction_is_ready(through) {
+            return None;
+        }
+        let check = self.current_eviction_check()?;
+        if !check
+            .answer
+            .get()
+            .is_some_and(|answer| answer.is_ok_and(|verified_at| check.fresh(verified_at)))
+        {
+            return None;
+        }
+        self.eviction_check = None;
+        self.segment_eviction_job()
+    }
+
+    #[cfg(any(test, feature = "simulator"))]
+    pub(super) async fn confirm_isolated_eviction(&self) -> bool {
+        let Some((prefix, record, store)) = self.eviction_target() else {
+            return false;
+        };
+        store.confirms_eviction(prefix, &record).await
+    }
+
+    pub(super) fn segment_eviction_job(&self) -> Option<crate::PartitionIoJob<SB>> {
         let slot = self.first_local_slot();
         let start_offset = self.log.segments().get(slot)?.start_offset;
         let messages_path = self.log.storages()[slot].segment_and_index_paths().0;
@@ -1026,8 +1180,8 @@ where
     /// disk.
     ///
     /// A record or an unlink that may not be durable fails like any other
-    /// durability failure. A failed unlink only ends the pass: the record is
-    /// durable, so the next pass retries the unlink alone.
+    /// durability failure. A failed unlink ends the pass; the next pass
+    /// checks the object again before retrying.
     pub(super) fn accept_segment_eviction(
         &mut self,
         result: crate::PartitionIoResult,
@@ -1044,7 +1198,7 @@ where
         match evicted.outcome {
             Ok(()) => {}
             Err(crate::segment_chain::EvictionFailure::Unlink) => {
-                self.maintenance.eviction = None;
+                self.stop_eviction();
                 return Ok(false);
             }
             Err(crate::segment_chain::EvictionFailure::Record) => {
@@ -1131,7 +1285,7 @@ where
             segment_bodies: self.uses_segment_bodies(),
             old_index: None,
             chain_append: None,
-            retired: None,
+            deferred: None,
         }
     }
 

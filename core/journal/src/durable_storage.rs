@@ -148,6 +148,14 @@ pub trait DurableStorage {
     fn exists_following_links(&self, path: &Path) -> impl Future<Output = io::Result<bool>> {
         self.exists(path)
     }
+    /// Whether both names identify the same regular file. Missing names or
+    /// backends without file identity return `false`.
+    ///
+    /// # Errors
+    /// Returns the underlying filesystem error.
+    fn same_file(&self, _left: &Path, _right: &Path) -> impl Future<Output = io::Result<bool>> {
+        std::future::ready(Ok(false))
+    }
     /// # Errors
     /// Returns an error for unreadable directories or unsupported file types.
     fn entries(&self, path: &Path) -> impl Future<Output = io::Result<Vec<StorageEntry>>>;
@@ -423,6 +431,24 @@ impl DurableStorage for DiskStorage {
             Ok(_) => Ok(true),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
             Err(error) => Err(error),
+        }
+    }
+
+    #[cfg(unix)]
+    async fn same_file(&self, left: &Path, right: &Path) -> io::Result<bool> {
+        use std::os::unix::fs::MetadataExt;
+
+        let left = compio::fs::symlink_metadata(left).await;
+        let right = compio::fs::symlink_metadata(right).await;
+        match (left, right) {
+            (Ok(left), Ok(right)) => {
+                let identity = |metadata: &compio::fs::Metadata| (metadata.dev(), metadata.ino());
+                Ok(left.is_file() && right.is_file() && identity(&left) == identity(&right))
+            }
+            (Err(error), _) | (_, Err(error)) if error.kind() == io::ErrorKind::NotFound => {
+                Ok(false)
+            }
+            (Err(error), _) | (_, Err(error)) => Err(error),
         }
     }
 

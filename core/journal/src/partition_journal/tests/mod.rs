@@ -264,6 +264,10 @@ impl DurableStorage for FaultyStorage {
         DiskStorage::default().exists(path).await
     }
 
+    async fn same_file(&self, left: &Path, right: &Path) -> io::Result<bool> {
+        DiskStorage::default().same_file(left, right).await
+    }
+
     async fn entries(&self, path: &Path) -> io::Result<Vec<StorageEntry>> {
         DiskStorage::default().entries(path).await
     }

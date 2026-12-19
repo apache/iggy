@@ -44,6 +44,8 @@ mod topology;
 pub use crate::dispatch::host::ServerHost;
 pub use credentials::{apply_default_root_credentials, initialize_root_user};
 pub use fd_limit::{OpenFileLimit, OpenFileLimitError, raise_open_file_limit};
+#[cfg(test)]
+pub(crate) use partition_preflight::inspect_fixture_wal;
 pub use storage_preflight::storage_preflight;
 pub use threads::ShardHandles;
 
