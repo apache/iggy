@@ -21,6 +21,7 @@
 use std::cell::RefCell;
 use std::ops::Range;
 use std::rc::Rc;
+use std::time::Duration;
 
 use crate::copy::{ComposeSource, CopiedObject, CopySource};
 use crate::error::ObjectStoreError;
@@ -178,6 +179,17 @@ impl<S: ObjectStore> ObjectStore for RecordingStore<S> {
         self.inner.head(key).await
     }
 
+    async fn head_verified(&self, key: &str, size: u64) -> Result<ObjectMeta, ObjectStoreError> {
+        self.calls.push(StoreCall::Head {
+            key: key.to_owned(),
+        });
+        self.inner.head_verified(key, size).await
+    }
+
+    fn verification_read_budget(&self, size: u64) -> Duration {
+        self.inner.verification_read_budget(size)
+    }
+
     async fn delete(&self, keys: &[String]) -> Result<DeleteOutcome, ObjectStoreError> {
         self.calls.push(StoreCall::Delete {
             keys: keys.to_vec(),
@@ -249,7 +261,53 @@ mod tests {
     use futures::executor::block_on;
 
     use super::*;
+    use crate::contract::shard_runtime;
+    use crate::fs::FsStore;
     use crate::memory::MemoryStore;
+
+    #[test]
+    fn given_a_recorded_fs_store_when_verifying_should_detect_body_corruption() {
+        let directory = tempfile::tempdir().unwrap();
+        let key = "a/object";
+        let body = b"body";
+        let size = body.len() as u64;
+        let inner = FsStore::new(directory.path());
+        let budget = inner.verification_read_budget(size);
+        shard_runtime().block_on(async {
+            inner
+                .put(
+                    key,
+                    PutBody::from_bytes(body.as_slice()),
+                    &PutOptions::default(),
+                )
+                .await
+                .unwrap();
+            let store = RecordingStore::new(inner);
+            assert_eq!(
+                store.head_verified(key, size).await.unwrap().crc32c,
+                Some(crc32c::crc32c(body))
+            );
+
+            let path = directory.path().join(key);
+            let mut bytes = std::fs::read(&path).unwrap();
+            *bytes.last_mut().unwrap() ^= 1;
+            std::fs::write(path, bytes).unwrap();
+            assert!(matches!(
+                store.head_verified(key, size).await,
+                Err(ObjectStoreError::Malformed(_))
+            ));
+            assert_eq!(store.verification_read_budget(size), budget);
+            assert_eq!(
+                store.calls().all(),
+                vec![
+                    StoreCall::Head {
+                        key: key.to_owned()
+                    };
+                    2
+                ]
+            );
+        });
+    }
 
     #[test]
     fn given_calls_when_recording_should_keep_each_in_order_and_pass_it_on() {
