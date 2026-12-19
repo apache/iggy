@@ -812,7 +812,7 @@ actor ClientCore {
             let attempted = try await attempt(
                 code: code, payload: payload, context: context, lineage: lineage, request: &request, epoch: &epoch, outcome: &outcome,
                 transientDeadline: transientDeadline,
-                readDeadline: deadline, replaysUncommitted: true)
+                readDeadline: deadline, replaysUncommitted: true, refused: refused)
             switch attempted {
             case .success(let reply):
                 refreshCredentials(afterCommitting: code, payload: payload)
@@ -970,10 +970,14 @@ actor ClientCore {
     /// accepted.
     private func attempt(
         code: UInt32, payload: [UInt8], context: PartitionContext, lineage: UInt64, request: inout VSRFrame.EncodedRequest?, epoch: inout UInt64,
-        outcome: inout RetryOutcome, transientDeadline: ContinuousClock.Instant, readDeadline: ContinuousClock.Instant, replaysUncommitted: Bool
+        outcome: inout RetryOutcome, transientDeadline: ContinuousClock.Instant, readDeadline: ContinuousClock.Instant, replaysUncommitted: Bool,
+        refused: IggyError? = nil
     ) async throws -> Result<ExchangeReply, IggyError> {
         guard try await exchangeLock.lock(deadline: readDeadline) else {
-            return .failure(IggyError(.transientNotAccepted, context: "the request deadline passed waiting for the connection before command \(code) was sent"))
+            // Nothing went out, so the last refusal of the request still holds.
+            return .failure(
+                refused
+                    ?? IggyError(.transientNotAccepted, context: "the request deadline passed waiting for the connection before command \(code) was sent"))
         }
         defer { exchangeLock.unlock() }
         return await exchangeLocked(
