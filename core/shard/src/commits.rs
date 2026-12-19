@@ -20,9 +20,11 @@ use super::{
     refresh_metadata_dvc_suffix, refresh_partition_dvc_suffix, respond_start_view,
     split_local_actions,
 };
+use partitions::IggyPartition;
 use partitions::state_transfer::TransferPeer;
 use server_common::sharding::METADATA_GROUP;
 
+use crate::primary_rebalance::NodeHandoffState;
 use crate::served_reads::{LandedRead, ServedReadKey};
 use crate::shards_table::ShardsTable;
 use crate::vsr_dispatch::{dispatch_partition_journal_actions, dispatch_vsr_actions};
@@ -67,12 +69,13 @@ where
             return;
         };
         let sender = msg.header().replica;
+        let node = self.node_handoff_state();
         for entry in &entries {
-            self.on_commit_entry(entry, sender).await;
+            self.on_commit_entry(entry, sender, node).await;
         }
     }
 
-    async fn on_commit_entry(&self, header: &CommitEntry, sender: u8)
+    async fn on_commit_entry(&self, header: &CommitEntry, sender: u8, node: NodeHandoffState)
     where
         B: MessageBus + 'static,
         MJ: JournalHandle,
@@ -106,7 +109,7 @@ where
                     &self.reply_outbox,
                     consensus,
                     &header,
-                    self.is_leaving(),
+                    node.metadata_reply_flags(),
                 );
             }
             match outcome {
@@ -181,7 +184,7 @@ where
                 &self.reply_outbox,
                 consensus,
                 &header,
-                self.is_leaving(),
+                node.partition_reply_flags(partition),
             );
         }
         match outcome {
@@ -189,15 +192,19 @@ where
                 if !partition.consensus().is_transferring() {
                     partition.commit_journal(config).await;
                     // Same-view late-joiner backstop: a lagging backup drops
-                    // out-of-order prepares silently and StartView adoption
-                    // is otherwise the only repair-arming site, so without
-                    // this a same-view gap wedges until a view change. If
-                    // the primary compacted past the gap, repair answers
-                    // RangeEvicted and the refusal path converts to
-                    // transfer.
-                    let _: bool = self
-                        .maybe_request_partition_repair(partition, header.replica)
-                        .await;
+                    // out-of-order prepares silently, and this arms its
+                    // repair before the debounce of the gap sweep runs out.
+                    // If the primary compacted past the gap, repair answers
+                    // RangeEvicted and the refusal path converts to transfer.
+                    if !self.leaves_gap_to_sweep(
+                        IggyNamespace::from_raw(header.group),
+                        partition,
+                        node.overloaded,
+                    ) {
+                        let _: bool = self
+                            .maybe_request_partition_repair(partition, header.replica)
+                            .await;
+                    }
                 }
             }
             CommitOutcome::RespondStartView => {
@@ -214,6 +221,26 @@ where
             }
             CommitOutcome::Accepted | CommitOutcome::Ignored => {}
         }
+    }
+
+    /// Whether the commit heartbeat leaves the gap of `partition` to the
+    /// debounced gap sweep. The primary paces its prepares to a backup that
+    /// falls behind but not its commits, so an overloaded node hears of each
+    /// op long before the op leaves its own inbox. While its prepares still
+    /// arrive in order, or while the primary still probes it and so replays
+    /// what it lacks, a repair would fetch the same ops a second time, and
+    /// the sweep restarts its debounce for as long as that lasts.
+    fn leaves_gap_to_sweep(
+        &self,
+        namespace: IggyNamespace,
+        partition: &IggyPartition<B, SB>,
+        node_overloaded: bool,
+    ) -> bool {
+        (node_overloaded && partition.receives_prepares_in_order())
+            || self
+                .plane
+                .partitions()
+                .primary_replays_missing_ops(namespace, partition)
     }
 
     /// Count each valid entry of a reply batch. An invalid entry does not stop
@@ -270,12 +297,7 @@ where
                     && entry.view == consensus.view()
                     && let Some(node) = consensus.members().node(entry.replica)
                 {
-                    let namespace = IggyNamespace::from_raw(entry.group);
-                    if entry.storage_recovering() || entry.leaving() {
-                        self.forget_heartbeat_answer(namespace, node);
-                    } else {
-                        self.note_heartbeat_answer(namespace, node);
-                    }
+                    self.note_heartbeat_answer(node, entry);
                 }
             }
         }
@@ -302,6 +324,7 @@ where
         let frame_entries =
             commit_batch::entries_per_frame::<CommitEntry>(self.bus_max_message_size.get());
         for (peer, peer_queue) in batches.peers {
+            self.note_heartbeats_sent(&peer_queue);
             for frame in peer_queue.chunks(frame_entries) {
                 let entries: Vec<CommitEntry> = frame.iter().map(|queued| queued.entry).collect();
                 let Some(message) =
@@ -448,7 +471,7 @@ where
             return;
         }
         let planes = self.plane.inner();
-        let (consensus, progress) = if let Some(consensus) = &planes.0.consensus
+        let (consensus, progress, probed_partition) = if let Some(consensus) = &planes.0.consensus
             && consensus.group() == header.group
         {
             if header.kind == PrepareProgressHeader::REPLY {
@@ -478,7 +501,7 @@ where
                 held_op: received,
                 received_op: received,
             };
-            (consensus, ready.then_some(prefix))
+            (consensus, ready.then_some(prefix), None)
         } else {
             let Some(partition) = planes.1.0.get_by_ns(&IggyNamespace::from_raw(header.group))
             else {
@@ -495,7 +518,7 @@ where
                 }
                 return;
             }
-            (consensus, partition.replication_progress())
+            (consensus, partition.replication_progress(), Some(partition))
         };
         if header.kind != PrepareProgressHeader::PROBE
             || header.nonce == 0
@@ -524,10 +547,21 @@ where
             });
         // A lost reply is not sent again here: the primary keeps its
         // checkpoint and sends the probe again with the same nonce.
-        let _: Option<()> = consensus
+        let sent = consensus
             .send_to_member(header.replica, reply.into_generic().into_frozen())
             .await
-            .ok();
+            .is_ok();
+        // The primary replays only past a held prefix that reached it.
+        if let Some(partition) = probed_partition {
+            let held_op = progress
+                .filter(|_| sent && partition.consensus().view() == header.view)
+                .map(|prefix| prefix.held_op);
+            planes.1.0.note_primary_probe_answer(
+                IggyNamespace::from_raw(header.group),
+                partition,
+                held_op,
+            );
+        }
     }
 
     async fn on_storage_view(&self, header: &PrepareProgressHeader)

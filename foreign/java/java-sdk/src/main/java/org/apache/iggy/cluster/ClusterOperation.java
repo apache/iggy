@@ -20,6 +20,7 @@
 package org.apache.iggy.cluster;
 
 import com.fasterxml.jackson.annotation.JsonCreator;
+import com.fasterxml.jackson.annotation.JsonEnumDefaultValue;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import com.fasterxml.jackson.annotation.JsonSubTypes;
 import com.fasterxml.jackson.annotation.JsonTypeInfo;
@@ -207,7 +208,11 @@ public record ClusterOperation(
         @JsonProperty("metadata_membership")
         METADATA_MEMBERSHIP,
         @JsonProperty("release_activation")
-        RELEASE_ACTIVATION
+        RELEASE_ACTIVATION,
+        // HTTP has no protocol negotiation, so it reports kinds this SDK does not define.
+        @JsonEnumDefaultValue
+        @JsonProperty("unknown")
+        UNKNOWN
     }
 
     public enum State {

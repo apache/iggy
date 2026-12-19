@@ -64,6 +64,7 @@ rmcp = { workspace = true, features = [
     "transport-streamable-http-client-reqwest",
 ] }
 serde_json = { workspace = true }
+server_common = { workspace = true, features = ["direct-io-tests"] }
 # Starts Floci, the S3 store of the tests that run tiered storage on s3.
 testcontainers = { workspace = true }
 tokio = { workspace = true }
@@ -100,11 +101,11 @@ predicates = { workspace = true }
 secrecy = { workspace = true }
 serde = { workspace = true }
 serial_test = { workspace = true }
-server_common = { workspace = true }
 sysinfo = { workspace = true }
 tempfile = { workspace = true }
 test-case = { workspace = true }
 twox-hash = { workspace = true }
+upgrade = { workspace = true }
 zip = { workspace = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))'.dev-dependencies]

@@ -32,17 +32,18 @@ use bytes::{Bytes, BytesMut};
 use chrono::Local;
 use consensus::MetadataHandle;
 use iggy_binary_protocol::codes::{
-    DESCRIBE_OPTIONS_CODE, GET_CLIENT_CODE, GET_CLIENTS_CODE, GET_CLUSTER_MEMBERS_CODE,
-    GET_CLUSTER_OPERATION_CODE, GET_CONSUMER_GROUP_CODE, GET_CONSUMER_GROUPS_CODE,
-    GET_CONSUMER_OFFSET_CODE, GET_METADATA_CHANGES_CODE, GET_PARTITIONS_CODE,
-    GET_PERSONAL_ACCESS_TOKENS_CODE, GET_SNAPSHOT_FILE_CODE, GET_STATS_CODE, GET_STREAM_CODE,
-    GET_STREAMS_CODE, GET_TOPIC_CODE, GET_TOPICS_CODE, GET_USER_CODE, GET_USERS_CODE,
-    POLL_MESSAGES_CODE,
+    ATTEST_MIGRATION_CODE, DESCRIBE_OPTIONS_CODE, GET_CLIENT_CODE, GET_CLIENTS_CODE,
+    GET_CLUSTER_MEMBERS_CODE, GET_CLUSTER_OPERATION_CODE, GET_CONSUMER_GROUP_CODE,
+    GET_CONSUMER_GROUPS_CODE, GET_CONSUMER_OFFSET_CODE, GET_METADATA_CHANGES_CODE,
+    GET_PARTITIONS_CODE, GET_PERSONAL_ACCESS_TOKENS_CODE, GET_SNAPSHOT_FILE_CODE, GET_STATS_CODE,
+    GET_STREAM_CODE, GET_STREAMS_CODE, GET_TOPIC_CODE, GET_TOPICS_CODE, GET_USER_CODE,
+    GET_USERS_CODE, POLL_MESSAGES_CODE,
 };
 use iggy_binary_protocol::primitives::page::WirePageQuery;
 use iggy_binary_protocol::primitives::partition_history::PartitionContext;
 use iggy_binary_protocol::requests::cluster::{
-    GetClusterMembersRequest, GetClusterOperationRequest, ManageClusterRequest,
+    AttestMigrationRequest, GetClusterMembersRequest, GetClusterOperationRequest,
+    ManageClusterRequest,
 };
 use iggy_binary_protocol::requests::consumer_groups::{
     CreateConsumerGroupRequest, DeleteConsumerGroupRequest, GetConsumerGroupRequest,
@@ -110,27 +111,28 @@ use iggy_common::wire_conversions::{
     permissions_to_wire, personal_access_tokens_from_wire,
 };
 use iggy_common::{
-    AdmitClusterNode, CancelClusterOperation, ClientInfo, ClientInfoDetails, ClusterIdentity,
-    ClusterMembers, ClusterMetadata, ClusterMutation, ClusterOperation, ClusterOperationSelector,
-    ClusterRequestId, Consumer, ConsumerGroup, ConsumerGroupDetails, ConsumerOffsetInfo,
-    DEFAULT_MAX_TOPIC_SIZE, Identifier, IdentityInfo, IggyError, MetadataChanges,
-    MetadataChangesQuery, NamedPageQuery, OptionSpec, OptionStorage, OptionsScope, Page, PageQuery,
-    Partition, Partitioning, PersonalAccessTokenInfo, PollMessages, PolledMessages,
-    PollingStrategy, RawPersonalAccessToken, SendMessagesConfirmations, Stats, Stream,
-    StreamDetails, TokenInfo, Topic, TopicDetails, UserInfo, UserInfoDetails, Validatable,
-    descriptors_for, erase_buffer,
+    AdmitClusterNode, AttestMigration, CancelClusterOperation, ClientInfo, ClientInfoDetails,
+    ClusterIdentity, ClusterMembers, ClusterMetadata, ClusterMutation, ClusterOperation,
+    ClusterOperationSelector, ClusterRequestId, Consumer, ConsumerGroup, ConsumerGroupDetails,
+    ConsumerOffsetInfo, DEFAULT_MAX_TOPIC_SIZE, Identifier, IdentityInfo, IggyError,
+    MetadataChanges, MetadataChangesQuery, MigrationAttestation, NamedPageQuery, OptionSpec,
+    OptionStorage, OptionsScope, Page, PageQuery, Partition, Partitioning, PersonalAccessTokenInfo,
+    PollMessages, PolledMessages, PollingStrategy, RawPersonalAccessToken,
+    SendMessagesConfirmations, Stats, Stream, StreamDetails, TokenInfo, Topic, TopicDetails,
+    UserInfo, UserInfoDetails, Validatable, descriptors_for, erase_buffer,
 };
 use metadata::cluster_evidence::ClusterEvidence;
 use metadata::impls::metadata::StreamsFrontend;
 use metadata::permissioner::Permissioner;
 use metadata::stm::stream::{PollMetadata, StreamsInner};
-use partitions::{PollingArgs, PollingConsumer};
+use partitions::{Fragment, PollingArgs, PollingConsumer};
 use secrecy::zeroize::Zeroizing;
 use secrecy::{ExposeSecret, SecretString};
 use send_wrapper::SendWrapper;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use server_common::MESSAGE_ALIGN;
+use server_common::disk_io::BytePermit;
 use server_common::iobuf::Frozen;
 use server_common::sharding::IggyNamespace;
 use shard::metrics::LongTermLag;
@@ -141,8 +143,10 @@ use shard::{
 use crate::dispatch::cluster::{
     ClusterReadRule, evidence_on_shard_zero, members_from_shard, operation_from_shard,
 };
+use crate::dispatch::import::ReadEffect;
 use crate::dispatch::login_error::LoginRegisterError;
 use crate::dispatch::metadata_changes::metadata_changes_page;
+use crate::dispatch::migration::attest_migration_on_owner;
 use crate::dispatch::partition::{
     ConsumerOffsetTarget, fence_poll_context, resolve_consumer_offset_request,
     resolve_poll_request, resolve_primary_consumer_offset_request,
@@ -164,7 +168,7 @@ use crate::http::reads::{
     authorize_data_plane, authorize_offset_write, authorize_read, await_metadata_floor,
     await_recovery_barrier, check_partition_freshness, check_partition_incarnation,
     gate_local_read, read_local, read_whole_list, resolve_gate_stream, resolve_gate_topic,
-    resolve_gate_topic_ids, resolve_gate_user, topic_durability,
+    resolve_gate_user, resolve_read_topic, topic_durability,
 };
 use crate::http::reply::{
     committed_payload, decode_consumer_group_details, decode_raw_pat_token, decode_stream_details,
@@ -926,6 +930,45 @@ pub(in crate::http) async fn get_cluster_identity(
     Json(state.build_cluster_identity())
 }
 
+/// `POST /cluster/migrations/attest`: this node's keyed attestation of the
+/// export decision it applied. Answered locally, never forwarded, because the
+/// verifier needs one answer from each voter.
+pub(in crate::http) async fn attest_cluster_migration(
+    State(state): State<HttpState>,
+    identity: Identity,
+    Query(query): Query<ConsistencyQuery>,
+    Json(request): Json<AttestMigration>,
+) -> Result<Json<MigrationAttestation>, ReadError> {
+    SendWrapper::new(gate_local_read(
+        &state,
+        &identity,
+        query.consistency,
+        ATTEST_MIGRATION_CODE,
+        Permissioner::manage_cluster,
+    ))
+    .await?;
+    let request = AttestMigrationRequest::from(&request);
+    request
+        .validate()
+        .map_err(|_| ReadError::Rejected(IggyError::InvalidCommand))?;
+    let response = SendWrapper::new(attest_migration_on_owner(
+        &state.shard,
+        identity.user_id,
+        request,
+    ))
+    .await
+    .map_err(ReadError::Rejected)?;
+    authorize_read(
+        &state,
+        &identity,
+        query.consistency,
+        Permissioner::manage_cluster,
+    )?;
+    MigrationAttestation::try_from(response)
+        .map(Json)
+        .map_err(ReadError::Rejected)
+}
+
 /// `GET /clients`: list every connected client across all shards as the same
 /// `Vec<ClientInfo>` JSON the legacy server returns.
 ///
@@ -1450,10 +1493,16 @@ async fn poll_messages_impl(
     ))
     .await?;
     let gate_rule = |permissioner: &Permissioner, uid| {
-        resolve_gate_topic_ids(&state, &stream_id, &topic_id)
-            .map_or(Ok(()), |(stream_id, topic_id)| {
-                permissioner.poll_messages(uid, stream_id, topic_id)
-            })
+        resolve_read_topic(
+            &state,
+            uid,
+            &stream_id,
+            &topic_id,
+            ReadEffect::poll(query.auto_commit),
+        )?
+        .map_or(Ok(()), |(stream_id, topic_id)| {
+            permissioner.poll_messages(uid, stream_id, topic_id)
+        })
     };
     SendWrapper::new(gate_local_read(
         &state,
@@ -1628,6 +1677,7 @@ fn polled_messages_reply(
         Some(PartitionReadReply::Poll {
             context,
             fragments,
+            empty_permit,
             current_offset,
             encryptor,
             ..
@@ -1641,6 +1691,8 @@ fn polled_messages_reply(
                     .max(state.shard.plane.metadata().applied_frontier().get()),
                 ..context
             };
+            let permit =
+                empty_permit.or_else(|| fragments.first().and_then(Fragment::permit).cloned());
             let body = build_polled_messages_body(
                 partition_id,
                 current_offset,
@@ -1649,15 +1701,43 @@ fn polled_messages_reply(
                 encryptor.as_deref(),
             )
             .map_err(ReadError::Rejected)?;
-            Ok(
-                Json(PolledMessages::from_bytes(body, strategy).map_err(ReadError::Rejected)?)
-                    .into_response(),
+            let Some(permit) = permit else {
+                let messages =
+                    PolledMessages::from_bytes(body, strategy).map_err(ReadError::Rejected)?;
+                return Ok(Json(messages).into_response());
+            };
+            let chunks = PolledMessages::json_chunks_from_bytes(body)
+                .map_err(ReadError::Rejected)?
+                .map(move |chunk| {
+                    chunk.map(|json| {
+                        Bytes::from_owner(PollBody {
+                            body: json,
+                            _permit: Arc::clone(&permit),
+                        })
+                    })
+                });
+            Ok((
+                [(header::CONTENT_TYPE, "application/json")],
+                Body::from_stream(futures::stream::iter(chunks)),
             )
+                .into_response())
         }
         Some(PartitionReadReply::NotFound) => Err(ReadError::NotFound),
         Some(PartitionReadReply::Rejected(error)) => Err(ReadError::Rejected(error)),
         Some(_) => Err(ReadError::Rejected(IggyError::InvalidCommand)),
         None => Err(ReadError::Timeout),
+    }
+}
+
+// Hyper can keep the bytes after it drops the response and its extensions.
+struct PollBody {
+    body: Vec<u8>,
+    _permit: Arc<BytePermit>,
+}
+
+impl AsRef<[u8]> for PollBody {
+    fn as_ref(&self) -> &[u8] {
+        &self.body
     }
 }
 
@@ -1695,7 +1775,7 @@ pub(in crate::http) async fn get_consumer_offset(
     ))
     .await?;
     let gate_rule = |permissioner: &Permissioner, uid| {
-        resolve_gate_topic_ids(&state, &stream_id, &topic_id)
+        resolve_read_topic(&state, uid, &stream_id, &topic_id, ReadEffect::Read)?
             .map_or(Ok(()), |(stream_id, topic_id)| {
                 permissioner.get_consumer_offset(uid, stream_id, topic_id)
             })
@@ -2427,7 +2507,8 @@ pub(in crate::http) async fn create_pat(
         error @ (WriteError::Rejected(_)
         | WriteError::MalformedMember(_)
         | WriteError::Evicted(_)
-        | WriteError::Unavailable) => error,
+        | WriteError::Unavailable
+        | WriteError::PayloadTooLarge) => error,
     })?;
     let reply =
         build_raw_pat_reply(&request_header, committed, raw_token).map_err(WriteError::Rejected)?;
@@ -2493,16 +2574,15 @@ pub(in crate::http) async fn get_cluster_members(
     State(state): State<HttpState>,
     identity: Identity,
     Query(pairs): Query<Vec<(String, String)>>,
-) -> Result<Json<ClusterMembers>, ReadError> {
+) -> Result<(HeaderMap, Json<ClusterMembers>), ReadError> {
     let rule = Permissioner::get_cluster_members;
     let read = cluster_read_evidence(&state, &identity, &pairs, GET_CLUSTER_MEMBERS_CODE, rule);
     let (page, evidence) = SendWrapper::new(read).await?;
     let request = GetClusterMembersRequest { page };
     let response = members_from_shard(&state.shard, &state.roster, &evidence, &request)
         .map_err(ReadError::Rejected)?;
-    ClusterMembers::try_from(response)
-        .map(Json)
-        .map_err(ReadError::Rejected)
+    let members = ClusterMembers::try_from(response).map_err(ReadError::Rejected)?;
+    Ok((state.release_headers(), Json(members)))
 }
 
 /// `GET /cluster/operations/active`: the operation in progress, with one
@@ -2740,11 +2820,44 @@ mod tests {
     use metadata::stm::stamped_slab::WITHOUT_OP;
     use metadata::stm::stream::{Stream, Topic};
     use serde_json::Value;
+    use server_common::disk_io::ByteBudget;
     use server_common::sharding::IggyNamespace;
 
+    use crate::dispatch::test_support::stored_batch_record;
+    use crate::http::reads::tests::read_state;
     use crate::http::reply::classify_partition_reply;
     use crate::http::wire::build_request_message;
     use crate::reply_frame::build_deny_reply;
+
+    #[compio::test]
+    async fn direct_poll_charge_survives_json_encoding_and_response_drop() {
+        let state = read_state();
+        let budget = ByteBudget::new(MESSAGE_ALIGN as u64);
+        let mut record = stored_batch_record(None);
+        record.hold_permit(Arc::new(budget.try_acquire(MESSAGE_ALIGN).unwrap()));
+        let reply = PartitionReadReply::Poll {
+            context: PartitionContext::default(),
+            empty_permit: None,
+            current_offset: 1,
+            fragments: std::iter::once(Fragment::whole(record)).collect(),
+            encryptor: None,
+            next_offset: None,
+        };
+        let Ok(response) = polled_messages_reply(&state, 3, &PollingStrategy::first(), Some(reply))
+        else {
+            panic!("a valid poll should be encoded");
+        };
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<PolledMessages>(&body)
+                .unwrap()
+                .count,
+            2
+        );
+        assert_eq!(budget.used(), MESSAGE_ALIGN as u64);
+        drop(body);
+        assert_eq!(budget.used(), 0);
+    }
 
     #[test]
     fn given_lags_when_sampling_them_should_name_each_by_its_stream_and_topic_and_drop_the_unknown()

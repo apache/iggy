@@ -554,6 +554,252 @@ async fn given_a_lost_connection_when_reading_should_reconnect_and_bind_the_same
 }
 
 #[compio::test]
+async fn given_a_minimum_op_when_nodes_fail_or_lag_should_name_it_to_each_until_one_meets_it() {
+    let lost =
+        FakePeer::start(|request| (request.code == GET_STREAMS_CODE).then_some(Answer::Close))
+            .await;
+    let lagging = FakePeer::start(|request| {
+        (request.code == GET_STREAMS_CODE).then(|| Answer::Status(IggyError::TransientNotAccepted))
+    })
+    .await;
+    let current = FakePeer::start(echo_streams).await;
+    let nodes = [&lost, &lagging, &current];
+    let link = PeerLink::new(settings(nodes.map(|node| node.address).to_vec())).unwrap();
+
+    let reply: Text = link
+        .call_at(GET_STREAMS_CODE, &text("ask"), 12)
+        .await
+        .unwrap();
+
+    assert_eq!(reply, text("streams"));
+    for node in nodes {
+        let reads = node.with_code(GET_STREAMS_CODE);
+        assert_eq!(reads.len(), 1);
+        assert_eq!(reads[0].header.minimum_metadata_op, 12);
+    }
+}
+
+#[compio::test]
+async fn given_a_node_that_refuses_later_than_the_timeout_when_called_again_should_ask_the_next() {
+    let lagging =
+        FakePeer::start(|request| (request.code == GET_STREAMS_CODE).then_some(Answer::Silent))
+            .await;
+    let current = FakePeer::start(echo_streams).await;
+    let link = PeerLink::new(settings(vec![lagging.address, current.address])).unwrap();
+
+    let first = link
+        .call_at::<_, Text>(GET_STREAMS_CODE, &text("ask"), 12)
+        .await;
+    let second: Text = link
+        .call_at(GET_STREAMS_CODE, &text("ask"), 12)
+        .await
+        .unwrap();
+    let _: Text = link
+        .call_at(GET_STREAMS_CODE, &text("ask"), 12)
+        .await
+        .unwrap();
+
+    assert!(matches!(first, Err(LinkError::Timeout)));
+    assert_eq!(second, text("streams"));
+    assert_eq!(lagging.with_code(GET_STREAMS_CODE).len(), 1);
+    assert_eq!(current.with_code(GET_STREAMS_CODE).len(), 2);
+}
+
+#[compio::test]
+async fn given_the_source_of_a_reply_when_its_connection_ends_should_not_ask_the_node_again() {
+    let peer = FakePeer::start(|request| match request.payload.as_slice() {
+        b"close" => Some(Answer::Close),
+        _ => echo_streams(request),
+    })
+    .await;
+    let link = link_to(&peer);
+    let (_, source) = link
+        .call_at_with_source::<_, Text>(GET_STREAMS_CODE, &text("ask"), 12)
+        .await
+        .unwrap();
+
+    let again: Text = link
+        .call_source(&source, GET_STREAMS_CODE, &text("ask"))
+        .await
+        .unwrap();
+    let closed = link
+        .call_source::<_, Text>(&source, GET_STREAMS_CODE, &text("close"))
+        .await;
+    let after = link
+        .call_source::<_, Text>(&source, GET_STREAMS_CODE, &text("ask"))
+        .await;
+
+    assert_eq!(again, text("streams"));
+    assert!(matches!(closed, Err(LinkError::ConnectionLost)));
+    assert!(matches!(after, Err(LinkError::ConnectionLost)));
+    assert_eq!(peer.connections(), 1);
+}
+
+#[compio::test]
+async fn given_a_separate_link_when_connected_should_register_a_session_of_its_own() {
+    let peer = FakePeer::start(|_| None).await;
+    let link = link_to(&peer);
+    link.connect().await.unwrap();
+    let session = link.session().unwrap();
+
+    let separate = link.separate().unwrap();
+    separate.connect().await.unwrap();
+
+    assert!(separate.session().unwrap().registered_op() > session.registered_op());
+    assert_eq!(link.session(), Some(session));
+}
+
+/// Two nodes whose roster names `leader`, the first of them the seed.
+async fn cluster_led_by(leader: &Rc<Cell<u8>>) -> [FakePeer; 2] {
+    let addresses = Rc::new(RefCell::new(Vec::new()));
+    let start = || {
+        let addresses = Rc::clone(&addresses);
+        let leader = Rc::clone(leader);
+        FakePeer::start(move |request| match request.code {
+            GET_CLUSTER_METADATA_CODE => {
+                Some(Answer::Payload(roster(&addresses.borrow(), leader.get())))
+            }
+            _ => echo_streams(request),
+        })
+    };
+    let nodes = [start().await, start().await];
+    addresses
+        .borrow_mut()
+        .extend(nodes.iter().map(|node| node.address));
+    nodes
+}
+
+#[compio::test]
+async fn given_a_learned_leader_when_a_separate_link_connects_should_not_need_the_seed() {
+    let [seed, learned] = cluster_led_by(&Rc::new(Cell::new(1))).await;
+    let link = link_to(&seed);
+    link.connect().await.unwrap();
+    let _: Text = link.call(GET_STREAMS_CODE, &text("ask")).await.unwrap();
+
+    let separate = link.separate().unwrap();
+    let tried: Vec<SocketAddr> = separate.nodes().iter().map(|node| node.address).collect();
+    separate.connect().await.unwrap();
+
+    assert_eq!(tried, [learned.address, seed.address]);
+    assert_eq!((seed.connections(), learned.connections()), (1, 2));
+}
+
+#[compio::test]
+async fn given_a_node_that_stalls_sign_ins_when_connecting_separately_again_should_ask_the_next() {
+    let stalls = Rc::new(Cell::new(false));
+    let addresses = Rc::new(RefCell::new(Vec::new()));
+    let start = |stalls: Rc<Cell<bool>>| {
+        let addresses = Rc::clone(&addresses);
+        FakePeer::start(move |request| {
+            if stalls.get() && request.header.operation == Operation::Register {
+                return Some(Answer::Silent);
+            }
+            (request.code == GET_CLUSTER_METADATA_CODE)
+                .then(|| Answer::Payload(roster(&addresses.borrow(), 0)))
+        })
+    };
+    let stalled = start(Rc::clone(&stalls)).await;
+    let healthy = start(Rc::default()).await;
+    addresses
+        .borrow_mut()
+        .extend([stalled.address, healthy.address]);
+    let link = link_to(&stalled);
+    link.connect().await.unwrap();
+    stalls.set(true);
+
+    let first = link.connect_separate().await;
+    let second = link.connect_separate().await;
+
+    assert!(matches!(first, Err(LinkError::Timeout)));
+    assert!(second.unwrap().0.session().is_some());
+    assert_eq!(healthy.with_operation(Operation::Register).len(), 1);
+}
+
+#[compio::test]
+async fn given_a_stalled_leader_when_reading_over_a_separate_sign_in_should_ask_the_node_that_signed_in()
+ {
+    let addresses = Rc::new(RefCell::new(Vec::new()));
+    let start = |stalls: bool| {
+        let addresses = Rc::clone(&addresses);
+        FakePeer::start(move |request| match request.code {
+            GET_CLUSTER_METADATA_CODE => Some(Answer::Payload(roster(&addresses.borrow(), 1))),
+            GET_STREAMS_CODE if stalls => Some(Answer::Silent),
+            _ => echo_streams(request),
+        })
+    };
+    let backup = start(false).await;
+    let leader = start(true).await;
+    addresses
+        .borrow_mut()
+        .extend([backup.address, leader.address]);
+    let link = link_to(&backup);
+    link.connect().await.unwrap();
+
+    let (separate, registrar) = link.connect_separate().await.unwrap();
+    let reply: Text = separate
+        .call_source(&registrar, GET_STREAMS_CODE, &text("ask"))
+        .await
+        .unwrap();
+
+    assert_eq!(reply, text("streams"));
+    assert_eq!(backup.with_operation(Operation::Register).len(), 2);
+    assert!(leader.with_code(GET_STREAMS_CODE).is_empty());
+}
+
+#[compio::test]
+async fn given_a_roster_that_omits_the_seed_when_reading_over_a_separate_sign_in_should_ask_the_seed()
+ {
+    let listed = Rc::new(RefCell::new(Vec::new()));
+    let start = |stalls: bool| {
+        let listed = Rc::clone(&listed);
+        FakePeer::start(move |request| match request.code {
+            GET_CLUSTER_METADATA_CODE => Some(Answer::Payload(roster(&listed.borrow(), 0))),
+            GET_STREAMS_CODE if stalls => Some(Answer::Silent),
+            _ => echo_streams(request),
+        })
+    };
+    let seed = start(false).await;
+    let leader = start(true).await;
+    let backup = start(true).await;
+    listed.borrow_mut().extend([leader.address, backup.address]);
+    let link = link_to(&seed);
+
+    let (separate, registrar) = link.connect_separate().await.unwrap();
+    let reply: Text = separate
+        .call_source(&registrar, GET_STREAMS_CODE, &text("ask"))
+        .await
+        .unwrap();
+
+    assert_eq!(reply, text("streams"));
+    assert!(leader.with_code(GET_STREAMS_CODE).is_empty());
+    assert!(backup.with_code(GET_STREAMS_CODE).is_empty());
+}
+
+#[compio::test]
+async fn given_a_moved_leader_when_returning_to_it_should_leave_the_node_that_answered_last() {
+    let leader = Rc::new(Cell::new(0));
+    let [first, second] = cluster_led_by(&leader).await;
+    let link = link_to(&first);
+    link.connect().await.unwrap();
+    let read = async || {
+        let _: Text = link
+            .call_at(GET_STREAMS_CODE, &text("ask"), 12)
+            .await
+            .unwrap();
+    };
+    read().await;
+    leader.set(1);
+    read().await;
+    assert!(second.with_code(GET_STREAMS_CODE).is_empty());
+
+    link.return_to_leader().await;
+    read().await;
+
+    assert_eq!(first.with_code(GET_STREAMS_CODE).len(), 2);
+    assert_eq!(second.with_code(GET_STREAMS_CODE).len(), 1);
+}
+
+#[compio::test]
 async fn given_a_lost_connection_when_writing_should_report_it_and_not_send_twice() {
     let peer = FakePeer::start(|request| {
         (request.header.operation == Operation::CreateStream).then_some(Answer::Close)
@@ -1392,7 +1638,8 @@ async fn given_a_tls_peer_when_fetched_should_verify_it_and_decode_the_records()
         .write_all(certificate.cert.pem().as_bytes())
         .unwrap();
     message_bus::transports::tls::install_default_crypto_provider();
-    let server = rustls::ServerConfig::builder()
+    let server = message_bus::transports::tls::server_config_builder()
+        .expect("server config builder")
         .with_no_client_auth()
         .with_single_cert(
             vec![CertificateDer::from(certificate.cert.der().to_vec())],

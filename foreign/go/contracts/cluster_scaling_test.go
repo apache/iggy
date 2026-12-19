@@ -36,8 +36,8 @@ import (
 
 type scalingFixture struct {
 	Protocol struct {
-		Min, Placement, Activation uint32
-		RoutesByEpoch              uint32 `json:"routes_by_epoch_bit"`
+		Min, Placement, Activation, Migration uint32
+		RoutesByEpoch                         uint32 `json:"routes_by_epoch_bit"`
 	}
 	Grant struct {
 		Secret string `json:"secret_hex"`
@@ -73,6 +73,8 @@ func TestScalingProtocolsAndRoutes(t *testing.T) {
 	require.Equal(t, fixture.Protocol.Placement, vsr.PlacementStatusProtocol)
 	require.Equal(t, fixture.Protocol.Activation, vsr.ProtocolVersion)
 	require.Equal(t, fixture.Protocol.RoutesByEpoch, vsr.RoutesByEpoch)
+	require.Greater(t, fixture.Protocol.Migration, vsr.ProtocolVersion)
+	require.Equal(t, vsr.ProtocolVersion|vsr.RoutesByEpoch, vsr.ServerProtocol(fixture.Protocol.Migration))
 	var route iggcon.PartitionRoute
 	legacy := vectorBytes(t, fixture.Routes["legacy_105_hex"])
 	current := vectorBytes(t, fixture.Routes["epoch_110_hex"])

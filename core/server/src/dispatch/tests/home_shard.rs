@@ -16,6 +16,11 @@
 // under the License.
 
 use super::*;
+use iggy_binary_protocol::codes::{ATTEST_MIGRATION_CODE, IMPORT_PARTITION_CODE};
+use iggy_binary_protocol::requests::cluster::{
+    AttestMigrationRequest, ImportPartitionRequest, WireImportPartitionStep,
+};
+use iggy_binary_protocol::responses::cluster::MigrationAttestationResponse;
 
 const HOME_TRANSPORT: u128 = 95;
 
@@ -603,4 +608,125 @@ fn draining_a_client_queue_frees_its_entry() {
         pop_next_client_request(&queues, CLIENT, |_| true).is_none(),
         "a drained client has nothing left to pop"
     );
+}
+
+fn migration_read(code: u32, body: &[u8], watermark: u64) -> Message<GenericHeader> {
+    let mut read = wire_request(Operation::NonReplicated, HOME_CLIENT, HOME_SESSION, 1, body);
+    let header = bytemuck::checked::from_bytes_mut::<RequestHeader>(
+        &mut read.as_mut_slice()[..size_of::<RequestHeader>()],
+    );
+    header.reserved[..4].copy_from_slice(&code.to_le_bytes());
+    header.minimum_metadata_op = watermark;
+    read.into_generic()
+}
+
+#[compio::test]
+async fn given_a_forwarded_attestation_when_the_owner_replies_should_recheck_the_session() {
+    for revoke in [false, true] {
+        let bus = SpyBus::default();
+        let (owner, owner_inbox, _owner_replies) = shard_channel(0, 1, 1);
+        let (shard, host) = home_host(&bus, owner);
+        let metadata = shard.plane.metadata();
+        metadata.mux_stm.users().ensure_root_user("iggy", "hash");
+        metadata.applied_frontier().advance(HOME_SESSION);
+        let attest = AttestMigrationRequest {
+            operation_id: 7,
+            challenge: [1; 32],
+        };
+        host.on_client_request(
+            HOME_TRANSPORT,
+            migration_read(ATTEST_MIGRATION_CODE, &attest.to_bytes(), HOME_SESSION),
+        );
+        let MetadataSubmit::AttestMigration(submit) = forwarded_metadata_submit(&owner_inbox).await
+        else {
+            panic!("attestation must reach the metadata owner")
+        };
+        assert_eq!(submit.request, attest);
+        assert!(bus.client_replies.borrow().is_empty());
+        if revoke {
+            assert!(metadata.client_table.borrow_mut().end_session(
+                HOME_CLIENT,
+                DEFAULT_ROOT_USER_ID,
+                HOME_SESSION,
+                UNAPPLIED_OP
+            ));
+        }
+        let answer = MigrationAttestationResponse {
+            operation_id: attest.operation_id,
+            challenge: attest.challenge,
+            slot: 1,
+            disk: 2,
+            boot: 3,
+            decision_op: 4,
+            decision_checksum: 5,
+            configuration_epoch: 6,
+            decision_digest: [8; 32],
+            mac: [9; 32],
+        };
+        submit.reply.try_send(Ok(answer)).unwrap();
+        await_replies(&bus, 1).await;
+        let replies = bus.client_replies.borrow();
+        assert_eq!(
+            reply_status(&replies[0].1),
+            if revoke {
+                IggyError::StaleClient.as_code()
+            } else {
+                0
+            }
+        );
+        if !revoke {
+            assert_eq!(
+                MigrationAttestationResponse::decode_from(
+                    &replies[0].1[size_of::<ReplyHeader>()..]
+                )
+                .unwrap(),
+                answer
+            );
+        }
+    }
+}
+
+#[compio::test]
+async fn given_a_parked_migration_read_when_the_session_ends_should_not_forward_it() {
+    let attestation = AttestMigrationRequest {
+        operation_id: 7,
+        challenge: [1; 32],
+    }
+    .to_bytes();
+    let partition = ImportPartitionRequest {
+        operation_id: 7,
+        generation: 1,
+        stream_id: 0,
+        topic_id: 0,
+        partition_id: 0,
+        step: WireImportPartitionStep::ReadEnd,
+    }
+    .to_bytes();
+    for (code, body) in [
+        (ATTEST_MIGRATION_CODE, attestation),
+        (IMPORT_PARTITION_CODE, partition),
+    ] {
+        let bus = SpyBus::default();
+        let (owner, owner_inbox, _owner_replies) = shard_channel(0, 1, 1);
+        let (shard, host) = home_host(&bus, owner);
+        let metadata = shard.plane.metadata();
+        metadata.mux_stm.users().ensure_root_user("iggy", "hash");
+        metadata.applied_frontier().advance(HOME_SESSION);
+        host.on_client_request(HOME_TRANSPORT, migration_read(code, &body, UNAPPLIED_OP));
+        settle().await;
+        assert!(bus.client_replies.borrow().is_empty());
+        assert!(metadata.client_table.borrow_mut().end_session(
+            HOME_CLIENT,
+            DEFAULT_ROOT_USER_ID,
+            HOME_SESSION,
+            UNAPPLIED_OP
+        ));
+        metadata.applied_frontier().advance(UNAPPLIED_OP);
+        await_replies(&bus, 1).await;
+        assert_eq!(
+            reply_status(&bus.client_replies.borrow()[0].1),
+            IggyError::StaleClient.as_code()
+        );
+        assert!(owner_inbox.try_recv().is_err());
+    }
 }

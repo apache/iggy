@@ -386,6 +386,7 @@ pub(super) fn geo_link_options(partitions: u32) -> TopicCreateOptions {
         partitions_count: Some(partitions),
         topic_type: Some(TopicType::Geo),
         geo_mode: Some(GeoMode::GeoLink),
+        tiered_storage: Some(true),
         ..TopicCreateOptions::default()
     }
 }
@@ -708,9 +709,22 @@ pub(super) async fn wait_for_link_offset(
 /// cluster refused the read.
 pub(super) async fn first_held(
     client: &IggyClient,
-    (stream, topic): &(Identifier, Identifier),
+    topic: &(Identifier, Identifier),
     partition: u32,
 ) -> Option<u64> {
+    read_first_held(client, topic, partition)
+        .await
+        .ok()
+        .flatten()
+}
+
+/// The first offset that `topic` holds, `Ok(None)` when a read showed that the
+/// partition holds nothing, and the reason when no read could tell.
+pub(super) async fn read_first_held(
+    client: &IggyClient,
+    (stream, topic): &(Identifier, Identifier),
+    partition: u32,
+) -> Result<Option<u64>, String> {
     let mut start = 0;
     // An empty read below the retained messages moves to the first segment,
     // so a second read from there returns its first message.
@@ -727,20 +741,21 @@ pub(super) async fn first_held(
             },
         )
         .await
-        .ok()?;
+        .map_err(|error| error.to_string())?;
         let section = sections
             .into_iter()
-            .find(|section| section.partition_id == partition)?;
-        let polled = section.decode().ok()?;
+            .find(|section| section.partition_id == partition)
+            .ok_or("the answer lacks the partition")?;
+        let polled = section.decode().map_err(|error| error.to_string())?;
         if let Some(first) = polled.messages.first() {
-            return Some(first.header.offset);
+            return Ok(Some(first.header.offset));
         }
         if section.next_offset <= start {
-            return None;
+            return Ok(None);
         }
         start = section.next_offset;
     }
-    None
+    Err(format!("no read found a message up to offset {start}"))
 }
 
 /// The labels of the pull metrics of `partition` of the shadow of `linked`,

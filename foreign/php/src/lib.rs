@@ -31,6 +31,7 @@ mod consumer;
 mod consumer_group;
 mod durability;
 mod error;
+mod geo_consumer;
 mod identifier;
 mod message_iterator;
 mod metadata_changes;
@@ -58,8 +59,11 @@ use crate::cluster::{
 use crate::consumer::{ConsumerOffsetInfo, IggyConsumer};
 use crate::consumer_group::{ConsumerGroup, ConsumerGroupDetails, ConsumerGroupMember};
 use crate::error::{
-    AuthenticationException, ConnectionException, IggyException, NotFoundException,
-    PendingOperationException, ReadException, TransientException,
+    AuthenticationException, ConnectionException, GeoReadException, IggyException,
+    NotFoundException, PendingOperationException, ReadException, TransientException,
+};
+use crate::geo_consumer::{
+    GeoMessageIterator, GeoOrigin, GeoReceivedMessage, GeoSources, IggyGeoConsumer,
 };
 use crate::message_iterator::MessageIterator;
 use crate::metadata_changes::{
@@ -92,6 +96,8 @@ use crate::user_header::UserHeader;
 #[php_module]
 pub fn get_module(module: ModuleBuilder) -> ModuleBuilder {
     module
+        // PIE accepts the crate name (iggy_php), but rejects the package name's hyphen.
+        .name(env!("CARGO_CRATE_NAME"))
         .request_startup_function(sensitive_parameters::mark_sensitive_parameters)
         .enumeration::<durability::Durability>()
         .enumeration::<StreamOptionKey>()
@@ -99,6 +105,7 @@ pub fn get_module(module: ModuleBuilder) -> ModuleBuilder {
         .enumeration::<OptionsScope>()
         .enumeration::<PageOrder>()
         .enumeration::<CommitAfter>()
+        .enumeration::<GeoSources>()
         .class::<CommitPolicy>()
         .class::<AutoCommit>()
         .class::<CommitEvery>()
@@ -119,6 +126,7 @@ pub fn get_module(module: ModuleBuilder) -> ModuleBuilder {
         .class::<TransientException>()
         .class::<PendingOperationException>()
         .class::<ReadException>()
+        .class::<GeoReadException>()
         .class::<PendingOperationsConfig>()
         .class::<IggyClient>()
         .class::<ConnectionInfo>()
@@ -148,6 +156,10 @@ pub fn get_module(module: ModuleBuilder) -> ModuleBuilder {
         .class::<IggyConsumer>()
         .class::<ConsumerOffsetInfo>()
         .class::<MessageIterator>()
+        .class::<IggyGeoConsumer>()
+        .class::<GeoOrigin>()
+        .class::<GeoReceivedMessage>()
+        .class::<GeoMessageIterator>()
         .class::<PollOptions>()
         .class::<PollingStrategy>()
         .class::<Checkpoint>()

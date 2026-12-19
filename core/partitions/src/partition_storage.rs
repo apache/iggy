@@ -38,12 +38,13 @@ use crate::{
     ConsumerGroupOffsets, ConsumerOffsets, IggyIndexWriter, IggyPartition, MessagesWriter,
     PartitionsConfig, Segment,
 };
-use compio::fs::create_dir_all;
+use compio::fs::{OpenOptions, create_dir_all};
 use compio::io::AsyncWriteAtExt;
 use iggy_common::{ConsumerKind, ConsumerOffset, IggyError};
 use journal::durable_storage::{DiskStorage, DurableStorage};
 use message_bus::MessageBus;
 use server_common::SegmentStorage;
+use server_common::disk_io::{DirectFile, DiskIo};
 use server_common::fatal::NoteDescriptorExhaustion;
 use server_common::fs_utils::walk_dir;
 use server_common::sharding::IggyNamespace;
@@ -180,7 +181,9 @@ pub async fn write_revision_record(
         let _: Option<()> = compio::fs::remove_file(&temporary).await.ok();
         return Err(error);
     }
-    DiskStorage.sync_directory(Path::new(directory)).await
+    DiskStorage::default()
+        .sync_directory(Path::new(directory))
+        .await
 }
 
 /// Read the revision record `name` in `directory`, `None` when it is absent.
@@ -230,7 +233,8 @@ pub async fn recover_consumer_offsets<B: MessageBus>(
     config: &PartitionsConfig,
     namespace: IggyNamespace,
 ) -> Result<(), PartitionRecoveryError> {
-    recover_consumer_offsets_with_storage(&DiskStorage, partition, config, namespace).await
+    recover_consumer_offsets_with_storage(&DiskStorage::default(), partition, config, namespace)
+        .await
 }
 
 /// Recover consumer and group offsets from `storage` into a new partition.
@@ -473,7 +477,7 @@ pub async fn clamp_consumer_offsets<B: MessageBus>(
     partition: &IggyPartition<B>,
     namespace: IggyNamespace,
 ) -> Result<(), PartitionRecoveryError> {
-    clamp_consumer_offsets_with_storage(&DiskStorage, partition, namespace).await
+    clamp_consumer_offsets_with_storage(&DiskStorage::default(), partition, namespace).await
 }
 
 async fn clamp_consumer_offsets_with_storage<S: DurableStorage, B: MessageBus>(
@@ -483,7 +487,9 @@ async fn clamp_consumer_offsets_with_storage<S: DurableStorage, B: MessageBus>(
 ) -> Result<(), PartitionRecoveryError> {
     // Its counters skipped the WAL replay, and its stored offsets guard the
     // install. See `clamp_consumer_offsets`.
-    if partition.requires_state_transfer() {
+    // A closed import can already hold positions from an empty retained log.
+    // The durable fence establishes their exclusive end before clients resume.
+    if partition.requires_state_transfer() || partition.imports_open() {
         return Ok(());
     }
     // The bound is the offset space this replica could have MINTED, not the data
@@ -496,7 +502,11 @@ async fn clamp_consumer_offsets_with_storage<S: DurableStorage, B: MessageBus>(
     // which is the silent re-read the reservation exists to prevent.
     // Both frontiers are one past an offset and read 0 while the partition has
     // minted nothing, which leaves no valid stored offset, 0 included.
-    let offset_frontier = partition.offset_frontier();
+    let offset_frontier = partition.offset_frontier().max(
+        partition
+            .import_fence()
+            .map_or(0, |fence| fence.target.next_offset),
+    );
     let offset_space_end = offset_frontier.max(partition.mint_frontier());
     // The target is the committed frontier, which boot restores at the WAL
     // checkpoint, not the replayed tail above it: a view change can still cut
@@ -679,12 +689,15 @@ pub async fn ensure_initial_segment<B: MessageBus>(
         );
         source
     })?;
+    if !wal_owned_messages && config.disk_io == DiskIo::Direct && preallocate_segments {
+        reserve_direct_segment(&messages_path, segment_size.as_bytes_u64()).await?;
+    }
     // Share the storage's size counters: they are the write cursors. A private
     // counter would let the append position diverge from the segment
     // bookkeeping that index entries and poll bounds rely on.
     let messages_size_counter = storage.messages_size.clone().unwrap_or_default();
     let index_size_counter = storage.index_size.clone().unwrap_or_default();
-    let messages_writer = if wal_owned_messages {
+    let messages_writer = if wal_owned_messages || config.disk_io == DiskIo::Direct {
         None
     } else {
         Some(Rc::new(
@@ -731,6 +744,22 @@ pub async fn ensure_initial_segment<B: MessageBus>(
     );
     partition.stats.increment_segments_count(1);
 
+    Ok(())
+}
+
+// Before the first checkpoint the WAL has no handle for an empty segment,
+// and direct mode skips the buffered writer that normally reserves its space.
+async fn reserve_direct_segment(path: &str, size: u64) -> Result<(), IggyError> {
+    let mut options = OpenOptions::new();
+    let _: &mut OpenOptions = options.write(true);
+    let file = DirectFile::open(Path::new(path), options)
+        .await
+        .note_descriptor_exhaustion(|| format!("opening {path}"))
+        .map_err(|source| {
+            error!(path, error = %source, "failed to open segment for preallocation");
+            IggyError::CannotWriteToFile
+        })?;
+    let _: u64 = file.preallocate(Path::new(path), size).await;
     Ok(())
 }
 
@@ -807,8 +836,8 @@ async fn remove_partition_dir(partition_path: &str) -> std::io::Result<()> {
             }
         }
         // The removals above must be durable before the marker's own is.
-        DiskStorage.sync_directory(directory).await?;
-        DiskStorage.remove_tree(directory).await
+        DiskStorage::default().sync_directory(directory).await?;
+        DiskStorage::default().remove_tree(directory).await
     }
     .await;
     if let Err(error) = &result
@@ -825,7 +854,7 @@ async fn remove_partition_dir(partition_path: &str) -> std::io::Result<()> {
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or(current_directory);
     loop {
-        match DiskStorage.sync_directory(parent).await {
+        match DiskStorage::default().sync_directory(parent).await {
             Ok(()) => return result,
             Err(error)
                 if error.kind() == std::io::ErrorKind::NotFound && parent != current_directory =>
@@ -875,7 +904,14 @@ pub async fn hydrate_partition_log<B: MessageBus>(
 
     if let Some(active_index) = partition.log.segments().len().checked_sub(1) {
         let storage = &partition.log.storages()[active_index];
-        if storage.messages_size.is_none()
+        if partition.disk_io() == DiskIo::Direct
+            && storage.messages_size.is_some()
+            && preallocate_segments
+            && let Some(reader) = storage.messages_reader.as_ref()
+        {
+            reserve_direct_segment(&reader.path(), segment_size.as_bytes_u64()).await?;
+        }
+        if (storage.messages_size.is_none() || partition.disk_io() == DiskIo::Direct)
             && let (Some(index_reader), Some(index_size)) =
                 (&storage.index_reader, &storage.index_size)
         {

@@ -112,6 +112,10 @@ type config struct {
 	prefetchMessages uint32
 	retryInterval    time.Duration
 	logger           *slog.Logger
+	// rejoinCheck runs before and after each join that follows the first one, and
+	// its error refuses the join. Another stream or topic can have taken a
+	// numeric ID while the client had no session.
+	rejoinCheck func(ctx context.Context) error
 }
 
 // WithPartitions sets the partitions of a standalone consumer, which requires
@@ -329,7 +333,6 @@ type PartitionReader struct {
 	partitions      map[uint32]*partition
 	seekGenerations map[uint32]uint64
 	queue           []entry
-	waiting         int
 	changed         chan struct{}
 	groups          [][]uint32
 	regroup         bool
@@ -339,11 +342,19 @@ type PartitionReader struct {
 	serves          uint64
 	reads           int
 	refreshing      bool
-	refreshAt       time.Time
-	lastGen         uint64
-	uncounted       *uncounted
-	retiring        []iggcon.Checkpoint
-	closed          bool
+	// waiters holds the context of each Next that waits. Under OnRead only a
+	// waiter whose context is live demands a read, because a cancelled one
+	// leaves only once it takes the mutex again.
+	waiters []*context.Context
+	// unchecked is set from a lost membership until a join passes the rejoin
+	// check. A join with a lost reply can have landed in another topic, so no
+	// read starts meanwhile.
+	unchecked bool
+	refreshAt time.Time
+	lastGen   uint64
+	uncounted *uncounted
+	retiring  []iggcon.Checkpoint
+	closed    bool
 	// singleReads are the reads in flight of one partition alone: of a gap, of
 	// a section that did not decode, and the polls that find the offset of a
 	// timestamp or Last position.
@@ -392,44 +403,15 @@ func NewPartitionReader(
 	consumer iggcon.Consumer,
 	options ...Option,
 ) (*PartitionReader, error) {
-	for {
-		wrapper, wraps := client.(interface{ Unwrap() iggcon.Client })
-		if _, reads := client.(transport); reads || !wraps {
-			break
-		}
-		client = wrapper.Unwrap()
+	client, fetcher, err := transportOf(client)
+	if err != nil {
+		return nil, err
 	}
-	fetcher, ok := client.(transport)
-	if !ok {
-		return nil, fmt.Errorf("%w: the client cannot read partitions in groups", ierror.ErrFeatureUnavailable)
-	}
-	cfg := config{
-		start:         iggcon.NextPollingStrategy(),
-		options:       iggcon.WaitPollOptions(DefaultMaxWait),
-		retryInterval: DefaultRetryInterval,
-		logger:        slog.New(slog.DiscardHandler),
-	}
-	for _, option := range options {
-		option(&cfg)
-	}
-	if err := cfg.options.Validate(); err != nil {
+	cfg, err := newConfig(consumer, options)
+	if err != nil {
 		return nil, err
 	}
 	group := consumer.Kind == iggcon.ConsumerKindGroup
-	if _, bound := cfg.start.Partition(); bound || group == (len(cfg.partitions) > 0) || cfg.retryInterval <= 0 {
-		return nil, fmt.Errorf("%w: a standalone reader needs its partitions, a group reader reads its assignment, "+
-			"and the start cannot be the continuation of one partition", ierror.ErrInvalidCommand)
-	}
-	cfg.start = withoutZeroContext(cfg.start)
-	if cfg.start.Kind == iggcon.POLLING_FIRST {
-		// Under OnRead a stored offset wins over the start, and without one the
-		// server answers Next from offset 0.
-		if cfg.options.Commit.Kind == iggcon.CommitOnRead {
-			cfg.start = iggcon.NextPollingStrategy()
-		} else {
-			cfg.start = iggcon.OffsetPollingStrategy(0)
-		}
-	}
 	prefetch := uint64(cfg.prefetchMessages)
 	if prefetch == 0 {
 		prefetch = DefaultPrefetchMessages
@@ -466,6 +448,53 @@ func NewPartitionReader(
 	go r.loop()
 	r.signal()
 	return r, nil
+}
+
+// transportOf returns the client that reads partitions in groups, under the
+// wrappers of client.
+func transportOf(client iggcon.Client) (iggcon.Client, transport, error) {
+	for {
+		if fetcher, reads := client.(transport); reads {
+			return client, fetcher, nil
+		}
+		wrapper, wraps := client.(interface{ Unwrap() iggcon.Client })
+		if !wraps {
+			return nil, nil, fmt.Errorf("%w: the client cannot read partitions in groups", ierror.ErrFeatureUnavailable)
+		}
+		client = wrapper.Unwrap()
+	}
+}
+
+// newConfig applies and checks the options of a reader of consumer.
+func newConfig(consumer iggcon.Consumer, options []Option) (config, error) {
+	cfg := config{
+		start:         iggcon.NextPollingStrategy(),
+		options:       iggcon.WaitPollOptions(DefaultMaxWait),
+		retryInterval: DefaultRetryInterval,
+		logger:        slog.New(slog.DiscardHandler),
+	}
+	for _, option := range options {
+		option(&cfg)
+	}
+	if err := cfg.options.Validate(); err != nil {
+		return config{}, err
+	}
+	group := consumer.Kind == iggcon.ConsumerKindGroup
+	if _, bound := cfg.start.Partition(); bound || group == (len(cfg.partitions) > 0) || cfg.retryInterval <= 0 {
+		return config{}, fmt.Errorf("%w: a standalone reader needs its partitions, a group reader reads its assignment, "+
+			"and the start cannot be the continuation of one partition", ierror.ErrInvalidCommand)
+	}
+	cfg.start = withoutZeroContext(cfg.start)
+	if cfg.start.Kind == iggcon.POLLING_FIRST {
+		// Under OnRead a stored offset wins over the start, and without one the
+		// server answers Next from offset 0.
+		if cfg.options.Commit.Kind == iggcon.CommitOnRead {
+			cfg.start = iggcon.NextPollingStrategy()
+		} else {
+			cfg.start = iggcon.OffsetPollingStrategy(0)
+		}
+	}
+	return cfg, nil
 }
 
 // Next returns the next batch of one partition, never empty. A cancelled call
@@ -506,7 +535,8 @@ func (r *PartitionReader) next(ctx context.Context, delivers bool) (*iggcon.Poll
 			r.signal()
 			return head.batch, head.generation, nil
 		}
-		r.waiting++
+		waiter := &ctx
+		r.waiters = append(r.waiters, waiter)
 		changed := r.changed
 		r.mu.Unlock()
 		r.signal()
@@ -514,13 +544,22 @@ func (r *PartitionReader) next(ctx context.Context, delivers bool) (*iggcon.Poll
 		case <-changed:
 		case <-ctx.Done():
 			r.mu.Lock()
-			r.waiting--
+			r.leaveLocked(waiter)
 			r.mu.Unlock()
 			return nil, 0, ctx.Err()
 		}
 		r.mu.Lock()
-		r.waiting--
+		r.leaveLocked(waiter)
 	}
+}
+
+func (r *PartitionReader) leaveLocked(waiter *context.Context) {
+	r.waiters = slices.DeleteFunc(r.waiters, func(other *context.Context) bool { return other == waiter })
+}
+
+// demandedLocked reports whether a Next waits for a read under OnRead.
+func (r *PartitionReader) demandedLocked() bool {
+	return slices.ContainsFunc(r.waiters, func(waiter *context.Context) bool { return (*waiter).Err() == nil })
 }
 
 // Mark counts a checkpoint that this reader delivered, under CommitAuto. With
@@ -904,12 +943,21 @@ func (r *PartitionReader) Close(ctx context.Context) error {
 		r.abandonUncertain(err)
 		if err != nil && !errors.Is(err, ierror.ErrConsumerGroupMemberNotFound) && failure == nil {
 			failure = err
+			if missingLog(err) {
+				failure = &missingGroupTopicError{err}
+			}
 		}
 	}
 	r.closeErr = failure
 	close(r.closeDone)
 	return failure
 }
+
+// missingGroupTopicError is a leave that failed because the stream or the topic
+// of the group is gone. It tells that failure from those of the stores of Close.
+type missingGroupTopicError struct{ error }
+
+func (e *missingGroupTopicError) Unwrap() error { return e.error }
 
 func (r *PartitionReader) addPartition(id uint32) {
 	r.lastGen++
@@ -986,6 +1034,10 @@ func (r *PartitionReader) loop() {
 func (r *PartitionReader) pump() time.Duration {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	return r.pumpLocked()
+}
+
+func (r *PartitionReader) pumpLocked() time.Duration {
 	if r.closed {
 		return r.config.retryInterval
 	}
@@ -1006,12 +1058,14 @@ func (r *PartitionReader) pump() time.Duration {
 		r.inFlight.Add(1)
 		go r.regroupPartitions(ids)
 	}
-	// These reads commit nothing, so they go without demand. All reads go on
-	// with the last good groups while a lookup runs or after it failed.
-	r.readSinglesLocked(now)
-	// Under OnRead each read stores its batch, so the reads go only on demand.
-	if len(r.groups) > 0 && (!r.onRead || (r.waiting > 0 && len(r.queue) == 0)) {
-		r.readGroupsLocked(now)
+	if !r.unchecked {
+		// These reads commit nothing, so they go without demand. All reads go on
+		// with the last good groups while a lookup runs or after it failed.
+		r.readSinglesLocked(now)
+		// Under OnRead each read stores its batch, so the reads go only on demand.
+		if len(r.groups) > 0 && (!r.onRead || (r.demandedLocked() && len(r.queue) == 0)) {
+			r.readGroupsLocked(now)
+		}
 	}
 	wait := r.config.retryInterval
 	// A sync or a lookup in flight wakes the loop when it ends.
@@ -1425,7 +1479,8 @@ func (r *PartitionReader) prepareRead(targets []iggcon.FetchMessagesTarget, gene
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if failure != nil || r.closed || r.waiting == 0 {
+	// A membership lost during the probe leaves the group unchecked, and a read that stores offsets waits for its check.
+	if failure != nil || r.closed || r.unchecked || !r.demandedLocked() {
 		return nil, failure
 	}
 	prepared := make([]iggcon.FetchMessagesTarget, 0, len(targets))
@@ -2195,20 +2250,39 @@ func (r *PartitionReader) regroupPartitions(ids []uint32) {
 
 func (r *PartitionReader) refreshAssignment() {
 	defer r.inFlight.Done()
-	assignment, err := r.client.SyncConsumerGroup(r.run, r.stream, r.topic, r.consumer.Id)
-	lost := err != nil && errors.Is(err, ierror.ErrConsumerGroupMemberNotFound)
+	var assignment *iggcon.ConsumerGroupAssignment
+	var err error
+	r.mu.Lock()
+	lost := r.unchecked
+	r.mu.Unlock()
+	if !lost {
+		assignment, err = r.client.SyncConsumerGroup(r.run, r.stream, r.topic, r.consumer.Id)
+		lost = err != nil && errors.Is(err, ierror.ErrConsumerGroupMemberNotFound)
+	}
+	checked := false
 	if lost {
-		if err = r.join(r.run); err == nil {
+		if r.config.rejoinCheck != nil {
+			r.mu.Lock()
+			r.unchecked = true
+			r.mu.Unlock()
+		}
+		if err = r.rejoin(); err == nil {
+			checked = true
 			assignment, err = r.client.SyncConsumerGroup(r.run, r.stream, r.topic, r.consumer.Id)
 		} else {
 			// A join with an unknown outcome blocks the metadata writes of the
 			// client, also those of the application. The next sync shows whether
-			// it landed. If it did not, the reader joins again.
+			// it landed. If it did not, the reader joins again. With a rejoin
+			// check it joins again in any case, and the server takes a second
+			// join of the same session as a no-op.
 			r.abandonUncertain(err)
 		}
 	}
 	r.mu.Lock()
 	r.refreshing = false
+	if checked {
+		r.unchecked = false
+	}
 	if lost {
 		r.loseOwnersLocked()
 		r.joined = true
@@ -2240,6 +2314,26 @@ func (r *PartitionReader) refreshAssignment() {
 	r.broadcastLocked()
 	r.mu.Unlock()
 	r.signal()
+}
+
+// rejoin joins the group again after a lost membership, unless the check of the
+// config refuses it.
+func (r *PartitionReader) rejoin() error {
+	check := r.config.rejoinCheck
+	if check == nil {
+		return r.join(r.run)
+	}
+	if err := check(r.run); err != nil {
+		return err
+	}
+	if err := r.join(r.run); err != nil {
+		return err
+	}
+	err := check(r.run)
+	if err != nil {
+		r.abandonUncertain(r.client.LeaveConsumerGroup(r.run, r.stream, r.topic, r.consumer.Id))
+	}
+	return err
 }
 
 // join joins the group. The server refuses the join of a missing group with

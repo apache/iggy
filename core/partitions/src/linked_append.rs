@@ -195,11 +195,28 @@ pub fn linked_request_in(
     if batch.len() != header.total_size() {
         return Err(LinkedBatchError::Malformed);
     }
+    linked::mark_linked(&mut buffer.as_mut_slice()[header_size..], LinkedStart::Next)
+        .map_err(|_| LinkedBatchError::Malformed)?;
+    linked_envelope(
+        namespace,
+        incarnation,
+        metadata_op,
+        header.base_offset,
+        buffer,
+    )
+}
+
+pub fn linked_envelope(
+    namespace: IggyNamespace,
+    incarnation: u64,
+    metadata_op: u64,
+    base_offset: u64,
+    mut buffer: Owned<MESSAGE_ALIGN>,
+) -> Result<Message<RoutedRequestHeader>, LinkedBatchError> {
     let size = u32::try_from(buffer.as_slice().len()).map_err(|_| LinkedBatchError::TooLarge)?;
-    let (room, body) = buffer.as_mut_slice().split_at_mut(header_size);
-    // `whole_batch` checked the other cluster's checksums, so the one the
-    // mark takes covers the bytes it stored.
-    linked::mark_linked(body, LinkedStart::Next).map_err(|_| LinkedBatchError::Malformed)?;
+    let (room, _) = buffer
+        .as_mut_slice()
+        .split_at_mut(size_of::<RoutedRequestHeader>());
     room.fill(0);
     let request = bytemuck::checked::try_from_bytes_mut::<RoutedRequestHeader>(room)
         .map_err(|_| LinkedBatchError::Malformed)?;
@@ -211,7 +228,7 @@ pub fn linked_request_in(
         session: 1,
         // A request number is above zero, and this one is the same for
         // every hand-over of the batch.
-        request: header.base_offset.saturating_add(1),
+        request: base_offset.saturating_add(1),
         group: namespace.inner(),
         partition_incarnation: incarnation,
         minimum_metadata_op: metadata_op,
@@ -321,7 +338,7 @@ where
         gap: LinkedGap,
         reply: Option<consensus::Sender<Message<ReplyHeader>>>,
     ) -> Result<(), LinkedAppendError> {
-        if !self.linked {
+        if !self.linked && !self.takes_imports() {
             return Err(LinkedAppendError::NotLinked);
         }
         let batch = self
@@ -379,7 +396,7 @@ where
 
     /// Where `batch` starts in this replica's log, or why it cannot be
     /// appended now.
-    fn linked_batch_start(
+    pub(crate) fn linked_batch_start(
         &self,
         batch: &BatchHeader,
         gap: LinkedGap,
@@ -418,22 +435,19 @@ where
         }
     }
 
-    /// Make the active segment one that starts at `start_offset`, above the
-    /// last offset the log holds, for a log held in memory. A segment with
-    /// messages is sealed first. An empty one holds no offset, so it moves
-    /// there, and no segment is left that names an offset of the gap. A log
-    /// with segment files does the same through a rotation.
-    pub(crate) fn start_segment_after_gap(&mut self, start_offset: u64) {
+    /// Rotate an in-memory log or reuse its empty active segment.
+    /// Only a linked append that skips offsets marks the new segment as a gap.
+    pub(crate) fn start_in_memory_segment(&mut self, start_offset: u64, after_gap: bool) {
         let active = self.log.active_segment_mut();
         if active.size.as_bytes_u64() == 0 {
             active.start_offset = start_offset;
             active.end_offset = start_offset;
-            active.starts_after_gap = true;
+            active.starts_after_gap = after_gap;
             return;
         }
         active.sealed = true;
         let mut planted = Segment::new(start_offset, active.max_size);
-        planted.starts_after_gap = true;
+        planted.starts_after_gap = after_gap;
         self.log
             .add_persisted_segment(planted, SegmentStorage::default(), None, None);
         self.stats.increment_segments_count(1);

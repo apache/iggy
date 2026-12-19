@@ -54,6 +54,7 @@ use iggy_common::ConsumerKind;
 use partitions::CheckpointTrigger;
 use server_common::sharding::IggyNamespace;
 
+mod catch_up;
 mod durability;
 mod link_holds;
 pub(crate) use link_holds::LinkHoldLabel;
@@ -62,6 +63,8 @@ pub(crate) use link_pulls::LinkedPartitionLabel;
 mod long_term;
 mod object_store;
 mod partition_state;
+mod prepare_receipts;
+pub use prepare_receipts::PrepareDelivery;
 mod registration;
 
 /// Label for `frame_drops_total`.
@@ -498,6 +501,7 @@ impl TierStoreCounters {
 pub(crate) struct DeferredPollMetrics {
     pub pending: Gauge,
     pub inflight_bytes: Gauge,
+    pub read_waits: Counter,
     pub rejected: Counter,
     pub failed: Counter,
     pub cancelled: Counter,
@@ -519,6 +523,11 @@ impl DeferredPollMetrics {
             "deferred_poll_inflight_bytes",
             "reserved bytes for running or queued deferred reads",
             self.inflight_bytes.clone(),
+        );
+        registry.register(
+            "deferred_poll_read_waits",
+            "deferred reads that waited for room in the bytes of running deferred reads",
+            self.read_waits.clone(),
         );
         registry.register(
             "deferred_poll_rejected",
@@ -582,6 +591,13 @@ impl DeferredPollMetrics {
 #[derive(Clone)]
 pub struct ShardMetrics {
     placement: Arc<crate::coordinator::ShardPlacement>,
+    direct_append_bytes_in_flight: Gauge,
+    direct_extents: Counter,
+    direct_bytes: Counter,
+    direct_rewrites: Counter,
+    direct_padding: Counter,
+    direct_cached_pages: Counter,
+    direct_repair_read_bytes: Counter,
     partition_io_capacity: Gauge,
     partition_io_bytes_max: Gauge,
     partition_io_active_jobs: Gauge,
@@ -598,6 +614,10 @@ pub struct ShardMetrics {
     /// What the positions of the peers keep of the `geo_link` partitions
     /// led here.
     link_holds: link_holds::LinkHoldMetrics,
+    /// Primaries this node lost, and the traffic its replicas catch up with.
+    catch_up: catch_up::CatchUpMetrics,
+    /// The prepares and state this node's backups received to catch up.
+    prepare_receipts: prepare_receipts::PrepareReceiptMetrics,
     partition_wal_disk_bytes: Gauge,
     partition_wal_retained_bytes: Gauge,
     partition_wal_reload_bytes: Gauge,
@@ -615,6 +635,10 @@ pub struct ShardMetrics {
     partition_journal_resident_bytes: Gauge,
     partition_journal_command_bytes: Gauge,
     partition_repair_ring_floor_bytes: Gauge,
+    partition_poll_window_offsets: Gauge,
+    partition_poll_window_bytes: Gauge,
+    polls_below_window: Counter,
+    poll_window_read_bytes: Counter,
     partition_repair_ring_bodies_released: Counter,
     partition_repair_ring_entries_dropped: Counter,
     partition_journal_relief_bytes: Gauge,
@@ -638,6 +662,8 @@ pub struct ShardMetrics {
     partitions_duplicate_builds_discarded_total: Counter,
     partitions_reconcile_repairs_total: Counter,
     partition_transfer_refusals_total: Counter,
+    partition_transfer_slot_deferrals: Counter,
+    partition_retention_removals: Counter,
     partition_applied_divergences_total: Counter,
     partition_chain_rebuilds_total: Counter,
     partition_chain_rebuild_refusals_total: Counter,
@@ -653,6 +679,8 @@ pub struct ShardMetrics {
     partitions_awaiting_load: Gauge,
     partitions_in_view_change: Gauge,
     partition_view_change_votes_held: Gauge,
+    partition_view_change_votes_held_by_sweep: Gauge,
+    partition_view_change_votes_held_by_inflight: Gauge,
     partitions_under_replicated: Gauge,
     partitions_below_write_quorum: Gauge,
     partitions_owing_retirement: Gauge,
@@ -719,6 +747,7 @@ pub struct ShardMetrics {
     /// How late each consensus tick of the message pump ran after its timer
     /// was due: the time the shard's thread spent on other work first.
     pump_tick_lateness: Histogram,
+    pump_tick_duration: Histogram,
     /// Fresh objects this shard stored, the ones the store refused, and the
     /// bytes of the stored ones.
     fresh_uploads_total: Counter,
@@ -782,6 +811,19 @@ pub struct ShardMetrics {
     /// Blocks and objects that left the read cache because their partition
     /// was over its limit.
     remote_read_limit_evictions_total: Counter,
+    local_read_block_hits_total: Counter,
+    local_read_block_misses_total: Counter,
+    local_read_block_evictions_total: Counter,
+    remote_read_block_evictions_total: Counter,
+    local_read_ahead_hits_total: Counter,
+    read_ahead_unread_evictions_total: Counter,
+    poll_cache_hit_bytes_total: Counter,
+    poll_ahead_hit_bytes_total: Counter,
+    poll_device_read_bytes_total: Counter,
+    poll_bypass_read_bytes_total: Counter,
+    local_read_demand_bytes_in_flight: Gauge,
+    local_read_ahead_bytes_in_flight: Gauge,
+    read_cache_block_bytes_in_flight: Gauge,
     /// 1 while this node passes the store identity check of tiered storage.
     /// Both object store gauges hold for the whole node, so every shard
     /// exports the same ones, see [`Self::share_object_store_gauges`].
@@ -848,8 +890,19 @@ pub struct ShardMetrics {
     /// Per geo peer, the segments that the copies here stored in the
     /// node's own store.
     geo_peer_copied_segments_total: Family<GeoPeerLabel, Counter>,
-    /// Per geo peer, the bytes of their `.log` and `.index` objects.
+    /// Per geo peer, the bytes of their `.log` and `.index` objects that
+    /// the copies read from the peer's store, inside the store or through
+    /// the node.
     geo_peer_copied_bytes_total: Family<GeoPeerLabel, Counter>,
+    /// Per geo peer, the merged segments whose `.log` the copies here
+    /// joined from their own objects inside the store.
+    geo_peer_composed_segments_total: Family<GeoPeerLabel, Counter>,
+    /// Per geo peer, the bytes of those `.log` objects.
+    geo_peer_composed_bytes_total: Family<GeoPeerLabel, Counter>,
+    /// Per geo peer and reason, the merged segments that the copies here
+    /// copied from the peer's store, although they listed segments it was
+    /// merged of.
+    geo_peer_compose_fallbacks_total: Family<GeoPeerReasonLabel, Counter>,
     /// Per geo peer, the copy passes that stopped early.
     geo_peer_copy_failures_total: Family<GeoPeerLabel, Counter>,
     /// Per geo peer, the segments that waited too long for their copy and
@@ -915,6 +968,13 @@ impl ShardMetrics {
             labelled_series(ConsumerOffsetKindLabel::all());
         Self {
             placement,
+            direct_append_bytes_in_flight: Gauge::default(),
+            direct_extents: Counter::default(),
+            direct_bytes: Counter::default(),
+            direct_rewrites: Counter::default(),
+            direct_padding: Counter::default(),
+            direct_cached_pages: Counter::default(),
+            direct_repair_read_bytes: Counter::default(),
             partition_io_capacity: Gauge::default(),
             partition_io_bytes_max: Gauge::default(),
             partition_io_active_jobs: Gauge::default(),
@@ -927,6 +987,8 @@ impl ShardMetrics {
             deferred_polls: DeferredPollMetrics::default(),
             link_pulls: link_pulls::LinkPullMetrics::default(),
             link_holds: link_holds::LinkHoldMetrics::default(),
+            catch_up: catch_up::CatchUpMetrics::default(),
+            prepare_receipts: prepare_receipts::PrepareReceiptMetrics::default(),
             partition_wal_disk_bytes: Gauge::default(),
             partition_wal_retained_bytes: Gauge::default(),
             partition_wal_reload_bytes: Gauge::default(),
@@ -944,6 +1006,10 @@ impl ShardMetrics {
             partition_journal_resident_bytes: Gauge::default(),
             partition_journal_command_bytes: Gauge::default(),
             partition_repair_ring_floor_bytes: Gauge::default(),
+            partition_poll_window_offsets: Gauge::default(),
+            partition_poll_window_bytes: Gauge::default(),
+            polls_below_window: Counter::default(),
+            poll_window_read_bytes: Counter::default(),
             partition_repair_ring_bodies_released: Counter::default(),
             partition_repair_ring_entries_dropped: Counter::default(),
             partition_journal_relief_bytes: Gauge::default(),
@@ -967,6 +1033,8 @@ impl ShardMetrics {
             partitions_duplicate_builds_discarded_total: Counter::default(),
             partitions_reconcile_repairs_total: Counter::default(),
             partition_transfer_refusals_total: Counter::default(),
+            partition_transfer_slot_deferrals: Counter::default(),
+            partition_retention_removals: Counter::default(),
             partition_applied_divergences_total: Counter::default(),
             partition_chain_rebuilds_total: Counter::default(),
             partition_chain_rebuild_refusals_total: Counter::default(),
@@ -982,6 +1050,8 @@ impl ShardMetrics {
             partitions_awaiting_load: unknown_inventory_gauge(),
             partitions_in_view_change: Gauge::default(),
             partition_view_change_votes_held: Gauge::default(),
+            partition_view_change_votes_held_by_sweep: Gauge::default(),
+            partition_view_change_votes_held_by_inflight: Gauge::default(),
             partitions_under_replicated: Gauge::default(),
             partitions_below_write_quorum: Gauge::default(),
             partitions_owing_retirement: Gauge::default(),
@@ -1046,6 +1116,7 @@ impl ShardMetrics {
             fetches: FetchMetrics::new(),
             readiness_push_to_fire: latency_histogram(),
             pump_tick_lateness: latency_histogram(),
+            pump_tick_duration: latency_histogram(),
             fresh_uploads_total: Counter::default(),
             fresh_upload_failures_total: Counter::default(),
             fresh_upload_bytes_total: Counter::default(),
@@ -1072,6 +1143,19 @@ impl ShardMetrics {
             remote_read_fresh_releases_total: Counter::default(),
             remote_read_carried_bytes_total: Counter::default(),
             remote_read_limit_evictions_total: Counter::default(),
+            local_read_block_hits_total: Counter::default(),
+            local_read_block_misses_total: Counter::default(),
+            local_read_block_evictions_total: Counter::default(),
+            remote_read_block_evictions_total: Counter::default(),
+            local_read_ahead_hits_total: Counter::default(),
+            read_ahead_unread_evictions_total: Counter::default(),
+            poll_cache_hit_bytes_total: Counter::default(),
+            poll_ahead_hit_bytes_total: Counter::default(),
+            poll_device_read_bytes_total: Counter::default(),
+            poll_bypass_read_bytes_total: Counter::default(),
+            local_read_demand_bytes_in_flight: Gauge::default(),
+            local_read_ahead_bytes_in_flight: Gauge::default(),
+            read_cache_block_bytes_in_flight: Gauge::default(),
             object_store_identity_verified: Gauge::default(),
             object_store_unreachable: Gauge::default(),
             tier_store: TierStoreCounters::default(),
@@ -1094,6 +1178,9 @@ impl ShardMetrics {
             geo_peer_positions_adopted_total: Family::default(),
             geo_peer_copied_segments_total: Family::default(),
             geo_peer_copied_bytes_total: Family::default(),
+            geo_peer_composed_segments_total: Family::default(),
+            geo_peer_composed_bytes_total: Family::default(),
+            geo_peer_compose_fallbacks_total: Family::default(),
             geo_peer_copy_failures_total: Family::default(),
             geo_peer_copy_exposed_segments_total: Family::default(),
             geo_peer_server_side_copies_total: Family::default(),

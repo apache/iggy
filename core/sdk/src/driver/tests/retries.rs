@@ -239,20 +239,25 @@ async fn given_a_silent_partition_primary_when_the_deadline_passes_should_retain
 }
 
 #[tokio::test(start_paused = true)]
-async fn given_a_silent_replica_when_a_lookup_reaches_the_deadline_should_send_no_late_frame() {
+async fn given_silent_replicas_when_a_lookup_reaches_the_deadline_should_send_no_late_frame() {
     let f = Fixture::new().await;
-    f.cluster.script(
-        &endpoint(0),
-        GET_PARTITION_EPOCH_ROUTE_CODE,
-        [Answer::Silence],
-    );
+    for replica in 0..REPLICAS {
+        f.cluster.script(
+            &endpoint(replica),
+            GET_PARTITION_EPOCH_ROUTE_CODE,
+            [Answer::Silence],
+        );
+    }
 
     let result = f.send_messages().await;
 
     assert_eq!(result.unwrap_err(), IggyError::TransientNotAccepted);
     // Lets a frame that left after the deadline reach its replica.
     sleep(CALLER_TIMEOUT).await;
-    assert_eq!(f.cluster.count(GET_PARTITION_EPOCH_ROUTE_CODE), 1);
+    assert_eq!(
+        f.cluster.count(GET_PARTITION_EPOCH_ROUTE_CODE),
+        usize::from(REPLICAS)
+    );
     assert!(f.sends().is_empty());
 }
 
@@ -769,6 +774,7 @@ async fn given_metadata_calls_when_the_same_link_is_lost_should_share_one_backup
         RequestTarget::Metadata,
         Instant::now() + TEST_BUDGET,
     );
+    fixture.cluster.elect(1);
     fixture.cluster.hold(GET_CLUSTER_METADATA_CODE);
     tokio::join!(
         fixture.driver.refresh(&call, &hop, Failure::LostLink),
@@ -781,4 +787,71 @@ async fn given_metadata_calls_when_the_same_link_is_lost_should_share_one_backup
     let requests = fixture.cluster.received(GET_CLUSTER_METADATA_CODE);
     assert_eq!(requests.len(), reads + 1);
     assert_ne!(requests[reads].endpoint, endpoint(0));
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_single_attempt_when_a_replica_refuses_should_report_the_first_refusal() {
+    for refusal in [
+        IggyError::TransientNotAccepted,
+        IggyError::TransientNotCommitted,
+    ] {
+        let fixture = Fixture::new().await;
+        fixture.cluster.script(
+            &endpoint(2),
+            GET_STREAMS_CODE,
+            [Answer::Refuse(refusal.clone())],
+        );
+        let result = fixture
+            .driver
+            .send_to_replica_once(GET_STREAMS_CODE, Bytes::from_static(PAYLOAD), 2)
+            .await;
+        assert_eq!(result, Err(refusal));
+        assert_eq!(
+            endpoints(&fixture.cluster.received(GET_STREAMS_CODE)),
+            [endpoint(2)]
+        );
+    }
+}
+
+/// Discovery asks replica 1 first once the link to the metadata primary is lost.
+#[tokio::test(start_paused = true)]
+async fn given_a_first_replica_that_knows_no_new_primary_when_the_link_is_lost_should_ask_the_next_one()
+ {
+    for silent in [false, true] {
+        let f = Fixture::new().await;
+        let lost = f.driver.links.link(Target::MetadataPrimary).unwrap();
+        let answer = if silent {
+            Answer::Silence
+        } else {
+            Answer::Body(f.cluster.roster())
+        };
+        f.cluster
+            .script(&endpoint(1), GET_CLUSTER_METADATA_CODE, [answer]);
+        f.cluster.elect(2);
+        let started = Instant::now();
+
+        let found = f.driver.discover(started + TEST_BUDGET, Some(&lost)).await;
+
+        assert!(found, "silent={silent}");
+        assert_eq!(f.driver.links.metadata_primary(), Some(2));
+        assert!(
+            started.elapsed() <= ROUTE_PROGRESS_INTERVAL + Duration::from_millis(1),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_single_attempt_when_the_fresh_roster_omits_the_replica_should_reject_its_id() {
+    let fixture = Fixture::new().await;
+    let reads = fixture.cluster.count(GET_CLUSTER_METADATA_CODE);
+    let result = fixture
+        .driver
+        .send_to_replica_once(GET_STREAMS_CODE, Bytes::from_static(PAYLOAD), REPLICAS)
+        .await;
+
+    assert_eq!(result, Err(IggyError::InvalidIdentifier));
+    assert_eq!(fixture.cluster.count(GET_CLUSTER_METADATA_CODE), reads + 1);
+    assert!(fixture.cluster.received(GET_STREAMS_CODE).is_empty());
 }

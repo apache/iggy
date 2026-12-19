@@ -9,13 +9,16 @@ The Swift SDK 0.2.0 provides an async TCP client with optional TLS, resource man
 
 The SDK requires Swift 6.0 or later. Supported platforms are macOS 13, iOS 16, tvOS 16, watchOS 9, visionOS 1 and Linux. The runnable examples require Swift 6.1 or later.
 
-The repository root contains the Swift Package Manager manifest and exports the `Iggy` product. The package dependency below names the 0.10.0 release tag:
+Install [Swift SDK 0.2.0](https://github.com/apache/iggy-swift-sdk/tree/v0.2.0) with Swift Package Manager.
+This version contains the SDK shipped with Iggy server 0.10.0.
 
 ```swift
-.package(url: "https://github.com/apache/iggy.git", revision: "server-0.10.0")
+.package(url: "https://github.com/apache/iggy-swift-sdk.git", exact: "0.2.0")
 ```
 
-Add `.product(name: "Iggy", package: "iggy")` to your target dependencies. Build the server and client from the same release source.
+Add `.product(name: "Iggy", package: "iggy-swift-sdk")` to your target dependencies.
+If you previously used `apache/iggy`, update both the repository URL and the package
+identity, then run `swift package resolve`. The module name stays `Iggy`.
 
 ## Connect and create resources
 
@@ -64,10 +67,52 @@ await consumer.shutdown()
 
 This fragment uses an existing connected client. Commit after processing. Automatic commits use `.auto(.default)`, which counts processing and stores every 10,000 messages or five seconds. `.onRead` stores with the read. Close readers and shut down consumers to finish offset work and leave groups.
 
+## Geo topics and their shadow topics
+
+> Unreleased: Swift SDK 0.2.0 has no geo consumer. Build the SDK from source until a later release ships it.
+
+A geo topic exists in each datacenter under the same stream and topic name. The messages written in another datacenter are in a read-only shadow topic of the same name, such as `payments` in the stream `__shadow_dc-b_orders`. `client.geoConsumerGroup` reads the topic in this cluster and each of its shadow topics as one consumer:
+
+```swift
+let consumer = try client.geoConsumerGroup(
+    name: "billing", streamID: "orders", topicID: "payments", sources: .both)
+do {
+    try await consumer.initialize()
+    while true {
+        do {
+            guard let received = try await consumer.next() else { break }
+            print("from \(received.origin): \(received.message.payloadString)")
+            try await consumer.commit(received.checkpoint)
+        } catch let error as GeoReadError {
+            // The consumer reads on after an error of one topic.
+            print("read error: \(error)")
+        }
+    }
+} catch {
+    await consumer.shutdown()
+    throw error
+}
+await consumer.shutdown()
+```
+
+The shutdown leaves the group of each topic, also when the loop ends with an error.
+
+| Parameter | Default | Behavior |
+| --- | --- | --- |
+| `sources` | `.both` | Read the topic in this cluster, its shadow topics, or both |
+| `discoveryInterval` | Five seconds | How often the consumer looks for shadow topics that appeared or went away |
+| `configuration` | `ConsumerConfiguration()` | Applies to the reader of each topic |
+
+Each topic is an ordinary group of the same name, with its own offsets and its own partition assignment. The consumer always creates a missing group on a shadow topic. `createConsumerGroupIfNotExists` decides about the one on the topic in this cluster.
+
+`commit` stores the checkpoint in the topic that handed it over. Order holds within one origin and partition only, and shadow messages arrive seconds after local ones. Pass the `origin` of a `GeoReadError` to `seek(origin:partitionID:to:)` to move a stopped partition. It is `nil` when the search for shadow topics fails. When it reads the topic in this cluster, the consumer refuses a topic that is not a geo topic and a shadow stream. See [Geo topics](https://github.com/apache/iggy/blob/master/core/server/docs/GEO_TOPICS.md#consumers) for how positions move between datacenters.
+
 ## Options, metadata and recovery
 
 Creation and updates use `StreamCreateOptions`, `TopicCreateOptions`, `StreamUpdateOptions`, `TopicUpdateOptions` and `UserUpdateOptions`. `EncryptionKey` accepts exactly 32 bytes. The server must have a wrapping key configured. Only fingerprints return in resource details.
 
 `getMetadataChanges` exposes the metadata log. `sendRawRequest(code:payload:replica:)` targets a replica for supported non-replicated commands. See [Metadata changes](/docs/sdk/metadata-changes).
 
-The client keeps a write whose outcome is unknown and reports it as `operationUncertain` with an operation ID. The metadata writes share one lane, and the sends and offset writes of one partition share another. A lane admits one write at a time, and it refuses later writes with `laneBlocked` until `resolveOperation` or `abandonOperation` takes the uncertain one. The client does not keep an offset store or delete with an unknown outcome. `ClientConfiguration.pendingOperations` limits the writes in flight and the kept writes, as in Rust. It also tracks uncertain committing reads. `fetchProgressUncertain` carries an operation ID, and affected progress calls fail with `partitionLaneBlocked` until `abandonOperation` releases it. Abandonment does not undo a committed offset. A `ReadError` can stop a partition until `seek` selects a new position.
+SDK 0.2.0 reports `transientNotCommitted` when the outcome of a replicated write is unknown. Check the server state before retrying. This version does not retain the write for replay. The development branch adds `operationUncertain` and `resolveOperation` for retained writes.
+
+If a committing read loses its reply, `fetchProgressUncertain` carries an operation ID. Affected progress calls fail with `partitionLaneBlocked` until `abandonOperation` releases them. Abandonment does not undo a committed offset. A `ReadError` can stop a partition until `seek` selects a new position.

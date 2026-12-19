@@ -154,6 +154,33 @@ pub mod test_endpoints {
     use std::sync::{Arc, Mutex, mpsc};
     use std::time::Duration;
 
+    use compio::runtime::Runtime;
+
+    use crate::contract::shard_runtime;
+
+    /// How long a runtime goes on after its last request.
+    const CLOSING_TIME: Duration = Duration::from_millis(20);
+
+    thread_local! {
+        static RUNTIME: TestRuntime = TestRuntime(shard_runtime());
+    }
+
+    /// The runtime of the test on this thread, which ends with the thread.
+    struct TestRuntime(Runtime);
+
+    impl Drop for TestRuntime {
+        // The ring shuts a socket down by its number. A shutdown left behind
+        // by its runtime hits the next socket of the process with that number.
+        fn drop(&mut self) {
+            self.0.block_on(compio::time::sleep(CLOSING_TIME));
+        }
+    }
+
+    /// The output of `call`, run on the one runtime of the test.
+    pub fn run<T>(call: impl Future<Output = T>) -> T {
+        RUNTIME.with(|runtime| runtime.0.block_on(call))
+    }
+
     /// An `http` endpoint on this host where nothing listens, so a connect
     /// is refused.
     pub fn refusing() -> String {

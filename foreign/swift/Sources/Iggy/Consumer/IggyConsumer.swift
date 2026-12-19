@@ -64,6 +64,7 @@ public actor IggyConsumer: AsyncSequence {
     private let client: IggyClient
     private let configuration: ConsumerConfiguration
     private let logger: Logger
+    private let rejoinCheck: (@Sendable () async throws -> Void)?
     private let reading = AsyncMutex()
     private(set) var reader: PartitionReader?
     private var initialization: Task<Void, any Error>?
@@ -80,7 +81,7 @@ public actor IggyConsumer: AsyncSequence {
 
     init(
         client: IggyClient, name: String, consumer: Consumer, streamID: Identifier, topicID: Identifier, partitions: [UInt32]?,
-        configuration: ConsumerConfiguration
+        configuration: ConsumerConfiguration, rejoinCheck: (@Sendable () async throws -> Void)? = nil
     ) throws {
         try configuration.validate()
         try configuration.reader(partitions: partitions).validate(group: consumer.kind == .consumerGroup)
@@ -91,6 +92,7 @@ public actor IggyConsumer: AsyncSequence {
         self.topicID = topicID
         self.partitions = partitions
         self.configuration = configuration
+        self.rejoinCheck = rejoinCheck
         logger = client.logger
     }
 
@@ -128,23 +130,37 @@ public actor IggyConsumer: AsyncSequence {
     /// calls share one run, and calling it again after it succeeded, or after
     /// ``shutdown()``, does nothing.
     public func initialize() async throws {
+        try await initialize(lookingUp: true)
+    }
+
+    /// ``initialize()`` for a stream and topic that the caller just found, so
+    /// the reader starts without looking them up again.
+    func initializeFound() async throws {
+        try await initialize(lookingUp: false)
+    }
+
+    private func initialize(lookingUp: Bool) async throws {
         if reader != nil || isShutDown {
             return
         }
         if let initialization {
             return try await initialization.value
         }
-        let task = Task { try await self.start() }
+        let task = Task { try await self.start(lookingUp: lookingUp) }
         initialization = task
         defer { initialization = nil }
         try await task.value
     }
 
-    private func start() async throws {
+    private func start(lookingUp: Bool) async throws {
         logger.info("Initializing the consumer", metadata: metadata)
-        try await waitForStreamAndTopic()
-        let built = try await client.reader(
-            streamID: streamID, topicID: topicID, consumer: consumer, configuration: configuration.reader(partitions: partitions))
+        if lookingUp {
+            try await waitForStreamAndTopic()
+        }
+        let built = try PartitionReader(
+            client: client, streamID: streamID, topicID: topicID, consumer: consumer, configuration: configuration.reader(partitions: partitions),
+            rejoinCheck: rejoinCheck)
+        try await built.start()
         guard !isShutDown else {
             try? await built.close()
             return
@@ -203,9 +219,34 @@ public actor IggyConsumer: AsyncSequence {
         guard let received = try await take() else {
             return nil
         }
-        if configuration.pollOptions.autoCommit?.after == .processing {
-            unprocessed = (received.checkpoint, isLastOfBatch)
+        countLater(received)
+        return received
+    }
+
+    /// Waits until the consumer holds a message, and hands nothing over, so
+    /// the message does not count. False once the consumer is shut down.
+    /// Throws what ``next()`` throws.
+    func hold() async throws -> Bool {
+        try await reading.lock()
+        defer { reading.unlock() }
+        return try await fill()
+    }
+
+    /// Hands over a message that ``hold()`` left, without a wait. Never runs
+    /// at the same time as ``hold()`` or ``next()``.
+    func takeHeld() async -> ReceivedMessage? {
+        guard !isShutDown, let held = buffer, bufferIndex < held.messages.count else {
+            return nil
         }
+        if let reader, await !reader.holds(held) {
+            return nil
+        }
+        // A seek can have dropped the batch meanwhile.
+        guard let buffered = buffer, bufferIndex < buffered.messages.count else {
+            return nil
+        }
+        let received = await handOver(buffered)
+        countLater(received)
         return received
     }
 
@@ -326,6 +367,18 @@ public actor IggyConsumer: AsyncSequence {
     private func take() async throws -> ReceivedMessage? {
         try await reading.lock()
         defer { reading.unlock() }
+        while try await fill() {
+            // A seek can have dropped the batch while `fill` looked at it.
+            if let buffered = buffer, bufferIndex < buffered.messages.count {
+                return await handOver(buffered)
+            }
+        }
+        return nil
+    }
+
+    /// Reads the next batch unless the buffer holds a message. False once the
+    /// consumer is shut down. The caller holds ``reading``.
+    private func fill() async throws -> Bool {
         while !isShutDown {
             if let buffered = buffer, bufferIndex < buffered.messages.count {
                 // A seek of its partition can have replaced its generation since
@@ -334,20 +387,28 @@ public actor IggyConsumer: AsyncSequence {
                     buffer = nil
                     continue
                 }
-                return await handOver(buffered)
+                return true
             }
             buffer = nil
             guard let reader else {
                 throw IggyError(.invalidCommand, context: "the consumer is not initialized")
             }
             guard var batch = try await reader.nextBatch(), !isShutDown else {
-                return nil
+                return false
             }
             skipReplayed(&batch)
             buffer = batch
             bufferIndex = 0
         }
-        return nil
+        return false
+    }
+
+    /// Under ``CommitAfter/processing``, `received` counts once the next
+    /// message is asked for.
+    private func countLater(_ received: ReceivedMessage) {
+        if configuration.pollOptions.autoCommit?.after == .processing {
+            unprocessed = (received.checkpoint, isLastOfBatch)
+        }
     }
 
     private func handOver(_ batch: PolledMessages) async -> ReceivedMessage {
@@ -367,7 +428,8 @@ public actor IggyConsumer: AsyncSequence {
         return ReceivedMessage(message: message, currentOffset: batch.currentOffset, partitionID: batch.partitionID, checkpoint: checkpoint)
     }
 
-    private func countUnprocessed() async {
+    /// Counts the message handed over last under ``CommitAfter/processing``.
+    func countUnprocessed() async {
         guard let (checkpoint, endsBatch) = unprocessed, let reader else {
             return
         }
@@ -387,38 +449,40 @@ public actor IggyConsumer: AsyncSequence {
         batch.count = UInt32(batch.messages.count)
     }
 
-    private func waitForStreamAndTopic() async throws {
+    @discardableResult
+    func waitForStreamAndTopic() async throws -> (stream: StreamDetails, topic: TopicDetails) {
         let retries = configuration.initRetries ?? 0
         var ticker = RetryTicker(interval: configuration.initRetryInterval)
         try await ticker.tick()
-        var streamExists = try await client.getStream(streamID) != nil
-        var topicExists = false
-        if streamExists {
-            topicExists = try await client.getTopic(streamID: streamID, topicID: topicID) != nil
+        var stream = try await client.getStream(streamID)
+        var topic: TopicDetails?
+        if stream != nil {
+            topic = try await client.getTopic(streamID: streamID, topicID: topicID)
         }
         var attempt: UInt32 = 0
         // A stream or topic may still be being created by someone else.
-        while !(streamExists && topicExists), attempt < retries {
+        while stream == nil || topic == nil, attempt < retries {
             attempt += 1
             logger.warning(
                 "The stream or topic does not exist yet, retrying",
-                metadata: metadata.merging(["retry": "\(attempt)/\(retries)", "stream_exists": "\(streamExists)"]) { $1 })
+                metadata: metadata.merging(["retry": "\(attempt)/\(retries)", "stream_exists": "\(stream != nil)"]) { $1 })
             try await ticker.tick()
-            if !streamExists {
-                streamExists = try await client.getStream(streamID) != nil
+            if stream == nil {
+                stream = try await client.getStream(streamID)
             }
-            if streamExists {
-                topicExists = try await client.getTopic(streamID: streamID, topicID: topicID) != nil
+            if stream != nil {
+                topic = try await client.getTopic(streamID: streamID, topicID: topicID)
             }
         }
-        guard streamExists else {
+        guard let stream else {
             throw streamID.name.map { IggyError(.streamNameNotFound, context: "stream \($0) was not found") }
                 ?? IggyError(.streamIdNotFound, context: "stream \(streamID) was not found")
         }
-        guard topicExists else {
+        guard let topic else {
             throw topicID.name.map { IggyError(.topicNameNotFound, context: "topic \($0) was not found in stream \(streamID)") }
                 ?? IggyError(.topicIdNotFound, context: "topic \(topicID) was not found in stream \(streamID)")
         }
+        return (stream, topic)
     }
 
     static func endsConsumption(_ error: IggyError) -> Bool {

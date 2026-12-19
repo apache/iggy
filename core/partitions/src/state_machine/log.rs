@@ -65,6 +65,15 @@ impl StateMachineLog {
         self.commands.range(window(&ops)).map(|(op, _)| *op)
     }
 
+    pub(crate) fn any_command(&self, from: u64, mut matches: impl FnMut(&[u8]) -> bool) -> bool {
+        self.commands.range(from..).any(|(_, prepare)| {
+            prepare
+                .as_slice()
+                .get(iggy_binary_protocol::HEADER_SIZE..)
+                .is_some_and(&mut matches)
+        })
+    }
+
     /// Held headers in `ops`, ascending.
     pub fn headers(
         &self,

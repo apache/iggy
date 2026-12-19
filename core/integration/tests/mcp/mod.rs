@@ -40,7 +40,10 @@ use reqwest::{
 };
 use rmcp::{
     ServiceExt,
-    model::{CallToolRequestParams, ClientCapabilities, ClientConfig, Implementation},
+    model::{
+        CallToolRequestParams, CallToolResult, ClientCapabilities, ClientConfig, ErrorCode,
+        Implementation,
+    },
     serde::de::DeserializeOwned,
     serde_json::{self, json},
     service::ServiceError,
@@ -73,6 +76,11 @@ async fn invoke<T: DeserializeOwned>(
         .call_tool(params)
         .await
         .unwrap_or_else(|e| panic!("Failed to invoke {method}: {e}"));
+    assert!(
+        !result.is_error.unwrap_or(false),
+        "{method} failed: {:?}",
+        result.content
+    );
 
     let content = result.content.remove(0);
     let text = content
@@ -94,6 +102,30 @@ async fn invoke_empty(client: &McpClient, method: &str, data: Option<serde_json:
         .unwrap_or_else(|e| panic!("Failed to invoke {method}: {e}"));
 
     assert!(!result.is_error.unwrap_or(false), "{method} returned error");
+}
+
+/// The structured content of a tool call that failed with `isError: true`.
+fn tool_error(result: &Result<CallToolResult, ServiceError>) -> Option<&serde_json::Value> {
+    let result = result.as_ref().ok().filter(|r| r.is_error == Some(true))?;
+    result.structured_content.as_ref()
+}
+
+fn tool_error_message(result: &Result<CallToolResult, ServiceError>) -> Option<&str> {
+    tool_error(result)?["message"].as_str()
+}
+
+async fn assert_unknown_recovery_operations(client: &McpClient) {
+    let operation_id = u64::MAX.to_string();
+    for method in ["resolve_operation", "abandon_operation"] {
+        let arguments = serde_json::Map::from_iter([("operation_id".into(), json!(operation_id))]);
+        let params = CallToolRequestParams::new(method).with_arguments(arguments);
+        let result = client.call_tool(params).await;
+        let Some(error) = tool_error(&result) else {
+            panic!("Expected an operation-not-retained error from {method}, got {result:?}");
+        };
+        assert_eq!(error["code"], "operation_not_retained", "{method}: {error}");
+        assert_eq!(error["operation_id"], operation_id, "{method}: {error}");
+    }
 }
 
 async fn start_mcp(envs: &[(&str, &str)]) -> TestHarness {
@@ -262,21 +294,156 @@ async fn should_handle_ping(harness: &TestHarness) {
 }
 
 #[iggy_harness(server(mcp))]
+async fn should_report_missing_argument_as_text_tool_error(harness: &TestHarness) {
+    let client = harness.mcp_client().await.expect("MCP client required");
+    let params = CallToolRequestParams::new("create_stream");
+
+    let result = client
+        .call_tool(params)
+        .await
+        .expect("rmcp returns an argument error as a tool result");
+
+    assert_eq!(result.is_error, Some(true));
+    assert_eq!(result.structured_content, None);
+    let text = &result.content[0].as_text().expect("text content").text;
+    assert!(text.contains("missing field `name`"), "{text}");
+}
+
+#[iggy_harness(server(mcp))]
+async fn given_long_argument_of_wrong_type_when_calling_tool_should_bound_text_error(
+    harness: &TestHarness,
+) {
+    let client = harness.mcp_client().await.expect("MCP client required");
+    let arguments = json!({
+        "stream_id": seeds::names::STREAM,
+        "topic_id": seeds::names::TOPIC,
+        "count": "x".repeat(8192),
+    });
+    let params = CallToolRequestParams::new("poll_messages")
+        .with_arguments(arguments.as_object().expect("Tool arguments").clone());
+
+    let result = client
+        .call_tool(params)
+        .await
+        .expect("rmcp returns an argument error as a tool result");
+
+    assert_eq!(result.is_error, Some(true));
+    assert_eq!(result.structured_content, None);
+    let text = &result.content[0].as_text().expect("text content").text;
+    assert!(
+        text.starts_with("failed to deserialize parameters"),
+        "{text}"
+    );
+    assert!(text.len() <= 4096 + "...".len(), "{}", text.len());
+    assert!(text.ends_with("..."), "{text}");
+}
+
+#[iggy_harness(server(mcp))]
+async fn should_report_unknown_tool_as_json_rpc_error(harness: &TestHarness) {
+    let client = harness.mcp_client().await.expect("MCP client required");
+
+    let result = client
+        .call_tool(CallToolRequestParams::new("no_such_tool"))
+        .await;
+
+    assert!(
+        matches!(&result, Err(ServiceError::McpError(error)) if error.code == ErrorCode::INVALID_PARAMS),
+        "Expected a JSON-RPC invalid params error, got {result:?}"
+    );
+}
+
+#[iggy_harness(server(mcp))]
+async fn should_refuse_zero_count_without_offset_recovery(harness: &TestHarness) {
+    let client = harness.mcp_client().await.expect("MCP client required");
+    for (strategy, auto_commit) in [("next", false), ("offset", true)] {
+        let arguments = json!({
+            "stream_id": seeds::names::STREAM,
+            "topic_id": seeds::names::TOPIC,
+            "strategy": strategy,
+            "auto_commit": auto_commit,
+            "count": 0,
+        });
+        let params = CallToolRequestParams::new("poll_messages")
+            .with_arguments(arguments.as_object().expect("Tool arguments").clone());
+
+        let result = client.call_tool(params).await;
+
+        let error = tool_error(&result).expect("Expected a rejected poll");
+        assert_eq!(error["code"], "invalid_messages_count", "{error}");
+        assert_eq!(error["outcome"], "failed", "{error}");
+        assert!(error.get("recovery").is_none(), "{error}");
+    }
+}
+
+#[iggy_harness(server(mcp), seed = seeds::mcp_standard)]
+async fn should_refuse_unknown_polling_strategy_and_partitioning(harness: &TestHarness) {
+    let client = harness.mcp_client().await.expect("MCP client required");
+    for (method, arguments, expected) in [
+        (
+            "poll_messages",
+            json!({
+                "stream_id": seeds::names::STREAM,
+                "topic_id": seeds::names::TOPIC,
+                "strategy": "fist",
+            }),
+            "Unknown polling strategy 'fist'",
+        ),
+        (
+            "send_messages",
+            json!({
+                "stream_id": seeds::names::STREAM,
+                "topic_id": seeds::names::TOPIC,
+                "partitioning": "keys",
+                "messages": [{"payload": "test"}],
+            }),
+            "Unknown partitioning 'keys'",
+        ),
+        (
+            "poll_messages",
+            json!({
+                "stream_id": seeds::names::STREAM,
+                "topic_id": seeds::names::TOPIC,
+                "strategy": "x".repeat(8192),
+            }),
+            "...'. Use one of 'offset'",
+        ),
+        (
+            "send_messages",
+            json!({
+                "stream_id": seeds::names::STREAM,
+                "topic_id": seeds::names::TOPIC,
+                "partitioning": "x".repeat(8192),
+                "messages": [{"payload": "test"}],
+            }),
+            "...'. Use one of 'balanced'",
+        ),
+    ] {
+        let params = CallToolRequestParams::new(method)
+            .with_arguments(arguments.as_object().expect("Tool arguments").clone());
+
+        let result = client.call_tool(params).await;
+
+        let Some(error) = tool_error(&result) else {
+            panic!("Expected a tool error from {method}, got {result:?}");
+        };
+        assert_eq!(error["code"], "invalid_argument", "{method}: {error}");
+        assert!(
+            error["message"]
+                .as_str()
+                .is_some_and(|message| message.contains(expected)),
+            "{method}: {error}"
+        );
+    }
+    let stats: Stats = invoke(&client, "get_stats", None).await;
+    assert_eq!(stats.messages_count, 1, "A refused send must not send");
+}
+
+#[iggy_harness(server(mcp))]
 async fn should_report_unknown_recovery_operations_without_losing_the_operation_id(
     harness: &TestHarness,
 ) {
     let client = harness.mcp_client().await.expect("MCP client required");
-    for method in ["resolve_operation", "abandon_operation"] {
-        let operation_id = u64::MAX.to_string();
-        let arguments = json!({"operation_id": operation_id});
-        let params = CallToolRequestParams::new(method.to_owned())
-            .with_arguments(arguments.as_object().unwrap().clone());
-        let result = client.call_tool(params).await;
-        let Err(ServiceError::McpError(error)) = result else {
-            panic!("Expected an operation-not-retained error from {method}, got {result:?}");
-        };
-        assert_eq!(error.data.unwrap()["operation_id"], operation_id);
-    }
+    assert_unknown_recovery_operations(&client).await;
 }
 
 // Pins two nodes: the default vsr harness spawns three, but this test asserts a
@@ -382,7 +549,7 @@ async fn should_return_pages_of_streams(harness: &TestHarness) {
             .with_arguments(arguments.as_object().expect("Tool arguments").clone());
         let result = mcp_client.call_tool(params).await;
         assert!(
-            matches!(&result, Err(ServiceError::McpError(refusal)) if refusal.message.contains(error)),
+            tool_error_message(&result).is_some_and(|message| message.contains(error)),
             "{arguments}: {result:?}"
         );
     }
@@ -812,6 +979,41 @@ async fn should_handle_snapshot() {
     assert_ne!(snapshot.0, [] as [u8; 0]);
 }
 
+#[tokio::test]
+#[serial_test::parallel]
+async fn should_refuse_snapshot_with_unknown_compression_or_type() {
+    let harness = start_administration_mcp().await;
+    let client = harness.mcp_client().await.expect("MCP client required");
+    for (arguments, expected) in [
+        (
+            json!({"compression": "rar"}),
+            "Failed to parse snapshot compression",
+        ),
+        (
+            json!({"types": ["process_list", "everything"]}),
+            "Failed to parse snapshot type",
+        ),
+        (
+            json!({"compression": "x".repeat(8192)}),
+            ".... Use one of 'stored'",
+        ),
+        (
+            json!({"types": ["x".repeat(8192)]}),
+            ".... Use any of 'filesystem_overview'",
+        ),
+    ] {
+        let params = CallToolRequestParams::new("snapshot")
+            .with_arguments(arguments.as_object().expect("Tool arguments").clone());
+
+        let result = client.call_tool(params).await;
+
+        assert!(
+            tool_error_message(&result).is_some_and(|message| message.contains(expected)),
+            "{arguments}: {result:?}"
+        );
+    }
+}
+
 #[iggy_harness(server(mcp), seed = seeds::mcp_standard)]
 async fn should_return_consumer_groups(harness: &TestHarness) {
     let mcp_client = harness.mcp_client().await.expect("MCP client required");
@@ -989,8 +1191,9 @@ async fn should_refuse_personal_access_token_with_unparsable_expiry() {
     let result = mcp_client.call_tool(params).await;
 
     assert!(
-        matches!(&result, Err(ServiceError::McpError(error))
-            if error.message.starts_with("Failed to parse personal access token expiry")),
+        tool_error_message(&result).is_some_and(
+            |message| message.starts_with("Failed to parse personal access token expiry")
+        ),
         "Expected an expiry parse error, got {result:?}"
     );
     let tokens: Vec<PersonalAccessTokenInfo> =
@@ -1282,8 +1485,7 @@ async fn should_reject_mutating_tools_with_read_only_permissions() {
         let params = CallToolRequestParams::new(method.to_owned())
             .with_arguments(arguments.as_object_mut().expect("Tool arguments").clone());
         let result = client.call_tool(params).await;
-        if !matches!(&result, Err(ServiceError::McpError(error))
-            if error.message == format!("Insufficient '{permission}' permissions"))
+        if tool_error_message(&result) != Some(&format!("Insufficient '{permission}' permissions"))
         {
             unexpected.push(format!(
                 "{method} ({arguments}), required {permission}: {result:?}"
@@ -1330,22 +1532,7 @@ async fn should_reject_mutating_tools_with_read_only_permissions() {
     assert_eq!(offset.expect("Next strategy offset").stored_offset, 1);
 
     // Read starts offset writes, so it must also reach their recovery.
-    for method in ["resolve_operation", "abandon_operation"] {
-        let operation_id = u64::MAX.to_string();
-        let arguments = json!({"operation_id": operation_id});
-        let params = CallToolRequestParams::new(method.to_owned())
-            .with_arguments(arguments.as_object().expect("Tool arguments").clone());
-        let result = client.call_tool(params).await;
-        let Err(ServiceError::McpError(error)) = result else {
-            panic!("Expected an operation-not-retained error from {method}, got {result:?}");
-        };
-        assert_eq!(
-            error.data.expect("Recovery error data")["operation_id"],
-            operation_id,
-            "{method} must reach recovery with read permission, got {}",
-            error.message
-        );
-    }
+    assert_unknown_recovery_operations(&client).await;
 
     let tokens: Vec<PersonalAccessTokenInfo> =
         invoke(&client, "get_personal_access_tokens", None).await;
@@ -1458,9 +1645,7 @@ async fn should_refuse_administration_tools_by_default(harness: &TestHarness) {
         let params = CallToolRequestParams::new(method.to_owned())
             .with_arguments(arguments.as_object().expect("Tool arguments").clone());
         let result = client.call_tool(params).await;
-        if !matches!(&result, Err(ServiceError::McpError(error))
-            if error.message == "Insufficient 'admin' permissions")
-        {
+        if tool_error_message(&result) != Some("Insufficient 'admin' permissions") {
             unexpected.push(format!("{method}: {result:?}"));
         }
     }

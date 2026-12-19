@@ -17,13 +17,13 @@
 
 //! A server with the `fs` tiered storage backend and a tiered topic on it.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use iggy::prelude::*;
 use iggy_object_store::{FsStore, ObjectStore, PartitionManifest, PutBody, PutOptions};
-use integration::harness::{TestBinary, TestHarness, TestServerConfig};
+use integration::harness::{TestBinary, TestHarness, TestServerConfig, disk};
 use tokio::time::{Instant, sleep};
 
 use super::http_client::HttpClient;
@@ -336,8 +336,8 @@ async fn given_an_evicted_front_whose_first_object_is_gone_when_the_chain_file_i
     std::fs::remove_file(files_named(store.path(), &stored[0]).remove(0))
         .expect("delete the first segment's object");
     let partition_dir = chain.parent().expect("the partition directory").to_owned();
-    let local_logs = file_contents(&partition_dir, &["log"]);
-    let local_indexes = file_contents(&partition_dir, &["index"]);
+    let local_logs = disk::collect_comparable_files(&data_path, false);
+    let local_indexes = segment_indexes(&partition_dir);
     harness
         .server_mut()
         .start()
@@ -367,7 +367,7 @@ async fn given_an_evicted_front_whose_first_object_is_gone_when_the_chain_file_i
     let local_start = local_logs
         .keys()
         .next()
-        .and_then(|name| name.strip_suffix(".log"))
+        .and_then(|path| Path::new(path).file_stem()?.to_str())
         .and_then(|stem| stem.parse::<u64>().ok())
         .expect("a segment log named by its start");
     let polled = client
@@ -389,7 +389,7 @@ async fn given_an_evicted_front_whose_first_object_is_gone_when_the_chain_file_i
         polled.map(|polled| polled.messages.len())
     );
     assert!(!chain.exists(), "the refusal created a chain file");
-    let logs = file_contents(&partition_dir, &["log"]);
+    let logs = disk::collect_comparable_files(&data_path, false);
     assert_eq!(
         logs.keys().collect::<Vec<_>>(),
         local_logs.keys().collect::<Vec<_>>(),
@@ -398,12 +398,7 @@ async fn given_an_evicted_front_whose_first_object_is_gone_when_the_chain_file_i
     assert!(logs == local_logs, "the refusal changed a segment log");
     // Boot rewrites the index of the segment the WAL checkpoint names, so
     // only the names are compared: the indexes of the evicted segments stay.
-    assert_eq!(
-        file_contents(&partition_dir, &["index"])
-            .keys()
-            .collect::<Vec<_>>(),
-        local_indexes.keys().collect::<Vec<_>>()
-    );
+    assert_eq!(segment_indexes(&partition_dir), local_indexes);
 }
 
 /// With every segment still on disk nothing below the local log can be
@@ -630,12 +625,12 @@ async fn replace_object(store: PathBuf, path: PathBuf) {
 }
 
 fn server_with_fs_store(store: &Path) -> TestHarness {
+    // Keep evicted segments below the direct poll window so these reads
+    // exercise the object store and the read cache.
+    let mut envs = fs_store_envs(store);
+    envs.insert("IGGY_PARTITION_EVICTED_RING_CAPACITY".into(), "1".into());
     TestHarness::builder()
-        .server(
-            TestServerConfig::builder()
-                .extra_envs(fs_store_envs(store))
-                .build(),
-        )
+        .server(TestServerConfig::builder().extra_envs(envs).build())
         .build()
         .expect("the harness")
 }
@@ -1023,8 +1018,8 @@ pub async fn read_manifest(store: PathBuf) -> Option<PartitionManifest> {
             .expect("a compio runtime")
             .block_on(async {
                 let store = FsStore::new(&store);
-                let size = store.head(&key).await.ok()?.size;
-                let object = store.get_range(&key, 0..size).await.ok()?;
+                // The primary can replace the manifest between a HEAD and a range read.
+                let object = store.get_range(&key, 0..u64::MAX).await.ok()?;
                 Some(PartitionManifest::decode(&object.bytes).expect("a manifest that decodes"))
             })
     })
@@ -1049,24 +1044,12 @@ pub fn segment_logs(root: &Path) -> Vec<String> {
     logs
 }
 
-/// The bytes of every file directly in `directory` with one of
-/// `extensions`, by name.
-fn file_contents(directory: &Path, extensions: &[&str]) -> BTreeMap<String, Vec<u8>> {
+fn segment_indexes(directory: &Path) -> BTreeSet<PathBuf> {
     std::fs::read_dir(directory)
         .expect("list the directory")
         .flatten()
         .map(|entry| entry.path())
-        .filter(|path| {
-            path.extension()
-                .and_then(|extension| extension.to_str())
-                .is_some_and(|extension| extensions.contains(&extension))
-        })
-        .map(|path| {
-            let name = path
-                .file_name()
-                .map_or_default(|name| name.to_string_lossy().into_owned());
-            (name, std::fs::read(&path).expect("read the file"))
-        })
+        .filter(|path| path.extension().is_some_and(|ext| ext == "index"))
         .collect()
 }
 
@@ -1077,7 +1060,7 @@ fn the_chain_file(data_path: &Path) -> PathBuf {
     chains.remove(0)
 }
 
-fn files_named(root: &Path, name: &str) -> Vec<PathBuf> {
+pub fn files_named(root: &Path, name: &str) -> Vec<PathBuf> {
     files(root)
         .into_iter()
         .filter(|path| path.file_name().is_some_and(|file| file == name))

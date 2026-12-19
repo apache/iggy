@@ -374,17 +374,24 @@ cluster_enum!(
 );
 cluster_enum!(ClusterMemberIntent, Voter, Learner);
 cluster_enum!(ClusterCommittedRole, None, Voter, Learner);
-cluster_enum!(
-    ClusterOperationKind,
-    Admission,
-    PartitionMove,
-    Evacuation,
-    Redistribution,
-    Replacement,
-    Maintenance,
-    MetadataMembership,
-    ReleaseActivation
-);
+impl From<ClusterOperationKind> for ffi::ClusterOperationKind {
+    fn from(value: ClusterOperationKind) -> Self {
+        match value {
+            ClusterOperationKind::Admission => Self::Admission,
+            ClusterOperationKind::PartitionMove => Self::PartitionMove,
+            ClusterOperationKind::Evacuation => Self::Evacuation,
+            ClusterOperationKind::Redistribution => Self::Redistribution,
+            ClusterOperationKind::Replacement => Self::Replacement,
+            ClusterOperationKind::Maintenance => Self::Maintenance,
+            ClusterOperationKind::MetadataMembership => Self::MetadataMembership,
+            ClusterOperationKind::ReleaseActivation => Self::ReleaseActivation,
+            ClusterOperationKind::MigrationExport
+            | ClusterOperationKind::MigrationImport
+            | ClusterOperationKind::Unknown => Self::Unknown,
+        }
+    }
+}
+
 cluster_enum!(
     ClusterOperationState,
     Pending,
@@ -760,6 +767,32 @@ mod tests {
         );
         assert_eq!(operation.groups.items.len(), 2);
         assert_eq!(operation.activation[0].blocker.len(), 1);
+    }
+
+    #[test]
+    fn given_migration_status_when_converting_should_keep_the_receipt_and_report_unknown_kind() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/fixtures/cluster_scaling.json")).unwrap();
+        let mut count = 0;
+        for (name, status) in fixture["operations"].as_object().unwrap() {
+            if !(name.starts_with("migration_export_") || name.starts_with("migration_import_"))
+                || !name.ends_with("_http_json")
+            {
+                continue;
+            }
+            let value: ClusterOperation = serde_json::from_value(status.clone()).unwrap();
+            let operation = ffi::ClusterOperation::from(value);
+            assert_eq!(operation.kind, ffi::ClusterOperationKind::Unknown, "{name}");
+            assert_eq!(
+                Some(operation.operation_id),
+                status["operation_id"].as_u64()
+            );
+            assert_eq!(operation.request_id, "fedcba98765432100123456789abcdef");
+            assert!(operation.placement.is_empty() && operation.metadata.is_empty());
+            assert!(operation.activation.is_empty() && operation.groups.items.is_empty());
+            count += 1;
+        }
+        assert_eq!(count, 9);
     }
 
     #[test]

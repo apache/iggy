@@ -79,6 +79,19 @@ class ConsumerOffsetsHttpClient implements ConsumerOffsetsClient {
         return httpClient.executeWithOptionalResponse(request, ConsumerOffsetInfo.class);
     }
 
+    @Override
+    public void deleteConsumerOffset(
+            StreamId streamId, TopicId topicId, Optional<Long> partitionId, Consumer consumer) {
+        httpClient.checkProgress(InternalHttpClient.ProgressKey.of(streamId, topicId, partitionId, Optional.empty()));
+        var request = httpClient.prepareDeleteRequest(
+                path(streamId, topicId) + "/" + PathSegment.encode(consumer.id(), "Consumer id"),
+                new BasicNameValuePair(CONSUMER_KIND, kind(consumer)),
+                partitionId
+                        .map(id -> new BasicNameValuePair("partition_id", id.toString()))
+                        .orElse(null));
+        httpClient.executeUnrepeatable(request);
+    }
+
     private void store(StreamId streamId, TopicId topicId, StoreConsumerOffset command) {
         httpClient.checkProgress(
                 InternalHttpClient.ProgressKey.of(streamId, topicId, command.partitionId(), command.context()));
@@ -95,7 +108,8 @@ class ConsumerOffsetsHttpClient implements ConsumerOffsetsClient {
     }
 
     private static String path(StreamId streamId, TopicId topicId) {
-        return "/streams/" + streamId + "/topics/" + topicId + "/consumer-offsets";
+        return "/streams/" + PathSegment.encode(streamId, "Stream id") + "/topics/"
+                + PathSegment.encode(topicId, "Topic id") + "/consumer-offsets";
     }
 
     private record StoreConsumerOffset(

@@ -87,7 +87,7 @@ public struct ConsumerConfiguration: Sendable {
             autoJoinConsumerGroup: autoJoinConsumerGroup, createConsumerGroupIfNotExists: createConsumerGroupIfNotExists)
     }
 
-    private static func validatePositive(_ duration: Duration, named name: String) throws {
+    static func validatePositive(_ duration: Duration, named name: String) throws {
         guard duration > .zero else {
             throw IggyError(.invalidConfiguration, context: "\(name) must be positive, got \(duration)")
         }

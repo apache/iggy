@@ -40,6 +40,7 @@ mod certificates;
 mod consensus_message;
 pub mod crypto;
 pub mod diagnostics;
+pub mod disk_io;
 mod disk_usage;
 pub mod executor;
 pub mod fatal;
@@ -68,8 +69,27 @@ pub use consensus_message::{
 };
 pub use disk_usage::{DISK_USAGE, DiskCharge, DiskUsage, unreserved_bytes};
 pub use executor::create_shard_executor;
+use iggy_common::TopicRuntimeOptions;
 pub use memory_pool::{MEMORY_POOL, MemoryPool, MemoryPoolSettings, memory_pool};
 pub use reactor_yield::yield_to_reactor;
 pub use segment_storage::{IndexReader, MessagesReader, SegmentStorage};
 pub use storage::Storage;
 pub use write_back::{WRITE_BACK_BYTES_MAX, drop_cached, read_ahead, start_write_back};
+
+/// Topic options and the partition's origin in committed server metadata.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PartitionRuntimeOptions {
+    /// Effective options supplied by the topic.
+    pub topic: TopicRuntimeOptions,
+    /// Imported batches can precede local sends even after the import opens.
+    pub migration_import: bool,
+}
+
+impl From<TopicRuntimeOptions> for PartitionRuntimeOptions {
+    fn from(topic: TopicRuntimeOptions) -> Self {
+        Self {
+            topic,
+            migration_import: false,
+        }
+    }
+}

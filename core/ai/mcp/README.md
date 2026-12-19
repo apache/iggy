@@ -127,14 +127,20 @@ The administration tools `get_personal_access_tokens`, `create_personal_access_t
 
 ## Recovering uncertain writes
 
-Every error of a call that reached Iggy carries `data.outcome`. `uncertain` means
-the call was sent and may or may not have been applied. `blocked` means the call
-was not sent, because an earlier operation with an unknown outcome holds its
-lane. `failed` means nothing was applied. An `uncertain` error without
-`data.operation_id` cannot be settled with `resolve_operation`, so read the state
-the call changes before retrying it.
+A failed call returns a tool result with `isError: true`. Its `structuredContent`
+holds `code`, `message` and `outcome`, and for some errors `id`, `operation_id`
+and `recovery`.
+See [Tool errors](https://iggy.apache.org/docs/ai/mcp#tool-errors).
+Arguments that do not match the input schema of the tool also return
+`isError: true`, but with only a text message and no `structuredContent`.
+`uncertain` means the call may or may not have been applied.
+`blocked` means the call was not sent, because an earlier operation with an
+unknown outcome holds its lane. `failed` means this call applied nothing,
+except after a reply with a value the SDK does not know, as described below. An
+`uncertain` error without `operation_id` cannot be settled with
+`resolve_operation`, so read the state the call changes before retrying it.
 
-Write errors can include `data.operation_id` as a decimal string. Keep this value
+Write errors can include `operation_id` as a decimal string. Keep this value
 exactly as returned. `resolve_operation` retries the retained original operation
 with its original identity; success proves it committed and releases its lane.
 It does not reconstruct the original response body. If the result is still
@@ -149,9 +155,32 @@ restart loses this local recovery state.
 
 A poll with auto-commit (`auto_commit = true` or `strategy = "next"`) stores the
 consumer offset, so a lost reply leaves it uncertain too. Its error carries
-`data.operation_id`, and later polls and offset writes of that partition fail
+`operation_id`, and later polls and offset writes of that partition fail
 until `abandon_operation` releases it. `resolve_operation` cannot prove such a
-poll and keeps it uncertain. After the abandon, the stored offset stays unknown.
+poll and keeps it uncertain. After the abandon, the stored offset stays unknown,
+so call `store_consumer_offset` with the offset of the last message you
+processed before polling again. Otherwise a `next` poll can skip the messages
+of the lost reply. If you processed none, store the `stored_offset` that
+`get_consumer_offset` returned before this poll, or call
+`delete_consumer_offset` to replay the partition from its first message. The
+abandon does not stop the old poll on the server, so it can still store its
+offset after yours. Call `get_consumer_offset` before the next poll, and store
+your offset again if it changed.
+
+If the reply of such a poll arrives but does not decode, the error is also
+`uncertain`, but it has no `operation_id`. Before polling again, call
+`store_consumer_offset` with the offset of the last message you processed. See
+[Tool errors](https://iggy.apache.org/docs/ai/mcp#tool-errors) for the case
+where you processed none.
+
+Any other reply that the SDK cannot decode is also `uncertain`, with code
+`invalid_format`, because the server may already have applied the call. Read
+the state the call changes before retrying it. A poll without auto-commit
+applies nothing, so its undecoded reply returns `failed` with the code of the
+decode error, such as `cannot_read_message_payload`. A reply that decodes but holds a
+value the SDK does not know, for example a user status from a newer server,
+returns `failed` with the code of that error. The server applied a call that
+changes state in that case, so read the state before a retry.
 
 ## Systemd integration
 

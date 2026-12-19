@@ -28,9 +28,10 @@ use crate::partition_helpers::{
 };
 use crate::server_error::ServerError;
 use crate::session_manager::SessionManager;
+use crate::shadow_topics::attach_peer_log;
 use crate::shell::{
-    ServerMetadata, ServerShard, ShellShardHandle, consensus_timers, repair_gap_debounce_ticks,
-    repair_retry_ticks,
+    ServerMetadata, ServerShard, ShellShardHandle, consensus_timers, overload_thresholds,
+    repair_gap_debounce_ticks, repair_retry_ticks,
 };
 use configs::server::ServerConfig;
 use consensus::{
@@ -40,7 +41,7 @@ use consensus::{
 use iggy_binary_protocol::PrepareHeader;
 use iggy_common::{
     EncryptorKind, IggyByteSize, IggyError, PartitionStats, ServerKeyContext, StreamEncryption,
-    TopicRuntimeOptions, check_critical_options,
+    check_critical_options,
 };
 use journal::Journal;
 use journal::prepare_journal::PrepareJournal;
@@ -53,7 +54,9 @@ use partitions::{
     IggyPartition, IggyPartitions, PartitionsConfig, RepairRingBudget, StoreViewRequest,
     StreamKeyIdentity,
 };
-use server_common::sharding::{IggyNamespace, LocalIdx, PartitionLocation, ShardId};
+use server_common::PartitionRuntimeOptions;
+use server_common::disk_io::DiskIo;
+use server_common::sharding::{IggyNamespace, PartitionLocation, ShardId};
 use shard::builder::IggyShardBuilder;
 use shard::config::DeferredPollConfig;
 use shard::metrics::ShardMetrics;
@@ -75,7 +78,7 @@ struct OwnedPartition {
     topic_id: usize,
     stats: Arc<PartitionStats>,
     metadata: Partition,
-    runtime: TopicRuntimeOptions,
+    runtime: PartitionRuntimeOptions,
     /// The peer's log that a partition of a shadow topic follows.
     peer_log: Option<(String, iggy_object_store::ObjectPrefix)>,
     identity: StreamKeyIdentity,
@@ -102,7 +105,7 @@ pub(in crate::boot) struct ShardBuild {
     pub shard_handle: ShellShardHandle<Rc<IggyMessageBus>, PrepareJournal, IggySnapshot>,
     /// Owned namespaces left unbuilt, for the reconciler to clean up if their
     /// delete commits before they build.
-    pub unbuilt: Vec<IggyNamespace>,
+    pub unbuilt: Vec<(IggyNamespace, u64)>,
     /// The unbuilt partitions whose segment chain is gone, with what each
     /// asks of the object store, for the reconciler to read.
     pub chain_rebuilds: Vec<(IggyNamespace, StoreViewRequest)>,
@@ -220,7 +223,7 @@ pub(in crate::boot) async fn build_shard_for_thread(
 
 /// Refuse a stored topic that still asks for the removed `enforce_fsync`
 /// option.
-fn refuse_retired_durability(streams: &Streams) -> Result<(), ServerError> {
+pub(super) fn refuse_retired_durability(streams: &Streams) -> Result<(), ServerError> {
     #[expect(
         clippy::expect_used,
         reason = "a header key parses when it has 1 to 255 bytes, and `enforce_fsync` has 13"
@@ -328,6 +331,7 @@ fn new_partition_store(
             size_of_messages_required_to_save: IggyByteSize::from(
                 iggy_common::DEFAULT_SIZE_OF_MESSAGES_REQUIRED_TO_SAVE,
             ),
+            disk_io: config.partition.disk_io,
             validate_checksum: config.partition.validate_checksum,
             segment_size: IggyByteSize::from(iggy_common::DEFAULT_SEGMENT_SIZE),
             preallocate_segments: iggy_common::DEFAULT_PREALLOCATE_SEGMENTS,
@@ -351,6 +355,9 @@ fn new_partition_store(
             .with_wal_reload_budget(wal_reload_bytes),
         None => partitions,
     };
+    if config.partition.disk_io == DiskIo::Direct {
+        partitions.set_read_cache(crate::tiered_storage::read_cache(&config.tiered_storage));
+    }
     let shards_table = PapayaShardsTable::with_capacity(total_partitions);
     Ok(PartitionStore {
         partition_shards,
@@ -407,7 +414,7 @@ fn collect_owned_partitions(
                             topic_id,
                             stats,
                             metadata: partition.clone(),
-                            runtime: topic.resolved.runtime,
+                            runtime: inner.partition_runtime(topic, partition),
                             peer_log: crate::shadow_topics::peer_log_of(stream, topic, namespace),
                             identity,
                             encryption: encryption
@@ -441,7 +448,13 @@ async fn load_owned_partitions(
     bus: &Rc<IggyMessageBus>,
     metrics: &ShardMetrics,
     shard_id: u16,
-) -> Result<(Vec<IggyNamespace>, Vec<(IggyNamespace, StoreViewRequest)>), ServerError> {
+) -> Result<
+    (
+        Vec<(IggyNamespace, u64)>,
+        Vec<(IggyNamespace, StoreViewRequest)>,
+    ),
+    ServerError,
+> {
     let owned = collect_owned_partitions(streams, topology, store, shard_id);
     // Snapshot totals were zeroed once on shard 0 before the factory
     // bundle was broadcast (see `MetadataHandoff::Owner`). All shards
@@ -465,10 +478,11 @@ async fn load_owned_partitions(
     } in owned
     {
         let namespace = IggyNamespace::new(stream_id, topic_id, partition_metadata.id);
+        let copy = (namespace, partition_metadata.created_revision);
         // Its configuration is judged against the move and the disk identity,
         // which the reconciler reads.
         if partition_metadata.configuration_epoch != 0 || partition_metadata.transition.is_some() {
-            unbuilt.push(namespace);
+            unbuilt.push(copy);
             continue;
         }
         let encryptor = match owned_partition_key(
@@ -481,12 +495,12 @@ async fn load_owned_partitions(
         )? {
             OwnedPartitionKey::Build(encryptor) => encryptor,
             OwnedPartitionKey::Defer => {
-                unbuilt.push(namespace);
+                unbuilt.push(copy);
                 continue;
             }
         };
         if storage_recovery_pending {
-            unbuilt.push(namespace);
+            unbuilt.push(copy);
             continue;
         }
         let loaded = load_partition_or_fence(
@@ -509,15 +523,8 @@ async fn load_owned_partitions(
         if let Ok((_, ChainRecovery::Refused)) = &loaded {
             metrics.record_chain_rebuild_refusal();
         }
-        let Some(mut partition) = keep_loaded_partition(
-            loaded,
-            namespace,
-            stream_id,
-            topic_id,
-            partition_metadata.id,
-            &mut unbuilt,
-            &mut chain_rebuilds,
-        )?
+        let Some(mut partition) =
+            keep_loaded_partition(loaded, copy, &mut unbuilt, &mut chain_rebuilds)?
         else {
             continue;
         };
@@ -525,22 +532,12 @@ async fn load_owned_partitions(
             shard::enforce_published_partition_release(&state.cluster.activation, &mut partition);
         });
         partition.set_encryptor(encryptor);
-        // A shadow partition holds none of its peer's messages on disk, so
-        // it follows the peer's log again after every start.
-        if let Some((origin, prefix)) = peer_log
-            && let Err(error) = partition.follow_peer_log(origin, prefix)
+        if !attach_peer_log(&mut partition, namespace, peer_log)
+            || store.partitions.try_insert(namespace, partition).is_err()
         {
-            error!(
-                stream_id,
-                topic_id,
-                partition_id = partition_metadata.id,
-                %error,
-                "skipping this partition at boot; a partition of a shadow topic cannot follow its peer's log"
-            );
-            unbuilt.push(namespace);
+            unbuilt.push(copy);
             continue;
         }
-        let _: LocalIdx = store.partitions.insert(namespace, partition);
         store.shards_table.insert(
             namespace,
             PartitionLocation::new(ShardId::new(shard_id), partition_metadata.created_revision),
@@ -554,13 +551,14 @@ async fn load_owned_partitions(
 /// `chain_rebuilds` when its segment chain is gone.
 fn keep_loaded_partition(
     loaded: Result<LoadedPartition, ServerError>,
-    namespace: IggyNamespace,
-    stream_id: usize,
-    topic_id: usize,
-    partition_id: usize,
-    unbuilt: &mut Vec<IggyNamespace>,
+    copy: (IggyNamespace, u64),
+    unbuilt: &mut Vec<(IggyNamespace, u64)>,
     chain_rebuilds: &mut Vec<(IggyNamespace, StoreViewRequest)>,
 ) -> Result<Option<IggyPartition<Rc<IggyMessageBus>>>, ServerError> {
+    let (namespace, _) = copy;
+    let stream_id = namespace.stream_id();
+    let topic_id = namespace.topic_id();
+    let partition_id = namespace.partition_id();
     match loaded {
         Ok((Some(partition), _)) => Ok(Some(partition)),
         Ok((None, _)) => Ok(None),
@@ -577,7 +575,7 @@ fn keep_loaded_partition(
                  reconciler reads the object store for it"
             );
             chain_rebuilds.push((namespace, *request));
-            unbuilt.push(namespace);
+            unbuilt.push(copy);
             Ok(None)
         }
         // A refused claim is a failed superblock write, not damage: the
@@ -593,7 +591,7 @@ fn keep_loaded_partition(
                 "skipping this partition at boot; the reconciler retries its first \
                  offset reservation claim"
             );
-            unbuilt.push(namespace);
+            unbuilt.push(copy);
             Ok(None)
         }
         Err(error) => Err(error),
@@ -607,6 +605,7 @@ fn configure_shard(shard: &ServerShard, config: &ServerConfig) {
     // per-shard tunable set once here rather than per consensus group.
     shard.set_repair_retry_ticks(repair_retry_ticks(config));
     shard.set_repair_gap_debounce_ticks(repair_gap_debounce_ticks(config));
+    shard.set_overload_thresholds(overload_thresholds(config));
     shard.set_superblock_wedged_fatal_failures(superblock_wedged_fatal_failures(config));
     shard.set_partition_io_timeout(
         config
@@ -686,6 +685,11 @@ const _: () = assert!(
 const _: () = assert!(
     configs::partition::PARTITION_CONSUMER_OFFSETS_DEFAULT
         == partitions::DEFAULT_CONSUMER_OFFSETS_MAX
+);
+const _: () = assert!(
+    configs::partition::PARTITION_CONSUMER_OFFSETS_CEILING
+        <= iggy_binary_protocol::requests::cluster::import_partition::MAX_IMPORT_OFFSETS,
+    "raise MAX_IMPORT_OFFSETS before raising PARTITION_CONSUMER_OFFSETS_CEILING"
 );
 const _: () = assert!(
     4 * configs::partition::PARTITION_CONSUMER_OFFSETS_CEILING
@@ -821,7 +825,7 @@ fn defer_or_refuse_stream_key(
 
 /// A topic whose critical options this build cannot read is never served, the
 /// way unreadable stream state refuses boot.
-fn refuse_unreadable_topics(streams: &Streams) -> Result<(), ServerError> {
+pub(super) fn refuse_unreadable_topics(streams: &Streams) -> Result<(), ServerError> {
     let unreadable = streams.read(|inner| {
         inner.items.iter().find_map(|(_, stream)| {
             stream.topics.iter().find_map(|(topic_id, topic)| {
@@ -1690,6 +1694,7 @@ mod tests {
                 PartitionsConfig {
                     messages_required_to_save: 1,
                     size_of_messages_required_to_save: IggyByteSize::from(1024_u64),
+                    disk_io: server_common::disk_io::DiskIo::Buffered,
                     validate_checksum: true,
                     segment_size: IggyByteSize::from(iggy_common::DEFAULT_SEGMENT_SIZE),
                     preallocate_segments: false,
@@ -1754,6 +1759,7 @@ mod tests {
             size_of_messages_required_to_save: IggyByteSize::from(
                 iggy_common::DEFAULT_SIZE_OF_MESSAGES_REQUIRED_TO_SAVE,
             ),
+            disk_io: server.partition.disk_io,
             validate_checksum: server.partition.validate_checksum,
             segment_size: IggyByteSize::from(iggy_common::DEFAULT_SEGMENT_SIZE),
             preallocate_segments: iggy_common::DEFAULT_PREALLOCATE_SEGMENTS,
@@ -2091,6 +2097,17 @@ mod tests {
             config_default, built_in,
             "[cluster] repair_gap_debounce_interval default drifted from the shard's \
              compile-time debounce"
+        );
+    }
+
+    #[test]
+    fn default_overload_section_matches_the_shard_thresholds() {
+        // The simulator and the unit fixtures judge by the shard's built-in
+        // thresholds, so they must be what the shipped config.toml sets.
+        let config = ServerConfig::default();
+        assert_eq!(
+            crate::shell::overload_thresholds(&config),
+            shard::overload::OverloadThresholds::DEFAULT
         );
     }
 

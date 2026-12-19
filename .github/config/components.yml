@@ -199,6 +199,15 @@ components:
       - "rust-sdk"
       - "rust-object-store"
     paths:
+      - "core/upgrade/src/catalog.rs"
+      - "core/upgrade/src/stopped_chain.txt"
+      - "core/upgrade/src/stopped_revision_10.txt"
+      - "core/upgrade/src/coordinated_restore.txt"
+      - "core/upgrade/src/protocol_restart.txt"
+      - "core/upgrade/src/edge_4_restart.txt"
+      - "core/upgrade/src/edge_11_restart.txt"
+      - "core/upgrade/src/edge_12_restart.txt"
+      - "core/upgrade/src/stopped_voters.txt"
       - "core/message_bus/**"
       - "core/integration/tests/cluster/**"
       - "core/integration/tests/server/geo_grow_partitions_fs.rs"
@@ -235,6 +244,16 @@ components:
     paths:
       - "core/object_store/**"
 
+  # Upgrade planner and supervisor. Listed on its own so a change confined to
+  # the crate still starts the Rust jobs.
+  rust-upgrade:
+    depends_on:
+      - "rust-workspace"
+      - "rust-binary-protocol"
+      - "rust-sdk"
+    paths:
+      - "core/upgrade/**"
+
   # Main Rust workspace testing
   rust:
     depends_on:
@@ -248,6 +267,7 @@ components:
       - "rust-simulator"
       - "rust-kafka-wire"
       - "rust-object-store"
+      - "rust-upgrade"
       - "rust-tools"
       - "rust-conformance"
       - "rust-cli"
@@ -389,8 +409,6 @@ components:
     paths:
       - "foreign/swift/**"
       - "examples/swift/**"
-      - "Package.swift"
-      - ".spi.yml"
     tasks: ["lint", "test", "build", "build-macos", "golden", "e2e"]
 
   # The conformance corpus, its orchestrator and its runner affect every SDK agent.
@@ -598,6 +616,7 @@ components:
   helm:
     paths:
       - "helm/**"
+      - "!helm/README.md"
       # The smoke builds both images.
       - "core/server/Dockerfile"
       - ".dockerignore"
@@ -609,6 +628,21 @@ components:
       - "scripts/ci/test-helm-packages.py"
       - "scripts/ci/test-helm.sh"
     tasks: ["validate", "smoke"]
+
+  helm-release:
+    paths:
+      - "helm/**"
+      - "core/server/Cargo.toml"
+      - "core/web_ui/Cargo.toml"
+      - "gateways/kafka/Cargo.toml"
+      - ".github/actions/utils/setup-helm-tools/**"
+      - "scripts/ci/setup-helm-tools.sh"
+      - "scripts/ci/package-helm.py"
+      - "scripts/ci/test-helm-release.py"
+      - "scripts/prepare-helm-release.py"
+      - ".github/workflows/helm.yml"
+      - ".github/workflows/publish.yml"
+    tasks: ["validate"]
 
   rust-bench-dashboard:
     paths:

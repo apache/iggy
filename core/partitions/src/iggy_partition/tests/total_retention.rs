@@ -399,6 +399,44 @@ async fn given_a_link_position_when_the_primary_decides_should_hold_retention_un
     assert_eq!(decide(&[LINK_GROUP, LINK_GROUP + 1]), Some(SEALED[1].1));
 }
 
+/// A `geo_link` topic that does not tier keeps what its peers have not
+/// pulled, so no replica expires its own segments there.
+#[compio::test]
+async fn given_an_untiered_geo_link_partition_when_a_peer_lags_should_hold_retention_as_a_tiered_one_does()
+ {
+    const LINK_GROUP: u32 = 5;
+    let (_directory, mut partition) = Box::pin(super::tiering::untiered_partition()).await;
+    let decide = |partition: &IggyPartition<IggyMessageBus>, holders: &[u32]| {
+        partition
+            .total_retention_end_held(
+                an_hour_from_now(),
+                one_second(),
+                Some(0),
+                holders,
+                LinkHoldCap::default(),
+            )
+            .and_then(|retention| retention.end)
+    };
+    assert_eq!(
+        decide(&partition, &[]),
+        None,
+        "each replica expires its own"
+    );
+
+    partition.runtime_options.geo_link_origin = true;
+    let segments = partition.log.segments().len();
+    let removal =
+        Box::pin(partition.clean_expired_segments(an_hour_from_now(), one_second(), Some(0))).await;
+    assert_eq!(removal.segments, 0);
+    assert_eq!(partition.log.segments().len(), segments);
+
+    partition.seed_recovered_consumer_offset(ConsumerKind::ExternalGroup, LINK_GROUP, 0, 0);
+    assert_eq!(decide(&partition, &[LINK_GROUP]), None);
+    partition.seed_recovered_consumer_offset(ConsumerKind::ExternalGroup, LINK_GROUP, 2, 2);
+    assert_eq!(decide(&partition, &[LINK_GROUP]), Some(SEALED[0].1));
+    assert_eq!(decide(&partition, &[]), Some(SEALED[1].1));
+}
+
 #[compio::test]
 async fn given_a_link_position_past_its_cap_when_the_primary_decides_should_release_it() {
     const LINK_GROUP: u32 = 5;

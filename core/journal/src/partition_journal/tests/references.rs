@@ -25,6 +25,7 @@ fn given_runs_that_return_to_a_segment_when_listing_references_should_name_each_
     let entry = |segment: Option<(u64, u64)>| StoredPrepare {
         position: 0,
         length: 0,
+        operation: Operation::SendMessages,
         checksum: 0,
         reference: segment.map(|(generation, start_offset)| SegmentReference {
             generation,
@@ -221,12 +222,15 @@ async fn referenced_bodies_survive_retention_and_checkpoint_without_wal_copies()
     journal.sync().await.unwrap();
     assert_eq!(journal.size_bytes(), 2 * PARTITION_WAL_BLOCK_SIZE as u64);
     for offset in [0, 1] {
-        DiskStorage
+        DiskStorage::default()
             .remove_file(&partition.path().join(format!("{offset:020}.log")))
             .await
             .unwrap();
     }
-    DiskStorage.sync_directory(partition.path()).await.unwrap();
+    DiskStorage::default()
+        .sync_directory(partition.path())
+        .await
+        .unwrap();
     drop(journal);
 
     let mut journal = PartitionPrepareJournal::open(&directory, 42, 7)
@@ -264,7 +268,7 @@ async fn truncating_a_reference_keeps_the_shared_segment_for_its_retained_prefix
         size_of::<PrepareHeader>() + REFERENCE_TEST_BODY_BYTES,
     );
     let first_reference = write_segment(partition.path(), 0, 0, &first).await;
-    let mut segment = DiskStorage
+    let mut segment = DiskStorage::default()
         .open(
             &partition.path().join("00000000000000000000.log"),
             OpenMode::ReadWrite,
@@ -362,7 +366,7 @@ async fn references_coexist_with_legacy_records_and_survive_segment_replacement(
             .iter()
             .any(|slot| slot[SEGMENT_REFERENCES_FLAG] == 1)
     );
-    DiskStorage
+    DiskStorage::default()
         .remove_file(&partition.path().join("00000000000000000000.log"))
         .await
         .unwrap();
@@ -467,7 +471,7 @@ async fn given_a_lost_slot_when_the_first_segment_body_is_missing_should_preserv
         .unwrap();
     journal.sync().await.unwrap();
     lose_newest_frontier_slot(journal);
-    DiskStorage
+    DiskStorage::default()
         .remove_file(&reference.path(&directory))
         .await
         .unwrap();
@@ -537,9 +541,9 @@ async fn recovery_refuses_missing_torn_or_corrupt_referenced_bodies_without_rewr
         let frontier = std::fs::read(directory.join("frontier")).unwrap();
         let retained = reference.path(&directory);
         if damage == "missing" {
-            DiskStorage.remove_file(&retained).await.unwrap();
+            DiskStorage::default().remove_file(&retained).await.unwrap();
         } else {
-            let mut file = DiskStorage
+            let mut file = DiskStorage::default()
                 .open(&retained, OpenMode::ReadWrite)
                 .await
                 .unwrap();

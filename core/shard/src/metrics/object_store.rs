@@ -167,9 +167,52 @@ impl ShardMetrics {
         self.pump_tick_lateness.observe(lateness.as_secs_f64());
     }
 
+    pub(crate) fn record_pump_tick_duration(&self, duration: Duration) {
+        self.pump_tick_duration.observe(duration.as_secs_f64());
+    }
+
     /// What the read cache of the shard did since the last take, see
     /// [`partitions::ReadCache::take_metrics`].
     pub fn record_remote_reads(&self, reads: &partitions::RemoteReadMetrics) {
+        let _: u64 = self
+            .local_read_block_hits_total
+            .inc_by(reads.local_block_hits);
+        let _: u64 = self
+            .local_read_block_misses_total
+            .inc_by(reads.local_block_misses);
+        let _: u64 = self
+            .local_read_block_evictions_total
+            .inc_by(reads.local_block_evictions);
+        let _: u64 = self
+            .remote_read_block_evictions_total
+            .inc_by(reads.remote_block_evictions);
+        let _: u64 = self
+            .local_read_ahead_hits_total
+            .inc_by(reads.local_read_ahead_hits);
+        let _: u64 = self
+            .read_ahead_unread_evictions_total
+            .inc_by(reads.unread_ahead_evictions);
+        let _: u64 = self
+            .poll_cache_hit_bytes_total
+            .inc_by(reads.cache_hit_bytes);
+        let _: u64 = self
+            .poll_ahead_hit_bytes_total
+            .inc_by(reads.ahead_hit_bytes);
+        let _: u64 = self
+            .poll_device_read_bytes_total
+            .inc_by(reads.local_device_bytes);
+        let _: u64 = self
+            .poll_bypass_read_bytes_total
+            .inc_by(reads.local_bypass_bytes);
+        let _: i64 = self
+            .local_read_demand_bytes_in_flight
+            .set(i64::try_from(reads.local_demand_bytes_in_flight).unwrap_or(i64::MAX));
+        let _: i64 = self
+            .local_read_ahead_bytes_in_flight
+            .set(i64::try_from(reads.local_ahead_bytes_in_flight).unwrap_or(i64::MAX));
+        let _: i64 = self
+            .read_cache_block_bytes_in_flight
+            .set(i64::try_from(reads.block_bytes_in_flight).unwrap_or(i64::MAX));
         let _: u64 = self.remote_read_block_hits_total.inc_by(reads.block_hits);
         let _: u64 = self
             .remote_read_block_misses_total
@@ -479,6 +522,38 @@ impl ShardMetrics {
             .inc_by(bytes);
     }
 
+    /// The merged segments of the geo peer `origin` whose `.log` one copy
+    /// pass joined from the copy inside the store, and their bytes.
+    pub fn record_peer_composed(&self, origin: &str, segments: usize, bytes: u64) {
+        if segments == 0 {
+            return;
+        }
+        let label = GeoPeerLabel {
+            origin: origin.to_owned(),
+        };
+        let _: u64 = self
+            .geo_peer_composed_segments_total
+            .get_or_create(&label)
+            .inc_by(u64::try_from(segments).unwrap_or(u64::MAX));
+        let _: u64 = self
+            .geo_peer_composed_bytes_total
+            .get_or_create(&label)
+            .inc_by(bytes);
+    }
+
+    /// A merged segment of the geo peer `origin` that a copy pass copied
+    /// from the peer's store for `reason`, although the copy listed segments
+    /// it was merged of.
+    pub fn record_peer_compose_fallback(&self, origin: &str, reason: &'static str) {
+        let _: u64 = self
+            .geo_peer_compose_fallbacks_total
+            .get_or_create(&GeoPeerReasonLabel {
+                origin: origin.to_owned(),
+                reason,
+            })
+            .inc();
+    }
+
     /// The objects of the geo peer `origin` that one copy pass streamed
     /// through the node for `reason`.
     pub fn record_peer_copy_fallbacks(&self, origin: &str, reason: &'static str, objects: usize) {
@@ -493,14 +568,19 @@ impl ShardMetrics {
 
     /// A refusal of the store to copy an object of the geo peer `origin`
     /// inside itself, for `reason`.
-    pub fn record_peer_server_side_copy_refusal(&self, origin: &str, reason: &'static str) {
+    pub fn record_peer_server_side_copy_refusals(
+        &self,
+        origin: &str,
+        reason: &'static str,
+        refusals: usize,
+    ) {
         let _: u64 = self
             .geo_peer_server_side_copy_refusals_total
             .get_or_create(&GeoPeerReasonLabel {
                 origin: origin.to_owned(),
                 reason,
             })
-            .inc();
+            .inc_by(refusals as u64);
     }
 
     /// The segments of the geo peer `origin` that the shadow partitions

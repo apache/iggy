@@ -607,6 +607,80 @@ async fn given_unapplied_commit_when_primary_transfer_drains_should_apply_before
 }
 
 #[compio::test]
+async fn given_a_prepare_past_the_pipeline_wait_when_primary_transfer_drains_should_hand_off_with_it_in_flight()
+ {
+    const STEPS_MAX: usize = 16;
+    let directory = tempfile::tempdir().unwrap();
+    let (mut partition, _replies, config, parent) =
+        partition_with_committed_send(directory.path(), iggy_common::Durability::Replicated, 3)
+            .await;
+    partition.set_io_notifier(
+        Rc::new(|_, _| {}),
+        crate::largest_legal_job_charge().unwrap(),
+    );
+    let prepare = checksummed_segment_prepare(2, parent, 1, b"in-flight-at-transfer");
+    let header = *prepare.header();
+    let persistence = Rc::clone(partition.persistence.as_ref().unwrap());
+    persistence
+        .append(prepare.clone().into_frozen(), false)
+        .unwrap();
+    assert!(persistence.start());
+    Rc::clone(&persistence).run().await;
+    partition
+        .consensus
+        .with_pipeline_mut(|pipeline| pipeline.push(PipelineEntry::new(header)));
+    partition
+        .append_repaired_send_messages(prepare)
+        .await
+        .unwrap();
+    partition.consensus.sequencer().set_sequence(header.op);
+    partition
+        .consensus
+        .set_last_prepare_checksum(header.checksum);
+    assert!(partition.defer_primary_transfer(primary_transfer_grant(&partition)));
+    assert!(matches!(
+        partition.resume_io(&config).await,
+        crate::PartitionIoStep::Pending
+    ));
+    let Some(PendingPartitionTransition::PrimaryTransfer { pipeline_until, .. }) =
+        &mut partition.transition
+    else {
+        panic!("the transfer waits for its pipeline");
+    };
+    *pipeline_until = std::time::Instant::now();
+
+    let mut handed_off = false;
+    for _ in 0..STEPS_MAX {
+        match partition.resume_io(&config).await {
+            crate::PartitionIoStep::Progress | crate::PartitionIoStep::Pending => {}
+            crate::PartitionIoStep::PrimaryTransfer(request) => {
+                assert!(!partition.consensus.pipeline_is_empty());
+                assert_eq!(partition.consensus.commit_min(), 1);
+                assert!(
+                    !partition
+                        .consensus
+                        .request_primary_transfer(request.expected_view, request.target)
+                        .is_empty()
+                );
+                handed_off = true;
+                break;
+            }
+            crate::PartitionIoStep::Ready(_)
+            | crate::PartitionIoStep::WireActions(_)
+            | crate::PartitionIoStep::Transition(_)
+            | crate::PartitionIoStep::ViewApplied { .. }
+            | crate::PartitionIoStep::QuarantineFinished(_)
+            | crate::PartitionIoStep::TransferReady
+            | crate::PartitionIoStep::InstallFinished { .. } => {
+                panic!("nothing committed is left to apply")
+            }
+        }
+    }
+    assert!(handed_off);
+    assert!(partition.fatal().is_none());
+}
+
+#[compio::test]
 async fn given_accepted_no_ack_write_when_primary_transfer_drains_should_finish_its_reply() {
     const CLIENT: u128 = 42;
     const CONSUMER: u32 = 7;
@@ -800,7 +874,10 @@ async fn given_an_index_sync_failure_when_installing_state_transfer_should_refus
 #[compio::test]
 async fn checkpoint_planning_and_capture_failures_fence_during_transfer_flush() {
     for fail_capture in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
         let (mut partition, _) = recording_partition();
+        // An in-memory partition can save receipts without planning file I/O.
+        partition.set_partition_dir(directory.path().to_string_lossy().into_owned());
         partition.set_io_notifier(
             Rc::new(|_, _| {}),
             crate::largest_legal_job_charge().unwrap(),
@@ -816,6 +893,7 @@ async fn checkpoint_planning_and_capture_failures_fence_during_transfer_flush() 
             let crate::PartitionIoStep::Ready(plan) = step else {
                 panic!("receipt checkpoint must reach capture");
             };
+            partition.partition_dir = None;
             let Err(error) = partition.capture_io(plan, &config) else {
                 panic!("capture must fail without a partition directory");
             };

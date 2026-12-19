@@ -21,19 +21,17 @@
 //! partition does nothing, so the tick lets it sleep until its next timeout.
 //! The contract has two halves:
 //!
-//! - [`IggyPartition::quiet_until`] returns a tick only while every check
-//!   that the shard tick runs for a partition would find nothing to do,
-//!   on every tick before the returned one.
+//! - [`IggyPartition::quiet_until`] supplies the logical tick deadline. The
+//!   shard also checks the monotonic deadlines for replay, probes and lag.
+//!   Either clock can wake a partition.
 //! - Whatever ends that state reaches the partition through
 //!   [`crate::IggyPartitions`], whose accessors wake it. Work that a task
 //!   outside the pump finishes (the WAL writer, an I/O job, a transfer)
 //!   starts through such an accessor too, and the partition is not quiet
 //!   while that work is in flight.
 //!
-//! Every state that is not plainly idle counts as not quiet: a repair, a
-//! transfer, a view change, a held vote, pending I/O and every failure. The
-//! tick visits those partitions on every tick, so their retries and their
-//! counts of visits behave as they did when the tick visited everything.
+//! A live repair, transfer, view change, held vote or pending I/O keeps
+//! the partition awake. A missing copy can wait for its source asleep.
 
 use super::IggyPartition;
 use crate::GaugeShare;
@@ -51,16 +49,27 @@ where
     /// do here, `u64::MAX` when no timeout runs. `None` when the next tick
     /// can have work.
     ///
-    /// The shard adds the checks it owns: the tombstone and the placement
-    /// report.
+    /// The shard also checks the tombstone, the placement report and the
+    /// monotonic deadlines for replication and member lag.
     #[must_use]
     pub fn quiet_until(&self) -> Option<u64> {
-        (self.consensus_is_settled()
-            && self.recovery_is_idle()
-            && self.storage_is_idle()
-            && self.gauges_are_level())
-        .then(|| self.consensus.next_timer_deadline())
-        .flatten()
+        let waiting = self.materialization_missing
+            && self.consensus.state_transfer_stage() == StateTransferStage::AwaitingTarget
+            && self.transfer_rearm.is_some();
+        if !self.consensus_is_settled(waiting)
+            || !self.recovery_is_idle(waiting)
+            || !self.storage_is_idle()
+            || !self.gauges_are_level()
+        {
+            return None;
+        }
+        let deadline = self.consensus.next_timer_deadline()?;
+        if let Some(rearm) = self.transfer_rearm
+            && rearm.retry_at > self.consensus.tick_clock().now()
+        {
+            return Some(deadline.min(rearm.retry_at));
+        }
+        Some(deadline)
     }
 
     /// The levels this partition adds to the shard gauges that count
@@ -75,45 +84,56 @@ where
             .as_ref()
             .map_or(0, |persistence| persistence.reload_bytes());
         let (repair_ring_entries, repair_ring_bytes) = self.repair_ring_occupancy();
+        let (poll_window_offsets, poll_window_bytes) = self.log.journal().inner.window_occupancy();
         let (stored_segments_missing, stored_segments_diverged) = self.stored_segment_findings();
+        let live = !self.io_active.is_retiring();
+        let recovering = self.consensus.is_storage_recovering();
         GaugeShare {
+            storage_recovering: usize::from(live && recovering),
+            recovery_backlog: usize::from(live && (recovering || self.materialization_missing)),
+            failover_pending: usize::from(
+                live && (self.consensus.votes_to_leave_view()
+                    || self.consensus.view_change_in_flight()
+                    || self.primary_transfer_pending()
+                    || self.consensus.heartbeat_timed_out()),
+            ),
             wal_disk_bytes,
             wal_retained_bytes,
             wal_reload_bytes,
             repair_ring_entries,
             repair_ring_bytes,
+            poll_window_offsets,
+            poll_window_bytes,
             stored_segments_missing,
             stored_segments_diverged,
         }
     }
 
-    /// Normal status with nothing to commit, replicate or persist of the
-    /// view, and no request that waits for a tick.
-    fn consensus_is_settled(&self) -> bool {
+    /// Normal status with no pending commit, view persist or queued request.
+    fn consensus_is_settled(&self, waiting: bool) -> bool {
         let consensus = &self.consensus;
         let commit = consensus.commit_max();
         self.fatal.is_none()
             && consensus.is_normal()
-            && consensus.state_transfer_stage() == StateTransferStage::Idle
+            && (waiting || consensus.state_transfer_stage() == StateTransferStage::Idle)
             && !consensus.has_untrusted_log()
-            && !consensus.is_storage_recovering()
-            && !consensus.view_log_unproven()
+            // A missing copy cannot prove the adopted log until the transfer runs.
+            && (waiting || (!consensus.is_storage_recovering() && !consensus.view_log_unproven()))
             && !consensus.is_primary_elect()
             && !consensus.needs_superblock_persist()
-            && consensus.commit_min() == commit
-            && consensus.sequencer().current_sequence() == commit
-            && consensus.replication_is_idle()
+            && (waiting
+                || (consensus.commit_min() == commit
+                    && consensus.sequencer().current_sequence() == commit))
             && consensus.with_pipeline(|pipeline| pipeline.request_head().is_none())
     }
 
     /// No repair, transfer, fence or rebuild, which the tick drives by
     /// counting its visits, and no memory of a proof walk, which the next
     /// visit hands back to the node.
-    fn recovery_is_idle(&self) -> bool {
-        !self.materialization_missing
+    fn recovery_is_idle(&self, waiting: bool) -> bool {
+        (waiting || (!self.materialization_missing && self.transfer_rearm.is_none()))
             && self.repair.is_none()
             && self.transfer.is_none()
-            && self.transfer_rearm.is_none()
             && !self.view_fenced()
             && !self.holds_transfer_tail_lease()
             && self.gap_ticks.get() == 0
@@ -135,7 +155,9 @@ where
                 persistence.is_quiescent()
                     && !persistence.checkpoint_pending()
                     && persistence.failure().is_none()
-                    && persistence.certified_log_view() == Some(self.consensus.log_view())
+                    // drive_persistence cannot certify a missing log before install.
+                    && (self.materialization_missing
+                        || persistence.certified_log_view() == Some(self.consensus.log_view()))
             })
             && !self.needs_persistence_checkpoint()
             && !self.needs_offset_reservation_extension()

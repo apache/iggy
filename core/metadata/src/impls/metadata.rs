@@ -33,9 +33,9 @@ use crate::stm::segment::SEGMENT_FILE_PREFIX;
 use crate::stm::segment::{SegmentCounts, SegmentEncoder, StreamSegmentRef};
 
 use crate::stm::snapshot::{
-    ACTIVATED_SNAPSHOT_FORMAT_VERSION, CaptureEncoder, FillSnapshot, MetadataCapture,
-    MetadataSnapshot, PersistStage, SNAPSHOT_FORMAT_VERSION, Snapshot, SnapshotError,
-    peek_sequence_number,
+    ACTIVATED_SNAPSHOT_FORMAT_VERSION, CaptureEncoder, FillSnapshot,
+    MIGRATION_SNAPSHOT_FORMAT_VERSION, MetadataCapture, MetadataSnapshot, PersistStage,
+    SNAPSHOT_FORMAT_VERSION, Snapshot, SnapshotError, peek_sequence_number,
 };
 use crate::stm::stream::{Streams, StreamsInner, TruncatePartitionRequest};
 use crate::stm::user::{CreatePersonalAccessTokenRequest, Users};
@@ -1360,7 +1360,9 @@ impl<M> SnapshotCoordinator<M> {
             && !self.listed_segment_unreadable.get()
             && matches!(
                 self.checkpoint_format_version.get(),
-                SNAPSHOT_FORMAT_VERSION | ACTIVATED_SNAPSHOT_FORMAT_VERSION
+                SNAPSHOT_FORMAT_VERSION
+                    | ACTIVATED_SNAPSHOT_FORMAT_VERSION
+                    | MIGRATION_SNAPSHOT_FORMAT_VERSION
             ))
         .then_some(reference.0);
         let mut capture = (self.capture)(stm, commit_op, created_at, floor)?;
@@ -2638,6 +2640,15 @@ impl<C, J, S, M, SB> IggyMetadata<C, J, S, M, SB> {
     {
         let header = *prepare.header();
         let op = header.op;
+        if header.operation == Operation::ManageClusterResolved {
+            let uid = self
+                .change_log
+                .read(crate::change_log::ChangeLog::log_id)
+                .flatten();
+            if let Err(error) = self.mux_stm.streams().bind_migration_log(uid) {
+                panic!("cannot bind committed metadata log at op={op}: {error}");
+            }
+        }
         let committed = if self.client_table_mutation_allowed(op) {
             apply_committed_prepare(
                 &*self.mux_stm,

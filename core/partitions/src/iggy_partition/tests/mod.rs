@@ -257,6 +257,7 @@ pub fn repair_config() -> PartitionsConfig {
     PartitionsConfig {
         messages_required_to_save: 1,
         size_of_messages_required_to_save: IggyByteSize::from(1024 * 1024),
+        disk_io: server_common::disk_io::DiskIo::Buffered,
         validate_checksum: true,
         segment_size: IggyByteSize::from(1024 * 1024),
         preallocate_segments: false,
@@ -514,7 +515,7 @@ fn partition_control_request<B: MessageBus>(
 /// Constructs a result awaiting owner acceptance, without reading messages or
 /// updating progress. `Some` adds a placeholder fragment so completion takes
 /// the nonempty path; these bytes are never decoded. `None` models an empty read.
-fn poll_read_result<B: MessageBus>(
+pub fn poll_read_result<B: MessageBus>(
     partition: &IggyPartition<B>,
     consumer: PollingConsumer,
     auto_commit: bool,
@@ -540,11 +541,13 @@ fn poll_read_result<B: MessageBus>(
             peer_segments: None,
         },
         fragments,
+        empty_permit: None,
         commit_offset: partition.offsets().commit_offset,
         last_matching_offset,
         message_count: u32::from(last_matching_offset.is_some()),
         truncated: false,
         read_error: None,
+        first_batch_over_limit: false,
     }
 }
 
@@ -1066,7 +1069,7 @@ async fn replica_with_prepare_history_in(
     // Boot loads the offset directories that partition creation made.
     set_offset_dirs_under(&mut partition, std::path::Path::new(&partition_dir));
     crate::partition_storage::recover_consumer_offsets_with_storage(
-        &DiskStorage,
+        &DiskStorage::default(),
         &mut partition,
         &config,
         namespace,
@@ -1666,6 +1669,9 @@ async fn partition_with_committed_send(
     set_offset_dirs_under(&mut partition, &directory);
     partition.runtime_options.durability = durability;
     partition.runtime_options.consumer_offset_durability = durability;
+    // The WAL keeps the segment size it opens with, which a reboot checks.
+    let segment_size = partition.effective_segment_size();
+    partition.log.active_segment_mut().max_size = segment_size;
     partition.open_persistence().await.unwrap();
     partition.log.retire_front().unwrap();
     partition.install_empty_segment(&config, 0).await.unwrap();
@@ -1772,6 +1778,26 @@ fn store_offset_request(
         header.group = IggyNamespace::new(1, 1, 0).inner();
         header.size = u32::try_from(total).expect("request size fits u32");
     })
+}
+
+/// The prepare of `op` after `parent` that the primary of `partition` builds
+/// from an offset request, with the owner generation that a replay strips.
+fn offset_prepare<B: MessageBus>(
+    partition: &IggyPartition<B>,
+    request: Message<RoutedRequestHeader>,
+    op: u64,
+    parent: u128,
+) -> Message<PrepareHeader> {
+    let consensus = partition.consensus();
+    consensus.sequencer().set_sequence(op - 1);
+    consensus.set_last_prepare_checksum(parent);
+    let prepare = consensus::seal_prepare_capacity(
+        request.project(consensus),
+        consensus::PARTITION_DEDUP_CLIENTS_MAX,
+    );
+    consensus.sequencer().set_sequence(op);
+    consensus.set_last_prepare_checksum(prepare.header().checksum);
+    prepare
 }
 
 pub(super) async fn install_test_owner<B: MessageBus>(
@@ -1948,15 +1974,15 @@ impl DurableStorage for FailingPathStorage {
         if mode == OpenMode::Read {
             self.check(path)?;
         }
-        DiskStorage.open(path, mode).await
+        DiskStorage::default().open(path, mode).await
     }
 
     async fn create_directories(&self, path: &std::path::Path) -> std::io::Result<()> {
-        DiskStorage.create_directories(path).await
+        DiskStorage::default().create_directories(path).await
     }
 
     async fn sync_directory(&self, path: &std::path::Path) -> std::io::Result<()> {
-        DiskStorage.sync_directory(path).await
+        DiskStorage::default().sync_directory(path).await
     }
 
     async fn rename(
@@ -1964,11 +1990,11 @@ impl DurableStorage for FailingPathStorage {
         source: &std::path::Path,
         target: &std::path::Path,
     ) -> std::io::Result<()> {
-        DiskStorage.rename(source, target).await
+        DiskStorage::default().rename(source, target).await
     }
 
     async fn remove_file(&self, path: &std::path::Path) -> std::io::Result<()> {
-        DiskStorage.remove_file(path).await
+        DiskStorage::default().remove_file(path).await
     }
 
     async fn hard_link(
@@ -1976,28 +2002,28 @@ impl DurableStorage for FailingPathStorage {
         source: &std::path::Path,
         target: &std::path::Path,
     ) -> std::io::Result<()> {
-        DiskStorage.hard_link(source, target).await
+        DiskStorage::default().hard_link(source, target).await
     }
 
     async fn exists(&self, path: &std::path::Path) -> std::io::Result<bool> {
-        DiskStorage.exists(path).await
+        DiskStorage::default().exists(path).await
     }
 
     async fn exists_following_links(&self, path: &std::path::Path) -> std::io::Result<bool> {
         self.check(path)?;
-        DiskStorage.exists_following_links(path).await
+        DiskStorage::default().exists_following_links(path).await
     }
 
     async fn entries(&self, path: &std::path::Path) -> std::io::Result<Vec<StorageEntry>> {
-        DiskStorage.entries(path).await
+        DiskStorage::default().entries(path).await
     }
 
     async fn regular_files(&self, path: &std::path::Path) -> std::io::Result<RegularFiles> {
-        DiskStorage.regular_files(path).await
+        DiskStorage::default().regular_files(path).await
     }
 
     async fn remove_tree(&self, path: &std::path::Path) -> std::io::Result<()> {
-        DiskStorage.remove_tree(path).await
+        DiskStorage::default().remove_tree(path).await
     }
 }
 
@@ -2171,6 +2197,7 @@ mod chain_transfer;
 mod checkpoint_policy;
 mod consensus_tests;
 mod consumer_group_ownership;
+mod direct_window;
 mod disk_poll;
 mod empty_offsets;
 mod eviction;
@@ -2194,6 +2221,7 @@ mod manifest_publish;
 mod materialization;
 mod materialization_io;
 mod materialization_tail;
+mod migration_import;
 mod object_delete;
 mod offset_barriers;
 mod offset_lifecycle;

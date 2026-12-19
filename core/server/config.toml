@@ -579,8 +579,15 @@ view_probe_attempts_max = 5
 # remaining window from the serving peer (duration). Repair frames are
 # fire-and-forget over the lossy bus, so a session with no retry wedges forever
 # on a single dropped frame. Paces both the metadata and partition repair loops;
-# must be nonzero. Paces streams that are already OPEN only: how long a hole
-# waits before one is opened for it is repair_gap_debounce_interval below.
+# must be nonzero. A partition stream whose peer served frames and stays
+# connected waits twice as long after each retry that brought nothing, up to 8
+# times this interval, and the next repaired frame restores it. Paces streams
+# that are already OPEN only: how long a hole waits before one is opened for it
+# is repair_gap_debounce_interval below.
+# A partition backup whose prepares arrive in order and that the primary still
+# probes sends no retry while its last answer to a probe is less than 3s old
+# and its held prefix grew within 20s: the primary replays the ops past that
+# prefix itself.
 # Also paces the RequestStartView probe a partition backup sends while its
 # entries from before a newer view wait for a header to prove them against;
 # those probes have no attempt cap.
@@ -596,12 +603,13 @@ repair_retry_interval = "1s"
 # would fire on healthy traffic.
 #
 # Recovery latency for one hole is max(this, 500ms) plus up to one tick of sweep
-# granularity. Under a correlated fault the partition sweep opens at most 3
-# sessions per tick and holds at most 8 at once, so the Nth group waiting on
-# this shard adds ceil(N / 3) ticks on top, and more while sessions are already
-# in flight. That cap is what keeps a node-wide rejoin from putting every
-# group's repair stream on one serving peer at once. There is one metadata group
-# per node, so its detector is not rate-capped.
+# granularity, and a partition backup that the primary still probes may wait
+# as repair_retry_interval above describes. Under a correlated fault the partition
+# sweep opens at most 3 sessions per tick and holds at most 8 at once, so the
+# Nth group waiting on this shard adds ceil(N / 3) ticks on top, and more while
+# sessions are already in flight. That cap is what keeps a node-wide rejoin from
+# putting every group's repair stream on one serving peer at once. There is one
+# metadata group per node, so its detector is not rate-capped.
 repair_gap_debounce_interval = "1s"
 
 # Prepares a peer serves per repair round before the requester asks for the next
@@ -732,6 +740,53 @@ endpoint = ""
 # restarts from the slot, storage incarnation and replica endpoint it keeps
 # on disk.
 secret = ""
+
+# Migration of this cluster's state to an independent cluster.
+# Older server binaries reject a TOML config containing this section. Remove
+# it before a rollback to one.
+[cluster.migration]
+# Path to a file containing 64 hexadecimal characters (32 bytes).
+# Each node reads its own key once at boot. An empty path disables attestation.
+attestation_key_file = ""
+
+# When this node counts as too slow to lead partitions. Each shard measures how
+# late the consensus ticks of its message pump run, for example when a CPU quota
+# or a noisy neighbour starves the process. The CPU time of the password checks
+# of clients that sign in does not count. While any shard is overloaded, the
+# node hands off a partition primary only if the in-sync backups that accept
+# the handoff form a view-change quorum with it. The node stays a backup and
+# takes no new primaries until it recovers. The metadata primary does not
+# move, and the HTTP readiness probe still reports the node ready. The
+# metric pump_overloaded is 1 on each overloaded shard.
+# Older server binaries reject a TOML config containing this section. Remove
+# it before a rollback to one.
+[cluster.overload]
+# The span of one window (duration). "0" turns the detection off.
+window = "10s"
+
+# A window is late when fewer than this percentage of the consensus ticks it
+# holds ran in it (integer, 1 to 100).
+ticks_run_percent_min = 70
+
+# A window is also late when the 99th percentile of how late its consensus ticks
+# ran exceeds this (duration, nonzero).
+tick_lateness_p99_max = "250ms"
+
+# A shard is overloaded once every window of this span was late (duration, at
+# least window, rounded up to whole windows). A burst of work that a healthy
+# node gets through sooner then moves no primary. The longer the span, the
+# longer a node that is really too slow leads its partitions.
+entry_interval = "30s"
+
+# An overloaded shard recovers once every window of this span ran enough ticks
+# and the 99th percentile of their lateness stayed at most
+# recovery_tick_lateness_p99_max (duration, at least window, rounded up to whole
+# windows).
+recovery_interval = "60s"
+
+# The lateness bound of a recovering shard (duration, at most
+# tick_lateness_p99_max).
+recovery_tick_lateness_p99_max = "10ms"
 
 # Shard-0 coordinator placement.
 [cluster.coordinator]
@@ -922,11 +977,17 @@ deferred_poll_max_pending = 1024
 deferred_poll_max_pending_per_session = 64
 # A deferred disk read reserves three times the max_bytes of its poll, and at
 # least three times 1 MiB, because one disk read can take a 1 MiB chunk
-# whatever its max_bytes. It reserves no more than the first value. The
-# deferred reads of one shard reserve no more than the second value together
-# (at most 1 GiB). A read that finds no room waits for one, behind the reads
-# that found no room before it. A reply carries no more than the first value,
-# unless its first message alone is wider.
+# whatever its max_bytes. A poll that one message completes and that does not
+# start at a timestamp counts the bytes that its count selects at the
+# partition's mean message size instead of max_bytes, when they are less, and
+# reads again with the bytes of max_bytes when its first batch is wider than
+# that covers. It reserves no more than the first value. The deferred reads of
+# one shard reserve no more than the second value together (at most 1 GiB). A
+# read that finds no room waits for one, behind the reads that found no room
+# before it, and deferred_poll_read_waits_total counts it.
+# Reads of an object store hold their reservation for its answer, so raise the
+# second value when that counter grows while consumers fall behind. A reply
+# carries no more than the first value, unless its first message alone is wider.
 deferred_poll_max_read_bytes = "16 MiB"
 deferred_poll_max_inflight_bytes = "64 MiB"
 
@@ -1130,7 +1191,8 @@ change_log_activity_capacity = 16384
 # request-buffer memory by the partition count. Keep it modest.
 [partition]
 # Boot sizes partition budgets against the smaller of host RAM and the cgroup memory limit, with 25% reserved for the rest of the process.
-# In cluster mode, boot also reserves memory for concurrent received transfers. Receive concurrency targets half the host or cgroup memory, with at least one slot and at most four per owning shard.
+# In cluster mode, the receive budget targets half that memory, with at least one slot and at most four per owning shard.
+# The node receives at most four transfers at once across all shards, or fewer if the boot budget allows fewer slots.
 # Of the remaining memory, journal_memory_node_bytes_max and wal_reload_node_bytes_max are each capped at 50%. repair_memory_bytes_max is capped at 25%.
 # transfer_served_cache_bytes_max is capped at 25% divided by the number of owning shards. Smaller configured values stay unchanged.
 # Boot logs each reduction and the effective partition_transfer_admission_cap per owning shard. A cap below two also emits a warning.
@@ -1145,7 +1207,8 @@ change_log_activity_capacity = 16384
 #   max_topic_size   - delete oldest sealed segments past this size
 #                      ("unlimited" when unset)
 #   message_expiry   - delete sealed segments older than this ("none" when unset)
-# Both policies can be active at once. The active segment is never touched.
+# Both policies can be active at once. For local storage, the cleaner can
+# request a seal when the newest message in the active segment expires.
 # WAL-backed partitions request a checkpoint before deleting referenced segments;
 # retention waits for that checkpoint, even below the usual WAL capacity trigger.
 # Call GET /options/topic (or the SDK's describe_options) for the full catalog
@@ -1237,6 +1300,12 @@ repair_memory_bytes_max = "1 GiB"
 # near the measured barrier duration.
 wal_group_commit_delay_micros = 0
 
+# "direct" bypasses the page cache for all topics' segment bodies and both
+# partition WAL data files. The boot probe requires Linux 6.5 or newer
+# (or backports of cachestat and STATX_DIOALIGN) and filesystem support.
+# Indexes, frontiers and metadata stay buffered. Change only at restart.
+disk_io = "buffered"
+
 # Verify the checksum of batches read from segment storage. A mismatch is reported rather than served.
 validate_checksum = true
 
@@ -1304,8 +1373,9 @@ offset_reservation_lease = 65536
 # Entries the evicted ring retains with their batches in memory per
 # multi-replica partition for journal repair after a peer rejoins. Larger
 # widens the window a restarting peer can be served from memory, at the cost of
-# pinned memory per partition. Must be > 0 and <= 65536. Single-replica
-# partitions retain nothing regardless. The ops whose batches the ring released
+# pinned memory per partition. Must be > 0 and <= 65536. Direct mode also
+# keeps a poll-only ring on single-replica partitions. Buffered mode
+# keeps no ring for these partitions. The ops whose batches the ring released
 # to their segments do not count here. The ring keeps up to 16384 of them, 288
 # bytes each, and repair reads their batches back from disk.
 evicted_ring_capacity = 65536
@@ -1346,8 +1416,10 @@ evicted_ring_bytes_max = "64 MiB"
 #    entries. Then the partitions release the commands that a WAL checkpoint
 #    covers, and queue a checkpoint for the others. A dropped entry or command
 #    sends a lagging replica to state transfer.
-# Every ring keeps its newest entry. When those entries alone exceed the
-# share, every ring holds that entry only, and the server logs a warning.
+# Each repair ring keeps its newest entry. In buffered mode these entries
+# can exceed the share and the server logs a warning. Direct mode reserves
+# space for repair history before accepting writes or loading partitions.
+# A single replica can shed its entire separate poll ring.
 # partition_repair_ring_budget_bytes reports the share of a shard.
 # partition_repair_ring_charged_bytes, partition_journal_resident_bytes and
 # partition_journal_command_bytes report what each holder charges to it, and
@@ -1402,9 +1474,9 @@ wal_reload_node_bytes_max = "4 GiB"
 # Must be > 0 and <= "64 GiB".
 transfer_served_cache_bytes_max = "2176 MiB"
 
-# Alloc ceiling for ONE received state-transfer artifact, per shard. The
-# receiver holds it resident through verify, walk and staging write, and up to
-# four transfers run per owning shard, subject to the node-wide receive limit set at boot. MUST cover the largest segment any topic may be
+# Allocation ceiling for one received state-transfer artifact. The receiver
+# holds it resident through verification, the walk and the staging write.
+# The ceiling must cover the largest segment any topic may be
 # created with (a fixed 1 GiB, since segment_size is a per-topic option now)
 # plus message_bus.max_message_size, because a segment may close one whole batch
 # past its cap: under that, a legal segment is refused, the whole manifest with
@@ -1736,19 +1808,26 @@ handshake_grace = "10 s"
 # partitions. Each share is a limit on what that partition keeps, not a
 # reservation: what a quiet partition leaves unused is there for the others. A
 # topic that sets none is bounded by this budget alone.
+# Direct mode also uses this cache for local segment reads without a backend.
 #read_cache_size = "64 MiB"
 # The piece of a segment that the cache fetches and keeps. A smaller block
 # wastes less on a small or random read. A larger block means fewer entries
 # and suits consumers that read forward. Adjacent missing blocks are fetched
-# in one request either way. From 64 KiB to 1 MiB.
+# in one request either way. From 64 KiB to 1 MiB. Direct mode requires a
+# multiple of 4096 bytes even when read_cache_size is zero.
 #read_cache_block_size = "256 KiB"
 # When polls read a segment in order, the shard fetches up to this many bytes
 # past the last poll before a poll asks for them, in whole blocks. These
-# fetches take the speculative fetch caps of [tiered_storage.jobs]: at most
-# 'speculative_fetches' of them at once, each at most
-# 'speculative_fetch_bytes'. One starts only while no fetch that a poll waits
-# for is queued, and it can run beside the ones that already run. "0" turns
-# readahead off. Otherwise at least 2 blocks, and at most an eighth of
+# fetches take slots of 'jobs.speculative_fetches', which each store counts for
+# itself: the node's own, with the copies of peers it keeps and local segments,
+# and each geo peer's. Store readahead waits for queued demand fetches and
+# limits each request to 'jobs.speculative_fetch_bytes'. A poll that reaches
+# bytes a started one fetches waits for it instead of fetching them again,
+# until 1 s after it started, and for at most half of the time that the poll
+# has left.
+# Local readahead has its own queue with that byte limit across all reads
+# in flight. If a single block exceeds the limit, that block runs alone.
+# "0" turns readahead off. Otherwise at least 2 blocks, and at most an eighth of
 # 'read_cache_size', the part of the cache where the fetched bytes wait for
 # their poll. A topic can override it with its own 'read_ahead' option.
 #read_ahead = "2 MiB"
@@ -1811,17 +1890,41 @@ handshake_grace = "10 s"
 #orphan_grace = "6 h"
 # Per shard: how many jobs of each class run at once, and the bytes that
 # fetches and uploads hold. A segment larger than 'upload_bytes' uploads
-# alone. Polls that read from the store are demand fetches, and readahead
-# ('read_ahead') takes the speculative fetch caps. 'fresh_uploads' are the
-# uploads that producers of geo topics wait for. They have slots of their own
-# and never wait behind 'uploads'. Housekeeping jobs, such as sweeps and the
-# merges of long-term segments, start only while no fetch or upload waits.
+# alone. The uploads of sealed segments take one slot of 'uploads' less than
+# there are, at least one and at most 8, and leave 64 MiB of 'upload_bytes', so
+# manifests and other small puts do not wait behind them: keep 'uploads' at 2 or
+# more, and 'upload_bytes' at least 64 MiB above the largest segment. That one
+# is larger than the segment size, by up to message_bus.max_message_size: a
+# segment ends with the whole batch that fills it. A larger segment still
+# uploads, but other puts may wait until it ends. A shard paces those uploads:
+# it reads sealed segments from the disk a quarter faster than its partitions
+# fill new ones, twice that for a partition with more than one segment waiting,
+# and at least 16 MiB/s in all. Polls that read from the store are demand
+# fetches, and readahead ('read_ahead') takes the speculative fetch caps.
+# 'fresh_uploads' are the uploads that producers of geo topics wait for. They
+# have slots of their own and never wait behind 'uploads'. Housekeeping jobs,
+# such as sweeps and the merges of long-term segments, start only while no
+# fetch or upload waits.
 # 'second_attempts' are the second attempts at slow create-only puts that run
 # at once (see 'second_attempt_after'). They take no slot of 'fresh_uploads',
 # and a slow put that finds none free waits for its first attempt.
 # 'parts_in_flight' are the parts of uploads in parts that run at once (see
-# 'part_size'), over every upload of the shard. An upload with no part in flight
-# sends one even when they are all taken.
+# 'part_size'), over every upload of the shard, and the part copies of the
+# merged segments that the node builds from its copy of a geo peer. An upload or
+# a build with no part in flight sends one even when they are all taken.
+# 'peer_copies' are the jobs of the copies of geo peers with 'keep_copy' that
+# run at once in each tier service of a shard, not in the shard as a whole: in
+# the service of this cluster's store the copies inside the store and the builds
+# of merged segments from the copy, whose part copies also count in
+# 'parts_in_flight', and in the service of each peer's store the objects that
+# stream through the node, each with all the reads of it. A copy or a build
+# inside the store holds no byte of the node and keeps its slot until the store
+# answers, so they have slots of their own and never wait behind 'uploads'. A
+# copy that streams through the node puts in 'uploads'. The setting caps jobs,
+# not requests: the small reads and the manifest writes of the copies have a few
+# slots apart, and a slow manifest write can send a second request, which counts
+# in 'second_attempts'. Raise it while geo_peer_copy_behind_segments stays above
+# zero.
 #[tiered_storage.jobs]
 #demand_fetches = 16
 #demand_fetch_bytes = "64 MiB"
@@ -1834,6 +1937,7 @@ handshake_grace = "10 s"
 #housekeeping = 1
 #second_attempts = 4
 #parts_in_flight = 8
+#peer_copies = 8
 # The gcs backend: Google Cloud Storage, over its JSON API. A put is a
 # create-only upload where it must be (ifGenerationMatch=0), and GCS checks
 # the CRC32C of each body. GCS takes one write per second to one object name,
@@ -2072,7 +2176,7 @@ handshake_grace = "10 s"
 # that lists it, whether a consumer reads it or not, and the shadow serves the
 # segment once it is copied: the peer's data is stored twice and crosses
 # between the regions once, and new messages reach the shadow later by the
-# time of the copy. A segment whose copy keeps failing for 30 s is served from
+# time of the copy. A segment that is not copied within 30 s is served from
 # the peer's bucket anyway. The copy follows the trims that the shadow topic
 # commits, and leaves with the shadow topic. Messages the peer did not publish
 # are not in it. It needs a [tiered_storage] backend on this node. Off by
@@ -2099,7 +2203,7 @@ handshake_grace = "10 s"
 # connects to the TCP listeners that the peer's nodes serve clients on, logs
 # in as a user of the peer, and checks that the cluster it reached has the
 # origin above. Without addresses, the default, the peer has no link: this
-# cluster adopts the geo_link topics it finds in the peer's store and pulls
+# cluster adopts the geo_link topics that tier into the peer's store and pulls
 # nothing into them until a link is set.
 #[geo.peers.link]
 # Where the link first connects: the client TCP listener of some of the peer's

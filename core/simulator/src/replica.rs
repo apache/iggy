@@ -47,6 +47,7 @@ use server::boot::ServerHost;
 use server::metadata_bootstrap::METADATA_BOOTSTRAP_FILE;
 use server::shell::ShellShardHandle;
 use server_common::crypto;
+use server_common::disk_io::DiskIo;
 use server_common::sharding::{METADATA_GROUP, ShardId};
 use shard::ShardHost;
 use shard::shards_table::PapayaShardsTable;
@@ -165,6 +166,7 @@ pub struct ShardParams<'a> {
     )],
     pub applied_frontier: Arc<AppliedFrontier>,
     pub repair_ring_bytes_max: Option<usize>,
+    pub disk_io: DiskIo,
 }
 
 /// Build one shard of a sim replica around the real inter-shard mesh.
@@ -225,6 +227,7 @@ pub fn new_shard(
         seed_namespaces,
         applied_frontier,
         repair_ring_bytes_max,
+        disk_io,
     }: ShardParams<'_>,
 ) -> (
     Rc<Replica>,
@@ -250,7 +253,7 @@ pub fn new_shard(
         seed_namespaces,
         applied_frontier,
     });
-    let partitions = new_partitions(shard_idx, repair_ring_bytes_max);
+    let partitions = new_partitions(shard_idx, repair_ring_bytes_max, disk_io);
 
     // The host's handlers upgrade this weak self-reference per frame; it
     // stays `None` until the shard is built and downgraded into it below.
@@ -892,6 +895,13 @@ fn replay_committed_metadata(
             // every op above the floor must mutate the table. A frontier only fences a
             // LIVE table a state transfer just replaced.
             let header = *entry.header();
+            if header.operation == iggy_binary_protocol::Operation::ManageClusterResolved {
+                metadata
+                    .mux_stm
+                    .streams()
+                    .bind_migration_log(metadata.change_log().read(ChangeLog::log_id).flatten())
+                    .expect("metadata replay owns the stream writer");
+            }
             let committed = apply_committed_prepare(
                 &*metadata.mux_stm,
                 &metadata.client_table,
@@ -915,10 +925,12 @@ fn replay_committed_metadata(
 fn new_partitions(
     shard_idx: u16,
     repair_ring_bytes_max: Option<usize>,
+    disk_io: DiskIo,
 ) -> IggyPartitions<SharedSimOutbox, SimSuperblock> {
     let partitions_config = PartitionsConfig {
         messages_required_to_save: 1000,
         size_of_messages_required_to_save: IggyByteSize::from(4 * 1024 * 1024),
+        disk_io,
         validate_checksum: true,
         segment_size: IggyByteSize::from(iggy_common::DEFAULT_SEGMENT_SIZE),
         preallocate_segments: false,
