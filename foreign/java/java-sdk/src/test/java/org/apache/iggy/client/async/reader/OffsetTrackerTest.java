@@ -56,7 +56,7 @@ class OffsetTrackerTest {
     private static final Map<Long, PollingStrategy> FROM_NEXT = Map.of(1L, PollingStrategy.next());
 
     private final FakeTransport transport = new FakeTransport(false);
-    private final OffsetTracker tracker = new OffsetTracker(false);
+    private final OffsetTracker tracker = new OffsetTracker(true);
     private final ReaderTransport trackedTransport = tracker.getReaderTransportWithOffsetTracker(transport);
 
     @Test
@@ -302,12 +302,44 @@ class OffsetTrackerTest {
                 .store(1L, BigInteger.valueOf(5), FakeTransport.CONTEXT)
                 .get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
 
-        tracker.forgetDelivered(1L, null);
-        tracker.forgetDelivered(1L, delivered(4));
+        Partition partition = new Partition(1L);
+
+        tracker.forgetDelivered(partition, partition);
+        partition.delivered = delivered(4);
+        tracker.forgetDelivered(partition, partition);
         assertThat(tracker.getStoredOffset(1L)).contains(BigInteger.valueOf(5));
 
-        tracker.forgetDelivered(1L, delivered(5));
+        partition.delivered = delivered(5);
+        tracker.forgetDelivered(partition, partition);
         assertThat(tracker.getStoredOffset(1L)).isEmpty();
+    }
+
+    /** A partition that left the assignment and did not come back still forgets its delivered offset. */
+    @Test
+    void shouldForgetTheDeliveredOffsetOfAPartitionThatLeft() throws Exception {
+        trackedTransport
+                .store(1L, BigInteger.valueOf(5), FakeTransport.CONTEXT)
+                .get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        Partition left = new Partition(1L);
+        left.delivered = delivered(5);
+
+        tracker.forgetDelivered(left, null);
+
+        assertThat(tracker.getStoredOffset(1L)).isEmpty();
+    }
+
+    /** The value belongs to the partition that came back, so the loss of a write of the earlier one keeps it. */
+    @Test
+    void shouldKeepTheOffsetWhenAnEarlierAssignmentOfThePartitionForgets() throws Exception {
+        trackedTransport
+                .store(1L, BigInteger.valueOf(5), FakeTransport.CONTEXT)
+                .get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        Partition earlier = new Partition(1L);
+        earlier.delivered = delivered(5);
+
+        tracker.forgetDelivered(earlier, new Partition(1L));
+
+        assertThat(tracker.getStoredOffset(1L)).contains(BigInteger.valueOf(5));
     }
 
     @Test
@@ -327,6 +359,18 @@ class OffsetTrackerTest {
                 .get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         tracker.recordHandOver(batch(5)).run();
         assertThat(tracker.getStoredOffset(1L)).contains(BigInteger.valueOf(3));
+    }
+
+    /** Without {@code OnRead} a seek and a read write nothing, so neither a hand-over nor a move records. */
+    @Test
+    void shouldRecordNoHandOverAndNoMoveWithoutOnRead() {
+        OffsetTracker manual = new OffsetTracker(false);
+
+        manual.recordHandOver(batch(5)).run();
+        manual.recordHandOver(batch(5));
+        manual.recordMove(1L, PollingStrategy.offset(BigInteger.valueOf(8)));
+
+        assertThat(manual.getStoredOffset(1L)).isEmpty();
     }
 
     /** A write between the hand-over and its undo stays, since it came later. */

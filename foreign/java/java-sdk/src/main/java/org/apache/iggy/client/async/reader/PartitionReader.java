@@ -1361,7 +1361,7 @@ public final class PartitionReader implements AutoCloseable {
      */
     private void lose(Partition partition, long now) {
         remember(partition, expected(partition), partition.context);
-        offsetTracker.forgetDelivered(partition.id, partition.delivered);
+        offsetTracker.forgetDelivered(partition, partitions.get(partition.id));
         partition.retryAt = now + retryIntervalNanos;
     }
 

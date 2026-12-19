@@ -285,6 +285,9 @@ class PartitionReaderLastStoredOffsetTest {
             await(() -> reader.partitions().contains(1L));
             storeReply.complete(null);
             await(() -> transport.abandoned.contains(42L));
+            // The reader thread sends the abandon before it chains the loss of the write, so this call waits for the
+            // chain. The abandon then queues the loss on the reader thread before the seek below.
+            reader.waitingCalls().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
             abandonReply.complete(null);
             // A seek of a partition that the reader does not read fails on the reader thread after the loss of the
             // write.

@@ -122,12 +122,14 @@ final class OffsetTracker {
     }
 
     /**
-     * Forgets the offset of {@code partitionId} if it equals {@code delivered}, the last message the reader delivered.
-     * A lost read or a seek write with an unknown outcome can have stored past it, so that value is no longer known.
+     * Forgets the offset of {@code partition} if it equals the last message that the reader delivered from it. A lost
+     * read or a seek write with an unknown outcome can have stored past it, so that value is no longer known. A seek
+     * write of an earlier assignment can end after the partition came back as {@code current}, which keeps its value.
      */
-    void forgetDelivered(long partitionId, Checkpoint delivered) {
-        if (delivered != null) {
-            storedOffsets.remove(partitionId, delivered.offset());
+    void forgetDelivered(Partition partition, Partition current) {
+        Checkpoint delivered = partition.delivered;
+        if (delivered != null && (current == null || current == partition)) {
+            storedOffsets.remove(partition.id, delivered.offset());
         }
     }
 
