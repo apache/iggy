@@ -44,11 +44,6 @@ type ClientDeserialized = {
   data: Client
 }
 
-type ClientDetailsDeserialized = {
-  bytesRead: number,
-  data: ClientDetails
-}
-
 const transportString = (t: number): string => {
   switch (t.toString()) {
     case '1': return 'tcp';
@@ -97,7 +92,10 @@ export const deserializeClient = (r: Buffer, pos = 0): ClientDeserialized => {
 };
 
 /** Reads a client and the consumer groups that follow it, as many as its consumer group count. */
-export const deserializeClientDetails = (r: Buffer, pos = 0): ClientDetailsDeserialized => {
+export const deserializeClientDetails = (
+  r: Buffer,
+  pos = 0
+): { bytesRead: number, data: ClientDetails } => {
   const client = deserializeClient(r, pos);
   const groupsCount = client.data.consumerGroupCount;
   const bytesRead = client.bytesRead + groupsCount * CONSUMER_GROUP_INFO_SIZE;
