@@ -102,6 +102,18 @@ describe('UpdatePermissions', () => {
       assert.deepEqual(serialized, expected);
     });
 
+    it('refuses permissions that are not an object instead of removing them all', () => {
+      for (const invalid of [false, 0, null, '']) {
+        assert.throws(
+          () => UPDATE_PERMISSIONS.serialize({
+            userId: 12345,
+            permissions: invalid as unknown as UserPermissions
+          }),
+          TypeError
+        );
+      }
+    });
+
   });
 
   it('uses the update permissions command code', () => {
