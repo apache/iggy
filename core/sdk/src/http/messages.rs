@@ -1130,9 +1130,9 @@ mod tests {
         );
     }
 
-    /// A proxy can answer 507 after the server stored the send, and only the server's refusal
-    /// with error 4109 proves that nothing was stored. The 201 after the 507 would answer a
-    /// resend, which must not happen.
+    /// A proxy can answer 507 after the server stored the send, and only the server's whole
+    /// refusal with error 4109 proves that nothing was stored. The 201 after the 507 would
+    /// answer a resend, which must not happen.
     #[tokio::test(start_paused = true)]
     async fn given_a_507_that_is_not_the_servers_when_sending_should_report_an_unknown_outcome() {
         let not_the_servers = [
@@ -1150,6 +1150,35 @@ mod tests {
             (
                 "a server error other than 4109",
                 Reply::error(507, &IggyError::TransientNotAccepted),
+            ),
+            (
+                "an id that appears twice",
+                Reply::text(
+                    507,
+                    r#"{"id":57,"id":4109,"code":"free_space_reserve_reached"}"#,
+                ),
+            ),
+            (
+                "a code of another error",
+                Reply::text(507, r#"{"id":4109,"code":"other"}"#),
+            ),
+            (
+                "a body cut after the head",
+                Reply::error(507, &IggyError::FreeSpaceReserveReached).cut(),
+            ),
+            (
+                "a body that stalls after the head",
+                Reply::error(507, &IggyError::FreeSpaceReserveReached).stalled_body(),
+            ),
+            (
+                "a body over the size limit",
+                Reply::text(
+                    507,
+                    &format!(
+                        r#"{{"id":4109,"code":"free_space_reserve_reached","reason":"{}"}}"#,
+                        "x".repeat(4096)
+                    ),
+                ),
             ),
         ];
         for (case, not_the_servers_507) in not_the_servers {
