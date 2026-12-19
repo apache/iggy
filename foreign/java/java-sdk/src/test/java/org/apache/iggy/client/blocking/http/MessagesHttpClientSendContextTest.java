@@ -205,6 +205,29 @@ class MessagesHttpClientSendContextTest {
         }
     }
 
+    @Test
+    void shouldReportAnUnknownOutcomeWhenTheBodyOfA507EndsEarly() throws IOException {
+        try (var server = new FakeServer();
+                var client = new IggyHttpClient(server.url())) {
+            send(client, Partitioning.partitionId(3L));
+            server.scriptedAnswers.add(exchange -> {
+                byte[] refusal = FakeServer.error(FREE_SPACE_RESERVE_REACHED, "free_space_reserve_reached")
+                        .getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(507, refusal.length * 2L);
+                exchange.getResponseBody().write(refusal);
+                // The connection closes before the body reaches the length that the head announced.
+                exchange.close();
+            });
+
+            assertThatThrownBy(() -> send(client, Partitioning.partitionId(3L)))
+                    .isInstanceOfSatisfying(
+                            IggyServerException.class,
+                            error -> assertThat(error.getRawErrorCode()).isEqualTo(TRANSIENT_NOT_COMMITTED))
+                    .hasCauseInstanceOf(IOException.class);
+            assertThat(server.requests).containsExactly(GET_TOPIC, POST_MESSAGES, POST_MESSAGES);
+        }
+    }
+
     /** The name of an error proves nothing without the status and the numeric id the server sends it with. */
     @ParameterizedTest
     @CsvSource({
@@ -624,7 +647,9 @@ class MessagesHttpClientSendContextTest {
         A_PROXY_HTML_PAGE("<html><body><h1>507 Insufficient Storage</h1></body></html>"),
         NO_BODY(""),
         // The server answers TRANSIENT_NOT_ACCEPTED with a 503, never with a 507.
-        A_SERVER_ERROR_OTHER_THAN_4109(FakeServer.error(58, "transient_not_accepted"));
+        A_SERVER_ERROR_OTHER_THAN_4109(FakeServer.error(58, "transient_not_accepted")),
+        AN_ID_THAT_APPEARS_TWICE("{\"id\": 57, \"id\": 4109, \"code\": \"free_space_reserve_reached\"}"),
+        A_CODE_OF_ANOTHER_ERROR("{\"id\": 4109, \"code\": \"other\"}");
 
         private final String body;
 

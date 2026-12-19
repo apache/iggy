@@ -71,6 +71,7 @@ import org.apache.iggy.system.Snapshot;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import tools.jackson.core.JacksonException;
+import tools.jackson.core.StreamReadFeature;
 import tools.jackson.core.type.TypeReference;
 import tools.jackson.databind.DeserializationFeature;
 import tools.jackson.databind.JavaType;
@@ -424,7 +425,11 @@ final class InternalHttpClient implements Closeable {
     private IggyException errorResponse(int status, byte[] body) {
         JsonNode error;
         try {
-            error = objectMapper.readTree(body);
+            // An id that appears twice would leave the client to act on one of them.
+            error = objectMapper
+                    .reader()
+                    .with(StreamReadFeature.STRICT_DUPLICATE_DETECTION)
+                    .readTree(body);
         } catch (JacksonException parseFailure) {
             return new IggyMalformedResponseException(missingError(status), parseFailure);
         }
@@ -699,6 +704,9 @@ final class InternalHttpClient implements Closeable {
             if (unrepeatable && Boolean.TRUE.equals(context.getAttribute(ATTEMPTED))) {
                 throw deferredFailure(true, e);
             }
+            if (mayCommit(request) && insufficientStorage(context)) {
+                throw unknownOutcome("the body of an HTTP 507 could not be read", e);
+            }
             throw new IggyConnectionException("HTTP request failed", e);
         }
     }
@@ -758,7 +766,7 @@ final class InternalHttpClient implements Closeable {
         return unknownOutcome("", cause);
     }
 
-    private static IggyServerException unknownOutcome(String reason, IggyException cause) {
+    private static IggyServerException unknownOutcome(String reason, Throwable cause) {
         var code = IggyErrorCode.TRANSIENT_NOT_COMMITTED;
         var unknownOutcome = new IggyServerException(code, code.getCode(), reason, Optional.empty(), Optional.empty());
         unknownOutcome.initCause(cause);
