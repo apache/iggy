@@ -128,6 +128,7 @@ public enum IggyErrorCode {
     PARTITION_HISTORY_CHANGED(3014),
 
     // Consumer offset errors
+    CONSUMER_OFFSET_NOT_FOUND(3021),
     TOO_MANY_CONSUMER_OFFSETS(3024),
 
     // Segment errors

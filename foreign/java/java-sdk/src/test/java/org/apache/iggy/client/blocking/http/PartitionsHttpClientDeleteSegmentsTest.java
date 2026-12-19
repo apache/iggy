@@ -19,18 +19,28 @@
 
 package org.apache.iggy.client.blocking.http;
 
+import com.sun.net.httpserver.HttpExchange;
+import com.sun.net.httpserver.HttpHandler;
 import com.sun.net.httpserver.HttpServer;
+import org.apache.iggy.exception.IggyErrorCode;
+import org.apache.iggy.exception.IggyInvalidArgumentException;
+import org.apache.iggy.exception.IggyServerException;
 import org.apache.iggy.identifier.StreamId;
 import org.apache.iggy.identifier.TopicId;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.util.List;
+import java.util.Queue;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class PartitionsHttpClientDeleteSegmentsTest {
 
@@ -48,9 +58,39 @@ class PartitionsHttpClientDeleteSegmentsTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"0", "007", "+1", "4294967295"})
+    void shouldRefuseANameThatReadsAsANumberWithoutSendingARequest(String name) throws IOException {
+        try (var server = new RecordingServer();
+                var client = new IggyHttpClient(server.url())) {
+            assertThatThrownBy(() -> client.partitions().deleteSegments(StreamId.of(name), TopicId.of(2L), 3L, 5L))
+                    .isInstanceOf(IggyInvalidArgumentException.class);
+            assertThatThrownBy(() -> client.partitions().deleteSegments(StreamId.of(1L), TopicId.of(name), 3L, 5L))
+                    .isInstanceOf(IggyInvalidArgumentException.class);
+
+            assertThat(server.requests).isEmpty();
+        }
+    }
+
+    @Test
+    void shouldNotResendADeleteWhoseAnswerIsLost() throws IOException {
+        try (var server = new RecordingServer();
+                var client = new IggyHttpClient(server.url())) {
+            server.scriptedAnswers.add(HttpExchange::close);
+
+            assertThatThrownBy(() -> client.partitions().deleteSegments(StreamId.of(1L), TopicId.of(2L), 3L, 5L))
+                    .isInstanceOfSatisfying(
+                            IggyServerException.class,
+                            error -> assertThat(error.getErrorCode()).isEqualTo(IggyErrorCode.TRANSIENT_NOT_COMMITTED));
+            assertThat(server.requests).containsExactly("DELETE /streams/1/topics/2/partitions/3?segments_count=5");
+        }
+    }
+
     private static final class RecordingServer implements AutoCloseable {
         private final HttpServer server;
         private final List<String> requests = new CopyOnWriteArrayList<>();
+        // Answers given in place of a 204, one per request.
+        private final Queue<HttpHandler> scriptedAnswers = new ConcurrentLinkedQueue<>();
 
         RecordingServer() throws IOException {
             server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
@@ -58,6 +98,11 @@ class PartitionsHttpClientDeleteSegmentsTest {
                 requests.add(exchange.getRequestMethod() + " "
                         + exchange.getRequestURI().getRawPath() + "?"
                         + exchange.getRequestURI().getRawQuery());
+                HttpHandler scripted = scriptedAnswers.poll();
+                if (scripted != null) {
+                    scripted.handle(exchange);
+                    return;
+                }
                 exchange.sendResponseHeaders(204, -1);
                 exchange.close();
             });
