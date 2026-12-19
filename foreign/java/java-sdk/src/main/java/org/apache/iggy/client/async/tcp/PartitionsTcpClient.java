@@ -96,6 +96,7 @@ public class PartitionsTcpClient implements PartitionsClient {
     public CompletableFuture<Void> deleteSegments(
             StreamId streamId, TopicId topicId, Long partitionId, Long segmentsCount) {
         PartitionArguments.validateSegments(partitionId, segmentsCount);
+        var connection = connection();
         var payload = BytesSerializer.toBytes(streamId);
         var topic = BytesSerializer.toBytes(topicId);
         try {
@@ -113,7 +114,7 @@ public class PartitionsTcpClient implements PartitionsClient {
                 streamId,
                 topicId);
 
-        return connection().sendAndRelease(CommandCode.Segment.DELETE, payload);
+        return connection.sendAndRelease(CommandCode.Segment.DELETE, payload);
     }
 
     @Override

@@ -19,11 +19,13 @@
 
 package org.apache.iggy.client.blocking;
 
+import org.apache.iggy.consumergroup.Consumer;
 import org.apache.iggy.exception.IggyInvalidArgumentException;
 import org.apache.iggy.identifier.StreamId;
 import org.apache.iggy.identifier.TopicId;
 import org.apache.iggy.message.Message;
 import org.apache.iggy.message.Partitioning;
+import org.apache.iggy.message.PollingStrategy;
 import org.apache.iggy.topic.TopicDetails;
 import org.apache.iggy.topic.TopicOptions;
 import org.junit.jupiter.api.BeforeEach;
@@ -33,6 +35,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import java.math.BigInteger;
 import java.util.List;
+import java.util.Optional;
 
 import static org.apache.iggy.TestConstants.STREAM_NAME;
 import static org.apache.iggy.TestConstants.TOPIC_NAME;
@@ -41,11 +44,10 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 public abstract class PartitionsClientBaseTest extends IntegrationTest {
 
-    // 5 messages of ~220KB exceed the 1MB segment, sealing one segment and
-    // leaving the second one active.
     private static final int SEGMENT_SIZE_BYTES = 1024 * 1024;
     private static final int MESSAGE_SIZE_BYTES = 220_000;
-    private static final int MESSAGES_PER_SEGMENT = 5;
+    private static final int MESSAGES_PER_SEGMENT = SEGMENT_SIZE_BYTES / MESSAGE_SIZE_BYTES + 1;
+    private static final int SEALED_SEGMENTS = 2;
 
     TopicsClient topicsClient;
     PartitionsClient partitionsClient;
@@ -129,7 +131,6 @@ public abstract class PartitionsClientBaseTest extends IntegrationTest {
 
     @Test
     void shouldDeleteSegments() throws InterruptedException {
-        // given
         var topicId = TopicId.of("segments-topic");
         topicsClient.createTopic(
                 STREAM_NAME,
@@ -140,31 +141,33 @@ public abstract class PartitionsClientBaseTest extends IntegrationTest {
                         .messagesRequiredToSave(1)
                         .build());
         var message = Message.of("a".repeat(MESSAGE_SIZE_BYTES));
-        for (int count = 0; count < MESSAGES_PER_SEGMENT; count++) {
-            client.messages().sendMessages(STREAM_NAME, topicId, Partitioning.partitionId(0L), List.of(message));
+        for (int sealed = 1; sealed <= SEALED_SEGMENTS; sealed++) {
+            for (int count = 0; count < MESSAGES_PER_SEGMENT; count++) {
+                client.messages().sendMessages(STREAM_NAME, topicId, Partitioning.partitionId(0L), List.of(message));
+            }
+            awaitSegmentsCount(STREAM_NAME, topicId, sealed + 1L);
         }
-        long segments =
-                awaitSegmentsCount(STREAM_NAME, topicId, 2L).partitions().get(0).segmentsCount();
-        assertThat(segments).isGreaterThanOrEqualTo(2L);
 
-        // when
         partitionsClient.deleteSegments(STREAM_NAME, topicId, 0L, 1L);
 
-        // then: the server acks the metadata commit before the reconciler
-        // removes the segment, so poll until the count drops
-        var topic = awaitSegmentsCount(STREAM_NAME, topicId, segments - 1);
-        assertThat(topic.partitions().get(0).segmentsCount()).isEqualTo(segments - 1);
+        // The metadata commit can be acknowledged before the replica removes the segment.
+        awaitSegmentsCount(STREAM_NAME, topicId, SEALED_SEGMENTS);
+        var retained = client.messages()
+                .pollMessages(
+                        STREAM_NAME, topicId, Optional.of(0L), Consumer.of(0L), PollingStrategy.first(), 1L, false);
+        assertThat(retained.messages()).hasSize(1);
+        assertThat(retained.messages().get(0).header().offset()).isEqualTo(BigInteger.valueOf(MESSAGES_PER_SEGMENT));
     }
 
-    private TopicDetails awaitSegmentsCount(StreamId streamId, TopicId topicId, long expected)
-            throws InterruptedException {
+    private void awaitSegmentsCount(StreamId streamId, TopicId topicId, long expected) throws InterruptedException {
         for (int attempt = 0; attempt < 50; attempt++) {
             var details = topicsClient.getTopic(streamId, topicId).orElseThrow();
             if (details.partitions().get(0).segmentsCount() == expected) {
-                return details;
+                return;
             }
             Thread.sleep(200);
         }
-        return topicsClient.getTopic(streamId, topicId).orElseThrow();
+        var topic = topicsClient.getTopic(streamId, topicId).orElseThrow();
+        assertThat(topic.partitions().get(0).segmentsCount()).isEqualTo(expected);
     }
 }

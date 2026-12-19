@@ -141,6 +141,7 @@ final class InternalHttpClient implements Closeable {
     private final String url;
     private final ObjectMapper objectMapper = ObjectMapperFactory.getInstance();
     private final CloseableHttpClient httpClient;
+    private final RequestConfig noRedirects;
     private final CloseableHttpClient deferredHttpClient;
     private final ScheduledThreadPoolExecutor deadlines = createDeadlineTimer();
     private final AtomicInteger pendingDeferred = new AtomicInteger();
@@ -158,12 +159,15 @@ final class InternalHttpClient implements Closeable {
             Optional<File> tlsCertificate) {
         UrlValidator.validateHttpUrl(url);
         this.url = url;
-        this.httpClient = createHttpClient(connectionTimeout, requestTimeout, tlsCertificate);
+        var requestConfig = RequestConfig.custom();
+        requestTimeout.ifPresent(timeout -> requestConfig.setResponseTimeout(Timeout.of(timeout)));
+        this.httpClient = createHttpClient(connectionTimeout, requestConfig.build(), tlsCertificate);
+        this.noRedirects = requestConfig.setRedirectsEnabled(false).build();
         this.deferredHttpClient = createDeferredHttpClient(connectionTimeout, tlsCertificate);
     }
 
     private static CloseableHttpClient createHttpClient(
-            Optional<Duration> connectionTimeout, Optional<Duration> requestTimeout, Optional<File> tlsCertificate) {
+            Optional<Duration> connectionTimeout, RequestConfig requestConfig, Optional<File> tlsCertificate) {
         var connectionConfigBuilder = ConnectionConfig.custom();
         connectionTimeout.ifPresent(timeout -> connectionConfigBuilder.setConnectTimeout(Timeout.of(timeout)));
 
@@ -172,12 +176,9 @@ final class InternalHttpClient implements Closeable {
 
         applyTlsCertificate(connectionManagerBuilder, tlsCertificate);
 
-        var requestConfigBuilder = RequestConfig.custom();
-        requestTimeout.ifPresent(timeout -> requestConfigBuilder.setResponseTimeout(Timeout.of(timeout)));
-
         return HttpClients.custom()
                 .setConnectionManager(connectionManagerBuilder.build())
-                .setDefaultRequestConfig(requestConfigBuilder.build())
+                .setDefaultRequestConfig(requestConfig)
                 .setRequestExecutor(new AttemptRecordingExecutor())
                 .setRetryStrategy(new UncertainAttempts())
                 .addExecInterceptorAfter(
@@ -478,6 +479,9 @@ final class InternalHttpClient implements Closeable {
     void executeUnrepeatable(ClassicHttpRequest request, WriteRetry retry) {
         var context = HttpClientContext.create();
         context.setAttribute(WRITE_RETRY, retry);
+        if (retry == WriteRetry.NEVER) {
+            context.setRequestConfig(noRedirects);
+        }
         executeRequest(request, context, response -> {
             try {
                 handleErrorResponse(response);
