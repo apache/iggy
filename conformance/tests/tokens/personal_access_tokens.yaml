@@ -1,0 +1,116 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+schema_version: "1.0"
+description: >-
+  A user creates, lists and deletes its personal access tokens, and a client signs in with one.
+initial_data:
+  - name: create_user
+    arguments: {username: token-owner, password: owner-password}
+    expect_result: {id: {$$capture: owner_id}}
+
+tests:
+  - description: A user without tokens lists none.
+    create_entities:
+      - client: {id: owner, login: {username: token-owner, password: owner-password}}
+    operations:
+      - object: owner
+        name: get_personal_access_tokens
+        expect_result: []
+
+  - description: A new token signs a client in as its user.
+    create_entities:
+      - client: {id: owner, login: {username: token-owner, password: owner-password}}
+      - client: {id: client1, login: none}
+    operations:
+      - object: owner
+        name: create_personal_access_token
+        arguments: {name: first, expiry: never}
+        expect_result: {token: {$$capture: secret}}
+      - object: client1
+        name: login_with_personal_access_token
+        arguments: {token: {$$ref: secret}}
+        expect_result: {user_id: {$$ref: owner_id}}
+
+  - description: The token list names each token with its expiry.
+    create_entities:
+      - client: {id: owner, login: {username: token-owner, password: owner-password}}
+    operations:
+      - object: owner
+        name: create_personal_access_token
+        arguments: {name: first, expiry: never}
+      - object: owner
+        name: create_personal_access_token
+        arguments: {name: second, expiry: 3600000000}
+      - object: owner
+        name: get_personal_access_tokens
+        expect_result:
+          $$unordered:
+            - {name: first, expiry_at: null}
+            - {name: second, expiry_at: {$$type: integer}}
+
+  - description: A second token with the same name fails.
+    create_entities:
+      - client: {id: owner, login: {username: token-owner, password: owner-password}}
+    operations:
+      - object: owner
+        name: create_personal_access_token
+        arguments: {name: first, expiry: never}
+      - object: owner
+        name: create_personal_access_token
+        arguments: {name: first, expiry: never}
+        expect_error: {name: personal_access_token_already_exists}
+
+  - description: A deleted token signs no client in.
+    create_entities:
+      - client: {id: owner, login: {username: token-owner, password: owner-password}}
+      - client: {id: client1, login: none}
+    operations:
+      - object: owner
+        name: create_personal_access_token
+        arguments: {name: first, expiry: never}
+        expect_result: {token: {$$capture: secret}}
+      - object: owner
+        name: delete_personal_access_token
+        arguments: {name: first}
+      - object: owner
+        name: get_personal_access_tokens
+        expect_result: []
+      - object: client1
+        name: login_with_personal_access_token
+        arguments: {token: {$$ref: secret}}
+        expect_error: {name: invalid_personal_access_token}
+
+  # The next two tests create no token, so an SDK without the create still
+  # runs its sign-in with a token and its delete of a token.
+  - description: A token that the server never issued signs no client in.
+    create_entities:
+      - client: {id: client1, login: none}
+    operations:
+      - object: client1
+        name: login_with_personal_access_token
+        arguments: {token: conformance-unknown-token}
+        expect_error: {name: invalid_personal_access_token}
+
+  - description: A delete of a token name that the user does not have fails.
+    create_entities:
+      - client: {id: owner, login: {username: token-owner, password: owner-password}}
+    operations:
+      - object: owner
+        name: delete_personal_access_token
+        arguments: {name: missing}
+        expect_error: {name: resource_not_found}

@@ -30,6 +30,8 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"runtime"
+	"strings"
 	"sync"
 	"time"
 
@@ -135,6 +137,46 @@ func argumentError(err error) reply {
 		return sdkError(err)
 	}
 	return failure("arguments: %v", err)
+}
+
+// sdkPackages is the prefix of the function names of the SDK.
+const sdkPackages = "github.com/apache/iggy/foreign/go/"
+
+// answerSDKPanic, deferred by a call, answers a panic inside the SDK as an SDK
+// error without an Iggy code, so that the agent keeps running. A panic of the
+// agent itself goes on.
+func answerSDKPanic(answer *reply) {
+	value := recover()
+	if value == nil {
+		return
+	}
+	if !panickedInSDK() {
+		panic(value)
+	}
+	*answer = sdkError(fmt.Errorf("panic: %v", value))
+}
+
+// panickedInSDK reports whether the panic that runs started in the SDK: the
+// first frame below the panic that belongs to the SDK or to the agent decides.
+// Frames of the runtime and of the standard library do not count.
+func panickedInSDK() bool {
+	callers := make([]uintptr, 64)
+	frames := runtime.CallersFrames(callers[:runtime.Callers(0, callers)])
+	panicking := false
+	for {
+		frame, more := frames.Next()
+		switch {
+		case frame.Function == "runtime.gopanic":
+			panicking = true
+		case panicking && strings.HasPrefix(frame.Function, sdkPackages):
+			return true
+		case panicking && strings.HasPrefix(frame.Function, "main."):
+			return false
+		}
+		if !more {
+			return false
+		}
+	}
 }
 
 func (r reply) line(id uint64) map[string]any {
@@ -303,6 +345,9 @@ type agent struct {
 	readers     map[string]*readerEntity
 	consumers   map[string]*consumerEntity
 	tasks       map[string]*task
+	// polls is the last poll_messages result of each client. The SDK makes a
+	// checkpoint only from a read, so a position call names a message of it.
+	polls map[string]*iggcon.PolledMessage
 }
 
 func newAgent() *agent {
@@ -314,6 +359,7 @@ func newAgent() *agent {
 		readers:     map[string]*readerEntity{},
 		consumers:   map[string]*consumerEntity{},
 		tasks:       map[string]*task{},
+		polls:       map[string]*iggcon.PolledMessage{},
 	}
 }
 
@@ -475,6 +521,17 @@ func (a *agent) consumer(ctx context.Context, entity string) (*consumerEntity, e
 	return found, err
 }
 
+// checkpoint is the checkpoint of the message at index of the last poll of
+// the client entity, or false when that poll has no such message.
+func (a *agent) checkpoint(ctx context.Context, entity string, index uint32) (iggcon.Checkpoint, bool, error) {
+	var polled *iggcon.PolledMessage
+	if err := a.inScope(ctx, func() { polled = a.polls[entity] }); err != nil || polled == nil {
+		return iggcon.Checkpoint{}, false, err
+	}
+	checkpoint, found := polled.CheckpointAt(int(index))
+	return checkpoint, found, nil
+}
+
 func (a *agent) takeTask(scope context.Context, name string) (*task, error) {
 	var running *task
 	err := a.inScope(scope, func() {
@@ -500,6 +557,7 @@ func (a *agent) close(scope context.Context, entity string) error {
 		delete(a.consumers, entity)
 		closing = a.clients[entity]
 		delete(a.clients, entity)
+		delete(a.polls, entity)
 	})
 	if err != nil {
 		return err
@@ -528,6 +586,7 @@ func (a *agent) reset() {
 	a.mu.Lock()
 	tasks := a.tasks
 	a.tasks = map[string]*task{}
+	a.polls = map[string]*iggcon.PolledMessage{}
 	entities := make([]string, 0, len(a.readers)+len(a.consumers)+len(a.clients))
 	for entity := range a.readers {
 		entities = append(entities, entity)

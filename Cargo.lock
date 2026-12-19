@@ -6093,6 +6093,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "walkdir 3.1.1",
+ "zip 9.9.0",
 ]
 
 [[package]]

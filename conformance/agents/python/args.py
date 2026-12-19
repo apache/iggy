@@ -25,6 +25,7 @@ from typing import Any
 
 from apache_iggy import (
     AutoCommit,
+    Checkpoint,
     CommitAfter,
     CommitEvery,
     CommitPolicy,
@@ -36,10 +37,14 @@ from apache_iggy import (
     MetadataChangeGroup,
     MetadataChangeStart,
     MetadataCurrentPageToken,
+    PageOrder,
     Partitioning,
     Permissions,
+    PolledMessages,
     PollingStrategy,
     SendMessage,
+    SnapshotCompression,
+    SystemSnapshotType,
     UserStatus,
 )
 
@@ -107,6 +112,19 @@ def consumer(value: Any) -> Consumer:
     raise Failure(f"unknown consumer {value!r}")
 
 
+def checkpoint(value: Any, last_poll: PolledMessages | None) -> Checkpoint:
+    """The checkpoint of a message of the last poll_messages answer of the client, by
+    the index of the message in that answer."""
+    match keyed(value):
+        case "message", int(index):
+            if last_poll is None:
+                raise Failure(f"no poll_messages answer to take message {index} from")
+            if (found := last_poll.checkpoint_at(index)) is None:
+                raise Failure(f"the last poll_messages answer has no message {index}")
+            return found
+    raise Failure(f"unknown checkpoint {value!r}")
+
+
 def expiry(value: Any) -> IggyExpiry:
     match value:
         case "never":
@@ -153,6 +171,51 @@ def duration(**amount: int) -> timedelta:
         return timedelta(**amount)
     except OverflowError:
         raise Unsupported(f"a timedelta of {amount}") from None
+
+
+def snapshot_compression(value: str) -> SnapshotCompression:
+    match value:
+        case "stored":
+            return SnapshotCompression.Stored
+        case "deflated":
+            return SnapshotCompression.Deflated
+        case "bzip2":
+            return SnapshotCompression.Bzip2
+        case "zstd":
+            return SnapshotCompression.Zstd
+        case "xz":
+            return SnapshotCompression.Xz
+        case "lzma":
+            raise Unsupported("the lzma snapshot compression")
+    raise Failure(f"unknown snapshot compression {value!r}")
+
+
+def snapshot_type(value: str) -> SystemSnapshotType:
+    match value:
+        case "filesystem_overview":
+            return SystemSnapshotType.FilesystemOverview
+        case "process_list":
+            return SystemSnapshotType.ProcessList
+        case "resource_usage":
+            return SystemSnapshotType.ResourceUsage
+        case "test":
+            return SystemSnapshotType.Test
+        case "server_logs":
+            return SystemSnapshotType.ServerLogs
+        case "server_config":
+            return SystemSnapshotType.ServerConfig
+        case "all":
+            return SystemSnapshotType.All
+    raise Failure(f"unknown snapshot type {value!r}")
+
+
+def page_order(value: str) -> PageOrder:
+    match value:
+        case "id":
+            return PageOrder.Id
+        case "created":
+            return PageOrder.Created
+    raise Failure(f"unknown page order {value!r}")
 
 
 def user_status(value: str) -> UserStatus:

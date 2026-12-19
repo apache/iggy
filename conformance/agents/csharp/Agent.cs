@@ -178,7 +178,7 @@ internal sealed class Agent
 
         return entity switch
         {
-            ClientEntity client => await Calls.CallAsync(this, client.Client, method, args, saveAs, token),
+            ClientEntity client => await Calls.CallAsync(this, client, method, args, saveAs, token),
             ReaderEntity reader when method == "next" => await NextAsync(args, async () =>
                 Canonical.Node(PolledMessagesResult.From(await reader.NextAsync(token)))),
             ConsumerEntity consumer when method == "next" => await NextAsync(args, async () =>
@@ -302,7 +302,23 @@ internal abstract class Entity
 
 internal sealed class ClientEntity(IIggyClient client) : Entity
 {
+    // The SDK builds a checkpoint only from a read, so a position call takes it from the last poll of the client. The
+    // poll goes away with the entity on close and on reset.
+    private volatile PolledMessages? _lastPoll;
+
     internal IIggyClient Client => client;
+
+    internal void KeepPoll(PolledMessages polled)
+    {
+        _lastPoll = polled;
+    }
+
+    /// <summary>The checkpoint of message <paramref name="message" />, counted from 0, of the last poll.</summary>
+    internal Checkpoint CheckpointAt(uint message)
+    {
+        return (message <= int.MaxValue ? _lastPoll?.CheckpointAt((int)message) : null)
+               ?? throw new InvalidOperationException($"The last poll of the client has no message {message}.");
+    }
 
     internal override ValueTask CloseAsync()
     {
