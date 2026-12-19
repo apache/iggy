@@ -112,9 +112,23 @@ final class ReaderSupport {
                 PollingKind.Offset, polled.messages().get(0).header().offset(), Optional.of(polled.context()));
     }
 
+    /** Stores {@code offset} as an {@link OffsetWrite}. */
+    static CompletableFuture<Void> store(
+            ReaderTransport transport,
+            OffsetTracker offsetTracker,
+            long partitionId,
+            BigInteger offset,
+            PartitionContext context) {
+        return transport.store(partitionId, offset, context);
+    }
+
     /** Stores the offset before {@code from}. No offset comes before 0, so there it deletes the stored offset. */
     static CompletableFuture<Void> storeBefore(
-            ReaderTransport transport, long partitionId, BigInteger from, PartitionContext context) {
+            ReaderTransport transport,
+            OffsetTracker offsetTrackerIgnore,
+            long partitionId,
+            BigInteger from,
+            PartitionContext context) {
         return from.signum() > 0
                 ? transport.store(partitionId, from.subtract(BigInteger.ONE), context)
                 : transport.delete(partitionId, context);
@@ -126,16 +140,20 @@ final class ReaderSupport {
      * server holds no offset, the tracked offset is forgotten.
      */
     static CompletableFuture<Void> storeBeforeIfStored(
-            ReaderTransportWithOffsetTracker transport, long partitionId, BigInteger from, PartitionContext context) {
+            ReaderTransport transport,
+            OffsetTracker offsetTracker,
+            long partitionId,
+            BigInteger from,
+            PartitionContext context) {
         return transport.storedOffset(partitionId).thenCompose(stored -> {
             if (stored.isPresent()) {
                 if (stored.get().storedOffset().compareTo(from) >= 0) {
-                    return storeBefore(transport, partitionId, from, context);
+                    return storeBefore(transport, offsetTracker, partitionId, from, context);
                 } else {
                     return CompletableFuture.completedFuture(null);
                 }
             } else {
-                transport.forget(partitionId);
+                offsetTracker.forget(partitionId);
                 return CompletableFuture.completedFuture(null);
             }
         });
@@ -146,10 +164,14 @@ final class ReaderSupport {
      * server holds one.
      */
     static CompletableFuture<Void> restoreBefore(
-            ReaderTransportWithOffsetTracker transport, long partitionId, BigInteger point, PartitionContext context) {
+            ReaderTransport transport,
+            OffsetTracker offsetTracker,
+            long partitionId,
+            BigInteger point,
+            PartitionContext context) {
         return point.signum() == 0
-                ? storeBeforeIfStored(transport, partitionId, point, context)
-                : storeBefore(transport, partitionId, point, context);
+                ? storeBeforeIfStored(transport, offsetTracker, partitionId, point, context)
+                : storeBefore(transport, offsetTracker, partitionId, point, context);
     }
 
     /** The offset after a stored offset, where a read from the next offset starts, or 0 without one. */
@@ -284,18 +306,20 @@ final class ReaderSupport {
      * refusal stands.
      */
     static CompletableFuture<Void> ownedWrite(
-            ReaderTransportWithOffsetTracker transport,
+            ReaderTransport transport,
+            OffsetTracker offsetTracker,
             long partitionId,
             BigInteger offset,
             PartitionContext context,
             OffsetWrite write,
             Supplier<CompletableFuture<Optional<PartitionContext>>> installed) {
-        return write.write(transport, partitionId, offset, context)
+        return write.write(transport, offsetTracker, partitionId, offset, context)
                 .exceptionallyCompose(refusal -> notOwned(refusal)
                         ? installed
                                 .get()
                                 .thenCompose(owner -> reowned(context, owner)
-                                        .map(fenced -> write.write(transport, partitionId, offset, fenced))
+                                        .map(fenced ->
+                                                write.write(transport, offsetTracker, partitionId, offset, fenced))
                                         .orElseGet(() -> CompletableFuture.failedFuture(unwrap(refusal))))
                         : CompletableFuture.failedFuture(unwrap(refusal)));
     }
@@ -550,7 +574,8 @@ final class ReaderSupport {
     @FunctionalInterface
     interface OffsetWrite {
         CompletableFuture<Void> write(
-                ReaderTransportWithOffsetTracker transport,
+                ReaderTransport transport,
+                OffsetTracker offsetTracker,
                 long partitionId,
                 BigInteger offset,
                 PartitionContext context);

@@ -155,7 +155,8 @@ public final class PartitionReader implements AutoCloseable {
     // A join moves ownership only after the partition logs persist the new owner, a few milliseconds later.
     private static final Duration ASSIGNMENT_SETTLE_PAUSE = Duration.ofMillis(10);
 
-    private final ReaderTransportWithOffsetTracker transport;
+    private final OffsetTracker offsetTracker;
+    private final ReaderTransport transport;
     private final List<Long> standalonePartitions;
     private final PollingStrategy start;
     private final PollOptions options;
@@ -222,7 +223,8 @@ public final class PartitionReader implements AutoCloseable {
             PollOptions options,
             int slots,
             Duration retryInterval) {
-        this.transport = new ReaderTransportWithOffsetTracker(transport, options.commit());
+        this.offsetTracker = new OffsetTracker();
+        this.transport = this.offsetTracker.getReaderTransportWithOffsetTracker(transport);
         this.standalonePartitions = standalonePartitions;
         this.start = start;
         this.options = options;
@@ -325,7 +327,7 @@ public final class PartitionReader implements AutoCloseable {
                     }
                     long generation = partition.generation;
                     PartitionContext context = storeContext(partition, checkpoint);
-                    return owned(partition, checkpoint.offset(), context, ReaderTransport::store, retries)
+                    return owned(partition, checkpoint.offset(), context, ReaderSupport::store, retries)
                             .exceptionallyCompose(error -> releaseUnknown(transport, error))
                             .thenRun(() -> run(() -> recordCommit(checkpoint, generation)));
                 })
@@ -412,7 +414,7 @@ public final class PartitionReader implements AutoCloseable {
      * it stores again.
      */
     public Optional<BigInteger> lastStoredOffset(long partitionId) {
-        return transport.getStoredOffset(partitionId);
+        return offsetTracker.getStoredOffset(partitionId);
     }
 
     /**
@@ -657,7 +659,7 @@ public final class PartitionReader implements AutoCloseable {
             Supplier<CompletableFuture<Void>> move;
             if (delivered != null) {
                 PartitionContext context = writeContext(partition, delivered.context());
-                move = () -> owned(partition, delivered.offset(), context, ReaderTransport::store, untilCloseBudget);
+                move = () -> owned(partition, delivered.offset(), context, ReaderSupport::store, untilCloseBudget);
             } else if (partition.restorePoint != null && partition.received == null) {
                 // No batch decides the rewind, so the close undoes the seek write that can have moved the offset. A
                 // read that the close cancelled can have stored before that write, so it decides as a lost read does.
@@ -822,8 +824,8 @@ public final class PartitionReader implements AutoCloseable {
             if (target.value().signum() > 0) {
                 partition.position = PollingStrategy.next();
             }
+            offsetTracker.recordMove(partition.id, target);
         }
-        transport.recordMove(partition.id, target);
     }
 
     private void endSeek(Partition partition, Seek seek, Throwable error) {
@@ -1365,7 +1367,7 @@ public final class PartitionReader implements AutoCloseable {
     private void lose(Partition partition, long now) {
         remember(partition, expected(partition), partition.context);
         if (partitions.get(partition.id) == partition) {
-            transport.forgetDelivered(partition.id, partition.delivered);
+            offsetTracker.forgetDelivered(partition.id, partition.delivered);
         }
         partition.retryAt = now + retryIntervalNanos;
     }
@@ -1703,7 +1705,7 @@ public final class PartitionReader implements AutoCloseable {
                 }
                 continue;
             }
-            Runnable undoHandoverRecord = transport.recordHandOver(entry.batch);
+            Runnable undoHandoverRecord = onRead ? offsetTracker.recordHandOver(entry.batch) : () -> {};
             if (!waiter.complete(entry.batch)) {
                 undoHandoverRecord.run();
                 queue.addFirst(entry);
@@ -1831,7 +1833,7 @@ public final class PartitionReader implements AutoCloseable {
                     .map(partition -> partition.sinceStore)
                     .orElse(0L);
             chain = chain.thenCompose(ignored -> owned(
-                            store.partition, checkpoint.offset(), context, ReaderTransport::store, retries)
+                            store.partition, checkpoint.offset(), context, ReaderSupport::store, retries)
                     .exceptionallyCompose(error -> releaseUnknown(transport, error))
                     .handleAsync(
                             (stored, error) -> {
@@ -1882,7 +1884,13 @@ public final class PartitionReader implements AutoCloseable {
             ReaderSupport.OffsetWrite write,
             BooleanSupplier retries) {
         return ReaderSupport.ownedWrite(
-                transport, partition.id, offset, context, write, () -> installedOwner(partition, retries));
+                transport,
+                offsetTracker,
+                partition.id,
+                offset,
+                context,
+                write,
+                () -> installedOwner(partition, retries));
     }
 
     /**
