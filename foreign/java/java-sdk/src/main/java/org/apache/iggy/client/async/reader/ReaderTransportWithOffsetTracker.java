@@ -82,17 +82,29 @@ final class ReaderTransportWithOffsetTracker implements ReaderTransport {
     /**
      * Records the last offset of {@code batch} under {@code OnRead} before the reader hands it over, so the caller sees
      * the value together with the batch. The read of the batch, or a lost read that it reads again, stored that offset.
-     * The returned undo restores the earlier value for a batch that no caller took, unless a later write changed it.
+     * A higher value stays: a later read already stored past the batch, as for a gap batch handed over after the read
+     * that found the gap. The returned undo restores the earlier value for a batch that no caller took, unless a later
+     * write changed it.
      */
     Runnable recordHandOver(PolledMessages batch) {
-        Checkpoint last =
-                commitPolicy instanceof CommitPolicy.OnRead ? batch.checkpoint().orElse(null) : null;
-        if (last == null) {
+        Checkpoint last = batch.checkpoint().orElse(null);
+        if (last == null || !(commitPolicy instanceof CommitPolicy.OnRead)) {
             return () -> {};
         }
+
         long partitionId = last.partitionId();
         BigInteger offset = last.offset();
-        BigInteger before = storedOffsets.put(partitionId, offset);
+        // Stores and reads record from other threads, so the comparison and the write happen in one step.
+        BigInteger[] previous = new BigInteger[1];
+        storedOffsets.compute(partitionId, (id, current) -> {
+            previous[0] = current;
+            return current == null || current.compareTo(offset) < 0 ? offset : current;
+        });
+
+        BigInteger before = previous[0];
+        if (before != null && before.compareTo(offset) >= 0) {
+            return () -> {};
+        }
         return () -> {
             // A value that changed since then came from a later write, so it stays.
             if (before == null) {
