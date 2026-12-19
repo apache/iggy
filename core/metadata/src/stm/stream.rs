@@ -1948,14 +1948,18 @@ impl StreamsInner {
     ) {
         for partition in partitions {
             self.placement_index.remove(partition);
+            let namespace = IggyNamespace::new(stream_id, topic_id, partition.id);
             if let Some(operation_id) = partition.transition {
                 self.cluster
                     .abandon_move(operation_id, self.apply_context.metadata_op);
             }
+            self.cluster
+                .migration
+                .retire_partition(namespace.inner(), partition.created_revision);
             self.recent_partition_changes.push(
                 self.revision,
                 PartitionChange {
-                    namespace: IggyNamespace::new(stream_id, topic_id, partition.id),
+                    namespace,
                     created_revision: partition.created_revision,
                     kind: PartitionChangeKind::Removed,
                     skips_object_deletes,

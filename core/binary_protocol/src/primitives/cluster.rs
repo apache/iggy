@@ -257,6 +257,10 @@ wire_code_enum! {
         OpenImport = 24,
         /// Install one step of the catalog of a closed import.
         ImportCatalog = 25,
+        /// Cancel a pending admission, placement, activation, move or metadata transition.
+        CancelOperation = 26,
+        /// Commit a migration decision under the signed-preparation rule.
+        DecideSignedMigration = 27,
     }
 }
 
@@ -389,6 +393,7 @@ impl WireClusterActionKind {
             Self::BeginMigration
                 | Self::SealMigration
                 | Self::DecideMigration
+                | Self::DecideSignedMigration
                 | Self::BeginImport
                 | Self::PrepareImport
                 | Self::OpenImport
@@ -640,7 +645,15 @@ mod tests {
             WireClusterActionKind::from_code(25).expect("an imported catalog step"),
             WireClusterActionKind::ImportCatalog
         );
-        assert!(WireClusterActionKind::from_code(26).is_err());
+        assert_eq!(
+            WireClusterActionKind::from_code(26).expect("an operation cancellation"),
+            WireClusterActionKind::CancelOperation
+        );
+        assert_eq!(
+            WireClusterActionKind::from_code(27).expect("a signed migration decision"),
+            WireClusterActionKind::DecideSignedMigration
+        );
+        assert!(WireClusterActionKind::from_code(28).is_err());
         assert!(WireClusterTransitionKind::from_code(0).is_err());
         assert!(WireClusterTransitionKind::from_code(7).is_err());
         assert!(WireClusterTransitionKind::from_code(9).is_err());

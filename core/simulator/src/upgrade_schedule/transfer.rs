@@ -781,6 +781,26 @@ impl Transfer {
     }
 
     fn await_undecided_grant(&mut self, primary: u8, request: &ManageClusterRequest) {
+        let WireClusterAction::DecideMigration {
+            proof,
+            operation_id,
+            decision,
+        } = request.action
+        else {
+            panic!(
+                "expected DecideMigration grant request, got {:?}",
+                request.action
+            );
+        };
+        let expected = ManageClusterRequest {
+            request_id: request.request_id,
+            expected_revision: request.expected_revision,
+            action: WireClusterAction::DecideSignedMigration {
+                proof,
+                operation_id,
+                decision,
+            },
+        };
         let index = usize::from(primary);
         let prepared = (0..SETTLE_STEPS)
             .find_map(|_| {
@@ -793,7 +813,7 @@ impl Transfer {
                 }
                 let entry = journal.entry_sync(header.op)?;
                 let resolved = ManageClusterResolvedRequest::decode_from(entry.body()).ok()?;
-                (&resolved.request == request).then_some(header)
+                (resolved.request == expected).then_some(header)
             })
             .expect("the isolated primary prepared the exact grant");
         for (node, voter) in self.source.sim.replicas.iter().enumerate() {

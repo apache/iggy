@@ -51,7 +51,7 @@ unreleased changes, build the SDK and server from the same source checkout.
 This checkout requires matching servers and SDKs. Incompatible data
 directories are refused without modification; `--fresh` deletes existing data
 in the configured directory. See the [server recovery guide](../server/README.md#upgrade-recovery).
-Mixed versions and rolling upgrades are unsupported. Binary clients share one logical session across replica links using BindSession (15). The SDK signs in with protocol 0.12.3 and negotiates up to 0.12.6. With 0.12.4 or later it sets bit 30 and discovers partition primaries with GetPartitionEpochRoute (110). With 0.12.3 it uses GetPartitionRoute (105). Commands 14, 103, 104, 107, 123 and 124 are retired. HTTP clients use server-side forwarding.
+Mixed versions and rolling upgrades are unsupported. Binary clients share one logical session across replica links using BindSession (15). The SDK signs in with protocol 0.12.3 and negotiates up to 0.12.7. With 0.12.4 or later it sets bit 30 and discovers partition primaries with GetPartitionEpochRoute (110). With 0.12.3 it uses GetPartitionRoute (105). Commands 14, 103, 104, 107, 123 and 124 are retired. HTTP clients use server-side forwarding.
 
 ```bash
 cargo add iggy
@@ -664,7 +664,7 @@ For exactly-once delivery, give the topic `persisted` durability. With `replicat
 
 The client puts the producer id, the epoch and the sequence of the first message in the batch header. The epoch is a counter that fences an older copy of the same producer. `BatchProducer::new` returns `None` for an id above `i64::MAX`, an epoch above `i16::MAX` or a sequence above `i32::MAX`. These are Kafka's ranges, so the Kafka gateway passes the epoch and the sequence of a Kafka batch through unchanged. A sequence wraps to 0 after `i32::MAX`, and `BatchProducer::next` does the wrap.
 
-`next_producer_id` returns a random nonzero 63-bit producer id without contacting the server. A client keeps the ids it already drew across session renewals and retries on a local clash, so it never hands out the same id twice. An id stays valid after its session ends and across a cluster migration, so a producer can store its id and use it again after a restart.
+`next_producer_id` returns a random nonzero 63-bit producer id without contacting the server. An id stays valid after its session ends and across a cluster migration, so a producer can store its id and use it again after a restart.
 
 `send_producer_messages` sends one batch with its producer to the partition that you name, because each partition counts the sequence of a producer separately. The partition keeps the last five batches of each producer and answers as follows:
 

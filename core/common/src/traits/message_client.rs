@@ -183,12 +183,11 @@ pub trait MessageClient {
     }
 
     /// A random nonzero 63-bit producer id drawn locally without contacting the
-    /// server. Drawn ids stay recorded across session renewals so this client
-    /// never hands out the same id twice, and an id stays valid after its
-    /// session ends so a producer can store it and use it again.
+    /// server. An id stays valid after its session ends so a producer can store
+    /// it and use it again.
     ///
     /// Fails with [`IggyError::Unauthenticated`] before a sign-in, and with
-    /// [`IggyError::ProducerIdsExhausted`] if repeated local draws clash.
+    /// [`IggyError::ProducerIdsExhausted`] if repeated local draws yield zero.
     /// HTTP returns [`IggyError::FeatureUnavailable`].
     async fn next_producer_id(&self) -> Result<u64, IggyError> {
         Err(IggyError::FeatureUnavailable)

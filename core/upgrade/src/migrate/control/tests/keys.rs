@@ -112,6 +112,22 @@ async fn given_a_revocation_record_when_reading_should_track_delivery_and_fail_c
     .expect("delivered");
     assert!(!revocation_pending(directory.path(), plan).expect("delivered"));
 
+    write_revocation(
+        directory.path(),
+        plan,
+        RevocationState::Discarded,
+        signature,
+    )
+    .expect("discarded");
+    assert!(!revocation_pending(directory.path(), plan).expect("discarded"));
+    assert_eq!(
+        read_revocation(directory.path(), plan)
+            .expect("read discarded")
+            .expect("record")
+            .state,
+        RevocationState::Discarded
+    );
+
     let path = directory
         .path()
         .join(format!("g{}.revocation", plan.generation.0));

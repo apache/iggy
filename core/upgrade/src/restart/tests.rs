@@ -811,6 +811,7 @@ impl RestartExecutor for FakeExecutor {
         &mut self,
         slot: NodeSlot,
         _build: &PinnedBuild,
+        _planned_copies: usize,
     ) -> Result<String, ExecutorError> {
         let crash = self.world.enter(format!("preflight {}", slot.0)).await?;
         self.world.leave(crash).await;
@@ -1919,7 +1920,7 @@ mod local_execution {
         build.executable = PathBuf::from("/bin/sh");
         build.digest = crate::supervisor::digest_file(&build.executable).unwrap();
         let mut executor = LocalRestartExecutor::new(settings).unwrap();
-        let report = executor.preflight(NodeSlot(0), &build).await.unwrap();
+        let report = executor.preflight(NodeSlot(0), &build, 0).await.unwrap();
         assert!(
             report.contains("Awaiting history: 1."),
             "lost both warnings, kept {report:?}"
@@ -1943,7 +1944,7 @@ mod local_execution {
             crate::supervisor::digest_file(&build.executable).unwrap()
         );
         let mut executor = LocalRestartExecutor::new(settings).unwrap();
-        let result = executor.preflight(NodeSlot(0), &build).await;
+        let result = executor.preflight(NodeSlot(0), &build, 0).await;
         assert!(
             result.is_err(),
             "preflight ran despite mismatched pinned digest, response={result:?}"
@@ -1965,7 +1966,7 @@ mod local_execution {
         let mut executor = LocalRestartExecutor::new(settings).unwrap();
         let failure = tokio::time::timeout(
             Duration::from_secs(5),
-            executor.preflight(NodeSlot(0), &probe),
+            executor.preflight(NodeSlot(0), &probe, 0),
         )
         .await
         .unwrap()
@@ -1973,6 +1974,27 @@ mod local_execution {
         assert!(failure.to_string().contains("timed out"), "{failure}");
         let pid = fs::read_to_string(root.path().join("pid")).unwrap();
         assert!(!Path::new("/proc").join(pid.trim()).exists());
+    }
+
+    #[tokio::test]
+    async fn given_many_planned_copies_when_preflighting_should_scale_report_cap_past_one_mib() {
+        let root = TempDir::new().unwrap();
+        let mut settings = local_settings(root.path());
+        settings.launches[0].arguments = vec![
+            "-c".to_owned(),
+            "printf 'Local storage preflight passed.\\n'; dd if=/dev/zero bs=1024 count=1100 2>/dev/null | tr '\\0' 'x'".to_owned(),
+        ];
+        let mut build = source();
+        build.executable = PathBuf::from("/bin/sh");
+        build.digest = crate::supervisor::digest_file(&build.executable).unwrap();
+        let mut executor = LocalRestartExecutor::new(settings).unwrap();
+        let refused = executor.preflight(NodeSlot(0), &build, 0).await;
+        assert!(
+            refused.is_err(),
+            "report over 1 MiB must fail when 0 copies are planned"
+        );
+        let accepted = executor.preflight(NodeSlot(0), &build, 256).await.unwrap();
+        assert!(accepted.len() > 1024 * 1024);
     }
 }
 

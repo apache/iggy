@@ -46,7 +46,8 @@ esac
 if [[ "$partition" != storage ]]; then
   revision_edge_11=3d9ba6185679b4a397f06766ff64a4f77d7d7459
   revision_edge_12=c697aabeccc6374d49b39c7afd02d7cac741fc27
-  for edge in 11 12; do
+  revision_edge_13=96cac3ac56f15bd6c19ac15a1f1b13e8e33f4a82
+  for edge in 11 12 13; do
     tag="refs/tags/server-0.10.1-edge.$edge"
     pin="revision_edge_$edge"
     if git -C "$repo" show-ref --verify --quiet "$tag"; then
@@ -441,6 +442,7 @@ if [[ "$partition" != storage ]]; then
   "$history/edge10/iggy-server" --version | grep -Fqw 0.10.1-edge.10
   build_historical 18 "$revision_edge_11" edge11
   build_historical 18 "$revision_edge_12" edge12
+  build_historical 19 "$revision_edge_13" edge13
 fi
 
 rm -rf -- "$scratch/history-target"
@@ -612,15 +614,16 @@ use_pair 15 16
 candidate_case 'Revision 16 preflight and restart of stopped revision 15 voters' "$stopped_voters" ignored evidence
 use_pair 16 17
 candidate_case 'Revision 17 preflight and restart of stopped revision 16 voters' "$stopped_voters" ignored evidence
-for edge in 4 11 12; do
+for edge in 4 11 12 13; do
   case "$edge" in
     4) select_build OLD 17 ;;
     11) select_build OLD edge11 18 ;;
     12) select_build OLD edge12 18 ;;
+    13) select_build OLD edge13 19 ;;
   esac
   select_build NEW candidate
   restart=$(catalog_test "EDGE_${edge}_RESTART_EVIDENCE")
-  candidate_case "Edge.$edge to wire 20 edge.13 stopped restart" "$restart" ignored evidence
+  candidate_case "Edge.$edge to wire 20 edge.14 stopped restart" "$restart" ignored evidence
 done
 use_pair edge9 candidate
 candidate_case 'Candidate preflight and restart of stopped server 0.10.1-edge.9 voters' "$stopped_voters" ignored evidence
@@ -637,8 +640,8 @@ build_rolling_pair
 candidate_case 'Isolated two-build rolling restart and rollback' 'cluster::rolling::given_two_compatible_test_builds_when_rolling_every_order_should_preserve_each_ledger' ignored evidence
 wait_for_cases
 
-if [[ $evidence_cases != 13 ]]; then
-  echo "Incomplete upgrade evidence: $evidence_cases of 13 cases passed" >&2
+if [[ $evidence_cases != 14 ]]; then
+  echo "Incomplete upgrade evidence: $evidence_cases of 14 cases passed" >&2
   exit 1
 fi
-report 'Upgrade evidence passed (13 exact test executions including the wire 18 protocol change and five stopped builds restarting on wire 20).'
+report 'Upgrade evidence passed (14 exact test executions including the wire 18 protocol change and six stopped builds restarting on wire 20).'

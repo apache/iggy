@@ -266,7 +266,8 @@ where
                 return false;
             }
         }
-        if let WirePlacementStep::WaiveLeavingNode { node, .. } = *step
+        if let WirePlacementStep::WaiveLeavingNode { node, .. }
+        | WirePlacementStep::WaiveMoveWait { node, .. } = *step
             && self.sustained_unreachable_nodes_mask()
                 & 1u32.checked_shl(u32::from(node)).unwrap_or_default()
                 == 0

@@ -86,6 +86,35 @@ where
         }
         refusal.is_none()
     }
+
+    /// Whether this caught-up verified metadata primary may replace an existing
+    /// claim successor because the leaving claim owner is sustained unreachable.
+    pub(crate) fn claim_successor_replacement_ready(&self, successor: u8) -> bool {
+        let metadata = self.plane.metadata();
+        let Some(group) = metadata.consensus.as_ref() else {
+            return false;
+        };
+        if successor != group.node_id()
+            || !metadata.is_caught_up_primary()
+            || !metadata.applied_frontier().tiered_storage_ready()
+        {
+            return false;
+        }
+        let unreachable = self.sustained_unreachable_nodes_mask();
+        metadata.mux_stm.streams().read(|inner| {
+            let cluster = &inner.cluster;
+            let Some(claim) = cluster.store.claim else {
+                return false;
+            };
+            let owner_bit = node_bit(claim.node);
+            claim.node != successor
+                && claim.successor.is_some()
+                && cluster.leaving_nodes() & owner_bit != 0
+                && unreachable & owner_bit != 0
+                && cluster.leaving_nodes() & node_bit(successor) == 0
+                && cluster.is_metadata_voter(successor)
+        })
+    }
 }
 
 /// `None` when `release` may commit. Every refusal names what is missing.
@@ -411,6 +440,8 @@ mod tests {
             store_checks: BTreeMap::new(),
             waived_nodes: 0,
             abandonment: None,
+            retained_donors: BTreeMap::new(),
+            superseded_by: None,
             created_at_us: 0,
             updated_op: PLACEMENT + 2,
             staged_nodes: 0,

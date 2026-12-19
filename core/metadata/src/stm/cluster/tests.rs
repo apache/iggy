@@ -861,6 +861,8 @@ fn given_a_partition_when_moving_should_record_its_target_and_mark_the_partition
             store_checks: BTreeMap::new(),
             waived_nodes: 0,
             abandonment: None,
+            retained_donors: BTreeMap::new(),
+            superseded_by: None,
             created_at_us: START_US,
             updated_op: 20,
             staged_nodes: 0,
@@ -2227,7 +2229,7 @@ pub fn cancel(
     resolved_request(
         request_id,
         expected_revision,
-        WireClusterAction::CancelAdmission { operation_id },
+        WireClusterAction::CancelOperation { operation_id },
     )
 }
 
@@ -2421,6 +2423,8 @@ pub fn stored_move(
         store_checks: BTreeMap::new(),
         waived_nodes: 0,
         abandonment: None,
+        retained_donors: BTreeMap::new(),
+        superseded_by: None,
         created_at_us: START_US,
         updated_op: operation_id,
         staged_nodes: 0,

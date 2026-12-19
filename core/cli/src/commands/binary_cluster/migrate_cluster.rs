@@ -32,7 +32,7 @@ pub enum ClusterMigrationStep {
     /// Freeze the catalog and start exporting to the target cluster.
     Begin {
         /// Public verification key pinned at capture.
-        verifier: Option<MigrationDigest>,
+        verifier: MigrationDigest,
         /// The destination cluster.
         target_cluster: ClusterUid,
         /// Attempt number, above every finished attempt.
@@ -41,7 +41,12 @@ pub enum ClusterMigrationStep {
         migration_id: Option<MigrationId>,
     },
     /// Seal every partition of an export.
-    Seal(u64),
+    Seal {
+        /// Id of the export operation.
+        operation_id: u64,
+        /// Absolute write-pause deadline in Unix microseconds.
+        deadline_us: Option<u64>,
+    },
     /// Grant or abort an export.
     Decide {
         /// Proof of preparation for this grant.
@@ -94,7 +99,7 @@ impl MigrateClusterCmd {
             } => {
                 client
                     .begin_migration(&BeginMigration {
-                        verifier,
+                        verifier: Some(verifier),
                         request_id,
                         expected_revision,
                         migration_id: migration_id.ok_or(IggyError::InvalidCommand)?,
@@ -103,10 +108,13 @@ impl MigrateClusterCmd {
                     })
                     .await
             }
-            ClusterMigrationStep::Seal(operation_id) => {
+            ClusterMigrationStep::Seal {
+                operation_id,
+                deadline_us,
+            } => {
                 client
                     .seal_migration(&SealMigration {
-                        deadline_us: None,
+                        deadline_us,
                         request_id,
                         expected_revision,
                         operation_id,
@@ -139,7 +147,9 @@ impl CliCommand for MigrateClusterCmd {
             ClusterMigrationStep::Begin { target_cluster, .. } => {
                 format!("begin a migration to cluster {target_cluster}")
             }
-            ClusterMigrationStep::Seal(operation_id) => format!("seal migration {operation_id}"),
+            ClusterMigrationStep::Seal { operation_id, .. } => {
+                format!("seal migration {operation_id}")
+            }
             ClusterMigrationStep::Decide {
                 operation_id,
                 decision: MigrationDecision::Grant { .. },
@@ -177,7 +187,7 @@ impl CliCommand for MigrateClusterCmd {
             ClusterMigrationStep::Begin { migration_id, .. } => {
                 Some(migration_id.map_or_else(MigrationId::generate, Ok)?)
             }
-            ClusterMigrationStep::Seal(_) | ClusterMigrationStep::Decide { .. } => None,
+            ClusterMigrationStep::Seal { .. } | ClusterMigrationStep::Decide { .. } => None,
         };
         match migration_id {
             Some(migration_id) => print_result(

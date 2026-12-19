@@ -1784,6 +1784,13 @@ where
                 *successor,
             );
         }
+        if let ReportClusterTransitionRequest::StoreDuty {
+            node,
+            duty: WireStoreDuty::ReplaceClaimSuccessor,
+        } = report
+        {
+            return self.claim_successor_replacement_ready(*node);
+        }
         let ReportClusterTransitionRequest::StoreDuty {
             node,
             duty: WireStoreDuty::ObjectsSettled { successor },

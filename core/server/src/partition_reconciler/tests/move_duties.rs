@@ -76,6 +76,35 @@ fn given_a_move_before_its_confirmation_or_a_kept_node_when_judging_should_owe_n
 }
 
 #[test]
+fn given_a_replacement_move_with_retained_donors_when_staging_and_confirming_should_hold_until_targets_settle()
+ {
+    let mut staging = moved([0, 1, 3], [0, 1, 4], MovePhase::Staging);
+    staging
+        .retained_donors
+        .insert(SOURCE_ONLY, StorageIncarnation::from(102));
+    assert_eq!(
+        copy_duty(staging.clone(), SOURCE_ONLY),
+        SourceCopyDuty::Hold
+    );
+
+    let mut confirmed_partial = moved([0, 1, 3], [0, 1, 4], confirmed());
+    confirmed_partial
+        .retained_donors
+        .insert(SOURCE_ONLY, StorageIncarnation::from(102));
+    confirmed_partial.acked_nodes = node_mask(&[0, 1]);
+    assert_eq!(
+        copy_duty(confirmed_partial.clone(), SOURCE_ONLY),
+        SourceCopyDuty::Hold
+    );
+
+    confirmed_partial.acked_nodes = node_mask(&[0, 1, 4]);
+    assert_eq!(
+        copy_duty(confirmed_partial.clone(), SOURCE_ONLY),
+        SourceCopyDuty::Release(Box::new(confirmed_partial))
+    );
+}
+
+#[test]
 fn given_a_move_when_choosing_incoming_copies_should_mount_target_nodes_until_confirmation() {
     let staging = moved([0, 1, 2], [0, 1, 3], MovePhase::Staging);
     assert!(incoming_copy(&staging, INCOMING));
@@ -180,6 +209,8 @@ fn moved(source: [u8; 3], target: [u8; 3], phase: MovePhase) -> MoveRecord {
         store_checks: BTreeMap::new(),
         waived_nodes: 0,
         abandonment: None,
+        retained_donors: BTreeMap::new(),
+        superseded_by: None,
         created_at_us: 0,
         updated_op: 0,
         staged_nodes: 0,

@@ -27,7 +27,6 @@ use iggy_common::{
 };
 use lanes::{Lanes, ProvedOutcomes};
 use pending::PendingOperations;
-use producer_ids::ProducerIds;
 use secrecy::{ExposeSecret, SecretString};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -40,13 +39,12 @@ mod producer_ids;
 pub use lanes::{FetchSettlement, LaneKey, LaneTicket, RetainedOperation};
 
 /// The session state that every link of one client shares: the consensus
-/// session, its epoch, the lanes, the metadata watermark, the sign-in and the
-/// producer ids.
+/// session, its epoch, the lanes, the metadata watermark and the sign-in.
 ///
 /// Lock order is session, lanes, then either the proved outcomes or the
-/// pending-operation usage. The sign-in and the producer ids also come after
-/// the session. The epoch is read and written under session or lanes, never
-/// the other way round. No lock is held across an await.
+/// pending-operation usage. The sign-in also comes after the session. The epoch
+/// is read and written under session or lanes, never the other way round. No
+/// lock is held across an await.
 #[derive(Debug)]
 pub struct SessionOwner {
     /// The initial client id identifies this owner even after session replacement.
@@ -67,7 +65,6 @@ pub struct SessionOwner {
     protocol: AtomicU32,
     sign_in: Mutex<SignIn>,
     auto_login: AutoLogin,
-    producer_ids: Mutex<ProducerIds>,
 }
 
 /// The fence of the current session, whether the session is bound, and the
@@ -134,7 +131,6 @@ impl SessionOwner {
             protocol: AtomicU32::new(IGGY_PROTOCOL_VERSION_MIN),
             sign_in: Mutex::default(),
             auto_login,
-            producer_ids: Mutex::default(),
         }
     }
 
@@ -156,16 +152,13 @@ impl SessionOwner {
         Arc::clone(&self.consumer_group_state)
     }
 
-    /// A fresh random producer id for the authenticated client. See [`ProducerIds`].
+    /// A fresh random producer id for the authenticated client.
     pub(crate) fn next_producer_id(&self) -> Result<u64, IggyError> {
         let number = self
             .session()?
             .session()
             .ok_or(IggyError::Unauthenticated)?;
-        self.producer_ids
-            .lock()
-            .map_err(|_| IggyError::InvalidConfiguration)?
-            .next(number)
+        producer_ids::next(number)
     }
 
     /// The caller must not replace the session through the guard, because

@@ -225,6 +225,7 @@ impl ClusterState {
                 participants,
                 seal: None,
                 sealed_slots: 0,
+                unsealed_slots: 0,
                 producer_slots: 0,
                 range_conflict_slots: 0,
                 range_conflicts: BTreeMap::new(),

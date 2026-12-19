@@ -36,16 +36,28 @@ pub enum SourceCopyDuty {
 #[must_use]
 pub fn copy_duty(record: MoveRecord, self_node: u8) -> SourceCopyDuty {
     let node = node_mask(&[self_node]);
-    if !matches!(record.phase, MovePhase::Confirmed { .. })
-        || record.source_only_nodes() & node == 0
-        || record.released_nodes & node != 0
-    {
+    if record.source_only_nodes() & node == 0 || record.released_nodes & node != 0 {
         return SourceCopyDuty::None;
     }
-    if !record.targets_settled() {
-        return SourceCopyDuty::Hold;
+    match record.phase {
+        MovePhase::Confirmed { .. } => {
+            if record.targets_settled() {
+                SourceCopyDuty::Release(Box::new(record))
+            } else {
+                SourceCopyDuty::Hold
+            }
+        }
+        MovePhase::Staging | MovePhase::Cancelling | MovePhase::CutCommitted { .. }
+            if record.retained_donors.contains_key(&self_node) =>
+        {
+            SourceCopyDuty::Hold
+        }
+        MovePhase::Staging
+        | MovePhase::Cancelling
+        | MovePhase::CutCommitted { .. }
+        | MovePhase::Completed
+        | MovePhase::Abandoned => SourceCopyDuty::None,
     }
-    SourceCopyDuty::Release(Box::new(record))
 }
 
 /// Whether `node` holds a copy for `record` before the target configuration

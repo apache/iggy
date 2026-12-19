@@ -1046,7 +1046,9 @@ fn reports_for_itself(report: &ReportClusterTransitionRequest, reporter: u8) -> 
             node == reporter
                 && !matches!(
                     duty,
-                    WireStoreDuty::TransferClaim | WireStoreDuty::FencedOwnerReleased { .. }
+                    WireStoreDuty::TransferClaim
+                        | WireStoreDuty::ReplaceClaimSuccessor
+                        | WireStoreDuty::FencedOwnerReleased { .. }
                 )
         }
         ReportClusterTransitionRequest::MigrationExpired { .. }

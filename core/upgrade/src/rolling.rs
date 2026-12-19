@@ -183,6 +183,31 @@ pub enum RollingError {
     /// A recorded step lacks what its kind needs.
     #[error("the recorded step is incomplete: {0}")]
     IncompleteStep(&'static str),
+    /// Closing an orphan window requires exclusive local supervision.
+    #[error("closing an orphan window requires exclusive local supervision, not {actual}")]
+    SupervisionRequired {
+        /// Supervision mode configured for this controller.
+        actual: Supervision,
+    },
+    /// A rolling plan is already open in the journal.
+    #[error("rolling plan generation {} is already open", .0.0)]
+    PlanOpen(PlanGeneration),
+    /// The observed orphan maintenance window did not match the expected fingerprint.
+    #[error("orphan window fingerprint {actual} does not match expected {expected}")]
+    OrphanFingerprintMismatch {
+        /// Fingerprint supplied by the caller.
+        expected: String,
+        /// Fingerprint currently observed on the cluster.
+        actual: Digest,
+    },
+    /// A metadata voter is not reachable while closing an orphan maintenance window.
+    #[error("metadata voter {slot} is {health}")]
+    VoterUnavailable {
+        /// Slot of the unavailable voter.
+        slot: NodeSlot,
+        /// Observed health of that voter.
+        health: NodeHealth,
+    },
     /// The cluster could not be observed while planning.
     #[error(transparent)]
     Cluster(#[from] ControlError),

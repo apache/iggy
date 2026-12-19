@@ -127,6 +127,9 @@ where
 
     /// Probe the proposed metadata voters with a fresh challenge scoped to this view and membership revision.
     pub async fn probe_metadata_target_voters(&self, target_members: &[u8]) -> u32 {
+        // Run one target probe at a time so an overlapping caller does not
+        // overwrite an in-flight challenge and force the first caller to return 0.
+        let _probe_guard = self.target_probe_lock.lock().await;
         let metadata = self.plane.metadata();
         let Some(consensus) = metadata.consensus.as_ref() else {
             return 0;

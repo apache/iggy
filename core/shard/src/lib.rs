@@ -3089,6 +3089,8 @@ where
     /// Retractions of removed partitions, sent ahead of the queue above.
     partition_retractions: RefCell<VecDeque<PartitionStatusEntry>>,
     primary_rebalance: RefCell<primary_rebalance::PrimaryRebalance>,
+    /// Serializes fresh metadata target probes so overlapping callers never overwrite each other's challenge.
+    target_probe_lock: futures::lock::Mutex<()>,
     /// Shard 0 of the metadata primary: the placement steps it proposed.
     placement_coordinator: RefCell<placement_coordinator::PlacementCoordinator>,
     release_activation: RefCell<release_activation::ReleaseActivationCoordinator>,

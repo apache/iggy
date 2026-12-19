@@ -127,20 +127,35 @@ async fn given_two_clone_sets_when_rehearsing_should_only_preflight_the_source()
     };
     let mut launches = [launch(0, 9), launch(1, 21), launch(2, 4)];
     let budget = Duration::from_secs(5);
+    let planned_copies = BTreeMap::new();
     let expected = digest_file(&launches[0].executable).expect("digest");
-    let metadata = clone_preflight(&launches, LedgerCheck::Stable, budget, expected, None)
-        .await
-        .expect("source preflight");
+    let metadata = clone_preflight(
+        &launches,
+        &planned_copies,
+        LedgerCheck::Stable,
+        budget,
+        expected,
+        None,
+    )
+    .await
+    .expect("source preflight");
     assert_eq!(metadata, MetadataPosition(21));
     launches[0].executable = root.path().join("absent");
     let target = LedgerCheck::Exact(&Ledger::default());
-    let _position = clone_preflight(&launches, target, budget, expected, None)
+    let _position = clone_preflight(&launches, &planned_copies, target, budget, expected, None)
         .await
         .expect("target skips clone preflight");
     assert!(
-        clone_preflight(&launches, LedgerCheck::Stable, budget, expected, None)
-            .await
-            .is_err()
+        clone_preflight(
+            &launches,
+            &planned_copies,
+            LedgerCheck::Stable,
+            budget,
+            expected,
+            None,
+        )
+        .await
+        .is_err()
     );
 }
 
@@ -179,9 +194,11 @@ async fn given_a_historical_source_without_applied_op_when_rehearsing_should_aud
             arguments: Vec::new(),
         })
         .collect();
+    let planned_copies = BTreeMap::new();
     let budget = Duration::from_secs(5);
     let metadata = clone_preflight(
         &launches,
+        &planned_copies,
         LedgerCheck::Stable,
         budget,
         source_digest,

@@ -66,6 +66,9 @@ pub enum Action {
     Resume,
     /// Cancel before the grant intent is durable.
     Abort,
+    /// Discard an undeliverable pending destination revocation after the
+    /// destination was wiped or rebuilt.
+    DiscardRevocation,
     /// Archive the source disks after verification.
     Retire,
 }
@@ -423,6 +426,22 @@ pub fn diagnostic(deployment: &Deployment) -> Result<Option<String>> {
     Ok(Journal::inspect_prefix(&deployment.journal.join(DIRECTORY))?.diagnostic())
 }
 
+/// Return the newest transfer and any damaged-suffix diagnostic from the
+/// verified prefix of the migration journal.
+///
+/// # Errors
+/// Returns the first invalid checkpoint or unreadable file.
+pub fn status_prefix(deployment: &Deployment) -> Result<(Option<impl Serialize>, Option<String>)> {
+    let path = deployment.journal.join(DIRECTORY);
+    if !path.try_exists().map_err(io_at(&path))? {
+        return Ok((None::<Plan>, None));
+    }
+    let inspected = Journal::inspect_prefix(&path)?;
+    let diagnostic = inspected.diagnostic();
+    let latest = inspected.state().latest_plan().cloned();
+    Ok((latest, diagnostic))
+}
+
 /// Return the newest transfer for structured status output.
 ///
 /// # Errors
@@ -444,27 +463,30 @@ pub fn summary(deployment: &Deployment) -> Result<Option<String>> {
     if !path.try_exists().map_err(io_at(&path))? {
         return Ok(None);
     }
-    Ok(Journal::inspect(&path)?.latest_plan().map(|plan| {
-        let step = plan
-            .migration
-            .last()
-            .map_or("accepted", |last| <&'static str>::from(last.intent.effect));
-        let pending = if plan.not_started() && plan.terminal == Some(Terminal::Cancelled) {
-            " Capture did not start. Both reservations are released."
-        } else if plan.outstanding_migration().is_some() && plan.migration_prepared {
-            " Not sent yet. Run resume to continue it."
-        } else if plan.outstanding_migration().is_some() {
-            " Outcome pending. Run resume to reconcile it."
-        } else {
-            ""
-        };
-        format!(
-            "Migration {} generation {} is {}. Latest step {step}.{pending}",
-            plan.plan.id,
-            plan.generation.0,
-            plan.status()
-        )
-    }))
+    let Some(plan) = Journal::inspect(&path)?.latest_plan().cloned() else {
+        return Ok(None);
+    };
+    let step = plan
+        .migration
+        .last()
+        .map_or("accepted", |last| <&'static str>::from(last.intent.effect));
+    let pending = if plan.not_started() && plan.terminal == Some(Terminal::Cancelled) {
+        " Capture did not start. Both reservations are released."
+    } else if revocation_pending(&path, &plan)? {
+        " Destination revocation pending. Run resume to deliver it, or migrate --discard-revocation if the destination was wiped."
+    } else if plan.outstanding_migration().is_some() && plan.migration_prepared {
+        " Not sent yet. Run resume to continue it."
+    } else if plan.outstanding_migration().is_some() {
+        " Outcome pending. Run resume to reconcile it."
+    } else {
+        ""
+    };
+    Ok(Some(format!(
+        "Migration {} generation {} is {}. Latest step {step}.{pending}",
+        plan.plan.id,
+        plan.generation.0,
+        plan.status()
+    )))
 }
 
 /// Find the operation of the last verified destination.
@@ -702,6 +724,35 @@ async fn resume_source(
     journal: &mut Journal,
     world: &mut live::Deployments<'_>,
 ) -> Result<Option<Terminal>> {
+    if matches!(action, Action::DiscardRevocation) {
+        if let Some(open) = journal.state().open_plan() {
+            return Err(MigrationError::PlanOpen {
+                kind: "migration",
+                generation: open.generation,
+            });
+        }
+        let plan = journal
+            .state()
+            .latest_plan()
+            .ok_or(MigrationError::Missing)?;
+        if plan.plan.source_input != source_input {
+            return Err(MigrationError::InputChanged(source_path.to_owned()));
+        }
+        if plan.terminal != Some(Terminal::Cancelled) {
+            return Err(MigrationError::Missing);
+        }
+        let revocation = read_revocation(journal.directory(), plan)?
+            .filter(|record| record.state == RevocationState::Pending)
+            .ok_or(MigrationError::Missing)?;
+        remove_signing_key(journal.directory(), plan.plan.id)?;
+        write_revocation(
+            journal.directory(),
+            plan,
+            RevocationState::Discarded,
+            revocation.signature,
+        )?;
+        return Ok(Some(Terminal::Cancelled));
+    }
     if matches!(action, Action::Abort | Action::Resume) {
         if journal.state().open_plan().is_none() {
             return if matches!(action, Action::Resume) {
@@ -960,6 +1011,8 @@ pub(super) enum RevocationState {
     Pending,
     /// The destination recorded the abort.
     Delivered,
+    /// Discarded by the operator after the destination was wiped or rebuilt.
+    Discarded,
 }
 
 /// The signed abort that refuses an obsolete opening on the destination.

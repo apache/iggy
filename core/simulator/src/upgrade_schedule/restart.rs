@@ -476,6 +476,7 @@ impl RestartExecutor for SimExecutor {
         &mut self,
         slot: NodeSlot,
         _build: &PinnedBuild,
+        _planned_copies: usize,
     ) -> Result<String, ExecutorError> {
         let crash = self.world.enter(format!("preflight {}", slot.0)).await;
         self.world.leave(crash).await;

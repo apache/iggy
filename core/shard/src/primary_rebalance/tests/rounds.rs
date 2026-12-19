@@ -890,6 +890,43 @@ async fn given_a_two_voter_target_when_the_backup_cannot_contact_its_peer_should
 }
 
 #[compio::test]
+async fn given_overlapping_target_probes_when_running_should_serialize_and_preserve_each_challenge()
+{
+    let (shard, _inbox) = owner();
+    let mut first = pin!(shard.probe_metadata_target_voters(&[0, 1, 2]));
+    let mut second = pin!(shard.probe_metadata_target_voters(&[0, 1, 2]));
+    assert_eq!(futures::poll!(&mut first), Poll::Pending);
+    let first_sent = shard.bus.sent.borrow().len();
+    // Polling the second probe while the first is in flight must queue on the
+    // probe lock instead of overwriting the active challenge.
+    assert_eq!(futures::poll!(&mut second), Poll::Pending);
+    assert_eq!(shard.bus.sent.borrow().len(), first_sent);
+
+    let challenge = shard.bus.sent.borrow().last().unwrap().1;
+    for replica in [1, 2] {
+        let mut answer = challenge;
+        answer.replica = replica;
+        answer.kind = PrimaryRebalanceKind::MetadataReply;
+        answer.ready = 1;
+        shard.on_primary_rebalance(answer, Vec::new()).await;
+    }
+    assert_eq!(first.await, 0b111);
+
+    assert_eq!(futures::poll!(&mut second), Poll::Pending);
+    assert!(shard.bus.sent.borrow().len() > first_sent);
+    let second_challenge = shard.bus.sent.borrow().last().unwrap().1;
+    assert_ne!(second_challenge.nonce, challenge.nonce);
+    for replica in [1, 2] {
+        let mut answer = second_challenge;
+        answer.replica = replica;
+        answer.kind = PrimaryRebalanceKind::MetadataReply;
+        answer.ready = 1;
+        shard.on_primary_rebalance(answer, Vec::new()).await;
+    }
+    assert_eq!(second.await, 0b111);
+}
+
+#[compio::test]
 async fn given_a_missed_round_of_an_old_life_when_the_new_life_misses_its_first_probe_should_not_count_a_sustained_loss()
  {
     const OWN_LIFE: u128 = 70;

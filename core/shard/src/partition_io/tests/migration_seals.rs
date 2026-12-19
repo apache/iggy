@@ -221,6 +221,7 @@ fn sealing_export(group: ActivationGroupKey) -> MigrationOperation {
                     range_conflict_slots: 0,
                     range_conflicts: BTreeMap::new(),
                     unsealed_op: None,
+                    unsealed_slots: 0,
                 },
             )]),
             sealed_groups: 0,

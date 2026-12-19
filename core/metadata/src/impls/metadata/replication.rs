@@ -232,6 +232,8 @@ where
         {
             return Err(IggyError::ClusterVoterCertificateUnpinned);
         }
+        let mut request = request;
+        self.upgrade_legacy_manage_action(&mut request);
         let roster = self
             .static_roster
             .get()
@@ -288,6 +290,63 @@ where
             Operation::ManageClusterResolved,
             &body,
         ))
+    }
+
+    /// Rewrites newly admitted legacy `CancelAdmission` and `DecideMigration`
+    /// actions to their revision-20 variants so WAL replay applies the new
+    /// rules deterministically while keeping retries of pre-upgrade requests
+    /// matched against their stored records.
+    fn upgrade_legacy_manage_action(&self, request: &mut ManageClusterRequest) {
+        match &request.action {
+            WireClusterAction::CancelAdmission { operation_id } => {
+                let operation_id = *operation_id;
+                let keep_legacy = self
+                    .mux_stm
+                    .streams()
+                    .read(|inner| inner.cluster.matches_legacy_request(request));
+                if !keep_legacy {
+                    request.action = WireClusterAction::CancelOperation { operation_id };
+                }
+            }
+            WireClusterAction::DecideMigration {
+                proof,
+                operation_id,
+                decision,
+            } => {
+                let (proof, operation_id, decision) = (*proof, *operation_id, *decision);
+                let keep_legacy = self.mux_stm.streams().read(|inner| {
+                    inner
+                        .cluster
+                        .migration
+                        .operation_of_request(request.request_id)
+                        .is_some()
+                });
+                if !keep_legacy {
+                    request.action = WireClusterAction::DecideSignedMigration {
+                        proof,
+                        operation_id,
+                        decision,
+                    };
+                }
+            }
+            WireClusterAction::AdmitNode(_)
+            | WireClusterAction::CancelOperation { .. }
+            | WireClusterAction::MovePartition(_)
+            | WireClusterAction::EvacuateNode { .. }
+            | WireClusterAction::RedistributeNodes { .. }
+            | WireClusterAction::ReplaceNode { .. }
+            | WireClusterAction::MaintainNode { .. }
+            | WireClusterAction::PromoteMetadataVoters(_)
+            | WireClusterAction::RemoveMetadataVoter { .. }
+            | WireClusterAction::ActivateRelease { .. }
+            | WireClusterAction::BeginMigration { .. }
+            | WireClusterAction::SealMigration { .. }
+            | WireClusterAction::DecideSignedMigration { .. }
+            | WireClusterAction::BeginImport { .. }
+            | WireClusterAction::PrepareImport { .. }
+            | WireClusterAction::OpenImport { .. }
+            | WireClusterAction::ImportCatalog(_) => {}
+        }
     }
 
     /// Project a `CreateTopic` request into a `CreateTopicWithAssignments`

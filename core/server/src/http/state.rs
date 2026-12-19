@@ -910,7 +910,7 @@ impl HttpInner {
         } else {
             Vec::new()
         };
-        metadata.mux_stm.streams().read(|streams| {
+        let mut metadata = metadata.mux_stm.streams().read(|streams| {
             self.roster.voter_metadata(
                 &streams.cluster,
                 self.shard.replica_topology().self_replica_id,
@@ -919,7 +919,17 @@ impl HttpInner {
                 &observations,
                 client_ip,
             )
-        })
+        });
+        // HTTP has no protocol version negotiation, so map unprobed peers to
+        // `Healthy` to keep older HTTP clients (such as released Java SDKs)
+        // decoding backup discovery responses; `/cluster/members` still exposes
+        // `reachability: "unknown"`.
+        for node in &mut metadata.nodes {
+            if node.status == iggy_common::ClusterNodeStatus::Unknown {
+                node.status = iggy_common::ClusterNodeStatus::Healthy;
+            }
+        }
+        metadata
     }
 
     /// Build the [`ClusterIdentity`] for `GET /cluster/identity`, the same

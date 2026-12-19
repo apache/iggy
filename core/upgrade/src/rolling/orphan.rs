@@ -98,10 +98,13 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
     /// # Errors
     /// Refuses a running plan, missing authority, changed slot or stale observation.
     pub async fn close_orphan(&mut self, expected: &str) -> Result<OperationId, RollingError> {
-        if self.supervision != Supervision::ExclusiveLocal
-            || self.journal.state().open_plan().is_some()
-        {
-            return Err(ControlError::OperationActive.into());
+        if self.supervision != Supervision::ExclusiveLocal {
+            return Err(RollingError::SupervisionRequired {
+                actual: self.supervision,
+            });
+        }
+        if let Some(plan) = self.journal.state().open_plan() {
+            return Err(RollingError::PlanOpen(plan.generation));
         }
         let members = self.cluster.members().await?;
         let id = members
@@ -118,14 +121,21 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
         let lifetime = self.cluster.lifetime().await?;
         let observed = Maintenance::observe(&members, &view, process.boot, lifetime)
             .ok_or(ControlError::RevisionChanged)?;
-        if observed.fingerprint().to_string() != expected
-            || members.members.iter().any(|entry| {
-                entry.role == MemberRole::Voter
-                    && (entry.health == NodeHealth::Unreachable
-                        || entry.health == NodeHealth::Unknown)
-            })
-        {
-            return Err(ControlError::RevisionChanged.into());
+        let actual = observed.fingerprint();
+        if actual.to_string() != expected {
+            return Err(RollingError::OrphanFingerprintMismatch {
+                expected: expected.to_owned(),
+                actual,
+            });
+        }
+        if let Some(entry) = members.members.iter().find(|entry| {
+            entry.role == MemberRole::Voter
+                && (entry.health == NodeHealth::Unreachable || entry.health == NodeHealth::Unknown)
+        }) {
+            return Err(RollingError::VoterUnavailable {
+                slot: entry.slot,
+                health: entry.health,
+            });
         }
         self.executor.verify_disk(slot, observed.disk).await?;
         self.executor.check_lease(process).await?;

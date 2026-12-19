@@ -166,6 +166,7 @@ impl ClusterState {
             }
             WireClusterAction::AdmitNode(_)
             | WireClusterAction::CancelAdmission { .. }
+            | WireClusterAction::CancelOperation { .. }
             | WireClusterAction::MovePartition(_)
             | WireClusterAction::EvacuateNode { .. }
             | WireClusterAction::RedistributeNodes { .. }
@@ -175,6 +176,7 @@ impl ClusterState {
             | WireClusterAction::BeginMigration { .. }
             | WireClusterAction::SealMigration { .. }
             | WireClusterAction::DecideMigration { .. }
+            | WireClusterAction::DecideSignedMigration { .. }
             | WireClusterAction::BeginImport { .. }
             | WireClusterAction::PrepareImport { .. }
             | WireClusterAction::OpenImport { .. }
@@ -262,6 +264,9 @@ impl ClusterState {
             .ok_or(ManageClusterResult::OperationNotFound)?;
         match record.phase {
             MovePhase::Staging => {
+                if !record.retained_donors.is_empty() {
+                    return Err(ManageClusterResult::OperationActive);
+                }
                 record.phase = MovePhase::Cancelling;
                 record.updated_op = metadata_op;
                 Ok(operation_id)

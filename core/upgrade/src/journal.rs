@@ -961,12 +961,15 @@ impl<P: PlanPayload> ControlJournal<P> {
         let mut next = self.state.clone();
         next.apply(&record)?;
         let payload = serde_json::to_vec(&record)?;
-        let frame =
-            if P::EXTERNAL_PAYLOADS && matches!(record.entry, JournalEntry::PlanAccepted { .. }) {
-                journal_frame(&mut *self.store, &payload)?
-            } else {
-                encode_frame(&payload)?
-            };
+        let frame = if P::EXTERNAL_PAYLOADS
+            && matches!(
+                record.entry,
+                JournalEntry::PlanAccepted { .. } | JournalEntry::StepFinished { .. }
+            ) {
+            journal_frame(&mut *self.store, &payload)?
+        } else {
+            encode_frame(&payload)?
+        };
         self.writable = false;
         self.store
             .append(&records_name(self.records_index), &frame)?;

@@ -682,6 +682,7 @@ pub trait RestartExecutor: Send {
         &mut self,
         slot: NodeSlot,
         build: &PinnedBuild,
+        planned_copies: usize,
     ) -> Result<String, ExecutorError>;
     /// Bring every local selector in line with `selection`.
     async fn reconcile(&mut self, selection: &Selection) -> Result<Reconciliation, SelectionError>;
@@ -1661,7 +1662,11 @@ impl<E: RestartExecutor> CoordinatedRestart<E> {
                         detail: format!("no backup and rehearsal of {slot} bind its preflight"),
                     })?;
                 self.executor
-                    .preflight(slot, &coordinated.target)
+                    .preflight(
+                        slot,
+                        &coordinated.target,
+                        planned_copies_for_slot(coordinated, slot),
+                    )
                     .await
                     .map(|report| CoordinatedOutcome::Preflighted {
                         report,
@@ -2423,6 +2428,21 @@ fn report(
         later_known: later.is_some(),
         sample_failure: progress.sample_failure.map(str::to_owned),
         restored: progress.restored.cloned(),
+    })
+}
+
+/// Number of partition copies planned on `slot` in `plan`.
+pub(crate) fn planned_copies_for_slot(plan: &CoordinatedPlan, slot: NodeSlot) -> usize {
+    plan.assessment.as_ref().map_or(0, |assessment| {
+        assessment
+            .observation
+            .groups
+            .iter()
+            .filter(|group| {
+                group.namespace != crate::rolling::METADATA_NAMESPACE
+                    && group.voters.contains(&slot)
+            })
+            .count()
     })
 }
 

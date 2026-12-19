@@ -469,7 +469,7 @@ fn assert_cluster_shapes() {
 
 fn assert_move_and_transition_shapes() {
     const METADATA_TRANSITION_FIELD_COUNT: u32 = 9;
-    const MOVE_FIELD_COUNT: u32 = 16;
+    const MOVE_FIELD_COUNT: u32 = 18;
     const STORED_CONFIGURATION_FIELD_COUNT: u32 = 3;
 
     let mut moving = movable();
@@ -1386,7 +1386,7 @@ impl<'a> From<&'a MoveRecord> for MoveVersion27<'a> {
 fn given_a_move_written_by_formats_25_26_and_27_when_decoding_should_restore_it_with_the_appended_fields_empty()
  {
     const MOVE_FIELDS_OF_FORMAT_27: u32 = 14;
-    const MOVE_FIELDS_OF_FORMAT_28: u32 = 16;
+    const MOVE_FIELDS_OF_FORMAT_28: u32 = 18;
 
     let mut moving = movable();
     reply_ok(&move_partition(&mut moving, 20, 0, &[0, 1, 3], 3));

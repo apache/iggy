@@ -282,7 +282,8 @@ impl TryFrom<&WireClusterAction> for ExpectedChange {
             WireClusterAction::AdmitNode(admission) => Self::Admission {
                 slot: admission.requested_slot.ok_or(UnmodeledAction)?,
             },
-            WireClusterAction::CancelAdmission { operation_id } => Self::Cancel {
+            WireClusterAction::CancelAdmission { operation_id }
+            | WireClusterAction::CancelOperation { operation_id } => Self::Cancel {
                 operation_id: *operation_id,
             },
             WireClusterAction::MovePartition(movement) => Self::Move {
@@ -319,6 +320,7 @@ impl TryFrom<&WireClusterAction> for ExpectedChange {
             | WireClusterAction::BeginMigration { .. }
             | WireClusterAction::SealMigration { .. }
             | WireClusterAction::DecideMigration { .. }
+            | WireClusterAction::DecideSignedMigration { .. }
             | WireClusterAction::BeginImport { .. }
             | WireClusterAction::PrepareImport { .. }
             | WireClusterAction::OpenImport { .. }
@@ -784,6 +786,8 @@ mod tests {
                 store_checks: BTreeMap::new(),
                 waived_nodes: 0,
                 abandonment: None,
+                retained_donors: BTreeMap::new(),
+                superseded_by: None,
             },
         );
         cluster

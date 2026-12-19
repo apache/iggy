@@ -387,7 +387,12 @@ where
                 .applied_frontier()
                 .store_identity_verified();
             if let Some(action) = handovers.check_move_store(record, partition, verified, now) {
-                partition.end_handover_drain();
+                if partition.handover_drain_deadline().is_some() {
+                    partition.end_handover_drain();
+                    let _: Option<Instant> = handovers
+                        .drain_retry_at
+                        .insert(namespace, now + DRAIN_RETRY_BACKOFF);
+                }
                 return action;
             }
         }
@@ -609,8 +614,13 @@ where
     let (blocker, drained) = retained_cut_readiness(record, partition, membership_blocker, staged);
     if blocker.is_none() {
         let _: bool = handovers.blocked.remove(&record.operation_id);
-    } else {
+    } else if membership_blocker.is_some() && partition.handover_drain_deadline().is_some() {
+        // Structural membership blockers cannot clear by holding writes; reopen
+        // admission with retry backoff while lag blockers keep draining until expiry.
         partition.end_handover_drain();
+        let _: Option<Instant> = handovers
+            .drain_retry_at
+            .insert(namespace, now + DRAIN_RETRY_BACKOFF);
     }
     let deadline = partition.handover_drain_deadline();
     match drain_step(blocker.is_none(), deadline, drained, now) {
@@ -1315,6 +1325,8 @@ mod tests {
             store_checks: BTreeMap::new(),
             waived_nodes: 0,
             abandonment: None,
+            retained_donors: BTreeMap::new(),
+            superseded_by: None,
             created_at_us: 0,
             updated_op: 0,
             staged_nodes: 0,

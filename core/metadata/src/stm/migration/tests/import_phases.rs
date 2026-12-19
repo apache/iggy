@@ -827,7 +827,45 @@ fn given_an_old_unseal_when_its_export_is_evicted_should_keep_the_authority_to_r
         compare_migration_after_snapshot(&mut inner, op);
         assert_eq!(inner.cluster.migration.issued_seal(first, key), sealed);
         assert!(inner.cluster.migration.issued_unseal(first, key));
+
+        // Once every participant unseals the evicted group, its repair entry is removed.
+        for slot in [1_u8, 2] {
+            op += 1;
+            let unseal_report = ReportClusterTransitionRequest::MigrationUnsealed {
+                operation_id: first,
+                namespace: key.namespace,
+                incarnation: key.incarnation,
+                configuration_epoch: key.configuration_epoch,
+                node: slot,
+                unseal_op: 70 + u64::from(slot),
+            };
+            assert_eq!(report(&mut inner, unseal_report, op).code, 0);
+        }
+        assert!(
+            !inner.cluster.migration.issued_unseal(first, key),
+            "evicted aborted group must be removed once every replica unseals it"
+        );
     }
+
+    // Deleting the partition also removes its evicted aborted group entries.
+    let (mut inner, mut op) = activated();
+    let first = begin(&mut inner, 100, 1, op);
+    let key = first_group(&inner, first).0;
+    op = abort_and_unseal(&mut inner, first, 101, op + 1);
+    for generation in 2..=MIGRATION_HISTORY as u64 + 1 {
+        let request_id = u128::from(generation) * 100;
+        let export = begin(&mut inner, request_id, generation, op);
+        op = abort_and_unseal(&mut inner, export, request_id + 1, op + 1);
+    }
+    assert!(inner.cluster.migration.issued_unseal(first, key));
+    inner
+        .cluster
+        .migration
+        .retire_partition(key.namespace, key.incarnation);
+    assert!(
+        !inner.cluster.migration.issued_unseal(first, key),
+        "deleting a partition must prune its evicted aborted repair entries"
+    );
 }
 
 #[test]

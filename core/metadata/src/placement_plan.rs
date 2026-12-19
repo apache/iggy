@@ -213,7 +213,22 @@ pub fn plan_slice(
             .find(|movement| movement.waits_for(node))
             .map(|movement| movement.operation_id)
     {
-        return PlacementPlan::Step(WirePlacementStep::WaiveLeavingNode { move_id, node });
+        return PlacementPlan::Step(WirePlacementStep::WaiveMoveWait { move_id, node });
+    }
+    if record.phase == PlacementPhase::Moving
+        && let Some(from) = record.kind.leaving_node()
+        && let Some(movement) = inner
+            .cluster
+            .moves
+            .values()
+            .find(|movement| movement.waived_target(from))
+    {
+        if record.inflight.len() >= MAX_PLACEMENT_MOVES_IN_FLIGHT
+            && !record.inflight.contains(&movement.operation_id)
+        {
+            return PlacementPlan::Blocked(blocked(WireClusterBlocker::AwaitingMoves, None, None));
+        }
+        return plan_waived_target_replacement(inner, record, movement, from, context);
     }
     match record.phase {
         PlacementPhase::AwaitingMetadataMembership { include, exclude } => {
@@ -889,6 +904,79 @@ pub fn metadata_transition_status(
         confirm_op,
         required_voters: 0,
         missing_voters: 0,
+    }
+}
+
+fn plan_waived_target_replacement(
+    inner: &StreamsInner,
+    record: &PlacementRecord,
+    movement: &MoveRecord,
+    from: u8,
+    context: &PlacementContext,
+) -> PlacementPlan {
+    if inner.cluster.moves.len() >= MAX_CLUSTER_OPERATIONS
+        && inner.cluster.oldest_prunable_move().is_none()
+    {
+        return PlacementPlan::Blocked(blocked(WireClusterBlocker::HistoryFull, None, None));
+    }
+    let namespace = IggyNamespace::from_raw(movement.namespace);
+    let Some(group) = inner
+        .placement_group(namespace, record.static_roster)
+        .filter(|group| {
+            group.partition_incarnation == movement.partition_incarnation
+                && group.transition == Some(movement.operation_id)
+        })
+    else {
+        return PlacementPlan::Blocked(blocked(
+            WireClusterBlocker::GroupBusy,
+            Some(movement.namespace),
+            None,
+        ));
+    };
+    let copies = inner.copies_per_node(record.static_roster);
+    let reserved = reserved_copies(inner);
+    let excluded = inner.cluster.draining_nodes() | inner.cluster.retired_static_slots();
+    let eligible = inner.cluster.storage_nodes(record.static_roster) & !excluded;
+    let racks = RackLayout::new(&context.racks);
+    let load = |node: u8| {
+        let index = usize::from(node);
+        copies.get(index).copied().unwrap_or_default()
+            + reserved.get(index).copied().unwrap_or_default()
+    };
+    let share = inner.fair_share(record.static_roster, 0);
+    let Some((_, mut candidates)) = move_candidates(&record.kind, &group, eligible, share, &load)
+    else {
+        return PlacementPlan::Blocked(blocked(
+            WireClusterBlocker::NoEligibleDestination,
+            Some(movement.namespace),
+            Some(from),
+        ));
+    };
+    let source = racks.spread(node_mask(&group.members));
+    candidates.retain(|&to| {
+        eligible & node_mask(&[to]) != 0 && racks.after_move(source, from, to).is_some()
+    });
+    let mut cleared = group;
+    cleared.transition = None;
+    match group_step(
+        &cleared,
+        source.members,
+        from,
+        candidates,
+        excluded,
+        context,
+        &load,
+    ) {
+        Ok(WirePlacementStep::Move { to, primary, .. }) => {
+            PlacementPlan::Step(WirePlacementStep::ReplaceWaivedTarget {
+                move_id: movement.operation_id,
+                from,
+                to,
+                primary,
+            })
+        }
+        Ok(step) => PlacementPlan::Step(step),
+        Err(blocker) => PlacementPlan::Blocked(blocker),
     }
 }
 

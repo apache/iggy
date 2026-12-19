@@ -1519,3 +1519,60 @@ fn given_a_sealed_export_when_granting_without_the_bound_proof_should_keep_the_s
     committed(&apply_at(&mut inner, &valid, checksummed(next + 1)));
     assert_eq!(phase(&inner, export), ExportPhase::Granted);
 }
+
+#[test]
+fn given_a_legacy_unsigned_decide_migration_when_replaying_without_verifier_should_grant_while_signed_kind_refuses()
+ {
+    let (mut inner, op) = activated();
+    let begin_unsigned = resolved_request(
+        30,
+        inner.cluster.revision,
+        WireClusterAction::BeginMigration {
+            verifier: None,
+            migration_id: MIGRATION_ID,
+            generation: 1,
+            target_cluster: TARGET_CLUSTER,
+        },
+    );
+    let export = op;
+    committed(&apply_at(&mut inner, &begin_unsigned, client(export)));
+    seal(&mut inner, 31, export, export + 1);
+    let next = seal_every_group(&mut inner, export, export + 1) + 1;
+    let manifest = final_manifest(&inner, export);
+    let decision = WireMigrationDecision::Grant {
+        evidence: [1; 32],
+        final_manifest: manifest,
+        target_root: [3; 32],
+    };
+
+    let signed_without_proof = resolved_request(
+        32,
+        inner.cluster.revision,
+        WireClusterAction::DecideSignedMigration {
+            proof: None,
+            operation_id: export,
+            decision,
+        },
+    );
+    assert_refused(
+        &apply_at(&mut inner, &signed_without_proof, checksummed(next)),
+        ManageClusterResult::ImportSignatureInvalid,
+    );
+    assert_eq!(phase(&inner, export), ExportPhase::Sealed);
+
+    let legacy_unsigned = resolved_request(
+        33,
+        inner.cluster.revision,
+        WireClusterAction::DecideMigration {
+            proof: None,
+            operation_id: export,
+            decision,
+        },
+    );
+    committed(&apply_at(
+        &mut inner,
+        &legacy_unsigned,
+        checksummed(next + 1),
+    ));
+    assert_eq!(phase(&inner, export), ExportPhase::Granted);
+}

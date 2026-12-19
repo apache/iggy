@@ -68,7 +68,7 @@ Storage marker `IGGY-REVISION-CHECKSUMS-1` replaces `IGGY-TIERED-SEGMENT-CHAIN-2
 
 A later build of server 0.10.1-edge.3 uses revision 10. Its metadata checkpoint writes only the changed streams to segment files, and its metadata snapshot, format 23, lists those files. Its storage marker `IGGY-METADATA-SEGMENTS-1` replaces `IGGY-REVISION-CHECKSUMS-1` and `IGGY-TIERED-SEGMENT-CHAIN-2` in the same way: stop every node, keep its data directory and restart the cluster on the new build. Take the same copies first to be able to roll back.
 
-Server 0.10.1-edge.4 builds use revisions 12 through 17. Servers 0.10.1-edge.9 and 0.10.1-edge.10 use revision 17. Server 0.10.1-edge.11 and 0.10.1-edge.12 use revision 18. Server 0.10.1-edge.13 uses revision 20. Check the build identity if you used an earlier development build of this version.
+Server 0.10.1-edge.4 builds use revisions 12 through 17. Servers 0.10.1-edge.9 and 0.10.1-edge.10 use revision 17. Server 0.10.1-edge.11 and 0.10.1-edge.12 use revision 18. Server 0.10.1-edge.13 uses revision 19. Server 0.10.1-edge.14 uses revision 20. Check the build identity if you used an earlier development build of this version.
 
 No build uses revision 11. Revision 12 binds replica frames to a configuration epoch, and its metadata snapshot, format 24, records disk bindings, group membership, partition epochs and moves. It still reads formats 21, 22 and 23 and keeps the storage marker `IGGY-METADATA-SEGMENTS-1`. To move from revision 4 through 10, stop every node, keep its data directory and restart the cluster on the new build.
 
@@ -89,7 +89,7 @@ With the link on, the server uses `/tmp/iceoryx2` and `/dev/shm` at boot. If its
 Run `iggy-server --build-identity` on each binary that supports it. The command prints one JSON record without opening a data directory. Compare the server version, replica wire revision, client protocol range, storage marker, metadata snapshots, partition checkpoints and compatible releases. The highest activation level that a binary supports can differ from the level the cluster completed. Check the published level and any pending activation in committed metadata before planning a restart.
 
 ```json
-{"format":2,"server":"0.10.1-edge.13","replica_wire_revision":20,"protocol_minimum":12291,"protocol_maximum":12295,"storage_marker":"IGGY-METADATA-SEGMENTS-1","snapshot_min_readable":21,"snapshot_written":25,"snapshot_activated":29,"snapshot_migration":30,"checkpoint_min_readable":8,"checkpoint_written":9,"checkpoint_activated":12,"compatible_releases":[],"activation_level":2,"client_table_magic":"ICT6","state_manifest_magic":"ISM1","exporter":true,"importer":true}
+{"format":2,"server":"0.10.1-edge.14","replica_wire_revision":20,"protocol_minimum":12291,"protocol_maximum":12295,"storage_marker":"IGGY-METADATA-SEGMENTS-1","snapshot_min_readable":21,"snapshot_written":25,"snapshot_activated":29,"snapshot_migration":30,"checkpoint_min_readable":8,"checkpoint_written":9,"checkpoint_activated":12,"compatible_releases":[],"activation_level":2,"client_table_magic":"ICT6","state_manifest_magic":"ISM1","exporter":true,"importer":true}
 ```
 
 The handshake log calls `server` and `storage_marker` by the names `release` and `storage_format`. Each client protocol number packs the major, minor and patch components into ten bits each, with the patch in the lowest bits. The maximum here, `12295`, is `client_protocol=0.12.7` in the log.
@@ -254,7 +254,7 @@ Revision 19 adds the replicated records that move a cluster's data to an indepen
 
 Revision 20 separates a request to cancel a partition move from the decision that the partition commits. It adds a deadline for supervised transfers. The server accepts client protocols 0.12.3 through 0.12.7. Use 0.12.7 for the new transfer operations.
 
-At activation level 1, the `iggy-upgrade` catalog lists direct coordinated restart paths to 0.10.1-edge.13 on revision 20 from these builds.
+At activation level 1, the `iggy-upgrade` catalog lists direct coordinated restart paths to 0.10.1-edge.14 on revision 20 from these builds.
 
 | Source version | Replica wire revision | Maximum client protocol |
 | --- | --- | --- |
@@ -263,6 +263,7 @@ At activation level 1, the `iggy-upgrade` catalog lists direct coordinated resta
 | 0.10.1-edge.10 | 17 | 0.12.5 |
 | 0.10.1-edge.11 | 18 | 0.12.5 |
 | 0.10.1-edge.12 | 18 | 0.12.6 |
+| 0.10.1-edge.13 | 19 | 0.12.6 |
 
 The direct restart from 0.10.1-edge.11 does not require the intermediate revision 18 build of 0.10.1-edge.12. Complete the restart before activating level 2 for migration.
 
@@ -274,7 +275,7 @@ Revision 20 refuses replica links from revisions 17, 18 and 19. Finish membershi
 
 Run `iggy-server --storage-preflight` from the revision 20 build on each stopped replica and resolve every refusal. Restart all replicas with the same revision 20 build and verify reads and writes before resuming traffic.
 
-`iggy-upgrade restart` runs these steps for a deployment it supervises. See [Plan and run upgrades with iggy-upgrade](#plan-and-run-upgrades-with-iggy-upgrade). For Kubernetes, follow the [Helm restart procedure](/docs/server/helm#upgrade-a-cluster-to-replica-wire-revision-19).
+`iggy-upgrade restart` runs these steps for a deployment it supervises. See [Plan and run upgrades with iggy-upgrade](#plan-and-run-upgrades-with-iggy-upgrade). For Kubernetes, follow the [Helm restart procedure](/docs/server/helm#upgrade-a-cluster-to-replica-wire-revision-20).
 
 To roll back, stop all replicas and restore those copies together before you start the original build. You lose writes after the backup.
 
@@ -396,12 +397,12 @@ A successful command exits with 0. A command failure returns 1, argument errors 
 | `stage --source <dir> --into <dir>` | Copies a stopped tree byte for byte into a new generation directory with a manifest. |
 | `select` | Reconciles every slot's selector with the journal. With `--check --slot N --executable <path>` it only answers whether a service manager may start that executable now. |
 | `restore --backup <dir> --generation <N>` | Stops every slot, returns all of them to one coordinated backup and starts the build that wrote it. It reports the restored cutoff for each selected canary and a lower bound on observed losses. Unobserved writes can also be lost. |
-| `migrate --config <path>`, `migrate --abort` | Start a transfer to an independent destination or request an abort while the source decision is pending. Run both commands against the source deployment. |
+| `migrate --config <path>`, `migrate --abort`, `migrate --discard-revocation` | Start a transfer to an independent destination, request an abort while the source decision is pending, or discard a pending destination revocation after the destination was wiped or rebuilt. Run these commands against the source deployment. |
 | `retire` | Verify the destination after the recovery window, stop the source voters and archive their disks. |
-| `status [--json [--json-version 2]]` | Show the open or latest plans. Plain `--json` includes `rolling` and `coordinated`. Add `--json-version 2` to include `migration`. A missing plan has a `null` value. |
+| `status [--json [--json-version 2]]` | Show the open or latest plans. Plain `--json` includes `rolling` and `coordinated`. Add `--json-version 2` to include `migration`. A missing plan has a `null` value. When any journal has a damaged suffix, JSON output keeps those fields from the verified prefix, adds `journal_damage`, and exits with code 4. |
 | `resume`, `cancel` | Continue an unfinished plan or cancel a rolling or coordinated plan where that is still legal. Use `migrate --abort` for transfers. |
 
-Pass `--json` to `assess` or `status` for machine-readable output. The status object always contains `rolling` and `coordinated`. Each field is the open or latest plan for that journal, or `null` when it has no plans. By default a roll restarts followers in slot order and the metadata primary last. To choose another order, list every voter and learner exactly once, for example `--order 2,1,0`.
+Pass `--json` to `assess` or `status` for machine-readable output. The status object always contains `rolling` and `coordinated`. Each field is the open or latest plan for that journal, or `null` when it has no plans. When a journal suffix is damaged, `journal_damage` lists the diagnostics beside those fields. By default a roll restarts followers in slot order and the metadata primary last. To choose another order, list every voter and learner exactly once, for example `--order 2,1,0`.
 
 After a roll, update the deployment file and service units to use the selected executable and configuration. The service manager does not adopt processes that the supervisor started. To return control, follow the normal maintenance procedure one replica at a time. Wait for a safe stop, stop the supervised process, start its service and verify that it has rejoined before moving on. Enable automatic restarts only after the handoff.
 
@@ -558,7 +559,7 @@ Use the source deployment and its journal for recovery. Keep the destination iso
 | Grant committed | Use `resume` to finish opening the destination. The source stays sealed even if the destination is unavailable. |
 | Destination opened | Run `resume` to verify the destination before directing clients there. Never return writes to the source. |
 
-The supervisor releases both reservations after it proves that capture never started or verifies the abort. After a certified abort the supervisor signs a revocation for the closed destination and records it as pending in a checksummed file next to the journal. If the destination is offline, keep it isolated and run `resume` when it returns. The record turns to delivered once the destination confirms the abort. A damaged record stops the supervisor instead of skipping the revocation. The revocation prevents a saved key from opening that generation. The supervisor removes the private key after source selection or destination verification.
+The supervisor releases both reservations after it proves that capture never started or verifies the abort. After a certified abort the supervisor signs a revocation for the closed destination and records it as pending in a checksummed file next to the journal. If the destination is offline, keep it isolated and run `resume` when it returns. The record turns to delivered once the destination confirms the abort. If the destination was wiped or rebuilt and can never accept the revocation, run `migrate --discard-revocation` against the source deployment to mark the record discarded and release the reservation. A damaged record stops the supervisor instead of skipping the revocation. The revocation prevents a saved key from opening that generation. The supervisor removes the private key after source selection or destination verification.
 
 A restore is refused on both sides while the reservation is unresolved. Use `migrate --abort` for a migration and `cancel` for a rolling upgrade. While a transfer is open, `select --check` can admit a voter on its original disk for recovery. The selector checks still apply.
 

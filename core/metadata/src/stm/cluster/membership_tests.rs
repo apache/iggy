@@ -420,3 +420,31 @@ fn given_a_removed_disk_when_promoting_again_should_refuse_until_a_fresh_admissi
     );
     assert_eq!(report(&mut inner, staged(38, 3, 0x23), 39).code, 0);
 }
+
+#[test]
+fn given_a_legacy_cancel_admission_when_targeting_a_move_or_metadata_transition_should_preserve_old_replay_rule()
+ {
+    let mut inner = learner_fixture();
+    let _promotion = reply(&promote(&mut inner, 20, &[3], 0));
+    let before = inner.cluster.clone();
+    let legacy = resolved_request(
+        21,
+        20,
+        WireClusterAction::CancelAdmission { operation_id: 20 },
+    );
+    assert_refused(
+        &apply_at(&mut inner, &legacy, client(21)),
+        ManageClusterResult::OperationNotFound,
+    );
+    assert_eq!(
+        inner.cluster, before,
+        "legacy CancelAdmission must not mutate a metadata transition on replay"
+    );
+
+    let cancel_op = cancel(22, 20, 20);
+    let _cancelled = reply(&apply_at(&mut inner, &cancel_op, client(22)));
+    assert_eq!(
+        inner.cluster.metadata_transitions[&20].phase,
+        BootstrapPhase::Cancelled
+    );
+}

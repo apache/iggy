@@ -595,16 +595,17 @@ placement (104 bytes):
   [moves_abandoned:8][last_progress_op:8][has_blocked_group:1][blocked_group:8]
   [blocked_node:1][choices:1][cancellable:1][stop_kind:1][stop_node:1]
   [safe:1][incarnation:16][primaries:4][decided_op:8]
-metadata (38 bytes):
+metadata (38 bytes on 0.12.4 through 0.12.6, 43 bytes on 0.12.7):
   [phase:1][target_epoch:8][source_voters:4][target_voters:4][primary_node:1]
   [staged_nodes:4][cut_op:8][confirm_op:8]
+  [required_voters:1][missing_voters:4]  # protocol 0.12.7 only
 movement (61 bytes):
   [phase:1][operation_id:8][target_epoch:8][target_nodes:4][primary_node:1]
   [cut_op:8][confirm_op:8][witnesses_needed:1][witnesses_present:4]
   [missing_nodes:4][released_nodes:4][store_blocker_node:1][store_blocker_kind:1][start_offset:8]
 ```
 
-Node masks use bit N for node N. An optional node uses 255 for absence. A store blocker kind of 0 means none, 1 means unverified root and 2 means unreadable segment at the given offset. Choice bits are 1 for cancel, 2 for wait, 4 for add node and 8 for restore node.
+Node masks use bit N for node N. An optional node uses 255 for absence. On protocol 0.12.7, `required_voters` is the minimum live target voter count and `missing_voters` is a 4-byte node bitmask naming the target voters without a fresh probe; both are 0 when the quorum is ready or when a backup answers. A store blocker kind of 0 means none, 1 means unverified root and 2 means unreadable segment at the given offset. Choice bits are 1 for cancel, 2 for wait, 4 for add node and 8 for restore node.
 
 Protocol 0.12.5 inserts the activation block immediately before the group page, after the placement and metadata blocks. Operation kind 18 always includes it. Every other kind omits it. The kind determines presence, so there is no activation presence byte.
 

@@ -1640,69 +1640,78 @@ where
         // One read of the partition decides that for every poll. Each probe
         // still validates before its read and commit, and maintenance and the
         // deadline still probe the polls that stay parked.
-        let ids: Vec<_> = state
-            .partitions
-            .get(&namespace)
-            .into_iter()
-            .flat_map(|ids| ids.iter().copied())
-            .collect();
-        let incarnation = self.shards_table.epoch_for(namespace);
-        let current = self
-            .plane
-            .partitions()
-            .with_partition(&namespace, |partition| {
-                let (history, visibility) = partition.poll_visibility();
-                let consensus = partition.consensus();
-                let status = PartitionStatus::of(partition, incarnation);
-                let serving: HashSet<u64> = ids
-                    .iter()
-                    .copied()
-                    .filter(|id| {
-                        state.waiters.get(id).is_some_and(|waiter| {
-                            matches!(
-                                status.check(
-                                    namespace,
-                                    waiter.request.context.primary,
-                                    &waiter.request.metadata,
-                                    waiter.request.consumer,
-                                    |group| partition.consumer_group_owner(group),
-                                ),
-                                Ok(true)
-                            )
-                        })
-                    })
-                    .collect();
-                (
-                    history,
-                    visibility,
-                    consensus.configuration_epoch(),
-                    consensus.view(),
-                    serving,
-                )
-            });
-        let max_read_bytes = self.deferred_polls.config.borrow().max_read_bytes;
-        for id in ids {
-            if !changed
-                && let Some((history, visibility, epoch, view, serving)) = &current
-                && serving.contains(&id)
-                && let Some(waiter) = state.waiters.get_mut(&id)
-                && waiter.history == *history
-                && waiter.epoch == *epoch
-                && waiter.view == *view
-                && waiter.parks_at(*visibility, max_read_bytes)
-            {
-                continue;
-            }
-            if let Some(waiter) = state.readiness.get_mut(&id)
+        let State {
+            waiters,
+            readiness,
+            partitions,
+            ready,
+            queued,
+            watches,
+            pushes,
+            ..
+        } = state;
+        let mark_and_enqueue = |id: u64,
+                                waiter_map: &BTreeMap<u64, Waiter>,
+                                readiness_map: &mut BTreeMap<u64, ReadinessWaiter>,
+                                queued_ids: &mut BTreeSet<u64>,
+                                ready_ids: &mut VecDeque<u64>| {
+            if let Some(waiter) = readiness_map.get_mut(&id)
                 && !waiter.dirty.contains(&namespace)
             {
                 waiter.dirty.push(namespace);
             }
-            state.enqueue(id);
+            if (waiter_map.contains_key(&id) || readiness_map.contains_key(&id))
+                && queued_ids.insert(id)
+            {
+                ready_ids.push_back(id);
+            }
+        };
+        if let Some(ids) = partitions.get(&namespace) {
+            let max_read_bytes = self.deferred_polls.config.borrow().max_read_bytes;
+            let incarnation = self.shards_table.epoch_for(namespace);
+            let evaluated = if changed {
+                None
+            } else {
+                self.plane
+                    .partitions()
+                    .with_partition(&namespace, |partition| {
+                        let (history, visibility) = partition.poll_visibility();
+                        let consensus = partition.consensus();
+                        let epoch = consensus.configuration_epoch();
+                        let view = consensus.view();
+                        let status = PartitionStatus::of(partition, incarnation);
+                        for &id in ids {
+                            if let Some(waiter) = waiters.get_mut(&id)
+                                && waiter.history == history
+                                && waiter.epoch == epoch
+                                && waiter.view == view
+                                && matches!(
+                                    status.check(
+                                        namespace,
+                                        waiter.request.context.primary,
+                                        &waiter.request.metadata,
+                                        waiter.request.consumer,
+                                        |group| partition.consumer_group_owner(group),
+                                    ),
+                                    Ok(true)
+                                )
+                                && waiter.parks_at(visibility, max_read_bytes)
+                            {
+                                continue;
+                            }
+                            mark_and_enqueue(id, waiters, readiness, queued, ready);
+                        }
+                    })
+            };
+            if evaluated.is_none() {
+                for &id in ids {
+                    mark_and_enqueue(id, waiters, readiness, queued, ready);
+                }
+            }
         }
-        if let Some(watch) = state.watches.get(&namespace) {
+        if let Some(watch) = watches.get(&namespace) {
             for shard in &watch.parked {
-                let _: bool = state.pushes.entry(*shard).or_default().insert(namespace);
+                let _: bool = pushes.entry(*shard).or_default().insert(namespace);
             }
         }
     }

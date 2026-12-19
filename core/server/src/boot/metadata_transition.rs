@@ -211,9 +211,7 @@ impl MetadataTransitionDriver {
         let now = consensus.message_bus().monotonic_now();
         let transition = metadata.mux_stm.streams().read(|state| {
             let cluster = &state.cluster;
-            let record = cluster
-                .removed_metadata_voter(self.node)
-                .or_else(|| cluster.metadata_transitions.values().next_back())?;
+            let record = self.select_transition(cluster, consensus.configuration_epoch())?;
             let local = LocalGroup {
                 primary: consensus.is_primary(),
                 storage_verified: metadata.applied_frontier().storage_verified(),
@@ -616,6 +614,25 @@ impl MetadataTransitionDriver {
                 configuration.epoch()
             ),
         }
+    }
+
+    fn select_transition<'a>(
+        &self,
+        cluster: &'a ClusterState,
+        local_epoch: u64,
+    ) -> Option<&'a MetadataTransitionRecord> {
+        cluster
+            .removed_metadata_voter(self.node)
+            .or_else(|| {
+                cluster.metadata_transitions.values().rev().find(|record| {
+                    matches!(
+                        record.phase,
+                        BootstrapPhase::Cut { .. } | BootstrapPhase::Confirmed { .. }
+                    ) && record.target.epoch > local_epoch
+                        && record.target.members.contains(&self.node)
+                })
+            })
+            .or_else(|| cluster.metadata_transitions.values().next_back())
     }
 
     fn next_step(
@@ -1385,5 +1402,88 @@ mod tests {
         SocketAddr::from(([10, 0, 0, node], 8090))
             .try_into()
             .unwrap()
+    }
+
+    #[test]
+    fn given_a_missed_confirmed_transition_followed_by_a_cancelled_transition_when_selecting_should_enter_confirmed_first()
+     {
+        let incarnations = |nodes: &[u8]| {
+            nodes
+                .iter()
+                .map(|node| StorageIncarnation::from(0x10 + u128::from(*node)))
+                .collect()
+        };
+        let confirmed = MetadataTransitionRecord {
+            operation_id: 20,
+            request_id: 1,
+            source: StoredConfiguration {
+                epoch: 0,
+                members: vec![0, 1, 2],
+                incarnations: incarnations(&[0, 1, 2]),
+            },
+            target: StoredConfiguration {
+                epoch: 1,
+                members: vec![0, 1, 2, 3],
+                incarnations: incarnations(&[0, 1, 2, 3]),
+            },
+            primary_node: 0,
+            staged_nodes: 1 << 3,
+            phase: BootstrapPhase::Confirmed {
+                cut_op: 10,
+                target_view: 1,
+                confirm_op: 11,
+            },
+            created_at_us: 0,
+            updated_op: 21,
+        };
+        let cancelled = MetadataTransitionRecord {
+            operation_id: 30,
+            request_id: 2,
+            source: confirmed.target.clone(),
+            target: StoredConfiguration {
+                epoch: 2,
+                members: vec![0, 1, 2, 3, 4],
+                incarnations: incarnations(&[0, 1, 2, 3, 4]),
+            },
+            primary_node: 0,
+            staged_nodes: 0,
+            phase: BootstrapPhase::Cancelled,
+            created_at_us: 0,
+            updated_op: 31,
+        };
+        let cluster = ClusterState {
+            metadata_transitions: BTreeMap::from([(20, confirmed), (30, cancelled)]),
+            ..ClusterState::default()
+        };
+        let driver = MetadataTransitionDriver::new(
+            PathBuf::new(),
+            1,
+            2,
+            StorageIncarnation::from(0x12),
+            Vec::new(),
+            None,
+            PathBuf::new(),
+        );
+        let selected = driver
+            .select_transition(&cluster, 0)
+            .expect("selected transition");
+        assert_eq!(
+            selected.operation_id, 20,
+            "voter behind epoch 1 must select the missed confirmed transition before a later cancelled one"
+        );
+        // A new learner (node 4) at epoch 0 that was not in transition 20 still falls back to 30.
+        let learner = MetadataTransitionDriver::new(
+            PathBuf::new(),
+            1,
+            4,
+            StorageIncarnation::from(0x14),
+            Vec::new(),
+            None,
+            PathBuf::new(),
+        );
+        let learner_selected = learner
+            .select_transition(&cluster, 0)
+            .expect("learner selected transition");
+        assert_eq!(learner_selected.operation_id, 30);
     }
 }

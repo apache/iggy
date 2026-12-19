@@ -206,7 +206,8 @@ impl ClusterState {
             || self.moves.values().any(|record| {
                 record.is_active()
                     && (record.source.members.contains(&owner)
-                        || record.target.members.contains(&owner))
+                        || record.target.members.contains(&owner)
+                        || record.retained_donors.contains_key(&owner))
             });
         if stores_copies {
             return Err(FencedOwnerRefusal::OwnerHoldsCopies);
@@ -304,6 +305,13 @@ impl ClusterState {
             return None;
         }
         let fenced_leaving = self.leaving_nodes() & sustained_unreachable & !node_mask(&[reporter]);
+        if let Some(claim) = self.store.claim
+            && fenced_leaving & node_mask(&[claim.node]) != 0
+            && claim.successor.is_some_and(|next| next != reporter)
+            && self.is_metadata_voter(reporter)
+        {
+            return Some((reporter, WireStoreDuty::ReplaceClaimSuccessor));
+        }
         for node in 0..iggy_binary_protocol::primitives::cluster::CLUSTER_NODE_SLOTS {
             if fenced_leaving & node_mask(&[node]) == 0 {
                 continue;
@@ -439,6 +447,19 @@ impl StreamsInner {
                     ..claim
                 });
             }
+            (WireStoreDuty::ReplaceClaimSuccessor, Some(claim))
+                if claim.node != node
+                    && claim.successor.is_some()
+                    && self.cluster.leaving_nodes() & node_mask(&[claim.node]) != 0
+                    && self.cluster.leaving_nodes() & node_mask(&[node]) == 0
+                    && self.cluster.is_metadata_voter(node) =>
+            {
+                self.cluster.store.claim = Some(StoreClaim {
+                    successor: Some(node),
+                    revision: metadata_op,
+                    ..claim
+                });
+            }
             (WireStoreDuty::ClaimReleased, Some(claim)) if claim.node == node => {
                 let successor = claim
                     .successor
@@ -488,7 +509,12 @@ impl StreamsInner {
                     metadata_op,
                 )?;
             }
-            (WireStoreDuty::TransferClaim | WireStoreDuty::ClaimReleased, None) => {
+            (
+                WireStoreDuty::TransferClaim
+                | WireStoreDuty::ReplaceClaimSuccessor
+                | WireStoreDuty::ClaimReleased,
+                None,
+            ) => {
                 return Err(ReportClusterTransitionResult::TransitionOutOfOrder);
             }
             _ => return Err(ReportClusterTransitionResult::TransitionMismatch),
@@ -1137,5 +1163,96 @@ mod tests {
             BTreeMap::from([(2, release(0x12, None)), (3, release(0x13, None))])
         );
         assert_eq!(inner.cluster.swept_replicas(1, MOVABLE_ROSTER), [1]);
+    }
+
+    #[test]
+    fn given_a_primary_change_while_leaving_claim_owner_is_unreachable_should_replace_successor_and_release_claim()
+     {
+        let mut inner = StreamsInner {
+            cluster: movable().cluster,
+            ..StreamsInner::default()
+        };
+        // Node 2 claims the store root and is being evacuated; primary 0 named itself successor.
+        inner.cluster.store.claim = Some(StoreClaim {
+            node: 2,
+            incarnation: StorageIncarnation::from(0x12),
+            successor: Some(0),
+            revision: 10,
+        });
+        inner.cluster.placements.insert(
+            20,
+            PlacementRecord {
+                operation_id: 20,
+                request_id: 20,
+                kind: PlacementKind::Evacuate {
+                    node: 2,
+                    incarnation: StorageIncarnation::from(0x12),
+                },
+                static_roster: MOVABLE_ROSTER,
+                phase: PlacementPhase::AwaitingMetadataMembership {
+                    include: 0,
+                    exclude: node_mask(&[2]),
+                },
+                revision: 20,
+                created_at_us: 0,
+                inflight: BTreeSet::new(),
+                moves_started: 0,
+                moves_completed: 0,
+                moves_abandoned: 0,
+            },
+        );
+
+        // Primary moves to node 1 while node 2 is sustained unreachable.
+        let unreachable = node_mask(&[2]);
+        assert_eq!(
+            inner
+                .cluster
+                .fenced_store_owner_report(1, &inner, true, true, unreachable),
+            Some((1, WireStoreDuty::ReplaceClaimSuccessor)),
+            "new primary must replace the old successor before releasing the fenced owner"
+        );
+        assert_eq!(
+            report(
+                &mut inner,
+                ReportClusterTransitionRequest::StoreDuty {
+                    node: 1,
+                    duty: WireStoreDuty::ReplaceClaimSuccessor,
+                },
+                21,
+            )
+            .code,
+            0
+        );
+        assert_eq!(inner.cluster.store.claim.expect("claim").successor, Some(1));
+        assert_eq!(
+            inner
+                .cluster
+                .fenced_store_owner_report(1, &inner, true, true, unreachable),
+            Some((
+                2,
+                WireStoreDuty::FencedOwnerReleased {
+                    successor: Some(1),
+                    incarnation: 0x12,
+                }
+            ))
+        );
+        assert_eq!(
+            report(
+                &mut inner,
+                ReportClusterTransitionRequest::StoreDuty {
+                    node: 2,
+                    duty: WireStoreDuty::FencedOwnerReleased {
+                        successor: Some(1),
+                        incarnation: 0x12,
+                    },
+                },
+                22,
+            )
+            .code,
+            0
+        );
+        let claim = inner.cluster.store.claim.expect("transferred claim");
+        assert_eq!((claim.node, claim.successor), (1, None));
+        assert_eq!(inner.cluster.store_duty(2, MOVABLE_ROSTER, &inner), None);
     }
 }

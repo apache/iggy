@@ -500,12 +500,16 @@ fn migration_command(action: ClusterMigrationAction, quiet: bool) -> Box<dyn Cli
             },
             args.retry,
         ),
-        ClusterMigrationAction::Seal(args) => {
-            (ClusterMigrationStep::Seal(args.operation_id), args.retry)
-        }
+        ClusterMigrationAction::Seal(args) => (
+            ClusterMigrationStep::Seal {
+                operation_id: args.operation_id,
+                deadline_us: args.deadline_us,
+            },
+            args.retry,
+        ),
         ClusterMigrationAction::Grant(args) => (
             ClusterMigrationStep::Decide {
-                proof: args.proof,
+                proof: Some(args.proof),
                 operation_id: args.operation_id,
                 decision: MigrationDecision::Grant {
                     evidence: args.evidence,

@@ -331,6 +331,9 @@ pub enum WireStoreDuty {
         /// Disk of the owner whose fence the metadata primary checked.
         incarnation: u128,
     },
+    /// The current metadata primary replaces an existing claim successor while
+    /// the leaving claim owner is sustained unreachable. Never relayed.
+    ReplaceClaimSuccessor,
 }
 
 /// One step of a placement operation.
@@ -358,14 +361,32 @@ pub enum WirePlacementStep {
         /// Node slot that leads the target configuration first.
         primary: u8,
     },
-    /// Count the leaving node `node`, which no longer answers, as having
-    /// stored the target of confirmed move `move_id` or dropped its source
-    /// copy.
+    /// Legacy waiver step preserved for deterministic replay of pre-revision-20 WAL entries.
     WaiveLeavingNode {
         /// Id of the confirmed move whose witness can be waived.
         move_id: u64,
         /// Node slot named by this report or placement step.
         node: u8,
+    },
+    /// Waive the wait for a sustained-unreachable leaving node on confirmed move `move_id`
+    /// without fabricating target acks or disk release proofs.
+    WaiveMoveWait {
+        /// Id of the confirmed move whose wait is waived.
+        move_id: u64,
+        /// Node slot named by this placement step.
+        node: u8,
+    },
+    /// Supersede a confirmed move whose target has a waived leaving node by
+    /// starting a replacement move that preserves the unreleased source donors.
+    ReplaceWaivedTarget {
+        /// Id of the confirmed move whose waived target is being replaced.
+        move_id: u64,
+        /// Waived leaving target node slot being replaced.
+        from: u8,
+        /// Replacement target node slot.
+        to: u8,
+        /// Node slot that leads the replacement target configuration first.
+        primary: u8,
     },
 }
 
@@ -373,6 +394,8 @@ const SETTLE_STEP: u8 = 0;
 const MOVE_STEP: u8 = 1;
 const METADATA_VOTERS_STEP: u8 = 2;
 const WAIVE_LEAVING_NODE_STEP: u8 = 3;
+const WAIVE_MOVE_WAIT_STEP: u8 = 4;
+const REPLACE_WAIVED_TARGET_STEP: u8 = 5;
 const ADVANCE_PLACEMENT_HEAD_SIZE: usize = 8 + 8 + 1;
 const MOVE_STEP_SIZE: usize = 8 + 8 + 1 + 1 + 1;
 const CLAIMED_DUTY: u8 = 1;
@@ -381,6 +404,7 @@ const CLAIM_RELEASED_DUTY: u8 = 3;
 const OBJECTS_SETTLED_DUTY: u8 = 4;
 const NAMESPACE_SWEPT_DUTY: u8 = 5;
 const FENCED_OWNER_RELEASED_DUTY: u8 = 6;
+const REPLACE_CLAIM_SUCCESSOR_DUTY: u8 = 7;
 const NO_SUCCESSOR: u8 = u8::MAX;
 
 const KIND_SIZE: usize = 1;
@@ -534,9 +558,14 @@ impl ReportClusterTransitionRequest {
                 ..
             } => ADVANCE_PLACEMENT_HEAD_SIZE + 1,
             Self::AdvancePlacement {
-                step: WirePlacementStep::WaiveLeavingNode { .. },
+                step:
+                    WirePlacementStep::WaiveLeavingNode { .. } | WirePlacementStep::WaiveMoveWait { .. },
                 ..
             } => ADVANCE_PLACEMENT_HEAD_SIZE + 8 + 1,
+            Self::AdvancePlacement {
+                step: WirePlacementStep::ReplaceWaivedTarget { .. },
+                ..
+            } => ADVANCE_PLACEMENT_HEAD_SIZE + 8 + 3,
             Self::MetadataStaged { .. } => METADATA_STAGED_SIZE,
             Self::MetadataCut { .. } => METADATA_CUT_SIZE,
             Self::MetadataConfirmed { .. } => METADATA_CONFIRMED_SIZE,
@@ -579,6 +608,7 @@ fn decode_store_duty(buf: &[u8], at: usize) -> Result<WireStoreDuty, WireError> 
             },
             incarnation: read_u128_le(buf, at + 2)?,
         }),
+        REPLACE_CLAIM_SUCCESSOR_DUTY => Ok(WireStoreDuty::ReplaceClaimSuccessor),
         value => Err(WireError::UnknownDiscriminant {
             type_name: "WireStoreDuty",
             value,
@@ -603,6 +633,16 @@ fn decode_placement_step(buf: &[u8], at: usize) -> Result<WirePlacementStep, Wir
         WAIVE_LEAVING_NODE_STEP => Ok(WirePlacementStep::WaiveLeavingNode {
             move_id: read_u64_le(buf, at + 1)?,
             node: check_node_id(read_u8(buf, at + 9)?, at + 9)?,
+        }),
+        WAIVE_MOVE_WAIT_STEP => Ok(WirePlacementStep::WaiveMoveWait {
+            move_id: read_u64_le(buf, at + 1)?,
+            node: check_node_id(read_u8(buf, at + 9)?, at + 9)?,
+        }),
+        REPLACE_WAIVED_TARGET_STEP => Ok(WirePlacementStep::ReplaceWaivedTarget {
+            move_id: read_u64_le(buf, at + 1)?,
+            from: check_node_id(read_u8(buf, at + 9)?, at + 9)?,
+            to: check_node_id(read_u8(buf, at + 10)?, at + 10)?,
+            primary: check_node_id(read_u8(buf, at + 11)?, at + 11)?,
         }),
         value => Err(WireError::UnknownDiscriminant {
             type_name: "WirePlacementStep",
@@ -831,6 +871,7 @@ impl WireStoreDuty {
             Self::ObjectsSettled { successor } => (OBJECTS_SETTLED_DUTY, successor),
             Self::NamespaceSwept { replica } => (NAMESPACE_SWEPT_DUTY, Some(replica)),
             Self::FencedOwnerReleased { successor, .. } => (FENCED_OWNER_RELEASED_DUTY, successor),
+            Self::ReplaceClaimSuccessor => (REPLACE_CLAIM_SUCCESSOR_DUTY, None),
         };
         buf.put_u8(code);
         buf.put_u8(successor.unwrap_or(NO_SUCCESSOR));
@@ -865,6 +906,23 @@ fn encode_placement_step(step: WirePlacementStep, buf: &mut BytesMut) {
             buf.put_u8(WAIVE_LEAVING_NODE_STEP);
             buf.put_u64_le(move_id);
             buf.put_u8(node);
+        }
+        WirePlacementStep::WaiveMoveWait { move_id, node } => {
+            buf.put_u8(WAIVE_MOVE_WAIT_STEP);
+            buf.put_u64_le(move_id);
+            buf.put_u8(node);
+        }
+        WirePlacementStep::ReplaceWaivedTarget {
+            move_id,
+            from,
+            to,
+            primary,
+        } => {
+            buf.put_u8(REPLACE_WAIVED_TARGET_STEP);
+            buf.put_u64_le(move_id);
+            buf.put_u8(from);
+            buf.put_u8(to);
+            buf.put_u8(primary);
         }
     }
 }
@@ -1051,7 +1109,11 @@ impl WireDecode for ReportClusterTransitionRequest {
 mod tests {
     use super::*;
 
-    fn reports() -> [ReportClusterTransitionRequest; 16] {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "fixture array listing every non-activation report variant"
+    )]
+    fn reports() -> [ReportClusterTransitionRequest; 19] {
         [
             ReportClusterTransitionRequest::BindStaticDisk {
                 slot: 2,
@@ -1149,6 +1211,28 @@ mod tests {
                     successor: Some(0),
                     incarnation: u128::MAX - 1,
                 },
+            },
+            ReportClusterTransitionRequest::AdvancePlacement {
+                operation_id: 12,
+                expected_revision: 13,
+                step: WirePlacementStep::WaiveMoveWait {
+                    move_id: 44,
+                    node: 2,
+                },
+            },
+            ReportClusterTransitionRequest::AdvancePlacement {
+                operation_id: 12,
+                expected_revision: 13,
+                step: WirePlacementStep::ReplaceWaivedTarget {
+                    move_id: 44,
+                    from: 2,
+                    to: 4,
+                    primary: 0,
+                },
+            },
+            ReportClusterTransitionRequest::StoreDuty {
+                node: 1,
+                duty: WireStoreDuty::ReplaceClaimSuccessor,
             },
         ]
     }

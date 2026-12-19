@@ -123,11 +123,18 @@ enum Command {
 #[derive(Debug, Args)]
 struct MigrateArguments {
     /// Transfer file naming the destination, recovery window and user mapping.
-    #[arg(long, required_unless_present = "abort", conflicts_with = "abort")]
+    #[arg(
+        long,
+        required_unless_present_any = ["abort", "discard_revocation"],
+        conflicts_with_all = ["abort", "discard_revocation"]
+    )]
     config: Option<PathBuf>,
     /// Retain the source before a grant, even when the destination is unavailable.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "discard_revocation")]
     abort: bool,
+    /// Discard an undeliverable pending destination revocation after the destination was wiped or rebuilt.
+    #[arg(long)]
+    discard_revocation: bool,
 }
 
 #[derive(Debug, Args)]
@@ -406,6 +413,14 @@ impl CommandError {
                 | Self::NoRecoveryRecord(_)
                 | Self::Selection(SelectionError::Contradiction(_))
                 | Self::Staging(StagingError::InsufficientSpace { .. })
+        ) || matches!(
+            self,
+            Self::Rolling(
+                RollingError::SupervisionRequired { .. }
+                    | RollingError::PlanOpen(_)
+                    | RollingError::OrphanFingerprintMismatch { .. }
+                    | RollingError::VoterUnavailable { .. }
+            )
         ) || matches!(self, Self::Restart(error) if matches!(error.as_ref(),
             RestartError::InvalidPlan(_) | RestartError::Slot { .. } | RestartError::ForeignBuild { .. }
             | RestartError::RestorePathChanged { .. } | RestartError::PlanOpen(_)
@@ -447,8 +462,19 @@ async fn main() -> ExitCode {
 async fn run(cli: Cli) -> Result<ExitCode, CommandError> {
     let deployment = Deployment::load(&cli.deployment)?;
     match cli.command {
-        Command::Migrate(MigrateArguments { config, .. }) => {
-            let action = config.map_or(Action::Abort, Action::Start);
+        Command::Migrate(MigrateArguments {
+            config,
+            discard_revocation,
+            ..
+        }) => {
+            let action = config.map_or(
+                if discard_revocation {
+                    Action::DiscardRevocation
+                } else {
+                    Action::Abort
+                },
+                Action::Start,
+            );
             let _outcome = migrate::execute(&cli.deployment, action).await?;
             status(&deployment, &StatusArguments::default())
         }
@@ -932,16 +958,24 @@ fn absolute_path(path: &Path) -> Result<PathBuf, CommandError> {
 fn status_json<R: Serialize, C: Serialize>(
     rolling: Option<&R>,
     coordinated: Option<&C>,
+    journal_damage: &[String],
 ) -> Result<String, serde_json::Error> {
     #[derive(Serialize)]
     struct Plans<'a, R, C> {
         rolling: Option<&'a R>,
         coordinated: Option<&'a C>,
+        #[serde(skip_serializing_if = "slice_is_empty")]
+        journal_damage: &'a [String],
     }
     serde_json::to_string_pretty(&Plans {
         rolling,
         coordinated,
+        journal_damage,
     })
+}
+
+const fn slice_is_empty<T>(slice: &[T]) -> bool {
+    slice.is_empty()
 }
 
 #[derive(Serialize)]
@@ -949,6 +983,8 @@ struct JournalStatus<'a, M> {
     rolling: Option<&'a PlanState<RollingPlan>>,
     coordinated: Option<&'a PlanState<CoordinatedPlan>>,
     migration: Option<M>,
+    #[serde(skip_serializing_if = "slice_is_empty")]
+    journal_damage: &'a [String],
 }
 
 fn migration_exit(outcome: Terminal) -> ExitCode {
@@ -965,35 +1001,33 @@ fn status(deployment: &Deployment, arguments: &StatusArguments) -> Result<ExitCo
     let state = ControlJournal::<RollingPlan>::inspect_prefix(&deployment.journal)?;
     let restarts =
         ControlJournal::<CoordinatedPlan>::inspect_prefix(&coordinated_journal(deployment))?;
+    let (migration_status, migration_diagnostic) = migrate::status_prefix(deployment)?;
     let diagnostics: Vec<_> = [
         state.diagnostic(),
         restarts.diagnostic(),
-        migrate::diagnostic(deployment)?,
+        migration_diagnostic,
     ]
     .into_iter()
     .flatten()
     .collect();
-    if !diagnostics.is_empty() {
-        if arguments.json || arguments.json_version.is_some() {
-            print(&serde_json::to_string_pretty(
-                &serde_json::json!({"journal_damage":diagnostics}),
-            )?)?;
-        } else {
-            print(&diagnostics.join("\n"))?;
-        }
-        return Ok(ExitCode::from(REFUSED));
-    }
     let rolling = state.state().latest_plan();
     let coordinated = restarts.state().latest_plan();
+    let exit = if diagnostics.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(REFUSED)
+    };
     if arguments.json_version == Some(2) {
-        let migration = migrate::status(deployment)?;
         print(&serde_json::to_string_pretty(&JournalStatus {
             rolling,
             coordinated,
-            migration,
+            migration: migration_status,
+            journal_damage: &diagnostics,
         })?)?;
     } else if arguments.json {
-        print(&status_json(rolling, coordinated)?)?;
+        print(&status_json(rolling, coordinated, &diagnostics)?)?;
+    } else if !diagnostics.is_empty() {
+        print(&diagnostics.join("\n"))?;
     } else {
         let migration = migrate::summary(deployment)?;
         if let Some(plan) = rolling {
@@ -1008,7 +1042,7 @@ fn status(deployment: &Deployment, arguments: &StatusArguments) -> Result<ExitCo
             print("No plan was ever accepted.")?;
         }
     }
-    Ok(ExitCode::SUCCESS)
+    Ok(exit)
 }
 
 fn describe_restart(plan: &PlanState<CoordinatedPlan>) -> String {
@@ -1674,10 +1708,21 @@ http="http://127.0.0.1:3000"
         };
         assert!(parse(&[]).is_err());
         assert!(parse(&["--abort", "--config", "migration.toml"]).is_err());
+        assert!(parse(&["--discard-revocation", "--config", "migration.toml"]).is_err());
+        assert!(parse(&["--discard-revocation", "--abort"]).is_err());
         assert!(matches!(
             parse(&["--abort"]).unwrap().command,
             Command::Migrate(MigrateArguments {
                 abort: true,
+                discard_revocation: false,
+                config: None
+            })
+        ));
+        assert!(matches!(
+            parse(&["--discard-revocation"]).unwrap().command,
+            Command::Migrate(MigrateArguments {
+                abort: false,
+                discard_revocation: true,
                 config: None
             })
         ));
@@ -1685,6 +1730,7 @@ http="http://127.0.0.1:3000"
             parse(&["--config", "migration.toml"]).unwrap().command,
             Command::Migrate(MigrateArguments {
                 abort: false,
+                discard_revocation: false,
                 config: Some(_)
             })
         ));
@@ -1785,7 +1831,7 @@ password={{source="environment",variable="TEST_MIGRATION"}}"#,
 
             let text = describe(plan);
             let json: serde_json::Value =
-                serde_json::from_str(&status_json(Some(plan), None::<&()>).unwrap()).unwrap();
+                serde_json::from_str(&status_json(Some(plan), None::<&()>, &[]).unwrap()).unwrap();
 
             assert!(
                 text.contains(&format!("1 stop_process on {slot}: {disposition}.")),
@@ -1907,6 +1953,14 @@ mod restart_tests {
     }
     #[test]
     fn given_large_boot_ids_when_printing_status_should_preserve_each_value() {
+        #[derive(Debug, PartialEq, Eq, serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct DecodedStatus {
+            rolling: Option<u128>,
+            coordinated: Option<u128>,
+            journal_damage: Vec<String>,
+        }
+
         let boot = u128::MAX;
         for (rolling, coordinated) in [
             (None, None),
@@ -1914,12 +1968,23 @@ mod restart_tests {
             (None, Some(&boot)),
             (Some(&boot), Some(&boot)),
         ] {
-            let encoded = status_json(rolling, coordinated).unwrap();
+            let encoded = status_json(rolling, coordinated, &[]).unwrap();
             let plans: BTreeMap<String, Option<u128>> = serde_json::from_str(&encoded).unwrap();
             assert_eq!(plans.len(), 2);
             assert_eq!(plans["rolling"].as_ref(), rolling);
             assert_eq!(plans["coordinated"].as_ref(), coordinated);
         }
+        let damage = vec!["damaged rolling journal suffix".to_owned()];
+        let encoded = status_json(Some(&boot), None::<&u128>, &damage).unwrap();
+        let decoded: DecodedStatus = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(
+            decoded,
+            DecodedStatus {
+                rolling: Some(boot),
+                coordinated: None,
+                journal_damage: damage,
+            }
+        );
     }
 
     #[test]

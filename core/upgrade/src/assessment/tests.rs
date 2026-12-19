@@ -1249,9 +1249,14 @@ fn given_wire_18_and_a_new_client_protocol_when_planning_should_require_coordina
 fn given_wire_17_and_18_builds_when_qualifying_stopped_restarts_should_require_exact_directed_evidence()
  {
     let matrix = compiled_matrix().unwrap();
-    let candidate = ReleaseKey::parse("0.10.1-edge.13", 20).unwrap();
-    for edge in [4, 11, 12] {
-        let wire = if edge == 4 { 17 } else { 18 };
+    let candidate = ReleaseKey::parse("0.10.1-edge.14", 20).unwrap();
+    for edge in [4, 11, 12, 13] {
+        let wire = match edge {
+            4 => 17,
+            11 | 12 => 18,
+            13 => 19,
+            _ => unreachable!(),
+        };
         let source = ReleaseKey::parse(&format!("0.10.1-edge.{edge}"), wire).unwrap();
         let direct = matrix
             .steps()
@@ -1264,7 +1269,7 @@ fn given_wire_17_and_18_builds_when_qualifying_stopped_restarts_should_require_e
             panic!("missing evidence for {source}");
         };
         let expected = format!(
-            "cluster::partition_move_storage::given_edge_{edge}_wire_{wire}_when_restarting_on_edge_13_wire_20_should_reopen_all_three_disks"
+            "cluster::partition_move_storage::given_edge_{edge}_wire_{wire}_when_restarting_on_edge_14_wire_20_should_reopen_all_three_disks"
         );
         assert!(evidence.contains(&expected), "{source}: {evidence:?}");
         assert_eq!(

@@ -1745,12 +1745,35 @@ async fn given_an_orphan_window_when_closing_should_bind_the_owner_and_exclude_p
     let fingerprint = expected.fingerprint().to_string();
     let description = deployment_observation(&observed).pending_operations;
     assert!(description.iter().any(|text| text.contains(&fingerprint)));
-    assert!(controller.close_orphan("wrong window").await.is_err());
+    assert!(matches!(
+        controller.close_orphan("wrong window").await,
+        Err(RollingError::OrphanFingerprintMismatch { .. })
+    ));
+    world.state().nodes.get_mut(&NodeSlot(3)).unwrap().lost = true;
+    assert!(matches!(
+        controller.close_orphan(&fingerprint).await,
+        Err(RollingError::VoterUnavailable {
+            slot: NodeSlot(3),
+            health: NodeHealth::Unreachable,
+        })
+    ));
+    world.state().nodes.get_mut(&NodeSlot(3)).unwrap().lost = false;
+    controller.supervision = Supervision::External;
+    assert!(matches!(
+        controller.close_orphan(&fingerprint).await,
+        Err(RollingError::SupervisionRequired {
+            actual: Supervision::External,
+        })
+    ));
+    controller.supervision = Supervision::ExclusiveLocal;
     let competing = world.lock_dispatch(slot).unwrap().unwrap();
     assert!(controller.close_orphan(&fingerprint).await.is_err());
     drop(competing);
     world.state().revision += 1;
-    assert!(controller.close_orphan(&fingerprint).await.is_err());
+    assert!(matches!(
+        controller.close_orphan(&fingerprint).await,
+        Err(RollingError::OrphanFingerprintMismatch { .. })
+    ));
     assert_eq!(world.state().active, Some(operation.operation.0));
     let current = survey(&world, &mut world.clone())
         .await
