@@ -1445,7 +1445,6 @@ impl OperationDriver {
             // the route stays.
             IggyError::DeferredPollCapacityExceeded | IggyError::FreeSpaceReserveReached => {
                 call.refusal = error;
-                call.settle_sent();
                 Err(Next::Pause)
             }
             // The refusal does not name the moved target, so the caller regroups.
