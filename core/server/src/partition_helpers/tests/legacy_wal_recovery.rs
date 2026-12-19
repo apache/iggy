@@ -16,12 +16,18 @@
 // under the License.
 
 use super::*;
+use crate::boot::inspect_fixture_wal;
+use crate::server_error::RefusalReason;
 use iggy_binary_protocol::batch::BatchHeader;
+use iggy_binary_protocol::linked::LinkedStart;
 use iggy_binary_protocol::requests::consumer_offsets::StoreConsumerOffsetRequest;
 use iggy_binary_protocol::{AckLevel, WireConsumer, WireIdentifier};
 use journal::PartitionPrepareJournal;
 use journal::partition_journal::FRONTIER_FILE_NAME;
 use partitions::segment_chain::{self, ChainRecord, HashSource, SegmentRecord};
+use partitions::{SegmentInspectionError, SegmentRepair};
+use std::collections::BTreeMap;
+use std::os::unix::fs::MetadataExt;
 
 const NAMESPACE: IggyNamespace = match IggyNamespace::try_new(1, 1, 0) {
     Some(namespace) => namespace,
@@ -48,7 +54,7 @@ async fn load_replicas(
             namespace: NAMESPACE,
             partition_stats: Arc::new(PartitionStats::default()),
             partition_metadata: &metadata,
-            topic_runtime: runtime,
+            topic_runtime: runtime.into(),
             cluster_id: CLUSTER,
             self_replica_id: 0,
         },
@@ -196,7 +202,7 @@ async fn sealed_checkpoint_with_options(
                 created_revision: 0,
                 created_op: 0,
                 created_at_us: 0,
-                runtime_options: runtime,
+                runtime_options: runtime.into(),
                 cluster_id: CLUSTER,
                 self_replica_id: 0,
             },
@@ -302,6 +308,50 @@ async fn assert_unchanged_checkpoint(fixture: &SealedCheckpoint) {
     assert_eq!(journal.segment_checkpoint(), Some(fixture.checkpoint));
 }
 
+async fn inspect_sealed_checkpoint(
+    config: &ServerConfig,
+    runtime: TopicRuntimeOptions,
+    replicas: u8,
+) -> Result<(Vec<SegmentRepair>, Option<u64>), RefusalReason> {
+    let metadata = Partition::new(0, NAMESPACE.inner(), IggyTimestamp::now(), 0, 0);
+    let directory = config.get_partition_path(1, 1, 0);
+    let before = disk_snapshot(Path::new(&directory));
+    let result = inspect_fixture_wal(
+        &PartitionLoad {
+            config,
+            dates: StorageDates::read(&config.get_system_path()).await.unwrap(),
+            namespace: NAMESPACE,
+            partition_stats: Arc::new(PartitionStats::default()),
+            partition_metadata: &metadata,
+            topic_runtime: runtime.into(),
+            cluster_id: CLUSTER,
+            self_replica_id: 0,
+        },
+        replicas,
+        runtime.geo_link_shadow,
+    )
+    .await;
+    assert_eq!(disk_snapshot(Path::new(&directory)), before);
+    result
+}
+
+fn disk_snapshot(directory: &Path) -> BTreeMap<PathBuf, (u64, Option<Vec<u8>>)> {
+    let mut files = BTreeMap::new();
+    for entry in std::fs::read_dir(directory).unwrap() {
+        let entry = entry.unwrap();
+        let path = entry.path();
+        let metadata = entry.metadata().unwrap();
+        let bytes = if metadata.is_dir() {
+            files.extend(disk_snapshot(&path));
+            None
+        } else {
+            Some(std::fs::read(&path).unwrap())
+        };
+        let _: Option<_> = files.insert(path, (metadata.ino(), bytes));
+    }
+    files
+}
+
 #[compio::test]
 async fn given_a_nonempty_unowned_successor_when_loading_a_sealed_checkpoint_should_keep_the_evidence()
  {
@@ -394,8 +444,19 @@ async fn given_an_index_that_cannot_be_installed_when_reopening_should_keep_the_
     std::fs::remove_file(&old_index).unwrap();
     // A staged index can be written beside this name, but cannot replace it.
     std::fs::create_dir(&old_index).unwrap();
+    assert!(matches!(
+        Box::pin(inspect_sealed_checkpoint(&config, fixture.runtime, 1)).await,
+        Err(RefusalReason::Segments(SegmentInspectionError::Recovery(
+            PartitionRecoveryError::Iggy(IggyError::CannotWriteToFile)
+        )))
+    ));
     let result = Box::pin(load_solo(&config, fixture.runtime)).await;
-    assert!(result.is_err());
+    assert!(matches!(
+        result,
+        Err(ServerError::PartitionRecovery(
+            PartitionRecoveryError::Iggy(IggyError::CannotWriteToFile)
+        ))
+    ));
     assert!(Path::new(&format!("{old_index}.staging")).is_file());
     assert_unchanged_checkpoint(&fixture).await;
     std::fs::remove_dir(&old_index).unwrap();
@@ -453,6 +514,11 @@ async fn given_an_exact_sealed_checkpoint_when_reopening_should_put_wal_and_log_
             .unwrap()
             .sync_all()
             .unwrap();
+        let (repairs, committed) = Box::pin(inspect_sealed_checkpoint(&config, runtime, 1))
+            .await
+            .unwrap();
+        assert!(repairs.contains(&SegmentRepair::MoveWalTail { from: 0, to: 1 }));
+        assert_eq!(committed, Some(1));
         for restart in 0..2 {
             let loaded = Box::pin(load_solo(&config, runtime)).await.unwrap();
             assert_eq!(loaded.log.segments().len(), 2);
@@ -724,6 +790,15 @@ async fn given_an_underfilled_seal_with_a_rewindable_roll_when_replicated_should
     let paths = solo_partitions_config(&config);
     std::fs::write(paths.get_index_path(1, 1, 0, 1), []).unwrap();
 
+    assert!(matches!(
+        Box::pin(inspect_sealed_checkpoint(&config, fixture.runtime, 3)).await,
+        Err(RefusalReason::Segments(SegmentInspectionError::Recovery(
+            PartitionRecoveryError::Refused {
+                reason: PartitionRecoveryRefusal::SealedCheckpointTail { .. },
+                ..
+            }
+        )))
+    ));
     let result = Box::pin(load_replicas(&config, fixture.runtime, 3)).await;
     assert!(matches!(
         result,
@@ -756,7 +831,7 @@ async fn assert_rewindable_roll_is_fenced(
             namespace: NAMESPACE,
             partition_stats: Arc::new(PartitionStats::default()),
             partition_metadata: &metadata,
-            topic_runtime: fixture.runtime,
+            topic_runtime: fixture.runtime.into(),
             cluster_id: CLUSTER,
             self_replica_id: 0,
         },
@@ -855,6 +930,121 @@ fn stamp_send(prepare: &mut Message<PrepareHeader>, timestamp: u64) {
     batch.base_timestamp = timestamp;
     batch.batch_checksum = batch.checksum_for_blob(&body[BATCH_HEADER_SIZE..]);
     batch.encode_into(body);
+}
+
+#[compio::test]
+async fn given_an_underfilled_seal_followed_by_a_committed_gap_when_reopening_should_keep_the_gap()
+{
+    Box::pin(assert_sealed_gap_reopens(false)).await;
+}
+
+#[compio::test]
+async fn given_an_empty_roll_before_a_sealed_gap_when_reopening_should_keep_the_gap() {
+    Box::pin(assert_sealed_gap_reopens(true)).await;
+}
+
+async fn assert_sealed_gap_reopens(roll_first: bool) {
+    let root = tempfile::tempdir().unwrap();
+    let config = solo_config(&root);
+    let fixture = Box::pin(sealed_checkpoint_with_options(
+        &config,
+        Seal::Local,
+        3,
+        TopicRuntimeOptions {
+            durability: iggy_common::Durability::Persisted,
+            tiered_storage: true,
+            preallocate_segments: Some(false),
+            geo_link_shadow: true,
+            ..Default::default()
+        },
+    ))
+    .await;
+    let mut journal = PartitionPrepareJournal::open(&fixture.wal, NAMESPACE.inner(), 0)
+        .await
+        .unwrap();
+    let (op, parent) = if roll_first {
+        let roll = control_prepare(&config, Operation::RollSegment, fixture.checksum, &[]);
+        let checksum = roll.header().checksum;
+        journal.append(roll.into_frozen()).await.unwrap();
+        (3, checksum)
+    } else {
+        (2, fixture.checksum)
+    };
+    let gap = link_send(
+        send_prepare(&config, op, parent, 100),
+        LinkedStart::AfterGap { gap_start: 1 },
+    );
+    let witness = link_send(
+        send_prepare(&config, op + 1, gap.header().checksum, 101),
+        LinkedStart::Next,
+    )
+    .transmute_header(|original, header: &mut PrepareHeader| {
+        *header = original;
+        header.commit = op;
+        header.checksum = header.identity_checksum();
+    });
+    journal.append(gap.into_frozen()).await.unwrap();
+    journal.append(witness.into_frozen()).await.unwrap();
+    drop(journal);
+
+    let directory = config.get_partition_path(1, 1, 0);
+    let anchor = partitions::segment_anchor::anchor_path(&directory, 100);
+    let staging = format!("{anchor}.staging");
+    std::fs::create_dir(&staging).unwrap();
+    assert!(matches!(
+        Box::pin(inspect_sealed_checkpoint(&config, fixture.runtime, 3)).await,
+        Err(RefusalReason::Segments(SegmentInspectionError::Recovery(
+            PartitionRecoveryError::Iggy(IggyError::CannotSyncFile)
+        )))
+    ));
+    let frontier = fixture.wal.join(FRONTIER_FILE_NAME);
+    let before = std::fs::read(&frontier).unwrap();
+    assert!(matches!(
+        Box::pin(load_replicas(&config, fixture.runtime, 3)).await,
+        Err(ServerError::PartitionRecovery(
+            PartitionRecoveryError::Iggy(IggyError::CannotSyncFile)
+        ))
+    ));
+    assert_eq!(std::fs::read(frontier).unwrap(), before);
+    assert!(!Path::new(&anchor).exists());
+    std::fs::remove_dir(&staging).unwrap();
+
+    let (repairs, committed) = Box::pin(inspect_sealed_checkpoint(&config, fixture.runtime, 3))
+        .await
+        .unwrap();
+    assert!(repairs.contains(&SegmentRepair::MoveWalTail { from: 0, to: 100 }));
+    assert_eq!(committed, None);
+
+    for _ in 0..2 {
+        let loaded = Box::pin(load_replicas(&config, fixture.runtime, 3))
+            .await
+            .unwrap();
+        assert!(loaded.log.segments()[0].sealed);
+        assert_eq!(loaded.log.active_segment().start_offset, 100);
+        assert_eq!(loaded.offset_frontier(), 1);
+    }
+    let mut journal = PartitionPrepareJournal::open(&fixture.wal, NAMESPACE.inner(), 0)
+        .await
+        .unwrap();
+    journal.truncate_from(op).await.unwrap();
+    drop(journal);
+    let loaded = Box::pin(load_replicas(&config, fixture.runtime, 3))
+        .await
+        .unwrap();
+    assert_eq!(loaded.offset_frontier(), 1);
+    assert_eq!(loaded.log.active_segment().start_offset, 100);
+}
+
+fn link_send(mut gap: Message<PrepareHeader>, linked: LinkedStart) -> Message<PrepareHeader> {
+    let body = &mut gap.as_mut_slice()[size_of::<PrepareHeader>()..];
+    let mut batch = BatchHeader::decode(body).unwrap();
+    batch.linked = Some(linked);
+    batch.batch_checksum = batch.checksum_for_blob(&body[BATCH_HEADER_SIZE..]);
+    batch.encode_into(body);
+    gap.transmute_header(|original, header: &mut PrepareHeader| {
+        *header = original;
+        header.checksum = header.identity_checksum();
+    })
 }
 
 #[compio::test]

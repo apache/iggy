@@ -437,11 +437,9 @@ where
 
     /// The last offset a segment may hold for its objects to be deleted: the
     /// lower of the committed truncation watermark and this replica's own
-    /// trim point. `None` while either is missing. A watermark of zero is
-    /// the one metadata starts with, so it proves nothing.
-    pub(super) fn object_delete_bound(&self, committed_up_to: u64) -> Option<u64> {
-        let trim_point = self.chain_trim_point()?;
-        (committed_up_to > 0).then(|| committed_up_to.min(trim_point))
+    /// trim point. `None` while either is missing.
+    pub(super) fn object_delete_bound(&self, committed_up_to: Option<u64>) -> Option<u64> {
+        Some(committed_up_to?.min(self.chain_trim_point()?))
     }
 
     pub(super) fn segment_start_offsets(&self) -> Vec<u64> {
@@ -474,7 +472,7 @@ where
     pub fn begin_object_delete(
         &mut self,
         now: IggyTimestamp,
-        committed_up_to: u64,
+        committed_up_to: Option<u64>,
     ) -> Option<(crate::ObjectDeleteJob, iggy_object_store::TierScopeToken)> {
         if self.keeps_long_term_log() {
             return self.begin_long_term_delete(now);
@@ -720,7 +718,7 @@ where
         };
         if let Some(last_removed) = last_removed
             && last_removed >= next
-            && last_removed > self.committed_truncation
+            && Some(last_removed) > self.committed_truncation
         {
             return None;
         }
@@ -1287,7 +1285,7 @@ where
             segment_bodies: self.uses_segment_bodies(),
             old_index: None,
             chain_append: None,
-            retired: None,
+            deferred: None,
         }
     }
 

@@ -712,7 +712,7 @@ public sealed partial class TcpMessageStream
                             await RefreshPartitionRosterAsync(deadline, cancellation.Token);
                         }
                         catch (Exception refreshError) when (retained is null && operation is not { Uncertain: true }
-                            && (refreshError is NotConnectedException || IsSessionFailure(refreshError))
+                            && (refreshError is NotConnectedException || IsSessionFailure(refreshError) || IsSignInRefusal(refreshError))
                             && ResumesUnderNewSession(generation))
                         {
                             // The refused call was never admitted, so the next pass waits for the new session.
@@ -720,7 +720,7 @@ public sealed partial class TcpMessageStream
                     }
                 }
                 catch (Exception error) when (!sending && retained is null && operation is not { Uncertain: true }
-                    && (error is NotConnectedException || IsSessionFailure(error))
+                    && (error is NotConnectedException || IsSessionFailure(error) || IsSignInRefusal(error))
                     && (ResumesUnderNewSession(generation) || _consensusSession.Ended(generation) is not null))
                 {
                     // The session ended before the call was sent. The next pass waits for the new one. A call that no

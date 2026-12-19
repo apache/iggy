@@ -30,6 +30,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use bytes::{Bytes, BytesMut};
+use compio::buf::{self, IntoInner};
 use compio::fs::{File, OpenOptions};
 use compio::io::{AsyncReadAtExt, AsyncWriteAtExt};
 use futures::channel::oneshot;
@@ -599,14 +600,35 @@ impl OpenObject<'_> {
     /// this same file, in bounded reads, before a caller relies on it.
     async fn verify_body(&self, key: &str) -> Result<(), ObjectStoreError> {
         let mut checksum = 0;
-        let mut start: u64 = 0;
-        while start < self.header.body_len {
-            let end = start
-                .saturating_add(WRITE_LEN as u64)
-                .min(self.header.body_len);
-            let bytes = self.read(key, start..end).await?;
-            checksum = crc32c::crc32c_append(checksum, &bytes);
-            start = end;
+        let body_len = self.header.body_len;
+        let cached = usize::try_from(self.header.len)
+            .ok()
+            .and_then(|start| self.start.get(start..));
+        if let Some(bytes) = cached
+            && bytes.len() as u64 == body_len
+        {
+            checksum = crc32c::crc32c(bytes);
+        } else {
+            let capacity = usize::try_from(body_len)
+                .unwrap_or(WRITE_LEN)
+                .min(WRITE_LEN);
+            let mut buffer = Vec::with_capacity(capacity);
+            let mut offset = 0;
+            while offset < body_len {
+                let len = usize::try_from(body_len - offset)
+                    .unwrap_or(WRITE_LEN)
+                    .min(WRITE_LEN);
+                let (read, bytes) = self
+                    .file
+                    .read_exact_at(buf::IoBuf::slice(buffer, ..len), self.header.len + offset)
+                    .await
+                    .into();
+                read.map_err(|error| io_error(key, "reading", &error))?;
+                checksum = crc32c::crc32c_append(checksum, &bytes);
+                buffer = bytes.into_inner();
+                buffer.clear();
+                offset += len as u64;
+            }
         }
         if checksum != self.header.crc32c {
             return Err(ObjectStoreError::Malformed(format!(

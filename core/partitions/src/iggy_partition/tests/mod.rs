@@ -515,7 +515,7 @@ fn partition_control_request<B: MessageBus>(
 /// Constructs a result awaiting owner acceptance, without reading messages or
 /// updating progress. `Some` adds a placeholder fragment so completion takes
 /// the nonempty path; these bytes are never decoded. `None` models an empty read.
-fn poll_read_result<B: MessageBus>(
+pub fn poll_read_result<B: MessageBus>(
     partition: &IggyPartition<B>,
     consumer: PollingConsumer,
     auto_commit: bool,
@@ -2221,6 +2221,7 @@ mod manifest_publish;
 mod materialization;
 mod materialization_io;
 mod materialization_tail;
+mod migration_import;
 mod object_delete;
 mod offset_barriers;
 mod offset_lifecycle;

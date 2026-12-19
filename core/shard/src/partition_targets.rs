@@ -219,16 +219,19 @@ where
     pub fn topic_runtime_options(
         &self,
         namespace: IggyNamespace,
-    ) -> iggy_common::TopicRuntimeOptions
+    ) -> server_common::PartitionRuntimeOptions
     where
         M: metadata::impls::metadata::StreamsFrontend,
     {
         self.plane.metadata().mux_stm.streams().read(|inner| {
+            let Some(partition) = inner.committed_partition(namespace) else {
+                return server_common::PartitionRuntimeOptions::default();
+            };
             inner
                 .items
                 .get(namespace.stream_id())
                 .and_then(|stream| stream.topics.get(namespace.topic_id()))
-                .map_or_default(|topic| topic.resolved.runtime)
+                .map_or_default(|topic| inner.partition_runtime(topic, partition))
         })
     }
 

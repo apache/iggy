@@ -129,6 +129,7 @@ async fn given_moves_to_a_node_when_its_lost_primary_holds_it_back_should_drop_t
             state.pending.insert(
                 namespace,
                 PendingMove {
+                    confirmed: 0,
                     plan: PartitionPrimaryTransfer {
                         namespace,
                         created_revision: streams

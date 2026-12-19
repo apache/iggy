@@ -71,6 +71,11 @@ pub mod peer_links;
 mod peer_manifest_follows;
 pub mod peers;
 
+/// Requests sent between the shards during a migration.
+pub mod migration_frame;
+/// Migration import steps that the shard owning a partition runs.
+pub mod migration_import;
+mod migration_seal;
 mod placement_coordinator;
 mod poll;
 mod primary_rebalance;
@@ -157,7 +162,6 @@ use shards_table::{PartitionShards, ShardsTable};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::future::Future;
-use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
 
 use std::ops::RangeInclusive;
 use std::rc::Rc;
@@ -174,7 +178,9 @@ mod metadata_transfer;
 mod parked_frames;
 mod partition_reads;
 mod partition_release_activation;
-pub use partition_release_activation::enforce_published_partition_release;
+pub use partition_release_activation::{
+    enforce_published_partition_release, published_partition_release_floor,
+};
 mod partition_targets;
 mod partition_transfer_install;
 mod partition_transfer_serve;
@@ -668,6 +674,9 @@ pub enum MetadataSubmit {
         /// Gets what shard 0 observes, or the refusal.
         reply: Sender<Result<metadata::cluster_evidence::ClusterEvidence, IggyError>>,
     },
+    /// A home shard asks shard 0, which holds the metadata consensus, for
+    /// this node's migration attestation. Shard 0 checks `user_id` again.
+    AttestMigration(migration_frame::Attestation),
 }
 
 /// One connected client's identity, as seen by the shard that homes it.
@@ -1677,7 +1686,11 @@ pub enum LifecycleFrame {
     /// Serving views that changed, with the statuses of the partitions this
     /// node leads. A status with no node in sync retracts one this node
     /// stopped leading.
-    PartitionPlacementViews(Vec<PartitionPlacementView>, Vec<PartitionStatusEntry>),
+    PartitionPlacementViews(
+        Vec<PartitionPlacementView>,
+        Vec<PartitionStatusEntry>,
+        Instant,
+    ),
     /// A rebalance probe or grant for a partition of this shard, which the
     /// metadata owner checked first.
     PrimaryRebalance(Box<primary_rebalance::LocalRebalance>),
@@ -1723,8 +1736,9 @@ pub enum LifecycleFrame {
         message_expiry: IggyExpiry,
         /// The size limit of the topic, `None` for no limit.
         max_bytes: Option<u64>,
-        /// The truncation watermark that metadata already committed.
-        committed_up_to: u64,
+        /// The truncation watermark that metadata already committed, `None`
+        /// while nothing was trimmed.
+        committed_up_to: Option<u64>,
     },
     /// Reconciler-staged enforcement of a committed `TruncatePartition`
     /// watermark: delete sealed segments up to `up_to_offset` on the pump,
@@ -1762,13 +1776,14 @@ pub enum LifecycleFrame {
         /// can name a recreated partition that `committed_up_to` says
         /// nothing about.
         created_revision: u64,
-        /// Whether the pass also sends the floor advance that a stored
-        /// segment still owes. The pass that follows a finished upload leaves
-        /// it out, since that advance was sent a moment ago.
-        resend_advance: bool,
-        /// The truncation watermark metadata holds, on the pass the timer
-        /// task stages. Any other pass has no metadata to read it from, and
-        /// leaves the partition with the last one a timed pass brought.
+        /// Whether the timer task staged the pass. Such a pass also sends the
+        /// floor advance that a stored segment still owes, which a pass that
+        /// follows a finished upload leaves out, since that advance was sent
+        /// a moment ago.
+        timed: bool,
+        /// The truncation watermark metadata holds, `None` while nothing was
+        /// trimmed. Only a timed pass reads it: any other one leaves the
+        /// partition with the last one that a timed pass brought.
         committed_up_to: Option<u64>,
     },
     /// The result of an upload that an [`Self::UploadSegments`] pass started,
@@ -1791,8 +1806,9 @@ pub enum LifecycleFrame {
         created_revision: u64,
         /// The time of the pass.
         now: IggyTimestamp,
-        /// The truncation watermark that metadata holds.
-        committed_up_to: u64,
+        /// The truncation watermark that metadata holds, `None` while nothing
+        /// was trimmed.
+        committed_up_to: Option<u64>,
     },
     /// The result of a job that a [`Self::DeleteObjects`] pass started, sent
     /// by the task that ran it.
@@ -1882,6 +1898,9 @@ pub enum LifecycleFrame {
     /// The result of a read that a [`Self::PeerManifestsListed`] pass
     /// started, sent by the task that ran it.
     PeerManifestRead(Box<FinishedPeerManifestRead>),
+    /// A migration import step for a partition this shard owns, see
+    /// [`IggyShard::migration_import`].
+    MigrationImport(migration_frame::PartitionImport),
     /// The pull of a linked shadow partition parked batches for the pump
     /// under `ticket`, see `link_pulls::LinkHandovers`. The pump proposes
     /// them while this replica leads the partition's log.
@@ -2432,9 +2451,8 @@ pub const SERVED_SEGMENT_CACHE_BYTES_DEFAULT: u64 =
 /// with it.
 const CONCURRENT_SERVED_SEGMENTS: u64 = 2;
 
-/// Concurrent partition transfers this shard will run as a RECEIVER. A
-/// whole-node rejoin arms one per lagging partition. Capped-out arms retry
-/// via the scheduled re-arm sweep.
+/// Concurrent partition receives per shard and across all shards sharing
+/// the node's transfer reserve. Boot can lower the node limit further.
 pub const PARTITION_TRANSFERS_INFLIGHT_MAX: usize = 4;
 
 /// Shard-wide cache of segment payloads loaded to serve partition chunks,
@@ -2749,6 +2767,8 @@ where
     /// refused request. Free slots go to the front of this queue, and a group
     /// that stops asking ages out on the clock of an abandoned build.
     partition_transfer_waiters: RefCell<Vec<(u64, u32)>>,
+    /// Bounds how long rotating reservations can leave a serving slot idle.
+    partition_transfer_claim_deadline: Cell<Option<u64>>,
     /// Partition transfer requests that wait for their plan pin, keyed like
     /// `state_transfer_offers`. The tick answers each one. [`BTreeMap`], not
     /// `HashMap`: the tick answers in key order, so a replay stays
@@ -3081,6 +3101,7 @@ where
     /// Shard 0 of the metadata primary: the placement steps it proposed.
     placement_coordinator: RefCell<placement_coordinator::PlacementCoordinator>,
     release_activation: RefCell<release_activation::ReleaseActivationCoordinator>,
+    migration_seal: RefCell<migration_seal::MigrationSealCoordinator>,
     /// Shard 0: reports of the partitions this node leads, for metadata replies.
     partition_status_outbox: primary_rebalance::PartitionStatusOutbox,
     /// Shard 0: when stale directory reports were last dropped.
@@ -4160,18 +4181,6 @@ where
         segments_count: stats.segments_count_inconsistent(),
         in_sync_nodes,
     }
-}
-
-/// [`SentReport::counters`](partitions::SentReport::counters) of `status`. The compare needs the
-/// same keys on every call: `DefaultHasher` has fixed keys, a `RandomState` does not.
-fn counters_hash(status: &PartitionStatusEntry) -> u64 {
-    BuildHasherDefault::<DefaultHasher>::default().hash_one((
-        status.commit,
-        status.current_offset,
-        status.messages_count,
-        status.size_bytes,
-        status.segments_count,
-    ))
 }
 
 /// Floor under the gap detector's debounce, in ticks.

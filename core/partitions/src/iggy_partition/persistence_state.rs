@@ -79,7 +79,12 @@ where
     /// Replace the committed producer table with the one a checkpoint or a
     /// transfer carried.
     pub(crate) fn restore_producers(&mut self, entries: Vec<(u64, ProducerEntry)>) {
-        self.producers = ProducerTable::from_entries(entries);
+        self.install_producers(ProducerTable::from_entries(entries));
+    }
+
+    pub(super) fn install_producers(&mut self, producers: ProducerTable) {
+        self.producers = producers;
+        self.stats.set_has_producers(self.holds_producers());
     }
 
     /// This group's dedup slice. Read at admission to classify a request,
@@ -374,9 +379,8 @@ where
         self.workerless_offset_files.clear();
         let checkpoint = persistence.checkpoint_op();
         let head = persistence.head();
-        let commit = persistence.recovered_commit(&prepares);
         if self.materialization_missing {
-            self.unreplayed_commit = commit;
+            self.unreplayed_commit = persistence.prepare_commit(&prepares);
             self.log
                 .journal_mut()
                 .inner
@@ -386,6 +390,7 @@ where
             self.consensus.resume_adopted_view();
             return Ok(());
         }
+        let commit = persistence.replay_commit(&prepares, self.consensus.replica_count());
         self.replay_recovered_prepares(persistence, prepares, checkpoint, head, commit)
             .await
     }
@@ -451,7 +456,7 @@ where
         prepares: Vec<Message<PrepareHeader>>,
         checkpoint: u64,
         head: u64,
-        mut commit: u64,
+        commit: u64,
     ) -> Result<(), IggyError> {
         for message in prepares {
             let header = *message.header();
@@ -476,9 +481,6 @@ where
         }
         self.forget_whole_end();
         if head > 0 {
-            if self.consensus.replica_count() == 1 {
-                commit = head;
-            }
             self.consensus.sequencer().set_sequence(head);
             if let Some(checksum) = persistence.checksum(head) {
                 self.consensus.set_last_prepare_checksum(checksum);
@@ -836,12 +838,30 @@ where
             return Ok(None);
         };
         match *checkpoint {
+            // In-memory logs have no receipt files to publish or old files to reclaim.
+            #[cfg(feature = "simulator")]
+            PendingCheckpoint::Receipts(through, _) if self.holds_log_in_memory() => {
+                self.maintenance.checkpoint = Some(PendingCheckpoint::Flush(through));
+                Ok(Some(crate::PartitionIoStep::Progress))
+            }
+            #[cfg(feature = "simulator")]
+            PendingCheckpoint::Reclaim(_) if self.holds_log_in_memory() => {
+                self.maintenance.checkpoint = None;
+                Ok(Some(crate::PartitionIoStep::Progress))
+            }
             PendingCheckpoint::Receipts(..) | PendingCheckpoint::Reclaim(_) => self
                 .io_plan(crate::PartitionIoContinuation::Checkpoint)
                 .map(Some),
             PendingCheckpoint::ReceiptsWriting(_)
             | PendingCheckpoint::Syncing(_)
             | PendingCheckpoint::Reclaiming => Ok(Some(crate::PartitionIoStep::Pending)),
+            #[cfg(feature = "simulator")]
+            PendingCheckpoint::Flush(through) if self.holds_log_in_memory() => {
+                // In-memory logs serve directly from the retained journal. Materializing
+                // without segment writers would discard the only readable message bytes.
+                self.maintenance.checkpoint = Some(PendingCheckpoint::Index(through));
+                Ok(Some(crate::PartitionIoStep::Progress))
+            }
             PendingCheckpoint::Flush(through) => {
                 if !self.begin_materialization(
                     through,

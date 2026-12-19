@@ -53,6 +53,10 @@ Each disk-backed partition keeps its own superblock pair (replica identity and c
 
 When a backup already holds committed records that cannot enter its WAL, it can ask the primary to pause sends to that backup. The primary continues serving other replicas and resumes the paused one through ordered replay. The WAL budget limits admitted work. Records already in flight and records needed to complete quorum or repair can still occupy additional memory.
 
+One partition can hold several file descriptors at once. The log can have separate readers and writers, and the index, WAL and frontier files also use descriptors. Check `open_files_count` and `open_files_limit` in server stats during writes and recovery. The count after a restart can be lower than the peak under load.
+
+On Linux the server tries to raise its soft `RLIMIT_NOFILE` to the hard limit at startup. By default, the client connection cap is half the resulting soft limit. Storage can still exhaust the remaining descriptors. If a committed operation cannot be applied, the server can exit with `DescriptorsExhausted`. Preserve the data directory for recovery.
+
 ## Segmented log
 
 <SegmentVisualization />
@@ -139,9 +143,13 @@ With `replicated`, completion does not wait for an additional stable-storage bar
 
 Under both policies, the partition WAL references message bodies in segment files and retains those files by hard link until reclamation. Checkpoints synchronize materialized files before reclaiming WAL history. See [Durability](/docs/server/durability) and [Cluster Durability](/docs/clustering/durability) for completion guarantees and failure behavior.
 
+Preserve hard links when backing up and restoring a stopped replica's data directory. Recovery may require the WAL's retained segment and the corresponding `.log` to be two names for the same file.
+
 ## Boot-time segment recovery
 
 At startup, recovery validates batch checksums, partition identity, and the segment chain before serving data. With message durability `replicated`, it walks the log from byte zero because a crash can leave later writes intact while losing earlier ones. With `persisted`, completed durable segment flushes allow an index-anchored recovery path.
+
+Each shard loads existing copies one at a time during initial startup. During the boot reconciliation pass, it can load up to two deferred copies concurrently, or one if `sharding.partition_io_capacity` is 1.
 
 A missing or torn sparse index can be rebuilt from valid log data. An incomplete tail can be truncated, but an interior gap, intact records after damage, or a contradiction with durable history can require recovery refusal. Recovery does not blindly truncate at the first invalid batch.
 
@@ -187,7 +195,9 @@ interval = "1 m"          # default
 
 **Time-based retention** (`message_expiry`): sealed segments whose newest message is older than the expiry are deleted.
 
-Both policies can be active at once. They only ever touch sealed segments. Deletion also stops at the minimum committed consumer or consumer-group offset, and pending persistence checkpoints can defer it. The active segment is **never deleted by retention**, even if its messages have expired.
+Both policies can be active at once. The cleaner removes only sealed segments. When deleting messages, it stops at the minimum committed consumer or consumer-group offset. When removing a local copy whose messages remain readable from long-term storage, it can proceed past that offset. A pending persistence checkpoint can defer either removal.
+
+For local storage, when the newest message in a nonempty active segment expires, the primary can replicate a request to seal it. This lets the cleaner remove expired messages even if the producer never sends again. The replacement active segment and the partition's consensus group remain. Expiring every message in many partitions can therefore cause a burst of writes and file deletions while the number of partitions stays the same.
 
 ## Metadata plane
 
@@ -200,7 +210,7 @@ Metadata operations (create stream, delete topic, create user, and so on) do not
 
 Boot stops when a segment file that the snapshot lists is missing or fails its checksum. Boot does not replace such a file, and the node cannot get it from the other replicas, because boot stops before the node joins them. Restore the data directory from a verified, consistent backup of the same disk.
 
-`--fresh` deletes the whole data directory, including the disk identity and partition data. A metadata quorum cannot guarantee a surviving partition copy. With `replication_factor = 1`, wiping the hosting node deletes the only copy. Even when every partition has a surviving copy, transfer can leave a static voter with a mismatched disk binding.
+`--fresh` empties the data directory, deleting the disk identity and partition data while keeping the directory itself. A metadata quorum cannot guarantee a surviving partition copy. With `replication_factor = 1`, wiping the hosting node deletes the only copy. Even when every partition has a surviving copy, transfer can leave a static voter with a mismatched disk binding.
 
 Do not use `--fresh` on an admitted node. It deletes `storage.identity` and `join.record`, and the admission then refuses the disk, see [Clustering configuration](/docs/clustering/configuration). Restore an admitted node from a backup. The loss of a metadata directory is outside the automatic recovery guarantee, so treat each case as a manual recovery.
 
@@ -214,7 +224,7 @@ Boot refuses a file written for another cluster or another node ID. The node the
 
 Boot also refuses a file that does not verify. Restore it from a backup of the same disk. Deleting `storage.identity` causes the next boot to mint a new identity. An admitted node then refuses to start because its `join.record` names the old identity. See [Clustering configuration](/docs/clustering/configuration).
 
-A static voter can serve transferred data while the metadata snapshot still names its previous disk. Compare the startup log's storage incarnation with the original inventory. Run `iggy-server --storage-preflight --replica-id N` on the stopped disk with the intended configuration. Preflight checks the binding only when the snapshot supplies it. On a mismatch, preserve all copies and recover the original disk or restore a consistent backup.
+A static voter can serve transferred data while the metadata snapshot still names its previous disk. Compare the startup log's storage incarnation with the original inventory. Run `iggy-server --storage-preflight --replica-id N` on the stopped disk with the intended configuration. Preflight checks the binding after replaying the committed metadata WAL over the snapshot in memory. On a mismatch, preserve all copies and recover the original disk or restore a consistent backup.
 
 `storage.revision` exists on nodes of a cluster with more than one metadata voter. It holds the metadata operation through which this disk's last recovery was proven by the other voters. A partition created at or below that operation with a missing initialization record or one from an earlier incarnation on this node counts as lost with its storage, and this node waits for a member that kept its history.
 

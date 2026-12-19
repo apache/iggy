@@ -43,7 +43,7 @@ use server_common::Message;
 use server_common::iobuf::Owned;
 use server_common::send_messages::decode_prepare_batch;
 use server_common::sharding::IggyNamespace;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::future::Future;
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
@@ -350,20 +350,51 @@ where
                 return self.plan_install_io();
             }
         }
+        if matches!(step, crate::PartitionIoStep::Progress) {
+            self.note_install_progress(&mut install);
+        }
         self.transition = Some(crate::iggy_partition::PendingPartitionTransition::Install(
             install,
         ));
         step
     }
 
+    fn note_install_progress(&self, install: &mut PendingInstall) {
+        let now = self.consensus().message_bus().monotonic_micros();
+        let elapsed = now.saturating_sub(install.last_progress_micros);
+        install.last_progress_micros = now;
+        if let InstallPhase::Submitted(phase) = &install.phase {
+            tracing::debug!(
+                target: "iggy.partitions.install",
+                namespace_raw = self.namespace().inner(),
+                ?phase,
+                dispatch_to_accept_us = elapsed,
+                "accepted partition install file completion"
+            );
+        } else {
+            tracing::debug!(
+                target: "iggy.partitions.install",
+                namespace_raw = self.namespace().inner(),
+                phase = ?install.phase,
+                elapsed_us = now.saturating_sub(install.queued_at_micros),
+                since_progress_us = elapsed,
+                "resuming partition install"
+            );
+        }
+    }
+
     fn drive_install_drain(&mut self, install: &mut PendingInstall) -> crate::PartitionIoStep {
-        if install.drain.is_none()
-            && let Some(chain) = &install.chain
-        {
-            // The owner finishes already selected commits and materialization
-            // before driving the install. Select replacements once the local
-            // history is stable, for both preflight and the final recheck.
-            install.remote_replacements = self.remote_replacements(&chain.remote);
+        if install.drain.is_none() {
+            if let Err(error) = self.check_held_ops(install.commit_op) {
+                self.fail_install(install, error);
+                return crate::PartitionIoStep::Progress;
+            }
+            // The lane has finished selected commits and materialization. The
+            // envelope depends on the offer and the old bytes, not on what
+            // commit watermarks or view announcements arrive during the swap.
+            if let Some(chain) = &install.chain {
+                install.remote_replacements = self.remote_replacements(install, &chain.remote);
+            }
         }
         if let Some(persistence) = &self.persistence {
             if install.drain.is_none() {
@@ -390,8 +421,6 @@ where
                 ),
             }
         } else if !install.remote_replacements.is_empty() {
-            // Even an isolated install must keep rollback until the remote
-            // versions pass the final check.
             install.disposition = InstallDisposition::Backup;
             install.phase = InstallPhase::Backup;
         } else {
@@ -401,10 +430,7 @@ where
     }
 
     fn preflight(&self, install: &mut PendingInstall) -> crate::PartitionIoStep {
-        let InstallPhase::Preflight(pending) = &mut install.phase else {
-            unreachable!("the driver is in remote preflight");
-        };
-        if pending.is_none() {
+        if matches!(install.phase, InstallPhase::Preflight(None)) {
             let replacements = std::mem::take(&mut install.remote_replacements);
             let (Some(&first), Some(chain)) = (replacements.first(), &install.chain) else {
                 install.phase = InstallPhase::Frontier;
@@ -416,18 +442,19 @@ where
             };
             let prefix = chain.chain.prefix;
             let remote = Rc::clone(&chain.remote);
-            *pending = Some(self.spawn_remote_check(first_offset, async move {
-                let records = replacements.into_iter().map(|i| &remote[i]);
-                let versions = store.validate_replacements(prefix, records).await?;
-                Ok(ValidatedReplacements {
-                    prefix,
-                    store,
-                    first_offset,
-                    versions,
-                })
-            }));
+            install.phase =
+                InstallPhase::Preflight(Some(self.spawn_remote_check(first_offset, async move {
+                    let records = replacements.into_iter().map(|i| &remote[i]);
+                    let versions = store.validate_replacements(prefix, records).await?;
+                    Ok(ValidatedReplacements {
+                        prefix,
+                        store,
+                        first_offset,
+                        versions,
+                    })
+                })));
         }
-        let Some(check) = pending else {
+        let InstallPhase::Preflight(Some(check)) = &mut install.phase else {
             unreachable!("remote preflight has started");
         };
         match check.observe() {
@@ -504,8 +531,12 @@ where
         crate::PartitionIoStep::Progress
     }
 
-    fn remote_replacements(&self, remote: &[SegmentRecord]) -> Vec<usize> {
-        let Some((first_remote, last_remote)) = remote.first().zip(remote.last()) else {
+    fn remote_replacements(
+        &self,
+        install: &PendingInstall,
+        remote: &[SegmentRecord],
+    ) -> Vec<usize> {
+        let Some(last_remote) = remote.last() else {
             return Vec::new();
         };
         let segments = self.log.segments();
@@ -518,9 +549,8 @@ where
             .peekable();
 
         let journal = &self.log.journal().inner;
-        let commit_min = self.consensus().commit_min();
-        let resident = if commit_min != 0
-            && first_remote.start_offset < self.offset_frontier()
+        let floor = self.fence_floor();
+        let resident = if install.commit_op != 0
             && journal
                 .oldest_resident_offset()
                 .is_some_and(|offset| offset <= last_remote.end_offset)
@@ -529,18 +559,27 @@ where
         } else {
             Vec::new()
         };
-        // The journal's offset index orders batches even when repair appended
-        // them out of order. Read the applied batches themselves: using just
-        // the frontier would count gaps and using the mint point would also
-        // count prepares that have not committed here.
-        let mut committed = resident
+        let offer_history = if resident.is_empty() {
+            BTreeMap::new()
+        } else {
+            self.offer_history(install, floor)
+        };
+        // The snapshot commits its own prefix. Missing identity evidence does
+        // not rule out an old batch, and actual ranges keep gaps out of the set.
+        let mut retained = resident
             .iter()
             .filter_map(|entry| {
                 let header = bytemuck::checked::try_from_bytes::<PrepareHeader>(
                     entry.as_slice().get(..size_of::<PrepareHeader>())?,
                 )
                 .ok()?;
-                if header.op > commit_min {
+                if header.op > install.commit_op
+                    || (header.op > floor
+                        && header.checksum != 0
+                        && offer_history
+                            .get(&header.op)
+                            .is_some_and(|&canonical| canonical != header.checksum))
+                {
                     return None;
                 }
                 let batch = materialization_batch_meta(entry, None).ok()??;
@@ -552,7 +591,7 @@ where
             .peek()
             .map(|range| range.0)
             .into_iter()
-            .chain(committed.peek().map(|range| range.0))
+            .chain(retained.peek().map(|range| range.0))
             .min()
         else {
             return Vec::new();
@@ -566,11 +605,11 @@ where
                 .next_if(|&(_, end)| end < record.start_offset)
                 .is_some()
             {}
-            while committed
+            while retained
                 .next_if(|&(_, end)| end < record.start_offset)
                 .is_some()
             {}
-            let (file, batch) = (local.peek(), committed.peek());
+            let (file, batch) = (local.peek(), retained.peek());
             if file.is_none() && batch.is_none() {
                 break;
             }
@@ -581,6 +620,44 @@ where
             }
         }
         replacements
+    }
+
+    fn offer_history(&self, install: &PendingInstall, floor: u64) -> BTreeMap<u64, u128> {
+        let mut history = BTreeMap::new();
+        let Some(checkpoint) = install
+            .offsets_wire
+            .checkpoint_prepare
+            .get(..size_of::<PrepareHeader>())
+            .and_then(|bytes| {
+                bytemuck::checked::try_pod_read_unaligned::<PrepareHeader>(bytes).ok()
+            })
+            .filter(|header| {
+                header.op > floor
+                    && header.checksum != 0
+                    && header.partition_incarnation == self.created_revision()
+            })
+        else {
+            return history;
+        };
+        let journal = &self.log.journal().inner;
+        let _: Option<u128> = history.insert(checkpoint.op, checkpoint.checksum);
+        let mut expected = checkpoint.parent;
+        for op in (floor + 1..checkpoint.op).rev() {
+            if expected == 0 {
+                break;
+            }
+            // The child names the canonical identity at this op even if no
+            // matching local header can continue the proof further back.
+            let _: Option<u128> = history.insert(op, expected);
+            let Some(header) = journal
+                .repair_header(op)
+                .filter(|header| header.checksum == expected)
+            else {
+                break;
+            };
+            expected = header.parent;
+        }
+        history
     }
 
     fn refuse_remote_replacement(
@@ -635,7 +712,10 @@ where
             // The backup can still restore segments, receipts, WAL and superblock.
             install.phase = if install.validated_replacements.is_some() {
                 InstallPhase::Recheck(None)
-            } else if self.persistence.is_some() {
+            } else if matches!(
+                install.disposition,
+                InstallDisposition::Mutating { backed_up: true }
+            ) {
                 InstallPhase::FinishBackup
             } else {
                 InstallPhase::ClearMissing
@@ -645,6 +725,12 @@ where
                 &mut install,
                 PartitionInstallError::FrontierNotDurable { frontier },
             );
+        } else if let Err(error) = self.check_held_ops(install.commit_op) {
+            // A commit beyond the cut can arrive during the frontier write.
+            // The old files are intact, but a durable frontier needs rollback.
+            self.fence_install_failure(install.commit_op);
+            install.failure = Some(error);
+            install.phase = InstallPhase::Done;
         } else {
             self.begin_install_swap(&mut install);
             install.phase = InstallPhase::RemoveSegments;
@@ -918,11 +1004,13 @@ where
             | InstallPhase::Submitted(_)
             | InstallPhase::Done => return Err(iggy_common::IggyError::CannotWriteToFile),
         };
+        let now = self.consensus().message_bus().monotonic_micros();
         let Some(crate::iggy_partition::PendingPartitionTransition::Install(install)) =
             self.transition.as_mut()
         else {
             unreachable!("install exists");
         };
+        install.last_progress_micros = now;
         install.phase = InstallPhase::Submitted(phase);
         Ok(Some(job))
     }
@@ -934,11 +1022,13 @@ where
         let path = self
             .retry_checkpoint_path(commit_op)
             .map_err(|_| iggy_common::IggyError::CannotWriteToFile)?;
+        let now = self.consensus().message_bus().monotonic_micros();
         let Some(crate::iggy_partition::PendingPartitionTransition::Install(install)) =
             self.transition.as_mut()
         else {
             unreachable!("install exists");
         };
+        install.last_progress_micros = now;
         install.phase = InstallPhase::Submitted(InstallFilePhase::RetryCheckpoint);
         Ok(crate::PartitionIoJob::RetryCheckpoint {
             path,
@@ -1191,6 +1281,7 @@ where
         else {
             return;
         };
+        self.note_install_progress(&mut install);
         let submitted = std::mem::replace(&mut install.phase, InstallPhase::Done);
         let outcome = match (submitted, result) {
             (
@@ -1870,9 +1961,12 @@ where
         } else {
             Vec::new()
         };
+        let queued_at_micros = self.consensus().message_bus().monotonic_micros();
         Ok(PendingInstall {
             _floor: floor,
             transfer_slot: None,
+            queued_at_micros,
+            last_progress_micros: queued_at_micros,
             commit_op,
             cleared_journal_head: 0,
             peer,

@@ -86,6 +86,15 @@ pub struct SegmentPosition {
     pub first_timestamp: u64,
 }
 
+/// Whether the WAL checkpoint can still take another batch by size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SegmentCheckpointExtent {
+    /// The next batch cannot extend the checkpoint's segment by size.
+    Full,
+    /// An append could still extend the checkpoint's segment by size.
+    Underfilled,
+}
+
 /// What the batches in a partition's segments are.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SegmentBodies {
@@ -557,49 +566,153 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             .await
     }
 
-    /// Whether the first retained segment change covered by the caller's
-    /// recovered commit point starts the checkpoint's immediate successor.
+    /// The retained, committed boundary that can move the checkpoint off a seal.
     #[must_use]
-    pub fn has_committed_segment_successor(&self, through_op: u64) -> bool {
-        self.committed_successor_cursor(through_op).is_some()
+    pub fn committed_segment_successor(&self, through_op: u64) -> Option<SegmentPosition> {
+        self.committed_successor_cursor(through_op, None)
+            .map(|(cursor, _, _)| cursor.position)
     }
 
-    fn committed_successor_cursor(&self, through_op: u64) -> Option<SegmentCursor> {
-        let checkpoint = self.state.segment_storage?.checkpoint;
-        if checkpoint.position.length == 0 || through_op <= self.state.checkpoint {
+    /// Move the physical checkpoint off an underfilled segment before sealing
+    /// it, or off a pinned reservation before retiring it. The operation
+    /// checkpoint is unchanged, so replay can lose the commit witness without
+    /// ever appending to the seal.
+    ///
+    /// # Errors
+    /// An unproved successor or a failed WAL barrier.
+    pub async fn pin_seal_successor<F>(
+        &mut self,
+        segment: SegmentPosition,
+        planted_start: u64,
+        through_op: u64,
+        max_size: u64,
+        anchor_gap: impl FnOnce(SegmentPosition) -> F,
+    ) -> io::Result<()>
+    where
+        F: std::future::Future<Output = io::Result<()>>,
+    {
+        self.ensure_healthy()?;
+        let Some(segments) = self.state.segment_storage else {
+            return Ok(());
+        };
+        let checkpoint = segments.checkpoint.position;
+        if checkpoint.start_offset != segment.start_offset
+            || checkpoint.length != segment.length
+            || checkpoint.next_offset != segment.next_offset
+            || checkpoint.length >= segments.max_size.max(max_size)
+        {
+            return Ok(());
+        }
+        let plan = self
+            .committed_successor_cursor(through_op, Some(planted_start))
+            .ok_or_else(|| invalid("cannot seal a checkpoint without a committed successor"))?;
+        self.pin_successor(segments, plan, anchor_gap)
+            .await
+            .map(|_| ())
+    }
+
+    // The optional op is the first body after a gap. The last flag says the
+    // successor is an empty roll, which may not have either file name yet.
+    fn committed_successor_cursor(
+        &self,
+        through_op: u64,
+        requested_start: Option<u64>,
+    ) -> Option<(SegmentCursor, Option<u64>, bool)> {
+        let segments = self.state.segment_storage?;
+        let checkpoint = segments.checkpoint;
+        if through_op <= self.state.checkpoint
+            || (checkpoint.position.length == 0
+                && (requested_start.is_none()
+                    || segments.reserved_generation != Some(checkpoint.generation)))
+        {
             return None;
         }
-        let (&op, entry) = self
-            .entries
-            .range((
-                Bound::Excluded(self.state.checkpoint),
-                Bound::Included(through_op),
-            ))
-            .find(|(_, entry)| entry.reference.is_some() || entry.next_offset.is_some())?;
         let next_offset = checkpoint.position.next_offset;
-        if let Some(reference) = entry.reference {
-            // A verified Send can rotate by age or shape. Pin just its
-            // starting point so the body is still represented by the suffix.
-            return (reference.start_offset == next_offset
-                && reference.position == 0
-                && reference.generation != checkpoint.generation)
-                .then_some(SegmentCursor {
+        let mut changes = self
+            .entries
+            .range((Bound::Excluded(self.state.checkpoint), Bound::Unbounded))
+            .filter(|(_, entry)| entry.reference.is_some() || entry.next_offset.is_some());
+        let (&op, first) = changes.next()?;
+        if op > through_op {
+            return None;
+        }
+        let from_body = |body_op, reference: SegmentReference, entry: &StoredPrepare| {
+            let start = reference.start_offset;
+            let gap = start > next_offset && entry.gap_start == Some(next_offset);
+            if (start != next_offset && !gap)
+                || reference.position != 0
+                || reference.generation == checkpoint.generation
+            {
+                return None;
+            }
+            Some((
+                SegmentCursor {
                     generation: reference.generation,
                     position: SegmentPosition {
-                        start_offset: next_offset,
-                        next_offset,
+                        start_offset: start,
+                        next_offset: start,
                         ..Default::default()
                     },
                     placed: entry.placed,
-                });
-        }
-        if entry.next_offset != Some(next_offset) {
+                },
+                gap.then_some(body_op),
+                false,
+            ))
+        };
+        let plan = if let Some(reference) = first.reference {
+            from_body(op, reference, first)?
+        } else {
+            if first.operation != Operation::RollSegment || first.next_offset != Some(next_offset) {
+                return None;
+            }
+            let mut body = None;
+            for (&body_op, entry) in changes {
+                if let Some(reference) = entry.reference {
+                    body = Some(from_body(body_op, reference, entry)?);
+                    break;
+                }
+                if entry.operation != Operation::RollSegment
+                    || entry.next_offset != Some(next_offset)
+                {
+                    return None;
+                }
+            }
+            match body {
+                Some(plan @ (_, None, _)) => plan,
+                Some(plan @ (_, Some(body_op), _))
+                    if body_op <= through_op && requested_start != Some(next_offset) =>
+                {
+                    plan
+                }
+                Some(_) => {
+                    // The roll is committed, but replay must still start here.
+                    // No body names the empty generation, so allocate a new one.
+                    let mut allocation = segments;
+                    let cursor = allocation
+                        .allocate(
+                            SegmentPosition {
+                                start_offset: next_offset,
+                                next_offset,
+                                ..Default::default()
+                            },
+                            checkpoint.placed,
+                        )
+                        .ok()?;
+                    (cursor, None, true)
+                }
+                None if segments.tail.position.start_offset == next_offset
+                    && segments.tail.position.length == 0
+                    && segments.tail.generation != checkpoint.generation =>
+                {
+                    (segments.tail, None, true)
+                }
+                None => return None,
+            }
+        };
+        if requested_start.is_some_and(|start| plan.0.position.start_offset != start) {
             return None;
         }
-        // Only a RollSegment records a next offset without a body reference.
-        self.segment_boundary(op).filter(|cursor| {
-            cursor.position.start_offset == next_offset && cursor.position.length == 0
-        })
+        Some(plan)
     }
 
     /// Pin the segment cursor at the start of the committed successor,
@@ -607,42 +720,120 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
     ///
     /// # Errors
     /// Returns an error if the boundary is not durable or cannot be published.
-    pub async fn pin_committed_successor(
+    pub async fn pin_committed_successor<F>(
         &mut self,
         through_op: u64,
-    ) -> io::Result<SegmentPosition> {
+        anchor_gap: impl FnOnce(SegmentPosition) -> F,
+    ) -> io::Result<SegmentPosition>
+    where
+        F: std::future::Future<Output = io::Result<()>>,
+    {
         self.ensure_healthy()?;
-        let mut segments = self
+        let segments = self
             .state
             .segment_storage
             .ok_or_else(|| invalid("segment storage is not enabled"))?;
-        let successor = self
-            .committed_successor_cursor(through_op)
+        let plan = self
+            .committed_successor_cursor(through_op, None)
             .filter(|_| self.durable_head == self.state.head)
             .ok_or_else(|| invalid("no durable committed successor at the checkpoint boundary"))?;
-        // Recovery already restored the physical tail and verified any later
-        // bodies. Both names of the successor must exist before we can point
-        // a new checkpoint at it; never create an empty replacement here.
-        let parent = self.segment_directory()?;
-        let public = parent.join(format!("{:020}.log", successor.position.start_offset));
-        if !self
-            .storage
-            .exists(&successor.path(&self.directory))
-            .await?
-            || !self.storage.exists(&public).await?
-        {
-            return Err(invalid("committed segment successor is missing"));
+        self.pin_successor(segments, plan, anchor_gap).await
+    }
+
+    async fn pin_successor<F>(
+        &mut self,
+        mut segments: SegmentState,
+        (successor, gap_op, empty): (SegmentCursor, Option<u64>, bool),
+        anchor_gap: impl FnOnce(SegmentPosition) -> F,
+    ) -> io::Result<SegmentPosition>
+    where
+        F: std::future::Future<Output = io::Result<()>>,
+    {
+        let start = successor.position.start_offset;
+        let public = self.segment_directory()?.join(format!("{start:020}.log"));
+        let retained = successor.path(&self.directory);
+        if empty {
+            self.check_empty_segment_successor(start).await?;
+            self.check_empty_public_segment(&retained).await?;
+            if successor.generation == segments.next_generation {
+                segments.next_generation += 1;
+            }
+            let reserve = (self.preallocate_segments && successor.key() == segments.tail.key())
+                .then_some(segments.max_size);
+            self.open_segment_file(successor.generation, start, 0, reserve)
+                .await?;
+            if !self.storage.exists(&public).await? {
+                self.storage.hard_link(&retained, &public).await?;
+                self.storage
+                    .sync_directory(self.segment_directory()?)
+                    .await?;
+            }
+        }
+        if !self.storage.same_file(&retained, &public).await? {
+            return Err(invalid(
+                "committed segment successor has missing or mismatched links",
+            ));
+        }
+        if gap_op.is_some() {
+            anchor_gap(successor.position).await?;
         }
         // A later cut can lose the commit witness but cannot reopen the seal.
+        let previous = segments.checkpoint.position;
+        let old_next = previous.next_offset;
+        if previous.length == 0 {
+            // The old slot can still restore this empty name from its
+            // generation. Keep its anchor until the rotation retires it.
+            self.check_empty_segment_successor(previous.start_offset)
+                .await?;
+            let old_public = self
+                .segment_directory()?
+                .join(format!("{old_next:020}.log"));
+            self.remove_segment_name(&old_public).await?;
+            self.storage
+                .sync_directory(self.segment_directory()?)
+                .await?;
+        }
         segments.checkpoint = successor;
-        segments.reserved_generation = None;
+        // The gap advances the append point, but it does not commit offsets.
+        segments.reserved_generation = gap_op.map(|_| successor.generation);
         let state = JournalState {
             segment_storage: Some(segments),
             ..self.state
         };
+        if !segments.valid() {
+            return Err(invalid("invalid durable segment boundaries"));
+        }
+        // A pin adds no prepare that could reconstruct it from the previous
+        // slot. Replace both atomically so even a crash before sealing cannot
+        // leave a rebooted writer with a fallback cursor behind a future seal.
         self.poisoned = true;
-        self.publish(state).await?;
+        self.sync_unpublished_records().await?;
+        let path = self.directory.join(super::FRONTIER_FILE_NAME);
+        self.frontier_sequence = Self::install_frontier(
+            &self.storage,
+            &self.directory,
+            &path,
+            state,
+            self.frontier_sequence,
+        )
+        .await?;
+        self.frontier = self.storage.open(&path, OpenMode::ReadWrite).await?;
         self.state = state;
+        self.durable_head = state.head;
+        self.retain_active_segment_file();
+        if let Some(op) = gap_op {
+            // Roll records store no offset. Match what an open will derive
+            // from the new checkpoint if a rewrite runs before the next open.
+            for (_, entry) in self
+                .entries
+                .range_mut((Bound::Excluded(self.state.checkpoint), Bound::Excluded(op)))
+            {
+                if entry.operation == Operation::RollSegment && entry.next_offset == Some(old_next)
+                {
+                    entry.next_offset = Some(successor.position.start_offset);
+                }
+            }
+        }
         self.poisoned = false;
         Ok(successor.position)
     }
@@ -650,7 +841,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
     pub(super) async fn preflight_segment_sweep(
         &self,
         committed_frontier: u64,
-        protect_seal: &(dyn Fn(SegmentPosition, bool) -> bool + Sync),
+        protect_seal: &dyn Fn(SegmentPosition, SegmentCheckpointExtent) -> bool,
     ) -> io::Result<Option<PublicSegmentSweep>> {
         let Some(segments) = self.state.segment_storage else {
             return Ok(None);
@@ -666,19 +857,36 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             }
         }
         let checkpoint = segments.checkpoint.position;
-        if !wal_is_behind
-            && (checkpoint.length == 0
-                || tail.start_offset != checkpoint.start_offset
-                || !protect_seal(checkpoint, self.segment_checkpoint_is_full()))
+        let extent = if self.segment_checkpoint_is_full() {
+            SegmentCheckpointExtent::Full
+        } else {
+            SegmentCheckpointExtent::Underfilled
+        };
+        let protected = checkpoint.length > 0 && protect_seal(checkpoint, extent);
+        let gap_successor = protected
+            .then(|| self.committed_segment_successor(self.state.head))
+            .flatten()
+            .filter(|successor| successor.start_offset > checkpoint.next_offset);
+        if gap_successor.is_some_and(|successor| successor.start_offset == tail.start_offset)
+            && !wal_is_behind
         {
+            self.check_recovered_public_tail(segments.tail).await?;
+        }
+        let protect_all_unowned =
+            wal_is_behind || (protected && tail.start_offset == checkpoint.start_offset);
+        if !protect_all_unowned && gap_successor.is_none() {
             return Ok(None);
         }
         // A later successor can begin above a gap. Inspect every unowned
         // file the boot sweep would remove before unlinking any of them.
         let parent = self.segment_directory()?;
         let sweep = self.plan_segment_sweep(parent, segments).await?;
-        for (_, name) in sweep.unowned() {
-            self.check_empty_public_segment(&parent.join(name)).await?;
+        for (offset, name) in sweep.unowned() {
+            if protect_all_unowned
+                || gap_successor.is_some_and(|successor| offset < successor.start_offset)
+            {
+                self.check_empty_public_segment(&parent.join(name)).await?;
+            }
         }
         Ok(Some(sweep))
     }
@@ -1578,23 +1786,18 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         let first = self
             .entries
             .range((Bound::Excluded(self.state.checkpoint), Bound::Unbounded))
-            .find_map(|(&op, entry)| {
+            .find_map(|(_, entry)| {
                 entry
                     .reference
-                    .map(|reference| (op, reference, entry.after_gap))
+                    .map(|reference| (reference, entry.gap_start))
             });
-        let Some((op, reference, true)) = first else {
+        let Some((reference, Some(gap_start))) = first else {
             return Ok(());
         };
         if reference.start_offset <= start || reference.position != 0 {
             return Ok(());
         }
-        let marker = self
-            .recovered_prepares
-            .binary_search_by_key(&op, |prepare| prepare.header().op)
-            .ok()
-            .and_then(|index| prepare_linked_start(self.recovered_prepares[index].as_slice()));
-        if marker != Some(LinkedStart::AfterGap { gap_start: start }) {
+        if gap_start != start {
             return Ok(());
         }
         let public = parent.join(format!("{start:020}.log"));
@@ -2399,7 +2602,11 @@ pub(super) fn decode_batch(prepare: &[u8]) -> io::Result<BatchHeader> {
 /// Whether the batch of a message prepare is marked to continue the log
 /// above a gap, see [`linked`].
 pub(super) fn starts_after_gap(prepare: &[u8]) -> bool {
-    prepare_linked_start(prepare).is_some_and(LinkedStart::is_after_gap)
+    prepare_gap_start(prepare).is_some()
+}
+
+pub(super) fn prepare_gap_start(prepare: &[u8]) -> Option<u64> {
+    prepare_linked_start(prepare).and_then(LinkedStart::gap_start)
 }
 
 fn prepare_linked_start(prepare: &[u8]) -> Option<LinkedStart> {

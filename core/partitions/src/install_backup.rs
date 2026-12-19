@@ -39,7 +39,7 @@ use crate::{CREATED_REVISION_FILE, FILE_SYNC_CONCURRENCY};
 /// new one.
 pub(crate) const COPY_BUFFER_BYTES: usize = 64 * 1024;
 
-const BACKUP: &str = ".install-backup";
+pub(crate) const BACKUP: &str = ".install-backup";
 const BUILDING: &str = ".install-building";
 const RETIRED: &str = ".install-retired";
 
@@ -243,10 +243,37 @@ fn is_scratch(name: &str) -> bool {
 mod tests {
     use super::*;
     use compio::fs::File;
+    use journal::read_only_storage::ReadOnlyStorage;
     use server_common::disk_io::DataFile;
     use std::cell::Cell;
     use std::os::unix::fs::FileExt;
     use std::rc::Rc;
+
+    #[compio::test]
+    async fn given_an_interrupted_install_when_inspecting_should_roll_back_only_in_memory() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let log = root.join("0.log");
+        std::fs::write(&log, b"original").unwrap();
+        begin(root, &BTreeSet::new()).await.unwrap();
+        std::fs::remove_file(&log).unwrap();
+        std::fs::write(&log, b"new").unwrap();
+        let storage = ReadOnlyStorage::new(root).unwrap();
+        recover_with_storage(root, &storage).await.unwrap();
+        assert_eq!(
+            storage
+                .open(&log, OpenMode::Read)
+                .await
+                .unwrap()
+                .read(0, 8)
+                .await
+                .unwrap(),
+            b"original"
+        );
+        assert!(!storage.exists(&root.join(BACKUP)).await.unwrap());
+        assert!(root.join(BACKUP).exists());
+        assert_eq!(std::fs::read(&log).unwrap(), b"new");
+    }
 
     #[compio::test]
     async fn interrupted_install_restores_segments_offsets_and_wal_together() {

@@ -41,6 +41,7 @@ use crate::stm::consumer_group::{JoinConsumerGroupRequest, LeaveConsumerGroupReq
 use crate::stm::result::{ApplyReply, CreateUserResult, UpdatePermissionsResult};
 use crate::stm::stream::{Streams, TruncatePartitionRequest};
 use crate::stm::user::{ChangePasswordRequest, IndexReadGrantsRequest, Users, UsersCommand};
+use crate::stm::user_import::apply_user_import;
 use crate::stm::{ApplyContext, StateMachine};
 use consensus::ClientTable;
 use iggy_binary_protocol::primitives::metadata_changes::WireUserKey;
@@ -96,6 +97,17 @@ where
             .read(|state| state.cluster.activation.active().is_some())
     {
         return Ok(ApplyReply::err(IggyError::ClusterOperationActive.as_code()));
+    }
+    if let Some(error) = mux.streams().read(|state| {
+        let migration = &state.cluster.migration;
+        migration
+            .refuses(prepare.header().operation)
+            .then(|| migration.refusal())
+    }) {
+        return Ok(ApplyReply::err(error.as_code()));
+    }
+    if let Some(result) = apply_user_import(&prepare, mux.users(), mux.streams()) {
+        return result;
     }
     if let Some(result) = apply_scoped_grants(&prepare, mux.users(), mux.streams()) {
         return result;
@@ -166,6 +178,14 @@ pub trait GatedApply:
     /// # Errors
     /// Propagates the underlying [`StateMachine::update`] error.
     fn gated_update(&self, prepare: Message<PrepareHeader>) -> Result<ApplyReply, IggyError>;
+
+    /// Bind migration requests to the local metadata log before replay.
+    ///
+    /// # Errors
+    /// Returns an error if the metadata writer is unavailable.
+    fn bind_migration_log(&self, _log_id: Option<u128>) -> Result<(), IggyError> {
+        Ok(())
+    }
 
     /// Records the retirement debt a replayed `FinalizeSession` carried.
     fn record_retirement_debt(&self, debts: &[RetirementDebt], metadata_op: u64);
@@ -256,6 +276,10 @@ impl GatedApply for MuxStateMachine<variadic!(Users, Streams)> {
 
     fn gated_update(&self, prepare: Message<PrepareHeader>) -> Result<ApplyReply, IggyError> {
         gated_apply(self, prepare)
+    }
+
+    fn bind_migration_log(&self, log_id: Option<u128>) -> Result<(), IggyError> {
+        self.streams().bind_migration_log(log_id)
     }
 
     fn record_retirement_debt(&self, debts: &[RetirementDebt], metadata_op: u64) {
@@ -659,6 +683,7 @@ fn apply_scoped_grants(
         | UsersCommand::DeletePersonalAccessToken(..)
         | UsersCommand::RemoveGrants(..)
         | UsersCommand::IndexReadGrants(..)
+        | UsersCommand::ImportUsers(..)
         | UsersCommand::RestoreSnapshot(..) => unreachable!(),
     };
     if permissions.streams.is_empty() {

@@ -62,7 +62,9 @@ use iggy_binary_protocol::responses::personal_access_tokens::get_personal_access
 use iggy_binary_protocol::responses::streams::StreamResponse;
 use iggy_binary_protocol::responses::streams::get_stream::{GetStreamResponse, TopicResponse};
 use iggy_binary_protocol::responses::system::DescribeOptionsResponse;
-use iggy_binary_protocol::responses::system::get_cluster_identity::ClusterIdentityResponse;
+use iggy_binary_protocol::responses::system::get_cluster_identity::{
+    ClusterIdentityResponse, PeerIdentityResponse,
+};
 use iggy_binary_protocol::responses::system::get_cluster_metadata::{
     ClusterMetadataResponse, ClusterNodeResponse,
 };
@@ -392,13 +394,12 @@ where
         GET_CLUSTER_METADATA_CODE => Ok(NonReplicatedResponse::Bytes(
             build_cluster_metadata_response(roster, shard, client_ip).to_bytes(),
         )),
-        GET_CLUSTER_IDENTITY_CODE => Ok(NonReplicatedResponse::Bytes(
-            ClusterIdentityResponse {
-                predecessors: recovered_predecessors(shard),
-                ..ClusterIdentityResponse::from(roster.identity(own_cluster_uid(shard)))
-            }
-            .to_bytes(),
-        )),
+        GET_CLUSTER_IDENTITY_CODE => {
+            let identity = ClusterIdentityResponse::from(roster.identity(own_cluster_uid(shard)));
+            Ok(NonReplicatedResponse::Bytes(
+                with_recovery(shard, identity).to_bytes(),
+            ))
+        }
         GET_STATS_CODE => Ok(NonReplicatedResponse::Bytes(
             build_stats_response(shard, clients_count)?.to_bytes(),
         )),
@@ -479,6 +480,26 @@ where
             Some(meta) if meta.is_replicated() => Err(IggyError::FeatureUnavailable),
             _ => Err(IggyError::InvalidCommand),
         },
+    }
+}
+
+/// `identity` with the origin recoveries of this cluster, which a peer's link
+/// reads.
+fn with_recovery<B, MJ, S, SB>(
+    shard: &ShellShard<B, MJ, S, SB>,
+    identity: ClusterIdentityResponse,
+) -> PeerIdentityResponse
+where
+    B: ShellBus,
+    SB: SuperblockStore,
+{
+    let (predecessors, restored_revision) = recovered_predecessors(shard);
+    PeerIdentityResponse {
+        identity: ClusterIdentityResponse {
+            predecessors,
+            ..identity
+        },
+        restored_revision,
     }
 }
 
@@ -1218,6 +1239,11 @@ fn partitions_page(
         .partitions_after(after, query.descending)
         .map(|partition| (WirePageCursor::Id(partition.id as u64), partition));
     collect_page(walk, query.limit as usize, PAGE_BUDGET, |partition| {
+        // A snapshot install publishes the partitions before the frontier, and
+        // a caller takes the page's op as one at which they existed.
+        if partition.created_op > metadata_op {
+            return Err(IggyError::TransientNotAccepted);
+        }
         partition_response(streams, stream_id, topic_id, partition, metadata_op, nodes).map(Some)
     })
 }

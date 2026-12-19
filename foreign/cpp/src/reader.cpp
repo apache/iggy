@@ -269,6 +269,80 @@ void IggyConsumer::Close() {
     RethrowAsIggyException([this](ffi::ErrorInfo &error_info) { consumer_->close(error_info); });
 }
 
+GeoReadException::GeoReadException(const std::string &message, ffi::GeoReadErrorInfo &error)
+    : ReadException(message, error.read) {
+    if (!error.origin.empty()) {
+        origin_ = std::shared_ptr<const GeoOrigin>(new GeoOrigin(error.origin[0]->copy()));
+        stream_ = std::make_shared<const std::string>(error.stream);
+    }
+}
+
+GeoReceivedMessage::GeoReceivedMessage(ffi::GeoReceivedMessage &received)
+    : received_(received.received), origin_(received.origin->copy()) {}
+
+ffi::GeoConsumerOptions GeoConsumerOptions::ToFfi() const {
+    ffi::GeoConsumerOptions options{};
+    switch (sources_) {
+        case GeoSources::Both:
+            options.sources = ffi::GeoSources::Both;
+            break;
+        case GeoSources::LocalOnly:
+            options.sources = ffi::GeoSources::LocalOnly;
+            break;
+        case GeoSources::ShadowsOnly:
+            options.sources = ffi::GeoSources::ShadowsOnly;
+            break;
+        default:
+            throw IggyException("Invalid geo sources");
+    }
+    options.has_discovery_interval = discovery_interval_.has_value();
+    options.discovery_interval_micros =
+        discovery_interval_ ? static_cast<std::uint64_t>(discovery_interval_->count()) : 0;
+    return options;
+}
+
+std::optional<GeoReceivedMessage> IggyGeoConsumer::Next(std::chrono::microseconds timeout) {
+    const auto timeout_micros = timeout.count() > 0 ? static_cast<std::uint64_t>(timeout.count()) : 0;
+    ffi::GeoReadErrorInfo error{};
+    auto received = [this, timeout_micros, &error] {
+        try {
+            return consumer_->next(timeout_micros, error);
+        } catch (const std::exception &failure) {
+            throw GeoReadException(failure.what(), error);
+        }
+    }();
+    if (received.empty()) {
+        return std::nullopt;
+    }
+    return GeoReceivedMessage(received[0]);
+}
+
+void IggyGeoConsumer::Commit(const Checkpoint &checkpoint) {
+    RethrowAsIggyException(
+        [this, &checkpoint](ffi::ErrorInfo &error_info) { consumer_->commit(*checkpoint.inner_, error_info); });
+}
+
+void IggyGeoConsumer::Mark(const Checkpoint &checkpoint) {
+    RethrowAsIggyException(
+        [this, &checkpoint](ffi::ErrorInfo &error_info) { consumer_->mark(*checkpoint.inner_, error_info); });
+}
+
+void IggyGeoConsumer::Seek(const GeoOrigin &origin, std::uint32_t partition_id, const PollingStrategy &start) {
+    RethrowAsIggyException([&](ffi::ErrorInfo &error_info) {
+        consumer_->seek(*origin.inner_, partition_id, ToFfiStrategy(start), error_info);
+    });
+}
+
+void IggyGeoConsumer::Seek(const GeoOrigin &origin, std::uint32_t partition_id, const Continuation &continuation) {
+    RethrowAsIggyException([&](ffi::ErrorInfo &error_info) {
+        consumer_->seek(*origin.inner_, partition_id, *continuation.inner_, error_info);
+    });
+}
+
+void IggyGeoConsumer::Close() {
+    RethrowAsIggyException([this](ffi::ErrorInfo &error_info) { consumer_->close(error_info); });
+}
+
 PolledMessages IggyBlockingClient::PollMessages(const Consumer &consumer,
                                                 const Identifier &stream,
                                                 const Identifier &topic,
@@ -334,6 +408,17 @@ IggyConsumer IggyBlockingClient::GroupConsumer(const std::string &name,
                                                const ConsumerOptions &options) {
     return RethrowAsIggyException([&](ffi::ErrorInfo &error_info) {
         return IggyConsumer(Handle()->consumer(name, stream.ToFfi(), topic.ToFfi(), true, options.ToFfi(), error_info));
+    });
+}
+
+IggyGeoConsumer IggyBlockingClient::GeoGroupConsumer(const std::string &name,
+                                                     const Identifier &stream,
+                                                     const Identifier &topic,
+                                                     const GeoConsumerOptions &geo_options,
+                                                     const ConsumerOptions &options) {
+    return RethrowAsIggyException([&](ffi::ErrorInfo &error_info) {
+        return IggyGeoConsumer(Handle()->geo_consumer(name, stream.ToFfi(), topic.ToFfi(), geo_options.ToFfi(),
+                                                      options.ToFfi(), error_info));
     });
 }
 

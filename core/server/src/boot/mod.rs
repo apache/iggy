@@ -25,6 +25,7 @@
 
 mod credentials;
 mod fd_limit;
+mod fresh;
 mod handoff;
 pub(crate) mod ipc;
 mod learners;
@@ -32,6 +33,7 @@ mod listeners;
 mod memory;
 /// Shard 0's driver of the local steps of a metadata voter transition.
 pub mod metadata_transition;
+mod partition_preflight;
 mod recovery;
 mod storage_preflight;
 #[cfg(feature = "systemd")]
@@ -42,6 +44,8 @@ mod topology;
 pub use crate::dispatch::host::ServerHost;
 pub use credentials::{apply_default_root_credentials, initialize_root_user};
 pub use fd_limit::{OpenFileLimit, OpenFileLimitError, raise_open_file_limit};
+#[cfg(test)]
+pub(crate) use partition_preflight::inspect_fixture_wal;
 pub use storage_preflight::storage_preflight;
 pub use threads::ShardHandles;
 
@@ -118,7 +122,6 @@ use metadata::{AppliedFrontier, ReplicaIdentity};
 use partitions::{FatalCommit, StoreViewRequest};
 use server_common::Message;
 use server_common::bootstrap::create_directories;
-use server_common::fs_utils::remove_dir_all;
 use server_common::log::{Logging, LoggingSettings, TelemetrySettings};
 use server_common::sharding::IggyNamespace;
 use shard::metrics::{ShardMetrics, frame_drop_reason, frame_drop_variant};
@@ -267,7 +270,7 @@ pub async fn prepare_runtime_dirs(
         .await
         .map_err(ServerError::DiskIoProbe)?;
     if fresh {
-        wipe_system_path(config).await?;
+        fresh::wipe_system_path(config).await?;
     }
     if format == Some(STORAGE_FORMAT) {
         // The boot that published this marker can have stopped between the
@@ -388,39 +391,6 @@ fn persist_storage_format(system_path: &Path) -> Result<(), ServerError> {
         .and_then(|directory| directory.sync_all())
         .map_err(|source| ServerError::StorageFormatIo {
             path: system_path.join(STORAGE_FORMAT_FILE),
-            source,
-        })
-}
-
-/// Delete the configured system path so the server boots on empty state.
-async fn wipe_system_path(config: &ServerConfig) -> Result<(), ServerError> {
-    let path = config.get_system_path();
-    // `path` is relative by default and IGGY_PATH-overridable,
-    // so report what is actually about to be deleted, not what was configured.
-    let resolved = std::path::absolute(&path).unwrap_or_else(|_| PathBuf::from(&path));
-
-    if config.cluster.enabled {
-        warn!(
-            path = %resolved.display(),
-            "--fresh wipes only this replica; recovery after erasing its entire metadata \
-             directory is outside the automatic recovery guarantee. Wiping a quorum \
-             destroys committed data. Do not keep --fresh in a restart service command"
-        );
-    }
-
-    if !Path::new(&path).exists() {
-        info!(path = %resolved.display(), "--fresh: system path does not exist, nothing to remove");
-        return Ok(());
-    }
-
-    warn!(path = %resolved.display(), "--fresh: removing the system path, ALL local data will be deleted");
-    // A half-removed directory is worse than no removal at all: the surviving
-    // superblock and snapshot no longer pair up, and boot would report the
-    // leftovers as a durability violation rather than as a failed wipe.
-    remove_dir_all(&path)
-        .await
-        .map_err(|source| ServerError::FreshWipeFailed {
-            path: resolved,
             source,
         })
 }
@@ -1382,11 +1352,7 @@ async fn recover_owner_metadata(
         &recovered.restore,
         recorded.map(|record| &record.source),
     )?;
-    let voting_group = match &metadata_group {
-        Some(group) if group.learner.is_some() => None,
-        Some(group) => Some(group.configuration.members().len()),
-        None => Some(topology.replica_count),
-    };
+    let voting_group = metadata_voters(topology, metadata_group.as_ref());
     let snapshot_op = recovered
         .snapshot
         .as_ref()
@@ -1443,6 +1409,17 @@ async fn recover_owner_metadata(
         }),
         root_credentials,
     ))
+}
+
+const fn metadata_voters(
+    topology: &TcpTopology,
+    group: Option<&recovery::RestoredMetadataGroup>,
+) -> Option<u8> {
+    match group {
+        Some(group) if group.learner.is_some() => None,
+        Some(group) => Some(group.configuration.members().len()),
+        None => Some(topology.replica_count),
+    }
 }
 
 /// A learner has no voting group. A sole voter has no peer to answer a
@@ -1764,7 +1741,7 @@ async fn start_shard_tasks(
     senders_for_notifier: Vec<TaggedSender>,
     metrics_for_notifier: ShardMetrics,
     recorded: Option<MetadataBootstrap>,
-    unbuilt: Vec<IggyNamespace>,
+    unbuilt: Vec<(IggyNamespace, u64)>,
     chain_rebuilds: Vec<(IggyNamespace, StoreViewRequest)>,
 ) -> Result<(Option<PumpHandle>, Rc<ReconcilerCtx>, StopSignals), ServerError> {
     let BuiltShard {
@@ -1971,7 +1948,7 @@ fn spawn_message_pump(
 /// build left unbuilt. Returns its context.
 fn start_reconciler(
     built: &BuiltShard<'_>,
-    unbuilt: Vec<IggyNamespace>,
+    unbuilt: Vec<(IggyNamespace, u64)>,
     chain_rebuilds: Vec<(IggyNamespace, StoreViewRequest)>,
     reconcile_wake_rx: ShardReceiver<()>,
     reconcile_stop_rx: ShardReceiver<()>,

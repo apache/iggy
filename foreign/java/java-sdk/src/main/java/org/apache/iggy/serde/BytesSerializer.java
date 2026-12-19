@@ -100,6 +100,8 @@ public final class BytesSerializer {
     /** The timestamp delta is a u32 microsecond offset from the batch origin timestamp. */
     private static final BigInteger MAX_TIMESTAMP_DELTA_MICROS = BigInteger.valueOf(0xFFFF_FFFFL);
 
+    private static final long MAX_UNSIGNED_INT = 0xFFFF_FFFFL;
+
     /** Encoded user headers of a message that carries none. */
     private static final byte[] EMPTY_USER_HEADERS = new byte[0];
 
@@ -135,6 +137,11 @@ public final class BytesSerializer {
     }
 
     public static ByteBuf toBytes(Optional<Long> optionalLong) {
+        long value = optionalLong.orElse(0L);
+        if (value < 0 || value > MAX_UNSIGNED_INT) {
+            throw new IggyInvalidArgumentException(
+                    "Value must be between 0 and " + MAX_UNSIGNED_INT + ", got " + value);
+        }
         var buffer = Unpooled.buffer(5);
         if (optionalLong.isPresent()) {
             buffer.writeByte(1);

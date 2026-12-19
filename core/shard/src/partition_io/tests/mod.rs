@@ -111,6 +111,7 @@ mod commit_batches;
 mod control_frames;
 mod io_lanes;
 mod metadata_repair;
+mod migration_seals;
 mod released_bodies;
 mod repair_donors;
 mod repair_rings;
@@ -459,13 +460,26 @@ fn test_owner_shaped<B: MessageBus + Clone + 'static>(
 fn test_owner_of_metadata<B: MessageBus + Clone + 'static>(
     bus: &B,
     store: Option<&Rc<HeldSuperblock>>,
-    (repair_memory, repair_rings): (
+    budgets: (
         Option<Arc<partitions::RepairMemoryBudget>>,
         Option<Rc<partitions::RepairRingBudget>>,
     ),
     shape: impl FnOnce(&mut StreamsInner),
 ) -> (IoTestShard<B>, TaggedSender) {
-    let shard_id = ShardId::new(0);
+    test_owner_with_slots(bus, store, budgets, shape, None)
+}
+
+fn test_owner_with_slots<B: MessageBus + Clone + 'static>(
+    bus: &B,
+    store: Option<&Rc<HeldSuperblock>>,
+    (repair_memory, repair_rings): (
+        Option<Arc<partitions::RepairMemoryBudget>>,
+        Option<Rc<partitions::RepairRingBudget>>,
+    ),
+    shape: impl FnOnce(&mut StreamsInner),
+    slots: Option<(ShardId, partitions::TransferSlots)>,
+) -> (IoTestShard<B>, TaggedSender) {
+    let shard_id = slots.as_ref().map_or(ShardId::new(0), |(id, _)| *id);
     let config = PartitionsConfig {
         messages_required_to_save: 100,
         size_of_messages_required_to_save: IggyByteSize::from(SEGMENT_BYTES),
@@ -477,6 +491,9 @@ fn test_owner_of_metadata<B: MessageBus + Clone + 'static>(
         path_layout: PartitionPathLayout::default(),
     };
     let mut partitions = IggyPartitions::new(shard_id, config);
+    if let Some((_, slots)) = slots {
+        partitions = partitions.with_transfer_slots(slots);
+    }
     if let Some(budget) = repair_memory {
         partitions = partitions.with_repair_memory(budget);
     }

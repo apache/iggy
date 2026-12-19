@@ -303,6 +303,31 @@ public sealed class PartitionReaderTests
     }
 
     /// <summary>
+    ///     A read for a canceled call would store offsets of messages that nobody asked for, and a rebalance before
+    ///     the close would leave them behind the stored offset.
+    /// </summary>
+    [Fact]
+    public async Task given_on_read_when_a_waiting_call_is_canceled_should_start_no_other_read()
+    {
+        using var cluster = new ReaderCluster(1) { Limit = 0 };
+        using var client = await cluster.ConnectAsync();
+        await using var reader = await Reader(client, CommitPolicy.OnRead, 1).BuildAsync(Token);
+        using var canceled = CancellationTokenSource.CreateLinkedTokenSource(Token);
+        var waiting = reader.NextAsync(canceled.Token).AsTask();
+        await UntilAsync(() => cluster.Fetches.Count + cluster.Polls.Count > 1);
+        await canceled.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => waiting);
+        // A read that went out before the cancel still ends.
+        await Task.Delay(300, Token);
+
+        cluster.Limit = 2;
+        await Task.Delay(300, Token);
+
+        Assert.Empty(cluster.Stored);
+        Assert.Equal(0ul, (await reader.NextAsync(Token)).Messages[0].Header.Offset);
+    }
+
+    /// <summary>
     ///     A read from the start would store its end, and the next read from Next would go on from the stored offset
     ///     5. With on read commits a partition with a stored offset resumes after it instead.
     /// </summary>
@@ -3664,6 +3689,42 @@ public sealed class PartitionReaderTests
             Assert.Equal((1u, 2ul), (next.PartitionId, next.Messages[0].Header.Offset));
             Assert.Equal(2, cluster.Joins);
             Assert.Equal(session, ((ISessionGenerationProvider)client).SessionGeneration);
+        }
+        finally
+        {
+            await reader.CloseAsync(Token);
+        }
+    }
+
+    /// <summary>
+    ///     Another topic took the id while the client had no membership. The check finds it before the join, or after
+    ///     it, where the member leaves again.
+    /// </summary>
+    [Theory]
+    [InlineData(0, 1, 0)]
+    [InlineData(1, 2, 1)]
+    public async Task given_a_replaced_topic_when_joining_again_should_refuse_it(int passes, int joins, int leaves)
+    {
+        using var cluster = new ReaderCluster(1) { Assignment = [1] };
+        using var client = await cluster.ConnectAsync();
+        var checks = 0;
+        var reader = await client.Reader(Stream, Topic, Consumer.Group("readers"))
+            .WithOptions(new PollOptions { MaxWait = TimeSpan.FromMilliseconds(100) })
+            .WithRetryInterval(RetryInterval)
+            .WithRejoinCheck(_ => Interlocked.Increment(ref checks) > passes
+                ? Task.FromException(VsrError.Exception(VsrError.TOPIC_NAME_NOT_FOUND, "replaced"))
+                : Task.CompletedTask)
+            .BuildAsync(Token);
+        try
+        {
+            await reader.NextAsync(Token);
+            cluster.MemberForgotten = true;
+
+            var error = await NextErrorAsync(reader);
+
+            Assert.Equal(VsrError.TOPIC_NAME_NOT_FOUND,
+                Assert.IsType<IggyInvalidStatusCodeException>(error.InnerException).StatusCode);
+            Assert.Equal((joins, leaves), (cluster.Joins, cluster.Leaves));
         }
         finally
         {

@@ -18,9 +18,12 @@
 //! An overloaded node gives up the partition primaries it leads, with the
 //! pass that a node that leaves runs, and takes them again once it recovered.
 
-use super::{HANDOFF_NODES, HeartbeatAnswers, PrimaryHandoff, partition_takes_handoff};
+use super::{
+    HANDOFF_NODES, HeartbeatAnswers, PrimaryHandoff, partition_kept_up, partition_log_ready,
+};
 use crate::IggyShard;
 use consensus::PartitionsHandle;
+use iggy_binary_protocol::CommitReplyEntry;
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
 use partitions::IggyPartition;
@@ -102,16 +105,7 @@ where
         if !pass_due {
             return;
         }
-        let partitions = self.plane.partitions();
-        let led: Vec<IggyNamespace> = partitions
-            .namespaces()
-            .filter(|namespace| {
-                partitions
-                    .peek_by_ns(namespace)
-                    .is_some_and(|partition| partition.consensus().is_primary())
-            })
-            .copied()
-            .collect();
+        let led = self.local_primaries();
         if led.is_empty() {
             *handoff = PrimaryHandoff::Shed {
                 next_pass: now + SHED_PASS_INTERVAL,
@@ -126,12 +120,25 @@ where
         *handoff = PrimaryHandoff::Walking {
             shedding: true,
             answers_due_at: self.heartbeat_answers_due_at(&led),
-            remaining: led,
+            remaining: led.into(),
             handed_off: Vec::new(),
             given: Box::new([0; HANDOFF_NODES]),
             leaving: 0,
             answers: HeartbeatAnswers::default(),
         };
+    }
+
+    pub(super) fn local_primaries(&self) -> Vec<IggyNamespace> {
+        let partitions = self.plane.partitions();
+        partitions
+            .namespaces()
+            .filter(|namespace| {
+                partitions
+                    .peek_by_ns(namespace)
+                    .is_some_and(|partition| partition.consensus().is_primary())
+            })
+            .copied()
+            .collect()
     }
 
     /// What every partition of this node shares when a primary asks for a
@@ -160,12 +167,30 @@ impl NodeHandoffState {
         self.overloaded || self.leaving
     }
 
-    /// Whether the node turns down the handoff of `partition`: it refuses
-    /// every handoff, or this replica could not take the partition over now.
-    pub(crate) fn refuses_handoff_of<B: MessageBus, SB: SuperblockStore>(
+    pub(crate) const fn metadata_reply_flags(self) -> u8 {
+        if self.refuses_handoffs() {
+            CommitReplyEntry::LEAVING
+        } else {
+            0
+        }
+    }
+
+    /// A healthy copy can still decline primaryship until the node recovers from overload or probation.
+    pub(crate) fn partition_reply_flags<B: MessageBus, SB: SuperblockStore>(
         self,
         partition: &IggyPartition<B, SB>,
-    ) -> bool {
-        self.refuses_handoffs() || !partition_takes_handoff(partition, self.probation)
+    ) -> u8 {
+        // A commit announced by this heartbeat may still await application. Only its absence matters.
+        if self.leaving
+            || !partition_log_ready(partition)
+            || partition.repair().is_some()
+            || !partition.holds_known_commits()
+        {
+            CommitReplyEntry::COPY_UNAVAILABLE | CommitReplyEntry::LEAVING
+        } else if self.overloaded || !partition_kept_up(partition, self.probation) {
+            CommitReplyEntry::LEAVING
+        } else {
+            0
+        }
     }
 }

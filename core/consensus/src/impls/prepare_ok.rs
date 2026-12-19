@@ -287,6 +287,15 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         if let Some(unreachable) = unreachable
             && let Some(bit) = 1_u32.checked_shl(u32::from(member))
         {
+            if unreachable
+                && let Some(progress) = self
+                    .commit_announcements
+                    .borrow_mut()
+                    .replicas
+                    .get_mut(usize::from(member))
+            {
+                progress.record_service_reply(self.now_ticks(), false);
+            }
             let mask = self.member_unreachable.get();
             self.member_unreachable
                 .set(if unreachable { mask | bit } else { mask & !bit });

@@ -74,6 +74,23 @@ pub const TOPIC_MASK: u64 = (1u64 << TOPIC_BITS) - 1;
 /// Mask of the stream id field after the shift.
 pub const STREAM_MASK: u64 = (1u64 << STREAM_BITS) - 1;
 
+/// Pack a valid stream, topic and partition into the namespace used for migration fences.
+/// Returns `None` if any id exceeds its supported range.
+#[must_use]
+pub const fn partition_namespace(stream_id: u32, topic_id: u32, partition_id: u32) -> Option<u64> {
+    if stream_id as usize >= MAX_STREAMS
+        || topic_id as usize >= MAX_TOPICS
+        || partition_id as usize >= MAX_PARTITIONS
+    {
+        return None;
+    }
+    Some(
+        ((stream_id as u64) << STREAM_SHIFT)
+            | ((topic_id as u64) << TOPIC_SHIFT)
+            | ((partition_id as u64) << PARTITION_SHIFT),
+    )
+}
+
 /// Total bits used by the packed namespace layout (stream | topic | partition).
 /// Any `u64` whose set bits all sit within this range is a legal packable namespace.
 pub const PACKED_NAMESPACE_BITS: u32 = STREAM_BITS + TOPIC_BITS + PARTITION_BITS;
@@ -123,6 +140,17 @@ mod tests {
     /// Group ids ride the wire and pick the shard, so every bit position is
     /// part of the protocol: partition in bits 0..20, topic in 20..32 and
     /// stream in 32..52.
+    #[test]
+    fn given_partition_ids_when_packing_a_fence_should_refuse_overflowing_fields() {
+        assert_eq!(
+            partition_namespace(3, 5, 7),
+            Some((3_u64 << 32) | (5 << 20) | 7)
+        );
+        assert_eq!(partition_namespace(1 << 20, 0, 0), None);
+        assert_eq!(partition_namespace(0, 4096, 0), None);
+        assert_eq!(partition_namespace(0, 0, 1_000_000), None);
+    }
+
     #[test]
     fn given_the_packed_layout_when_reading_shifts_and_masks_should_place_each_field_in_its_bits() {
         assert_eq!((PARTITION_SHIFT, TOPIC_SHIFT, STREAM_SHIFT), (0, 20, 32));

@@ -309,6 +309,290 @@ async fn given_an_explicit_roll_when_materializing_should_split_chunks_at_it() {
 }
 
 #[compio::test]
+async fn given_a_heartbeat_committed_underfilled_roll_when_reopening_should_keep_the_seal() {
+    Box::pin(assert_heartbeat_roll_reopens(false)).await;
+}
+
+#[compio::test]
+async fn given_a_checkpoint_queued_before_an_underfilled_roll_when_reopening_should_keep_the_seal()
+{
+    Box::pin(assert_heartbeat_roll_reopens(true)).await;
+}
+
+async fn assert_heartbeat_roll_reopens(checkpoint_pending: bool) {
+    let root = tempfile::tempdir().unwrap();
+    let (mut partition, config) = aged_backup(root.path(), IggyExpiry::NeverExpire).await;
+    let namespace = partition.namespace();
+    let directory = config.get_partition_path(1, 1, 0);
+    partition.runtime_options.tiered_storage = true;
+    partition
+        .open_segment_chain(crate::object_prefix(namespace, 0))
+        .await
+        .unwrap();
+    set_offset_dirs_under(&mut partition, std::path::Path::new(&directory));
+    let mut parent = replicate_stamped(&mut partition, &config, 1, 0, &[1_000]).await;
+    let persistence = Rc::clone(partition.persistence.as_ref().unwrap());
+    persistence.request_checkpoint();
+    assert!(
+        Box::pin(partition.checkpoint_persistence(&config))
+            .await
+            .is_some()
+    );
+    Box::pin(settle_partition_io(&mut partition, &config)).await;
+    persistence.drain().await.unwrap();
+    assert_eq!(persistence.checkpoint_op(), 1);
+
+    if checkpoint_pending {
+        parent = replicate_stamped(&mut partition, &config, 2, parent, &[1_001]).await;
+    }
+    let roll_op = if checkpoint_pending { 3 } else { 2 };
+    let roll = roll_segment_prepare(roll_op, parent);
+    assert_eq!(roll.header().commit, 0);
+    partition.on_replicate(roll).await;
+    persistence.drain().await.unwrap();
+    commit_on_heartbeat(&mut partition, &config, roll_op).await;
+    let next_offset = roll_op - 1;
+    if checkpoint_pending {
+        let writer = hold_wal_writer(&persistence);
+        persistence.checkpoint(2);
+        assert!(persistence.checkpoint_pending());
+        assert_eq!(persistence.segment_checkpoint().unwrap().next_offset, 1);
+
+        assert!(partition.begin_materialization(roll_op, u64::MAX).unwrap());
+        assert!(matches!(
+            partition.drive_materialization().unwrap(),
+            MaterializationStep::Ready
+        ));
+        let job = partition.capture_materialization(&config).unwrap().unwrap();
+        assert!(matches!(job, crate::PartitionIoJob::Rotate { .. }));
+        assert_eq!(persistence.checkpoint_op(), 1);
+
+        // The serialized writer reaches the exact seal boundary only after
+        // capture. Let it finish before running the captured rotation.
+        writer.await;
+        assert_eq!(persistence.checkpoint_op(), 2);
+        let result = job.execute().await;
+        partition.accept_materialization_phase(result).unwrap();
+    } else {
+        settle_partition_io(&mut partition, &config).await;
+        partition.flush_committed_messages(&config).await.unwrap();
+        settle_partition_io(&mut partition, &config).await;
+    }
+    assert_eq!(
+        layout(&partition),
+        [
+            (0, next_offset - 1, true),
+            (next_offset, next_offset, false)
+        ]
+    );
+    assert!(partition.sealed_segment_record(0).is_some());
+    assert_eq!(persistence.checkpoint_op(), next_offset);
+    let runtime = partition.runtime_options;
+    drop(persistence);
+    drop(partition);
+
+    let evidence = crate::WalRecoveryEvidence::read(&directory, namespace, 0, 0, config.disk_io)
+        .await
+        .unwrap();
+    let (mut wal, prepares) = crate::PartitionPersistence::open(
+        &std::path::Path::new(&directory).join("prepares-0"),
+        namespace.inner(),
+        0,
+    )
+    .await
+    .unwrap();
+    assert_eq!(wal.head(), roll_op);
+    let recovered = Box::pin(crate::load_wal_segments(
+        &config,
+        namespace,
+        runtime,
+        &PartitionStats::default(),
+        Rc::get_mut(&mut wal).unwrap(),
+        evidence,
+        Some(&prepares),
+    ))
+    .await
+    .unwrap();
+    assert!(recovered.segments[0].segment.sealed);
+    assert_eq!(recovered.segments[1].segment.start_offset, next_offset);
+    assert_eq!(wal.segment_checkpoint().unwrap().start_offset, next_offset);
+}
+
+#[compio::test]
+async fn given_a_checkpoint_followed_by_a_live_gap_when_reopening_should_keep_the_seal() {
+    Box::pin(assert_live_gap_reopens(false)).await;
+}
+
+#[compio::test]
+async fn given_a_speculative_gap_when_flushing_a_committed_roll_should_keep_the_empty_boundary() {
+    Box::pin(assert_live_gap_reopens(true)).await;
+}
+
+async fn assert_live_gap_reopens(roll_first: bool) {
+    use super::linked_append::origin_batch;
+    use super::linked_gap_files::{checkpoint, commit_held_through, linked_backup, origin_of};
+
+    let root = tempfile::tempdir().unwrap();
+    let (config, mut partition) = Box::pin(linked_backup(root.path())).await;
+    let namespace = partition.namespace();
+    let directory = config.get_partition_path(1, 1, 0);
+    let prefix = crate::object_prefix(namespace, 0);
+    let origin = Box::pin(origin_of(&[origin_batch(0, 1), origin_batch(100, 1)])).await;
+    let first = retained_prepare(&origin, 1);
+    let parent = first.header().checksum;
+    if !roll_first {
+        partition.open_segment_chain(prefix).await.unwrap();
+    }
+    partition.on_replicate(first).await;
+    Box::pin(commit_held_through(&mut partition, &config, 1)).await;
+    Box::pin(checkpoint(&mut partition, &config)).await;
+    let persistence = Rc::clone(partition.persistence.as_ref().unwrap());
+    let gap = retained_prepare(&origin, 2);
+    if roll_first {
+        let roll = roll_segment_prepare(2, parent);
+        let roll_checksum = roll.header().checksum;
+        let gap = gap.transmute_header(|original, header: &mut PrepareHeader| {
+            *header = original;
+            header.op = 3;
+            header.parent = roll_checksum;
+            header.checksum = header.identity_checksum();
+        });
+        partition.on_replicate(roll).await;
+        partition.on_replicate(gap).await;
+        persistence.drain().await.unwrap();
+        Box::pin(commit_held_through(&mut partition, &config, 2)).await;
+        partition.flush_committed_messages(&config).await.unwrap();
+        settle_partition_io(&mut partition, &config).await;
+        assert_eq!(layout(&partition), [(0, 0, true), (1, 1, false)]);
+        assert_eq!(persistence.segment_checkpoint().unwrap().start_offset, 1);
+        // Tiering can publish this seal after the rotation that made it.
+        partition.enable_tiering(prefix);
+        settle_partition_io(&mut partition, &config).await;
+    } else {
+        partition.on_replicate(gap).await;
+    }
+    let gap_op = if roll_first { 3 } else { 2 };
+    Box::pin(commit_held_through(&mut partition, &config, gap_op)).await;
+    partition.flush_committed_messages(&config).await.unwrap();
+    settle_partition_io(&mut partition, &config).await;
+    assert_eq!(layout(&partition), [(0, 0, true), (100, 100, false)]);
+    assert!(partition.sealed_segment_record(0).is_some());
+    let pin = if roll_first { 1 } else { 100 };
+    assert_eq!(persistence.checkpoint_op(), 1);
+    assert_eq!(persistence.segment_checkpoint().unwrap().start_offset, pin);
+    let runtime = iggy_common::TopicRuntimeOptions {
+        tiered_storage: true,
+        ..partition.runtime_options
+    };
+    drop(persistence);
+    drop(partition);
+
+    let evidence = crate::WalRecoveryEvidence::read(&directory, namespace, 0, 0, config.disk_io)
+        .await
+        .unwrap();
+    let (mut wal, prepares) = crate::PartitionPersistence::open(
+        &std::path::Path::new(&directory).join("prepares-0"),
+        namespace.inner(),
+        0,
+    )
+    .await
+    .unwrap();
+    let recovered = Box::pin(crate::load_wal_segments(
+        &config,
+        namespace,
+        runtime,
+        &PartitionStats::default(),
+        Rc::get_mut(&mut wal).unwrap(),
+        evidence,
+        Some(&prepares),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(recovered.segments.len(), 2);
+    assert!(recovered.segments[0].segment.sealed);
+    assert_eq!(recovered.segments[1].segment.start_offset, pin);
+    assert_eq!(wal.recovered_checkpoint_is_reserved(), !roll_first);
+    assert_eq!(wal.segment_reference(gap_op).unwrap().start_offset, 100);
+    if !roll_first {
+        drop(recovered);
+        drop(wal);
+        Box::pin(assert_gap_can_retire_reservation(
+            &config, namespace, runtime, parent,
+        ))
+        .await;
+    }
+}
+
+async fn assert_gap_can_retire_reservation(
+    config: &PartitionsConfig,
+    namespace: IggyNamespace,
+    runtime: iggy_common::TopicRuntimeOptions,
+    parent: u128,
+) {
+    use super::linked_append::origin_batch;
+    use super::linked_gap_files::origin_of;
+
+    let directory = config.get_partition_path(1, 1, 0);
+    let wal_dir = std::path::Path::new(&directory).join("prepares-0");
+    let mut journal = journal::PartitionPrepareJournal::open(&wal_dir, namespace.inner(), 0)
+        .await
+        .unwrap();
+    journal.truncate_from(2).await.unwrap();
+    assert!(journal.segment_checkpoint_is_reserved());
+    let previous = journal.segment_checkpoint().unwrap();
+    assert_eq!(previous.start_offset, 100);
+    let origin = Box::pin(origin_of(&[origin_batch(0, 100), origin_batch(200, 1)])).await;
+    let gap =
+        retained_prepare(&origin, 2).transmute_header(|original, header: &mut PrepareHeader| {
+            *header = original;
+            header.parent = parent;
+            header.checksum = header.identity_checksum();
+        });
+    journal.append(gap.into_frozen()).await.unwrap();
+    journal
+        .pin_seal_successor(
+            previous,
+            200,
+            2,
+            runtime.effective_segment_size().as_bytes_u64(),
+            |next| crate::segment_anchor::anchor_wal_gap(&directory, previous, next.start_offset),
+        )
+        .await
+        .unwrap();
+    assert!(!std::path::Path::new(&config.get_messages_path(1, 1, 0, 100)).exists());
+    // The rotation may now retire the previous anchor.
+    std::fs::remove_file(crate::segment_anchor::anchor_path(&directory, 100)).unwrap();
+    let anchor = crate::segment_anchor::read_anchor(&directory, 200)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(anchor.covers(200, 0, 0));
+    drop(journal);
+
+    let (mut wal, prepares) = crate::PartitionPersistence::open(&wal_dir, namespace.inner(), 0)
+        .await
+        .unwrap();
+    assert_eq!(wal.checkpoint_op(), 1);
+    assert_eq!(wal.segment_checkpoint().unwrap().start_offset, 200);
+    let evidence = crate::WalRecoveryEvidence::read(&directory, namespace, 0, 0, config.disk_io)
+        .await
+        .unwrap();
+    let recovered = Box::pin(crate::load_wal_segments(
+        config,
+        namespace,
+        runtime,
+        &PartitionStats::default(),
+        Rc::get_mut(&mut wal).unwrap(),
+        evidence,
+        Some(&prepares),
+    ))
+    .await
+    .unwrap();
+    assert!(recovered.segments[0].segment.sealed);
+    assert_eq!(recovered.segments[1].segment.start_offset, 200);
+}
+
+#[compio::test]
 async fn given_consecutive_explicit_rolls_when_materializing_should_keep_one_boundary() {
     let root = tempfile::tempdir().unwrap();
     let (mut partition, config) = aged_backup(root.path(), IggyExpiry::NeverExpire).await;
@@ -407,4 +691,37 @@ async fn given_an_installed_aged_segment_when_replicating_on_should_roll_where_t
             .start_offset,
         3
     );
+}
+
+#[compio::test]
+async fn given_an_in_memory_log_when_rolling_should_not_sync_nonexistent_segments() {
+    let root = tempfile::tempdir().unwrap();
+    let config = repair_config();
+    let (mut partition, _) = recording_partition_at(1, 3);
+    let (persistence, _) = crate::PartitionPersistence::open(
+        root.path(),
+        partition.namespace().inner(),
+        partition.created_revision(),
+    )
+    .await
+    .unwrap();
+    partition.persistence = Some(Rc::clone(&persistence));
+    let first = stamped_segment_prepare(1, 0, 0, b"before", 1_000);
+    let roll = roll_segment_prepare(2, first.header().checksum);
+    let second = stamped_segment_prepare(3, roll.header().checksum, 1, b"after", 1_001);
+    for prepare in [first, roll, second] {
+        partition.on_replicate(prepare).await;
+    }
+    persistence
+        .drain_with_timeout(compio::runtime::time::sleep)
+        .await
+        .unwrap();
+    commit_on_heartbeat(&mut partition, &config, 3).await;
+    settle_partition_io(&mut partition, &config).await;
+    partition.flush_committed_messages(&config).await.unwrap();
+    settle_partition_io(&mut partition, &config).await;
+    assert_eq!(layout(&partition), vec![(0, 0, true), (1, 1, false)]);
+    let (files, directories) = partition.persistence_checkpoint_files(&config);
+    assert!(files.is_empty(), "{files:?}");
+    assert!(directories.is_empty(), "{directories:?}");
 }

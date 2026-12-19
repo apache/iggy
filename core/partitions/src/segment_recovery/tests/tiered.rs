@@ -144,6 +144,18 @@ async fn given_a_segment_overlapping_the_trim_point_when_recovering_should_leave
     fixture.write_chain(&[ChainRecord::TrimPoint(1)]).await;
 
     assert!(matches!(
+        fixture.inspect_tiered().await,
+        Err(SegmentInspectionError::Recovery(
+            PartitionRecoveryError::Refused {
+                reason: PartitionRecoveryRefusal::LocalSegmentNotCoveredByTrimPoint {
+                    start_offset: 0,
+                    trim_point: 1
+                },
+                ..
+            }
+        ))
+    ));
+    assert!(matches!(
         fixture.tiered_refusal().await,
         PartitionRecoveryRefusal::LocalSegmentNotCoveredByTrimPoint {
             start_offset: 0,
@@ -809,6 +821,17 @@ async fn given_trimmed_residue_before_a_remote_segment_when_recovering_should_ke
         .await;
     fixture.unlink_log(3);
 
+    let inspection = fixture.inspect_tiered().await.unwrap();
+    assert_eq!(inspection.first_start, Some(3));
+    assert_eq!(inspection.next_offset, Some(9));
+    assert_eq!(inspection.remote_segments, [fixture.record(1)]);
+    assert_eq!(
+        inspection.repairs,
+        [SegmentRepair::TrimResidue { start_offset: 0 }]
+    );
+    assert_eq!(fs::read(fixture.messages_path(0)).unwrap(), fixture.logs[0]);
+    assert!(Path::new(&fixture.index_path(3)).exists());
+
     let recovered = fixture.recover_tiered().await.unwrap();
 
     assert_eq!(
@@ -844,6 +867,20 @@ fn fixture_at(starts: &[u64]) -> Fixture {
 }
 
 impl Fixture {
+    async fn inspect_tiered(&self) -> Result<SegmentInspection, SegmentInspectionError> {
+        let storage = ReadOnlyStorage::new(Path::new(&self.directory)).unwrap();
+        inspect_segments(
+            &self.config,
+            IggyNamespace::new(STREAM_ID, TOPIC_ID, PARTITION_ID),
+            &self.directory,
+            false,
+            None,
+            SegmentFiles::TieredLogs,
+            &storage,
+        )
+        .await
+    }
+
     async fn refuse_before_trim_cleanup(
         &self,
         checkpoint: SegmentPosition,

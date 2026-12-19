@@ -45,6 +45,8 @@ use compio::io::AsyncWriteAtExt;
 use iggy_binary_protocol::linked::LinkedStart;
 use iggy_binary_protocol::placement::{self, PLACED_BATCH_SIZE, PlacedBatch};
 use iggy_common::{IggyByteSize, IggyError, MAX_MESSAGE_SIZE_UPPER_BYTES, PartitionStats};
+use journal::durable_storage::DurableStorage;
+use journal::read_only_storage::ReadOnlyStorage;
 use server_common::disk_io::{DataFile, DiskIo};
 use server_common::fatal::NoteDescriptorExhaustion;
 use server_common::send_messages::{BatchHeader, COMMAND_HEADER_SIZE, decode_batch_slice};
@@ -57,15 +59,19 @@ use tracing::{debug, error, info, warn};
 
 mod file_scanner;
 mod index_anchor;
+mod inspection;
+mod plan;
 mod trimmed;
 mod wal;
 
 use file_scanner::{FileScanner, ProbeOutcome, push_index_entry};
 use index_anchor::{find_provable_index_anchor, index_is_consistent};
-use trimmed::{
-    sweep_trimmed_local_segments, verify_live_plan, verify_trimmed_front, verify_trimmed_prefix,
-    verify_trimmed_records,
+pub use inspection::{
+    SegmentInspection, SegmentInspectionError, SegmentRepair, inspect_segments,
+    inspect_wal_segments,
 };
+use plan::{SegmentLoad, SegmentPlan, plan_segments};
+use trimmed::sweep_trimmed_local_segments;
 use wal::{RecoveryCheckpoint, RecoveryInput, open_recovered_segments, plan_active_tail};
 pub use wal::{WalRecoveryEvidence, load_wal_segments};
 
@@ -1041,8 +1047,8 @@ pub async fn load_long_term_segments(
 
 /// What the segment files of a partition hold, which decides how boot reads
 /// them.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SegmentFiles {
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SegmentFiles {
     /// Messages.
     Logs,
     /// Messages of a partition whose evicted segments leave their `.index`
@@ -1050,6 +1056,18 @@ enum SegmentFiles {
     TieredLogs,
     /// Whole batches or placed ones, one shape per segment.
     EitherShape,
+}
+
+impl SegmentFiles {
+    const fn for_topic(runtime: iggy_common::TopicRuntimeOptions) -> Self {
+        if runtime.keeps_long_term_log() {
+            Self::EitherShape
+        } else if runtime.tiered_storage {
+            Self::TieredLogs
+        } else {
+            Self::Logs
+        }
+    }
 }
 
 async fn load_segments(
@@ -1079,101 +1097,47 @@ async fn load_segments(
         checkpoint,
         wal,
         replicated_prepares,
-        evidence,
+        mut evidence,
     } = recovery.resolve(identity).await?;
-    let WalRecoveryEvidence {
-        mut chain,
-        live,
-        committed_frontier,
-    } = evidence;
-    let trim_point = chain.as_ref().and_then(Chain::trim_point);
-    let tiered_logs = files == SegmentFiles::TieredLogs;
     let load = SegmentLoad {
-        config,
         identity,
         checkpoint,
         either_shape,
         durable_segments,
         max_size: segment_size,
+        overlay: None,
     };
-    if let (true, Some(trim_point)) = (tiered_logs, trim_point) {
-        verify_trimmed_records(&load, trim_point, &live)?;
-    }
-    let keep_front_stems = tiered_logs && chain.is_none();
-    // ONE directory walk feeds both: the sweep only ever unlinks `.staging` and
-    // orphan `.index` files, never a `.log`, so the log stems it already
-    // collects ARE the post-sweep start-offset set. Note the error policy is
-    // the collect side's (NotFound => empty, anything else => refuse boot); the
-    // sweep's silent return would swallow an EACCES that must not be ignored.
-    let SweptDirectory {
-        mut start_offsets,
+    let SegmentPlan {
+        mut planned,
         stems_without_log,
-    } = sweep_scratch_files_and_collect_offsets(&partition_path, &live, keep_front_stems).await?;
-    start_offsets.sort_unstable();
-
-    let mut scratch = ScanScratch::default();
-    let max_size = segment_size;
-    let first_live = match (tiered_logs, trim_point) {
-        (true, Some(trim_point)) => {
-            verify_trimmed_prefix(&load, trim_point, &start_offsets, &mut scratch).await?
-        }
-        _ => 0,
-    };
-    let (trimmed, local_starts) = start_offsets.split_at(first_live);
-    let tiered = tiered_prefix(identity, &live, local_starts, checkpoint)?;
-    let local_prefix = local_starts.partition_point(|&start| load.includes_segment(start));
-    let local_starts = &local_starts[..local_prefix];
-
-    // Pass A: derive every segment's bounds without touching an existing
-    // byte (the only write is each rebuilt index staged to a fresh
-    // `.staging` scratch file). Nothing moves until the WHOLE chain is
-    // accepted, so a refusal raised by a later segment (or by the chain
-    // guard) leaves the earlier segments' files byte-identical for the
-    // caller's quarantine to keep.
-    let mut planned = Vec::with_capacity(tiered.len() + local_starts.len());
-    for record in tiered {
-        planned.push(PlannedSegment::tiered(config, namespace, record, max_size));
-    }
-    for &start_offset in local_starts {
-        let previous_end = planned.last().map(|previous| previous.segment.end_offset);
-        planned.push(plan_local_segment(&load, start_offset, previous_end, &mut scratch).await?);
-    }
-
-    if let Some(trim_point) = trim_point {
-        verify_trimmed_front(identity, trim_point, &planned)?;
-        if tiered_logs {
-            verify_live_plan(&load, trim_point, &live, &planned)?;
-        }
-    }
-
-    // Pass B: the chain guard reads the planned bounds and, for a gap, the
-    // anchor beside it, so it can refuse BEFORE anything is truncated.
-    ensure_contiguous_chain(identity, &planned).await?;
+        trimmed,
+        mut scratch,
+        ..
+    } = plan_segments(config, namespace, files, &load, &evidence).await?;
     let roll = plan_active_tail(
         &load,
-        &live,
+        &evidence.live,
         &mut planned,
         wal.as_deref(),
-        committed_frontier,
+        evidence.committed_frontier,
         replicated_prepares,
     )
     .await?;
-
     // Pass C: the chain is accepted; make disk match the bounds and open
     // storage over them.
     sync_recovered_chain(
         identity.partition_path,
-        chain.as_mut(),
+        evidence.chain.as_mut(),
         !trimmed.is_empty() || roll.is_some(),
     )
     .await?;
     let segments =
         open_recovered_segments(&load, planned, stats, roll.zip(wal), &mut scratch).await?;
-    sweep_trimmed_local_segments(&load, trimmed).await;
+    sweep_trimmed_local_segments(&load, &trimmed).await;
 
     Ok(RecoveredLog {
         segments,
-        chain,
+        chain: evidence.chain,
         stems_without_log,
     })
 }
@@ -1213,25 +1177,6 @@ async fn sync_recovered_chain(
     Ok(())
 }
 
-/// What pass A reads every local segment of one partition load with.
-#[derive(Clone, Copy)]
-struct SegmentLoad<'load> {
-    config: &'load PartitionsConfig,
-    identity: PartitionIdentity<'load>,
-    checkpoint: Option<journal::partition_journal::SegmentPosition>,
-    either_shape: bool,
-    durable_segments: bool,
-    max_size: IggyByteSize,
-}
-
-impl SegmentLoad<'_> {
-    fn includes_segment(&self, start_offset: u64) -> bool {
-        self.checkpoint.is_none_or(|checkpoint| {
-            start_offset < checkpoint.next_offset || start_offset == checkpoint.start_offset
-        })
-    }
-}
-
 /// Pass A for one local segment: derive its bounds without touching an
 /// existing byte, then plan it from them. `previous_end` is the end offset of
 /// the segment planned before it.
@@ -1242,23 +1187,15 @@ async fn plan_local_segment(
     scratch: &mut ScanScratch,
 ) -> Result<PlannedSegment, PartitionRecoveryError> {
     let SegmentLoad {
-        config,
         identity,
         checkpoint,
         either_shape,
         durable_segments,
         ..
     } = *load;
-    let PartitionIdentity {
-        stream_id,
-        topic_id,
-        partition_id,
-        ..
-    } = identity;
-    let messages_path = config.get_messages_path(stream_id, topic_id, partition_id, start_offset);
-    let index_path = config.get_index_path(stream_id, topic_id, partition_id, start_offset);
+    let (messages_path, raw_messages_size) = load.log_source(start_offset).await?;
+    let index_path = format!("{}/{start_offset:0>20}.index", identity.partition_path);
 
-    let raw_messages_size = file_len(&messages_path).await?;
     let segment_checkpoint =
         checkpoint.filter(|checkpoint| checkpoint.start_offset == start_offset);
     let checkpoint_segment = segment_checkpoint.is_some();
@@ -1274,7 +1211,9 @@ async fn plan_local_segment(
     }
     let placed = either_shape
         && first_batch_placed(identity, &messages_path, messages_size, scratch).await?;
-    let bounds = if placed {
+    let bounds = if messages_size == 0 && checkpoint_segment && load.overlay.is_some() {
+        None
+    } else if placed {
         let messages = open_messages_file(identity, &messages_path).await?;
         let mut scanner = FileScanner::new(&messages, messages_size, scratch);
         recover_placed_by_walking_log(
@@ -1438,6 +1377,7 @@ async fn plan_walked_segment(
             );
         }
         WalkedBounds {
+            verified: None,
             start_timestamp: 0,
             end_timestamp: 0,
             end_offset: start_offset,
@@ -1449,8 +1389,17 @@ async fn plan_walked_segment(
 
     // Staged now so pass C can install it with one atomic rename, and so
     // a long chain never holds more than one rebuilt index in memory.
+    let mut checkpoint_index = None;
     let rebuilt_index_staging = match bounds.rebuilt_index {
-        Some(entries) => Some(stage_rebuilt_index(&index_path, entries).await?),
+        Some(entries) if load.overlay.is_none() => {
+            Some(stage_rebuilt_index(&index_path, entries).await?)
+        }
+        Some(entries) => {
+            if checkpoint_segment {
+                checkpoint_index = Some(entries);
+            }
+            Some(format!("{index_path}{STAGING_SUFFIX}"))
+        }
         None => None,
     };
 
@@ -1464,11 +1413,14 @@ async fn plan_walked_segment(
     segment.current_position = bounds.messages_size;
 
     Ok(PlannedSegment {
+        verified: bounds.verified,
         segment,
         messages_path,
+        raw_messages_size,
         index_path,
         index_size: bounds.index_size,
         rebuilt_index_staging,
+        checkpoint_index,
         recovered_empty,
         gap_start: None,
     })
@@ -1715,12 +1667,17 @@ impl PartitionIdentity<'_> {
 /// Pass A output for one segment: the recovered metadata plus what pass C
 /// must make true on disk once the whole chain is accepted.
 struct PlannedSegment {
+    /// Verified counts for the exact served prefix, only after a byte-zero walk.
+    verified: Option<WalkedBatches>,
     segment: Segment,
     messages_path: String,
+    raw_messages_size: u64,
     index_path: String,
     index_size: u64,
     /// Path of the staged rebuilt index pass C renames over `index_path`.
     rebuilt_index_staging: Option<String>,
+    /// Inspection can simulate the one index that must publish before a WAL pin.
+    checkpoint_index: Option<Vec<u8>>,
     /// The pair holds bytes but nothing in them decodes; pass C fences the
     /// files aside and reseeds empty ones instead of truncating.
     recovered_empty: bool,
@@ -1744,6 +1701,7 @@ impl PlannedSegment {
             namespace.partition_id(),
         );
         Self {
+            verified: None,
             segment: record.remote_segment(max_size),
             messages_path: config.get_messages_path(
                 stream_id,
@@ -1751,6 +1709,7 @@ impl PlannedSegment {
                 partition_id,
                 record.start_offset,
             ),
+            raw_messages_size: 0,
             index_path: config.get_index_path(
                 stream_id,
                 topic_id,
@@ -1759,6 +1718,7 @@ impl PlannedSegment {
             ),
             index_size: 0,
             rebuilt_index_staging: None,
+            checkpoint_index: None,
             recovered_empty: false,
             gap_start: None,
         }
@@ -1824,8 +1784,22 @@ impl ProbeBudget {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct WalkedBatches {
+    batches: u64,
+    messages: u64,
+}
+
+impl WalkedBatches {
+    fn record(&mut self, messages: u32) {
+        self.batches += 1;
+        self.messages += u64::from(messages);
+    }
+}
+
 /// Readable bounds recovered for one segment holding data.
 struct WalkedBounds {
+    verified: Option<WalkedBatches>,
     start_timestamp: u64,
     end_timestamp: u64,
     end_offset: u64,
@@ -1836,6 +1810,7 @@ struct WalkedBounds {
 
 /// What the batch chain walked from one index entry proves.
 struct AnchoredWalk {
+    walked: WalkedBatches,
     /// Timestamp of the first non-empty batch proved by this walk.
     start_timestamp: Option<u64>,
     end_offset: u64,
@@ -2115,26 +2090,34 @@ async fn sweep_scratch_files_and_collect_offsets(
     partition_path: &str,
     live: &BTreeMap<u64, ChainRecord>,
     keep_front_stems: bool,
+    overlay: Option<(&ReadOnlyStorage, &Path)>,
 ) -> Result<SweptDirectory, PartitionRecoveryError> {
     // The recovery opens are read-only, but a failed one fails the partition
     // load, which stops the server at boot, so they count like write opens.
-    let entries = match segment_dir_entries(partition_path)
-        .await
-        .note_descriptor_exhaustion(|| format!("listing directory {partition_path}"))
-    {
-        Ok(entries) => entries,
-        Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(SweptDirectory::default());
-        }
-        Err(source) => {
-            error!(
-                partition_path,
-                error = %source,
-                "failed to list partition directory during recovery"
-            );
-            return Err(IggyError::CannotReadPartitions.into());
-        }
+    let listed = match overlay {
+        Some((storage, directory)) => storage.entries(directory).await.map(|entries| {
+            entries
+                .into_iter()
+                .map(|entry| Path::new(partition_path).join(entry.name))
+                .collect()
+        }),
+        None => segment_dir_entries(partition_path).await,
     };
+    let entries =
+        match listed.note_descriptor_exhaustion(|| format!("listing directory {partition_path}")) {
+            Ok(entries) => entries,
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(SweptDirectory::default());
+            }
+            Err(source) => {
+                error!(
+                    partition_path,
+                    error = %source,
+                    "failed to list partition directory during recovery"
+                );
+                return Err(IggyError::CannotReadPartitions.into());
+            }
+        };
     let mut swept = Vec::new();
     let mut orphan_candidates = Vec::new();
     let mut log_stems = std::collections::HashSet::new();
@@ -2183,8 +2166,8 @@ async fn sweep_scratch_files_and_collect_offsets(
         }
         !matches!(live.get(&start_offset), Some(ChainRecord::Remote(_)))
     }));
-    for path in swept {
-        if let Err(error) = fs::remove_file(&path).await {
+    for path in swept.iter().filter(|_| overlay.is_none()) {
+        if let Err(error) = fs::remove_file(path).await {
             warn!(
                 partition_path,
                 path = %path.display(),
@@ -2196,6 +2179,7 @@ async fn sweep_scratch_files_and_collect_offsets(
     Ok(SweptDirectory {
         start_offsets,
         stems_without_log: stems_without_log.into_iter().collect(),
+        swept,
     })
 }
 
@@ -2206,6 +2190,8 @@ struct SweptDirectory {
     start_offsets: Vec<u64>,
     /// The start offsets of the orphans it kept, ascending.
     stems_without_log: Vec<u64>,
+    /// The scratch and orphan files it removes.
+    swept: Vec<PathBuf>,
 }
 
 /// Byte length of a segment file, a missing file reading as empty.
@@ -2812,6 +2798,7 @@ async fn recover_indexed_bounds(
     )
     .await?;
     Ok(Some(WalkedBounds {
+        verified: (last.position == 0).then_some(walk.walked),
         start_timestamp: first.timestamp,
         end_timestamp: walk.end_timestamp,
         end_offset: walk.end_offset,
@@ -2973,6 +2960,7 @@ async fn recover_by_full_walk(
         && let Some(start_timestamp) = full_walk.start_timestamp
     {
         return Ok(Some(WalkedBounds {
+            verified: Some(full_walk.walked),
             start_timestamp,
             end_timestamp: full_walk.end_timestamp,
             end_offset: full_walk.end_offset,
@@ -3039,6 +3027,7 @@ async fn recover_by_walking_log(
     cause: RewriteCause,
 ) -> Result<Option<WalkedBounds>, PartitionRecoveryError> {
     let mut position = 0u64;
+    let mut walked = WalkedBatches::default();
     let mut start_timestamp = None;
     let mut end_offset = start_offset;
     let mut end_timestamp = 0;
@@ -3049,19 +3038,11 @@ async fn recover_by_walking_log(
         let Some(header) = header_at(identity, scanner, messages_path, position).await? else {
             break;
         };
-        let extent = position.saturating_add(header.total_size() as u64);
-        if extent > messages_size {
-            break;
-        }
-        let verifies = batch_verifies(
-            identity,
-            scanner,
-            messages_path,
-            position,
-            header.total_size(),
-        )
-        .await?;
-        if !verifies {
+        let total_size = header.total_size();
+        let extent = position.saturating_add(total_size as u64);
+        if extent > messages_size
+            || !batch_verifies(identity, scanner, messages_path, position, total_size).await?
+        {
             break;
         }
         if header.partition_id != identity.partition_id as u64 {
@@ -3107,6 +3088,7 @@ async fn recover_by_walking_log(
                 last_indexed_position = Some(position);
             }
         }
+        walked.record(header.message_count);
         position = extent;
         if scanner.take_refilled() {
             yield_to_reactor().await;
@@ -3137,6 +3119,7 @@ async fn recover_by_walking_log(
         &rebuilt_index,
     );
     Ok(Some(WalkedBounds {
+        verified: Some(walked),
         start_timestamp,
         end_timestamp,
         end_offset,
@@ -3198,6 +3181,7 @@ async fn recover_placed_by_walking_log(
 ) -> Result<Option<WalkedBounds>, PartitionRecoveryError> {
     let read_failure = |source: io::Error| scan_read_failure(identity, messages_path, &source);
     let mut position = 0u64;
+    let mut walked = WalkedBatches::default();
     let mut start_timestamp = None;
     let mut end_offset = start_offset;
     let mut end_timestamp = 0;
@@ -3249,6 +3233,7 @@ async fn recover_placed_by_walking_log(
             );
             last_indexed_position = Some(position);
         }
+        walked.record(header.message_count);
         position += PLACED_BATCH_SIZE as u64;
         if scanner.take_refilled() {
             yield_to_reactor().await;
@@ -3277,6 +3262,7 @@ async fn recover_placed_by_walking_log(
         return Ok(None);
     };
     Ok(Some(WalkedBounds {
+        verified: Some(walked),
         start_timestamp,
         end_timestamp,
         end_offset,
@@ -3310,6 +3296,7 @@ async fn walk_chain_from_anchor(
     anchor: IggyIndex,
 ) -> Result<AnchoredWalk, PartitionRecoveryError> {
     let mut position = anchor.position;
+    let mut walked = WalkedBatches::default();
     let mut start_timestamp = None;
     let mut end_offset = anchor.offset;
     let mut end_timestamp = anchor.timestamp;
@@ -3394,12 +3381,14 @@ async fn walk_chain_from_anchor(
         // a real discontinuity after it into the benign anchor-mismatch break
         // above, which truncates instead of refusing.
         expectation_from_log = true;
+        walked.record(header.message_count);
         position = extent;
         if scanner.take_refilled() {
             yield_to_reactor().await;
         }
     }
     Ok(AnchoredWalk {
+        walked,
         start_timestamp,
         end_offset,
         end_timestamp,

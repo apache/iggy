@@ -1082,6 +1082,32 @@ impl IggyClient {
         })
     }
 
+    /// Attempt a non-replicated request once on the selected replica. A caller
+    /// coordinating several replicas can advance to the next one on a refusal.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::send_binary_request_to_replica`], returning a transient error
+    /// immediately when the attempt would need a retry. If the replica has
+    /// no ready link, the call can return [`IggyError::TransientNotAccepted`]
+    /// without sending the command. It does not wait for a link to become ready.
+    pub async fn send_binary_request_to_replica_once(
+        &self,
+        code: u32,
+        payload: Bytes,
+        replica_id: u8,
+    ) -> Result<Bytes, IggyError> {
+        if SESSION_CONTROL_CODES.contains(&code) {
+            return Err(IggyError::InvalidCommand);
+        }
+        super::with_client!(self, client => match &*client {
+            ClientWrapper::Tcp(client) => client.driver.send_to_replica_once(code, payload, replica_id).await,
+            ClientWrapper::Quic(client) => client.driver.send_to_replica_once(code, payload, replica_id).await,
+            ClientWrapper::WebSocket(client) => client.driver.send_to_replica_once(code, payload, replica_id).await,
+            ClientWrapper::Http(_) | ClientWrapper::Iggy(_) => Err(IggyError::FeatureUnavailable),
+        })
+    }
+
     /// Sends a raw binary request to a named replica with a caller-supplied deadline.
     ///
     /// The deadline covers client-lock acquisition, connection setup and the reply.

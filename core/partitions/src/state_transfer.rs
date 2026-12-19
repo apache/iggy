@@ -96,6 +96,7 @@ use std::os::unix::fs::MetadataExt;
 
 mod retry_checkpoints;
 
+pub use retry_checkpoints::inspect_retry_checkpoint;
 pub(crate) use retry_checkpoints::{reclaim_retry_checkpoint_files, write_retry_checkpoint};
 
 mod installs;
@@ -105,15 +106,18 @@ mod spills;
 
 /// Current state-transfer offsets format, including the prepare-chain anchor.
 pub(crate) const CONSUMER_OFFSETS_MAGIC: [u8; 4] = *b"ICO1";
+/// Partition checkpoint version written before activation.
+///
 /// Version 6 dropped the purge generation that followed the version byte.
 /// Version 7 carries the installed consumer-group owners and history fence.
 /// Version 8 carries the op of the delete that emptied the offset table.
 /// Version 9 carries the producer table of idempotent producers.
-pub(crate) const CONSUMER_OFFSETS_VERSION: u8 = 9;
-const CONSUMER_OFFSETS_ACTIVATED_VERSION: u8 = 10;
-/// The oldest version that [`ConsumerOffsetsWire::decode`] reads. Version 8
+pub const CONSUMER_OFFSETS_VERSION: u8 = 9;
+/// Version written once the release level has been activated.
+pub const CONSUMER_OFFSETS_ACTIVATED_VERSION: u8 = 10;
+/// The oldest version that `ConsumerOffsetsWire::decode` reads. Version 8
 /// builds kept no producers, so its artifact reads as an empty producer table.
-const CONSUMER_OFFSETS_VERSION_MIN: u8 = 8;
+pub const CONSUMER_OFFSETS_VERSION_MIN: u8 = 8;
 pub(crate) const SEGMENT_SWEEP_STACK_BYTES: usize = 2 * 1024 * 1024;
 
 const RETRY_CHECKPOINT_MAGIC: [u8; 4] = *b"IRP2";
@@ -454,15 +458,17 @@ pub(crate) struct SpilledHasher {
 
 /// A scheduled transfer re-arm (see `IggyPartition::transfer_rearm`).
 ///
-/// The shard tick sweep counts `after_ticks` down and arms a fresh session
-/// against `peer` when it reaches zero, provided nothing else armed one in
-/// the meantime.
-#[derive(Debug, Clone, Copy)]
+/// A sleeping partition can skip ticks without extending the backoff.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PendingTransferRearm {
     /// The peer that the new session pulls from.
     pub peer: u8,
-    /// The ticks left until the re-arm.
-    pub after_ticks: u32,
+    /// First eligible tick on the partition's shard clock.
+    pub retry_at: u64,
+    /// A remote refusal can leave a reservation on the serving shard.
+    pub priority: bool,
+    /// The first local capacity delay has already been counted for this retry.
+    pub slot_deferred: bool,
 }
 
 /// One artifact slot of an in-flight partition transfer.
@@ -2207,6 +2213,8 @@ pub struct PlannedOffsetWrite {
 pub(crate) struct PendingInstall {
     _floor: Option<crate::repair_memory::InstallFloor>,
     transfer_slot: Option<TransferSlot>,
+    queued_at_micros: u64,
+    pub(crate) last_progress_micros: u64,
     commit_op: u64,
     cleared_journal_head: u64,
     peer: u8,
@@ -2276,6 +2284,14 @@ struct RemoteInstallCheck<T> {
     _scope: iggy_object_store::TierScope,
 }
 
+impl<T> fmt::Debug for RemoteInstallCheck<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RemoteInstallCheck")
+            .field("first_offset", &self.first_offset)
+            .finish_non_exhaustive()
+    }
+}
+
 /// The age of a remote replacement check, carried to rollback retirement.
 #[derive(Clone)]
 pub struct RemoteReplacementProof {
@@ -2285,6 +2301,7 @@ pub struct RemoteReplacementProof {
     store: Rc<crate::RemoteSegments>,
 }
 
+#[derive(Debug)]
 enum InstallPhase {
     StageOffsets(usize),
     Drain,
@@ -2318,6 +2335,7 @@ enum InstallPhase {
     Done,
 }
 
+#[derive(Debug)]
 enum InstallFilePhase {
     StageOffsets(usize),
     Backup,

@@ -194,6 +194,42 @@ Each tool carries MCP tool annotations, so a client can tell what a call does be
 - `create_personal_access_token` is not idempotent. A second call with the same name returns "already exists" only while the first token exists. After the token expires and the server removes it, a repeated call mints a different token with a fresh lifetime.
 - `resolve_operation` and `abandon_operation` are not idempotent. An `operation_id` is valid only in the `iggy-mcp` process that returned it. After a restart, the process numbers its operations from 1 again, so an old `operation_id` can name a different write. A repeated resolve can then replay that write, and a repeated abandon can drop its recovery state.
 
+## Tool errors
+
+A failed call returns a tool result with `isError: true`, so the client gives the error to the model, and the model can correct the call. The result holds the error in `structuredContent` and the same JSON as text in `content`:
+
+```json
+{
+  "code": "operation_uncertain",
+  "id": 14006,
+  "message": "Operation 7 has an unknown outcome",
+  "outcome": "uncertain",
+  "operation_id": "7",
+  "recovery": "The write may or may not have been applied. Call resolve_operation with operation_id 7 to settle it before retrying."
+}
+```
+
+- `code` names the error, so a client can match on it instead of `message`. A refused call has `invalid_argument` or `permission_denied`. A check of the Iggy SDK before sending can also refuse a call with an Iggy code, for example `invalid_messages_count` for a `poll_messages` call with `count` 0. A failed Iggy call has the name of the Iggy error in snake case, for example `stream_id_not_found`.
+- `id` is the numeric code of the Iggy error, the same number as `id` in an error response of the HTTP API. Only `id` and `code` match that response, which names its text field `reason`. A call refused with `invalid_argument` or `permission_denied` has no `id`.
+- `message` describes the error. A message over 4096 bytes is cut and ends with `...`.
+- `outcome` is `failed`, `uncertain` or `blocked`. `failed` means this call applied nothing, except after a reply with a value the SDK does not know, as described below. `uncertain` means the call may or may not have been applied, so read the state it changes before a retry. `blocked` means the call was not sent, because an earlier operation with an unknown outcome holds its lane.
+- `operation_id` names the operation to settle with `resolve_operation` or `abandon_operation`. It is a decimal string, so keep it exactly as returned. A `failed` result can also carry an `operation_id` when the operation is no longer retained. The outcome of the original call is then unknown, unless an earlier `resolve_operation` call for it succeeded, so read the state it changes before a retry.
+- `recovery` says what to do before a retry. It is present for `uncertain` and `blocked` errors, and for a `failed` error whose operation is no longer retained.
+
+Arguments that do not match the input schema of the tool, such as a missing required argument, return a tool result with `isError: true` that holds only a text message in `content`, without `structuredContent`. A text message over 4096 bytes is cut and ends with `...`. An unknown tool and a fault of the MCP server return a JSON-RPC error.
+
+An unknown `strategy` of `poll_messages`, `partitioning` of `send_messages`, or `compression` or type of `snapshot` returns an `invalid_argument` error. The message echoes at most 128 bytes of the unknown value, followed by the valid values.
+
+A `poll_messages` call with `auto_commit` or the `next` strategy stores the consumer offset on the server before the server answers. If the reply then does not decode, the result is `uncertain` and keeps the code of the decode error, such as `cannot_read_message_payload`. Before polling again, store the offset of the last message you processed from that partition with `store_consumer_offset`, or the next poll skips those messages. If you processed none, store the `stored_offset` that `get_consumer_offset` returned before this poll, or call `delete_consumer_offset` to replay the partition from its first message.
+
+If such a poll loses its reply, the result is `uncertain` with code `fetch_progress_uncertain` and an `operation_id`. Later polls and offset writes of that partition are blocked until you call `abandon_operation` with that `operation_id`. The abandon leaves the stored offset unknown, so store the offset of the last message you processed with `store_consumer_offset` before polling again. If you processed none, store the `stored_offset` that `get_consumer_offset` returned before this poll, or call `delete_consumer_offset` to replay the partition from its first message. The abandon does not stop the old poll on the server, so it can still store its offset after yours. Call `get_consumer_offset` before the next poll, and store your offset again if it changed.
+
+Any other reply that the SDK cannot decode returns `uncertain` with code `invalid_format`, because the server may already have applied the call. Read the state the call changes before retrying it. A call that only reads applied nothing and can be retried. A poll without auto-commit applies nothing, so its undecoded reply returns `failed` with the code of the decode error, such as `cannot_read_message_payload`. A reply that decodes but holds a value the SDK does not know, for example a user status from a newer server, returns `failed` with the code of that error. The server applied a call that changes state in that case, so read the state before a retry.
+
+An empty name, or a name over 255 bytes, of a stream, topic, consumer group or personal access token returns an `invalid_argument` error before anything is sent.
+
+The MCP server logs the tool name and the `code`, `outcome` and `operation_id` of a failed call that returns `structuredContent`. It does not log the text-only errors of arguments that do not match the input schema. It does not log `message`, because a message can echo an argument of the call.
+
 ## Resource options
 
 Create and update tools use the current resource option contract. Updates change only supplied fields and reset keys. Stream keys are create-only and never returned. Topic compression and storage policies cannot change after creation. Tool schemas describe the accepted fields.

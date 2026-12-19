@@ -79,7 +79,13 @@ async fn given_committed_truncate_when_reconciling_should_request_the_trim_until
 #[compio::test]
 async fn given_a_sealed_one_message_segment_at_the_watermark_when_reconciling_should_request_the_trim_until_it_is_gone()
  {
-    const WATERMARK: u64 = 10;
+    // Zero also starts as the watermark of a log that nothing trimmed.
+    for watermark in [0, 10] {
+        assert_trims_a_one_message_segment(watermark).await;
+    }
+}
+
+async fn assert_trims_a_one_message_segment(watermark: u64) {
     let tmp = TempDir::new().unwrap();
     let config = test_config(&tmp);
     let mux = TestMux::default();
@@ -107,12 +113,12 @@ async fn given_a_sealed_one_message_segment_at_the_watermark_when_reconciling_sh
         let partitions = shard.plane.partitions();
         let partition = partitions.get_mut_by_ns(&namespace).unwrap();
         let first = &mut partition.log.segments_mut()[0];
-        first.start_offset = WATERMARK;
-        first.end_offset = WATERMARK;
+        first.start_offset = watermark;
+        first.end_offset = watermark;
         first.sealed = true;
         let max_size = first.max_size;
         partition.log.add_persisted_segment(
-            Segment::new(WATERMARK + 1, max_size),
+            Segment::new(watermark + 1, max_size),
             SegmentStorage::default(),
             None,
             None,
@@ -130,7 +136,7 @@ async fn given_a_sealed_one_message_segment_at_the_watermark_when_reconciling_sh
             stream_id: WireIdentifier::numeric(0),
             topic_id: WireIdentifier::numeric(0),
             partition_id: 0,
-            up_to_offset: WATERMARK,
+            up_to_offset: watermark,
             expected_history: Some(created_revision),
         },
     ))
@@ -138,7 +144,7 @@ async fn given_a_sealed_one_message_segment_at_the_watermark_when_reconciling_sh
 
     for _ in 0..2 {
         reconcile_pass(&ctx).await;
-        assert_eq!(trims(), [(namespace, WATERMARK)]);
+        assert_eq!(trims(), [(namespace, watermark)]);
         assert!(ctx.pending.borrow().contains(&namespace));
     }
 
@@ -250,8 +256,8 @@ async fn given_a_tiered_topic_when_the_cleaner_passes_should_stage_retention_wit
         if let shard::ShardFrame::Lifecycle(shard::LifecycleFrame::UploadSegments {
             namespace,
             created_revision,
-            resend_advance: true,
-            committed_up_to: Some(0),
+            timed: true,
+            committed_up_to: None,
         }) = frame
         {
             assert_eq!(
@@ -277,7 +283,7 @@ async fn given_a_tiered_topic_when_the_cleaner_passes_should_stage_retention_wit
         ],
     );
     let expiry = IggyExpiry::ExpireDuration(IggyDuration::from(EXPIRY_MICROS));
-    assert_eq!(staged(), (vec![(namespace, expiry, None, 0)], 0));
+    assert_eq!(staged(), (vec![(namespace, expiry, None, None)], 0));
 
     let created_revision = stm
         .streams()
@@ -295,7 +301,10 @@ async fn given_a_tiered_topic_when_the_cleaner_passes_should_stage_retention_wit
         },
     ))
     .expect("TruncatePartition apply succeeds");
-    assert_eq!(staged(), (vec![(namespace, expiry, None, WATERMARK)], 0));
+    assert_eq!(
+        staged(),
+        (vec![(namespace, expiry, None, Some(WATERMARK))], 0)
+    );
     // The upload pass carries the watermark too: a primary holds back
     // its uploads until it covers the trim point.
     crate::segment_cleaner::stage_owned_partitions(&shard, &mut HashSet::new());
@@ -324,7 +333,7 @@ async fn given_a_tiered_topic_when_the_cleaner_passes_should_stage_retention_wit
     assert_eq!(expiry_passes, 0);
     assert!(matches!(
         retention[..],
-        [(staged_namespace, IggyExpiry::NeverExpire, Some(_), WATERMARK)]
+        [(staged_namespace, IggyExpiry::NeverExpire, Some(_), Some(WATERMARK))]
             if staged_namespace == namespace
     ));
 }
@@ -373,7 +382,7 @@ async fn given_a_topic_that_places_its_batches_when_the_cleaner_passes_should_st
         ..Default::default()
     });
 
-    assert_eq!(deletes(), [(namespace, created_revision, 0)]);
+    assert_eq!(deletes(), [(namespace, created_revision, None)]);
 }
 
 /// The segments of a partition that places its batches hold where the

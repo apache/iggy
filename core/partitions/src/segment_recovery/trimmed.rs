@@ -19,7 +19,7 @@
 
 use super::{
     ChainRecord, FileScanner, PartitionIdentity, PartitionRecoveryError, PartitionRecoveryRefusal,
-    PlannedSegment, ScanScratch, SegmentLoad, file_len, fsync_dir, open_messages_file,
+    PlannedSegment, ScanScratch, SegmentLoad, fsync_dir, open_messages_file,
     verify_checkpoint_prefix, walk_chain_from_anchor,
 };
 use crate::{IggyIndex, segment::SegmentLocation};
@@ -172,13 +172,7 @@ async fn verify_trimmed_local_segment(
     scratch: &mut ScanScratch,
 ) -> Result<(), PartitionRecoveryError> {
     let identity = load.identity;
-    let messages_path = load.config.get_messages_path(
-        identity.stream_id,
-        identity.topic_id,
-        identity.partition_id,
-        start_offset,
-    );
-    let size = file_len(&messages_path).await?;
+    let (messages_path, size) = load.log_source(start_offset).await?;
     let refusal = || {
         identity.refusal(
             PartitionRecoveryRefusal::LocalSegmentNotCoveredByTrimPoint {
@@ -197,6 +191,18 @@ async fn verify_trimmed_local_segment(
     }
     if size == 0 {
         return Ok(());
+    }
+    if let Some((storage, directory)) = load.overlay
+        && !storage
+            .preserves_prefix(
+                &directory.join(format!("{start_offset:020}.log")),
+                std::path::Path::new(&messages_path),
+                size,
+            )
+            .await
+            .map_err(|_| super::IggyError::CannotReadFile)?
+    {
+        return Err(refusal());
     }
     let messages = open_messages_file(identity, &messages_path).await?;
     let mut scanner = FileScanner::new(&messages, size, scratch);
@@ -247,18 +253,8 @@ pub(super) async fn sweep_trimmed_local_segments(load: &SegmentLoad<'_>, trimmed
     let identity = load.identity;
     let mut unlinked = false;
     for &start_offset in trimmed {
-        let messages = load.config.get_messages_path(
-            identity.stream_id,
-            identity.topic_id,
-            identity.partition_id,
-            start_offset,
-        );
-        let index = load.config.get_index_path(
-            identity.stream_id,
-            identity.topic_id,
-            identity.partition_id,
-            start_offset,
-        );
+        let messages = format!("{}/{start_offset:020}.log", identity.partition_path);
+        let index = format!("{}/{start_offset:020}.index", identity.partition_path);
         let anchor = crate::segment_anchor::anchor_path(identity.partition_path, start_offset);
         for path in [messages, index, anchor] {
             match fs::remove_file(&path).await {

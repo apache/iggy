@@ -21,11 +21,11 @@ use super::{
     PARTITION_REPAIR_ARMS_PER_TICK_MAX, PARTITION_SLEEP_CHECKS_PER_TICK,
     PARTITION_VIEW_CHANGE_VOTES_PER_TICK_MAX, PARTITION_VIEW_CHANGES_INFLIGHT_MAX,
     PARTITION_WALKS_PER_TICK_MAX, STATE_TRANSFER_OFFER_EXPIRY_MULTIPLE, ShardFrame, coordinator,
-    counters_hash, dispatch_partition_wire_actions_batched, drive_group_gap_debounce,
-    gap_repair_peer, group_is_gap_stopped, group_is_walk_stalled, metrics,
-    next_stalled_repair_peer, partition_gap_probe, partition_repair_retry_due,
-    refresh_partition_dvc_suffix, rotate_sweep_to_cursor, spent_repair_ring_transfer_peer,
-    split_local_actions, status_entry, superblock_wedged,
+    dispatch_partition_wire_actions_batched, drive_group_gap_debounce, gap_repair_peer,
+    group_is_gap_stopped, group_is_walk_stalled, metrics, next_stalled_repair_peer,
+    partition_gap_probe, partition_repair_retry_due, refresh_partition_dvc_suffix,
+    rotate_sweep_to_cursor, spent_repair_ring_transfer_peer, split_local_actions, status_entry,
+    superblock_wedged,
 };
 use crate::next_repair_peer;
 use crate::prepare_repair::PreparesRequest;
@@ -46,7 +46,7 @@ use journal::{Journal, JournalHandle};
 use message_bus::MessageBus;
 use metadata::impls::metadata::PartitionPlacementView;
 use partitions::state_transfer::PrefixSeed;
-use partitions::{FatalCommit, IggyPartition, SentReport, TenureReading};
+use partitions::{FatalCommit, IggyPartition, SentReport, TenureReading, WakeAt};
 use server_common::Message;
 use server_common::sharding::IggyNamespace;
 use std::cell::Cell;
@@ -62,6 +62,13 @@ where
     /// partition timers.
     pub(super) fn ticks(&self) -> u64 {
         self.plane.partitions().tick_clock().now()
+    }
+
+    pub(super) fn transfer_offer_expiry_ticks(&self) -> u32 {
+        self.repair_retry_ticks
+            .get()
+            .max(1)
+            .saturating_mul(STATE_TRANSFER_OFFER_EXPIRY_MULTIPLE)
     }
 
     /// Tick partition consensuses. Loop partitions. No partitions-plane journal.
@@ -83,6 +90,7 @@ where
         M: crate::RestorableMetadataStm,
     {
         self.tick_release_activation_partitions().await;
+        self.tick_migration_seal_partitions().await;
         self.plane.partitions().expire_primary_flows();
         let fatal = self.tick_partition_groups(namespace_scratch).await;
         // One batch per peer node for this shard tick, with the Commits of
@@ -130,21 +138,30 @@ where
         if let Some(bytes_max) = partitions.wal_reload_bytes_max() {
             self.metrics.set_wal_reload_budget(bytes_max);
         }
-        self.metrics.set_partition_levels(&partitions.gauge_sums());
+        let levels = partitions.gauge_sums();
+        if let Some(sender) = self.senders.get(usize::from(self.id)) {
+            sender
+                .placement()
+                .record_partition_tick(self.ticks(), levels.failover_pending != 0);
+        }
+        partitions.set_recovering_partitions(levels.recovery_backlog);
+        self.metrics
+            .set_partitions_storage_recovering(levels.storage_recovering);
+        self.metrics.set_partition_levels(&levels);
         if let Some(cache) = partitions.read_cache() {
             self.metrics.record_remote_reads(&cache.take_metrics());
         }
         self.check_sleeping_partitions();
     }
 
-    /// The tick before which no shard tick has work for `partition`, `None`
+    /// The deadlines before which no shard tick has work for `partition`, `None`
     /// when the next tick can have some.
     fn partition_quiet_until(
         &self,
         namespace: IggyNamespace,
         partition: &IggyPartition<B, SB>,
         sent: SentReport,
-    ) -> Option<u64> {
+    ) -> Option<WakeAt> {
         let partitions = self.plane.partitions();
         // The checkpoint deadline only moves later without an op, and an op
         // reaches the partition through an accessor that wakes it.
@@ -159,25 +176,27 @@ where
         if sent.queued || partitions.is_tombstoned(&namespace) {
             return None;
         }
-        // The in-sync nodes of the report then change with no frame.
-        if partition
-            .consensus()
-            .member_lag_pending(consensus::MEMBER_LAG_MAX)
-        {
-            return None;
-        }
-        let (view, status, next) = self.next_report(namespace, partition, sent);
-        if view.is_some() || status.is_some() || next != sent {
+        let consensus = partition.consensus();
+        let micros = consensus.replication_deadline().min(
+            consensus
+                .member_lag_deadline(consensus::MEMBER_LAG_MAX)
+                .unwrap_or(u64::MAX),
+        );
+        let (view, status, _) = self.next_report(namespace, partition, sent);
+        if view.is_some() || status.is_some() {
             return None;
         }
         // Only an acting primary reports counters, once per interval.
-        Some(if sent.primary {
+        let tick = if sent.primary {
             let interval =
                 u64::try_from(PARTITION_PLACEMENT_REPORT_INTERVAL_TICKS).unwrap_or(u64::MAX);
-            quiet_until.min(sent.checked_at.saturating_add(interval))
+            let counters = sent.checked_at.saturating_add(interval);
+            let confirmation = consensus.confirmed_node_deadline(sent.in_sync_nodes);
+            quiet_until.min(confirmation.map_or(counters, |expiry| expiry.min(counters)))
         } else {
             quiet_until
-        })
+        };
+        Some(WakeAt { tick, micros })
     }
 
     /// Tests sleeping partitions for work that no wake-up announced. A debug
@@ -204,14 +223,19 @@ where
                 sleeper.partition,
                 sleeper.sent_report,
             );
-            if sleeper.gauge_share_current
-                && quiet_until.is_some_and(|quiet_until| quiet_until >= sleeper.wake_at)
+            // A monotonic deadline may expire while the check reads the report.
+            if self.bus.monotonic_micros() >= sleeper.wake_at.micros
+                || (sleeper.gauge_share_current
+                    && quiet_until.is_some_and(|deadline| {
+                        deadline.tick >= sleeper.wake_at.tick
+                            && deadline.micros >= sleeper.wake_at.micros
+                    }))
             {
                 continue;
             }
             debug_assert!(
                 false,
-                "partition {} sleeps until tick {} at tick {now} with work: quiet until \
+                "partition {} sleeps until {:?} at tick {now} with work: quiet until \
                  {quiet_until:?}, gauge share current: {}",
                 sleeper.namespace.inner(),
                 sleeper.wake_at,
@@ -224,7 +248,7 @@ where
                     target: "shard",
                     shard = self.id,
                     namespace_raw = sleeper.namespace.inner(),
-                    wake_at = sleeper.wake_at,
+                    wake_at = ?sleeper.wake_at,
                     ?quiet_until,
                     "a sleeping partition had work that no wake-up announced; waking it"
                 );
@@ -257,11 +281,7 @@ where
         let partitions = self.plane.partitions();
         partitions.tick_clock().advance();
         let repair_retry_ticks = self.repair_retry_ticks.get();
-        // The serving side ages an idle offer on this clock, `max(1)` included.
-        let local_work_ticks_max = repair_retry_ticks
-            .max(1)
-            .saturating_mul(STATE_TRANSFER_OFFER_EXPIRY_MULTIPLE)
-            / LOCAL_WORK_WAIT_DIVISOR;
+        let local_work_ticks_max = self.transfer_offer_expiry_ticks() / LOCAL_WORK_WAIT_DIVISOR;
         self.partition_io.tick();
         for identity in self.partition_io.interrupted() {
             if let Some(partition) = partitions.get_io_owner(&identity.namespace) {
@@ -269,25 +289,12 @@ where
             }
         }
         let gap_debounce_ticks = self.repair_gap_debounce_ticks.get();
-        // Fan out over every group that is awake or whose timeout came, so the
-        // keyed single-namespace lookup the control-frame handlers use does not
-        // apply here. A quiet group sleeps, see `settle_ticked_partitions`. The
-        // namespaces are snapshotted into the pump's owned scratch (as
-        // `process_loopback` does) so no partitions-plane borrow is held
-        // across the tick `.await`. The table walks in slot order, but the
-        // sweep cursor resumes by namespace order, so the snapshot is sorted.
-        // Ahead of the snapshot, so a requested partition starts this tick.
-        let _: usize = partitions.request_queued_checkpoints(PARTITION_WALKS_PER_TICK_MAX);
-        partitions.due_namespaces(self.ticks(), namespace_scratch);
-        namespace_scratch.sort_unstable();
+        self.collect_due_partitions(namespace_scratch);
         self.metrics
             .record_partition_tick_visits(namespace_scratch.len());
-        // Resume where the last sweep ran out of walk budget, so the cap below
-        // spreads over every group instead of replaying the same prefix.
-        rotate_sweep_to_cursor(namespace_scratch, self.partition_walk_cursor.get());
 
-        self.persist_visited_partitions(namespace_scratch).await;
-        let (view_changes_inflight, view_changes) = self
+        let view_writes_pending = self.persist_visited_partitions(namespace_scratch).await;
+        let (view_changes_inflight, view_changes, votes) = self
             .drive_visited_persistence(namespace_scratch, repair_retry_ticks)
             .await;
 
@@ -297,8 +304,9 @@ where
             local_work_ticks_max,
             view_changes_inflight,
             repair_arms: 0,
-            view_change_votes: 0,
-            view_change_votes_held: 0,
+            votes,
+            held_by_sweep: 0,
+            held_by_inflight: 0,
             walks: 0,
             walk_cursor: None,
             fatal: None,
@@ -333,8 +341,24 @@ where
         }
         self.partition_repairs_inflight.set(repairs_live);
         self.partition_view_moves_inflight.set(view_moves);
-        self.metrics
-            .set_partition_view_changes(view_changes, sweep.view_change_votes_held);
+        self.metrics.set_partition_view_changes(
+            view_changes,
+            sweep.held_by_sweep,
+            sweep.held_by_inflight,
+        );
+        if sweep.held_by_sweep > 0 || sweep.held_by_inflight > 0 {
+            tracing::debug!(
+                target: "iggy.shard.failover",
+                shard = self.id,
+                tick = partitions.tick_clock().now(),
+                held_by_sweep = sweep.held_by_sweep,
+                held_by_inflight = sweep.held_by_inflight,
+                view_changes_inflight,
+                view_writes_pending,
+                partition_io_wait_depth = self.partition_io.wait_depth(),
+                "held partition heartbeat votes"
+            );
+        }
         for kind in ConsumerKind::ALL {
             self.metrics
                 .set_consumer_offsets_stranded(kind, stranded[kind.index()]);
@@ -342,6 +366,23 @@ where
         self.publish_partition_views(namespace_scratch);
 
         sweep.fatal
+    }
+
+    /// Snapshot before awaiting any group. Give the oldest transfer first
+    /// chance at a slot, then resume where the last sweep ran out of walks.
+    fn collect_due_partitions(&self, namespaces: &mut Vec<IggyNamespace>) {
+        let partitions = self.plane.partitions();
+        let _: usize = partitions.request_queued_checkpoints(PARTITION_WALKS_PER_TICK_MAX);
+        let oldest = partitions.wake_transfer_waiters(crate::PARTITION_TRANSFERS_INFLIGHT_MAX);
+        partitions.due_namespaces(self.ticks(), self.bus.monotonic_micros(), namespaces);
+        namespaces.sort_unstable();
+        let rest = if let Some(index) = oldest.and_then(|ns| namespaces.binary_search(&ns).ok()) {
+            namespaces[..=index].rotate_right(1);
+            &mut namespaces[1..]
+        } else {
+            &mut namespaces[..]
+        };
+        rotate_sweep_to_cursor(rest, self.partition_walk_cursor.get());
     }
 
     /// Queue each visited partition whose report to shard 0 changed, then send
@@ -392,7 +433,7 @@ where
         }
         if !(views.is_empty() && statuses.is_empty())
             && let Err(error) = sender.try_send(ShardFrame::lifecycle(
-                LifecycleFrame::PartitionPlacementViews(views, statuses),
+                LifecycleFrame::PartitionPlacementViews(views, statuses, self.bus.monotonic_now()),
             ))
         {
             self.metrics.record_frame_drop(
@@ -420,7 +461,7 @@ where
         if report.queued {
             return;
         }
-        let (view, status, next) = self.next_report(namespace, partition, report);
+        let (view, status, _) = self.next_report(namespace, partition, report);
         if view.is_some() || status.is_some() {
             sent.set(SentReport {
                 queued: true,
@@ -429,17 +470,14 @@ where
             self.partition_reports_queued
                 .borrow_mut()
                 .push_back(namespace);
-        } else if next != report {
-            // The counters are the same, so they wait another interval.
-            sent.set(next);
         }
     }
 
     /// What `namespace` reports to shard 0 after `sent`, with what shard 0
     /// then holds:
     /// - its view, once it serves one it has not reported,
-    /// - a status while it acts as primary, once its view or in-sync nodes
-    ///   move, or once its counters move, checked once per report interval,
+    /// - a fresh status every interval while it acts as primary and whenever
+    ///   its view or in-sync nodes change,
     /// - a retraction, a status with no node in sync, once it stops acting as
     ///   primary.
     fn next_report(
@@ -484,7 +522,7 @@ where
         // `Some` exactly for an acting primary: the checks above leave no
         // other kind of primary.
         let in_sync_nodes = serving
-            .then(|| consensus.in_sync_nodes(consensus::MEMBER_LAG_MAX))
+            .then(|| consensus.confirmed_in_sync_nodes(consensus::MEMBER_LAG_MAX))
             .flatten();
         let status = in_sync_nodes.map_or_else(
             // A retraction keeps the epoch and view it retracts, so a
@@ -511,8 +549,7 @@ where
                     in_sync_nodes,
                 );
                 next.checked_at = now;
-                next.counters = counters_hash(&status);
-                (moved || next.counters != sent.counters).then_some(status)
+                Some(status)
             },
         );
         if let Some(status) = &status {
@@ -557,9 +594,11 @@ where
     /// The first pass over the visited groups: extend an offset reservation
     /// that runs low, drive a superblock write, hold the peer timeouts of a
     /// group whose view is not durable yet, and queue a retry of the file
-    /// jobs of an owner that asks for one.
-    async fn persist_visited_partitions(&self, visited: &[IggyNamespace]) {
+    /// jobs of an owner that asks for one. Returns the number of groups
+    /// waiting for a local superblock write.
+    async fn persist_visited_partitions(&self, visited: &[IggyNamespace]) -> usize {
         let partitions = self.plane.partitions();
+        let mut view_writes_pending = 0;
         for namespace in visited {
             if let Some(partition) = partitions.get_by_ns(namespace) {
                 if partition.needs_offset_reservation_extension() {
@@ -571,6 +610,7 @@ where
                 // reads the verdict before it sends.
                 let _: bool = partition.persist_superblock_if_needed().await;
                 if partition.view_persist_pending() {
+                    view_writes_pending += 1;
                     partition.consensus().hold_peer_timeouts();
                 }
             }
@@ -580,18 +620,19 @@ where
                 self.partition_io.retry(*namespace, partition.incarnation());
             }
         }
+        view_writes_pending
     }
 
     /// The persistence pass over the visited groups: expire the parked votes
     /// that are due, drive the persistence of each group and count its state,
     /// then report the counts and warn about restarts and retirements that
     /// wait for other nodes. Returns the view changes in flight and the
-    /// groups in a view change.
+    /// groups in a view change, then the budget for due heartbeat votes.
     async fn drive_visited_persistence(
         &self,
         visited: &[IggyNamespace],
         repair_retry_ticks: u32,
-    ) -> (usize, usize) {
+    ) -> (usize, usize, HeartbeatBudget) {
         let tick = self.ticks();
         let mut warn_pace = self.recovery_wait_warn.get();
         let first_sweep = warn_pace.logged_at.is_none();
@@ -620,17 +661,21 @@ where
             persistence_metrics: partitions::PersistenceMetrics::default(),
             untrusted_logs: 0,
             deadlocked_merges: 0,
-            storage_recovering: 0,
             awaiting_groups: 0,
             awaited_nodes: BTreeSet::new(),
             view_changes_inflight: 0,
             view_changes: 0,
+            heartbeat_votes: HeartbeatBacklog::default(),
             owing_retirement: 0,
         };
         for namespace in visited {
             self.drive_group_persistence(namespace, &mut pass).await;
         }
-        let view_changes = (pass.view_changes_inflight, pass.view_changes);
+        let view_changes = (
+            pass.view_changes_inflight,
+            pass.view_changes,
+            pass.heartbeat_votes.budget(),
+        );
         self.report_persistence_pass(visited, pass).await;
         view_changes
     }
@@ -659,7 +704,6 @@ where
         consensus.note_retired_nodes(pass.retired_nodes);
         pass.untrusted_logs += usize::from(consensus.has_untrusted_log());
         pass.deadlocked_merges += usize::from(consensus.merge_deadlocked());
-        pass.storage_recovering += usize::from(consensus.is_storage_recovering());
         if pass.warning_due {
             pass.record_awaited(consensus);
         }
@@ -684,6 +728,12 @@ where
         }
         pass.view_changes_inflight += usize::from(consensus.view_change_in_flight());
         pass.view_changes += usize::from(consensus.status() == Status::ViewChange);
+        if !consensus.votes_to_leave_view()
+            && consensus.heartbeat_timed_out()
+            && !partition.history_writes_pending()
+        {
+            pass.heartbeat_votes.record(consensus);
+        }
         pass.owing_retirement +=
             usize::from(pass.replication_due && partition.owes_session_retirement());
         if let Some(metrics) = partition.take_persistence_metrics() {
@@ -721,8 +771,6 @@ where
             .set_partitions_untrusted_log(pass.untrusted_logs);
         self.metrics
             .set_partitions_merge_deadlocked(pass.deadlocked_merges);
-        self.metrics
-            .set_partitions_storage_recovering(pass.storage_recovering);
         if pass.warning_due
             && let Some(consensus) = &self.plane.metadata().consensus
         {
@@ -786,10 +834,11 @@ where
     async fn tick_partition_group(&self, namespace: IggyNamespace, sweep: &mut GroupSweep) {
         let partitions = self.plane.partitions();
         let Some(partition) = partitions.get_by_ns(&namespace) else {
-            if sweep.fatal.is_none() {
-                sweep.fatal = partitions
-                    .get_io_owner(&namespace)
-                    .and_then(|owner| owner.fatal().cloned());
+            if let Some(owner) = partitions.get_io_owner(&namespace) {
+                owner.cancel_retired_transfer();
+                if sweep.fatal.is_none() {
+                    sweep.fatal = owner.fatal().cloned();
+                }
             }
             return;
         };
@@ -917,15 +966,40 @@ where
         let grid_tick = consensus
             .heartbeat_schedule()
             .is_grid_tick(self.shard_ticks.get());
-        let vote_held = sweep.view_change_votes >= PARTITION_VIEW_CHANGE_VOTES_PER_TICK_MAX
-            || sweep.view_changes_inflight >= PARTITION_VIEW_CHANGES_INFLIGHT_MAX;
         let voted_before = consensus.votes_to_leave_view();
         let history_fenced = partition.history_writes_pending();
+        let expired = consensus.expired_heartbeat_tick();
+        let due = !voted_before && !history_fenced && expired.is_some();
+        let priority = due && consensus.declined_early_vote();
+        let inflight_full = sweep.view_changes_inflight >= PARTITION_VIEW_CHANGES_INFLIGHT_MAX;
+        let vote_held = inflight_full || (due && !sweep.votes.admit(priority));
         let actions =
             consensus.tick_with_grid(PlaneKind::Partitions, history_fenced, grid_tick, vote_held);
-        sweep.view_change_votes += usize::from(!voted_before && consensus.votes_to_leave_view());
-        sweep.view_change_votes_held +=
-            usize::from(vote_held && !history_fenced && consensus.heartbeat_timed_out());
+        let voted = consensus.votes_to_leave_view();
+        if !voted_before
+            && voted
+            && let Some(expired_tick) = expired
+        {
+            tracing::debug!(
+                target: "iggy.shard.failover",
+                shard = self.id,
+                namespace_raw = namespace.inner(),
+                replica = consensus.replica(),
+                expired_tick,
+                priority,
+                admitted_tick = self.ticks(),
+                partition_io_wait_depth = self.partition_io.wait_depth(),
+                view_changes_inflight = sweep.view_changes_inflight,
+                "admitted partition heartbeat vote"
+            );
+        }
+        if vote_held && !history_fenced && consensus.heartbeat_timed_out() {
+            if inflight_full {
+                sweep.held_by_inflight += 1;
+            } else {
+                sweep.held_by_sweep += 1;
+            }
+        }
         partition.ensure_materialization_recovery();
         // The tick emits view-scoped sends (heartbeats, view-change
         // retransmits), so it persists first like every dispatch site;
@@ -1136,7 +1210,6 @@ where
             rotations = partition.repair_rotations(),
             "partition repair stalled past the ring budget; converting to state transfer"
         );
-        partition.consensus().begin_state_transfer_await();
         self.arm_partition_transfer(partition, primary).await;
     }
 
@@ -1537,7 +1610,7 @@ where
         ControlFlow::Continue(())
     }
 
-    /// Scheduled transfer re-arm: count the backoff down and fire once nothing
+    /// Scheduled transfer re-arm: wait for the deadline and fire once nothing
     /// else recovered the partition in the meantime (a live session or an
     /// install owns the slot, so the pending entry is then dropped as
     /// superseded). A journal that holds every op through `commit_max` is
@@ -1546,6 +1619,9 @@ where
     /// its backoff: while it waits, every repair route stays closed, so a gap
     /// that opens meanwhile heals only through a transfer.
     async fn rearm_scheduled_transfer(&self, namespace: IggyNamespace) {
+        if self.shutting_down.get() {
+            return;
+        }
         let partitions = self.plane.partitions();
         let rearm_peer = {
             let Some(partition) = partitions.get_mut_by_ns(&namespace) else {
@@ -1554,15 +1630,22 @@ where
             let journal_recovered = partition.transfer_rearm.is_some()
                 && !partition.requires_state_transfer()
                 && partition.holds_known_commits();
-            match partition.transfer_rearm.as_mut() {
-                Some(pending) if pending.after_ticks > 0 && !journal_recovered => {
-                    pending.after_ticks -= 1;
+            match partition.transfer_rearm {
+                Some(pending) if pending.retry_at > self.ticks() && !journal_recovered => None,
+                Some(_)
+                    if !journal_recovered
+                        && partitions
+                            .transfer_slots_full(crate::PARTITION_TRANSFERS_INFLIGHT_MAX) =>
+                {
+                    self.note_transfer_slot_deferral(partition);
                     None
                 }
                 Some(pending) => {
-                    let peer = pending.peer;
-                    partition.transfer_rearm = None;
-                    (partition.transfer().is_none() && !journal_recovered).then_some(peer)
+                    let retry = partition.transfer().is_none() && !journal_recovered;
+                    if !retry {
+                        partition.transfer_rearm = None;
+                    }
+                    retry.then_some(pending.peer)
                 }
                 None => None,
             }
@@ -1573,11 +1656,15 @@ where
             };
             let consensus = partition.consensus();
             match consensus.state_transfer_stage() {
-                StateTransferStage::Idle => consensus.begin_state_transfer_await(),
-                StateTransferStage::AwaitingTarget if consensus.is_learner() => {}
+                StateTransferStage::Idle => {}
+                StateTransferStage::AwaitingTarget
+                    if consensus.is_learner() || partition.requires_state_transfer() => {}
                 StateTransferStage::AwaitingTarget
                 | StateTransferStage::Fetching
-                | StateTransferStage::Installing => return,
+                | StateTransferStage::Installing => {
+                    partition.transfer_rearm = None;
+                    return;
+                }
             }
             self.arm_partition_transfer(partition, peer).await;
         }
@@ -1739,12 +1826,9 @@ struct GroupSweep {
     /// Repair sessions this sweep has opened, against
     /// `PARTITION_REPAIR_ARMS_PER_TICK_MAX`.
     repair_arms: usize,
-    /// Heartbeat votes this sweep has cast, against
-    /// `PARTITION_VIEW_CHANGE_VOTES_PER_TICK_MAX`.
-    view_change_votes: usize,
-    /// Groups whose heartbeat timed out while the limits held their vote
-    /// back, for the view change gauge.
-    view_change_votes_held: usize,
+    votes: HeartbeatBudget,
+    held_by_sweep: usize,
+    held_by_inflight: usize,
     /// Commit walks this sweep has run, against
     /// `PARTITION_WALKS_PER_TICK_MAX`.
     walks: usize,
@@ -1786,6 +1870,78 @@ struct TransferTick {
     transfer_stalled: Option<(u8, u128, bool)>,
 }
 
+/// Spread the local vote budget over a common backlog without reordering
+/// commit walks. The first ordinary group supplies the member order. With three
+/// replicas, the two backups start at opposite ends. Every sweep recomputes
+/// the offset, so a backup can drain the entire backlog on its own.
+#[derive(Default)]
+struct HeartbeatBacklog {
+    ordinary: usize,
+    priority: usize,
+    rank: usize,
+    backups: usize,
+}
+
+impl HeartbeatBacklog {
+    fn record<B: MessageBus>(&mut self, consensus: &VsrConsensus<B>) {
+        if consensus.declined_early_vote() {
+            self.priority += 1;
+            return;
+        }
+        if self.ordinary == 0 {
+            let members = usize::from(consensus.replica_count());
+            let replica = usize::from(consensus.replica());
+            let primary = usize::from(consensus.primary_index(consensus.view()));
+            self.backups = members - 1;
+            self.rank = (replica + members - primary - 1) % members;
+        }
+        self.ordinary += 1;
+    }
+
+    fn budget(&self) -> HeartbeatBudget {
+        // Even a continual stream of early votes must leave ordinary timeouts a turn.
+        let priority = self
+            .priority
+            .min(PARTITION_VIEW_CHANGE_VOTES_PER_TICK_MAX - usize::from(self.ordinary > 0));
+        let ordinary = PARTITION_VIEW_CHANGE_VOTES_PER_TICK_MAX - priority;
+        let skip = if self.backups < 2 || self.rank >= self.backups {
+            0
+        } else {
+            self.ordinary.saturating_sub(ordinary) * self.rank / (self.backups - 1)
+        };
+        HeartbeatBudget {
+            skip,
+            ordinary,
+            priority,
+        }
+    }
+}
+
+struct HeartbeatBudget {
+    skip: usize,
+    ordinary: usize,
+    priority: usize,
+}
+
+impl HeartbeatBudget {
+    const fn admit(&mut self, priority: bool) -> bool {
+        if !priority && self.skip > 0 {
+            self.skip -= 1;
+            return false;
+        }
+        let remaining = if priority {
+            &mut self.priority
+        } else {
+            &mut self.ordinary
+        };
+        if *remaining == 0 {
+            return false;
+        }
+        *remaining -= 1;
+        true
+    }
+}
+
 /// The persistence pass of one tick over the groups it visits: what it reads
 /// once for all of them, and what it counts. These counts cover the visited
 /// partitions. They are exact, because a partition in a state that one of
@@ -1802,7 +1958,6 @@ struct PersistencePass {
     persistence_metrics: partitions::PersistenceMetrics,
     untrusted_logs: usize,
     deadlocked_merges: usize,
-    storage_recovering: usize,
     /// The groups that wait for other nodes to confirm their restart.
     awaiting_groups: usize,
     /// The nodes those groups wait for.
@@ -1813,6 +1968,7 @@ struct PersistencePass {
     /// The gauge counts the view changes that the limit skips too, so a
     /// group that lost its quorum stays visible.
     view_changes: usize,
+    heartbeat_votes: HeartbeatBacklog,
     owing_retirement: usize,
 }
 

@@ -361,10 +361,14 @@ async fn given_a_gap_the_wal_holds_past_its_checkpoint_when_the_partition_boots_
 
     let mut backup = Box::pin(reboot(&config)).await;
 
-    // Only the segment the checkpoint covers is part of the log yet.
-    assert_eq!(segment_bounds(&backup)[0], (0, 4, false));
+    // The checkpoint pins the new cursor, but its body stays in the WAL
+    // until the backup learns that the op is committed.
+    assert_eq!(segment_bounds(&backup), [(0, 4, true), (50, 50, false)]);
+    assert_eq!(backup.log.active_segment().size.as_bytes_u64(), 0);
+    assert_eq!(backup.offset_frontier(), 5);
     Box::pin(commit_held_through(&mut backup, &config, 3)).await;
     assert_eq!(segment_bounds(&backup), [(0, 4, true), (50, 51, false)]);
+    assert!(backup.log.active_segment().starts_after_gap);
     assert_eq!(named_offsets(&config, "log"), [0, 50]);
     let (last, count, bytes) = polled(&mut backup, PollingStrategy::offset(0), 100).await;
     assert_eq!((last, count), (Some(51), 7));

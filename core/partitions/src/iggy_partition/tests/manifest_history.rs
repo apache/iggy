@@ -153,7 +153,7 @@ struct History {
     executor: Shared,
     now: IggyTimestamp,
     op: u64,
-    committed_up_to: u64,
+    committed_up_to: Option<u64>,
     /// A publish whose put is in flight: its number, its manifest, what its
     /// put is conditional on, and when it started.
     held: Option<(u64, PartitionManifest, ManifestBase, IggyTimestamp)>,
@@ -175,7 +175,7 @@ impl History {
             executor,
             now: IggyTimestamp::now(),
             op: 100,
-            committed_up_to: 0,
+            committed_up_to: None,
             held: None,
             steps: Vec::new(),
         }
@@ -285,8 +285,8 @@ impl History {
             .collect();
         Box::pin(self.partition.remove_sealed_segments_up_to(up_to)).await;
         Box::pin(settle_partition_io(&mut self.partition, &repair_config())).await;
-        self.committed_up_to = self.committed_up_to.max(up_to);
-        self.partition.note_committed_truncation(up_to);
+        self.committed_up_to = self.committed_up_to.max(Some(up_to));
+        self.partition.note_committed_truncation(Some(up_to));
         // The partition stamps a removal with the wall clock, which this
         // history runs ahead of, so the grace period of each removed segment
         // starts again on the history's clock.

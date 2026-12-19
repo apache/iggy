@@ -40,6 +40,8 @@ public enum ClusterObserverRole: UInt8, Sendable, Hashable, CaseIterable {
 }
 
 public enum ClusterOperationKind: UInt8, Sendable, Hashable, CaseIterable {
+    /// A kind this SDK does not model, such as a migration export or import.
+    case unknown = 0
     case admission = 1
     case partitionMove = 8
     case evacuation = 9

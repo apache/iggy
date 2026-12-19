@@ -318,9 +318,12 @@ async fn given_a_committed_shape_roll_when_pinned_should_keep_the_prepare_and_re
     let mut journal = PartitionPrepareJournal::open(&directory, 42, 7)
         .await
         .unwrap();
-    assert!(!journal.has_committed_segment_successor(1));
+    assert!(journal.committed_segment_successor(1).is_none());
     assert_eq!(
-        journal.pin_committed_successor(2).await.unwrap(),
+        journal
+            .pin_committed_successor(2, |_| async { Ok(()) })
+            .await
+            .unwrap(),
         SegmentPosition {
             start_offset: 1,
             next_offset: 1,

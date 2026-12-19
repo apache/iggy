@@ -44,7 +44,7 @@ use crate::write_back::WalWriteBack;
 mod direct;
 pub use direct::{APPEND_EXTENT_BYTES_MAX, DirectIoStats};
 mod segments;
-pub use segments::{SegmentBodies, SegmentPosition};
+pub use segments::{SegmentBodies, SegmentCheckpointExtent, SegmentPosition};
 use segments::{SegmentFile, SegmentReader, SegmentState};
 
 /// Bytes every WAL record and frontier slot is padded to.
@@ -261,9 +261,9 @@ struct StoredPrepare {
     /// The prepare's batch is marked to continue the log above a gap, so its
     /// body may open a segment above the end of the one before it. A record
     /// rewritten with a reference no longer holds the batch that says so.
-    after_gap: bool,
+    gap_start: Option<u64>,
     /// The prepare's batch is placed, and so is every batch of the segment
-    /// its body lives in. Kept for the same reason as `after_gap`.
+    /// its body lives in. Kept for the same reason as `gap_start`.
     placed: bool,
 }
 
@@ -388,7 +388,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         storage: S,
         options: WalOpenOptions,
         committed_frontier: u64,
-        protect_seal: &(dyn Fn(SegmentPosition, bool) -> bool + Sync),
+        protect_seal: &dyn Fn(SegmentPosition, SegmentCheckpointExtent) -> bool,
     ) -> io::Result<Self> {
         options.validate()?;
         let parent = Self::materialized_parent(&storage, directory).await?;
@@ -488,7 +488,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         verified: usize,
         file_length: u64,
         committed_frontier: u64,
-        protect_seal: &(dyn Fn(SegmentPosition, bool) -> bool + Sync),
+        protect_seal: &dyn Fn(SegmentPosition, SegmentCheckpointExtent) -> bool,
     ) -> io::Result<()> {
         // A slot that did not verify may have been the newest, so the frontier
         // this open read can name less than a publication already covered.
@@ -1084,16 +1084,23 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             return Ok(());
         }
         self.poisoned = true;
-        let (bodies, records) =
-            futures::future::join(self.segment_barrier(), self.file.sync()).await;
-        bodies?;
-        records?;
-        self.segment_files_dirty = false;
-        self.segment_links_dirty = false;
+        self.sync_unpublished_records().await?;
         self.publish(self.state).await?;
         self.durable_head = self.state.head;
         self.retain_active_segment_file();
         self.poisoned = false;
+        Ok(())
+    }
+
+    async fn sync_unpublished_records(&mut self) -> io::Result<()> {
+        if self.durable_head != self.state.head {
+            let (bodies, records) =
+                futures::future::join(self.segment_barrier(), self.file.sync()).await;
+            bodies?;
+            records?;
+            self.segment_files_dirty = false;
+            self.segment_links_dirty = false;
+        }
         Ok(())
     }
 
@@ -1259,7 +1266,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
                     next_offset,
                     segment_first_timestamp: state.tail_first_timestamp(reference),
                     retained_bytes: body_bytes,
-                    after_gap: segments::starts_after_gap(prepare.as_slice()),
+                    gap_start: segments::prepare_gap_start(prepare.as_slice()),
                     placed: segments::is_placed(prepare.as_slice()),
                 },
                 index,
@@ -1420,7 +1427,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
                 } else {
                     (None, 0)
                 };
-            let after_gap = segments::starts_after_gap(prepare.as_slice());
+            let gap_start = segments::prepare_gap_start(prepare.as_slice());
             let placed = segments::is_placed(prepare.as_slice());
             self.recovered_prepares.push(prepare);
             self.verify_recovered_link(&header, checkpoint_prepare, &state, previous, checksum)?;
@@ -1437,7 +1444,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
                     next_offset,
                     segment_first_timestamp,
                     retained_bytes,
-                    after_gap,
+                    gap_start,
                     placed,
                 },
             );
@@ -1629,7 +1636,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             next_offset,
             segment_first_timestamp: state.tail_first_timestamp(reference),
             retained_bytes,
-            after_gap: segments::starts_after_gap(prepare.as_slice()),
+            gap_start: segments::prepare_gap_start(prepare.as_slice()),
             placed: segments::is_placed(prepare.as_slice()),
         };
         Ok((prepare, entry, state))
@@ -1657,9 +1664,22 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             .await?;
             self.frontier = self.storage.open(path, OpenMode::ReadWrite).await?;
             self.cleanup_obsolete().await;
-        } else if lost_publication {
-            // Repair the damaged slot so a later short tail can be discarded.
-            self.publish(verified).await?;
+        } else {
+            if verified.head > verified.checkpoint
+                && verified.segment_storage.is_some_and(|segments| {
+                    let position = segments.checkpoint.position;
+                    position.start_offset != 0 && position.length == 0
+                })
+            {
+                // A successor pin replaces the slot file without advancing
+                // the applied op. A process restart may see its rename before
+                // the directory is durable. Secure it before using the pin.
+                self.storage.sync_directory(&self.directory).await?;
+            }
+            if lost_publication {
+                // Repair the damaged slot so a later short tail can be discarded.
+                self.publish(verified).await?;
+            }
         }
         Ok(())
     }
@@ -2158,7 +2178,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
                     .and_then(|(segments, reference)| segments.cursor_first_timestamp(reference))
                     .unwrap_or(0),
                 retained_bytes: record_length(prepare.len())? as u64,
-                after_gap: segments::starts_after_gap(prepare.as_slice()),
+                gap_start: segments::prepare_gap_start(prepare.as_slice()),
                 placed: segments::is_placed(prepare.as_slice()),
             },
         );
@@ -2201,7 +2221,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
                         existing,
                         next_offset,
                         entry.segment_first_timestamp,
-                        entry.after_gap,
+                        entry.gap_start.is_some(),
                         entry.placed,
                     )?;
                 }

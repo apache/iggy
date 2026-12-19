@@ -19,8 +19,8 @@
 
 use super::{
     PartitionIdentity, PartitionRecoveryError, PartitionRecoveryRefusal, PlannedSegment,
-    RecoveredLog, RecoveredSegment, ScanScratch, SegmentFiles, SegmentLoad, file_len,
-    load_segments, open_planned_segment, plan_local_segment,
+    RecoveredLog, RecoveredSegment, ScanScratch, SegmentFiles, SegmentLoad, load_segments,
+    open_planned_segment, plan_local_segment,
 };
 use crate::segment::SegmentLocation;
 use crate::segment_chain::{
@@ -29,7 +29,8 @@ use crate::segment_chain::{
 use crate::{PartitionPersistence, PartitionsConfig};
 use iggy_binary_protocol::PrepareHeader;
 use iggy_common::{IggyError, PartitionStats, TopicRuntimeOptions};
-use journal::partition_journal::SegmentPosition;
+use journal::durable_storage::DurableStorage;
+use journal::partition_journal::{SegmentCheckpointExtent, SegmentPosition};
 use server_common::Message;
 use server_common::disk_io::DiskIo;
 use server_common::sharding::IggyNamespace;
@@ -58,13 +59,7 @@ pub async fn load_wal_segments(
     evidence: WalRecoveryEvidence,
     replicated_prepares: Option<&[Message<PrepareHeader>]>,
 ) -> Result<RecoveredLog, PartitionRecoveryError> {
-    let files = if runtime.keeps_long_term_log() {
-        SegmentFiles::EitherShape
-    } else if runtime.tiered_storage {
-        SegmentFiles::TieredLogs
-    } else {
-        SegmentFiles::Logs
-    };
+    let files = SegmentFiles::for_topic(runtime);
     load_segments(
         config,
         namespace,
@@ -180,10 +175,15 @@ impl WalRecoveryEvidence {
         })
     }
 
-    pub(crate) fn protect_seal(&self, checkpoint: SegmentPosition, full: bool) -> bool {
+    pub(crate) fn protect_seal(
+        &self,
+        checkpoint: SegmentPosition,
+        extent: SegmentCheckpointExtent,
+    ) -> bool {
         // A full checkpoint's speculative successor is ordinary WAL scratch
         // unless independent committed state proves the local WAL is behind.
-        (!full || self.committed_frontier > checkpoint.next_offset)
+        (extent == SegmentCheckpointExtent::Underfilled
+            || self.committed_frontier > checkpoint.next_offset)
             && self
                 .live
                 .get(&checkpoint.start_offset)
@@ -199,6 +199,48 @@ impl WalRecoveryEvidence {
 pub(super) struct SealedTailRepair {
     checkpoint: SegmentPosition,
     retained_commit: Option<u64>,
+}
+
+impl SealedTailRepair {
+    pub(super) async fn publish<S: DurableStorage>(
+        self,
+        load: &SegmentLoad<'_>,
+        wal: &mut PartitionPersistence<S>,
+    ) -> Result<SegmentPosition, PartitionRecoveryError> {
+        let cursor = self.checkpoint;
+        let identity = load.identity;
+        wal.roll_sealed_checkpoint(cursor, self.retained_commit, |next| async move {
+            if let Some((storage, directory)) = load.overlay {
+                if let Some(anchor) = crate::segment_anchor::plan_wal_gap_anchor(
+                    identity.partition_path,
+                    cursor,
+                    next.start_offset,
+                )
+                .await? {
+                    super::inspection::replace_projected_file(
+                        storage, directory, &format!("{:020}.anchor", next.start_offset), &anchor.to_bytes(),
+                    ).await?;
+                }
+                Ok(())
+            } else {
+                crate::segment_anchor::anchor_wal_gap(
+                    identity.partition_path,
+                    cursor,
+                    next.start_offset,
+                )
+                .await
+            }
+        })
+        .await
+        .map_err(|error| {
+            error!(partition_path = identity.partition_path, %error, "failed to move the WAL off a sealed checkpoint");
+            if error.kind() == io::ErrorKind::InvalidData {
+                sealed_checkpoint_refusal(identity, cursor, "the WAL cannot publish the successor")
+            } else {
+                IggyError::CannotSyncFile.into()
+            }
+        })
+    }
 }
 
 pub(super) async fn open_recovered_segments(
@@ -230,15 +272,7 @@ async fn publish_recovered_tail(
     scratch: &mut ScanScratch,
 ) -> Result<PlannedSegment, PartitionRecoveryError> {
     let cursor = repair.checkpoint;
-    let next = wal.roll_sealed_checkpoint(cursor, repair.retained_commit).await.map_err(|error| {
-        let identity = load.identity;
-        error!(partition_path = identity.partition_path, %error, "failed to move the WAL off a sealed checkpoint");
-        if error.kind() == io::ErrorKind::InvalidData {
-            sealed_checkpoint_refusal(identity, cursor, "the WAL cannot publish the successor")
-        } else {
-            IggyError::CannotSyncFile.into()
-        }
-    })?;
+    let next = repair.publish(load, wal).await?;
     let next_load = SegmentLoad {
         checkpoint: Some(next),
         ..*load
@@ -246,7 +280,7 @@ async fn publish_recovered_tail(
     let mut tail = plan_local_segment(
         &next_load,
         next.start_offset,
-        next.start_offset.checked_sub(1),
+        cursor.next_offset.checked_sub(1),
         scratch,
     )
     .await?;
@@ -300,11 +334,11 @@ async fn read_partition_chain(
     Ok(chain)
 }
 
-pub(super) async fn plan_active_tail(
+pub(super) async fn plan_active_tail<S: DurableStorage>(
     load: &SegmentLoad<'_>,
     live: &BTreeMap<u64, ChainRecord>,
     planned: &mut [PlannedSegment],
-    wal: Option<&PartitionPersistence>,
+    wal: Option<&PartitionPersistence<S>>,
     committed_frontier: u64,
     replicated_prepares: Option<&[Message<PrepareHeader>]>,
 ) -> Result<Option<SealedTailRepair>, PartitionRecoveryError> {
@@ -342,7 +376,7 @@ pub(super) async fn plan_active_tail(
         if last.segment.end_offset == seal.end_offset {
             let refuse = |cause| sealed_checkpoint_refusal(identity, cursor, cause);
             let wal = wal.ok_or_else(|| refuse("recovery has no writable WAL"))?;
-            if cursor.length != seal.size || file_len(&last.messages_path).await? != seal.size {
+            if cursor.length != seal.size || last.raw_messages_size != seal.size {
                 return Err(refuse("the local log length differs from its seal"));
             }
             let tail = wal
@@ -351,7 +385,7 @@ pub(super) async fn plan_active_tail(
             if committed_frontier > tail.next_offset {
                 return Err(refuse("the committed frontier is past the WAL tail"));
             }
-            if wal.recovered_checkpoint_is_full() && cursor.length >= load.max_size.as_bytes_u64() {
+            if wal.segment_checkpoint_is_full() && cursor.length >= load.max_size.as_bytes_u64() {
                 // The next body must roll by size even if the retained
                 // operations disappear during a view change.
                 return Ok(None);
@@ -365,7 +399,7 @@ pub(super) async fn plan_active_tail(
                 }
                 None
             } else if let Some(prepares) = replicated_prepares {
-                let commit = wal.recovered_commit(prepares);
+                let commit = wal.prepare_commit(prepares);
                 if !wal.has_committed_segment_successor(commit) {
                     return Err(refuse("the retained segment change can be rewound"));
                 }
