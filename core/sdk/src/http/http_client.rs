@@ -40,7 +40,7 @@ use reqwest_retry::{
     policies::ExponentialBackoff,
 };
 use reqwest_tracing::{SpanBackendWithUrl, TracingMiddleware};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::str::FromStr;
@@ -65,6 +65,9 @@ const MAX_JSON_EXPANSION: usize = 16;
 /// The JSON of the largest record: a base64 payload, and its headers at the full expansion.
 const MAX_RECORD_JSON_SIZE: usize = MAX_MESSAGE_PAYLOAD_SIZE.div_ceil(3) * 4
     + (MAX_RECORD_SIZE - MAX_MESSAGE_PAYLOAD_SIZE) * MAX_JSON_EXPANSION;
+
+/// The largest body of a 507 that a write reads. The server's refusal is a short object.
+const MAX_REFUSAL_BODY_SIZE: usize = 4096;
 
 /// The first local operation id. Binary request ids also start at 1, because request 0
 /// registers the session, so no transport reports operation 0.
@@ -624,7 +627,8 @@ impl HttpClient {
     /// sent again as a new one after a pause that doubles up to [`REFUSAL_RETRY_MAX_INTERVAL`],
     /// until a retry would start past [`REFUSAL_RETRY_BUDGET`]. A write whose outcome is
     /// unknown is never sent again and fails with [`IggyError::TransientNotCommitted`], and so
-    /// does a write answered with a 507 that is not the server's, as a proxy can send. The
+    /// does a write answered with a 507 that is not the server's, as a proxy can send, or whose
+    /// body does not arrive whole within the deadline and [`MAX_REFUSAL_BODY_SIZE`]. The
     /// caller marks a write with `may_commit`, because a poll with `auto_commit` is a GET that
     /// writes.
     async fn execute<F>(
@@ -729,19 +733,26 @@ impl HttpClient {
             }
             let response = response.map_err(|_| IggyError::InvalidHttpRequest)?;
             let status = response.status();
-            let error = match handle(response).await {
-                Ok(response) => return Ok(response),
-                Err(error) => error,
-            };
-            let retryable = match (status, &error) {
-                (StatusCode::INSUFFICIENT_STORAGE, IggyError::FreeSpaceReserveReached) => true,
-                // Only the server's refusal proves that a 507 stored nothing.
-                (StatusCode::INSUFFICIENT_STORAGE, _) if may_commit => {
+            // Only the server's refusal proves that a 507 stored nothing.
+            let error = if may_commit && status == StatusCode::INSUFFICIENT_STORAGE {
+                let body = refusal_body(response, deadline).await;
+                if !body.as_deref().is_some_and(is_free_space_refusal) {
                     return Err(IggyError::TransientNotCommitted);
                 }
-                (_, IggyError::LifecycleBusy) => true,
-                _ => false,
+                IggyError::FreeSpaceReserveReached
+            } else {
+                match handle(response).await {
+                    Ok(response) => return Ok(response),
+                    Err(error) => error,
+                }
             };
+            let retryable = matches!(
+                (status, &error),
+                (
+                    StatusCode::INSUFFICIENT_STORAGE,
+                    IggyError::FreeSpaceReserveReached
+                ) | (_, IggyError::LifecycleBusy)
+            );
             if !retryable || Instant::now() + pause >= deadline {
                 return Err(error);
             }
@@ -832,6 +843,13 @@ impl HttpClient {
 #[derive(Debug, Serialize)]
 struct RefreshToken {
     token: String,
+}
+
+/// The fields of the server's error body that name its error.
+#[derive(Debug, Deserialize)]
+struct ErrorBody {
+    id: u32,
+    code: Option<String>,
 }
 
 /// Why an attempt of a deferred poll returned no messages.
@@ -1066,11 +1084,41 @@ fn typed_refusal(body: &str) -> Option<IggyError> {
     .find(|error| error.as_code() == id)
 }
 
-/// The id of the error that the server rendered into an error body. The body is read as a map,
-/// because a derived struct would also take its `id` from the first element of an array.
+/// The id of the error that the server rendered into an error body.
 fn error_id(body: &str) -> Option<u32> {
-    let error: serde_json::Map<String, serde_json::Value> = serde_json::from_str(body).ok()?;
-    error.get("id")?.as_u64()?.try_into().ok()
+    error_body(body).map(|error| error.id)
+}
+
+/// Whether `body` is the server's refusal below the free-space reserve: its `id` and its `code`
+/// both name [`IggyError::FreeSpaceReserveReached`].
+fn is_free_space_refusal(body: &str) -> bool {
+    let refusal = IggyError::FreeSpaceReserveReached;
+    error_body(body).is_some_and(|error| {
+        error.id == refusal.as_code() && error.code.as_deref() == Some(refusal.as_string())
+    })
+}
+
+/// The fields of an error body that name the error. Only an object is one, because a derived
+/// struct also takes its fields from the elements of an array. A field that appears twice makes
+/// the body no error body, so a client never acts on one of two ids.
+fn error_body(body: &str) -> Option<ErrorBody> {
+    if !body.trim_start().starts_with('{') {
+        return None;
+    }
+    serde_json::from_str(body).ok()
+}
+
+/// The body of a 507 to a write, or `None` when it fails, ends past `deadline` or grows over
+/// [`MAX_REFUSAL_BODY_SIZE`].
+async fn refusal_body(mut response: Response, deadline: Instant) -> Option<String> {
+    let mut body = Vec::new();
+    while let Some(chunk) = timeout_at(deadline, response.chunk()).await.ok()?.ok()? {
+        if chunk.len() > MAX_REFUSAL_BODY_SIZE.saturating_sub(body.len()) {
+            return None;
+        }
+        body.extend_from_slice(&chunk);
+    }
+    String::from_utf8(body).ok()
 }
 
 /// Unit tests for `HttpClient`.
