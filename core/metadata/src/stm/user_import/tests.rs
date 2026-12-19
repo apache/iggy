@@ -453,6 +453,7 @@ fn given_changed_user_options_when_beginning_export_should_refuse_before_capture
             request_id: 1,
             expected_revision: 0,
             action: WireClusterAction::BeginMigration {
+                verifier: None,
                 migration_id: 1,
                 generation: 1,
                 target_cluster: 2,

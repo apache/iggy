@@ -26,13 +26,20 @@ use crate::dispatch::offset_names_link_group;
 use crate::dispatch::reads::{
     FrontierUnreached, FrontierWait, hold_for_frontier, read_needs_metadata_frontier,
 };
+use crate::http::error::{Consistency, ReadError};
+use crate::http::extractor::Identity;
+use crate::http::forward::metadata_floor;
+use crate::http::state::HttpInner;
+use crate::responses::{
+    NonReplicatedResponse, ReadCaller, ReadExtras, build_non_replicated_response,
+};
 use crate::shell::ServerShard;
 use bytes::Bytes;
 use consensus::MetadataHandle;
 use iggy_binary_protocol::codes::GET_STATS_CODE;
 use iggy_binary_protocol::primitives::page::{MAX_PAGE_LIMIT, WirePageQuery};
 use iggy_binary_protocol::responses::PageResponse;
-use iggy_binary_protocol::{WireConsumer, WireDecode, WireIdentifier};
+use iggy_binary_protocol::{IGGY_PROTOCOL_VERSION, WireConsumer, WireDecode, WireIdentifier};
 use iggy_common::wire_conversions::identifier_to_wire;
 use iggy_common::{Identifier, IggyError, IggyTimestamp};
 use message_bus::MessageBus;
@@ -43,12 +50,6 @@ use server_common::sharding::IggyNamespace;
 use server_common::yield_to_reactor;
 use std::rc::Rc;
 use std::time::Instant;
-
-use crate::http::error::{Consistency, ReadError};
-use crate::http::extractor::Identity;
-use crate::http::forward::metadata_floor;
-use crate::http::state::HttpInner;
-use crate::responses::{NonReplicatedResponse, build_non_replicated_response};
 
 /// The per-op RBAC + consistency check itself, without the waits: run the
 /// route's `rule` against the caller's committed permissions via the live
@@ -151,8 +152,14 @@ pub(in crate::http) async fn read_local(
         body,
         Some(identity.user_id),
         &state.roster,
-        identity.client_ip,
-        clients_count,
+        ReadCaller {
+            ip: identity.client_ip,
+            protocol_version: IGGY_PROTOCOL_VERSION,
+        },
+        ReadExtras {
+            clients_count,
+            discovery: None,
+        },
     )
     .map_err(ReadError::Rejected)?
     {
@@ -194,8 +201,11 @@ pub(in crate::http) async fn read_whole_list<W: WireDecode>(
             &request(page.clone()),
             Some(identity.user_id),
             &state.roster,
-            identity.client_ip,
-            0,
+            ReadCaller {
+                ip: identity.client_ip,
+                protocol_version: IGGY_PROTOCOL_VERSION,
+            },
+            ReadExtras::default(),
         )
         .map_err(ReadError::Rejected)?
         else {
@@ -686,14 +696,30 @@ pub(in crate::http) fn topic_durability(
               step"
 )]
 pub(in crate::http) mod tests {
-    use std::cell::{Cell, RefCell};
-    use std::future::pending;
-    use std::net::Ipv4Addr;
-    use std::pin::pin;
-    use std::rc::Rc;
-    use std::sync::Arc;
-    use std::time::{Duration, Instant};
-
+    use super::{
+        BarrierWait, FrontierWait, ReadError, authorize_offset_write, barrier_state,
+        hold_for_frontier, read_needs_metadata_frontier,
+    };
+    use crate::cluster_meta::ClusterRoster;
+    use crate::consumer_group::lease::SessionActivity;
+    use crate::dispatch::test_support::{
+        LINK_GROUP, LINKED_TOPIC, PLAIN_TOPIC, STREAM_READER, TOPIC_MANAGER,
+        create_link_group_topics, create_one_partition_in, create_reader_request, prepare_message,
+        recreate_topic_in, register_reply,
+    };
+    use crate::http::error::{AuthError, ConsistencyQuery, WriteError};
+    use crate::http::extractor::{Authenticated, Identity, resolve_credential};
+    use crate::http::handlers::{
+        attest_cluster_migration, create_pat, get_client, get_clients, get_metadata_changes,
+        get_metrics, get_stats, get_user,
+    };
+    use crate::http::metrics::HttpMetrics;
+    use crate::http::relay_proof::RelayKey;
+    use crate::http::router;
+    use crate::http::session::{FIRST_REQUEST_ID, HttpSession, RegistrationBarrier};
+    use crate::http::state::{HttpInner, HttpState, MetadataWatermarks};
+    use crate::http::wire::encode_send_messages;
+    use crate::shell::{ServerMetadata, ServerMuxStateMachine, ServerShard};
     use axum::Json;
     use axum::body::Body;
     use axum::extract::{FromRequestParts, Path, Query, State};
@@ -758,32 +784,14 @@ pub(in crate::http) mod tests {
         PARTITION_BUILD_HOLD, PartitionConsensusConfig, PartitionRead, PartitionReadReply,
         ReplicaTopology, ShardFrame, ShardIdentity, TaggedSender, shard_channel,
     };
+    use std::cell::{Cell, RefCell};
+    use std::future::pending;
+    use std::net::Ipv4Addr;
+    use std::pin::pin;
+    use std::rc::Rc;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
     use tokio::sync::Mutex;
-
-    use super::{
-        BarrierWait, FrontierWait, ReadError, authorize_offset_write, barrier_state,
-        hold_for_frontier, read_needs_metadata_frontier,
-    };
-    use crate::cluster_meta::ClusterRoster;
-    use crate::consumer_group::lease::SessionActivity;
-    use crate::dispatch::test_support::{
-        LINK_GROUP, LINKED_TOPIC, PLAIN_TOPIC, STREAM_READER, TOPIC_MANAGER,
-        create_link_group_topics, create_one_partition_in, create_reader_request, prepare_message,
-        recreate_topic_in, register_reply,
-    };
-    use crate::http::error::{AuthError, ConsistencyQuery, WriteError};
-    use crate::http::extractor::{Authenticated, Identity, resolve_credential};
-    use crate::http::handlers::{
-        attest_cluster_migration, create_pat, get_client, get_clients, get_metadata_changes,
-        get_metrics, get_stats, get_user,
-    };
-    use crate::http::metrics::HttpMetrics;
-    use crate::http::relay_proof::RelayKey;
-    use crate::http::router;
-    use crate::http::session::{FIRST_REQUEST_ID, HttpSession, RegistrationBarrier};
-    use crate::http::state::{HttpInner, HttpState, MetadataWatermarks};
-    use crate::http::wire::encode_send_messages;
-    use crate::shell::{ServerMetadata, ServerMuxStateMachine, ServerShard};
 
     #[compio::test]
     async fn given_authenticated_read_when_account_replaced_or_password_changed_while_held_should_reject()

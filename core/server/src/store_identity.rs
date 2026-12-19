@@ -62,10 +62,8 @@
 //! node whose metadata holds the topics it restored, checks again every few
 //! seconds.
 
-use std::pin::pin;
-use std::rc::Rc;
-use std::time::{Duration, Instant};
-
+use crate::origin_recovery::{OriginRecovery, may_recover};
+use crate::shell::{ServerShard, ShellBus, ShellShard};
 use consensus::MetadataHandle;
 use futures::future::{Either, select};
 use iggy_binary_protocol::requests::cluster::{ReportClusterTransitionRequest, WireStoreDuty};
@@ -85,10 +83,10 @@ use partitions::{
 };
 use shard::metrics::ShardMetrics;
 use shard::{MetadataSubmit, Receiver};
+use std::pin::pin;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
 use tracing::{debug, error, info, warn};
-
-use crate::origin_recovery::{OriginRecovery, may_recover};
-use crate::shell::{ServerShard, ShellBus, ShellShard};
 
 /// How long a node waits before it checks again, once its check passed or
 /// found something that only an operator can change.
@@ -382,11 +380,44 @@ impl<S: ObjectStore> IdentityChecker<S> {
                 },
             ));
         }
-        if awaits_recovery || duty.is_some() {
+        let transferred = duty.is_none() && self.transfer_store_duty(shard, verified);
+        if awaits_recovery || duty.is_some() || transferred {
             delay.min(RETRY_INTERVAL)
         } else {
             delay
         }
+    }
+
+    fn transfer_store_duty(&self, shard: &ServerShard, verified: bool) -> bool {
+        let metadata = shard.plane.metadata();
+        let streams = metadata.mux_stm.streams();
+        let fenced_duty = {
+            let sustained_unreachable = shard.sustained_unreachable_nodes_mask();
+            streams.read(|inner| {
+                inner.cluster.fenced_store_owner_report(
+                    self.node,
+                    inner,
+                    verified,
+                    metadata.is_caught_up_primary(),
+                    sustained_unreachable,
+                )
+            })
+        };
+        if let Some((owner, owner_duty)) = fenced_duty {
+            info!(
+                root = self.layout.root(),
+                owner,
+                ?owner_duty,
+                "fenced departing store owner duty transferred to verified successor"
+            );
+            shard.forward_metadata_submit(MetadataSubmit::ReportClusterTransition(
+                ReportClusterTransitionRequest::StoreDuty {
+                    node: owner,
+                    duty: owner_duty,
+                },
+            ));
+        }
+        fenced_duty.is_some()
     }
 
     /// Wait `delay` before the next check. Ends early once `streams` holds
@@ -714,9 +745,9 @@ impl TierHandlers {
               step"
 )]
 mod tests {
-    use std::future::{Future, pending, ready};
-    use std::ops::Range;
-
+    use super::test_stores::{IgnoresCondition, IgnoresIfMatch};
+    use super::*;
+    use crate::dispatch::test_support::{SpyBus, prepare_message, test_shard};
     use bytes::Bytes;
     use futures::executor::block_on;
     use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssignment;
@@ -736,10 +767,8 @@ mod tests {
         ExecutorLongTermWriter, ExecutorManifestPublisher, ExecutorSegmentVerifier,
         ExecutorStoreViewReader, ExecutorTopicObjects, ExecutorUploader,
     };
-
-    use super::test_stores::{IgnoresCondition, IgnoresIfMatch};
-    use super::*;
-    use crate::dispatch::test_support::{SpyBus, prepare_message, test_shard};
+    use std::future::{Future, pending, ready};
+    use std::ops::Range;
 
     const OURS: u128 = 0x0123_4567_89ab_cdef_0011_2233_4455_6677;
     const ROSTER: u32 = 0b111;
@@ -1459,17 +1488,94 @@ mod tests {
             (false, false, RECHECK_INTERVAL)
         );
     }
+
+    /// A store whose first conditional claim lands durably before the reply
+    /// hangs until the checker's timeout fires.
+    struct TimeoutAfterClaim {
+        inner: MemoryStore,
+        timed_out_once: std::cell::Cell<bool>,
+    }
+
+    impl ObjectStore for TimeoutAfterClaim {
+        async fn put(
+            &self,
+            key: &str,
+            body: PutBody,
+            options: &PutOptions,
+        ) -> Result<PutOutcome, ObjectStoreError> {
+            let outcome = self.inner.put(key, body, options).await?;
+            if key == layout().identity_key()
+                && options.mode == PutMode::IfAbsent
+                && !self.timed_out_once.replace(true)
+            {
+                pending::<()>().await;
+            }
+            Ok(outcome)
+        }
+
+        async fn get_range(
+            &self,
+            key: &str,
+            range: Range<u64>,
+        ) -> Result<ObjectRange, ObjectStoreError> {
+            self.inner.get_range(key, range).await
+        }
+
+        async fn head(&self, key: &str) -> Result<ObjectMeta, ObjectStoreError> {
+            self.inner.head(key).await
+        }
+
+        async fn delete(&self, keys: &[String]) -> Result<DeleteOutcome, ObjectStoreError> {
+            self.inner.delete(keys).await
+        }
+
+        async fn list(&self, request: &ListRequest<'_>) -> Result<ListPage, ObjectStoreError> {
+            self.inner.list(request).await
+        }
+    }
+
+    #[compio::test]
+    async fn given_a_timeout_after_a_landed_conditional_claim_when_retrying_should_verify_without_error()
+     {
+        let store = TimeoutAfterClaim {
+            inner: MemoryStore::new(),
+            timed_out_once: std::cell::Cell::new(false),
+        };
+        let mut checker =
+            IdentityChecker::new(store, layout(), 0, ROSTER, Duration::from_millis(20), None);
+        let frontier = AppliedFrontier::new(AppliedFrontier::DEFAULT_READ_BUDGET);
+        let metrics = ShardMetrics::for_shard();
+
+        let first = checker.check(OURS, true).await;
+        assert!(matches!(first, IdentityCheck::Unreachable(_)), "{first:?}");
+        assert_eq!(
+            found(&checker.store.inner),
+            IdentityRead::Found(StoreIdentity { cluster_uid: OURS }),
+            "the conditional put landed before the reply timed out"
+        );
+        let delay = checker.record(first, OURS, false, &frontier, &metrics);
+        assert_eq!(delay, RETRY_INTERVAL);
+        assert!(!frontier.store_identity_verified());
+
+        let second = checker.check(OURS, true).await;
+        assert!(
+            matches!(second, IdentityCheck::Verified { claimed: false }),
+            "{second:?}"
+        );
+        let delay = checker.record(second, OURS, false, &frontier, &metrics);
+        assert_eq!(delay, RECHECK_INTERVAL);
+        assert!(frontier.store_identity_verified());
+    }
 }
 
 /// Stores that break a rule of the contract, for the tests of the checks.
 #[cfg(test)]
 pub mod test_stores {
-    use std::ops::Range;
-
     use iggy_object_store::{
         DeleteOutcome, ListPage, ListRequest, MemoryStore, ObjectMeta, ObjectRange, ObjectStore,
         ObjectStoreError, PutBody, PutMode, PutOptions, PutOutcome,
     };
+    use std::ops::Range;
 
     /// A store that takes every put as an overwrite, as a store does that
     /// ignores `If-None-Match`.

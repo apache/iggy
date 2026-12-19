@@ -1318,6 +1318,26 @@ pub enum IggyError {
         "Cluster node has no replica certificate pin, which this cluster requires of every voter"
     )]
     ClusterVoterCertificateUnpinned = 15046,
+    /// The metadata primary could not freshly confirm the voters that the next
+    /// configuration of a change of the metadata voters needs: the larger of
+    /// its replication and view-change quorums, its designated primary
+    /// included. The metadata primary refuses the request before it prepares
+    /// it, and the current voters keep committing. The server log names the
+    /// required count and the missing voters, and the members read shows each
+    /// node's reachability.
+    #[error("Metadata voter change needs a live quorum and primary among its target voters")]
+    ClusterMetadataQuorumUnavailable = 15047,
+    /// A cancellation names a change of the metadata voters or a partition
+    /// move whose cut already committed. The operation continues to its target
+    /// configuration and its status shows the committed phase.
+    #[error("Cluster operation already committed its cut and continues to its target")]
+    ClusterCutCommitted = 15048,
+    /// A voter promotion or a placement names a node whose disk a committed
+    /// change removed from the metadata group. That disk stays fenced. Release
+    /// the admission of its slot and bind a fresh disk there to name the slot
+    /// again.
+    #[error("Cluster node disk was removed from the metadata group and stays fenced")]
+    ClusterMetadataVoterRemoved = 15049,
     /// The node that a voter removal names still claims the root of the object
     /// store, and the claim has not moved to a successor yet.
     #[error("Cluster node claims the store root until the claim moves to a successor")]

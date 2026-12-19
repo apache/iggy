@@ -37,7 +37,6 @@ use journal::superblock::{
 };
 use message_bus::MessageBus;
 use server_common::Message;
-
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
 
@@ -611,7 +610,7 @@ where
             && matches!(persistence.certified_log_view(), None | Some(0));
         // As the open path fences the missing history of a barred member.
         if empty_wal
-            && self.consensus.replica_count() > 1
+            && (self.consensus.replica_count() > 1 || self.consensus.is_learner())
             && !self.consensus.recovery_election_allowed()
         {
             self.materialization_missing = true;

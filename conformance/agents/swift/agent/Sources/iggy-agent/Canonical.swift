@@ -193,6 +193,7 @@ private extension ClusterNodeStatus {
         case .stopping: "stopping"
         case .unreachable: "unreachable"
         case .maintenance: "maintenance"
+        case .unknown: "unknown"
         }
     }
 }

@@ -21,7 +21,8 @@ use crate::impls::metadata::IggySnapshot;
 use crate::stm::activation::{ActivationBarrier, ActivationRole};
 use crate::stm::authz::GatedApply;
 use crate::stm::cluster::tests::{
-    apply_at, assert_refused, client, learner_fixture, reply, report, resolved_request,
+    apply_at, assert_refused, client as non_root_client, learner_fixture, reply, report,
+    resolved_request,
 };
 use crate::stm::consumer_group::ConsumerGroup;
 use crate::stm::snapshot::{
@@ -33,6 +34,7 @@ use crate::stm::stream::Streams;
 use crate::stm::user::Users;
 use iggy_binary_protocol::requests::streams::CreateStreamRequest;
 use iggy_binary_protocol::{Command, PrepareHeader, WireEncode, WireName, WireOptions};
+use iggy_common::defaults::DEFAULT_ROOT_USER_ID;
 use iggy_common::{
     ClusterMigrationBlockerReason, ClusterMigrationStatus, Durability, IggyError,
     TopicCreateOptions, variadic,
@@ -48,6 +50,13 @@ const SIGNING_SEED: [u8; 32] = [13; 32];
 const TARGET_CLUSTER: u128 = 0x33;
 const LOCAL_CLUSTER: u128 = 0x44;
 const SEAL_CHECKSUM: u128 = 0x5ea1;
+
+fn client(op: u64) -> ApplyContext {
+    ApplyContext {
+        user_id: DEFAULT_ROOT_USER_ID,
+        ..non_root_client(op)
+    }
+}
 const PREPARE_HEADER_SIZE: usize = size_of::<PrepareHeader>();
 const CHALLENGE: MigrationDigest = [9; MIGRATION_DIGEST_SIZE];
 const NODE: AttestingNode = AttestingNode {
@@ -238,6 +247,7 @@ fn given_a_reused_request_id_or_a_stale_revision_when_managing_should_refuse_wit
         0x509,
         revision,
         WireClusterAction::SealMigration {
+            deadline_us: None,
             operation_id: export,
         },
     );
@@ -745,7 +755,45 @@ fn given_a_capturing_export_when_applying_should_refuse_a_catalog_change_and_adm
 }
 
 #[test]
-fn given_migration_state_when_snapshotting_should_stamp_format_27_and_round_trip() {
+fn given_an_active_export_when_changing_source_membership_should_refuse_without_change() {
+    let (mut inner, mut op) = activated();
+    let export = begin(&mut inner, 1, 1, op);
+    for sealed in [false, true] {
+        if sealed {
+            op += 1;
+            seal(&mut inner, 2, export, op);
+        }
+        for (request_id, action) in [
+            WireClusterAction::EvacuateNode { node: 2 },
+            WireClusterAction::MaintainNode { node: 1 },
+            WireClusterAction::ReplaceNode { node: 1, spare: 3 },
+            WireClusterAction::RedistributeNodes {
+                nodes: vec![0, 1, 2],
+            },
+            WireClusterAction::RemoveMetadataVoter {
+                node: 2,
+                primary_node: 0,
+            },
+        ]
+        .into_iter()
+        .zip(0x500 + u128::from(sealed) * 0x10..)
+        .map(|(action, request_id)| (request_id, action))
+        {
+            let migration = inner.cluster.migration.clone();
+            let revision = inner.cluster.revision;
+            let request = resolved_request(request_id, revision, action);
+            assert_refused(
+                &apply_at(&mut inner, &request, client(op + 1)),
+                ManageClusterResult::OperationActive,
+            );
+            assert_eq!(inner.cluster.migration, migration);
+            assert_eq!(inner.cluster.revision, revision);
+        }
+    }
+}
+
+#[test]
+fn given_migration_state_when_snapshotting_should_stamp_format_30_and_round_trip() {
     let (mut inner, op) = activated();
     let before: Streams = inner.clone().into();
     let activated_snapshot = IggySnapshot::create(&before, op - 1, 0).expect("snapshot");
@@ -957,8 +1005,13 @@ fn begin(inner: &mut StreamsInner, request_id: u128, generation: u64, op: u64) -
     export
 }
 
-const fn begin_action(generation: u64) -> WireClusterAction {
+fn begin_action(generation: u64) -> WireClusterAction {
     WireClusterAction::BeginMigration {
+        verifier: Some(
+            MigrationOpening::verification_key(&SIGNING_SEED)
+                .unwrap()
+                .into(),
+        ),
         migration_id: MIGRATION_ID,
         generation,
         target_cluster: TARGET_CLUSTER,
@@ -1016,7 +1069,10 @@ fn seal_request(
     resolved_request(
         request_id,
         inner.cluster.revision,
-        WireClusterAction::SealMigration { operation_id },
+        WireClusterAction::SealMigration {
+            deadline_us: None,
+            operation_id,
+        },
     )
 }
 
@@ -1031,6 +1087,42 @@ fn decide_request(
         inner.cluster.revision,
         WireClusterAction::DecideMigration {
             operation_id,
+            proof: if let WireMigrationDecision::Grant {
+                evidence,
+                final_manifest,
+                target_root,
+            } = decision
+                && let Some(operation) = inner.cluster.migration.operation(operation_id)
+                && let Some(export) = operation.export()
+            {
+                let groups = &export.groups;
+                Some(
+                    MigrationSignature::sign_preparation(
+                        &SIGNING_SEED,
+                        &MigrationOpening {
+                            migration_id: MigrationId::try_from(operation.migration_id).unwrap(),
+                            generation: operation.generation,
+                            source_cluster: LOCAL_CLUSTER.into(),
+                            target_cluster: TARGET_CLUSTER.into(),
+                            manifest: final_manifest.into(),
+                            operation_id,
+                            target_root: target_root.into(),
+                            fence_root: MigrationOpening::fence_root(groups.iter().filter_map(
+                                |(key, group)| {
+                                    group.seal.map(|seal| {
+                                        (key.namespace, seal.start_offset, seal.end_offset)
+                                    })
+                                },
+                            )),
+                            evidence: evidence.into(),
+                        },
+                    )
+                    .unwrap()
+                    .into(),
+                )
+            } else {
+                None
+            },
             decision,
         },
     )
@@ -1275,4 +1367,303 @@ fn given_too_many_groups_on_a_topic_when_beginning_export_should_keep_the_catalo
         ManageClusterResult::MigrationUnsupportedProfile,
     );
     assert!(inner.cluster.migration.is_empty());
+}
+
+#[test]
+fn given_unequal_local_starts_when_reporting_the_same_seal_should_expose_the_range_conflict() {
+    let (mut inner, mut op) = activated();
+    let export = begin(&mut inner, 1, 1, op);
+    op += 1;
+    seal(&mut inner, 2, export, op);
+    let (key, group) = first_group(&inner, export);
+    for (index, member) in group.participants.iter().enumerate() {
+        op += 1;
+        let mut receipt = sealed(export, key, member.slot, u128::from(member.disk), 9);
+        let ReportClusterTransitionRequest::MigrationSealed {
+            start_offset,
+            end_offset,
+            ..
+        } = &mut receipt
+        else {
+            panic!("seal receipt");
+        };
+        *start_offset = if index == 1 { 10 } else { 0 };
+        *end_offset = 20;
+        let expected = if index == 1 {
+            u32::from(ReportClusterTransitionResult::TransitionMismatch)
+        } else {
+            0
+        };
+        assert_eq!(report(&mut inner, receipt, op).code, expected);
+    }
+    let status = WireMigrationStatus::from(inner.cluster.migration.operation(export).unwrap());
+    assert_eq!(phase(&inner, export), ExportPhase::Sealing);
+    assert_eq!(inner.cluster.migration.gate(), MigrationGate::Sealed);
+    assert_eq!(status.receipts_present, 2);
+    let blocker = status.blocker.expect("range conflict blocker");
+    assert_eq!(blocker.reason, WireMigrationBlockerReason::RangeConflict);
+    assert_eq!(blocker.node_id, group.participants[1].slot);
+}
+
+#[test]
+fn given_non_root_user_committed_entry_when_replaying_migration_should_apply_deterministically() {
+    let (mut inner, op) = activated();
+    let request = resolved_request(1, inner.cluster.revision, begin_action(1));
+    committed(&apply_at(&mut inner, &request, non_root_client(op)));
+    assert_eq!(phase(&inner, op), ExportPhase::Capturing);
+
+    let seal_req = resolved_request(
+        2,
+        inner.cluster.revision,
+        WireClusterAction::SealMigration {
+            deadline_us: None,
+            operation_id: op,
+        },
+    );
+    committed(&apply_at(&mut inner, &seal_req, non_root_client(op + 1)));
+    assert_eq!(phase(&inner, op), ExportPhase::Sealing);
+}
+
+#[test]
+fn given_a_sealed_export_when_expiring_should_require_its_deadline_and_every_unseal() {
+    let (mut inner, mut op) = activated();
+    let export = begin(&mut inner, 1, 1, op);
+    op += 1;
+    let deadline = 2_000_000;
+    let request = resolved_request(
+        2,
+        inner.cluster.revision,
+        WireClusterAction::SealMigration {
+            operation_id: export,
+            deadline_us: Some(deadline),
+        },
+    );
+    committed(&apply_at(&mut inner, &request, client(op)));
+    assert!(
+        inner
+            .cluster
+            .migration
+            .expired_export(deadline - 1)
+            .is_none()
+    );
+    let expiry = inner
+        .cluster
+        .migration
+        .expired_export(deadline)
+        .expect("due");
+    let context = ApplyContext {
+        metadata_op: op + 1,
+        prepare_checksum: 44,
+        ..ApplyContext::default()
+    };
+    assert!(
+        inner
+            .cluster
+            .expire_migration(&expiry, &context, deadline - 1)
+            .is_err()
+    );
+    let mut stale = expiry;
+    if let ReportClusterTransitionRequest::MigrationExpired { generation, .. } = &mut stale {
+        *generation += 1;
+    }
+    assert!(
+        inner
+            .cluster
+            .expire_migration(&stale, &context, deadline)
+            .is_err()
+    );
+    inner
+        .cluster
+        .expire_migration(&expiry, &context, deadline)
+        .expect("abort");
+    assert!(
+        inner
+            .cluster
+            .expire_migration(&expiry, &context, deadline)
+            .is_err()
+    );
+    op += 1;
+    for key in frozen_groups(&inner, export) {
+        assert_eq!(phase(&inner, export), ExportPhase::Aborting);
+        assert_eq!(inner.cluster.migration.gate(), MigrationGate::Sealed);
+        op += 1;
+        assert_eq!(report(&mut inner, unseal(export, key, op), op).code, 0);
+    }
+    assert_eq!(phase(&inner, export), ExportPhase::Aborted);
+}
+
+#[test]
+fn given_a_sealed_export_when_granting_without_the_bound_proof_should_keep_the_source_sealed() {
+    let (mut inner, op) = activated();
+    let export = begin(&mut inner, 1, 1, op);
+    seal(&mut inner, 2, export, op + 1);
+    let next = seal_every_group(&mut inner, export, op + 1) + 1;
+    let valid = decide_request(3, &inner, export, grant(final_manifest(&inner, export)));
+    for replacement in [None, Some([0; 64]), Some([4; 64])] {
+        let mut request = valid.clone();
+        let WireClusterAction::DecideMigration { proof, .. } = &mut request.request.action else {
+            panic!("grant")
+        };
+        *proof = replacement;
+        assert_refused(
+            &apply_at(&mut inner, &request, checksummed(next)),
+            ManageClusterResult::ImportSignatureInvalid,
+        );
+        assert_eq!(phase(&inner, export), ExportPhase::Sealed);
+    }
+    committed(&apply_at(&mut inner, &valid, checksummed(next + 1)));
+    assert_eq!(phase(&inner, export), ExportPhase::Granted);
+}
+
+#[test]
+fn given_a_legacy_unsigned_decide_migration_when_replaying_without_verifier_should_grant_while_signed_kind_refuses()
+ {
+    let (mut inner, op) = activated();
+    let begin_unsigned = resolved_request(
+        30,
+        inner.cluster.revision,
+        WireClusterAction::BeginMigration {
+            verifier: None,
+            migration_id: MIGRATION_ID,
+            generation: 1,
+            target_cluster: TARGET_CLUSTER,
+        },
+    );
+    let export = op;
+    committed(&apply_at(&mut inner, &begin_unsigned, client(export)));
+    seal(&mut inner, 31, export, export + 1);
+    let next = seal_every_group(&mut inner, export, export + 1) + 1;
+    let manifest = final_manifest(&inner, export);
+    let decision = WireMigrationDecision::Grant {
+        evidence: [1; 32],
+        final_manifest: manifest,
+        target_root: [3; 32],
+    };
+
+    let signed_without_proof = resolved_request(
+        32,
+        inner.cluster.revision,
+        WireClusterAction::DecideSignedMigration {
+            proof: None,
+            operation_id: export,
+            decision,
+        },
+    );
+    assert_refused(
+        &apply_at(&mut inner, &signed_without_proof, checksummed(next)),
+        ManageClusterResult::ImportSignatureInvalid,
+    );
+    assert_eq!(phase(&inner, export), ExportPhase::Sealed);
+
+    let legacy_unsigned = resolved_request(
+        33,
+        inner.cluster.revision,
+        WireClusterAction::DecideMigration {
+            proof: None,
+            operation_id: export,
+            decision,
+        },
+    );
+    committed(&apply_at(
+        &mut inner,
+        &legacy_unsigned,
+        checksummed(next + 1),
+    ));
+    assert_eq!(phase(&inner, export), ExportPhase::Granted);
+}
+
+#[test]
+fn given_aborted_export_when_copy_moves_away_or_unseals_should_clear_pending_unseal_acks() {
+    let (mut inner, mut op) = activated();
+    let export = begin(&mut inner, 1, 1, op);
+    op += 1;
+    seal(&mut inner, 2, export, op);
+    op += 1;
+    let abort_req = resolved_request(
+        3,
+        inner.cluster.revision,
+        WireClusterAction::DecideSignedMigration {
+            proof: None,
+            operation_id: export,
+            decision: WireMigrationDecision::Abort,
+        },
+    );
+    committed(&apply_at(&mut inner, &abort_req, checksummed(op)));
+    op += 1;
+    let groups: Vec<(ActivationGroupKey, Vec<ActivationBinding>)> = inner
+        .cluster
+        .migration
+        .operation(export)
+        .expect("export")
+        .export()
+        .expect("export")
+        .groups
+        .iter()
+        .map(|(&key, group)| (key, group.participants.clone()))
+        .collect();
+    assert_ne!(groups.len(), 0);
+    let unseal_for =
+        |key: ActivationGroupKey, slot: u8| ReportClusterTransitionRequest::MigrationUnsealed {
+            operation_id: export,
+            namespace: key.namespace,
+            incarnation: key.incarnation,
+            configuration_epoch: key.configuration_epoch,
+            node: slot,
+            unseal_op: 40,
+        };
+    for &(key, ref participants) in &groups {
+        assert_eq!(
+            report(&mut inner, unseal_for(key, participants[0].slot), op).code,
+            0
+        );
+        op += 1;
+    }
+    assert_eq!(phase(&inner, export), ExportPhase::Aborted);
+    assert!(inner.cluster.migration.has_pending_unseal_acks());
+
+    let (first_key, ref first_participants) = groups[0];
+    let backup = first_participants[1];
+    let local = [LocalUnseal {
+        namespace: first_key.namespace,
+        incarnation: first_key.incarnation,
+        operation_id: export,
+        op: 40,
+    }];
+    assert_eq!(
+        inner
+            .cluster
+            .migration
+            .pending_unseal_acks_for(backup.slot, backup.disk, &local, 1),
+        vec![(export, first_key, 40)]
+    );
+    assert_eq!(
+        inner
+            .cluster
+            .migration
+            .pending_unseal_acks_for(backup.slot, backup.disk, &local, 0),
+        Vec::new()
+    );
+
+    // Every remaining participant either reports its unseal or releases its copy on move.
+    for &(key, ref participants) in &groups {
+        assert_eq!(
+            report(&mut inner, unseal_for(key, participants[1].slot), op).code,
+            0
+        );
+        op += 1;
+        inner.cluster.migration.release_partition_copy(
+            key.namespace,
+            key.incarnation,
+            participants[2].slot,
+        );
+    }
+    assert!(!inner.cluster.migration.has_pending_unseal_acks());
+    let moved = first_participants[2];
+    assert_eq!(
+        inner
+            .cluster
+            .migration
+            .pending_unseal_acks_for(moved.slot, moved.disk, &local, 16),
+        Vec::new()
+    );
 }

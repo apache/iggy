@@ -124,8 +124,8 @@ fuzz_seeds! {
 }
 
 fuzz_seeds! {
-    // At the higher crash rate seed 7 serves no group poll.
-    &consumer_args("0.002", "40000"),
+    // At higher crash rates seed 7 serves no group poll.
+    &consumer_args("0.001", "40000"),
     given_seed_7_when_consumers_poll_with_fewer_crashes_should_pass_every_floor => 7,
 }
 

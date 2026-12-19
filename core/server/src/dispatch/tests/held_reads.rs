@@ -1051,6 +1051,7 @@ fn import_shard(bus: &SpyBus) -> (Rc<TestShard>, Receiver<ShardFrame>) {
         created_at_us: 0,
         updated_op: 1,
         role: MigrationRole::Import(ImportRecord {
+            aborted: None,
             phase: ImportPhase::Closed,
             manifest: [1; 32],
             verification_key: [2; 32],
@@ -1080,14 +1081,107 @@ fn given_a_closed_import_when_resolving_local_placement_should_block_every_parti
         Operation::StoreConsumerOffset,
         Operation::DeleteConsumerOffset,
     ] {
-        let placement = shard
-            .plane
-            .metadata()
-            .mux_stm
-            .streams()
-            .read(|state| write_placement(state, namespace, 0, operation, &[]));
+        let placement = shard.plane.metadata().mux_stm.streams().read(|state| {
+            write_placement(state, namespace, 0, operation, &[], IGGY_PROTOCOL_VERSION)
+        });
         assert_eq!(placement, Err(IggyError::ClusterImportClosed));
     }
+}
+
+#[test]
+fn given_an_opened_import_when_legacy_producer_writes_should_require_0_12_7() {
+    let imported_ns = IggyNamespace::new(0, 0, 0);
+    let fresh_ns = IggyNamespace::new(0, 0, 1);
+    let mut inner = StreamsInner::default();
+    let mut stream = Stream::default();
+    let mut topic = Topic::default();
+    for (id, ns, created_op) in [(0, imported_ns, 5), (1, fresh_ns, 20)] {
+        let mut partition = Partition::new(
+            id,
+            ns.inner(),
+            iggy_common::IggyTimestamp::default(),
+            created_op,
+            0,
+        );
+        partition.created_op = created_op;
+        topic.partitions.push(partition);
+    }
+    stream.topics.insert(topic);
+    inner.items.insert(Arc::new(stream), WITHOUT_OP);
+    inner.cluster.migration.seed_active(MigrationOperation {
+        operation_id: 1,
+        generation: 1,
+        migration_id: 7,
+        peer_cluster: 9,
+        subject_node: 0,
+        request: MigrationRequest {
+            request_id: 1,
+            expected_revision: 0,
+        },
+        created_at_us: 1,
+        updated_op: 10,
+        role: MigrationRole::Import(ImportRecord {
+            phase: ImportPhase::Opened,
+            manifest: [1; 32],
+            verification_key: [2; 32],
+            prepared: None,
+            opened: None,
+            groups: std::collections::BTreeMap::new(),
+            aborted: None,
+        }),
+    });
+    let mut producer_body = vec![6, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    producer_body.extend_from_slice(&[0; iggy_binary_protocol::batch::BATCH_PRODUCER_OFFSET]);
+    producer_body.push(1);
+    let mut plain_body = producer_body.clone();
+    *plain_body.last_mut().unwrap() = 0;
+    let routes = iggy_binary_protocol::version::ROUTES_BY_EPOCH;
+    let legacy = iggy_binary_protocol::version::MIGRATION_PROTOCOL | routes;
+    let current = IGGY_PROTOCOL_VERSION | routes;
+    assert_eq!(
+        write_placement(
+            &inner,
+            imported_ns,
+            0,
+            Operation::SendMessages,
+            &producer_body,
+            legacy
+        ),
+        Err(IggyError::ClusterMigrationProducerState)
+    );
+    assert_eq!(
+        write_placement(
+            &inner,
+            imported_ns,
+            0,
+            Operation::SendMessages,
+            &plain_body,
+            legacy
+        ),
+        Ok(true)
+    );
+    assert_eq!(
+        write_placement(
+            &inner,
+            imported_ns,
+            0,
+            Operation::SendMessages,
+            &producer_body,
+            current
+        ),
+        Ok(true)
+    );
+    assert_eq!(
+        write_placement(
+            &inner,
+            fresh_ns,
+            0,
+            Operation::SendMessages,
+            &producer_body,
+            legacy
+        ),
+        Ok(true)
+    );
 }
 
 #[compio::test]

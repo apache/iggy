@@ -35,7 +35,9 @@ public enum ClusterNodeStatus {
     @JsonProperty("unreachable")
     Unreachable(3),
     @JsonProperty("maintenance")
-    Maintenance(4);
+    Maintenance(4),
+    @JsonProperty("unknown")
+    Unknown(5);
 
     private final int code;
 

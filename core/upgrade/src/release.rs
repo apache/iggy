@@ -421,7 +421,11 @@ mod tests {
                     activated: 26,
                     migration: 0,
                 },
-                checkpoints: crate::catalog::CANDIDATE_CHECKPOINTS,
+                checkpoints: CheckpointFormats {
+                    min_readable: 8,
+                    written: 9,
+                    activated: 10
+                },
                 compatible_releases: BTreeSet::new(),
                 client_table_magic: "ICT6".to_owned(),
                 state_manifest_magic: "ISM1".to_owned(),

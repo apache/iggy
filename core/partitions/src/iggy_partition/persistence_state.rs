@@ -31,6 +31,7 @@ use crate::types::FatalCommit;
 use consensus::{ClientTable, Consensus, Sequencer, VsrConsensus};
 use iggy_binary_protocol::{Operation, PrepareHeader};
 use iggy_common::{ConsumerKind, IggyByteSize, IggyError, PartitionStats};
+use journal::Journal;
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
 use server_common::disk_io::DiskIo;
@@ -41,8 +42,6 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-
-use journal::Journal;
 use tracing::{error, warn};
 
 impl<B, SB> IggyPartition<B, SB>
@@ -67,11 +66,16 @@ where
         self.storage_recovery_seen.replace(recovering) && !recovering
     }
 
+    /// Borrowed iterator over the committed producer table, ascending by
+    /// producer id.
+    pub(crate) fn producer_entries_iter(&self) -> impl Iterator<Item = (u64, &ProducerEntry)> {
+        self.producers.entries()
+    }
+
     /// The committed producer table, ascending by producer id, as a
     /// checkpoint or a transfer offer carries it.
     pub(crate) fn producer_entries(&self) -> Vec<(u64, ProducerEntry)> {
-        self.producers
-            .entries()
+        self.producer_entries_iter()
             .map(|(producer_id, entry)| (producer_id, *entry))
             .collect()
     }
@@ -313,7 +317,7 @@ where
         let directory = std::path::Path::new(partition_directory)
             .join(format!("prepares-{}", self.created_revision()));
         if recovered.is_none()
-            && self.consensus.replica_count() > 1
+            && (self.consensus.replica_count() > 1 || self.consensus.is_learner())
             && !self.consensus.recovery_election_allowed()
         {
             PartitionPersistence::fence_missing_history(&directory, self.created_revision())
@@ -1455,6 +1459,7 @@ where
     /// actions with [`Self::defer_wire_actions`] until persistence completes.
     #[must_use = "the bool is the durability verdict; dropping it silently ignores a failed write"]
     pub async fn persist_superblock_if_needed(&self) -> bool {
+        self.publish_poll_role_change();
         if !self.materialization_missing
             && !self.consensus.view_log_unproven()
             && !self.ensure_wal_view()

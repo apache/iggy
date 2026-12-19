@@ -27,18 +27,19 @@ use crate::{
     ClientInfo, ClientInfoDetails, ClusterActivationBlocker, ClusterActivationBlockerReason,
     ClusterActivationStatus, ClusterCommittedRole, ClusterGroupActivation, ClusterGroupMovePhase,
     ClusterGroupMovement, ClusterGroupProgress, ClusterIdentity, ClusterMember,
-    ClusterMemberIntent, ClusterMembers, ClusterMetadata, ClusterMetadataTransition,
-    ClusterMigrationStatus, ClusterMutation, ClusterNode, ClusterNodeEndpoint, ClusterNodeId,
-    ClusterNodeRole, ClusterNodeStatus, ClusterNodeStop, ClusterObservation, ClusterObserverRole,
-    ClusterOperation, ClusterOperationBlocker, ClusterOperationChoice, ClusterOperationKind,
-    ClusterOperationSelector, ClusterOperationState, ClusterPlacementPhase, ClusterPlacementStatus,
-    ClusterReachability, ClusterRequestId, ClusterStoreBlocker, ClusterUid, Consumer,
-    ConsumerGroup, ConsumerGroupDetails, ConsumerGroupInfo, ConsumerGroupMember,
-    ConsumerOffsetInfo, EvacuateClusterNode, GlobalPermissions, HeaderKey, HeaderKind, HeaderValue,
-    IdKind, Identifier, IdentityInfo, IggyByteSize, IggyDuration, IggyError, MaintainClusterNode,
-    MemberObservation, MoveClusterPartition, OPTION_FLAG_CRITICAL, OPTION_FLAG_READ_ONLY,
-    OPTION_FLAG_RESETTABLE, OPTION_FLAG_SECRET, OPTION_FLAG_UPDATABLE, OptionKey, OptionSpec,
-    OptionValue, OptionsProvenance, OptionsScope, Page, PageCursor, Partition, Permissions,
+    ClusterMemberIntent, ClusterMembers, ClusterMetadata, ClusterMetadataQuorum,
+    ClusterMetadataTransition, ClusterMigrationStatus, ClusterMutation, ClusterNode,
+    ClusterNodeEndpoint, ClusterNodeId, ClusterNodeRole, ClusterNodeStatus, ClusterNodeStop,
+    ClusterObservation, ClusterObserverRole, ClusterOperation, ClusterOperationBlocker,
+    ClusterOperationChoice, ClusterOperationKind, ClusterOperationSelector, ClusterOperationState,
+    ClusterPlacementPhase, ClusterPlacementStatus, ClusterReachability, ClusterRequestId,
+    ClusterStoreBlocker, ClusterUid, Consumer, ConsumerGroup, ConsumerGroupDetails,
+    ConsumerGroupInfo, ConsumerGroupMember, ConsumerOffsetInfo, EvacuateClusterNode,
+    GlobalPermissions, HeaderKey, HeaderKind, HeaderValue, IdKind, Identifier, IdentityInfo,
+    IggyByteSize, IggyDuration, IggyError, MaintainClusterNode, MemberObservation,
+    MoveClusterPartition, OPTION_FLAG_CRITICAL, OPTION_FLAG_READ_ONLY, OPTION_FLAG_RESETTABLE,
+    OPTION_FLAG_SECRET, OPTION_FLAG_UPDATABLE, OptionKey, OptionSpec, OptionValue,
+    OptionsProvenance, OptionsScope, Page, PageCursor, Partition, Permissions,
     PersonalAccessTokenInfo, PromoteMetadataVoters, RawPersonalAccessToken,
     RedistributeClusterNodes, RemoveMetadataVoter, ReplaceClusterNode, ResourceOptions, Stats,
     StorageIncarnation, Stream, StreamDetails, StreamPermissions, Topic, TopicDetails,
@@ -825,6 +826,14 @@ impl TryFrom<WireMetadataTransitionStatus> for ClusterMetadataTransition {
     type Error = IggyError;
 
     fn try_from(w: WireMetadataTransitionStatus) -> Result<Self, Self::Error> {
+        let quorum = if w.required_voters == 0 && w.missing_voters == 0 {
+            None
+        } else {
+            Some(ClusterMetadataQuorum {
+                required_voters: w.required_voters,
+                missing_voters: nodes_from_mask(w.missing_voters)?,
+            })
+        };
         Ok(Self {
             phase: move_phase(w.phase).ok_or(IggyError::InvalidCommand)?,
             target_epoch: w.target_epoch,
@@ -834,6 +843,7 @@ impl TryFrom<WireMetadataTransitionStatus> for ClusterMetadataTransition {
             staged_nodes: nodes_from_mask(w.staged_nodes)?,
             cut_op: w.cut_op,
             confirm_op: w.confirm_op,
+            quorum,
         })
     }
 }
@@ -1825,6 +1835,8 @@ mod tests {
             staged_nodes: 0b1000,
             cut_op: 90,
             confirm_op: 0,
+            required_voters: 0,
+            missing_voters: 0,
         };
         let wire = |transition: WireMetadataTransitionStatus| ClusterOperationResponse {
             operation_id: 40,
@@ -1868,8 +1880,32 @@ mod tests {
                 staged_nodes: vec![node(3)],
                 cut_op: 90,
                 confirm_op: 0,
+                quorum: None,
             })
         );
+        let json = serde_json::to_value(&operation.metadata).expect("metadata json");
+        assert!(json.get("quorum").is_none(), "{json}");
+
+        let blocked_wire = WireMetadataTransitionStatus {
+            phase: WireGroupMovePhase::Staging,
+            cut_op: 0,
+            required_voters: 3,
+            missing_voters: (1 << 1) | (1 << 3),
+            ..status
+        };
+        let blocked = ClusterOperation::try_from(wire(blocked_wire)).unwrap();
+        assert_eq!(
+            blocked.metadata.as_ref().and_then(|m| m.quorum.clone()),
+            Some(ClusterMetadataQuorum {
+                required_voters: 3,
+                missing_voters: vec![node(1), node(3)],
+            })
+        );
+        let blocked_json = serde_json::to_value(&blocked).expect("blocked json");
+        let round_tripped: ClusterOperation =
+            serde_json::from_value(blocked_json).expect("blocked round trip");
+        assert_eq!(round_tripped, blocked);
+
         let without_phase = WireMetadataTransitionStatus {
             phase: WireGroupMovePhase::None,
             ..status

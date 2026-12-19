@@ -595,16 +595,17 @@ placement (104 bytes):
   [moves_abandoned:8][last_progress_op:8][has_blocked_group:1][blocked_group:8]
   [blocked_node:1][choices:1][cancellable:1][stop_kind:1][stop_node:1]
   [safe:1][incarnation:16][primaries:4][decided_op:8]
-metadata (38 bytes):
+metadata (38 bytes on 0.12.4 through 0.12.6, 43 bytes on 0.12.7):
   [phase:1][target_epoch:8][source_voters:4][target_voters:4][primary_node:1]
   [staged_nodes:4][cut_op:8][confirm_op:8]
+  [required_voters:1][missing_voters:4]  # protocol 0.12.7 only
 movement (61 bytes):
   [phase:1][operation_id:8][target_epoch:8][target_nodes:4][primary_node:1]
   [cut_op:8][confirm_op:8][witnesses_needed:1][witnesses_present:4]
   [missing_nodes:4][released_nodes:4][store_blocker_node:1][store_blocker_kind:1][start_offset:8]
 ```
 
-Node masks use bit N for node N. An optional node uses 255 for absence. A store blocker kind of 0 means none, 1 means unverified root and 2 means unreadable segment at the given offset. Choice bits are 1 for cancel, 2 for wait, 4 for add node and 8 for restore node.
+Node masks use bit N for node N. An optional node uses 255 for absence. On protocol 0.12.7, `required_voters` is the minimum live target voter count and `missing_voters` is a 4-byte node bitmask naming the target voters without a fresh probe; both are 0 when the quorum is ready or when a backup answers. A store blocker kind of 0 means none, 1 means unverified root and 2 means unreadable segment at the given offset. Choice bits are 1 for cancel, 2 for wait, 4 for add node and 8 for restore node.
 
 Protocol 0.12.5 inserts the activation block immediately before the group page, after the placement and metadata blocks. Operation kind 18 always includes it. Every other kind omits it. The kind determines presence, so there is no activation presence byte.
 
@@ -647,9 +648,9 @@ MaintainNode (11):   [node: u8]
 PromoteMetadataVoters (16): [count: u8][node: u8] x count [primary_node: u8]
 RemoveMetadataVoter (17): [node: u8][primary_node: u8]
 ActivateRelease (18): [source_level: u32][target_level: u32]
-BeginMigration (19):  [migration_id:16][generation:8][target_cluster:16]
-SealMigration (20):   [operation_id:8]
-DecideMigration (21): [operation_id:8][decision:1][grant fields if decision is 1]
+BeginMigration (19):  [migration_id:16][generation:8][target_cluster:16][optional verifier:32]
+SealMigration (20):   [operation_id:8][optional deadline_us:8]
+DecideMigration (21): [operation_id:8][decision:1][grant fields if decision is 1][optional proof:64]
 BeginImport (22):     [migration_id:16][generation:8][source_cluster:16][manifest:32][verification_key:32]
 PrepareImport (23):   [operation_id:8][target_root:32]
 OpenImport (24):      [operation_id:8][evidence:32][signature:64]
@@ -693,7 +694,11 @@ A bound admission keeps the slot and replica endpoint until evacuation or replac
 
 Protocol 0.12.6 adds actions 19 through 25 to ManageCluster. Actions 19 through 24 use the usual request ID, revision and reply. ImportCatalog uses a nonzero request ID, revision zero and the import operation ID and generation. Success returns an empty body.
 
-The numbers in the layouts below are byte widths. Integers are unsigned and little-endian. Decision 1 grants the export and appends `[evidence:32][final_manifest:32][target_root:32]`. Decision 2 aborts it and has no further fields.
+The numbers in the layouts below are byte widths. Integers are unsigned and little-endian. Decision 1 grants the export and appends `[evidence:32][final_manifest:32][target_root:32]`. Decision 2 aborts the export. A source abort has no proof.
+
+Protocol 0.12.7 adds the optional trailing fields shown above. The frame length determines whether the field is present. The verifier is an Ed25519 public key. The deadline is an absolute Unix time in microseconds. A grant requires a signature under the verifier from capture. The signature covers the ASCII prefix `apache.iggy destination preparation v1` followed by the complete opening statement below. For preparation, use the export operation ID, sealed source manifest, target root, source fence root and preparation evidence. A valid preparation signature cannot open an import.
+
+For a signed destination abort, use decision 2 with the import operation ID and a signature. Sign the preparation statement with the import manifest, import operation ID and three zero digests for the target root, fence root and evidence. The destination keeps that import closed permanently.
 
 GetClusterOperation inserts a migration block before the group page for operation kinds 19 and 20 only. Older protocol versions receive `ReplyNeedsNewerProtocol` (99) for these kinds. Each presence flag is 0 or 1. A zero flag omits the corresponding record.
 
@@ -706,7 +711,7 @@ decision record: [decision:1][decision_op:8][decision_checksum:16][decision_dige
 blocker record:  [reason:1][namespace:8][incarnation:8][configuration_epoch:8][node_id:1][disk:16]
 ```
 
-Export phases are 1 Capturing, 2 Sealing, 3 Sealed, 4 Granted, 5 Aborting and 6 Aborted. Import phases are 16 Closed, 17 Prepared and 18 Opened. A blocker names a missing seal receipt (1), a missing unseal receipt (2) or retained producer state (3). Use the sealed export's manifest in the grant.
+Export phases are 1 Capturing, 2 Sealing, 3 Sealed, 4 Granted, 5 Aborting and 6 Aborted. Import phases are 16 Closed, 17 Prepared, 18 Opened and 6 Aborted. A blocker names a missing seal receipt (1), a missing unseal receipt (2), unsupported producer state (3) or conflicting retained ranges (4). Reason 4 needs protocol 0.12.7. Use the sealed export's manifest in the grant.
 
 The ImportCatalog kind selects one step. A topic carries a CreateTopic request with a numeric stream ID. Include the committed delete watermark from each source partition's `ReadEnd` reply in partition ID order. Zero means no deletion. The watermark count must equal the partition count. The client sends zero assignments. The primary assigns the partitions. Groups and users are in strictly increasing ID order.
 
@@ -741,6 +746,8 @@ request: [operation_id:8][generation:8][stream_id:4][topic_id:4][partition_id:4]
   table:    [count:4] count x [id:4][offset:8]
 3 ReadOffsets, 4 ReadGroupCounter, 5 ReadEnd: empty
 6 Fence:    [start_offset:8][next_offset:8]
+7 ReadLocalRange, 8 ReadProducers: empty
+9 Fence with producer state: [start_offset:8][next_offset:8][producer section]
 
 reply: [kind:1][result]
 1 Appended: [next_offset:8][appended:4]
@@ -748,7 +755,12 @@ reply: [kind:1][result]
 3 Offsets: [consumers table][groups table][external groups table]
 4 GroupCounter: [next_consumer_group_id:8]
 5 End: [start_offset:8][next_offset:8][deleted_up_to_offset:8]
+8 Producers: empty or [producer section]
+  producer section: [count:4] count x [producer_id:8][epoch:2][last_timestamp:8][batches:1][windows]
+  windows: batches x [first_sequence:4][last_sequence:4][base_offset:8]
 ```
+
+Protocol 0.12.7 adds kinds 7 through 9. `ReadLocalRange` returns the addressed replica's range in an `End` reply. Read producer state from the sealed source primary. The section contains up to 60 KiB in ascending producer ID order, with up to five windows per producer. An empty table uses kind 6. Kind 9 installs the table when the fence commits. Compare the destination table with the sealed source before a grant.
 
 Use the native batch layout with the source offsets and timestamps. Each batch must name the requested partition and omit producer and linked state. The receiver verifies the batch checksum, every frame checksum and the contiguous offsets before submitting any messages.
 

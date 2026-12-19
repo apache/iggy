@@ -24,8 +24,8 @@ use crate::stm::cluster::tests::{
 };
 use crate::stm::result::{ManageClusterResult, ReportClusterTransitionResult};
 use crate::stm::snapshot::{
-    ACTIVATED_SNAPSHOT_FORMAT_VERSION, MetadataCapture, MetadataSnapshot, SNAPSHOT_FORMAT_VERSION,
-    Snapshot, Snapshotable,
+    ACTIVATED_SNAPSHOT_FORMAT_VERSION, MOVEMENT_SNAPSHOT_FORMAT_VERSION, MetadataCapture,
+    MetadataSnapshot, SNAPSHOT_FORMAT_VERSION, Snapshot, Snapshotable, peek_format_version,
 };
 use crate::stm::stamped_slab::WITHOUT_OP;
 use crate::stm::store_duties::{StoreClaim, StoreRelease};
@@ -503,6 +503,49 @@ fn given_an_ordered_activation_barrier_when_capturing_should_require_the_new_sna
         MetadataSnapshot::decode(&missing.encode().unwrap()),
         Err(SnapshotError::InvalidState(_))
     ));
+}
+
+#[test]
+fn given_a_move_or_a_metadata_transition_when_snapshotting_should_stamp_the_movement_format() {
+    let plain: Streams = learner_fixture().into();
+    assert_eq!(
+        IggySnapshot::create(&plain, 14, 0)
+            .expect("snapshot")
+            .snapshot()
+            .version,
+        SNAPSHOT_FORMAT_VERSION
+    );
+    let mut moving = movable();
+    assert_eq!(move_partition(&mut moving, 20, 0, &[0, 1, 3], 3).code, 0);
+    let mut growing = learner_fixture();
+    assert_eq!(reply(&promote(&mut growing, 20, &[3], 0)).operation_id, 20);
+    let mut cancelled = growing.clone();
+    assert_eq!(
+        apply_at(&mut cancelled, &cancel(21, 20, 20), client(21)).code,
+        0
+    );
+    for (name, inner, op) in [
+        ("move", moving, 20),
+        ("metadata transition", growing, 20),
+        ("cancelled metadata transition", cancelled, 21),
+    ] {
+        let cluster = inner.cluster.clone();
+        let streams: Streams = inner.into();
+        let snapshot = IggySnapshot::create(&streams, op, 0).expect("snapshot");
+        assert_eq!(
+            snapshot.snapshot().version,
+            MOVEMENT_SNAPSHOT_FORMAT_VERSION,
+            "{name}"
+        );
+        let encoded = snapshot.encode().expect("encodes");
+        assert_eq!(
+            peek_format_version(&encoded),
+            Some(MOVEMENT_SNAPSHOT_FORMAT_VERSION),
+            "{name}: a reader of format {SNAPSHOT_FORMAT_VERSION} refuses these records"
+        );
+        let decoded = MetadataSnapshot::decode(&encoded).expect("decodes");
+        assert_eq!(decoded.streams.expect("streams").cluster, cluster, "{name}");
+    }
 }
 
 #[test]

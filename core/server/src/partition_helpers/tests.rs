@@ -22,10 +22,14 @@
               step"
 )]
 
+use super::placement::SingletonCut;
 use super::*;
 use bytes::Bytes;
 use configs::server::ServerConfig;
-use consensus::{ConfigurationEpoch, Sequencer};
+use consensus::{
+    AuthorizedTransition, ConfigurationEpoch, ConfigurationMismatch, GroupConfiguration,
+    RecordedConfiguration, ReplicaSet, Sequencer,
+};
 use iggy_binary_protocol::batch::BATCH_HEADER_SIZE;
 use iggy_binary_protocol::requests::system::SessionIdentity;
 use iggy_binary_protocol::{Command, Operation, PrepareHeader, WireEncode};
@@ -35,6 +39,7 @@ use journal::superblock::SuperblockStore;
 use nix::errno::Errno;
 use nix::sys::resource::{Resource, getrlimit, setrlimit};
 use partitions::PartitionPathLayout;
+use partitions::handover::Handover;
 use server_common::Message;
 use server_common::send_messages::{
     IggyMessage, IggyMessageHeader, IggyMessages, SendMessagesOwned,
@@ -2605,4 +2610,43 @@ fn send_prepare(
         header.size = u32::try_from(total).unwrap();
         header.checksum = header.identity_checksum();
     })
+}
+
+#[test]
+fn given_a_superblock_from_an_older_epoch_when_restoring_durable_view_should_return_none() {
+    let static_state = recorded_state(9, 9);
+    assert_eq!(
+        durable_view_for_epoch(Some(&static_state), ConfigurationEpoch::STATIC),
+        Some((9, 9))
+    );
+    assert_eq!(
+        durable_view_for_epoch(Some(&static_state), ConfigurationEpoch::from(1)),
+        None
+    );
+
+    let incarnations: Vec<StorageIncarnation> = (0..REPLICAS)
+        .map(|id| StorageIncarnation::from(1 + u128::from(id)))
+        .collect();
+    let target_cfg = GroupConfiguration::new(
+        ConfigurationEpoch::from(1),
+        ReplicaSet::all(REPLICAS),
+        &incarnations,
+    )
+    .expect("target config");
+    let epoch_one_state = VsrState {
+        configuration: Some(Box::new(RecordedConfiguration {
+            group: IggyNamespace::new(1, 1, 0).inner(),
+            partition_incarnation: 7,
+            configuration: target_cfg,
+        })),
+        ..recorded_state(4, 4)
+    };
+    assert_eq!(
+        durable_view_for_epoch(Some(&epoch_one_state), ConfigurationEpoch::from(1)),
+        Some((4, 4))
+    );
+    assert_eq!(
+        durable_view_for_epoch(Some(&epoch_one_state), ConfigurationEpoch::from(2)),
+        None
+    );
 }

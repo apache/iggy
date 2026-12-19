@@ -378,6 +378,7 @@ where
     pub fn placement_context(
         &self,
         peers: impl IntoIterator<Item = (u8, WireReachability, bool)>,
+        sustained_unreachable: u32,
         report_cutoff: Option<std::time::Instant>,
     ) -> Option<PlacementContext> {
         let consensus = self.consensus.as_ref()?;
@@ -409,6 +410,7 @@ where
                 available,
                 reachable,
                 unreachable,
+                sustained_unreachable: sustained_unreachable & unreachable,
                 racks: placement.placement_racks(inner),
                 primaries,
                 metadata_primary: Some(consensus.primary_node(consensus.view())),
