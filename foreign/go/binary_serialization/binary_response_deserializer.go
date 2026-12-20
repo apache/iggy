@@ -39,9 +39,15 @@ func DeserializeLogInResponse(payload []byte) *iggcon.IdentityInfo {
 	}
 }
 
-func DeserializeOffset(payload []byte) *iggcon.ConsumerOffsetInfo {
+func DeserializeOffset(payload []byte) (*iggcon.ConsumerOffsetInfo, error) {
+	// partition_id: u32 (4) + current_offset: u64 (8) + stored_offset: u64 (8)
+	const consumerOffsetInfoFixedSize = 20
+
 	if len(payload) == 0 {
-		return nil
+		return nil, nil
+	}
+	if len(payload) < consumerOffsetInfoFixedSize {
+		return nil, fmt.Errorf("%w: consumer offset response: payload needs at least %d bytes, got %d", ierror.ErrInvalidFormat, consumerOffsetInfoFixedSize, len(payload))
 	}
 
 	partitionId := binary.LittleEndian.Uint32(payload[0:4])
@@ -52,7 +58,7 @@ func DeserializeOffset(payload []byte) *iggcon.ConsumerOffsetInfo {
 		PartitionId:   partitionId,
 		CurrentOffset: currentOffset,
 		StoredOffset:  storedOffset,
-	}
+	}, nil
 }
 
 func DeserializeStream(payload []byte) (*iggcon.StreamDetails, error) {

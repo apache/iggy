@@ -21,6 +21,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -441,6 +442,73 @@ func TestMapClientInfo_MapsEachTransportCode(t *testing.T) {
 			}
 			if readBytes != len(payload) {
 				t.Errorf("read %d bytes, want %d", readBytes, len(payload))
+			}
+		})
+	}
+}
+func TestDeserializeOffset(t *testing.T) {
+	type testCase struct {
+		name    string
+		payload []byte
+		want    *iggcon.ConsumerOffsetInfo
+		wantErr error
+	}
+
+	validOffsetPayload := func() []byte {
+		buf := binary.LittleEndian.AppendUint32(nil, 1)
+		buf = binary.LittleEndian.AppendUint64(buf, 200)
+		buf = binary.LittleEndian.AppendUint64(buf, 10)
+		return buf
+	}
+
+	validOffset := &iggcon.ConsumerOffsetInfo{PartitionId: 1, CurrentOffset: 200, StoredOffset: 10}
+
+	tests := []testCase{
+		{
+			name:    "trailing bytes are ignored",
+			payload: binary.LittleEndian.AppendUint16(validOffsetPayload(), 123),
+			want:    validOffset,
+			wantErr: nil,
+		},
+		{
+			name:    "valid offset",
+			payload: validOffsetPayload(),
+			want:    validOffset,
+			wantErr: nil,
+		},
+		{
+			name:    "nil payload",
+			payload: nil,
+			want:    nil,
+			wantErr: nil,
+		},
+		{
+			name:    "empty payload",
+			payload: []byte{},
+			want:    nil,
+			wantErr: nil,
+		},
+	}
+
+	valid := validOffsetPayload()
+
+	for cut := 1; cut < len(valid); cut++ {
+		tests = append(tests, testCase{
+			name:    fmt.Sprintf("truncated to %d bytes", cut),
+			payload: valid[:cut:cut],
+			want:    nil,
+			wantErr: ierror.ErrInvalidFormat,
+		})
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := DeserializeOffset(tt.payload)
+			if !errors.Is(err, tt.wantErr) {
+				t.Errorf("DeserializeOffset(%x) error = %v, want error %v", tt.payload, err, tt.wantErr)
+			}
+			if !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("DeserializeOffset(%x) = %v, want %v", tt.payload, got, tt.want)
 			}
 		})
 	}
