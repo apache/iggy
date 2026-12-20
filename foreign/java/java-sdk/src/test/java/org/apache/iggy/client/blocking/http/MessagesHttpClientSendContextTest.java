@@ -23,10 +23,12 @@ import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpHandler;
 import com.sun.net.httpserver.HttpServer;
 import org.apache.hc.core5.http.HttpStatus;
+import org.apache.iggy.exception.IggyErrorCode;
 import org.apache.iggy.exception.IggyServerException;
 import org.apache.iggy.identifier.StreamId;
 import org.apache.iggy.identifier.TopicId;
 import org.apache.iggy.message.Message;
+import org.apache.iggy.message.MessageId;
 import org.apache.iggy.message.Partitioning;
 import org.apache.iggy.message.PollingStrategy;
 import org.apache.iggy.partition.PartitionContext;
@@ -46,6 +48,7 @@ import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Queue;
 import java.util.concurrent.ConcurrentLinkedQueue;
@@ -77,6 +80,7 @@ class MessagesHttpClientSendContextTest {
     private static final int FETCH_PROGRESS_UNCERTAIN = 14010;
     private static final int HISTORY_UNAVAILABLE = 87;
     private static final int UNAUTHORIZED = 41;
+    private static final int CONSUMER_OFFSET_NOT_FOUND = 3021;
 
     @Test
     void shouldFenceOnlyExplicitPartitionSendsWithTheContextTheTopicDetailsReport() throws IOException {
@@ -390,6 +394,44 @@ class MessagesHttpClientSendContextTest {
             server.scriptedAnswers.add(exchange -> FakeServer.reply(exchange, HttpStatus.SC_SERVICE_UNAVAILABLE, ""));
             deleteOffset(client);
             assertThat(server.requests).containsExactly(DELETE_OFFSET, DELETE_OFFSET);
+        }
+    }
+
+    @Test
+    void shouldReportTheDeleteOfAMissingOffsetAsConsumerOffsetNotFound() throws IOException {
+        try (var server = new FakeServer();
+                var client = new IggyHttpClient(server.url())) {
+            server.scriptedAnswers.add(exchange -> FakeServer.reply(
+                    exchange, 404, FakeServer.error(CONSUMER_OFFSET_NOT_FOUND, "consumer_offset_not_found")));
+
+            assertThatThrownBy(() -> deleteOffset(client)).isInstanceOfSatisfying(IggyServerException.class, error -> {
+                assertThat(error.getErrorCode()).isEqualTo(IggyErrorCode.CONSUMER_OFFSET_NOT_FOUND);
+                assertThat(error.getRawErrorCode()).isEqualTo(CONSUMER_OFFSET_NOT_FOUND);
+            });
+            assertThat(server.requests).containsExactly(DELETE_OFFSET);
+        }
+    }
+
+    @Test
+    void shouldSendAnExplicitMessageIdAsTopLevelDecimalText() throws IOException {
+        var largest = BigInteger.ONE.shiftLeft(128).subtract(BigInteger.ONE);
+        try (var server = new FakeServer();
+                var client = new IggyHttpClient(server.url())) {
+            client.messages()
+                    .sendMessages(
+                            STREAM,
+                            TOPIC,
+                            Partitioning.balanced(),
+                            List.of(
+                                    Message.of(MessageId.from(BigInteger.valueOf(7)), new byte[] {1}, Map.of()),
+                                    Message.of(MessageId.from(largest), new byte[] {2}, Map.of()),
+                                    Message.of("generated")));
+
+            JsonNode messages = server.sends.get(0).get("messages");
+            assertThat(messages.get(0))
+                    .isEqualTo(MAPPER.readTree("{\"id\": \"7\", \"payload\": \"AQ==\", \"user_headers\": []}"));
+            assertThat(messages.get(1).get("id")).isEqualTo(MAPPER.readTree("\"" + largest + "\""));
+            assertThat(messages.get(2).has("id")).isFalse();
         }
     }
 

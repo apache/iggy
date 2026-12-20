@@ -20,6 +20,7 @@
 package org.apache.iggy.client.async.tcp;
 
 import org.apache.iggy.client.async.PartitionsClient;
+import org.apache.iggy.exception.IggyInvalidArgumentException;
 import org.apache.iggy.identifier.StreamId;
 import org.apache.iggy.identifier.TopicId;
 import org.apache.iggy.partition.Partition;
@@ -40,6 +41,7 @@ import java.util.function.Supplier;
  */
 public class PartitionsTcpClient implements PartitionsClient {
     private static final Logger log = LoggerFactory.getLogger(PartitionsTcpClient.class);
+    private static final long MAX_UNSIGNED_INT = 0xFFFF_FFFFL;
 
     private final Supplier<AsyncTcpConnection> connectionSupplier;
     private final Runnable topologyChanged;
@@ -92,6 +94,31 @@ public class PartitionsTcpClient implements PartitionsClient {
     }
 
     @Override
+    public CompletableFuture<Void> deleteSegments(
+            StreamId streamId, TopicId topicId, Long partitionId, Long segmentsCount) {
+        requireUnsignedInt(partitionId, "Partition id");
+        requireUnsignedInt(segmentsCount, "Segments count");
+        var payload = BytesSerializer.toBytes(streamId);
+        var topic = BytesSerializer.toBytes(topicId);
+        try {
+            payload.writeBytes(topic);
+        } finally {
+            topic.release();
+        }
+        payload.writeIntLE(partitionId.intValue());
+        payload.writeIntLE(segmentsCount.intValue());
+
+        log.debug(
+                "Deleting {} segments of partition: {}, stream: {}, topic: {}",
+                segmentsCount,
+                partitionId,
+                streamId,
+                topicId);
+
+        return connection().sendAndRelease(CommandCode.Segment.DELETE, payload);
+    }
+
+    @Override
     public CompletableFuture<Page<Partition>> getPartitionsPage(StreamId streamId, TopicId topicId, PageQuery query) {
         return PageReads.read(
                 connection(),
@@ -100,5 +127,12 @@ public class PartitionsTcpClient implements PartitionsClient {
                 BytesDeserializer::readPartition,
                 streamId,
                 topicId);
+    }
+
+    // A wider value would wrap around on the wire: -1 becomes the largest count and deletes every sealed segment.
+    private static void requireUnsignedInt(Long value, String what) {
+        if (value == null || value < 0 || value > MAX_UNSIGNED_INT) {
+            throw new IggyInvalidArgumentException(what + " " + value + " is not between 0 and " + MAX_UNSIGNED_INT);
+        }
     }
 }
