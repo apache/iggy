@@ -336,7 +336,7 @@ public final class PartitionReader implements AutoCloseable {
                     }
                     long generation = partition.generation;
                     PartitionContext context = storeContext(partition, checkpoint);
-                    return owned(partition, checkpoint.offset(), context, ReaderSupport::store, retries)
+                    return owned(partition, checkpoint.offset(), context, ReaderTransport::store, retries)
                             .exceptionallyCompose(error -> releaseUnknown(transport, error))
                             .thenRun(() -> run(() -> recordCommit(checkpoint, generation)));
                 })
@@ -663,13 +663,15 @@ public final class PartitionReader implements AutoCloseable {
             Supplier<CompletableFuture<Void>> move;
             if (delivered != null) {
                 PartitionContext context = writeContext(partition, delivered.context());
-                move = () -> owned(partition, delivered.offset(), context, ReaderSupport::store, untilCloseBudget);
+                move = () -> owned(partition, delivered.offset(), context, ReaderTransport::store, untilCloseBudget);
             } else if (partition.restorePoint != null && partition.received == null) {
                 // No batch decides the rewind, so the close undoes the seek write that can have moved the offset. A
                 // read that the close cancelled can have stored before that write, so it decides as a lost read does.
                 BigInteger point = reading.contains(partition.id) && before != null ? before : partition.restorePoint;
                 PartitionContext context = writeContext(partition, partition.context);
-                move = () -> owned(partition, point, context, ReaderSupport::restoreBefore, untilCloseBudget);
+                ReaderSupport.OffsetWrite restore = (writer, partitionId, at, fenced) ->
+                        ReaderSupport.restoreBefore(writer, offsetTracker, partitionId, at, fenced);
+                move = () -> owned(partition, point, context, restore, untilCloseBudget);
             } else if (before != null) {
                 PartitionContext context = writeContext(
                         partition,
@@ -679,7 +681,8 @@ public final class PartitionReader implements AutoCloseable {
                 // At offset 0, or at a start offset without a batch, the server can hold no offset that a read stored.
                 ReaderSupport.OffsetWrite write =
                         before.signum() == 0 || (partition.received == null && partition.startFoundNoOffset)
-                                ? ReaderSupport::storeBeforeIfStored
+                                ? (writer, partitionId, at, fenced) -> ReaderSupport.storeBeforeIfStored(
+                                        writer, offsetTracker, partitionId, at, fenced)
                                 : ReaderSupport::storeBefore;
                 move = () -> owned(partition, before, context, write, untilCloseBudget);
             } else {
@@ -1825,7 +1828,7 @@ public final class PartitionReader implements AutoCloseable {
                     .map(partition -> partition.sinceStore)
                     .orElse(0L);
             chain = chain.thenCompose(ignored -> owned(
-                            store.partition, checkpoint.offset(), context, ReaderSupport::store, retries)
+                            store.partition, checkpoint.offset(), context, ReaderTransport::store, retries)
                     .exceptionallyCompose(error -> releaseUnknown(transport, error))
                     .handleAsync(
                             (stored, error) -> {
@@ -1876,13 +1879,7 @@ public final class PartitionReader implements AutoCloseable {
             ReaderSupport.OffsetWrite write,
             BooleanSupplier retries) {
         return ReaderSupport.ownedWrite(
-                transport,
-                offsetTracker,
-                partition.id,
-                offset,
-                context,
-                write,
-                () -> installedOwner(partition, retries));
+                transport, partition.id, offset, context, write, () -> installedOwner(partition, retries));
     }
 
     /**

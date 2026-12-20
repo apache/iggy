@@ -237,10 +237,6 @@ class OffsetTrackerTest {
         assertThat(tracker.getStoredOffset(1L)).contains(BigInteger.valueOf(4));
     }
 
-    private static IggyServerException invalidCommand() {
-        return IggyServerException.fromTcpResponse(IggyErrorCode.INVALID_COMMAND.getCode(), new byte[0]);
-    }
-
     /** A record made while the delete was in flight is newer than the offset that its refusal would bring back. */
     @Test
     void shouldKeepANewerRecordOverTheOffsetThatARefusedDeleteBringsBack() throws Exception {
