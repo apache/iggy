@@ -24,10 +24,10 @@ import { isUtf8 } from 'node:buffer';
 import {
   FetchProgressUncertainError, LaneBlockedError, NotConnectedError, OperationNotRetainedError,
   OperationUncertainError, PARTITION_LANE_BLOCKED, ReadError, ResponseError,
-  type BaseUser, type ClientInfo, type ClusterMetadata, type ConsumerGroup, type ConsumerGroupSummary,
-  type ConsumerMessage, type ConsumerOffset, type Message, type OptionSpec, type Page, type ParsedOptions,
-  type Partition, type PersonalAccessToken, type PolledBatch, type Stats, type Stream, type StreamDetails,
-  type Topic, type User, type UserPermissions
+  type BaseUser, type ClientDetails, type ClientInfo, type ClusterMetadata, type ConsumerGroup,
+  type ConsumerGroupSummary, type ConsumerMessage, type ConsumerOffset, type Message, type OptionSpec, type Page,
+  type ParsedOptions, type Partition, type PersonalAccessToken, type PolledBatch, type Stats, type Stream,
+  type StreamDetails, type Topic, type User, type UserPermissions
 } from './iggy.js';
 
 /** The answer to a request: exactly one of a result, an SDK error, an unsupported call and a failure. */
@@ -220,13 +220,21 @@ export const optionSpecView = (spec: OptionSpec) => ({
   critical: spec.critical
 });
 
-/** The client info of the SDK, which holds no consumer groups, also where the details form needs them. */
 export const clientInfoView = (client: ClientInfo) => ({
   client_id: client.clientId,
   user_id: client.userId,
   address: client.address,
   transport: transportName(client.transport),
   consumer_groups_count: client.consumerGroupCount
+});
+
+export const clientDetailsView = (client: ClientDetails) => ({
+  ...clientInfoView(client),
+  consumer_groups: client.consumerGroups.map((group) => ({
+    stream_id: group.streamId,
+    topic_id: group.topicId,
+    group_id: group.groupId
+  }))
 });
 
 export const statsView = (stats: Stats) => ({
