@@ -57,7 +57,7 @@ class OffsetTrackerTest {
 
     private final FakeTransport transport = new FakeTransport(false);
     private final OffsetTracker tracker = new OffsetTracker(true);
-    private final ReaderTransport trackedTransport = tracker.getReaderTransportWithOffsetTracker(transport);
+    private final ReaderTransport trackedTransport = tracker.track(transport);
 
     @Test
     void shouldRecordTheEndOfACommittingReadOnlyForASectionWithMessages() throws Exception {
@@ -72,10 +72,10 @@ class OffsetTrackerTest {
                         FakeTransport.lost(4, 42));
         read.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
 
-        assertThat(tracker.getStoredOffset(1L)).contains(BigInteger.valueOf(5));
-        assertThat(tracker.getStoredOffset(2L)).isEmpty();
-        assertThat(tracker.getStoredOffset(3L)).isEmpty();
-        assertThat(tracker.getStoredOffset(4L)).isEmpty();
+        assertThat(tracker.lastStoredOffset(1L)).contains(BigInteger.valueOf(5));
+        assertThat(tracker.lastStoredOffset(2L)).isEmpty();
+        assertThat(tracker.lastStoredOffset(3L)).isEmpty();
+        assertThat(tracker.lastStoredOffset(4L)).isEmpty();
     }
 
     @Test
@@ -89,7 +89,7 @@ class OffsetTrackerTest {
         transport.nextRead().answer(section(1, 5, 6));
         below.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
 
-        assertThat(tracker.getStoredOffset(1L)).contains(BigInteger.valueOf(6));
+        assertThat(tracker.lastStoredOffset(1L)).contains(BigInteger.valueOf(6));
         assertThat(transport.offsets).containsEntry(1L, 99L);
 
         CompletableFuture<List<FetchedMessages>> above =
@@ -97,7 +97,7 @@ class OffsetTrackerTest {
         transport.nextRead().answer(section(1, 100, 101));
         above.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
 
-        assertThat(tracker.getStoredOffset(1L)).contains(BigInteger.valueOf(101));
+        assertThat(tracker.lastStoredOffset(1L)).contains(BigInteger.valueOf(101));
     }
 
     @Test
@@ -112,7 +112,7 @@ class OffsetTrackerTest {
         transport.nextRead().answer(section(1, 10, 11));
         read.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
 
-        assertThat(tracker.getStoredOffset(1L)).contains(BigInteger.valueOf(11));
+        assertThat(tracker.lastStoredOffset(1L)).contains(BigInteger.valueOf(11));
         assertThat(transport.offsets).containsEntry(1L, 11L);
     }
 
@@ -128,8 +128,8 @@ class OffsetTrackerTest {
         trackedTransport.storedOffset(2L).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
 
         assertThat(transport.lookups).containsExactly(1L, 2L);
-        assertThat(tracker.getStoredOffset(1L)).contains(BigInteger.valueOf(5));
-        assertThat(tracker.getStoredOffset(2L)).isEmpty();
+        assertThat(tracker.lastStoredOffset(1L)).contains(BigInteger.valueOf(5));
+        assertThat(tracker.lastStoredOffset(2L)).isEmpty();
     }
 
     @Test
@@ -142,7 +142,7 @@ class OffsetTrackerTest {
 
         assertThat(sent.reply()).isCancelled();
         assertThat(read).isCancelled();
-        assertThat(tracker.getStoredOffset(1L)).isEmpty();
+        assertThat(tracker.lastStoredOffset(1L)).isEmpty();
     }
 
     /** A cancel that comes after the reply loses, so the read keeps its record and its reply. */
@@ -154,7 +154,7 @@ class OffsetTrackerTest {
 
         assertThat(read.cancel(false)).isFalse();
         assertThat(read.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS)).hasSize(1);
-        assertThat(tracker.getStoredOffset(1L)).contains(BigInteger.valueOf(5));
+        assertThat(tracker.lastStoredOffset(1L)).contains(BigInteger.valueOf(5));
     }
 
     @Test
@@ -181,17 +181,17 @@ class OffsetTrackerTest {
                         .get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS))
                 .as("the server refuses a store past the last message")
                 .hasCauseInstanceOf(IggyServerException.class);
-        assertThat(tracker.getStoredOffset(1L)).contains(BigInteger.TWO);
+        assertThat(tracker.lastStoredOffset(1L)).contains(BigInteger.TWO);
 
         trackedTransport.delete(1L, context).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
-        assertThat(tracker.getStoredOffset(1L)).isEmpty();
+        assertThat(tracker.lastStoredOffset(1L)).isEmpty();
 
         trackedTransport.store(2L, BigInteger.ONE, context).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         transport.offsets.remove(2L);
         assertThatThrownBy(() -> trackedTransport.delete(2L, context).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS))
                 .as("the server refuses a delete of a missing offset")
                 .hasCauseInstanceOf(IggyServerException.class);
-        assertThat(tracker.getStoredOffset(2L)).contains(BigInteger.ONE);
+        assertThat(tracker.lastStoredOffset(2L)).contains(BigInteger.ONE);
     }
 
     /**
@@ -214,8 +214,8 @@ class OffsetTrackerTest {
                 .hasCauseInstanceOf(IggyOperationException.class);
         trackedTransport.storedOffset(1L).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
 
-        assertThat(tracker.getStoredOffset(1L)).contains(BigInteger.valueOf(7));
-        assertThat(tracker.getStoredOffset(2L)).isEmpty();
+        assertThat(tracker.lastStoredOffset(1L)).contains(BigInteger.valueOf(7));
+        assertThat(tracker.lastStoredOffset(2L)).isEmpty();
     }
 
     @Test
@@ -227,14 +227,14 @@ class OffsetTrackerTest {
         transport.deleteReply = reply;
 
         CompletableFuture<Void> deleted = trackedTransport.delete(1L, FakeTransport.CONTEXT);
-        assertThat(tracker.getStoredOffset(1L)).contains(BigInteger.valueOf(4));
+        assertThat(tracker.lastStoredOffset(1L)).contains(BigInteger.valueOf(4));
         transport.offsets.remove(1L);
         reply.complete(null);
 
         assertThatThrownBy(() -> deleted.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS))
                 .as("the server refuses a delete of a missing offset")
                 .hasCauseInstanceOf(IggyServerException.class);
-        assertThat(tracker.getStoredOffset(1L)).contains(BigInteger.valueOf(4));
+        assertThat(tracker.lastStoredOffset(1L)).contains(BigInteger.valueOf(4));
     }
 
     /** A record made while the delete was in flight is newer than the offset that its refusal would bring back. */
@@ -255,7 +255,7 @@ class OffsetTrackerTest {
 
         assertThatThrownBy(() -> deleted.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS))
                 .hasCauseInstanceOf(IggyServerException.class);
-        assertThat(tracker.getStoredOffset(1L)).contains(BigInteger.valueOf(9));
+        assertThat(tracker.lastStoredOffset(1L)).contains(BigInteger.valueOf(9));
     }
 
     @Test
@@ -273,7 +273,7 @@ class OffsetTrackerTest {
         reply.complete(null);
 
         deleted.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
-        assertThat(tracker.getStoredOffset(1L)).contains(BigInteger.valueOf(9));
+        assertThat(tracker.lastStoredOffset(1L)).contains(BigInteger.valueOf(9));
     }
 
     @Test
@@ -289,7 +289,7 @@ class OffsetTrackerTest {
 
         assertThatThrownBy(() -> deleted.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS))
                 .hasCauseInstanceOf(CancellationException.class);
-        assertThat(tracker.getStoredOffset(1L)).isEmpty();
+        assertThat(tracker.lastStoredOffset(1L)).isEmpty();
     }
 
     @Test
@@ -303,11 +303,11 @@ class OffsetTrackerTest {
         tracker.forgetDelivered(partition, partition);
         partition.delivered = delivered(4);
         tracker.forgetDelivered(partition, partition);
-        assertThat(tracker.getStoredOffset(1L)).contains(BigInteger.valueOf(5));
+        assertThat(tracker.lastStoredOffset(1L)).contains(BigInteger.valueOf(5));
 
         partition.delivered = delivered(5);
         tracker.forgetDelivered(partition, partition);
-        assertThat(tracker.getStoredOffset(1L)).isEmpty();
+        assertThat(tracker.lastStoredOffset(1L)).isEmpty();
     }
 
     /** A partition that left the assignment and did not come back still forgets its delivered offset. */
@@ -321,7 +321,7 @@ class OffsetTrackerTest {
 
         tracker.forgetDelivered(left, null);
 
-        assertThat(tracker.getStoredOffset(1L)).isEmpty();
+        assertThat(tracker.lastStoredOffset(1L)).isEmpty();
     }
 
     /** The value belongs to the partition that came back, so the loss of a write of the earlier one keeps it. */
@@ -335,26 +335,26 @@ class OffsetTrackerTest {
 
         tracker.forgetDelivered(earlier, new Partition(1L));
 
-        assertThat(tracker.getStoredOffset(1L)).contains(BigInteger.valueOf(5));
+        assertThat(tracker.lastStoredOffset(1L)).contains(BigInteger.valueOf(5));
     }
 
     @Test
     void shouldRecordTheEndOfABatchBeforeItIsHandedOver() {
         tracker.recordHandOver(batch(5));
 
-        assertThat(tracker.getStoredOffset(1L)).contains(BigInteger.valueOf(5));
+        assertThat(tracker.lastStoredOffset(1L)).contains(BigInteger.valueOf(5));
     }
 
     @Test
     void shouldPutTheValueFromBeforeBackWhenAHandOverIsUndone() throws Exception {
         tracker.recordHandOver(batch(5)).run();
-        assertThat(tracker.getStoredOffset(1L)).isEmpty();
+        assertThat(tracker.lastStoredOffset(1L)).isEmpty();
 
         trackedTransport
                 .store(1L, BigInteger.valueOf(3), FakeTransport.CONTEXT)
                 .get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         tracker.recordHandOver(batch(5)).run();
-        assertThat(tracker.getStoredOffset(1L)).contains(BigInteger.valueOf(3));
+        assertThat(tracker.lastStoredOffset(1L)).contains(BigInteger.valueOf(3));
     }
 
     /** Without {@code OnRead} a seek and a read write nothing, so neither a hand-over nor a move records. */
@@ -366,7 +366,7 @@ class OffsetTrackerTest {
         manual.recordHandOver(batch(5));
         manual.recordMove(1L, PollingStrategy.offset(BigInteger.valueOf(8)));
 
-        assertThat(manual.getStoredOffset(1L)).isEmpty();
+        assertThat(manual.lastStoredOffset(1L)).isEmpty();
     }
 
     /** A write between the hand-over and its undo stays, since it came later. */
@@ -377,7 +377,7 @@ class OffsetTrackerTest {
 
         undo.run();
 
-        assertThat(tracker.getStoredOffset(1L)).contains(BigInteger.valueOf(7));
+        assertThat(tracker.lastStoredOffset(1L)).contains(BigInteger.valueOf(7));
     }
 
     /** A lost read records nothing, and a later read from the next offset records its end. */
@@ -395,14 +395,14 @@ class OffsetTrackerTest {
                 .completeExceptionally(new IggyOperationException(IggyErrorCode.FETCH_PROGRESS_UNCERTAIN, 43));
         assertThat(lostRead).isCompletedExceptionally();
 
-        assertThat(tracker.getStoredOffset(1L)).isEmpty();
+        assertThat(tracker.lastStoredOffset(1L)).isEmpty();
 
         CompletableFuture<List<FetchedMessages>> read =
                 trackedTransport.read(FROM_NEXT, 10, true, DeferredPollOptions.defaults());
         transport.nextRead().answer(section(1, 10, 11));
         read.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
 
-        assertThat(tracker.getStoredOffset(1L)).contains(BigInteger.valueOf(11));
+        assertThat(tracker.lastStoredOffset(1L)).contains(BigInteger.valueOf(11));
     }
 
     private static Checkpoint delivered(long offset) {

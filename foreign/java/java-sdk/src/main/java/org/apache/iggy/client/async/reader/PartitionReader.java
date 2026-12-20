@@ -231,7 +231,7 @@ public final class PartitionReader implements AutoCloseable {
             int slots,
             Duration retryInterval) {
         this.offsetTracker = new OffsetTracker(options.commitsOnRead());
-        this.transport = this.offsetTracker.getReaderTransportWithOffsetTracker(transport);
+        this.transport = this.offsetTracker.track(transport);
         this.standalonePartitions = standalonePartitions;
         this.start = start;
         this.options = options;
@@ -419,7 +419,7 @@ public final class PartitionReader implements AutoCloseable {
      * moves it forward, and can empty it.
      */
     public Optional<BigInteger> lastStoredOffset(long partitionId) {
-        return offsetTracker.getStoredOffset(partitionId);
+        return offsetTracker.lastStoredOffset(partitionId);
     }
 
     /**

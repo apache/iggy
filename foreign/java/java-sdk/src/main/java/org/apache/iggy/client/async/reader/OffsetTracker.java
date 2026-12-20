@@ -43,12 +43,13 @@ import static org.apache.iggy.client.async.reader.ReaderSupport.unwrap;
 
 /**
  * Tracks the offset that a reader last stored for each partition, for {@link PartitionReader#lastStoredOffset}. The
- * reader sends its requests through {@link #getReaderTransportWithOffsetTracker}, which records what they stored: a
- * store records its offset once it succeeds, and a committing read records the end of each section that returned
- * messages. Both record before their future completes, so whoever sees the reply also sees the offset. A delete forgets
- * the offset unless the server refused it. A cancelled read, a store or read with an unknown outcome, and a lookup
- * record nothing. Any thread can read the offsets. The reader calls {@link #recordMove} and {@link #recordHandOver}
- * only under {@code OnRead}, where seeks and reads store.
+ * reader sends its requests through {@link #track}, which records what they stored: a store records its offset once it
+ * succeeds, and a committing read records the end of each section that returned messages. Both record before their
+ * future completes, so whoever sees the reply also sees the offset. A delete forgets the offset unless the server
+ * refused it. A cancelled read and a store or read with an unknown outcome record nothing. A lookup records nothing,
+ * except the lookup of the close, which calls {@link #forget} when the server holds no offset. Any thread can read the
+ * offsets. The reader calls {@link #recordMove} and {@link #recordHandOver} under every policy, and both record only
+ * under {@code OnRead}, where seeks and reads store.
  */
 final class OffsetTracker {
     private final ConcurrentMap<Long, BigInteger> storedOffsets = new ConcurrentHashMap<>();
@@ -59,7 +60,7 @@ final class OffsetTracker {
     }
 
     /** The tracked offset of {@code partitionId}, or empty if none is tracked. */
-    Optional<BigInteger> getStoredOffset(long partitionId) {
+    Optional<BigInteger> lastStoredOffset(long partitionId) {
         return Optional.ofNullable(storedOffsets.get(partitionId));
     }
 
@@ -67,7 +68,7 @@ final class OffsetTracker {
      * A transport that sends each request through {@code transport} and records in this tracker the offsets that its
      * stores, deletes and committing reads leave on the server.
      */
-    ReaderTransport getReaderTransportWithOffsetTracker(ReaderTransport transport) {
+    ReaderTransport track(ReaderTransport transport) {
         return new OffsetTrackingTransport(transport, storedOffsets);
     }
 
@@ -93,13 +94,24 @@ final class OffsetTracker {
      * write changed it.
      */
     Runnable recordHandOver(PolledMessages batch) {
+        if (!onRead) {
+            return () -> {};
+        }
         Checkpoint last = batch.checkpoint().orElse(null);
-        if (!onRead || last == null) {
+        if (last == null) {
             return () -> {};
         }
 
-        long partitionId = last.partitionId();
-        BigInteger offset = last.offset();
+        // The read of the batch usually recorded this offset already, so most batches end here without a bin lock.
+        BigInteger tracked = storedOffsets.get(last.partitionId());
+        if (tracked != null && tracked.compareTo(last.offset()) >= 0) {
+            return () -> {};
+        }
+        return raise(last.partitionId(), last.offset());
+    }
+
+    /** Raises the offset of {@code partitionId} to {@code offset}, and returns the undo of {@link #recordHandOver}. */
+    private Runnable raise(long partitionId, BigInteger offset) {
         // Stores and reads record from other threads, so the comparison and the write happen in one step.
         BigInteger[] previous = new BigInteger[1];
         storedOffsets.compute(partitionId, (id, current) -> {
