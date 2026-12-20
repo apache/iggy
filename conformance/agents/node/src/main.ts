@@ -56,7 +56,10 @@ type Request = {
   task?: string
 };
 
-type Task = { cancel: AbortController, answer: Promise<Timed> };
+type Task = { cancel: AbortController, answer: Promise<Timed>, polls: Polled[] };
+
+/** The batch that a `poll_messages` call of a client read. */
+export type Polled = { client: Client, batch: PolledBatch };
 
 /** A consumer and its message stream. */
 class ConsumerEntity {
@@ -100,8 +103,11 @@ export class Agent {
   readonly clients = new Map<string, Client>();
   readonly readers = new Map<string, Exclusive<PartitionReader>>();
   readonly consumers = new Map<string, Exclusive<ConsumerEntity>>();
-  /** The last `poll_messages` answer of each client, whose checkpoints the position methods take. */
-  private readonly polls = new Map<string, PolledBatch>();
+  /**
+   * The last `poll_messages` answer of each client that the orchestrator took, whose checkpoints the position methods
+   * take. It belongs to the client, so the poll of a closed client never reaches a new client of the same name.
+   */
+  private readonly polls = new WeakMap<Client, PolledBatch>();
   private readonly tasks = new Map<string, Task>();
 
   /** Answers a request. A reset aborts `signal`, the scope of every call that runs before it. */
@@ -121,21 +127,15 @@ export class Agent {
     await this.keep(this.consumers, entity, new Exclusive(new ConsumerEntity(consumer)), () => consumer.shutdown(), signal);
   }
 
-  /** Keeps a poll of the client `entity`. A poll that a reset or a cancel ended has no answer, so it keeps nothing. */
-  keepPoll(entity: string, polled: PolledBatch, signal: AbortSignal): void {
-    if (!signal.aborted) this.polls.set(entity, polled);
-  }
-
-  /** The checkpoint of message `message` of the last poll of the client `entity`. */
-  checkpoint(entity: string, message: number): Checkpoint | undefined {
-    return this.polls.get(entity)?.checkpointAt(message);
+  /** The checkpoint of message `message` of the last poll of `client`. */
+  checkpoint(client: Client, message: number): Checkpoint | undefined {
+    return this.polls.get(client)?.checkpointAt(message);
   }
 
   /** Cancels every task and closes every entity, the readers and consumers before the clients under them. */
   async reset(): Promise<void> {
     for (const task of this.tasks.values()) task.cancel.abort();
     this.tasks.clear();
-    this.polls.clear();
     await Promise.all([...this.readers.keys(), ...this.consumers.keys()].map((entity) => this.close(entity)));
     await Promise.all([...this.clients.keys()].map((entity) => this.close(entity)));
   }
@@ -145,8 +145,14 @@ export class Agent {
       case 'create':
         if (request.kind !== 'client') return { unsupported: `creating a ${request.kind} with create` };
         return this.createClient(text(request.entity), request.args, signal);
-      case 'call':
-        return call(this, text(request.entity), text(request.method), request.args, signal, request.save_as);
+      case 'call': {
+        const polls: Polled[] = [];
+        const answer = await call(
+          this, text(request.entity), text(request.method), request.args, signal, polls, request.save_as
+        );
+        this.keepPolls(polls);
+        return answer;
+      }
       case 'start': {
         const name = text(request.task);
         // A cancelled read of a consumer would still take the next message,
@@ -156,15 +162,20 @@ export class Agent {
         this.tasks.get(name)?.cancel.abort();
         const cancel = new AbortController();
         const started = performance.now();
+        const polls: Polled[] = [];
         const answer = call(
-          this, text(request.entity), text(request.method), request.args, AbortSignal.any([signal, cancel.signal])
+          this, text(request.entity), text(request.method), request.args, AbortSignal.any([signal, cancel.signal]),
+          polls
         ).then((answer) => ({ ...answer, elapsed_ms: Math.floor(performance.now() - started) }));
-        this.tasks.set(name, { cancel, answer });
+        this.tasks.set(name, { cancel, answer, polls });
         return NULL_RESULT;
       }
       case 'await': {
         const task = this.take(text(request.task));
-        return task === undefined ? { failure: `no task ${request.task}` } : await task.answer;
+        if (task === undefined) return { failure: `no task ${request.task}` };
+        const answer = await task.answer;
+        this.keepPolls(task.polls);
+        return answer;
       }
       case 'cancel': {
         const task = this.take(text(request.task));
@@ -223,6 +234,14 @@ export class Agent {
     entities.set(entity, made);
   }
 
+  /**
+   * Keeps the polls of a call when the orchestrator takes its answer: at once for a call, and at the await for a
+   * started call. A cancel takes the task away, so a cancelled poll keeps nothing.
+   */
+  private keepPolls(polls: readonly Polled[]): void {
+    for (const { client, batch } of polls) this.polls.set(client, batch);
+  }
+
   private take(name: string): Task | undefined {
     const task = this.tasks.get(name);
     this.tasks.delete(name);
@@ -236,7 +255,6 @@ export class Agent {
     this.consumers.delete(entity);
     this.readers.delete(entity);
     this.clients.delete(entity);
-    this.polls.delete(entity);
     try {
       await consumer?.value.consumer.shutdown();
       await reader?.value.close();

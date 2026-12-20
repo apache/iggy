@@ -33,9 +33,13 @@ import {
 } from './iggy.js';
 import { changesView } from './metadata.js';
 import { clusterMethods } from './cluster.js';
-import type { Agent } from './main.js';
+import type { Agent, Polled } from './main.js';
 
-type Call = { agent: Agent, entity: string, client: Client, args: Args, saveAs?: string, signal: AbortSignal };
+type Call = {
+  agent: Agent, entity: string, client: Client, args: Args, saveAs?: string, signal: AbortSignal,
+  /** The polls of the call, which the agent keeps when the orchestrator takes the answer. */
+  polls: Polled[]
+};
 
 export type Method = { args: readonly string[], run: (call: Call) => Promise<unknown> };
 
@@ -50,10 +54,11 @@ const DEFAULT_PARTITIONS_COUNT = 1;
 
 /**
  * Calls a method of an entity. The answer of the SDK, or of the agent, never a
- * rejection. A reset aborts `signal`, which ends a read that waits.
+ * rejection. A reset aborts `signal`, which ends a read that waits. A poll adds
+ * its batch to `polls`.
  */
 export const call = async (
-  agent: Agent, entity: string, name: string, args: unknown, signal: AbortSignal, saveAs?: string
+  agent: Agent, entity: string, name: string, args: unknown, signal: AbortSignal, polls: Polled[], saveAs?: string
 ): Promise<Answer> => {
   try {
     if (name === 'next') return { result: await next(agent, entity, args, signal) };
@@ -61,7 +66,9 @@ export const call = async (
     if (client === undefined) throw new Failure(`no client ${entity}`);
     if (!Object.hasOwn(METHODS, name)) throw new Unsupported(`the method ${name}`);
     const method = METHODS[name];
-    return { result: await method.run({ agent, entity, client, args: fields(args, method.args), saveAs, signal }) };
+    return {
+      result: await method.run({ agent, entity, client, args: fields(args, method.args), saveAs, signal, polls })
+    };
   } catch (error) {
     return answerFor(error);
   }
@@ -93,9 +100,9 @@ const saveAsOf = ({ saveAs }: Call): string => {
 };
 
 /** `{message: N}`, the checkpoint of message N of the last `poll_messages` answer of the client. */
-const checkpointOf = ({ agent, entity, args }: Call): Checkpoint => {
+const checkpointOf = ({ agent, entity, client, args }: Call): Checkpoint => {
   const message = u32(fields(args.checkpoint, ['message']).message);
-  const checkpoint = agent.checkpoint(entity, message);
+  const checkpoint = agent.checkpoint(client, message);
   if (checkpoint === undefined) throw new Failure(`the last poll of ${entity} has no message ${message}`);
   return checkpoint;
 };
@@ -260,7 +267,7 @@ const METHODS: Record<string, Method> = {
   },
   poll_messages: {
     args: ['stream_id', 'topic_id', 'partition_id', 'consumer', 'strategy', 'count', 'commit', 'max_wait_ms', 'min_count'],
-    run: async ({ agent, entity, client, args, signal }) => {
+    run: async ({ client, args, signal, polls }) => {
       const polled = await client.message.poll({
         streamId: identifier(args.stream_id),
         topicId: identifier(args.topic_id),
@@ -276,7 +283,7 @@ const METHODS: Record<string, Method> = {
         signal
       });
       const view = polledView(polled);
-      agent.keepPoll(entity, polled, signal);
+      polls.push({ client, batch: polled });
       return view;
     }
   },

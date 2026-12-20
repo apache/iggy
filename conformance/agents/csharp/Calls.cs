@@ -45,8 +45,9 @@ internal static class Calls
     // CreateTopicAsync takes no default count. This is DEFAULT_PARTITIONS_COUNT of the Rust SDK.
     private const uint DefaultPartitionsCount = 1;
 
+    /// <summary>Calls a method of a client. A poll adds its batch to <paramref name="polls" />.</summary>
     internal static Task<Reply> CallAsync(Agent agent, ClientEntity entity, string method, JsonElement args,
-        string? saveAs, CancellationToken token)
+        string? saveAs, Polls polls, CancellationToken token)
     {
         var client = entity.Client;
         return method switch
@@ -107,7 +108,7 @@ internal static class Calls
                 segments.StreamId, segments.TopicId, segments.PartitionId, segments.SegmentsCount, token)),
             "send_messages" => Run<SendMessagesArgs>(args, send => client.SendMessagesAsync(send.StreamId,
                 send.TopicId, send.Partitioning, send.Messages.Select(BuildMessage).ToList(), token)),
-            "poll_messages" => PollMessagesAsync(entity, args, token),
+            "poll_messages" => PollMessagesAsync(entity, args, polls, token),
             "create_consumer_group" => Run<CreateConsumerGroupArgs, ConsumerGroupResponse?>(args,
                 create => client.CreateConsumerGroupAsync(create.StreamId, create.TopicId, create.Name, token),
                 group => group is null ? null : ConsumerGroupResult.From(group)),
@@ -254,7 +255,8 @@ internal static class Calls
             topic => topic is null ? null : TopicDetailsResult.From(topic));
     }
 
-    private static Task<Reply> PollMessagesAsync(ClientEntity entity, JsonElement args, CancellationToken token)
+    private static Task<Reply> PollMessagesAsync(ClientEntity entity, JsonElement args, Polls polls,
+        CancellationToken token)
     {
         return Run<PollMessagesArgs, PolledMessages>(args, async poll =>
             {
@@ -264,7 +266,7 @@ internal static class Calls
                         Count = poll.Count,
                         MinCount = poll.MinCount ?? new PollOptions().MinCount
                     }, token);
-                entity.KeepPoll(polled);
+                polls.Add(entity, polled);
                 return polled;
             },
             PolledMessagesResult.From);

@@ -30,9 +30,39 @@ import metadata
 from replies import Failure, SdkObject, Unsupported, sdk_call
 
 
+class Client(SdkObject):
+    """A client, with the last poll_messages answer of it that the orchestrator took,
+    whose checkpoints the position methods take."""
+
+    def __init__(self, target: Any):
+        super().__init__(target)
+        self.last_poll: PolledMessages | None = None
+
+
+class Polled:
+    """The batch of a poll_messages call. It becomes the last poll of its client when
+    the orchestrator takes the answer: at once for a call, and at the await for a
+    started call. A cancelled call keeps nothing, and the batch of a closed client does
+    not reach a new client of the same name."""
+
+    def __init__(self, client: Client, batch: PolledMessages):
+        self.client = client
+        self.batch = batch
+
+    def keep(self) -> None:
+        self.client.last_poll = self.batch
+
+
 async def call(
-    agent, entity: str, method: str, arguments: dict[str, Any], save_as: str | None
+    agent,
+    entity: str,
+    method: str,
+    arguments: dict[str, Any],
+    save_as: str | None,
+    polls: list[Polled],
 ):
+    """Runs a method of an entity. A poll_messages call adds its batch to polls, which
+    the caller keeps when it answers."""
     if method == "next":
         if arguments:
             raise Failure(f"next takes no arguments, got {sorted(arguments)}")
@@ -50,10 +80,10 @@ async def call(
         return None
     if method == "poll_messages":
         polled = await poll_messages(client, **arguments)
-        agent.polls[entity] = polled
+        polls.append(Polled(client, polled))
         return canonical.polled(polled)
     if method in POSITIONS:
-        return await POSITIONS[method](client, agent.polls.get(entity), **arguments)
+        return await POSITIONS[method](client, client.last_poll, **arguments)
     if method in cluster.MUTATIONS:
         return await cluster.mutate(client, method, **arguments)
     if method not in METHODS:

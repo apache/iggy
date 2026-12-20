@@ -36,6 +36,8 @@ type fakeClient struct {
 	disconnects atomic.Int32
 	closes      atomic.Int32
 	sends       atomic.Int32
+	// polled, when set, gets a value for each poll.
+	polled chan struct{}
 }
 
 func (c *fakeClient) Disconnect() error {
@@ -62,6 +64,16 @@ func (c *fakeClient) GetClient(context.Context, uint32) (*iggcon.ClientInfoDetai
 
 func (c *fakeClient) GetMe(context.Context) (*iggcon.ClientInfoDetails, error) {
 	panic("a fault of the agent")
+}
+
+// PollMessages reads one message, whose checkpoint a position call can name.
+func (c *fakeClient) PollMessages(context.Context, iggcon.Identifier, iggcon.Identifier, uint32, iggcon.Consumer,
+	iggcon.PollingStrategy, iggcon.PollOptions,
+) (*iggcon.PolledMessage, error) {
+	if c.polled != nil {
+		c.polled <- struct{}{}
+	}
+	return &iggcon.PolledMessage{MessageCount: 1, Messages: []iggcon.IggyMessage{{}}}, nil
 }
 
 func TestReadLines_HandsOverEachLineWholeAndSkipsBlankOnes(t *testing.T) {
@@ -203,5 +215,51 @@ func TestAgent_LetsAPanicOfTheAgentItselfGoOn(t *testing.T) {
 	}()
 	if value != "a fault of the agent" {
 		t.Fatalf("the call ended with %v, want the panic of the agent", value)
+	}
+}
+
+func TestAgent_KeepsAPollOnlyWhenItsAnswerIsTaken(t *testing.T) {
+	a := newAgent()
+	scope := a.callScope()
+	first := &fakeClient{polled: make(chan struct{}, 1)}
+	a.clients["client0"] = first
+	poll := json.RawMessage(`{"stream_id": "orders", "topic_id": "events", "partition_id": 0, ` +
+		`"strategy": {"offset": 0}, "count": 1}`)
+	start := func(task string) *task {
+		answer := a.handle(scope, request{Op: "start", Task: task, Entity: "client0", Method: "poll_messages", Args: poll})
+		if answer.failure != "" {
+			t.Fatalf("the start of %s answered %+v", task, answer)
+		}
+		// The poll reads the first client before the test closes it.
+		<-first.polled
+		return a.tasks[task]
+	}
+	kept := func() bool {
+		_, found, err := a.checkpoint(scope, "client0", 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return found
+	}
+
+	cancelled := start("task0")
+	a.handle(scope, request{Op: "cancel", Task: "task0"})
+	<-cancelled.done
+	if kept() {
+		t.Fatal("a cancelled poll changed the checkpoint")
+	}
+
+	start("task1")
+	a.handle(scope, request{Op: "await", Task: "task1"})
+	if !kept() {
+		t.Fatal("an awaited poll left no checkpoint")
+	}
+
+	start("task2")
+	a.handle(scope, request{Op: "close", Entity: "client0"})
+	a.clients["client0"] = &fakeClient{}
+	a.handle(scope, request{Op: "await", Task: "task2"})
+	if kept() {
+		t.Fatal("the poll of a closed client reached a new client of the same name")
 	}
 }

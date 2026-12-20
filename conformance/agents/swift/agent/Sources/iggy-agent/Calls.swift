@@ -24,17 +24,22 @@ import Iggy
 extension Agent {
     /// Calls a method of an entity of the test `test`. The task of a started
     /// call can get the actor only after its cancel or after a reset, so the
-    /// call checks both before it looks up the entity.
-    func call(_ entity: String, _ method: String, _ raw: JSON?, saveAs: String?, test: UInt64) async -> Reply {
+    /// call checks both before it looks up the entity. The answer of a poll
+    /// carries its batch, which the caller keeps when it answers.
+    func call(_ entity: String, _ method: String, _ raw: JSON?, saveAs: String?, test: UInt64) async -> Answer {
+        var polled: Polled?
         do {
             try checkCurrent(test)
-            return .result(try await invoke(entity, method, raw, saveAs: saveAs, test: test))
+            let result = try await invoke(entity, method, raw, saveAs: saveAs, test: test, polled: &polled)
+            return Answer(reply: .result(result), polled: polled)
         } catch {
-            return Reply(error)
+            return Answer(reply: Reply(error), polled: nil)
         }
     }
 
-    private func invoke(_ entity: String, _ method: String, _ raw: JSON?, saveAs: String?, test: UInt64) async throws -> JSON {
+    private func invoke(
+        _ entity: String, _ method: String, _ raw: JSON?, saveAs: String?, test: UInt64, polled: inout Polled?
+    ) async throws -> JSON {
         var args = try Arguments(raw)
         if method == "next" {
             try args.finish()
@@ -181,11 +186,11 @@ extension Agent {
             options.maxWait = try milliseconds(args.optional("max_wait_ms"))
             options.minCount = try args.optional("min_count") ?? 1
             try args.finish()
-            let polled = try await client.pollMessages(
+            let batch = try await client.pollMessages(
                 streamID: streamID, topicID: topicID, partitionID: partitionID, consumer: consumer, strategy: strategy, options: options)
-            let result = try polled.canonical()
+            let result = try batch.canonical()
             try checkCurrent(test)
-            polls[entity] = polled
+            polled = Polled(entity: entity, client: client, batch: batch)
             return result
         case "create_consumer_group":
             let streamID: Identifier = try args.required("stream_id")

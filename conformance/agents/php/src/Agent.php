@@ -92,6 +92,7 @@ final class Agent
                 continue;
             }
             unset($this->waiting[$id]);
+            $call->keep();
             $this->answer($id, $answer);
         }
 
@@ -244,7 +245,7 @@ final class Agent
         };
     }
 
-    /** A poll keeps its result for the checkpoints of later calls of its client. */
+    /** The result of a poll becomes the last poll of its client, for the checkpoints of later calls of it. */
     private function poll(string $entity, array $arguments): Call
     {
         $client = $this->client($entity);

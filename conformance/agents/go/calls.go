@@ -568,10 +568,12 @@ func (a *agent) call(ctx context.Context, entity, method string, raw json.RawMes
 		if err != nil {
 			return sdkError(err)
 		}
-		if err := a.inScope(ctx, func() { a.polls[entity] = polled }); err != nil {
+		if err := ctx.Err(); err != nil {
 			return cancelled(err)
 		}
-		return converted(canonicalPolled(polled))
+		answer := converted(canonicalPolled(polled))
+		answer.polled = &polledBatch{entity: entity, client: cli, batch: polled}
+		return answer
 	case "create_consumer_group":
 		var args createGroupArgs
 		if err := decode(raw, &args); err != nil {

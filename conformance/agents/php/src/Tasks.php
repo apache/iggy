@@ -54,13 +54,24 @@ abstract class Call
     {
     }
 
+    /** Keeps what the call read, once the agent answered with it. Only a poll has work here. */
+    public function keep(): void
+    {
+    }
+
     /** The canonical result once the call ended, or null while it runs. */
     abstract protected function result(): ?array;
 }
 
-/** A poll on the runtime of the SDK, which drops the request on a cancel. */
+/**
+ * A poll on the runtime of the SDK, which drops the request on a cancel. Its batch becomes the last
+ * poll of its client only when the agent answers with it: at once for a call, and at the await for
+ * a started call. A cancel takes the task away, so a cancelled poll keeps nothing.
+ */
 final class BackgroundPoll extends Call
 {
+    private ?PolledMessages $polled = null;
+
     /** @param \Closure(PolledMessages): void $keep keeps the SDK result for the checkpoints of later calls */
     public function __construct(private readonly PendingPoll $pending, private readonly \Closure $keep)
     {
@@ -71,15 +82,18 @@ final class BackgroundPoll extends Call
         $this->pending->cancel();
     }
 
+    public function keep(): void
+    {
+        if ($this->polled !== null) {
+            ($this->keep)($this->polled);
+        }
+    }
+
     protected function result(): ?array
     {
-        $polled = $this->pending->wait(0);
-        if ($polled === null) {
-            return null;
-        }
-        ($this->keep)($polled);
+        $this->polled = $this->pending->wait(0);
 
-        return polled_messages($polled);
+        return $this->polled === null ? null : polled_messages($this->polled);
     }
 }
 
@@ -159,5 +173,10 @@ final class Task
     public function closed(object $entity): void
     {
         $this->call?->closed($entity);
+    }
+
+    public function keep(): void
+    {
+        $this->call?->keep();
     }
 }

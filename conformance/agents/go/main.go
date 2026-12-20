@@ -77,6 +77,16 @@ type reply struct {
 	unsupported string
 	failure     string
 	elapsed     *time.Duration
+	// polled is the batch of a poll_messages call, which keepPoll makes the
+	// last poll of its client when the orchestrator takes this answer.
+	polled *polledBatch
+}
+
+// polledBatch is the batch that a poll_messages call of a client read.
+type polledBatch struct {
+	entity string
+	client iggcon.Client
+	batch  *iggcon.PolledMessage
 }
 
 func result(value any) reply { return reply{result: value} }
@@ -345,8 +355,10 @@ type agent struct {
 	readers     map[string]*readerEntity
 	consumers   map[string]*consumerEntity
 	tasks       map[string]*task
-	// polls is the last poll_messages result of each client. The SDK makes a
-	// checkpoint only from a read, so a position call names a message of it.
+	// polls is the last poll_messages answer of each client that the
+	// orchestrator took: the answer of a call, or of the await of a started
+	// call. The SDK makes a checkpoint only from a read, so a position call
+	// names a message of it.
 	polls map[string]*iggcon.PolledMessage
 }
 
@@ -387,7 +399,9 @@ func (a *agent) handle(scope context.Context, req request) reply {
 		}
 		return a.createClient(scope, req.Entity, req.Args)
 	case "call":
-		return a.call(scope, req.Entity, req.Method, req.Args, req.SaveAs)
+		answer := a.call(scope, req.Entity, req.Method, req.Args, req.SaveAs)
+		a.keepPoll(answer)
+		return answer
 	case "start":
 		ctx, cancel := context.WithCancel(scope)
 		started := &task{cancel: cancel, done: make(chan reply, 1)}
@@ -419,6 +433,7 @@ func (a *agent) handle(scope context.Context, req request) reply {
 		}
 		answer := <-running.done
 		running.cancel()
+		a.keepPoll(answer)
 		return answer
 	case "cancel":
 		running, err := a.takeTask(scope, req.Task)
@@ -501,6 +516,21 @@ func (a *agent) inScope(ctx context.Context, change func()) error {
 	}
 	change()
 	return nil
+}
+
+// keepPoll makes the batch of answer the last poll of its client, while the
+// entity still names that client. A cancel takes its task away, so no await
+// keeps the batch of a cancelled poll, and the batch of a closed client does
+// not reach a new client of the same name.
+func (a *agent) keepPoll(answer reply) {
+	if answer.polled == nil {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.clients[answer.polled.entity] == answer.polled.client {
+		a.polls[answer.polled.entity] = answer.polled.batch
+	}
 }
 
 func (a *agent) client(ctx context.Context, entity string) (iggcon.Client, error) {

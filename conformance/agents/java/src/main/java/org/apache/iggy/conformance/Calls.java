@@ -173,7 +173,6 @@ final class Calls {
             case "poll_messages" ->
                 pollMessages(
                         call,
-                        entity,
                         client,
                         Args.of(
                                 raw,
@@ -501,7 +500,7 @@ final class Calls {
         return null;
     }
 
-    private JsonNode pollMessages(Call call, String entity, AsyncIggyTcpClient client, Args args) {
+    private JsonNode pollMessages(Call call, AsyncIggyTcpClient client, Args args) {
         PollOptions options = pollOptions(args);
         PolledMessages polled = call.await(() -> client.messages()
                 .pollMessages(
@@ -511,7 +510,7 @@ final class Calls {
                         args.consumer("consumer"),
                         args.strategy("strategy"),
                         options));
-        entities.keepPoll(call, entity, polled);
+        entities.keepPoll(call, client, polled);
         return Canonical.polled(polled);
     }
 
