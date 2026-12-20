@@ -48,8 +48,8 @@ import static org.apache.iggy.client.async.reader.ReaderSupport.unwrap;
  * future completes, so whoever sees the reply also sees the offset. A delete forgets the offset unless the server
  * refused it. A cancelled read and a store or read with an unknown outcome record nothing. A lookup records nothing,
  * except the lookup of the close, which calls {@link #forget} when the server holds no offset. Any thread can read the
- * offsets. The reader calls {@link #recordMove} and {@link #recordHandOver} under every policy, and both record only
- * under {@code OnRead}, where seeks and reads store.
+ * offsets. The reader calls {@link #recordMove} under every policy, and it records only under {@code OnRead}, where
+ * seeks and reads store. A batch records nothing when the reader hands it over, because its read already recorded it.
  */
 final class OffsetTracker {
     private final ConcurrentMap<Long, BigInteger> storedOffsets = new ConcurrentHashMap<>();
@@ -87,50 +87,11 @@ final class OffsetTracker {
     }
 
     /**
-     * Records the last offset of {@code batch} under {@code OnRead} before the reader hands it over, so the caller sees
-     * the value together with the batch. The read of the batch, or a lost read that it reads again, stored that offset.
-     * A higher value stays: a later read already stored past the batch, as for a gap batch handed over after the read
-     * that found the gap. The returned undo restores the earlier value for a batch that no caller took, unless a later
-     * write changed it.
+     * Records {@code offset} once a committing read without messages shows that a lost read stored up to it. The
+     * reader records it before it reads the messages of that gap again, and no seek starts until then.
      */
-    Runnable recordHandOver(PolledMessages batch) {
-        if (!onRead) {
-            return () -> {};
-        }
-        Checkpoint last = batch.checkpoint().orElse(null);
-        if (last == null) {
-            return () -> {};
-        }
-
-        // The read of the batch usually recorded this offset already, so most batches end here without a bin lock.
-        BigInteger tracked = storedOffsets.get(last.partitionId());
-        if (tracked != null && tracked.compareTo(last.offset()) >= 0) {
-            return () -> {};
-        }
-        return raise(last.partitionId(), last.offset());
-    }
-
-    /** Raises the offset of {@code partitionId} to {@code offset}, and returns the undo of {@link #recordHandOver}. */
-    private Runnable raise(long partitionId, BigInteger offset) {
-        // Stores and reads record from other threads, so the comparison and the write happen in one step.
-        BigInteger[] previous = new BigInteger[1];
-        storedOffsets.compute(partitionId, (id, current) -> {
-            previous[0] = current;
-            return current == null || current.compareTo(offset) < 0 ? offset : current;
-        });
-
-        BigInteger before = previous[0];
-        if (before != null && before.compareTo(offset) >= 0) {
-            return () -> {};
-        }
-        return () -> {
-            // A value that changed since then came from a later write, so it stays.
-            if (before == null) {
-                storedOffsets.remove(partitionId, offset);
-            } else {
-                storedOffsets.replace(partitionId, offset, before);
-            }
-        };
+    void recordLostRead(long partitionId, BigInteger offset) {
+        storedOffsets.put(partitionId, offset);
     }
 
     /**
@@ -225,9 +186,8 @@ final class OffsetTracker {
         /**
          * Forgets the offset once the delete completes, unless the server refused it, since a delete
          * with an unknown outcome or a cancel can have landed. Only the value tracked when the delete
-         * was sent is forgotten. A value recorded while the delete was in flight stays: it came from a
-         * later read, or from a batch handed over during the seek, which the seek clears once its
-         * delete succeeds or ends with an unknown outcome.
+         * was sent is forgotten. A value recorded while the delete was in flight stays, because it
+         * came from a later read.
          */
         @Override
         public CompletableFuture<Void> delete(long partition, PartitionContext context) {

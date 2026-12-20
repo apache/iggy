@@ -338,46 +338,26 @@ class OffsetTrackerTest {
         assertThat(tracker.lastStoredOffset(1L)).contains(BigInteger.valueOf(5));
     }
 
+    /** A lost read stored up to the offset that a later read shows, even below the tracked value. */
     @Test
-    void shouldRecordTheEndOfABatchBeforeItIsHandedOver() {
-        tracker.recordHandOver(batch(5));
+    void shouldRecordWhatALostReadStored() throws Exception {
+        trackedTransport
+                .store(1L, BigInteger.valueOf(9), FakeTransport.CONTEXT)
+                .get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+
+        tracker.recordLostRead(1L, BigInteger.valueOf(5));
 
         assertThat(tracker.lastStoredOffset(1L)).contains(BigInteger.valueOf(5));
     }
 
+    /** Without {@code OnRead} a seek writes nothing, so a move records nothing. */
     @Test
-    void shouldPutTheValueFromBeforeBackWhenAHandOverIsUndone() throws Exception {
-        tracker.recordHandOver(batch(5)).run();
-        assertThat(tracker.lastStoredOffset(1L)).isEmpty();
-
-        trackedTransport
-                .store(1L, BigInteger.valueOf(3), FakeTransport.CONTEXT)
-                .get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
-        tracker.recordHandOver(batch(5)).run();
-        assertThat(tracker.lastStoredOffset(1L)).contains(BigInteger.valueOf(3));
-    }
-
-    /** Without {@code OnRead} a seek and a read write nothing, so neither a hand-over nor a move records. */
-    @Test
-    void shouldRecordNoHandOverAndNoMoveWithoutOnRead() {
+    void shouldRecordNoMoveWithoutOnRead() {
         OffsetTracker manual = new OffsetTracker(false);
 
-        manual.recordHandOver(batch(5)).run();
-        manual.recordHandOver(batch(5));
         manual.recordMove(1L, PollingStrategy.offset(BigInteger.valueOf(8)));
 
         assertThat(manual.lastStoredOffset(1L)).isEmpty();
-    }
-
-    /** A write between the hand-over and its undo stays, since it came later. */
-    @Test
-    void shouldKeepALaterWriteWhenAHandOverIsUndone() {
-        Runnable undo = tracker.recordHandOver(batch(5));
-        tracker.recordMove(1L, PollingStrategy.offset(BigInteger.valueOf(8)));
-
-        undo.run();
-
-        assertThat(tracker.lastStoredOffset(1L)).contains(BigInteger.valueOf(7));
     }
 
     /** A lost read records nothing, and a later read from the next offset records its end. */

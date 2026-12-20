@@ -1304,6 +1304,7 @@ public final class PartitionReader implements AutoCloseable {
                 partition.held =
                         new PolledMessages(partition.id, section.currentOffset(), 0L, List.of(), section.context());
                 partition.received = section.nextOffset().subtract(BigInteger.ONE);
+                offsetTracker.recordLostRead(partition.id, partition.received);
                 return;
             }
             if (!commit && partition.gapFrom != null) {
@@ -1704,9 +1705,7 @@ public final class PartitionReader implements AutoCloseable {
                 }
                 continue;
             }
-            Runnable undoHandoverRecord = offsetTracker.recordHandOver(entry.batch);
             if (!waiting.taken.test(entry)) {
-                undoHandoverRecord.run();
                 queue.addFirst(entry);
                 continue;
             }

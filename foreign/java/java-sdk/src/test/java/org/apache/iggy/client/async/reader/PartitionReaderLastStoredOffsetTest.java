@@ -217,7 +217,7 @@ class PartitionReaderLastStoredOffsetTest {
     }
 
     @Test
-    void shouldReportWhatALostReadStoredOnceTheGapReadHandsItOverUnderOnRead() throws Exception {
+    void shouldReportWhatALostReadStoredOnceALaterReadShowsItUnderOnRead() throws Exception {
         FakeTransport transport = new FakeTransport(false);
         PartitionReader reader = standalone(transport, ON_READ, 1L);
         try {
@@ -230,7 +230,7 @@ class PartitionReaderLastStoredOffsetTest {
             transport.nextRead().answer(FakeTransport.empty(1, 6));
             Read gap = transport.nextRead();
             assertThat(gap.commit()).isFalse();
-            assertThat(reader.lastStoredOffset(1L)).isEmpty();
+            assertThat(reader.lastStoredOffset(1L)).contains(BigInteger.valueOf(5));
             gap.answer(section(1, 2, 3, 4, 5));
 
             assertThat(seen.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS)).contains(BigInteger.valueOf(5));
@@ -694,6 +694,40 @@ class PartitionReaderLastStoredOffsetTest {
             assertMatchesTheServer(transport, reader, 1L);
         } finally {
             reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        }
+    }
+
+    /** A seek of a partition that left fails, but its store still lands, and a batch read before it keeps that value. */
+    @Test
+    void shouldKeepTheStoreOfASeekThatFailedAsThePartitionLeftOverAnEarlierBatchUnderOnRead() throws Exception {
+        FakeTransport transport = new FakeTransport(true);
+        PartitionReader reader = member(transport, ON_READ);
+        try {
+            assignment(transport, 1L);
+            readAndHandOver(transport, reader, 0, 1, 2, 3, 4);
+            CompletableFuture<PolledMessages> cancelled = reader.next();
+            Read read = transport.nextRead();
+            assertThat(cancelled.cancel(false)).isTrue();
+            read.answer(section(1, 5, 6, 7, 8, 9));
+            await(() -> reader.lastStoredOffset(1L).equals(Optional.of(BigInteger.valueOf(9))));
+            CompletableFuture<Void> storeReply = new CompletableFuture<>();
+            transport.storeReply = storeReply;
+            CompletableFuture<Void> sought = reader.seek(1L, PollingStrategy.offset(BigInteger.valueOf(3)));
+            await(() -> !transport.sent.isEmpty());
+
+            assignment(transport);
+            await(() -> !reader.partitions().contains(1L));
+            storeReply.complete(null);
+            assertThatThrownBy(() -> sought.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS))
+                    .hasCauseInstanceOf(IggyValidationException.class);
+            assertThat(transport.stores).containsExactly(new Store(1, 2));
+
+            PolledMessages kept = reader.next().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            assertThat(kept.checkpoint().orElseThrow().offset()).isEqualTo(BigInteger.valueOf(9));
+            assertThat(reader.lastStoredOffset(1L)).contains(BigInteger.TWO);
+            assertMatchesTheServer(transport, reader, 1L);
+        } finally {
+            closeGroupReader(reader, transport);
         }
     }
 
