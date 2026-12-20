@@ -84,6 +84,10 @@ Run `iggy-mcp --list-config-env-vars` to print every supported MCP configuration
 
 The `token` value can be either a literal PAT or a `file:` reference such as `token = "file:/run/secrets/iggy_pat"`, in which case the token is read from the given file and surrounding whitespace is removed (`~/` is expanded to the home directory). A non-empty token takes precedence over the username and password.
 
+## Server instructions
+
+When a client connects, the server sends instructions that a client can add to the system prompt of the model. They describe what spans several tools: how streams, topics and partitions relate, how an identifier argument reads a name or a number, which consumer `poll_messages` uses, and how to act on the `outcome` of a failed call. The server info names the server `iggy-mcp`, with the version of the binary.
+
 ## Available tools
 
 The MCP server exposes these 41 tools:
@@ -126,7 +130,7 @@ An uncertain result is not proof that the operation failed. Keep the same MCP pr
 | `get_topics` | List topics in a stream |
 | `get_topic` | Get topic details |
 | `create_topic` | Create a new topic |
-| `update_topic` | Update topic settings |
+| `update_topic` | Update topic settings. A lower expiry or max size also applies to stored messages |
 | `delete_topic` | Delete a topic |
 
 ### Partitions & Segments
@@ -212,7 +216,7 @@ A failed call returns a tool result with `isError: true`, so the client gives th
 - `code` names the error, so a client can match on it instead of `message`. A refused call has `invalid_argument` or `permission_denied`. A check of the Iggy SDK before sending can also refuse a call with an Iggy code, for example `invalid_messages_count` for a `poll_messages` call with `count` 0. A failed Iggy call has the name of the Iggy error in snake case, for example `stream_id_not_found`.
 - `id` is the numeric code of the Iggy error, the same number as `id` in an error response of the HTTP API. Only `id` and `code` match that response, which names its text field `reason`. A call refused with `invalid_argument` or `permission_denied` has no `id`.
 - `message` describes the error. A message over 4096 bytes is cut and ends with `...`.
-- `outcome` is `failed`, `uncertain` or `blocked`. `failed` means this call applied nothing, except after a reply with a value the SDK does not know, as described below. `uncertain` means the call may or may not have been applied, so read the state it changes before a retry. `blocked` means the call was not sent, because an earlier operation with an unknown outcome holds its lane.
+- `outcome` is `failed`, `uncertain` or `blocked`. `failed` means this call applied nothing, except after a reply with a value the SDK does not know or a malformed option, as described below. `uncertain` means the call may or may not have been applied, so read the state it changes before a retry. `blocked` means the call was not sent, because an earlier operation with an unknown outcome holds its lane.
 - `operation_id` names the operation to settle with `resolve_operation` or `abandon_operation`. It is a decimal string, so keep it exactly as returned. A `failed` result can also carry an `operation_id` when the operation is no longer retained. The outcome of the original call is then unknown, unless an earlier `resolve_operation` call for it succeeded, so read the state it changes before a retry.
 - `recovery` says what to do before a retry. It is present for `uncertain` and `blocked` errors, and for a `failed` error whose operation is no longer retained.
 
@@ -224,7 +228,7 @@ A `poll_messages` call with `auto_commit` or the `next` strategy stores the cons
 
 If such a poll loses its reply, the result is `uncertain` with code `fetch_progress_uncertain` and an `operation_id`. Later polls and offset writes of that partition are blocked until you call `abandon_operation` with that `operation_id`. The abandon leaves the stored offset unknown, so store the offset of the last message you processed with `store_consumer_offset` before polling again. If you processed none, store the `stored_offset` that `get_consumer_offset` returned before this poll, or call `delete_consumer_offset` to replay the partition from its first message. The abandon does not stop the old poll on the server, so it can still store its offset after yours. Call `get_consumer_offset` before the next poll, and store your offset again if it changed.
 
-Any other reply that the SDK cannot decode returns `uncertain` with code `invalid_format`, because the server may already have applied the call. Read the state the call changes before retrying it. A call that only reads applied nothing and can be retried. A poll without auto-commit applies nothing, so its undecoded reply returns `failed` with the code of the decode error, such as `cannot_read_message_payload`. A reply that decodes but holds a value the SDK does not know, for example a user status from a newer server, returns `failed` with the code of that error. The server applied a call that changes state in that case, so read the state before a retry.
+Any other reply that the SDK cannot decode returns `uncertain` with code `invalid_format`, because the server may already have applied the call. Read the state the call changes before retrying it. A call that only reads applied nothing and can be retried. A poll without auto-commit applies nothing, so its undecoded reply returns `failed` with the code of the decode error, such as `cannot_read_message_payload`. A reply that decodes but holds a value the SDK does not know, for example a user status from a newer server, returns `failed` with the code of that error. A reply of `create_stream`, `create_topic` or `create_user` with a malformed option returns `failed` with `invalid_header_key` or `invalid_header_value`. The server applied a call that changes state in both cases, so read the state before a retry.
 
 An empty name, or a name over 255 bytes, of a stream, topic, consumer group or personal access token returns an `invalid_argument` error before anything is sent.
 
