@@ -22,6 +22,7 @@ Every u64 is decimal text, because JavaScript and PHP round a JSON number above 
 import base64
 import contextlib
 import struct
+from datetime import timedelta
 from typing import Any
 
 from apache_iggy import HeaderKey, HeaderValue, UserStatus
@@ -157,12 +158,17 @@ def _header_text(kind: str, text: str) -> dict[str, str]:
     return {"kind": kind, "value": text}
 
 
-def consumer_group(value) -> dict[str, Any]:
+def consumer_group_summary(value) -> dict[str, Any]:
     return {
         "id": value.id,
         "name": value.name,
         "partitions_count": value.partitions_count,
         "members_count": value.members_count,
+    }
+
+
+def consumer_group(value) -> dict[str, Any]:
+    return consumer_group_summary(value) | {
         "members": [
             {
                 "id": member.id,
@@ -171,6 +177,14 @@ def consumer_group(value) -> dict[str, Any]:
             }
             for member in value.members
         ],
+    }
+
+
+def consumer_offset(value) -> dict[str, Any]:
+    return {
+        "partition_id": value.partition_id,
+        "current_offset": str(value.current_offset),
+        "stored_offset": str(value.stored_offset),
     }
 
 
@@ -186,18 +200,107 @@ def option_spec(value) -> dict[str, Any]:
     }
 
 
-def user_details(value) -> dict[str, Any]:
-    permissions = value.permissions
+def identity(value) -> dict[str, Any]:
+    return {"user_id": value.user_id}
+
+
+def user(value) -> dict[str, Any]:
     return {
         "id": value.id,
         "username": value.username,
         "status": status_name(value.status),
         "created_at": str(value.created_at),
+        "options": options(value),
+    }
+
+
+def user_details(value) -> dict[str, Any]:
+    permissions = value.permissions
+    return user(value) | {
         "permissions": None
         if permissions is None
         else {"global": global_permissions(permissions.global_permissions)},
-        "options": options(value),
     }
+
+
+def personal_access_token(value) -> dict[str, Any]:
+    return {
+        "name": value.name,
+        "expiry_at": None if value.expiry is None else str(value.expiry),
+    }
+
+
+def client_info(value) -> dict[str, Any]:
+    return {
+        "client_id": value.client_id,
+        "user_id": value.user_id,
+        "address": value.address,
+        "transport": value.transport,
+        "consumer_groups_count": value.consumer_groups_count,
+    }
+
+
+def client_info_details(value) -> dict[str, Any]:
+    return client_info(value) | {
+        "consumer_groups": [
+            {
+                "stream_id": group.stream_id,
+                "topic_id": group.topic_id,
+                "group_id": group.group_id,
+            }
+            for group in value.consumer_groups
+        ],
+    }
+
+
+def stats(value) -> dict[str, Any]:
+    return {
+        "process_id": value.process_id,
+        "cpu_usage": value.cpu_usage,
+        "total_cpu_usage": value.total_cpu_usage,
+        "memory_usage": str(value.memory_usage),
+        "total_memory": str(value.total_memory),
+        "available_memory": str(value.available_memory),
+        "run_time": str(value.run_time // timedelta(microseconds=1)),
+        "start_time": str(value.start_time),
+        "read_bytes": str(value.read_bytes),
+        "written_bytes": str(value.written_bytes),
+        "messages_size_bytes": str(value.messages_size_bytes),
+        "streams_count": value.streams_count,
+        "topics_count": value.topics_count,
+        "partitions_count": value.partitions_count,
+        "segments_count": value.segments_count,
+        "messages_count": str(value.messages_count),
+        "clients_count": value.clients_count,
+        "consumer_groups_count": value.consumer_groups_count,
+        "hostname": value.hostname,
+        "os_name": value.os_name,
+        "os_version": value.os_version,
+        "kernel_version": value.kernel_version,
+        "iggy_server_version": value.iggy_server_version,
+        "iggy_server_semver": value.iggy_server_semver,
+        "cache_metrics": [
+            {
+                "stream_id": key.stream_id,
+                "topic_id": key.topic_id,
+                "partition_id": key.partition_id,
+                "hits": str(metrics.hits),
+                "misses": str(metrics.misses),
+                "hit_ratio": metrics.hit_ratio,
+            }
+            for key, metrics in value.cache_metrics.items()
+        ],
+        "threads_count": value.threads_count,
+        "free_disk_space": str(value.free_disk_space),
+        "total_disk_space": str(value.total_disk_space),
+        "open_files_count": str(value.open_files_count),
+        "open_files_limit": str(value.open_files_limit),
+    }
+
+
+def page(value, item_form) -> dict[str, Any]:
+    """A page of a list, with each item in the form that item_form makes."""
+    return {"items": [item_form(item) for item in value.items], "next": value.next}
 
 
 def global_permissions(value) -> dict[str, bool]:

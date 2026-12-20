@@ -36,6 +36,10 @@ import org.apache.iggy.system.MetadataChangeCursor;
 import org.apache.iggy.system.MetadataChangeGroup;
 import org.apache.iggy.system.MetadataChangeStart;
 import org.apache.iggy.system.MetadataCurrentPageToken;
+import org.apache.iggy.system.NamedPageQuery;
+import org.apache.iggy.system.PageCursor;
+import org.apache.iggy.system.PageOrder;
+import org.apache.iggy.system.PageQuery;
 import org.apache.iggy.user.GlobalPermissions;
 import org.apache.iggy.user.Permissions;
 import org.apache.iggy.user.UserStatus;
@@ -288,6 +292,25 @@ final class Args {
                     .orElseThrow(() -> new IllegalArgumentException("unknown metadata change group " + name)));
         }
         return groups;
+    }
+
+    /** {@code order}, {@code descending}, {@code limit} and {@code cursor}, each with the default of the SDK. */
+    PageQuery page() {
+        var query = PageQuery.builder().descending(flag("descending"));
+        optionalU32("limit").ifPresent(query::limit);
+        optionalText("cursor").map(PageCursor::parse).ifPresent(query::cursor);
+        query.order(
+                switch (optionalText("order").orElse("id")) {
+                    case "id" -> PageOrder.ID;
+                    case "created" -> PageOrder.CREATED;
+                    default -> throw new IllegalArgumentException("Invalid page order");
+                });
+        return query.build();
+    }
+
+    /** The arguments of {@link #page} and a {@code name} filter. */
+    NamedPageQuery namedPage() {
+        return new NamedPageQuery(page(), optionalText("name"));
     }
 
     /** A list of {@code {id, payload}} or {@code {id, payload_hex}}, with optional headers. */
