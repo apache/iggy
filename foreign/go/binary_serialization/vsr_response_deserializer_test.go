@@ -918,6 +918,16 @@ func TestDeserializeTopic_RejectsABodyShortOfThePartitionsCount(t *testing.T) {
 	assert.Error(t, err, "a declared partition the body does not carry must surface")
 }
 
+func TestDeserializeTopic_ReturnsNoTopicForATruncatedHeader(t *testing.T) {
+	payload := encodeTopicHeader(0)
+
+	for length := 1; length < len(payload); length++ {
+		details, err := DeserializeTopic(payload[:length])
+		assert.Error(t, err, "a header truncated to %d bytes must not decode", length)
+		assert.Nil(t, details, "a header truncated to %d bytes must return no topic", length)
+	}
+}
+
 func TestDeserializeTopic_RejectsEveryTruncationOfThePartitions(t *testing.T) {
 	payload := encodeTopicHeader(2)
 	headerLength := len(payload)
