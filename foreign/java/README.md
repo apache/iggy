@@ -596,6 +596,7 @@ The partition keeps its position and what the close needs, and asks for its assi
 After a lost membership, as after a lost session, the count also starts again, and the partition reads at once.
 
 `lastStoredOffset(partitionId)` is the offset the reader last stored for a partition: by a commit, an automatic store or the close, and under `OnRead` by a seek or at the end of each read, which can be ahead of the batches handed over. It is empty until the reader stores, and a delete empties it.
+The server answers an `OnRead` read before it replicates the offset that the read stored, so a leader change can lose that offset (see [Retained TCP operations](#retained-tcp-operations)).
 The value is kept locally, so stores by other members or sessions do not change it, and a partition that leaves and comes back keeps its earlier value until it stores again.
 A store with an unknown outcome or a cancelled read leaves it unchanged. A delete with an unknown outcome empties it, and so does a lost read or a seek write with an unknown outcome when the value is the last delivered offset.
 `IggyConsumer` and the blocking reader have the same method, and `partitions()` lists the partitions to ask for.
