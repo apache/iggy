@@ -53,6 +53,47 @@ class MessagesBatchWireFormatTest {
             "03000000650000000000000002000000110000000000000009000000000000003400000000000000030000000000000064000000000000008813000000000000e8030000000000008c01000000000000c96826b38a8feed202000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000bfd2b9205a759675070000000000000000000000000000000000000000000000000000000d000000000000000000000066697273742d7061796c6f6164d66b7e1c758eb7c0080000000000000000000000000000000100000032000000110000000e00000000000000000000007365636f6e642d7061796c6f6164757365722d6865616465722d6279746573";
 
     @Test
+    void shouldPreserveMessageIdWhenDecodedMessageIsSerializedAgain() {
+        for (var id : List.of(
+                BigInteger.ZERO,
+                BigInteger.ONE,
+                new BigInteger("0123456789abcdef1020304050607080", 16),
+                new BigInteger("fedcba98765432100123456789abcdef", 16),
+                BigInteger.ONE.shiftLeft(128).subtract(BigInteger.ONE))) {
+            var header = new MessageHeader(
+                    BigInteger.ZERO,
+                    new BigIntegerMessageId(id),
+                    BigInteger.ZERO,
+                    BigInteger.ZERO,
+                    BigInteger.ZERO,
+                    0L,
+                    1L,
+                    BigInteger.ZERO);
+            var original = new Message(header, new byte[] {42}, Map.of());
+            var first = BytesSerializer.toMessagesBatch(List.of(original));
+            try {
+                var decoded =
+                        BytesDeserializer.readMessages(first.duplicate(), 1).get(0);
+                var decodedId = decoded.header().id().toBigInteger();
+                if (id.signum() != 0) {
+                    assertThat(decodedId).isEqualTo(id);
+                }
+                var second = BytesSerializer.toMessagesBatch(List.of(decoded));
+                try {
+                    assertThat(ByteBufUtil.hexDump(second)).isEqualTo(ByteBufUtil.hexDump(first));
+                    var decodedAgain = BytesDeserializer.readMessages(second.duplicate(), 1)
+                            .get(0);
+                    assertThat(decodedAgain.header().id().toBigInteger()).isEqualTo(decodedId);
+                } finally {
+                    second.release();
+                }
+            } finally {
+                first.release();
+            }
+        }
+    }
+
+    @Test
     void shouldEncodeGoldenProduceBatch() {
         var messages = List.of(
                 new BytesSerializer.RawMessage(
