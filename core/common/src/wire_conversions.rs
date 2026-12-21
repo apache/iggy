@@ -1353,6 +1353,9 @@ pub fn wire_permissions_to_permissions(wp: &WirePermissions) -> Permissions {
 // ---------------------------------------------------------------------------
 
 /// Convert domain `Permissions` to `WirePermissions`.
+///
+/// Permissions from outside the server must pass [`Validatable::validate`](crate::Validatable::validate)
+/// first: an ID above `u32::MAX` is truncated here.
 #[must_use]
 pub fn permissions_to_wire(perms: &Permissions) -> WirePermissions {
     let streams: Vec<WireStreamPermissions> = perms
@@ -1383,7 +1386,7 @@ pub fn permissions_to_wire(perms: &Permissions) -> WirePermissions {
 
 #[expect(
     clippy::cast_possible_truncation,
-    reason = "permission keys come from u32 stream ids"
+    reason = "`Permissions::validate` refuses wider stream ids"
 )]
 fn stream_permissions_to_wire(stream_id: usize, sp: &StreamPermissions) -> WireStreamPermissions {
     let topics: Vec<WireTopicPermissions> = sp
@@ -1409,7 +1412,7 @@ fn stream_permissions_to_wire(stream_id: usize, sp: &StreamPermissions) -> WireS
 
 #[expect(
     clippy::cast_possible_truncation,
-    reason = "permission keys come from u32 topic ids"
+    reason = "`Permissions::validate` refuses wider topic ids"
 )]
 const fn topic_permissions_to_wire(topic_id: usize, tp: &TopicPermissions) -> WireTopicPermissions {
     WireTopicPermissions {

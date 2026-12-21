@@ -50,6 +50,7 @@ const PARTITION_ID: u32 = 0;
 const CONSUMER_ID: u32 = 1;
 
 // `IggyError` discriminants (== the numeric `id` in the JSON error body).
+const INVALID_IDENTIFIER_ID: u64 = 6;
 const UNAUTHENTICATED_ID: u64 = 40;
 const UNAUTHORIZED_ID: u64 = 41;
 const INVALID_CREDENTIALS_ID: u64 = 42;
@@ -58,6 +59,7 @@ const CANNOT_CHANGE_PERMISSIONS_ID: u64 = 49;
 // The apply's `ChangePasswordResult::UserNotFound` maps to `ResourceNotFound`.
 const RESOURCE_NOT_FOUND_ID: u64 = 20;
 // Snake-case `IggyError` names (== the `code` string in the JSON error body).
+const INVALID_IDENTIFIER_CODE: &str = "invalid_identifier";
 const UNAUTHENTICATED_CODE: &str = "unauthenticated";
 const UNAUTHORIZED_CODE: &str = "unauthorized";
 const INVALID_CREDENTIALS_CODE: &str = "invalid_credentials";
@@ -859,4 +861,91 @@ async fn given_admin_change_password_when_target_current_wrong_or_missing_should
         "admin change missing target",
     )
     .await;
+}
+
+/// 2^32 truncates to 0, the ID of the first stream and of its first topic, so
+/// both must exist for a truncated grant to be accepted.
+#[iggy_harness]
+async fn given_permission_ids_above_u32_when_granted_should_refuse_over_http_and_sdk(
+    harness: &TestHarness,
+) {
+    const WIDE_ID: usize = 1 << 32;
+
+    let root = HttpClient::login_root(harness).await;
+    assert_eq!(root.create_stream("first").await, 0);
+    root.create_topic("first", "first", 1).await;
+    let sdk = harness.tcp_root_client().await.expect("TCP root client");
+
+    let wide_stream = Permissions {
+        global: GlobalPermissions::default(),
+        streams: Some(BTreeMap::from([(
+            WIDE_ID,
+            StreamPermissions {
+                read_stream: true,
+                ..StreamPermissions::default()
+            },
+        )])),
+    };
+    let wide_topic = Permissions {
+        global: GlobalPermissions::default(),
+        streams: Some(BTreeMap::from([(
+            0,
+            StreamPermissions {
+                topics: Some(BTreeMap::from([(
+                    WIDE_ID,
+                    TopicPermissions {
+                        read_topic: true,
+                        ..TopicPermissions::default()
+                    },
+                )])),
+                ..StreamPermissions::default()
+            },
+        )])),
+    };
+
+    created_user_id(root.create_user("bob", "bob-pass", no_permissions()).await).await;
+    let bob = Identifier::named("bob").unwrap();
+    for (ctx, permissions) in [("stream", wide_stream), ("topic", wide_topic)] {
+        let body = serde_json::to_value(&permissions).unwrap();
+        let created = root.create_user("carol", "carol-pass", body.clone()).await;
+        let updated = root
+            .put_json("/users/bob/permissions", &json!({ "permissions": body }))
+            .await;
+        for response in [created, updated] {
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{ctx}");
+            assert_error_body(
+                response,
+                INVALID_IDENTIFIER_ID,
+                INVALID_IDENTIFIER_CODE,
+                ctx,
+            )
+            .await;
+        }
+
+        let created = sdk
+            .create_user(
+                "carol",
+                "carol-pass",
+                UserStatus::Active,
+                Some(permissions.clone()),
+                &UserCreateOptions::default(),
+            )
+            .await;
+        assert!(
+            matches!(created, Err(IggyError::InvalidIdentifier)),
+            "{ctx}: SDK create_user"
+        );
+        let updated = sdk.update_permissions(&bob, Some(permissions)).await;
+        assert!(
+            matches!(updated, Err(IggyError::InvalidIdentifier)),
+            "{ctx}: SDK update_permissions"
+        );
+    }
+
+    let bob = root.login("bob", "bob-pass").await;
+    assert_eq!(bob.get("/streams/0").await.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        root.get("/users/carol").await.status(),
+        StatusCode::NOT_FOUND
+    );
 }
