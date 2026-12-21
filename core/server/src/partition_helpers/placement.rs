@@ -199,7 +199,11 @@ impl GroupPlacement {
             transition: self.transition.map(|(transition, _)| transition),
         };
         let restored = authority.restore(node, storage, recorded)?;
-        let role = if self.staged_cut.is_some() && self.stages(node) {
+        // A target voter may already have voted past the cut's entry view.
+        let role = if self.staged_cut.is_some()
+            && self.stages(node)
+            && recorded.is_none_or(|record| record.configuration.epoch() <= self.committed.epoch())
+        {
             RestoredRole::Learner(self.committed)
         } else {
             restored
@@ -346,9 +350,7 @@ pub fn validate_recorded_group(
         })
 }
 
-/// Carry the durable `(view, log_view)` across boot only when the superblock
-/// already recorded the resolved epoch; an older source-epoch view must not
-/// shadow a lower target view after a configuration cut.
+/// Views are ordered only within the configuration epoch that recorded them.
 pub(super) fn durable_view_for_epoch(
     recovered_state: Option<&VsrState>,
     resolved_epoch: ConfigurationEpoch,
@@ -361,7 +363,7 @@ pub(super) fn durable_view_for_epoch(
                 .map_or(ConfigurationEpoch::STATIC, |recorded| {
                     recorded.configuration.epoch()
                 })
-                >= resolved_epoch
+                == resolved_epoch
         })
         .map(|state| (state.view, state.log_view))
 }

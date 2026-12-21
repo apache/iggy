@@ -402,15 +402,16 @@ fn given_a_move_in_any_phase_when_a_node_mounts_an_incoming_copy_should_resolve_
 }
 
 #[test]
-fn given_a_cut_to_only_incoming_nodes_when_a_target_copy_restarts_should_stage_it_from_the_source()
-{
+fn given_a_cut_to_only_incoming_nodes_when_a_copy_restarts_should_stage_only_before_target_entry() {
     let metadata = moving_partition();
-    let disjoint = GroupPlacement::committed(
-        &metadata,
-        Some(&move_record([INCOMING, 4, 5], cut_committed())),
-        MOVE_NODES,
-    )
-    .expect("placement");
+    let record = move_record([INCOMING, 4, 5], cut_committed());
+    let disjoint =
+        GroupPlacement::committed(&metadata, Some(&record), MOVE_NODES).expect("placement");
+    let recorded = RecordedConfiguration {
+        group: record.namespace,
+        partition_incarnation: record.partition_incarnation,
+        configuration: GroupConfiguration::try_from(&record.target).expect("target"),
+    };
     for node in [INCOMING, 4, 5] {
         assert!(disjoint.stages(node), "node {node}");
         let resolved = resolve(&disjoint, node, incarnation(node)).expect("learner");
@@ -419,6 +420,20 @@ fn given_a_cut_to_only_incoming_nodes_when_a_target_copy_restarts_should_stage_i
             "node {node} copies the sealed source, no target voter holds the history"
         );
         assert!(resolved.learners.is_some(), "node {node}");
+        assert_eq!(
+            disjoint.resolve(
+                IggyNamespace::from_raw(record.namespace),
+                record.partition_incarnation,
+                node,
+                incarnation(node),
+                Some(&recorded),
+            ),
+            Ok(ResolvedGroup::voter(
+                &recorded.configuration,
+                Some(TARGET_VIEW)
+            )),
+            "node {node} already voted in the target"
+        );
     }
     let overlapping = GroupPlacement::committed(
         &metadata,

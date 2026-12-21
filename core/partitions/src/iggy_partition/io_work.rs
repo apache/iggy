@@ -335,9 +335,9 @@ where
         self.notify_io();
     }
 
-    /// Drop the view-change frames that wait for history writes, and the
-    /// transition that would replay them.
+    /// Both incoming votes and outgoing actions name members of the old epoch.
     pub(crate) fn drop_deferred_views(&mut self) {
+        *self.pending_wire_actions.get_mut() = None;
         self.deferred_views.clear();
         if !matches!(
             self.transition,
@@ -554,8 +554,7 @@ where
         if has_pending_wire_actions && self.persist_superblock_if_needed().await {
             let pending = self.pending_wire_actions.borrow_mut().take();
             if let Some(pending) = pending
-                && pending.view == self.consensus.view()
-                && pending.log_view == self.consensus.log_view()
+                && pending.matches(&self.consensus)
             {
                 return Ok(crate::PartitionIoStep::WireActions(pending.actions));
             }

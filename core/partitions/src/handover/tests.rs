@@ -39,7 +39,9 @@ use crate::tiered_floor::AdvanceTieredFloor;
 use crate::{
     IggyPartition, ManifestBase, ManifestPublishOutcome, ManifestPublished, PartitionIoStep,
 };
-use consensus::{ConfigurationEpoch, GroupConfiguration, ReplicaSet, Sequencer, target_view_after};
+use consensus::{
+    ConfigurationEpoch, GroupConfiguration, ReplicaSet, Sequencer, VsrAction, target_view_after,
+};
 use iggy_binary_protocol::{Command, Operation, PrepareHeader, StartViewChangeHeader};
 use iggy_common::{IggyError, IggyTimestamp, StorageIncarnation};
 use iggy_object_store::ManifestWriter;
@@ -47,6 +49,7 @@ use journal::Journal;
 use message_bus::MessageBus;
 use server_common::iobuf::Frozen;
 use server_common::{Message, MessageBag};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 const AUTHORIZED_OP: u64 = 41;
@@ -628,7 +631,8 @@ async fn given_a_cut_journaled_in_an_earlier_view_when_entering_at_the_recorded_
 }
 
 #[compio::test]
-async fn given_a_source_vote_waiting_for_a_history_write_when_entering_the_target_should_drop_it() {
+async fn given_deferred_source_votes_when_entering_the_target_should_drop_incoming_and_outgoing_votes()
+ {
     let mut partition = with_handover(test_partition_on_shared_bus(3));
     let first = cut(0, 1, &[0, 1, 3], 0);
     partition.begin_handover_drain(Instant::now() + Duration::from_secs(60));
@@ -643,6 +647,16 @@ async fn given_a_source_vote_waiting_for_a_history_write_when_entering_the_targe
     .expect("target view");
     // Source view changes can climb past the target's first view before this
     // copy learns the cut.
+    partition.consensus_mut().set_view(target_view);
+    partition.consensus().set_log_view(target_view);
+    partition.set_io_notifier(
+        Rc::new(|_, _| {}),
+        crate::largest_legal_job_charge().unwrap(),
+    );
+    partition.defer_wire_actions(vec![VsrAction::SendStartViewChange {
+        view: target_view,
+        group: partition.namespace().inner(),
+    }]);
     partition.defer_view_transition(start_view_change(target_view + 1, OUTGOING_MEMBER));
 
     partition
@@ -652,7 +666,7 @@ async fn given_a_source_vote_waiting_for_a_history_write_when_entering_the_targe
     assert!(
         !matches!(
             partition.resume_io(&repair_config()).await,
-            PartitionIoStep::Transition(_)
+            PartitionIoStep::Transition(_) | PartitionIoStep::WireActions(_)
         ),
         "a vote of the source group replayed into the target"
     );

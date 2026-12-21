@@ -942,6 +942,7 @@ where
         let metadata = self.plane.metadata();
         if let Some(consensus) = metadata.consensus.as_ref()
             && state.view == Some(consensus.view())
+            && state.installed_at == consensus.installed_at()
             && let Some(local) = state.eligible.get_mut(usize::from(consensus.node_id()))
         {
             *local = false;
@@ -1319,15 +1320,16 @@ where
             state.stable_ticks = self.partition_ticks().collect();
             state.keep_granted_moves();
         }
-        let local_follower =
-            !self.is_leaving() && !state.eligible[usize::from(consensus.node_id())];
+        let local_follower = !self.is_leaving()
+            && state.eligible.get(usize::from(consensus.node_id())) == Some(&false);
         // A create can come before the next tick finds that an answer expired.
         let eligible_until = (0..)
             .zip(consensus.members().nodes())
             .filter(|&(replica, node)| {
-                replica != consensus.replica() && state.eligible[usize::from(*node)]
+                replica != consensus.replica()
+                    && state.eligible.get(usize::from(*node)) == Some(&true)
             })
-            .filter_map(|(replica, _)| state.peers[usize::from(replica)].ready_at)
+            .filter_map(|(replica, _)| state.peers.get(usize::from(replica))?.ready_at)
             .min()
             .map(|ready| ready + PROBE_TIMEOUT);
         if changed

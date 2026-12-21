@@ -2613,7 +2613,7 @@ fn send_prepare(
 }
 
 #[test]
-fn given_a_superblock_from_an_older_epoch_when_restoring_durable_view_should_return_none() {
+fn given_a_superblock_when_restoring_durable_view_should_require_the_same_epoch() {
     let static_state = recorded_state(9, 9);
     assert_eq!(
         durable_view_for_epoch(Some(&static_state), ConfigurationEpoch::STATIC),
@@ -2645,8 +2645,7 @@ fn given_a_superblock_from_an_older_epoch_when_restoring_durable_view_should_ret
         durable_view_for_epoch(Some(&epoch_one_state), ConfigurationEpoch::from(1)),
         Some((4, 4))
     );
-    assert_eq!(
-        durable_view_for_epoch(Some(&epoch_one_state), ConfigurationEpoch::from(2)),
-        None
-    );
+    for epoch in [ConfigurationEpoch::STATIC, ConfigurationEpoch::from(2)] {
+        assert_eq!(durable_view_for_epoch(Some(&epoch_one_state), epoch), None);
+    }
 }

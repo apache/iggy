@@ -1060,9 +1060,18 @@ const TIERING_RETRY_BACKOFF_BASE_MICROS: u64 = 1_000_000;
 const TIERING_RETRY_BACKOFF_MAX_SHIFT: u32 = 6;
 
 struct PendingWireActions {
+    configuration_epoch: u64,
     view: u32,
     log_view: u32,
     actions: Vec<consensus::VsrAction>,
+}
+
+impl PendingWireActions {
+    fn matches<B: MessageBus>(&self, consensus: &VsrConsensus<B>) -> bool {
+        self.configuration_epoch == consensus.configuration_epoch()
+            && self.view == consensus.view()
+            && self.log_view == consensus.log_view()
+    }
 }
 
 /// What a partition did with a flush that the shard budget asked for.

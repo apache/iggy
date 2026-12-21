@@ -312,6 +312,7 @@ where
     /// Drop what this shard keeps of the partition of `namespace` beside the
     /// partition itself.
     fn forget_removed_partition(&self, namespace: IggyNamespace) {
+        self.drop_transfers_of_left_epoch(namespace.inner());
         self.forget_parked_votes(namespace.inner());
         self.forget_link_holds(namespace);
     }

@@ -822,21 +822,8 @@ async fn given_a_chunk_read_when_the_offer_changes_before_it_lands_should_serve_
         .state_transfer_offers
         .borrow_mut()
         .insert(offer_key, offer_of("old.log", OLD));
-    let request = Message::<RequestStateChunkHeader>::new(size_of::<RequestStateChunkHeader>())
-        .transmute_header(|_, header: &mut RequestStateChunkHeader| {
-            header.command = Command::RequestStateChunk;
-            header.size = u32::try_from(size_of::<RequestStateChunkHeader>()).unwrap();
-            header.cluster = 1;
-            header.group = namespace.inner();
-            header.replica = TRANSFER_REQUESTER;
-            header.partition_incarnation = SERVED_INCARNATION;
-            header.nonce = NONCE;
-            header.len = CHUNK_LEN;
-            header.seal();
-        });
-
     owner
-        .on_message(MessageBag::RequestStateChunk(request))
+        .on_message(request_first_chunk(namespace, NONCE, CHUNK_LEN))
         .await;
     owner
         .state_transfer_offers
@@ -849,6 +836,86 @@ async fn given_a_chunk_read_when_the_offer_changes_before_it_lands_should_serve_
     let chunk = Message::<StateChunkHeader>::try_from(Owned::copy_from_slice(frames[0].as_slice()))
         .unwrap();
     assert_eq!(chunk.body(), &NEW[..CHUNK_LEN as usize]);
+}
+
+#[compio::test]
+async fn given_source_transfer_requests_when_the_epoch_changes_before_serving_should_ignore_the_old_requester()
+ {
+    const NONCE: u128 = 1;
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let targets = record_transfer_targets(&bus);
+    connect_replica_on(&bus, INCOMING_NODE, 1);
+    let namespace = IggyNamespace::new(0, 0, 0);
+    let directory = tempfile::tempdir().unwrap();
+    let (owner, _sender) = Box::pin(serving_shard(&bus, &[namespace], directory.path())).await;
+    owner
+        .on_message(request_state_transfer(namespace, NONCE, SERVED_INCARNATION))
+        .await;
+    let requester = TransferPeer::Member(TRANSFER_REQUESTER);
+    let header =
+        owner.parked_partition_transfer_requests.borrow()[&(namespace.inner(), requester)].header;
+    Box::pin(pin_transfer_plans(&owner, &[namespace])).await;
+    owner.serve_parked_partition_transfer_requests().await;
+    assert_eq!(*targets.borrow(), [(namespace.inner(), NONCE, OFFERED)]);
+    targets.borrow_mut().clear();
+    owner
+        .on_message(request_first_chunk(namespace, NONCE, 1))
+        .await;
+    assert!(
+        !owner.served_reads.is_empty(),
+        "the segment read must be in flight"
+    );
+
+    let target = GroupConfiguration::new(
+        1.into(),
+        ReplicaSet::new(&[0, INCOMING_NODE]).unwrap(),
+        &[1, 2].map(StorageIncarnation::from),
+    )
+    .unwrap();
+    let partition = owner.plane.partitions().get_by_ns(&namespace).unwrap();
+    partition
+        .consensus()
+        .enter_configuration_in_place(target, 0)
+        .unwrap();
+    owner.drop_transfers_of_left_epoch(namespace.inner());
+    owner.settle_served_reads().await;
+    assert!(
+        targets.borrow().is_empty(),
+        "the landed read answered a different node"
+    );
+
+    owner
+        .serve_partition_transfer_request(header, requester, Some(1))
+        .await;
+    assert!(
+        targets.borrow().is_empty(),
+        "the parked request answered a different node"
+    );
+    assert_eq!(parked_nonce(&owner, namespace), None);
+}
+
+#[compio::test]
+async fn given_a_parked_transfer_when_its_partition_is_removed_should_release_the_request() {
+    const NONCE: u128 = 1;
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let namespace = IggyNamespace::new(0, 0, 0);
+    let directory = tempfile::tempdir().unwrap();
+    let (owner, _sender) = Box::pin(serving_shard(&bus, &[namespace], directory.path())).await;
+    owner
+        .on_message(request_state_transfer(namespace, NONCE, SERVED_INCARNATION))
+        .await;
+    assert_eq!(parked_nonce(&owner, namespace), Some(NONCE));
+
+    owner.plane.partitions().tombstone(namespace);
+    owner.enqueue_reconcile_op(ReconcileOp::ConfirmRemove { namespace });
+    owner.apply_reconcile_ops();
+    assert_eq!(parked_nonce(&owner, namespace), None);
+    assert!(
+        !owner
+            .partition_offer_builds
+            .borrow()
+            .contains_key(&namespace.inner())
+    );
 }
 
 /// A request frame that fails the gates, here one with a stale partition
@@ -1540,6 +1607,23 @@ async fn serving_shard(
         owner.partition_io.limits.bytes_max(),
     );
     (owner, sender)
+}
+
+fn request_first_chunk(namespace: IggyNamespace, nonce: u128, len: u32) -> MessageBag {
+    MessageBag::RequestStateChunk(
+        Message::<RequestStateChunkHeader>::new(size_of::<RequestStateChunkHeader>())
+            .transmute_header(|_, header: &mut RequestStateChunkHeader| {
+                header.command = Command::RequestStateChunk;
+                header.size = u32::try_from(size_of::<RequestStateChunkHeader>()).unwrap();
+                header.cluster = 1;
+                header.group = namespace.inner();
+                header.replica = TRANSFER_REQUESTER;
+                header.partition_incarnation = SERVED_INCARNATION;
+                header.nonce = nonce;
+                header.len = len;
+                header.seal();
+            }),
+    )
 }
 
 /// A `RequestStateTransfer` for `namespace` from [`TRANSFER_REQUESTER`].

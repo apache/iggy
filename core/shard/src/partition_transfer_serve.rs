@@ -258,6 +258,7 @@ where
         // full expiry.
         if !self.transfer_requester_is_known(
             partition.consensus(),
+            header.configuration_epoch,
             requester,
             "RequestStateTransfer",
         ) {
@@ -616,8 +617,12 @@ where
         ) {
             return;
         }
-        if !self.transfer_requester_is_known(partition.consensus(), requester, "RequestStateChunk")
-        {
+        if !self.transfer_requester_is_known(
+            partition.consensus(),
+            header.configuration_epoch,
+            requester,
+            "RequestStateChunk",
+        ) {
             return;
         }
         let serving = ChunkServing {
@@ -963,12 +968,7 @@ where
         self.drop_served_state_for(namespace.inner());
     }
 
-    /// Drop the parked transfer requests and the served offers of `namespace`
-    /// once its partition entered a new configuration epoch. Each one names
-    /// its requester by a member index or a learner of the epoch that the
-    /// partition left, and the new epoch gives these to other nodes. The
-    /// binding drops the requester's frames of the old epoch, so nothing
-    /// pulls the offers.
+    /// Removal and epoch entry both invalidate requester indices and learners.
     pub(crate) fn drop_transfers_of_left_epoch(&self, namespace: u64) {
         self.parked_partition_transfer_requests
             .borrow_mut()
@@ -1029,14 +1029,18 @@ where
         false
     }
 
-    /// Whether `requester` is a voter index of `consensus` or one of its
-    /// registered learners, the only peers an offer may be keyed by.
+    /// Parked requests and detached reads bypass frame binding on resume.
+    /// An old voter index can name a different node in the new epoch.
     fn transfer_requester_is_known(
         &self,
         consensus: &VsrConsensus<B>,
+        configuration_epoch: u64,
         requester: TransferPeer,
         frame: &'static str,
     ) -> bool {
+        if configuration_epoch != consensus.configuration_epoch() {
+            return false;
+        }
         match requester {
             TransferPeer::Member(replica) => {
                 self.member_is_known(consensus.replica_count(), replica, frame)
