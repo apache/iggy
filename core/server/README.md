@@ -662,9 +662,12 @@ what is left on disk:
   can be missing: the partition starts a new chain, as when a topic turns
   tiering on.
 - The first `.log` starts later, and the partition has no tiered floor and no
-  `.index` or `.anchor` left below it, so nothing left the disk: retention
-  that ran before tiering took effect commits no truncation and leaves such a
-  front. The partition starts a new chain that records that front.
+  `.index` or `.anchor` left below it, so nothing was evicted. Retention that
+  ran before tiering took effect commits no truncation and leaves such a
+  front, and so does a front that left the disk with the chain. A partition
+  with one replica starts a new chain that records that front. A replicated
+  one is refused and rejoins by state transfer, since a truncation up to that
+  front would reach every replica.
 - Otherwise the node rebuilds the chain from the store before the partition
   serves. It lists the partition's objects, reads the metadata of each segment
   from the first offset retention kept up to the first local `.log`, and
@@ -695,6 +698,12 @@ with its files as they were and no new chain file. A replicated one sets its
 files aside and rejoins by state transfer. Each shard exports
 `partition_chain_rebuilds_total`, `partition_chain_rebuild_refusals_total` and
 `partitions_awaiting_chain_rebuild`, the partitions that wait for the store.
+
+A node that finds the chain file refuses the partition the same way when the
+first `.log` starts more than one offset above the chain's trim point, or
+above a segment that the chain records as sealed. Retention raises the trim
+point, and an eviction records the segment as remote, before either unlinks a
+`.log`, so such a front left the disk some other way.
 
 The primary of each partition of a tiered topic checks once a day that the
 store still holds the segments its chain records as stored, and once more each

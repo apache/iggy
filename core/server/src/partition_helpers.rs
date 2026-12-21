@@ -1375,6 +1375,7 @@ async fn check_loaded_history(
             watermark: load.partition_metadata.delete_watermark(),
             floor: None,
             stems_without_log: &[],
+            replica_count: placement.replica_count(),
         };
         if let ChainLoss::Refuse(lost) = chain_loss(&local) {
             return Err(chain_lost(partition_dir, namespace, lost));
@@ -1676,6 +1677,7 @@ async fn recover_loaded_log(
                 checkpoint_start: segment_checkpoint.map(|checkpoint| checkpoint.start_offset),
                 namespace,
                 prefix: partitions::object_prefix(namespace, partition_metadata.created_revision),
+                replica_count: partition.consensus().replica_count(),
             });
     hydrate_partition_log(
         partition,
@@ -1753,6 +1755,7 @@ struct LostChain {
     checkpoint_start: Option<u64>,
     namespace: IggyNamespace,
     prefix: ObjectPrefix,
+    replica_count: u8,
 }
 
 impl LostChain {
@@ -1762,6 +1765,7 @@ impl LostChain {
             watermark: self.watermark,
             floor,
             stems_without_log: &self.stems_without_log,
+            replica_count: self.replica_count,
         }
     }
 

@@ -323,7 +323,14 @@ impl Preflight<'_> {
             )
             .await?;
         let verdict = self
-            .inspect_files(copy, &located, state.as_ref(), &wal, initialized)
+            .inspect_files(
+                copy,
+                &located,
+                state.as_ref(),
+                &wal,
+                initialized,
+                placement.replica_count(),
+            )
             .await?;
         if pending || (replicated && !initialized && copy.metadata.configuration_epoch != 0) {
             return Err(RefusalReason::HistoryPending);
@@ -573,6 +580,7 @@ impl Preflight<'_> {
         state: Option<&VsrState>,
         wal: &WalFacts,
         initialized: bool,
+        replica_count: u8,
     ) -> Result<Verdict, RefusalReason> {
         let OwnedCopy {
             namespace, runtime, ..
@@ -637,7 +645,7 @@ impl Preflight<'_> {
                 )
             });
         let rebuild = if initialized && segments.missing_chain {
-            self.check_missing_chain(copy, located, wal, &mut segments)
+            self.check_missing_chain(copy, located, wal, &mut segments, replica_count)
                 .await?
         } else {
             None
@@ -718,12 +726,14 @@ impl Preflight<'_> {
         located: &LocatedCopy,
         wal: &WalFacts,
         segments: &mut SegmentInspection,
+        replica_count: u8,
     ) -> Result<Option<String>, RefusalReason> {
         let local = LocalFront {
             front: segments.first_start,
             watermark: copy.metadata.delete_watermark(),
             floor: wal.tiered_floor,
             stems_without_log: &segments.stems_without_log,
+            replica_count,
         };
         match chain_loss(&local) {
             ChainLoss::Fresh => return Ok(None),

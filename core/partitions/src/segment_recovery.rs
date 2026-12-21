@@ -463,6 +463,18 @@ pub enum PartitionRecoveryRefusal {
         /// The trim point the chain records.
         trim_point: u64,
     },
+    /// The chain file records a sealed segment below the first segment of
+    /// the log: a front this replica neither removed nor evicted is gone.
+    #[error(
+        "the log starts at {first_start}, above segment {sealed_start} that the \
+         chain file records as sealed, so a front this replica never removed is gone"
+    )]
+    FrontAboveSealedRecord {
+        /// The start offset of the log's first segment.
+        first_start: u64,
+        /// The start offset of the sealed segment the chain file records.
+        sealed_start: u64,
+    },
     /// The chain file of a tiered partition is gone, and the offsets from
     /// `from` to `to` below the local front are accounted for neither on
     /// disk nor in the store.
@@ -1106,6 +1118,21 @@ async fn plan_segments(
             identity.refusal(PartitionRecoveryRefusal::FrontAboveTrimPoint {
                 first_start: first.segment.start_offset,
                 trim_point,
+            }),
+        );
+    }
+    // Retention retires a record with the trim point, and an eviction makes
+    // it remote, before either unlinks the segment.
+    if let (Some(chain), Some(first)) = (chain.as_ref(), planned.first())
+        && let Some(sealed_start) = chain
+            .live_segments()
+            .range(..first.segment.start_offset)
+            .find_map(|(start, record)| matches!(record, ChainRecord::Sealed(_)).then_some(*start))
+    {
+        return Err(
+            identity.refusal(PartitionRecoveryRefusal::FrontAboveSealedRecord {
+                first_start: first.segment.start_offset,
+                sealed_start,
             }),
         );
     }

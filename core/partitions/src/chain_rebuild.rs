@@ -71,6 +71,8 @@ pub struct LocalFront<'a> {
     /// The start offsets of the `.index` and `.anchor` files below the front
     /// that have no `.log`, ascending.
     pub stems_without_log: &'a [u64],
+    /// The replicas of the partition's consensus group.
+    pub replica_count: u8,
 }
 
 impl LocalFront<'_> {
@@ -291,8 +293,11 @@ impl fmt::Display for ChainLostReason {
 /// the `.anchor` of the segment behind, so a front that starts above the
 /// first offset retention kept with neither a floor nor such a file was
 /// never evicted. Retention that ran before tiering took effect commits no
-/// watermark and leaves such a front, so the partition recovers as it would
-/// untiered, and its new chain records that front.
+/// watermark and leaves such a front, and so does a front lost with the
+/// chain. A sole copy recovers as it would untiered, and its new chain
+/// records that front. A copy with peers is refused for a state transfer:
+/// its primary would commit the trim point of that front as a truncation
+/// of every replica.
 #[must_use]
 pub fn chain_loss(local: &LocalFront<'_>) -> ChainLoss {
     let from = local.first_kept();
@@ -308,6 +313,13 @@ pub fn chain_loss(local: &LocalFront<'_>) -> ChainLoss {
     }
     if local.floor.is_some() || local.stems_without_log.iter().any(|stem| *stem >= from) {
         return ChainLoss::Rebuild;
+    }
+    if local.replica_count > 1 {
+        return ChainLoss::Refuse(ChainLost {
+            from,
+            to: front.saturating_sub(1),
+            reason: ChainLostReason::AboveFloor { floor: None },
+        });
     }
     ChainLoss::Fresh
 }

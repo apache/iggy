@@ -530,6 +530,29 @@ async fn given_a_front_above_the_trim_point_when_recovering_should_refuse() {
     ));
 }
 
+/// Without a trim point the guard above has nothing to compare the front
+/// with, but the chain still records the sealed segment that left the disk.
+#[compio::test]
+async fn given_a_sealed_record_below_the_first_local_segment_when_recovering_should_refuse() {
+    let fixture = fixture();
+    fixture
+        .write_chain(&[
+            ChainRecord::Sealed(fixture.record(0)),
+            ChainRecord::Sealed(fixture.record(1)),
+        ])
+        .await;
+    fixture.unlink_log(0);
+    fs::remove_file(fixture.index_path(0)).unwrap();
+
+    assert!(matches!(
+        fixture.refusal(None).await,
+        PartitionRecoveryRefusal::FrontAboveSealedRecord {
+            first_start: 3,
+            sealed_start: 0,
+        }
+    ));
+}
+
 /// Retention raises the trim point before it unlinks, so a record at or below
 /// it describes a segment retention removed, not one to serve.
 #[compio::test]

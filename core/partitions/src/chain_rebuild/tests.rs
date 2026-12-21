@@ -176,6 +176,7 @@ impl Local {
                 watermark: (self.watermark > 0).then_some(self.watermark),
                 floor: self.floor,
                 stems_without_log: &self.stems,
+                replica_count: REPLICAS,
             },
             created_revision: PREFIX.created_revision,
             anchors: &self.anchors,
@@ -193,12 +194,27 @@ impl Local {
     }
 }
 
+/// The replicas of the group a copy in these tests belongs to.
+const REPLICAS: u8 = 3;
+
+/// [`chain_loss`] for a copy of a group of [`REPLICAS`].
 fn local_front(front: Option<u64>, watermark: u64, floor: Option<u64>, stems: &[u64]) -> ChainLoss {
+    copy_front(front, watermark, floor, stems, REPLICAS)
+}
+
+fn copy_front(
+    front: Option<u64>,
+    watermark: u64,
+    floor: Option<u64>,
+    stems: &[u64],
+    replica_count: u8,
+) -> ChainLoss {
     chain_loss(&LocalFront {
         front,
         watermark: (watermark > 0).then_some(watermark),
         floor,
         stems_without_log: stems,
+        replica_count,
     })
 }
 
@@ -242,22 +258,36 @@ fn given_a_front_at_or_below_the_first_kept_offset_when_deciding_should_open_a_f
     assert_eq!(local_front(Some(30), 41, Some(99), &[10]), ChainLoss::Fresh);
 }
 
+/// Retention of a topic that is not tiered yet trims each replica on its
+/// own and commits no watermark, and leaves a front above the watermark
+/// with nothing evicted. So does the loss of the front with the chain. The
+/// trim point a new chain takes from that front would truncate every
+/// replica, so a copy with peers waits for a state transfer instead.
 #[test]
-fn given_a_front_above_the_trim_with_no_trace_of_an_eviction_when_deciding_should_open_a_fresh_chain()
+fn given_a_copy_with_peers_and_a_front_above_the_trim_with_no_trace_of_an_eviction_when_deciding_should_refuse()
  {
-    assert_eq!(local_front(Some(50), 0, None, &[]), ChainLoss::Fresh);
+    let unconfirmed = ChainLostReason::AboveFloor { floor: None };
+    assert_eq!(
+        local_front(Some(50), 0, None, &[]),
+        ChainLoss::Refuse(lost(0, 49, unconfirmed))
+    );
     // Files of segments retention removed say nothing about an eviction.
-    assert_eq!(local_front(Some(50), 20, None, &[10, 20]), ChainLoss::Fresh);
+    assert_eq!(
+        local_front(Some(50), 20, None, &[10, 20]),
+        ChainLoss::Refuse(lost(21, 49, unconfirmed))
+    );
 }
 
-/// Retention of a topic that is not tiered yet trims each replica on its
-/// own and commits no watermark. Tiering can commit before a replica writes
-/// its first chain, so a replica of a replicated partition that lost that
-/// chain finds its front above the watermark with nothing evicted.
+/// A sole copy has no peer to restore it from, and the truncation its new
+/// chain leads to reaches no other replica.
 #[test]
-fn given_untiered_retention_before_tiering_took_effect_when_deciding_should_open_a_fresh_chain() {
-    assert_eq!(local_front(Some(50), 20, None, &[]), ChainLoss::Fresh);
-    assert_eq!(local_front(Some(50), 0, None, &[]), ChainLoss::Fresh);
+fn given_a_sole_copy_with_a_front_above_the_trim_and_no_trace_of_an_eviction_when_deciding_should_open_a_fresh_chain()
+ {
+    assert_eq!(copy_front(Some(50), 0, None, &[], 1), ChainLoss::Fresh);
+    assert_eq!(
+        copy_front(Some(50), 20, None, &[10, 20], 1),
+        ChainLoss::Fresh
+    );
 }
 
 #[test]
