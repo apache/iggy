@@ -207,6 +207,19 @@ class Threads {
     std::size_t running_ = 0;
 };
 
+// The batch of the last poll_messages call of a client. The SDK makes a checkpoint only from a read, so the position
+// methods name a message of this batch.
+class LastPoll {
+  public:
+    void Keep(ffi::PolledMessages polled);
+    // The checkpoint of message `message` of the batch, counted from 0, or none without such a message.
+    [[nodiscard]] std::optional<rust::Box<ffi::Checkpoint>> CheckpointAt(std::uint32_t message) const;
+
+  private:
+    mutable std::mutex mutex_;
+    std::optional<ffi::PolledMessages> polled_;
+};
+
 // A client owns its bridge handle. Each call keeps the client alive, because the bridge forbids
 // deleting a client while a call on it runs.
 class ClientEntity {
@@ -217,9 +230,11 @@ class ClientEntity {
     ClientEntity &operator=(const ClientEntity &) = delete;
 
     [[nodiscard]] const ffi::Client &Handle() const { return *client_; }
+    [[nodiscard]] LastPoll &Polled() { return polled_; }
 
   private:
     ffi::Client *client_;
+    LastPoll polled_;
 };
 
 // The reads of a reader or a consumer, one call at a time. Each read of the SDK runs with
@@ -307,6 +322,7 @@ class Agent {
 struct ClientCall {
     Agent &agent;
     const ffi::Client &client;
+    LastPoll &last_poll;
     // The entity that the call creates, empty for a call that creates none.
     const std::string &save_as;
     const Cancellation &cancelled;

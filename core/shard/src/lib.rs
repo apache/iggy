@@ -88,35 +88,16 @@ mod segment_verifies;
 mod sender_binding;
 mod served_reads;
 pub mod shards_table;
+mod store_handoff;
 mod store_view_reads;
 #[cfg(test)]
 mod test_support;
 pub mod tier_service;
 mod topic_object_checks;
-pub use peer_manifest_follows::{FinishedPeerManifestRead, ListedPeerManifest};
 mod upload_pacing;
 
-pub use config::CoordinatorConfig;
-pub use host::{NoopHost, ShardHost};
-pub use poll::deferred::{
-    ANY_MESSAGE, CommitGate, DeferredPollContext, DeferredPollRequest, KNOWN_BYTES_SLACK,
-    OversizedTurn, PollQuotaIdentity, ReadinessTarget, ReadinessWait, ReadinessWatch, ReadyTarget,
-    ServedState, WatchedState,
-};
-
-pub use poll::{ConsumerAttachment, PollCompleted};
-/// How often the replication gauges and partition reports refresh.
-pub use primary_rebalance::PROBE_INTERVAL as PARTITION_REPORT_INTERVAL;
-pub use primary_rebalance::{
-    MOVE_HOLD_INTERVAL, MOVE_WATCH_INTERVAL, PROBE_TIMEOUT, PeerObservation, PeerReachability,
-    SHED_PASS_INTERVAL,
-};
-
-pub use retirement::{RetirementChanges, node_bit, nodes_in};
-pub use router::CONSENSUS_TICK_INTERVAL;
-pub use sender_binding::FrameOrigin;
-
 use bytes::Bytes;
+pub use config::CoordinatorConfig;
 use consensus::{
     Consensus, ConsensusClock, DVC_HEADERS_MAX, DvcSuffix, MergedLog, MuxPlane, Pipeline,
     Sequencer, VsrAction, VsrConsensus, dvc_blank,
@@ -124,9 +105,25 @@ use consensus::{
 #[cfg(feature = "simulator")]
 use consensus::{LocalPipeline, ReplicaSet};
 use futures::FutureExt;
+pub use host::{NoopHost, ShardHost};
 use iggy_binary_protocol::primitives::partition_status::PartitionStatusEntry;
-
 use iggy_binary_protocol::requests::cluster::ReportClusterTransitionRequest;
+pub use peer_manifest_follows::{FinishedPeerManifestRead, ListedPeerManifest};
+pub use poll::deferred::{
+    ANY_MESSAGE, CommitGate, DeferredPollContext, DeferredPollRequest, KNOWN_BYTES_SLACK,
+    OversizedTurn, PollQuotaIdentity, ReadinessTarget, ReadinessWait, ReadinessWatch, ReadyTarget,
+    ServedState, WatchedState,
+};
+pub use poll::{ConsumerAttachment, PollCompleted};
+/// How often the replication gauges and partition reports refresh.
+pub use primary_rebalance::PROBE_INTERVAL as PARTITION_REPORT_INTERVAL;
+pub use primary_rebalance::{
+    ClusterDiscovery, MOVE_HOLD_INTERVAL, MOVE_WATCH_INTERVAL, PROBE_TIMEOUT, PeerObservation,
+    PeerReachability, SHED_PASS_INTERVAL, SUSTAINED_UNREACHABLE_ROUNDS,
+};
+pub use retirement::{RetirementChanges, node_bit, nodes_in};
+pub use router::CONSENSUS_TICK_INTERVAL;
+pub use sender_binding::FrameOrigin;
 
 #[cfg(test)]
 use iggy_binary_protocol::Command;
@@ -149,24 +146,18 @@ use message_bus::{BusMessage, ConnectionPermit, MessageBus, ReplicaLinkId, Share
 use metadata::IggyMetadata;
 use metadata::impls::metadata::{PartitionPlacementView, StreamsFrontend, metadata_wal_head};
 use metadata::stm::StateMachine;
-
 use metadata::{BoundSession, MetadataSubmitError};
-
 use partitions::{IggyPartition, IggyPartitions, PollFragments, PollingArgs, PollingConsumer};
-
 use server_common::disk_io::BytePermit;
 use server_common::sharding::{IggyNamespace, ShardId};
-
 use server_common::{MESSAGE_ALIGN, Message, MessageBag, iobuf::Frozen};
 use shards_table::{PartitionShards, ShardsTable};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::future::Future;
-
 use std::ops::RangeInclusive;
 use std::rc::Rc;
 use std::sync::Arc;
-
 use std::time::{Duration, Instant};
 
 mod commits;
@@ -673,6 +664,12 @@ pub enum MetadataSubmit {
         with_placement: bool,
         /// Gets what shard 0 observes, or the refusal.
         reply: Sender<Result<metadata::cluster_evidence::ClusterEvidence, IggyError>>,
+    },
+    /// A home shard asks shard 0 for its metadata consensus state and peer
+    /// observations, so cluster discovery matches shard 0 on every shard.
+    ClusterDiscovery {
+        /// Gets shard 0's current discovery state.
+        reply: Sender<ClusterDiscovery>,
     },
     /// A home shard asks shard 0, which holds the metadata consensus, for
     /// this node's migration attestation. Shard 0 checks `user_id` again.
@@ -3098,6 +3095,8 @@ where
     /// Retractions of removed partitions, sent ahead of the queue above.
     partition_retractions: RefCell<VecDeque<PartitionStatusEntry>>,
     primary_rebalance: RefCell<primary_rebalance::PrimaryRebalance>,
+    /// Serializes fresh metadata target probes so overlapping callers never overwrite each other's challenge.
+    target_probe_lock: futures::lock::Mutex<()>,
     /// Shard 0 of the metadata primary: the placement steps it proposed.
     placement_coordinator: RefCell<placement_coordinator::PlacementCoordinator>,
     release_activation: RefCell<release_activation::ReleaseActivationCoordinator>,

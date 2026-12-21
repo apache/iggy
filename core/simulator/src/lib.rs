@@ -69,17 +69,15 @@ use deps::SimSuperblock;
 use deps::{MemStorage, SimJournal};
 use executor::{DetExecutor, RunOutcome, TaskId};
 use iggy_binary_protocol::primitives::partition_history::{ConsumerGroupOwner, PartitionContext};
-
 use iggy_binary_protocol::requests::cluster::ReportClusterTransitionRequest;
 use iggy_binary_protocol::{
     Command, CommitEntry, CommitHeader, DoViewChangeHeader, GenericHeader, PrepareHeader,
-    ReplyHeader, RequestHeader, RoutedRequestHeader, StartViewHeader,
+    PrepareOkHeader, ReplyHeader, RequestHeader, RoutedRequestHeader, StartViewHeader,
 };
 use iggy_common::{Durability, IggyError, StorageIncarnation};
 use message_bus::MessageBus;
 use message_bus::installer::conn_info::{ClientConnMeta, ClientTransportKind};
 use metadata::impls::metadata::StreamsFrontend;
-
 use metadata::stm::cluster::MoveRecord;
 use network::Network;
 use packet::{PacketSimulatorOptions, ProcessId};
@@ -273,6 +271,7 @@ impl SimReplica {
 /// see [`Simulator::partition_consensus_state`].
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PartitionConsensusState {
+    pub epoch: u64,
     pub status: consensus::Status,
     pub view: u32,
     pub is_primary: bool,
@@ -374,7 +373,7 @@ pub struct Simulator {
     /// Highest view in which each replica sent a view-scoped message of a
     /// partition group, keyed with the incarnation it hosted when the message
     /// left. A restart may forget a later view only if it sent nothing in it.
-    partition_sent_views: HashMap<(u8, IggyNamespace, u64), u32>,
+    partition_sent_views: HashMap<(u8, IggyNamespace, u64), (u64, u32)>,
     /// Replies a setup handshake pulled off the wire that were not its own.
     ///
     /// `await_setup_reply` steps the whole simulator, so it sees every client's
@@ -1286,6 +1285,7 @@ impl Simulator {
                 let message = match envelope.payload {
                     bus::EnvelopePayload::Replica(m) | bus::EnvelopePayload::Client(m) => m,
                 };
+                check_partition_ack(&self.replicas[i], &message, self.seed);
                 if let Some((namespace, incarnation, view)) = view_scoped_partition_frame(&message)
                 {
                     let sent = self
@@ -2487,7 +2487,7 @@ impl Simulator {
         replica_idx: u8,
         namespace: IggyNamespace,
         incarnation: u64,
-    ) -> Option<u32> {
+    ) -> Option<(u64, u32)> {
         self.partition_sent_views
             .get(&(replica_idx, namespace, incarnation))
             .copied()
@@ -2517,6 +2517,7 @@ impl Simulator {
         let partition = shard.plane.partitions().peek_by_ns(&namespace)?;
         let consensus = partition.consensus();
         Some(PartitionConsensusState {
+            epoch: consensus.configuration_epoch(),
             status: consensus.status(),
             view: consensus.view(),
             is_primary: consensus.is_primary(),
@@ -3166,11 +3167,15 @@ fn geo_partitions(inner: &metadata::stm::stream::StreamsInner) -> Vec<IggyNamesp
 )]
 fn view_scoped_partition_frame(
     message: &Message<GenericHeader>,
-) -> Option<(IggyNamespace, u64, u32)> {
-    let (group, incarnation) = match message.header().command {
+) -> Option<(IggyNamespace, u64, (u64, u32))> {
+    let (group, incarnation, epoch) = match message.header().command {
         Command::Prepare => {
             let header = message.try_as_typed::<PrepareHeader>().ok()?.header();
-            (header.group, header.partition_incarnation)
+            (
+                header.group,
+                header.partition_incarnation,
+                header.configuration_epoch,
+            )
         }
         Command::Commit => {
             let entry = single_commit_entry(message)?;
@@ -3178,7 +3183,7 @@ fn view_scoped_partition_frame(
                 (
                     IggyNamespace::from_raw(entry.group),
                     entry.partition_incarnation,
-                    entry.view,
+                    (entry.configuration_epoch, entry.view),
                 )
             });
         }
@@ -3196,11 +3201,19 @@ fn view_scoped_partition_frame(
             ) {
                 return None;
             }
-            (header.group, header.partition_incarnation)
+            (
+                header.group,
+                header.partition_incarnation,
+                header.configuration_epoch,
+            )
         }
         Command::StartView => {
             let header = message.try_as_typed::<StartViewHeader>().ok()?.header();
-            (header.group, header.partition_incarnation)
+            (
+                header.group,
+                header.partition_incarnation,
+                header.configuration_epoch,
+            )
         }
         _ => return None,
     };
@@ -3208,9 +3221,41 @@ fn view_scoped_partition_frame(
         (
             IggyNamespace::from_raw(group),
             incarnation,
-            message.header().view,
+            (epoch, message.header().view),
         )
     })
+}
+
+fn check_partition_ack(replica: &SimReplica, message: &Message<GenericHeader>, seed: u64) {
+    if message.header().command != Command::PrepareOk {
+        return;
+    }
+    let Ok(frame) = message.try_as_typed::<PrepareOkHeader>() else {
+        return;
+    };
+    let header = frame.header();
+    if header.group == METADATA_GROUP {
+        return;
+    }
+    let namespace = IggyNamespace::from_raw(header.group);
+    let Some(copy) = replica
+        .partition_shard(namespace)
+        .plane
+        .partitions()
+        .peek_by_ns(&namespace)
+    else {
+        return;
+    };
+    let group = copy.consensus();
+    if group.configuration_epoch() == header.configuration_epoch && group.view() == header.view {
+        assert!(
+            !copy.requires_state_transfer(),
+            "node {} sent PrepareOk for {namespace:?} op {} while missing its history in epoch {} (seed={seed:#x})",
+            group.node_id(),
+            header.op,
+            header.configuration_epoch
+        );
+    }
 }
 
 /// The entry of a `Commit` frame. The simulated bus sends one entry per

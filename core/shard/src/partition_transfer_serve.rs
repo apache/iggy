@@ -20,12 +20,11 @@ use super::{
     SEGMENT_SIZE_OVERSHOOT_BYTES, ServedOffer, ServedStateTransfer, TransferDescriptor,
     serving_progress,
 };
-use bytes::Bytes;
-use consensus::VsrConsensus;
-
 use crate::metadata_transfer::TransferTargetReply;
 use crate::served_reads::{LandedRead, ServedReadKey};
 use crate::shards_table::ShardsTable;
+use bytes::Bytes;
+use consensus::VsrConsensus;
 use consensus::{PartitionsHandle, ReplicaSet};
 use iggy_binary_protocol::{
     Command, ConsensusHeader, RequestStateChunkHeader, RequestStateTransferHeader, StateChunkHeader,
@@ -1121,6 +1120,7 @@ where
         partition.begin_quarantine(intended_frontier);
         self.plane.partitions().tombstone(namespace);
         let _: Option<PartitionLocation> = self.shards_table.remove(&namespace);
+        self.note_partition_departed(namespace);
     }
 }
 

@@ -33,44 +33,44 @@ use std::collections::BTreeSet;
 /// Before bumping the server version, preserve the published candidate in
 /// [`historical_identities`] and qualify each supported restart with its own
 /// source binary and configuration in the scaling compatibility tests.
-pub const CANDIDATE_SERVER_RELEASE: &str = "0.10.1-edge.13";
+pub const CANDIDATE_SERVER_RELEASE: &str = "0.10.1-edge.14";
 /// The storage marker every build line in the catalog writes.
 pub const METADATA_SEGMENTS_MARKER: &str = "IGGY-METADATA-SEGMENTS-1";
 /// The metadata snapshot formats this build reads and writes.
 pub const CANDIDATE_SNAPSHOTS: SnapshotFormats = SnapshotFormats {
     min_readable: 21,
     written: 25,
-    activated: 26,
-    migration: 27,
+    activated: 29,
+    migration: 30,
 };
 /// The partition checkpoint formats this build reads and writes.
 pub const CANDIDATE_CHECKPOINTS: CheckpointFormats = CheckpointFormats {
     min_readable: 8,
     written: 9,
-    activated: 10,
+    activated: 12,
 };
 /// The release level this build activates.
 pub const CANDIDATE_ACTIVATION_LEVEL: ActivationLevel = ActivationLevel(2);
 
 /// The test that restarts one stopped three-voter history through every adjacent revision.
-pub const STOPPED_CHAIN_EVIDENCE: &str = include_str!("stopped_chain.txt").trim_ascii_end();
+pub const STOPPED_CHAIN_EVIDENCE: &str = "cluster::release_chain::given_one_history_when_restarting_through_each_adjacent_revision_should_keep_every_record";
 /// Preflight and restart of three stopped voters on the selected destination build.
-pub const STOPPED_VOTERS_EVIDENCE: &str = include_str!("stopped_voters.txt").trim_ascii_end();
+pub const STOPPED_VOTERS_EVIDENCE: &str = "cluster::partition_move_storage::given_stopped_voters_when_preflighting_should_reopen_all_three_disks";
 /// The test that restarts stopped revision 10 voters on a later build.
 pub const STOPPED_REVISION_10_EVIDENCE: &str =
-    include_str!("stopped_revision_10.txt").trim_ascii_end();
+    "cluster::partition_move_storage::audit_stopped_three_voter_cluster";
 /// The client protocol change on wire 18 rules out rolling even between two wire-18 builds.
-pub const PROTOCOL_RESTART_EVIDENCE: &str = include_str!("protocol_restart.txt").trim_ascii_end();
-const EDGE_4_RESTART_EVIDENCE: &str = include_str!("edge_4_restart.txt").trim_ascii_end();
-const EDGE_11_RESTART_EVIDENCE: &str = include_str!("edge_11_restart.txt").trim_ascii_end();
-const EDGE_12_RESTART_EVIDENCE: &str = include_str!("edge_12_restart.txt").trim_ascii_end();
+pub const PROTOCOL_RESTART_EVIDENCE: &str = "cluster::partition_move_storage::given_wire_18_voters_on_edge_11_when_restarting_on_edge_12_should_reopen_all_three_disks";
+const EDGE_4_RESTART_EVIDENCE: &str = "cluster::partition_move_storage::given_edge_4_wire_17_when_restarting_on_edge_14_wire_20_should_reopen_all_three_disks";
+const EDGE_11_RESTART_EVIDENCE: &str = "cluster::partition_move_storage::given_edge_11_wire_18_when_restarting_on_edge_14_wire_20_should_reopen_all_three_disks";
+const EDGE_12_RESTART_EVIDENCE: &str = "cluster::partition_move_storage::given_edge_12_wire_18_when_restarting_on_edge_14_wire_20_should_reopen_all_three_disks";
+const EDGE_13_RESTART_EVIDENCE: &str = "cluster::partition_move_storage::given_edge_13_wire_19_when_restarting_on_edge_14_wire_20_should_reopen_all_three_disks";
 /// The test that rolls three voters of one build through the supervisor.
 pub const SAME_BUILD_ROLL_EVIDENCE: &str = "cluster::rolling::given_three_voters_of_one_build_when_rolling_every_order_should_return_each_to_service";
 /// The test that restarts three voters of one build together through the supervisor.
 pub const SAME_BUILD_RESTART_EVIDENCE: &str = "upgrade::restart::given_three_voters_of_one_build_when_restarting_together_should_back_up_rehearse_select_and_verify";
 /// The test that restarts revision 15 voters onto 16 together and restores the 15 backup.
-pub const COORDINATED_RESTORE_EVIDENCE: &str =
-    include_str!("coordinated_restore.txt").trim_ascii_end();
+pub const COORDINATED_RESTORE_EVIDENCE: &str = "upgrade::restart::given_revision_15_voters_when_moving_to_16_should_refuse_rolling_restart_together_and_restore_the_backup";
 /// The test that hands one cluster's application state to an independent cluster.
 pub const ONLINE_TRANSFER_EVIDENCE: &str =
     "cluster::migration::given_two_clusters_when_handing_over_should_open_the_destination_once";
@@ -152,6 +152,31 @@ pub fn historical_identities() -> Result<Vec<ReleaseIdentity>, semver::Error> {
             26,
             2,
         ),
+        Ok(ReleaseIdentity {
+            key: ReleaseKey::parse("0.10.1-edge.13", 19)?,
+            protocol: ProtocolRange {
+                minimum: v0_12_3,
+                maximum: pack_protocol_version(0, 12, 6),
+            },
+            storage_marker: StorageMarker(METADATA_SEGMENTS_MARKER.to_owned()),
+            snapshots: SnapshotFormats {
+                min_readable: 21,
+                written: 25,
+                activated: 26,
+                migration: 27,
+            },
+            checkpoints: CheckpointFormats {
+                min_readable: 8,
+                written: 9,
+                activated: 10,
+            },
+            compatible_releases: BTreeSet::new(),
+            client_table_magic: "ICT6".to_owned(),
+            state_manifest_magic: "ISM1".to_owned(),
+            activation_level: ActivationLevel(2),
+            exporter: true,
+            importer: true,
+        }),
     ]
     .into_iter()
     .collect()
@@ -252,7 +277,7 @@ fn migration_restarts(candidate_key: &ReleaseKey) -> Result<Vec<MigrationStep>, 
         1,
         &[PROTOCOL_RESTART_EVIDENCE],
     )];
-    if *candidate_key == ReleaseKey::parse("0.10.1-edge.13", 19)? {
+    if *candidate_key == ReleaseKey::parse("0.10.1-edge.14", 20)? {
         for (server, wire, evidence) in [
             (
                 "0.10.1-edge.4",
@@ -261,6 +286,7 @@ fn migration_restarts(candidate_key: &ReleaseKey) -> Result<Vec<MigrationStep>, 
             ),
             ("0.10.1-edge.11", 18, &[EDGE_11_RESTART_EVIDENCE][..]),
             ("0.10.1-edge.12", 18, &[EDGE_12_RESTART_EVIDENCE][..]),
+            ("0.10.1-edge.13", 19, &[EDGE_13_RESTART_EVIDENCE][..]),
         ] {
             steps.push(coordinated_restart(
                 ReleaseKey::parse(server, wire)?,

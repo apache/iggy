@@ -480,6 +480,7 @@ const fn decision_label(decision: &JoinDecision) -> &'static str {
         JoinDecision::Pending => "pending",
         JoinDecision::Accepted(_) => "accepted",
         JoinDecision::Refused(refusal) => refusal.as_str(),
+        JoinDecision::Removed(_) => "removed",
     }
 }
 

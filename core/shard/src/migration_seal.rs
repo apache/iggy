@@ -25,7 +25,7 @@ use message_bus::MessageBus;
 use metadata::impls::metadata::StreamsFrontend;
 use metadata::stm::activation::ActivationGroupKey;
 use metadata::stm::migration::{
-    ExportPhase, FrozenGroup, ImportPhase, MigrationOperation, MigrationRole,
+    ExportPhase, FrozenGroup, ImportPhase, LocalUnseal, MigrationOperation, MigrationRole,
 };
 use metadata::stm::stream::Partition;
 use partitions::IggyPartition;
@@ -43,6 +43,8 @@ const REPEAT_INTERVAL: Duration = Duration::from_millis(250);
 pub struct MigrationSealCoordinator {
     pass: Option<(u64, bool, Instant)>,
     partition_slot: usize,
+    unseal_ack_slot: usize,
+    unseal_ack_retry: Option<Instant>,
 }
 
 /// What this shard does next for one frozen partition it hosts.
@@ -140,17 +142,19 @@ where
                         }
                         if operation.import().is_some() {
                             Some(SealStep::Fence { node, target })
-                        } else if partitions
-                            .get_by_ns(&namespace)
-                            .is_some_and(|copy| copy.migration_has_producers(target))
-                        {
+                        } else if partitions.get_by_ns(&namespace).is_some_and(|copy| {
+                            copy.migration_has_producers(target)
+                                && (!state.cluster.migration.transfers_producers()
+                                    || !copy.migration_producers_fit())
+                        }) {
                             (group.producer_slots & bit == 0)
                                 .then_some(SealStep::ProducerState { node, target })
                         } else {
                             Some(SealStep::Seal { node, target })
                         }
                     } else {
-                        group.unsealed_op.is_none().then_some(SealStep::Unseal {
+                        let bit = 1u32.checked_shl(u32::from(member.slot)).unwrap_or(0);
+                        (group.unsealed_slots & bit == 0).then_some(SealStep::Unseal {
                             node: member.slot,
                             target,
                         })
@@ -174,6 +178,82 @@ where
                     self.migration_unseal_partition(node, target).await;
                 }
             }
+        }
+        self.report_pending_unseal_acks(disk);
+    }
+
+    fn report_pending_unseal_acks(&self, disk: iggy_common::StorageIncarnation) {
+        let node = self.partition_consensus.self_replica_id;
+        if !self
+            .plane
+            .metadata()
+            .mux_stm
+            .streams()
+            .read(|state| state.cluster.migration.has_pending_unseal_acks())
+        {
+            return;
+        }
+        let now = self.bus.monotonic_now();
+        let partitions = self.plane.partitions();
+        let start = {
+            let mut coordinator = self.migration_seal.borrow_mut();
+            if coordinator.unseal_ack_slot == 0
+                && coordinator
+                    .unseal_ack_retry
+                    .is_some_and(|retry| now < retry)
+            {
+                return;
+            }
+            if coordinator.unseal_ack_slot == 0 {
+                coordinator.unseal_ack_retry = Some(now + REPEAT_INTERVAL);
+            }
+            let start = coordinator.unseal_ack_slot;
+            let next = start + PARTITION_BATCH;
+            coordinator.unseal_ack_slot = if next < partitions.slot_count() {
+                next
+            } else {
+                0
+            };
+            start
+        };
+        let local: Vec<LocalUnseal> = partitions
+            .slot_namespaces(start, PARTITION_BATCH)
+            .into_iter()
+            .flatten()
+            .filter_map(|namespace| {
+                let partition = partitions.get_by_ns(&namespace)?;
+                if !partition.local_state_machines_current() {
+                    return None;
+                }
+                let unsealed = partition.migration_unsealed()?;
+                Some(LocalUnseal {
+                    namespace: namespace.inner(),
+                    incarnation: partition.created_revision(),
+                    operation_id: unsealed.operation_id,
+                    op: unsealed.op,
+                })
+            })
+            .collect();
+        if local.is_empty() {
+            return;
+        }
+        let pending = self.plane.metadata().mux_stm.streams().read(|state| {
+            state
+                .cluster
+                .migration
+                .pending_unseal_acks_for(node, disk, &local, PARTITION_BATCH)
+        });
+        for (operation_id, key, unseal_op) in pending {
+            self.forward_metadata_submit(MetadataSubmit::ReportClusterTransition(
+                ReportClusterTransitionRequest::MigrationUnsealed {
+                    operation_id,
+                    namespace: key.namespace,
+                    incarnation: key.incarnation,
+                    configuration_epoch: key.configuration_epoch,
+                    node,
+                    unseal_op,
+                },
+            ));
         }
     }
 
@@ -297,7 +377,7 @@ where
             let Some(partition) = self.plane.partitions().get_by_ns(&namespace) else {
                 return;
             };
-            if !partition.state_machines_current() {
+            if !partition.local_state_machines_current() {
                 return;
             }
             if let Some(unsealed) = partition

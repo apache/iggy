@@ -202,6 +202,9 @@ fn sealing_export(group: ActivationGroupKey) -> MigrationOperation {
         created_at_us: 0,
         updated_op: EXPORT + 1,
         role: MigrationRole::Export(ExportRecord {
+            deadline_us: None,
+            verifier: None,
+            proof: None,
             phase: ExportPhase::Sealing,
             catalog_revision: EXPORT - 1,
             metadata: FrozenMetadata {
@@ -215,11 +218,15 @@ fn sealing_export(group: ActivationGroupKey) -> MigrationOperation {
                     seal: None,
                     sealed_slots: 0,
                     producer_slots: 0,
+                    range_conflict_slots: 0,
+                    range_conflicts: BTreeMap::new(),
                     unsealed_op: None,
+                    unsealed_slots: 0,
                 },
             )]),
             sealed_groups: 0,
             unsealed_groups: 0,
+            unseal_acked_groups: 0,
             seal_request: Some(MigrationRequest {
                 request_id: 2,
                 expected_revision: EXPORT,

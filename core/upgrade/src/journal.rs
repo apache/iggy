@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+mod store;
+
 use crate::cluster_control::{MembershipRevision, OperationId, RequestKey};
 use crate::ids::{
     BootIdentity, Digest, DiskIncarnation, MetadataPosition, NodeSlot, PlanGeneration,
@@ -25,13 +27,14 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::fs;
+use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+pub use store::{FileStore, JournalStore, StoredFile};
 
 /// The version of the journal's file layout.
-pub const JOURNAL_FORMAT: u32 = 1;
+pub const JOURNAL_FORMAT: u32 = 2;
 /// The largest record or checkpoint the journal writes or reads.
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 /// The file whose exclusive lock makes its holder the only writer.
@@ -237,6 +240,15 @@ pub enum JournalEntry<P: PlanPayload> {
         /// What was observed.
         outcome: MigrationOutcome,
     },
+    /// A migration step written before its effect and proven not yet sent.
+    MigrationPrepared(MigrationIntent),
+    /// The prepared migration step may now send its effect.
+    MigrationDispatched {
+        /// The plan generation.
+        generation: PlanGeneration,
+        /// The prepared step.
+        step: StepNumber,
+    },
 }
 
 /// The intent of one step, persisted before its effect.
@@ -322,8 +334,8 @@ pub enum StepOutcome<E: PlanEffect = Absent> {
     },
     /// The named boot ended.
     Stopped {
-        /// Whether the grace period ran out and the process was killed.
-        forced: bool,
+        /// None when the exit was observed after losing the stop reply.
+        forced: Option<bool>,
         /// Whether a later observation, not the stop reply, proved the end.
         reconciled: bool,
     },
@@ -530,6 +542,9 @@ pub struct PlanState<P: PlanPayload> {
     /// The migration steps in order, empty for every other plan kind.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub migration: Vec<MigrationStepState>,
+    /// Only a new, explicit preparation proves the outstanding migration step was not sent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub migration_prepared: bool,
 }
 
 /// One step: its intent and, once observed, its outcome.
@@ -768,23 +783,10 @@ pub enum Conflict {
 /// The single exclusively locked control journal of one deployment.
 #[derive(Debug)]
 pub struct ControlJournal<P: PlanPayload> {
-    directory: PathBuf,
-    lock: File,
-    directory_lock: File,
+    store: Box<dyn JournalStore>,
     records_index: u64,
-    records: Option<File>,
+    writable: bool,
     state: JournalState<P>,
-}
-
-impl<P: PlanPayload> Drop for ControlJournal<P> {
-    fn drop(&mut self) {
-        // A concurrent fork can retain the same open file description until exec.
-        for lock in [&self.lock, &self.directory_lock] {
-            if let Err(error) = lock.unlock() {
-                tracing::warn!(directory = %self.directory.display(), %error, "Could not release the journal lock");
-            }
-        }
-    }
 }
 
 impl<P: PlanPayload> ControlJournal<P> {
@@ -797,63 +799,46 @@ impl<P: PlanPayload> ControlJournal<P> {
     /// Returns [`JournalError::Locked`] when another executor holds the
     /// journal, and the damage or conflict found otherwise.
     pub fn open(directory: &Path) -> Result<(Self, OpenReport), JournalError> {
-        fs::create_dir_all(directory).map_err(io_at(directory))?;
-        let absolute = fs::canonicalize(directory).map_err(io_at(directory))?;
-        for parent in absolute.ancestors().skip(1) {
-            sync_directory(parent)?;
-        }
-        // The directory remains locked even if an operator removes journal.lock.
-        let directory_lock = File::open(directory).map_err(io_at(directory))?;
-        lock_writer(&directory_lock, directory, directory)?;
-        let lock_path = directory.join(LOCK_FILE);
-        let lock = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(&lock_path)
-            .map_err(io_at(&lock_path))?;
-        lock_writer(&lock, directory, &lock_path)?;
-        let loaded = load(directory)?;
+        Self::open_store(Box::new(FileStore::new(directory)))
+    }
+
+    /// Open the journal kept in `store` as its only writer and take the next owner term.
+    ///
+    /// # Errors
+    /// As [`Self::open`].
+    pub fn open_store(
+        mut store: Box<dyn JournalStore>,
+    ) -> Result<(Self, OpenReport), JournalError> {
+        store.lock()?;
+        let loaded = load(&*store)?;
         remove_stale_files(
-            directory,
+            &mut *store,
             loaded.records_index,
             P::EXTERNAL_PAYLOADS.then_some(&loaded.payloads),
         )?;
-        let records_path = records_path(directory, loaded.records_index);
-        let created = !records_path.exists();
-        let records = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&records_path)
-            .map_err(io_at(&records_path))?;
-        if created {
-            sync_directory(directory)?;
+        let records = records_name(loaded.records_index);
+        if store.stat(&records)?.is_none() {
+            store.create(&records)?;
+            store.sync_directory()?;
         }
         // Persist initialization before the first claim so a lost records.0 cannot reset the journal.
-        if lock.metadata().map_err(io_at(&lock_path))?.len() == 0 {
-            lock.set_len(1).map_err(io_at(&lock_path))?;
-            lock.sync_all().map_err(io_at(&lock_path))?;
-            sync_directory(directory)?;
+        if store.stat(LOCK_FILE)?.map_or(0, |lock| lock.length) == 0 {
+            store.truncate(LOCK_FILE, 1)?;
+            store.sync_directory()?;
         }
         let discarded_torn_bytes = loaded.torn_bytes;
         if discarded_torn_bytes > 0 {
-            records
-                .set_len(loaded.valid_bytes)
-                .map_err(io_at(&records_path))?;
-            records.sync_all().map_err(io_at(&records_path))?;
+            store.truncate(&records, loaded.valid_bytes)?;
             tracing::warn!(
-                journal = %directory.display(),
+                journal = %store.directory().display(),
                 discarded_torn_bytes,
                 "The journal discarded a torn last record of {discarded_torn_bytes} bytes that never became durable."
             );
         }
         let mut journal = Self {
-            directory: directory.to_path_buf(),
-            lock,
-            directory_lock,
+            store,
             records_index: loaded.records_index,
-            records: Some(records),
+            writable: true,
             state: loaded.state,
         };
         let next_term = OwnerTerm(journal.state.term.0.saturating_add(1));
@@ -864,7 +849,7 @@ impl<P: PlanPayload> ControlJournal<P> {
             },
         )?;
         tracing::info!(
-            journal = %directory.display(),
+            journal = %journal.directory().display(),
             term = next_term.0,
             "The executor owns the journal under term {}.",
             next_term.0
@@ -883,6 +868,22 @@ impl<P: PlanPayload> ControlJournal<P> {
     /// # Errors
     /// Returns the damage or conflict found.
     pub fn inspect(directory: &Path) -> Result<JournalState<P>, JournalError> {
+        Self::inspect_prefix(directory)?.into_state()
+    }
+
+    /// Read the journal kept in `store` without taking ownership.
+    ///
+    /// # Errors
+    /// Returns the damage or conflict found.
+    pub fn inspect_store(store: &dyn JournalStore) -> Result<JournalState<P>, JournalError> {
+        load_prefix(store)?.into_state()
+    }
+
+    /// Read the verified prefix for diagnostics without taking ownership or modifying files.
+    ///
+    /// # Errors
+    /// Returns a checkpoint, record validation or I/O error.
+    pub fn inspect_prefix(directory: &Path) -> Result<JournalPrefix<P>, JournalError> {
         // Compaction can atomically replace the checkpoint and remove its old records between reads.
         let checkpoint = directory.join(CHECKPOINT_FILE);
         let identity = || {
@@ -890,8 +891,9 @@ impl<P: PlanPayload> ControlJournal<P> {
                 .ok()
                 .map(|file| (file.dev(), file.ino()))
         };
+        let store = FileStore::new(directory);
         let mut before = identity();
-        let mut result = load(directory);
+        let mut result = load_prefix(&store);
         for _ in 0..2 {
             if !matches!(
                 result,
@@ -906,9 +908,9 @@ impl<P: PlanPayload> ControlJournal<P> {
                 break;
             }
             before = after;
-            result = load(directory);
+            result = load_prefix(&store);
         }
-        result.map(|loaded| loaded.state)
+        result
     }
 
     /// The folded state.
@@ -926,7 +928,7 @@ impl<P: PlanPayload> ControlJournal<P> {
     /// The directory of the journal.
     #[must_use]
     pub fn directory(&self) -> &Path {
-        &self.directory
+        self.store.directory()
     }
 
     /// Append `entry` under this executor's term, synchronized before it returns.
@@ -947,7 +949,7 @@ impl<P: PlanPayload> ControlJournal<P> {
         term: OwnerTerm,
         entry: JournalEntry<P>,
     ) -> Result<RecordSequence, JournalError> {
-        if self.records.is_none() {
+        if !self.writable {
             return Err(JournalError::ReopenRequired);
         }
         let record = JournalRecord {
@@ -959,17 +961,19 @@ impl<P: PlanPayload> ControlJournal<P> {
         let mut next = self.state.clone();
         next.apply(&record)?;
         let payload = serde_json::to_vec(&record)?;
-        let frame =
-            if P::EXTERNAL_PAYLOADS && matches!(record.entry, JournalEntry::PlanAccepted { .. }) {
-                journal_frame(&self.directory, &payload)?
-            } else {
-                encode_frame(&payload)?
-            };
-        let path = records_path(&self.directory, self.records_index);
-        let mut records = self.records.take().ok_or(JournalError::ReopenRequired)?;
-        records.write_all(&frame).map_err(io_at(&path))?;
-        records.sync_data().map_err(io_at(&path))?;
-        self.records = Some(records);
+        let frame = if P::EXTERNAL_PAYLOADS
+            && matches!(
+                record.entry,
+                JournalEntry::PlanAccepted { .. } | JournalEntry::StepFinished { .. }
+            ) {
+            journal_frame(&mut *self.store, &payload)?
+        } else {
+            encode_frame(&payload)?
+        };
+        self.writable = false;
+        self.store
+            .append(&records_name(self.records_index), &frame)?;
+        self.writable = true;
         self.state = next;
         Ok(record.sequence)
     }
@@ -1023,42 +1027,33 @@ impl<P: PlanPayload> ControlJournal<P> {
         &mut self,
         pruned: JournalState<P>,
     ) -> Result<(), JournalError> {
-        if self.records.is_none() {
+        if !self.writable {
             return Err(JournalError::ReopenRequired);
         }
         let next_index = self.records_index.saturating_add(1);
-        let next_records_path = records_path(&self.directory, next_index);
-        let next_records = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&next_records_path)
-            .map_err(io_at(&next_records_path))?;
-        next_records.sync_all().map_err(io_at(&next_records_path))?;
-        sync_directory(&self.directory)?;
+        self.store.create(&records_name(next_index))?;
+        self.store.sync_directory()?;
         let checkpoint = Checkpoint {
             format: JOURNAL_FORMAT,
             records: next_index,
             state: pruned.clone(),
         };
-        let staging = self.directory.join(CHECKPOINT_STAGING_FILE);
         let payload = serde_json::to_vec(&checkpoint)?;
         let frame = if P::EXTERNAL_PAYLOADS {
-            journal_frame(&self.directory, &payload)?
+            journal_frame(&mut *self.store, &payload)?
         } else {
             encode_frame(&payload)?
         };
-        write_synced(&staging, &frame)?;
-        let target = self.directory.join(CHECKPOINT_FILE);
-        fs::rename(&staging, &target).map_err(io_at(&target))?;
-        self.records = None;
-        sync_directory(&self.directory)?;
-        let previous = records_path(&self.directory, self.records_index);
-        self.records = Some(next_records);
+        self.store
+            .replace(CHECKPOINT_STAGING_FILE, CHECKPOINT_FILE, &frame)?;
+        self.writable = false;
+        self.store.sync_directory()?;
+        let previous = records_name(self.records_index);
+        self.writable = true;
         self.records_index = next_index;
         self.state = pruned;
-        fs::remove_file(&previous).map_err(io_at(&previous))?;
-        sync_directory(&self.directory)
+        self.store.remove(&previous)?;
+        self.store.sync_directory()
     }
 }
 
@@ -1145,13 +1140,13 @@ impl<P: PlanPayload> JournalState<P> {
                     current: self.term.0,
                 });
             }
-            self.apply_entry(&record.entry)?;
+            self.apply_entry(&record.entry, record.format)?;
         }
         self.next_sequence = RecordSequence(self.next_sequence.0.saturating_add(1));
         Ok(())
     }
 
-    fn apply_entry(&mut self, entry: &JournalEntry<P>) -> Result<(), Conflict> {
+    fn apply_entry(&mut self, entry: &JournalEntry<P>, format: u32) -> Result<(), Conflict> {
         match entry {
             JournalEntry::OwnerClaimed { .. } => Ok(()),
             JournalEntry::PlanAccepted {
@@ -1172,6 +1167,9 @@ impl<P: PlanPayload> JournalState<P> {
                 let plan = self.open_plan_mut(*generation)?;
                 let target = plan.finish(*step, outcome)?;
                 if let Some((slot, boot)) = target {
+                    if format == JOURNAL_FORMAT {
+                        plan.observe_stop(slot, outcome);
+                    }
                     let _: bool = self.ended_boots.insert((slot, boot));
                 }
                 Ok(())
@@ -1224,6 +1222,17 @@ impl<P: PlanPayload> JournalState<P> {
                 self.assessment = Some(*digest);
                 Ok(())
             }
+            JournalEntry::MigrationGuard(_)
+            | JournalEntry::MigrationReleased(_)
+            | JournalEntry::MigrationIntended(_)
+            | JournalEntry::MigrationPrepared(_)
+            | JournalEntry::MigrationDispatched { .. }
+            | JournalEntry::MigrationFinished { .. } => self.apply_migration_entry(entry),
+        }
+    }
+
+    fn apply_migration_entry(&mut self, entry: &JournalEntry<P>) -> Result<(), Conflict> {
+        match entry {
             JournalEntry::MigrationGuard(digest) => {
                 self.migration_guard = Some(*digest);
                 if let Some(released) = self.migration_release.take() {
@@ -1240,7 +1249,13 @@ impl<P: PlanPayload> JournalState<P> {
             }
             JournalEntry::MigrationIntended(intent) => self
                 .open_plan_mut(intent.generation)?
-                .intend_migration(intent),
+                .intend_migration(intent, false),
+            JournalEntry::MigrationPrepared(intent) => self
+                .open_plan_mut(intent.generation)?
+                .intend_migration(intent, true),
+            JournalEntry::MigrationDispatched { generation, step } => {
+                self.open_plan_mut(*generation)?.dispatch_migration(*step)
+            }
             JournalEntry::MigrationFinished {
                 generation,
                 step,
@@ -1248,6 +1263,19 @@ impl<P: PlanPayload> JournalState<P> {
             } => self
                 .open_plan_mut(*generation)?
                 .finish_migration(*step, outcome),
+            JournalEntry::OwnerClaimed { .. }
+            | JournalEntry::PlanAccepted { .. }
+            | JournalEntry::StepIntended(_)
+            | JournalEntry::StopPrepared(_)
+            | JournalEntry::StopDispatchAuthorized { .. }
+            | JournalEntry::StepFinished { .. }
+            | JournalEntry::CancelRequested { .. }
+            | JournalEntry::CancellationApplied { .. }
+            | JournalEntry::RecoveryRequired { .. }
+            | JournalEntry::RecoveryCleared { .. }
+            | JournalEntry::PlanCompleted { .. }
+            | JournalEntry::Selected { .. }
+            | JournalEntry::Assessed { .. } => Ok(()),
         }
     }
 
@@ -1323,6 +1351,7 @@ impl<P: PlanPayload> JournalState<P> {
             recovery: None,
             terminal: None,
             migration: Vec::new(),
+            migration_prepared: false,
         });
         Ok(())
     }
@@ -1505,6 +1534,27 @@ impl<P: PlanPayload> PlanState<P> {
         })
     }
 
+    fn observe_stop(&mut self, slot: NodeSlot, outcome: &StepOutcome<P::Effect>) {
+        if let StepOutcome::Stopped { forced, reconciled } = outcome
+            && (*reconciled || *forced != Some(false))
+            && !self.cancel_requested
+        {
+            let disposition = if *forced == Some(true) {
+                "forced"
+            } else {
+                "uncertain"
+            };
+            self.recovery = Some(RecoveryRequired {
+                slot: Some(slot),
+                cause: RecoveryCause::StopOutcomeUnknown,
+                choice: RecoveryChoice::ReconcileStopThenResume,
+                detail: format!(
+                    "{slot} reported a stop with {disposition} outcome. Keep the remaining replicas online and recover the stopped copy before another disruption."
+                ),
+            });
+        }
+    }
+
     fn ensure_settled(&self) -> Result<(), Conflict> {
         if self.recovery.is_some() {
             return Err(Conflict::RecoveryPending(self.generation.0));
@@ -1555,7 +1605,11 @@ impl<P: PlanPayload> PlanState<P> {
         )
     }
 
-    fn intend_migration(&mut self, intent: &MigrationIntent) -> Result<(), Conflict> {
+    fn intend_migration(
+        &mut self,
+        intent: &MigrationIntent,
+        prepared: bool,
+    ) -> Result<(), Conflict> {
         if self.recovery.is_some() {
             return Err(Conflict::RecoveryPending(self.generation.0));
         }
@@ -1594,7 +1648,26 @@ impl<P: PlanPayload> PlanState<P> {
         self.migration.push(MigrationStepState {
             intent: intent.clone(),
             outcome: None,
+            dispatched: !prepared,
         });
+        self.migration_prepared = prepared;
+        Ok(())
+    }
+
+    fn dispatch_migration(&mut self, step: StepNumber) -> Result<(), Conflict> {
+        let last = self
+            .migration
+            .last_mut()
+            .filter(|last| last.intent.step == step && last.outcome.is_none())
+            .ok_or(Conflict::NoOutstandingStep(step.0))?;
+        if !self.migration_prepared {
+            return Err(MigrationRefusal.into());
+        }
+        if self.cancel_requested && last.intent.effect.is_disruptive() {
+            return Err(Conflict::DispatchAfterCancel);
+        }
+        last.dispatched = true;
+        self.migration_prepared = false;
         Ok(())
     }
 
@@ -1615,12 +1688,38 @@ impl<P: PlanPayload> PlanState<P> {
                 outcome: outcome.into(),
             });
         }
+        // A step that was never sent can only end without a remote effect.
+        if self.migration_prepared
+            && !matches!(
+                outcome,
+                MigrationOutcome::Withheld | MigrationOutcome::NotStarted
+            )
+        {
+            return Err(MigrationRefusal.into());
+        }
+        if matches!(outcome, MigrationOutcome::Granted(_)) {
+            self.cancel_requested = false;
+        }
         last.outcome = Some(outcome.clone());
+        self.migration_prepared = false;
         Ok(())
     }
 }
 
 impl<E: PlanEffect> StepOutcome<E> {
+    /// The observed disposition of a stop, or the name of the recorded outcome.
+    #[must_use]
+    pub fn description(&self) -> &'static str {
+        if let Self::Stopped { forced, reconciled } = self {
+            return match (forced, reconciled) {
+                (Some(true), _) => "forced stop",
+                (Some(false), false) => "graceful stop",
+                (Some(false), true) | (None, _) => "exit observed, stop disposition unknown",
+            };
+        }
+        self.into()
+    }
+
     /// Whether this outcome can be the result of `effect`.
     #[must_use]
     pub fn answers(&self, effect: IntendedEffect<E>) -> bool {
@@ -1674,7 +1773,9 @@ struct Checkpoint<P: PlanPayload> {
     state: JournalState<P>,
 }
 
-struct Loaded<P: PlanPayload> {
+/// A read-only view of the last verified journal record.
+pub struct JournalPrefix<P: PlanPayload> {
+    damage: Option<JournalError>,
     payloads: BTreeSet<Digest>,
     state: JournalState<P>,
     records_index: u64,
@@ -1682,59 +1783,83 @@ struct Loaded<P: PlanPayload> {
     torn_bytes: u64,
 }
 
-fn lock_writer(file: &File, directory: &Path, path: &Path) -> Result<(), JournalError> {
-    file.try_lock().map_err(|error| match error {
-        std::fs::TryLockError::WouldBlock => JournalError::Locked {
-            directory: directory.to_path_buf(),
-            process: lock_process(file),
-        },
-        std::fs::TryLockError::Error(source) => io_at(path)(source),
-    })
-}
+impl<P: PlanPayload> JournalPrefix<P> {
+    /// Last trusted generation and its effects. Later effects are unknown on corruption.
+    #[must_use]
+    pub const fn state(&self) -> &JournalState<P> {
+        &self.state
+    }
 
-#[cfg(not(target_os = "linux"))]
-const fn lock_process(_file: &File) -> Option<u32> {
-    None
-}
+    /// First invalid frame, with its path and byte position.
+    #[must_use]
+    pub const fn damage(&self) -> Option<&JournalError> {
+        self.damage.as_ref()
+    }
 
-#[cfg(target_os = "linux")]
-fn lock_process(file: &File) -> Option<u32> {
-    let identity = file.metadata().ok()?;
-    let key = format!(
-        "{:02x}:{:02x}:{}",
-        rustix::fs::major(identity.dev()),
-        rustix::fs::minor(identity.dev()),
-        identity.ino()
-    );
-    fs::read_to_string("/proc/locks")
-        .ok()?
-        .lines()
-        .find_map(|line| {
-            let mut fields = line.split_ascii_whitespace().skip(1);
-            if fields.next()? != "FLOCK"
-                || fields.next()? != "ADVISORY"
-                || fields.next()? != "WRITE"
-            {
-                return None;
-            }
-            let pid = fields.next()?.parse::<u32>().ok()?;
-            (pid != 0 && fields.next()? == key).then_some(pid)
-        })
+    /// Explain a damaged suffix without using it to authorize any effect.
+    #[must_use]
+    pub fn diagnostic(&self) -> Option<String> {
+        let damage = self.damage()?;
+        let last = self.state.latest_plan().map_or_else(
+            || "no trusted plan".to_owned(),
+            |plan| {
+                let effect = plan.steps.last().map_or_else(
+                    || {
+                        plan.migration.last().map_or_else(
+                            || "no recorded effect".to_owned(),
+                            |step| format!("{:?}", step.intent.effect),
+                        )
+                    },
+                    |step| {
+                        let operation = step.intent.expected.operation.map_or_else(
+                            || "no operation".to_owned(),
+                            |id| format!("operation {}", id.0),
+                        );
+                        format!(
+                            "{} on {}, {operation}",
+                            step.intent.effect, step.intent.target.slot
+                        )
+                    },
+                );
+                format!(
+                    "generation {}, last trusted effect {effect}",
+                    plan.generation
+                )
+            },
+        );
+        Some(format!(
+            "{damage}. Last trusted state includes {last}. Later outcomes are unknown. Preserve the journal and reconcile the cluster with a verified backup before recovery."
+        ))
+    }
+
+    fn into_state(self) -> Result<JournalState<P>, JournalError> {
+        if let Some(error) = self.damage {
+            Err(error)
+        } else {
+            Ok(self.state)
+        }
+    }
 }
 
 /// The checkpoint, then every record of its records file applied in order.
-fn load<P: PlanPayload>(directory: &Path) -> Result<Loaded<P>, JournalError> {
+fn load<P: PlanPayload>(store: &dyn JournalStore) -> Result<JournalPrefix<P>, JournalError> {
+    let loaded = load_prefix(store)?;
+    if let Some(error) = loaded.damage {
+        return Err(error);
+    }
+    Ok(loaded)
+}
+
+fn load_prefix<P: PlanPayload>(store: &dyn JournalStore) -> Result<JournalPrefix<P>, JournalError> {
+    let directory = store.directory();
     let mut payloads = BTreeSet::new();
-    let checkpoint_path = directory.join(CHECKPOINT_FILE);
-    let (mut state, records_index) = if checkpoint_path
-        .try_exists()
-        .map_err(io_at(&checkpoint_path))?
-    {
-        let bytes = fs::read(&checkpoint_path).map_err(io_at(&checkpoint_path))?;
+    let mut format = None;
+    let (mut state, records_index) = if let Some(bytes) = store.read(CHECKPOINT_FILE)? {
         let payload = single_frame(&bytes)
-            .ok_or_else(|| JournalError::CorruptCheckpoint(checkpoint_path.clone()))?;
-        let checkpoint: Checkpoint<P> = decode_journal_payload(directory, payload, &mut payloads)?;
-        if checkpoint.format != JOURNAL_FORMAT {
+            .ok_or_else(|| JournalError::CorruptCheckpoint(directory.join(CHECKPOINT_FILE)))?;
+        let checkpoint: Checkpoint<P> = decode_journal_payload(store, payload, &mut payloads)?;
+        format = Some(checkpoint.format);
+        if !matches!(checkpoint.format, 1 | JOURNAL_FORMAT) {
             return Err(JournalError::Format {
                 found: checkpoint.format,
                 expected: JOURNAL_FORMAT,
@@ -1745,49 +1870,38 @@ fn load<P: PlanPayload>(directory: &Path) -> Result<Loaded<P>, JournalError> {
         (JournalState::empty(), 0)
     };
     let path = records_path(directory, records_index);
-    if directory.try_exists().map_err(io_at(directory))? {
-        for entry in fs::read_dir(directory).map_err(io_at(directory))? {
-            let entry = entry.map_err(io_at(directory))?;
-            if records_index_of(&entry).is_some_and(|index| index > records_index)
-                && entry.metadata().map_err(io_at(&entry.path()))?.len() > 0
-            {
-                return Err(JournalError::NewerRecords(entry.path()));
-            }
+    let names = store.names()?;
+    for name in &names {
+        if records_index_of(name).is_some_and(|index| index > records_index)
+            && store.stat(name)?.is_some_and(|file| file.length > 0)
+        {
+            return Err(JournalError::NewerRecords(directory.join(name)));
         }
     }
-    let bytes = match fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == io::ErrorKind::NotFound && records_index == 0 => {
-            let lock = directory.join(LOCK_FILE);
-            if lock.try_exists().map_err(io_at(&lock))?
-                && fs::metadata(&lock).map_err(io_at(&lock))?.len() != 0
+    let bytes = match store.read(&records_name(records_index))? {
+        Some(bytes) => bytes,
+        None if records_index == 0 => {
+            if store.stat(LOCK_FILE)?.is_some_and(|lock| lock.length != 0)
+                || names.iter().any(|name| records_index_of(name).is_some())
             {
                 return Err(JournalError::MissingRecords(path));
             }
-            if directory.try_exists().map_err(io_at(directory))? {
-                for entry in fs::read_dir(directory).map_err(io_at(directory))? {
-                    if records_index_of(&entry.map_err(io_at(directory))?).is_some() {
-                        return Err(JournalError::MissingRecords(path));
-                    }
-                }
-            }
             Vec::new()
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return Err(JournalError::MissingRecords(path));
-        }
-        Err(source) => return Err(JournalError::Io { path, source }),
+        None => return Err(JournalError::MissingRecords(path)),
     };
     let frames = scan_frames(&bytes);
-    if let Some(offset) = frames.damaged {
-        return Err(JournalError::CorruptRecord {
-            path,
-            offset: u64::try_from(offset).unwrap_or(u64::MAX),
-        });
-    }
+    let mut damage = frames.damaged.map(|offset| JournalError::CorruptRecord {
+        path,
+        offset: u64::try_from(offset).unwrap_or(u64::MAX),
+    });
     for payload in &frames.payloads {
-        let record: JournalRecord<P> = decode_journal_payload(directory, payload, &mut payloads)?;
-        if record.format != JOURNAL_FORMAT {
+        let record: JournalRecord<P> = decode_journal_payload(store, payload, &mut payloads)?;
+        if !matches!(record.format, 1 | JOURNAL_FORMAT)
+            || format
+                .replace(record.format)
+                .is_some_and(|earlier| earlier != record.format)
+        {
             return Err(JournalError::Format {
                 found: record.format,
                 expected: JOURNAL_FORMAT,
@@ -1795,9 +1909,16 @@ fn load<P: PlanPayload>(directory: &Path) -> Result<Loaded<P>, JournalError> {
         }
         state.apply(&record)?;
     }
+    if format == Some(1) && damage.is_none() {
+        damage = Some(JournalError::Format {
+            found: 1,
+            expected: JOURNAL_FORMAT,
+        });
+    }
     let valid_bytes = u64::try_from(frames.valid_bytes).unwrap_or(u64::MAX);
     let total = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-    Ok(Loaded {
+    Ok(JournalPrefix {
+        damage,
         payloads,
         state,
         records_index,
@@ -1881,21 +2002,22 @@ pub(crate) fn encode_frame(payload: &[u8]) -> Result<Vec<u8>, JournalError> {
 
 // Records and checkpoints are JSON objects. Only an external payload uses a
 // two-element JSON array so an interrupted reference is still a torn frame.
-fn journal_frame(directory: &Path, payload: &[u8]) -> Result<Vec<u8>, JournalError> {
+fn journal_frame(store: &mut dyn JournalStore, payload: &[u8]) -> Result<Vec<u8>, JournalError> {
     if payload.len() <= MAX_FRAME_BYTES {
         return encode_frame(payload);
     }
     let digest = Digest::of(payload);
-    let path = directory.join(format!("{PAYLOAD_PREFIX}{digest}"));
-    let staging = directory.join(PAYLOAD_STAGING_FILE);
-    write_synced(&staging, payload)?;
-    fs::rename(&staging, &path).map_err(io_at(&path))?;
-    sync_directory(directory)?;
+    store.replace(
+        PAYLOAD_STAGING_FILE,
+        &format!("{PAYLOAD_PREFIX}{digest}"),
+        payload,
+    )?;
+    store.sync_directory()?;
     encode_frame(&serde_json::to_vec(&(digest, payload.len()))?)
 }
 
 fn decode_journal_payload<T: DeserializeOwned>(
-    directory: &Path,
+    store: &dyn JournalStore,
     payload: &[u8],
     retained: &mut BTreeSet<Digest>,
 ) -> Result<T, JournalError> {
@@ -1903,12 +2025,17 @@ fn decode_journal_payload<T: DeserializeOwned>(
         return Ok(serde_json::from_slice(payload)?);
     }
     let (digest, length): (Digest, u64) = serde_json::from_slice(payload)?;
-    let path = directory.join(format!("{PAYLOAD_PREFIX}{digest}"));
-    let metadata = fs::symlink_metadata(&path).map_err(io_at(&path))?;
-    if !metadata.is_file() || metadata.len() != length {
+    let name = format!("{PAYLOAD_PREFIX}{digest}");
+    let path = store.directory().join(&name);
+    let missing = || JournalError::Io {
+        path: path.clone(),
+        source: io::ErrorKind::NotFound.into(),
+    };
+    let file = store.stat(&name)?.ok_or_else(missing)?;
+    if !file.regular || file.length != length {
         return Err(JournalError::CorruptPayload(path));
     }
-    let bytes = fs::read(&path).map_err(io_at(&path))?;
+    let bytes = store.read(&name)?.ok_or_else(missing)?;
     if Digest::of(&bytes) != digest {
         return Err(JournalError::CorruptPayload(path));
     }
@@ -1916,88 +2043,59 @@ fn decode_journal_payload<T: DeserializeOwned>(
     Ok(serde_json::from_slice(&bytes)?)
 }
 
-fn records_path(directory: &Path, index: u64) -> PathBuf {
-    directory.join(format!("{RECORDS_PREFIX}{index}"))
+fn records_name(index: u64) -> String {
+    format!("{RECORDS_PREFIX}{index}")
 }
 
-fn records_index_of(entry: &fs::DirEntry) -> Option<u64> {
-    entry
-        .file_name()
-        .to_str()?
-        .strip_prefix(RECORDS_PREFIX)?
-        .parse()
-        .ok()
+fn records_path(directory: &Path, index: u64) -> PathBuf {
+    directory.join(records_name(index))
+}
+
+fn records_index_of(name: &str) -> Option<u64> {
+    name.strip_prefix(RECORDS_PREFIX)?.parse().ok()
 }
 
 /// Remove what an interrupted checkpoint left: the staging file, records
 /// files the checkpoint already folded and an empty file of a rotation that
 /// never became current.
 fn remove_stale_files(
-    directory: &Path,
+    store: &mut dyn JournalStore,
     current: u64,
     payloads: Option<&BTreeSet<Digest>>,
 ) -> Result<(), JournalError> {
-    let staging = directory.join(CHECKPOINT_STAGING_FILE);
-    let mut removed = if staging.exists() {
-        fs::remove_file(&staging).map_err(io_at(&staging))?;
+    let mut removed = if store.stat(CHECKPOINT_STAGING_FILE)?.is_some() {
+        store.remove(CHECKPOINT_STAGING_FILE)?;
         true
     } else {
         false
     };
-    for entry in fs::read_dir(directory).map_err(io_at(directory))? {
-        let entry = entry.map_err(io_at(directory))?;
-        let name = entry.file_name();
+    for name in store.names()? {
         if let Some(retained) = payloads
             && (name == PAYLOAD_STAGING_FILE
                 || name
-                    .to_str()
-                    .and_then(|name| name.strip_prefix(PAYLOAD_PREFIX))
+                    .strip_prefix(PAYLOAD_PREFIX)
                     .and_then(|suffix| Digest::try_from(suffix.to_owned()).ok())
                     .is_some_and(|digest| !retained.contains(&digest)))
         {
-            let path = entry.path();
-            fs::remove_file(&path).map_err(io_at(&path))?;
+            store.remove(&name)?;
             removed = true;
             continue;
         }
-        let Some(index) = records_index_of(&entry) else {
+        let Some(index) = records_index_of(&name) else {
             continue;
         };
-        let path = entry.path();
-        let empty = entry.metadata().map_err(io_at(&path))?.len() == 0;
-        if index < current || (index > current && empty) {
-            fs::remove_file(&path).map_err(io_at(&path))?;
+        let Some(file) = store.stat(&name)? else {
+            continue;
+        };
+        if index < current || (index > current && file.length == 0) {
+            store.remove(&name)?;
             removed = true;
         }
     }
     if removed {
-        sync_directory(directory)?;
+        store.sync_directory()?;
     }
     Ok(())
-}
-
-fn write_synced(path: &Path, bytes: &[u8]) -> Result<(), JournalError> {
-    let mut file = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(path)
-        .map_err(io_at(path))?;
-    file.write_all(bytes).map_err(io_at(path))?;
-    file.sync_all().map_err(io_at(path))
-}
-
-fn sync_directory(directory: &Path) -> Result<(), JournalError> {
-    File::open(directory)
-        .and_then(|handle| handle.sync_all())
-        .map_err(io_at(directory))
-}
-
-fn io_at(path: &Path) -> impl FnOnce(io::Error) -> JournalError + '_ {
-    move |source| JournalError::Io {
-        path: path.to_path_buf(),
-        source,
-    }
 }
 
 #[cfg(test)]

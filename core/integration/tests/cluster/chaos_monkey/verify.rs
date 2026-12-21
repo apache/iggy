@@ -481,9 +481,9 @@ fn check_entry(
         .iter()
         .find(|producer| producer.producer == key.producer)
         .ok_or_else(|| format!("partition {partition}: {key} has no producer"))?;
-    let Some(&attempts) = producer
-        .attempts
-        .get(usize::try_from(key.batch(config.batch)).unwrap())
+    let Some(&attempts) = usize::try_from(key.batch(config.batch))
+        .ok()
+        .and_then(|batch| producer.attempts.get(batch))
     else {
         return Err(format!("partition {partition}: {key} was never sent"));
     };
@@ -712,5 +712,82 @@ fn ack_gap_limit_for(config: &ChaosConfig) -> Duration {
         config.p99_limit.max(2 * batch_interval)
     } else {
         config.p99_limit
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_producer(producer: u32, partition: u32, attempts: Vec<usize>) -> ProducerOutcome {
+        let now = Instant::now();
+        ProducerOutcome {
+            producer,
+            partition,
+            batch_size: 2,
+            acked_batches: attempts.len() as u64,
+            resent_batches: 0,
+            attempts,
+            confirmations: Vec::new(),
+            longest_wait: Duration::ZERO,
+            measured_latencies: Vec::new(),
+            measured_acks: Vec::new(),
+            target_rate: None,
+            sending_since: now,
+            sending: Duration::ZERO,
+            errors: ErrorTally::new(now),
+        }
+    }
+
+    #[test]
+    fn given_valid_and_duplicate_entries_when_checking_entry_should_detect_extra_copy_and_malformed_id()
+     {
+        let mut config = ChaosConfig::from_env();
+        config.batch = 2;
+        let producers = [test_producer(0, 0, vec![1])];
+        let mut last_seq = HashMap::new();
+        let key = MessageKey {
+            producer: 0,
+            seq: 0,
+        };
+        let entry = LogEntry {
+            offset: 0,
+            id: u128::from(key),
+            payload_ok: true,
+        };
+        assert!(check_entry(&entry, 0, 1, &producers, &mut last_seq, &config).is_ok());
+        let duplicate = check_entry(&entry, 0, 2, &producers, &mut last_seq, &config);
+        assert!(
+            duplicate
+                .as_ref()
+                .is_err_and(|err| err.contains("appears 2 times")),
+            "unexpected duplicate verdict: {duplicate:?}"
+        );
+        let malformed = LogEntry {
+            offset: 1,
+            id: 0,
+            payload_ok: false,
+        };
+        let bad = check_entry(&malformed, 0, 1, &producers, &mut last_seq, &config);
+        assert!(
+            bad.as_ref()
+                .is_err_and(|err| err.contains("unknown message id")),
+            "unexpected malformed verdict: {bad:?}"
+        );
+        let huge_seq = LogEntry {
+            offset: 2,
+            id: u128::from(MessageKey {
+                producer: 0,
+                seq: u64::MAX,
+            }),
+            payload_ok: true,
+        };
+        let unsent = check_entry(&huge_seq, 0, 1, &producers, &mut last_seq, &config);
+        assert!(
+            unsent
+                .as_ref()
+                .is_err_and(|err| err.contains("was never sent")),
+            "unexpected huge-seq verdict: {unsent:?}"
+        );
     }
 }

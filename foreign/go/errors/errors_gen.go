@@ -3256,6 +3256,39 @@ func (e ClusterVoterCertificateUnpinned) Is(target error) bool {
 	return ok
 }
 
+type ClusterMetadataQuorumUnavailable struct{}
+
+func (e ClusterMetadataQuorumUnavailable) Error() string {
+	return "metadata voter change needs a live quorum and primary among its target voters"
+}
+func (e ClusterMetadataQuorumUnavailable) Code() Code { return 15047 }
+func (e ClusterMetadataQuorumUnavailable) Is(target error) bool {
+	_, ok := target.(ClusterMetadataQuorumUnavailable)
+	return ok
+}
+
+type ClusterCutCommitted struct{}
+
+func (e ClusterCutCommitted) Error() string {
+	return "cluster operation already committed its cut and continues to its target"
+}
+func (e ClusterCutCommitted) Code() Code { return 15048 }
+func (e ClusterCutCommitted) Is(target error) bool {
+	_, ok := target.(ClusterCutCommitted)
+	return ok
+}
+
+type ClusterMetadataVoterRemoved struct{}
+
+func (e ClusterMetadataVoterRemoved) Error() string {
+	return "cluster node disk was removed from the metadata group and stays fenced"
+}
+func (e ClusterMetadataVoterRemoved) Code() Code { return 15049 }
+func (e ClusterMetadataVoterRemoved) Is(target error) bool {
+	_, ok := target.(ClusterMetadataVoterRemoved)
+	return ok
+}
+
 type ClusterStoreClaimHeld struct{}
 
 func (e ClusterStoreClaimHeld) Error() string {
@@ -3703,6 +3736,9 @@ var (
 	ErrClusterMoveTargetNotMetadataVoter          = ClusterMoveTargetNotMetadataVoter{}
 	ErrClusterNodeHoldsCopies                     = ClusterNodeHoldsCopies{}
 	ErrClusterVoterCertificateUnpinned            = ClusterVoterCertificateUnpinned{}
+	ErrClusterMetadataQuorumUnavailable           = ClusterMetadataQuorumUnavailable{}
+	ErrClusterCutCommitted                        = ClusterCutCommitted{}
+	ErrClusterMetadataVoterRemoved                = ClusterMetadataVoterRemoved{}
 	ErrClusterStoreClaimHeld                      = ClusterStoreClaimHeld{}
 	ErrClusterStoreObjectsHeld                    = ClusterStoreObjectsHeld{}
 	ErrClusterActivationRequiresAuth              = ClusterActivationRequiresAuth{}
@@ -4016,6 +4052,9 @@ const (
 	ClusterMoveTargetNotMetadataVoterCode          Code = 15044
 	ClusterNodeHoldsCopiesCode                     Code = 15045
 	ClusterVoterCertificateUnpinnedCode            Code = 15046
+	ClusterMetadataQuorumUnavailableCode           Code = 15047
+	ClusterCutCommittedCode                        Code = 15048
+	ClusterMetadataVoterRemovedCode                Code = 15049
 	ClusterStoreClaimHeldCode                      Code = 15051
 	ClusterStoreObjectsHeldCode                    Code = 15052
 	ClusterActivationRequiresAuthCode              Code = 15053
@@ -4622,6 +4661,12 @@ func (c Code) String() string {
 		return "ClusterNodeHoldsCopies"
 	case ClusterVoterCertificateUnpinnedCode:
 		return "ClusterVoterCertificateUnpinned"
+	case ClusterMetadataQuorumUnavailableCode:
+		return "ClusterMetadataQuorumUnavailable"
+	case ClusterCutCommittedCode:
+		return "ClusterCutCommitted"
+	case ClusterMetadataVoterRemovedCode:
+		return "ClusterMetadataVoterRemoved"
 	case ClusterStoreClaimHeldCode:
 		return "ClusterStoreClaimHeld"
 	case ClusterStoreObjectsHeldCode:
@@ -5245,6 +5290,12 @@ func FromCode(code Code) IggyError {
 		return ErrClusterNodeHoldsCopies
 	case ClusterVoterCertificateUnpinnedCode:
 		return ErrClusterVoterCertificateUnpinned
+	case ClusterMetadataQuorumUnavailableCode:
+		return ErrClusterMetadataQuorumUnavailable
+	case ClusterCutCommittedCode:
+		return ErrClusterCutCommitted
+	case ClusterMetadataVoterRemovedCode:
+		return ErrClusterMetadataVoterRemoved
 	case ClusterStoreClaimHeldCode:
 		return ErrClusterStoreClaimHeld
 	case ClusterStoreObjectsHeldCode:

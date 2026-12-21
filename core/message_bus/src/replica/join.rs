@@ -57,6 +57,7 @@ const ANSWER_PENDING: u8 = 0;
 const ANSWER_ACCEPTED: u8 = 1;
 const ANSWER_REFUSED: u8 = 2;
 const ANSWER_CONFIGURED: u8 = 3;
+const ANSWER_REMOVED: u8 = 4;
 const REFUSAL_SLOT_MISMATCH: u8 = 8;
 const LENGTH_PREFIX_LEN: usize = size_of::<u32>();
 
@@ -85,6 +86,9 @@ pub enum JoinDecision {
     Accepted(JoinAcceptance),
     /// The seed will not bind the joiner.
     Refused(JoinRefusal),
+    /// Committed metadata bootstrap evidence proving the presenting disk was
+    /// removed from the metadata group.
+    Removed(Vec<u8>),
 }
 
 /// A committed binding: the joiner's slot and the directory it joins.
@@ -428,6 +432,15 @@ pub(crate) fn encode_decision(decision: &JoinDecision) -> Result<Vec<u8>, JoinWi
             checked_slot(*admitted)?,
         ]),
         JoinDecision::Refused(refusal) => Ok(vec![ANSWER_REFUSED, refusal.code()]),
+        JoinDecision::Removed(bootstrap) => {
+            if bootstrap.is_empty() || bootstrap.len() >= MAX_JOIN_ANSWER_LEN {
+                return Err(JoinWireError::Configuration);
+            }
+            let mut body = Vec::with_capacity(1 + bootstrap.len());
+            body.push(ANSWER_REMOVED);
+            body.extend_from_slice(bootstrap);
+            Ok(body)
+        }
         JoinDecision::Accepted(acceptance) => {
             let count = u8::try_from(acceptance.members.len())
                 .ok()
@@ -476,6 +489,12 @@ pub(crate) fn decode_decision(body: &[u8]) -> Result<JoinDecision, JoinWireError
         ANSWER_PENDING => exact(rest, 0).map(|()| JoinDecision::Pending),
         ANSWER_REFUSED => JoinRefusal::decode(rest).map(JoinDecision::Refused),
         ANSWER_ACCEPTED | ANSWER_CONFIGURED => decode_acceptance(body),
+        ANSWER_REMOVED => {
+            if rest.is_empty() || rest.len() >= MAX_JOIN_ANSWER_LEN {
+                return Err(JoinWireError::Configuration);
+            }
+            Ok(JoinDecision::Removed(rest.to_vec()))
+        }
         other => Err(JoinWireError::AnswerKind(other)),
     }
 }
@@ -626,7 +645,6 @@ fn array<const N: usize>(bytes: &[u8]) -> [u8; N] {
 mod tests {
     use super::*;
     use crate::replica::auth::{ChannelBinding, LinkPlacement, NONCE_LEN};
-
     use std::net::SocketAddr;
 
     const IP_ENDPOINT_LEN: usize = 1 + 16 + 2;

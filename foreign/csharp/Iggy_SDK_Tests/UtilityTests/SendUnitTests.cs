@@ -63,6 +63,14 @@ public class SendUnitTests
     }
 
     [Fact]
+    public void ReadyUnit_OriginTimestampRange_SpansItsMessages()
+    {
+        var unit = new ReadyUnit([MessageAt(5), MessageAt(1), MessageAt(9)], null);
+
+        Assert.Equal((1ul, 9ul), unit.OriginTimestampRange);
+    }
+
+    [Fact]
     public void TypedUnit_ReadyBytes_IsZero_BecauseBytesComeFromPayloadBuffer()
     {
         TypedUnit<byte[]> unit = TypedUnit<byte[]>.Batch([new byte[10]], new PassthroughSerializer());
@@ -144,6 +152,26 @@ public class SendUnitTests
     }
 
     [Fact]
+    public async Task TypedUnit_StampsItsMessagesWithTheTimeItWasQueued()
+    {
+        var before = DateTimeOffsetUtils.ToUnixTimeMicroSeconds(DateTimeOffset.UtcNow);
+        TypedUnit<byte[]> unit = TypedUnit<byte[]>.Batch([new byte[] { 1 }, new byte[] { 2 }],
+            new PassthroughSerializer());
+        var queued = DateTimeOffsetUtils.ToUnixTimeMicroSeconds(DateTimeOffset.UtcNow);
+        await Task.Delay(5, TestContext.Current.CancellationToken);
+
+        using var payloadBuffer = new PooledBufferWriter();
+        unit.Serialize(payloadBuffer);
+        var wire = new List<Message>();
+        unit.AppendWire(wire, payloadBuffer.Written);
+
+        var (earliest, latest) = unit.OriginTimestampRange;
+        Assert.Equal(earliest, latest);
+        Assert.InRange(earliest, before, queued);
+        Assert.All(wire, message => Assert.Equal(earliest, message.Header.OriginTimestamp));
+    }
+
+    [Fact]
     public async Task Processor_SendsUnitWhole_AndDisposesOwnerOnce()
     {
         var sentCounts = new List<int>();
@@ -191,6 +219,46 @@ public class SendUnitTests
 
         Assert.All(sentCounts, count => Assert.True(count <= 3, $"flush of {count} messages exceeded the byte cap"));
         Assert.Equal(10, sentCounts.Sum());
+    }
+
+    [Theory]
+    [InlineData((ulong)uint.MaxValue, new[] { 2 })]
+    [InlineData((ulong)uint.MaxValue + 1, new[] { 1, 1 })]
+    public async Task Processor_FlushesBeforeAUnitThatSpreadsTheOriginTimestampsPastTheTcpLimit(ulong latest,
+        int[] expectedCounts)
+    {
+        var sentCounts = new List<int>();
+        Mock<IIggyClient> client = MockClient(sentCounts);
+        var config = BackgroundConfig(10);
+
+        await using var processor = new BackgroundMessageProcessor(client.Object, config, NullLoggerFactory.Instance);
+        await processor.EnqueueAsync(new ReadyUnit([MessageAt(0)], null), TestContext.Current.CancellationToken);
+        await processor.EnqueueAsync(new ReadyUnit([MessageAt(latest)], null), TestContext.Current.CancellationToken);
+        processor.Start();
+        await processor.WaitForDrainAsync(TestContext.Current.CancellationToken).WaitAsync(TimeSpan.FromSeconds(5),
+            TestContext.Current.CancellationToken);
+
+        Assert.Equal(expectedCounts, sentCounts);
+    }
+
+    [Fact]
+    public async Task Processor_SendsAZeroOriginTimestampApart_FromTheNewMessagesQueuedAfterIt()
+    {
+        var sentCounts = new List<int>();
+        Mock<IIggyClient> client = MockClient(sentCounts);
+        var config = BackgroundConfig(10);
+
+        await using var processor = new BackgroundMessageProcessor(client.Object, config, NullLoggerFactory.Instance);
+        await processor.EnqueueAsync(new ReadyUnit([MessageAt(0)], null), TestContext.Current.CancellationToken);
+        await processor.EnqueueAsync(TypedUnit<byte[]>.Batch([new byte[] { 2 }], new PassthroughSerializer()),
+            TestContext.Current.CancellationToken);
+        await processor.EnqueueAsync(new ReadyUnit([new Message(Guid.NewGuid(), new byte[] { 3 })], null),
+            TestContext.Current.CancellationToken);
+        processor.Start();
+        await processor.WaitForDrainAsync(TestContext.Current.CancellationToken).WaitAsync(TimeSpan.FromSeconds(5),
+            TestContext.Current.CancellationToken);
+
+        Assert.Equal([1, 2], sentCounts);
     }
 
     [Fact]
@@ -480,6 +548,13 @@ public class SendUnitTests
             .Callback((Identifier _, Identifier _, Partitioning _, IList<Message> messages, CancellationToken _) =>
                 sentCounts.Add(messages.Count));
         return client;
+    }
+
+    private static Message MessageAt(ulong originTimestamp)
+    {
+        var message = new Message(Guid.NewGuid(), new byte[] { 1 });
+        message.Header = message.Header with { OriginTimestamp = originTimestamp };
+        return message;
     }
 
     private static IggyPublisherConfig BackgroundConfig(int batchSize)

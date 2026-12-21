@@ -281,6 +281,7 @@ async fn given_a_stale_incarnation_when_checking_primary_should_wait_for_its_rep
                 unstable: false,
                 view_started: true,
                 primary: !backup,
+                epoch: 0,
                 incarnation: Some(revision),
             };
             let expected = if revision != REPLACEMENT_REVISION {
@@ -529,4 +530,182 @@ async fn replacement_history_invalidates_pending_manual_poll() {
             IggyError::TransientNotAccepted
         ))
     ));
+}
+
+#[compio::test]
+async fn given_a_partition_status_when_epoch_changes_or_source_seals_should_reject_poll() {
+    let owner = owner(&["message"]).await;
+    let request = request(&owner, 1, false, false);
+    let sealed_status = PartitionStatus {
+        deleted: false,
+        backup: false,
+        unstable: true,
+        view_started: true,
+        primary: true,
+        epoch: 1,
+        incarnation: Some(CREATED_REVISION),
+    };
+    assert_eq!(
+        sealed_status.check(
+            namespace(),
+            true,
+            &request.metadata,
+            request.consumer,
+            |_| None,
+        ),
+        Err(IggyError::TransientNotAccepted)
+    );
+    assert_eq!(
+        sealed_status.check(
+            namespace(),
+            false,
+            &request.metadata,
+            request.consumer,
+            |_| None,
+        ),
+        Err(IggyError::TransientNotAccepted)
+    );
+}
+
+#[compio::test]
+async fn given_a_parked_poll_when_its_partition_seals_or_loses_its_primary_role_should_answer_once_without_a_maintenance_pass()
+ {
+    for seal in [false, true] {
+        for auto_commit in [false, true] {
+            let owner = owner(&["first"]).await;
+            let consumer = PollingConsumer::Consumer(0, 0);
+            let replies = submit(&owner, request(&owner, 2, false, auto_commit)).await;
+            pending(&replies);
+            if seal {
+                seal_source(&owner).await;
+            } else {
+                lose_primary_role(&owner).await;
+            }
+            owner.service_deferred_polls().await;
+            let reply = replies.try_recv();
+            assert!(
+                matches!(
+                    reply,
+                    Ok(PartitionReadReply::Rejected(
+                        IggyError::TransientNotAccepted
+                    ))
+                ),
+                "seal {seal}, auto_commit {auto_commit}: {reply:?}"
+            );
+            assert!(replies.try_recv().is_err(), "one answer");
+            assert_released(&owner);
+            assert_eq!(
+                owner
+                    .plane
+                    .partitions()
+                    .with_partition(&namespace(), |partition| partition
+                        .get_consumer_offset(consumer))
+                    .expect("fixture partition"),
+                None,
+                "seal {seal}, auto_commit {auto_commit}"
+            );
+        }
+    }
+}
+
+#[compio::test]
+async fn given_a_parked_group_poll_when_a_newer_owner_installs_should_answer_once_without_a_maintenance_pass()
+ {
+    for auto_commit in [false, true] {
+        let owner = owner(&["first"]).await;
+        let consumer = PollingConsumer::ConsumerGroup(0, 0);
+        let replies = submit(&owner, request(&owner, 2, true, auto_commit)).await;
+        pending(&replies);
+        install_reconnected_owner(&owner).await;
+        owner.service_deferred_polls().await;
+        let reply = replies.try_recv();
+        assert!(
+            matches!(
+                reply,
+                Ok(PartitionReadReply::Rejected(
+                    IggyError::ConsumerGroupPartitionNotOwned(..)
+                ))
+            ),
+            "auto_commit {auto_commit}: {reply:?}"
+        );
+        assert!(replies.try_recv().is_err(), "one answer");
+        assert_released(&owner);
+        assert_eq!(
+            owner
+                .plane
+                .partitions()
+                .with_partition(&namespace(), |partition| partition
+                    .get_consumer_offset(consumer))
+                .expect("fixture partition"),
+            None,
+            "auto_commit {auto_commit}"
+        );
+    }
+}
+
+/// The fixture group owner reconnects with a new session, and the partition
+/// installs the owner of that session over the one a parked poll names.
+async fn install_reconnected_owner(owner: &TestShard) {
+    let partitions = [MetadataPartition::new(
+        0,
+        namespace().inner(),
+        IggyTimestamp::default(),
+        CREATED_REVISION,
+        0,
+    )];
+    let mut group = ConsumerGroup::new(0, Arc::from("group"));
+    let mut member = ConsumerGroupMember::new(0, CLIENT);
+    member.session = Some(1);
+    group.members.insert(member);
+    group.rebalance_members(&partitions, METADATA_OP, 1);
+    for (_, member) in &mut group.members {
+        member.session = Some(2);
+    }
+    group.rebalance_members(&partitions, METADATA_OP + 2, 2);
+    let pending = group.assignments[&0]
+        .pending
+        .expect("a new owner is pending");
+    let installation = InstallConsumerGroupOwnerRequest {
+        incarnation: group.assignments[&0].incarnation,
+        group_id: 0,
+        owner: pending.owner,
+        metadata_op: pending.metadata_op,
+    };
+    let config = owner.plane.partitions().config().clone();
+    let partition = owner
+        .plane
+        .partitions()
+        .get_mut_by_ns(&namespace())
+        .expect("fixture partition");
+    install_group_owner(partition, &config, installation).await;
+}
+
+#[compio::test]
+async fn given_a_parked_poll_when_its_partition_leaves_the_shard_should_answer_once_without_a_maintenance_pass()
+ {
+    for fenced in [false, true] {
+        for auto_commit in [false, true] {
+            let owner = owner(&["first"]).await;
+            let replies = submit(&owner, request(&owner, 2, false, auto_commit)).await;
+            pending(&replies);
+            if fenced {
+                fence_for_rebuild(&owner);
+            } else {
+                confirm_removal(&owner);
+            }
+            owner.service_deferred_polls().await;
+            let reply = replies.try_recv();
+            assert!(
+                matches!(
+                    reply,
+                    Ok(PartitionReadReply::Rejected(
+                        IggyError::TransientNotAccepted
+                    ))
+                ),
+                "fenced {fenced}, auto_commit {auto_commit}: {reply:?}"
+            );
+            assert!(replies.try_recv().is_err(), "one answer");
+            assert_released(&owner);
+        }
+    }
 }

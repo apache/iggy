@@ -50,6 +50,7 @@ const UNIFORM_EXCLUDED: &[Action] = &[
     Action::LeaveFixtureGroup,
     Action::StoreStaleOwnerOffset,
     Action::PollMessages,
+    Action::ManageCluster,
 ];
 
 /// Per-action sampling weights as percentages. Unlisted variants default
@@ -78,6 +79,16 @@ impl ActionWeights {
         let total: u32 = weights.iter().map(|&w| u32::from(w)).sum();
         assert!(total == 100, "ActionWeights must sum to 100, got {total}");
         Self { weights }
+    }
+
+    /// Membership and movement attempts interleaved with writes and offset stores.
+    #[must_use]
+    pub fn scaling() -> Self {
+        Self::new(&[
+            (Action::SendMessages, 55),
+            (Action::StoreConsumerOffset, 25),
+            (Action::ManageCluster, 20),
+        ])
     }
 
     /// Partition plane only: writes plus consumer-offset traffic, no metadata

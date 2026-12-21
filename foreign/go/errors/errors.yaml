@@ -1539,6 +1539,18 @@
   code: 15046
   format: "cluster node has no replica certificate pin, which this cluster requires of every voter"
   fields: []
+- name: ClusterMetadataQuorumUnavailable
+  code: 15047
+  format: "metadata voter change needs a live quorum and primary among its target voters"
+  fields: []
+- name: ClusterCutCommitted
+  code: 15048
+  format: "cluster operation already committed its cut and continues to its target"
+  fields: []
+- name: ClusterMetadataVoterRemoved
+  code: 15049
+  format: "cluster node disk was removed from the metadata group and stays fenced"
+  fields: []
 - name: ClusterStoreClaimHeld
   code: 15051
   format: "cluster node claims the store root until the claim moves to a successor"

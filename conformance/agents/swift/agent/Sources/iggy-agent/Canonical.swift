@@ -70,6 +70,12 @@ extension Partition {
     }
 }
 
+extension Page {
+    func canonical(_ item: (Item) throws -> JSON) rethrows -> JSON {
+        .object(["items": .array(try items.map(item)), "next": next.map { .string($0.description) } ?? .null])
+    }
+}
+
 extension PolledMessages {
     func canonical() throws -> JSON {
         .object([
@@ -111,6 +117,12 @@ extension IggyMessage {
     }
 }
 
+extension ConsumerGroup {
+    func canonical() -> JSON {
+        .object(["id": JSON(id), "name": .string(name), "partitions_count": JSON(partitionsCount), "members_count": JSON(membersCount)])
+    }
+}
+
 extension ConsumerGroupDetails {
     func canonical() -> JSON {
         .object([
@@ -122,6 +134,21 @@ extension ConsumerGroupDetails {
                         "partitions": .array(member.partitions.map { JSON($0) }),
                     ])
                 }),
+        ])
+    }
+}
+
+extension ConsumerOffsetInfo {
+    func canonical() -> JSON {
+        .object(["partition_id": JSON(partitionID), "current_offset": .decimal(currentOffset), "stored_offset": .decimal(storedOffset)])
+    }
+}
+
+extension UserInfo {
+    func canonical() throws -> JSON {
+        .object([
+            "id": JSON(id), "username": .string(username), "status": .string(status.description), "created_at": .decimal(createdAt.microseconds),
+            "options": try options.canonical(),
         ])
     }
 }
@@ -147,12 +174,67 @@ extension GlobalPermissions {
     }
 }
 
+extension PersonalAccessTokenInfo {
+    func canonical() -> JSON {
+        .object(["name": .string(name), "expiry_at": expiresAt.map { .decimal($0.microseconds) } ?? .null])
+    }
+}
+
 extension OptionSpec {
     func canonical() -> JSON {
         .object([
             "key": .string(key), "kind": .string(kind.description), "updatable": .bool(flags.contains(.updatable)),
             "resettable": .bool(flags.contains(.resettable)), "secret": .bool(flags.contains(.secret)),
             "read_only": .bool(flags.contains(.readOnly)), "critical": .bool(flags.contains(.critical)),
+        ])
+    }
+}
+
+extension ClientInfo {
+    func canonical() -> JSON {
+        .object([
+            "client_id": JSON(clientID), "user_id": userID.map { JSON($0) } ?? .null, "address": .string(address), "transport": .string(transport),
+            "consumer_groups_count": JSON(consumerGroupsCount),
+        ])
+    }
+}
+
+extension ClientInfoDetails {
+    func canonical() -> JSON {
+        let groups = consumerGroups.map { group in
+            JSON.object(["stream_id": JSON(group.streamID), "topic_id": JSON(group.topicID), "group_id": JSON(group.groupID)])
+        }
+        return .object([
+            "client_id": JSON(clientID), "user_id": userID.map { JSON($0) } ?? .null, "address": .string(address), "transport": .string(transport),
+            "consumer_groups_count": JSON(consumerGroupsCount), "consumer_groups": .array(groups),
+        ])
+    }
+}
+
+extension Stats {
+    func canonical() throws -> JSON {
+        let semver = iggyServerSemver.map { JSON($0) } ?? .null
+        let cache = try cacheMetrics.map { try $0.canonical() }
+        return .object([
+            "process_id": JSON(processID), "cpu_usage": try float(cpuUsage), "total_cpu_usage": try float(totalCPUUsage),
+            "memory_usage": .decimal(memoryUsage), "total_memory": .decimal(totalMemory), "available_memory": .decimal(availableMemory),
+            "run_time": .decimal(microseconds(runTime)), "start_time": .decimal(startTime.microseconds), "read_bytes": .decimal(readBytes),
+            "written_bytes": .decimal(writtenBytes), "messages_size_bytes": .decimal(messagesSizeBytes), "streams_count": JSON(streamsCount),
+            "topics_count": JSON(topicsCount), "partitions_count": JSON(partitionsCount), "segments_count": JSON(segmentsCount),
+            "messages_count": .decimal(messagesCount), "clients_count": JSON(clientsCount), "consumer_groups_count": JSON(consumerGroupsCount),
+            "hostname": .string(hostname), "os_name": .string(osName), "os_version": .string(osVersion), "kernel_version": .string(kernelVersion),
+            "iggy_server_version": .string(iggyServerVersion), "iggy_server_semver": semver, "cache_metrics": .array(cache),
+            "threads_count": JSON(threadsCount), "free_disk_space": .decimal(freeDiskSpace), "total_disk_space": .decimal(totalDiskSpace),
+            "open_files_count": .decimal(openFilesCount), "open_files_limit": .decimal(openFilesLimit),
+        ])
+    }
+}
+
+extension CacheMetrics {
+    func canonical() throws -> JSON {
+        .object([
+            "stream_id": JSON(streamID), "topic_id": JSON(topicID), "partition_id": JSON(partitionID), "hits": .decimal(hits),
+            "misses": .decimal(misses), "hit_ratio": try float(hitRatio),
         ])
     }
 }
@@ -193,6 +275,7 @@ private extension ClusterNodeStatus {
         case .stopping: "stopping"
         case .unreachable: "unreachable"
         case .maintenance: "maintenance"
+        case .unknown: "unknown"
         }
     }
 }
@@ -287,4 +370,18 @@ extension HeaderValue {
         }
         return withUnsafeBytes(of: value.littleEndian) { Array($0) }
     }
+}
+
+/// JSON has no form of NaN or of an infinity, and the encoder of the answers
+/// refuses one, which would leave the request without an answer.
+private func float(_ value: Float) throws -> JSON {
+    guard value.isFinite else {
+        throw Fault("result: the number \(value) has no JSON form")
+    }
+    return .float(Double(value))
+}
+
+private func microseconds(_ duration: Duration) -> UInt64 {
+    let (seconds, attoseconds) = duration.components
+    return UInt64(max(seconds, 0)) * 1_000_000 + UInt64(max(attoseconds, 0) / 1_000_000_000_000)
 }

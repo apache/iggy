@@ -103,6 +103,8 @@ pub enum Action {
     /// Create a stream that carries a wrapped client stream key, with a fresh name
     /// or a live one for `NameAlreadyExists`.
     CreateKeyedStream,
+    /// A membership, placement, partition move or cancellation request.
+    ManageCluster,
 }
 
 // Lock the discriminants of the first three variants. Inserting a new variant before

@@ -740,3 +740,260 @@ fn given_health_challenge_when_reply_is_overdue_or_replayed_should_not_extend_re
         reply.ready = 1;
     }
 }
+
+#[test]
+fn given_a_live_link_when_local_sends_fail_should_never_waive_the_peer() {
+    let now = Instant::now();
+    let mut peer = Peer::default();
+    let observed = |peer: &Peer, at| peer.observation(1, GroupRole::Voter { member: 1 }, 3, at);
+    for round in 1..=12_u32 {
+        let at = now + PROBE_INTERVAL * round;
+        peer.observe_transport(at, true);
+        peer.sent_at = Some(at);
+        peer.nonce = Some(u128::from(round));
+        peer.forget_unsent(u128::from(round));
+        assert!(!observed(&peer, at).sustained_unreachable);
+    }
+}
+
+#[test]
+fn given_absence_when_only_one_probe_expires_or_contact_returns_should_preserve_obligations() {
+    let now = Instant::now();
+    let mut peer = Peer::default();
+    let observed = |peer: &Peer, at| {
+        peer.observation(1, GroupRole::Voter { member: 1 }, 3, at)
+            .sustained_unreachable
+    };
+    assert!(!observed(&peer, now));
+    peer.timeout(now);
+    assert!(!observed(&peer, now));
+    let later = now + PROBE_TIMEOUT;
+    peer.timeout(later);
+    assert!(observed(&peer, later));
+    assert!(!observed(&peer, later + PROBE_TIMEOUT + PROBE_INTERVAL * 2));
+    peer.answered(later);
+    assert!(!observed(&peer, later));
+    assert!(!observed(&peer, later + PROBE_TIMEOUT * 2));
+    let mut disconnected = Peer::default();
+    disconnected.observe_transport(now, false);
+    disconnected.sent_at = Some(now);
+    assert!(!observed(&disconnected, now));
+    disconnected.sent_at = Some(now + PROBE_TIMEOUT * 2);
+    assert!(observed(&disconnected, now + PROBE_TIMEOUT * 2));
+    disconnected.observe_transport(now + PROBE_TIMEOUT * 2, true);
+    assert!(!observed(&disconnected, now + PROBE_TIMEOUT * 2));
+}
+
+#[compio::test]
+async fn given_a_target_probe_when_a_heartbeat_or_old_nonce_arrives_should_count_only_the_matching_reply()
+ {
+    let (shard, _inbox) = owner();
+    shard.tick_primary_rebalance().await;
+    let mut heartbeat = shard.bus.sent.borrow()[0].1;
+    let mut probe = pin!(shard.probe_metadata_target_voters(&[0, 1]));
+    assert_eq!(futures::poll!(&mut probe), Poll::Pending);
+    let mut answer = shard.bus.sent.borrow().last().unwrap().1;
+    assert_ne!(answer.nonce, heartbeat.nonce);
+    heartbeat.replica = 1;
+    heartbeat.kind = PrimaryRebalanceKind::MetadataReply;
+    heartbeat.ready = 1;
+    shard.on_primary_rebalance(heartbeat, Vec::new()).await;
+    assert_eq!(futures::poll!(&mut probe), Poll::Pending);
+    answer.replica = 1;
+    answer.kind = PrimaryRebalanceKind::MetadataReply;
+    answer.ready = 1;
+    let mut stale = answer;
+    stale.nonce += 1;
+    shard.on_primary_rebalance(stale, Vec::new()).await;
+    assert_eq!(futures::poll!(&mut probe), Poll::Pending);
+    shard.on_primary_rebalance(answer, Vec::new()).await;
+    assert_eq!(probe.await, 0b11);
+    let mut next = pin!(shard.probe_metadata_target_voters(&[0, 1]));
+    assert_eq!(futures::poll!(&mut next), Poll::Pending);
+    shard.on_primary_rebalance(answer, Vec::new()).await;
+    shard.bus.now.set(Some(
+        shard.bus.monotonic_now() + FRESH_TARGET_PROBE_WAIT + Duration::from_secs(1),
+    ));
+    assert_eq!(next.await, 0b01);
+}
+
+#[compio::test]
+async fn given_a_target_probe_when_the_metadata_view_changes_before_the_replies_should_confirm_no_voter()
+ {
+    let (shard, _inbox) = owner();
+    let mut probe = pin!(shard.probe_metadata_target_voters(&[0, 1]));
+    assert_eq!(futures::poll!(&mut probe), Poll::Pending);
+    let mut answer = shard.bus.sent.borrow().last().unwrap().1;
+    shard
+        .dispatch_message(suspect_primary(METADATA_GROUP, METADATA_VIEW + 1), None)
+        .await;
+    answer.replica = 1;
+    answer.kind = PrimaryRebalanceKind::MetadataReply;
+    answer.ready = 1;
+    shard.on_primary_rebalance(answer, Vec::new()).await;
+    assert_eq!(
+        probe.await,
+        0,
+        "evidence gathered across a view change confirms nobody, the primary included"
+    );
+}
+
+#[compio::test]
+async fn given_a_target_voter_whose_link_flaps_down_after_answering_ready_should_not_confirm_it() {
+    let (shard, _inbox) = owner();
+    let mut probe = pin!(shard.probe_metadata_target_voters(&[0, 1, 2]));
+    assert_eq!(futures::poll!(&mut probe), Poll::Pending);
+    let challenge = shard.bus.sent.borrow().last().unwrap().1;
+    for replica in [1, 2] {
+        let mut answer = challenge;
+        answer.replica = replica;
+        answer.kind = PrimaryRebalanceKind::MetadataReply;
+        answer.ready = 1;
+        if replica == 2 {
+            shard.bus.links_down.set(1 << 2);
+        }
+        shard.on_primary_rebalance(answer, Vec::new()).await;
+    }
+    assert_eq!(probe.await, 0b011);
+    shard.bus.links_down.set(0);
+    let mut next = pin!(shard.probe_metadata_target_voters(&[0, 1, 2]));
+    assert_eq!(futures::poll!(&mut next), Poll::Pending);
+    let challenge = shard.bus.sent.borrow().last().unwrap().1;
+    for replica in [1, 2] {
+        let mut answer = challenge;
+        answer.replica = replica;
+        answer.kind = PrimaryRebalanceKind::MetadataReply;
+        answer.ready = 1;
+        shard.on_primary_rebalance(answer, Vec::new()).await;
+    }
+    assert_eq!(
+        next.await,
+        0b111,
+        "a fresh round after the link returns confirms it again"
+    );
+}
+
+#[compio::test]
+async fn given_a_two_voter_target_when_the_backup_cannot_contact_its_peer_should_refuse_readiness()
+{
+    let (primary, _inbox) = owner();
+    let mut round = pin!(primary.probe_metadata_target_voters(&[0, 1]));
+    assert_eq!(futures::poll!(&mut round), Poll::Pending);
+    let probe = primary.bus.sent.borrow().last().unwrap().1;
+    let (backup, _backup_inbox) = owner_at::<PingPongSuperblock>(None, 1, REPLICAS, METADATA_VIEW);
+    backup.bus.links_down.set(1);
+    backup.on_primary_rebalance(probe, Vec::new()).await;
+    let reply = backup.bus.sent.borrow().last().unwrap().1;
+    assert_eq!(reply.ready, 0);
+    primary.on_primary_rebalance(reply, Vec::new()).await;
+    assert_eq!(round.await, 1);
+}
+
+#[compio::test]
+async fn given_overlapping_target_probes_when_running_should_serialize_and_preserve_each_challenge()
+{
+    let (shard, _inbox) = owner();
+    let mut first = pin!(shard.probe_metadata_target_voters(&[0, 1, 2]));
+    let mut second = pin!(shard.probe_metadata_target_voters(&[0, 1, 2]));
+    assert_eq!(futures::poll!(&mut first), Poll::Pending);
+    let first_sent = shard.bus.sent.borrow().len();
+    // Polling the second probe while the first is in flight must queue on the
+    // probe lock instead of overwriting the active challenge.
+    assert_eq!(futures::poll!(&mut second), Poll::Pending);
+    assert_eq!(shard.bus.sent.borrow().len(), first_sent);
+
+    let challenge = shard.bus.sent.borrow().last().unwrap().1;
+    for replica in [1, 2] {
+        let mut answer = challenge;
+        answer.replica = replica;
+        answer.kind = PrimaryRebalanceKind::MetadataReply;
+        answer.ready = 1;
+        shard.on_primary_rebalance(answer, Vec::new()).await;
+    }
+    assert_eq!(first.await, 0b111);
+
+    assert_eq!(futures::poll!(&mut second), Poll::Pending);
+    assert!(shard.bus.sent.borrow().len() > first_sent);
+    let second_challenge = shard.bus.sent.borrow().last().unwrap().1;
+    assert_ne!(second_challenge.nonce, challenge.nonce);
+    for replica in [1, 2] {
+        let mut answer = second_challenge;
+        answer.replica = replica;
+        answer.kind = PrimaryRebalanceKind::MetadataReply;
+        answer.ready = 1;
+        shard.on_primary_rebalance(answer, Vec::new()).await;
+    }
+    assert_eq!(second.await, 0b111);
+}
+
+#[compio::test]
+async fn given_a_missed_round_of_an_old_life_when_the_new_life_misses_its_first_probe_should_not_count_a_sustained_loss()
+ {
+    const OWN_LIFE: u128 = 70;
+    const OLD_LIFE: u128 = 71;
+    const NEW_LIFE: u128 = 72;
+    let (shard, _inbox) = owner();
+    let consensus = shard.plane.metadata().consensus.as_ref().unwrap();
+    consensus.set_incarnation(OWN_LIFE);
+    confirm_life(&shard, SOURCE, OLD_LIFE);
+    let suspected = |shard: &TestShard| shard.sustained_unreachable_nodes_mask();
+    let start = shard.bus.monotonic_now();
+    shard.tick_primary_rebalance().await;
+
+    let first_miss = start + PROBE_TIMEOUT + Duration::from_nanos(1);
+    shard.bus.now.set(Some(first_miss));
+    shard.tick_primary_rebalance().await;
+    assert_eq!(suspected(&shard), 0, "one missed round suspects no peer");
+
+    confirm_life(&shard, SOURCE, NEW_LIFE);
+    let second_miss = first_miss + PROBE_TIMEOUT + Duration::from_nanos(1);
+    shard.bus.now.set(Some(second_miss));
+    shard.tick_primary_rebalance().await;
+    assert_eq!(
+        suspected(&shard),
+        1 << TARGET,
+        "a new life starts without the misses of the earlier one"
+    );
+
+    let third_miss = second_miss + PROBE_TIMEOUT + Duration::from_nanos(1);
+    shard.bus.now.set(Some(third_miss));
+    shard.tick_primary_rebalance().await;
+    assert_eq!(
+        suspected(&shard) & (1 << SOURCE),
+        0,
+        "the first unanswered probe of a new life is no sustained loss"
+    );
+
+    let fourth_miss = third_miss + PROBE_TIMEOUT + Duration::from_nanos(1);
+    shard.bus.now.set(Some(fourth_miss));
+    shard.tick_primary_rebalance().await;
+    assert_ne!(
+        suspected(&shard) & (1 << SOURCE),
+        0,
+        "two missed rounds of the new life are a sustained loss"
+    );
+}
+
+/// The metadata group confirms boot `life` of `member` through the recovery
+/// challenge a restarted voter answers.
+fn confirm_life(shard: &TestShard, member: u8, life: u128) {
+    let primary = shard.plane.metadata().consensus.as_ref().unwrap();
+    let peer = VsrConsensus::new(
+        CLUSTER,
+        member,
+        REPLICAS,
+        METADATA_GROUP,
+        Rc::new(RecordingBus::default()),
+        LocalPipeline::new(),
+    );
+    peer.set_incarnation(life);
+    let probe = peer.storage_view_probe();
+    let challenge = primary
+        .handle_storage_view(probe.header())
+        .expect("the primary challenges an unregistered boot");
+    let answer = peer
+        .handle_storage_view(challenge.header())
+        .expect("the boot answers the challenge");
+    drop(primary.handle_storage_view(answer.header()));
+    assert_eq!(primary.confirmed_peer_incarnation(member), Some(life));
+}

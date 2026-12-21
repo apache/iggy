@@ -15,22 +15,27 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use crate::join::JOIN_RECORD_FILE;
 use crate::shell::ServerShard;
 use crate::{metadata_bootstrap, retired_nodes};
 use configs::cluster::ClusterNodeConfig;
 use consensus::{
-    BootstrapEndpoint, BootstrapPhase, GroupConfiguration, MetadataBootstrap, MetadataHandle,
-    Sequencer as _, VsrConsensus,
+    BootstrapEndpoint, BootstrapPhase, Consensus, GroupConfiguration, MetadataBootstrap,
+    MetadataHandle, Sequencer as _, VsrConsensus,
 };
 use iggy_binary_protocol::PrepareHeader;
 use iggy_binary_protocol::requests::cluster::ReportClusterTransitionRequest;
-use iggy_common::StorageIncarnation;
+use iggy_common::{JoinGrantSecret, StorageIncarnation};
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
+use message_bus::replica::join::{JoinDecision, JoinRequest};
+use message_bus::replica::join_handshake::join_seed;
 use message_bus::{IggyMessageBus, MessageBus};
 use metadata::IggyMetadata;
 use metadata::impls::metadata::{StreamsFrontend, metadata_wal_head};
-use metadata::stm::cluster::{ClusterState, MetadataTransitionRecord};
+use metadata::stm::cluster::{
+    ClusterState, MetadataTransitionRecord, metadata_target_quorum_check,
+};
 use server_common::Message;
 use shard::shards_table::ShardsTable;
 use shard::{IggyShard, MetadataSubmit, RestorableMetadataStm};
@@ -48,6 +53,13 @@ const DRIVE_INTERVAL: Duration = Duration::from_millis(100);
 const REPORT_INTERVAL: Duration = Duration::from_secs(1);
 /// How long the source primary waits for the promoted nodes to hold the cut.
 const LEARNER_CUT_WAIT: Duration = Duration::from_secs(10);
+/// How long a node stays unsettled in metadata recovery before probing known
+/// peers over the authenticated join channel for committed removal evidence.
+const REMOVAL_PROBE_INTERVAL: Duration = Duration::from_secs(1);
+/// Per-peer timeout for an authenticated removal check.
+const REMOVAL_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Removal probes without evidence after which the node names what it lacks.
+const MISSING_EVIDENCE_PROBES: u32 = 30;
 
 /// Drives the local steps of a committed metadata voter transition.
 pub struct MetadataTransitionDriver {
@@ -59,6 +71,10 @@ pub struct MetadataTransitionDriver {
     static_endpoints: Vec<BootstrapEndpoint>,
     recorded: RefCell<Option<MetadataBootstrap>>,
     last_report: Cell<Option<(ReportKey, Instant)>>,
+    /// When the driver last probed peers for committed removal evidence.
+    last_removal_probe: Cell<Option<Instant>>,
+    /// Removal probes in this unsettled period that found no evidence.
+    unsettled_probes: Cell<u32>,
     /// Where `retired.nodes` lives.
     system_path: PathBuf,
     /// The disk at each slot when the retired voters were last enforced.
@@ -79,6 +95,7 @@ enum MetadataStep {
         configuration: Box<GroupConfiguration>,
         view: u32,
     },
+    Leave,
 }
 
 /// This node's metadata consensus, as the driver reads it.
@@ -122,13 +139,20 @@ impl MetadataTransitionDriver {
             static_endpoints,
             recorded: RefCell::new(recorded),
             last_report: Cell::new(None),
+            last_removal_probe: Cell::new(None),
+            unsettled_probes: Cell::new(0),
             system_path,
             occupants: RefCell::new(None),
             cut_wait: Cell::new(None),
         }
     }
 
-    async fn drive(&self, shard: &ServerShard, formation: &[ClusterNodeConfig]) {
+    async fn drive(
+        &self,
+        shard: &ServerShard,
+        formation: &[ClusterNodeConfig],
+        shutdown: &AtomicBool,
+    ) {
         let occupants = shard
             .plane
             .metadata()
@@ -136,26 +160,34 @@ impl MetadataTransitionDriver {
             .streams()
             .read(|state| retired_nodes::disk_occupants(&state.cluster));
         self.enforce_retirements(shard, occupants);
-        self.advance(shard, async |path, record| {
-            if self.recorded.borrow().is_none() {
-                metadata_bootstrap::record_formation(
-                    path,
-                    self.cluster,
-                    self.node,
-                    self.storage,
-                    formation,
-                )
-                .await?;
-            }
-            metadata_bootstrap::record(path, record).await
-        })
-        .await;
+        if self
+            .advance(shard, async |path, record| {
+                if self.recorded.borrow().is_none() {
+                    metadata_bootstrap::record_formation(
+                        path,
+                        self.cluster,
+                        self.node,
+                        self.storage,
+                        formation,
+                    )
+                    .await?;
+                }
+                metadata_bootstrap::record(path, record).await
+            })
+            .await
+        {
+            shutdown.store(true, Ordering::Relaxed);
+            return;
+        }
+        self.probe_removal_if_unsettled(shard, formation, shutdown)
+            .await;
     }
 
     /// Take this node's next step for the newest metadata transition in the
     /// shard's cluster. Store its bootstrap record through `persist`, report or cut
-    /// it, or enter its configuration. Does nothing on a shard without
-    /// metadata consensus or when no transition exists.
+    /// it, or enter its configuration. Returns `true` when this node has
+    /// durably fenced its disk after leaving the metadata group and should stop
+    /// serving.
     pub async fn advance<B, J, S, M, T, SB>(
         &self,
         shard: &IggyShard<B, J, S, M, T, SB>,
@@ -163,7 +195,8 @@ impl MetadataTransitionDriver {
             &Path,
             &MetadataBootstrap,
         ) -> Result<(), metadata_bootstrap::MetadataBootstrapFileError>,
-    ) where
+    ) -> bool
+    where
         B: MessageBus + Clone + 'static,
         J: JournalHandle,
         J::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
@@ -173,12 +206,12 @@ impl MetadataTransitionDriver {
     {
         let metadata = shard.plane.metadata();
         let Some(consensus) = metadata.consensus.as_ref() else {
-            return;
+            return false;
         };
         let now = consensus.message_bus().monotonic_now();
         let transition = metadata.mux_stm.streams().read(|state| {
             let cluster = &state.cluster;
-            let record = cluster.metadata_transitions.values().next_back()?;
+            let record = self.select_transition(cluster, consensus.configuration_epoch())?;
             let local = LocalGroup {
                 primary: consensus.is_primary(),
                 storage_verified: metadata.applied_frontier().storage_verified(),
@@ -195,7 +228,8 @@ impl MetadataTransitionDriver {
                         }),
                     BootstrapPhase::Authorized
                     | BootstrapPhase::Cut { .. }
-                    | BootstrapPhase::Confirmed { .. } => true,
+                    | BootstrapPhase::Confirmed { .. }
+                    | BootstrapPhase::Cancelled => true,
                 },
             };
             let recover_storage = matches!(
@@ -203,45 +237,45 @@ impl MetadataTransitionDriver {
                 BootstrapPhase::Confirmed { cut_op, .. } if local.commit_min > cut_op
             );
             let step = self.next_step(cluster, record, &local);
-            if !record.is_confirmed() || !matches!(step, MetadataStep::Idle) {
-                tracing::trace!(
-                    target: "iggy.placement",
-                    node = self.node,
-                    request_id = record.request_id,
-                    operation_id = record.operation_id,
-                    updated_op = record.updated_op,
-                    phase = ?record.phase,
-                    promoted_nodes = record.promoted_nodes(),
-                    staged_nodes = record.staged_nodes,
-                    ?local,
-                    step = match step {
-                        MetadataStep::Idle => "Idle",
-                        MetadataStep::Record(_) => "Record",
-                        MetadataStep::Report(_) => "Report",
-                        MetadataStep::Cut(_) => "Cut",
-                        MetadataStep::Enter { .. } => "Enter",
-                    },
-                    "Metadata voter transition"
-                );
-            }
-            Some((record.operation_id, recover_storage, step))
+            let target_check = matches!(step, MetadataStep::Cut(_))
+                .then(|| (record.target.members.clone(), record.primary_node));
+            self.trace_step(record, &local, &step);
+            Some((record.operation_id, recover_storage, target_check, step))
         });
-        let Some((operation_id, recover_storage, step)) = transition else {
-            return;
+        let Some((operation_id, recover_storage, target_check, step)) = transition else {
+            return false;
         };
         match step {
-            MetadataStep::Idle => {}
+            MetadataStep::Idle => false,
             MetadataStep::Record(bootstrap) => {
                 self.store_bootstrap_record(persist, bootstrap, operation_id)
                     .await;
+                false
             }
             MetadataStep::Report(report) => {
                 if self.report_due(operation_id, &report, now) {
                     shard.forward_metadata_submit(MetadataSubmit::ReportClusterTransition(report));
                 }
+                false
             }
             MetadataStep::Cut(report) => {
+                if let Some((target_members, primary_node)) = target_check {
+                    let reachable = shard.probe_metadata_target_voters(&target_members).await;
+                    if let Err(error) =
+                        metadata_target_quorum_check(&target_members, primary_node, reachable)
+                    {
+                        if self.report_due(operation_id, &report, now) {
+                            warn!(
+                                operation_id,
+                                %error,
+                                "holding metadata cut for transition {operation_id}: target quorum unavailable"
+                            );
+                        }
+                        return false;
+                    }
+                }
                 self.submit_cut(metadata, &report, operation_id, now).await;
+                false
             }
             MetadataStep::Enter {
                 configuration,
@@ -252,8 +286,227 @@ impl MetadataTransitionDriver {
                 }
                 self.enter_configuration(metadata, consensus, operation_id, configuration, view)
                     .await;
+                false
+            }
+            MetadataStep::Leave => {
+                warn!(
+                    operation_id,
+                    node = self.node,
+                    "node {} left the metadata group in transition {operation_id}. Stopping service cleanly with local data preserved",
+                    self.node
+                );
+                true
             }
         }
+    }
+
+    fn trace_step(
+        &self,
+        record: &MetadataTransitionRecord,
+        local: &LocalGroup,
+        step: &MetadataStep,
+    ) {
+        if !record.is_confirmed() || !matches!(step, MetadataStep::Idle) {
+            tracing::trace!(
+                target: "iggy.placement",
+                node = self.node,
+                request_id = record.request_id,
+                operation_id = record.operation_id,
+                updated_op = record.updated_op,
+                phase = ?record.phase,
+                promoted_nodes = record.promoted_nodes(),
+                staged_nodes = record.staged_nodes,
+                ?local,
+                step = match step {
+                    MetadataStep::Idle => "Idle",
+                    MetadataStep::Record(_) => "Record",
+                    MetadataStep::Report(_) => "Report",
+                    MetadataStep::Cut(_) => "Cut",
+                    MetadataStep::Enter { .. } => "Enter",
+                    MetadataStep::Leave => "Leave",
+                },
+                "Metadata voter transition"
+            );
+        }
+    }
+
+    /// When a voter returns on an old disk after its slot was removed and
+    /// released, directional consensus links may never connect. Probe known
+    /// peers over the authenticated join channel for committed removal evidence
+    /// bound to this exact `(cluster, slot, disk)` and fence locally if proven.
+    async fn probe_removal_if_unsettled(
+        &self,
+        shard: &ServerShard,
+        formation: &[ClusterNodeConfig],
+        shutdown: &AtomicBool,
+    ) {
+        let Some(consensus) = shard.plane.metadata().consensus.as_ref() else {
+            return;
+        };
+        if consensus.is_normal() || consensus.is_learner() {
+            self.last_removal_probe.set(None);
+            self.unsettled_probes.set(0);
+            return;
+        }
+        let now = shard.bus.monotonic_now();
+        if self
+            .last_removal_probe
+            .get()
+            .is_some_and(|at| now.saturating_duration_since(at) < REMOVAL_PROBE_INTERVAL)
+        {
+            return;
+        }
+        self.last_removal_probe.set(Some(now));
+        let Some(joiner_ctx) = shard
+            .bus
+            .replica_handshake_ctx()
+            .and_then(message_bus::replica::handshake::ReplicaHandshakeCtx::joiner_ctx)
+        else {
+            return;
+        };
+        let Some(own_endpoint) = self
+            .static_endpoints
+            .iter()
+            .find(|peer| peer.slot == self.node)
+            .map(|peer| peer.endpoint.clone())
+            .or_else(|| {
+                self.recorded
+                    .borrow()
+                    .as_ref()
+                    .and_then(|rec| rec.endpoints.iter().find(|peer| peer.slot == self.node))
+                    .map(|peer| peer.endpoint.clone())
+            })
+        else {
+            return;
+        };
+        let request = JoinRequest {
+            operation_id: 0,
+            slot: self.node,
+            secret: JoinGrantSecret::from([0u8; 32]),
+            storage_incarnation: self.storage,
+            endpoint: own_endpoint,
+        };
+        let admitted = self.system_path.join(JOIN_RECORD_FILE).exists();
+        for peer in self.removal_seeds() {
+            if shutdown.load(Ordering::Relaxed) {
+                return;
+            }
+            if let Ok(JoinDecision::Removed(bytes)) =
+                join_seed(&peer, &joiner_ctx, &request, REMOVAL_PROBE_TIMEOUT).await
+                && let Ok(bootstrap) = MetadataBootstrap::decode(&bytes)
+                && self.verify_removal_bootstrap(&bootstrap, admitted)
+                && self
+                    .persist_verified_removal(bootstrap, formation, &peer, shutdown)
+                    .await
+            {
+                return;
+            }
+        }
+        let probes = self.unsettled_probes.get().saturating_add(1);
+        self.unsettled_probes.set(probes);
+        if probes == MISSING_EVIDENCE_PROBES {
+            warn!(
+                node = self.node,
+                storage_incarnation = %self.storage,
+                "Node {} is still unsettled after {probes} removal probes. No seed answered with committed evidence that disk {} left the metadata group at slot {}, so it stays fenced until a seed that retains that removal answers or a quorum that names this disk returns.",
+                self.node,
+                self.storage,
+                self.node
+            );
+        }
+    }
+
+    async fn persist_verified_removal(
+        &self,
+        bootstrap: MetadataBootstrap,
+        formation: &[ClusterNodeConfig],
+        peer: &iggy_common::ReplicaEndpoint,
+        shutdown: &AtomicBool,
+    ) -> bool {
+        if self.recorded.borrow().is_none()
+            && let Err(error) = metadata_bootstrap::record_formation(
+                &self.data_dir,
+                self.cluster,
+                self.node,
+                self.storage,
+                formation,
+            )
+            .await
+        {
+            warn!(
+                operation_id = bootstrap.operation_id,
+                "Node {} cannot record formation before removal fence: {error}", self.node
+            );
+            return true;
+        }
+        match metadata_bootstrap::record(&self.data_dir, &bootstrap).await {
+            Ok(()) => {
+                let operation_id = bootstrap.operation_id;
+                *self.recorded.borrow_mut() = Some(bootstrap);
+                warn!(
+                    operation_id,
+                    node = self.node,
+                    %peer,
+                    "node {} left the metadata group in transition {operation_id} (verified via {peer}). Stopping service cleanly with local data preserved",
+                    self.node
+                );
+                shutdown.store(true, Ordering::Relaxed);
+                true
+            }
+            Err(error) => {
+                warn!(
+                    operation_id = bootstrap.operation_id,
+                    "Node {} cannot persist verified removal fence: {error}", self.node
+                );
+                false
+            }
+        }
+    }
+
+    fn removal_seeds(&self) -> Vec<iggy_common::ReplicaEndpoint> {
+        let mut peers: Vec<iggy_common::ReplicaEndpoint> = self
+            .static_endpoints
+            .iter()
+            .filter(|peer| peer.slot != self.node)
+            .map(|peer| peer.endpoint.clone())
+            .collect();
+        if let Some(recorded) = self.recorded.borrow().as_ref() {
+            for peer in &recorded.endpoints {
+                if peer.slot != self.node && !peers.contains(&peer.endpoint) {
+                    peers.push(peer.endpoint.clone());
+                }
+            }
+        }
+        peers
+    }
+
+    /// Whether `bootstrap` proves that this disk left the metadata group.
+    /// `admitted` tells that this disk joined through an admission.
+    fn verify_removal_bootstrap(&self, bootstrap: &MetadataBootstrap, admitted: bool) -> bool {
+        bootstrap.cluster == self.cluster
+            && bootstrap.node == self.node
+            && bootstrap.operation_id != 0
+            && bootstrap.directory_revision >= bootstrap.operation_id
+            && self.recorded.borrow().as_ref().is_none_or(|old| {
+                old.operation_id < bootstrap.operation_id
+                    || (old.operation_id == bootstrap.operation_id
+                        && old.phase != BootstrapPhase::Cancelled
+                        && old.source == bootstrap.source
+                        && old.target == bootstrap.target)
+            })
+            && matches!(
+                bootstrap.phase,
+                BootstrapPhase::Cut { .. } | BootstrapPhase::Confirmed { .. }
+            )
+            && bootstrap.source.members().member(self.node).is_some()
+            && bootstrap.target.members().member(self.node).is_none()
+            && if u64::from(bootstrap.source.epoch()) == 0 {
+                // Epoch 0 binds no disk. Its voters are the static disks, which
+                // no admission bound, and the seed checked the static binding.
+                !admitted
+            } else {
+                bootstrap.source.binds(self.node, self.storage).is_ok()
+            }
     }
 
     async fn store_bootstrap_record(
@@ -363,6 +616,25 @@ impl MetadataTransitionDriver {
         }
     }
 
+    fn select_transition<'a>(
+        &self,
+        cluster: &'a ClusterState,
+        local_epoch: u64,
+    ) -> Option<&'a MetadataTransitionRecord> {
+        cluster
+            .removed_metadata_voter(self.node)
+            .or_else(|| {
+                cluster.metadata_transitions.values().rev().find(|record| {
+                    matches!(
+                        record.phase,
+                        BootstrapPhase::Cut { .. } | BootstrapPhase::Confirmed { .. }
+                    ) && record.target.epoch > local_epoch
+                        && record.target.members.contains(&self.node)
+                })
+            })
+            .or_else(|| cluster.metadata_transitions.values().next_back())
+    }
+
     fn next_step(
         &self,
         cluster: &ClusterState,
@@ -377,6 +649,7 @@ impl MetadataTransitionDriver {
         }
         match record.phase {
             BootstrapPhase::Authorized => self.staging_step(record, local),
+            BootstrapPhase::Cancelled => MetadataStep::Idle,
             BootstrapPhase::Cut {
                 cut_op,
                 target_view,
@@ -404,6 +677,14 @@ impl MetadataTransitionDriver {
         }
         let source = GroupConfiguration::try_from(&record.source).ok()?;
         let target = GroupConfiguration::try_from(&record.target).ok()?;
+        source.binds(self.node, self.storage).ok()?;
+        target.binds(self.node, self.storage).ok()?;
+        if record.source.epoch == 0
+            && record.source.members.contains(&self.node)
+            && cluster.static_binding(self.node) != Some(self.storage)
+        {
+            return None;
+        }
         Some(MetadataBootstrap {
             cluster: self.cluster,
             node: self.node,
@@ -454,7 +735,11 @@ impl MetadataTransitionDriver {
         target_view: u32,
     ) -> MetadataStep {
         if !record.target.members.contains(&self.node) {
-            return MetadataStep::Idle;
+            return if record.source.members.contains(&self.node) {
+                MetadataStep::Leave
+            } else {
+                MetadataStep::Idle
+            };
         }
         let target_epoch = record.target.epoch;
         if local.epoch < target_epoch {
@@ -533,22 +818,52 @@ impl MetadataTransitionDriver {
         }
     }
 
-    /// How to reach each target voter: a node admitted later at the endpoint
-    /// its admission bound, a static node at its roster endpoint.
+    /// How to reach each voter of the transition: a node admitted later at the
+    /// endpoint its admission bound, a static node at its roster endpoint.
+    /// Includes source voters while the source configuration may still remain
+    /// in force (before cut or after cancellation).
     fn endpoints(
         &self,
         cluster: &ClusterState,
         record: &MetadataTransitionRecord,
     ) -> Vec<BootstrapEndpoint> {
-        let mut endpoints: Vec<BootstrapEndpoint> = record
+        let mut pairs: Vec<(u8, StorageIncarnation)> = record
             .target
             .members
             .iter()
-            .zip(&record.target.incarnations)
+            .copied()
+            .zip(record.target.incarnations.iter().copied())
+            .collect();
+        if matches!(
+            record.phase,
+            BootstrapPhase::Authorized | BootstrapPhase::Cancelled
+        ) {
+            for (index, &slot) in record.source.members.iter().enumerate() {
+                if pairs.iter().any(|(existing, _)| *existing == slot) {
+                    continue;
+                }
+                let incarnation = record
+                    .source
+                    .incarnations
+                    .get(index)
+                    .copied()
+                    .or_else(|| cluster.static_binding(slot))
+                    .or_else(|| {
+                        cluster
+                            .bound_nodes()
+                            .find(|admission| admission.slot.get() == slot)
+                            .map(|admission| admission.bound_incarnation)
+                    })
+                    .unwrap_or(StorageIncarnation::UNBOUND);
+                pairs.push((slot, incarnation));
+            }
+        }
+        let mut endpoints: Vec<BootstrapEndpoint> = pairs
+            .into_iter()
             .filter_map(|(slot, incarnation)| {
                 let (endpoint, certificate) = cluster
                     .bound_nodes()
-                    .find(|admission| admission.slot.get() == *slot)
+                    .find(|admission| admission.slot.get() == slot)
                     .and_then(|admission| {
                         Some((admission.endpoint.replica_target()?, admission.certificate))
                     })
@@ -556,15 +871,16 @@ impl MetadataTransitionDriver {
                         self.static_endpoints
                             .iter()
                             .find(|peer| {
-                                peer.slot == *slot && cluster.released_slots() & (1 << slot) == 0
+                                peer.slot == slot && cluster.released_slots() & (1 << slot) == 0
                             })
                             .map(|peer| (peer.endpoint.clone(), peer.certificate))
                     })?;
+                let endpoint = super::rehearsal::replica(slot, endpoint)?;
                 Some(BootstrapEndpoint {
-                    slot: *slot,
+                    slot,
                     endpoint,
                     certificate,
-                    storage_incarnation: *incarnation,
+                    storage_incarnation: incarnation,
                 })
             })
             .collect();
@@ -610,7 +926,7 @@ pub(in crate::boot) fn spawn_metadata_transition_driver(
             if shutdown.load(Ordering::Relaxed) {
                 break;
             }
-            driver.drive(&shard, &formation).await;
+            driver.drive(&shard, &formation, &shutdown).await;
         }
     });
     bus.track_background(task);
@@ -619,6 +935,7 @@ pub(in crate::boot) fn spawn_metadata_transition_driver(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use consensus::{ConfigurationEpoch, ReplicaSet};
     use metadata::stm::cluster::StoredConfiguration;
     use std::collections::BTreeMap;
     use std::net::SocketAddr;
@@ -787,6 +1104,211 @@ mod tests {
         );
     }
 
+    #[test]
+    fn given_a_removed_voter_when_recovering_should_require_the_exact_disk_and_transition() {
+        let mut state = cluster(
+            BootstrapPhase::Confirmed {
+                cut_op: 40,
+                target_view: 5,
+                confirm_op: 41,
+            },
+            1 << 31,
+        );
+        let transition = state.metadata_transitions.get_mut(&20).unwrap();
+        let _node = transition.target.members.remove(1);
+        let _disk = transition.target.incarnations.remove(1);
+        let proof = recorded(&state, 7);
+        let returning = driver(7, None);
+        assert!(returning.verify_removal_bootstrap(&proof, false));
+        assert!(
+            returning.verify_removal_bootstrap(&proof, true),
+            "a dynamic source names the admitted disk itself"
+        );
+        let mut foreign = proof.clone();
+        foreign.cluster += 1;
+        assert!(!returning.verify_removal_bootstrap(&foreign, false));
+        let mut newer = proof.clone();
+        newer.operation_id += 1;
+        assert!(
+            !driver(7, Some(newer)).verify_removal_bootstrap(&proof, false),
+            "a stale seed cannot roll back a newer record"
+        );
+        let mut wrong_disk = driver(7, None);
+        wrong_disk.storage = StorageIncarnation::from(0x99_u128);
+        assert!(!wrong_disk.verify_removal_bootstrap(&proof, false));
+        let mut cancelled = proof.clone();
+        cancelled.phase = BootstrapPhase::Cancelled;
+        assert!(!returning.verify_removal_bootstrap(&cancelled, false));
+        assert!(!driver(7, Some(cancelled)).verify_removal_bootstrap(&proof, false));
+        let mut authorized = proof.clone();
+        authorized.phase = BootstrapPhase::Authorized;
+        assert!(
+            !returning.verify_removal_bootstrap(&authorized, false),
+            "an uncut transition proves no removal"
+        );
+        let mut other_node = proof.clone();
+        other_node.node = 0;
+        assert!(!returning.verify_removal_bootstrap(&other_node, false));
+        let mut valid_member = proof;
+        valid_member.target = valid_member.source;
+        assert!(!returning.verify_removal_bootstrap(&valid_member, false));
+    }
+
+    #[test]
+    fn given_a_removal_from_the_static_roster_when_recovering_should_fence_only_a_static_disk() {
+        let source =
+            GroupConfiguration::derived(ReplicaSet::new(&[0, 7, 31]).expect("static roster"));
+        let incarnations = [0x10, 0x1F].map(StorageIncarnation::from);
+        let target = GroupConfiguration::new(
+            ConfigurationEpoch::from(1),
+            ReplicaSet::new(&[0, 31]).expect("target"),
+            &incarnations,
+        )
+        .expect("target configuration");
+        let proof = MetadataBootstrap {
+            cluster: CLUSTER,
+            node: 7,
+            operation_id: 20,
+            source,
+            target,
+            primary: 0,
+            phase: BootstrapPhase::Confirmed {
+                cut_op: 23,
+                target_view: 1,
+                confirm_op: 24,
+            },
+            directory_revision: 20,
+            endpoints: Vec::new(),
+        };
+        assert!(driver(7, None).verify_removal_bootstrap(&proof, false));
+        assert!(
+            !driver(7, None).verify_removal_bootstrap(&proof, true),
+            "epoch 0 names no admitted disk, so a joined disk in the slot keeps serving"
+        );
+        let older = MetadataBootstrap {
+            operation_id: 30,
+            ..proof.clone()
+        };
+        assert!(
+            !driver(7, Some(older)).verify_removal_bootstrap(&proof, false),
+            "an old epoch answer cannot replace a later record"
+        );
+    }
+
+    #[test]
+    fn given_a_cancelled_promotion_when_replaying_should_keep_the_source_and_reject_a_stale_cut() {
+        let pending = cluster(BootstrapPhase::Authorized, 0);
+        let cancelled = cluster(BootstrapPhase::Cancelled, 0);
+        let record = &cancelled.metadata_transitions[&20];
+        let node = driver(7, Some(recorded(&pending, 7)));
+        let MetadataStep::Record(bootstrap) = node.next_step(&cancelled, record, &primary(1))
+        else {
+            panic!("cancellation must be durable")
+        };
+        let restored = MetadataBootstrap::decode(&bootstrap.to_bytes()).unwrap();
+        assert_eq!(restored.in_force(), restored.source);
+        assert_eq!(restored.phase, BootstrapPhase::Cancelled);
+        assert!(
+            restored
+                .verify_terminal(40, 1, record.target_digest(), 4)
+                .is_err()
+        );
+        assert_eq!(
+            driver(7, Some(restored)).next_step(&cancelled, record, &primary(1)),
+            MetadataStep::Idle
+        );
+    }
+
+    #[test]
+    fn given_a_cancelled_metadata_transition_when_crashing_at_each_persistence_boundary_should_keep_the_source_and_allow_a_new_change()
+     {
+        let pending = cluster(BootstrapPhase::Authorized, 0);
+        let cancelled = cluster(BootstrapPhase::Cancelled, 0);
+        let cancelled_record = &cancelled.metadata_transitions[&20];
+        let authorized_bootstrap = recorded(&pending, 7);
+
+        // Each boundary is what `metadata.bootstrap` holds when the process
+        // restarts after crashing: before persisting Authorized, after
+        // persisting Authorized (before or after Cancelled commits), and after
+        // persisting Cancelled.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(metadata_bootstrap::METADATA_BOOTSTRAP_FILE);
+        for (label, before_crash) in [
+            ("before_authorized_persisted", None),
+            ("after_authorized_persisted", Some(authorized_bootstrap)),
+        ] {
+            if let Some(record) = &before_crash {
+                std::fs::write(&path, record.to_bytes()).expect("persist pre-crash bootstrap");
+            } else if path.exists() {
+                std::fs::remove_file(&path).expect("remove pre-crash bootstrap");
+            }
+            let on_disk = std::fs::read(&path)
+                .ok()
+                .map(|bytes| MetadataBootstrap::decode(&bytes).expect("decode pre-crash"));
+            let restarted = driver(7, on_disk);
+            let MetadataStep::Record(persisted) =
+                restarted.next_step(&cancelled, cancelled_record, &primary(1))
+            else {
+                panic!("{label}: restarted driver must persist the cancellation");
+            };
+            let bytes = persisted.to_bytes();
+            assert_eq!(
+                u16::from_le_bytes([bytes[4], bytes[5]]),
+                3,
+                "{label}: cancelled record uses layout 3"
+            );
+            std::fs::write(&path, &bytes).expect("persist cancelled bootstrap");
+
+            // Crash again after persisting Cancelled: restart reads layout 3,
+            // stays on the source configuration, refuses a stale cut, and goes idle.
+            let reopened =
+                MetadataBootstrap::decode(&std::fs::read(&path).expect("read cancelled"))
+                    .expect("decode cancelled");
+            assert_eq!(reopened.in_force(), reopened.source, "{label}");
+            assert_eq!(reopened.phase, BootstrapPhase::Cancelled, "{label}");
+            assert!(
+                reopened
+                    .verify_terminal(40, 1, cancelled_record.target_digest(), 4)
+                    .is_err(),
+                "{label}"
+            );
+            let after_cancel = driver(7, Some(reopened));
+            assert_eq!(
+                after_cancel.next_step(&cancelled, cancelled_record, &primary(1)),
+                MetadataStep::Idle,
+                "{label}"
+            );
+
+            // A later transition at the same target epoch 2 (operation 25) is
+            // accepted and persisted over the cancelled record.
+            let mut next_state = cancelled.clone();
+            let mut next_record = cancelled_record.clone();
+            next_record.operation_id = 25;
+            next_record.request_id = 2;
+            next_record.phase = BootstrapPhase::Authorized;
+            next_record.updated_op = 25;
+            assert!(
+                next_state
+                    .metadata_transitions
+                    .insert(25, next_record.clone())
+                    .is_none(),
+                "{label}"
+            );
+            let MetadataStep::Record(next_bootstrap) =
+                after_cancel.next_step(&next_state, &next_record, &primary(1))
+            else {
+                panic!("{label}: a new authorization at epoch 2 must persist");
+            };
+            assert_eq!(next_bootstrap.operation_id, 25, "{label}");
+            assert_eq!(next_bootstrap.phase, BootstrapPhase::Authorized, "{label}");
+            assert_eq!(
+                next_bootstrap.target.epoch(),
+                ConfigurationEpoch::from(2),
+                "{label}: reauthorized at the same next epoch"
+            );
+        }
+    }
+
     fn driver(node: u8, recorded: Option<MetadataBootstrap>) -> MetadataTransitionDriver {
         MetadataTransitionDriver::new(
             PathBuf::from("unused"),
@@ -818,7 +1340,8 @@ mod tests {
             other @ (MetadataStep::Idle
             | MetadataStep::Report(_)
             | MetadataStep::Cut(_)
-            | MetadataStep::Enter { .. }) => panic!("expected a record, got {other:?}"),
+            | MetadataStep::Enter { .. }
+            | MetadataStep::Leave) => panic!("expected a record, got {other:?}"),
         }
     }
 
@@ -879,5 +1402,88 @@ mod tests {
         SocketAddr::from(([10, 0, 0, node], 8090))
             .try_into()
             .unwrap()
+    }
+
+    #[test]
+    fn given_a_missed_confirmed_transition_followed_by_a_cancelled_transition_when_selecting_should_enter_confirmed_first()
+     {
+        let incarnations = |nodes: &[u8]| {
+            nodes
+                .iter()
+                .map(|node| StorageIncarnation::from(0x10 + u128::from(*node)))
+                .collect()
+        };
+        let confirmed = MetadataTransitionRecord {
+            operation_id: 20,
+            request_id: 1,
+            source: StoredConfiguration {
+                epoch: 0,
+                members: vec![0, 1, 2],
+                incarnations: incarnations(&[0, 1, 2]),
+            },
+            target: StoredConfiguration {
+                epoch: 1,
+                members: vec![0, 1, 2, 3],
+                incarnations: incarnations(&[0, 1, 2, 3]),
+            },
+            primary_node: 0,
+            staged_nodes: 1 << 3,
+            phase: BootstrapPhase::Confirmed {
+                cut_op: 10,
+                target_view: 1,
+                confirm_op: 11,
+            },
+            created_at_us: 0,
+            updated_op: 21,
+        };
+        let cancelled = MetadataTransitionRecord {
+            operation_id: 30,
+            request_id: 2,
+            source: confirmed.target.clone(),
+            target: StoredConfiguration {
+                epoch: 2,
+                members: vec![0, 1, 2, 3, 4],
+                incarnations: incarnations(&[0, 1, 2, 3, 4]),
+            },
+            primary_node: 0,
+            staged_nodes: 0,
+            phase: BootstrapPhase::Cancelled,
+            created_at_us: 0,
+            updated_op: 31,
+        };
+        let cluster = ClusterState {
+            metadata_transitions: BTreeMap::from([(20, confirmed), (30, cancelled)]),
+            ..ClusterState::default()
+        };
+        let driver = MetadataTransitionDriver::new(
+            PathBuf::new(),
+            1,
+            2,
+            StorageIncarnation::from(0x12),
+            Vec::new(),
+            None,
+            PathBuf::new(),
+        );
+        let selected = driver
+            .select_transition(&cluster, 0)
+            .expect("selected transition");
+        assert_eq!(
+            selected.operation_id, 20,
+            "voter behind epoch 1 must select the missed confirmed transition before a later cancelled one"
+        );
+        // A new learner (node 4) at epoch 0 that was not in transition 20 still falls back to 30.
+        let learner = MetadataTransitionDriver::new(
+            PathBuf::new(),
+            1,
+            4,
+            StorageIncarnation::from(0x14),
+            Vec::new(),
+            None,
+            PathBuf::new(),
+        );
+        let learner_selected = learner
+            .select_transition(&cluster, 0)
+            .expect("learner selected transition");
+        assert_eq!(learner_selected.operation_id, 30);
     }
 }

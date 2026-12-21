@@ -31,15 +31,31 @@ use std::fmt;
 use std::str::FromStr;
 
 /// The u64 fields of the canonical result forms in `canonical.rs`.
-pub const RESULT_FIELDS: [&str; 8] = [
+pub const RESULT_FIELDS: [&str; 24] = [
+    "available_memory",
     "checksum",
     "created_at",
     "current_offset",
+    "expiry_at",
+    "free_disk_space",
+    "hits",
+    "memory_usage",
     "messages_count",
+    "messages_size_bytes",
+    "misses",
     "offset",
+    "open_files_count",
+    "open_files_limit",
     "origin_timestamp",
+    "read_bytes",
+    "run_time",
     "size_bytes",
+    "start_time",
+    "stored_offset",
     "timestamp",
+    "total_disk_space",
+    "total_memory",
+    "written_bytes",
 ];
 
 /// The u64 fields of the metadata changes form. Its u128 fields are already
@@ -101,12 +117,13 @@ pub const CLUSTER_SCALING_FIELDS: [&str; 35] = [
     "used_entries",
 ];
 
-/// The u64 arguments of the methods in `api.rs`. `message_expiry` and
-/// `max_topic_size` also take a keyword, which stays as it is.
-pub const ARGUMENT_FIELDS: [&str; 10] = [
+/// The u64 arguments of the methods in `api.rs`. `expiry`, `message_expiry`
+/// and `max_topic_size` also take a keyword, which stays as it is.
+pub const ARGUMENT_FIELDS: [&str; 11] = [
     "deadline_ms",
     "expected_revision",
     "expires_at_us",
+    "expiry",
     "max_topic_size",
     "max_wait_ms",
     "message_expiry",

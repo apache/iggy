@@ -22,6 +22,7 @@ use integration::harness::{TestHarness, TestServerConfig, wait_for_consumer_grou
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::Path;
+use std::time::Duration;
 use tokio::time::{Instant, sleep};
 use upgrade::ids::{ClusterLifetime, PlanGeneration};
 use upgrade::migration::export::{
@@ -38,6 +39,12 @@ const VOTERS: [u8; 3] = [0, 1, 2];
 const ATTESTATION_KEY: [u8; 32] = [0x24; 32];
 const GENERATION: u64 = 1;
 const OPENING_SEED: [u8; 32] = [0x42; 32];
+// The supervisor's write pause budget.
+const PAUSE_BUDGET: Duration = Duration::from_secs(60);
+const LARGE_STREAMS: u32 = 4;
+const LARGE_TOPICS: u32 = 16;
+const LARGE_PARTITIONS: u32 = 8;
+const LARGE_MESSAGES: u32 = 32;
 const ALPHA: &str = "import-alpha";
 const GAP: &str = "import-gap";
 const GAMMA: &str = "import-gamma";
@@ -140,6 +147,97 @@ async fn given_a_frozen_source_when_importing_into_a_closed_cluster_should_serve
     }
 }
 
+#[tokio::test]
+async fn given_a_large_catalog_when_reading_everything_back_should_finish_within_the_pause_budget()
+{
+    let key_directory = tempfile::tempdir().expect("key directory");
+    let key_path = key_directory.path().join("attestation.key");
+    fs::write(&key_path, hex::encode(ATTESTATION_KEY)).expect("write the attestation key");
+    let key_path = key_path.to_string_lossy().into_owned();
+    let source = migration_cluster("migration_readback_large", &key_path).await;
+    let client = activated_client(&source).await;
+    let options = TopicCreateOptions {
+        partitions_count: Some(LARGE_PARTITIONS),
+        replication_factor: Some(3),
+        durability: Durability::Persisted,
+        consumer_offset_durability: Durability::Persisted,
+        ..TopicCreateOptions::default()
+    };
+    for stream in 0..LARGE_STREAMS {
+        let stream_name = format!("large-{stream}");
+        client
+            .create_stream(&stream_name, &StreamCreateOptions::default())
+            .await
+            .expect("create a stream");
+        for topic in 0..LARGE_TOPICS {
+            let topic_name = format!("topic-{topic}");
+            client
+                .create_topic(&named(&stream_name), &topic_name, &options)
+                .await
+                .expect("create a topic");
+            for partition in 0..LARGE_PARTITIONS {
+                let messages = (0..LARGE_MESSAGES).map(small_message).collect();
+                send(&client, &stream_name, &topic_name, partition, messages).await;
+            }
+        }
+    }
+    let mapping = seed_users(&client).await;
+    let migration_id = MigrationId::generate().expect("migration id");
+    let target_cluster = ClusterUid::from(0x77);
+    let export_operation = submit(&client, async |request_id, expected_revision| {
+        client
+            .begin_migration(&BeginMigration {
+                verifier: Some(
+                    MigrationOpening::verification_key(&OPENING_SEED).expect("verification key"),
+                ),
+                request_id,
+                expected_revision,
+                migration_id,
+                generation: GENERATION,
+                target_cluster,
+            })
+            .await
+    })
+    .await;
+    await_phase(&client, export_operation, ClusterMigrationPhase::Capturing).await;
+    let link = ClusterLink::new(&client, binding(export_operation))
+        .await
+        .expect("source link");
+    let identity = TransferIdentity {
+        source_cluster: ClusterLifetime(u128::from(cluster_uid(&client).await)),
+        target_cluster: ClusterLifetime(u128::from(target_cluster)),
+        migration: migration_id,
+        generation: PlanGeneration(GENERATION),
+        schema: SCHEMA_VERSION,
+        features: FeatureSet::FIRST_PROFILE,
+    };
+    let manifest = export_manifest(&link, identity, &mapping)
+        .await
+        .expect("export the manifest");
+    let partitions = manifest.partitions.len();
+    assert_eq!(
+        partitions,
+        (LARGE_STREAMS * LARGE_TOPICS * LARGE_PARTITIONS) as usize
+    );
+    let started = Instant::now();
+    let root = logical_root(&link, &manifest.catalog)
+        .await
+        .expect("full readback");
+    let elapsed = started.elapsed();
+    eprintln!(
+        "Full readback of {partitions} partitions and {} messages took {} ms",
+        partitions * LARGE_MESSAGES as usize,
+        elapsed.as_millis()
+    );
+    assert!(elapsed < PAUSE_BUDGET, "readback took {elapsed:?}");
+    assert_eq!(
+        logical_root(&link, &manifest.catalog)
+            .await
+            .expect("second readback"),
+        root
+    );
+}
+
 async fn expect_independent_offsets(target_link: &ClusterLink<'_>, first: &MessageChunk) {
     let transferred = target_link
         .stored_offsets(first.key)
@@ -171,6 +269,7 @@ async fn append_suffix_and_seal(source: &ClusterLink<'_>) {
     submit(source_client, async |request_id, expected_revision| {
         source_client
             .seal_migration(&SealMigration {
+                deadline_us: None,
                 request_id,
                 expected_revision,
                 operation_id: export_operation,
@@ -299,6 +398,9 @@ async fn export_source<'c>(
     let export_operation = submit(source_client, async |request_id, expected_revision| {
         source_client
             .begin_migration(&BeginMigration {
+                verifier: Some(
+                    MigrationOpening::verification_key(&OPENING_SEED).expect("verification key"),
+                ),
                 request_id,
                 expected_revision,
                 migration_id,

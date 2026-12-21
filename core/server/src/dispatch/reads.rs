@@ -47,7 +47,7 @@ use crate::dispatch::partition::{
 use crate::namespace::{PrimaryLookup, resolve_partition_namespace};
 use crate::reply_frame::{build_empty_reply, current_metadata_commit};
 use crate::responses::{
-    build_get_me_response, build_get_personal_access_tokens_response,
+    ReadCaller, ReadExtras, build_get_me_response, build_get_personal_access_tokens_response,
     build_non_replicated_response, connected_client_to_response,
 };
 use crate::session_manager::{ConnectionContext, FetchReadGuard, SessionManager};
@@ -103,7 +103,6 @@ use server_common::Message;
 use shard::{CommitGate, PARTITION_SUBMIT_TIMEOUT, PartitionReadReply};
 use std::cell::{Cell, RefCell};
 use std::future::Future;
-use std::net::{IpAddr, SocketAddr};
 use std::pin::pin;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -537,7 +536,10 @@ pub(in crate::dispatch) async fn handle_non_replicated_request<B, MJ, S, SB>(
                 read,
                 attachment,
                 watermark,
-                client_address,
+                ReadCaller {
+                    ip: client_address.map(|address| address.ip()),
+                    protocol_version,
+                },
                 reply_cap,
             )
             .await;
@@ -1174,7 +1176,7 @@ async fn serve_default_read<B, MJ, S, SB>(
     }: ClientRead<'_>,
     attachment: Option<&SessionAttachment>,
     watermark: u64,
-    client_address: Option<SocketAddr>,
+    caller: ReadCaller,
     reply_cap: usize,
 ) where
     B: ShellBus,
@@ -1185,8 +1187,7 @@ async fn serve_default_read<B, MJ, S, SB>(
 {
     let transport_client_id = origin.id;
     let roster = sessions.borrow().cluster_roster();
-    let client_ip = client_address.map(|address| address.ip());
-    if client_ip.is_none() {
+    if caller.ip.is_none() {
         debug!(
             transport_client_id,
             code,
@@ -1204,7 +1205,7 @@ async fn serve_default_read<B, MJ, S, SB>(
         attachment,
         watermark,
         &roster,
-        client_ip,
+        caller,
         reply_cap,
     )
     .await;
@@ -1594,7 +1595,7 @@ async fn handle_default_non_replicated<B, MJ, S, SB>(
     attachment: Option<&SessionAttachment>,
     watermark: u64,
     roster: &ClusterRoster,
-    client_ip: Option<IpAddr>,
+    caller: ReadCaller,
     reply_cap: usize,
 ) where
     B: ShellBus,
@@ -1638,17 +1639,26 @@ async fn handle_default_non_replicated<B, MJ, S, SB>(
         send_non_replicated_deny(shard, request, origin, error.as_code()).await;
         return;
     }
-    // Stats is the one default read with an async input: the cross-shard
-    // connected-client gather. Run it here so the shared builder stays sync,
-    // and gate again after it, because the session can end during the gather.
-    let (clients_count, gate) = if code == GET_STATS_CODE {
+    // Stats and off-shard cluster metadata are the default reads with an async
+    // input (connected-client gather or shard 0's discovery observations). Run
+    // them here so the shared builder stays sync, and gate again after, because
+    // the session can end during the wait.
+    let (clients_count, discovery, gate) = if code == GET_STATS_CODE {
         let clients_count = shard.count_all_clients().await;
         (
             u32::try_from(clients_count).unwrap_or(u32::MAX),
+            None,
+            authorize_attached(attachment, shard.bus.realtime_micros(), authorize),
+        )
+    } else if code == GET_CLUSTER_METADATA_CODE && shard.id != 0 {
+        let discovery = cluster_discovery_from_owner(shard).await;
+        (
+            0,
+            discovery,
             authorize_attached(attachment, shard.bus.realtime_micros(), authorize),
         )
     } else {
-        (0, Ok(()))
+        (0, None, Ok(()))
     };
     match gate.and_then(|()| {
         let response = build_non_replicated_response(
@@ -1657,8 +1667,11 @@ async fn handle_default_non_replicated<B, MJ, S, SB>(
             request_body(request),
             user_id,
             roster,
-            client_ip,
-            clients_count,
+            caller,
+            ReadExtras {
+                clients_count,
+                discovery: discovery.as_ref(),
+            },
         )?;
         // A list is projected with the grants of whoever holds the caller's id
         // now, and shard 0 can delete the caller and reuse its id meanwhile.
@@ -1702,6 +1715,32 @@ async fn handle_default_non_replicated<B, MJ, S, SB>(
             );
             send_non_replicated_deny(shard, request, origin, error.as_code()).await;
         }
+    }
+}
+
+/// Ask shard 0 for its metadata consensus state and peer observations so
+/// non-zero shards report the same discovery statuses as shard 0.
+async fn cluster_discovery_from_owner<B, MJ, S, SB>(
+    shard: &Rc<ShellShard<B, MJ, S, SB>>,
+) -> Option<shard::ClusterDiscovery>
+where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
+    let (reply, receiver) = shard::channel(1);
+    shard.forward_metadata_submit(shard::MetadataSubmit::ClusterDiscovery { reply });
+    let outcome = pin!(receiver.recv());
+    let deadline = pin!(
+        shard
+            .bus
+            .sleep(shard.plane.metadata().applied_frontier().read_budget())
+    );
+    match select(outcome, deadline).await {
+        Either::Left((Ok(discovery), _)) => Some(discovery),
+        Either::Left((Err(_), _)) | Either::Right(_) => None,
     }
 }
 

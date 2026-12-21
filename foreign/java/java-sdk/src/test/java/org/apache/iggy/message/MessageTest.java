@@ -23,6 +23,8 @@ import org.junit.jupiter.api.Test;
 
 import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
+import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.List;
 import java.util.Map;
 
@@ -104,6 +106,41 @@ class MessageTest {
     }
 
     @Test
+    void ofSetsTheCurrentTimeAsTheOriginTimestamp() {
+        var before = currentTimeMicros();
+
+        var message = Message.of("foo");
+
+        assertThat(message.header().originTimestamp()).isBetween(before, currentTimeMicros());
+    }
+
+    @Test
+    void ofCreatesMessageWhenGivenIdBytesAndUserHeaders() {
+        var id = MessageId.from(BigInteger.valueOf(42));
+        var payload = new byte[] {0, (byte) 0xff};
+        var before = currentTimeMicros();
+
+        var message = Message.of(id, payload, Map.of(HeaderKey.fromString("key"), HeaderValue.fromInt32(123)));
+
+        assertThat(message.header().id()).isEqualTo(id);
+        assertThat(message.payload()).isEqualTo(payload);
+        assertThat(message.userHeaders().size()).isEqualTo(1);
+        assertThat(message.header().userHeadersLength()).isEqualTo(17L);
+        assertThat(message.header().payloadLength()).isEqualTo(2L);
+        assertThat(message.header().originTimestamp()).isBetween(before, currentTimeMicros());
+    }
+
+    @Test
+    void withUserHeadersKeepsTheOriginTimestamp() {
+        var message = Message.of("foo");
+
+        var withHeaders = message.withUserHeaders(Map.of(HeaderKey.fromString("k1"), HeaderValue.fromInt32(123)));
+
+        assertThat(withHeaders.header().originTimestamp())
+                .isEqualTo(message.header().originTimestamp());
+    }
+
+    @Test
     void withUserHeadersReturnsNewMessageWithMergedHeaders() {
         var originalMessage = Message.of("foo", Map.of(HeaderKey.fromString("k1"), HeaderValue.fromInt32(123)));
 
@@ -169,7 +206,10 @@ class MessageTest {
         assertThat(header.id()).isNotNull();
         assertThat(header.offset()).isEqualTo(BigInteger.ZERO);
         assertThat(header.timestamp()).isEqualTo(BigInteger.ZERO);
-        assertThat(header.originTimestamp()).isEqualTo(BigInteger.ZERO);
         assertThat(header.reserved()).isEqualTo(BigInteger.ZERO);
+    }
+
+    private static BigInteger currentTimeMicros() {
+        return BigInteger.valueOf(ChronoUnit.MICROS.between(Instant.EPOCH, Instant.now()));
     }
 }
