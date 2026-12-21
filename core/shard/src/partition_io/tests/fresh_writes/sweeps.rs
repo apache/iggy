@@ -570,6 +570,78 @@ async fn given_a_released_placing_partition_and_an_inherited_namespace_when_swee
     assert_eq!(owner.metrics().fresh_objects_deleted_value(), 1);
 }
 
+/// A switch of the topic to `geo_tiered` places no new batch, and the
+/// batches a partition placed before stay in the objects that hold them. A
+/// partition this node no longer stores keeps those objects past the grace
+/// after the switch too.
+#[compio::test]
+async fn given_a_released_partition_of_a_topic_switched_to_geo_tiered_when_sweeps_run_past_the_grace_should_keep_its_objects()
+ {
+    let moved = IggyNamespace::new(0, 0, 1);
+    let directory = tempfile::tempdir().unwrap();
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let (owner, _sender) = test_owner_of_metadata(&bus, None, (None, None), |inner| {
+        let topic = &mut inner
+            .items
+            .make_mut(0, metadata::stm::stamped_slab::WITHOUT_OP)
+            .expect("stream")
+            .topics[0];
+        topic.resolved.runtime.long_term_log = true;
+        topic.partitions[1].members = Some(ReplicaSet::new(&[2]).expect("moved voters"));
+    });
+    let owner = Box::pin(placing(owner, directory.path())).await;
+    let (owner, executor) = with_swept_store(owner);
+    owner
+        .plane
+        .partitions()
+        .remove(&moved)
+        .expect("release source");
+    let store = executor.0.store();
+    let written = FreshObjectId::new(owner.partition_consensus.self_replica_id, 0, 1, 0).unwrap();
+    let sealed = SealedFreshObject::seal(
+        FreshObjectHeader {
+            object_id: written,
+            cluster_uid: 1,
+            sealed_at: 1,
+        },
+        &[FreshPartition {
+            namespace: moved.inner(),
+            created_revision: 1,
+            view: 0,
+            claimed_first_offset: 0,
+            proven_below: 0,
+            batches: vec![FreshBatch {
+                blob: b"placed before the switch".as_slice(),
+                message_count: 1,
+                origin_timestamp: 0,
+                blob_checksum: iggy_common::calculate_checksum(b"placed before the switch"),
+                producer: None,
+            }],
+            proofs: Vec::new(),
+        }],
+    )
+    .expect("encoded batch object");
+    store
+        .put(
+            &layout().fresh_key(written.get()),
+            PutBody::from_bytes(sealed.bytes),
+            &PutOptions::default(),
+        )
+        .await
+        .expect("stored batch");
+    let now = IggyTimestamp::now();
+
+    pumped(&owner, async {
+        sweep(&owner, now).await;
+        sweep(&owner, now).await;
+        sweep(&owner, past_grace(now)).await;
+        sweep(&owner, past_grace(now)).await;
+    })
+    .await;
+
+    assert_eq!(fresh_objects(store), [written.get()]);
+}
+
 /// A retired node whose objects passed to this one keeps it sweeping until
 /// a listing from the first key finds none, which ends the duty in metadata.
 #[compio::test]

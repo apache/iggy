@@ -126,6 +126,50 @@ fn given_no_cut_when_the_source_store_check_fails_should_hold_the_move_and_repor
     }
 }
 
+/// A copy of a topic switched to `geo_tiered` places no new batch, and its
+/// group still holds the batches it placed before in the store. So its
+/// move waits for the store as well.
+#[test]
+fn given_no_cut_when_the_store_check_of_a_geo_tiered_source_fails_should_hold_the_move() {
+    let mut moving = placed(STORE_SEED, 4, &one_copy_replaced);
+    for _ in 0..SENDS_BEFORE {
+        moving.send_until_acked();
+    }
+    let operation_id = moving.admit();
+    fail_store_checks(&moving, true);
+    switch_to_geo_tiered(&moving);
+    let reported = (0..CONTROL_STEPS).any(|_| {
+        moving.sim.step();
+        let record = moving.record(operation_id);
+        assert_eq!(record.phase, MovePhase::Staging, "{record:?}");
+        moving.source_primary(&record).is_some_and(|primary| {
+            record.store_checks.get(&primary) == Some(&Some(PartitionStoreBlocker::UnverifiedRoot))
+        })
+    });
+    assert!(
+        reported,
+        "the source never reported its failing store check: {:?}",
+        moving.record(operation_id)
+    );
+}
+
+/// Make every source copy stop placing its batches, as a switch of its
+/// topic to `geo_tiered` does. It keeps the long-term log.
+fn switch_to_geo_tiered(moving: &Moving) {
+    for &node in &moving.source {
+        if moving.sim.is_crashed(node) {
+            continue;
+        }
+        let plane = &moving.sim.replicas[usize::from(node)]
+            .partition_shard(moving.namespace)
+            .plane;
+        if let Some(copy) = plane.partitions().get_mut_by_ns(&moving.namespace) {
+            copy.set_places_batches(false);
+            assert!(copy.keeps_long_term_log());
+        }
+    }
+}
+
 fn one_copy_replaced(source: &[u8], idle: &[u8]) -> Vec<u8> {
     let mut target = source.to_vec();
     *target.last_mut().expect("three source copies") = idle[0];
