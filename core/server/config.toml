@@ -39,12 +39,10 @@ interval = "1 m"
 # Determines if the HTTP server is active.
 # `true` enables the server, allowing it to handle HTTP requests.
 # `false` disables the server, preventing it from handling HTTP requests.
-# In cluster mode, followers forward control-plane requests (streams, topics,
-# users, ...) to the current primary when a cluster-wide JWT key exists (see
+# In cluster mode, a node forwards control-plane requests (streams, topics,
+# users, ...) to the metadata primary, and message and consumer-offset requests
+# to the partition's primary, when a cluster-wide JWT key exists (see
 # http.jwt / cluster.auth below).
-# TODO: forwarding does not cover the partition-plane APIs yet - message
-# produce and consumer-offset writes are never forwarded and must reach the
-# partition's primary node directly (message polls read locally on any node).
 enabled = true
 
 # Specifies the network address and port for the HTTP server.
@@ -2020,8 +2018,8 @@ handshake_grace = "10 s"
 # A geo topic can set its own with the topic option of the same name.
 #positions_publish_interval = "1 s"
 # The shortest time between two stores of positions for the offsets that
-# consumer groups store themselves (StoreConsumerOffset). Such a store is
-# answered only once this node's bucket holds its position, so a group that
+# consumers and groups store themselves (StoreConsumerOffset). Such a store is
+# answered only once this node's bucket holds its position, so a consumer that
 # fails over reads none of it again. A store that finds no put running is
 # stored at once, and the stores that arrive during a put or within the
 # interval share the next one. Each put rewrites the node's whole object of

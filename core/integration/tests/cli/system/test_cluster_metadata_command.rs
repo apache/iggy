@@ -166,7 +166,7 @@ Commands:
   members           List the cluster's nodes and what the answering node observed of them [alias: mem]
   operation         Show a cluster operation, the one in progress by default [alias: op]
   admit             Admit a node absent from the static roster as a nonvoting learner [alias: a]
-  cancel            Cancel a pending admission, or stop a placement operation
+  cancel            Cancel a cluster operation that has not taken effect yet
   move              Move one partition to another ordered set of as many nodes
   evacuate          Move every copy off a node, then retire it
   redistribute      Spread copies onto nodes that joined with their disks recorded

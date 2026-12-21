@@ -88,6 +88,8 @@ pub trait ClusterClient {
     ) -> Result<ClusterMutation, IggyError>;
     /// Cancel a pending admission and revoke its grant, or stop a placement
     /// operation from starting more moves. Moves already started run to completion.
+    /// Also cancels a partition move or a metadata voter change that has not cut
+    /// over, and a release activation whose dispatch is not authorised yet.
     #[expect(
         deprecated,
         reason = "forward to existing ClusterClient implementations"
