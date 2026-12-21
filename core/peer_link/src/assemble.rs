@@ -22,18 +22,30 @@ use iggy_binary_protocol::WireError;
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum AssembleError {
     /// The record after a held piece is neither the rest of its batch nor the
-    /// next batch, or an empty read reached the peer's end, which the read
-    /// that cut the piece had not, so the peer may no longer have the rest.
-    /// The held piece ended before `expected`, and the assembler dropped it.
+    /// next batch. The held piece ended before `expected`, and the assembler
+    /// dropped it.
     #[error(
         "the record at offset {found} does not follow the held one, which ends before {expected}"
     )]
     Discontinuity {
         /// The first offset after the held piece.
         expected: u64,
-        /// The first offset in the next record, or where the next read starts
-        /// after an empty read.
+        /// The first offset in the next record.
         found: u64,
+    },
+    /// An empty read reached the peer's end while a piece was held, which
+    /// the read that cut the piece had not, so the peer may no longer have
+    /// the rest. The held piece ended before `held_end`, and the assembler
+    /// dropped it.
+    #[error(
+        "an empty read reached the end of the peer, the next read starting at {next_offset}, \
+         while the piece held there ends before {held_end}"
+    )]
+    EndReachedWhileHeld {
+        /// The first offset after the held piece.
+        held_end: u64,
+        /// Where the next read starts after the empty read.
+        next_offset: u64,
     },
     /// The pieces failed wire-format validation while being joined.
     #[error("the pieces of a batch do not join: {0}")]
@@ -89,7 +101,8 @@ impl BatchAssembler {
     /// it apart.
     ///
     /// # Errors
-    /// Returns [`AssembleError::Discontinuity`] when the held piece cannot be
+    /// Returns [`AssembleError::Discontinuity`] or
+    /// [`AssembleError::EndReachedWhileHeld`] when the held piece cannot be
     /// completed, and drops it. The records of `partition` are dropped too,
     /// so the caller fetches again from the offset it chooses.
     pub fn push(
@@ -110,9 +123,9 @@ impl BatchAssembler {
                 // means the peer moved back, and a log restored from an older
                 // state can end there with other batches, so nothing proves
                 // the record whole.
-                return Err(AssembleError::Discontinuity {
-                    expected: held.end_offset(),
-                    found: partition.next_offset,
+                return Err(AssembleError::EndReachedWhileHeld {
+                    held_end: held.end_offset(),
+                    next_offset: partition.next_offset,
                 });
             }
             return Ok(());
@@ -295,10 +308,15 @@ mod tests {
 
         assert_eq!(
             error,
-            AssembleError::Discontinuity {
-                expected: 1,
-                found: 1
+            AssembleError::EndReachedWhileHeld {
+                held_end: 1,
+                next_offset: 1
             }
+        );
+        assert_eq!(
+            error.to_string(),
+            "an empty read reached the end of the peer, the next read starting at 1, while the \
+             piece held there ends before 1"
         );
         assert!(assembler.held().is_none());
         assert!(whole.is_empty());
@@ -322,9 +340,9 @@ mod tests {
 
         assert_eq!(
             error,
-            AssembleError::Discontinuity {
-                expected: 1,
-                found: 6
+            AssembleError::EndReachedWhileHeld {
+                held_end: 1,
+                next_offset: 6
             }
         );
         assert!(assembler.held().is_none());
