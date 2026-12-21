@@ -375,6 +375,8 @@ struct Peer {
     nonce: Option<u128>,
     sent_at: Option<Instant>,
     ready_at: Option<Instant>,
+    /// When the peer last answered a probe of this view as not ready.
+    unready_at: Option<Instant>,
     /// When the peer last reported that it can tier topics.
     tiered_storage_ready_at: Option<Instant>,
     /// When the peer last answered a probe of this view, ready or not.
@@ -556,6 +558,7 @@ impl PrimaryRebalance {
         peer.nonce = None;
         peer.answered_at = peer.sent_at;
         peer.ready_at = (header.ready == 1).then_some(now);
+        peer.unready_at = (header.ready != 1).then_some(now).or(peer.unready_at);
         peer.tiered_storage_ready_at = (header.tiered_storage_ready == 1).then_some(now);
         peer.answered(now);
         peer.replied = true;
@@ -2160,6 +2163,7 @@ where
                     && *eligible
                 {
                     *eligible = false;
+                    state.note_turned_unready(header.replica);
                     let known = state.readiness_known;
                     let live = state.live_nodes;
                     self.update_placement_readiness(&mut state, consensus, now, true, known, live);

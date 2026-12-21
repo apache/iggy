@@ -33,6 +33,12 @@
 //! off at the loss answered no recent probe, and returns as before, and so
 //! does one that goes silent before it answers ready again.
 //!
+//! A node that turns not ready while it answers gets the same return, since
+//! the coordinator moves primaries off it too, and those moves are no loss to
+//! judge. Its report of a handoff can arrive after it answers ready again, so
+//! a loss within a drain and a report cycle of its last answer as not ready
+//! counts as a handoff.
+//!
 //! A coordinator notes no loss until the reports of its view came round once.
 //! It did not see the grants of the coordinator before it, and may remember
 //! views from an earlier time in that role.
@@ -42,7 +48,8 @@
 
 use super::grants::CededView;
 use super::{
-    MOVE_HOLD_INTERVAL, MOVE_WATCH_INTERVAL, PROBE_TIMEOUT, Peer, PrimaryRebalance, TargetBackoff,
+    MOVE_HOLD_INTERVAL, MOVE_WATCH_INTERVAL, PROBE_TIMEOUT, Peer, PrimaryRebalance,
+    SHED_GRANT_TIMEOUT, TargetBackoff, report_stale_after,
 };
 use crate::{IggyShard, RestorableMetadataStm, ShardsTable, TaggedSender};
 use consensus::{MetadataHandle, ReplicaSet, VsrConsensus};
@@ -87,6 +94,17 @@ impl LostPrimary {
     pub(super) fn forget_unsent_probe(&mut self, node: u8, sent_at: Option<Instant>) {
         if self.node == node && self.probed_at == sent_at {
             self.probed_at = None;
+        }
+    }
+}
+
+impl PrimaryRebalance {
+    /// `node` turned not ready while it still answers probes, as a node that
+    /// sheds its load does. It gets one move first once it is ready again, as
+    /// this node does after its own overload.
+    pub(super) fn note_turned_unready(&mut self, node: u8) {
+        if let Some(backoff) = self.backoffs.get_mut(usize::from(node)) {
+            backoff.shed = true;
         }
     }
 }
@@ -231,7 +249,8 @@ where
     /// keep: move no primary to it for `MOVE_WATCH_INTERVAL`, then one first.
     /// One that answers not ready handed its primaries off on purpose, because
     /// it is overloaded or leaves, and gets one move first once it answers
-    /// ready again. One that does not answer in time was down or cut
+    /// ready again, and so does one that answered not ready shortly before the
+    /// loss showed. One that does not answer in time was down or cut
     /// off, and returns like a node that restarted.
     pub(super) fn judge_lost_primaries(
         &self,
@@ -252,6 +271,15 @@ where
             ..
         } = &mut *state;
         grants.expire(now);
+        // The view change of a handoff can come a drain after the last answer
+        // as not ready, and its report a report cycle after that.
+        let shed_grace = SHED_GRANT_TIMEOUT.saturating_add(report_stale_after(
+            self.plane
+                .metadata()
+                .mux_stm
+                .streams()
+                .partition_status_count(),
+        ));
         let mut held_back = BTreeSet::new();
         lost_primaries.retain_mut(|lost| {
             let Some(peer) = members
@@ -263,7 +291,10 @@ where
             if peer.answered_at.is_none_or(|sent| sent <= lost.observed_at) {
                 return lost.awaits_answer(peer, now);
             }
-            let ready = peer.ready_at.is_some();
+            let shed = peer.unready_at.is_some_and(|unready| {
+                lost.observed_at.saturating_duration_since(unready) <= shed_grace
+            });
+            let ready = peer.ready_at.is_some() && !shed;
             if let Some(backoff) = backoffs.get_mut(usize::from(lost.node)) {
                 if ready {
                     let _: bool = held_back.insert(lost.node);

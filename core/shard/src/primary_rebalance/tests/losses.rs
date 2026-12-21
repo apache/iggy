@@ -629,3 +629,73 @@ async fn given_a_granted_move_when_an_election_ends_its_view_first_should_judge_
         "the target never got the primary"
     );
 }
+
+/// A node that sheds its load can report the view changes of its handoffs
+/// only after it recovered. A loss soon after it last answered as not ready is
+/// one of those, not one that it failed to hold.
+#[compio::test]
+async fn given_a_node_that_recovered_from_shedding_when_a_report_shows_a_handoff_late_should_not_hold_it_back()
+ {
+    const TICK: Duration = Duration::from_millis(10);
+    let (shard, _inbox) = coordinator_with_live_peers();
+    let shedding_at = shard.bus.monotonic_now();
+    tick_at(&shard, shedding_at).await;
+    answer_outstanding_probe(&shard, false).await;
+    let recovered_at = shedding_at + PROBE_INTERVAL;
+    tick_at(&shard, recovered_at).await;
+    answer_outstanding_probe(&shard, true).await;
+
+    let reported_at = recovered_at + PROBE_INTERVAL;
+    shard.bus.now.set(Some(reported_at));
+    report_view(&shard, 0, 0, VIEW_OF_NODE_0);
+    assert_eq!(lost_primaries(&shard), vec![SOURCE]);
+    let probed_at = reported_at + PROBE_INTERVAL;
+    tick_at(&shard, probed_at).await;
+    answer_outstanding_probe(&shard, true).await;
+    let judged_at = probed_at + TICK;
+    tick_at(&shard, judged_at).await;
+
+    assert_eq!(lost_primaries(&shard), NONE);
+    let state = shard.primary_rebalance.borrow();
+    assert!(
+        !state.backoffs[usize::from(SOURCE)].blocks(judged_at),
+        "the node lost no primary that it meant to keep"
+    );
+    assert_eq!(
+        state.move_allowances(judged_at)[usize::from(SOURCE)],
+        1,
+        "one move first"
+    );
+}
+
+/// The coordinator moves primaries off a node that answers as not ready, as
+/// off one that sheds its load. Those moves are planned, so no loss marks the
+/// node, and it still gets one move first once it is ready again.
+#[compio::test]
+async fn given_moves_off_a_node_that_turned_not_ready_when_it_is_ready_again_should_get_one_move_first()
+ {
+    const TICK: Duration = Duration::from_millis(10);
+    let (shard, _inbox) = coordinator_with_live_peers();
+    let shedding_at = shard.bus.monotonic_now();
+    tick_at(&shard, shedding_at).await;
+    answer_outstanding_probe(&shard, false).await;
+    grant_move(&shard, 0, TARGET).await;
+    report_view(&shard, 0, 0, PARTITION_VIEW + 1);
+    assert_eq!(lost_primaries(&shard), NONE, "the coordinator moved it");
+
+    let recovered_at = shedding_at + PROBE_INTERVAL;
+    tick_at(&shard, recovered_at).await;
+    answer_outstanding_probe(&shard, true).await;
+    tick_at(&shard, recovered_at + TICK).await;
+
+    let state = shard.primary_rebalance.borrow();
+    assert!(
+        state.eligible[usize::from(SOURCE)],
+        "the node is ready again"
+    );
+    assert_eq!(
+        state.move_allowances(recovered_at + TICK)[usize::from(SOURCE)],
+        1,
+        "one move first"
+    );
+}
