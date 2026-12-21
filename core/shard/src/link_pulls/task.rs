@@ -1394,6 +1394,7 @@ impl<L: LinkedLogs> TopicPull<L> {
             },
             incarnation: Some(self.key.incarnation),
             owner_generation: 0,
+            link_generation: 0,
         };
         let request = PollMessagesRequest {
             consumer: WireConsumer::consumer(
@@ -1551,10 +1552,11 @@ impl<L: LinkedLogs> TopicPull<L> {
                     partition_id,
                 },
                 incarnation: Some(self.key.incarnation),
+                owner_generation: 0,
                 // The origin refuses a store that names an older generation
                 // than the one that stored the position, so the store of a
                 // primary that a view change deposed cannot move it back.
-                owner_generation: generation,
+                link_generation: generation,
             };
             let request = StoreConsumerOffsetRequest {
                 consumer: WireConsumer::external_group(

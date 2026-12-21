@@ -134,9 +134,16 @@ const PATCH_MASK: u32 = COMPONENT_MAX;
 /// Released servers using protocol 0.11.0 accept every 0.11.x patch, so an
 /// incompatible release needs a new minor version for those servers to reject it.
 /// Version 0.12.7 carries signed preparation, expiry and producer history.
-pub const IGGY_PROTOCOL_VERSION: u32 = SUPERVISED_MIGRATION_PROTOCOL;
+/// Version 0.12.8 carries the link generation in `owner_generation` of a
+/// `StoreConsumerOffset` of an external group.
+pub const IGGY_PROTOCOL_VERSION: u32 = LINK_GENERATION_PROTOCOL;
 /// First client protocol with signed preparation and per-replica range checks.
 pub const SUPERVISED_MIGRATION_PROTOCOL: u32 = pack_protocol_version(0, 12, 7);
+
+/// First client protocol whose `StoreConsumerOffset` of an external group
+/// may name a link generation in `owner_generation`. An earlier server
+/// refuses such a store unless the field is zero.
+pub const LINK_GENERATION_PROTOCOL: u32 = pack_protocol_version(0, 12, 8);
 
 /// First client protocol that can represent placement operation status.
 pub const PLACEMENT_STATUS_PROTOCOL: u32 = pack_protocol_version(0, 12, 4);
@@ -473,7 +480,8 @@ mod tests {
         assert!(is_protocol_compatible(pack_protocol_version(0, 12, 5)));
         assert!(is_protocol_compatible(pack_protocol_version(0, 12, 6)));
         assert!(is_protocol_compatible(pack_protocol_version(0, 12, 7)));
-        assert!(!is_protocol_compatible(pack_protocol_version(0, 12, 8)));
+        assert!(is_protocol_compatible(pack_protocol_version(0, 12, 8)));
+        assert!(!is_protocol_compatible(pack_protocol_version(0, 12, 9)));
     }
 
     #[test]

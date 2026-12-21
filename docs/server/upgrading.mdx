@@ -89,10 +89,10 @@ With the link on, the server uses `/tmp/iceoryx2` and `/dev/shm` at boot. If its
 Run `iggy-server --build-identity` on each binary that supports it. The command prints one JSON record without opening a data directory. Compare the server version, replica wire revision, client protocol range, storage marker, metadata snapshots, partition checkpoints and compatible releases. The highest activation level that a binary supports can differ from the level the cluster completed. Check the published level and any pending activation in committed metadata before planning a restart.
 
 ```json
-{"format":3,"server":"0.10.1-edge.15","replica_wire_revision":21,"protocol_minimum":12291,"protocol_maximum":12295,"storage_marker":"IGGY-METADATA-SEGMENTS-1","snapshot_min_readable":21,"snapshot_written":25,"snapshot_activated":29,"snapshot_migration":30,"checkpoint_min_readable":8,"checkpoint_written":9,"checkpoint_activated":12,"checkpoint_linked":13,"compatible_releases":[],"activation_level":2,"client_table_magic":"ICT6","state_manifest_magic":"ISM1","exporter":true,"importer":true}
+{"format":3,"server":"0.10.1-edge.15","replica_wire_revision":21,"protocol_minimum":12291,"protocol_maximum":12296,"storage_marker":"IGGY-METADATA-SEGMENTS-1","snapshot_min_readable":21,"snapshot_written":25,"snapshot_activated":29,"snapshot_migration":30,"checkpoint_min_readable":8,"checkpoint_written":9,"checkpoint_activated":12,"checkpoint_linked":13,"compatible_releases":[],"activation_level":2,"client_table_magic":"ICT6","state_manifest_magic":"ISM1","exporter":true,"importer":true}
 ```
 
-The handshake log calls `server` and `storage_marker` by the names `release` and `storage_format`. Each client protocol number packs the major, minor and patch components into ten bits each, with the patch in the lowest bits. The maximum here, `12295`, is `client_protocol=0.12.7` in the log.
+The handshake log calls `server` and `storage_marker` by the names `release` and `storage_format`. Each client protocol number packs the major, minor and patch components into ten bits each, with the patch in the lowest bits. The maximum here, `12296`, is `client_protocol=0.12.8` in the log.
 
 The `checkpoint_*` fields refer to ICO1 partition checkpoints. Adding a compatibility field requires a new `format` number. Format 2 adds the metadata snapshot version for migration and the export and import capabilities. Format 3 adds `checkpoint_linked`, the partition checkpoint version written while a partition holds the link generation of a peer's position.
 
@@ -254,7 +254,7 @@ Revision 19 adds the replicated records that move a cluster's data to an indepen
 
 Revision 20 separates a request to cancel a partition move from the decision that the partition commits. It adds a deadline for supervised transfers. The server accepts client protocols 0.12.3 through 0.12.7. Use 0.12.7 for the new transfer operations.
 
-Revision 21 orders the segment removals of a `geo_link` partition that a peer holds after the positions that peers stored, through a trim point that the partition commits in its own log. It also keeps the link generation that each store of a peer's position names, and refuses a store from a shadow primary that a view change replaced. The client protocols stay 0.12.3 through 0.12.7.
+Revision 21 orders the segment removals of a `geo_link` partition that a peer holds after the positions that peers stored, through a trim point that the partition commits in its own log. It also keeps the link generation that each store of a peer's position names, and refuses a store from a shadow primary that a view change replaced. The server accepts client protocols 0.12.3 through 0.12.8. A shadow names the link generation in a store of its position only to an origin node that negotiated 0.12.8, because a node on 0.12.7 refuses such a store.
 
 At activation level 1, the `iggy-upgrade` catalog lists direct coordinated restart paths to 0.10.1-edge.15 on revision 21 from these builds.
 

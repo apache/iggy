@@ -38,7 +38,7 @@ use iggy_binary_protocol::responses::messages::partition_route::{
     PartitionEpochRouteResponse, PartitionRouteResponse,
 };
 use iggy_binary_protocol::responses::system::get_cluster_metadata::ClusterMetadataResponse;
-use iggy_binary_protocol::version::ROUTES_BY_EPOCH;
+use iggy_binary_protocol::version::{LINK_GENERATION_PROTOCOL, ROUTES_BY_EPOCH};
 use iggy_binary_protocol::{PartitionContext, STATUS_OK, WireDecode, WireEncode, WireError};
 use iggy_common::{ClusterNodeRole, IggyError};
 use server_common::MESSAGE_ALIGN;
@@ -179,6 +179,23 @@ pub struct PartitionTarget {
     pub incarnation: Option<u64>,
     /// The consumer group owner generation, zero without a group.
     pub owner_generation: u64,
+    /// The link generation that a store of an external group's offset
+    /// names, zero for any other request. It goes out as the owner
+    /// generation only to a node bound at [`LINK_GENERATION_PROTOCOL`] or
+    /// later: an earlier one refuses such a store unless that is zero.
+    pub link_generation: u64,
+}
+
+impl PartitionTarget {
+    /// The owner generation that the request carries to a node bound at
+    /// `protocol`.
+    const fn owner_generation_at(&self, protocol: u32) -> u64 {
+        if self.link_generation != 0 && protocol & !ROUTES_BY_EPOCH >= LINK_GENERATION_PROTOCOL {
+            self.link_generation
+        } else {
+            self.owner_generation
+        }
+    }
 }
 
 impl PeerLink {
@@ -902,14 +919,18 @@ impl PeerLink {
             let session = self.inner.session.borrow();
             (session.fence(), session.metadata_watermark())
         };
-        let context = PartitionContext {
-            incarnation: target.incarnation.unwrap_or(route.incarnation),
-            owner_generation: target.owner_generation,
-            metadata_op,
+        let reply = match self.connection(&node).await {
+            Ok(connection) => {
+                let context = PartitionContext {
+                    incarnation: target.incarnation.unwrap_or(route.incarnation),
+                    owner_generation: target.owner_generation_at(connection.bound().protocol),
+                    metadata_op,
+                };
+                self.request_on((&node, &connection), code, context, request, deadline)
+                    .await
+            }
+            Err(error) => Err(error),
         };
-        let reply = self
-            .node_request(&node, code, context, request, deadline)
-            .await;
         if let Err(error) = &reply {
             self.note_partition_error(&target.key, fence, route, error);
         }

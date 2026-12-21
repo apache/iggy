@@ -38,11 +38,15 @@ use iggy_binary_protocol::responses::messages::partition_route::PartitionEpochRo
 use iggy_binary_protocol::responses::system::get_cluster_identity::{
     ClusterIdentityResponse, PeerIdentityResponse,
 };
-use iggy_binary_protocol::{PartitionContext, STATUS_OK, WireDecode, WireEncode};
+use iggy_binary_protocol::responses::users::login_register::LoginRegisterResponse;
+use iggy_binary_protocol::version::{LINK_GENERATION_PROTOCOL, pack_protocol_version};
+use iggy_binary_protocol::{
+    PartitionContext, RequestHeader, STATUS_OK, WireDecode, WireEncode, WireName,
+};
 use iggy_common::{Credentials, IggyError};
 use message_bus::Shutdown;
 use metadata::stm::stream::LinkedShadowSource;
-use peer_link::testing::{Answer, FakePeer, Request};
+use peer_link::testing::{Answer, FakePeer, Request, TEST_USER};
 use secrecy::SecretString;
 use server_common::sharding::IggyNamespace;
 
@@ -427,10 +431,14 @@ async fn given_a_held_piece_when_the_resolver_moves_the_link_to_another_node_sho
     assert!(fenced.contains(&FencedKey::of(&shadow.partition)));
 }
 
-#[compio::test]
-async fn given_a_leading_replica_when_it_stores_its_position_should_name_the_generation_of_its_view()
- {
-    const VIEW_GENERATION: u64 = (7 << 32) | 4;
+/// The generation that the stores of the position of a replica name while
+/// it leads its log.
+const VIEW_GENERATION: u64 = (7 << 32) | 4;
+
+/// The header of the first store of the position that a replica leading its
+/// log in [`VIEW_GENERATION`] sends to an origin that signs it in at
+/// `protocol`.
+async fn first_position_store(protocol: u32) -> RequestHeader {
     let stored = Rc::new(Cell::new(false));
     let answered = Rc::clone(&stored);
     let peer = FakePeer::start(move |request: &Request| match request.code {
@@ -438,6 +446,9 @@ async fn given_a_leading_replica_when_it_stores_its_position_should_name_the_gen
         GET_PARTITION_EPOCH_ROUTE_CODE => Some(route()),
         // The reads wait at the origin, so only the position moves.
         FETCH_MESSAGES_CODE => Some(Answer::Silent),
+        _ if request.header.operation == Operation::Register => {
+            Some(Answer::Payload(signed_in_at(protocol)))
+        }
         _ if request.header.operation == Operation::StoreConsumerOffset => {
             answered.set(true);
             Some(Answer::Payload(Vec::new()))
@@ -476,8 +487,39 @@ async fn given_a_leading_replica_when_it_stores_its_position_should_name_the_gen
 
     let stores = peer.with_operation(Operation::StoreConsumerOffset);
     assert_eq!(stores.len(), 1);
+    stores[0].header
+}
+
+/// A sign-in reply of an origin whose newest protocol is `protocol`.
+fn signed_in_at(protocol: u32) -> Vec<u8> {
+    LoginRegisterResponse {
+        user_id: TEST_USER,
+        session: 100,
+        server_protocol_version: protocol,
+        server_version: WireName::new("origin").unwrap(),
+    }
+    .to_bytes()
+    .to_vec()
+}
+
+#[compio::test]
+async fn given_a_leading_replica_when_it_stores_its_position_should_name_the_generation_of_its_view()
+ {
+    let store = first_position_store(LINK_GENERATION_PROTOCOL).await;
+
     assert_eq!(
-        stores[0].header.owner_generation, VIEW_GENERATION,
+        store.owner_generation, VIEW_GENERATION,
         "the store names no generation, so the origin cannot tell it from a late one"
+    );
+}
+
+#[compio::test]
+async fn given_an_origin_on_protocol_0_12_7_when_a_leading_replica_stores_its_position_should_name_no_generation()
+ {
+    let store = first_position_store(pack_protocol_version(0, 12, 7)).await;
+
+    assert_eq!(
+        store.owner_generation, 0,
+        "an origin on 0.12.7 refuses an external group store that names a generation"
     );
 }
