@@ -204,6 +204,7 @@ impl Cluster {
                     continue;
                 }
                 round += 1;
+                self.refresh_suffix(to);
                 assert!(
                     round <= DELIVERIES_PER_ROUND_MAX,
                     "unbounded message loop: {round} messages provoked in one round, \
@@ -222,6 +223,20 @@ impl Cluster {
                     outbox.push_back((index, action));
                 }
             }
+        }
+    }
+
+    /// Snapshot the suffix again once the last snapshot stopped matching, as
+    /// the shard does before every handler. With no journal here, a replica
+    /// holds the shared history up to its head.
+    fn refresh_suffix(&self, index: u8) {
+        let replica = self.replica(index);
+        if replica.local_dvc_suffix_stale() {
+            let head = replica.sequencer().current_sequence();
+            let commit = replica.commit_max().min(head);
+            replica.set_local_dvc_suffix(suffix_all_present(
+                (commit.max(1)..=head).rev().map(prepare).collect(),
+            ));
         }
     }
 
@@ -438,6 +453,7 @@ impl Cluster {
         for tick in 0..ticks {
             let mut outbox = VecDeque::new();
             for index in 0..REPLICA_COUNT {
+                self.refresh_suffix(index);
                 for action in advance_and_tick(self.replica(index), self.plane) {
                     outbox.push_back((index, action));
                 }

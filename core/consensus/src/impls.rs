@@ -1934,7 +1934,7 @@ where
     /// snapshot survives, while anything moving the head, the commit point or the
     /// journal's contents makes the tag mismatch, which reads as no snapshot at
     /// all.
-    local_dvc_suffix: RefCell<Option<(u64, u64, u64, DvcSuffix)>>,
+    local_dvc_suffix: RefCell<Option<(LocalDvcSuffixTag, DvcSuffix)>>,
 
     /// Counts mutations of the journal this replica's suffix is read from.
     ///
@@ -2130,6 +2130,16 @@ pub enum ConfigurationInstallError {
         /// This node.
         node: u8,
     },
+}
+
+/// What a cached `DoViewChange` suffix was built from. A snapshot whose tag no
+/// longer matches the replica reads as absent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LocalDvcSuffixTag {
+    op: u64,
+    commit: u64,
+    journal_mutations: u64,
+    log_view: u32,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
