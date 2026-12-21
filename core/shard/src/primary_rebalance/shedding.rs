@@ -31,6 +31,7 @@ use message_bus::MessageBus;
 use partitions::{IggyPartition, PreparedPrimaryTransfer};
 use server_common::Message;
 use server_common::sharding::IggyNamespace;
+use std::mem;
 use std::time::{Duration, Instant};
 
 /// How long an overloaded shard waits after a pass before it looks for
@@ -81,7 +82,7 @@ where
         let overloaded = self.node_overloaded();
         let mut handoff = self.primary_handoff.borrow_mut();
         let now = self.bus.monotonic_now();
-        let pass_due = match &*handoff {
+        let pass_due = match &mut *handoff {
             PrimaryHandoff::Off => overloaded,
             PrimaryHandoff::Shed { next_pass } => {
                 if !overloaded {
@@ -90,13 +91,32 @@ where
                 }
                 now >= *next_pass
             }
-            PrimaryHandoff::Walking { shedding: true, .. } => {
+            PrimaryHandoff::Walking {
+                shedding: true,
+                handed_off,
+                ..
+            } => {
                 if !overloaded {
+                    // A drain refuses requests to a partition that this node
+                    // can lead again.
+                    let handed_off = mem::take(handed_off);
+                    *handoff = PrimaryHandoff::Off;
+                    let partitions = self.plane.partitions();
+                    let cancelled = handed_off
+                        .iter()
+                        .filter(|(namespace, request)| {
+                            partitions
+                                .get_mut_by_ns(namespace)
+                                .is_some_and(|partition| {
+                                    partition.cancel_primary_transfer_of(request)
+                                })
+                        })
+                        .count();
                     tracing::info!(
                         shard = self.id,
+                        cancelled,
                         "stopped the primary handoff of this shard: the node recovered"
                     );
-                    *handoff = PrimaryHandoff::Off;
                 }
                 return;
             }
@@ -216,8 +236,10 @@ where
         // started ends without it, and one that lost its quorum never ends.
         // A target that cannot lead after all holds its view change until the
         // status timeout. So the wait for each handoff has its own deadline.
-        handed_off.retain(|(namespace, wait_until)| {
-            now < *wait_until
+        handed_off.retain(|(namespace, request)| {
+            // The transfer starts before it expires, and its view change gets
+            // one more grant to end.
+            now < request.expires_at + GRANT_TIMEOUT
                 && partitions.peek_by_ns(namespace).is_some_and(|partition| {
                     let consensus = partition.consensus();
                     // A view change whose next primary went away cannot end
@@ -280,9 +302,7 @@ where
                 })
             {
                 given[usize::from(target)] += 1;
-                // The transfer starts before it expires, and its view change
-                // gets one more grant to end.
-                handed_off.push((namespace, expires_at + GRANT_TIMEOUT));
+                handed_off.push((namespace, request));
             }
         }
         if !remaining.is_empty() || !handed_off.is_empty() {

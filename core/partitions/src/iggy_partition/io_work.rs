@@ -332,6 +332,20 @@ where
                 .is_none_or(|handover| handover.open_cut().is_none())
     }
 
+    /// Cancels the deferred primary transfer if it is still `request`, so a
+    /// grant deferred after it keeps its drain. Returns whether it did.
+    pub fn cancel_primary_transfer_of(&mut self, request: &crate::PreparedPrimaryTransfer) -> bool {
+        if !matches!(
+            &self.transition,
+            Some(PendingPartitionTransition::PrimaryTransfer { request: pending, .. })
+                if **pending == *request
+        ) {
+            return false;
+        }
+        self.cancel_primary_transfer();
+        true
+    }
+
     pub(crate) fn cancel_primary_transfer(&mut self) {
         if !matches!(
             self.transition,

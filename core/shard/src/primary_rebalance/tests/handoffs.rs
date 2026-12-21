@@ -1097,7 +1097,7 @@ fn given_a_handoff_in_view_change_when_its_target_goes_away_should_end_the_pass(
     *shard.primary_handoff.borrow_mut() = PrimaryHandoff::Walking {
         shedding: false,
         remaining: VecDeque::new(),
-        handed_off: vec![(namespace, now + GRANT_TIMEOUT)],
+        handed_off: vec![(namespace, transfer_to_target(&shard, namespace))],
         given: Box::new([0; HANDOFF_NODES]),
         leaving: 0,
         answers: HeartbeatAnswers::default(),
@@ -1116,7 +1116,10 @@ fn given_a_handoff_in_view_change_when_its_target_goes_away_should_end_the_pass(
 }
 
 /// A grant of `namespace` to `TARGET` for the view this node leads now.
-fn transfer_to_target(shard: &TestShard, namespace: IggyNamespace) -> PreparedPrimaryTransfer {
+pub(super) fn transfer_to_target(
+    shard: &TestShard,
+    namespace: IggyNamespace,
+) -> PreparedPrimaryTransfer {
     let partitions = shard.plane.partitions();
     let partition = partitions.get_by_ns(&namespace).unwrap();
     PreparedPrimaryTransfer {

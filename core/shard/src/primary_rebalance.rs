@@ -305,8 +305,9 @@ pub enum PrimaryHandoff {
         /// A partition still awaiting heartbeat answers goes to the back.
         remaining: VecDeque<IggyNamespace>,
         /// Partitions whose handoff started and still needs this node, each
-        /// with the time after which the pass stops waiting for it.
-        handed_off: Vec<(IggyNamespace, Instant)>,
+        /// with the transfer it asked for. The pass waits for one until a
+        /// grant after the transfer expires.
+        handed_off: Vec<(IggyNamespace, PreparedPrimaryTransfer)>,
         /// Partitions each node took, so the members of a group share them.
         given: Box<[u32; HANDOFF_NODES]>,
         /// Peers that hand a partition to this node, one bit per node. They

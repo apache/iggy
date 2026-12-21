@@ -496,7 +496,7 @@ pub struct PartitionIoPlan {
 /// The source node sets the deadline on its own clock when the grant arrives,
 /// so no coordinator, stalled or replaced, can extend it. The shard rechecks it
 /// and the captured history/view after draining, before election.
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PreparedPrimaryTransfer {
     /// The created revision of the partition the grant is for.
     pub created_revision: u64,

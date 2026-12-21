@@ -15,8 +15,11 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::handoffs::{answer_heartbeats, insert_led_partition, insert_partition};
+use super::handoffs::{
+    answer_heartbeats, insert_led_partition, insert_partition, transfer_to_target,
+};
 use super::*;
+use crate::primary_rebalance::shedding::SHED_GRANT_TIMEOUT;
 
 /// Mark the pump of this shard overloaded, or recovered.
 pub(super) fn set_overloaded(shard: &TestShard, overloaded: bool) {
@@ -306,6 +309,60 @@ fn given_a_shedding_pass_when_the_node_begins_to_leave_should_turn_into_the_pass
         [namespace],
         "the pass still waits for the handoff the overload started"
     );
+}
+
+/// A node that recovered leads its partitions again, so the drain of a
+/// handoff it started while overloaded would refuse requests for nothing.
+#[test]
+fn given_a_handoff_of_an_overloaded_node_when_the_node_recovers_should_end_its_drain() {
+    let (shard, _inbox) = owner();
+    let namespace = IggyNamespace::new(1, 1, 0);
+    insert_led_partition(&shard, namespace);
+    set_overloaded(&shard, true);
+    shard.tick_primary_shedding();
+    answer_heartbeats(&shard, &[SOURCE, TARGET], 0);
+    shard.tick_primary_handoff();
+    assert_eq!(transfers_pending(&shard, &[namespace]), 1);
+
+    set_overloaded(&shard, false);
+    shard.tick_primary_shedding();
+
+    assert!(!shedding(&shard));
+    assert_eq!(transfers_pending(&shard, &[namespace]), 0);
+}
+
+/// The coordinator can grant a transfer once the drain of a handoff ended,
+/// and the recovery of the node leaves that one to its own drain.
+#[compio::test]
+async fn given_a_grant_after_a_handoff_ended_when_the_node_recovers_should_keep_the_grant() {
+    let (shard, _inbox) = owner();
+    let namespace = IggyNamespace::new(1, 1, 0);
+    insert_led_partition(&shard, namespace);
+    set_overloaded(&shard, true);
+    shard.tick_primary_shedding();
+    answer_heartbeats(&shard, &[SOURCE, TARGET], 0);
+    shard.tick_primary_handoff();
+    assert_eq!(transfers_pending(&shard, &[namespace]), 1);
+    let expired = shard.bus.monotonic_now() + SHED_GRANT_TIMEOUT;
+    shard.bus.now.set(Some(expired));
+    let partitions = shard.plane.partitions();
+    let partition = partitions.get_mut_by_ns(&namespace).unwrap();
+    let step = partition.resume_io(partitions.config()).await;
+    assert!(!matches!(
+        step,
+        partitions::PartitionIoStep::PrimaryTransfer(_)
+    ));
+    assert_eq!(transfers_pending(&shard, &[namespace]), 0);
+    let request = transfer_to_target(&shard, namespace);
+    shard
+        .on_local_rebalance(LocalRebalance::Transfer { namespace, request })
+        .await;
+    assert_eq!(transfers_pending(&shard, &[namespace]), 1);
+
+    set_overloaded(&shard, false);
+    shard.tick_primary_shedding();
+
+    assert_eq!(transfers_pending(&shard, &[namespace]), 1);
 }
 
 #[test]
