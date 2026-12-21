@@ -717,28 +717,33 @@ fn given_a_manifest_that_records_other_timestamps_when_rebuilding_should_refuse(
 
 /// The primary that wrote the manifest can have recovered the largest
 /// timestamp of a segment otherwise than the one that stored its object.
+/// Neither one is above the newest batch's, so the larger one is nearer.
 #[test]
-fn given_a_manifest_that_records_another_largest_timestamp_when_rebuilding_should_take_the_stored_one()
+fn given_a_manifest_that_records_another_largest_timestamp_when_rebuilding_should_take_the_larger_one()
  {
-    let mut view = view(&[(0, 9), (10, 19)], 0, 20);
-    view.manifest = manifest(&[(0, 9), (10, 19)], None);
-    if let ManifestRead::Read(manifest) = &mut view.manifest {
-        manifest.segments[1].max_timestamp += 1;
+    let stored = metadata(10, 19).max_timestamp;
+    for listed in [stored + 1, stored - 1] {
+        let mut view = view(&[(0, 9), (10, 19)], 0, 20);
+        view.manifest = manifest(&[(0, 9), (10, 19)], None);
+        if let ManifestRead::Read(manifest) = &mut view.manifest {
+            manifest.segments[1].max_timestamp = listed;
+        }
+        let local = Local::new(20, 0, Some(19));
+
+        let rebuilt = local.rebuild(&view).unwrap();
+
+        let max_timestamps: Vec<_> = rebuilt
+            .records
+            .iter()
+            .filter_map(ChainRecord::segment)
+            .map(|segment| segment.max_timestamp)
+            .collect();
+        assert_eq!(
+            max_timestamps,
+            [metadata(0, 9).max_timestamp, listed.max(stored)],
+            "the manifest lists {listed}"
+        );
     }
-    let local = Local::new(20, 0, Some(19));
-
-    let rebuilt = local.rebuild(&view).unwrap();
-
-    let max_timestamps: Vec<_> = rebuilt
-        .records
-        .iter()
-        .filter_map(ChainRecord::segment)
-        .map(|segment| segment.max_timestamp)
-        .collect();
-    assert_eq!(
-        max_timestamps,
-        [metadata(0, 9).max_timestamp, metadata(10, 19).max_timestamp]
-    );
 }
 
 #[test]

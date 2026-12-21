@@ -676,7 +676,9 @@ what is left on disk:
   the one before it ended, or past a gap that a local `.anchor` names, end at or
   below the tiered floor and below the first local `.log` and the segment the
   WAL checkpoint names, hold bytes, have an index, and agree with the manifest
-  when the manifest lists it. The manifest is only a check: it can trail the
+  when the manifest lists it. The largest timestamp is the one exception: two
+  replicas can recover other ones for the same bytes, so the rebuilt chain
+  keeps the larger of the two. The manifest is only a check: it can trail the
   store by a minute, so a segment it does not list yet is taken from the
   store. The trim point of the rebuilt chain is the truncation that metadata
   committed, so the rebuild drives no truncation and no delete. When

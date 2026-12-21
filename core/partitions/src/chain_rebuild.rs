@@ -1050,7 +1050,8 @@ impl Walk<'_> {
     }
 
     /// Check what the walk took against the manifest, and take each CRC32C
-    /// the store did not give from it.
+    /// the store did not give from it, and each largest timestamp above the
+    /// stored one.
     fn cross_check(&self, walked: &mut [Walked], from: u64) -> Result<(), ChainLost> {
         let ManifestRead::Read(manifest) = &self.view.manifest else {
             return Ok(());
@@ -1084,7 +1085,8 @@ impl Walk<'_> {
             let metadata = &object.metadata;
             // The largest timestamp is not compared: the primary that wrote
             // the manifest may have recovered it otherwise than the one that
-            // stored the object.
+            // stored the object. Neither is above the newest batch's, so the
+            // larger one is kept below.
             let agrees = (
                 metadata.end_offset,
                 metadata.start_timestamp,
@@ -1106,6 +1108,8 @@ impl Walk<'_> {
                 ));
             }
             let _: &mut u32 = object.crc32c.get_or_insert(segment.crc32c);
+            object.metadata.max_timestamp =
+                object.metadata.max_timestamp.max(segment.max_timestamp);
         }
         Ok(())
     }
