@@ -6193,7 +6193,7 @@ dependencies = [
 
 [[package]]
 name = "iggy_binary_protocol"
-version = "0.12.1-edge.9"
+version = "0.12.1-edge.10"
 dependencies = [
  "aligned-vec",
  "bytemuck",

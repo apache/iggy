@@ -1144,6 +1144,7 @@ whose partitions come back with an older incarnation or lower views, such as one
 backup, is refused until the position is reset: delete the offsets of `__link_<origin of the
 peer>` on the topic, or the group, as a user that may manage the topic. The next store of the
 peer then starts the position over.
+
 The origin's retention never removes a message above the lowest offset that such a group
 stored, so a peer that lags or is down holds the origin's retention, beside the consumers of the
 origin itself. A group holds nothing until its first store. Every group whose name starts with
