@@ -643,6 +643,22 @@ where
         }
     }
 
+    /// Cancel the delete in flight when a consumer offset committed at
+    /// `committed_offset` still needs a segment it deletes. Its segments
+    /// stay queued, and a later pass takes up those the bound passes then.
+    pub(super) fn stop_object_deletes_needed_after(&self, committed_offset: u64) {
+        if let Some(running) = &self.object_deletes.running
+            && let RunningObjectDelete::Delete(segments) = &running.1
+            && segments
+                .iter()
+                .any(|(_, segment)| segment.end_offset > committed_offset)
+        {
+            // The job sends no request after this, but one it already sent
+            // still lands.
+            running.2.cancel();
+        }
+    }
+
     /// Account for a finished upload of the segment in `record`, and return
     /// the advance that tells every replica the store holds it.
     ///

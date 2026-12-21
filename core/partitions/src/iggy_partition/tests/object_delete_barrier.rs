@@ -20,7 +20,7 @@ use super::object_delete::{after, grace, pass, past_the_grace_period};
 use super::remote_poll::{attach, layout};
 use super::segment_chain::{PREFIX, tiered_partition};
 use super::*;
-use crate::{ExecutorDeleter, ObjectDeleteWork, SegmentLocation, upload_segment};
+use crate::{ExecutorDeleter, ObjectDeleteWork, ObjectDeleter, SegmentLocation, upload_segment};
 use iggy_common::PollingStrategy;
 use iggy_object_store::{
     DeleteOutcome, InlineTierExecutor, ListPage, ListRequest, MemoryStore, ObjectMeta, ObjectRange,
@@ -364,5 +364,46 @@ async fn given_objects_a_committed_offset_kept_when_the_consumer_moves_past_them
             start_offsets: SEALED.map(|(start_offset, _)| start_offset).to_vec(),
         })
     );
+    assert_eq!(store.keys(), Vec::<String>::new());
+}
+
+/// The consumer rewinds into the segments after the pass that selected them
+/// for their delete and before the job sends its first request.
+#[compio::test]
+async fn given_a_consumer_that_rewinds_while_a_delete_waits_to_run_should_keep_the_objects_until_it_moves_past_them()
+ {
+    let records = segment_records(RECEIVER_OPS);
+    let (_directory, mut partition) = Box::pin(tiered_partition(&records, 0)).await;
+    let store = Rc::new(MemoryStore::new());
+    while let Some(next) = partition.next_segment_upload() {
+        upload_segment(&*store, &layout(), &next).await.unwrap();
+        partition.note_segment_uploaded(&next.record);
+    }
+    let watermark = SEALED[1].1;
+    Box::pin(enforce(&mut partition, watermark)).await;
+    lead(&mut partition);
+    let deleter = deleter_of(&store);
+    let _: Option<_> = pass(&mut partition, &deleter, IggyTimestamp::now(), watermark).await;
+    let due = past_the_grace_period();
+    let (job, scope) = partition
+        .begin_object_delete(due, Some(watermark))
+        .expect("the delete of both segments starts");
+    assert_eq!(
+        job.work,
+        ObjectDeleteWork::Delete {
+            start_offsets: SEALED.map(|(start_offset, _)| start_offset).to_vec(),
+        }
+    );
+
+    Box::pin(commit_store(&mut partition, 0)).await;
+    let id = job.id;
+    let outcome = deleter.run(job, scope).await;
+    partition.finish_object_delete(id, outcome, due);
+
+    for (start_offset, _) in SEALED {
+        assert!(holds(&store, start_offset), "segment {start_offset}");
+    }
+    Box::pin(commit_store(&mut partition, watermark)).await;
+    let _: Option<_> = pass(&mut partition, &deleter, due, watermark).await;
     assert_eq!(store.keys(), Vec::<String>::new());
 }
