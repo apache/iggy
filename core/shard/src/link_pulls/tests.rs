@@ -583,6 +583,29 @@ fn given_a_link_that_fails_when_it_comes_back_should_back_off_longer_each_time_t
 }
 
 #[test]
+fn given_a_held_piece_when_the_link_fails_should_read_again_from_the_shadows_next_offset() {
+    let mut follow = PartitionFollow::new();
+    let step = read(&mut follow, 10, reply(vec![piece(10, 0, 1)], 20, 11));
+    assert!(step.handovers.is_empty());
+    assert_eq!(follow.fetch_from(10), 11);
+
+    assert_eq!(follow.on_link_failed(), NextRead::AfterBackoff);
+
+    assert_eq!(follow.fetch_from(10), 10);
+}
+
+#[test]
+fn given_a_held_piece_when_the_link_fails_and_the_wait_brings_nothing_should_probe() {
+    let mut follow = PartitionFollow::new();
+    read(&mut follow, 10, reply(vec![piece(10, 0, 1)], 20, 11));
+    follow.on_link_failed();
+
+    let step = read(&mut follow, 10, failed(LinkError::NotRead));
+
+    assert_eq!(step.next, NextRead::Probe);
+}
+
+#[test]
 fn given_a_shadow_that_moved_while_reading_when_the_reply_returns_should_drop_it() {
     let mut follow = PartitionFollow::new();
     let from = follow.fetch_from(10);

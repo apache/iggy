@@ -380,7 +380,8 @@ impl PartitionFollow {
     }
 
     /// The whole fetch failed before any partition was read.
-    pub const fn on_link_failed(&mut self) -> NextRead {
+    pub fn on_link_failed(&mut self) -> NextRead {
+        let _: Option<FetchedBatch> = self.assembler.reset();
         self.failures = self.failures.saturating_add(1);
         self.state = Some(PullState::WaitingForLink);
         NextRead::AfterBackoff
