@@ -682,6 +682,31 @@ async fn given_replies_to_old_heartbeats_when_handing_off_should_wait_for_one_to
     assert!(handed_off());
 }
 
+/// A member that turned the partition down answered all the same, so the pass
+/// does not wait for the rest of the answer window before it hands the
+/// partition to a member that takes it.
+#[test]
+fn given_one_member_that_takes_and_one_that_declines_when_handing_off_should_not_wait_for_more_answers()
+ {
+    let (shard, _inbox) = owner();
+    let namespace = IggyNamespace::new(1, 1, 0);
+    insert_led_partition(&shard, namespace);
+    shard.begin_primary_handoff();
+    answer_heartbeats(&shard, &[TARGET], 0);
+    answer_heartbeats(&shard, &[SOURCE], CommitReplyEntry::LEAVING);
+    let partitions = shard.plane.partitions();
+    let PrimaryHandoff::Walking { answers_due_at, .. } = *shard.primary_handoff.borrow() else {
+        panic!("no pass in progress");
+    };
+    assert!(partitions.tick_clock().now() < answers_due_at);
+
+    shard.tick_primary_handoff();
+
+    let partition = partitions.get_by_ns(&namespace).unwrap();
+    assert!(partition.primary_transfer_pending());
+    assert_eq!(handoffs_given(&shard)[usize::from(TARGET)], 1);
+}
+
 /// The ticks a pass waits for a member in sync to answer a heartbeat of the
 /// partition `namespace`.
 fn heartbeat_answer_wait(shard: &TestShard, namespace: IggyNamespace) -> u64 {

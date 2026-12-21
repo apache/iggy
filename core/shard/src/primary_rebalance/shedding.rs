@@ -271,7 +271,12 @@ where
             let consensus = partition.consensus();
             let candidates = self.handoff_candidates(consensus, *leaving);
             let takers = answers.takers(namespace);
-            if waiting_for_answers && candidates & !takers != 0 {
+            // A member that declines answered, but one may still take the
+            // partition while none does.
+            if waiting_for_answers
+                && candidates != 0
+                && (candidates & !answers.answered(namespace) != 0 || candidates & takers == 0)
+            {
                 remaining.push_front(namespace);
                 continue;
             }
