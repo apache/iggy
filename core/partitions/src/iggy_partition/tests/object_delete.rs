@@ -65,6 +65,8 @@ pub(super) struct Faulty {
     pub(super) lists_fail: Cell<bool>,
     /// Whether every HEAD fails.
     heads_fail: Cell<bool>,
+    /// The keys whose HEAD fails.
+    failing_heads: RefCell<BTreeSet<String>>,
     /// The moment a HEAD gives the identity object, in place of its own.
     identity_moved_to: Cell<Option<std::time::SystemTime>>,
     head_calls: RefCell<Vec<String>>,
@@ -90,7 +92,7 @@ impl ObjectStore for Faulty {
 
     async fn head(&self, key: &str) -> Result<ObjectMeta, ObjectStoreError> {
         self.head_calls.borrow_mut().push(key.to_owned());
-        if self.heads_fail.get() {
+        if self.heads_fail.get() || self.failing_heads.borrow().contains(key) {
             return Err(ObjectStoreError::Unavailable("503".to_owned()));
         }
         let mut held = self.inner.head(key).await?;
@@ -266,6 +268,7 @@ fn sweep_of(partition: &IggyPartition<IggyMessageBus>, committed_up_to: u64) -> 
             .object_delete_bound(Some(committed_up_to))
             .unwrap(),
         keep_up_to: partition.chain_trim_point().unwrap(),
+        from: 0,
     }
 }
 
@@ -278,6 +281,7 @@ fn swept_of(segments: &[(u64, u64)]) -> SweptObjects {
             .map(|(start_offset, _)| *start_offset)
             .collect(),
         end_offsets: segments.iter().copied().collect(),
+        unread_from: None,
     }
 }
 
@@ -952,6 +956,45 @@ async fn given_a_head_that_fails_when_a_primary_sweeps_should_delete_nothing_and
         Some(delete_of(&[SEALED[0].0]))
     );
     assert_eq!(store(&deleter).inner.keys(), [second]);
+}
+
+/// The HEAD of the object above the bound keeps failing.
+#[compio::test]
+async fn given_a_head_that_fails_above_the_bound_when_a_primary_sweeps_should_delete_what_lies_below_it_and_read_the_rest_again()
+ {
+    let (_directory, mut partition, deleter) = Box::pin(new_primary_over_an_empty_store()).await;
+    let _first = put_log(
+        store(&deleter),
+        SEALED[0].0,
+        recording(SEALED[0].0, SEALED[0].1),
+    )
+    .await;
+    let second = put_log(
+        store(&deleter),
+        SEALED[1].0,
+        recording(SEALED[1].0, SEALED[1].1),
+    )
+    .await;
+    store(&deleter)
+        .failing_heads
+        .borrow_mut()
+        .insert(second.clone());
+    let committed = SEALED[0].1;
+    let swept_at = IggyTimestamp::now();
+
+    let _: Option<_> = pass(&mut partition, &deleter, swept_at, committed).await;
+    let later = after(swept_at, grace());
+    for _ in 0..3 {
+        let _: Option<_> = pass(&mut partition, &deleter, later, committed).await;
+    }
+    assert_eq!(store(&deleter).inner.keys(), [second]);
+
+    store(&deleter).failing_heads.borrow_mut().clear();
+    let moved_on = SEALED[1].1;
+    let read_at = after(later, 1);
+    let _: Option<_> = pass(&mut partition, &deleter, read_at, moved_on).await;
+    let _: Option<_> = pass(&mut partition, &deleter, after(read_at, grace()), moved_on).await;
+    assert!(store(&deleter).inner.is_empty());
 }
 
 #[compio::test]

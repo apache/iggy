@@ -208,6 +208,7 @@ pub(super) fn sweep() -> ObjectDeleteWork {
         segment_starts: vec![TRUNCATED_UP_TO + 1, SEALED_SEGMENTS],
         bound: TRUNCATED_UP_TO,
         keep_up_to: TRUNCATED_UP_TO,
+        from: 0,
     }
 }
 

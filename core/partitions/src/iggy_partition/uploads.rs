@@ -459,7 +459,9 @@ where
     /// ended by `now` and that end at or below [`Self::object_delete_bound`]
     /// of `committed_up_to`, the truncation watermark metadata holds. A
     /// segment the listing kept is queued once that bound passes it, to wait
-    /// its grace period from `now`.
+    /// its grace period from `now`. When nothing is due and a listing
+    /// stopped reading above the bound, the job lists again and reads on
+    /// from there, once nothing is kept or the bound reached that point.
     ///
     /// A replica that is not the primary drops what it queued and cancels
     /// the job it started, so a pass over a demoted replica is what stops
@@ -487,36 +489,43 @@ where
         if deletes.running.is_some() {
             return None;
         }
-        if deletes.swept() {
+        let sweep_from = if deletes.swept() {
             deletes.kept.release(bound, now, &mut deletes.retired);
-            if deletes.retired.is_empty() {
-                return None;
-            }
+            deletes.kept.resume_from(bound)
+        } else {
+            Some(0)
+        };
+        if sweep_from.is_none() && self.object_deletes.retired.is_empty() {
+            return None;
         }
-        let (work, running) = if self.object_deletes.swept() {
-            let segments = self.log.segments();
-            let due = self.object_deletes.retired.due(now, bound, |start_offset| {
+        let segments = self.log.segments();
+        let due = if self.object_deletes.swept() {
+            self.object_deletes.retired.due(now, bound, |start_offset| {
                 segments
                     .binary_search_by_key(&start_offset, |segment| segment.start_offset)
                     .is_ok()
-            });
-            if due.is_empty() {
-                return None;
-            }
+            })
+        } else {
+            Vec::new()
+        };
+        let (work, running) = if !due.is_empty() {
             let start_offsets = due.iter().map(|(start_offset, _)| *start_offset).collect();
             (
                 crate::ObjectDeleteWork::Delete { start_offsets },
                 RunningObjectDelete::Delete(due),
             )
-        } else {
+        } else if let Some(from) = sweep_from {
             (
                 crate::ObjectDeleteWork::Sweep {
                     segment_starts: self.segment_start_offsets(),
                     bound,
                     keep_up_to,
+                    from,
                 },
                 RunningObjectDelete::Sweep { committed_up_to },
             )
+        } else {
+            return None;
         };
         let scope = iggy_object_store::TierScope::new();
         let token = scope.token();
@@ -600,7 +609,7 @@ where
                         .retire_swept(*start_offset, *end_offset, now);
                 }
                 let kept_count = kept.len();
-                deletes.kept.keep(kept);
+                deletes.kept.keep(kept, swept.unread_from);
                 if let Some(tenure) = &mut deletes.tenure {
                     tenure.swept = true;
                 }
@@ -610,6 +619,7 @@ where
                     listed = swept.listed.len(),
                     queued = found.len(),
                     kept = kept_count,
+                    unread_from = ?swept.unread_from,
                     "listed the objects of the partition for the segments that are gone"
                 );
             }
