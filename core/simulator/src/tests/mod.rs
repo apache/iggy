@@ -51,6 +51,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 mod bootstrap;
 mod checkpoint_jobs;
 mod checkpoints;
+mod dvc_suffixes;
 mod fixtures;
 mod metadata_views;
 mod partition_view_changes;
