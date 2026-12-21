@@ -23,6 +23,7 @@ use std::fmt;
 use super::codec::MachineCommand;
 use super::snapshot::{SNAPSHOT_BYTES_MAX, SnapshotWriter, StateMachineSnapshot};
 use crate::migration_seal::{self, MIGRATION_SEAL_MACHINE, MigrationSeal};
+use crate::release_activation::{self, RELEASE_ACTIVATION_MACHINE, ReleaseActivation};
 
 /// Identifies one kind of command. Each kind has exactly one owning machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -170,8 +171,11 @@ impl StateMachines {
     ///
     /// # Errors
     /// Returns an error when the id or one of the command kinds is taken, the
-    /// machine lists a kind twice, or the registry already restored or
-    /// applied an op.
+    /// machine lists a kind twice, the registry already restored or applied an
+    /// op, or the initial snapshot exceeds [`SNAPSHOT_BYTES_MAX`] after
+    /// reserving 79 bytes for the migration seal entry (plus 42 bytes for an
+    /// inherited release floor when release activation is also registered)
+    /// ([`RegistrationError::SnapshotTooLarge`]).
     pub fn register(
         &mut self,
         machine: Box<dyn PartitionStateMachine>,
@@ -204,21 +208,39 @@ impl StateMachines {
             }
         }
         let registers_seal = (machine.as_ref() as &dyn Any).is::<MigrationSeal>();
-        if registers_seal
-            || (machine.holds_state()
-                && self
-                    .machine::<MigrationSeal>(MIGRATION_SEAL_MACHINE)
-                    .is_some())
-        {
-            let bytes = if registers_seal {
-                migration_seal::STATE_BYTES
-            } else {
-                machine.snapshot_size()
-            };
-            let length = self
-                .snapshot_size_with_seal()
-                .saturating_add(super::snapshot::MACHINE_FIXED)
-                .saturating_add(bytes);
+        let registers_release = (machine.as_ref() as &dyn Any).is::<ReleaseActivation>();
+        let has_seal = registers_seal
+            || self
+                .machine::<MigrationSeal>(MIGRATION_SEAL_MACHINE)
+                .is_some();
+        let has_release = registers_release
+            || self
+                .machine::<ReleaseActivation>(RELEASE_ACTIVATION_MACHINE)
+                .is_some();
+        if has_seal && (registers_seal || registers_release || machine.holds_state()) {
+            let mut length = self.snapshot_size_with_seal();
+            if registers_seal {
+                length = length
+                    .saturating_add(super::snapshot::MACHINE_FIXED)
+                    .saturating_add(migration_seal::STATE_BYTES);
+            } else if machine.holds_state() {
+                length = length
+                    .saturating_add(super::snapshot::MACHINE_FIXED)
+                    .saturating_add(machine.snapshot_size());
+            }
+            if has_release {
+                let release_holds_state = if registers_release {
+                    machine.holds_state()
+                } else {
+                    self.machine::<ReleaseActivation>(RELEASE_ACTIVATION_MACHINE)
+                        .is_some_and(PartitionStateMachine::holds_state)
+                };
+                if !release_holds_state {
+                    length = length
+                        .saturating_add(super::snapshot::MACHINE_FIXED)
+                        .saturating_add(release_activation::INITIALIZED_BYTES);
+                }
+            }
             if length > SNAPSHOT_BYTES_MAX {
                 return Err(RegistrationError::SnapshotTooLarge { length });
             }
@@ -446,9 +468,10 @@ impl StateMachines {
 /// Why a machine was not registered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RegistrationError {
-    /// The initial state leaves no room for a migration unseal.
+    /// The initial state leaves no room for a migration unseal or inherited
+    /// release floor.
     SnapshotTooLarge {
-        /// Checkpoint bytes including the migration seal.
+        /// Checkpoint bytes including reserved builtin state.
         length: usize,
     },
     /// A machine with the same id is already registered.
@@ -480,7 +503,7 @@ impl fmt::Display for RegistrationError {
         match self {
             Self::SnapshotTooLarge { length } => write!(
                 f,
-                "reserving space for the migration seal requires {length} checkpoint bytes, exceeding {SNAPSHOT_BYTES_MAX}"
+                "reserving space for the migration seal and inherited release floor requires {length} checkpoint bytes, exceeding {SNAPSHOT_BYTES_MAX}"
             ),
             Self::DuplicateMachine(id) => write!(f, "state machine {id} is already registered"),
             Self::DuplicateOwner { kind, owner } => write!(

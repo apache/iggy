@@ -16,7 +16,7 @@
 // under the License.
 
 use super::*;
-use iggy_common::StorageIncarnation;
+use iggy_common::{IggyError, StorageIncarnation};
 use metadata::stm::activation::{ActivationBinding, ActivationGroupKey, ActivationRole};
 use metadata::stm::migration::{
     ExportPhase, ExportRecord, FrozenGroup, FrozenMetadata, MigrationOperation, MigrationRequest,
@@ -381,4 +381,50 @@ async fn given_an_abort_when_a_late_seal_arrives_should_admit_only_repairs() {
     };
     assert!(!admits(None));
     assert!(admits(Some(group.configuration_epoch)));
+}
+
+#[compio::test]
+async fn given_an_uncached_route_when_looking_up_a_migration_receipt_should_route_by_hash() {
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let namespace = IggyNamespace::new(0, 0, 0);
+    let (owner, _sender) = test_owner_of_metadata(&bus, None, (None, None), |_| {});
+    let with_incarnation = |request: Message<RoutedRequestHeader>| {
+        request.transmute_header(|mut header, next: &mut RoutedRequestHeader| {
+            header.partition_incarnation = 1;
+            *next = header;
+        })
+    };
+    let committed = with_incarnation(send_request(namespace, 7));
+    {
+        let partitions = owner.plane.partitions();
+        let partition = partitions.get_mut_by_ns(&namespace).expect("partition");
+        partition.set_created_revision(1);
+        Box::pin(partition.on_request(committed.deep_copy(), None)).await;
+    }
+    commit_through(&owner, namespace, 1).await;
+    let _ = owner.shards_table.remove(&namespace);
+    assert!(owner.shards_table.shard_for(namespace).is_none());
+
+    let run = |request| async {
+        let lookup = owner.migration_receipt(request, None, Duration::from_secs(1));
+        let serve = async {
+            let frame = owner.inbox.recv().await.expect("receipt frame");
+            let ShardFrame::Lifecycle(LifecycleFrame::MigrationReceipt(receipt)) = frame else {
+                panic!("expected MigrationReceipt frame");
+            };
+            let answer = owner
+                .on_migration_receipt(receipt.request, receipt.attachment)
+                .await;
+            receipt.reply.send(answer).expect("send reply");
+        };
+        let (result, ()) = futures::future::join(lookup, serve).await;
+        result
+    };
+
+    let reply = run(committed).await.expect("cached receipt");
+    assert_eq!(reply.header().status, 0);
+    assert_eq!(reply.header().request, 1);
+
+    let miss = run(with_incarnation(send_request(namespace, 8))).await;
+    assert!(matches!(miss, Err(IggyError::ClusterOperationActive)));
 }

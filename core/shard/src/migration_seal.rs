@@ -93,8 +93,7 @@ where
     ) -> Result<Message<ReplyHeader>, IggyError> {
         let namespace = IggyNamespace::from_raw(request.header().group);
         let sender = self
-            .shards_table
-            .shard_for(namespace)
+            .read_owner(namespace)
             .and_then(|target| self.senders.get(usize::from(target)))
             .ok_or(IggyError::TransientNotAccepted)?;
         let (reply, answer) = channel(1);
@@ -119,9 +118,10 @@ where
     ) -> Result<Message<ReplyHeader>, IggyError> {
         let header = request.header();
         let namespace = IggyNamespace::from_raw(header.group);
-        if !self.serves_committed_incarnation(header.operation, header.group)
-            || self.plane.partitions().is_tombstoned(&namespace)
-        {
+        let committed = self
+            .stored_partition_revision(namespace)
+            .ok_or(IggyError::TransientNotAccepted)?;
+        if self.plane.partitions().is_tombstoned(&namespace) {
             return Err(IggyError::TransientNotAccepted);
         }
         if let Some(attachment) = attachment {
@@ -131,6 +131,7 @@ where
             .plane
             .partitions()
             .get_by_ns(&namespace)
+            .filter(|partition| partition.created_revision() == committed)
             .ok_or(IggyError::TransientNotAccepted)?;
         partition
             .migration_receipt(request)

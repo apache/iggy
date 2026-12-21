@@ -38,7 +38,7 @@ use iggy_common::{ConsumerKind, IggyError};
 use journal::superblock::SuperblockStore;
 use message_bus::{MessageBus, is_auto_commit_client};
 use server_common::Message;
-use server_common::send_messages::{ChecksumMode, convert_request_message};
+use server_common::send_messages::{ChecksumMode, convert_request_message, validated_request_size};
 use server_common::sharding::IggyNamespace;
 
 use std::ops::ControlFlow;
@@ -140,13 +140,10 @@ where
             return None;
         }
         let (sender, receiver) = consensus::oneshot_channel();
-        let mut reply = Some(sender);
-        let disposition = self
-            .request_disposition(message, &mut reply, RequestSource::ReceiptOnly)
-            .await;
-        if disposition.is_continue() || reply.is_some() {
-            return None;
-        }
+        drop(
+            self.request_disposition(message, &mut Some(sender), RequestSource::ReceiptOnly)
+                .await,
+        );
         receiver.await.ok()
     }
 
@@ -362,11 +359,10 @@ where
             },
         );
 
-        let message = self.convert_admitted_request(namespace, message, source)?;
+        let (message, frame_bytes) = self.convert_admitted_request(namespace, message, source)?;
         self.refuse_unavailable_request(&message, reply, source)
             .await?;
 
-        let frame_bytes = Self::prepared_request_size(&message);
         self.refuse_unready_history(&message, reply).await?;
         self.refuse_owner_retirement(&message, reply).await?;
         self.admit_history_transition(&message, reply).await?;
@@ -403,6 +399,8 @@ where
                 return ControlFlow::Break(());
             }
             self.refuse_during_coordination(&message, reply).await?;
+            self.refuse_missing_retry_capacity(&message, reply, client_id)
+                .await?;
         }
 
         self.refuse_unplaceable_send(&message, reply).await?;
@@ -435,15 +433,35 @@ where
         .await
     }
 
-    /// The admitted form of `message`: a wire-form `SendMessages` is converted,
+    /// The admitted form of `message` and its prepared frame size: a wire-form
+    /// `SendMessages` is converted (or validated in place for `ReceiptOnly`),
     /// and every other request is taken as it is.
     fn convert_admitted_request(
         &self,
         namespace: IggyNamespace,
         message: Message<RoutedRequestHeader>,
         source: RequestSource,
-    ) -> ControlFlow<(), Message<RoutedRequestHeader>> {
+    ) -> ControlFlow<(), (Message<RoutedRequestHeader>, usize)> {
         let consensus = self.consensus();
+        if source == RequestSource::ReceiptOnly
+            && message.header().operation == Operation::SendMessages
+        {
+            return match validated_request_size(namespace, &message) {
+                Ok(frame_bytes) => ControlFlow::Continue((message, frame_bytes)),
+                Err(error) => {
+                    emit_partition_diag(
+                        tracing::Level::WARN,
+                        &PartitionDiagEvent::new(
+                            ReplicaLogContext::from_consensus(consensus, PlaneKind::Partitions),
+                            "failed to convert send_messages request",
+                        )
+                        .with_operation(Operation::SendMessages)
+                        .with_error(error.to_string()),
+                    );
+                    ControlFlow::Break(())
+                }
+            };
+        }
         let message = if matches!(source, RequestSource::Placed | RequestSource::Linked) {
             message
         } else if message.header().operation == Operation::SendMessages {
@@ -471,7 +489,8 @@ where
         } else {
             message
         };
-        ControlFlow::Continue(message)
+        let frame_bytes = Self::prepared_request_size(&message);
+        ControlFlow::Continue((message, frame_bytes))
     }
 
     /// Deny a request that this replica cannot admit now: it is a backup, the
@@ -1064,8 +1083,8 @@ where
         ControlFlow::Continue(consumer_offset)
     }
 
-    /// Answer a request that is in flight or committed already from the
-    /// session's dedup slice, and deny one the slice has no room to protect.
+    /// Answer a request that is committed already or in flight from the
+    /// session's dedup slice.
     async fn refuse_duplicate_request(
         &self,
         message: &Message<RoutedRequestHeader>,
@@ -1074,6 +1093,8 @@ where
         request: u64,
     ) -> ControlFlow<()> {
         let consensus = self.consensus();
+        self.answer_dedup_status(message, reply, client_id, request)
+            .await?;
         if let Some((pending_session, pending_request, pending_operation)) =
             consensus.pending_request(client_id)
         {
@@ -1096,8 +1117,17 @@ where
             .await;
             return ControlFlow::Break(());
         }
-        self.answer_dedup_status(message, reply, client_id, request)
-            .await?;
+        ControlFlow::Continue(())
+    }
+
+    /// Deny a new request whose client has no room in the dedup retry table.
+    async fn refuse_missing_retry_capacity(
+        &self,
+        message: &Message<RoutedRequestHeader>,
+        reply: &mut Option<consensus::Sender<Message<ReplyHeader>>>,
+        client_id: u128,
+    ) -> ControlFlow<()> {
+        let consensus = self.consensus();
         if !consensus.has_retry_capacity(&self.dedup, client_id) {
             Self::send_partition_deny_or_log(
                 consensus,

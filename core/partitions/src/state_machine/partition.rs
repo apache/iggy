@@ -72,7 +72,11 @@ where
     ///
     /// # Errors
     /// Returns an error when the machine's id or one of its command kinds is
-    /// taken, or after the partition restored or applied an op.
+    /// taken, the machine lists a kind twice, the partition already restored
+    /// or applied an op, or initial state exceeds [`super::SNAPSHOT_BYTES_MAX`]
+    /// after reserving 79 bytes for the migration seal entry (plus 42 bytes
+    /// for an inherited release floor when release activation is also
+    /// registered) ([`RegistrationError::SnapshotTooLarge`]).
     pub fn register_state_machine(
         &mut self,
         machine: Box<dyn PartitionStateMachine>,

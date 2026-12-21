@@ -34,7 +34,7 @@ pub const RELEASE_ACTIVATION: CommandKind = CommandKind(12);
 pub(crate) const RELEASE_ACTIVATION_MACHINE: MachineId = MachineId(6);
 const BARRIER_BYTES: usize = 5 * size_of::<u64>() + 2 * size_of::<u32>() + 32;
 const CROSSING_BYTES: usize = BARRIER_BYTES + size_of::<u64>() + size_of::<u128>();
-const INITIALIZED_BYTES: usize = 4 * size_of::<u64>() + size_of::<u32>();
+pub(crate) const INITIALIZED_BYTES: usize = 4 * size_of::<u64>() + size_of::<u32>();
 
 /// Release change authorized by metadata for one partition configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
