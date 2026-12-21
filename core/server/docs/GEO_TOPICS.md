@@ -232,8 +232,11 @@ the other datacenters pull its committed messages over a link, see
   within a second. A partition stores its manifest at most once a second, within that limit. Each
   node rewrites one positions object per log, so set `[geo] consumer_offset_upload_interval` to
   `1 s` or more, or to `disabled`, on a `gcs` backend.
-- **No lifecycle rule that expires objects under the prefix.** The cluster deletes what it no
-  longer needs. An object that a rule removes early is lost data.
+- **No lifecycle rule that expires or archives objects under the prefix.** The cluster deletes
+  what it no longer needs. An object that a rule removes early is lost data. An object that a rule
+  moves to a storage class that must restore it before a read, such as S3 Glacier Flexible
+  Retrieval or Deep Archive, cannot be read: polls that need it fail with `TieredReadFailed` (96),
+  and the sweep keeps a fresh object that it cannot read until a read succeeds.
 - **The segment cleaner stays on.** `[data_maintenance.messages] cleaner_enabled = true` is the
   default. The cleaner starts the first rewrite of each partition after a node starts, and runs
   retention and the deletes of long-term objects. With it off, a geo topic publishes nothing and
@@ -1876,6 +1879,7 @@ acknowledged it. At that load each partition rewrites every 10 s, the default lo
 | A cluster is destroyed with its disks, its bucket stays            | A cluster rebuilt on empty disks takes back its geo topics when an operator asks for it: see [Recover an origin that lost its disks](#recover-an-origin-that-lost-its-disks). The published messages come back, and so do the committed ones that self-describing fresh objects prove. The other committed messages are lost.                             |
 | A cluster is destroyed and never returns                           | Its shadow topics in the other clusters stop growing. Retire its origin in each of them: see [Retire an origin](#retire-an-origin). Its shadow topics then expire by their own retention.                                                                                                                                                                 |
 | A bucket is lost                                                   | Every message of the geo topics of that cluster is lost, committed or published. This is the reason for the deployment rule.                                                                                                                                                                                                                              |
+| A cluster's bucket refuses reads for good                          | Polls that need bytes from the bucket get `TieredReadFailed` (96), which a retry does not change: the bucket denies the read, as after a change of its policy, holds the object in an archive class, or lost it. The sweep keeps each fresh object whose index it cannot read, and `fresh_objects_proving` counts them.                                   |
 | A peer's bucket does not answer                                    | This cluster keeps the last manifest that each shadow partition committed, removes no shadow topic except those whose grace ended, and sets `geo_shadow_topics_stale` for that origin. Polls of a shadow topic that need bytes from that bucket get 58, which the SDKs retry. Local traffic is not affected.                                              |
 | A peer's whole region is down, its bucket too, with `keep_copy`    | The shadow topics of that origin keep serving every segment the copy holds, at the origin's offsets: what the origin published until the outage, less the segments whose copy was still running, which they did not serve before either. The messages the origin did not publish stay in its region. See [Keep a copy of a peer](#keep-a-copy-of-a-peer). |
 | The link to a peer does not answer                                 | The linked shadow topics of that peer keep serving what they pulled and stop growing, and `geo_link_pull_state` shows `waiting_for_link`. The peer keeps every message that they did not pull yet, see [How the link pulls](#how-the-link-pulls). Once the link answers, they pull on from their end.                                                     |
