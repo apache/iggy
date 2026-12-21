@@ -20,8 +20,8 @@ use std::cell::{Cell, RefCell};
 use bytes::Bytes;
 use consensus::{PartitionsHandle, Sequencer, Status};
 use iggy_binary_protocol::{
-    Command, ConsensusHeader, DoViewChangeHeader, GenericHeader, PrepareOkHeader, ReplyHeader,
-    RequestStartViewHeader, result_code,
+    Command, ConsensusHeader, DoViewChangeHeader, GenericHeader, PrepareOkHeader,
+    PrepareProgressHeader, ReplyHeader, RequestStartViewHeader, result_code,
 };
 use iggy_common::Durability;
 use journal::Journal;
@@ -638,6 +638,114 @@ fn given_three_voters_when_the_lost_one_is_retired_after_the_probe_was_answered_
 fn given_four_voters_when_the_lost_one_is_retired_after_the_probe_was_answered_should_bind_and_commit()
  {
     rejoin_after_a_late_retirement(4, HOLDER, ABSENT, 3);
+}
+
+/// Node 1 restarts and waits for its recovery view while the network holds
+/// the answers of node 0, which still retires the lost node 2. Node 2 then
+/// restarts with an empty store, and both voters lift its retirement. The
+/// first held answer, older than the lift, must not retire node 2 again.
+#[test]
+fn given_a_lifted_retirement_when_an_older_recovery_reply_arrives_should_keep_the_node_and_commit()
+{
+    const ANSWERING: u8 = OLD_PRIMARY;
+    const WAITING: u8 = HOLDER;
+    const LOST: u8 = ABSENT;
+    /// Long enough for a resubmitted frame to arrive and be handled.
+    const LATE_DELIVERY_STEPS: usize = 300;
+    let (mut sim, client) = sized_cluster(LOST_VOTER_SEED, 3, 1);
+    sim.register_client_with_primary(&client);
+    let warm_op = create_stream(&mut sim, &client, "warmup");
+    step_until(&mut sim, "a replica never applied the warmup", |sim| {
+        metadata_committed(sim, &THREE_MEMBERS, warm_op).then_some(())
+    });
+    let retired = |sim: &Simulator, node: u8| sim.outboxes[usize::from(node)].retired_nodes();
+
+    sim.replica_crash(LOST);
+    sim.replica_crash(WAITING);
+    sim.replica_restart_retiring(WAITING, &[LOST]);
+    step_until(&mut sim, "the voters never retired node 2", |sim| {
+        [ANSWERING, WAITING]
+            .iter()
+            .all(|&node| retired(sim, node) == 1 << LOST)
+            .then_some(())
+    });
+
+    let (answering, waiting) = (ProcessId::Replica(ANSWERING), ProcessId::Replica(WAITING));
+    *sim.network.link_capture_packet_fn(answering, waiting) = Some(is_metadata_recovery_reply);
+    sim.replica_crash(WAITING);
+    sim.replica_restart(WAITING);
+    let mut held = Vec::new();
+    for _ in 0..SETTLE_STEPS {
+        sim.step();
+        held.extend(sim.network.take_captured());
+        if !held.is_empty() {
+            break;
+        }
+    }
+    let stale = held
+        .into_iter()
+        .next()
+        .expect("node 0 never answered the probe of node 1");
+    let names_lost = bytemuck::checked::from_bytes::<PrepareProgressHeader>(
+        &stale.message.as_slice()[..size_of::<PrepareProgressHeader>()],
+    )
+    .retired_nodes
+        & 1 << LOST
+        != 0;
+    assert!(
+        names_lost,
+        "the held answer must name the retirement of node 2"
+    );
+
+    sim.replica_restart_losing_metadata(LOST);
+    step_until(
+        &mut sim,
+        "the voters never lifted the retirement of node 2",
+        |sim| {
+            [ANSWERING, WAITING]
+                .iter()
+                .all(|&node| retired(sim, node) == 0)
+                .then_some(())
+        },
+    );
+    assert!(
+        sim.metadata_consensus(usize::from(WAITING))
+            .is_some_and(consensus::VsrConsensus::awaits_recovery_view),
+        "node 1 must still wait for its recovery view"
+    );
+    *sim.network.link_capture_packet_fn(answering, waiting) = None;
+    let _: Vec<Packet> = sim.network.take_captured();
+    sim.network.resubmit(stale);
+    for _ in 0..LATE_DELIVERY_STEPS {
+        sim.step();
+        assert_eq!(
+            retired(&sim, WAITING),
+            0,
+            "an answer older than the lift retired node 2 again"
+        );
+    }
+
+    step_until(&mut sim, "node 2 never caught up", |sim| {
+        metadata_committed(sim, &THREE_MEMBERS, warm_op).then_some(())
+    });
+    sim.replica_crash(ANSWERING);
+    let leader = step_until(
+        &mut sim,
+        "nodes 1 and 2 never elected",
+        Simulator::metadata_leader,
+    );
+    let request = client.create_stream("after the lift");
+    let reply = submit_and_wait_for_reply(&mut sim, client.client_id(), leader, request);
+    assert_eq!(result_code(reply.body()), Some(0));
+}
+
+fn is_metadata_recovery_reply(packet: &Packet) -> bool {
+    packet.message.header().command == Command::PrepareProgress && {
+        let header: &PrepareProgressHeader = bytemuck::checked::from_bytes(
+            &packet.message.as_slice()[..size_of::<PrepareProgressHeader>()],
+        );
+        header.kind == PrepareProgressHeader::RECOVERY_REPLY && header.group == METADATA_GROUP
+    }
 }
 
 /// A restarted voter asks to retire a voter that is in fact running. The
