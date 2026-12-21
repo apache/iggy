@@ -75,10 +75,10 @@ native_arch=$(dpkg --print-architecture)
 package_installed() {
   local package=$1
   if [[ "$package" == *:* ]]; then
-    dpkg-query -W -f='${db:Status-Status}\n' "$package" 2>/dev/null | grep -qx installed
+    grep -qx installed < <(dpkg-query -W -f='${db:Status-Status}\n' "$package" 2>/dev/null)
   else
-    dpkg-query -W -f='${Architecture} ${db:Status-Status}\n' "$package" 2>/dev/null |
-      grep -Eqx "(${native_arch}|all) installed"
+    grep -Eqx "(${native_arch}|all) installed" \
+      < <(dpkg-query -W -f='${Architecture} ${db:Status-Status}\n' "$package" 2>/dev/null)
   fi
 }
 

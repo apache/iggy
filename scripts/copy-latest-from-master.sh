@@ -81,7 +81,7 @@ case "$COMMAND" in
                 fi
 
                 # Copy the file or directory
-                cp -r "$TMP_REPO/$path" "$TMP_SAVED/$path"
+                cp -R "$TMP_REPO/$path" "$TMP_SAVED/$path"
                 echo "  ✅ Saved: $path"
             else
                 echo "  ⚠️  Not found in master: $path"

@@ -252,8 +252,8 @@ validate() {
   grep -q '^kind: PersistentVolumeClaim$' "$HELM_RENDER_DIR/all-features.yaml"
   test "$(grep -c '^kind: Ingress$' "$HELM_RENDER_DIR/all-features.yaml")" -eq 2
   test "$(extract_kind_names "$HELM_RENDER_DIR/all-features.yaml" Ingress | sort -u | wc -l | tr -d ' ')" -eq 2
-  extract_kind_names "$HELM_RENDER_DIR/all-features.yaml" Ingress | grep -qx 'iggy'
-  extract_kind_names "$HELM_RENDER_DIR/all-features.yaml" Ingress | grep -qx 'iggy-ui'
+  grep -qx 'iggy' < <(extract_kind_names "$HELM_RENDER_DIR/all-features.yaml" Ingress)
+  grep -qx 'iggy-ui' < <(extract_kind_names "$HELM_RENDER_DIR/all-features.yaml" Ingress)
   grep -q '^kind: ServiceMonitor$' "$HELM_RENDER_DIR/all-features.yaml"
 
   helm template iggy "$CHART_DIR" \
@@ -550,7 +550,7 @@ EOF
     --set-string server.encryption.key="$HELM_TEST_ENCRYPTION_KEY" \
     > "$HELM_RENDER_DIR/disabled-with-key.yaml"
   grep -q "^  encryptionKey: \"${HELM_TEST_ENCRYPTION_KEY}\"$" "$HELM_RENDER_DIR/disabled-with-key.yaml"
-  grep -A1 'name: IGGY_ENCRYPTION_ENABLED' "$HELM_RENDER_DIR/disabled-with-key.yaml" | grep -q 'value: "false"'
+  grep -q 'value: "false"' < <(grep -A1 'name: IGGY_ENCRYPTION_ENABLED' "$HELM_RENDER_DIR/disabled-with-key.yaml")
   grep -q 'name: IGGY_ENCRYPTION_KEY' "$HELM_RENDER_DIR/disabled-with-key.yaml"
 
   helm template iggy "$CHART_DIR" \
@@ -558,12 +558,12 @@ EOF
     --set server.encryption.configVersion=flat \
     --set server.encryption.existingSecret.name=shared-key \
     > "$HELM_RENDER_DIR/disabled-with-secret.yaml"
-  grep -A1 'name: IGGY_ENCRYPTION_ENABLED' "$HELM_RENDER_DIR/disabled-with-secret.yaml" | grep -q 'value: "false"'
+  grep -q 'value: "false"' < <(grep -A1 'name: IGGY_ENCRYPTION_ENABLED' "$HELM_RENDER_DIR/disabled-with-secret.yaml")
   grep -q '^                  name: shared-key$' "$HELM_RENDER_DIR/disabled-with-secret.yaml"
-  grep -A5 'name: IGGY_ENCRYPTION_PREVIOUS_KEYS' "$HELM_RENDER_DIR/disabled-with-secret.yaml" \
-    | grep -q '^                  key: encryptionPreviousKeys$'
-  grep -A5 'name: IGGY_ENCRYPTION_PREVIOUS_KEYS' "$HELM_RENDER_DIR/disabled-with-secret.yaml" \
-    | grep -q '^                  optional: true$'
+  grep -q '^                  key: encryptionPreviousKeys$' \
+    < <(grep -A5 'name: IGGY_ENCRYPTION_PREVIOUS_KEYS' "$HELM_RENDER_DIR/disabled-with-secret.yaml")
+  grep -q '^                  optional: true$' \
+    < <(grep -A5 'name: IGGY_ENCRYPTION_PREVIOUS_KEYS' "$HELM_RENDER_DIR/disabled-with-secret.yaml")
   if grep -qE '^ +encryptionKey:' "$HELM_RENDER_DIR/disabled-with-secret.yaml"; then
     echo "Error: an existing encryption Secret must not be inlined" >&2
     exit 1
@@ -576,8 +576,8 @@ EOF
     --set-string "server.encryption.previousKeys[0]=$HELM_TEST_PREVIOUS_ENCRYPTION_KEY" \
     > "$HELM_RENDER_DIR/previous-keys.yaml"
   grep -qxF "  encryptionPreviousKeys: \"[\\\"${HELM_TEST_PREVIOUS_ENCRYPTION_KEY}\\\"]\"" "$HELM_RENDER_DIR/previous-keys.yaml"
-  grep -A5 'name: IGGY_ENCRYPTION_PREVIOUS_KEYS' "$HELM_RENDER_DIR/previous-keys.yaml" \
-    | grep -q '^                  key: encryptionPreviousKeys$'
+  grep -q '^                  key: encryptionPreviousKeys$' \
+    < <(grep -A5 'name: IGGY_ENCRYPTION_PREVIOUS_KEYS' "$HELM_RENDER_DIR/previous-keys.yaml")
   if [ "$(grep -cF "$HELM_TEST_PREVIOUS_ENCRYPTION_KEY" "$HELM_RENDER_DIR/previous-keys.yaml")" -ne 1 ]; then
     echo "Error: a previous encryption key must reach the server only through the Secret" >&2
     exit 1
@@ -945,7 +945,7 @@ validate_kafka_gateway() {
   grep -q "image: \"apache/iggy-kafka-gateway:${app_version}\"" "$render/default.yaml"
   grep -q 'imagePullPolicy: IfNotPresent' "$render/default.yaml"
   grep -q "value: \"1@kafka-iggy-kafka-gateway-0.${headless}:9093,2@kafka-iggy-kafka-gateway-1.${headless}:9093,3@kafka-iggy-kafka-gateway-2.${headless}:9093\"" "$render/default.yaml"
-  grep -A1 'name: IGGY_KAFKA_COORDINATOR_LOG$' "$render/default.yaml" | grep -q 'value: "true"'
+  grep -q 'value: "true"' < <(grep -A1 'name: IGGY_KAFKA_COORDINATOR_LOG$' "$render/default.yaml")
   grep -q '^  unhealthyPodEvictionPolicy: AlwaysAllow$' "$render/default.yaml"
   grep -q '^      enableServiceLinks: false$' "$render/default.yaml"
   grep -q 'publishNotReadyAddresses: true' "$render/default.yaml"
@@ -964,7 +964,7 @@ validate_kafka_gateway() {
     > "$render/chart-named-release.yaml"
   grep -q '^      enableServiceLinks: false$' "$render/chart-named-release.yaml"
   grep -q "value: \"1@iggy-kafka-gateway-0.${own_headless}:9093,2@iggy-kafka-gateway-1.${own_headless}:9093,3@iggy-kafka-gateway-2.${own_headless}:9093\"" "$render/chart-named-release.yaml"
-  grep -A1 'name: IGGY_KAFKA_IGGY_STREAM$' "$render/chart-named-release.yaml" | grep -q 'value: "orders"'
+  grep -q 'value: "orders"' < <(grep -A1 'name: IGGY_KAFKA_IGGY_STREAM$' "$render/chart-named-release.yaml")
 
   helm template kafka "$chart" "${required[@]}" \
     --set replicaCount=1 \
@@ -1001,10 +1001,10 @@ validate_kafka_gateway() {
   )"
   test -n "$monitor_port"
   test "${service_target%% *}" = "9196"
-  awk -v target="${service_target##* }" '
+  grep -qx 9196 < <(awk -v target="${service_target##* }" '
     /^            - name: / { name = $3 }
     /^              containerPort: / && name == target { print $2 }
-  ' "$render/service-monitor.yaml" | grep -qx 9196
+  ' "$render/service-monitor.yaml")
 
   helm template kafka "$chart" \
     --set iggy.address=iggy.default.svc.cluster.local:8090 \
@@ -1021,12 +1021,12 @@ validate_kafka_gateway() {
   helm template kafka "$chart" "${required[@]}" \
     --set kafka.autoCreateTopics.enabled=true \
     > "$render/auto-create.yaml"
-  grep -A1 'name: IGGY_KAFKA_AUTO_CREATE_TOPICS_PARTITIONS$' "$render/auto-create.yaml" | grep -q 'value: "1"'
+  grep -q 'value: "1"' < <(grep -A1 'name: IGGY_KAFKA_AUTO_CREATE_TOPICS_PARTITIONS$' "$render/auto-create.yaml")
   helm template kafka "$chart" "${required[@]}" \
     --set kafka.autoCreateTopics.enabled=true \
     --set kafka.topicPartitions=48 \
     > "$render/topic-partitions.yaml"
-  grep -A1 'name: IGGY_KAFKA_TOPIC_PARTITIONS$' "$render/topic-partitions.yaml" | grep -q 'value: "48"'
+  grep -q 'value: "48"' < <(grep -A1 'name: IGGY_KAFKA_TOPIC_PARTITIONS$' "$render/topic-partitions.yaml")
   if grep -q 'IGGY_KAFKA_AUTO_CREATE_TOPICS_PARTITIONS' "$render/topic-partitions.yaml"; then
     echo "Error: the Kafka gateway chart set both names of the partition count" >&2
     exit 1
