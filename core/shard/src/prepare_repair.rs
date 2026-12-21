@@ -572,7 +572,8 @@ where
             header.partition_incarnation,
             Some(header.configuration_epoch),
             msg.body(),
-        ) {
+        ) && !self.admits_evicted_migration_repair(&msg)
+        {
             return;
         }
         let planes = self.plane.inner();
