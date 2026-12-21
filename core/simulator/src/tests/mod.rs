@@ -48,12 +48,12 @@ use server_common::sharding::{IggyNamespace, LIST_CLIENTS_GATHER_TIMEOUT, METADA
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-mod barred_rejoins;
 mod bootstrap;
 mod checkpoint_jobs;
 mod checkpoints;
 mod fixtures;
 mod metadata_views;
+mod partition_view_changes;
 mod recovery;
 mod restarts;
 mod sessions;
