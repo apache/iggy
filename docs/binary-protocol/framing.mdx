@@ -46,7 +46,7 @@ Client to server. 256 bytes.
 | 192 | 4 | `user_id` | u32 | Ignored on the wire. The server stamps the authenticated user itself. Send zero. |
 | 196 | 4 | command code | u32 | Concrete code for `NonReplicated`, zero otherwise. |
 | 200 | 8 | `partition_incarnation` | u64 | History identity captured with the request. |
-| 208 | 8 | `owner_generation` | u64 | Consumer group ownership generation, zero without a group. A store of an external group's offset may name a generation instead: the partition refuses one below the generation that stored the offset. Deletes of external offsets send zero. |
+| 208 | 8 | `owner_generation` | u64 | Consumer group ownership generation, zero without a group. On a group request, zero binds it to the caller's installed owner. A store of an external group's offset may name a link generation instead, from client protocol 0.12.8: the partition refuses one below the generation that stored the offset. Deletes of external offsets send zero. On an offset store or delete, `u64::MAX` is reserved for the offsets that a migration import stores, and a client request that names it is refused. Each refusal is `ConsumerGroupPartitionNotOwned` (5009). |
 | 216 | 8 | `minimum_metadata_op` | u64 | Minimum metadata progress needed to interpret the request. |
 | 224 | 32 | reserved | bytes | Zero on client requests. |
 
