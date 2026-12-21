@@ -22,15 +22,17 @@ use iggy_binary_protocol::WireError;
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum AssembleError {
     /// The record after a held piece is neither the rest of its batch nor the
-    /// next batch, so the peer no longer has the rest. The held piece ended
-    /// before `expected`, and the assembler dropped it.
+    /// next batch, or an empty read did not end the peer's log with the held
+    /// piece, so the peer no longer has the rest. The held piece ended before
+    /// `expected`, and the assembler dropped it.
     #[error(
         "the record at offset {found} does not follow the held one, which ends before {expected}"
     )]
     Discontinuity {
         /// The first offset after the held piece.
         expected: u64,
-        /// The first offset in the next record.
+        /// The first offset in the next record, or where the next read starts
+        /// after an empty read.
         found: u64,
     },
     /// The pieces failed wire-format validation while being joined.
@@ -48,7 +50,8 @@ pub enum AssembleError {
 /// committed message (`FetchedPartition::tail_may_be_cut`). The assembler
 /// holds such a record until the next reply shows whether the rest follows.
 /// That reply comes at once, because the messages after the cut exist. A read
-/// that reached the last committed message holds nothing back.
+/// that reached the last committed message holds nothing back. An empty read
+/// releases the held record only when the peer's log ends with it.
 #[derive(Debug, Default)]
 pub struct BatchAssembler {
     held: Option<FetchedBatch>,
@@ -101,6 +104,14 @@ impl BatchAssembler {
             if partition.reached_end()
                 && let Some(held) = self.held.take()
             {
+                // The peer commits whole batches: only a log that ends with
+                // the held record proves it whole, any other end lost the rest.
+                if partition.current_offset.checked_add(1) != Some(held.end_offset()) {
+                    return Err(AssembleError::Discontinuity {
+                        expected: held.end_offset(),
+                        found: partition.next_offset,
+                    });
+                }
                 whole.push(held);
             }
             return Ok(());
@@ -280,6 +291,33 @@ mod tests {
             .push(partition_of(Vec::new(), 0, 1), &mut whole)
             .unwrap();
         assert_eq!(whole.len(), 1);
+    }
+
+    #[test]
+    fn given_a_held_piece_when_an_empty_read_reaches_an_end_past_it_should_drop_it_and_report_the_gap()
+     {
+        let mut assembler = BatchAssembler::new();
+        let mut whole = Vec::new();
+        assembler
+            .push(
+                partition_of(vec![fetched_batch(0, 0, &["a"])], 5, 1),
+                &mut whole,
+            )
+            .unwrap();
+
+        let error = assembler
+            .push(partition_of(Vec::new(), 5, 6), &mut whole)
+            .unwrap_err();
+
+        assert_eq!(
+            error,
+            AssembleError::Discontinuity {
+                expected: 1,
+                found: 6
+            }
+        );
+        assert!(assembler.held().is_none());
+        assert!(whole.is_empty());
     }
 
     #[test]

@@ -189,6 +189,47 @@ fn given_a_batch_that_a_read_cut_when_the_rest_arrives_should_hand_over_the_join
 }
 
 #[test]
+fn given_a_cut_batch_whose_rest_the_origin_removed_when_the_read_comes_back_empty_should_skip_the_whole_batch()
+ {
+    let mut follow = PartitionFollow::new();
+    // The read stopped at a limit inside the batch 10..14.
+    let step = read(&mut follow, 10, reply(vec![piece(10, 0, 2)], 13, 12));
+    assert!(step.handovers.is_empty());
+    assert_eq!(follow.fetch_from(10), 12);
+
+    // Retention removed the segment of the batch before the rest was read.
+    let step = read(&mut follow, 10, reply(Vec::new(), 13, 14));
+
+    assert_eq!(spans(&step), []);
+    assert_eq!(step.skips, []);
+    assert_eq!(step.next, NextRead::Now);
+    assert_eq!(follow.fetch_from(10), 10);
+
+    let step = read(&mut follow, 10, reply(Vec::new(), 13, 14));
+
+    assert_eq!(spans(&step), []);
+    let skip = step.skips[0];
+    assert_eq!(
+        (skip.from, skip.to, skip.reason),
+        (10, 14, SkipReason::Gone)
+    );
+    assert_eq!(follow.fetch_from(10), 14);
+}
+
+#[test]
+fn given_a_held_batch_when_the_origins_log_ends_with_it_should_hand_it_over_whole() {
+    let mut follow = PartitionFollow::new();
+    let step = read(&mut follow, 10, reply(vec![piece(10, 0, 2)], 20, 12));
+    assert!(step.handovers.is_empty());
+
+    // The origin lost the offsets after 11, so the batch 10..12 ends its log.
+    let step = read(&mut follow, 10, reply(Vec::new(), 11, 12));
+
+    assert_eq!(spans(&step), [(10, 12, HandoverGap::Next)]);
+    assert_eq!(step.next, NextRead::Now);
+}
+
+#[test]
 fn given_a_batch_the_shadow_holds_when_read_or_refused_should_read_on_from_the_logs_end() {
     let mut follow = PartitionFollow::new();
 
