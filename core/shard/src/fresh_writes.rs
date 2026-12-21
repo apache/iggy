@@ -388,6 +388,17 @@ pub struct SendTenure {
 }
 
 impl SendTenure {
+    /// The tenure that a send of `partition` arriving now arrives in. `None`
+    /// when this replica does not lead the partition in normal status, as
+    /// while it campaigns for a view it would lead: another primary may
+    /// still commit sends of the view before.
+    fn led_by<B: MessageBus, SB: SuperblockStore>(
+        partition: &IggyPartition<B, SB>,
+    ) -> Option<Self> {
+        let consensus = partition.consensus();
+        (consensus.is_primary() && consensus.is_normal()).then(|| Self::of(partition))
+    }
+
     fn of<B: MessageBus, SB: SuperblockStore>(partition: &IggyPartition<B, SB>) -> Self {
         let consensus = partition.consensus();
         Self {
@@ -882,19 +893,13 @@ where
                 .is_some_and(|sends| !sends.is_empty())
     }
 
-    /// The tenure that a send of `namespace` arriving now arrives in. `None`
-    /// when this replica does not lead the partition in normal status, as
-    /// while it campaigns for a view it would lead: another primary may
-    /// still commit sends of the view before.
+    /// The tenure that a send of `namespace` arriving now arrives in, see
+    /// [`SendTenure::led_by`].
     pub(crate) fn send_tenure(&self, namespace: IggyNamespace) -> Option<SendTenure> {
         self.plane
             .partitions()
             .get_by_ns(&namespace)
-            .filter(|partition| {
-                let consensus = partition.consensus();
-                consensus.is_primary() && consensus.is_normal()
-            })
-            .map(SendTenure::of)
+            .and_then(SendTenure::led_by)
     }
 
     /// Whether a send of `namespace` that arrived in `tenure` may still go
@@ -955,9 +960,6 @@ where
     ) -> bool {
         let interval_micros =
             upload_interval.map_or_else(|| self.fresh_writes.interval_micros.get(), micros);
-        // A send of this tenure held behind one of an earlier tenure would be
-        // refused with it.
-        self.end_holds_of_other_tenures();
         let refused = self.admit_fresh_send(request, reply, true, interval_micros, None);
         self.drive_fresh_uploads();
         refused
@@ -1521,8 +1523,7 @@ where
     /// tenure they arrived in are refused before any leaves.
     fn release_delayed_fresh_sends(&self, now: u64) {
         let fresh = &self.fresh_writes;
-        self.end_stale_whole_tail_holds();
-        self.end_holds_of_other_tenures();
+        self.end_stale_holds();
         let mut released = Vec::new();
         fresh.delayed.borrow_mut().retain(|namespace, sends| {
             if sends.front().is_none_or(|send| send.due_at > now) {
@@ -1580,6 +1581,7 @@ where
     }
 
     /// Answer at once, as not accepted, the held sends of each partition
+    /// whose tenure is no longer the one they arrived in, and of each one
     /// that no longer holds them behind its unpublished whole batches: it
     /// stopped placing its batches, or it refuses requests, or it is gone.
     /// They would otherwise wait out [`WHOLE_TAIL_HOLD_MAX`] for a publish
@@ -1588,50 +1590,31 @@ where
     /// of the partition waits in [`SendRoutes`] behind them and is refused
     /// with them, so the order holds whatever the partition does next. The
     /// pump calls it after every event.
-    pub(crate) fn end_stale_whole_tail_holds(&self) {
+    pub(crate) fn end_stale_holds(&self) {
         let partitions = self.plane.partitions();
         let mut stale = Vec::new();
         self.fresh_writes
             .delayed
             .borrow_mut()
             .retain(|namespace, sends| {
-                let holds_whole_tail = sends.iter().any(|send| send.whole_tail_deadline.is_some());
+                let Some(first) = sends.front() else {
+                    return true;
+                };
                 let still_held = partitions.get_by_ns(namespace).is_some_and(|partition| {
-                    partition.places_batches()
-                        && (partition.takes_placed_sends()
-                            || partition.waits_for_whole_tail_publish())
+                    // All of them arrived in one tenure, see
+                    // [`Self::end_sends_of_other_tenures`].
+                    let tenure = SendTenure::led_by(partition);
+                    tenure.is_some()
+                        && tenure == first.tenure
+                        && (partition.places_batches()
+                            && (partition.takes_placed_sends()
+                                || partition.waits_for_whole_tail_publish())
+                            || sends.iter().all(|send| send.whole_tail_deadline.is_none()))
                 });
-                if !holds_whole_tail || still_held {
-                    return true;
+                if !still_held {
+                    stale.push((*namespace, std::mem::take(sends)));
                 }
-                stale.push((*namespace, std::mem::take(sends)));
-                false
-            });
-        for (namespace, sends) in stale {
-            self.deny_delayed(sends);
-            self.deny_held_sends(namespace);
-        }
-    }
-
-    /// Answer as not accepted the held sends of each partition whose tenure
-    /// is no longer the one they arrived in, and every send of it behind
-    /// them. The sends of a partition arrived in its tenures in order, so
-    /// the first one tells for all. The pump calls it after every event, and
-    /// a send asks for it before it is held.
-    pub(crate) fn end_holds_of_other_tenures(&self) {
-        let mut stale = Vec::new();
-        self.fresh_writes
-            .delayed
-            .borrow_mut()
-            .retain(|namespace, sends| {
-                if sends
-                    .front()
-                    .is_none_or(|send| self.in_send_tenure(*namespace, send.tenure))
-                {
-                    return true;
-                }
-                stale.push((*namespace, std::mem::take(sends)));
-                false
+                still_held
             });
         for (namespace, sends) in stale {
             self.deny_delayed(sends);
