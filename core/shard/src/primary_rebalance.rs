@@ -46,8 +46,8 @@ use iggy_binary_protocol::primitives::partition_status::{
 };
 use iggy_binary_protocol::requests::cluster::{ReportClusterTransitionRequest, WireStoreDuty};
 use iggy_binary_protocol::{
-    Command, CommitEntry, CommitReplyEntry, ConsensusHeader, HEADER_SIZE, HeartbeatState,
-    PrepareHeader, PrimaryRebalanceHeader, PrimaryRebalanceKind, StartViewChangeHeader,
+    Command, CommitReplyEntry, ConsensusHeader, HEADER_SIZE, HeartbeatState, PrepareHeader,
+    PrimaryRebalanceHeader, PrimaryRebalanceKind, StartViewChangeHeader,
 };
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
@@ -57,9 +57,7 @@ use metadata::impls::metadata::PartitionPrimaryTransfer;
 use metadata::stm::stream::{PartitionReplication, PartitionReplicationPass};
 use partitions::{IggyPartition, PreparedPrimaryTransfer};
 use server_common::Message;
-use server_common::MessageBag;
 use server_common::sharding::IggyNamespace;
-use server_common::sharding::METADATA_GROUP;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::{Duration, Instant};
 use std::{iter, mem};
@@ -129,6 +127,7 @@ const DIRECTORY_RETAIN_CHUNK: usize = 1024;
 const PARTITION_REPLICATION_CHUNK: usize = 1024;
 
 mod answers;
+mod authority;
 mod grants;
 mod losses;
 mod metadata_target;
@@ -1097,48 +1096,6 @@ where
     M: RestorableMetadataStm,
     T: ShardsTable,
 {
-    #[expect(
-        clippy::wildcard_enum_match_arm,
-        reason = "`MessageBag` has 25 variants, and only the seven named here can fence the \
-                  rebalance authority; every other message leaves it"
-    )]
-    pub(crate) fn fence_rebalance_authority(&self, message: &MessageBag) {
-        if message.routing().1 != METADATA_GROUP {
-            return;
-        }
-        let Some(consensus) = self.plane.metadata().consensus.as_ref() else {
-            return;
-        };
-        // A vote for the current view cannot depose its normal primary. Late
-        // votes keep arriving after a view change and must not reset readiness.
-        let invalidates = match message {
-            MessageBag::StartViewChange(message) => message.header().view > consensus.view(),
-            MessageBag::DoViewChange(message) => message.header().view > consensus.view(),
-            MessageBag::StartView(message) => message.header().view >= consensus.view(),
-            MessageBag::RequestStartView(message) => message.header().view > consensus.view(),
-            MessageBag::Commit(message) => commit_batch::verified_entries::<_, CommitEntry>(
-                message,
-                message.header().checksum_body,
-            )
-            .is_some_and(|entries| {
-                entries
-                    .iter()
-                    .any(|entry| entry.group == METADATA_GROUP && entry.view > consensus.view())
-            }),
-            MessageBag::Prepare(message) => message.header().view > consensus.view(),
-            MessageBag::RepairPrepare(message) => message.header().0.view > consensus.view(),
-            _ => false,
-        };
-        // Drop authority before a metadata handler can suspend on persistence,
-        // so no reply handled meanwhile grants a move or credits admission.
-        if invalidates {
-            self.primary_rebalance.borrow_mut().reset_authority();
-            self.plane
-                .metadata()
-                .observe_tiered_storage_readiness(false);
-        }
-    }
-
     pub(crate) async fn tick_primary_rebalance(&self) {
         let metadata = self.plane.metadata();
         let Some(consensus) = metadata.consensus.as_ref() else {

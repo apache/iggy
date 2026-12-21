@@ -516,8 +516,10 @@ async fn given_pending_target_probe_when_metadata_authority_changes_should_not_g
     let superblock = Rc::new(HeldSuperblock::default());
     let (shard, inbox) = owner_with_superblock(Some(Rc::clone(&superblock)));
     let reply = arm(&shard, MovePhase::Probe);
+    // Two views ahead, the vote shows that its sender left the view, so the
+    // primary joins it.
     let mut dispatch =
-        pin!(shard.dispatch_message(suspect_primary(METADATA_GROUP, METADATA_VIEW + 1), None));
+        pin!(shard.dispatch_message(suspect_primary(METADATA_GROUP, METADATA_VIEW + 2), None));
     assert_eq!(futures::poll!(&mut dispatch), Poll::Pending);
     assert!(superblock.entered.get());
     shard.on_primary_rebalance(reply, Vec::new()).await;
@@ -545,6 +547,8 @@ impl SuperblockStore for HeldSuperblock {
     }
 }
 
+/// Votes wait for consensus to count them, so the fence on arrival takes
+/// only a heartbeat of a newer view for proof.
 #[test]
 #[expect(
     clippy::wildcard_enum_match_arm,
@@ -564,7 +568,8 @@ fn given_pending_move_when_unrelated_or_current_traffic_arrives_should_preserve_
         Command::DoViewChange,
         Command::Commit,
     ] {
-        for (group, view, should_revoke) in cases {
+        for (group, view, newer) in cases {
+            let should_revoke = newer && command == Command::Commit;
             let (shard, _inbox) = owner();
             arm(&shard, MovePhase::Transfer);
             let message = match command {
@@ -607,6 +612,72 @@ fn given_pending_move_when_unrelated_or_current_traffic_arrives_should_preserve_
             );
         }
     }
+}
+
+/// A normal primary that heard its quorum stays in its view when a lone
+/// backup asks to leave it, so the vote leaves its moves and authority alone.
+#[compio::test]
+async fn given_pending_move_when_a_metadata_vote_arrives_should_revoke_authority_only_if_consensus_counts_it()
+ {
+    let do_view_change = |view: u32, flags: u8| {
+        MessageBag::DoViewChange(
+            Message::<DoViewChangeHeader>::new(HEADER_SIZE).transmute_header(
+                |_, header: &mut DoViewChangeHeader| {
+                    header.cluster = CLUSTER;
+                    header.group = METADATA_GROUP;
+                    header.view = view;
+                    header.replica = 1;
+                    header.flags = flags;
+                    header.command = Command::DoViewChange;
+                    header.size = u32::try_from(HEADER_SIZE).unwrap();
+                },
+            ),
+        )
+    };
+    let cases = [
+        (
+            "lone vote",
+            suspect_primary(METADATA_GROUP, METADATA_VIEW + 1),
+            false,
+        ),
+        (
+            "empty vote of a barred replica",
+            do_view_change(METADATA_VIEW + 1, DoViewChangeHeader::FLAG_UNTRUSTED_LOG),
+            false,
+        ),
+        (
+            "vote of a replica that left the view",
+            suspect_primary(METADATA_GROUP, METADATA_VIEW + 2),
+            true,
+        ),
+        (
+            "do_view_change of a quorum",
+            do_view_change(METADATA_VIEW + 1, DoViewChangeHeader::FLAG_LOG_SCANNED),
+            true,
+        ),
+    ];
+    let mut expected = Vec::new();
+    let mut outcomes = Vec::new();
+    for (case, message, should_revoke) in cases {
+        let (shard, _inbox) = owner();
+        arm(&shard, MovePhase::Transfer);
+        // Consensus answers a vote it counts with frames this bus does not record.
+        shard.bus.disconnected.set(true);
+        shard.deliver_message(message, None).await;
+        let consensus = shard.plane.metadata().consensus.as_ref().unwrap();
+        let state = shard.primary_rebalance.borrow();
+        expected.push((case, should_revoke, should_revoke, should_revoke));
+        outcomes.push((
+            case,
+            !consensus.is_normal() || consensus.votes_to_leave_view(),
+            state.pending.is_empty(),
+            state.view.is_none(),
+        ));
+    }
+    assert_eq!(
+        outcomes, expected,
+        "(case, consensus left its view, moves revoked, authority revoked)"
+    );
 }
 
 #[compio::test]
@@ -824,9 +895,12 @@ async fn given_a_target_probe_when_the_metadata_view_changes_before_the_replies_
     let mut probe = pin!(shard.probe_metadata_target_voters(&[0, 1]));
     assert_eq!(futures::poll!(&mut probe), Poll::Pending);
     let mut answer = shard.bus.sent.borrow().last().unwrap().1;
+    // Consensus answers the vote it joins with frames this bus does not record.
+    shard.bus.disconnected.set(true);
     shard
-        .dispatch_message(suspect_primary(METADATA_GROUP, METADATA_VIEW + 1), None)
+        .dispatch_message(suspect_primary(METADATA_GROUP, METADATA_VIEW + 2), None)
         .await;
+    shard.bus.disconnected.set(false);
     answer.replica = 1;
     answer.kind = PrimaryRebalanceKind::MetadataReply;
     answer.ready = 1;

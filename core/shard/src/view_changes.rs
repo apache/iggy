@@ -33,7 +33,6 @@ use iggy_binary_protocol::{
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
 use message_bus::MessageBus;
-use metadata::impls::metadata::StreamsFrontend;
 use metadata::{CommitWalkStop, IggyMetadata};
 use partitions::{IggyPartition, ViewWindowVerdict};
 use server_common::sharding::IggyNamespace;
@@ -53,7 +52,7 @@ where
         MJ: JournalHandle,
         <MJ as JournalHandle>::Target:
             Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
-        M: StreamsFrontend,
+        M: MetadataStm,
     {
         let header = *msg.header();
         let planes = self.plane.inner();
@@ -63,6 +62,11 @@ where
         {
             refresh_metadata_dvc_suffix(consensus, planes.0.journal.as_ref());
             let actions = consensus.handle_start_view_change(PlaneKind::Metadata, &header);
+            self.fence_rebalance_authority_after_consensus(
+                consensus,
+                Command::StartViewChange,
+                header.view,
+            );
             let (local_actions, wire_actions) = split_local_actions(actions);
             dispatch_vsr_actions(consensus, planes.0.journal.as_ref(), &local_actions).await;
             if planes.0.persist_superblock_if_needed(consensus).await {
@@ -128,6 +132,11 @@ where
             self.park_unregistered_vote(consensus, &msg);
             let actions =
                 consensus.handle_do_view_change(PlaneKind::Metadata, &header, suffix_body);
+            self.fence_rebalance_authority_after_consensus(
+                consensus,
+                Command::DoViewChange,
+                header.view,
+            );
             let (local_actions, wire_actions) = split_local_actions(actions);
             dispatch_vsr_actions(consensus, planes.0.journal.as_ref(), &local_actions).await;
             if planes.0.persist_superblock_if_needed(consensus).await {
