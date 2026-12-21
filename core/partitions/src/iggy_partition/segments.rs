@@ -615,9 +615,19 @@ where
             hold.now,
             hold.message_expiry,
             hold.max_bytes,
-            &self.external_group_offsets(&hold.holders),
+            self.link_hold_offsets(hold),
             hold.cap,
         )
+    }
+
+    /// The offsets that the groups of `hold` stored here, one per group.
+    fn link_hold_offsets<'a>(
+        &'a self,
+        hold: &'a LinkHold,
+    ) -> impl Iterator<Item = Option<u64>> + 'a {
+        hold.holders
+            .iter()
+            .map(|&group_id| self.external_group_offset(group_id))
     }
 
     /// The trim that the primary commits for a truncation through
@@ -1003,7 +1013,20 @@ where
         let Some(segment) = self.log.segments().first() else {
             return false;
         };
-        let Some(limit) = self.link_held_through() else {
+        let Some(hold) = self.maintenance.retention_hold.as_ref() else {
+            return false;
+        };
+        // The cap only lets a removal past the lowest hold, so a segment
+        // that ends at or below it is never held.
+        if self
+            .link_hold_offsets(hold)
+            .flatten()
+            .min()
+            .is_none_or(|lowest_hold| segment.end_offset <= lowest_hold)
+        {
+            return false;
+        }
+        let Some(limit) = self.link_hold_limit(hold) else {
             return false;
         };
         let held = segment.end_offset > limit && !self.holds_a_local_copy(segment);

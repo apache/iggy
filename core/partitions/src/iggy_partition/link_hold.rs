@@ -179,10 +179,10 @@ pub fn link_hold_limit(
     now: IggyTimestamp,
     expiry: IggyExpiry,
     max_bytes: Option<u64>,
-    holds: &[Option<u64>],
+    holds: impl IntoIterator<Item = Option<u64>>,
     cap: LinkHoldCap,
 ) -> Option<u64> {
-    let lowest_hold = holds.iter().flatten().min().copied()?;
+    let lowest_hold = holds.into_iter().flatten().min()?;
     let capped = cap.capped_end(segments, now, expiry, max_bytes, None);
     Some(capped.map_or(lowest_hold, |capped| capped.max(lowest_hold)))
 }

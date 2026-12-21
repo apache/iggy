@@ -279,7 +279,7 @@ fn given_a_hold_within_the_cap_when_limiting_a_truncation_should_stop_at_the_hol
         now(),
         seconds(50),
         None,
-        &[Some(25), Some(5), None],
+        [Some(25), Some(5), None],
         age_cap(100),
     );
 
@@ -294,7 +294,7 @@ fn given_a_hold_past_the_cap_when_limiting_a_truncation_should_reach_the_end_of_
         now(),
         seconds(50),
         None,
-        &[Some(5)],
+        [Some(5)],
         age_cap(40),
     );
 
@@ -309,7 +309,14 @@ fn given_a_hold_past_the_cap_when_limiting_a_truncation_should_reach_the_end_of_
 fn given_no_stored_hold_when_limiting_a_truncation_should_not_limit_it() {
     for holds in [&[][..], &[None]] {
         assert_eq!(
-            link_hold_limit(&segments(), now(), seconds(50), None, holds, age_cap(0)),
+            link_hold_limit(
+                &segments(),
+                now(),
+                seconds(50),
+                None,
+                holds.iter().copied(),
+                age_cap(0)
+            ),
             None
         );
     }
