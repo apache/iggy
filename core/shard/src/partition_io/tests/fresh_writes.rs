@@ -409,6 +409,42 @@ async fn rewrite_partition_up_to(owner: &IoTestShard, partition: IggyNamespace, 
     .await;
 }
 
+/// Store the manifest of `partition` in the store of [`swept_owner`], as
+/// its primary does once its long-term log changed, and wait until the
+/// stored one lists the partition's long-term floor.
+pub(super) async fn store_manifest(
+    owner: &IoTestShard,
+    executor: &Shared,
+    partition: IggyNamespace,
+) {
+    if owner.manifest_publisher().is_none() {
+        owner.set_manifest_publisher(Some(Rc::new(ExecutorManifestPublisher::new(
+            executor.clone(),
+            layout(),
+        ))));
+    }
+    let (revision, floor) = {
+        let partitions = owner.plane.partitions();
+        let held = partitions.get_by_ns(&partition).unwrap();
+        (held.created_revision(), held.long_term_floor())
+    };
+    let key = layout().manifest_key(&partitions::object_prefix(partition, revision));
+    owner.request_publish_manifest(partition, revision, IggyTimestamp::now());
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok(stored) = executor.0.store().get_range(&key, 0..u64::MAX).await
+            && PartitionManifest::decode(&stored.bytes).is_ok_and(|stored| stored.floor == floor)
+        {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no manifest at the floor was stored"
+        );
+        compio::time::sleep(TASK_POLL_INTERVAL).await;
+    }
+}
+
 /// The long-term floor of `partition`.
 fn long_term_floor(owner: &IoTestShard, partition: IggyNamespace) -> Option<u64> {
     owner

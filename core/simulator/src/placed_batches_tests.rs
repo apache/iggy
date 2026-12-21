@@ -50,9 +50,9 @@ use iggy_object_store::{
     TierScopeToken,
 };
 use partitions::{
-    ExecutorFreshSweeper, ExecutorFreshUploader, ExecutorLongTermWriter, ExecutorObjects,
-    FRESH_OBJECT_GRACE, IggyPartition, LongTermWriter, PollingArgs, PollingConsumer, ProvenBatch,
-    RemoteSegments, RewriteOutcome, SegmentRewrite,
+    ExecutorFreshSweeper, ExecutorFreshUploader, ExecutorLongTermWriter, ExecutorManifestPublisher,
+    ExecutorObjects, FRESH_OBJECT_GRACE, IggyPartition, LongTermWriter, PollingArgs,
+    PollingConsumer, ProvenBatch, RemoteSegments, RewriteOutcome, SegmentRewrite,
 };
 use server_common::Message;
 use server_common::sharding::IggyNamespace;
@@ -1162,6 +1162,34 @@ fn backups_journaled_command(sim: &Simulator, leader: u8, backups: &[u8]) -> boo
     })
 }
 
+/// Give `replica` a publisher of manifests into the store, ask it for a
+/// manifest pass, as it does once its long-term log changed, and step until
+/// the store holds the partition's manifest.
+fn store_manifest(sim: &mut Simulator, replica: u8, store: &Shared) {
+    for shard in &sim.replicas[usize::from(replica)].shards {
+        shard.set_manifest_publisher(Some(Rc::new(ExecutorManifestPublisher::new(
+            store.clone(),
+            layout(),
+        ))));
+    }
+    let revision = with_partition(sim, replica, IggyPartition::created_revision);
+    let key = layout().manifest_key(&partitions::object_prefix(namespace(), revision));
+    sim.replicas[usize::from(replica)]
+        .partition_shard(namespace())
+        .request_publish_manifest(
+            namespace(),
+            revision,
+            IggyTimestamp::from(sim.realtime_micros()),
+        );
+    for _ in 0..SETTLE_TICKS {
+        if store.0.store().keys().contains(&key) {
+            return;
+        }
+        sim.step();
+    }
+    panic!("replica {replica} stored no manifest of the partition");
+}
+
 /// Drop every packet between `replica` and the other two, or let them pass
 /// again.
 fn cut_off(sim: &mut Simulator, replica: u8, cut: bool) {
@@ -1178,7 +1206,8 @@ fn cut_off(sim: &mut Simulator, replica: u8, cut: bool) {
 /// whether to keep it. A backup that is cut off holds the placed batches and
 /// not the command that moved the floor past them, and nothing tells the
 /// writer so. What the backup has is the grace period: the writer keeps the
-/// objects that long after its own floor passed them, and no longer.
+/// objects that long after its own floor passed them, and no longer once a
+/// stored manifest lists that floor.
 ///
 /// A backup that stays away for longer names objects the store no longer
 /// holds. It serves no poll while it is cut off, and what brings it back is
@@ -1217,6 +1246,7 @@ fn given_a_backup_cut_off_for_longer_than_the_grace_when_the_writer_sweeps_shoul
             Vec::<u128>::new(),
             "seed {seed:#x}"
         );
+        store_manifest(&mut sim, PRIMARY, &store);
         let behind = |sim: &mut Simulator| {
             with_partition(sim, LAGGING, IggyPartition::long_term_floor).is_none()
                 && named(sim, LAGGING) == objects

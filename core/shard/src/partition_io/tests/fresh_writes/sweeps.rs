@@ -168,8 +168,9 @@ fn named_objects(directory: &Path) -> Vec<u128> {
         .collect()
 }
 
-/// Once the rewrite caught up, nothing reads the fresh objects again, and
-/// the sweep leaves none behind.
+/// Once the rewrite caught up and the primary stored a manifest that lists
+/// it, nothing reads the fresh objects again, and the sweep leaves none
+/// behind.
 #[compio::test]
 async fn given_sends_in_long_term_segments_when_sweeps_run_past_the_grace_should_delete_their_fresh_objects()
  {
@@ -191,6 +192,7 @@ async fn given_sends_in_long_term_segments_when_sweeps_run_past_the_grace_should
         assert_eq!(fresh_objects(store).len(), 2);
 
         rewrite_up_to(&owner, 1).await;
+        store_manifest(&owner, &executor, namespace()).await;
         let unnamed_since = past_grace(now);
         sweep(&owner, unnamed_since).await;
         assert_eq!(
@@ -203,8 +205,47 @@ async fn given_sends_in_long_term_segments_when_sweeps_run_past_the_grace_should
     .await;
 
     assert_eq!(fresh_objects(store), Vec::<u128>::new());
-    assert_eq!(store.keys().len(), 2, "the long-term log and its index");
+    assert_eq!(
+        store.keys().len(),
+        3,
+        "the long-term log, its index and the manifest"
+    );
     assert_eq!(owner.metrics().fresh_objects_deleted_value(), 2);
+}
+
+/// A recovery from the store alone starts at the floor of the stored
+/// manifest. A long-term segment that no stored manifest lists holds the
+/// sends for this replica, and not for such a recovery, so their objects
+/// stay until a manifest that lists it is stored.
+#[compio::test]
+async fn given_sends_in_long_term_segments_no_stored_manifest_lists_when_sweeps_run_past_the_grace_should_keep_their_fresh_objects()
+ {
+    let directory = tempfile::tempdir().unwrap();
+    let (owner, executor) = Box::pin(swept_owner(directory.path())).await;
+    let store = executor.0.store();
+    let now = IggyTimestamp::now();
+
+    pumped(&owner, async {
+        let _first = submit_send(&owner, 1, 100);
+        until(&owner, |owner| committed_sends(owner) == 1).await;
+        let _second = submit_send(&owner, 2, 100);
+        until(&owner, |owner| committed_sends(owner) == 2).await;
+        rewrite_up_to(&owner, 1).await;
+
+        sweep(&owner, now).await;
+        sweep(&owner, past_grace(now)).await;
+        assert_eq!(
+            fresh_objects(store).len(),
+            2,
+            "no stored manifest lists the long-term segment"
+        );
+
+        store_manifest(&owner, &executor, namespace()).await;
+        sweep(&owner, past_grace(now)).await;
+    })
+    .await;
+
+    assert_eq!(fresh_objects(store), Vec::<u128>::new());
 }
 
 /// Rewrites through the owner's writer, and ends every segment at `up_to` at
@@ -258,6 +299,7 @@ async fn given_a_send_above_the_long_term_floor_when_sweeps_run_should_keep_its_
 
         // The segment ends between the two sends of the second object.
         rewrite_up_to(&owner, 1).await;
+        store_manifest(&owner, &executor, namespace()).await;
         sweep(&owner, now).await;
         sweep(&owner, past_grace(now)).await;
         sweep(&owner, past_grace(past_grace(now))).await;
@@ -368,6 +410,7 @@ async fn given_an_object_two_partitions_share_when_one_is_rewritten_should_keep_
         assert_eq!(named_objects(other_directory.path()), [objects[1]]);
 
         rewrite_up_to(&owner, 1).await;
+        store_manifest(&owner, &executor, namespace()).await;
         assert_eq!(long_term_floor(&owner, other), None);
         sweep(&owner, now).await;
         sweep(&owner, rewritten_at).await;
@@ -378,6 +421,7 @@ async fn given_an_object_two_partitions_share_when_one_is_rewritten_should_keep_
         );
 
         rewrite_partition_up_to(&owner, other, 0).await;
+        store_manifest(&owner, &executor, other).await;
         sweep(&owner, rewritten_at).await;
         assert_eq!(
             fresh_objects(store),

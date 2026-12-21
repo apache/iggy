@@ -20,8 +20,8 @@
 
 use super::fresh_writes::{
     GatedUploader, LONG_INTERVAL, TestUploader, committed, committed_sends, fresh_objects, layout,
-    past_grace, place_partitions, placing_owner, rewrite_up_to, stored_placed_batches, submit_send,
-    submit_send_to, sweep, swept_owner,
+    past_grace, place_partitions, placing_owner, rewrite_up_to, store_manifest,
+    stored_placed_batches, submit_send, submit_send_to, sweep, swept_owner,
 };
 use super::segment_uploads::{namespace, pumped, until};
 use super::*;
@@ -503,7 +503,8 @@ async fn given_an_object_of_rows_alone_when_the_store_fails_it_once_should_store
 
 /// The object of rows alone proves a batch that no long-term segment holds
 /// yet, and no placed batch names it. The sweeps keep it past its grace,
-/// and delete it once the long-term floor passes the batch it proves.
+/// and delete it once the long-term floor passes the batch it proves and a
+/// stored manifest lists that floor.
 #[compio::test]
 async fn given_an_object_that_proves_a_batch_above_the_floor_when_sweeps_run_past_the_grace_should_keep_it_until_the_floor_passes()
  {
@@ -529,6 +530,7 @@ async fn given_an_object_that_proves_a_batch_above_the_floor_when_sweeps_run_pas
         assert_eq!(owner.metrics().fresh_objects_proving_value(), 1);
 
         rewrite_up_to(&owner, 0).await;
+        store_manifest(&owner, &executor, namespace()).await;
         let unnamed_since = past_grace(now);
         sweep(&owner, unnamed_since).await;
         assert_eq!(
