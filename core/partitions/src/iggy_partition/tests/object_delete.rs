@@ -997,6 +997,65 @@ async fn given_a_head_that_fails_above_the_bound_when_a_primary_sweeps_should_de
     assert!(store(&deleter).inner.is_empty());
 }
 
+/// One record of `count` messages, in the layout of [`build_segment_record`].
+fn record_of(count: u32) -> Vec<u8> {
+    let mut batch = IggyMessages::with_capacity(count as usize);
+    for _ in 0..count {
+        batch.push(IggyMessage {
+            header: IggyMessageHeader {
+                payload_length: 8,
+                ..Default::default()
+            },
+            payload: Bytes::from_static(b"abcdefgh"),
+            user_headers: None,
+        });
+    }
+    let mut owned = SendMessagesOwned::from_messages(IggyNamespace::new(1, 1, 0), &batch)
+        .expect("build send_messages batch");
+    owned.header.batch_checksum = owned.header.checksum_for_blob(&owned.blob);
+    let mut record = vec![0u8; COMMAND_HEADER_SIZE + owned.blob.len()];
+    owned.header.encode_into(&mut record[..COMMAND_HEADER_SIZE]);
+    record[COMMAND_HEADER_SIZE..].copy_from_slice(&owned.blob);
+    record
+}
+
+/// More objects lie between the bound and the trim point than one sweep
+/// keeps.
+#[compio::test]
+async fn given_more_objects_above_the_bound_than_a_sweep_keeps_when_the_bound_passes_them_should_delete_them_all()
+ {
+    let records = [record_of(300), record_of(300), record_of(1)];
+    let (_directory, mut partition) = Box::pin(tiered_partition(&records, 0)).await;
+    assert_eq!(partition.segment_start_offsets(), [0, 300, 600]);
+    let trim_point = 599;
+    truncate(&mut partition, trim_point).await;
+    regain_primacy(&mut partition);
+    let deleter = deleter();
+    for start_offset in 0..=trim_point {
+        let _: String = put_log(
+            store(&deleter),
+            start_offset,
+            recording(start_offset, start_offset),
+        )
+        .await;
+    }
+    let _: Option<_> = pass(&mut partition, &deleter, IggyTimestamp::now(), 1).await;
+    assert_eq!(kept(&partition).len(), crate::object_delete::SWEPT_KEPT_MAX);
+
+    let mut now = past_the_grace_period();
+    for _ in 0..6 {
+        let _: Option<_> = pass(&mut partition, &deleter, now, trim_point).await;
+        now = after(now, grace());
+    }
+    let left = store(&deleter).inner.keys();
+    assert!(
+        left.is_empty(),
+        "{} objects are left, from {:?}",
+        left.len(),
+        left.first()
+    );
+}
+
 #[compio::test]
 async fn given_a_primary_that_swept_when_passes_repeat_should_list_once_until_primacy_moves() {
     let (_directory, mut partition) =

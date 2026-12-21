@@ -28,7 +28,8 @@
 //! [`sweepable`] allows and whose `.log` object records an end at or below
 //! the same bound. It keeps those that end above that bound and at or below
 //! its own trim point, up to [`SWEPT_KEPT_MAX`], and takes each up once the
-//! bound passes its end. The `.log` object is therefore the last of a
+//! bound passes its end. It lists again for the rest once nothing is kept
+//! or the bound reaches them. The `.log` object is therefore the last of a
 //! segment to go: [`delete_segments`] deletes it only after the segment's
 //! `.index`.
 //!
@@ -501,8 +502,8 @@ pub async fn list_segment_starts<S: ObjectStore>(
 /// `from` on ends that [`sweepable`] takes for `segment_starts` and `bound`.
 ///
 /// Of the others that it takes for `keep_up_to`, the first
-/// [`SWEPT_KEPT_MAX`] are read too, for the primary to keep. A read of
-/// one of them that fails ends these reads, and
+/// [`SWEPT_KEPT_MAX`] are read too, for the primary to keep. The reads stop
+/// there, or at the first of them that fails, and
 /// [`SweptObjects::unread_from`] says where, so the primary reads on from
 /// there later.
 ///
@@ -537,6 +538,7 @@ pub async fn sweep_segments<S: ObjectStore>(
         let above_bound = last_possible > bound;
         if above_bound {
             if kept == SWEPT_KEPT_MAX {
+                unread_from = Some(start_offset);
                 break;
             }
             kept += 1;
@@ -848,9 +850,10 @@ struct Kept {
 }
 
 impl KeptSegments {
-    /// Keep `segments`, as `(first offset, end)`, and of all that are kept
-    /// only the [`SWEPT_KEPT_MAX`] lowest, from a sweep whose reads stopped
-    /// at `unread_from`.
+    /// Keep `segments`, as `(first offset, end)`, from a sweep whose reads
+    /// stopped at `unread_from`. Of all that are kept only the
+    /// [`SWEPT_KEPT_MAX`] lowest stay, and a later sweep reads on from the
+    /// first one left out.
     pub fn keep(
         &mut self,
         segments: impl IntoIterator<Item = (u64, u64)>,
@@ -858,10 +861,12 @@ impl KeptSegments {
     ) {
         let kept = self.kept.get_or_insert_default();
         kept.end_by_start.extend(segments);
-        while kept.end_by_start.len() > SWEPT_KEPT_MAX {
-            let _: Option<(u64, u64)> = kept.end_by_start.pop_last();
-        }
         kept.unread_from = unread_from;
+        while kept.end_by_start.len() > SWEPT_KEPT_MAX {
+            if let Some((start_offset, _)) = kept.end_by_start.pop_last() {
+                kept.unread_from = Some(start_offset);
+            }
+        }
         self.drop_if_empty();
     }
 
