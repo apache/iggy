@@ -607,17 +607,19 @@ where
         replica: u8,
         listing: &FreshListing,
         in_use: &BTreeSet<u128>,
-        floors: ProofFloors,
+        mut floors: ProofFloors,
         now: IggyTimestamp,
     ) {
         let sweeps = &self.fresh_sweeps;
         let (settled, unnamed) = {
             let mut states = sweeps.state.borrow_mut();
-            let settled =
-                states
-                    .entry(replica)
-                    .or_default()
-                    .settle(listing, in_use, now, FRESH_OBJECT_GRACE);
+            let settled = states.entry(replica).or_default().settle(
+                listing,
+                in_use,
+                &mut floors,
+                now,
+                FRESH_OBJECT_GRACE,
+            );
             (settled, states.values().map(FreshSweep::len).sum())
         };
         self.metrics.set_fresh_objects(

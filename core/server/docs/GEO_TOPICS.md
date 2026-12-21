@@ -2405,9 +2405,12 @@ that name them. `fresh_sweeps_held` is then 1, and `fresh_objects` and
 the 10 minutes of grace is also logged as a warning.
 
 A sweep keeps an object past its 10 minutes until the stored manifest of each partition with
-batches or proof rows in it reaches the long-term floor that this node committed, because a
-recovery from the bucket starts at that manifest. While the primary of a partition fails to store
-its manifest, the objects of the partition stay and `fresh_objects_proving` grows. A sweep also
+batches or proof rows in it lists every batch the object holds or proves, because a recovery from
+the bucket starts at that manifest. For the batches the object holds, the sweep takes the
+long-term floor that this node had committed at an earlier sweep that already found the object
+unnamed, up to about 10 minutes before, so a manifest that lags the commit by a second under a
+steady stream of sends does not keep it. While the primary of a partition fails to store its manifest, the objects of the
+partition stay and `fresh_objects_proving` grows. A sweep also
 keeps an object while the bucket refuses to read its index or such a manifest, for example after
 a policy change that denies reads under `<prefix>/meta/fresh/`, and logs a warning with the
 error. Each later sweep reads them again. A policy that also denies the read of

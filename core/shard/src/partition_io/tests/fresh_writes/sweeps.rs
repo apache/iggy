@@ -248,6 +248,50 @@ async fn given_sends_in_long_term_segments_no_stored_manifest_lists_when_sweeps_
     assert_eq!(fresh_objects(store), Vec::<u128>::new());
 }
 
+/// The stored manifest lags the floor this replica commits, and under a
+/// steady stream of sends the floor moves on before each store. Two objects
+/// became unnamed while the floor was where the stored manifest still is,
+/// so it lists every batch they hold, and they go once their grace passed,
+/// though the floor moved past it since.
+#[compio::test]
+async fn given_objects_unnamed_at_the_stored_floor_when_the_floor_moves_on_before_the_next_store_should_delete_them_after_the_grace()
+ {
+    let directory = tempfile::tempdir().unwrap();
+    let (owner, executor) = Box::pin(swept_owner(directory.path())).await;
+    let store = executor.0.store();
+    // So the second rewrite does not wait out the pace of an idle partition.
+    owner.set_long_term_rewrite_max_interval(crate::rewrite_pacing::REWRITE_INTERVAL_MIN);
+    let now = IggyTimestamp::now();
+
+    let objects = pumped(&owner, async {
+        let _first = submit_send(&owner, 1, 100);
+        until(&owner, |owner| committed_sends(owner) == 1).await;
+        let _second = submit_send(&owner, 2, 100);
+        until(&owner, |owner| committed_sends(owner) == 2).await;
+        rewrite_up_to(&owner, 1).await;
+        store_manifest(&owner, &executor, namespace()).await;
+        // No manifest is stored from here on.
+        owner.set_manifest_publisher(None);
+        sweep(&owner, now).await;
+
+        let _third = submit_send(&owner, 3, 100);
+        until(&owner, |owner| committed_sends(owner) == 3).await;
+        rewrite_up_to(&owner, 2).await;
+        let objects = fresh_objects(store);
+        assert_eq!(objects.len(), 3);
+        sweep(&owner, past_grace(now)).await;
+        objects
+    })
+    .await;
+
+    assert_eq!(long_term_floor(&owner, namespace()), Some(2));
+    assert_eq!(
+        fresh_objects(store),
+        [objects[2]],
+        "the objects unnamed at the stored floor go"
+    );
+}
+
 /// Rewrites through the owner's writer, and ends every segment at `up_to` at
 /// the latest, the way the size cap of a segment ends one before the commit
 /// point. Past `up_to` it rewrites nothing.

@@ -61,12 +61,18 @@
 //! alone starts from: an origin recovery starts at the floor of the stored
 //! manifest, which only the primary stores and which lags the commit. A
 //! long-term segment that no stored manifest lists holds nothing for such
-//! a recovery. So the delete also keeps an object while a partition with a
-//! row in it has a stored manifest whose floor is below the floor of that
-//! partition on this replica, whether the row holds batches or proofs.
+//! a recovery. So the delete also keeps an object while the stored manifest
+//! of a partition with a row in it does not list every batch the row holds
+//! or proves. A row of batches carries no offsets, but every batch of it
+//! that committed is at or below the floor of its partition when a sweep
+//! first found the object unnamed, and so below the floor of any later
+//! sweep. The delete checks such a row against the floor of an earlier
+//! sweep, which the stored manifest has long reached under a steady stream
+//! of writes, and a row of proofs against the last batch it proves.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use consensus::Consensus;
@@ -74,8 +80,9 @@ use futures::FutureExt;
 use futures::future::LocalBoxFuture;
 use iggy_common::IggyTimestamp;
 use iggy_object_store::{
-    FreshIndex, FreshObjectError, FreshObjectId, KeyLayout, ListRequest, ObjectPrefix, ObjectStore,
-    ObjectStoreError, TierExecutor, TierJobCancelled, TierJobClass, TierJobRequest, TierScopeToken,
+    FreshIndex, FreshObjectError, FreshObjectId, FreshProofRow, KeyLayout, ListRequest,
+    ObjectPrefix, ObjectStore, ObjectStoreError, TierExecutor, TierJobCancelled, TierJobClass,
+    TierJobRequest, TierScopeToken,
 };
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
@@ -250,7 +257,13 @@ pub type FreshDeleteOutcome = Result<FreshDeleted, TierJobCancelled>;
 pub struct ProofFloors {
     local: BTreeMap<(u64, u64), Option<u64>>,
     remote: BTreeSet<(u64, u64)>,
+    /// The floors of an earlier sweep that ran once every object the delete
+    /// is for was unnamed, `None` to check their batches against `local`.
+    unnamed_by: Option<Arc<FloorMap>>,
 }
+
+/// Long-term floors by the namespace and the incarnation of a partition.
+type FloorMap = BTreeMap<(u64, u64), Option<u64>>;
 
 impl ProofFloors {
     /// The partition of `namespace` and `created_revision` has its long-term
@@ -302,15 +315,30 @@ impl ProofFloors {
     }
 
     /// The partitions with a row in `index` that have a long-term floor
-    /// here, each with that floor.
-    fn committed_floors<'a>(
+    /// here, each with the lowest floor a stored manifest must have to list
+    /// every batch of the row that committed and every batch it proves.
+    /// For an object that [`Self::needs`] does not keep. A row of neither
+    /// needs none.
+    fn stored_floors_needed<'a>(
         &'a self,
         index: &'a FreshIndex,
     ) -> impl Iterator<Item = ((u64, u64), u64)> + 'a {
         index.directory().iter().filter_map(|row| {
             let partition = (row.namespace, row.created_revision);
-            let floor = (*self.local.get(&partition)?)?;
-            Some((partition, floor))
+            let committed = (*self.local.get(&partition)?)?;
+            let batches = (row.batch_count > 0).then(|| {
+                self.unnamed_by
+                    .as_ref()
+                    .and_then(|floors| *floors.get(&partition)?)
+                    .map_or(committed, |floor| floor.min(committed))
+            });
+            let proofs = index
+                .proofs_of(row)
+                .iter()
+                .filter_map(FreshProofRow::end_offset)
+                .max()
+                .map(|end| end.saturating_sub(1));
+            Some((partition, batches.max(proofs)?))
         })
     }
 }
@@ -329,7 +357,7 @@ pub trait FreshObjectSweeper {
 
     /// Delete the fresh objects `objects`, but those whose proof rows
     /// `floors` still needs, and those of a partition whose stored manifest
-    /// is behind its floor in `floors`.
+    /// does not list every batch they hold or prove, by `floors`.
     fn delete(
         &self,
         objects: Vec<u128>,
@@ -449,7 +477,7 @@ enum Unread {
 
 /// Whether the delete keeps the fresh object `id`, from a read of its
 /// index: for a proof row that `floors` needs, or for a row of a partition
-/// whose stored manifest has its floor below the one `floors` holds for it.
+/// whose stored manifest does not list every batch the row holds or proves.
 /// `stored_floors` holds the floors of the manifests the job read, so each
 /// is read once. An object that is gone, that is empty, or that holds no
 /// index this build reads, is not kept.
@@ -479,7 +507,7 @@ async fn keeps<S: ObjectStore>(
     if floors.needs(&index) {
         return Ok(true);
     }
-    for (partition, committed) in floors.committed_floors(&index) {
+    for (partition, needed) in floors.stored_floors_needed(&index) {
         let stored = match stored_floors.get(&partition) {
             Some(StoredFloor::Read(stored)) => *stored,
             Some(StoredFloor::Unread) => return Err(Unread::ManifestFailedBefore),
@@ -495,7 +523,7 @@ async fn keeps<S: ObjectStore>(
                 read.map_err(Unread::Failed)?
             }
         };
-        if stored < Some(committed) {
+        if stored < Some(needed) {
             return Ok(true);
         }
     }
@@ -630,17 +658,43 @@ pub struct FreshSettled {
     pub found_unnamed: usize,
 }
 
-/// What the sweeps of a replica keep between them: the fresh objects that
-/// nothing names, each with when a sweep first found it so, and where the
-/// listing of each scope stopped.
+/// Floors of earlier sweeps that a sweep keeps, each a quarter of the grace
+/// after the one before, so the oldest is about a grace old.
+const FLOOR_HISTORY_MAX: usize = 5;
+
+/// What the sweeps of a replica keep between them.
 ///
-/// A sweep lists only a part of a scope that holds more keys than its share.
-/// The objects of the other parts stay here as they were, and their grace
-/// period runs on.
+/// The fresh objects that nothing names, each with when a sweep first found
+/// it so, where the listing of each scope stopped, and the floors of a few
+/// earlier sweeps. A sweep lists only a part of a scope that holds more keys
+/// than its share. The objects of the other parts stay here as they were,
+/// and their grace period runs on.
 #[derive(Debug, Default)]
 pub struct FreshSweep {
-    unnamed: BTreeMap<u128, IggyTimestamp>,
+    unnamed: BTreeMap<u128, Unnamed>,
     cursors: BTreeMap<FreshListScope, FreshListCursor>,
+    /// Sweeps taken in so far.
+    settled: u64,
+    /// Oldest first. Told apart by their number, not their time, which a
+    /// clock that steps back would put out of order.
+    floor_history: VecDeque<SweptFloors>,
+}
+
+/// An object that nothing names.
+#[derive(Debug, Clone, Copy)]
+struct Unnamed {
+    /// When the first sweep that found it unnamed ran.
+    since: IggyTimestamp,
+    /// The number of that sweep.
+    found_by: u64,
+}
+
+/// The long-term floors one sweep found.
+#[derive(Debug)]
+struct SweptFloors {
+    sweep: u64,
+    at: IggyTimestamp,
+    floors: Arc<FloorMap>,
 }
 
 impl FreshSweep {
@@ -670,13 +724,20 @@ impl FreshSweep {
     /// An object is deleted once every sweep since one first listed it
     /// found it unnamed for `grace`, whether those sweeps listed it again or
     /// not. One that a sweep finds named again starts over.
+    ///
+    /// `floors` are the long-term floors the sweep found. It takes the
+    /// floors of the oldest earlier sweep that ran once every due object
+    /// was unnamed, which the delete checks the batches of those objects
+    /// against.
     pub fn settle(
         &mut self,
         listing: &FreshListing,
         in_use: &BTreeSet<u128>,
+        floors: &mut ProofFloors,
         now: IggyTimestamp,
         grace: Duration,
     ) -> FreshSettled {
+        self.settled += 1;
         for listed in &listing.scopes {
             match &listed.end {
                 FreshListEnd::Truncated(continuation) => {
@@ -716,25 +777,63 @@ impl FreshSweep {
         });
         let mut found_unnamed = 0;
         for id in objects.difference(in_use) {
-            let _: &mut IggyTimestamp = self.unnamed.entry(*id).or_insert_with(|| {
+            let _: &mut Unnamed = self.unnamed.entry(*id).or_insert_with(|| {
                 found_unnamed += 1;
-                now
+                Unnamed {
+                    since: now,
+                    found_by: self.settled,
+                }
             });
         }
-        let grace = u64::try_from(grace.as_micros()).unwrap_or(u64::MAX);
-        let due = self
+        let grace_micros = u64::try_from(grace.as_micros()).unwrap_or(u64::MAX);
+        let due: Vec<(u128, Unnamed)> = self
             .unnamed
             .iter()
-            .filter(|(_, since)| now.as_micros().saturating_sub(since.as_micros()) >= grace)
-            .map(|(id, _)| *id)
+            .filter(|(_, unnamed)| {
+                now.as_micros().saturating_sub(unnamed.since.as_micros()) >= grace_micros
+            })
+            .map(|(id, unnamed)| (*id, *unnamed))
             .collect();
-        FreshSettled { due, found_unnamed }
+        self.record_floors(floors, now, grace);
+        let last_found = due.iter().map(|(_, unnamed)| unnamed.found_by).max();
+        floors.unnamed_by = last_found.and_then(|last_found| {
+            self.floor_history
+                .iter()
+                .find(|swept| swept.sweep >= last_found)
+                .map(|swept| Arc::clone(&swept.floors))
+        });
+        FreshSettled {
+            due: due.into_iter().map(|(id, _)| id).collect(),
+            found_unnamed,
+        }
+    }
+
+    /// Keep the local floors of this sweep, unless the newest kept is not
+    /// a quarter of `grace` old yet. A clock that stepped back keeps none
+    /// for a while, which leaves the delete to the floors of this sweep.
+    fn record_floors(&mut self, floors: &ProofFloors, now: IggyTimestamp, grace: Duration) {
+        let spacing = u64::try_from((grace / 4).as_micros()).unwrap_or(u64::MAX);
+        if self
+            .floor_history
+            .back()
+            .is_some_and(|newest| now.as_micros().saturating_sub(newest.at.as_micros()) < spacing)
+        {
+            return;
+        }
+        self.floor_history.push_back(SweptFloors {
+            sweep: self.settled,
+            at: now,
+            floors: Arc::new(floors.local.clone()),
+        });
+        while self.floor_history.len() > FLOOR_HISTORY_MAX {
+            let _: Option<SweptFloors> = self.floor_history.pop_front();
+        }
     }
 
     /// Forget the objects a delete removed.
     pub fn forget(&mut self, deleted: &[u128]) {
         for id in deleted {
-            let _: Option<IggyTimestamp> = self.unnamed.remove(id);
+            let _: Option<Unnamed> = self.unnamed.remove(id);
         }
     }
 
@@ -996,7 +1095,13 @@ mod tests {
     /// and nothing is named.
     fn due(sweep: &mut FreshSweep, listing: &FreshListing, now: IggyTimestamp) -> Vec<u128> {
         sweep
-            .settle(listing, &BTreeSet::new(), now, FRESH_OBJECT_GRACE)
+            .settle(
+                listing,
+                &BTreeSet::new(),
+                &mut ProofFloors::default(),
+                now,
+                FRESH_OBJECT_GRACE,
+            )
             .due
     }
 
@@ -1198,7 +1303,13 @@ mod tests {
         assert_eq!(due(&mut sweep, &listing, at(100)), NONE);
         assert_eq!(
             sweep
-                .settle(&listing, &named, at(400), FRESH_OBJECT_GRACE)
+                .settle(
+                    &listing,
+                    &named,
+                    &mut ProofFloors::default(),
+                    at(400),
+                    FRESH_OBJECT_GRACE
+                )
                 .due,
             NONE
         );
@@ -1220,7 +1331,13 @@ mod tests {
         let rest = listing_of(scope, Some(first), &[second], FreshListEnd::Complete);
         assert_eq!(due(&mut sweep, &start, at(100)), NONE);
 
-        let settled = sweep.settle(&rest, &BTreeSet::from([first]), at(200), FRESH_OBJECT_GRACE);
+        let settled = sweep.settle(
+            &rest,
+            &BTreeSet::from([first]),
+            &mut ProofFloors::default(),
+            at(200),
+            FRESH_OBJECT_GRACE,
+        );
 
         assert_eq!((settled.found_unnamed, sweep.len()), (1, 1));
         assert_eq!(due(&mut sweep, &start, at(700)), NONE);
@@ -1234,8 +1351,15 @@ mod tests {
         let listing = listing(&[id(REPLICA, 1), id(REPLICA, 2)]);
         let in_use = BTreeSet::from([id(REPLICA, 2)]);
 
-        sweep.settle(&listing, &in_use, at(100), FRESH_OBJECT_GRACE);
-        let settled = sweep.settle(&listing, &in_use, at(10_000), FRESH_OBJECT_GRACE);
+        let mut floors = ProofFloors::default();
+        sweep.settle(&listing, &in_use, &mut floors, at(100), FRESH_OBJECT_GRACE);
+        let settled = sweep.settle(
+            &listing,
+            &in_use,
+            &mut floors,
+            at(10_000),
+            FRESH_OBJECT_GRACE,
+        );
 
         assert_eq!(settled.due, vec![id(REPLICA, 1)]);
     }
@@ -2004,6 +2128,51 @@ mod tests {
         assert_eq!(delete().await, FreshDeleted::default());
         assert_eq!(store.inner.keys(), vec![manifest_key()]);
     }
+    /// Under a steady stream of writes the stored manifest is behind the
+    /// floor this replica committed at every sweep. An object of batches
+    /// that a sweep found unnamed at the floor the stored manifest reached
+    /// goes once its grace passed. One that proves batches the stored
+    /// manifest does not list stays, though the committed floor passed them.
+    #[compio::test]
+    async fn given_a_stored_manifest_at_the_floor_where_objects_became_unnamed_when_the_floor_moved_on_should_delete_only_those_it_lists_all_of()
+     {
+        let sweeper = sweeper();
+        let store = sweeper.executor().store();
+        let (proof, proof_bytes) = proving_object(5, 1, 10, 6);
+        let (batch, batch_bytes) = batch_object(6);
+        store_bytes(store, proof, proof_bytes).await;
+        store_bytes(store, batch, batch_bytes).await;
+        store_manifest(store, Some(11)).await;
+        let listed = listing(&[proof, batch]);
+        let mut sweep = FreshSweep::default();
+        let unnamed = sweep.settle(
+            &listed,
+            &BTreeSet::new(),
+            &mut (*floors(Some(11))).clone(),
+            at(100),
+            FRESH_OBJECT_GRACE,
+        );
+        assert_eq!(unnamed.found_unnamed, 2);
+
+        let mut moved_on = (*floors(Some(20))).clone();
+        let settled = sweep.settle(
+            &listed,
+            &BTreeSet::new(),
+            &mut moved_on,
+            at(100 + FRESH_OBJECT_GRACE.as_secs()),
+            FRESH_OBJECT_GRACE,
+        );
+        assert_eq!(settled.due, [proof, batch]);
+        let deleted = sweeper
+            .delete(settled.due, Rc::new(moved_on), TierScope::new().token())
+            .await
+            .unwrap();
+
+        assert_eq!(deleted.kept, [proof], "it proves batches up to 15");
+        assert_eq!(deleted.failed, NONE);
+        assert!(!store.keys().contains(&layout().fresh_key(batch)));
+    }
+
     /// A delete job reads the manifest of a partition once, for the first of
     /// its objects. When the store refuses that read, every later object of
     /// the partition in the job stays for the same failure, and none counts
