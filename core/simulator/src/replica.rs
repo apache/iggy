@@ -137,6 +137,12 @@ fn load_local_checkpoint(data_dir: &std::path::Path) -> Option<(IggySnapshot, u1
     Some(loaded)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ClusterMode {
+    Default,
+    Authenticated,
+}
+
 /// What [`new_shard`] builds one shard of a sim replica from. The fields are
 /// described with [`new_shard`].
 pub struct ShardParams<'a> {
@@ -150,6 +156,7 @@ pub struct ShardParams<'a> {
     pub reply_inbox: shard::Receiver<shard::ShardFrame>,
     pub clock: ConsensusClock,
     pub shell: bool,
+    pub cluster_mode: ClusterMode,
     pub seed_root: bool,
     pub reader_bundle: Option<SimMetadataBundle>,
     pub superblock: Option<Rc<SimSuperblock>>,
@@ -215,6 +222,7 @@ pub fn new_shard(
         reply_inbox,
         clock,
         shell,
+        cluster_mode,
         seed_root,
         reader_bundle,
         superblock,
@@ -263,10 +271,15 @@ pub fn new_shard(
         SimSnapshot,
         SimSuperblock,
     > = Rc::new(RefCell::new(None));
-    let config = Arc::new(ServerConfig {
+    let mut config = ServerConfig {
         path: system_path.to_string_lossy().into_owned(),
         ..ServerConfig::default()
-    });
+    };
+    if cluster_mode == ClusterMode::Authenticated {
+        config.cluster.enabled = true;
+        config.cluster.auth.enabled = true;
+    }
+    let config = Arc::new(config);
     let host = ServerHost::new(
         &SharedSimOutbox(Rc::clone(bus)),
         &shard_handle,

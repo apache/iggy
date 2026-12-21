@@ -21,6 +21,7 @@ use super::{
 };
 use crate::journal::MessageLookup;
 use crate::migration_import::IMPORTED_OFFSET_GENERATION;
+use consensus::client_table::is_partition_receipt_operation;
 use consensus::{
     Consensus, LocalRequestOrder, PartitionDiagEvent, Pipeline, PlaneKind, ReplicaLogContext,
     RequestLogEvent, Sequencer, SimEventKind, build_reply_from_request, emit_partition_diag,
@@ -47,6 +48,7 @@ use tracing::warn;
 /// source the partition's log comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RequestSource {
+    ReceiptOnly,
     /// A client of this cluster.
     Client,
     /// The node's upload path, with a placed batch.
@@ -125,6 +127,27 @@ where
         self.admit_request(message, reply, RequestSource::Client)
             .await;
         self.release_send_space();
+    }
+
+    /// Resolve a retry during an export without admitting a new write.
+    pub async fn migration_receipt(
+        &self,
+        message: Message<RoutedRequestHeader>,
+    ) -> Option<Message<ReplyHeader>> {
+        if !is_partition_receipt_operation(message.header().operation)
+            || is_auto_commit_client(message.header().client)
+        {
+            return None;
+        }
+        let (sender, receiver) = consensus::oneshot_channel();
+        let mut reply = Some(sender);
+        let disposition = self
+            .request_disposition(message, &mut reply, RequestSource::ReceiptOnly)
+            .await;
+        if disposition.is_continue() || reply.is_some() {
+            return None;
+        }
+        receiver.await.ok()
     }
 
     /// [`Self::on_request`] for the `SendMessages` request of a client whose
@@ -376,6 +399,10 @@ where
         if !is_auto_commit_client(client_id) {
             self.refuse_duplicate_request(&message, reply, client_id, request)
                 .await?;
+            if source == RequestSource::ReceiptOnly {
+                return ControlFlow::Break(());
+            }
+            self.refuse_during_coordination(&message, reply).await?;
         }
 
         self.refuse_unplaceable_send(&message, reply).await?;
@@ -517,23 +544,8 @@ where
             .await;
             return ControlFlow::Break(());
         }
-        let coordination_refusal = self
-            .handover_refusal(message)
-            .map(|refusal| (IggyError::TransientNotAccepted, refusal))
-            .or_else(|| {
-                self.migration_seal_refusal(message)
-                    .map(|refusal| (IggyError::ClusterOperationActive, refusal))
-            });
-        if let Some((error, refusal)) = coordination_refusal {
-            Self::send_partition_deny_or_log(
-                consensus,
-                message.header(),
-                error.as_code(),
-                refusal,
-                reply.take(),
-            )
-            .await;
-            return ControlFlow::Break(());
+        if is_auto_commit_client(message.header().client) {
+            self.refuse_during_coordination(message, reply).await?;
         }
         // Behind a whole batch no stored manifest lists yet, a placed one
         // would be lost with it in an origin recovery. The rewrite
@@ -567,6 +579,32 @@ where
                 message.header(),
                 IggyError::TransientNotAccepted.as_code(),
                 "non-primary transient reply send failed",
+                reply.take(),
+            )
+            .await;
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    }
+
+    async fn refuse_during_coordination(
+        &self,
+        message: &Message<RoutedRequestHeader>,
+        reply: &mut Option<consensus::Sender<Message<ReplyHeader>>>,
+    ) -> ControlFlow<()> {
+        let coordination_refusal = self
+            .handover_refusal(message)
+            .map(|refusal| (IggyError::TransientNotAccepted, refusal))
+            .or_else(|| {
+                self.migration_seal_refusal(message)
+                    .map(|refusal| (IggyError::ClusterOperationActive, refusal))
+            });
+        if let Some((error, refusal)) = coordination_refusal {
+            Self::send_partition_deny_or_log(
+                self.consensus(),
+                message.header(),
+                error.as_code(),
+                refusal,
                 reply.take(),
             )
             .await;

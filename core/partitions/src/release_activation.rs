@@ -470,7 +470,7 @@ impl<B: MessageBus, SB: SuperblockStore> IggyPartition<B, SB> {
             Some(PartitionReleaseFloor::Initialized(_)) => CROSSING_BYTES - INITIALIZED_BYTES,
             Some(PartitionReleaseFloor::Crossed(_)) => 0,
         };
-        self.state_machines.snapshot_size() + additional <= SNAPSHOT_BYTES_MAX
+        self.state_machines.snapshot_size_with_seal() + additional <= SNAPSHOT_BYTES_MAX
     }
 }
 

@@ -21,7 +21,7 @@ use crate::seeds::SimSeeds;
 use crate::stale_prepare_commit_tests::{isolate, polled};
 use crate::storage::StorageOperation;
 use crate::workload::TransientRejection;
-use crate::{Simulator, setup_reply_is_transient};
+use crate::{ClusterMode, Simulator, setup_reply_is_transient};
 use bytes::Bytes;
 use consensus::{
     Consensus, GroupRole, MEMBER_LAG_MAX, MetadataHandle, PartitionsHandle, Status, VsrConsensus,
@@ -846,6 +846,7 @@ enum Topology {
     Checkpointing,
     /// [`SHELL_SHARDS`] shards each behind the server's dispatch shell.
     Shell,
+    ClusterShell,
 }
 
 /// How long a wait for a guard runs before it reports a violation.
@@ -1353,13 +1354,26 @@ impl Cluster {
         };
         let clients = std::iter::once(CLIENT);
         let mut sim = match topology {
-            Topology::Checkpointing => {
-                let sim = Simulator::with_checkpoints(
-                    usize::from(NODES),
-                    clients,
-                    network,
-                    false,
-                    data.path(),
+            Topology::Checkpointing | Topology::ClusterShell => {
+                let shell = topology == Topology::ClusterShell;
+                let sim = Simulator::build_configured(
+                    crate::BuildParams {
+                        replica_count: usize::from(NODES),
+                        shards_per_replica: if shell { SHELL_SHARDS } else { 1 },
+                        clients,
+                        network_options: network,
+                        shell,
+                        data_dir_root: Some(data.path()),
+                        seed_root: true,
+                        repair_ring_bytes_max: None,
+                        disk_io: server_common::disk_io::DiskIo::Buffered,
+                        fenced_bootstrap: false,
+                    },
+                    if shell {
+                        ClusterMode::Authenticated
+                    } else {
+                        ClusterMode::Default
+                    },
                 );
                 sim.set_metadata_journal_slots(METADATA_JOURNAL_SLOTS);
                 sim
@@ -1375,7 +1389,7 @@ impl Cluster {
         let client = SimClient::new(CLIENT);
         match topology {
             Topology::Checkpointing => sim.register_client_with_primary(&client),
-            Topology::Shell => sim.shell_login(&client),
+            Topology::Shell | Topology::ClusterShell => sim.shell_login(&client),
         }
         Self {
             sim,
@@ -1388,7 +1402,7 @@ impl Cluster {
             seed,
             patience,
             topology,
-            connected: (topology == Topology::Shell).then_some(0),
+            connected: (topology != Topology::Checkpointing).then_some(0),
             offset_kinds: RAW_OFFSET_KINDS.to_vec(),
             next_request_id: 0,
             payloads: 0,
@@ -2392,7 +2406,7 @@ impl Cluster {
     /// the SDK reconnects to the voter it sends to. Returns whether the
     /// connection is bound.
     fn connect(&mut self, target: u8) -> bool {
-        if self.topology != Topology::Shell {
+        if self.topology == Topology::Checkpointing {
             return true;
         }
         for (client, node) in self.sim.take_evictions() {

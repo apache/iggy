@@ -15,13 +15,18 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use crate::{IggyShard, MetadataSubmit, RestorableMetadataStm, ShardsTable};
+use crate::migration_frame::PartitionReceipt;
+use crate::{
+    ConsumerAttachment, IggyShard, LifecycleFrame, MetadataSubmit, RestorableMetadataStm,
+    ShardFrame, ShardsTable, bus_timeout, channel,
+};
 use consensus::{MetadataHandle, PartitionsHandle};
-use iggy_binary_protocol::PrepareHeader;
 use iggy_binary_protocol::requests::cluster::ReportClusterTransitionRequest;
+use iggy_binary_protocol::{Operation, PrepareHeader, ReplyHeader, RoutedRequestHeader};
+use iggy_common::IggyError;
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
-use message_bus::MessageBus;
+use message_bus::{AUTO_COMMIT_CLIENT_ID, MessageBus};
 use metadata::impls::metadata::StreamsFrontend;
 use metadata::stm::activation::ActivationGroupKey;
 use metadata::stm::migration::{
@@ -76,6 +81,63 @@ where
     M: RestorableMetadataStm,
     T: ShardsTable,
 {
+    /// Ask the partition owner for an existing reply without submitting a write.
+    ///
+    /// # Errors
+    /// Returns the migration refusal for a cache miss or a transient error if the owner cannot answer.
+    pub async fn migration_receipt(
+        &self,
+        request: Message<RoutedRequestHeader>,
+        attachment: Option<ConsumerAttachment>,
+        budget: Duration,
+    ) -> Result<Message<ReplyHeader>, IggyError> {
+        let namespace = IggyNamespace::from_raw(request.header().group);
+        let sender = self
+            .shards_table
+            .shard_for(namespace)
+            .and_then(|target| self.senders.get(usize::from(target)))
+            .ok_or(IggyError::TransientNotAccepted)?;
+        let (reply, answer) = channel(1);
+        let frame = LifecycleFrame::MigrationReceipt(PartitionReceipt {
+            request,
+            attachment,
+            reply,
+        });
+        sender
+            .try_send(ShardFrame::lifecycle(frame))
+            .map_err(|_| IggyError::TransientNotAccepted)?;
+        match bus_timeout(&self.bus, budget, answer.recv()).await {
+            Some(Ok(result)) => result,
+            Some(Err(_)) | None => Err(IggyError::TransientNotAccepted),
+        }
+    }
+
+    pub(super) async fn on_migration_receipt(
+        &self,
+        request: Message<RoutedRequestHeader>,
+        attachment: Option<ConsumerAttachment>,
+    ) -> Result<Message<ReplyHeader>, IggyError> {
+        let header = request.header();
+        let namespace = IggyNamespace::from_raw(header.group);
+        if !self.serves_committed_incarnation(header.operation, header.group)
+            || self.plane.partitions().is_tombstoned(&namespace)
+        {
+            return Err(IggyError::TransientNotAccepted);
+        }
+        if let Some(attachment) = attachment {
+            self.validate_partition_attachment(&request, &attachment)?;
+        }
+        let partition = self
+            .plane
+            .partitions()
+            .get_by_ns(&namespace)
+            .ok_or(IggyError::TransientNotAccepted)?;
+        partition
+            .migration_receipt(request)
+            .await
+            .ok_or(IggyError::ClusterOperationActive)
+    }
+
     /// Seal every frozen partition this node holds while an export seals,
     /// report each durable seal, and unseal them after an abort.
     #[expect(
@@ -443,6 +505,48 @@ where
                     }
                 })
         })
+    }
+
+    pub(super) fn admits_evicted_migration_repair(&self, prepare: &Message<PrepareHeader>) -> bool {
+        let header = prepare.header();
+        if header.operation != Operation::StateMachineCommand
+            || header.client != AUTO_COMMIT_CLIENT_ID
+            || header.checksum == 0
+            || header.checksum_body == 0
+        {
+            return false;
+        }
+        let Ok(command) = MachineCommand::decode(prepare.body()) else {
+            return false;
+        };
+        let Some(target) = MigrationSealTarget::from_command(command) else {
+            return false;
+        };
+        let group = ActivationGroupKey {
+            namespace: header.group,
+            incarnation: header.partition_incarnation,
+            configuration_epoch: header.configuration_epoch,
+        };
+        if target.namespace != group.namespace
+            || target.incarnation != group.incarnation
+            || target.configuration_epoch != group.configuration_epoch
+        {
+            return false;
+        }
+        let namespace = IggyNamespace::from_raw(header.group);
+        let Some(partition) = self.plane.partitions().get_by_ns(&namespace) else {
+            return false;
+        };
+        header.cluster == partition.consensus().cluster()
+            && header.configuration_epoch <= partition.consensus().configuration_epoch()
+            && partition
+                .repair()
+                .is_some_and(|session| header.op <= session.commit_to_op)
+            && self.plane.metadata().mux_stm.streams().read(|state| {
+                let migration = &state.cluster.migration;
+                migration.operation(target.operation_id).is_none()
+                    && !migration.issued_unseal(target.operation_id, group)
+            })
     }
 }
 

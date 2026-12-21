@@ -22,6 +22,7 @@ use std::fmt;
 
 use super::codec::MachineCommand;
 use super::snapshot::{SNAPSHOT_BYTES_MAX, SnapshotWriter, StateMachineSnapshot};
+use crate::migration_seal::{self, MIGRATION_SEAL_MACHINE, MigrationSeal};
 
 /// Identifies one kind of command. Each kind has exactly one owning machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -202,6 +203,26 @@ impl StateMachines {
                 });
             }
         }
+        let registers_seal = (machine.as_ref() as &dyn Any).is::<MigrationSeal>();
+        if registers_seal
+            || (machine.holds_state()
+                && self
+                    .machine::<MigrationSeal>(MIGRATION_SEAL_MACHINE)
+                    .is_some())
+        {
+            let bytes = if registers_seal {
+                migration_seal::STATE_BYTES
+            } else {
+                machine.snapshot_size()
+            };
+            let length = self
+                .snapshot_size_with_seal()
+                .saturating_add(super::snapshot::MACHINE_FIXED)
+                .saturating_add(bytes);
+            if length > SNAPSHOT_BYTES_MAX {
+                return Err(RegistrationError::SnapshotTooLarge { length });
+            }
+        }
         for owner in self.owners.values_mut() {
             if *owner >= position {
                 *owner += 1;
@@ -329,6 +350,18 @@ impl StateMachines {
         Ok(snapshot)
     }
 
+    pub(crate) fn snapshot_size_with_seal(&self) -> usize {
+        let size = self.snapshot_size();
+        if self
+            .machine::<MigrationSeal>(MIGRATION_SEAL_MACHINE)
+            .is_some_and(|seal| !seal.holds_state())
+        {
+            size + super::snapshot::MACHINE_FIXED + migration_seal::STATE_BYTES
+        } else {
+            size
+        }
+    }
+
     pub(crate) fn snapshot_size(&self) -> usize {
         super::snapshot::FIXED
             + self
@@ -413,6 +446,11 @@ impl StateMachines {
 /// Why a machine was not registered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RegistrationError {
+    /// The initial state leaves no room for a migration unseal.
+    SnapshotTooLarge {
+        /// Checkpoint bytes including the migration seal.
+        length: usize,
+    },
     /// A machine with the same id is already registered.
     DuplicateMachine(MachineId),
     /// Another machine already owns one of the kinds.
@@ -440,6 +478,10 @@ pub enum RegistrationError {
 impl fmt::Display for RegistrationError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::SnapshotTooLarge { length } => write!(
+                f,
+                "reserving space for the migration seal requires {length} checkpoint bytes, exceeding {SNAPSHOT_BYTES_MAX}"
+            ),
             Self::DuplicateMachine(id) => write!(f, "state machine {id} is already registered"),
             Self::DuplicateOwner { kind, owner } => write!(
                 f,
