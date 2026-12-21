@@ -32,10 +32,11 @@ use bytes::Bytes;
 use futures::stream::{self, FuturesUnordered, StreamExt, TryStreamExt};
 use iggy_binary_protocol::codes::{
     BIND_SESSION_CODE, CANCEL_DEFERRED_REQUEST_CODE, CHANGE_PASSWORD_CODE,
-    DELETE_CONSUMER_OFFSET_CODE, FETCH_MESSAGES_CODE, GET_CONSUMER_OFFSET_CODE,
-    GET_PARTITION_EPOCH_ROUTE_CODE, GET_PARTITION_ROUTE_CODE, LOGIN_REGISTER_CODE,
-    LOGIN_REGISTER_WITH_PAT_CODE, POLL_MESSAGES_CODE, POLL_MESSAGES_DEFERRED_CODE,
-    SEND_MESSAGES_CODE, STORE_CONSUMER_OFFSET_CODE, SYNC_CONSUMER_GROUP_CODE, UPDATE_RESOURCE_CODE,
+    DELETE_CONSUMER_OFFSET_CODE, FETCH_MESSAGES_CODE, FETCH_MESSAGES_FROM_REPLICA_CODE,
+    GET_CONSUMER_OFFSET_CODE, GET_PARTITION_EPOCH_ROUTE_CODE, GET_PARTITION_ROUTE_CODE,
+    LOGIN_REGISTER_CODE, LOGIN_REGISTER_WITH_PAT_CODE, POLL_MESSAGES_CODE,
+    POLL_MESSAGES_DEFERRED_CODE, SEND_MESSAGES_CODE, STORE_CONSUMER_OFFSET_CODE,
+    SYNC_CONSUMER_GROUP_CODE, UPDATE_RESOURCE_CODE,
 };
 use iggy_binary_protocol::consensus::{Operation, RequestHeader, operation_for_code};
 use iggy_binary_protocol::primitives::partition_history::PartitionContext;
@@ -63,6 +64,7 @@ use iggy_common::{
     DiagnosticEvent, FetchedSection, HeaderKind, Identifier, IggyError, OptionKey, Partitioning,
     PartitioningKind, RoutedCount, calculate_32,
 };
+use racks::{RackCache, reads_on_replicas};
 use route_cache::RouteCache;
 use std::future::pending;
 use std::ops::ControlFlow;
@@ -72,6 +74,7 @@ use tokio::sync::{OnceCell, OwnedSemaphorePermit, Semaphore, SemaphorePermit, wa
 use tokio::time::{Instant, sleep, timeout_at};
 use tracing::debug;
 
+mod racks;
 mod route_cache;
 
 pub const MAX_DEFERRED_REQUESTS: usize = 64;
@@ -162,6 +165,10 @@ pub struct OperationDriver {
     routes: Mutex<RouteCache>,
     discovery: Mutex<Weak<OnceCell<bool>>>,
     deferred_requests: tokio::sync::Semaphore,
+    /// The rack of the client, which reads from the replicas and sends to
+    /// the primaries in it.
+    client_rack: Option<String>,
+    racks: Mutex<RackCache>,
 }
 
 impl OperationDriver {
@@ -173,6 +180,17 @@ impl OperationDriver {
             routes: Mutex::default(),
             discovery: Mutex::default(),
             deferred_requests: tokio::sync::Semaphore::new(MAX_DEFERRED_REQUESTS),
+            client_rack: None,
+            racks: Mutex::default(),
+        }
+    }
+
+    /// The driver of a client in `client_rack`, `None` for one that reads
+    /// and sends through the primaries only.
+    pub(crate) fn with_client_rack(self, client_rack: Option<String>) -> Self {
+        Self {
+            client_rack,
+            ..self
         }
     }
 
@@ -367,9 +385,10 @@ impl OperationDriver {
         .await
     }
 
-    /// The partitions grouped by primary endpoint and split to fit one wait
-    /// request each. Each group keeps the order of `partitions`, and the first
-    /// failed lookup in that order is the error.
+    /// The partitions grouped by primary and by the node that reads them,
+    /// and split to fit one wait request each. Without a client rack that
+    /// node is the primary. Each group keeps the order of `partitions`, and
+    /// the first failed lookup in that order is the error.
     pub(crate) async fn readiness_groups(
         &self,
         stream_id: &Identifier,
@@ -386,13 +405,21 @@ impl OperationDriver {
                 operation_deadline(),
             )
             .await?;
-        let mut endpoints = std::collections::BTreeMap::<u8, Vec<u32>>::new();
+        self.refresh_racks(stream_id, topic_id).await;
+        let mut endpoints = std::collections::BTreeMap::<(u8, u8), Vec<u32>>::new();
+        let racks = self.racks();
+        let now = Instant::now();
         for (&partition_id, route) in partitions.iter().zip(routes) {
+            let primary = route.primary_replica;
+            let reader = self.client_rack.as_deref().map_or(primary, |rack| {
+                racks.read_node(rack, stream_id, topic_id, partition_id, primary, now)
+            });
             endpoints
-                .entry(route.primary_replica)
+                .entry((primary, reader))
                 .or_default()
                 .push(partition_id);
         }
+        drop(racks);
         let mut groups = Vec::with_capacity(endpoints.len());
         for replica_partitions in endpoints.into_values() {
             groups.extend(
@@ -433,6 +460,9 @@ impl OperationDriver {
         Ok(sections)
     }
 
+    /// A fetch that stores no offset and reads no stored one goes to the
+    /// replica in the rack of the client that [`Self::replica_for`] names.
+    /// Any failure there pauses that replica and reads from the primary.
     async fn fetch_response(&self, request: &FetchMessagesRequest) -> Result<CallReply, IggyError> {
         DeferredPollOptions::from(request).validate_fetch(request.count)?;
         let started = Instant::now();
@@ -456,23 +486,49 @@ impl OperationDriver {
                 .iter()
                 .any(|target| target.strategy.kind == WirePollingStrategy::next().kind);
         with_deadline(deadline, async {
+            if reads_on_replicas(&request) {
+                self.refresh_racks(&stream_id, &topic_id).await;
+            }
+            let replica = self.replica_for(&stream_id, &topic_id, &request);
             let _lease = self.deferred_lease().await?;
-            let call = Call::new(
-                FETCH_MESSAGES_CODE,
-                request.to_bytes(),
-                RequestTarget::Partition(PartitionTarget {
-                    stream_id: &stream_id,
-                    topic_id: &topic_id,
-                    partition_id,
-                    context: Some(self.read_context()),
-                }),
-                operation_deadline(),
-            );
+            let call = |code| {
+                Call::new(
+                    code,
+                    request.to_bytes(),
+                    RequestTarget::Partition(PartitionTarget {
+                        stream_id: &stream_id,
+                        topic_id: &topic_id,
+                        partition_id,
+                        context: Some(self.read_context()),
+                    }),
+                    operation_deadline(),
+                )
+            };
+            if let Some(replica) = replica {
+                let call = Call {
+                    started,
+                    replica: Some(replica),
+                    fetch: Some(request.clone()),
+                    ..call(FETCH_MESSAGES_FROM_REPLICA_CODE)
+                };
+                match self.drive_with_retries(call, Attempts::Once).await {
+                    Ok(reply) => return Ok(reply),
+                    Err(failure) if ends_every_call(&failure.error) => return Err(failure.error),
+                    Err(failure) => {
+                        debug!(
+                            "Replica {replica} failed a read in the rack of the client: {}. It reads from the primaries for a while.",
+                            failure.error
+                        );
+                        self.racks().pause_node(replica, Instant::now());
+                    }
+                }
+            }
+            let primary_call = call(FETCH_MESSAGES_CODE);
             self.drive_reply(Call {
                 started,
                 progress_poll,
                 fetch: Some(request),
-                ..call
+                ..primary_call
             })
             .await
         })
@@ -518,7 +574,8 @@ impl OperationDriver {
                     .await;
             }
             // Each target carries its own fence, and a zero one takes the route.
-            FETCH_MESSAGES_CODE => {
+            // The driver picks the replica of a read from one.
+            FETCH_MESSAGES_CODE | FETCH_MESSAGES_FROM_REPLICA_CODE => {
                 let request = FetchMessagesRequest::decode_from(&payload)
                     .map_err(|_| IggyError::InvalidCommand)?;
                 return self.fetch_messages(&request).await;
@@ -606,6 +663,7 @@ impl OperationDriver {
                 POLL_MESSAGES_CODE
                     | POLL_MESSAGES_DEFERRED_CODE
                     | FETCH_MESSAGES_CODE
+                    | FETCH_MESSAGES_FROM_REPLICA_CODE
                     | CANCEL_DEFERRED_REQUEST_CODE
                     | GET_CONSUMER_OFFSET_CODE
             )
@@ -1610,9 +1668,21 @@ impl OperationDriver {
         let Ok(sections) = FetchMessagesSectionIterator::new(body) else {
             return;
         };
+        let (stream_id, topic_id) = (&partition.key.stream_id, &partition.key.topic_id);
+        let refused = sections.filter(|section| section.header.status != STATUS_OK);
+        if call.replica.is_some() {
+            // A replica refuses what it cannot serve fresh, and the primary
+            // still serves it, so its route stays.
+            let refused: Vec<u32> = refused.map(|section| section.header.partition_id).collect();
+            if !refused.is_empty() {
+                self.racks()
+                    .pause_partitions(stream_id, topic_id, &refused, Instant::now());
+            }
+            return;
+        }
         let mut moved = Vec::new();
         let mut invalid = Vec::new();
-        for section in sections.filter(|section| section.header.status != STATUS_OK) {
+        for section in refused {
             let partition_id = section.header.partition_id;
             match IggyError::from_code(section.header.status) {
                 IggyError::NotPrimary => moved.push(partition_id),
@@ -1626,7 +1696,6 @@ impl OperationDriver {
         if moved.is_empty() && invalid.is_empty() {
             return;
         }
-        let (stream_id, topic_id) = (&partition.key.stream_id, &partition.key.topic_id);
         let mut routes = self.routes();
         routes.may_have_moved(stream_id, topic_id, &moved);
         routes.invalidate_partitions(stream_id, topic_id, &invalid);
@@ -1896,6 +1965,11 @@ impl OperationDriver {
 
     fn routes(&self) -> MutexGuard<'_, RouteCache> {
         self.routes.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Taken after [`Self::routes`] when a caller holds both.
+    fn racks(&self) -> MutexGuard<'_, RackCache> {
+        self.racks.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -2311,7 +2385,7 @@ impl Call {
                     remaining(request.wait_us, request.request_timeout_us)?;
                 Ok(Some(request.to_bytes()))
             }
-            FETCH_MESSAGES_CODE => {
+            FETCH_MESSAGES_CODE | FETCH_MESSAGES_FROM_REPLICA_CODE => {
                 let mut request = self.fetch.clone().ok_or(IggyError::InvalidCommand)?;
                 (request.wait_us, request.request_timeout_us) =
                     remaining(request.wait_us, request.request_timeout_us)?;
@@ -2371,8 +2445,10 @@ impl Call {
     /// Fetches and deferred-poll retries leave time for the reply. The resend after a first
     /// `NotPrimary` is a retry too, although it does not pause.
     fn attempt_deadline(&self) -> Instant {
-        if self.code == FETCH_MESSAGES_CODE
-            || (self.code == POLL_MESSAGES_DEFERRED_CODE && (self.retries > 0 || self.not_primary))
+        if matches!(
+            self.code,
+            FETCH_MESSAGES_CODE | FETCH_MESSAGES_FROM_REPLICA_CODE
+        ) || (self.code == POLL_MESSAGES_DEFERRED_CODE && (self.retries > 0 || self.not_primary))
         {
             self.deadline
                 .checked_sub(Duration::from_micros(MIN_DEFERRED_POLL_REPLY_MARGIN_US))
@@ -2475,6 +2551,15 @@ const fn takes_route_incarnation(code: u32) -> bool {
             | GET_CONSUMER_OFFSET_CODE
             | STORE_CONSUMER_OFFSET_CODE
             | DELETE_CONSUMER_OFFSET_CODE
+    )
+}
+
+/// Whether `error` ends every call of the client, so a read that failed on
+/// a replica does not go on to the primary.
+const fn ends_every_call(error: &IggyError) -> bool {
+    matches!(
+        error,
+        IggyError::ClientShutdown | IggyError::NotConnected | IggyError::Unauthenticated
     )
 }
 

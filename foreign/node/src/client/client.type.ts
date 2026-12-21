@@ -137,6 +137,13 @@ export type RawClient = {
    */
   readinessGroups?: (streamId: Id, topicId: Id, partitions: number[], options?: SendCommandOptions) =>
     Promise<number[][]>,
+  /**
+   * The partitions of a topic of `count` that a balanced send prefers: those
+   * whose primary is in the rack of the client, and those whose primary it
+   * has not seen yet. Empty when every partition is as good as another.
+   */
+  balancedPartitions?: (streamId: Id, topicId: Id, count: number, options?: SendCommandOptions) =>
+    Promise<number[]>,
   /** The transport and the address of the node that the client talks to */
   connectionInfo?: () => ConnectionInfo,
   /** Dials now, unless the client is signed in */
@@ -274,5 +281,12 @@ export type ClientConfig = {
   /** Maximum active plus retained mutations across this client. Default: 256. */
   maxPendingOperations?: number,
   /** Frozen mutation headers and bodies, including retained and writer-owned bytes. Default: 64 MiB. */
-  maxPendingOperationBytes?: number
+  maxPendingOperationBytes?: number,
+  /**
+   * The rack or zone of the client, none by default. A client with a rack
+   * reads a fetch from an in-sync replica in its rack when one serves every
+   * partition of the fetch, and its balanced sends prefer the partitions
+   * whose primary is in its rack. Must not be empty.
+   */
+  clientRack?: string
 }

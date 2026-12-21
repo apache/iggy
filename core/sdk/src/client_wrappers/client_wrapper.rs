@@ -72,10 +72,6 @@ use tokio::time::timeout;
 // method that calls the transport's own impl. Each trait carries `#[whichever::dispatchable]`
 // in `iggy_common`, which hands its signatures to this crate.
 /// A client of any transport. Each call of a client trait goes to the client inside.
-#[expect(
-    clippy::large_enum_variant,
-    reason = "boxing a variant changes the payload type of a public enum"
-)]
 #[derive(Debug)]
 #[whichever::dispatch(Client, from = false)]
 #[whichever::dispatch(ClusterClient)]
@@ -332,13 +328,13 @@ impl ClientWrapper {
             }
             Self::Http(_) => Err(IggyError::FeatureUnavailable),
             Self::Tcp(client) => {
-                select_counted_partition(client, stream, topic, partitioning, count)
+                select_counted_partition(client, stream, topic, partitioning, count).await
             }
             Self::Quic(client) => {
-                select_counted_partition(client, stream, topic, partitioning, count)
+                select_counted_partition(client, stream, topic, partitioning, count).await
             }
             Self::WebSocket(client) => {
-                select_counted_partition(client, stream, topic, partitioning, count)
+                select_counted_partition(client, stream, topic, partitioning, count).await
             }
         }
     }

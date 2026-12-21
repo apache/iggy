@@ -75,6 +75,8 @@ Rust TCP, QUIC and WebSocket use the same canonical keys for reconnection and ce
 
 Deprecated aliases remain accepted and emit a deprecation warning for each occurrence through Rust's tracing system. Applications need a configured subscriber to display these warnings. Canonical and deprecated names for the same option share last-occurrence precedence when their values are valid. QUIC does not accept `reconnection_retries`, and TCP and WebSocket do not accept the QUIC-specific aliases.
 
+TCP, QUIC and WebSocket also accept `client_rack`, the rack or zone of the client, such as `client_rack=eu-west-1a`. The client then reads from the in-sync replica in its rack and sends to the primaries in it, see [Read and send in the client's rack](/docs/clustering/client-failover#read-and-send-in-the-clients-rack). An empty value is refused with `InvalidConnectionString`. Without the key, the client reads and sends through the primaries.
+
 Retry counts accept a non-negative 32-bit unsigned integer or `unlimited`. Malformed retry counts now return `InvalidConnectionString` rather than `InvalidNumberValue` in the updated Rust parsers. Certificate-validation defaults remain transport-specific: `true` for TCP and `false` for QUIC and WebSocket. For native SDK compatibility, see the section below.
 
 ## TCP options
@@ -199,10 +201,10 @@ Committing fetches use a separate pool with the same configured limits. That poo
 
 ## Native SDK differences
 
-Java accepts only TCP schemes, username/password credentials, `tls` and `tls_ca_file`. It rejects PAT connection strings and other options. Go's `client.ParseConnectionString` returns options for `client.WithTcp`. Node.js constructors accept a string except `SimpleClient`, which wraps an existing raw client. C# exposes its connection-string factory described in the [C# guide](/docs/sdk/csharp/guide).
+Java accepts only TCP schemes, username/password credentials, `tls`, `tls_ca_file` and `client_rack`. It rejects PAT connection strings and other options. Go's `client.ParseConnectionString` returns options for `client.WithTcp`. Node.js constructors accept a string except `SimpleClient`, which wraps an existing raw client. C# exposes its connection-string factory described in the [C# guide](/docs/sdk/csharp/guide).
 
-Native Go, Node.js, C# and Swift parsers are not yet aligned with the updated Rust TCP option names: `reconnection_max_retries` and `tls_validate_certificate` are not supported by those parsers. Use their SDK-specific options, including `reconnection_retries` where supported, rather than assuming Rust's canonical names are portable. Those parsers also do not support `ipc`. Go and Swift also retain their previous invalid-retry-count error behavior. Cross-SDK option and error compatibility is tracked in [#4883](https://github.com/apache/iggy/issues/4883).
+Native Go, Node.js, C# and Swift parsers are not yet aligned with the updated Rust TCP option names: `reconnection_max_retries` and `tls_validate_certificate` are not supported by those parsers. Use their SDK-specific options, including `reconnection_retries` where supported, rather than assuming Rust's canonical names are portable. Those parsers also do not support `ipc`. They do accept `client_rack`, and refuse an empty one. Go and Swift also retain their previous invalid-retry-count error behavior. Cross-SDK option and error compatibility is tracked in [#4883](https://github.com/apache/iggy/issues/4883).
 
-Python, C++ and PHP give the connection string to the Rust parser, so they accept `ipc`. Their builds do not turn on the cargo feature `ipc` of the Rust SDK, so their connections stay on TCP.
+Python, C++ and PHP give the connection string to the Rust parser, so they accept `ipc` and `client_rack`. Their builds do not turn on the cargo feature `ipc` of the Rust SDK, so their connections stay on TCP.
 
 Swift applies the pending mutation limits as Rust does. Its reconnect interval is a full pause between endpoint rounds. Node.js accepts `reestablish_after` for format compatibility without applying a Node equivalent. Do not assume one SDK's parser and timing behavior across all languages.

@@ -24,9 +24,11 @@ import io.netty.buffer.Unpooled;
 import org.apache.iggy.client.async.tcp.vsr.ConsensusSession.LaneKey;
 import org.apache.iggy.client.async.tcp.vsr.VsrHeaders;
 import org.apache.iggy.exception.IggyInvalidArgumentException;
+import org.apache.iggy.exception.IggyMalformedResponseException;
 import org.apache.iggy.message.DeferredPollOptions;
 import org.apache.iggy.message.PollingKind;
 import org.apache.iggy.message.PollingStrategy;
+import org.apache.iggy.partition.PartitionContext;
 import org.apache.iggy.serde.BytesDeserializer;
 import org.junit.jupiter.api.Test;
 
@@ -147,6 +149,58 @@ class FetchMessagesTest {
             frame.setIntLE(
                     VsrHeaders.HEADER_SIZE + target(target) + FetchMessages.TARGET_MAX_BYTES_OFFSET, (int) maxBytes);
         }
+    }
+
+    @Test
+    void shouldReadOnReplicasOnlyAFetchThatNeitherCommitsNorStartsAtTheNextOffset() {
+        ByteBuf committing = golden();
+        setKind(committing, 1, PollingKind.Offset);
+        ByteBuf next = golden();
+        next.setByte(GOLDEN_LIMITS + FetchMessages.AUTO_COMMIT_OFFSET, 0);
+        ByteBuf offsets = next.copy();
+        setKind(offsets, 1, PollingKind.Offset);
+
+        assertThat(FetchMessages.readsOnReplicas(committing)).isFalse();
+        assertThat(FetchMessages.readsOnReplicas(next)).isFalse();
+        assertThat(FetchMessages.readsOnReplicas(offsets)).isTrue();
+    }
+
+    @Test
+    void shouldNameTheRefusedSectionsOfAFetchReply() {
+        ByteBuf reply = Unpooled.buffer().writeIntLE(3);
+        section(reply, 1, 0, 2);
+        section(reply, 2, 89, 0);
+        section(reply, 3, 57, 0);
+        reply.writeZero(2);
+
+        assertThat(FetchMessages.refusedSections(reply)).containsExactly(2L, 3L);
+        assertThat(reply.readerIndex()).isZero();
+    }
+
+    @Test
+    void shouldRefuseAFetchReplyWhoseRecordsDoNotFillIt() {
+        ByteBuf shortRecords = Unpooled.buffer().writeIntLE(1);
+        section(shortRecords, 1, 0, 2);
+        ByteBuf refusedWithRecords = Unpooled.buffer().writeIntLE(1);
+        section(refusedWithRecords, 1, 89, 1);
+        refusedWithRecords.writeZero(1);
+
+        assertThatThrownBy(() -> FetchMessages.refusedSections(shortRecords))
+                .isInstanceOf(IggyMalformedResponseException.class);
+        assertThatThrownBy(() -> FetchMessages.refusedSections(refusedWithRecords))
+                .isInstanceOf(IggyMalformedResponseException.class);
+        assertThatThrownBy(() -> FetchMessages.refusedSections(Unpooled.buffer().writeIntLE(1)))
+                .isInstanceOf(IggyMalformedResponseException.class);
+    }
+
+    private static void section(ByteBuf reply, int partition, int status, int recordsLength) {
+        reply.writeIntLE(partition)
+                .writeIntLE(status)
+                .writeLongLE(0)
+                .writeIntLE(0)
+                .writeZero(PartitionContext.ENCODED_SIZE)
+                .writeLongLE(0)
+                .writeIntLE(recordsLength);
     }
 
     private static ByteBuf golden() {

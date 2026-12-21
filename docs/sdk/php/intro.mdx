@@ -181,6 +181,7 @@ Each topic is an ordinary group of the same name, with its own offsets and its o
 - `getConnectionInfo()` returns the protocol and the server address of the client, `getClusterMetadata()` returns the nodes of the cluster, and `getClusterIdentity()` returns its name, its geo origin and its cluster uid as 32 lowercase hex characters.
 - Errors are thrown as exceptions under `Iggy\Exception`: `AuthenticationException`, `ConnectionException`, `NotFoundException`, `TransientException`, and the `IggyException` base.
 - TLS uses the Rust SDK connection-string format, for example `iggy+tcp://user:pass@host:port?tls=true&tls_domain=localhost&tls_ca_file=/path/to/ca.pem`.
+- `client_rack=eu-west-1a` in a connection string names the rack of the client, so it [reads and sends in its rack](/docs/clustering/client-failover#read-and-send-in-the-clients-rack).
 - The extension owns a lazy global Tokio runtime. Don't call `pcntl_fork()` after the first Iggy call: the child inherits file descriptors but not the runtime's worker threads.
 
 ## Resource options and recovery

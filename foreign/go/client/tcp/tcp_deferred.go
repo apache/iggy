@@ -22,6 +22,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"log/slog"
 	"maps"
 	"math"
 	"slices"
@@ -101,6 +102,9 @@ func (c *IggyTcpClient) FetchMessages(
 
 // ReadinessGroups groups partitions by their primary for a reader, in
 // ascending primary id order, with at most MaxPartitionsPerRequest in a group.
+// A client with a rack also groups them by the node that reads them, which
+// is the primary or an in-sync replica in the rack, so every group still
+// shares one primary.
 func (c *IggyTcpClient) ReadinessGroups(
 	ctx context.Context,
 	streamId iggcon.Identifier,
@@ -120,13 +124,15 @@ func (c *IggyTcpClient) ReadinessGroups(
 	if err != nil {
 		return nil, err
 	}
-	primaries := make(map[uint8][]uint32)
+	readers := c.readNodes(ctx, topicKeyOf(topic), partitions, routes)
+	nodes := make(map[readGroup][]uint32)
 	for index, route := range routes {
-		primaries[route.primary] = append(primaries[route.primary], partitions[index])
+		group := readGroup{primary: route.primary, reader: readers[index]}
+		nodes[group] = append(nodes[group], partitions[index])
 	}
-	groups := make([][]uint32, 0, len(primaries))
-	for _, primary := range slices.Sorted(maps.Keys(primaries)) {
-		groups = slices.AppendSeq(groups, slices.Chunk(primaries[primary], iggcon.MaxPartitionsPerRequest))
+	groups := make([][]uint32, 0, len(nodes))
+	for _, group := range slices.SortedFunc(maps.Keys(nodes), readGroup.compare) {
+		groups = slices.AppendSeq(groups, slices.Chunk(nodes[group], iggcon.MaxPartitionsPerRequest))
 	}
 	return groups, nil
 }
@@ -193,10 +199,24 @@ func parseFetch(body []byte) (fetchRequest, error) {
 // a target that moved gets a NotPrimary section. A refused section marks the
 // route of its partition, and a refusal of the whole fetch, which names no
 // target, marks the routes of every target. So the next ReadinessGroups and
-// the next fetch look them up again.
+// the next fetch look them up again. A fetch that a replica in the rack of
+// the client can serve goes to that replica first, as replicaFor decides.
 func (c *IggyTcpClient) fetchMessages(ctx context.Context, fetch fetchRequest) ([]byte, []iggcon.FetchMessagesSection, error) {
 	if err := c.fenceTargets(ctx, &fetch); err != nil {
 		return nil, nil, err
+	}
+	if replica, ok := c.replicaFor(ctx, fetch); ok {
+		reply, sections, err := c.fetchFromReplica(ctx, fetch, replica)
+		if err == nil || errors.Is(err, ierror.ErrClientShutdown) || errors.Is(err, ierror.ErrNotConnected) {
+			return reply, sections, err
+		}
+		// A session error or the end of the call says nothing of the replica,
+		// and the primary path waits for the recovery of the session.
+		if !isSessionError(err) && ctx.Err() == nil {
+			c.logger.Debug("A replica in the rack of the client failed a read, so the reads go to the primaries for a while",
+				slog.Int("replica", int(replica)), slog.Any("error", err))
+			c.racks.pauseNode(replica, time.Now())
+		}
 	}
 	completion := &fetchCompletion{}
 	ctx = context.WithValue(ctx, fetchCompletionKey{}, completion)
@@ -450,7 +470,7 @@ func newDeferredBudget(code command.Code, frame []byte) *deferredBudget {
 	switch code {
 	case command.PollMessagesDeferredCode:
 		waitAt = len(frame) - deferredParametersSize
-	case command.FetchMessagesCode:
+	case command.FetchMessagesCode, command.FetchMessagesFromReplicaCode:
 		_, position, err := pollTarget(frame[vsr.HeaderSize:])
 		if err != nil {
 			return nil
@@ -470,7 +490,7 @@ func newDeferredBudget(code command.Code, frame []byte) *deferredBudget {
 		timeoutAt:  timeoutAt,
 		minTimeout: time.Microsecond,
 	}
-	if code == command.FetchMessagesCode {
+	if code == command.FetchMessagesCode || code == command.FetchMessagesFromReplicaCode {
 		budget.minTimeout = iggcon.MinDeferredPollReplyMargin
 	}
 	budget.storesOnRead = storesOnRead(code, frame[vsr.HeaderSize:])

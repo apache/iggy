@@ -109,6 +109,14 @@ struct ConnectionStringTests {
         }
     }
 
+    @Test func clientRackNamesTheRackAndMustNotBeEmpty() throws {
+        #expect(try ClientConfiguration(connectionString: "iggy://user:secret@localhost:8090").clientRack == nil)
+        #expect(try ClientConfiguration(connectionString: "iggy://user:secret@localhost:8090?client_rack=zone-a").clientRack == "zone-a")
+        #expect(throws: IggyError(.invalidConnectionString)) {
+            try ClientConfiguration(connectionString: "iggy://user:secret@localhost:8090?client_rack=")
+        }
+    }
+
     @Test func aBadRetryCountIsANumberError() {
         for value in ["many", "-1", "4294967296", ""] {
             #expect(throws: IggyError(.invalidNumberValue), "\(value)") {

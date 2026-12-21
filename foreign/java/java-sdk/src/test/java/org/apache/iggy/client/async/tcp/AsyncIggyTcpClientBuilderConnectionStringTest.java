@@ -19,11 +19,13 @@
 
 package org.apache.iggy.client.async.tcp;
 
+import org.apache.iggy.exception.IggyInvalidArgumentException;
 import org.junit.jupiter.api.Test;
 
 import java.io.File;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class AsyncIggyTcpClientBuilderConnectionStringTest {
 
@@ -61,5 +63,29 @@ class AsyncIggyTcpClientBuilderConnectionStringTest {
                 .fromConnectionString("iggy://iggy:iggy@localhost:8090?tls=false");
 
         assertThat(builder.isTlsEnabled()).isFalse();
+    }
+
+    @Test
+    void shouldApplyClientRackFromConnectionString() {
+        AsyncIggyTcpClientBuilder builder =
+                AsyncIggyTcpClient.builder().fromConnectionString("iggy://iggy:iggy@localhost:8090?client_rack=zone-a");
+
+        assertThat(builder.clientRack()).isEqualTo("zone-a");
+    }
+
+    @Test
+    void shouldKeepEarlierClientRackWhenConnectionStringDoesNotSetIt() {
+        AsyncIggyTcpClientBuilder builder = AsyncIggyTcpClient.builder()
+                .clientRack("zone-b")
+                .fromConnectionString("iggy://iggy:iggy@localhost:8090");
+
+        assertThat(builder.clientRack()).isEqualTo("zone-b");
+    }
+
+    @Test
+    void shouldRejectAnEmptyClientRack() {
+        assertThatThrownBy(() -> AsyncIggyTcpClient.builder().clientRack("").build())
+                .isInstanceOf(IggyInvalidArgumentException.class)
+                .hasMessageContaining("ClientRack");
     }
 }

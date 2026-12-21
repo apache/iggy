@@ -54,6 +54,10 @@ export const normalizeClientConfig = (
   if (!Number.isSafeInteger(maxPendingOperationBytes) || maxPendingOperationBytes <= 0)
     throw new TypeError('maxPendingOperationBytes must be a positive safe integer');
 
+  if (config.clientRack !== undefined &&
+      (typeof config.clientRack !== 'string' || config.clientRack.length === 0))
+    throw new TypeError('clientRack must be a non-empty string');
+
   if ((config.poolSize?.min ?? 1) > 1 || (config.poolSize?.max ?? 1) > 1)
     throw new TypeError(
       'poolSize supports exactly one logical client; replica links are managed independently'

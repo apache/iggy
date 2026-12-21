@@ -110,12 +110,18 @@ public struct ClientConfiguration: Sendable, Hashable {
     /// Limits of the writes in flight and of the writes with an unknown
     /// outcome that the client keeps.
     public var pendingOperations: PendingOperationsOptions
+    /// The rack or zone of the client, as `client_rack` in the Rust SDK. A
+    /// fetch that commits nothing and reads no stored offset then goes to an
+    /// in-sync replica in this rack, and falls back to the primary when that
+    /// read fails. A balanced send prefers the partitions whose primary is in
+    /// this rack. Nil, or empty, reads and sends through the primaries only.
+    public var clientRack: String?
 
     public init(
         address: String = "127.0.0.1:8090", tls: TLSOptions? = nil, autoLogin: Credentials? = nil,
         reconnection: ReconnectionOptions = ReconnectionOptions(), heartbeatInterval: Duration = .seconds(5),
         noDelay: Bool = true, connectTimeout: Duration = .seconds(30), requestTimeout: Duration = .seconds(30),
-        pendingOperations: PendingOperationsOptions = PendingOperationsOptions()
+        pendingOperations: PendingOperationsOptions = PendingOperationsOptions(), clientRack: String? = nil
     ) {
         self.address = address
         self.tls = tls
@@ -126,6 +132,7 @@ public struct ClientConfiguration: Sendable, Hashable {
         self.connectTimeout = connectTimeout
         self.requestTimeout = requestTimeout
         self.pendingOperations = pendingOperations
+        self.clientRack = clientRack
     }
 }
 

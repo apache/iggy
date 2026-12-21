@@ -125,7 +125,7 @@ pub(super) async fn fetch_messages<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     sessions: &Rc<RefCell<SessionManager>>,
     (origin, request): (ClientOrigin, &Message<RoutedRequestHeader>),
-    (wire, commit_gate): (&FetchMessagesRequest, Option<CommitGate>),
+    (wire, commit_gate, from_replica): (&FetchMessagesRequest, Option<CommitGate>, bool),
     (connection_id, consumer_client_id, attachment, user_id): (u128, u128, &SessionAttachment, u32),
 ) -> Result<(BusMessage, Vec<FetchReadGuard>), IggyError>
 where
@@ -145,7 +145,7 @@ where
         request.header(),
         (consumer_client_id, user_id),
     )?;
-    let caller = fetch_caller(attachment, user_id, consumer_client_id);
+    let caller = fetch_caller(attachment, user_id, consumer_client_id, !from_replica);
     let (mut chains, wait_from) = start_chains(
         shard,
         (sessions, connection_id),
@@ -238,17 +238,29 @@ where
     Ok((reply, held_reads))
 }
 
+/// Whether a fetch reads without the stored offsets of its consumer, which
+/// only the primary holds current: it stores none and starts no target at
+/// the next offset. A backup serves only such a fetch.
+pub(super) fn reads_without_stored_offsets(wire: &FetchMessagesRequest) -> bool {
+    !wire.auto_commit
+        && wire
+            .targets
+            .iter()
+            .all(|target| target.strategy.kind != WirePollingStrategy::next().kind)
+}
+
 fn fetch_caller(
     attachment: &SessionAttachment,
     user_id: u32,
     consumer_client_id: u128,
+    primary: bool,
 ) -> DeferredPollContext {
     DeferredPollContext {
         session: Some(attachment.clone()),
         user_id,
         credential: None,
         quota: PollQuotaIdentity::Session(consumer_client_id),
-        primary: true,
+        primary,
     }
 }
 

@@ -214,6 +214,9 @@ pub fn new_connection(config: ffi::IggyClientConfig) -> Result<*mut Client, Stri
     if config.no_delay {
         builder = builder.with_no_delay();
     }
+    if !config.client_rack.is_empty() {
+        builder = builder.with_client_rack(config.client_rack);
+    }
     if config.has_pending_operations {
         let max_operations = usize::try_from(config.pending_max_operations)
             .ok()

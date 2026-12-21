@@ -56,6 +56,7 @@ mod partition_shard_ownership;
 mod partition_state_transfer;
 mod placement_admin;
 mod placement_operations;
+mod rack_aware_clients;
 mod register_forwarding;
 mod release_activation;
 mod release_chain;

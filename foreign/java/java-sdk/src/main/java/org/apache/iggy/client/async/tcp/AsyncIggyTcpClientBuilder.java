@@ -105,6 +105,7 @@ public final class AsyncIggyTcpClientBuilder {
     private IoEventLoopGroup eventLoopGroup;
     private Duration shutdownQuietPeriod;
     private Duration shutdownTimeout;
+    private String clientRack;
 
     public AsyncIggyTcpClientBuilder() {}
 
@@ -191,7 +192,7 @@ public final class AsyncIggyTcpClientBuilder {
      * Sets the host, port, credentials and TLS options from a connection string.
      *
      * <p>The format is {@code iggy://<username>:<password>@<host>:<port>?<options>}, with
-     * {@code tls=true|false} and {@code tls_ca_file=<path>} as the supported options.
+     * {@code tls=true|false}, {@code tls_ca_file=<path>} and {@code client_rack=<rack>} as the supported options.
      * Settings that are not in the connection string keep their current values, so a string
      * without {@code tls} leaves an earlier {@link #enableTls()} in place.
      *
@@ -207,6 +208,7 @@ public final class AsyncIggyTcpClientBuilder {
         credentials(parsed.username(), parsed.password());
         parsed.tls().ifPresent(this::tls);
         parsed.tlsCaFile().ifPresent(this::tlsCertificate);
+        parsed.clientRack().ifPresent(this::clientRack);
         return this;
     }
 
@@ -243,6 +245,24 @@ public final class AsyncIggyTcpClientBuilder {
     public AsyncIggyTcpClientBuilder heartbeatInterval(Duration heartbeatInterval) {
         this.heartbeatInterval = heartbeatInterval;
         return this;
+    }
+
+    /**
+     * Sets the rack, or zone, of the client. A fetch that stores no offset and starts at no stored offset then reads
+     * from an in-sync replica in this rack, and a send without a key or partition goes to the partitions whose primary
+     * is in it. A partition with no such replica, or whose replica refuses the read, reads from its primary. Without a
+     * rack, the default, the client reads from and sends to the primaries only.
+     *
+     * @param clientRack the rack of the client, or null for none
+     * @return this builder
+     */
+    public AsyncIggyTcpClientBuilder clientRack(String clientRack) {
+        this.clientRack = clientRack;
+        return this;
+    }
+
+    String clientRack() {
+        return clientRack;
     }
 
     /**
@@ -404,6 +424,7 @@ public final class AsyncIggyTcpClientBuilder {
         validateMaxVsrFrameSize();
         validateIoThreads();
         validateEventLoopGroup();
+        validateClientRack();
         EventLoopShutdown eventLoopShutdown = EventLoopShutdown.resolve(shutdownQuietPeriod, shutdownTimeout);
 
         AsyncIggyTcpClient client = new AsyncIggyTcpClient(
@@ -423,6 +444,7 @@ public final class AsyncIggyTcpClientBuilder {
                 ioThreads,
                 eventLoopShutdown);
         client.configurePendingOperations(maxPendingOperations, maxPendingOperationBytes);
+        client.configureClientRack(clientRack);
         return client;
     }
 
@@ -466,6 +488,12 @@ public final class AsyncIggyTcpClientBuilder {
     private void validateHeartbeatInterval() {
         if (heartbeatInterval == null || heartbeatInterval.isZero() || heartbeatInterval.isNegative()) {
             throw new IggyInvalidArgumentException("HeartbeatInterval Cannot be null, 0 or Negative");
+        }
+    }
+
+    private void validateClientRack() {
+        if (clientRack != null && clientRack.isEmpty()) {
+            throw new IggyInvalidArgumentException("ClientRack cannot be empty");
         }
     }
 

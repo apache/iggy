@@ -9995,6 +9995,20 @@ class IggyBlockingClient::Builder final {
     Builder &WithNoDelay();
 
     /**
+     * @brief Sets the rack, or zone, of this client.
+     *
+     * Reads that store no offset go to an in-sync replica in this rack, and
+     * balanced sends prefer the partitions whose primary is in it. Name the
+     * racks as the server's cluster.nodes entries do. Without it, every read
+     * and send goes through the partition primaries.
+     *
+     * @param rack Rack or zone name.
+     * @return Reference to this builder.
+     * @throws IggyException if @p rack is empty.
+     */
+    Builder &WithClientRack(std::string rack);
+
+    /**
      * @brief Bounds active and retained mutations across this client session.
      *
      * Defaults are 256 operations and 64 MiB. Frozen headers and bodies count
@@ -10036,6 +10050,7 @@ class IggyBlockingClient::Builder final {
     std::string tls_ca_file_;
     std::optional<bool> tls_validate_certificate_;
     bool no_delay_{};
+    std::string client_rack_;
     bool has_pending_operations_{};
     std::uint64_t pending_max_operations_{};
     std::uint64_t pending_max_bytes_{};

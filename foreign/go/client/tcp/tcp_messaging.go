@@ -170,7 +170,8 @@ func (c *IggyTcpClient) resolvePartitioning(
 
 	switch partitioning.Kind {
 	case iggcon.Balanced:
-		return iggcon.PartitionId(c.topics.nextBalanced(key, partitionsCount)), nil
+		preferred := c.balancedPartitions(ctx, key, partitionsCount)
+		return iggcon.PartitionId(c.topics.nextBalancedAmong(key, partitionsCount, preferred)), nil
 	case iggcon.MessageKey:
 		return iggcon.PartitionId(hash.XXHash32(partitioning.Value) % partitionsCount), nil
 	default:

@@ -73,6 +73,7 @@ With TCP auto-login configured, the client logs in once connected. Successful ma
 | `ReceiveBufferSize` | `int?` | `null` | TCP receive buffer override in bytes. Null preserves the OS default |
 | `SendBufferSize` | `int?` | `null` | TCP send buffer override in bytes. Null preserves the OS default |
 | `HeartbeatInterval` | `TimeSpan` | `5s` | Interval between the automatic pings the TCP client sends while connected (see [Heartbeat](#heartbeat)). Init-only. Must be between 1 millisecond and about 49 days |
+| `ClientRack` | `string?` | `null` | Rack, or zone, of a TCP client, so it [reads and sends in its rack](/docs/clustering/client-failover#read-and-send-in-the-clients-rack). Init-only. Must not be empty when set. The connection string key is `client_rack` |
 | `TlsSettings` | `TlsSettings` | disabled | TCP TLS configuration (see below). HTTP uses its HTTPS URI and standard certificate validation |
 | `ReconnectionSettings` | `ReconnectionSettings` | enabled | TCP reconnection behavior (see below) |
 | `AutoLoginSettings` | `AutoLoginSettings` | disabled | TCP automatic login on connect |

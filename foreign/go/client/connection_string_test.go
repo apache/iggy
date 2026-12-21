@@ -114,6 +114,20 @@ func TestParseConnectionString_HeartbeatIntervalLandsOnTheClient(t *testing.T) {
 	assert.Empty(t, tooLarge)
 }
 
+func TestParseConnectionString_ClientRackLandsOnTheClientAndMustNotBeEmpty(t *testing.T) {
+	withoutOption, err := ParseConnectionString("iggy://iggy:secret@localhost:8090")
+	require.NoError(t, err)
+	assert.Empty(t, applyOptions(t, withoutOption).GetClientRack())
+
+	zone, err := ParseConnectionString("iggy://iggy:secret@localhost:8090?client_rack=zone-a")
+	require.NoError(t, err)
+	assert.Equal(t, "zone-a", applyOptions(t, zone).GetClientRack())
+
+	empty, err := ParseConnectionString("iggy://iggy:secret@localhost:8090?client_rack=")
+	require.Error(t, err)
+	assert.Empty(t, empty)
+}
+
 // TestParseConnectionString_NonZeroDurationOptionsRejectZeroSpellings
 // pins the typing the Rust SDK gives each option:
 // reconnection_interval and heartbeat_interval are non-zero durations

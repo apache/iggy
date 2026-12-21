@@ -107,6 +107,11 @@ pub enum PollQuotaIdentity {
     User(u32),
 }
 
+/// How many commits a backup may know but not have applied yet and still
+/// serve a read that does not need the primary: one full prepare pipeline.
+/// A backup further behind serves data that the primary had long ago.
+pub const MAX_REPLICA_READ_LAG: u64 = consensus::PIPELINE_PREPARE_QUEUE_MAX as u64;
+
 /// The caller of a deferred request. A readiness wait shares one context
 /// across its targets.
 #[derive(Debug, Clone)]
@@ -304,6 +309,14 @@ pub struct ReadinessWait {
     pub min_count: u32,
 }
 
+impl ReadinessWait {
+    /// Whether only the primary of each target may answer the wait.
+    #[must_use]
+    pub const fn needs_primary(&self) -> bool {
+        self.context.primary
+    }
+}
+
 /// A target that holds messages at its start point.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReadyTarget {
@@ -384,6 +397,11 @@ struct PartitionStatus {
     /// that bounds the reads of a cut-off primary waits for that write.
     view_started: bool,
     primary: bool,
+    /// A backup that sends readers to the primary: it applied less than all
+    /// but [`MAX_REPLICA_READ_LAG`] of the commits it knows, or it reads
+    /// another cluster's log without a copy in this cluster's store, which
+    /// each zone would then fetch across regions on its own.
+    refers_readers: bool,
     /// The configuration epoch installed on the partition.
     epoch: u64,
     /// The incarnation that the owner of the partition serves.
@@ -408,6 +426,11 @@ impl PartitionStatus {
                 || partition.sealed_source(),
             view_started: consensus.applied_view_start() && !consensus.needs_superblock_persist(),
             primary: consensus.is_primary(),
+            refers_readers: consensus
+                .commit_max()
+                .saturating_sub(consensus.commit_min())
+                > MAX_REPLICA_READ_LAG
+                || (partition.peer_log().is_some() && partition.peer_copy().is_none()),
             epoch: consensus.configuration_epoch(),
             incarnation,
         }
@@ -431,7 +454,7 @@ impl PartitionStatus {
         if self.deleted {
             return Err(IggyError::HistoryUnavailable);
         }
-        if primary && self.backup {
+        if self.backup && (primary || self.refers_readers) {
             return Err(IggyError::NotPrimary);
         }
         let installed = match consumer {
@@ -2154,12 +2177,19 @@ where
         if reply.is_disconnected() {
             return;
         }
-        let answer = self
-            .park_readiness_wait(wait, reply)
-            .unwrap_or_else(|error| {
+        let replica_read = !wait.needs_primary();
+        let answer = match self.park_readiness_wait(wait, reply) {
+            Ok(answer) => {
+                if replica_read {
+                    let _: u64 = self.metrics.deferred_polls.replica_reads.inc();
+                }
+                answer
+            }
+            Err(error) => {
                 let _: u64 = self.metrics.deferred_polls.rejected.inc();
                 PartitionReadReply::Rejected(error)
-            });
+            }
+        };
         // The channel keeps two slots for each evaluator, which answers at
         // admission and at most once more: an error means that the wait ended.
         let _: Option<()> = reply.try_send(answer).ok();

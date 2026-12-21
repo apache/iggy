@@ -1004,6 +1004,14 @@ IggyBlockingClient::Builder &IggyBlockingClient::Builder::WithNoDelay() {
     return *this;
 }
 
+IggyBlockingClient::Builder &IggyBlockingClient::Builder::WithClientRack(std::string rack) {
+    if (rack.empty()) {
+        throw IggyException("Client rack cannot be empty");
+    }
+    client_rack_ = std::move(rack);
+    return *this;
+}
+
 IggyBlockingClient::Builder &IggyBlockingClient::Builder::WithPendingOperations(std::uint64_t max_operations,
                                                                                 std::uint64_t max_bytes) {
     if (max_operations == 0 || max_bytes == 0) {
@@ -1035,6 +1043,7 @@ IggyBlockingClient IggyBlockingClient::Builder::Build() const {
         config.has_tls_validate_certificate = tls_validate_certificate_.has_value();
         config.tls_validate_certificate     = tls_validate_certificate_.value_or(false);
         config.no_delay                     = no_delay_;
+        config.client_rack                  = client_rack_;
         config.has_pending_operations       = has_pending_operations_;
         config.pending_max_operations       = pending_max_operations_;
         config.pending_max_bytes            = pending_max_bytes_;

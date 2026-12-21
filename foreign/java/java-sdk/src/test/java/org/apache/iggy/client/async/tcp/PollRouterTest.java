@@ -611,7 +611,7 @@ class PollRouterTest {
                     tracked(Unpooled.wrappedBuffer(HexFormat.of().parseHex(FetchMessagesTest.GOLDEN_REQUEST)));
             byte[] topic = PollRouter.takeBytes(Unpooled.wrappedBuffer(
                     BytesSerializer.toBytes(StreamId.of(1L)), BytesSerializer.toBytes(TopicId.of("orders"))));
-            var fetch = router.fetchRequest(payload, topic, 1, router.operationDeadline(), router.startCall());
+            var fetch = router.fetchRequest(payload, topic, 1, router.operationDeadline(), router.startCall(), null);
             assertThat(primary.sentContexts).hasSize(DEFERRED_POLL_CAPACITY);
             assertThat(fetch).isNotDone();
 
@@ -833,7 +833,7 @@ class PollRouterTest {
                     BytesSerializer.toBytes(StreamId.of(1L)), BytesSerializer.toBytes(TopicId.of("orders"))));
             long deadline = System.nanoTime() + DEFERRED_RETRY_BUDGET.toNanos();
             var result = fetch
-                    ? router.fetchRequest(payload, topic, 1, deadline, router.startCall())
+                    ? router.fetchRequest(payload, topic, 1, deadline, router.startCall(), null)
                     : router.partitionRequest(
                             CommandCode.Messages.POLL_DEFERRED.getValue(), payload, Optional.empty(), deadline);
             assertThat(timers.delaysMillis.get(0))

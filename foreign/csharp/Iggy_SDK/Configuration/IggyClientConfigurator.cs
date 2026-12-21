@@ -95,6 +95,13 @@ public sealed class IggyClientConfigurator
     public TimeSpan HeartbeatInterval { get; init; } = TimeSpan.FromSeconds(5);
 
     /// <summary>
+    ///     The rack or zone of the client, null for none. A <see cref="Enums.Protocol.Tcp" /> client with a rack
+    ///     reads a fetch from an in-sync replica in its rack when one serves every partition of the fetch, and its
+    ///     balanced sends prefer the partitions whose primary is in its rack. Must not be empty when set.
+    /// </summary>
+    public string? ClientRack { get; init; }
+
+    /// <summary>
     ///     TLS settings
     /// </summary>
     public TlsSettings TlsSettings { get; set; } = new();
@@ -141,7 +148,8 @@ public sealed class IggyClientConfigurator
     ///     Supported options: <c>tls</c>, <c>tls_domain</c>, <c>tls_ca_file</c>, <c>reconnection_retries</c>
     ///     (a count or <c>unlimited</c>), <c>reconnection_interval</c>, <c>heartbeat_interval</c>,
     ///     <c>reestablish_after</c>, <c>nodelay</c>, <c>max_pending_operations</c> (positive integer),
-    ///     and <c>max_pending_operation_bytes</c> (positive). Durations look like <c>500ms</c>, <c>5s</c> or <c>1m30s</c>.
+    ///     <c>max_pending_operation_bytes</c> (positive), and <c>client_rack</c> (not empty). Durations look like
+    ///     <c>500ms</c>, <c>5s</c> or <c>1m30s</c>.
     ///     Reconnection defaults to unlimited retries every second, and after each reconnect the client still waits
     ///     <see cref="ReconnectionSettings.WaitAfterReconnect" /> (1 second by default). <c>reestablish_after</c> is
     ///     validated but ignored, since <c>reconnection_interval</c> paces every redial. <c>nodelay</c> is validated

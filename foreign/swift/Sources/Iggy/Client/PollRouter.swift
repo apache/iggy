@@ -634,9 +634,12 @@ final class PollRouter: Sendable {
     }
 
     /// The context of the route of `key` for a send, looked up as a routed
-    /// request looks up its route. Sends keep their contexts in
-    /// `ConsumerGroupState`, so the route is not cached here.
-    func sendContext(_ key: RouteKey, lineage: UInt64, coordinator: ClientCore, deadline: ContinuousClock.Instant) async throws -> PartitionContext {
+    /// request looks up its route, and the primary that route names. Sends
+    /// keep their contexts in `ConsumerGroupState`, so the route is not
+    /// cached here.
+    func sendContext(
+        _ key: RouteKey, lineage: UInt64, coordinator: ClientCore, deadline: ContinuousClock.Instant
+    ) async throws -> (context: PartitionContext, primary: UInt8) {
         let clustered = try await isClustered(coordinator, lineage: lineage, deadline: deadline)
         let watermark = await coordinator.metadataWatermark
         let fence = state.withLockedValue { $0.fence }
@@ -647,7 +650,7 @@ final class PollRouter: Sendable {
         guard answer.route.context.metadataOp >= current else {
             throw IggyError(.transientNotAccepted, context: "send route predates the metadata watermark")
         }
-        return answer.route.context
+        return (answer.route.context, answer.route.primaryReplica)
     }
 
     /// Sends a batch under `context` over the coordinator, which carries
@@ -719,6 +722,80 @@ final class PollRouter: Sendable {
             try await backoff.pause(after: refusal, before: deadline)
         }
         throw refusal
+    }
+
+    /// What a read on a replica in the rack of the client came to.
+    enum ReplicaRead: Sendable {
+        case reply([UInt8])
+        /// The replica took no part in the failure: the client wrote nothing,
+        /// or the server refused the session, which the primary path recovers.
+        case notOnReplica(IggyError)
+        case failed(IggyError)
+    }
+
+    /// Sends a fetch once to `replica`, a backup in the rack of the client,
+    /// as `FetchMessagesFromReplica`, over the data connection to it, bound to
+    /// the session. No attempt goes again, as the caller reads from the
+    /// primary instead. The shutdown of the client, a sign-in or sign-out of
+    /// the caller since `lineage`, and a cancellation end the call.
+    func readOnReplica(
+        _ replica: UInt8, body: Body, lineage: UInt64, coordinator: ClientCore, deadline: ContinuousClock.Instant
+    ) async throws -> ReplicaRead {
+        guard try await deferredLeases.acquire(1, deadline: deadline) else {
+            throw IggyError(.transientNotAccepted, context: "\(Self.maxDeferredRequests) deferred requests were in flight until the deadline")
+        }
+        defer { deferredLeases.release(1) }
+        let code = CommandCode.fetchMessagesFromReplica.rawValue
+        if let ended = await coordinator.callRefusal(lineage, code: code) {
+            throw ended
+        }
+        guard hasSeenCluster else {
+            return .notOnReplica(IggyError(.featureUnavailable, context: "a single node has no replica to read from"))
+        }
+        let watermark = await coordinator.metadataWatermark
+        guard let identity = await coordinator.sessionIdentity(at: watermark) else {
+            return .notOnReplica(IggyError(.unauthenticated, context: "no session is bound to read from replica \(replica)"))
+        }
+        let fence = state.withLockedValue { $0.fence }
+        do {
+            let endpoint = try await endpoint(of: replica, lineage: lineage, coordinator: coordinator, deadline: deadline)
+            let slot = try slot(fence: fence, at: endpoint)
+            defer { withExtendedLifetime(slot) {} }
+            let (connection, _) = try await boundConnection(
+                in: slot, at: endpoint, to: identity, lineage: lineage, coordinator: coordinator, deadline: deadline,
+                dialDeadline: min(deadline, .now + ClientCore.failoverDialTimeout))
+            do {
+                var replay = Replay()
+                return .reply(
+                    try await exchange(
+                        on: connection, code: code, body: body, context: ClientCore.readContext(watermark), identity: identity, lineage: lineage,
+                        coordinator: coordinator, deadline: deadline, replay: &replay))
+            } catch let error as IggyError {
+                // As on the primary path: the server attaches the connection
+                // to no session any more, or the bind needs to run again.
+                switch error.code {
+                case .staleClient, .unauthenticated:
+                    if await coordinator.callRefusal(lineage, code: code) == nil {
+                        await connection.close()
+                    }
+                case .transientNotAccepted:
+                    slot.mark(connection, boundTo: nil)
+                default:
+                    break
+                }
+                throw error
+            }
+        } catch let unsent as UnsentRequest {
+            if let ended = await coordinator.callRefusal(lineage, code: code) {
+                throw ended
+            }
+            return .notOnReplica(unsent.refusal)
+        } catch let error as IggyError {
+            if let ended = await coordinator.callRefusal(lineage, code: code) {
+                throw ended
+            }
+            return error.code == .staleClient || error.code == .unauthenticated ? .notOnReplica(error) : .failed(error)
+        }
     }
 
     func clusterOperationOnPrimary(
@@ -1578,21 +1655,47 @@ final class PollRouter: Sendable {
         state.aliases[ProgressKey(partitionID: partitionID, incarnation: route.context.incarnation)] ?? []
     }
 
-    /// `partitions` grouped by the replica that is their primary, in replica
+    /// The primary of the cached route of `key`, also of a stale one, as
+    /// `cached_primary` in the Rust SDK. A read in the rack of the client and
+    /// a balanced send take it only as a hint: the call routes by its own
+    /// lookup.
+    func cachedPrimary(_ key: RouteKey) -> UInt8? {
+        state.withLockedValue { $0.routes[key]?.primaryReplica }
+    }
+
+    /// The primary of a readiness group and the node that reads it.
+    private struct ReadGroup: Hashable, Comparable {
+        let primary: UInt8
+        let reader: UInt8
+
+        static func < (lhs: ReadGroup, rhs: ReadGroup) -> Bool {
+            (lhs.primary, lhs.reader) < (rhs.primary, rhs.reader)
+        }
+    }
+
+    /// `partitions` grouped by the replica that is their primary and by the
+    /// node `readNode` picks to read each one from its primary, in replica
     /// order, as `readiness_groups` in the Rust SDK: each group keeps the
     /// order of `partitions` and is split into groups of at most the
-    /// partitions one request names. On a single node they form one group.
+    /// partitions one request names. Without `readNode` that node is the
+    /// primary. On a single node they form one group.
     func primaryGroups(
-        stream: Identifier, topic: Identifier, partitions: [UInt32], lineage: UInt64, coordinator: ClientCore, deadline: ContinuousClock.Instant
+        stream: Identifier, topic: Identifier, partitions: [UInt32], lineage: UInt64, coordinator: ClientCore, deadline: ContinuousClock.Instant,
+        readNode: (@Sendable (_ partitionID: UInt32, _ primary: UInt8) -> UInt8)? = nil
     ) async throws -> [[UInt32]] {
-        let groups = try await retryingLookups(lineage: lineage, coordinator: coordinator, deadline: deadline) { clustered in
-            var groups: [UInt8: [UInt32]] = [:]
+        let primaries = try await retryingLookups(lineage: lineage, coordinator: coordinator, deadline: deadline) { clustered in
+            var primaries: [UInt8] = []
+            primaries.reserveCapacity(partitions.count)
             for partition in partitions {
                 let key = RouteKey(stream: stream, topic: topic, partitionID: partition)
                 let route = try await route(key, clustered: clustered, lineage: lineage, coordinator: coordinator, deadline: deadline)
-                groups[route.primaryReplica, default: []].append(partition)
+                primaries.append(route.primaryReplica)
             }
-            return groups
+            return primaries
+        }
+        var groups: [ReadGroup: [UInt32]] = [:]
+        for (partition, primary) in zip(partitions, primaries) {
+            groups[ReadGroup(primary: primary, reader: readNode?(partition, primary) ?? primary), default: []].append(partition)
         }
         return groups.sorted { $0.key < $1.key }.flatMap { group in
             stride(from: 0, to: group.value.count, by: Requests.maxPartitionsPerRequest).map {

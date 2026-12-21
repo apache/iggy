@@ -31,9 +31,10 @@ use consensus::MetadataHandle;
 use consensus::client_table::SessionAttachment;
 use iggy_binary_protocol::codes::{
     DESCRIBE_OPTIONS_CODE, GET_CLUSTER_IDENTITY_CODE, GET_CLUSTER_METADATA_CODE,
-    GET_CONSUMER_GROUP_CODE, GET_CONSUMER_GROUPS_CODE, GET_GEO_POSITIONS_CODE, GET_PARTITIONS_CODE,
-    GET_PERSONAL_ACCESS_TOKENS_CODE, GET_SHADOW_PARTITION_CODE, GET_STATS_CODE, GET_STREAM_CODE,
-    GET_STREAMS_CODE, GET_TOPIC_CODE, GET_TOPICS_CODE, GET_USER_CODE, GET_USERS_CODE,
+    GET_CONSUMER_GROUP_CODE, GET_CONSUMER_GROUPS_CODE, GET_GEO_POSITIONS_CODE, GET_NODE_RACKS_CODE,
+    GET_PARTITIONS_CODE, GET_PERSONAL_ACCESS_TOKENS_CODE, GET_SHADOW_PARTITION_CODE,
+    GET_STATS_CODE, GET_STREAM_CODE, GET_STREAMS_CODE, GET_TOPIC_CODE, GET_TOPICS_CODE,
+    GET_USER_CODE, GET_USERS_CODE,
 };
 use iggy_binary_protocol::requests::consumer_groups::{
     GetConsumerGroupRequest, GetConsumerGroupsRequest,
@@ -397,6 +398,9 @@ where
         // carries, so a login is the whole gate. A peer cluster dials with
         // an account that holds no global permission.
         GET_CLUSTER_IDENTITY_CODE => user_id.map(|_| ()).ok_or(IggyError::Unauthenticated),
+        // Racks say less about the cluster than the roster of addresses that
+        // every client reads, so a login is the whole gate.
+        GET_NODE_RACKS_CODE => user_id.map(|_| ()).ok_or(IggyError::Unauthenticated),
         // Both lists return only the entries the caller may read (see their
         // builders), so authentication is the whole gate.
         GET_STREAMS_CODE => user_id.map(|_| ()).ok_or(IggyError::Unauthenticated),
@@ -573,13 +577,13 @@ mod tests {
     use iggy_binary_protocol::COMMAND_TABLE;
     use iggy_binary_protocol::codes::{
         ATTEST_MIGRATION_CODE, BIND_SESSION_CODE, CANCEL_DEFERRED_REQUEST_CODE, CREATE_STREAM_CODE,
-        FETCH_MESSAGES_CODE, GET_CLIENT_CODE, GET_CLIENTS_CODE, GET_CLUSTER_MEMBERS_CODE,
-        GET_CLUSTER_OPERATION_CODE, GET_CONSUMER_OFFSET_CODE, GET_IPC_KEY_CODE, GET_ME_CODE,
-        GET_METADATA_CHANGES_CODE, GET_PARTITION_EPOCH_ROUTE_CODE, GET_PARTITION_ROUTE_CODE,
-        GET_SNAPSHOT_FILE_CODE, IMPORT_PARTITION_CODE, LOGIN_REGISTER_CODE,
-        LOGIN_REGISTER_WITH_PAT_CODE, LOGIN_USER_CODE, LOGIN_WITH_PERSONAL_ACCESS_TOKEN_CODE,
-        LOGOUT_USER_CODE, PING_CODE, POLL_MESSAGES_CODE, POLL_MESSAGES_DEFERRED_CODE,
-        SYNC_CONSUMER_GROUP_CODE,
+        FETCH_MESSAGES_CODE, FETCH_MESSAGES_FROM_REPLICA_CODE, GET_CLIENT_CODE, GET_CLIENTS_CODE,
+        GET_CLUSTER_MEMBERS_CODE, GET_CLUSTER_OPERATION_CODE, GET_CONSUMER_OFFSET_CODE,
+        GET_IPC_KEY_CODE, GET_ME_CODE, GET_METADATA_CHANGES_CODE, GET_PARTITION_EPOCH_ROUTE_CODE,
+        GET_PARTITION_ROUTE_CODE, GET_SNAPSHOT_FILE_CODE, IMPORT_PARTITION_CODE,
+        LOGIN_REGISTER_CODE, LOGIN_REGISTER_WITH_PAT_CODE, LOGIN_USER_CODE,
+        LOGIN_WITH_PERSONAL_ACCESS_TOKEN_CODE, LOGOUT_USER_CODE, PING_CODE, POLL_MESSAGES_CODE,
+        POLL_MESSAGES_DEFERRED_CODE, SYNC_CONSUMER_GROUP_CODE,
     };
     use iggy_binary_protocol::requests::consumer_offsets::{
         DeleteConsumerOffsetRequest, StoreConsumerOffsetRequest,
@@ -667,6 +671,12 @@ mod tests {
                 invalid_command,
             ),
             (FETCH_MESSAGES_CODE, invalid_command, invalid_command),
+            (
+                FETCH_MESSAGES_FROM_REPLICA_CODE,
+                invalid_command,
+                invalid_command,
+            ),
+            (GET_NODE_RACKS_CODE, unauthenticated, allow),
             (
                 CANCEL_DEFERRED_REQUEST_CODE,
                 invalid_command,

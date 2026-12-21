@@ -47,3 +47,12 @@ pub trait ConnectionStringOptions {
         true
     }
 }
+
+/// The `client_rack` option of a TCP, QUIC or WebSocket connection string,
+/// which names a rack only when it is not empty.
+pub(in crate::types::configuration) fn parse_client_rack(value: &str) -> Result<String, IggyError> {
+    if value.is_empty() {
+        return Err(IggyError::InvalidConnectionString);
+    }
+    Ok(value.to_owned())
+}

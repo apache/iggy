@@ -197,6 +197,7 @@ class TestTcpConfig:
         assert config.tls_ca_file is None
         assert config.tls_validate_certificate is True
         assert config.nodelay is False
+        assert config.client_rack is None
 
     def test_every_field_round_trips(self):
         """Test that each configured field is readable back unchanged."""
@@ -210,6 +211,7 @@ class TestTcpConfig:
             tls_ca_file="ca.pem",
             tls_validate_certificate=False,
             nodelay=True,
+            client_rack="zone-a",
         )
 
         assert config.server_address == "localhost:8090"
@@ -221,6 +223,12 @@ class TestTcpConfig:
         assert config.tls_ca_file == "ca.pem"
         assert config.tls_validate_certificate is False
         assert config.nodelay is True
+        assert config.client_rack == "zone-a"
+
+    def test_empty_client_rack_is_refused(self):
+        """Test that an empty rack fails as it does in a connection string."""
+        with pytest.raises(ValueError, match="client_rack"):
+            TcpConfig(client_rack="")
 
     def test_arguments_are_keyword_only(self):
         """Test that the address cannot be passed positionally."""
@@ -247,6 +255,7 @@ class TestTcpConfig:
             tls_ca_file="ca.pem",
             tls_validate_certificate=False,
             nodelay=True,
+            client_rack="zone-a",
         )
 
         printed = repr(config)
@@ -255,6 +264,7 @@ class TestTcpConfig:
         assert 'tls_ca_file="ca.pem"' in printed
         assert "tls_validate_certificate=False" in printed
         assert "nodelay=True" in printed
+        assert 'client_rack="zone-a"' in printed
         assert "heartbeat_interval=datetime.timedelta(seconds=15)" in printed
         ast.parse(printed)
 

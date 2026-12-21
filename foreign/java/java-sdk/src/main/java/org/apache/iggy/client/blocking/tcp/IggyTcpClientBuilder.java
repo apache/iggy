@@ -246,10 +246,21 @@ public final class IggyTcpClientBuilder {
     }
 
     /**
+     * Sets the rack, or zone, of the client, as {@link AsyncIggyTcpClientBuilder#clientRack(String)} describes.
+     *
+     * @param clientRack the rack of the client, or null for none
+     * @return this builder
+     */
+    public IggyTcpClientBuilder clientRack(String clientRack) {
+        asyncBuilder.clientRack(clientRack);
+        return this;
+    }
+
+    /**
      * Sets the host, port, credentials and TLS options from a connection string.
      *
      * <p>The format is {@code iggy://<username>:<password>@<host>:<port>?<options>}, with
-     * {@code tls=true|false} and {@code tls_ca_file=<path>} as the supported options.
+     * {@code tls=true|false}, {@code tls_ca_file=<path>} and {@code client_rack=<rack>} as the supported options.
      * Settings that are not in the connection string keep their current values, so a string
      * without {@code tls} leaves an earlier {@link #enableTls()} in place.
      *

@@ -1,0 +1,350 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+import Testing
+
+@testable import Iggy
+
+private let rack = "zone-a"
+private let primary: UInt8 = 0
+private let topic = ConsumerGroupState.TopicKey(stream: 1, topic: 2)
+
+/// Node 0 in `zone-b`, nodes 1 and 2 in `zone-a`, node 3 in `zone-c`, and
+/// each partition below four in sync on all of them.
+private func makeCache() -> RackCache {
+    let racks = RackCache()
+    racks.setNodes([0: "zone-b", 1: rack, 2: rack, 3: "zone-c"])
+    racks.setTopic(topic, inSync: Dictionary(uniqueKeysWithValues: (UInt32(0)..<4).map { ($0, [0, 1, 2, 3] as [UInt8]) }))
+    return racks
+}
+
+private func racksBody(_ racks: [(node: UInt8, rack: String)]) -> [UInt8] {
+    var writer = ByteWriter()
+    writer.write(UInt8(racks.count))
+    for entry in racks {
+        writer.write(entry.node)
+        writer.write(UInt8(entry.rack.utf8.count))
+        writer.write(Array(entry.rack.utf8))
+    }
+    return writer.bytes
+}
+
+/// One item of a `GetPartitions` page, whose members are all in sync.
+private func partitionItem(_ id: UInt32, inSync: [UInt8]) -> [UInt8] {
+    var writer = ByteWriter()
+    writer.write(id)
+    writer.write(UInt64(0))
+    writer.write(UInt32(1))
+    writer.write(UInt64(0))
+    writer.write(UInt64(0))
+    writer.write(UInt64(0))
+    FakeVSRServer.routeContext.encode(into: &writer)
+    for _ in 0..<2 {
+        writer.write(UInt8(inSync.count))
+        writer.write(inSync)
+    }
+    return writer.bytes
+}
+
+/// A section for each target of the fetch that `request` carries.
+private func fetchedTargets(
+    _ request: FakeVSRServer.Request, _ section: (UInt32) -> FakeVSRServer.FetchedSection
+) -> [FakeVSRServer.FetchedSection] {
+    ((try? request.fetch)?.targets ?? []).map { section($0.partitionID) }
+}
+
+private func requests(_ server: FakeVSRServer, _ code: CommandCode) async -> [FakeVSRServer.Request] {
+    await server.requests.filter { $0.code == code.rawValue }
+}
+
+/// The coordinator, replica 0 in `zone-b` and the primary of every
+/// partition, and replica 1 in `zone-a`, in sync on the partitions of
+/// `inSync`. The replica answers a `FetchMessagesFromReplica` with
+/// `replicaFetch`.
+private struct RackCluster {
+    let coordinator: FakeVSRServer
+    let replica: FakeVSRServer
+
+    static func started(
+        inSync: [UInt32: [UInt8]] = [0: [0, 1], 1: [0, 1], 2: [0, 1]],
+        replicaFetch: @escaping FakeVSRServer.Responder = { request in
+            .ok(FakeVSRServer.fetchedBody(fetchedTargets(request) { FakeVSRServer.FetchedSection(partitionID: $0, offsets: [5]) }))
+        }
+    ) async throws -> RackCluster {
+        let cluster = RackCluster(coordinator: try await FakeVSRServer.started(), replica: try await FakeVSRServer.started())
+        let roster = FakeVSRServer.rosterBody([cluster.coordinator.address, cluster.replica.address])
+        let racks = racksBody([(0, "zone-b"), (1, rack)])
+        let partitions = FakeVSRServer.pageBody(items: inSync.keys.sorted().map { partitionItem($0, inSync: inSync[$0] ?? []) })
+        for server in [cluster.coordinator, cluster.replica] {
+            let address = server.address
+            let isReplica = server === cluster.replica
+            await server.respond { request in
+                switch request.code.flatMap(CommandCode.init(rawValue:)) {
+                case .getClusterMetadata:
+                    return .ok(roster)
+                case .getPartitionRoute:
+                    return .ok(FakeVSRServer.partitionRouteBody(FakeVSRServer.routeContext, primaryReplica: primary))
+                case .getNodeRacks:
+                    return .ok(racks)
+                case .getPartitions:
+                    return .ok(partitions)
+                case .fetchMessages where !isReplica:
+                    return .ok(FakeVSRServer.fetchedBody([.init(partitionID: (try? request.fetch)?.targets.first?.partitionID ?? 0, offsets: [9])]))
+                case .fetchMessagesFromReplica where isReplica:
+                    return await replicaFetch(request)
+                default:
+                    return FakeVSRServer.defaultReply(request, address: address)
+                }
+            }
+        }
+        return cluster
+    }
+
+    func client(rack clientRack: String? = rack) async throws -> IggyClient {
+        var configuration = ClientConfiguration(address: coordinator.address, autoLogin: .usernamePassword(username: "iggy", password: "iggy"))
+        configuration.requestTimeout = .seconds(10)
+        configuration.connectTimeout = .seconds(2)
+        configuration.heartbeatInterval = .seconds(60)
+        configuration.clientRack = clientRack
+        let client = IggyClient(configuration: configuration, connector: NIOConnector(), logger: testLogger)
+        try await client.connect()
+        return client
+    }
+
+    func stop() async {
+        await coordinator.stop()
+        await replica.stop()
+    }
+}
+
+@Suite("Rack-aware clients", .serialized)
+struct RackAwareTests {
+    private static let options = DeferredPollOptions(maxWait: .zero, requestTimeout: .seconds(5))
+
+    // MARK: Read node
+
+    @Test func inSyncReplicasInTheRackShareThePartitions() {
+        let racks = makeCache()
+        let nodes = (0..<4).map { racks.readNode(rack: rack, key: topic, partitionID: UInt32($0), primary: primary, now: .now) }
+        #expect(nodes == [1, 2, 1, 2])
+    }
+
+    @Test func aPrimaryInTheRackReadsFromThePrimary() {
+        let racks = makeCache()
+        #expect(racks.readNode(rack: rack, key: topic, partitionID: 1, primary: 2, now: .now) == 2)
+        #expect(racks.readNode(rack: "zone-c", key: topic, partitionID: 1, primary: primary, now: .now) == 3)
+        #expect(racks.readNode(rack: "zone-d", key: topic, partitionID: 1, primary: primary, now: .now) == primary)
+    }
+
+    @Test func aReplicaOutOfSyncIsSkipped() {
+        let racks = makeCache()
+        racks.setTopic(topic, inSync: [0: [0, 2, 3]])
+        #expect(racks.readNode(rack: rack, key: topic, partitionID: 0, primary: primary, now: .now) == 2)
+        #expect(racks.readNode(rack: rack, key: topic, partitionID: 1, primary: primary, now: .now) == primary)
+    }
+
+    @Test func aPausedNodeOrPartitionReadsElsewhereUntilThePauseEnds() {
+        let racks = makeCache()
+        let now = ContinuousClock.now
+        racks.pauseNode(1, now: now)
+        #expect(racks.readNode(rack: rack, key: topic, partitionID: 0, primary: primary, now: now) == 2)
+        racks.pausePartitions(topic, [1], now: now)
+        #expect(racks.readNode(rack: rack, key: topic, partitionID: 1, primary: primary, now: now) == primary)
+        let later = now + RackCache.replicaReadPause
+        #expect(racks.readNode(rack: rack, key: topic, partitionID: 0, primary: primary, now: later) == 1)
+        #expect(racks.readNode(rack: rack, key: topic, partitionID: 1, primary: primary, now: later) == 2)
+    }
+
+    @Test func aTopicWithoutReplicasReadsFromThePrimary() {
+        let racks = makeCache()
+        let other = ConsumerGroupState.TopicKey(stream: 1, topic: 9)
+        #expect(racks.readNode(rack: rack, key: other, partitionID: 0, primary: primary, now: .now) == primary)
+    }
+
+    @Test func eachLookupGoesToOneCallerPerPeriod() {
+        let cache = RackCache()
+        let now = ContinuousClock.now
+        #expect(cache.claimNodes(now: now))
+        #expect(!cache.claimNodes(now: now))
+        #expect(cache.claimNodes(now: now + RackCache.racksTTL))
+        #expect(cache.claimTopic(topic, now: now))
+        #expect(!cache.claimTopic(topic, now: now))
+    }
+
+    // MARK: Balanced sends
+
+    @Test func aBalancedSendPrefersLocalAndUnknownPrimaries() {
+        let placement: [UInt32: Bool] = [0: true, 1: false, 3: true]
+        let mixed = RackCache.balancedPartitions(count: 5) { placement[$0] }
+        #expect(mixed.partitions == [0, 2, 3, 4] && !mixed.everyPrimaryKnown)
+        let remote = RackCache.balancedPartitions(count: 3) { $0 == 1 ? nil : false }
+        #expect(remote.partitions.isEmpty && !remote.everyPrimaryKnown)
+        let known = RackCache.balancedPartitions(count: 2) { $0 == 1 }
+        #expect(known.partitions == [1] && known.everyPrimaryKnown)
+        #expect(RackCache.balancedPartitions(count: 0) { _ in true }.partitions.isEmpty)
+    }
+
+    @Test func theBalancedChoiceIsKeptOnlyOnceEveryPrimaryIsKnown() {
+        let racks = makeCache()
+        let now = ContinuousClock.now
+        let primaries: [UInt32: UInt8] = [0: 1, 1: 0]
+        #expect(racks.balancedPartitions(rack: rack, key: topic, count: 3, now: now) { primaries[$0] } == [0, 2])
+        racks.learnPrimary(topic, partitionID: 2, primary: 3)
+        #expect(racks.balancedPartitions(rack: rack, key: topic, count: 3, now: now) { primaries[$0] } == [0])
+        #expect(racks.balancedPartitions(rack: rack, key: topic, count: 3, now: now) { _ in 2 } == [0])
+        #expect(racks.balancedPartitions(rack: rack, key: topic, count: 3, now: now + RackCache.balancedPartitionsTTL) { _ in 2 } == [0, 1, 2])
+    }
+
+    @Test func preferredPartitionsTakeTheSharedBalancedCursor() {
+        let state = ConsumerGroupState()
+        #expect((0..<4).map { _ in state.nextBalancedPartition(topic, partitionCount: 6, preferred: [1, 4]) } == [1, 4, 1, 4])
+        #expect(state.nextBalancedPartition(topic, partitionCount: 6) == 4)
+    }
+
+    // MARK: Wire
+
+    @Test func nodeRacksDecodeInNodeOrder() throws {
+        #expect(try Responses.nodeRacks(racksBody([(0, "zone-b"), (3, rack)])[...]) == [0: "zone-b", 3: rack])
+        #expect(try Responses.nodeRacks([UInt8(0)][...]).isEmpty)
+        #expect(throws: IggyError(.invalidCommand)) { try Responses.nodeRacks(racksBody([(3, rack), (0, "zone-b")])[...]) }
+        #expect(throws: IggyError(.invalidCommand)) { try Responses.nodeRacks((racksBody([(0, rack)]) + [0])[...]) }
+        #expect(throws: IggyError(.invalidCommand)) { try Responses.nodeRacks(racksBody([(0, "")])[...]) }
+    }
+
+    @Test func theRackCommandsCarryTheirCodes() {
+        #expect(CommandCode(rawValue: 24) == .getNodeRacks)
+        #expect(CommandCode(rawValue: 111) == .fetchMessagesFromReplica)
+        #expect(CommandCode.fetchMessagesFromReplica.name == "message.fetch_from_replica")
+        #expect(CommandCode.isDeferred(CommandCode.fetchMessagesFromReplica.rawValue))
+        #expect(ConsensusOperation.forCode(CommandCode.fetchMessagesFromReplica.rawValue) == .nonReplicated)
+        #expect(ConsensusOperation.forCode(CommandCode.getNodeRacks.rawValue) == .nonReplicated)
+    }
+
+    // MARK: Fetches
+
+    @Test func aFetchThatStoresNothingReadsFromTheReplicaInTheRack() async throws {
+        let cluster = try await RackCluster.started()
+        defer { Task { await cluster.stop() } }
+        let client = try await cluster.client()
+        let sections = try await client.fetchMessages(
+            streamID: 1, topicID: 2, targets: [(1, .offset(5)), (2, .offset(5))], count: 10, autoCommit: false, options: Self.options)
+        #expect(sections.map(\.partitionID) == [1, 2])
+        #expect(try sections[0].decode().messages.map(\.offset) == [5])
+        let fetch = try #require(await requests(cluster.replica, .fetchMessagesFromReplica).first)
+        #expect(try fetch.fetch.targets.map(\.partitionID) == [1, 2])
+        #expect(try fetch.fetch.autoCommit == false)
+        #expect(fetch.operation == .nonReplicated)
+        #expect(await requests(cluster.coordinator, .fetchMessages).isEmpty)
+        #expect(await requests(cluster.coordinator, .getNodeRacks).count == 1)
+        #expect(await requests(cluster.coordinator, .getPartitions).count == 1)
+        await client.shutdown()
+    }
+
+    @Test(arguments: [(PollingStrategy.offset(5), true), (PollingStrategy.next, false)])
+    func aFetchThatStoresOrReadsAnOffsetStaysOnThePrimary(strategy: PollingStrategy, autoCommit: Bool) async throws {
+        let cluster = try await RackCluster.started()
+        defer { Task { await cluster.stop() } }
+        let client = try await cluster.client()
+        _ = try await client.fetchMessages(streamID: 1, topicID: 2, targets: [(1, strategy)], count: 1, autoCommit: autoCommit, options: Self.options)
+        #expect(await requests(cluster.coordinator, .fetchMessages).count == 1)
+        #expect(await requests(cluster.replica, .fetchMessagesFromReplica).isEmpty)
+        await client.shutdown()
+    }
+
+    @Test func aClientWithoutARackAsksNothingAboutRacks() async throws {
+        let cluster = try await RackCluster.started()
+        defer { Task { await cluster.stop() } }
+        let client = try await cluster.client(rack: nil)
+        _ = try await client.fetchMessages(streamID: 1, topicID: 2, targets: [(1, .offset(5))], count: 1, autoCommit: false, options: Self.options)
+        #expect(await requests(cluster.coordinator, .fetchMessages).count == 1)
+        #expect(await requests(cluster.coordinator, .getNodeRacks).isEmpty)
+        #expect(await requests(cluster.coordinator, .getPartitions).isEmpty)
+        #expect(await requests(cluster.replica, .fetchMessagesFromReplica).isEmpty)
+        await client.shutdown()
+    }
+
+    @Test func aFailedReadOnTheReplicaFallsBackToThePrimaryAndPausesTheReplica() async throws {
+        let cluster = try await RackCluster.started { _ in .status(IggyErrorCode.invalidCommand.rawValue) }
+        defer { Task { await cluster.stop() } }
+        let client = try await cluster.client()
+        for _ in 0..<2 {
+            let sections = try await client.fetchMessages(
+                streamID: 1, topicID: 2, targets: [(1, .offset(9))], count: 1, autoCommit: false, options: Self.options)
+            #expect(try sections.first?.decode().messages.map(\.offset) == [9])
+        }
+        #expect(await requests(cluster.replica, .fetchMessagesFromReplica).count == 1)
+        #expect(await requests(cluster.coordinator, .fetchMessages).count == 2)
+        await client.shutdown()
+    }
+
+    @Test func aSessionRefusalOnTheReplicaFallsBackWithoutPausingTheReplica() async throws {
+        let refused = Locked(false)
+        let cluster = try await RackCluster.started { request in
+            guard refused.exchange(true) else {
+                return .status(IggyErrorCode.unauthenticated.rawValue)
+            }
+            return .ok(FakeVSRServer.fetchedBody([.init(partitionID: 1, offsets: [5])]))
+        }
+        defer { Task { await cluster.stop() } }
+        let client = try await cluster.client()
+        let fallback = try await client.fetchMessages(
+            streamID: 1, topicID: 2, targets: [(1, .offset(5))], count: 1, autoCommit: false, options: Self.options)
+        #expect(try fallback.first?.decode().messages.map(\.offset) == [9])
+        let replicated = try await client.fetchMessages(
+            streamID: 1, topicID: 2, targets: [(1, .offset(5))], count: 1, autoCommit: false, options: Self.options)
+        #expect(try replicated.first?.decode().messages.map(\.offset) == [5])
+        #expect(await requests(cluster.replica, .fetchMessagesFromReplica).count == 2)
+        #expect(await requests(cluster.coordinator, .fetchMessages).count == 1)
+        await client.shutdown()
+    }
+
+    @Test func aSectionTheReplicaRefusesPausesOnlyItsPartition() async throws {
+        let cluster = try await RackCluster.started { request in
+            .ok(
+                FakeVSRServer.fetchedBody(
+                    fetchedTargets(request) { partition in
+                        partition == 1
+                            ? FakeVSRServer.FetchedSection(partitionID: partition, status: IggyErrorCode.notPrimary.rawValue)
+                            : FakeVSRServer.FetchedSection(partitionID: partition, offsets: [5])
+                    }))
+        }
+        defer { Task { await cluster.stop() } }
+        let client = try await cluster.client()
+        let sections = try await client.fetchMessages(
+            streamID: 1, topicID: 2, targets: [(1, .offset(5)), (2, .offset(5))], count: 2, autoCommit: false, options: Self.options)
+        #expect(sections.map(\.error) == [IggyError(.notPrimary), nil])
+        #expect(await requests(cluster.coordinator, .fetchMessages).isEmpty)
+
+        _ = try await client.fetchMessages(streamID: 1, topicID: 2, targets: [(2, .offset(6))], count: 1, autoCommit: false, options: Self.options)
+        #expect(await requests(cluster.replica, .fetchMessagesFromReplica).count == 2)
+        _ = try await client.fetchMessages(streamID: 1, topicID: 2, targets: [(1, .offset(5))], count: 1, autoCommit: false, options: Self.options)
+        #expect(await requests(cluster.replica, .fetchMessagesFromReplica).count == 2)
+        #expect(await requests(cluster.coordinator, .fetchMessages).count == 1)
+        await client.shutdown()
+    }
+
+    @Test func readinessGroupsSplitByTheNodeThatReads() async throws {
+        let cluster = try await RackCluster.started(inSync: [0: [0, 1], 1: [0], 2: [0, 1]])
+        defer { Task { await cluster.stop() } }
+        let client = try await cluster.client()
+        #expect(try await client.readinessGroups(streamID: 1, topicID: 2, partitions: [0, 1, 2]) == [[1], [0, 2]])
+        let rackless = try await cluster.client(rack: nil)
+        #expect(try await rackless.readinessGroups(streamID: 1, topicID: 2, partitions: [0, 1, 2]) == [[0, 1, 2]])
+        await client.shutdown()
+        await rackless.shutdown()
+    }
+}

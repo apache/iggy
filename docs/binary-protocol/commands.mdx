@@ -23,6 +23,7 @@ GET_ME = 20                               # non-replicated
 GET_CLIENT = 21                           # non-replicated
 GET_CLIENTS = 22                          # non-replicated
 GET_IPC_KEY = 23                          # non-replicated
+GET_NODE_RACKS = 24                       # non-replicated
 
 # Users
 GET_USER = 31                             # non-replicated
@@ -50,6 +51,7 @@ POLL_MESSAGES_DEFERRED = 106              # non-replicated
 CANCEL_DEFERRED_REQUEST = 108             # non-replicated
 FETCH_MESSAGES = 109                     # non-replicated
 GET_PARTITION_EPOCH_ROUTE = 110          # non-replicated
+FETCH_MESSAGES_FROM_REPLICA = 111        # non-replicated
 
 # Consumer offsets
 GET_CONSUMER_OFFSET = 120                 # non-replicated
@@ -149,6 +151,14 @@ Scope: 1 = topic, 2 = stream, 3 = user. Returns the option catalog for the scope
 ```
 
 **Get clients. Code: 22.** Empty payload.
+
+**Get node racks. Code: 24.** Empty payload. Any signed-in client may send it, and any node answers with the rack of each node that has one, in node id order:
+
+```text
+[count: u8][node_id: u8][rack_len: u8][rack: N] x count
+```
+
+A node without a rack is not listed. A client that names its own rack uses the reply to [read and send in its rack](/docs/clustering/client-failover#read-and-send-in-the-clients-rack). A server without the command refuses it.
 
 ### Streams
 
@@ -533,6 +543,8 @@ The response starts with a u32 section count, followed by a table of 56-byte sec
 ```
 
 All section headers precede the records. Records follow in table order. A failed section has no records. Inspect every section status before accepting progress. See [Deferred polling](/docs/sdk/deferred-polling) for SDK use.
+
+FetchMessagesFromReplica is code 111, with the body and reply of code 109. A backup of a target may answer it up to the commit that it applied, so a section can hold fewer messages than the primary has, but never an uncommitted one. Only the primary holds stored offsets, so a request with `auto_commit` or with a `next` target is refused with `InvalidCommand`. A backup answers a section with `NotPrimary` when it applied fewer than all but 32 of the commits that it knows, when the partition is not in a normal state on it, or when it reads a geo link shadow without a copy in its own cluster. A server without the command refuses it, and a client then reads from the primary.
 
 ### Metadata changes
 

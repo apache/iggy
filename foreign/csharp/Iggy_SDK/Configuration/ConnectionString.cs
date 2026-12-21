@@ -61,7 +61,8 @@ internal static class ConnectionString
 
         var serverAddress = serverAndOptions[0];
         var serverHost = ParseHost(serverAddress);
-        var (tlsSettings, reconnectionSettings, heartbeatInterval, maxPendingOperations, maxPendingOperationBytes) =
+        var (tlsSettings, reconnectionSettings, heartbeatInterval, maxPendingOperations, maxPendingOperationBytes,
+                clientRack) =
             ParseOptions(serverAndOptions.ElementAtOrDefault(1), serverHost);
 
         return new IggyClientConfigurator
@@ -71,6 +72,7 @@ internal static class ConnectionString
             HeartbeatInterval = heartbeatInterval,
             MaxPendingOperations = maxPendingOperations,
             MaxPendingOperationBytes = maxPendingOperationBytes,
+            ClientRack = clientRack,
             TlsSettings = tlsSettings,
             ReconnectionSettings = reconnectionSettings,
             AutoLoginSettings = autoLoginSettings
@@ -130,7 +132,7 @@ internal static class ConnectionString
             : addressMatch.Groups[2].Value;
     }
 
-    private static (TlsSettings, ReconnectionSettings, TimeSpan, int, long) ParseOptions(string? query, string serverHost)
+    private static (TlsSettings, ReconnectionSettings, TimeSpan, int, long, string?) ParseOptions(string? query, string serverHost)
     {
         // The certificate name check needs a hostname when tls_domain is missing.
         var tlsSettings = new TlsSettings { Hostname = serverHost };
@@ -144,6 +146,7 @@ internal static class ConnectionString
         var heartbeatInterval = TimeSpan.FromSeconds(5);
         var maxPendingOperations = IggyClientConfigurator.DEFAULT_MAX_PENDING_OPERATIONS;
         var maxPendingOperationBytes = IggyClientConfigurator.DEFAULT_MAX_PENDING_OPERATION_BYTES;
+        string? clientRack = null;
 
         foreach (var option in query?.Split('&') ?? [])
         {
@@ -191,6 +194,13 @@ internal static class ConnectionString
                     // Validated only, the TCP client always disables Nagle.
                     ParseBoolean(name, value);
                     break;
+                case "client_rack":
+                    if (value.Length == 0)
+                    {
+                        throw new FormatException($"Option \"{name}\" must not be empty.");
+                    }
+                    clientRack = value;
+                    break;
                 default:
                     throw new FormatException($"Unknown option \"{name}\".");
             }
@@ -201,7 +211,8 @@ internal static class ConnectionString
             throw new FormatException("Option \"tls\" requires \"tls_ca_file\".");
         }
 
-        return (tlsSettings, reconnectionSettings, heartbeatInterval, maxPendingOperations, maxPendingOperationBytes);
+        return (tlsSettings, reconnectionSettings, heartbeatInterval, maxPendingOperations, maxPendingOperationBytes,
+            clientRack);
     }
 
     private static (string Name, string Value) SplitOption(string option)

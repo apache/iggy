@@ -283,6 +283,19 @@ pub trait BinaryTransport {
         RoutedCount::Unknown
     }
 
+    /// The partitions of a topic of `partitions_count` that a balanced send spreads over, in id
+    /// order, or none to spread over every partition. A client with a rack prefers the
+    /// partitions whose primary is in its rack.
+    #[doc(hidden)]
+    async fn balanced_partitions(
+        &self,
+        _stream_id: &Identifier,
+        _topic_id: &Identifier,
+        _partitions_count: u32,
+    ) -> std::sync::Arc<[u32]> {
+        std::sync::Arc::from([])
+    }
+
     /// The partition count of the topic after a lookup of the route of `partition_id`, unless
     /// the cached one is usable.
     #[doc(hidden)]

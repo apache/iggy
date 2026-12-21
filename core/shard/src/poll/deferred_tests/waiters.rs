@@ -281,6 +281,7 @@ async fn given_a_stale_incarnation_when_checking_primary_should_wait_for_its_rep
                 unstable: false,
                 view_started: true,
                 primary: !backup,
+                refers_readers: false,
                 epoch: 0,
                 incarnation: Some(revision),
             };
@@ -301,6 +302,43 @@ async fn given_a_stale_incarnation_when_checking_primary_should_wait_for_its_rep
                 ),
                 expected,
                 "revision {revision}, backup {backup}"
+            );
+        }
+    }
+}
+
+#[compio::test]
+async fn given_a_backup_when_checking_a_read_that_needs_no_primary_should_serve_unless_it_refers_readers()
+ {
+    let owner = owner(&["message"]).await;
+    let request = request(&owner, 1, false, false);
+    for refers_readers in [false, true] {
+        for primary in [false, true] {
+            let status = PartitionStatus {
+                deleted: false,
+                backup: true,
+                unstable: false,
+                view_started: true,
+                primary: false,
+                refers_readers,
+                epoch: 0,
+                incarnation: Some(CREATED_REVISION),
+            };
+            let expected = if primary || refers_readers {
+                Err(IggyError::NotPrimary)
+            } else {
+                Ok(true)
+            };
+            assert_eq!(
+                status.check(
+                    namespace(),
+                    primary,
+                    &request.metadata,
+                    request.consumer,
+                    |_| None
+                ),
+                expected,
+                "refers_readers {refers_readers}, primary {primary}"
             );
         }
     }
@@ -542,6 +580,7 @@ async fn given_a_partition_status_when_epoch_changes_or_source_seals_should_reje
         unstable: true,
         view_started: true,
         primary: true,
+        refers_readers: false,
         epoch: 1,
         incarnation: Some(CREATED_REVISION),
     };

@@ -6854,6 +6854,8 @@ class QuicConfig:
     def max_idle_timeout(self) -> datetime.timedelta: ...
     @property
     def validate_certificate(self) -> builtins.bool: ...
+    @property
+    def client_rack(self) -> builtins.str | None: ...
     def __new__(
         cls,
         *,
@@ -6873,6 +6875,7 @@ class QuicConfig:
         keep_alive_interval: datetime.timedelta | None = None,
         max_idle_timeout: datetime.timedelta | None = None,
         validate_certificate: builtins.bool | None = None,
+        client_rack: builtins.str | None = None,
     ) -> QuicConfig:
         r"""
         Constructs a QUIC configuration.
@@ -6907,6 +6910,9 @@ class QuicConfig:
                 zero. Defaults to 10 seconds.
             `validate_certificate`: Whether to validate the server certificate. Defaults
                 to disabled; only the TCP transport validates by default.
+            `client_rack`: Rack, or zone, of this client. When set, reads without a
+                stored offset go to an in-sync replica in this rack and balanced
+                sends prefer the partitions led in it. Defaults to `None`.
 
         Raises:
             `ValueError`: If `server_address` or `client_address` is not a valid
@@ -7715,6 +7721,8 @@ class TcpConfig:
     def tls_validate_certificate(self) -> builtins.bool: ...
     @property
     def nodelay(self) -> builtins.bool: ...
+    @property
+    def client_rack(self) -> builtins.str | None: ...
     def __new__(
         cls,
         *,
@@ -7728,6 +7736,7 @@ class TcpConfig:
         tls_ca_file: builtins.str | None = None,
         tls_validate_certificate: builtins.bool | None = None,
         nodelay: builtins.bool | None = None,
+        client_rack: builtins.str | None = None,
     ) -> TcpConfig:
         r"""
         Constructs a TCP configuration.
@@ -7752,6 +7761,9 @@ class TcpConfig:
                 only.
             nodelay: Disable the Nagle algorithm for the TCP socket. Defaults to
                 leaving it on.
+            `client_rack`: Rack, or zone, of this client. When set, reads without a
+                stored offset go to an in-sync replica in this rack and balanced
+                sends prefer the partitions led in it. Defaults to `None`.
 
         Raises:
             `ValueError`: If `server_address` is not a valid `host:port` pair, if a
@@ -8561,6 +8573,8 @@ class WebSocketConfig:
     def tls_ca_file(self) -> builtins.str | None: ...
     @property
     def tls_validate_certificate(self) -> builtins.bool: ...
+    @property
+    def client_rack(self) -> builtins.str | None: ...
     def __new__(
         cls,
         *,
@@ -8574,6 +8588,7 @@ class WebSocketConfig:
         tls_domain: builtins.str | None = None,
         tls_ca_file: builtins.str | None = None,
         tls_validate_certificate: builtins.bool | None = None,
+        client_rack: builtins.str | None = None,
     ) -> WebSocketConfig:
         r"""
         Constructs a WebSocket configuration.
@@ -8598,6 +8613,9 @@ class WebSocketConfig:
                 Disabling this accepts any certificate the server presents,
                 including self-signed and mismatched ones, and takes precedence
                 over `tls_ca_file`.
+            `client_rack`: Rack, or zone, of this client. When set, reads without a
+                stored offset go to an in-sync replica in this rack and balanced
+                sends prefer the partitions led in it. Defaults to `None`.
 
         Raises:
             `ValueError`: If `server_address` is not a valid `host:port` pair, if a

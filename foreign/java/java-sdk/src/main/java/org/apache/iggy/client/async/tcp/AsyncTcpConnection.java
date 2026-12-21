@@ -1071,7 +1071,7 @@ public class AsyncTcpConnection {
         return code == CommandCode.Messages.SEND.getValue()
                 || code == CommandCode.Messages.POLL.getValue()
                 || code == CommandCode.Messages.POLL_DEFERRED.getValue()
-                || code == CommandCode.Messages.FETCH_MESSAGES.getValue()
+                || FetchMessages.isFetch(code)
                 || code == CommandCode.ConsumerOffset.GET.getValue()
                 || code == CommandCode.ConsumerOffset.STORE.getValue()
                 || code == CommandCode.ConsumerOffset.DELETE.getValue();
@@ -1246,7 +1246,7 @@ public class AsyncTcpConnection {
                     channel, frame, attempt, exchange.requestDeadlineNanos(), exchange.commandCode());
             if (exchange.commandCode() == CommandCode.Messages.POLL_DEFERRED.getValue()) {
                 pending.limitResponseBody(FetchMessages.pollReplyLimit(frame));
-            } else if (exchange.commandCode() == CommandCode.Messages.FETCH_MESSAGES.getValue()) {
+            } else if (FetchMessages.isFetch(exchange.commandCode())) {
                 FetchMessages.configureResponse(pending, frame);
             }
         } catch (RuntimeException error) {
@@ -1597,7 +1597,7 @@ public class AsyncTcpConnection {
                 || (routed
                         && (commandCode == CommandCode.Messages.POLL.getValue()
                                 || commandCode == CommandCode.Messages.POLL_DEFERRED.getValue()
-                                || commandCode == CommandCode.Messages.FETCH_MESSAGES.getValue()
+                                || FetchMessages.isFetch(commandCode)
                                 || commandCode == CommandCode.ConsumerOffset.GET.getValue()))) {
             return false;
         }

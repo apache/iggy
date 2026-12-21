@@ -21,6 +21,18 @@ A primary that hands a partition off to another replica refuses new requests for
 
 A partition write that waits two seconds for its reply makes the Rust SDK ask another replica for the route, and it asks again every two seconds. When the partition has a new primary, the SDK sends the same request there, with the same session and request number. The new primary answers it from its log, so the write does not wait for the old primary until its deadline.
 
+## Read and send in the client's rack
+
+A client that names its rack, or zone, with `client_rack` reads from a replica in that rack and sends to the primaries in it. Name each node's rack with `rack` in its [`cluster.nodes`](/docs/clustering/configuration#node-roster) entry, and use the same names on the clients. A client asks any node for the racks of the nodes and for the in-sync replicas of the partitions it reads, and asks again every 30 seconds.
+
+A read goes to a replica in the client's rack only when it stores no offset and reads no stored one: a fetch from an offset or a continuation, without `auto_commit`. Only the primary holds stored offsets, so a read with `CommitPolicy::OnRead`, a read from `next` and every offset store or lookup still go to the primary, as do consumer group joins and syncs. Among the in-sync replicas of a partition in its rack, a client prefers the primary, then spreads the partitions over the backups. A partition with no in-sync replica in the rack reads from its primary.
+
+A backup serves only what it committed, which can trail the primary by the commits it has not applied yet. A read from it can therefore return fewer messages than the primary would, but never an uncommitted one, and the next read continues from where it stopped. A backup sends a reader to the primary when it applied fewer than all but 32 of the commits that it knows, when the partition is not in a normal state on it, and for a geo link shadow without `keep_copy`, which it reads from another cluster. The partition then reads from its primary for 30 seconds. A replica that fails a whole read, or a server without the command, sends all reads from that node to the primaries for 30 seconds.
+
+A send without a key or a partition id goes round robin over the partitions whose primary, as the client last saw it, is in its rack, and over those whose primary it has not seen yet, so that the send learns it. When no primary it saw is in the rack, the sends spread over every partition. A send with a key or a partition id is not affected.
+
+Each node counts the reads it admitted without needing the primary in `deferred_poll_replica_reads`, per shard. Every SDK reads and sends this way over its binary transports. The [SDK guides](/docs/sdk/introduction) name the setting in each language.
+
 ## Reconnect and bind
 
 Binary login registers a logical session and a binding secret. Additional connections and reconnects bind that session. The client can therefore keep connections to several partition primaries without creating an unrelated identity for every link.

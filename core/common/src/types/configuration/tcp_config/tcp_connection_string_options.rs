@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use crate::types::configuration::auth_config::connection_string_options::parse_client_rack;
 use crate::{
     ConnectionStringOptions, IggyDuration, IggyError, NonZeroIggyDuration, PendingOperationsConfig,
     TcpClientReconnectionConfig,
@@ -39,6 +40,7 @@ pub struct TcpConnectionStringOptions {
     heartbeat_interval: NonZeroIggyDuration,
     nodelay: bool,
     ipc_enabled: bool,
+    client_rack: Option<String>,
 }
 
 impl TcpConnectionStringOptions {
@@ -93,6 +95,14 @@ impl TcpConnectionStringOptions {
     }
 }
 
+impl TcpConnectionStringOptions {
+    /// The rack of the client, key `client_rack`, `None` when not set.
+    #[must_use]
+    pub fn client_rack(&self) -> Option<&str> {
+        self.client_rack.as_deref()
+    }
+}
+
 impl ConnectionStringOptions for TcpConnectionStringOptions {
     fn retries(&self) -> Option<u32> {
         self.reconnection.max_retries
@@ -137,6 +147,7 @@ impl TcpConnectionStringOptions {
             heartbeat_interval,
             nodelay,
             ipc_enabled: false,
+            client_rack: None,
         }
     }
 
@@ -200,6 +211,7 @@ impl TcpConnectionStringOptions {
                 self.reconnection.reestablish_after = IggyDuration::from_str(value)
                     .map_err(|_| IggyError::InvalidConnectionString)?;
             }
+            "client_rack" => self.client_rack = Some(parse_client_rack(value)?),
             "heartbeat_interval" => {
                 self.heartbeat_interval = NonZeroIggyDuration::from_str(value)
                     .map_err(|_| IggyError::InvalidConnectionString)?;
@@ -235,6 +247,7 @@ impl Default for TcpConnectionStringOptions {
             heartbeat_interval: NonZeroIggyDuration::from_str("5s").unwrap(),
             nodelay: false,
             ipc_enabled: false,
+            client_rack: None,
         }
     }
 }
@@ -523,5 +536,22 @@ mod tests {
             }
         }
         assert!(client_config("ipc_enabled=true").is_err());
+    }
+
+    #[test]
+    fn given_a_client_rack_when_parsing_should_propagate_it_and_refuse_an_empty_one() {
+        assert_eq!(TcpClientConfig::default().client_rack, None);
+        assert_eq!(client_config("").unwrap().client_rack, None);
+        assert_eq!(
+            client_config("client_rack=zone-a")
+                .unwrap()
+                .client_rack
+                .as_deref(),
+            Some("zone-a")
+        );
+        assert!(matches!(
+            client_config("client_rack="),
+            Err(IggyError::InvalidConnectionString)
+        ));
     }
 }

@@ -334,7 +334,8 @@ internal sealed class VsrConnection : IDisposable
     }
 
     private static bool IsDeferred(int code) =>
-        code is CommandCodes.POLL_MESSAGES_DEFERRED_CODE or CommandCodes.FETCH_MESSAGES_CODE;
+        code is CommandCodes.POLL_MESSAGES_DEFERRED_CODE or CommandCodes.FETCH_MESSAGES_CODE
+            or CommandCodes.FETCH_MESSAGES_FROM_REPLICA_CODE;
 
     private PendingRequest DeferredCancellation(PendingRequest request)
     {

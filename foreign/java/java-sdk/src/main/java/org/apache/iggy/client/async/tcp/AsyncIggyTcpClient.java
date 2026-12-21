@@ -449,7 +449,9 @@ public class AsyncIggyTcpClient {
      *
      * <p>FetchMessages goes as it is to the primary of its first target, as the fetch of a
      * {@link #reader} goes, with the fences and byte limits of its
-     * targets. A refusal with NotPrimary (89) and a NotPrimary section make the next
+     * targets. A client in a rack reads it from a replica as a reader does, and
+     * FetchMessagesFromReplica (111) takes the same path. A refusal with NotPrimary
+     * (89) and a NotPrimary section from a primary make the next
      * grouping of a reader look up those routes again. The request timeout
      * in its payload sets its deadline. A payload that the server would refuse to decode
      * completes the future with an {@link org.apache.iggy.exception.IggyInvalidArgumentException}
@@ -595,6 +597,10 @@ public class AsyncIggyTcpClient {
             throw new IllegalArgumentException("Pending operation limits must be positive");
         }
         session.configurePendingOperations(count, bytes);
+    }
+
+    void configureClientRack(String clientRack) {
+        pollRouter.racks().clientRack(clientRack);
     }
 
     /**

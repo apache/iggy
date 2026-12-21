@@ -120,10 +120,8 @@ impl QuicClient {
             ReconnectPolicy::from(&config.reconnection),
             session,
         );
-        Ok(Self {
-            config,
-            driver: OperationDriver::new(links),
-        })
+        let driver = OperationDriver::new(links).with_client_rack(config.client_rack.clone());
+        Ok(Self { config, driver })
     }
 }
 

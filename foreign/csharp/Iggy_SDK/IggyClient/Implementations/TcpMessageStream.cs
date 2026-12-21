@@ -62,7 +62,8 @@ public sealed partial class TcpMessageStream : IIggyClient, IPartitionFetchClien
     [
         CommandCodes.POLL_MESSAGES_DEFERRED_CODE,
         CommandCodes.CANCEL_DEFERRED_REQUEST_CODE,
-        CommandCodes.FETCH_MESSAGES_CODE
+        CommandCodes.FETCH_MESSAGES_CODE,
+        CommandCodes.FETCH_MESSAGES_FROM_REPLICA_CODE
     ];
 
     /// <summary>The first page of a whole list read: ascending id order, in the largest pages.</summary>

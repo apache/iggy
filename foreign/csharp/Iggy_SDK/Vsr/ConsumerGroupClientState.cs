@@ -155,6 +155,15 @@ internal sealed class ConsumerGroupClientState
     /// <summary>The next balanced produce partition for a topic, advancing the cursor.</summary>
     internal uint NextBalancedPartition(TopicKey key, uint partitionCount)
     {
+        return NextBalancedPartition(key, partitionCount, []);
+    }
+
+    /// <summary>
+    ///     The next balanced produce partition for a topic among <paramref name="preferred" />, advancing the cursor
+    ///     that every balanced pick of the topic shares. Without a preferred partition, the next one of all.
+    /// </summary>
+    internal uint NextBalancedPartition(TopicKey key, uint partitionCount, IReadOnlyList<uint> preferred)
+    {
         if (partitionCount == 0)
         {
             return 0;
@@ -163,7 +172,9 @@ internal sealed class ConsumerGroupClientState
         lock (_gate)
         {
             _balancedCursors.TryGetValue(key, out var cursor);
-            var partition = (uint)(cursor % partitionCount);
+            var partition = preferred.Count == 0
+                ? (uint)(cursor % partitionCount)
+                : preferred[cursor % preferred.Count];
             _balancedCursors[key] = cursor == int.MaxValue ? 0 : cursor + 1;
 
             return partition;

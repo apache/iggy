@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use crate::types::configuration::auth_config::connection_string_options::parse_client_rack;
 use crate::{
     ConnectionStringOptions, IggyDuration, IggyError, NonZeroIggyDuration, PendingOperationsConfig,
     QuicClientReconnectionConfig,
@@ -39,6 +40,7 @@ pub struct QuicConnectionStringOptions {
     max_idle_timeout: u64,
     validate_certificate: bool,
     heartbeat_interval: NonZeroIggyDuration,
+    client_rack: Option<String>,
 }
 
 impl QuicConnectionStringOptions {
@@ -111,6 +113,14 @@ impl QuicConnectionStringOptions {
     }
 }
 
+impl QuicConnectionStringOptions {
+    /// The rack of the client, key `client_rack`, `None` when not set.
+    #[must_use]
+    pub fn client_rack(&self) -> Option<&str> {
+        self.client_rack.as_deref()
+    }
+}
+
 impl ConnectionStringOptions for QuicConnectionStringOptions {
     fn retries(&self) -> Option<u32> {
         self.reconnection.max_retries
@@ -167,6 +177,7 @@ impl QuicConnectionStringOptions {
             max_idle_timeout,
             validate_certificate,
             heartbeat_interval,
+            client_rack: None,
         }
     }
     /// Sets the option `key` from its connection string text.
@@ -233,6 +244,7 @@ impl QuicConnectionStringOptions {
                 self.validate_certificate =
                     bool::from_str(value).map_err(|_| IggyError::InvalidConnectionString)?;
             }
+            "client_rack" => self.client_rack = Some(parse_client_rack(value)?),
             "heartbeat_interval" => {
                 self.heartbeat_interval = NonZeroIggyDuration::from_str(value)
                     .map_err(|_| IggyError::InvalidConnectionString)?;
@@ -286,6 +298,7 @@ impl Default for QuicConnectionStringOptions {
             max_idle_timeout: 10000,
             validate_certificate: false,
             heartbeat_interval: NonZeroIggyDuration::from_str("5s").unwrap(),
+            client_rack: None,
         }
     }
 }
@@ -314,6 +327,15 @@ mod tests {
             ConnectionString::<QuicConnectionStringOptions>::new(&format!("{QUIC_URL}?{options}"))
                 .unwrap();
         QuicClientConfig::from(connection_string)
+    }
+
+    #[test]
+    fn given_a_client_rack_when_parsing_should_propagate_it() {
+        assert_eq!(QuicClientConfig::default().client_rack, None);
+        assert_eq!(
+            client_config("client_rack=zone-a").client_rack.as_deref(),
+            Some("zone-a")
+        );
     }
 
     #[test]

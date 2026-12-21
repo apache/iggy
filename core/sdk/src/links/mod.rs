@@ -22,7 +22,9 @@ use crate::vsr::{decode_reply, encode_request_header};
 use bytes::Bytes;
 use iggy_binary_protocol::MAX_RECORD_SIZE;
 use iggy_binary_protocol::WireDecode;
-use iggy_binary_protocol::codes::{FETCH_MESSAGES_CODE, POLL_MESSAGES_DEFERRED_CODE};
+use iggy_binary_protocol::codes::{
+    FETCH_MESSAGES_CODE, FETCH_MESSAGES_FROM_REPLICA_CODE, POLL_MESSAGES_DEFERRED_CODE,
+};
 use iggy_binary_protocol::consensus::{HEADER_SIZE, RequestHeader};
 use iggy_binary_protocol::requests::messages::{DeferredPollMessagesRequest, FetchMessagesRequest};
 use iggy_binary_protocol::responses::messages::FetchMessagesResponse;
@@ -310,7 +312,7 @@ impl Frame {
                 .map(|request| {
                     (request.max_bytes as usize).max(POLL_RESPONSE_HEADER_SIZE + MAX_RECORD_SIZE)
                 }),
-            FETCH_MESSAGES_CODE => {
+            FETCH_MESSAGES_CODE | FETCH_MESSAGES_FROM_REPLICA_CODE => {
                 FetchMessagesRequest::decode_from(&self.body)
                     .ok()
                     .map(|request| {

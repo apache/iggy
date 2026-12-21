@@ -149,14 +149,17 @@ final class ConsumerGroupState: Sendable {
 
     // MARK: Topic partitions
 
-    /// The next `balanced` partition of the topic, advancing its cursor.
-    func nextBalancedPartition(_ key: TopicKey, partitionCount: UInt32) -> UInt32 {
+    /// The next `balanced` partition of the topic, advancing its cursor. With
+    /// `preferred` partitions the cursor goes over those instead of all of
+    /// them, as `next_balanced_partition_among` in the Rust SDK.
+    func nextBalancedPartition(_ key: TopicKey, partitionCount: UInt32, preferred: [UInt32] = []) -> UInt32 {
         guard partitionCount > 0 else {
             return 0
         }
         return storage.withLockedValue { storage in
             var topic = storage.topics[key] ?? TopicPartitions()
-            let partition = UInt32(topic.cursor % UInt(partitionCount))
+            let partition =
+                preferred.isEmpty ? UInt32(topic.cursor % UInt(partitionCount)) : preferred[Int(topic.cursor % UInt(preferred.count))]
             topic.cursor &+= 1
             storage.topics[key] = topic
             return partition

@@ -451,7 +451,7 @@ public sealed partial class TcpMessageStream : ISessionGenerationProvider, ICons
         var partition = partitioning.Kind switch
         {
             Enums.Partitioning.Balanced => _groupState.NextBalancedPartition(new TopicKey(streamId, topicId),
-                partitionCount),
+                partitionCount, await BalancedPartitionsAsync(streamId, topicId, partitionCount, token)),
             Enums.Partitioning.MessageKey => XxHash32.HashToUInt32(partitioning.Value) % partitionCount,
             _ => throw VsrError.Exception(VsrError.FEATURE_UNAVAILABLE,
                 $"Partitioning kind {partitioning.Kind} cannot be resolved to a partition id.")

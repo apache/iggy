@@ -63,6 +63,20 @@ class TcpConnectionStringTest {
         assertThat(parsed.tlsCaFile()).contains("/certs/ca.pem");
     }
 
+    @Test
+    void shouldParseClientRackOption() {
+        TcpConnectionString parsed =
+                TcpConnectionString.parse("iggy://iggy:iggy@localhost:8090?tls=true&client_rack=zone-a");
+
+        assertThat(parsed.clientRack()).contains("zone-a");
+        assertThat(parsed.tls()).contains(true);
+    }
+
+    @Test
+    void shouldRejectEmptyClientRack() {
+        assertInvalid("iggy://iggy:iggy@localhost:8090?client_rack=", "option 'client_rack' must not be empty");
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {"tls_ca_file=/certs/ca.pem", "tls=false&tls_ca_file=/certs/ca.pem"})
     void shouldRejectTlsCaFileWithoutTls(String options) {
@@ -186,7 +200,7 @@ class TcpConnectionStringTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"tls=true&tls=false", "tls_ca_file=a.pem&tls_ca_file=b.pem"})
+    @ValueSource(strings = {"tls=true&tls=false", "tls_ca_file=a.pem&tls_ca_file=b.pem", "client_rack=a&client_rack=b"})
     void shouldRejectRepeatedOptions(String options) {
         assertInvalid("iggy://iggy:iggy@localhost:8090?" + options, "must not be set more than once");
     }
@@ -210,6 +224,7 @@ class TcpConnectionStringTest {
         assertThat(parsed.password()).isEqualTo(password);
         assertThat(parsed.tls()).isEmpty();
         assertThat(parsed.tlsCaFile()).isEmpty();
+        assertThat(parsed.clientRack()).isEmpty();
     }
 
     private static void assertInvalid(String connectionString, String expectedMessage) {

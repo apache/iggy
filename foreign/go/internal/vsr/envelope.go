@@ -107,7 +107,8 @@ func DeferredCancellation(frame []byte) ([]byte, bool) {
 	code := binary.LittleEndian.Uint32(frame[requestOffsetReserved:])
 	if Operation(frame[requestOffsetOperation]) != OperationNonReplicated ||
 		code != uint32(command.PollMessagesDeferredCode) &&
-			code != uint32(command.FetchMessagesCode) {
+			code != uint32(command.FetchMessagesCode) &&
+			code != uint32(command.FetchMessagesFromReplicaCode) {
 		return nil, false
 	}
 	cancellation := make([]byte, HeaderSize)

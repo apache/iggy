@@ -50,7 +50,7 @@ record VsrExchange(
         if (commandCode == CommandCode.Messages.POLL_DEFERRED.getValue()) {
             wait = PollRouter.deferredWait(retainedFrame);
             timeout = PollRouter.deferredTimeout(retainedFrame);
-        } else if (commandCode == CommandCode.Messages.FETCH_MESSAGES.getValue()) {
+        } else if (FetchMessages.isFetch(commandCode)) {
             wait = PollRouter.waitParameters(retainedFrame, retainedFrame.readerIndex() + VsrHeaders.HEADER_SIZE);
             timeout = wait + Long.BYTES;
         } else {
@@ -60,8 +60,7 @@ record VsrExchange(
         var remaining =
                 options.remaining(options.requestTimeout().minusNanos(requestDeadlineNanos - System.nanoTime()));
         if (remaining.isEmpty()
-                || (commandCode == CommandCode.Messages.FETCH_MESSAGES.getValue()
-                        && !FetchMessages.keepsReplyMargin(remaining.get()))) {
+                || (FetchMessages.isFetch(commandCode) && !FetchMessages.keepsReplyMargin(remaining.get()))) {
             throw AsyncTcpConnection.notAccepted();
         }
         // A progress ticket and pending writers share the frozen frame. Only this attempt's copy changes.
@@ -70,7 +69,7 @@ record VsrExchange(
             frame.setLongLE(wait - retainedFrame.readerIndex(), remaining.get().maxWaitMicros());
             frame.setLongLE(
                     timeout - retainedFrame.readerIndex(), remaining.get().requestTimeoutMicros());
-            if (commandCode == CommandCode.Messages.FETCH_MESSAGES.getValue()) {
+            if (FetchMessages.isFetch(commandCode)) {
                 FetchMessages.fitReply(frame, wait - retainedFrame.readerIndex(), maxReplyBody);
             }
         } catch (RuntimeException error) {

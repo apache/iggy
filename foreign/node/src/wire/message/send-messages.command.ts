@@ -200,7 +200,8 @@ const resolvePartitioning = async (
   if (partition?.kind === PartitionKind.MessageKey)
     return Partitioning.PartitionId(
       xxh32(serializeMessageKey(partition.value), MESSAGE_KEY_SEED) % topic.count);
-  const index = topic.cursor % topic.count;
+  const preferred = await client.balancedPartitions?.(streamId, topicId, topic.count, call) ?? [];
+  const index = preferred.length > 0 ? preferred[topic.cursor % preferred.length] : topic.cursor % topic.count;
   topic.cursor += 1;
   return Partitioning.PartitionId(index);
 };

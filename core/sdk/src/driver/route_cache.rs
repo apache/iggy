@@ -473,6 +473,19 @@ impl RouteCache {
         self.streams.get(stream_id)?.get(topic_id)
     }
 
+    /// The primary of the cached route of a partition, also a stale one. A
+    /// read in the rack of the client or a balanced send only takes it as
+    /// a hint: the call itself routes by its own lookup.
+    pub(crate) fn cached_primary(
+        &self,
+        stream_id: &Identifier,
+        topic_id: &Identifier,
+        partition_id: u32,
+    ) -> Option<u8> {
+        self.route_of(stream_id, topic_id, partition_id)
+            .map(|route| route.primary_replica)
+    }
+
     /// The cached route of a partition, also a stale one.
     fn route_of(
         &self,

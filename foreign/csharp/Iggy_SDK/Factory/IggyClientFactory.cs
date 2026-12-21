@@ -112,6 +112,11 @@ public static class IggyClientFactory
             throw new ArgumentOutOfRangeException(nameof(options), options.HeartbeatInterval,
                 "HeartbeatInterval must be between 1 millisecond and about 49 days.");
         }
+
+        if (options.ClientRack is { Length: 0 })
+        {
+            throw new ArgumentException("ClientRack must not be empty when set.", nameof(options));
+        }
     }
 
     private static IIggyClient CreateIggyTcpClient(IggyClientConfigurator options)

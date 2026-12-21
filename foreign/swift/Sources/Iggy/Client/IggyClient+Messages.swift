@@ -201,12 +201,14 @@ extension IggyClient {
     /// `partitions` grouped by the replica that is their primary, as
     /// `readiness_groups` in the Rust SDK: one group per primary, in replica
     /// order, split into groups of at most 1000 partitions, each in the
-    /// order of `partitions`.
+    /// order of `partitions`. A client with a rack also splits a group by the
+    /// node that reads each partition, so a group still shares one primary.
     func readinessGroups(streamID: Identifier, topicID: Identifier, partitions: [UInt32]) async throws -> [[UInt32]] {
         let lineage = try await requireAuthenticated()
+        let readNode = await readNodeOfTopic(streamID: streamID, topicID: topicID)
         return try await core.pollRouter.primaryGroups(
             stream: streamID, topic: topicID, partitions: partitions, lineage: lineage, coordinator: core,
-            deadline: ContinuousClock.now + PollRouter.pollTimeout)
+            deadline: ContinuousClock.now + PollRouter.pollTimeout, readNode: readNode)
     }
 
     /// A wait and a fetch name 1 to 1000 partitions, each once.
@@ -256,6 +258,22 @@ extension IggyClient {
             zip(keys, targets).map { ($0, $1.fence) }, lineage: lineage, coordinator: core, deadline: started + options.requestTimeout)
         let targets = zip(targets, fences).map { target, fence in
             Requests.FetchTarget(partitionID: target.partitionID, strategy: target.strategy, maxBytes: target.maxBytes, fence: fence)
+        }
+        // Only the primaries hold the stored offsets, so a fetch that commits
+        // or reads one stays on them.
+        let partitions = targets.map(\.partitionID)
+        if !autoCommit, targets.allSatisfy({ $0.strategy.kind != .next }),
+            let replica = await readReplica(streamID: streamID, topicID: topicID, partitions: partitions)
+        {
+            let deferred = PollRouter.Deferred(options: options, started: started) { remaining in
+                try Requests.fetchMessages(
+                    consumer: consumer, streamID: streamID, topicID: topicID, targets: targets, count: count, autoCommit: false, options: remaining)
+            }
+            if let fetched = try await fetchFromReplica(
+                replica, streamID: streamID, topicID: topicID, partitions: partitions, deferred: deferred, lineage: lineage)
+            {
+                return fetched
+            }
         }
         // A fetch that commits nothing guards only the stored offsets that its
         // `next` targets read.
@@ -407,8 +425,12 @@ extension IggyClient {
                 if let context {
                     captured = context
                 } else {
-                    captured = try await core.pollRouter.sendContext(route, lineage: lineage, coordinator: core, deadline: deadline)
+                    let looked = try await core.pollRouter.sendContext(route, lineage: lineage, coordinator: core, deadline: deadline)
+                    captured = looked.context
                     state.setPartitionContext(key, partitionID: partitionID, captured)
+                    if clientRack != nil {
+                        core.racks.learnPrimary(key, partitionID: partitionID, primary: looked.primary)
+                    }
                 }
                 return try await core.pollRouter.sendMessages(
                     batch, partitionID: partitionID, context: captured, lineage: lineage, coordinator: core, deadline: deadline)
@@ -503,7 +525,9 @@ extension IggyClient {
             return partitionID
         case .balanced:
             let count = try await partitionCount(streamID: streamID, topicID: topicID, lineage: lineage)
-            return core.groupState.nextBalancedPartition(.init(stream: streamID, topic: topicID), partitionCount: count)
+            let key = ConsumerGroupState.TopicKey(stream: streamID, topic: topicID)
+            let preferred = await balancedPartitions(key, count: count)
+            return core.groupState.nextBalancedPartition(key, partitionCount: count, preferred: preferred)
         case .messagesKey(let key):
             return XXH32.hash(key) % (try await partitionCount(streamID: streamID, topicID: topicID, lineage: lineage))
         }
@@ -732,9 +756,10 @@ extension IggyClient {
                 return writer.bytes
             }
             return try await routedPartitionRequest(.pollMessagesDeferred, payload: request.poll, deferred: deferred, context: nil, lineage: lineage)
-        case .fetchMessages:
+        case .fetchMessages, .fetchMessagesFromReplica:
             // The fences and limits of the targets are the caller's, as the
-            // payload carries them.
+            // payload carries them. The client picks the replica of a read
+            // from one, as the Rust SDK does.
             let started = ContinuousClock.now
             let request = try RawRequest.fetch(payload)
             var options = request.options

@@ -943,7 +943,9 @@ public sealed partial class TcpMessageStream
     ///     route as <see cref="HistoryContext" /> says, and each target gets the whole byte limit. A section or a
     ///     refusal as not primary, or with a lost history, marks the routes of its partitions stale, so the next
     ///     grouping looks them up again. So does a refusal as not owned, whose route names an old owner generation. A
-    ///     refusal of the whole fetch does not name its partition, so it marks all of them.
+    ///     refusal of the whole fetch does not name its partition, so it marks all of them. A fetch that an in-sync
+    ///     replica in the rack of the client can serve goes to that replica first, as
+    ///     <see cref="ReplicaForAsync" /> decides, and to the primary when the replica fails the whole read.
     /// </summary>
     private async Task<FetchedMessages> FetchMessagesCoreAsync(Identifier streamId, Identifier topicId,
         IReadOnlyList<(uint PartitionId, PollingStrategy Strategy)> targets, Consumer consumer, uint count,
@@ -973,10 +975,22 @@ public sealed partial class TcpMessageStream
             fenced[index] = (partitionId, strategy);
         }
 
-        var left = options.Remaining(Stopwatch.GetElapsedTime(started)) with
+        DeferredPollOptions Left() => options.Remaining(Stopwatch.GetElapsedTime(started)) with
         {
             MaxBytes = Math.Min(options.MaxBytes, (uint)records)
         };
+        if (await ReplicaForAsync(streamId, topicId, fenced, autoCommit, token) is { } replica)
+        {
+            var replicaLeft = Left();
+            if (await FetchFromReplicaAsync(replica, new TopicKey(streamId, topicId),
+                    TcpContracts.FetchMessages(consumer, streamId, topicId, replicaLeft, count, autoCommit,
+                        replicaLeft.MaxBytes, fenced), replicaLeft.RequestTimeout, generation, token) is { } served)
+            {
+                return served;
+            }
+        }
+
+        var left = Left();
         var first = new PartitionRouteKey(streamId, topicId, targets[0].PartitionId);
         IMemoryOwner<byte> reply;
         try
@@ -1025,7 +1039,8 @@ public sealed partial class TcpMessageStream
     /// <summary>
     ///     <paramref name="targets" /> grouped by the primary of <paramref name="partitionOf" /> and split to fit one
     ///     fetch each, keeping their order. A lookup that no replica answers is retried until
-    ///     <paramref name="deadline" />.
+    ///     <paramref name="deadline" />. A client with a rack also groups them by the node that reads them, the
+    ///     primary or an in-sync replica in the rack, so every group still shares one primary.
     /// </summary>
     private async Task<List<T[]>> ReadinessGroupsAsync<T>(Identifier streamId, Identifier topicId,
         IReadOnlyList<T> targets, Func<T, uint> partitionOf, long deadline, CancellationToken token)
@@ -1042,11 +1057,14 @@ public sealed partial class TcpMessageStream
                     var route = await GetPartitionRouteAsync(key, RouteQuery(key), deadline, lookup);
                     primaries[index] = route.Route.PrimaryReplica;
                 });
+                var readers = await ReadNodesAsync(streamId, topicId, [.. targets.Select(partitionOf)], primaries,
+                    token);
                 return
                 [
-                    .. targets.Select((target, index) => (Primary: primaries[index], Target: target))
-                        .GroupBy(entry => entry.Primary, entry => entry.Target)
-                        .OrderBy(group => group.Key)
+                    .. targets.Select((target, index) => (Primary: primaries[index], Reader: readers[index],
+                            Target: target))
+                        .GroupBy(entry => (entry.Primary, entry.Reader), entry => entry.Target)
+                        .OrderBy(group => group.Key.Primary).ThenBy(group => group.Key.Reader)
                         .SelectMany(group => group.Chunk(TcpContracts.MAX_PARTITIONS_PER_REQUEST))
                 ];
             }

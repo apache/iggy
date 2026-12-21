@@ -109,6 +109,17 @@ func (p *pollRouter) reset() {
 	p.hasLookupFailure = false
 	p.mu.Unlock()
 }
+
+// cachedPrimary is the primary of the cached route of query, also of a stale
+// one. A read in the rack of the client and a balanced send take it only as a
+// hint, because the call itself routes by its own lookup.
+func (p *pollRouter) cachedPrimary(query []byte) (uint8, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	route, cached := p.routes[string(query)]
+	return route.primary, cached
+}
+
 func (p *pollRouter) dropRoute(key string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()

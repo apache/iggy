@@ -91,7 +91,8 @@ public class VsrResponseHandler extends SimpleChannelInboundHandler<ByteBuf> {
                 VsrHeaders.readRequestId(requestFrame),
                 RequestIdentity.from(requestFrame));
         if (commandCode == CommandCode.Messages.POLL_DEFERRED.getValue()
-                || commandCode == CommandCode.Messages.FETCH_MESSAGES.getValue()) {
+                || commandCode == CommandCode.Messages.FETCH_MESSAGES.getValue()
+                || commandCode == CommandCode.Messages.FETCH_MESSAGES_FROM_REPLICA.getValue()) {
             pending.cancellation = new byte[VsrHeaders.HEADER_SIZE];
             requestFrame.getBytes(requestFrame.readerIndex(), pending.cancellation);
             ByteBuffer.wrap(pending.cancellation)
