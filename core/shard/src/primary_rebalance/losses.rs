@@ -50,7 +50,7 @@ use iggy_binary_protocol::PrepareHeader;
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
 use message_bus::MessageBus;
-use metadata::impls::metadata::PartitionPlacementView;
+use metadata::impls::metadata::{PartitionPlacementView, PartitionPrimaryTransfer};
 use server_common::Message;
 use server_common::sharding::IggyNamespace;
 use std::collections::BTreeSet;
@@ -335,6 +335,33 @@ fn pace_shed_nodes(
                  one first, then more as it holds them"
             );
         }
+    }
+}
+
+/// Back off from the target of `plan`, which lost the moved primary or stopped
+/// answering probes as ready. Moves watched together often fail together, so
+/// only the failure that starts a wait logs.
+pub(super) fn record_failed_move(
+    backoff: &mut TargetBackoff,
+    plan: &PartitionPrimaryTransfer,
+    lost: bool,
+    now: Instant,
+) {
+    let waiting = backoff.blocks(now);
+    backoff.record_failure(now);
+    if !waiting {
+        tracing::info!(
+            target: "shard",
+            node = plan.target,
+            namespace_raw = plan.namespace.inner(),
+            wait_secs = backoff.wait.as_secs(),
+            reason = if lost {
+                "lost the moved primary"
+            } else {
+                "stopped answering probes as ready"
+            },
+            "moving no partition primary to the target of a failed move until the wait ends"
+        );
     }
 }
 

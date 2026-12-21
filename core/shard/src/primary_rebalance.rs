@@ -138,9 +138,9 @@ pub mod tests;
 
 use answers::HeartbeatAnswers;
 use grants::{CededView, GrantLog};
-use losses::LostPrimary;
 #[cfg(test)]
 use losses::on_probation;
+use losses::{LostPrimary, record_failed_move};
 pub use outbox::{OutboxUnsent, PartitionStatusOutbox};
 pub use shedding::NodeHandoffState;
 use shedding::SHED_GRANT_TIMEOUT;
@@ -200,7 +200,8 @@ pub struct PrimaryRebalance {
     /// Moves a source carried out, watched until the target holds the
     /// partition for `MOVE_WATCH_INTERVAL`, loses it to a view change, or
     /// stops answering probes as ready. A later move of a partition replaces
-    /// its watch, with no verdict, once its view change shows.
+    /// its watch, with no verdict, once its view change shows, and a move of
+    /// the partition to other voters ends it with none.
     moves: BTreeMap<IggyNamespace, MovedPrimary>,
     /// A round fills `moves` with thousands of entries, so they are judged
     /// once per probe interval instead of on every tick.
@@ -1546,7 +1547,7 @@ where
     }
 
     /// Drop the moves whose planned view ended or whose phase timed out, and
-    /// watch the target of each granted move whose view ended.
+    /// watch the target of each granted move whose transfer a report shows.
     fn expire_pending_moves(&self, state: &mut PrimaryRebalance, now: Instant) {
         let metadata = self.plane.metadata();
         let PrimaryRebalance { pending, moves, .. } = &mut *state;
@@ -1566,8 +1567,11 @@ where
                 return true;
             }
             // The planned view ended after the grant, so watch whether
-            // the target keeps the partition.
-            if invalid && current.is_some() && pending.phase == MovePhase::Transfer {
+            // the target keeps the partition, once the report shows the view
+            // change of the transfer.
+            if pending.phase == MovePhase::Transfer
+                && current.is_some_and(|current| self.reaches_aimed_view(&pending.plan, &current))
+            {
                 let _: Option<MovedPrimary> = moves.insert(
                     pending.plan.namespace,
                     MovedPrimary {
@@ -1606,11 +1610,14 @@ where
                 ) else {
                     return false;
                 };
-                if self.partition_primary_node(moved.plan.namespace.inner(), current.view)
-                    != Some(target)
-                    || !eligible.get(usize::from(target)).copied().unwrap_or(false)
-                {
-                    backoff.record_failure(now);
+                // The views of other voters say nothing about the target.
+                if current.configuration_epoch != moved.plan.configuration_epoch {
+                    return false;
+                }
+                let lost = self.partition_primary_node(moved.plan.namespace.inner(), current.view)
+                    != Some(target);
+                if lost || !eligible.get(usize::from(target)).copied().unwrap_or(false) {
+                    record_failed_move(backoff, &moved.plan, lost, now);
                     let _: bool = failed.insert(target);
                     return false;
                 }
@@ -2353,7 +2360,7 @@ where
 
     /// Whether the view that `plan` takes the primary from still runs, as far
     /// as reports show. A grant for a view that an election ended moves
-    /// nothing, and the watch of that move would blame its target.
+    /// nothing.
     fn planned_view_current(&self, plan: &PartitionPrimaryTransfer) -> bool {
         self.plane
             .metadata()
