@@ -2412,8 +2412,9 @@ unnamed, up to about 10 minutes before, so a manifest that lags the commit by a 
 steady stream of sends does not keep it. While the primary of a partition fails to store its manifest, the objects of the
 partition stay and `fresh_objects_proving` grows. A sweep also
 keeps an object while the bucket refuses to read its index or such a manifest, for example after
-a policy change that denies reads under `<prefix>/meta/fresh/`, and logs a warning with the
-error. Each later sweep reads them again. A policy that also denies the read of
+a policy change that denies reads under `<prefix>/meta/fresh/`, or while the index it reads is
+damaged, since the messages behind it can still be whole. It logs a warning with the error, and
+each later sweep reads them again. A policy that also denies the read of
 `<prefix>/meta/identity` fails the store identity check instead, and the node then stores and
 sweeps no object until the check passes again.
 

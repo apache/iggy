@@ -54,8 +54,12 @@
 //! the delete reads its index, and keeps the object while one of its rows
 //! is of a batch above the long-term floor of its partition on this replica.
 //! A store that fails the read, for a moment or for good, keeps the object
-//! too: it may refuse a read and still take a delete. A kept object is due
-//! again at the next sweep, which reads it again.
+//! too: it may refuse a read and still take a delete. So does an index that
+//! is damaged. The placement of a batch leads to its messages without the
+//! index, and a partition that moved to other replicas can still name one of
+//! the object's batches. An object of another format goes only while no such
+//! partition is left. A kept object is due again at the next sweep, which
+//! reads it again.
 //!
 //! The floor this replica committed is not the one a reader of the store
 //! alone starts from: an origin recovery starts at the floor of the stored
@@ -242,8 +246,9 @@ pub type FreshListOutcome = Result<FreshListing, TierJobCancelled>;
 pub struct FreshDeleted {
     /// Those the store failed to delete.
     pub failed: Vec<u128>,
-    /// Those kept for their proof rows or for a stored manifest behind the
-    /// floor, or whose index or manifest could not be read.
+    /// Those kept for their proof rows, for a partition held elsewhere or for
+    /// a stored manifest behind the floor, or whose index or manifest could
+    /// not be read.
     pub kept: Vec<u128>,
 }
 
@@ -424,7 +429,7 @@ impl<E: TierExecutor> FreshObjectSweeper for ExecutorFreshSweeper<E> {
                     let mut kept = Vec::new();
                     let mut keys = Vec::with_capacity(objects.len());
                     let mut unread = 0_usize;
-                    let mut first_failure = None;
+                    let mut first_failure: Option<Unread> = None;
                     let mut stored_floors = BTreeMap::new();
                     for id in objects {
                         match keeps(&*store, &layout, id, &floors, &mut stored_floors).await {
@@ -433,10 +438,7 @@ impl<E: TierExecutor> FreshObjectSweeper for ExecutorFreshSweeper<E> {
                             Err(unread_by) => {
                                 kept.push(id);
                                 unread += 1;
-                                if let Unread::Failed(error) = unread_by {
-                                    let _: &mut ObjectStoreError =
-                                        first_failure.get_or_insert(error);
-                                }
+                                let _: &mut Unread = first_failure.get_or_insert(unread_by);
                             }
                         }
                     }
@@ -469,28 +471,43 @@ enum StoredFloor {
 }
 
 /// Why the delete could not decide on an object, which it keeps.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 enum Unread {
     /// A read of the store failed.
+    #[error(transparent)]
     Failed(ObjectStoreError),
+    /// The object starts as a fresh object does, and its index is damaged.
+    #[error("the index of a fresh object does not decode: {0}")]
+    Damaged(FreshObjectError),
     /// The read of the manifest of one of its partitions failed for an
     /// earlier object of the job.
+    #[error("the manifest of one of its partitions was not read")]
     ManifestFailedBefore,
+}
+
+/// What an object that was read starts with.
+enum ObjectStart {
+    Index(FreshIndex),
+    /// The magic of an index that this build does not read.
+    OtherFormat,
+    /// The object is gone or empty.
+    Nothing,
 }
 
 /// Whether the delete keeps the fresh object `id`, from a read of its
 /// index: for a proof row that `floors` needs, or for a row of a partition
 /// whose stored manifest does not list every batch the row holds or proves.
 /// `stored_floors` holds the floors of the manifests the job read, so each
-/// is read once. An object that is gone, that is empty, or that holds no
-/// index this build reads, is not kept.
+/// is read once. An object of another format does not say whose batches it
+/// holds, so it is kept while `floors` has a partition held elsewhere, which
+/// may name one of them. An object that is gone or empty is not kept.
 ///
 /// # Errors
-/// Any other error of the store, transient or not, after which the object is
-/// kept until a later sweep reads it: a store that refuses the read may
-/// still take the delete. A manifest whose read failed keeps the objects of
-/// its partition for the rest of the job without another read, each for
-/// that failure.
+/// Any other error of the store, transient or not, and an index that is
+/// damaged, after which the object is kept until a later sweep reads it: a
+/// store that refuses the read may still take the delete. A manifest whose
+/// read failed keeps the objects of its partition for the rest of the job
+/// without another read, each for that failure.
 async fn keeps<S: ObjectStore>(
     store: &S,
     layout: &KeyLayout,
@@ -501,11 +518,10 @@ async fn keeps<S: ObjectStore>(
     if floors.is_empty() {
         return Ok(false);
     }
-    let Some(index) = read_index(store, layout, id)
-        .await
-        .map_err(Unread::Failed)?
-    else {
-        return Ok(false);
+    let index = match read_index(store, layout, id).await? {
+        ObjectStart::Index(index) => index,
+        ObjectStart::OtherFormat => return Ok(!floors.remote.is_empty()),
+        ObjectStart::Nothing => return Ok(false),
     };
     if floors.needs(&index) {
         return Ok(true);
@@ -533,34 +549,35 @@ async fn keeps<S: ObjectStore>(
     Ok(false)
 }
 
-/// The index of the fresh object `id`, `None` for an object that is gone,
-/// that is empty, or that holds no index this build reads.
+/// The index of the fresh object `id`, or what it starts with instead.
 ///
 /// # Errors
-/// Any other error of the store.
+/// An error of the store other than an object that is gone or empty, and an
+/// index that is damaged.
 async fn read_index<S: ObjectStore>(
     store: &S,
     layout: &KeyLayout,
     id: u128,
-) -> Result<Option<FreshIndex>, ObjectStoreError> {
+) -> Result<ObjectStart, Unread> {
     let key = layout.fresh_key(id);
     let mut read = INDEX_READ_BYTES;
     loop {
         let prefix = match store.get_range(&key, 0..read).await {
             Ok(range) => range.bytes,
             Err(ObjectStoreError::NotFound { .. } | ObjectStoreError::InvalidRange { .. }) => {
-                return Ok(None);
+                return Ok(ObjectStart::Nothing);
             }
-            Err(error) => return Err(error),
+            Err(error) => return Err(Unread::Failed(error)),
         };
         match FreshIndex::decode(&prefix, FreshObjectId::from_raw(id)) {
-            Ok(index) => return Ok(Some(index)),
+            Ok(index) => return Ok(ObjectStart::Index(index)),
             // Read again once, for the length the header names, unless the
             // object ends before it.
             Err(FreshObjectError::Incomplete { have, need }) if have == read && need > read => {
                 read = need;
             }
-            Err(_) => return Ok(None),
+            Err(FreshObjectError::UnknownMagic(_)) => return Ok(ObjectStart::OtherFormat),
+            Err(error) => return Err(Unread::Damaged(error)),
         }
     }
 }
@@ -2003,6 +2020,74 @@ mod tests {
             .unwrap();
         assert_eq!(deleted.kept, [proof], "the read succeeds");
         assert_eq!(store.inner.keys(), vec![layout().fresh_key(proof)]);
+    }
+
+    /// A partition that moved to other replicas names the batch of an object
+    /// whose index is damaged. The placement of the batch still leads to its
+    /// messages, which nothing else holds, so the object stays, and it stays
+    /// for a partition of this replica as well: another read may find the
+    /// index whole.
+    #[compio::test]
+    async fn given_an_object_with_a_damaged_index_and_whole_messages_when_deleting_it_should_keep_it()
+     {
+        const MESSAGES: &[u8] = b"batch";
+        let sweeper = sweeper();
+        let store = sweeper.executor().store();
+        let (batch, sealed) = batch_object(6);
+        let index = FreshIndex::decode(&sealed, FreshObjectId::from_raw(batch)).unwrap();
+        let mut damaged = sealed.to_vec();
+        let checksum = usize::try_from(index.index_len()).unwrap() - 8;
+        damaged[checksum] ^= 1;
+        assert!(matches!(
+            FreshIndex::decode(&damaged, FreshObjectId::from_raw(batch)),
+            Err(FreshObjectError::ChecksumMismatch { .. })
+        ));
+        store_bytes(store, batch, Bytes::from(damaged)).await;
+        store_manifest(store, Some(11)).await;
+        let mut moved = ProofFloors::default();
+        moved.retain_remote(proving(), REVISION);
+
+        for floors in [Rc::new(moved), floors(Some(11))] {
+            let deleted = sweeper
+                .delete(vec![batch], floors, TierScope::new().token())
+                .await
+                .unwrap();
+            assert_eq!(deleted.kept, [batch]);
+            let position = index.positions()[0];
+            let read = store
+                .get_range(
+                    &layout().fresh_key(batch),
+                    position..position + MESSAGES.len() as u64,
+                )
+                .await
+                .unwrap();
+            assert_eq!(read.bytes, MESSAGES, "the placement still reads them");
+        }
+    }
+
+    /// An object of another format may hold a batch that a partition held
+    /// elsewhere names, so it stays while there is one.
+    #[compio::test]
+    async fn given_an_object_of_another_format_when_a_partition_is_held_elsewhere_should_keep_it() {
+        let sweeper = sweeper();
+        let store = sweeper.executor().store();
+        let other = id(REPLICA, 7);
+        store_object(
+            store,
+            &layout().fresh_key(other),
+            b"IGGYFRS9 of another build",
+        )
+        .await;
+        let mut moved = ProofFloors::default();
+        moved.retain_remote(proving(), REVISION);
+
+        let deleted = sweeper
+            .delete(vec![other], Rc::new(moved), TierScope::new().token())
+            .await
+            .unwrap();
+
+        assert_eq!(deleted.kept, [other]);
+        assert_eq!(store.keys(), vec![layout().fresh_key(other)]);
     }
 
     /// An object that is gone, or empty, holds no index that keeps it.
