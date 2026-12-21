@@ -3067,8 +3067,9 @@ where
     /// Partitions of this shard whose view change runs or whose primary
     /// transfer waits for its drain, whoever started it. Republished by every
     /// partition sweep, which visits each of them, and incremented as a
-    /// handoff starts one, for [`PARTITION_VIEW_CHANGES_INFLIGHT_MAX`].
-    partition_view_moves_inflight: Cell<usize>,
+    /// handoff or a coordinator grant starts one, for
+    /// [`PARTITION_VIEW_CHANGES_INFLIGHT_MAX`].
+    partition_view_moves_inflight: RefCell<primary_rebalance::ViewMoves>,
 
     /// Live gap debounce in consensus ticks: how long a group holds a hole
     /// before the tick opens a repair session for it. Shared by both planes.
@@ -4114,7 +4115,8 @@ const PARTITION_VIEW_CHANGE_VOTES_PER_TICK_MAX: usize = 4;
 ///
 /// The concurrency half of the pair: the rate cap above cannot see how fast
 /// the I/O lane finishes view changes. View changes that a peer or a primary
-/// transfer started count too, and nothing here delays them.
+/// transfer started count too. Primary transfers start only below a lower
+/// limit and at the rate above, so failover votes keep room.
 ///
 /// A view change stops counting once this replica votes to leave it
 /// ([`consensus::VsrConsensus::view_change_in_flight`]). A group that lost

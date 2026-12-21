@@ -132,6 +132,7 @@ mod grants;
 mod losses;
 mod metadata_target;
 mod outbox;
+mod pacing;
 mod shedding;
 #[cfg(test)]
 pub mod tests;
@@ -142,6 +143,9 @@ use grants::{CededView, GrantLog};
 use losses::on_probation;
 use losses::{LostPrimary, record_failed_move};
 pub use outbox::{OutboxUnsent, PartitionStatusOutbox};
+pub use pacing::ViewMoves;
+#[cfg(test)]
+use pacing::{MEMBER_MOVES_INFLIGHT_MAX, VOLUNTARY_VIEW_CHANGES_INFLIGHT_MAX};
 pub use shedding::NodeHandoffState;
 pub use shedding::SHED_PASS_INTERVAL;
 #[cfg(test)]
@@ -1709,10 +1713,15 @@ where
                 .iter()
                 .map(|(namespace, pending)| (*namespace, pending.plan))
                 .collect();
+            let mut member_moves = self.member_moves(consensus, inflight.keys());
             while inflight.len() < REBALANCE_MOVES_INFLIGHT_MAX
                 && let Some(plan) =
                     metadata.primary_rebalance_candidate(&candidates, state.cursor, &inflight)
             {
+                // The next pick would be this one again, so the round ends.
+                if !self.admit_member_move(consensus, &mut member_moves, plan.namespace) {
+                    break;
+                }
                 let target = usize::from(plan.target);
                 if let Some(allowance) = allowances.get_mut(target)
                     && let Some(eligible) = candidates.get_mut(target)
@@ -2470,13 +2479,7 @@ where
                 }
             }
             LocalRebalance::Transfer { namespace, request } => {
-                if self.rebalance_incarnation_current(namespace, request.created_revision)
-                    && let Some(partition) = self.plane.partitions().get_mut_by_ns(&namespace)
-                {
-                    // A refused grant leaves the partition as it is, and the
-                    // coordinator's move expires after `TRANSFER_TIMEOUT`.
-                    let _: bool = partition.defer_primary_transfer(request);
-                }
+                self.on_granted_transfer(namespace, request);
             }
         }
     }

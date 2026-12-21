@@ -196,6 +196,7 @@ where
     /// Each handoff is a view change through the partition I/O lane, so the
     /// limits on heartbeat votes pace the pass.
     pub(crate) fn tick_primary_handoff(&self) {
+        self.begin_primary_transfer_tick();
         let mut handoff = self.primary_handoff.borrow_mut();
         let PrimaryHandoff::Walking {
             shedding,
@@ -229,12 +230,8 @@ where
                 })
         });
         let waiting_for_answers = partitions.tick_clock().now() < *answers_due_at;
-        let mut started = 0usize;
         for _ in 0..remaining.len().min(STATUS_ENTRIES_PER_FRAME) {
-            if started == crate::PARTITION_VIEW_CHANGE_VOTES_PER_TICK_MAX
-                || self.partition_view_moves_inflight.get()
-                    >= crate::PARTITION_VIEW_CHANGES_INFLIGHT_MAX
-            {
+            if !self.admits_primary_transfer() {
                 return;
             }
             let Some(namespace) = remaining.pop_back() else {
@@ -278,14 +275,11 @@ where
                 expires_at,
             };
             if self.rebalance_incarnation_current(namespace, request.created_revision)
-                && partitions
-                    .get_mut_by_ns(&namespace)
-                    .is_some_and(|source| source.defer_primary_transfer(request))
+                && partitions.get_mut_by_ns(&namespace).is_some_and(|source| {
+                    self.start_primary_transfer(|| source.defer_primary_transfer(request))
+                })
             {
                 given[usize::from(target)] += 1;
-                started += 1;
-                self.partition_view_moves_inflight
-                    .set(self.partition_view_moves_inflight.get() + 1);
                 // The transfer starts before it expires, and its view change
                 // gets one more grant to end.
                 handed_off.push((namespace, expires_at + GRANT_TIMEOUT));

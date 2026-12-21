@@ -327,8 +327,8 @@ fn given_partial_heartbeat_replies_when_handing_off_should_start_ready_groups_on
 }
 
 /// A handoff is a view change through the partition I/O lane. It starts as
-/// many per tick as a failover casts votes, and it holds as many in flight as
-/// a failover holds view changes.
+/// many per tick as a failover casts votes, and it leaves room for the votes
+/// of a failover below the view changes that one holds in flight.
 #[compio::test]
 async fn given_more_led_groups_than_the_limits_when_handing_off_should_pace_the_pass() {
     let (shard, _inbox) = owner();
@@ -367,7 +367,7 @@ async fn given_more_led_groups_than_the_limits_when_handing_off_should_pace_the_
     }
     assert_eq!(
         deferred().len(),
-        crate::PARTITION_VIEW_CHANGES_INFLIGHT_MAX,
+        VOLUNTARY_VIEW_CHANGES_INFLIGHT_MAX,
         "handoffs in flight at the limit"
     );
     assert!(shard.primary_handoff_pending());
@@ -377,8 +377,62 @@ async fn given_more_led_groups_than_the_limits_when_handing_off_should_pace_the_
     shard.tick_primary_handoff();
     assert_eq!(
         deferred().len(),
-        crate::PARTITION_VIEW_CHANGES_INFLIGHT_MAX,
+        VOLUNTARY_VIEW_CHANGES_INFLIGHT_MAX,
         "one handoff ended, so the pass starts one more"
+    );
+}
+
+/// Grants of the coordinator arrive in bursts between two ticks. They start
+/// at the pace of a handoff, wait for the next ticks rather than expire at the
+/// coordinator, and leave the same room for failover votes.
+#[compio::test]
+async fn given_a_burst_of_grants_when_the_shard_ticks_should_start_them_at_the_pace_of_a_handoff() {
+    let (shard, _inbox) = owner();
+    let partitions = shard.plane.partitions();
+    let namespaces: Vec<_> = (0..crate::PARTITION_VIEW_CHANGES_INFLIGHT_MAX + 2)
+        .map(|partition_id| IggyNamespace::new(1, 1, partition_id))
+        .collect();
+    for &namespace in &namespaces {
+        insert_led_partition(&shard, namespace);
+    }
+    let deferred = || {
+        namespaces
+            .iter()
+            .filter(|namespace| {
+                partitions
+                    .get_by_ns(namespace)
+                    .is_some_and(IggyPartition::primary_transfer_pending)
+            })
+            .count()
+    };
+
+    sweep_partitions(&shard).await;
+    for &namespace in &namespaces {
+        let request = transfer_to_target(&shard, namespace);
+        shard
+            .on_local_rebalance(LocalRebalance::Transfer { namespace, request })
+            .await;
+    }
+    assert_eq!(
+        deferred(),
+        crate::PARTITION_VIEW_CHANGE_VOTES_PER_TICK_MAX,
+        "grants that one tick starts"
+    );
+
+    sweep_partitions(&shard).await;
+    assert_eq!(
+        deferred(),
+        2 * crate::PARTITION_VIEW_CHANGE_VOTES_PER_TICK_MAX,
+        "the next tick starts the next grants"
+    );
+
+    for _ in 0..namespaces.len() {
+        sweep_partitions(&shard).await;
+    }
+    assert_eq!(
+        deferred(),
+        VOLUNTARY_VIEW_CHANGES_INFLIGHT_MAX,
+        "failover votes keep room"
     );
 }
 
@@ -391,7 +445,7 @@ async fn given_view_changes_at_the_inflight_limit_when_handing_off_should_hold_t
     let partitions = shard.plane.partitions();
     let led = IggyNamespace::new(1, 1, 0);
     insert_led_partition(&shard, led);
-    let changing: Vec<_> = (1..=crate::PARTITION_VIEW_CHANGES_INFLIGHT_MAX)
+    let changing: Vec<_> = (1..=VOLUNTARY_VIEW_CHANGES_INFLIGHT_MAX)
         .map(|partition_id| IggyNamespace::new(1, 1, partition_id))
         .collect();
     for &namespace in &changing {

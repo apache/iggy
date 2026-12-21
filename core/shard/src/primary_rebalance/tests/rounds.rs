@@ -234,9 +234,12 @@ async fn given_every_primary_on_one_node_when_the_coordinator_ticks_should_plan_
     assert_eq!(source_probes_sent(&shard), 0);
 }
 
+/// Every member of a partition joins the view change of its move, so a round
+/// gives each node only as many moves as its shards start while failover
+/// votes keep room.
 #[compio::test]
-async fn given_more_moves_than_the_inflight_limit_when_some_end_should_plan_up_to_the_limit_again()
-{
+async fn given_more_moves_than_a_member_takes_part_in_when_some_end_should_plan_up_to_the_limit_again()
+ {
     const PARTITIONS: usize = 3 * REBALANCE_MOVES_INFLIGHT_MAX + 3;
     const ENDED: usize = 5;
     let (shard, _inbox) = coordinator_with_primaries_on_source(PARTITIONS);
@@ -246,9 +249,9 @@ async fn given_more_moves_than_the_inflight_limit_when_some_end_should_plan_up_t
 
     assert_eq!(
         shard.primary_rebalance.borrow().pending.len(),
-        REBALANCE_MOVES_INFLIGHT_MAX
+        MEMBER_MOVES_INFLIGHT_MAX
     );
-    assert_eq!(source_probes_sent(&shard), REBALANCE_MOVES_INFLIGHT_MAX);
+    assert_eq!(source_probes_sent(&shard), MEMBER_MOVES_INFLIGHT_MAX);
 
     // A report shows the target of each ended move as its primary.
     let ended: Vec<_> = shard
@@ -274,7 +277,7 @@ async fn given_more_moves_than_the_inflight_limit_when_some_end_should_plan_up_t
     tick_with_ready_peers(&shard, planned_at + PROBE_INTERVAL).await;
 
     let state = shard.primary_rebalance.borrow();
-    assert_eq!(state.pending.len(), REBALANCE_MOVES_INFLIGHT_MAX);
+    assert_eq!(state.pending.len(), MEMBER_MOVES_INFLIGHT_MAX);
     assert!(
         ended
             .iter()
