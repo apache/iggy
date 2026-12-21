@@ -226,7 +226,8 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     /// Whether the monotonic quorum window still holds for `CheckQuorum`
     /// step-down, including the initial grace window after becoming primary so
     /// a newly elected primary has one window to collect its first replies.
-    pub(super) fn has_check_quorum_monotonic_lease(&self) -> bool {
+    #[must_use]
+    pub(crate) fn has_check_quorum_monotonic_lease(&self) -> bool {
         if !self.is_acting_primary() {
             return false;
         }

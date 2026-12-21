@@ -409,7 +409,10 @@ fn build_eviction_from_header(header: EvictionHeader) -> Message<EvictionHeader>
 
 /// [`is_settled_primary`] with `commit_min == commit_max`.
 ///
-/// Safe to dispatch new prepares and emit eviction signals.
+/// Safe to dispatch new replicated prepares (which still require a VSR
+/// `PrepareOk` quorum to commit) and emit eviction signals. Linearizable
+/// primary reads must additionally require [`VsrConsensus::has_quorum_lease`]
+/// (fresh backup replies, no initial grace period).
 ///
 /// # Safety
 ///
@@ -439,10 +442,12 @@ where
 /// [`is_caught_up_primary`] without commit-equality.
 ///
 /// The primary of a Normal view that it has not ceded, not syncing, without an
-/// observed newer view, holding a fresh monotonic quorum lease, and with its
-/// recovered suffix re-committed, however far it still is from applying
-/// `commit_max`. Enough only for a caller whose reads stop at `commit_min` by
-/// construction.
+/// observed newer view, inside its monotonic quorum window (including the
+/// initial post-election grace window), and with its recovered suffix
+/// re-committed, however far it still is from applying `commit_max`. Enough for
+/// committed state transfers and write admission; linearizable primary reads
+/// must also require [`VsrConsensus::has_quorum_lease`] so a multi-voter
+/// primary never serves reads before backup heartbeat replies arrive.
 pub fn is_settled_primary<B, P>(consensus: &VsrConsensus<B, P>) -> bool
 where
     B: MessageBus,
@@ -479,7 +484,7 @@ where
 {
     !consensus.is_transferring()
         && !consensus.has_observed_newer_view()
-        && consensus.has_quorum_lease()
+        && consensus.has_check_quorum_monotonic_lease()
 }
 
 /// Build + best-effort send `Eviction`. `SendError` dropped: eviction is
@@ -1170,11 +1175,16 @@ mod tests {
         assert!(!primary.is_transferring());
         assert_eq!(primary.commit_min(), primary.commit_max());
         assert!(
-            !is_settled_primary(&primary),
-            "multi-voter primary must not serve reads before any backup replies"
+            !primary.has_quorum_lease(),
+            "multi-voter primary must not hold a read quorum lease before any backup replies"
         );
-        assert!(!is_caught_up_primary(&primary));
+        assert!(
+            is_settled_primary(&primary) && is_caught_up_primary(&primary),
+            "initial grace window permits replicated writes and state transfer before the first heartbeat reply"
+        );
         grant_quorum_lease(&primary);
+        assert!(primary.has_quorum_lease());
+        assert!(is_settled_primary(&primary));
         assert!(is_caught_up_primary(&primary));
 
         // Mid-transfer -> false, even with equal commits.

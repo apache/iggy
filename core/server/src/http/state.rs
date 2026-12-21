@@ -476,7 +476,9 @@ impl HttpInner {
                 .consensus
                 .as_ref()
                 .is_some_and(|consensus| {
-                    consensus::is_settled_primary(consensus) && consensus.applied_view_start()
+                    consensus::is_settled_primary(consensus)
+                        && consensus.has_quorum_lease()
+                        && consensus.applied_view_start()
                 })
     }
 

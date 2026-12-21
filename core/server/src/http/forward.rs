@@ -947,6 +947,7 @@ fn metadata_commit_floor(state: &HttpInner) -> Option<u64> {
     let consensus = state.shard.plane.metadata().consensus.as_ref()?;
     let frontier = state.shard.plane.metadata().applied_frontier();
     let settled = is_settled_primary(consensus)
+        && consensus.has_quorum_lease()
         && consensus.applied_view_start()
         && consensus.commit_min() >= consensus.recovery_barrier()
         && frontier.partition_requests_allowed(state.shard.bus.monotonic_now());

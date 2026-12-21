@@ -1096,13 +1096,12 @@ impl Simulator {
                 } else {
                     self.submit_request(client_id, target, message.deep_copy());
                 }
-                // Keep the requested target on the first retry so a freshly
-                // booted primary that has not yet collected its initial
-                // heartbeat quorum lease still binds this client on `target`,
-                // then rotate if `target` remains partitioned or down.
-                if step > 0 {
-                    target = (target + 1) % self.replica_count.max(1);
-                }
+                // Rotate, as the workload's resend path does. Retrying one replica
+                // forever suffices on a perfect network and is useless once it is
+                // partitioned or crashed mid-handshake: a register has to reach the
+                // metadata primary, and this one may be neither reachable nor able
+                // to forward.
+                target = (target + 1) % self.replica_count.max(1);
             }
             let mut answer = None;
             for (from, reply) in self.step_with_senders() {

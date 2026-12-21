@@ -1454,17 +1454,17 @@ where
         if reply.is_disconnected() {
             return;
         }
-        if !self.partition_requests_allowed() {
-            // The only reply on this channel of one slot: an error means that
-            // the requester stopped waiting.
-            let _: Option<()> = reply
-                .try_send(PartitionReadReply::Rejected(
-                    IggyError::TransientNotAccepted,
-                ))
-                .ok();
-            return;
-        }
         if let Some(attachment) = &attachment {
+            if !self.partition_requests_allowed() {
+                // The only reply on this channel of one slot: an error means
+                // that the requester stopped waiting.
+                let _: Option<()> = reply
+                    .try_send(PartitionReadReply::Rejected(
+                        IggyError::TransientNotAccepted,
+                    ))
+                    .ok();
+                return;
+            }
             if let Some(error) = self.primary_poll_completion_rejection(namespace) {
                 // The only reply on this channel of one slot: an error means
                 // that the requester stopped waiting.
