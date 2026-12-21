@@ -203,6 +203,12 @@ where
         entered.view_durable.set(0);
         entered.log_view_durable.set(0);
         entered.retired_nodes.set(self.retired_nodes.get());
+        // The probe in the target epoch speaks for this boot too: it still asks
+        // to retire the lost nodes, and still says the store began empty.
+        entered
+            .retirement_requests
+            .set(self.retirement_requests.get());
+        entered.storage_empty.set(self.storage_empty.get());
         *entered.loopback_notifier.get_mut() = self.loopback_notifier.borrow_mut().take();
         *entered.loopback_queue.get_mut() = std::mem::take(&mut *self.loopback_queue.borrow_mut());
         *entered.installed.get_mut() = Some(Box::new(InstalledConfiguration {
