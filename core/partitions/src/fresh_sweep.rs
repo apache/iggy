@@ -399,10 +399,13 @@ impl<E: TierExecutor> FreshObjectSweeper for ExecutorFreshSweeper<E> {
                         match keeps(&*store, &layout, id, &floors, &mut stored_floors).await {
                             Ok(false) => keys.push(layout.fresh_key(id)),
                             Ok(true) => kept.push(id),
-                            Err(error) => {
+                            Err(unread_by) => {
                                 kept.push(id);
                                 unread += 1;
-                                let _: &mut ObjectStoreError = first_failure.get_or_insert(error);
+                                if let Unread::Failed(error) = unread_by {
+                                    let _: &mut ObjectStoreError =
+                                        first_failure.get_or_insert(error);
+                                }
                             }
                         }
                     }
@@ -426,6 +429,24 @@ impl<E: TierExecutor> FreshObjectSweeper for ExecutorFreshSweeper<E> {
     }
 }
 
+/// The floor of the manifest a delete job read for a partition.
+#[derive(Debug, Clone, Copy)]
+enum StoredFloor {
+    Read(Option<u64>),
+    /// The store failed the read.
+    Unread,
+}
+
+/// Why the delete could not decide on an object, which it keeps.
+#[derive(Debug)]
+enum Unread {
+    /// A read of the store failed.
+    Failed(ObjectStoreError),
+    /// The read of the manifest of one of its partitions failed for an
+    /// earlier object of the job.
+    ManifestFailedBefore,
+}
+
 /// Whether the delete keeps the fresh object `id`, from a read of its
 /// index: for a proof row that `floors` needs, or for a row of a partition
 /// whose stored manifest has its floor below the one `floors` holds for it.
@@ -437,33 +458,42 @@ impl<E: TierExecutor> FreshObjectSweeper for ExecutorFreshSweeper<E> {
 /// Any other error of the store, transient or not, after which the object is
 /// kept until a later sweep reads it: a store that refuses the read may
 /// still take the delete. A manifest whose read failed keeps the objects of
-/// its partition for the rest of the job without another read.
+/// its partition for the rest of the job without another read, each for
+/// that failure.
 async fn keeps<S: ObjectStore>(
     store: &S,
     layout: &KeyLayout,
     id: u128,
     floors: &ProofFloors,
-    stored_floors: &mut BTreeMap<(u64, u64), Option<u64>>,
-) -> Result<bool, ObjectStoreError> {
+    stored_floors: &mut BTreeMap<(u64, u64), StoredFloor>,
+) -> Result<bool, Unread> {
     if floors.is_empty() {
         return Ok(false);
     }
-    let Some(index) = read_index(store, layout, id).await? else {
+    let Some(index) = read_index(store, layout, id)
+        .await
+        .map_err(Unread::Failed)?
+    else {
         return Ok(false);
     };
     if floors.needs(&index) {
         return Ok(true);
     }
     for (partition, committed) in floors.committed_floors(&index) {
-        let stored = if let Some(stored) = stored_floors.get(&partition) {
-            *stored
-        } else {
-            let (namespace, created_revision) = partition;
-            let prefix = object_prefix(IggyNamespace::from_raw(namespace), created_revision);
-            let read = stored_manifest_floor(store, layout, &prefix).await;
-            let _: Option<Option<u64>> =
-                stored_floors.insert(partition, read.as_ref().ok().copied().flatten());
-            read?
+        let stored = match stored_floors.get(&partition) {
+            Some(StoredFloor::Read(stored)) => *stored,
+            Some(StoredFloor::Unread) => return Err(Unread::ManifestFailedBefore),
+            None => {
+                let (namespace, created_revision) = partition;
+                let prefix = object_prefix(IggyNamespace::from_raw(namespace), created_revision);
+                let read = stored_manifest_floor(store, layout, &prefix).await;
+                let _: Option<StoredFloor> = stored_floors.insert(
+                    partition,
+                    read.as_ref()
+                        .map_or(StoredFloor::Unread, |stored| StoredFloor::Read(*stored)),
+                );
+                read.map_err(Unread::Failed)?
+            }
         };
         if stored < Some(committed) {
             return Ok(true);
@@ -1973,5 +2003,30 @@ mod tests {
         store.refusal.set(None);
         assert_eq!(delete().await, FreshDeleted::default());
         assert_eq!(store.inner.keys(), vec![manifest_key()]);
+    }
+    /// A delete job reads the manifest of a partition once, for the first of
+    /// its objects. When the store refuses that read, every later object of
+    /// the partition in the job stays for the same failure, and none counts
+    /// as kept for a manifest that is behind.
+    #[compio::test]
+    async fn given_a_refused_manifest_read_when_deciding_on_later_objects_of_its_partition_should_count_each_as_unread()
+     {
+        let store = RefusesReads::default();
+        let (proof, proof_bytes) = proving_object(5, 1, 10, 2);
+        let (batch, batch_bytes) = batch_object(6);
+        store_bytes(&store.inner, proof, proof_bytes).await;
+        store_bytes(&store.inner, batch, batch_bytes).await;
+        store_manifest(&store.inner, Some(11)).await;
+        *store.refused_keys.borrow_mut() = manifest_key();
+        store.refusal.set(Some(|_| {
+            ObjectStoreError::Auth("403 AccessDenied".to_owned())
+        }));
+        let floors = floors(Some(11));
+        let mut stored_floors = BTreeMap::new();
+
+        for object in [proof, batch] {
+            let decided = keeps(&store, &layout(), object, &floors, &mut stored_floors).await;
+            assert!(decided.is_err(), "{object:x}: {decided:?}");
+        }
     }
 }
