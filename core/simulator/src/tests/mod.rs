@@ -57,6 +57,7 @@ mod recovery;
 mod restarts;
 mod sessions;
 mod shell_workloads;
+mod stale_start_views;
 
 const DISCONNECT_STREAM: &str = "sim-stream-0";
 
