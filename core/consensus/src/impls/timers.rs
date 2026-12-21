@@ -107,6 +107,14 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         // A merge parked for the superseded view may describe a different log, so
         // drop it and let the new attempt re-derive from the DVCs it collects.
         *self.pending_view_log.borrow_mut() = None;
+        self.release_waiters();
+    }
+
+    /// Wake every client waiting on this replica's pipeline with `Canceled`,
+    /// drop the requests it queued, and forget the acknowledgements and commit
+    /// announcements of the view it leaves. The prepare queue stays for the
+    /// `DoViewChange`.
+    pub(super) fn release_waiters(&self) {
         self.loopback_queue.borrow_mut().clear();
         self.commit_announcements.borrow_mut().reset();
         let mut pipeline = self.pipeline.borrow_mut();
