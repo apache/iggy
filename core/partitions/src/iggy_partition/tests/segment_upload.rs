@@ -15,8 +15,10 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::eviction::{KEEP_NOTHING, chain_records, reboot, tiered_partition_on_disk};
+use super::eviction::{KEEP_NOTHING, chain_records, reboot, reboot_with, tiered_partition_on_disk};
 use super::floor_eviction::apply;
+use super::linked_append::hand_over;
+use super::migration_import::{client_send, commit_all, fence_import, import_partition};
 use super::remote_poll::{attach, layout, polled_all};
 use super::segment_chain::{PREFIX, tiered_partition};
 use super::*;
@@ -24,8 +26,8 @@ use crate::iggy_index::IGGY_INDEX_SIZE;
 use crate::state_transfer::ChunkHasher;
 use crate::tiered_floor::{ADVANCE_TIERED_FLOOR, AdvanceTieredFloor};
 use crate::{
-    ExecutorUploader, LocalEnvelope, SegmentLocation, SegmentUpload, SegmentUploader, UploadDemand,
-    UploadError, UploadPace, upload_segment,
+    ExecutorUploader, LinkedGap, LocalEnvelope, SegmentLocation, SegmentUpload, SegmentUploader,
+    UploadDemand, UploadError, UploadPace, upload_segment,
 };
 use futures::future::LocalBoxFuture;
 use iggy_common::{IggyExpiry, IggyTimestamp};
@@ -1621,4 +1623,165 @@ async fn given_a_sealed_record_that_still_matches_when_the_segment_seals_again_s
     let advances = Box::pin(upload_every_segment(&mut partition)).await;
     let ends: Vec<_> = advances.iter().map(|advance| advance.up_to).collect();
     assert_eq!(ends, [1, 3]);
+}
+
+/// A batch of one message that another cluster stored at offset 0, stamped
+/// `timestamp` by that cluster's clock.
+fn imported_batch(timestamp: u64) -> Vec<u8> {
+    let payload = Bytes::from_static(b"imported");
+    let mut messages = IggyMessages::with_capacity(1);
+    messages.push(IggyMessage {
+        header: IggyMessageHeader {
+            payload_length: u32::try_from(payload.len()).unwrap(),
+            ..Default::default()
+        },
+        payload,
+        user_headers: None,
+    });
+    let mut owned =
+        SendMessagesOwned::from_messages(IggyNamespace::new(1, 1, 0), &messages).unwrap();
+    owned.header.base_timestamp = timestamp;
+    owned.header.batch_checksum = owned.header.checksum_for_blob(&owned.blob);
+    let mut batch = vec![0; COMMAND_HEADER_SIZE];
+    owned.header.encode_into(&mut batch);
+    batch.extend_from_slice(&owned.blob);
+    batch
+}
+
+/// An import partition under `root` whose first segment holds a batch
+/// imported from a cluster whose clock is `skew_micros` from this one, and
+/// then a client batch, sealed by a roll. Tiering is not enabled yet.
+async fn imported_then_sent(
+    root: &Path,
+    skew_micros: i64,
+) -> (PartitionsConfig, IggyPartition<IggyMessageBus>) {
+    let mut config = repair_config();
+    config.path_layout.streams_root = root.to_string_lossy().into_owned();
+    let directory = config.get_partition_path(1, 1, 0);
+    std::fs::create_dir_all(&directory).unwrap();
+    let mut partition = import_partition(test_partition_with_replicas(3));
+    partition.register_builtin_state_machines().unwrap();
+    partition.set_partition_dir(directory);
+    partition.log.retire_front().unwrap();
+    partition.install_empty_segment(&config, 0).await.unwrap();
+    partition.set_io_notifier(
+        Rc::new(|_, _| {}),
+        crate::largest_legal_job_charge().unwrap(),
+    );
+    let source_now = IggyTimestamp::now()
+        .as_micros()
+        .checked_add_signed(skew_micros)
+        .unwrap();
+    assert_eq!(
+        hand_over(
+            &mut partition,
+            &imported_batch(source_now),
+            LinkedGap::Refuse
+        )
+        .await,
+        Ok(())
+    );
+    commit_all(&mut partition).await;
+    fence_import(&mut partition, 1).await;
+    partition
+        .on_request(client_send(partition.namespace()), None)
+        .await;
+    commit_all(&mut partition).await;
+    partition.flush_committed_messages(&config).await.unwrap();
+    Box::pin(settle_partition_io(&mut partition, &config)).await;
+    Box::pin(partition.rotate_segment(&config)).await.unwrap();
+    Box::pin(settle_partition_io(&mut partition, &config)).await;
+    (config, partition)
+}
+
+/// Copies the partition files under `from` to where `to` names them.
+fn copy_partition_files(from: &PartitionsConfig, to: &PartitionsConfig) {
+    let source = PathBuf::from(from.get_partition_path(1, 1, 0));
+    let target = PathBuf::from(to.get_partition_path(1, 1, 0));
+    std::fs::create_dir_all(&target).unwrap();
+    for entry in std::fs::read_dir(&source).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_type().unwrap().is_file() {
+            std::fs::copy(entry.path(), target.join(entry.file_name())).unwrap();
+        }
+    }
+}
+
+/// Records the sealed segments of `partition`, then returns its upload of
+/// the first one.
+async fn first_upload(
+    partition: &mut IggyPartition<IggyMessageBus>,
+    config: &PartitionsConfig,
+) -> SegmentUpload {
+    partition.enable_tiering(PREFIX);
+    Box::pin(settle_partition_io(partition, config)).await;
+    let upload = partition.next_segment_upload().unwrap();
+    assert_eq!(upload.record.start_offset, 0);
+    upload
+}
+
+/// Two replicas hold the same bytes of a segment whose last batch is not
+/// its newest one: a batch imported from a source whose clock ran ahead,
+/// then a client batch stamped by the local clock. One replica rebooted
+/// before it recorded the segment. Whichever replica stores the segment
+/// first, the other one meets its own bytes in the store.
+#[compio::test]
+async fn given_an_import_from_a_clock_ahead_when_a_rebooted_replica_repeats_the_upload_should_accept_the_stored_log()
+ {
+    for durable_segments in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let (config, mut first) =
+            Box::pin(imported_then_sent(&root.path().join("first"), 1_000_000)).await;
+        let sealed = first.log.segments()[0].clone();
+        assert!(
+            sealed.max_timestamp > sealed.end_timestamp,
+            "the client batch is older than the imported one"
+        );
+        let mut second_config = config.clone();
+        second_config.path_layout.streams_root =
+            root.path().join("second").to_string_lossy().into_owned();
+        copy_partition_files(&config, &second_config);
+        let mut second = Box::pin(reboot_with(&second_config, durable_segments)).await;
+        let store = MemoryStore::new();
+
+        let stored = Box::pin(first_upload(&mut first, &config)).await;
+        upload(&store, &stored).await.unwrap();
+        let repeated = Box::pin(first_upload(&mut second, &second_config)).await;
+        assert_eq!(
+            (repeated.record.size, repeated.record.hash),
+            (stored.record.size, stored.record.hash),
+            "durable segments {durable_segments}"
+        );
+        let outcome = upload(&store, &repeated).await;
+
+        assert!(
+            outcome.is_ok(),
+            "durable segments {durable_segments}: {outcome:?}"
+        );
+        let advance = second.note_segment_uploaded(&repeated.record).unwrap();
+        assert_eq!((advance.up_to, advance.hash), (1, stored.record.hash));
+    }
+}
+
+#[compio::test]
+async fn given_an_import_from_a_clock_behind_when_a_rebooted_replica_repeats_the_upload_should_accept_the_stored_log()
+ {
+    let root = tempfile::tempdir().unwrap();
+    let (config, mut first) =
+        Box::pin(imported_then_sent(&root.path().join("first"), -1_000_000)).await;
+    let sealed = first.log.segments()[0].clone();
+    assert_eq!(sealed.max_timestamp, sealed.end_timestamp);
+    let mut second_config = config.clone();
+    second_config.path_layout.streams_root =
+        root.path().join("second").to_string_lossy().into_owned();
+    copy_partition_files(&config, &second_config);
+    let mut second = Box::pin(reboot(&second_config)).await;
+    let store = MemoryStore::new();
+
+    let stored = Box::pin(first_upload(&mut first, &config)).await;
+    upload(&store, &stored).await.unwrap();
+    let repeated = Box::pin(first_upload(&mut second, &second_config)).await;
+    assert_eq!(repeated.record, stored.record);
+
+    upload(&store, &repeated).await.unwrap();
 }

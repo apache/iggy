@@ -673,10 +673,9 @@ type TimestampShift = fn(&mut ManifestSegment);
 
 #[test]
 fn given_a_manifest_that_records_other_timestamps_when_rebuilding_should_refuse() {
-    let shifts: [(&str, TimestampShift); 3] = [
+    let shifts: [(&str, TimestampShift); 2] = [
         ("start", |segment| segment.start_timestamp += 1),
         ("end", |segment| segment.end_timestamp += 1),
-        ("max", |segment| segment.max_timestamp += 1),
     ];
     for (timestamp, shift) in shifts {
         let mut view = view(&[(0, 9), (10, 19)], 0, 20);
@@ -696,6 +695,32 @@ fn given_a_manifest_that_records_other_timestamps_when_rebuilding_should_refuse(
             "{timestamp} timestamp"
         );
     }
+}
+
+/// The primary that wrote the manifest can have recovered the largest
+/// timestamp of a segment otherwise than the one that stored its object.
+#[test]
+fn given_a_manifest_that_records_another_largest_timestamp_when_rebuilding_should_take_the_stored_one()
+ {
+    let mut view = view(&[(0, 9), (10, 19)], 0, 20);
+    view.manifest = manifest(&[(0, 9), (10, 19)], None);
+    if let ManifestRead::Read(manifest) = &mut view.manifest {
+        manifest.segments[1].max_timestamp += 1;
+    }
+    let local = Local::new(20, 0, Some(19));
+
+    let rebuilt = local.rebuild(&view).unwrap();
+
+    let max_timestamps: Vec<_> = rebuilt
+        .records
+        .iter()
+        .filter_map(ChainRecord::segment)
+        .map(|segment| segment.max_timestamp)
+        .collect();
+    assert_eq!(
+        max_timestamps,
+        [metadata(0, 9).max_timestamp, metadata(10, 19).max_timestamp]
+    );
 }
 
 #[test]

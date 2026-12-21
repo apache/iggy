@@ -33,6 +33,7 @@ use crate::IggyPartition;
 use crate::segment_verify::{
     Finding, ObjectHead, SegmentHeads, SegmentVerifies, SegmentVerifyJob, SegmentVerifyOutcome,
     SegmentVerifyReport, Transition, Unanswered, VerifyBegin, VerifyTally, log_divergence,
+    log_metadata_differs,
 };
 
 /// Runs the jobs of a shard's verify passes, behind a pointer, so the shard
@@ -287,7 +288,30 @@ where
         for transition in &settled.transitions {
             log_transition(namespace_raw, transition);
         }
+        if let Ok(report) = outcome {
+            log_other_largest_timestamps(namespace_raw, &report.answered);
+        }
         Some(tally)
+    }
+}
+
+/// A `.log` whose metadata differs from the record only in its largest
+/// timestamp is no finding, since replicas can recover other ones for the
+/// same bytes.
+fn log_other_largest_timestamps(namespace_raw: u64, answered: &[SegmentHeads]) {
+    for heads in answered {
+        if let ObjectHead::Found(held) = &heads.log
+            && log_divergence(held, &heads.record).is_none()
+            && log_metadata_differs(held, &heads.record)
+        {
+            warn!(
+                namespace_raw,
+                start_offset = heads.record.start_offset,
+                end_offset = heads.record.end_offset,
+                "a segment the partition stored is in the object store with another largest \
+                 timestamp than the partition recorded"
+            );
+        }
     }
 }
 

@@ -1346,6 +1346,7 @@ async fn plan_walked_segment(
             verified: None,
             start_timestamp: 0,
             end_timestamp: 0,
+            max_timestamp: 0,
             end_offset: start_offset,
             messages_size: 0,
             index_size: 0,
@@ -1367,7 +1368,7 @@ async fn plan_walked_segment(
     segment.sealed = true;
     segment.start_timestamp = bounds.start_timestamp;
     segment.end_timestamp = bounds.end_timestamp;
-    segment.max_timestamp = bounds.end_timestamp;
+    segment.max_timestamp = bounds.max_timestamp;
     segment.end_offset = bounds.end_offset;
     segment.size = IggyByteSize::from(bounds.messages_size);
     segment.current_position = bounds.messages_size;
@@ -1801,6 +1802,10 @@ struct WalkedBounds {
     verified: Option<WalkedBatches>,
     start_timestamp: u64,
     end_timestamp: u64,
+    /// The largest batch timestamp where the walk read every batch. A walk
+    /// from the last index entry reads only the tail, and sparse indexes
+    /// differ between replicas, so it gives the last batch's timestamp.
+    max_timestamp: u64,
     end_offset: u64,
     messages_size: u64,
     index_size: u64,
@@ -1814,6 +1819,8 @@ struct AnchoredWalk {
     start_timestamp: Option<u64>,
     end_offset: u64,
     end_timestamp: u64,
+    /// The largest timestamp of the non-empty batches this walk proved.
+    max_timestamp: u64,
     /// First byte past the last whole batch the walk proved.
     position: u64,
 }
@@ -2800,6 +2807,7 @@ async fn recover_indexed_bounds(
         verified: (last.position == 0).then_some(walk.walked),
         start_timestamp: first.timestamp,
         end_timestamp: walk.end_timestamp,
+        max_timestamp: walk.end_timestamp,
         end_offset: walk.end_offset,
         messages_size: walk.position,
         index_size: entry_count * IGGY_INDEX_SIZE as u64,
@@ -2962,6 +2970,7 @@ async fn recover_by_full_walk(
             verified: Some(full_walk.walked),
             start_timestamp,
             end_timestamp: full_walk.end_timestamp,
+            max_timestamp: full_walk.max_timestamp,
             end_offset: full_walk.end_offset,
             messages_size: full_walk.position,
             index_size: entry_count * IGGY_INDEX_SIZE as u64,
@@ -3030,6 +3039,7 @@ async fn recover_by_walking_log(
     let mut start_timestamp = None;
     let mut end_offset = start_offset;
     let mut end_timestamp = 0;
+    let mut max_timestamp = 0;
     let mut expected_offset = start_offset;
     let mut rebuilt_index = Vec::new();
     let mut last_indexed_position: Option<u64> = None;
@@ -3073,6 +3083,7 @@ async fn recover_by_walking_log(
                 .base_offset
                 .saturating_add(u64::from(header.message_count) - 1);
             end_timestamp = header.base_timestamp;
+            max_timestamp = max_timestamp.max(header.base_timestamp);
             let _: &mut u64 = start_timestamp.get_or_insert(header.base_timestamp);
             expected_offset = end_offset.saturating_add(1);
             if last_indexed_position.is_none_or(|indexed| {
@@ -3121,6 +3132,7 @@ async fn recover_by_walking_log(
         verified: Some(walked),
         start_timestamp,
         end_timestamp,
+        max_timestamp,
         end_offset,
         messages_size: position,
         index_size: rebuilt_index.len() as u64,
@@ -3184,6 +3196,7 @@ async fn recover_placed_by_walking_log(
     let mut start_timestamp = None;
     let mut end_offset = start_offset;
     let mut end_timestamp = 0;
+    let mut max_timestamp = 0;
     let mut expected_offset = start_offset;
     let mut rebuilt_index = Vec::new();
     let mut last_indexed_position: Option<u64> = None;
@@ -3219,6 +3232,7 @@ async fn recover_placed_by_walking_log(
             .base_offset
             .saturating_add(u64::from(header.message_count) - 1);
         end_timestamp = header.base_timestamp;
+        max_timestamp = max_timestamp.max(header.base_timestamp);
         let _: &mut u64 = start_timestamp.get_or_insert(header.base_timestamp);
         expected_offset = end_offset.saturating_add(1);
         if last_indexed_position
@@ -3264,6 +3278,7 @@ async fn recover_placed_by_walking_log(
         verified: Some(walked),
         start_timestamp,
         end_timestamp,
+        max_timestamp,
         end_offset,
         messages_size: position,
         index_size: rebuilt_index.len() as u64,
@@ -3299,6 +3314,7 @@ async fn walk_chain_from_anchor(
     let mut start_timestamp = None;
     let mut end_offset = anchor.offset;
     let mut end_timestamp = anchor.timestamp;
+    let mut max_timestamp = 0;
     let mut expected_offset = anchor.offset;
     // The anchor's offset comes from the INDEX; only a batch this walk has
     // already proved makes the expectation the LOG's own.
@@ -3372,6 +3388,7 @@ async fn walk_chain_from_anchor(
                 .base_offset
                 .saturating_add(u64::from(header.message_count) - 1);
             end_timestamp = header.base_timestamp;
+            max_timestamp = max_timestamp.max(header.base_timestamp);
             expected_offset = end_offset.saturating_add(1);
         }
         // Any verified batch that matched the expectation makes it the LOG's
@@ -3391,6 +3408,7 @@ async fn walk_chain_from_anchor(
         start_timestamp,
         end_offset,
         end_timestamp,
+        max_timestamp,
         position,
     })
 }

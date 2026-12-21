@@ -1047,18 +1047,19 @@ impl Walk<'_> {
             };
             let object = &mut walked[at];
             let metadata = &object.metadata;
+            // The largest timestamp is not compared: the primary that wrote
+            // the manifest may have recovered it otherwise than the one that
+            // stored the object.
             let agrees = (
                 metadata.end_offset,
                 metadata.start_timestamp,
                 metadata.end_timestamp,
-                metadata.max_timestamp,
                 metadata.size,
                 metadata.hash,
             ) == (
                 segment.end_offset,
                 segment.start_timestamp,
                 segment.end_timestamp,
-                segment.max_timestamp,
                 segment.size,
                 segment.hash,
             ) && object.crc32c.is_none_or(|crc32c| crc32c == segment.crc32c);

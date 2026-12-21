@@ -723,9 +723,12 @@ store computed when it took the upload, or with metadata that does not decode
 or describes another segment than the chain records, counts as diverged, and
 so does an `.index` that is not a whole number of entries. The metadata is
 compared even when the CRC32C matches, as rebuilding a lost chain from the
-store reads it. The node logs each such segment once as an error when it finds
-it, and once more when a later check finds it as recorded again. It repairs,
-deletes and fences nothing.
+store reads it. The largest timestamp in it is not, since a replica that
+restarted can recover another one for the same bytes. A `.log` that differs
+only there counts as verified, and the node logs a warning for it. The node
+logs each diverged segment once as an error when it finds it, and once
+more when a later check finds it as recorded again. It repairs, deletes and
+fences nothing.
 
 A store error is no finding, and the segment counts as neither missing nor
 verified, unless the HEAD of the `.log` already showed a finding, which counts.

@@ -105,13 +105,24 @@ pub(super) async fn tiered_partition_on_disk(
 }
 
 /// The partition boot rebuilds from what `config` names on disk.
-pub(super) async fn reboot(config: &PartitionsConfig) -> IggyPartition<IggyMessageBus> {
+pub(super) fn reboot(
+    config: &PartitionsConfig,
+) -> impl Future<Output = IggyPartition<IggyMessageBus>> + '_ {
+    reboot_with(config, false)
+}
+
+/// [`reboot`] of a topic whose segments are `durable_segments`, as a
+/// `persisted` topic's are.
+pub(super) async fn reboot_with(
+    config: &PartitionsConfig,
+    durable_segments: bool,
+) -> IggyPartition<IggyMessageBus> {
     let directory = config.get_partition_path(1, 1, 0);
     let recovered = crate::segment_recovery::load_persisted_segments(
         config,
         IggyNamespace::new(1, 1, 0),
         config.segment_size,
-        false,
+        durable_segments,
         &PartitionStats::default(),
     )
     .await
