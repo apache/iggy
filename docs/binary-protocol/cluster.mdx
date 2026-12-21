@@ -426,20 +426,20 @@ State transfer handles larger gaps. RequestStateTransfer obtains a manifest, the
 
 Server 0.10.0 uses replica wire revision 1, writes metadata snapshot format 15, reads formats 14 and 15, and transfers the client table as `ICT5`. Server 0.10.1-edge.2 builds use revisions 4, 5, 6 and 7. Server 0.10.1-edge.3 builds use revisions 8, 9 and 10. Server 0.10.1-edge.4 builds use revisions 12 through 17. Servers 0.10.1-edge.9 and 0.10.1-edge.10 use revision 17. Server 0.10.1-edge.11 and 0.10.1-edge.12 use revision 18.
 
-Server 0.10.1-edge.13 adds migration support on revision 19. Server 0.10.1-edge.14 uses revision 20. Check the build identity before selecting a restart path.
+Server 0.10.1-edge.13 adds migration support on revision 19. Server 0.10.1-edge.14 uses revision 20. Server 0.10.1-edge.15 uses revision 21. Check the build identity before selecting a restart path.
 
-No build uses revision 11. It was reserved for the `geo_link` change, which landed after 12 as revision 13. Revision 20 uses the formats below.
+No build uses revision 11. It was reserved for the `geo_link` change, which landed after 12 as revision 13. Revision 21 uses the formats below.
 
 | Kind | Artifact | Current format |
 | --- | --- | --- |
 | 0 | Metadata snapshot | MessagePack version 25 for ordinary state, 28 with move or membership transition records, 29 after activation, and 30 once a migration record exists. Readers accept 21 through 30 |
 | 1 | Client table | `ICT6` |
 | 2 | Segment log | Canonical batch records |
-| 3 | Consumer offsets and partition state | `ICO1` version 9 for ordinary state, 11 with handover state, and 12 after activation. Readers accept 8 through 12 |
+| 3 | Consumer offsets and partition state | `ICO1` version 9 for ordinary state, 11 with handover state, 12 after activation, and 13 while it holds the link generation of a peer's position. Readers accept 8 through 13 |
 | 4 | Segment chain | The `remote.chain` of a tiered partition, reduced to its trim point and the latest record of every segment, with the offer's `commit_op` as its frontier |
 | 5 | Metadata stream segment | The payload of one segment file that the snapshot lists, with the segment id as its frontier |
 
-Revision 20 adds move abandonment, deadline aborts, producer state in import fences and signed preparation on top of revision 19 migration records and partition seals. See [Upgrading](/docs/server/upgrading#upgrade-from-replica-wire-revision-18-to-20).
+Revision 20 adds move abandonment, deadline aborts, producer state in import fences and signed preparation on top of revision 19 migration records and partition seals. Revision 21 adds the `geo_link` trim point, partition command kind 17 of machine 9, and the link generation of an external group's offset. See [Upgrading](/docs/server/upgrading#upgrade-from-replica-wire-revision-18-to-21).
 
 Revision 18 adds bit 3 to the `CommitReplyEntry` flags. Revision 17 rejects that bit. The two revisions keep the same transfer formats and require a [coordinated restart](/docs/server/upgrading#upgrade-from-replica-wire-revision-17-to-18).
 

@@ -26,7 +26,8 @@ use metadata::stm::snapshot::{
     MIN_READABLE_SNAPSHOT_FORMAT_VERSION, SNAPSHOT_FORMAT_VERSION,
 };
 use partitions::state_transfer::{
-    CONSUMER_OFFSETS_ACTIVATED_VERSION, CONSUMER_OFFSETS_VERSION, CONSUMER_OFFSETS_VERSION_MIN,
+    CONSUMER_OFFSETS_ACTIVATED_VERSION, CONSUMER_OFFSETS_LINKED_VERSION, CONSUMER_OFFSETS_VERSION,
+    CONSUMER_OFFSETS_VERSION_MIN,
 };
 use serde::Serialize;
 use std::fmt;
@@ -62,6 +63,9 @@ pub struct BuildIdentity {
     pub checkpoint_written: u8,
     /// Partition checkpoint version written after activation.
     pub checkpoint_activated: u8,
+    /// Partition checkpoint version written while an external group's offset
+    /// holds a link generation.
+    pub checkpoint_linked: u8,
     /// Releases the compiled compatibility row allows this build to join.
     pub compatible_releases: &'static [&'static str],
     /// Highest release level this build can activate.
@@ -81,7 +85,7 @@ impl BuildIdentity {
     #[must_use]
     pub fn current() -> Self {
         Self {
-            format: 2,
+            format: 3,
             server: crate::VERSION,
             replica_wire_revision: REPLICA_WIRE_REVISION,
             protocol_minimum: IGGY_PROTOCOL_VERSION_MIN,
@@ -96,6 +100,7 @@ impl BuildIdentity {
             checkpoint_min_readable: CONSUMER_OFFSETS_VERSION_MIN,
             checkpoint_written: CONSUMER_OFFSETS_VERSION,
             checkpoint_activated: CONSUMER_OFFSETS_ACTIVATED_VERSION,
+            checkpoint_linked: CONSUMER_OFFSETS_LINKED_VERSION,
             compatible_releases: RELEASE_COMPATIBILITY.compatible_with(crate::VERSION),
             activation_level: TARGET_RELEASE_LEVEL,
             client_table_magic: String::from_utf8_lossy(&CLIENT_TABLE_MAGIC).into_owned(),
@@ -137,7 +142,8 @@ mod tests {
             identity.snapshot_migration,
             MIGRATION_SNAPSHOT_FORMAT_VERSION
         );
-        assert_eq!(identity.format, 2);
+        assert_eq!(identity.checkpoint_linked, CONSUMER_OFFSETS_LINKED_VERSION);
+        assert_eq!(identity.format, 3);
         let report = serde_json::to_value(identity).expect("build identity");
         let mut keys: Vec<_> = report
             .as_object()
@@ -151,6 +157,7 @@ mod tests {
             [
                 "activation_level",
                 "checkpoint_activated",
+                "checkpoint_linked",
                 "checkpoint_min_readable",
                 "checkpoint_written",
                 "client_table_magic",

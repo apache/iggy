@@ -151,13 +151,17 @@ pub struct CheckpointFormats {
     pub written: u8,
     /// Checkpoint written after activation.
     pub activated: u8,
+    /// Checkpoint written while an external group's offset holds a link
+    /// generation, before or after activation, zero without one.
+    #[serde(default)]
+    pub linked: u8,
 }
 
 impl CheckpointFormats {
     /// Whether this build reads a checkpoint of this version.
     #[must_use]
     pub fn reads(self, version: u8) -> bool {
-        (self.min_readable..=self.written.max(self.activated)).contains(&version)
+        (self.min_readable..=self.written.max(self.activated).max(self.linked)).contains(&version)
     }
 }
 
@@ -279,6 +283,10 @@ pub struct ReportedIdentity {
     pub checkpoint_written: u8,
     /// Partition checkpoint written after activation.
     pub checkpoint_activated: u8,
+    /// Partition checkpoint written while an external group's offset holds a
+    /// link generation. Older builds omit it.
+    #[serde(default)]
+    pub checkpoint_linked: u8,
     /// The server's compiled compatibility row.
     pub compatible_releases: BTreeSet<Version>,
     /// Highest activatable release level.
@@ -319,7 +327,7 @@ impl std::str::FromStr for ReleaseIdentity {
         }
 
         let schema: Schema = serde_json::from_str(line)?;
-        if !matches!(schema.format, 1 | 2) {
+        if !matches!(schema.format, 1..=3) {
             return Err(IdentityError::Format(schema.format));
         }
         Self::try_from(serde_json::from_str::<ReportedIdentity>(line)?)
@@ -330,7 +338,7 @@ impl TryFrom<ReportedIdentity> for ReleaseIdentity {
     type Error = IdentityError;
 
     fn try_from(reported: ReportedIdentity) -> Result<Self, Self::Error> {
-        if !matches!(reported.format, 1 | 2) {
+        if !matches!(reported.format, 1..=3) {
             return Err(IdentityError::Format(reported.format));
         }
         Ok(Self {
@@ -351,6 +359,7 @@ impl TryFrom<ReportedIdentity> for ReleaseIdentity {
                 min_readable: reported.checkpoint_min_readable,
                 written: reported.checkpoint_written,
                 activated: reported.checkpoint_activated,
+                linked: reported.checkpoint_linked,
             },
             compatible_releases: reported.compatible_releases,
             client_table_magic: reported.client_table_magic,
@@ -385,6 +394,24 @@ mod tests {
     }
 
     #[test]
+    fn given_an_earlier_journal_identity_when_replaying_should_read_no_linked_checkpoint() {
+        let mut identity = stable("0.10.1-edge.14", 20);
+        identity.checkpoints.linked = 0;
+        let mut previous = serde_json::to_value(&identity).expect("journal identity");
+        assert_eq!(
+            previous["checkpoints"]
+                .as_object_mut()
+                .expect("formats")
+                .remove("linked"),
+            Some(0.into())
+        );
+        assert_eq!(
+            serde_json::from_value::<ReleaseIdentity>(previous).expect("previous identity"),
+            identity
+        );
+    }
+
+    #[test]
     fn given_an_export_only_build_when_reading_identity_should_keep_import_disabled() {
         let line = r#"{"format":2,"snapshot_migration":27,"checkpoint_min_readable":8,"checkpoint_written":9,"checkpoint_activated":10,"compatible_releases":[],"server":"0.10.1-edge.13","replica_wire_revision":19,"protocol_minimum":12291,"protocol_maximum":12294,"storage_marker":"IGGY-METADATA-SEGMENTS-1","snapshot_min_readable":21,"snapshot_written":25,"snapshot_activated":26,"activation_level":2,"client_table_magic":"ICT6","state_manifest_magic":"ISM1","exporter":true,"importer":false}"#;
         let reported: ReportedIdentity = serde_json::from_str(line).expect("reported identity");
@@ -395,8 +422,8 @@ mod tests {
 
     #[test]
     fn given_an_unknown_format_when_fields_changed_should_report_the_unsupported_version_first() {
-        let result = r#"{"format":3,"version":"future"}"#.parse::<ReleaseIdentity>();
-        assert!(matches!(result, Err(IdentityError::Format(3))));
+        let result = r#"{"format":4,"version":"future"}"#.parse::<ReleaseIdentity>();
+        assert!(matches!(result, Err(IdentityError::Format(4))));
     }
 
     #[test]
@@ -424,7 +451,8 @@ mod tests {
                 checkpoints: CheckpointFormats {
                     min_readable: 8,
                     written: 9,
-                    activated: 10
+                    activated: 10,
+                    linked: 0,
                 },
                 compatible_releases: BTreeSet::new(),
                 client_table_magic: "ICT6".to_owned(),
@@ -453,6 +481,23 @@ mod tests {
         assert_eq!(migrating.newest(), 27);
         assert!(migrating.reads(27));
         assert!(!previous.reads(27));
+    }
+
+    #[test]
+    fn given_a_build_that_writes_link_generations_when_checking_reads_should_need_that_format() {
+        let previous = CheckpointFormats {
+            min_readable: 8,
+            written: 9,
+            activated: 12,
+            linked: 0,
+        };
+        let linked = CheckpointFormats {
+            linked: 13,
+            ..previous
+        };
+
+        assert!(linked.reads(13));
+        assert!(!previous.reads(13));
     }
 
     #[test]
@@ -545,6 +590,7 @@ mod tests {
             checkpoint_min_readable: 0,
             checkpoint_written: 0,
             checkpoint_activated: 0,
+            checkpoint_linked: 0,
             compatible_releases: BTreeSet::new(),
             activation_level: 0,
             client_table_magic: String::new(),
