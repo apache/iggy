@@ -184,6 +184,24 @@ fn given_a_recovering_voter_when_entering_at_its_durable_cut_should_probe_the_ta
 }
 
 #[test]
+fn given_a_lost_voter_request_when_entering_at_the_durable_cut_should_keep_asking_to_retire_it() {
+    const LOST: u8 = 2;
+    let consensus = voter(1, &[0, 1, LOST]);
+    consensus.set_retirement_requests(1 << LOST);
+    consensus.set_storage_empty(true);
+    consensus.require_recovery_view();
+    consensus
+        .enter_configuration_in_place(target_configuration(&[0, 1, LOST, 3]), 2)
+        .expect("enter");
+    assert!(consensus.awaits_recovery_view());
+    assert_eq!(
+        (consensus.retirement_requests(), consensus.storage_empty()),
+        (1 << LOST, true),
+        "the probe in the target epoch no longer asks to retire node {LOST}"
+    );
+}
+
+#[test]
 fn given_a_recovering_voter_when_entering_alone_should_prove_storage_at_the_cut() {
     let consensus = voter(0, &[0, 1]);
     consensus.sequencer.set_sequence(5);
