@@ -37,7 +37,9 @@
 //! the placed batches then, and the copy that comes back reads them again.
 //! A copy that restarted after it lost writes is in normal status before it
 //! repaired the committed ops it lost, and so is a copy that waits for the
-//! next attempt of a state transfer. Until a copy holds its group's batches
+//! next attempt of a state transfer, one that took the view of its group
+//! before its journal proved the log of that view, and a learner, which
+//! copies its group without a vote. Until a copy holds its group's batches
 //! again, the replica cannot tell which objects it needs, and it deletes
 //! none.
 //!
@@ -783,13 +785,16 @@ where
     /// Whether this copy holds every placed batch that its group committed
     /// and that names an object of this replica. A copy outside normal
     /// status may miss some, and so may one that recovers its storage after
-    /// a restart, one that a state transfer is replacing or that waits for
-    /// the next attempt of one, or one that lost its files and waits for
+    /// a restart, one whose journal has yet to prove the log of the view it
+    /// took, a learner, one that a state transfer is replacing or that waits
+    /// for the next attempt of one, or one that lost its files and waits for
     /// one.
     fn holds_its_placed_batches(&self) -> bool {
         let consensus = self.consensus();
         consensus.is_normal()
             && !consensus.is_storage_recovering()
+            && !consensus.view_log_unproven()
+            && !consensus.is_learner()
             && !consensus.is_transferring()
             && self.transfer_rearm.is_none()
             && !self.requires_state_transfer()
@@ -860,8 +865,11 @@ mod tests {
     use super::*;
     use crate::PartitionsConfig;
     use bytes::Bytes;
-    use consensus::{LocalPipeline, StateTransferStage, VsrConsensus};
-    use iggy_common::{IggyByteSize, PartitionStats};
+    use consensus::{
+        AdoptedView, ConfigurationEpoch, ConsensusClock, GroupConfiguration, LearnerSet,
+        LocalPipeline, ReplicaSet, StateTransferStage, VsrConsensus,
+    };
+    use iggy_common::{IggyByteSize, PartitionStats, StorageIncarnation};
     use iggy_object_store::{
         DeleteOutcome, InlineTierExecutor, ListPage, MemoryStore, ObjectMeta, ObjectRange, PutBody,
         PutOptions, PutOutcome, TierScope,
@@ -1405,6 +1413,23 @@ mod tests {
     /// A shard whose one partition [`placing`] places its batches, a
     /// single-replica primary in normal status.
     fn shard_of_one_placing_partition() -> IggyPartitions<IggyMessageBus> {
+        let consensus = VsrConsensus::new(
+            1,
+            0,
+            1,
+            placing().inner(),
+            IggyMessageBus::new(0),
+            LocalPipeline::new(),
+        );
+        consensus.init();
+        shard_of_placing_copy(consensus)
+    }
+
+    /// A shard whose one partition [`placing`] places its batches, with
+    /// `consensus`.
+    fn shard_of_placing_copy(
+        consensus: VsrConsensus<IggyMessageBus>,
+    ) -> IggyPartitions<IggyMessageBus> {
         let size = IggyByteSize::from(1024 * 1024);
         let partitions = IggyPartitions::new(
             ShardId::new(0),
@@ -1419,15 +1444,6 @@ mod tests {
                 path_layout: crate::PartitionPathLayout::default(),
             },
         );
-        let consensus = VsrConsensus::new(
-            1,
-            0,
-            1,
-            placing().inner(),
-            IggyMessageBus::new(0),
-            LocalPipeline::new(),
-        );
-        consensus.init();
         let mut partition = IggyPartition::with_in_memory_storage(
             Arc::new(PartitionStats::default()),
             consensus,
@@ -1504,6 +1520,76 @@ mod tests {
             StateTransferStage::Idle
         );
         assert!(copy.consensus().is_normal() && !copy.consensus().is_transferring());
+        assert!(!copy.requires_state_transfer());
+
+        assert_eq!(planned_reads(&partitions), (None, Some(0)));
+    }
+
+    /// A copy that took the `StartView` of its group is in normal status
+    /// before its journal proved that it holds the log of the view, and it
+    /// applies no op above its commit until then. A placed batch of such an
+    /// op names an object of this replica that nothing else on it names.
+    #[test]
+    fn given_a_copy_whose_view_log_is_unproven_in_normal_status_when_planning_reads_should_not_tell_until_its_delete_commits()
+     {
+        let partitions = shard_of_one_placing_partition();
+        assert_eq!(planned_reads(&partitions), (Some(1), Some(1)));
+
+        let copy = partitions.get_mut_by_ns(&placing()).unwrap();
+        let consensus = copy.consensus();
+        consensus.restore_adopted_view(Some(&AdoptedView {
+            view: consensus.view(),
+            group: placing().inner(),
+            partition_incarnation: copy.created_revision(),
+            op_head: 3,
+            commit_max: 3,
+            headers: Vec::new(),
+        }));
+        consensus.resume_adopted_view();
+        assert!(consensus.view_log_unproven());
+        assert!(consensus.is_normal() && !consensus.is_transferring());
+        assert!(!consensus.is_storage_recovering() && !copy.requires_state_transfer());
+
+        assert_eq!(planned_reads(&partitions), (None, Some(0)));
+    }
+
+    /// A learner copies its group without a vote and in normal status, and
+    /// only the voters are sure to hold every op it committed. A learner left
+    /// in place after a move holds no op committed after the move.
+    #[test]
+    fn given_a_learner_copy_in_normal_status_when_planning_reads_should_not_tell_until_its_delete_commits()
+     {
+        const LEARNER: u8 = 3;
+        let source = GroupConfiguration::derived(ReplicaSet::all(3));
+        let target = GroupConfiguration::new(
+            ConfigurationEpoch::from(1),
+            ReplicaSet::new(&[0, 1, LEARNER]).unwrap(),
+            &[
+                StorageIncarnation::from(100),
+                StorageIncarnation::from(101),
+                StorageIncarnation::from(103),
+            ],
+        )
+        .unwrap();
+        let consensus = VsrConsensus::learner(
+            1,
+            LEARNER,
+            source,
+            LearnerSet::incoming(&source.members(), &target).unwrap(),
+            placing().inner(),
+            IggyMessageBus::new(0),
+            LocalPipeline::new(),
+            ConsensusClock::system(),
+        )
+        .unwrap();
+        consensus.init();
+        let partitions = shard_of_placing_copy(consensus);
+
+        let copy = partitions.get_by_ns(&placing()).unwrap();
+        let consensus = copy.consensus();
+        assert!(consensus.is_learner());
+        assert!(consensus.is_normal() && !consensus.is_transferring());
+        assert!(!consensus.is_storage_recovering() && !consensus.view_log_unproven());
         assert!(!copy.requires_state_transfer());
 
         assert_eq!(planned_reads(&partitions), (None, Some(0)));

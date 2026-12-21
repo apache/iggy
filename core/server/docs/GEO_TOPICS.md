@@ -2398,10 +2398,11 @@ The first shard of each node sweeps the fresh objects that this replica wrote.
 | `fresh_sweeps_held`               | gauge   | 1 while the last sweep deleted nothing because a shard could not tell what it reads.                                                              |
 
 A sweep deletes nothing while a placing partition of this node is rebuilt, waits for a state
-transfer or recovers its storage after a restart, since the copy still reads those objects or
-repairs batches that name them. `fresh_sweeps_held` is then 1, and
-`fresh_objects` and `fresh_object_oldest_age_seconds` grow until the partition is back. A hold
-that lasts longer than the 10 minutes of grace is also logged as a warning.
+transfer, recovers its storage after a restart, has yet to prove the log of a view it took, or is
+a learner copy during a move, since the copy still reads those objects or may still lack batches
+that name them. `fresh_sweeps_held` is then 1, and `fresh_objects` and
+`fresh_object_oldest_age_seconds` grow until the partition is back. A hold that lasts longer than
+the 10 minutes of grace is also logged as a warning.
 
 A sweep keeps an object past its 10 minutes until the stored manifest of each partition with
 batches or proof rows in it reaches the long-term floor that this node committed, because a
