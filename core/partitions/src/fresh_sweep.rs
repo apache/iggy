@@ -1703,6 +1703,40 @@ mod tests {
         }
     }
 
+    /// A partition that moved to other replicas has no floor here, and only
+    /// its holders know whether its rows are still needed, so a refused read
+    /// of the index of one of its objects cannot let the object go.
+    #[compio::test]
+    async fn given_a_store_that_refuses_index_reads_when_deleting_objects_of_a_partition_held_elsewhere_should_keep_them()
+     {
+        let sweeper =
+            ExecutorFreshSweeper::new(InlineTierExecutor::new(RefusesReads::default()), layout());
+        let store = sweeper.executor().store();
+        let (proof, proof_bytes) = proving_object(5, 1, 10, 2);
+        store_bytes(&store.inner, proof, proof_bytes).await;
+        let mut moved = ProofFloors::default();
+        moved.retain_remote(proving(), REVISION);
+        let moved = Rc::new(moved);
+        store.refusal.set(Some(|_| {
+            ObjectStoreError::Auth("403 AccessDenied".to_owned())
+        }));
+
+        let deleted = sweeper
+            .delete(vec![proof], Rc::clone(&moved), TierScope::new().token())
+            .await
+            .unwrap();
+        assert_eq!(deleted.kept, [proof]);
+        assert_eq!(store.inner.keys(), vec![layout().fresh_key(proof)]);
+
+        store.refusal.set(None);
+        let deleted = sweeper
+            .delete(vec![proof], moved, TierScope::new().token())
+            .await
+            .unwrap();
+        assert_eq!(deleted.kept, [proof], "the read succeeds");
+        assert_eq!(store.inner.keys(), vec![layout().fresh_key(proof)]);
+    }
+
     /// An object that is gone, or empty, holds no index that keeps it.
     #[compio::test]
     async fn given_objects_without_an_index_when_deleting_them_should_delete_them() {
