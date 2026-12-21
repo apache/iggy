@@ -36,9 +36,10 @@
 //! and a state transfer replaces what the copy holds. The group still holds
 //! the placed batches then, and the copy that comes back reads them again.
 //! A copy that restarted after it lost writes is in normal status before it
-//! repaired the committed ops it lost. Until a copy holds its group's
-//! batches again, the replica cannot tell which objects it needs, and it
-//! deletes none.
+//! repaired the committed ops it lost, and so is a copy that waits for the
+//! next attempt of a state transfer. Until a copy holds its group's batches
+//! again, the replica cannot tell which objects it needs, and it deletes
+//! none.
 //!
 //! An object that nothing names waits out a grace period before it is
 //! deleted. A poll that planned a read of it before the floor passed it
@@ -782,13 +783,15 @@ where
     /// Whether this copy holds every placed batch that its group committed
     /// and that names an object of this replica. A copy outside normal
     /// status may miss some, and so may one that recovers its storage after
-    /// a restart, one that a state transfer is replacing, or one that lost
-    /// its files and waits for one.
+    /// a restart, one that a state transfer is replacing or that waits for
+    /// the next attempt of one, or one that lost its files and waits for
+    /// one.
     fn holds_its_placed_batches(&self) -> bool {
         let consensus = self.consensus();
         consensus.is_normal()
             && !consensus.is_storage_recovering()
             && !consensus.is_transferring()
+            && self.transfer_rearm.is_none()
             && !self.requires_state_transfer()
     }
 }
@@ -857,7 +860,7 @@ mod tests {
     use super::*;
     use crate::PartitionsConfig;
     use bytes::Bytes;
-    use consensus::{LocalPipeline, VsrConsensus};
+    use consensus::{LocalPipeline, StateTransferStage, VsrConsensus};
     use iggy_common::{IggyByteSize, PartitionStats};
     use iggy_object_store::{
         DeleteOutcome, InlineTierExecutor, ListPage, MemoryStore, ObjectMeta, ObjectRange, PutBody,
@@ -1478,6 +1481,28 @@ mod tests {
 
         let copy = partitions.get_mut_by_ns(&placing()).unwrap();
         copy.consensus().begin_storage_recovery();
+        assert!(copy.consensus().is_normal() && !copy.consensus().is_transferring());
+        assert!(!copy.requires_state_transfer());
+
+        assert_eq!(planned_reads(&partitions), (None, Some(0)));
+    }
+
+    /// A copy whose state transfer failed waits out a backoff before the next
+    /// attempt, back in the idle stage, and still lacks the committed ops the
+    /// transfer was to bring.
+    #[test]
+    fn given_a_copy_between_two_state_transfer_attempts_when_planning_reads_should_not_tell_until_its_delete_commits()
+     {
+        let partitions = shard_of_one_placing_partition();
+        assert_eq!(planned_reads(&partitions), (Some(1), Some(1)));
+
+        let copy = partitions.get_mut_by_ns(&placing()).unwrap();
+        copy.schedule_transfer_rearm(2, 1_024);
+        assert!(copy.transfer_rearm.is_some());
+        assert_eq!(
+            copy.consensus().state_transfer_stage(),
+            StateTransferStage::Idle
+        );
         assert!(copy.consensus().is_normal() && !copy.consensus().is_transferring());
         assert!(!copy.requires_state_transfer());
 
