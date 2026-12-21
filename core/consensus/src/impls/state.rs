@@ -649,7 +649,9 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     /// `adopt_start_view_suffix` returns `StartViewHeader.op` verbatim when the
     /// suffix fails to decode, `validate` does not require `op >= 1`, and
     /// `head == 0` passes the committed-prefix guard of `handle_start_view` only
-    /// while `commit_max` is 0.
+    /// while `commit_max` is 0. Then nothing is committed, so the read gate
+    /// holds no window, and the barrier disarms. Armed, it would keep the
+    /// replica from admitting any request once it leads.
     pub(super) fn redecide_recovery_barrier(&self, head: u64) {
         if let Some(recovered) = self.storage_recovery_head.get()
             && head < recovered
@@ -658,7 +660,13 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             self.storage_recovery_head.set(Some(head));
         }
         let barrier = self.recovery_barrier.get();
-        if barrier == 0 || head == 0 {
+        if barrier == 0 {
+            return;
+        }
+        if head == 0 {
+            if self.commit_max() == 0 {
+                self.recovery_barrier.set(0);
+            }
             return;
         }
         self.recovery_barrier.set(barrier.min(head));
