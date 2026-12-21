@@ -50,6 +50,8 @@ class ConsumerOffsetDeleteCompatibilityTest {
                 .isInstanceOf(IggyOperationNotSupportedException.class);
         assertThatThrownBy(() -> client.deleteConsumerOffset(1L, 1L, Optional.of(0L), 0L))
                 .isInstanceOf(IggyOperationNotSupportedException.class);
+        assertThatThrownBy(() -> client.deleteConsumerPosition(StreamId.of(1L), TopicId.of(1L), Consumer.of(0L), null))
+                .isInstanceOf(IggyOperationNotSupportedException.class);
     }
 
     @Test

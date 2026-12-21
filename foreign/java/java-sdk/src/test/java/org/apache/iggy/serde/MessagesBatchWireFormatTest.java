@@ -220,6 +220,41 @@ class MessagesBatchWireFormatTest {
     }
 
     @Test
+    void shouldResendTheIdOfAPolledMessageUnchanged() {
+        var polled = BytesDeserializer.readPolledMessages(Unpooled.wrappedBuffer(ByteBufUtil.decodeHexDump(POLL_BODY)))
+                .messages()
+                .get(0);
+        var batch = BytesSerializer.toMessagesBatch(
+                List.of(Message.of(polled.header().id(), polled.payload(), Map.of())));
+
+        var resent = BytesDeserializer.readPolledMessages(pollBody(3, 0, 1, batch));
+
+        assertThat(resent.messages().get(0).header().id().toBigInteger()).isEqualTo(BigInteger.valueOf(7));
+    }
+
+    @Test
+    void shouldEncodeTimestampDeltasWhoseLow32BitsWrapAround() {
+        var limit = BigInteger.ONE.shiftLeft(64);
+        var batches = List.of(
+                List.of(
+                        BigInteger.valueOf(0xFFFF_FFF0L),
+                        BigInteger.valueOf(0x1_0000_0010L),
+                        BigInteger.valueOf(0x1_FFFF_FFEFL)),
+                List.of(limit.subtract(BigInteger.TEN), limit.subtract(BigInteger.ONE)));
+        for (var timestamps : batches) {
+            var batch = BytesSerializer.encodeBatch(timestamps.stream()
+                    .map(timestamp -> new BytesSerializer.RawMessage(idBytes(1), timestamp, new byte[0], new byte[0]))
+                    .toList());
+
+            var polled = BytesDeserializer.readPolledMessages(pollBody(1, 0, timestamps.size(), batch));
+
+            assertThat(polled.messages())
+                    .extracting(message -> message.header().originTimestamp())
+                    .containsExactlyElementsOf(timestamps);
+        }
+    }
+
+    @Test
     void shouldEncodeEmptyPayloadWithAndWithoutUserHeaders() {
         var userHeaders = Map.of(HeaderKey.fromString("tombstone"), HeaderValue.fromBool(true));
         var bare = BytesSerializer.toMessagesBatch(List.of(Message.of("")));

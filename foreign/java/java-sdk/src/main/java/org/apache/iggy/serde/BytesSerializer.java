@@ -552,6 +552,9 @@ public final class BytesSerializer {
         var batchStart = out.writerIndex();
         var extent = measureBatch(messages, (long) out.maxCapacity() - batchStart);
         var batchOriginTimestamp = extent.originTimestamp();
+        // measureBatch bounds every delta to 32 bits, so the difference of the low 32 bits of two timestamps is
+        // their delta, without a BigInteger per message.
+        var originLowBits = batchOriginTimestamp.intValue();
         var batchLength = extent.length();
         // Size to the exact total before the first batch byte. Letting the
         // writes grow the buffer instead rounds up to the next power of two,
@@ -564,12 +567,11 @@ public final class BytesSerializer {
             out.writeZero(BATCH_HEADER_SIZE);
             for (int index = 0; index < messages.size(); index++) {
                 RawMessage message = messages.get(index);
-                var timestampDelta = message.originTimestamp().subtract(batchOriginTimestamp);
                 var frameStart = out.writerIndex();
                 out.writeLongLE(0);
                 out.writeBytes(message.id());
                 out.writeIntLE(index);
-                out.writeIntLE(timestampDelta.intValue());
+                out.writeIntLE(message.originTimestamp().intValue() - originLowBits);
                 out.writeIntLE(message.userHeaders().length);
                 out.writeIntLE(message.payload().length);
                 out.writeLongLE(0);

@@ -104,6 +104,8 @@ type Client interface {
 	DeleteStream(ctx context.Context, id Identifier) error
 
 	// GetTopic Get the info about a specific topic by unique ID or name.
+	// If the topic does not exist, it returns a nil topic and no error, as
+	// the Rust SDK returns None.
 	// Authentication is required, and the permission to read the topics.
 	GetTopic(ctx context.Context, streamId, topicId Identifier) (*TopicDetails, error)
 
@@ -311,6 +313,10 @@ type Client interface {
 	DeleteConsumerPosition(ctx context.Context, consumer Consumer, streamId Identifier, topicId Identifier, position ConsumerPosition) error
 
 	// GetConsumerGroup get the info about a specific consumer group by unique ID or name for the given stream and topic by unique IDs or names.
+	// If the stream and the topic exist but the group does not, it returns a
+	// nil group and no error, as the Rust SDK returns None. A missing stream
+	// returns ierror.ErrStreamIdNotFound and a missing topic returns
+	// ierror.ErrTopicIdNotFound.
 	// Authentication is required, and the permission to read the streams or topics.
 	GetConsumerGroup(
 		ctx context.Context,
@@ -404,6 +410,8 @@ type Client interface {
 	) error
 
 	// GetUser get the info about a specific user by unique ID or username.
+	// If the user does not exist, it returns a nil user and no error, as the
+	// Rust SDK returns None.
 	// Authentication is required, and the permission to read the users, unless the provided user ID is the same as the authenticated user.
 	GetUser(ctx context.Context, identifier Identifier) (*UserInfoDetails, error)
 
@@ -488,6 +496,8 @@ type Client interface {
 	GetClients(ctx context.Context) ([]ClientInfo, error)
 
 	// GetClient get the info about a specific client by unique ID (not to be confused with the user).
+	// If the client does not exist, it returns a nil client and no error, as
+	// the Rust SDK returns None.
 	// Authentication is required, and the permission to read the server info.
 	GetClient(ctx context.Context, clientId uint32) (*ClientInfoDetails, error)
 
