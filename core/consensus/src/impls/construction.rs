@@ -1265,8 +1265,15 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     /// Publish the nodes this node durably retired as lost, and bind a recovery
     /// view that their retirement leaves answered.
     pub fn note_retired_nodes(&self, nodes: u32) {
-        if self.retired_nodes.replace(nodes) == nodes {
+        let previous = self.retired_nodes.replace(nodes);
+        if previous == nodes {
             return;
+        }
+        // `merge_quorums` stops waiting for a retired voter, so a vote it seated
+        // before its retirement would stand in for a voter that can still report.
+        let retired = self.members_of_nodes(nodes & !previous) & self.recovery_roster_others();
+        for member in (0..self.replica_count.get()).filter(|member| retired & (1 << member) != 0) {
+            self.drop_votes_of(member);
         }
         if let Some(mut recovery) = self.recovery_view.get().filter(|view| !view.established) {
             self.bind_answered_recovery_view(&mut recovery);
@@ -1539,6 +1546,13 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     fn unseat_votes_of(&self, member: u8) {
         self.commit_announcements.borrow_mut().replicas[usize::from(member)]
             .record_service_reply(self.now_ticks(), false);
+        self.drop_votes_of(member);
+        self.reregistered
+            .set(self.reregistered.get() | 1u32 << member);
+    }
+
+    /// Drop the `DoViewChange` seat and the `StartViewChange` vote of `member`.
+    fn drop_votes_of(&self, member: u8) {
         if let Some(dvcs) = self
             .do_view_change_from_all_replicas
             .borrow_mut()
@@ -1554,7 +1568,14 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             .start_view_change_from_all_replicas
             .borrow_mut()
             .remove(usize::from(member));
-        self.reregistered.set(self.reregistered.get() | bit);
+    }
+
+    /// Whether `member` sits on a node this node durably retired as lost.
+    #[must_use]
+    pub fn is_retired_member(&self, member: u8) -> bool {
+        self.members_of_nodes(self.retired_nodes.get())
+            & 1u32.checked_shl(u32::from(member)).unwrap_or(0)
+            != 0
     }
 
     /// Register `member` from its answer to this boot's own recovery probe.
