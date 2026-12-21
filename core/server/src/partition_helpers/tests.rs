@@ -51,6 +51,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::pin::pin;
 use std::process::Stdio;
 
+mod barrier_chains;
 mod disk_records;
 mod frontier_rebuilds;
 mod placement;

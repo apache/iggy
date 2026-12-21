@@ -178,7 +178,7 @@ A missing sole copy, a foreign group record or unreadable data can still stop th
 
 Preflight scans segments, indexes, checkpoints, message checksums and offsets. It checks remote segments in the configured filesystem store.
 
-A missing tiered chain goes under `Chain rebuild unverified` if preflight cannot read the remote objects needed to rebuild it. Verify the objects before restarting, especially for a sole copy that boot could leave offline. Verify other external stores and the stream encryption keys separately. A successful check alone cannot establish that the target can decrypt every stream.
+A missing tiered chain goes under `Chain rebuild unverified` if preflight cannot read the remote objects needed to rebuild it. Verify the objects before restarting, especially for a sole copy that boot could leave offline. A replicated copy whose chain is missing goes under `Awaiting history` when one of its stored consumer offsets is below the committed truncation, since only the chain records the segments retention kept for that consumer. Verify other external stores and the stream encryption keys separately. A successful check alone cannot establish that the target can decrypt every stream.
 
 ## Upgrade from replica wire revision 13 to 14
 

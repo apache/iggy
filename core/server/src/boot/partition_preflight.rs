@@ -323,7 +323,14 @@ impl Preflight<'_> {
             )
             .await?;
         let verdict = self
-            .inspect_files(copy, &located, state.as_ref(), &wal, initialized)
+            .inspect_files(
+                copy,
+                &located,
+                state.as_ref(),
+                &wal,
+                initialized,
+                placement.replica_count(),
+            )
             .await?;
         if pending || (replicated && !initialized && copy.metadata.configuration_epoch != 0) {
             return Err(RefusalReason::HistoryPending);
@@ -573,6 +580,7 @@ impl Preflight<'_> {
         state: Option<&VsrState>,
         wal: &WalFacts,
         initialized: bool,
+        replica_count: u8,
     ) -> Result<Verdict, RefusalReason> {
         let OwnedCopy {
             namespace, runtime, ..
@@ -637,7 +645,7 @@ impl Preflight<'_> {
                 )
             });
         let rebuild = if initialized && segments.missing_chain {
-            self.check_missing_chain(copy, located, wal, &mut segments, &offsets)
+            self.check_missing_chain(copy, located, wal, &offsets, &mut segments, replica_count)
                 .await?
         } else {
             None
@@ -717,14 +725,21 @@ impl Preflight<'_> {
         copy: &OwnedCopy,
         located: &LocatedCopy,
         wal: &WalFacts,
-        segments: &mut SegmentInspection,
         offsets: &OffsetsInspection,
+        segments: &mut SegmentInspection,
+        replica_count: u8,
     ) -> Result<Option<String>, RefusalReason> {
         let local = LocalFront {
             front: segments.first_start,
             watermark: copy.metadata.delete_watermark(),
             floor: wal.tiered_floor,
+            consumer_barrier: offsets
+                .positions
+                .iter()
+                .map(|position| position.offset)
+                .min(),
             stems_without_log: &segments.stems_without_log,
+            replica_count,
         };
         match chain_loss(&local) {
             ChainLoss::Fresh => return Ok(None),
@@ -741,7 +756,7 @@ impl Preflight<'_> {
             .retain(|(_, end)| wal.tiered_floor.is_some_and(|floor| *end <= floor));
         let request = StoreViewRequest {
             prefix: object_prefix(copy.namespace, created_revision),
-            from: local.walk_from(),
+            from: local.first_kept(),
             front,
             local_sealed: segments
                 .local_sealed
@@ -768,11 +783,6 @@ impl Preflight<'_> {
                 local_sealed: &segments.local_sealed,
                 checkpoint_start: wal.segment_checkpoint.map(|position| position.start_offset),
                 front_gap_start: segments.first_gap_start,
-                consumer_barrier: offsets
-                    .positions
-                    .iter()
-                    .map(|position| position.offset)
-                    .min(),
             },
         )
         .map_err(|error| match error {

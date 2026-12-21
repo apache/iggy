@@ -576,7 +576,9 @@ async fn given_a_lost_chain_of_an_evicted_linked_log_when_rebuilt_from_the_store
         front: Some(front.start_offset),
         watermark: None,
         floor,
+        consumer_barrier: None,
         stems_without_log: &recovered.stems_without_log,
+        replica_count: 1,
     };
     assert!(matches!(chain_loss(&local), ChainLoss::Rebuild));
     let request = StoreViewRequest {
@@ -601,7 +603,6 @@ async fn given_a_lost_chain_of_an_evicted_linked_log_when_rebuilt_from_the_store
             )
             .await
             .unwrap(),
-            consumer_barrier: None,
         },
     )
     .unwrap();

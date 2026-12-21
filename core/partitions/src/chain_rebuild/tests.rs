@@ -153,7 +153,6 @@ struct Local {
     sealed: Vec<(u64, u64)>,
     checkpoint_start: Option<u64>,
     front_gap_start: Option<u64>,
-    barrier: Option<u64>,
 }
 
 impl Local {
@@ -167,7 +166,6 @@ impl Local {
             sealed: Vec::new(),
             checkpoint_start: None,
             front_gap_start: None,
-            barrier: None,
         }
     }
 
@@ -177,14 +175,15 @@ impl Local {
                 front: Some(self.front),
                 watermark: (self.watermark > 0).then_some(self.watermark),
                 floor: self.floor,
+                consumer_barrier: None,
                 stems_without_log: &self.stems,
+                replica_count: REPLICAS,
             },
             created_revision: PREFIX.created_revision,
             anchors: &self.anchors,
             local_sealed: &self.sealed,
             checkpoint_start: self.checkpoint_start,
             front_gap_start: self.front_gap_start,
-            consumer_barrier: self.barrier,
         }
     }
 
@@ -196,12 +195,17 @@ impl Local {
     }
 }
 
+/// The replicas of the group a copy in these tests belongs to.
+const REPLICAS: u8 = 3;
+
 fn local_front(front: Option<u64>, watermark: u64, floor: Option<u64>, stems: &[u64]) -> ChainLoss {
     chain_loss(&LocalFront {
         front,
         watermark: (watermark > 0).then_some(watermark),
         floor,
+        consumer_barrier: None,
         stems_without_log: stems,
+        replica_count: REPLICAS,
     })
 }
 
@@ -268,6 +272,57 @@ fn given_a_front_above_the_trim_and_a_floor_or_a_stem_when_deciding_should_rebui
     assert_eq!(local_front(Some(50), 0, Some(49), &[]), ChainLoss::Rebuild);
     assert_eq!(local_front(Some(50), 0, None, &[10]), ChainLoss::Rebuild);
     assert_eq!(local_front(Some(50), 20, None, &[21]), ChainLoss::Rebuild);
+}
+
+/// [`chain_loss`] for a copy under the truncation watermark 20 whose
+/// lowest stored consumer offset is `barrier`. Its front is at 30 above
+/// the stems of evicted segments at 21 and 25 when `evicted`, else at 21
+/// above the stems of segments at 10 and 15 that the barrier kept.
+fn barrier_front(evicted: bool, barrier: Option<u64>, replica_count: u8) -> ChainLoss {
+    let (front, stems): (u64, &[u64]) = if evicted {
+        (30, &[21, 25])
+    } else {
+        (21, &[10, 15])
+    };
+    chain_loss(&LocalFront {
+        front: Some(front),
+        watermark: Some(20),
+        floor: None,
+        consumer_barrier: barrier,
+        stems_without_log: stems,
+        replica_count,
+    })
+}
+
+/// Retention kept the segments that end above the barrier, and nothing on
+/// disk says which, so the copy waits for a peer that kept its chain, both
+/// where it would rebuild from the store and where it would open a fresh
+/// chain.
+#[test]
+fn given_a_copy_with_peers_and_a_consumer_below_the_watermark_when_deciding_should_refuse() {
+    let below = lost(6, 20, ChainLostReason::BelowConsumerBarrier { barrier: 5 });
+    for evicted in [true, false] {
+        assert_eq!(
+            barrier_front(evicted, Some(5), REPLICAS),
+            ChainLoss::Refuse(below)
+        );
+    }
+}
+
+#[test]
+fn given_a_consumer_at_or_above_the_watermark_when_deciding_should_decide_as_without_one() {
+    for barrier in [None, Some(20), Some(25)] {
+        assert_eq!(barrier_front(true, barrier, REPLICAS), ChainLoss::Rebuild);
+        assert_eq!(barrier_front(false, barrier, REPLICAS), ChainLoss::Fresh);
+    }
+}
+
+/// A sole copy has no peer to take the chain from.
+#[test]
+fn given_a_sole_copy_and_a_consumer_below_the_watermark_when_deciding_should_decide_as_without_one()
+{
+    assert_eq!(barrier_front(true, Some(5), 1), ChainLoss::Rebuild);
+    assert_eq!(barrier_front(false, Some(5), 1), ChainLoss::Fresh);
 }
 
 #[test]
@@ -350,72 +405,6 @@ fn given_a_manifest_and_a_store_with_other_trims_when_rebuilding_should_take_the
             .all(|segment| segment.end_offset > 19),
         "{:?}",
         rebuilt.records
-    );
-}
-
-/// A consumer barrier inside the first segment kept the two below the
-/// watermark on every replica, and their `.index` files stayed on disk when
-/// they were evicted.
-#[test]
-fn given_the_stems_of_evicted_segments_that_the_barrier_keeps_when_rebuilding_should_chain_from_the_lowest_one()
- {
-    let view = view(&[(0, 10), (11, 21), (22, 32), (33, 43)], 0, 44);
-    let mut local = Local::new(44, 21, Some(43));
-    local.stems = vec![0, 11];
-    local.barrier = Some(1);
-
-    let rebuilt = local.rebuild(&view).unwrap();
-
-    assert_eq!(
-        rebuilt.records,
-        vec![
-            remote(0, 10),
-            remote(11, 21),
-            remote(22, 32),
-            remote(33, 43)
-        ]
-    );
-    assert_eq!(rebuilt.trim_point, None);
-}
-
-/// The consumer moved past the first segment after retention ran, so only
-/// the second still holds what it needs.
-#[test]
-fn given_the_stem_of_a_segment_that_ends_at_or_below_the_barrier_when_rebuilding_should_chain_from_the_next_one()
- {
-    let view = view(&[(0, 10), (11, 21), (22, 32), (33, 43)], 0, 44);
-    let mut local = Local::new(44, 21, Some(43));
-    local.stems = vec![0, 11];
-    local.barrier = Some(10);
-
-    let rebuilt = local.rebuild(&view).unwrap();
-
-    assert_eq!(
-        rebuilt.records,
-        vec![
-            ChainRecord::TrimPoint(10),
-            remote(11, 21),
-            remote(22, 32),
-            remote(33, 43)
-        ]
-    );
-    assert_eq!(rebuilt.trim_point, Some(10));
-}
-
-/// Without a stored offset retention removes every segment through the
-/// watermark, so the files below it are what a removal left.
-#[test]
-fn given_stems_below_the_watermark_and_no_barrier_when_rebuilding_should_chain_from_the_watermark()
-{
-    let view = view(&[(0, 10), (11, 21), (22, 32), (33, 43)], 0, 44);
-    let mut local = Local::new(44, 21, Some(43));
-    local.stems = vec![0, 11];
-
-    let rebuilt = local.rebuild(&view).unwrap();
-
-    assert_eq!(
-        rebuilt.records,
-        vec![ChainRecord::TrimPoint(21), remote(22, 32), remote(33, 43)]
     );
 }
 
@@ -1571,12 +1560,8 @@ fn given_an_object_that_reaches_the_checkpoint_segment_when_rebuilding_should_re
     );
 }
 
-/// A walk may start below the first offset retention kept, at a segment a
-/// consumer barrier kept, so a request from lower still reads all a higher
-/// trim needs.
 #[test]
-fn given_a_request_when_the_incarnation_changes_or_the_trim_drops_below_it_should_no_longer_be_asked()
- {
+fn given_a_request_when_the_incarnation_or_the_trim_changes_should_no_longer_be_asked() {
     let request = StoreViewRequest {
         prefix: PREFIX,
         from: 20,
@@ -1585,9 +1570,8 @@ fn given_a_request_when_the_incarnation_changes_or_the_trim_drops_below_it_shoul
     };
 
     assert!(request.is_for(PREFIX.created_revision, Some(19)));
-    assert!(request.is_for(PREFIX.created_revision, Some(29)));
     assert!(!request.is_for(PREFIX.created_revision + 1, Some(19)));
-    assert!(!request.is_for(PREFIX.created_revision, Some(9)));
+    assert!(!request.is_for(PREFIX.created_revision, Some(29)));
 }
 
 /// The turns that a failing HEAD waits, and the error it fails with, made

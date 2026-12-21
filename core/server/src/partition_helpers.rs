@@ -1374,7 +1374,9 @@ async fn check_loaded_history(
             front: None,
             watermark: load.partition_metadata.delete_watermark(),
             floor: None,
+            consumer_barrier: None,
             stems_without_log: &[],
+            replica_count: placement.replica_count(),
         };
         if let ChainLoss::Refuse(lost) = chain_loss(&local) {
             return Err(chain_lost(partition_dir, namespace, lost));
@@ -1676,6 +1678,7 @@ async fn recover_loaded_log(
                 checkpoint_start: segment_checkpoint.map(|checkpoint| checkpoint.start_offset),
                 namespace,
                 prefix: partitions::object_prefix(namespace, partition_metadata.created_revision),
+                replica_count: partition.consensus().replica_count(),
             });
     hydrate_partition_log(
         partition,
@@ -1706,7 +1709,8 @@ async fn recover_loaded_log(
 
 /// Refuse a loaded copy whose chain is lost, or rebuild the chain from the
 /// store and fail the load with [`ServerError::PartitionChainRebuilt`], so
-/// that the caller loads the copy again. See [`LostChain::decide`].
+/// that the caller loads the copy again. See [`chain_loss`], which also
+/// takes the consumer offsets the load recovered.
 async fn settle_lost_chain(
     partition: &IggyPartition<Rc<IggyMessageBus>>,
     partition_dir: &str,
@@ -1716,7 +1720,24 @@ async fn settle_lost_chain(
     // The floor is known only now: advances the WAL holds past its
     // checkpoint count, as a replica may have evicted on them.
     let floor = partition.recovered_tiered_floor();
-    match lost.decide(floor) {
+    let local = lost.local_front(floor, partition.committed_offset_barrier());
+    let decision = chain_loss(&local);
+    if let (Some(watermark), Some(barrier)) = (local.watermark, local.consumer_barrier)
+        && local.kept_for_consumers().is_some()
+        && !matches!(decision, ChainLoss::Refuse(_))
+    {
+        error!(
+            stream_id = lost.namespace.stream_id(),
+            topic_id = lost.namespace.topic_id(),
+            partition_id = lost.namespace.partition_id(),
+            watermark,
+            barrier,
+            "a partition with one replica lost its segment chain while a consumer offset is \
+             below its truncation watermark, so the partition goes on from the offset after the \
+             watermark and that consumer skips the offsets between them"
+        );
+    }
+    match decision {
         ChainLoss::Fresh => Ok(()),
         ChainLoss::Refuse(refusal) => {
             partition.stats.zero_out_all();
@@ -1753,20 +1774,19 @@ struct LostChain {
     checkpoint_start: Option<u64>,
     namespace: IggyNamespace,
     prefix: ObjectPrefix,
+    replica_count: u8,
 }
 
 impl LostChain {
-    fn local_front(&self, floor: Option<u64>) -> LocalFront<'_> {
+    fn local_front(&self, floor: Option<u64>, consumer_barrier: Option<u64>) -> LocalFront<'_> {
         LocalFront {
             front: self.front,
             watermark: self.watermark,
             floor,
+            consumer_barrier,
             stems_without_log: &self.stems_without_log,
+            replica_count: self.replica_count,
         }
-    }
-
-    fn decide(&self, floor: Option<u64>) -> ChainLoss {
-        chain_loss(&self.local_front(floor))
     }
 }
 
@@ -1785,7 +1805,7 @@ async fn rebuild_lost_chain(
     store_view: Option<&StoreView>,
 ) -> Result<(), ServerError> {
     let namespace = lost.namespace;
-    let local = lost.local_front(floor);
+    let local = lost.local_front(floor, partition.committed_offset_barrier());
     let front = lost.front.unwrap_or_default();
     let local_sealed: Vec<(u64, u64)> = partition
         .log
@@ -1802,7 +1822,7 @@ async fn rebuild_lost_chain(
         .collect();
     let view_request = StoreViewRequest {
         prefix: lost.prefix,
-        from: local.walk_from(),
+        from: local.first_kept(),
         front,
         local_sealed: local_sealed.iter().map(|(start, _)| *start).collect(),
     };
@@ -1826,7 +1846,6 @@ async fn rebuild_lost_chain(
             local_sealed: &local_sealed,
             checkpoint_start: lost.checkpoint_start,
             front_gap_start,
-            consumer_barrier: partition.committed_offset_barrier(),
         },
     ) {
         Ok(rebuilt) => rebuilt,

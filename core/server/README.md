@@ -658,6 +658,14 @@ what is left on disk:
 - No segment `.log` is left: the node refuses the partition. The store holds
   only the segments that were uploaded, never everything that was
   acknowledged, so it never stands in for a lost log.
+- A consumer or a consumer group stored an offset below the truncation that
+  metadata committed: retention kept the segments that end above that offset,
+  and only the chain recorded which of them it kept. A replicated partition
+  sets its files aside and rejoins by state transfer from a peer that kept its
+  chain. A partition with one replica goes on as the cases below decide, from
+  the offset after the truncation, so that consumer skips the offsets between
+  them, and the node logs an error that names the partition, the truncation
+  and the offset.
 - The first `.log` starts at the first offset that retention kept, so nothing
   can be missing: the partition starts a new chain, as when a topic turns
   tiering on.

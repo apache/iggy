@@ -253,9 +253,10 @@ Boot rules:
   the enable and the file's creation. A replica whose local log starts where nothing can be missing
   starts a new chain. Otherwise it rebuilds its markers from the store, only below its first local
   segment and never above the floor, and refuses the partition when a front stays unaccounted for.
-  The rebuilt trim point is the truncation metadata already committed, or lower below a segment that
-  the consumer barrier kept, so a rebuild drives no new truncation or deletion. A partition with no
-  local data is never rebuilt from the store.
+  The rebuilt trim point is the truncation metadata already committed, so a rebuild drives no new
+  truncation or deletion. A partition with no local data is never rebuilt from the store. Only the
+  chain records which segments the consumer barrier kept below that truncation, so a replicated
+  partition whose barrier lies below it is refused and rebuilt from its peers.
 - A marker of another incarnation is quarantined with the partition. Quarantine, converge and the
   install sweep handle the chain file beside the other partition files.
 
@@ -722,7 +723,7 @@ admission records explicitly set critical keys as well.
 | Replica's hash differs from the advance's | That replica never evicts the segment and raises a divergence alarm. |
 | Crash during eviction | A torn last marker is truncated at boot, and its `.log` was never unlinked. A marker beside its `.log` is a local segment whose eviction resumes without re-upload. The marker is fsynced before the unlink, so no crash leaves a hole. |
 | Undecodable chain record, or chain front above its trim point | Boot refuses the partition and it is rebuilt from its peers, so a lost front never reaches the front truncation. |
-| Chain file missing on a tiered partition | The replica rebuilds its markers from the store before serving the partition, or refuses it when a front stays unaccounted for. The rebuilt trim point keeps the segments the consumer barrier kept, and deletes stop at that barrier. |
+| Chain file missing on a tiered partition | The replica rebuilds its markers from the store before serving the partition, or refuses it when a front stays unaccounted for or the consumer barrier lies below the committed truncation. The rebuilt trim point drives no truncation or deletion until verified. A single replica is rebuilt anyway, and its consumers below the truncation skip to it. |
 | Single-replica re-anchor gap | The `.anchor` stays beside the segment, and the segment's advance carries `start = floor + 1`, so the floor and eviction keep moving. |
 | Object missing on GET | Deletes stop at every committed consumer offset, so a segment a replica still lists keeps its objects. A primary whose metadata trails the latest watermark treats it as transient. Otherwise data loss: `TieredReadFailed` and a metric. |
 | Replica behind in the partition's op sequence | It evicts less until it applies the latest floor. Reads are unaffected. |
