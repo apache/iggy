@@ -15,9 +15,11 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! A restarted partition copy whose election is barred waits for a view from
-//! its peers. It must neither lead a view below one it voted in nor wait
-//! forever below the view of a healthy group.
+//! View changes of a `replicated` partition group around restarted copies.
+//! A copy whose election is barred waits for a view from its peers: it must
+//! neither lead a view below one it voted in nor wait forever below the view
+//! of a healthy group. The vote of a voter retired as lost must not stand in
+//! for a voter that can still report.
 
 use super::*;
 use crate::packet::Packet;
@@ -82,6 +84,10 @@ fn commit_a_message(sim: &mut Simulator, client: &SimClient, primary: u8, replic
 }
 
 /// What the tests read of one replica's partition group.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each flag mirrors an independent consensus flag that a test reads"
+)]
 #[derive(Debug, Clone, Copy)]
 struct Group {
     status: Status,
@@ -142,6 +148,34 @@ fn step_until(sim: &mut Simulator, what: &str, reached: impl Fn(&Simulator) -> b
         }
     }
     panic!("{what}");
+}
+
+/// Step until `enough` holds for the frames that the capture predicates held
+/// back, and return those frames.
+fn hold_until(
+    sim: &mut Simulator,
+    what: &str,
+    enough: impl Fn(&Simulator, &[Packet]) -> bool,
+) -> Vec<Packet> {
+    let mut held = Vec::new();
+    for _ in 0..SETTLE_STEPS {
+        sim.step();
+        held.extend(sim.network.take_captured());
+        if enough(sim, &held) {
+            return held;
+        }
+    }
+    panic!("{what}: {} frames held", held.len());
+}
+
+/// Where `held` keeps the `DoViewChange` of view 2 from `voter`.
+fn vote_of(held: &[Packet], voter: u8) -> Option<usize> {
+    held.iter().position(|packet| {
+        let header = bytemuck::checked::from_bytes::<DoViewChangeHeader>(
+            &packet.message.as_slice()[..size_of::<DoViewChangeHeader>()],
+        );
+        header.view == 2 && header.replica == voter
+    })
 }
 
 fn is_partition_start_view(packet: &Packet) -> bool {
@@ -213,34 +247,22 @@ fn release_a_lower_view_to_a_barred_replica(ordered: bool) {
             .remove(Command::Commit);
     }
 
-    // Collect the held frames until the voters run view 3.
-    let mut answers = Vec::new();
-    let mut votes = Vec::new();
-    for _ in 0..SETTLE_STEPS {
-        sim.step();
-        for packet in sim.network.take_captured() {
-            if packet.message.header().command == Command::StartView {
-                answers.push(packet);
-            } else {
-                votes.push(packet);
-            }
-        }
-        let started = VOTERS.iter().any(|&voter| {
-            group(&sim, voter).is_some_and(|group| {
-                group.status == Status::Normal && group.primary && group.view >= 3
-            })
-        });
-        if started && !answers.is_empty() && votes.len() >= VOTERS.len() {
-            break;
-        }
-    }
-    assert!(
-        !answers.is_empty() && votes.len() >= VOTERS.len(),
-        "the frames never reached replica 2: {} answers, {} votes, {}",
-        answers.len(),
-        votes.len(),
-        describe(&sim, BARRED)
+    // Hold the frames until the voters run view 3.
+    let is_answer = |packet: &Packet| packet.message.header().command == Command::StartView;
+    let held = hold_until(
+        &mut sim,
+        "the frames never reached replica 2",
+        |sim, held| {
+            let answers = held.iter().filter(|packet| is_answer(packet)).count();
+            let started = VOTERS.iter().any(|&voter| {
+                group(sim, voter).is_some_and(|group| {
+                    group.status == Status::Normal && group.primary && group.view >= 3
+                })
+            });
+            started && answers > 0 && held.len() - answers >= VOTERS.len()
+        },
     );
+    let (mut answers, votes): (Vec<Packet>, Vec<Packet>) = held.into_iter().partition(is_answer);
     *sim.network.link_capture_packet_fn(old_primary, barred) = None;
     for voter in VOTERS.map(ProcessId::Replica) {
         *sim.network.link_capture_packet_fn(voter, barred) = None;
@@ -362,4 +384,118 @@ fn given_a_barred_replica_whose_durable_view_is_ahead_when_the_group_stays_healt
     step_until(&mut sim, "replica 2 never rejoined the group", |sim| {
         group(sim, BARRED).is_some_and(|group| group.status == Status::Normal && group.view >= 1)
     });
+}
+
+/// Op 2 commits with the acks of replicas 0 and 1 alone. Replica 0 restarts
+/// without its unsynced tail, so only replica 1 still holds the op. Replica 2
+/// runs view 2 and seats the vote of replica 0. Replica 1 then restarts and
+/// asks to retire replica 0, which is lost again. When the last vote of view
+/// 2 arrives, the retired vote must not stand in for the vote of replica 1.
+#[test]
+fn given_a_seated_vote_of_a_retired_voter_when_the_last_vote_arrives_should_keep_the_committed_op()
+{
+    const OLD_PRIMARY: u8 = 0;
+    const HOLDER: u8 = 1;
+    const CANDIDATE: u8 = 2;
+    const LATE_VOTER: u8 = 3;
+    const LIVE: [u8; 3] = [HOLDER, CANDIDATE, LATE_VOTER];
+    /// Lets the candidate seat a released vote.
+    const SEAT_STEPS: usize = 200;
+    let (mut sim, client) = partition_cluster(4, false);
+    commit_a_message(&mut sim, &client, OLD_PRIMARY, 4);
+    let [old_primary, holder, candidate, late_voter] = [0, 1, 2, 3].map(ProcessId::Replica);
+
+    // Op 2 reaches replica 1 alone, which never hears that it committed.
+    for backup in [candidate, late_voter] {
+        sim.network
+            .link_filter_mut(old_primary, backup)
+            .remove(Command::Prepare);
+    }
+    sim.network
+        .link_filter_mut(old_primary, holder)
+        .remove(Command::Commit);
+    let reply = submit_and_wait_for_reply(
+        &mut sim,
+        CLIENT,
+        OLD_PRIMARY,
+        client.send_messages(namespace(), &[Bytes::from_static(b"acknowledged")]),
+    );
+    assert_eq!(reply.header().status, 0);
+    let op = reply.header().commit;
+    let acknowledged = sim
+        .partition_journaled_header(usize::from(HOLDER), namespace(), op)
+        .expect("replica 1 acknowledged the op");
+
+    // Replica 0 restarts without the op. No vote reaches replica 1, so view 1
+    // never starts, and the votes of view 2 wait at its candidate.
+    for peer in [holder, candidate, late_voter] {
+        sim.network.set_link_filter(old_primary, peer, true);
+    }
+    for voter in [old_primary, holder, late_voter] {
+        *sim.network.link_capture_packet_fn(voter, candidate) = Some(is_partition_do_view_change);
+    }
+    for voter in [old_primary, candidate, late_voter] {
+        sim.network
+            .link_filter_mut(voter, holder)
+            .remove(Command::DoViewChange);
+    }
+    sim.replica_crash(OLD_PRIMARY);
+    sim.replica_restart_losing_unsynced_messages(OLD_PRIMARY);
+    let mut held = hold_until(
+        &mut sim,
+        "replicas 0 and 3 never voted in view 2",
+        |_, held| vote_of(held, OLD_PRIMARY).is_some() && vote_of(held, LATE_VOTER).is_some(),
+    );
+    let seated = vote_of(&held, OLD_PRIMARY).expect("replica 0 voted in view 2");
+    *sim.network.link_capture_packet_fn(old_primary, candidate) = None;
+    sim.network.resubmit(held.swap_remove(seated));
+    for _ in 0..SEAT_STEPS {
+        sim.step();
+        held.extend(sim.network.take_captured());
+    }
+
+    // Replica 0 is lost, and replica 1 restarts asking to retire it. Its
+    // process stops, so its WAL keeps the op.
+    sim.replica_crash(OLD_PRIMARY);
+    sim.replica_kill(HOLDER);
+    *sim.network.link_capture_packet_fn(holder, candidate) = None;
+    sim.replica_restart_retiring(HOLDER, &[OLD_PRIMARY]);
+    step_until(&mut sim, "replica 2 never retired replica 0", |sim| {
+        sim.outboxes[usize::from(CANDIDATE)].retired_nodes() & 1 << OLD_PRIMARY != 0
+    });
+    held.extend(sim.network.take_captured());
+    let last = vote_of(&held, LATE_VOTER).expect("replica 3 voted in view 2");
+    assert!(
+        group(&sim, CANDIDATE)
+            .is_some_and(|group| group.status == Status::ViewChange && group.view == 2),
+        "replica 2 must still collect the votes of view 2: {}",
+        describe(&sim, CANDIDATE)
+    );
+    *sim.network.link_capture_packet_fn(late_voter, candidate) = None;
+    sim.network.resubmit(held.swap_remove(last));
+    for _ in 0..SEAT_STEPS {
+        sim.step();
+    }
+
+    sim.network.heal();
+    let applied = (0..SETTLE_STEPS).any(|_| {
+        sim.step();
+        LIVE.iter().all(|&replica| {
+            group(&sim, replica)
+                .is_some_and(|group| group.status == Status::Normal && group.commit >= op)
+        })
+    });
+    assert!(
+        applied,
+        "the live replicas never applied op {op}: {:?}",
+        LIVE.map(|replica| describe(&sim, replica))
+    );
+    for replica in LIVE {
+        assert_eq!(
+            sim.partition_journaled_header(usize::from(replica), namespace(), op)
+                .map(|header| header.checksum),
+            Some(acknowledged.checksum),
+            "replica {replica} lost op {op}, which committed with the ack of replica 1"
+        );
+    }
 }
