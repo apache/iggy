@@ -59,6 +59,16 @@ impl RetirementChanges {
     }
 }
 
+/// What shard 0 noted about retirements in this boot, as node bitmasks.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RetirementNotes {
+    /// Nodes whose refused retirement this shard already logged.
+    refusals_logged: u32,
+    /// Nodes whose retirement this boot lifted. A recovery reply that names
+    /// one of them was sent before the lift reached its sender.
+    lifts: u32,
+}
+
 /// Why a voter does not retire a node another voter asked it to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Display)]
 pub enum RetirementRefusal {
@@ -144,6 +154,9 @@ where
                         retire: 0,
                         restore: node_bit(sender),
                     });
+                    let mut notes = self.retirement_notes.get();
+                    notes.lifts |= node_bit(sender);
+                    self.retirement_notes.set(notes);
                     tracing::warn!(
                         shard = self.id,
                         replica = sender,
@@ -169,9 +182,10 @@ where
                             );
                         }
                         Some(refusal) => {
-                            let logged = self.retirement_refusals_logged.get();
-                            if logged & node_bit(node) == 0 {
-                                self.retirement_refusals_logged.set(logged | node_bit(node));
+                            let mut notes = self.retirement_notes.get();
+                            if notes.refusals_logged & node_bit(node) == 0 {
+                                notes.refusals_logged |= node_bit(node);
+                                self.retirement_notes.set(notes);
                                 tracing::warn!(
                                     shard = self.id,
                                     replica = node,
@@ -184,7 +198,13 @@ where
                 }
             }
             PrepareProgressHeader::RECOVERY_REPLY if consensus.awaits_recovery_view() => {
-                let reported = header.retired_nodes & !retired & !pending.retire & !node_bit(own);
+                // A probe can still ask to retire a lifted node again. A reply
+                // cannot: it answers this boot's probe, which the lift may follow.
+                let reported = header.retired_nodes
+                    & !retired
+                    & !pending.retire
+                    & !node_bit(own)
+                    & !self.retirement_notes.get().lifts;
                 if reported != 0 {
                     self.queue_retirement_changes(RetirementChanges {
                         retire: reported,
@@ -253,10 +273,37 @@ pub fn nodes_in(nodes: u32) -> impl Iterator<Item = u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::partition_placement_tests::owner;
     use consensus::{ConsensusClock, LocalPipeline, ReplicaSet};
+    use iggy_binary_protocol::{Command, HEADER_SIZE};
     use message_bus::{BusMessage, ConnectionLostFn, JoinHandle, ReplicaForwardFn, SendError};
-    use server_common::MESSAGE_ALIGN;
     use server_common::iobuf::Frozen;
+    use server_common::{MESSAGE_ALIGN, Message};
+    use std::rc::Rc;
+
+    const CHALLENGE: u128 = 0x5eed;
+
+    fn recovery_frame(
+        kind: u8,
+        from: u8,
+        recovery_flags: u8,
+        retired_nodes: u32,
+    ) -> Message<PrepareProgressHeader> {
+        Message::<PrepareProgressHeader>::new(HEADER_SIZE).transmute_header(
+            |_, header: &mut PrepareProgressHeader| {
+                header.command = Command::PrepareProgress;
+                header.size = u32::try_from(HEADER_SIZE).expect("header fits u32");
+                header.cluster = 1;
+                header.replica = from;
+                header.group = METADATA_GROUP;
+                header.kind = kind;
+                header.recovery_flags = recovery_flags;
+                header.retired_nodes = retired_nodes;
+                header.set_recovery_challenge(CHALLENGE);
+                header.incarnation = 0x1000 + u128::from(from);
+            },
+        )
+    }
 
     #[test]
     fn given_sparse_voters_when_asked_to_retire_a_node_should_judge_it_by_node_id() {
@@ -286,6 +333,56 @@ mod tests {
         assert_eq!(
             retirement_refusal(&consensus, &LinksDown, node_bit(0), 7, 31),
             Some(RetirementRefusal::NoQuorumLeft)
+        );
+    }
+
+    #[compio::test]
+    async fn given_a_lifted_retirement_when_an_older_recovery_reply_names_it_should_keep_the_node()
+    {
+        const ANSWERING: u8 = 0;
+        const WAITING: u8 = 1;
+        const LOST: u8 = 2;
+        let (shard, _inbox) = owner(0);
+        let consensus = VsrConsensus::new(
+            1,
+            WAITING,
+            3,
+            METADATA_GROUP,
+            Rc::clone(&shard.bus),
+            LocalPipeline::new(),
+        );
+        consensus.require_recovery_view();
+        shard.bus.set_retired_nodes(1 << LOST);
+
+        // Node 2 restarts with an empty metadata store, which lifts its retirement.
+        let lift = recovery_frame(
+            PrepareProgressHeader::RECOVERY_PROBE,
+            LOST,
+            PrepareProgressHeader::STORAGE_EMPTY,
+            0,
+        );
+        shard.note_retirement_frame(&consensus, lift.header());
+        let lifted = shard
+            .take_retirement_changes()
+            .apply(shard.bus.retired_nodes());
+        shard.bus.set_retired_nodes(lifted);
+        assert_eq!(shard.bus.retired_nodes(), 0);
+
+        // Node 0 answered this boot's probe before the lift, and the answer
+        // arrives now.
+        let late = recovery_frame(
+            PrepareProgressHeader::RECOVERY_REPLY,
+            ANSWERING,
+            0,
+            1 << LOST,
+        );
+        shard.note_retirement_frame(&consensus, late.header());
+        assert_eq!(
+            shard
+                .take_retirement_changes()
+                .apply(shard.bus.retired_nodes()),
+            0,
+            "a reply sent before the lift retired node {LOST} again"
         );
     }
 
