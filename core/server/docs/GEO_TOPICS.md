@@ -1251,7 +1251,10 @@ would take the sends that wait on the shard past its cap,
 `[tiered_storage] fresh_pending_bytes`. The later sends of that partition held behind it are
 refused with it in the same step, so none commits ahead of the one sent again. When the
 partition stops placing, as after a switch back to `geo_tiered`, or stops being led here, its
-held sends are refused at once that way. A partition is then never placed above a batch that no
+held sends are refused at once that way. So is every send that waits on the shard of a partition
+whose view changed since the send came, even when this node leads it again: another leader may
+have committed later sends of the same producer in between. A partition is then never placed
+above a batch that no
 stored manifest lists, so an origin recovery brings back each proven message. The manifest that
 lists the last of those batches is the first one that no longer says the partition may hold
 messages only the local disks hold. After a switch to `geo_tiered`, the leader stores a manifest

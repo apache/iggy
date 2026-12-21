@@ -41,6 +41,7 @@
 //! passes twice the limit: nothing but the rewrite takes those messages off
 //! the local disk, and it stops while the store does not answer.
 
+use crate::fresh_writes::SendTenure;
 use crate::fresh_writes::micros;
 use crate::rewrite_pacing::{backlog_delay, backlog_refuses};
 use crate::shards_table::ShardsTable;
@@ -87,6 +88,7 @@ struct HeldSend {
     /// The bus's monotonic clock before which it does not leave, for the
     /// backlog of its partition.
     due_at: Option<u64>,
+    tenure: Option<SendTenure>,
 }
 
 /// The sends of one partition that wait here.
@@ -249,6 +251,7 @@ where
     /// Send on the sends that wait here and whose way is clear, in the order
     /// they came to each partition. The pump calls it after every event.
     pub(crate) async fn release_held_sends(&self) {
+        self.deny_held_sends_of_other_tenures();
         let waiting: Vec<IggyNamespace> = self
             .fresh_writes
             .routes
@@ -317,6 +320,28 @@ where
                     self.submit_direct_send(request, reply).await;
                 }
             }
+        }
+    }
+
+    /// Answer as not accepted the sends that wait here for each partition
+    /// whose tenure is no longer the one they arrived in. They arrived in the
+    /// tenures of the partition in order, so the first one tells for all.
+    fn deny_held_sends_of_other_tenures(&self) {
+        let stale: Vec<IggyNamespace> = self
+            .fresh_writes
+            .routes
+            .held
+            .borrow()
+            .iter()
+            .filter(|(namespace, held)| {
+                held.sends
+                    .front()
+                    .is_some_and(|send| send.tenure != self.send_tenure(**namespace))
+            })
+            .map(|(namespace, _)| *namespace)
+            .collect();
+        for namespace in stale {
+            self.deny_held_sends(namespace);
         }
     }
 }
@@ -416,6 +441,7 @@ where
             request,
             reply,
             due_at,
+            tenure: self.send_tenure(namespace),
         });
         routes
             .held_bytes

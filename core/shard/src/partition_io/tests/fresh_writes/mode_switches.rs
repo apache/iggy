@@ -384,6 +384,86 @@ async fn given_sends_held_behind_an_upload_when_the_partition_leaves_its_view_sh
     }
 }
 
+/// A send waits for its upload while its partition leads view 0. The
+/// partition leaves the view and leads view 2, and no tick of the fresh
+/// writes runs between, as on a shard that stalled. Another primary may have
+/// committed later sends in view 1, so the send is answered as not accepted
+/// and does not go to its partition behind them.
+#[compio::test]
+async fn given_a_send_staged_in_an_earlier_view_when_its_partition_leads_again_should_refuse_it() {
+    const RETURN_VIEW: u32 = 2;
+    let directory = tempfile::tempdir().unwrap();
+    let owner = Box::pin(placing_owner(directory.path())).await;
+    give_publisher(&owner);
+    let uploader = GatedUploader::new();
+    owner.set_fresh_uploader(Some(uploader.clone()));
+    owner.set_fresh_upload_pace(Duration::ZERO, 1);
+    let stuck = place_stuck_partition(&owner);
+    switch_partition(&owner, stuck, true);
+    let consensus = || {
+        owner
+            .plane
+            .partitions()
+            .get_by_ns(&stuck)
+            .unwrap()
+            .consensus()
+    };
+
+    let mut scratch = Vec::new();
+    let leads = || {
+        let consensus = consensus();
+        consensus.view() == RETURN_VIEW && consensus.is_primary() && consensus.is_normal()
+    };
+    let late = pumped(&owner, async {
+        until(&owner, |owner| {
+            owner
+                .plane
+                .partitions()
+                .get_by_ns(&stuck)
+                .unwrap()
+                .takes_placed_sends()
+        })
+        .await;
+        let late = submit_send_to(&owner, stuck, 1, 100);
+        until(&owner, |_| uploader.started() == 1).await;
+        assert_eq!(consensus().view(), 0);
+
+        // Nothing here waits, so the pump runs no tick and no event until the
+        // partition leads again.
+        owner
+            .on_start_view_change(start_view_change(stuck, RETURN_VIEW))
+            .await;
+        assert!(!consensus().is_normal());
+        let vote = do_view_change_suffix(stuck, 1, RETURN_VIEW, 0, 0, &DvcSuffix::empty())
+            .transmute_header(|old, header: &mut DoViewChangeHeader| {
+                *header = old;
+                header.flags = DoViewChangeHeader::FLAG_LOG_SCANNED;
+                header.seal();
+            });
+        owner.on_message(MessageBag::DoViewChange(vote)).await;
+        for _ in 0..8 {
+            if leads() {
+                break;
+            }
+            assert!(owner.tick_partitions(&mut scratch).await.is_none());
+        }
+        assert!(leads(), "the partition leads view {RETURN_VIEW}");
+        assert!(late.is_empty(), "nothing answered the send in between");
+
+        uploader.settle(0, true);
+        until(&owner, |owner| owner.metrics().fresh_load_value().3 == 0).await;
+        late
+    })
+    .await;
+
+    assert_eq!(
+        consensus().sequencer().current_sequence(),
+        0,
+        "the send staged in view 0 went to its partition in view {RETURN_VIEW}"
+    );
+    assert!(not_accepted(&late));
+}
+
 /// A vote of the other replica of `partition`'s group for `view`. Two views
 /// past the primary's, it shows that the replica left the view, so the
 /// primary joins the vote.

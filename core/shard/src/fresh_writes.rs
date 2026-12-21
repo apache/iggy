@@ -45,7 +45,9 @@
 //! as not accepted, so the producers send them again and no later send of a
 //! partition commits ahead of an earlier one. The same answer goes to every
 //! waiting send of a partition that stopped being a primary in normal
-//! status.
+//! status, and to every send that arrived in an earlier view of a partition
+//! that leads again: another primary may have committed later sends of the
+//! same producers in between.
 //!
 //! The partition checks a request again when it gets it. A send it then
 //! refuses, such as a duplicate, leaves its messages in the object with
@@ -200,6 +202,7 @@ struct StagedSend {
     batch: BatchHeader,
     /// XXH3 of its messages, as its placement records it.
     blob_checksum: u64,
+    tenure: Option<SendTenure>,
 }
 
 /// A send held back because the rewrites of its partition fell behind, or
@@ -214,6 +217,8 @@ struct DelayedSend {
     /// Until when it may wait behind unpublished whole batches, once it
     /// started to.
     whole_tail_deadline: Option<u64>,
+    /// Taken when it is held, see [`IggyShard::hold_fresh_send`].
+    tenure: Option<SendTenure>,
 }
 
 impl DelayedSend {
@@ -230,6 +235,7 @@ impl DelayedSend {
             due_at,
             interval_micros,
             whole_tail_deadline,
+            tenure: None,
         }
     }
 }
@@ -318,6 +324,29 @@ impl SealCursor {
     ) -> bool {
         self.created_revision == partition.created_revision()
             && self.view == partition.consensus().view()
+    }
+}
+
+/// The tenure of its partition's primary in which a send arrived. A send
+/// that waits here never goes to its partition in a later one: while the
+/// replica was out of the role, another primary may have committed later
+/// sends of the same producer. A view number alone does not name a tenure,
+/// since a replica can lead the same view again in a new configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SendTenure {
+    created_revision: u64,
+    configuration_epoch: u64,
+    view: u32,
+}
+
+impl SendTenure {
+    fn of<B: MessageBus, SB: SuperblockStore>(partition: &IggyPartition<B, SB>) -> Self {
+        let consensus = partition.consensus();
+        Self {
+            created_revision: partition.created_revision(),
+            configuration_epoch: consensus.configuration_epoch(),
+            view: consensus.view(),
+        }
     }
 }
 
@@ -480,6 +509,17 @@ impl FreshWrites {
             .entry(namespace)
             .or_default()
             .push_back(send);
+    }
+
+    /// Whether the sends of `namespace` that wait here arrived in `tenure`.
+    /// They arrived in the tenures of the partition in order, so the head
+    /// tells for all.
+    fn staged_in(&self, namespace: IggyNamespace, tenure: SendTenure) -> bool {
+        self.staged
+            .borrow()
+            .get(&namespace)
+            .and_then(VecDeque::front)
+            .is_none_or(|send| send.tenure == Some(tenure))
     }
 
     /// Whether the object `sequence` still takes sends or is not stored.
@@ -785,6 +825,15 @@ where
                 .is_some_and(|sends| !sends.is_empty())
     }
 
+    /// The tenure that a send of `namespace` arriving now arrives in. `None`
+    /// when the shard holds no such partition.
+    pub(crate) fn send_tenure(&self, namespace: IggyNamespace) -> Option<SendTenure> {
+        self.plane
+            .partitions()
+            .get_by_ns(&namespace)
+            .map(SendTenure::of)
+    }
+
     /// Add the messages of `request` to the open window, and keep the
     /// request that commits where they sit. Answers the producer here when
     /// the send cannot be taken, and holds the send back a while when the
@@ -925,6 +974,7 @@ where
                 bytes,
                 batch,
                 blob_checksum,
+                tenure: self.send_tenure(namespace),
             },
         );
         drop(slot);
@@ -1294,7 +1344,11 @@ where
         behind.max(delayed)
     }
 
-    fn hold_fresh_send(&self, namespace: IggyNamespace, send: DelayedSend) {
+    /// Every held send enters here, when it arrives or again after a release
+    /// that found its tenure current, so the tenure taken here is the one it
+    /// arrived in.
+    fn hold_fresh_send(&self, namespace: IggyNamespace, mut send: DelayedSend) {
+        send.tenure = self.send_tenure(namespace);
         let fresh = &self.fresh_writes;
         if send.whole_tail_deadline.is_some() {
             fresh.whole_tail_bytes.set(
@@ -1317,10 +1371,12 @@ where
     /// partition that were not due, so none of them overtakes it. When one
     /// is refused, every later send of its partition held here or in
     /// [`SendRoutes`] is refused with it, so none commits ahead of the send
-    /// its producer sends again.
+    /// its producer sends again. The held sends of a partition that left the
+    /// tenure they arrived in are refused before any leaves.
     fn release_delayed_fresh_sends(&self, now: u64) {
         let fresh = &self.fresh_writes;
         self.end_stale_whole_tail_holds();
+        self.end_holds_of_other_tenures();
         let mut released = Vec::new();
         fresh.delayed.borrow_mut().retain(|namespace, sends| {
             if sends.front().is_none_or(|send| send.due_at > now) {
@@ -1400,6 +1456,30 @@ where
                             || partition.waits_for_whole_tail_publish())
                 });
                 if !holds_whole_tail || still_held {
+                    return true;
+                }
+                stale.push((*namespace, std::mem::take(sends)));
+                false
+            });
+        for (namespace, sends) in stale {
+            self.deny_delayed(sends);
+            self.deny_held_sends(namespace);
+        }
+    }
+
+    /// Answer as not accepted the held sends of each partition whose tenure
+    /// is no longer the one they arrived in, and every send of it behind
+    /// them. The sends of a partition arrived in its tenures in order, so
+    /// the first one tells for all.
+    fn end_holds_of_other_tenures(&self) {
+        let partitions = self.plane.partitions();
+        let mut stale = Vec::new();
+        self.fresh_writes
+            .delayed
+            .borrow_mut()
+            .retain(|namespace, sends| {
+                let tenure = partitions.get_by_ns(namespace).map(SendTenure::of);
+                if sends.front().is_none_or(|send| send.tenure == tenure) {
                     return true;
                 }
                 stale.push((*namespace, std::mem::take(sends)));
@@ -1912,7 +1992,8 @@ where
     /// Hand the waiting sends of `namespace` to its partition, in the order
     /// they came: each one whose object is stored, while the partition has
     /// room for a request. Answers them all as not accepted when the
-    /// partition no longer takes placed sends.
+    /// partition no longer takes placed sends, or when the head arrived in
+    /// another tenure of the partition.
     async fn feed_staged_sends(&self, namespace: IggyNamespace)
     where
         MJ: JournalHandle,
@@ -1924,9 +2005,9 @@ where
         loop {
             let partitions = self.plane.partitions();
             let room = partitions.get_by_ns(&namespace).and_then(|partition| {
-                partition
-                    .takes_placed_sends()
-                    .then(|| partition.has_request_room())
+                (partition.takes_placed_sends()
+                    && fresh.staged_in(namespace, SendTenure::of(partition)))
+                .then(|| partition.has_request_room())
             });
             let Some(room) = room else {
                 let _: bool = fresh.awaiting_room.borrow_mut().remove(&namespace);
