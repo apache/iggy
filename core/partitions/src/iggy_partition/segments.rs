@@ -17,7 +17,7 @@
 
 #[cfg(any(test, feature = "simulator"))]
 use super::SegmentEviction;
-use super::link_hold::held_retention;
+use super::link_hold::{held_retention, link_hold_limit};
 use super::{
     CleanupShortfall, EvictedCopies, EvictedCopy, HeldRetention, IggyPartition, LinkHoldCap,
     LocalEnvelope, PendingTiering, SEGMENT_REMOVAL_BUDGET_PER_PASS, SegmentRemoval,
@@ -591,19 +591,46 @@ where
             return None;
         }
         let barrier = self.min_committed_offset().map(|(barrier, _, _)| barrier);
-        let holds: Vec<Option<u64>> = holders
-            .iter()
-            .map(|&group_id| self.external_group_offset(group_id))
-            .collect();
         Some(held_retention(
             self.log.segments(),
             now,
             message_expiry,
             max_bytes,
             barrier,
-            &holds,
+            &self.external_group_offsets(holders),
             cap,
         ))
+    }
+
+    /// The highest offset that a removal from this partition may reach while
+    /// the external groups `holders` hold it at the offsets they stored here,
+    /// up to what the topic's limits widened by `cap` keep. `None` when none
+    /// of them stored one. Every replica judges it from its own copy,
+    /// primary or not.
+    #[must_use]
+    pub fn link_hold_limit(
+        &self,
+        now: IggyTimestamp,
+        message_expiry: IggyExpiry,
+        max_bytes: Option<u64>,
+        holders: &[u32],
+        cap: LinkHoldCap,
+    ) -> Option<u64> {
+        link_hold_limit(
+            self.log.segments(),
+            now,
+            message_expiry,
+            max_bytes,
+            &self.external_group_offsets(holders),
+            cap,
+        )
+    }
+
+    fn external_group_offsets(&self, group_ids: &[u32]) -> Vec<Option<u64>> {
+        group_ids
+            .iter()
+            .map(|&group_id| self.external_group_offset(group_id))
+            .collect()
     }
 
     /// What the retention policy of a topic that places its batches removes

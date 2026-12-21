@@ -18,9 +18,17 @@
 //! The retention of a partition that the positions of `geo_link` peers
 //! hold, up to the cap past the topic's own limits.
 
+use super::manifest_publish::SEALED;
+use super::segment_chain::tiered_partition;
+use super::{
+    IggyMessageBus, IggyPartition, RECEIVER_OPS, repair_config, segment_records,
+    settle_partition_io,
+};
 use crate::Segment;
-use crate::iggy_partition::link_hold::{HeldRetention, HoldEffect, LinkHoldCap, held_retention};
-use iggy_common::{IggyByteSize, IggyDuration, IggyExpiry, IggyTimestamp};
+use crate::iggy_partition::link_hold::{
+    HeldRetention, HoldEffect, LinkHoldCap, held_retention, link_hold_limit,
+};
+use iggy_common::{ConsumerKind, IggyByteSize, IggyDuration, IggyExpiry, IggyTimestamp};
 use std::time::Duration;
 
 const SECOND_MICROS: u64 = 1_000_000;
@@ -262,4 +270,143 @@ fn given_a_hold_below_the_first_offset_held_should_stay_released_until_it_passes
 
     let caught_up = decide_at(19);
     assert!(!caught_up.released(), "the peer skipped the gap");
+}
+
+#[test]
+fn given_a_hold_within_the_cap_when_limiting_a_truncation_should_stop_at_the_hold() {
+    let limit = link_hold_limit(
+        &segments(),
+        now(),
+        seconds(50),
+        None,
+        &[Some(25), Some(5), None],
+        age_cap(100),
+    );
+
+    assert_eq!(limit, Some(5));
+}
+
+#[test]
+fn given_a_hold_past_the_cap_when_limiting_a_truncation_should_reach_the_end_of_the_widened_expiry()
+{
+    let limit = link_hold_limit(
+        &segments(),
+        now(),
+        seconds(50),
+        None,
+        &[Some(5)],
+        age_cap(40),
+    );
+
+    assert_eq!(
+        limit,
+        Some(9),
+        "the segment 100 s old is past 50 s and 40 s"
+    );
+}
+
+#[test]
+fn given_no_stored_hold_when_limiting_a_truncation_should_not_limit_it() {
+    for holds in [&[][..], &[None]] {
+        assert_eq!(
+            link_hold_limit(&segments(), now(), seconds(50), None, holds, age_cap(0)),
+            None
+        );
+    }
+}
+
+/// The link group whose external offset holds the partition.
+const LINK_GROUP: u32 = 7;
+
+/// An hour past the newest message of `partition`: every message is past
+/// an expiry of one second, and none past a day more.
+fn an_hour_later(partition: &IggyPartition<IggyMessageBus>) -> IggyTimestamp {
+    let newest = partition
+        .log
+        .segments()
+        .iter()
+        .map(|segment| segment.max_timestamp)
+        .max()
+        .unwrap_or_default();
+    IggyTimestamp::from(newest + IggyDuration::from(Duration::from_hours(1)).as_micros())
+}
+
+/// Store `offset` as the external offset of [`LINK_GROUP`], as a commit
+/// leaves it.
+fn hold_at(partition: &IggyPartition<IggyMessageBus>, offset: u64) {
+    partition.durable_consumer_offsets.record_explicit(
+        ConsumerKind::ExternalGroup,
+        LINK_GROUP,
+        offset,
+        offset,
+    );
+}
+
+/// Enforce a committed truncation through `watermark` as a replica does,
+/// stopped at what the hold of [`LINK_GROUP`] keeps up to `cap`, on a topic
+/// whose messages expire after a second.
+async fn truncate(partition: &mut IggyPartition<IggyMessageBus>, watermark: u64, cap: LinkHoldCap) {
+    let limit = partition.link_hold_limit(
+        an_hour_later(partition),
+        IggyExpiry::ExpireDuration(IggyDuration::from(Duration::from_secs(1))),
+        None,
+        &[LINK_GROUP],
+        cap,
+    );
+    let up_to_offset = limit.map_or(watermark, |limit| limit.min(watermark));
+    Box::pin(partition.remove_sealed_segments_up_to(up_to_offset)).await;
+    Box::pin(settle_partition_io(partition, &repair_config())).await;
+}
+
+fn starts(partition: &IggyPartition<IggyMessageBus>) -> Vec<u64> {
+    partition
+        .log
+        .segments()
+        .iter()
+        .map(|segment| segment.start_offset)
+        .collect()
+}
+
+#[compio::test]
+async fn given_external_hold_below_watermark_within_cap_when_truncating_should_keep_held_segment() {
+    let (_directory, mut partition) =
+        Box::pin(tiered_partition(&segment_records(RECEIVER_OPS), 0)).await;
+    let held = SEALED[1];
+    hold_at(&partition, held.0);
+
+    Box::pin(truncate(
+        &mut partition,
+        held.1,
+        LinkHoldCap {
+            max_age: Some(IggyDuration::from(Duration::from_hours(24))),
+            max_bytes: None,
+        },
+    ))
+    .await;
+
+    assert_eq!(
+        starts(&partition),
+        [held.0, held.1 + 1],
+        "the segment below the hold goes and the held one stays"
+    );
+}
+
+#[compio::test]
+async fn given_external_hold_past_cap_when_truncating_should_remove_segment() {
+    let (_directory, mut partition) =
+        Box::pin(tiered_partition(&segment_records(RECEIVER_OPS), 0)).await;
+    let held = SEALED[1];
+    hold_at(&partition, held.0);
+
+    Box::pin(truncate(
+        &mut partition,
+        held.1,
+        LinkHoldCap {
+            max_age: Some(IggyDuration::from(Duration::from_secs(1))),
+            max_bytes: None,
+        },
+    ))
+    .await;
+
+    assert_eq!(starts(&partition), [held.1 + 1]);
 }

@@ -1144,7 +1144,8 @@ On a `geo_link` topic the prefix is reserved: creating or deleting a group whose
 segments, `manage_topic` on the topic or a manage grant that covers it. A user that may only read
 the topic can neither pin its retention with a group of its own nor release the hold of a peer.
 
-A hold is capped by two settings of the origin, which only the primary of each partition reads:
+A hold is capped by two settings of the origin. Every node reads them, so give them the same values
+on every node:
 
 - `[geo] link_hold_max_age`, 7 days by default: the hold keeps a segment at most this long past
   the topic's `message_expiry`. It does not bound a topic that never expires.
@@ -1160,6 +1161,16 @@ not pull: the origin warns once per partition, and the peer continues above the 
 returns, counting the missing offsets in `geo_link_skipped_offsets_total`, see
 [How the link pulls](#how-the-link-pulls). The gauge `geo_link_hold_bytes` shows what each hold
 keeps past the topic's own retention.
+
+The primary judges the holds from its own copy of the partition, and a committed truncation does
+not say which view asked for it. So every replica that removes what a truncation names also stops
+below the holds that it applied, up to the same cap judged with its own clock. A truncation from a
+primary that missed a hold, because it was deposed during a stall or because the peer stored its
+first position while the truncation was on its way, leaves the held segments on every replica
+that has the hold. A replica that has not applied the hold yet still removes its own copy. A
+client's `DeleteSegments` on the topic takes the same step, so a hold within the cap keeps back
+the segments it names, as the origin's own consumers do. A truncation held back this way stays
+pending and goes ahead once the hold moves or passes the cap.
 
 While a peer is down:
 

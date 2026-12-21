@@ -51,6 +51,25 @@ impl LinkHoldCap {
             .zip(self.max_bytes)
             .map(|(max_bytes, extra)| max_bytes.saturating_add(extra))
     }
+
+    /// The end that retention removes through once the holds pass the cap:
+    /// the end that the topic's limits, widened by the cap, give.
+    fn capped_end(
+        self,
+        segments: &[Segment],
+        now: IggyTimestamp,
+        expiry: IggyExpiry,
+        max_bytes: Option<u64>,
+        barrier: Option<u64>,
+    ) -> Option<u64> {
+        retention_end(
+            segments,
+            now,
+            self.widened_expiry(expiry),
+            self.widened_max_bytes(max_bytes),
+            barrier,
+        )
+    }
 }
 
 /// What retention removes from a partition whose topic the peers hold, as
@@ -103,13 +122,7 @@ pub fn held_retention(
     let lowest_hold = holds.iter().flatten().min().copied();
     let held_barrier = barrier.into_iter().chain(lowest_hold).min();
     let held = retention_end(segments, now, expiry, max_bytes, held_barrier);
-    let hard = retention_end(
-        segments,
-        now,
-        cap.widened_expiry(expiry),
-        cap.widened_max_bytes(max_bytes),
-        barrier,
-    );
+    let hard = cap.capped_end(segments, now, expiry, max_bytes, barrier);
     let end = held.max(hard.min(unheld));
     let first_offset = segments.first().map(|segment| segment.start_offset);
     let holds = holds
@@ -135,4 +148,21 @@ pub fn held_retention(
         })
         .collect();
     HeldRetention { end, holds }
+}
+
+/// The highest offset that a removal from `segments` may reach while the
+/// positions `holds` hold them: the lowest position, or past it the end that
+/// the topic's limits widened by `cap` give. `None` when no position holds.
+#[must_use]
+pub fn link_hold_limit(
+    segments: &[Segment],
+    now: IggyTimestamp,
+    expiry: IggyExpiry,
+    max_bytes: Option<u64>,
+    holds: &[Option<u64>],
+    cap: LinkHoldCap,
+) -> Option<u64> {
+    let lowest_hold = holds.iter().flatten().min().copied()?;
+    let capped = cap.capped_end(segments, now, expiry, max_bytes, None);
+    Some(capped.map_or(lowest_hold, |capped| capped.max(lowest_hold)))
 }

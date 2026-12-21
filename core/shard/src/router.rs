@@ -1963,10 +1963,11 @@ where
             Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
         M: RestorableMetadataStm,
     {
-        // Pump-side enforcement of a committed delete watermark. The
-        // committed offset is identical on every replica, so the local
-        // deletion converges; idempotent if already trimmed past it.
+        // Pump-side enforcement of a committed delete watermark, idempotent
+        // if already trimmed past it. A peer's hold on a `geo_link`
+        // partition can stop it short until the hold moves.
         if let Some(partition) = self.plane.partitions().get_mut_by_ns(&namespace) {
+            let up_to_offset = self.link_held_truncation(namespace, partition, up_to_offset);
             let removal = partition.remove_sealed_segments_up_to(up_to_offset).await;
             if removal.segments > 0 {
                 // See `on_clean_partition`: a truncate commits on the

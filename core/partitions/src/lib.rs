@@ -211,8 +211,8 @@ pub use iggy_partition::SegmentEviction;
 pub use iggy_partition::{
     BatchRetirement, CATCH_UP_TRAFFIC_GAP_MAX, CATCH_UP_TRAIL_MAX, CatchUp, CheckpointDelays,
     CheckpointTrigger, HeldRetention, HoldEffect, IggyPartition, LinkHoldCap, LocalEnvelope,
-    PrimaryTenure, RetirementDebtStatus, RetirementSlice, SegmentRemoval, TenureReading,
-    UploadDemand, copy_has_prior_life,
+    PartitionSizeBudget, PrimaryTenure, RetirementDebtStatus, RetirementSlice, SegmentRemoval,
+    TenureReading, UploadDemand, copy_has_prior_life, partition_size_budget,
 };
 pub use iggy_partitions::{GaugeShare, IggyPartitions, SentReport, Sleeper, WakeAt};
 pub(crate) use io::PartitionIoVerdict;

@@ -1970,6 +1970,7 @@ mod checkpoint_policy;
 mod link_hold;
 mod primary_tenure;
 mod quiet;
+mod size_budget;
 #[cfg(test)]
 pub mod tests;
 
@@ -1981,3 +1982,4 @@ use checkpoint_policy::CheckpointPolicy;
 pub use checkpoint_policy::{CheckpointDelays, CheckpointTrigger};
 pub use link_hold::{HeldRetention, HoldEffect, LinkHoldCap};
 pub use replication::{ReplicatedOperation, checked_batch_last_offset};
+pub use size_budget::{PartitionSizeBudget, partition_size_budget};
