@@ -7,7 +7,7 @@ A cluster has a metadata primary and separate partition primaries. SDKs discover
 
 ## Where requests are served
 
-Metadata reads can use a replica's local state. A caller that needs a known metadata change can carry a minimum metadata operation and wait for that node to catch up. Counters on other nodes can lag a successful write until a later prepare or commit broadcast. HTTP reads that request `consistency=linearizable` require a settled metadata primary with an active quorum lease. When the metadata primary loses its lease or steps down and has no redirect target, those reads fail closed with `503 not_primary`.
+Metadata reads can use a replica's local state. A caller that needs a known metadata change can carry a minimum metadata operation and wait for that node to catch up. Counters on other nodes can lag a successful write until a later prepare or commit broadcast. HTTP reads that request `consistency=linearizable` require a settled metadata primary with an active quorum lease. A primary that only lost its lease refuses them with `503 not_primary`. After it steps down, while no other primary is known, the refusal depends on [HTTP forwarding](#http-forwarding). With forwarding active, a control-plane read is retried until its forwarding deadline and then fails with `503 no_reachable_primary`. Without forwarding it fails at once with `503 not_primary`. Both are safe to retry.
 
 Partition requests use the partition route. It identifies the primary, view, partition incarnation and metadata progress. An incarnation identifies one history of a partition. Recreating a partition changes that identity. Consumer group operations also carry an ownership generation, so a former member cannot store progress for a new owner.
 

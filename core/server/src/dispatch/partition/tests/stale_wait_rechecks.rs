@@ -127,7 +127,7 @@ struct WaitHarness {
 }
 
 impl WaitHarness {
-    fn new(_condition: StaleCondition) -> Self {
+    fn new() -> Self {
         let bus = SpyBus::default();
         bus.monotonic.set(Some(0));
         let now = bus.monotonic_now();
@@ -500,7 +500,7 @@ async fn wait_until(desc: &str, pred: impl Fn() -> bool) {
 }
 
 async fn assert_routable_wait_rechecks(condition: StaleCondition) {
-    let harness = WaitHarness::new(condition);
+    let harness = WaitHarness::new();
     Box::pin(with_pump(&harness.shard, async {
         let mut write_fut = Box::pin(harness.dispatch_writer_send(1, b"stale-routable-write"));
         assert!(futures::poll!(write_fut.as_mut()).is_pending());
@@ -531,7 +531,7 @@ async fn assert_routable_wait_rechecks(condition: StaleCondition) {
 }
 
 async fn assert_parked_frame_rechecks(condition: StaleCondition) {
-    let harness = WaitHarness::new(condition);
+    let harness = WaitHarness::new();
     harness.shard.shards_table().insert(
         harness.namespace,
         PartitionLocation::new(ShardId::new(0), harness.created_revision),
@@ -565,7 +565,7 @@ async fn assert_parked_frame_rechecks(condition: StaleCondition) {
 
 async fn assert_send_routes_hold_rechecks(condition: StaleCondition) {
     let dir = tempfile::tempdir().unwrap();
-    let harness = WaitHarness::new(condition);
+    let harness = WaitHarness::new();
     let uploader = GatedFreshUploader::new();
     let publisher = Rc::new(ExecutorManifestPublisher::new(
         InlineTierExecutor::new(MemoryStore::new()),
@@ -646,7 +646,7 @@ async fn assert_send_routes_hold_rechecks(condition: StaleCondition) {
 
 async fn assert_fresh_writes_staging_rechecks(condition: StaleCondition) {
     let dir = tempfile::tempdir().unwrap();
-    let harness = WaitHarness::new(condition);
+    let harness = WaitHarness::new();
     let uploader = GatedFreshUploader::new();
     harness.shard.set_fresh_uploader(Some(uploader.clone()));
     harness.shard.set_fresh_upload_pace(Duration::ZERO, 1);

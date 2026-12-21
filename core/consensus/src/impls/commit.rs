@@ -158,7 +158,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             !entry.acks_fenced(),
         );
         drop(evidence);
-        if self.has_quorum_lease() {
+        if !self.quorum_lease_established.get() && self.has_quorum_lease() {
             self.quorum_lease_established.set(true);
         }
     }
@@ -185,16 +185,20 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         if !self.is_acting_primary() {
             return false;
         }
-        let quorum = self.quorum_replication();
-        let local = usize::from(!self.acks_fenced());
-        if local >= quorum {
+        if usize::from(!self.acks_fenced()) >= self.quorum_replication() {
             return true;
         }
-        let now_micros = self.message_bus.monotonic_micros();
         let window_micros = self
             .heartbeat_schedule
             .get()
             .quorum_window_micros(self.group_idle.get());
+        self.has_quorum_lease_at(self.message_bus.monotonic_micros(), window_micros)
+    }
+
+    /// Whether this replica and the backups that acknowledged a heartbeat of
+    /// the last `window_micros` before `now_micros` form a replication quorum.
+    fn has_quorum_lease_at(&self, now_micros: u64, window_micros: u64) -> bool {
+        let local = usize::from(!self.acks_fenced());
         let self_replica = usize::from(self.replica.get());
         let fresh_backups = self
             .quorum_evidence
@@ -209,18 +213,26 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
                     })
             })
             .count();
-        local + fresh_backups >= quorum
+        local + fresh_backups >= self.quorum_replication()
     }
 
     /// Whether this acting primary is still inside its initial quorum window
     /// waiting for the first backup heartbeat replies to establish a lease.
     #[must_use]
     pub fn awaiting_initial_quorum_lease(&self) -> bool {
-        !self.quorum_lease_established.get()
-            && self.is_acting_primary()
-            && !self.has_observed_newer_view()
-            && !self.has_quorum_lease()
-            && self.has_check_quorum_monotonic_lease()
+        if self.quorum_lease_established.get()
+            || !self.is_acting_primary()
+            || self.has_observed_newer_view()
+        {
+            return false;
+        }
+        let now_micros = self.message_bus.monotonic_micros();
+        let window_micros = self
+            .heartbeat_schedule
+            .get()
+            .quorum_window_micros(self.group_idle.get());
+        !self.has_quorum_lease_at(now_micros, window_micros)
+            && self.has_check_quorum_monotonic_lease_at(now_micros, window_micros)
     }
 
     /// Whether the monotonic quorum window still holds for `CheckQuorum`
@@ -231,18 +243,19 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         if !self.is_acting_primary() {
             return false;
         }
-        if self.has_quorum_lease() {
-            return true;
-        }
-        let now_micros = self.message_bus.monotonic_micros();
         let window_micros = self
             .heartbeat_schedule
             .get()
             .quorum_window_micros(self.group_idle.get());
+        self.has_check_quorum_monotonic_lease_at(self.message_bus.monotonic_micros(), window_micros)
+    }
+
+    fn has_check_quorum_monotonic_lease_at(&self, now_micros: u64, window_micros: u64) -> bool {
         self.quorum_window_started_micros
             .get()
             .saturating_add(window_micros)
             > now_micros
+            || self.has_quorum_lease_at(now_micros, window_micros)
     }
 
     /// Earliest monotonic microsecond deadline at which this acting primary's
@@ -298,18 +311,18 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         let window = schedule.quorum_window_ticks(idle);
         let window_micros = schedule.quorum_window_micros(idle);
         let quorum = self.quorum_replication();
-        let mut evidence: Vec<Option<u64>> = self
-            .quorum_evidence
-            .borrow()
-            .iter()
-            .map(|entry| entry.and_then(QuorumEvidence::acknowledging_tick))
-            .collect();
-        evidence[usize::from(self.replica.get())] = (!self.acks_fenced()).then_some(now);
-        evidence.sort_unstable_by(|left, right| right.cmp(left));
+        let mut stamps = [None; REPLICAS_MAX];
+        let evidence = self.quorum_evidence.borrow();
+        let count = evidence.len().min(REPLICAS_MAX);
+        for (slot, entry) in stamps.iter_mut().zip(evidence.iter()) {
+            *slot = entry.and_then(QuorumEvidence::acknowledging_tick);
+        }
+        drop(evidence);
+        stamps[usize::from(self.replica.get())] = (!self.acks_fenced()).then_some(now);
+        stamps[..count].sort_unstable_by(|left, right| right.cmp(left));
         // The quorum holds since the oldest tick among its newest members.
-        let expires =
-            evidence[quorum - 1].map_or(0, |held_since| held_since.saturating_add(window));
-        if expires <= now || !self.has_check_quorum_monotonic_lease() {
+        let expires = stamps[quorum - 1].map_or(0, |held_since| held_since.saturating_add(window));
+        if expires <= now || !self.has_check_quorum_monotonic_lease_at(now_micros, window_micros) {
             let responding = self
                 .quorum_evidence
                 .borrow()

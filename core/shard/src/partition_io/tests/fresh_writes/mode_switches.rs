@@ -533,6 +533,49 @@ async fn given_a_send_held_behind_unpublished_whole_batches_when_the_shard_is_at
     assert_eq!(owner.metrics().fresh_cap_denials_value(), (0, 1));
 }
 
+/// Two sends wait behind unpublished whole batches, and the shard stops
+/// taking partition requests. The first is refused when its delay ends, well
+/// before the hold itself does, and the second is refused with it.
+#[compio::test]
+async fn given_delayed_sends_when_partition_requests_stop_should_refuse_them_before_their_upload() {
+    let directory = tempfile::tempdir().unwrap();
+    let owner = Box::pin(placing_owner(directory.path())).await;
+    give_publisher(&owner);
+    let uploader = TestUploader::new();
+    owner.set_fresh_uploader(Some(uploader.clone()));
+    owner.set_long_term_writer(Some(Rc::new(HeldWriter)));
+    owner.set_whole_tail_hold_max(Duration::from_secs(3600));
+
+    let (first, second) = pumped(&owner, async {
+        place_behind_an_unpublished_whole_batch(&owner).await;
+        let first = submit_send(&owner, 2, 100);
+        until(&owner, |owner| {
+            owner.delayed_fresh_send_sizes(namespace()).len() == 1
+        })
+        .await;
+        let second = submit_send(&owner, 3, 100);
+        until(&owner, |owner| {
+            owner.delayed_fresh_send_sizes(namespace()).len() == 2
+        })
+        .await;
+
+        owner
+            .plane
+            .metadata()
+            .applied_frontier()
+            .begin_storage_verification();
+        until(&owner, |_| !first.is_empty() && !second.is_empty()).await;
+        assert_eq!(owner.fresh_pending_bytes_total(), 0);
+        assert_eq!(uploader.attempts.get(), 0);
+        assert_eq!(committed_end(&owner), 1);
+        (first, second)
+    })
+    .await;
+
+    assert!(not_accepted(&first));
+    assert!(not_accepted(&second));
+}
+
 /// Two sends wait behind unpublished whole batches. The first is asked
 /// again every step and stays ahead of the second, so it cannot be
 /// overtaken once the batches are published. Each counts once as a delayed

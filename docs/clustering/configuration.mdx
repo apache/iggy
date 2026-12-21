@@ -61,7 +61,7 @@ See [Multi-leader partitions](/docs/clustering/multi-leader) for primary placeme
 
 ## Overloaded nodes
 
-A node whose CPU is starved, for example by a CPU quota or a noisy neighbour, can still keep its heartbeat replies inside the timeout, so its backups do not replace it. Even when ticks stall long enough for elapsed monotonic time to expire the primary's quorum lease and block primary reads, a mildly starved node can remain primary while every request to its partitions waits for it.
+A node whose CPU is starved, for example by a CPU quota or a noisy neighbour, can still keep its heartbeats and their replies inside the quorum window. Its backups then do not replace it, and it stays primary while every request to its partitions waits for it. A longer stall ends that by itself: once the quorum lease of the primary expires on the monotonic clock, it refuses primary reads, and its next consensus tick steps it down.
 
 Each shard therefore measures how late the 10ms consensus ticks of its message pump run, and judges them once per `window`. A shard is overloaded when every window of `entry_interval` was late. While any shard of a node is overloaded:
 

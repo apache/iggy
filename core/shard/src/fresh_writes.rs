@@ -815,7 +815,10 @@ where
         request: Message<RoutedRequestHeader>,
         reply: SubmitReply,
         upload_interval: Option<Duration>,
-    ) -> bool {
+    ) -> bool
+    where
+        M: StreamsFrontend,
+    {
         self.offer_fresh_send_attached(request, reply, None, upload_interval)
     }
 
@@ -836,7 +839,10 @@ where
         reply: SubmitReply,
         attachment: Option<ConsumerAttachment>,
         upload_interval: Option<Duration>,
-    ) -> bool {
+    ) -> bool
+    where
+        M: StreamsFrontend,
+    {
         let interval_micros =
             upload_interval.map_or_else(|| self.fresh_writes.interval_micros.get(), micros);
         let refused =
@@ -1357,7 +1363,10 @@ where
     /// is refused, every later send of its partition held here or in
     /// [`SendRoutes`] is refused with it, so none commits ahead of the send
     /// its producer sends again.
-    fn release_delayed_fresh_sends(&self, now: u64) {
+    fn release_delayed_fresh_sends(&self, now: u64)
+    where
+        M: StreamsFrontend,
+    {
         let fresh = &self.fresh_writes;
         self.end_stale_whole_tail_holds();
         let mut released = Vec::new();
@@ -1391,6 +1400,16 @@ where
                             .get()
                             .saturating_sub(u64::from(request.header().size)),
                     );
+                }
+                if let Err(error) = self.authorize_partition_write(&request, attachment.as_ref()) {
+                    self.metrics.record_fresh_send_denied();
+                    let _: bool =
+                        Self::answer_partition_submit_deny(request.header(), Some(reply), &error);
+                    if matches!(error, IggyError::TransientNotAccepted) {
+                        refused = true;
+                        break;
+                    }
+                    continue;
                 }
                 if self.admit_fresh_send(
                     request,
@@ -1580,7 +1599,10 @@ where
     /// whose attempt ran out of time. Takes the held sends that are due
     /// first. The pump calls it after a send, when an upload ends, at
     /// [`Self::fresh_uploads_deadline`] and on its tick.
-    pub(crate) fn drive_fresh_uploads(&self) {
+    pub(crate) fn drive_fresh_uploads(&self)
+    where
+        M: StreamsFrontend,
+    {
         let fresh = &self.fresh_writes;
         let now = self.bus.monotonic_micros();
         self.release_delayed_fresh_sends(now);
@@ -2088,8 +2110,7 @@ where
     }
 
     /// Refuse one staged send after its upload settled while preserving its
-    /// error code and forgetting the partition's offset claim so recovery
-    /// never sees a claim gap. Returns `true` when `error` is
+    /// error code. Returns `true` when `error` is
     /// `TransientNotAccepted` and all remaining queued sends of `namespace`
     /// were also rejected to prevent out-of-order commits ahead of a retry.
     fn reject_staged_send(
@@ -2100,19 +2121,11 @@ where
         reply: SubmitReply,
         error: &IggyError,
     ) -> bool {
-        let fresh = &self.fresh_writes;
-        fresh.forget_claim(namespace);
-        let object = object_id.get();
-        if settle_awaited(&fresh.awaited, object)
-            && let Some(remote) = self.plane.partitions().remote_segments()
-        {
-            remote.settle_fresh_object(object);
-        }
-        self.metrics.record_fresh_send_denied();
-        let _: bool = Self::answer_partition_submit_deny(request.header(), Some(reply), error);
+        self.answer_refused_staged_send(namespace, object_id, request.header(), reply, error);
         if !matches!(error, IggyError::TransientNotAccepted) {
             return false;
         }
+        let fresh = &self.fresh_writes;
         let _: bool = fresh.awaiting_room.borrow_mut().remove(&namespace);
         let remaining = fresh.staged.borrow_mut().remove(&namespace);
         for staged in remaining.into_iter().flatten() {
@@ -2128,21 +2141,37 @@ where
     /// backlog or for unpublished whole batches.
     fn deny_staged_send(&self, namespace: IggyNamespace, send: StagedSend) {
         self.release_staged_send(namespace, send.bytes);
+        self.answer_refused_staged_send(
+            namespace,
+            send.object_id,
+            send.request.header(),
+            send.reply,
+            &IggyError::TransientNotAccepted,
+        );
+        self.deny_held_sends(namespace);
+        self.deny_delayed_fresh_sends(namespace);
+    }
+
+    /// Answer one staged send with `error`. Its object stops waiting for it,
+    /// and its partition forgets the offset claim, so recovery never sees a
+    /// claim gap.
+    fn answer_refused_staged_send(
+        &self,
+        namespace: IggyNamespace,
+        object_id: FreshObjectId,
+        header: &RoutedRequestHeader,
+        reply: SubmitReply,
+        error: &IggyError,
+    ) {
         self.fresh_writes.forget_claim(namespace);
-        let object = send.object_id.get();
+        let object = object_id.get();
         if settle_awaited(&self.fresh_writes.awaited, object)
             && let Some(remote) = self.plane.partitions().remote_segments()
         {
             remote.settle_fresh_object(object);
         }
         self.metrics.record_fresh_send_denied();
-        let _: bool = Self::answer_partition_submit_deny(
-            send.request.header(),
-            Some(send.reply),
-            &IggyError::TransientNotAccepted,
-        );
-        self.deny_held_sends(namespace);
-        self.deny_delayed_fresh_sends(namespace);
+        let _: bool = Self::answer_partition_submit_deny(header, Some(reply), error);
     }
 
     /// The request sizes of the held sends of `namespace`, in the order

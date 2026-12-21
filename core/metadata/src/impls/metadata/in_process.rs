@@ -110,6 +110,9 @@ where
         if !(consensus.is_primary() && consensus.is_normal() && !consensus.is_transferring()) {
             return Err(MetadataSubmitError::NotPrimary);
         }
+        if !is_settled_primary(consensus) {
+            return Err(MetadataSubmitError::NotCaughtUp);
+        }
         if is_caught_up_primary(consensus) {
             if !self.accepts_registration_proof(
                 user_id,
@@ -384,10 +387,7 @@ where
             (consensus.commit_min()..consensus.commit_max())
                 .all(|previous_op| pipeline.entry_by_op(previous_op + 1).is_some())
         });
-        if consensus.has_ceded_primaryship()
-            || consensus.commit_max() < consensus.recovery_barrier()
-            || !committed_in_pipeline
-        {
+        if !is_settled_primary(consensus) || !committed_in_pipeline {
             return Err(MetadataSubmitError::NotCaughtUp);
         }
 

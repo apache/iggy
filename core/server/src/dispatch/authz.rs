@@ -42,18 +42,15 @@ use iggy_binary_protocol::requests::partitions::GetPartitionsRequest;
 use iggy_binary_protocol::requests::streams::GetStreamRequest;
 use iggy_binary_protocol::requests::topics::GetTopicRequest;
 use iggy_binary_protocol::requests::users::GetUserRequest;
-use iggy_binary_protocol::{
-    KIND_CONSUMER_GROUP, KIND_EXTERNAL_GROUP, Operation, PrepareHeader, WireConsumer, WireDecode,
-    WireIdentifier, lookup_command,
-};
+use iggy_binary_protocol::{Operation, PrepareHeader, WireDecode, WireIdentifier, lookup_command};
 use iggy_common::IggyError;
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
 use metadata::impls::metadata::StreamsFrontend;
 use metadata::permissioner::Permissioner;
-use metadata::stm::stream::Streams;
 use server_common::Message;
 use server_common::sharding::IggyNamespace;
+use shard::PartitionReadReply;
 
 use crate::dispatch::import::ReadEffect;
 use crate::shell::{ShellBus, ShellShard};
@@ -111,21 +108,6 @@ where
     )
     .err()
     .map(|error| error.as_code())
-}
-
-/// Whether an offset op of `consumer` on the topic `(stream_id, topic_id)`
-/// names a link group of a `geo_link` topic, see
-/// [`metadata::stm::stream::Streams::names_link_group`]. Both group kinds
-/// count: the external offset holds the topic's retention, and the group's
-/// own offset belongs to the link as well.
-pub fn offset_names_link_group(
-    streams: &Streams,
-    stream_id: usize,
-    topic_id: usize,
-    consumer: &WireConsumer,
-) -> bool {
-    matches!(consumer.kind, KIND_CONSUMER_GROUP | KIND_EXTERNAL_GROUP)
-        && streams.names_link_group(stream_id, topic_id, &consumer.id)
 }
 
 /// Run an unscoped non-replicated-read rule for the acting user. A `None` user
@@ -192,17 +174,21 @@ where
 /// Whether the owner read preceding a post-read authorization check may have
 /// advanced consumer progress (auto-commit).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::dispatch) enum ServedReadEffect {
+pub enum ServedReadEffect {
     ReadOnly,
     MayAutoCommit,
 }
 
 impl ServedReadEffect {
-    pub(in crate::dispatch) const fn for_poll_reply(
-        auto_commit: bool,
-        reply: Option<&shard::PartitionReadReply>,
-    ) -> Self {
-        if auto_commit && !matches!(reply, Some(shard::PartitionReadReply::Rejected(_))) {
+    /// The effect of a poll that its owner answered with `reply`. Only a poll
+    /// that returns messages commits an offset, and a lost reply can hide one.
+    pub fn for_poll_reply(auto_commit: bool, reply: Option<&PartitionReadReply>) -> Self {
+        let may_commit = match reply {
+            None => true,
+            Some(PartitionReadReply::Poll { fragments, .. }) => !fragments.is_empty(),
+            Some(_) => false,
+        };
+        if auto_commit && may_commit {
             Self::MayAutoCommit
         } else {
             Self::ReadOnly
@@ -537,11 +523,14 @@ mod tests {
         LOGOUT_USER_CODE, PING_CODE, POLL_MESSAGES_CODE, POLL_MESSAGES_DEFERRED_CODE,
         SYNC_CONSUMER_GROUP_CODE,
     };
+    use iggy_binary_protocol::primitives::partition_history::PartitionContext;
     use iggy_binary_protocol::requests::consumer_offsets::{
         DeleteConsumerOffsetRequest, StoreConsumerOffsetRequest,
     };
-    use iggy_binary_protocol::{AckLevel, WireEncode};
+    use iggy_binary_protocol::{AckLevel, WireConsumer, WireEncode};
     use iggy_common::defaults::DEFAULT_ROOT_USER_ID;
+    use partitions::{Fragment, PollFragments};
+    use server_common::iobuf::Owned;
 
     /// A code no `COMMAND_TABLE` entry claims.
     const UNKNOWN_CODE: u32 = 9999;
@@ -651,6 +640,52 @@ mod tests {
             (GET_GEO_POSITIONS_CODE, unauthenticated, allow),
             (GET_SHADOW_PARTITION_CODE, unauthenticated, allow),
         ]
+    }
+
+    /// Only a poll that returned messages commits an offset. A lost reply can
+    /// hide one, and every other reply shows that nothing was committed.
+    #[test]
+    fn given_each_poll_reply_when_classifying_should_report_a_commit_only_after_messages() {
+        let poll = |fragments: PollFragments| PartitionReadReply::Poll {
+            context: PartitionContext::default(),
+            fragments,
+            empty_permit: None,
+            current_offset: 0,
+            encryptor: None,
+            next_offset: None,
+        };
+        let batch = Fragment::whole(Owned::<4096>::copy_from_slice(&[0]).into());
+        for (reply, expected) in [
+            (None, ServedReadEffect::MayAutoCommit),
+            (
+                Some(poll(PollFragments::from_iter([batch]))),
+                ServedReadEffect::MayAutoCommit,
+            ),
+            (
+                Some(poll(PollFragments::default())),
+                ServedReadEffect::ReadOnly,
+            ),
+            (
+                Some(PartitionReadReply::NotFound),
+                ServedReadEffect::ReadOnly,
+            ),
+            (
+                Some(PartitionReadReply::Rejected(
+                    IggyError::TransientNotAccepted,
+                )),
+                ServedReadEffect::ReadOnly,
+            ),
+        ] {
+            assert!(
+                ServedReadEffect::for_poll_reply(true, reply.as_ref()) == expected,
+                "{reply:?}"
+            );
+            assert!(
+                ServedReadEffect::for_poll_reply(false, reply.as_ref())
+                    == ServedReadEffect::ReadOnly,
+                "without auto-commit: {reply:?}"
+            );
+        }
     }
 
     /// Every non-replicated table entry has a named decision above. A new

@@ -296,10 +296,11 @@ where
                 ) {
                     continue;
                 }
-                let was_leased = consensus.has_quorum_lease();
+                let namespace = IggyNamespace::from_raw(entry.group);
+                let awaits_lease = self.holds_reads(namespace) && !consensus.has_quorum_lease();
                 consensus.handle_commit_reply(entry);
-                if !was_leased && consensus.has_quorum_lease() {
-                    self.release_settled_reads(IggyNamespace::from_raw(entry.group));
+                if awaits_lease && consensus.has_quorum_lease() {
+                    self.release_settled_reads(namespace);
                 }
                 if handing_off
                     && consensus.is_primary()
@@ -494,7 +495,6 @@ where
             let ready = consensus.is_normal()
                 && !consensus.is_transferring()
                 && !consensus.has_untrusted_log()
-                && !consensus.needs_superblock_persist()
                 && consensus.history_certified();
             let mut received = consensus.commit_min();
             if ready && let Some(journal) = &planes.0.journal {
@@ -544,7 +544,6 @@ where
             || header.partition_incarnation != consensus.partition_incarnation()
             || header.replica != consensus.primary_index(consensus.view())
             || header.replica == consensus.replica()
-            || consensus.needs_superblock_persist()
         {
             return;
         }

@@ -665,6 +665,7 @@ async fn journaling_primary(
     );
     consensus.set_view(REPAIR_VIEW);
     consensus.set_log_view(REPAIR_VIEW);
+    consensus.mark_superblock_durable(REPAIR_VIEW, REPAIR_VIEW);
     consensus.init();
     let mut origin: IggyPartition<_, HeldSuperblock> = IggyPartition::with_in_memory_storage(
         Arc::new(PartitionStats::default()),

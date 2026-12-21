@@ -21,8 +21,8 @@
 //! entry, and the wire/domain identifier resolvers the read and data-plane
 //! routes ground their scopes through.
 
+use crate::dispatch::ServedReadEffect;
 use crate::dispatch::import::ReadEffect;
-use crate::dispatch::offset_names_link_group;
 use crate::dispatch::reads::{
     FrontierUnreached, FrontierWait, hold_for_frontier, read_needs_metadata_frontier,
 };
@@ -543,22 +543,45 @@ pub(in crate::http) fn check_partition_freshness(state: &HttpInner) -> Result<()
     }
 }
 
+/// [`check_served_poll_freshness`] and [`authorize_read`] after an HTTP poll
+/// read returns from its owner. A node that stopped leading metadata meanwhile
+/// reports `TransientNotCommitted` (HTTP 504) after a possible auto-commit. A
+/// redirect or a retryable `503` would repeat the poll past the messages of
+/// this one.
+pub(in crate::http) fn authorize_served_poll(
+    state: &HttpInner,
+    identity: &Identity,
+    consistency: Consistency,
+    effect: ServedReadEffect,
+    rule: impl Fn(&Permissioner, u32) -> Result<(), IggyError>,
+) -> Result<(), ReadError> {
+    check_served_poll_freshness(state, effect)?;
+    authorize_read(state, identity, consistency, rule).map_err(|error| {
+        let stopped_leading = matches!(
+            error,
+            ReadError::RedirectToPrimary(_) | ReadError::NotPrimary
+        );
+        if stopped_leading && effect == ServedReadEffect::MayAutoCommit {
+            ReadError::Rejected(IggyError::TransientNotCommitted)
+        } else {
+            error
+        }
+    })
+}
+
 /// Recheck metadata freshness after an HTTP poll read returns from its owner.
 /// Reports `TransientNotCommitted` (HTTP 504) if freshness expired after a
 /// possible auto-commit instead of a retryable `503`.
-pub(in crate::http) fn check_served_poll_freshness(
+fn check_served_poll_freshness(
     state: &HttpInner,
-    auto_commit: bool,
-    reply: Option<&shard::PartitionReadReply>,
+    effect: ServedReadEffect,
 ) -> Result<(), ReadError> {
-    let Err(error) = check_partition_freshness(state) else {
-        return Ok(());
-    };
-    if auto_commit && !matches!(reply, Some(shard::PartitionReadReply::Rejected(_))) {
-        Err(ReadError::Rejected(IggyError::TransientNotCommitted))
-    } else {
-        Err(ReadError::Rejected(error))
-    }
+    check_partition_freshness(state).map_err(|error| {
+        ReadError::Rejected(match effect {
+            ServedReadEffect::ReadOnly => error,
+            ServedReadEffect::MayAutoCommit => IggyError::TransientNotCommitted,
+        })
+    })
 }
 
 /// Authorize an HTTP data-plane write (produce / consumer-offset) on (stream,
@@ -603,7 +626,7 @@ pub(in crate::http) fn authorize_offset_write(
     let streams = state.shard.plane.metadata().mux_stm.streams();
     let link_group =
         resolve_gate_topic_ids(state, stream_id, topic_id).is_some_and(|(stream_id, topic_id)| {
-            offset_names_link_group(streams, stream_id, topic_id, consumer)
+            streams.offset_names_link_group(stream_id, topic_id, consumer)
         });
     authorize_data_plane(
         state,
@@ -716,10 +739,11 @@ pub(in crate::http) fn topic_durability(
 pub(in crate::http) mod tests {
     use super::{
         BarrierWait, Consistency, FrontierWait, ReadError, authorize_offset_write, authorize_read,
-        barrier_state, hold_for_frontier, read_needs_metadata_frontier,
+        authorize_served_poll, barrier_state, hold_for_frontier, read_needs_metadata_frontier,
     };
     use crate::cluster_meta::ClusterRoster;
     use crate::consumer_group::lease::SessionActivity;
+    use crate::dispatch::ServedReadEffect;
     use crate::dispatch::test_support::{
         LINK_GROUP, LINKED_TOPIC, PLAIN_TOPIC, STREAM_READER, TOPIC_MANAGER,
         create_link_group_topics, create_one_partition_in, create_reader_request, prepare_message,
@@ -2443,6 +2467,56 @@ pub(in crate::http) mod tests {
             ),
             "stepped-down metadata primary must fail closed on linearizable reads"
         );
+    }
+
+    /// The poll stored an offset before the node stepped down, so an answer
+    /// that asks for a retry would skip its messages.
+    #[compio::test]
+    async fn given_a_served_poll_when_the_node_steps_down_should_answer_by_its_offset_commit() {
+        let state = read_state();
+        let identity =
+            authenticated_identity(&state, ROOT_USER_ID, ROOT_USER_CREATED_AT_MICROS).await;
+        let authorize = |effect, denied: bool| {
+            authorize_served_poll(
+                &state,
+                &identity,
+                Consistency::Linearizable,
+                effect,
+                |_, _| {
+                    if denied {
+                        Err(IggyError::Unauthorized)
+                    } else {
+                        Ok(())
+                    }
+                },
+            )
+        };
+        assert!(authorize(ServedReadEffect::MayAutoCommit, false).is_ok());
+        assert!(matches!(
+            authorize(ServedReadEffect::MayAutoCommit, true),
+            Err(ReadError::Rejected(IggyError::Unauthorized))
+        ));
+
+        state
+            .shard
+            .plane
+            .metadata()
+            .consensus
+            .as_ref()
+            .expect("metadata consensus exists")
+            .begin_view_probe();
+
+        assert!(matches!(
+            authorize(ServedReadEffect::ReadOnly, false),
+            Err(ReadError::NotPrimary)
+        ));
+        let error = authorize(ServedReadEffect::MayAutoCommit, false)
+            .expect_err("a node that does not lead metadata must not serve the poll");
+        assert!(matches!(
+            error,
+            ReadError::Rejected(IggyError::TransientNotCommitted)
+        ));
+        assert_eq!(error.into_response().status(), StatusCode::GATEWAY_TIMEOUT);
     }
 
     #[compio::test]

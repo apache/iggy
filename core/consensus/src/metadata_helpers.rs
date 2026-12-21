@@ -139,6 +139,18 @@ where
     let status = client_table
         .borrow()
         .check_request(client_id, session, request, operation);
+    // A new primary admits requests before its backups confirm its view. One
+    // that a newer view replaced meanwhile can lack the session it would end.
+    if !matches!(status, RequestStatus::Duplicate(_) | RequestStatus::New)
+        && !consensus.has_quorum_lease()
+    {
+        tracing::debug!(
+            client_id,
+            request,
+            "request_preflight: no quorum lease for a terminal answer, not ready"
+        );
+        return PreflightOutcome::NotReady;
+    }
     match status {
         // Frozen-backed cache -> refcount handoff to the home shard, no copy.
         RequestStatus::Duplicate(cached_reply) => {
@@ -409,10 +421,11 @@ fn build_eviction_from_header(header: EvictionHeader) -> Message<EvictionHeader>
 
 /// [`is_settled_primary`] with `commit_min == commit_max`.
 ///
-/// Safe to dispatch new replicated prepares (which still require a VSR
-/// `PrepareOk` quorum to commit) and emit eviction signals. Linearizable
-/// primary reads must additionally require [`VsrConsensus::has_quorum_lease`]
-/// (fresh backup replies, no initial grace period).
+/// Safe to dispatch new replicated prepares, which still require a VSR
+/// `PrepareOk` quorum to commit. Eviction signals, terminal refusals and
+/// linearizable primary reads must additionally require
+/// [`VsrConsensus::has_quorum_lease`] (fresh backup replies, no initial grace
+/// period).
 ///
 /// # Safety
 ///
@@ -715,6 +728,75 @@ mod tests {
         assert_eq!(header.command, Command::Eviction);
         assert_eq!(header.reason, EvictionReason::NoSession);
         assert_eq!(header.client, client_id);
+    }
+
+    // A new primary has one quorum window to hear from its backups. Until then
+    // a newer view can hold the session that it does not know.
+    #[test]
+    fn given_an_unleased_primary_when_a_request_would_end_terminally_should_not_answer() {
+        const CLIENT: u128 = 0xCAFE;
+        const EPOCH: u64 = 5;
+        const APPLIED: u64 = 2;
+        const WATERMARK: u64 = 200;
+        let consensus = VsrConsensus::new(1, 0, 3, 0, ClientSpyBus::new(), LocalPipeline::new());
+        consensus.init();
+        let client_table = fresh_client_table();
+        client_table
+            .borrow_mut()
+            .commit_register(
+                CLIENT,
+                ACTING_USER_ID,
+                [0x5a; 32],
+                synthesize_register_reply(&consensus, CLIENT, EPOCH),
+            )
+            .unwrap();
+        client_table.borrow_mut().commit_reply(
+            CLIENT,
+            ACTING_USER_ID,
+            synthesize_send_messages_reply(&consensus, CLIENT, APPLIED, 99),
+        );
+        let preflight = |client, session, request, operation| {
+            request_preflight(
+                &consensus,
+                &client_table,
+                client,
+                session,
+                request,
+                operation,
+            )
+        };
+        let terminal = [
+            ("no session", CLIENT + 1, EPOCH, WATERMARK),
+            ("stale epoch", CLIENT, EPOCH - 1, WATERMARK),
+            ("future epoch", CLIENT, EPOCH + 1, WATERMARK),
+            ("receipt gone", CLIENT, EPOCH, APPLIED - 1),
+        ];
+
+        assert!(is_caught_up_primary(&consensus) && !consensus.has_quorum_lease());
+        for (reason, client, session, request) in terminal {
+            let outcome = preflight(client, session, request, Operation::SendMessages);
+            assert!(matches!(outcome, PreflightOutcome::NotReady), "{reason}");
+        }
+        assert!(matches!(
+            preflight(CLIENT, EPOCH, APPLIED, Operation::SendMessages),
+            PreflightOutcome::Replay(_)
+        ));
+        assert!(matches!(
+            preflight(CLIENT, EPOCH, WATERMARK, Operation::SendMessages),
+            PreflightOutcome::Dispatch
+        ));
+
+        grant_quorum_lease(&consensus);
+        for (reason, client, session, request) in terminal {
+            let outcome = preflight(client, session, request, Operation::SendMessages);
+            assert!(
+                matches!(
+                    outcome,
+                    PreflightOutcome::Evict(_) | PreflightOutcome::Reject(_)
+                ),
+                "{reason}"
+            );
+        }
     }
 
     #[test]

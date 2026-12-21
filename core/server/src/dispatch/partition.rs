@@ -534,7 +534,8 @@ where
     // this is an admission courtesy that keeps the steady state off that park
     // buffer, not a correctness gate. See `wait_for_partition_routable`, which
     // spells out why asking the owner there is no readiness gate either.
-    if !wait_for_partition_routable(shard, scope, admission_left).await {
+    let routable = wait_for_partition_routable(shard, scope, admission_left).await;
+    if routable == PartitionRoutable::Refused {
         // The op never reached the partition plane, so it is safe to re-issue
         // anywhere -- the same contract the plane itself answers for a
         // non-primary routing artifact. A status-0 empty reply here would
@@ -573,21 +574,21 @@ where
         .await;
         return true;
     }
-    deny_stale_after_routable_wait(
-        shard,
-        origin,
-        header,
-        body,
-        acting_user_id,
-        scope,
-        attachment,
-    )
-    .await
+    routable == PartitionRoutable::AfterWait
+        && deny_stale_after_routable_wait(
+            shard,
+            origin,
+            header,
+            body,
+            acting_user_id,
+            scope,
+            attachment,
+        )
+        .await
 }
 
 /// Re-verify session validity, metadata freshness, and write permission after
-/// `deny_unplaced` (which can wait in `wait_for_partition_routable`). `true`
-/// when it denied the request.
+/// `wait_for_partition_routable` waited. `true` when it denied the request.
 async fn deny_stale_after_routable_wait<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     origin: ClientOrigin,
@@ -1382,17 +1383,12 @@ where
     let reply = shard
         .partition_read(namespace, PartitionRead::DeferredPoll(Box::new(poll)))
         .await;
-    let effect = if auto_commit && !matches!(reply, Some(PartitionReadReply::Rejected(_))) {
-        ServedReadEffect::MayAutoCommit
-    } else {
-        ServedReadEffect::ReadOnly
-    };
     authorize_served_partition_read(
         shard,
         Some(attachment),
         namespace,
         request.header().partition_incarnation,
-        effect,
+        ServedReadEffect::for_poll_reply(auto_commit, reply.as_ref()),
         Permissioner::poll_messages,
     )?;
     match reply {
@@ -1900,7 +1896,7 @@ async fn wait_for_partition_routable<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     namespace: IggyNamespace,
     admission_left: impl FnOnce() -> Duration,
-) -> bool
+) -> PartitionRoutable
 where
     B: ShellBus,
     MJ: JournalHandle + 'static,
@@ -1909,18 +1905,30 @@ where
     SB: SuperblockStore + 'static,
 {
     if shard.shards_table().shard_for(namespace).is_some() {
-        return true;
+        return PartitionRoutable::AtOnce;
     }
     let admission_left = admission_left();
     if admission_left.is_zero() {
-        return false;
+        return PartitionRoutable::Refused;
     }
-    matches!(
-        shard
-            .partition_read_budgeted(namespace, PartitionRead::Primary, admission_left)
-            .await,
-        Some(PartitionReadReply::Primary { .. })
-    )
+    match shard
+        .partition_read_budgeted(namespace, PartitionRead::Primary, admission_left)
+        .await
+    {
+        Some(PartitionReadReply::Primary { .. }) => PartitionRoutable::AfterWait,
+        _ => PartitionRoutable::Refused,
+    }
+}
+
+/// The outcome of [`wait_for_partition_routable`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PartitionRoutable {
+    /// This shard holds a routing row, so nothing waited since admission.
+    AtOnce,
+    /// The owner answered that the partition serves.
+    AfterWait,
+    /// No proof of a serving owner came within the admission budget.
+    Refused,
 }
 
 /// A `PolledMessages` body with zero messages and a zero context: only the

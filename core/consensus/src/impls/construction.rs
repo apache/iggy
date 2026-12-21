@@ -882,7 +882,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             timeouts: RefCell::new(TimeoutManager::new(TickClock::default())),
             heartbeat_watermark: Cell::new((0, 0)),
             heartbeats_sent: RefCell::new(VecDeque::new()),
-            quorum_evidence: RefCell::new(vec![None; usize::from(replica_count)]),
+            quorum_evidence: RefCell::new(vec![None; usize::from(replica_count)].into()),
             quorum_window_started_micros: Cell::new(initial_monotonic_micros),
             quorum_lease_established: Cell::new(false),
             heartbeat_schedule: Cell::new(HeartbeatSchedule::default()),

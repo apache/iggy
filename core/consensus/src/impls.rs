@@ -1986,7 +1986,7 @@ where
     /// primary and whether it confirmed an acknowledging member. The quorum
     /// holds while a quorum of acknowledging members has evidence within the
     /// window on both the tick clock and the bus's monotonic clock.
-    quorum_evidence: RefCell<Vec<Option<QuorumEvidence>>>,
+    quorum_evidence: RefCell<Box<[Option<QuorumEvidence>]>>,
     /// Bus monotonic microseconds when the current primary quorum window
     /// started (or was held behind a pending superblock write).
     quorum_window_started_micros: Cell<u64>,

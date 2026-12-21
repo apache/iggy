@@ -822,7 +822,9 @@ where
                 );
             }
             ParkOutcome::Deliver(request) => {
-                if let Err(error) = self.authorize_partition_write(&request, attachment.as_ref()) {
+                if let Err(error) =
+                    self.authorize_validated_partition_write(&request, attachment.as_ref())
+                {
                     let _: bool =
                         Self::answer_partition_submit_deny(request.header(), Some(reply), &error);
                     return;
