@@ -804,6 +804,10 @@ pub(crate) struct SegmentChain {
     remote: BTreeSet<u64>,
     /// The sealed segments whose recorded hash a floor advance matched.
     confirmed: BTreeSet<u64>,
+    /// The sealed segments neither confirmed nor remote, which
+    /// [`Self::unconfirmed_through`] looks among, so that a confirmed
+    /// history costs it nothing.
+    unconfirmed: BTreeSet<u64>,
     /// The hash of each recorded advance that no sealed record settled yet, by
     /// the last offset it covers. The segment has not sealed here, or its
     /// record from disk is still to come.
@@ -1062,6 +1066,12 @@ impl SegmentChain {
             .filter(|active| active.size.as_bytes_u64() == 0)
             .map(|active| Box::new(SegmentDigest::new(active.start_offset)));
         let advances = chain.advances;
+        let unconfirmed = chain
+            .sealed
+            .keys()
+            .filter(|start_offset| !chain.remote.contains(start_offset))
+            .copied()
+            .collect();
         let mut loaded = Self {
             path,
             prefix: chain.prefix,
@@ -1071,6 +1081,7 @@ impl SegmentChain {
             // remote record is the proof on its own. A replica rebuilt by a
             // state transfer holds such records without their advances.
             confirmed: chain.remote.clone(),
+            unconfirmed,
             remote: chain.remote,
             advances: BTreeMap::new(),
             diverged: BTreeMap::new(),
@@ -1101,7 +1112,7 @@ impl SegmentChain {
         {
             return true;
         }
-        let Some((start_offset, record)) = self
+        let Some((&start_offset, record)) = self
             .sealed
             .range(..=up_to)
             .next_back()
@@ -1110,12 +1121,17 @@ impl SegmentChain {
             return false;
         };
         if record.end_offset == up_to && record.hash == *hash {
-            let _: bool = self.confirmed.insert(*start_offset);
+            self.confirm(start_offset);
         } else {
             let _: Option<[u8; SEGMENT_HASH_SIZE]> = self.diverged.insert(up_to, *hash);
             diverged.push(up_to);
         }
         true
+    }
+
+    fn confirm(&mut self, start_offset: u64) {
+        let _: bool = self.confirmed.insert(start_offset);
+        let _: bool = self.unconfirmed.remove(&start_offset);
     }
 
     /// Settle a recorded advance, or keep it until its segment seals.
@@ -1309,8 +1325,9 @@ impl SegmentChain {
         &self,
         floor: u64,
     ) -> impl Iterator<Item = &SegmentRecord> + '_ {
-        self.sealed
-            .values()
+        self.unconfirmed
+            .iter()
+            .filter_map(|start_offset| self.sealed.get(start_offset))
             .take_while(move |segment| segment.end_offset <= floor)
             .filter(move |segment| self.lacks_confirmation(segment))
     }
@@ -1462,12 +1479,17 @@ impl SegmentChain {
         let mut diverged = Vec::new();
         match record {
             ChainRecord::Sealed(segment) => {
-                let _: Option<SegmentRecord> = self.sealed.insert(segment.start_offset, *segment);
+                let start_offset = segment.start_offset;
+                let _: Option<SegmentRecord> = self.sealed.insert(start_offset, *segment);
+                if !self.confirmed.contains(&start_offset) && !self.remote.contains(&start_offset) {
+                    let _: bool = self.unconfirmed.insert(start_offset);
+                }
                 self.settle_advances_in(segment, &mut diverged);
             }
             ChainRecord::Remote(segment) => {
                 let _: Option<SegmentRecord> = self.sealed.insert(segment.start_offset, *segment);
                 let _: bool = self.remote.insert(segment.start_offset);
+                let _: bool = self.unconfirmed.remove(&segment.start_offset);
                 self.settle_advances_in(segment, &mut diverged);
             }
             ChainRecord::Advanced(advance) => {
@@ -1484,6 +1506,8 @@ impl SegmentChain {
                 self.remote
                     .retain(|start_offset| sealed.contains_key(start_offset));
                 self.confirmed
+                    .retain(|start_offset| sealed.contains_key(start_offset));
+                self.unconfirmed
                     .retain(|start_offset| sealed.contains_key(start_offset));
                 self.advances = trim_point
                     .checked_add(1)
@@ -1654,7 +1678,7 @@ where
             .get(&start_offset)
             .is_some_and(|record| record.end_offset == end_offset && record.hash == *hash);
         if matched {
-            let _: bool = chain.confirmed.insert(start_offset);
+            chain.confirm(start_offset);
         }
         matched
     }

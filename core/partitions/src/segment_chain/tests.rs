@@ -27,6 +27,7 @@ use super::{
     hash_segment_file, read_chain,
 };
 use crate::state_transfer::ChunkHasher;
+use std::time::{Duration, Instant};
 
 const PREFIX: ObjectPrefix = ObjectPrefix {
     stream_id: 3,
@@ -424,4 +425,45 @@ fn given_a_digest_when_fed_in_pieces_should_cover_and_hash_the_whole_bytes() {
     assert!(!digest.covers(20, 12));
     assert!(!digest.covers(0, 13));
     assert_eq!(digest.finalize(), hashes_of(b"segment bytes"));
+}
+
+/// The segment cleaner asks every replica on every pass which segments at
+/// or below the floor wait for a proof that the store holds them. A replica
+/// whose whole history is confirmed answers that without walking it.
+#[test]
+fn given_a_long_confirmed_history_when_asked_for_unconfirmed_segments_should_not_walk_it() {
+    const SEGMENTS: u64 = 100_000;
+    const PASSES: u32 = 100;
+    let records: Vec<ChainRecord> = (0..SEGMENTS)
+        .flat_map(|index| {
+            let sealed = segment(index * 10, HashSource::CommitPath);
+            [
+                ChainRecord::Sealed(sealed),
+                ChainRecord::Advanced(crate::tiered_floor::AdvanceTieredFloor {
+                    start: sealed.start_offset,
+                    up_to: sealed.end_offset,
+                    hash: sealed.hash,
+                }),
+            ]
+        })
+        .collect();
+    let chain = Chain {
+        prefix: PREFIX,
+        valid_len: (HEADER_SIZE + records.len() * RECORD_SIZE) as u64,
+        records,
+        torn_tail: false,
+    };
+    let (chain, _) = SegmentChain::load(String::new(), LiveChain::new(&chain), None);
+    let floor = SEGMENTS * 10 - 1;
+
+    let started = Instant::now();
+    for _ in 0..PASSES {
+        assert_eq!(chain.unconfirmed_through(floor).next(), None);
+    }
+
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "{PASSES} passes over {SEGMENTS} confirmed segments took {elapsed:?}"
+    );
 }
