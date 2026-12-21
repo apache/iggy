@@ -1061,6 +1061,20 @@ fn halted_candidate(plane: PlaneKind) -> VsrConsensus<NoopBus, LocalPipeline> {
     candidate
 }
 
+/// The journal can prove the view log during a view change. The untrusted
+/// mark still stands, as only a view the replica is normal in clears it.
+#[test]
+fn given_an_untrusted_candidate_when_its_view_log_proof_settles_in_the_view_change_should_stay_untrusted()
+ {
+    let candidate = halted_candidate(PlaneKind::Partitions);
+    candidate.settle_view_log_proof();
+    assert_eq!(candidate.status(), Status::ViewChange);
+    assert!(
+        candidate.has_untrusted_log(),
+        "the proof cleared the mark of a log that may lack acknowledged ops"
+    );
+}
+
 /// The halt looks like an ordinary stuck view change, so the warning names
 /// the view, its primary and the voters whose `DoViewChange` it waits for.
 #[test]
