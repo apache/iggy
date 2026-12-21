@@ -20,8 +20,8 @@
 
 use super::fresh_writes::{
     GatedUploader, LONG_INTERVAL, TestUploader, committed, committed_sends, fresh_objects, layout,
-    past_grace, place_partitions, placing_owner, rewrite_up_to, store_manifest,
-    stored_placed_batches, submit_send, submit_send_to, sweep, swept_owner,
+    past_grace, place_partitions, place_stuck_partition, placing_owner, rewrite_up_to,
+    store_manifest, stored_placed_batches, submit_send, submit_send_to, sweep, swept_owner,
 };
 use super::segment_uploads::{namespace, pumped, until};
 use super::*;
@@ -290,6 +290,97 @@ async fn given_an_object_that_carried_proof_rows_when_the_store_refuses_it_for_g
         second.proven_below, 0,
         "the row of the batch at 0 was in no stored object"
     );
+}
+
+/// The offset that each object which holds batches of `partition` claims
+/// for the first of them, in the order of the objects.
+fn claims(objects: &[StoredObject], partition: IggyNamespace) -> Vec<u64> {
+    objects
+        .iter()
+        .filter_map(|object| object.index.partition(partition.inner()))
+        .filter(|row| row.batch_count > 0)
+        .map(|row| row.claimed_first_offset)
+        .collect()
+}
+
+/// The producer sends a committed send again, and the partition answers the
+/// copy from its receipt and takes no offset for it. The object of the copy
+/// claims an offset all the same, and the next object claims the offset its
+/// own batch commits at.
+#[compio::test]
+async fn given_a_committed_send_sent_again_when_the_partition_answers_it_from_its_receipt_should_claim_where_the_next_batch_commits()
+ {
+    let directory = tempfile::tempdir().unwrap();
+    let owner = Box::pin(placing_owner(directory.path())).await;
+    let uploader = TestUploader::new();
+    owner.set_fresh_uploader(Some(uploader.clone()));
+
+    pumped(&owner, async {
+        let _first = submit_send(&owner, 1, 100);
+        until(&owner, |owner| committed_sends(owner) == 1).await;
+        let copy = submit_send(&owner, 1, 100);
+        until(&owner, |_| !copy.is_empty()).await;
+        let _next = submit_send(&owner, 2, 100);
+        until(&owner, |owner| committed_sends(owner) == 2).await;
+    })
+    .await;
+
+    let objects = Box::pin(stored_objects(uploader.store())).await;
+    let committed = stored_placed_batches(directory.path());
+    assert_eq!(committed.len(), 2, "the copy committed nothing");
+    assert_eq!(committed[1].placement.object_id, objects[2].id.get());
+    assert_eq!(
+        claims(&objects, namespace()),
+        [0, 1, 1],
+        "the batch after the copy commits at 1"
+    );
+}
+
+/// A primary that commits nothing takes more sends than its prepares hold,
+/// so the last of them wait in its request queue, and it refuses a copy of
+/// one of those. Each object claims the offset its batch takes after the
+/// batches minted and queued before it, with the refused copy left out.
+#[compio::test]
+async fn given_sends_queued_in_the_partition_when_it_refuses_a_copy_should_claim_the_offsets_the_later_batches_take()
+ {
+    const PREPARES: u64 = consensus::PIPELINE_PREPARE_QUEUE_MAX as u64;
+    const QUEUED: u64 = 2;
+    const AFTER: u64 = 2;
+    let directory = tempfile::tempdir().unwrap();
+    let owner = Box::pin(placing_owner(directory.path())).await;
+    let stuck = place_stuck_partition(&owner);
+    let uploader = TestUploader::new();
+    owner.set_fresh_uploader(Some(uploader.clone()));
+    let handed = |owner: &IoTestShard, objects: u64| {
+        owner.metrics().fresh_uploads_value().0 == objects
+            && owner.fresh_pending_bytes(stuck) == (0, 0)
+    };
+
+    let (waiting, copy) = pumped(&owner, async {
+        let mut waiting = Vec::new();
+        for request in 1..=PREPARES + QUEUED {
+            waiting.push(submit_send_to(&owner, stuck, request, 100));
+            until(&owner, |owner| handed(owner, request)).await;
+        }
+        let copy = submit_send_to(&owner, stuck, PREPARES + QUEUED, 100);
+        until(&owner, |_| !copy.is_empty()).await;
+        for request in PREPARES + QUEUED + 1..=PREPARES + QUEUED + AFTER {
+            waiting.push(submit_send_to(&owner, stuck, request, 100));
+            until(&owner, |owner| handed(owner, request + 1)).await;
+        }
+        (waiting, copy)
+    })
+    .await;
+
+    assert!(waiting.iter().all(|answer| answer.is_empty()));
+    assert!(copy.try_recv().unwrap().is_some(), "the copy is refused");
+    let objects = Box::pin(stored_objects(uploader.store())).await;
+    let copied = PREPARES + QUEUED;
+    let expected: Vec<u64> = (0..copied)
+        .chain([copied])
+        .chain(copied..copied + AFTER)
+        .collect();
+    assert_eq!(claims(&objects, stuck), expected);
 }
 
 /// The rows of the partitions this shard leads ride the same object.

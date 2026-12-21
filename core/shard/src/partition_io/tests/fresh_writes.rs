@@ -187,7 +187,7 @@ fn place_partition(owner: &IoTestShard, partition: IggyNamespace) -> IggyNamespa
 /// Make the last partition of the shard a primary in normal status that
 /// places its batches and commits nothing: the other replica of its group
 /// never answers. Once its pipeline is full, it has no room for a request.
-fn place_stuck_partition(owner: &IoTestShard) -> IggyNamespace {
+pub(super) fn place_stuck_partition(owner: &IoTestShard) -> IggyNamespace {
     place_partition(owner, stuck_partition(owner))
 }
 

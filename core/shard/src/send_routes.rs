@@ -222,9 +222,7 @@ where
     }
 
     /// Count a send that goes to its partition, if the partition keeps the
-    /// long-term log, until the returned guard drops. The offsets the
-    /// object store's sends of the partition were expected to commit at no
-    /// longer hold once this one takes the next.
+    /// long-term log, until the returned guard drops.
     pub(crate) fn count_direct_send(&self, namespace: IggyNamespace) -> Option<DirectSend> {
         let keeps_long_term_log = self
             .plane
@@ -234,7 +232,6 @@ where
         if !keeps_long_term_log {
             return None;
         }
-        self.forget_fresh_claim(namespace);
         let routes = &self.fresh_writes.routes;
         *routes.direct.borrow_mut().entry(namespace).or_default() += 1;
         Some(DirectSend {

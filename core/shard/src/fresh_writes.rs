@@ -49,7 +49,10 @@
 //!
 //! The partition checks a request again when it gets it. A send it then
 //! refuses, such as a duplicate, leaves its messages in the object with
-//! nothing that names them.
+//! nothing that names them. Each object claims the offsets its batches are
+//! expected to take, from what the partition minted and holds queued when
+//! the object is sealed and from the sends that wait here ahead of them, so
+//! a refused send counts in no claim of an object sealed after the refusal.
 //!
 //! An object describes itself: its index names the partition of each batch,
 //! and carries the proof rows of the batches that the partitions this shard
@@ -296,9 +299,6 @@ struct SealCursor {
     /// The offset of the first proof row that no object that is stored or
     /// uploading carries.
     next_to_seal: u64,
-    /// The offset the writer expects the next batch it seals to commit at.
-    /// `None` once a send was refused, until the next seal predicts again.
-    next_claim: Option<u64>,
 }
 
 impl SealCursor {
@@ -309,7 +309,6 @@ impl SealCursor {
             next_to_seal: partition
                 .fresh_proofs()
                 .map_or(0, FreshProofs::first_unproven),
-            next_claim: None,
         }
     }
 
@@ -558,14 +557,6 @@ impl FreshWrites {
             .fold(next_to_seal, u64::min)
     }
 
-    /// A send of `namespace` was refused, so the batches sealed after it no
-    /// longer commit where they were expected to.
-    fn forget_claim(&self, namespace: IggyNamespace) {
-        if let Some(cursor) = self.cursors.borrow_mut().get_mut(&namespace) {
-            cursor.next_claim = None;
-        }
-    }
-
     /// The proof rows of `namespace` from `first` on, which waited since
     /// `since`, are in no object that may still be stored, so the next one
     /// carries them.
@@ -776,13 +767,6 @@ where
             .get()
             .saturating_add(fresh.routes.held_bytes())
             .saturating_add(fresh.whole_tail_bytes.get())
-    }
-
-    /// A send of `namespace` went to its partition with its messages, so
-    /// the batches sealed after it no longer commit where they were
-    /// expected to.
-    pub(crate) fn forget_fresh_claim(&self, namespace: IggyNamespace) {
-        self.fresh_writes.forget_claim(namespace);
     }
 
     /// Whether a send of `namespace` waits on this shard: staged for an
@@ -1133,12 +1117,13 @@ where
         if sealed == 0 && proof_rows.is_empty() {
             return (None, more_proofs(cursor.next_to_seal));
         }
+        // Predicted again at each seal, so a send that the partition did not
+        // take, whenever and wherever it was refused, counts in no later claim.
         let claimed_first_offset = if sealed > 0 {
-            let claim = cursor
-                .next_claim
-                .unwrap_or_else(|| partition.mint_frontier().saturating_add(earlier));
-            cursor.next_claim = Some(claim.saturating_add(sealed));
-            claim
+            partition
+                .mint_frontier()
+                .saturating_add(partition.queued_send_messages())
+                .saturating_add(earlier)
         } else {
             0
         };
@@ -2057,7 +2042,6 @@ where
     /// backlog or for unpublished whole batches.
     fn deny_staged_send(&self, namespace: IggyNamespace, send: StagedSend) {
         self.release_staged_send(namespace, send.bytes);
-        self.fresh_writes.forget_claim(namespace);
         let object = send.object_id.get();
         if settle_awaited(&self.fresh_writes.awaited, object)
             && let Some(remote) = self.plane.partitions().remote_segments()
