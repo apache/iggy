@@ -2496,6 +2496,8 @@ where
             || partition.requires_state_transfer()
             || partition.history_is_busy()
             || self.bus.monotonic_now() >= request.expires_at
+            // The link can drop after the last turn of the drain.
+            || !self.bus.replica_is_up(request.target)
         {
             return;
         }
@@ -2506,12 +2508,15 @@ where
             return;
         }
         tracing::info!(
+            target: "shard",
+            shard = self.id,
             namespace_raw = namespace.inner(),
             created_revision = request.created_revision,
             previous_view = request.expected_view,
             view = consensus.view(),
             target = request.target,
-            "rebalancing partition primary after target readiness confirmation"
+            origin = self.primary_transfer_origin(namespace),
+            "moving a partition primary to its target"
         );
         partition.primary_tenure.note_handoff(request.expected_view);
         let (local, wire) = split_local_actions(actions);

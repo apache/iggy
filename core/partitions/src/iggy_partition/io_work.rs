@@ -309,6 +309,9 @@ where
                 .members()
                 .member(request.target)
                 .is_some_and(|target| target != self.consensus.primary_index(self.consensus.view()))
+            // A view change aimed at a node that went away holds the group
+            // until its status timeout, so the drain ends at once instead.
+            && self.consensus.message_bus().replica_is_up(request.target)
             && self.consensus.is_normal()
             && !self.consensus.has_ceded_primaryship()
             && !self.consensus.is_transferring()

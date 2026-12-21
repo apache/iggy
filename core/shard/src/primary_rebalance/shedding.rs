@@ -128,6 +128,27 @@ where
         };
     }
 
+    /// What asked for the primary transfer of `namespace`, as logs name it.
+    pub(super) fn primary_transfer_origin(&self, namespace: IggyNamespace) -> &'static str {
+        match &*self.primary_handoff.borrow() {
+            PrimaryHandoff::Walking {
+                shedding,
+                handed_off,
+                ..
+            } if handed_off.iter().any(|(handed, _)| *handed == namespace) => {
+                if *shedding {
+                    "overload"
+                } else {
+                    "shutdown"
+                }
+            }
+            PrimaryHandoff::Off
+            | PrimaryHandoff::Walking { .. }
+            | PrimaryHandoff::Done
+            | PrimaryHandoff::Shed { .. } => "coordinator",
+        }
+    }
+
     pub(super) fn local_primaries(&self) -> Vec<IggyNamespace> {
         let partitions = self.plane.partitions();
         partitions

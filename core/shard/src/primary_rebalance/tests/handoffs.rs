@@ -1060,6 +1060,64 @@ fn given_a_handoff_in_view_change_when_its_target_goes_away_should_end_the_pass(
     assert!(!shard.primary_handoff_pending());
 }
 
+/// A grant of `namespace` to `TARGET` for the view this node leads now.
+fn transfer_to_target(shard: &TestShard, namespace: IggyNamespace) -> PreparedPrimaryTransfer {
+    let partitions = shard.plane.partitions();
+    let partition = partitions.get_by_ns(&namespace).unwrap();
+    PreparedPrimaryTransfer {
+        created_revision: partition.created_revision(),
+        configuration_epoch: partition.consensus().configuration_epoch(),
+        expected_view: partition.consensus().view(),
+        target: TARGET,
+        expires_at: shard.bus.monotonic_now() + GRANT_TIMEOUT,
+    }
+}
+
+/// A view change aimed at a target that went down waits for its status
+/// timeout, while the members that stay could commit all along.
+#[compio::test]
+async fn given_a_transfer_whose_target_goes_down_during_its_drain_when_the_drain_ends_should_keep_the_view()
+ {
+    let (shard, _inbox) = owner();
+    let namespace = IggyNamespace::new(1, 1, 0);
+    insert_led_partition(&shard, namespace);
+    let partitions = shard.plane.partitions();
+    let request = transfer_to_target(&shard, namespace);
+    let partition = partitions.get_mut_by_ns(&namespace).unwrap();
+    assert!(partition.defer_primary_transfer(request));
+
+    shard.bus.links_down.set(1 << TARGET);
+    let step = partition.resume_io(partitions.config()).await;
+    if let partitions::PartitionIoStep::PrimaryTransfer(request) = step {
+        // A view change sends votes that this bus does not record.
+        shard.bus.disconnected.set(true);
+        shard.apply_primary_transfer(namespace, request).await;
+    }
+
+    let partition = partitions.get_by_ns(&namespace).unwrap();
+    assert!(!partition.primary_transfer_pending());
+    assert_eq!(partition.consensus().status(), Status::Normal);
+    assert_eq!(partition.consensus().view(), 0);
+}
+
+/// The link to the target can drop after the last turn of the drain.
+#[compio::test]
+async fn given_a_target_that_is_down_when_its_transfer_applies_should_keep_the_view() {
+    let (shard, _inbox) = owner();
+    let namespace = IggyNamespace::new(1, 1, 0);
+    insert_led_partition(&shard, namespace);
+    let request = transfer_to_target(&shard, namespace);
+
+    shard.bus.links_down.set(1 << TARGET);
+    shard.bus.disconnected.set(true);
+    shard.apply_primary_transfer(namespace, request).await;
+
+    let partitions = shard.plane.partitions();
+    let consensus = partitions.get_by_ns(&namespace).unwrap().consensus();
+    assert_eq!(consensus.status(), Status::Normal);
+    assert_eq!(consensus.view(), 0);
+}
+
 /// A view change that a peer started ends without this node, and one that
 /// lost its quorum never ends. Neither may hold a stop.
 #[test]
