@@ -136,7 +136,7 @@ Partition incarnation fields fence an old partition history. Consumer ownership 
 
 ## Frame integrity
 
-Replica control frames use an XxHash3-64 frame seal widened to u128. Prepare and RepairPrepare use a prepare identity hash, and a parent identity links the history. Metadata prepare bodies have their own seal. Message batches carry their batch checksums.
+Replica control frames use an XxHash3-64 frame seal widened to u128. Prepare and RepairPrepare use a prepare identity hash, and a parent identity links the history. Every prepare body has its own seal, which the identity covers. The seal of a message batch leaves out the offsets, timestamps, linked flags and batch checksum that the primary stamps after it builds the prepare, and the batch checksum covers those. A message batch entry that an older build wrote has a zero body seal.
 
 The prepare identity covers the whole header except `checksum`, `view` and `configuration_epoch`, so a prepare keeps its identity when a later view or configuration re-sends it. These unkeyed hashes detect corruption, not a malicious peer. Authentication and TLS provide separate protection.
 

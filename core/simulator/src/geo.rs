@@ -173,7 +173,8 @@ impl Simulator {
     }
 
     /// Put this cluster's wall clock `skew_micros` from the one every
-    /// simulator starts with. Call it before the first step.
+    /// simulator starts with. A call between steps moves the clock at once,
+    /// as an NTP step does.
     pub fn set_clock_skew_micros(&self, skew_micros: i64) {
         self.executor.timer().set_realtime_skew_micros(skew_micros);
     }

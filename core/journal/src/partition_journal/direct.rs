@@ -20,6 +20,7 @@ use std::hash::Hasher;
 use std::io;
 
 use iggy_binary_protocol::batch::BatchVerifier;
+use iggy_binary_protocol::{PrepareHeader, prepare_body_checksum, prepare_body_cover};
 use server_common::disk_io::{BLOCK_SIZE, ByteBudget, covering_extent};
 use server_common::iobuf::{Frozen, Owned};
 use server_common::send_messages::{BatchRef, decode_prepare_slice, decode_prepare_slice_trusted};
@@ -187,6 +188,25 @@ pub(super) async fn checksum(bytes: &[u8], direct: bool) -> u64 {
         hasher.write(chunk);
     }
     hasher.finish()
+}
+
+/// [`prepare_body_checksum`] of the prepare `frame`, in turns on a direct file.
+pub(super) async fn body_checksum(header: &PrepareHeader, frame: &[u8], direct: bool) -> u128 {
+    let (head, rest) = prepare_body_cover(header.operation, frame, header.size);
+    if !direct || rest.len() <= DIRECT_BYTES_PER_TURN {
+        return prepare_body_checksum(header.operation, frame, header.size);
+    }
+    let mut hasher = XxHash3_64::new();
+    if let Some(head) = head {
+        hasher.write(&head);
+    }
+    for (index, chunk) in rest.chunks(DIRECT_BYTES_PER_TURN).enumerate() {
+        if index != 0 {
+            yield_direct_io().await;
+        }
+        hasher.write(chunk);
+    }
+    u128::from(hasher.finish())
 }
 
 pub(super) async fn verify_messages(bytes: &[u8], direct: bool) -> io::Result<()> {

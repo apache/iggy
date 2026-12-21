@@ -173,7 +173,7 @@ Budget ticks accordingly instead of reading a low reply count as a stall.
 `--faults swarm` derives every network parameter from the seed, which is what a campaign wants: `none`, `light` and `heavy` are three fixed points, so a thousand seeds against `heavy` is the same network a thousand times.
 
 The gates exist because a run that commits nothing compares empty against empty and reports success. `--min-commits` and `--min-ops-compared` default to 1 for that reason; `--require-entity-oracle` additionally fails a run whose entity oracle was disarmed by an eviction and never re-armed.
-A prepare identity does not cover the message batch.
+A prepare identity does not cover the batch bytes that the primary stamps after projection, such as the offsets.
 The quiesce oracle therefore compares the applied batches of committed sends across replicas.
 It reports `data_namespaces_compared` and `data_records_compared`.
 `--min-data-records-compared` sets the minimum number of compared messages for a run that committed a send.

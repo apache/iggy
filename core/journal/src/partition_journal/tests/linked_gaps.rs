@@ -20,7 +20,7 @@
 //! other batch may start above the tail.
 
 use super::*;
-use iggy_binary_protocol::linked::LinkedStart;
+use iggy_binary_protocol::linked::{LinkedStart, mark_linked};
 
 const BODY_BYTES: usize = 4096;
 const SEGMENT_BYTES: u64 = (4 * BODY_BYTES) as u64;
@@ -37,20 +37,12 @@ fn linked_prepare(
 ) -> Message<PrepareHeader> {
     let template = segment_prepare(op, parent, offset, BODY_BYTES);
     let mut bytes = Owned::copy_from_slice(template.as_slice());
-    let body = &mut bytes.as_mut_slice()[size_of::<PrepareHeader>()..];
-    // The template's blob is no message layout, so the mark goes into the
-    // header as `linked::mark_linked` would stamp it, without the layout
-    // check.
-    let mut batch = BatchHeader::decode(&body[..BATCH_HEADER_SIZE]).unwrap();
-    batch.linked = Some(start);
-    batch.batch_checksum = batch.checksum_for_blob(&body[BATCH_HEADER_SIZE..]);
-    batch.encode_into(body);
-    let checksum = XxHash3_64::oneshot(body);
-    let header = bytemuck::checked::from_bytes_mut::<PrepareHeader>(
-        &mut bytes.as_mut_slice()[..size_of::<PrepareHeader>()],
-    );
-    header.checksum_body = u128::from(checksum);
-    header.checksum = header.identity_checksum();
+    mark_linked(
+        &mut bytes.as_mut_slice()[size_of::<PrepareHeader>()..],
+        start,
+    )
+    .unwrap();
+    seal_prepare(bytes.as_mut_slice());
     Message::try_from(bytes).unwrap()
 }
 

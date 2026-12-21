@@ -27,7 +27,9 @@ use std::path::{Path, PathBuf};
 
 use futures::TryStreamExt;
 use iggy_binary_protocol::batch::{BATCH_HEADER_SIZE, BatchHeader};
-use iggy_binary_protocol::{Command, ConsensusHeader, Operation, PrepareHeader};
+use iggy_binary_protocol::{
+    Command, ConsensusHeader, Operation, PrepareHeader, prepare_body_checksum,
+};
 use server_common::{
     DISK_USAGE, Message,
     fatal::NoteDescriptorExhaustion,
@@ -1006,9 +1008,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             || header.size as usize != prepare.len()
             || (header.checksum_body != 0
                 && header.checksum_body
-                    != u128::from(XxHash3_64::oneshot(
-                        &prepare.as_slice()[size_of::<PrepareHeader>()..],
-                    )))
+                    != prepare_body_checksum(header.operation, prepare.as_slice(), header.size))
         {
             return Err(invalid("invalid checkpoint prepare identity or checksum"));
         }
@@ -1761,19 +1761,19 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             && ((header.checksum != 0 && header.identity_checksum() != header.checksum)
                 || (header.checksum_body != 0
                     && header.checksum_body
-                        != u128::from(
-                            direct::checksum(
-                                &message.as_slice()[size_of::<PrepareHeader>()..],
-                                self.file.is_direct(),
-                            )
-                            .await,
-                        )))
+                        != direct::body_checksum(
+                            &header,
+                            message.as_slice(),
+                            self.file.is_direct(),
+                        )
+                        .await))
         {
             return Err(invalid("referenced segment prepare checksum mismatch"));
         }
-        if reference.is_some() && header.checksum_body == 0 {
-            // Partition prepares delegate body integrity to the canonical
-            // batch, or to the placed batch that stands in for it.
+        if reference.is_some() && header.operation == Operation::SendMessages {
+            // `checksum_body` leaves out the batch fields stamped after
+            // projection and is zero in an older entry, so the canonical batch,
+            // or the placed batch that stands in for it, covers them.
             if segments::is_placed(message.as_slice()) {
                 let _: BatchHeader = segments::decode_batch(message.as_slice())?;
             } else {

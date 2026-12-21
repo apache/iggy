@@ -765,11 +765,13 @@ where
             self.pending_history_transition.set(None);
             self.discard_queued_auto_commits();
             self.mark_consumer_group_offsets_dirty();
+            self.forget_uncommitted_offsets();
         } else if truncated {
             // A dropped install never publishes, so a latch on it refuses every
             // later install. A truncation follows a view change, which empties
             // the request queue, so the retained log alone re-arms the latch.
             self.pending_owner_install.set(None);
+            self.forget_uncommitted_offsets();
         }
 
         let from_op = self.consensus.commit_min().saturating_add(1);
@@ -942,5 +944,63 @@ where
                  poll restarts from offset 0"
             );
         }
+    }
+
+    /// The offset that the live `offset` of `id` stands for: itself once the
+    /// partition has resynchronized with its view, and otherwise the value
+    /// that [`Self::forget_uncommitted_offsets`] will leave.
+    pub(crate) fn settled_offset(&self, kind: ConsumerKind, id: u32, offset: u64) -> Option<u64> {
+        if self.observed_view == self.consensus.view() && !self.truncated_since_scan.get() {
+            return Some(offset);
+        }
+        self.committed_offset_cap(kind, id, offset)
+    }
+
+    /// Lower each live offset to its committed value, and drop one that has
+    /// none. An auto-commit poll moves a live offset before its commit
+    /// replicates, a view change or a truncation can drop that commit, and a
+    /// later commit applies as a max, so the dropped value would outlive it.
+    fn forget_uncommitted_offsets(&self) {
+        self.forget_uncommitted_offset_keys(
+            &self.consumer_offsets,
+            ConsumerKind::Consumer,
+            |key| u32::try_from(*key).ok(),
+        );
+        self.forget_uncommitted_offset_keys(
+            &self.consumer_group_offsets,
+            ConsumerKind::ConsumerGroup,
+            |key| u32::try_from(key.0).ok(),
+        );
+    }
+
+    fn forget_uncommitted_offset_keys<K: Ord>(
+        &self,
+        offsets: &RefCell<BTreeMap<K, ConsumerOffset>>,
+        kind: ConsumerKind,
+        consumer_id: impl Fn(&K) -> Option<u32>,
+    ) {
+        let capacity = self.consumer_offset_capacity_for(kind);
+        offsets.borrow_mut().retain(|key, offset| {
+            let Some(id) = consumer_id(key) else {
+                return true;
+            };
+            if let Some(committed) =
+                self.committed_offset_cap(kind, id, offset.offset.load(Ordering::Relaxed))
+            {
+                offset.offset.store(committed, Ordering::Relaxed);
+                true
+            } else {
+                capacity.forget_inactive_provisional(id);
+                false
+            }
+        });
+    }
+
+    /// `offset` capped at the committed offset of `id`, or `None` when `id`
+    /// has none.
+    fn committed_offset_cap(&self, kind: ConsumerKind, id: u32, offset: u64) -> Option<u64> {
+        self.durable_consumer_offsets
+            .get(kind, id)
+            .map(|state| offset.min(state.committed_offset))
     }
 }

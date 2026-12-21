@@ -541,16 +541,27 @@ where
         {
             return RepairIngest::Unvouched;
         }
-        let held = journal.header_by_op(header.op).is_some();
+        let held = journal.header_by_op(header.op).map(|held| held.checksum);
         // A frame of an earlier request arrives late too, and would end the
         // wait of this one before its answer.
         if self.requested_ops.get().contains(header.op) {
             self.note_repair_answer();
         }
+        // A proven frame shows that another entry held at its op is not the
+        // view's. In the fenced window nothing above the op is acknowledged, so
+        // drop the entry as a broken proof would, and refetch the frame after the
+        // cut. Outside it the proof walk sizes the cut.
+        if held.is_some_and(|held| held != header.checksum)
+            && evidence == RepairEvidence::Proven
+            && self.view_fence_covers(header.op)
+        {
+            self.drop_unproven_from(header.op).await;
+            return RepairIngest::Handled;
+        }
         // A held frame is no progress: a peer that re-serves the same chunk
         // every round must still spend the budget, or it cannot be rotated
         // away from.
-        if held {
+        if held.is_some() {
             self.consensus.note_repaired_view_header(header, evidence);
             return RepairIngest::Handled;
         }

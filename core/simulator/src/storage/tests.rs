@@ -213,6 +213,8 @@ fn sized_owned_prepare(
     prepare_with_payload(op, parent, &body).transmute_header(
         |original, header: &mut PrepareHeader| {
             *header = original;
+            // As an older build sealed it, so the batch checksum alone must
+            // refuse any damage.
             header.checksum_body = 0;
             header.checksum = header.identity_checksum();
         },

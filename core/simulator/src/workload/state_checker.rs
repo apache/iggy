@@ -35,8 +35,9 @@
 //! checksum_a`). Recording which replicas reached each op keeps the check provably
 //! non-vacuous: a chain nothing was compared against passes silently.
 //!
-//! A partition prepare's identity leaves its message batch out, so
-//! [`assert_applied_data_agrees`] compares the committed batches themselves.
+//! A partition prepare's identity leaves out the batch bytes that its primary
+//! stamps after projection, so [`assert_applied_data_agrees`] compares the
+//! committed batches themselves.
 
 use crate::Simulator;
 use consensus::PartitionsHandle;
@@ -661,11 +662,12 @@ struct AppliedBatch {
 /// Assert live replicas that committed the same `SendMessages` prepare hold the
 /// same applied message data.
 ///
-/// The data twin of [`assert_partition_prefixes_agree`]. A `SendMessages` prepare
-/// carries a zero `checksum_body`, so its identity leaves the message batch out,
-/// and two replicas can agree on every identity and offset while serving
-/// different messages. This hashes the batch each replica retains for a committed
-/// op, the bytes a poll reads back and a flush writes, and compares the digests.
+/// The data twin of [`assert_partition_prefixes_agree`]. The identity of a
+/// `SendMessages` prepare leaves out the batch bytes that its primary stamps after
+/// projection, such as the offsets and the batch checksum, so two replicas can
+/// agree on every identity while they hold other stamps. This hashes the batch
+/// each replica retains for a committed op, the bytes a poll reads back and a
+/// flush writes, and compares the digests.
 ///
 /// Keyed by incarnation, op and prepare identity, so only replicas that committed
 /// the exact same prepare in the same history are compared; an identity

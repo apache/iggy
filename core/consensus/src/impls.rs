@@ -29,10 +29,9 @@ use bit_set::BitSet;
 use clock::{Clock, IggySystemClock};
 use iggy_binary_protocol::{
     Command, CommitEntry, ConsensusHeader, GenericHeader, HeartbeatState, Operation, PrepareHeader,
-    PrepareOkHeader, ReplyHeader, RoutedRequestHeader, frame_body,
+    PrepareOkHeader, ReplyHeader, RoutedRequestHeader, prepare_body_checksum,
 };
 use iggy_common::IggyTimestamp;
-use iggy_common::calculate_checksum;
 use message_bus::{ClientKind, IggyMessageBus, MessageBus};
 use server_common::Message;
 use server_common::poll::AutoCommitReservation;
@@ -2408,49 +2407,19 @@ where
         // `VsrConsensus::next_monotonic_timestamp`.
         let timestamp = consensus.next_monotonic_timestamp();
 
-        // Seal the body integrity field over the payload past the 256-byte header
-        // (the client request bytes, carried through the transmute unchanged).
-        // Computed once by the primary and replicated verbatim, so every backup
-        // stores the same value and the scan verifies it after a crash. The body is
-        // never re-stamped (`restamp_prepare_view` patches only `view`), so this
-        // survives view-change retransmits. The header `checksum` and its `parent`
-        // chain are sealed too, for both planes, by `seal_prepare_checksum` below;
-        // they exclude `view`, which is what lets a restamp leave them valid.
-        //
-        // A partition produce prepare already carries a verified
-        // `batch_checksum` over the same bytes, so a second full-payload pass is pure
-        // cost on the produce path, and it would describe the WRONG bytes:
-        // `stamp_prepare_for_persistence` rewrites the command header INSIDE this
-        // sealed region before the entry is journaled. Leaving those prepares at `0`
-        // is the designed "nothing to verify" sentinel for produce. Offset and
-        // control bodies include their fencing identities in this checksum.
-        //
-        // TODO(consensus): a partition prepare's `checksum` covers its header alone,
-        // so two at one op with matching header fields are indistinguishable however
-        // far their batch bytes diverge. The merge then counts a divergent replica as
-        // holding a servable copy, and the partition repair ingest (no merged-log
-        // identity gate) short-circuits `verify_prepare_integrity`'s body branch on
-        // the zero. Two closures, both larger than they look:
-        //
-        // 1. The batch checksum, recomputed after `stamp_prepare_for_persistence`.
-        //    But stamping runs after this projection and folds `base_offset` in,
-        //    so identity would change at stamp time and the journaled entry would
-        //    no longer match the pipeline entry `handle_prepare_ok` compares.
-        // 2. The stamp-invariant cover: everything past the 256-byte command header,
-        //    which stamping never touches. Identical on every replica, safe to seal
-        //    here, but costs a produce-path pass and retires the "0 means nothing to
-        //    verify" sentinel that lets an existing WAL replay.
-        //
-        // Bounded by `size`, the range every verifier re-reads; the prepare
-        // inherits it verbatim below.
-        let checksum_body = if message.header().operation == Operation::SendMessages {
-            0
-        } else {
-            u128::from(calculate_checksum(frame_body(
-                message.as_slice(),
-                message.header().size,
-            )))
-        };
+        // Seal the body into the identity: `checksum_body` covers the request bytes
+        // past the 256-byte header, and `seal_prepare_checksum` below covers
+        // `checksum_body`. Computed once by the primary and replicated verbatim, so
+        // every backup stores the same value and the scan verifies it after a crash.
+        // `restamp_prepare_view` patches only `view`, so this survives view-change
+        // retransmits. A produce prepare leaves out the batch bytes that its primary
+        // stamps after projection (`prepare_body_cover`), so two prepares at one op
+        // with equal headers and different batches never share an identity.
+        let checksum_body = prepare_body_checksum(
+            message.header().operation,
+            message.as_slice(),
+            message.header().size,
+        );
 
         let prepared = message.transmute_header(|old, new| {
             *new = PrepareHeader {

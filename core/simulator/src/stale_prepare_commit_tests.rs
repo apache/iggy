@@ -32,7 +32,7 @@ use bytes::Bytes;
 use consensus::{PartitionsHandle, Status};
 use futures::FutureExt;
 use iggy_binary_protocol::Command;
-use iggy_common::PollingStrategy;
+use iggy_common::{IggyError, PollingStrategy};
 use partitions::{PollingArgs, PollingConsumer};
 use server_common::send_messages::{BatchIntegrity, decode_batch_slice_with};
 use server_common::sharding::IggyNamespace;
@@ -58,7 +58,7 @@ fn send(sim: &mut Simulator, client: &SimClient, namespace: IggyNamespace, to: u
 }
 
 pub fn isolate(sim: &mut Simulator, replica: u8, isolated: bool) {
-    for peer in (0..REPLICAS).filter(|peer| *peer != replica) {
+    for peer in (0..sim.replica_count).filter(|peer| *peer != replica) {
         sim.network.set_link_filter(
             ProcessId::Replica(replica),
             ProcessId::Replica(peer),
@@ -79,43 +79,58 @@ pub fn polled(sim: &mut Simulator, replica: u8, namespace: IggyNamespace) -> Vec
     loop {
         let next = out.last().map_or(0, |(offset, _)| offset + 1);
         let args = PollingArgs::new(PollingStrategy::offset(next), 1_000, false);
-        let poll = sim.poll_messages(
-            usize::from(replica),
+        let messages = poll_once(
+            sim,
+            replica,
             namespace,
             PollingConsumer::Consumer(1, 0),
             &args,
-        );
-        let (tx, rx) = shard::channel(1);
-        sim.executor.spawn(async move {
-            let _ = tx.try_send(poll.await);
-        });
-        sim.run_pumps();
-        let fragments = rx
-            .recv()
-            .now_or_never()
-            .expect("poll completes")
-            .expect("reply channel open")
-            .expect("poll accepted");
-        let before = out.len();
-        for fragment in &fragments {
-            let mut bytes = fragment.as_slice();
-            while let Ok(batch) = decode_batch_slice_with(bytes, BatchIntegrity::LayoutOnly) {
-                for message in &batch {
-                    out.push((
-                        batch.header.base_offset + u64::from(message.header.offset_delta),
-                        String::from_utf8_lossy(message.payload).into_owned(),
-                    ));
-                }
-                let Some(rest) = bytes.get(batch.header.total_size()..) else {
-                    break;
-                };
-                bytes = rest;
-            }
-        }
-        if out.len() == before {
+        )
+        .expect("poll accepted");
+        if messages.is_empty() {
             return out;
         }
+        out.extend(messages);
     }
+}
+
+/// `(offset, payload)` for every message that one poll of `consumer` returns
+/// from `replica`, read through the ordinary client poll path.
+pub fn poll_once(
+    sim: &mut Simulator,
+    replica: u8,
+    namespace: IggyNamespace,
+    consumer: PollingConsumer,
+    args: &PollingArgs,
+) -> Result<Vec<(u64, String)>, IggyError> {
+    let poll = sim.poll_messages(usize::from(replica), namespace, consumer, args);
+    let (tx, rx) = shard::channel(1);
+    sim.executor.spawn(async move {
+        let _ = tx.try_send(poll.await);
+    });
+    sim.run_pumps();
+    let fragments = rx
+        .recv()
+        .now_or_never()
+        .expect("poll completes")
+        .expect("reply channel open")?;
+    let mut out = Vec::new();
+    for fragment in &fragments {
+        let mut bytes = fragment.as_slice();
+        while let Ok(batch) = decode_batch_slice_with(bytes, BatchIntegrity::LayoutOnly) {
+            for message in &batch {
+                out.push((
+                    batch.header.base_offset + u64::from(message.header.offset_delta),
+                    String::from_utf8_lossy(message.payload).into_owned(),
+                ));
+            }
+            let Some(rest) = bytes.get(batch.header.total_size()..) else {
+                break;
+            };
+            bytes = rest;
+        }
+    }
+    Ok(out)
 }
 
 #[test]
@@ -522,7 +537,7 @@ pub fn primary_of(sim: &Simulator, replica: u8, namespace: IggyNamespace, view: 
         .primary_index(view)
 }
 
-fn is_do_view_change(packet: &Packet) -> bool {
+pub fn is_do_view_change(packet: &Packet) -> bool {
     packet.message.header().command == Command::DoViewChange
 }
 
