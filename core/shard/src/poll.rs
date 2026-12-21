@@ -1133,14 +1133,16 @@ where
     }
 
     /// `created_revision` of `partition` when it is the primary of a normal
-    /// view that refuses reads until its view write and its view start land.
-    /// A partition created in a view above 0 starts so.
+    /// view that refuses reads until its view write, its view start, and its
+    /// initial quorum heartbeat lease land.
     fn starting_revision(partition: &IggyPartition<B, SB>) -> Option<u64> {
         let consensus = partition.consensus();
         (consensus.is_primary()
             && consensus.is_normal()
             && !consensus.is_transferring()
-            && (consensus.needs_superblock_persist() || !consensus.applied_view_start()))
+            && (consensus.needs_superblock_persist()
+                || !consensus.applied_view_start()
+                || consensus.awaiting_initial_quorum_lease()))
         .then(|| partition.created_revision())
     }
 

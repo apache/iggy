@@ -143,10 +143,9 @@ use message_bus::fd_transfer::DupedFd;
 use message_bus::installer::conn_info::{ClientConnMeta, ClientTransportKind};
 use message_bus::replica::listener::MessageHandler;
 use message_bus::{BusMessage, ConnectionPermit, MessageBus, ReplicaLinkId, SharedTlsServerConfig};
-use metadata::IggyMetadata;
 use metadata::impls::metadata::{PartitionPlacementView, StreamsFrontend, metadata_wal_head};
 use metadata::stm::StateMachine;
-use metadata::{BoundSession, MetadataSubmitError};
+use metadata::{BoundSession, IggyMetadata, MetadataSubmitError};
 use partitions::{IggyPartition, IggyPartitions, PollFragments, PollingArgs, PollingConsumer};
 use server_common::disk_io::BytePermit;
 use server_common::sharding::{IggyNamespace, ShardId};
@@ -1898,6 +1897,8 @@ pub enum LifecycleFrame {
     /// A migration import step for a partition this shard owns, see
     /// [`IggyShard::migration_import`].
     MigrationImport(migration_frame::PartitionImport),
+    /// Look up a committed partition reply while an export blocks writes.
+    MigrationReceipt(migration_frame::PartitionReceipt),
     /// The pull of a linked shadow partition parked batches for the pump
     /// under `ticket`, see `link_pulls::LinkHandovers`. The pump proposes
     /// them while this replica leads the partition's log.

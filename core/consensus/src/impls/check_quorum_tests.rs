@@ -717,3 +717,41 @@ fn given_slow_tick_primary_when_monotonic_quorum_window_expires_should_lose_leas
     advance_and_tick(&consensus, PlaneKind::Metadata);
     assert_eq!(consensus.status(), Status::Recovering);
 }
+
+#[test]
+fn given_new_multi_voter_primary_when_initial_lease_arrives_or_fences_should_stop_awaiting() {
+    let clock = std::rc::Rc::new(std::cell::Cell::new(0_u64));
+    let bus = ManualClockBus {
+        monotonic_micros: std::rc::Rc::clone(&clock),
+    };
+    let consensus = VsrConsensus::new(1, 0, 3, METADATA_GROUP, bus, LocalPipeline::new());
+    consensus.set_normal_heartbeat_ticks(WINDOW_TICKS);
+    consensus.set_commit_message_ticks(1);
+    consensus.init();
+    assert!(consensus.awaiting_initial_quorum_lease());
+
+    let mut last_seq = 0;
+    for action in advance_and_tick(&consensus, PlaneKind::Metadata) {
+        if let VsrAction::SendCommit {
+            timestamp_monotonic,
+            ..
+        } = action
+        {
+            last_seq = timestamp_monotonic;
+        }
+    }
+    assert_ne!(last_seq, 0);
+    consensus.handle_commit_reply(&reply(1, last_seq));
+    assert!(consensus.has_quorum_lease());
+    assert!(!consensus.awaiting_initial_quorum_lease());
+
+    // Once the lease was established, losing quorum via a fenced reply must
+    // refuse immediately instead of holding as a starting primary.
+    let fenced = CommitReplyEntry {
+        flags: CommitReplyEntry::ACKS_FENCED,
+        ..reply(1, last_seq)
+    };
+    consensus.handle_commit_reply(&fenced);
+    assert!(!consensus.has_quorum_lease());
+    assert!(!consensus.awaiting_initial_quorum_lease());
+}

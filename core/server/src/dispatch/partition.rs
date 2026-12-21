@@ -44,7 +44,7 @@ use crate::shell::{ShellBus, ShellShard};
 use crate::wire::request_body;
 use bytes::Bytes;
 use consensus::MetadataHandle;
-use consensus::client_table::SessionAttachment;
+use consensus::client_table::{SessionAttachment, is_partition_receipt_operation};
 use iggy_binary_protocol::PrepareHeader;
 use iggy_binary_protocol::codes::{
     FETCH_MESSAGES_CODE, GET_CONSUMER_OFFSET_CODE, POLL_MESSAGES_CODE, POLL_MESSAGES_DEFERRED_CODE,
@@ -111,6 +111,13 @@ const _: () = assert!(!PARTITION_ADMISSION_BUDGET.is_zero());
 pub enum PartitionAdmission {
     Admitted,
     Denied,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WritePlacement {
+    Local,
+    Remote,
+    ReceiptOnly,
 }
 
 /// Who sends a partition request: the VSR client id and the session bound to
@@ -205,7 +212,7 @@ where
     // because it ages the evidence from its previous probe. This limits stale
     // grants while keeping partition traffic independent of metadata consensus.
     let scope = IggyNamespace::from_raw(namespace);
-    let Some(stored_here) = authorized_placement(
+    let Some(placement) = authorized_placement(
         shard,
         origin,
         &header,
@@ -236,7 +243,7 @@ where
         request_body(&request),
         acting_user_id,
         scope,
-        stored_here,
+        placement,
         attachment.as_ref(),
         admission_left,
     )
@@ -271,16 +278,51 @@ where
         acting_user_id,
         metadata_watermark,
     );
+    if placement == WritePlacement::ReceiptOnly {
+        return relay_migration_receipt(shard, origin, &header, request, attachment).await;
+    }
     relay_partition_reply(
-        shard,
-        IggyNamespace::from_raw(namespace),
-        request,
-        origin,
-        &header,
-        attachment,
-        in_flight,
+        shard, scope, request, origin, &header, attachment, in_flight,
     )
     .await
+}
+
+async fn relay_migration_receipt<B, MJ, S, SB>(
+    shard: &Rc<ShellShard<B, MJ, S, SB>>,
+    origin: ClientOrigin,
+    header: &RoutedRequestHeader,
+    request: Message<RoutedRequestHeader>,
+    attachment: Option<ConsumerAttachment>,
+) -> PartitionAdmission
+where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
+    let budget = remaining_admission_budget(origin.arrived_us(), shard.bus.monotonic_micros());
+    let reply = match shard.migration_receipt(request, attachment, budget).await {
+        Ok(reply) => reply,
+        Err(error) => {
+            send_deny_reply(shard, origin, header, error.as_code()).await;
+            return PartitionAdmission::Denied;
+        }
+    };
+    let committed = reply.header().has_committed_result();
+    send_host_frame(
+        shard,
+        origin,
+        reply.into_frozen(),
+        FrameChannel::Reply,
+        "migration receipt",
+    )
+    .await;
+    if committed {
+        PartitionAdmission::Admitted
+    } else {
+        PartitionAdmission::Denied
+    }
 }
 
 const fn remaining_admission_budget(arrived_us: u64, now: u64) -> Duration {
@@ -389,7 +431,7 @@ async fn authorized_placement<B, MJ, S, SB>(
     body: &[u8],
     acting_user_id: Option<u32>,
     scope: IggyNamespace,
-) -> Option<bool>
+) -> Option<WritePlacement>
 where
     B: ShellBus,
     MJ: JournalHandle + 'static,
@@ -427,7 +469,13 @@ where
         )
     });
     match placement {
-        Ok(stored_here) => Some(stored_here),
+        Ok(true) => Some(WritePlacement::Local),
+        Ok(false) => Some(WritePlacement::Remote),
+        Err(IggyError::ClusterOperationActive)
+            if is_partition_receipt_operation(header.operation) =>
+        {
+            Some(WritePlacement::ReceiptOnly)
+        }
         Err(error) => {
             debug!(
                 transport_client_id,
@@ -455,7 +503,7 @@ async fn deny_unplaced<B, MJ, S, SB>(
     body: &[u8],
     acting_user_id: Option<u32>,
     scope: IggyNamespace,
-    stored_here: bool,
+    placement: WritePlacement,
     attachment: Option<&ConsumerAttachment>,
     admission_left: impl Fn() -> Duration + Copy,
 ) -> bool
@@ -473,7 +521,7 @@ where
         return true;
     }
     // No routing row is coming for a partition this node does not store.
-    if !stored_here {
+    if placement == WritePlacement::Remote {
         send_deny_reply(shard, origin, header, IggyError::NotPrimary.as_code()).await;
         return true;
     }

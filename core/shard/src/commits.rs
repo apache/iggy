@@ -251,7 +251,9 @@ where
     /// the other entries.
     pub(super) fn on_commit_reply(&self, msg: &Message<CommitReplyHeader>)
     where
+        B: MessageBus + 'static,
         M: StreamsFrontend,
+        T: ShardsTable,
     {
         let Some(entries) =
             commit_batch::verified_entries::<_, CommitReplyEntry>(msg, msg.header().checksum_body)
@@ -294,7 +296,11 @@ where
                 ) {
                     continue;
                 }
+                let was_leased = consensus.has_quorum_lease();
                 consensus.handle_commit_reply(entry);
+                if !was_leased && consensus.has_quorum_lease() {
+                    self.release_settled_reads(IggyNamespace::from_raw(entry.group));
+                }
                 if handing_off
                     && consensus.is_primary()
                     && consensus.is_normal()

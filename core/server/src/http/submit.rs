@@ -245,28 +245,19 @@ async fn submit_gated(
     );
     let (message, raw_token) =
         http_chain(shard, session.user_id, cluster, message).map_err(WriteError::Rejected)?;
+    let deadline = Instant::now() + TRANSIENT_RETRY_DEADLINE;
     // `DeleteSegments` is not itself a consensus op: resolve it to the metadata
     // `TruncatePartition` that commits the trim before it reaches consensus,
     // mirroring the TCP dispatch. The truncate rides this session's burned
     // gate id; an unresolved namespace releases the gate with the id already
     // spent, like a rejected rewrite.
     let message = if message.header().operation == Operation::DeleteSegments {
-        let template = *message.header();
-        resolve_delete_segments_truncate(
-            shard,
-            &template,
-            session.client_id,
-            session.session,
-            request_body(&message),
-        )
-        .await
-        .map_err(WriteError::Rejected)?
+        resolve_delete_segments_with_retry(shard, session, &message, deadline).await?
     } else {
         message
     };
     let request_header = *message.header();
     let create = PartitionCreate::named_by(&message);
-    let deadline = Instant::now() + TRANSIENT_RETRY_DEADLINE;
     let mut request = message;
     let mut saw_not_committed = false;
     let reply = loop {
@@ -354,6 +345,40 @@ async fn submit_gated(
         }
         Command::Eviction => Err(WriteError::Evicted(eviction_error(&reply))),
         _ => Err(WriteError::Rejected(IggyError::InvalidCommand)),
+    }
+}
+
+/// Resolve an HTTP `DeleteSegments` request into its metadata `TruncatePartition`
+/// message, retrying transient pre-consensus refusals within `deadline`.
+async fn resolve_delete_segments_with_retry(
+    shard: &Rc<ServerShard>,
+    session: &HttpSession,
+    message: &Message<RoutedRequestHeader>,
+    deadline: Instant,
+) -> Result<Message<RoutedRequestHeader>, WriteError> {
+    let template = *message.header();
+    loop {
+        match resolve_delete_segments_truncate(
+            shard,
+            &template,
+            session.client_id,
+            session.session,
+            request_body(message),
+        )
+        .await
+        {
+            Ok(resolved) => return Ok(resolved),
+            Err(IggyError::TransientNotAccepted) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(WriteError::Rejected(IggyError::TransientNotAccepted));
+                }
+                compio::time::sleep(TRANSIENT_RETRY_INTERVAL.min(remaining)).await;
+                let _: u64 = ensure_active_user(shard, session.user_id, &session.credential)
+                    .map_err(WriteError::Rejected)?;
+            }
+            Err(error) => return Err(WriteError::Rejected(error)),
+        }
     }
 }
 

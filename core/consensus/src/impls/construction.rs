@@ -261,6 +261,7 @@ where
             heartbeats_sent,
             quorum_evidence,
             quorum_window_started_micros,
+            quorum_lease_established,
             heartbeat_schedule,
             heartbeat_due,
             group_idle,
@@ -393,6 +394,8 @@ where
         self.quorum_evidence.replace(quorum_evidence.into_inner());
         self.quorum_window_started_micros
             .replace(quorum_window_started_micros.into_inner());
+        self.quorum_lease_established
+            .replace(quorum_lease_established.into_inner());
         self.heartbeat_schedule
             .replace(heartbeat_schedule.into_inner());
         self.heartbeat_due.replace(heartbeat_due.into_inner());
@@ -881,6 +884,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             heartbeats_sent: RefCell::new(VecDeque::new()),
             quorum_evidence: RefCell::new(vec![None; usize::from(replica_count)]),
             quorum_window_started_micros: Cell::new(initial_monotonic_micros),
+            quorum_lease_established: Cell::new(false),
             heartbeat_schedule: Cell::new(HeartbeatSchedule::default()),
             heartbeat_due: Cell::new(false),
             group_idle: Cell::new(false),

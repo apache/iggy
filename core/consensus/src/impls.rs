@@ -1990,6 +1990,9 @@ where
     /// Bus monotonic microseconds when the current primary quorum window
     /// started (or was held behind a pending superblock write).
     quorum_window_started_micros: Cell<u64>,
+    /// Whether this acting primary has earned a quorum heartbeat lease at
+    /// least once in its current term.
+    quorum_lease_established: Cell<bool>,
     heartbeat_schedule: Cell<HeartbeatSchedule>,
     /// The heartbeat timer expired, or this replica became primary. The
     /// heartbeat leaves on the next grid tick.

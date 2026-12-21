@@ -157,6 +157,10 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             heartbeat,
             !entry.acks_fenced(),
         );
+        drop(evidence);
+        if self.has_quorum_lease() {
+            self.quorum_lease_established.set(true);
+        }
     }
 
     /// Start a new term as primary. Replies to earlier heartbeats no longer
@@ -166,6 +170,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         self.quorum_evidence.borrow_mut().fill(None);
         self.quorum_window_started_micros
             .set(self.message_bus.monotonic_micros());
+        self.quorum_lease_established.set(false);
         for member in &mut self.commit_announcements.borrow_mut().replicas {
             member.service_reply = None;
         }
@@ -205,6 +210,17 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             })
             .count();
         local + fresh_backups >= quorum
+    }
+
+    /// Whether this acting primary is still inside its initial quorum window
+    /// waiting for the first backup heartbeat replies to establish a lease.
+    #[must_use]
+    pub fn awaiting_initial_quorum_lease(&self) -> bool {
+        !self.quorum_lease_established.get()
+            && self.is_acting_primary()
+            && !self.has_observed_newer_view()
+            && !self.has_quorum_lease()
+            && self.has_check_quorum_monotonic_lease()
     }
 
     /// Whether the monotonic quorum window still holds for `CheckQuorum`
