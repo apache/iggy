@@ -27,6 +27,8 @@ use iggy_binary_protocol::DoViewChangeHeader;
 
 const SEED: u64 = 0x5EED_0912;
 const CLIENT: u128 = 1;
+/// Sends while the requests of [`CLIENT`] wait.
+const SECOND_CLIENT: u128 = 2;
 /// Over twice the idle heartbeat timeout, so a view change or a probe settles.
 const SETTLE_STEPS: usize = 10_000;
 /// Long enough for released frames to arrive and for a view to start.
@@ -46,12 +48,16 @@ fn partition_cluster(replicas: u8, ordered: bool) -> (Simulator, SimClient) {
     });
     let options = packet::PacketSimulatorOptions {
         node_count: replicas,
-        client_count: 1,
+        client_count: 2,
         seed: SEED,
         ordered,
         ..packet::PacketSimulatorOptions::default()
     };
-    let mut sim = Simulator::new(usize::from(replicas), std::iter::once(CLIENT), options);
+    let mut sim = Simulator::new(
+        usize::from(replicas),
+        [CLIENT, SECOND_CLIENT].into_iter(),
+        options,
+    );
     let client = SimClient::new(CLIENT);
     sim.register_client_with_primary(&client);
     sim.set_partition_durability(namespace(), iggy_common::Durability::Replicated);
@@ -574,4 +580,135 @@ fn given_a_primary_with_waiting_clients_when_it_steps_down_into_a_probe_should_a
         waiting.len(),
         CLIENTS.len()
     );
+}
+
+thread_local! {
+    /// The view whose partition `PrepareOk` frames [`record_ack`] records.
+    static ACK_VIEW: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// The ops of the frames that [`record_ack`] recorded.
+    static ACKS: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Record a partition `PrepareOk` of [`ACK_VIEW`] and let it through.
+fn record_ack(packet: &Packet) -> bool {
+    if packet.message.header().command == Command::PrepareOk {
+        let header: &PrepareOkHeader = bytemuck::checked::from_bytes(
+            &packet.message.as_slice()[..size_of::<PrepareOkHeader>()],
+        );
+        if header.view == ACK_VIEW.get() && header.group != METADATA_GROUP {
+            ACKS.with_borrow_mut(|acks| acks.push(header.op));
+        }
+    }
+    false
+}
+
+/// Replica 2 leads view 2 for a while and journals op 4, which nobody else
+/// gets. Replicas 0 and 1 then start a view on ops 1 to 3 with commit 2,
+/// and replica 2 adopts it. The cut of op 4 runs on its IO lane, and the
+/// adoption that finishes after the cut owes the `PrepareOk` of op 3 at once.
+#[test]
+fn given_a_deferred_view_truncation_when_the_adoption_finishes_should_acknowledge_the_kept_op() {
+    /// Shorter than the prepare timeout of the primary, so a resend of op 3
+    /// cannot draw the ack.
+    const ACK_STEPS: usize = 10;
+    let (mut sim, client) = partition_cluster(3, false);
+    let second = SimClient::new(SECOND_CLIENT);
+    sim.register_client_with_primary(&second);
+    commit_a_message(&mut sim, &client, 0, 3);
+    commit_a_message(&mut sim, &client, 0, 3);
+    let [old_primary, candidate, divergent] = [0, 1, 2].map(ProcessId::Replica);
+
+    // Op 3 reaches every replica, and no PrepareOk returns.
+    for backup in [candidate, divergent] {
+        sim.network
+            .link_filter_mut(backup, old_primary)
+            .remove(Command::PrepareOk);
+    }
+    let kept = client.send_messages(namespace(), &[Bytes::from_static(b"kept")]);
+    sim.submit_request(CLIENT, 0, kept.into_generic());
+    step_until(&mut sim, "a backup never journaled op 3", |sim| {
+        [1, 2].into_iter().all(|replica| {
+            sim.partition_journaled_header(replica, namespace(), 3)
+                .is_some()
+        })
+    });
+
+    lead_view_2_with_an_op_nobody_else_gets(&mut sim, &second);
+
+    // Replicas 0 and 1 start a view without replica 2.
+    sim.network.set_link_filter(old_primary, candidate, true);
+    sim.network.set_link_filter(candidate, old_primary, true);
+    sim.network.set_link_filter(divergent, candidate, false);
+    sim.network.set_link_filter(candidate, divergent, false);
+    let started = |sim: &Simulator| {
+        [0, 1].into_iter().find(|&replica| {
+            group(sim, replica).is_some_and(|group| {
+                group.status == Status::Normal && group.primary && group.view >= 3
+            })
+        })
+    };
+    step_until(&mut sim, "replicas 0 and 1 never started a view", |sim| {
+        started(sim).is_some()
+    });
+    let primary = started(&sim).expect("a view started");
+    let view = group(&sim, primary)
+        .expect("the primary hosts the group")
+        .view;
+    assert_eq!(group(&sim, primary).map(|group| group.commit), Some(2));
+
+    // Replica 2 adopts the view and cuts op 4 on its IO lane.
+    ACK_VIEW.set(view);
+    ACKS.with_borrow_mut(Vec::clear);
+    let primary = ProcessId::Replica(primary);
+    *sim.network.link_drop_packet_fn(divergent, primary) = Some(record_ack);
+    for peer in [old_primary, candidate] {
+        sim.network.set_link_filter(peer, divergent, true);
+        sim.network.set_link_filter(divergent, peer, true);
+    }
+    step_until(&mut sim, "replica 2 never adopted the view", |sim| {
+        group(sim, 2).is_some_and(|group| group.status == Status::Normal && group.view == view)
+    });
+    for _ in 0..ACK_STEPS {
+        sim.step();
+    }
+    *sim.network.link_drop_packet_fn(divergent, primary) = None;
+    let acks = ACKS.with_borrow(Clone::clone);
+    assert!(
+        acks.contains(&3),
+        "replica 2 adopted view {view} after the deferred cut and withheld the PrepareOk of op 3: \
+         {acks:?}"
+    );
+}
+
+/// Replica 0 drops out. Replica 1 never gets the votes of view 1, so replica
+/// 2 leads view 2, where replica 1 acknowledges nothing. Replica 2 then
+/// journals op 4, which reaches nobody else.
+fn lead_view_2_with_an_op_nobody_else_gets(sim: &mut Simulator, second: &SimClient) {
+    let [old_primary, candidate, divergent] = [0, 1, 2].map(ProcessId::Replica);
+    for backup in [candidate, divergent] {
+        sim.network.set_link_filter(old_primary, backup, false);
+        sim.network.set_link_filter(backup, old_primary, false);
+    }
+    sim.network
+        .link_filter_mut(divergent, candidate)
+        .remove(Command::DoViewChange);
+    sim.network
+        .link_filter_mut(candidate, divergent)
+        .remove(Command::PrepareOk);
+    step_until(sim, "replica 2 never led view 2", |sim| {
+        group(sim, 2)
+            .is_some_and(|group| group.status == Status::Normal && group.primary && group.view == 2)
+    });
+
+    // Op 4 reaches nobody else.
+    sim.network.set_link_filter(divergent, candidate, true);
+    sim.network
+        .link_filter_mut(divergent, candidate)
+        .remove(Command::Prepare);
+    sim.discover_partition_contexts(second);
+    let cut = second.send_messages(namespace(), &[Bytes::from_static(b"cut")]);
+    sim.submit_request(SECOND_CLIENT, 2, cut.into_generic());
+    step_until(sim, "replica 2 never journaled op 4", |sim| {
+        sim.partition_journaled_header(2, namespace(), 4).is_some()
+    });
 }
