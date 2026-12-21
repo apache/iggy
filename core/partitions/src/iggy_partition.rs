@@ -315,9 +315,6 @@ where
     pending_persisted_acks: RefCell<BTreeMap<u64, PrepareHeader>>,
     /// Without a WAL, an install must still preserve ops admitted to an ack.
     pub(crate) acknowledged_op: Cell<u64>,
-    /// Highest protected op discarded by an install that has not succeeded
-    /// yet. Survives the install transition, not replacement of the replica.
-    pub(crate) discarded_install_op_floor: u64,
     /// In-flight journal repair session. Boxed like the other session state of
     /// this struct, because idle partitions hold none of it.
     repair: Option<Box<RepairSession>>,
@@ -487,8 +484,9 @@ where
     /// in-memory / simulated partitions, where the persist gate is a no-op
     /// and views stay process-lifetime only. Behind `Rc` because the boot
     /// path opens the store once and hands the same instance here:
-    /// re-opening would fork the ping-pong sequence counter.
-    superblock: Option<PartitionSuperblock<SB>>,
+    /// re-opening would fork the ping-pong sequence counter. The attachment
+    /// is boxed to keep the install callback off the idle partition.
+    superblock: Option<Box<PartitionSuperblock<SB>>>,
     /// Serializes this partition's superblock writes so at most one is in
     /// flight: `PingPongSuperblock::write` picks its slot before it awaits,
     /// so two overlapping writers would target the same slot and could tear
@@ -945,6 +943,9 @@ struct PendingPartitionMaintenance {
     sidecars_next: bool,
     sidecars_yielding: bool,
     install_removals: VecDeque<Arc<str>>,
+    /// Protected local history discarded by an install that has not succeeded.
+    /// Keep it beyond the install transition, but off the idle partition.
+    discarded_install_op_floor: u64,
     eviction: Option<u64>,
     tiering: Option<PendingTiering>,
 }
@@ -988,6 +989,7 @@ impl PendingPartitionMaintenance {
         sidecars_next: false,
         sidecars_yielding: false,
         install_removals: VecDeque::new(),
+        discarded_install_op_floor: 0,
         eviction: None,
         tiering: None,
     };
@@ -997,6 +999,7 @@ impl PendingPartitionMaintenance {
             && self.removing.is_none()
             && self.removing_sidecars.is_empty()
             && self.install_removals.is_empty()
+            && self.discarded_install_op_floor == 0
             && self.is_idle_except_retention()
     }
 
@@ -1017,6 +1020,7 @@ impl PendingPartitionMaintenance {
             sidecars_next: _,
             sidecars_yielding: _,
             install_removals: _,
+            discarded_install_op_floor: _,
             eviction,
             tiering,
         } = self;

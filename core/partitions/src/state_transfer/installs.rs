@@ -604,9 +604,7 @@ where
         // this member may vote and lead again. Nothing else lifts the bar
         // a member that came back without its data was held under.
         if install.failure.is_none() {
-            if install.commit_op >= self.discarded_install_op_floor {
-                self.discarded_install_op_floor = 0;
-            }
+            self.clear_discarded_install_op_through(install.commit_op);
             self.consensus().set_recovery_election_allowed(true);
         }
         let outcome = install.failure.take().map_or_else(
@@ -1317,7 +1315,6 @@ where
         } else {
             journal.held_below(ceiling).unwrap_or(0)
         };
-        self.discarded_install_op_floor = self.discarded_install_op_floor.max(protected);
         if self.consensus().replica_count() > 1 {
             install.cleared_journal_head = install
                 .cleared_journal_head
@@ -1327,6 +1324,7 @@ where
             }
         }
         journal.clear_all();
+        self.retain_discarded_install_op(protected);
         self.reset_proof_walk_memory();
         self.log.journal_mut().info = crate::log::JournalInfo::default();
         self.consensus().note_journal_mutation();
@@ -1803,7 +1801,7 @@ where
     ) -> Result<(), PartitionInstallError> {
         // The old validation covered every protected op at or below its
         // offer. A mutating install can clear that evidence even without a WAL.
-        let discarded_floor = self.discarded_install_op_floor.max(
+        let discarded_floor = self.discarded_install_op_floor().max(
             self.protected_install_retry(isolated_retry)
                 .map_or(0, |previous| previous.commit_op),
         );

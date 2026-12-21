@@ -1885,7 +1885,7 @@ async fn given_failed_convergence_when_a_retry_erases_an_acked_op_should_refuse_
     assert!(receiver.transition.is_none());
     assert!(!receiver.log.journal().inner.holds_op(2));
     assert_eq!(receiver.consensus.commit_min(), 1);
-    assert_eq!(receiver.discarded_install_op_floor, 2);
+    assert_eq!(receiver.discarded_install_op_floor(), 2);
     std::fs::remove_dir(&log).unwrap();
 
     let bytes = offered_segment_bytes(&older);
@@ -1913,7 +1913,7 @@ async fn given_failed_convergence_when_a_retry_erases_an_acked_op_should_refuse_
         .await
         .unwrap();
     assert_eq!(receiver.consensus.commit_min(), 2);
-    assert_eq!(receiver.discarded_install_op_floor, 0);
+    assert_eq!(receiver.discarded_install_op_floor(), 0);
 }
 
 #[cfg(unix)]

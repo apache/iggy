@@ -1435,10 +1435,10 @@ where
         self.recovered_log_view = recovered.map(|state| state.log_view);
         self.consensus
             .restore_adopted_view(recovered.and_then(|state| state.adopted_view.as_ref()));
-        self.superblock = Some(super::PartitionSuperblock {
+        self.superblock = Some(Box::new(super::PartitionSuperblock {
             store: superblock,
             start_install: super::offset_frontier::start_install_superblock,
-        });
+        }));
         self.durable_offset_frontier
             .set(recovered.map_or(0, |state| state.offset_frontier));
         self.durable_offset_reserved

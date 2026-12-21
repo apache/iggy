@@ -225,6 +225,24 @@ where
         self.history_writes_pending() || !self.no_ack.is_empty()
     }
 
+    pub(crate) fn discarded_install_op_floor(&self) -> u64 {
+        self.maintenance.discarded_install_op_floor
+    }
+
+    pub(crate) fn retain_discarded_install_op(&mut self, op: u64) {
+        if op > self.discarded_install_op_floor() {
+            self.maintenance.discarded_install_op_floor = op;
+        }
+    }
+
+    pub(crate) fn clear_discarded_install_op_through(&mut self, op: u64) {
+        let floor = self.discarded_install_op_floor();
+        if floor != 0 && floor <= op {
+            self.maintenance.discarded_install_op_floor = 0;
+            self.maintenance.release_if_idle();
+        }
+    }
+
     /// Whether a writer or transition still owns the current history.
     pub fn history_writes_pending(&self) -> bool {
         self.io_active.get().is_some()
