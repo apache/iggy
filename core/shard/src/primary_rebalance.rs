@@ -38,7 +38,7 @@ use crate::{
 };
 use consensus::{
     Consensus, GroupRole, HeartbeatSchedule, Learner, MetadataHandle, PartitionsHandle,
-    QUORUM_REPLICATION_MAX, ReplicaSet, Status, VsrConsensus, quorum_view_change,
+    QUORUM_REPLICATION_MAX, ReplicaSet, VsrConsensus, quorum_view_change,
 };
 pub use iggy_binary_protocol::primitives::cluster::WireReachability as PeerReachability;
 use iggy_binary_protocol::primitives::partition_status::{
@@ -143,8 +143,9 @@ use losses::on_probation;
 use losses::{LostPrimary, record_failed_move};
 pub use outbox::{OutboxUnsent, PartitionStatusOutbox};
 pub use shedding::NodeHandoffState;
-use shedding::SHED_GRANT_TIMEOUT;
 pub use shedding::SHED_PASS_INTERVAL;
+#[cfg(test)]
+use shedding::least_given;
 
 /// Metadata consensus state and peer observations from shard 0 for cluster
 /// discovery responses.
@@ -2524,135 +2525,6 @@ where
         dispatch_partition_wire_actions::<B, _, MJ, _>(consensus, partition, wire).await;
     }
 
-    /// One step of the pass that gives up the partitions this shard leads.
-    ///
-    /// Each partition goes to the in-sync member that takes it, see
-    /// [`HeartbeatAnswers`], and took the fewest so far. A tie goes to the
-    /// member that an election would pick. The pass visits a
-    /// partition once: peers that leave at the same time hand partitions to
-    /// this node, and a second pass would send them around.
-    ///
-    /// Each handoff is a view change through the partition I/O lane, so the
-    /// limits on heartbeat votes pace the pass.
-    pub(crate) fn tick_primary_handoff(&self) {
-        let mut handoff = self.primary_handoff.borrow_mut();
-        let PrimaryHandoff::Walking {
-            shedding,
-            remaining,
-            handed_off,
-            given,
-            leaving,
-            answers,
-            answers_due_at,
-        } = &mut *handoff
-        else {
-            return;
-        };
-        let partitions = self.plane.partitions();
-        let now = self.bus.monotonic_now();
-        // The node waits for its own handoffs only. A view change that a peer
-        // started ends without it, and one that lost its quorum never ends.
-        // A target that cannot lead after all holds its view change until the
-        // status timeout. So the wait for each handoff has its own deadline.
-        handed_off.retain(|(namespace, wait_until)| {
-            now < *wait_until
-                && partitions.peek_by_ns(namespace).is_some_and(|partition| {
-                    let consensus = partition.consensus();
-                    // A view change whose next primary went away cannot end
-                    // before the status timeout.
-                    partition.primary_transfer_pending()
-                        || (consensus.status() == Status::ViewChange
-                            && self
-                                .bus
-                                .replica_is_up(consensus.primary_node(consensus.view())))
-                })
-        });
-        let waiting_for_answers = partitions.tick_clock().now() < *answers_due_at;
-        let mut started = 0usize;
-        for _ in 0..remaining.len().min(STATUS_ENTRIES_PER_FRAME) {
-            if started == crate::PARTITION_VIEW_CHANGE_VOTES_PER_TICK_MAX
-                || self.partition_view_moves_inflight.get()
-                    >= crate::PARTITION_VIEW_CHANGES_INFLIGHT_MAX
-            {
-                return;
-            }
-            let Some(namespace) = remaining.pop_back() else {
-                break;
-            };
-            let Some(partition) = partitions.peek_by_ns(&namespace) else {
-                continue;
-            };
-            let consensus = partition.consensus();
-            let candidates = self.handoff_candidates(consensus, *leaving);
-            let takers = answers.takers(namespace);
-            if waiting_for_answers && candidates & !takers != 0 {
-                remaining.push_front(namespace);
-                continue;
-            }
-            let confirmed = candidates & takers;
-            // An overloaded primary can still commit with fewer voters than an election needs.
-            if *shedding && confirmed.count_ones() as usize + 1 < consensus.quorum_view_change() {
-                continue;
-            }
-            let Some(target) = least_given(consensus, confirmed, given) else {
-                continue;
-            };
-            let expires_at = now
-                + if *shedding {
-                    SHED_GRANT_TIMEOUT
-                } else {
-                    GRANT_TIMEOUT
-                };
-            let request = PreparedPrimaryTransfer {
-                created_revision: partition.created_revision(),
-                configuration_epoch: consensus.configuration_epoch(),
-                expected_view: consensus.view(),
-                target,
-                expires_at,
-            };
-            if self.rebalance_incarnation_current(namespace, request.created_revision)
-                && partitions
-                    .get_mut_by_ns(&namespace)
-                    .is_some_and(|source| source.defer_primary_transfer(request))
-            {
-                given[usize::from(target)] += 1;
-                started += 1;
-                self.partition_view_moves_inflight
-                    .set(self.partition_view_moves_inflight.get() + 1);
-                // The transfer starts before it expires, and its view change
-                // gets one more grant to end.
-                handed_off.push((namespace, expires_at + GRANT_TIMEOUT));
-            }
-        }
-        if !remaining.is_empty() || !handed_off.is_empty() {
-            return;
-        }
-        // A request that expires in its drain, or whose target goes away,
-        // moves no primary, so this is not the number that moved.
-        let requested = given.iter().sum::<u32>();
-        *handoff = self.ended_primary_handoff(*shedding, requested, now);
-    }
-
-    /// The in-sync members of `consensus` that frames reach, except this node
-    /// and the nodes of `leaving`.
-    fn handoff_candidates(&self, consensus: &VsrConsensus<B>, leaving: u32) -> u32 {
-        let own = 1_u32
-            .checked_shl(u32::from(consensus.node_id()))
-            .unwrap_or(0);
-        consensus
-            .in_sync_nodes(consensus::MEMBER_LAG_MAX)
-            .map_or(0, |nodes| self.links_up(nodes & !own & !leaving))
-    }
-
-    /// The nodes of `nodes` that frames reach now. The in-sync mask of a quiet
-    /// group still names a node that went away after its last heartbeat.
-    fn links_up(&self, nodes: u32) -> u32 {
-        (0..u8::MAX)
-            .take(HANDOFF_NODES)
-            .filter(|node| nodes & (1 << node) != 0 && self.bus.replica_is_up(*node))
-            .fold(0, |up, node| up | (1 << node))
-    }
-
     fn rebalance_incarnation_current(&self, namespace: IggyNamespace, revision: u64) -> bool {
         self.shards_table.epoch_for(namespace) == Some(revision)
             && !self
@@ -2899,25 +2771,6 @@ fn node_mask(eligible: &[bool]) -> u32 {
         .filter_map(|(node, _)| u32::try_from(node).ok())
         .filter_map(|node| 1_u32.checked_shl(node))
         .fold(0, |mask, bit| mask | bit)
-}
-
-/// The node of `nodes` that took the fewest partitions of the pass. A tie goes
-/// to the node that leads first after the current view of `consensus`, so a
-/// lone group lands where an election would put it.
-fn least_given<B: MessageBus>(
-    consensus: &VsrConsensus<B>,
-    nodes: u32,
-    given: &[u32; HANDOFF_NODES],
-) -> Option<u8> {
-    (1..=u32::from(consensus.replica_count()))
-        .filter_map(|ahead| consensus.view().checked_add(ahead))
-        .map(|view| consensus.primary_node(view))
-        .filter(|&node| {
-            1_u32
-                .checked_shl(u32::from(node))
-                .is_some_and(|bit| nodes & bit != 0)
-        })
-        .min_by_key(|&node| given[usize::from(node)])
 }
 
 /// Ticks within which a member in normal status answers a heartbeat.

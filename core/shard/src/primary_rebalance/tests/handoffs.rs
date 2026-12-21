@@ -17,6 +17,7 @@
 
 use super::shedding::{send_to_sleep, set_overloaded};
 use super::*;
+use consensus::Status;
 
 fn ready_partition(replica: u8) -> (IggyPartition<Rc<RecordingBus>>, PrimaryRebalanceHeader) {
     let (shard, _inbox) = owner();

@@ -47,9 +47,10 @@
 //! of the node note, since a peer can report the view change before they see it.
 
 use super::grants::CededView;
+use super::shedding::SHED_GRANT_TIMEOUT;
 use super::{
-    MOVE_HOLD_INTERVAL, MOVE_WATCH_INTERVAL, PROBE_TIMEOUT, Peer, PrimaryRebalance,
-    SHED_GRANT_TIMEOUT, TargetBackoff, report_stale_after,
+    MOVE_HOLD_INTERVAL, MOVE_WATCH_INTERVAL, PROBE_TIMEOUT, Peer, PrimaryRebalance, TargetBackoff,
+    report_stale_after,
 };
 use crate::{IggyShard, RestorableMetadataStm, ShardsTable, TaggedSender};
 use consensus::{MetadataHandle, ReplicaSet, VsrConsensus};
