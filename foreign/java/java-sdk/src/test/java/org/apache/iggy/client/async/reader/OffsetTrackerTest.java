@@ -19,23 +19,18 @@
 
 package org.apache.iggy.client.async.reader;
 
-import io.netty.buffer.Unpooled;
 import org.apache.iggy.client.async.reader.FakeTransport.Read;
 import org.apache.iggy.exception.IggyErrorCode;
 import org.apache.iggy.exception.IggyOperationException;
 import org.apache.iggy.exception.IggyServerException;
-import org.apache.iggy.message.Checkpoint;
 import org.apache.iggy.message.DeferredPollOptions;
 import org.apache.iggy.message.FetchedMessages;
-import org.apache.iggy.message.Message;
-import org.apache.iggy.message.PolledMessages;
 import org.apache.iggy.message.PollingStrategy;
 import org.apache.iggy.partition.PartitionContext;
-import org.apache.iggy.serde.BytesDeserializer;
 import org.junit.jupiter.api.Test;
 
+import java.lang.reflect.Method;
 import java.math.BigInteger;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CancellationException;
@@ -56,7 +51,7 @@ class OffsetTrackerTest {
     private static final Map<Long, PollingStrategy> FROM_NEXT = Map.of(1L, PollingStrategy.next());
 
     private final FakeTransport transport = new FakeTransport(false);
-    private final OffsetTracker tracker = new OffsetTracker(true);
+    private final OffsetTracker tracker = new OffsetTracker();
     private final ReaderTransport trackedTransport = tracker.track(transport);
 
     @Test
@@ -293,33 +288,47 @@ class OffsetTrackerTest {
     }
 
     @Test
-    void shouldForgetOnlyTheOffsetOfTheLastDeliveredMessage() throws Exception {
+    void shouldForgetOnlyTheOffsetBeforeTheNextRead() throws Exception {
         trackedTransport
                 .store(1L, BigInteger.valueOf(5), FakeTransport.CONTEXT)
                 .get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
 
         Partition partition = new Partition(1L);
 
-        tracker.forgetDelivered(partition, partition);
-        partition.delivered = delivered(4);
-        tracker.forgetDelivered(partition, partition);
+        tracker.forgetBeforeExpected(partition, partition);
+        partition.received = BigInteger.valueOf(4);
+        tracker.forgetBeforeExpected(partition, partition);
         assertThat(tracker.lastStoredOffset(1L)).contains(BigInteger.valueOf(5));
 
-        partition.delivered = delivered(5);
-        tracker.forgetDelivered(partition, partition);
+        partition.received = BigInteger.valueOf(5);
+        tracker.forgetBeforeExpected(partition, partition);
         assertThat(tracker.lastStoredOffset(1L)).isEmpty();
     }
 
-    /** A partition that left the assignment and did not come back still forgets its delivered offset. */
+    /** A seek clears what the partition received, so the next read starts at the baseline of the seek. */
     @Test
-    void shouldForgetTheDeliveredOffsetOfAPartitionThatLeft() throws Exception {
+    void shouldForgetTheOffsetBeforeTheBaselineOfASeek() throws Exception {
+        trackedTransport
+                .store(1L, BigInteger.valueOf(9), FakeTransport.CONTEXT)
+                .get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        Partition partition = new Partition(1L);
+        partition.baseline = BigInteger.TEN;
+
+        tracker.forgetBeforeExpected(partition, partition);
+
+        assertThat(tracker.lastStoredOffset(1L)).isEmpty();
+    }
+
+    /** A partition that left the assignment and did not come back still forgets the offset before its next read. */
+    @Test
+    void shouldForgetTheOffsetOfAPartitionThatLeft() throws Exception {
         trackedTransport
                 .store(1L, BigInteger.valueOf(5), FakeTransport.CONTEXT)
                 .get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         Partition left = new Partition(1L);
-        left.delivered = delivered(5);
+        left.received = BigInteger.valueOf(5);
 
-        tracker.forgetDelivered(left, null);
+        tracker.forgetBeforeExpected(left, null);
 
         assertThat(tracker.lastStoredOffset(1L)).isEmpty();
     }
@@ -331,9 +340,9 @@ class OffsetTrackerTest {
                 .store(1L, BigInteger.valueOf(5), FakeTransport.CONTEXT)
                 .get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         Partition earlier = new Partition(1L);
-        earlier.delivered = delivered(5);
+        earlier.received = BigInteger.valueOf(5);
 
-        tracker.forgetDelivered(earlier, new Partition(1L));
+        tracker.forgetBeforeExpected(earlier, new Partition(1L));
 
         assertThat(tracker.lastStoredOffset(1L)).contains(BigInteger.valueOf(5));
     }
@@ -350,14 +359,15 @@ class OffsetTrackerTest {
         assertThat(tracker.lastStoredOffset(1L)).contains(BigInteger.valueOf(5));
     }
 
-    /** Without {@code OnRead} a seek writes nothing, so a move records nothing. */
+    /** A new method of the transport must reach the wrapped transport, which a default method would skip. */
     @Test
-    void shouldRecordNoMoveWithoutOnRead() {
-        OffsetTracker manual = new OffsetTracker(false);
-
-        manual.recordMove(1L, PollingStrategy.offset(BigInteger.valueOf(8)));
-
-        assertThat(manual.lastStoredOffset(1L)).isEmpty();
+    void shouldForwardEveryMethodOfTheTransport() throws Exception {
+        Class<?> tracking = trackedTransport.getClass();
+        for (Method method : ReaderTransport.class.getMethods()) {
+            assertThat(tracking.getDeclaredMethod(method.getName(), method.getParameterTypes()))
+                    .as(method.getName())
+                    .isNotNull();
+        }
     }
 
     /** A lost read records nothing, and a later read from the next offset records its end. */
@@ -383,17 +393,6 @@ class OffsetTrackerTest {
         read.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
 
         assertThat(tracker.lastStoredOffset(1L)).contains(BigInteger.valueOf(11));
-    }
-
-    private static Checkpoint delivered(long offset) {
-        return batch(offset).checkpoint().orElseThrow();
-    }
-
-    private static PolledMessages batch(long offset) {
-        FetchedMessages section = section(1, offset);
-        List<Message> messages = new ArrayList<>();
-        BytesDeserializer.readMessagesUntilMalformed(Unpooled.wrappedBuffer(section.records()), messages);
-        return new PolledMessages(1L, section.currentOffset(), 1L, messages, section.context());
     }
 
     private void cancelReadFromZero() throws InterruptedException {

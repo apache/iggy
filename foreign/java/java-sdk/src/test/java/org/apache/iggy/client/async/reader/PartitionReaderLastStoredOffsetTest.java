@@ -106,6 +106,28 @@ class PartitionReaderLastStoredOffsetTest {
         }
     }
 
+    /** The first read after a seek starts after the offset that the seek stored, so a lost one can store past it. */
+    @Test
+    void shouldForgetTheOffsetOfASeekWhenTheFirstReadAfterItIsLostUnderOnRead() throws Exception {
+        FakeTransport transport = new FakeTransport(false);
+        PartitionReader reader = standalone(transport, ON_READ, 1L);
+        try {
+            reader.seek(1L, PollingStrategy.offset(BigInteger.TEN)).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            assertThat(reader.lastStoredOffset(1L)).contains(BigInteger.valueOf(9));
+
+            reader.next();
+            transport
+                    .nextRead()
+                    .reply()
+                    .completeExceptionally(new IggyOperationException(IggyErrorCode.FETCH_PROGRESS_UNCERTAIN, 42));
+
+            await(() -> reader.lastStoredOffset(1L).isEmpty());
+            assertThat(reader.lastStoredOffset(1L)).isEmpty();
+        } finally {
+            reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        }
+    }
+
     @Test
     void shouldReportTheEndOfAReadAfterAnotherSessionMovedTheOffsetBackUnderOnRead() throws Exception {
         FakeTransport transport = new FakeTransport(false);

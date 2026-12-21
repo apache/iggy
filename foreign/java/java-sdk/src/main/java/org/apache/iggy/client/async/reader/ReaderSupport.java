@@ -123,7 +123,8 @@ final class ReaderSupport {
     /**
      * If the server holds an offset at or past {@code from}, this runs {@link #storeBefore}. Otherwise no read stored
      * from there, and the server refuses a delete of a missing offset and a store past the last message. When the
-     * server holds no offset, the tracked offset is forgotten.
+     * server holds no offset, no store of this reader survives, so the tracked offset is forgotten. A lower offset can
+     * come from another session, so it leaves the tracked offset as it is.
      */
     static CompletableFuture<Void> storeBeforeIfStored(
             ReaderTransport transport,

@@ -21,11 +21,9 @@ package org.apache.iggy.client.async.reader;
 
 import org.apache.iggy.consumergroup.ConsumerGroupAssignment;
 import org.apache.iggy.consumeroffset.ConsumerOffsetInfo;
-import org.apache.iggy.message.Checkpoint;
 import org.apache.iggy.message.DeferredPollOptions;
 import org.apache.iggy.message.FetchedMessages;
 import org.apache.iggy.message.PolledMessages;
-import org.apache.iggy.message.PollingKind;
 import org.apache.iggy.message.PollingStrategy;
 import org.apache.iggy.partition.PartitionContext;
 
@@ -38,6 +36,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 
+import static org.apache.iggy.client.async.reader.ReaderSupport.expected;
 import static org.apache.iggy.client.async.reader.ReaderSupport.unknownOutcome;
 import static org.apache.iggy.client.async.reader.ReaderSupport.unwrap;
 
@@ -47,17 +46,13 @@ import static org.apache.iggy.client.async.reader.ReaderSupport.unwrap;
  * succeeds, and a committing read records the end of each section that returned messages. Both record before their
  * future completes, so whoever sees the reply also sees the offset. A delete forgets the offset unless the server
  * refused it. A cancelled read and a store or read with an unknown outcome record nothing. A lookup records nothing,
- * except the lookup of the close, which calls {@link #forget} when the server holds no offset. Any thread can read the
- * offsets. The reader calls {@link #recordMove} under every policy, and it records only under {@code OnRead}, where
- * seeks and reads store. A batch records nothing when the reader hands it over, because its read already recorded it.
+ * except the lookup of the close, which calls {@link #forget} when the server holds no offset. A seek to offset 0 also
+ * calls it, since the server then holds none. Any thread can read the offsets. A batch records nothing when the reader
+ * hands it over, because its read already recorded it. So under {@code OnRead} the value can be ahead of the batches
+ * handed over, where the Rust SDK records the end of each batch that it hands over.
  */
 final class OffsetTracker {
     private final ConcurrentMap<Long, BigInteger> storedOffsets = new ConcurrentHashMap<>();
-    private final boolean onRead;
-
-    OffsetTracker(boolean onRead) {
-        this.onRead = onRead;
-    }
 
     /** The tracked offset of {@code partitionId}, or empty if none is tracked. */
     Optional<BigInteger> lastStoredOffset(long partitionId) {
@@ -69,21 +64,7 @@ final class OffsetTracker {
      * stores, deletes and committing reads leave on the server.
      */
     ReaderTransport track(ReaderTransport transport) {
-        return new OffsetTrackingTransport(transport, storedOffsets);
-    }
-
-    /**
-     * Records a seek under {@code OnRead} to {@code target}. A seek to an offset above 0 stored the offset before it,
-     * and one to offset 0 left the server without an offset. Other targets wrote nothing.
-     */
-    void recordMove(long partitionId, PollingStrategy target) {
-        if (onRead && target.kind() == PollingKind.Offset) {
-            if (target.value().signum() > 0) {
-                storedOffsets.put(partitionId, target.value().subtract(BigInteger.ONE));
-            } else {
-                storedOffsets.remove(partitionId);
-            }
-        }
+        return new OffsetTrackingTransport(transport);
     }
 
     /**
@@ -95,30 +76,29 @@ final class OffsetTracker {
     }
 
     /**
-     * Forgets the offset of {@code partition} if it equals the last message that the reader delivered from it. A lost
-     * read or a seek write with an unknown outcome can have stored past it, so that value is no longer known. A seek
+     * Forgets the offset of {@code partition} if it equals the offset before its next read. A lost read or a seek write
+     * with an unknown outcome can have stored past it, so that value is no longer known. The next read starts after the
+     * last delivered message, or after the offset that a seek stored, since a seek clears the delivered message. A seek
      * write of an earlier assignment can end after the partition came back as {@code current}, which keeps its value.
      */
-    void forgetDelivered(Partition partition, Partition current) {
-        Checkpoint delivered = partition.delivered;
-        if (delivered != null && (current == null || current == partition)) {
-            storedOffsets.remove(partition.id, delivered.offset());
+    void forgetBeforeExpected(Partition partition, Partition current) {
+        BigInteger expected = expected(partition);
+        if (expected != null && expected.signum() > 0 && (current == null || current == partition)) {
+            storedOffsets.remove(partition.id, expected.subtract(BigInteger.ONE));
         }
     }
 
-    /** Forgets the offset of {@code partition}, for when a lookup shows that the server holds none. */
-    void forget(long partition) {
-        storedOffsets.remove(partition);
+    /** Forgets the offset of {@code partitionId}, for when the server holds none. */
+    void forget(long partitionId) {
+        storedOffsets.remove(partitionId);
     }
 
     /** Sends each request through {@code transport} and records what its writes and committing reads stored. */
-    private static final class OffsetTrackingTransport implements ReaderTransport {
+    private final class OffsetTrackingTransport implements ReaderTransport {
         private final ReaderTransport transport;
-        private final ConcurrentMap<Long, BigInteger> storedOffsets;
 
-        OffsetTrackingTransport(ReaderTransport transport, ConcurrentMap<Long, BigInteger> storedOffsets) {
+        OffsetTrackingTransport(ReaderTransport transport) {
             this.transport = transport;
-            this.storedOffsets = storedOffsets;
         }
 
         @Override
