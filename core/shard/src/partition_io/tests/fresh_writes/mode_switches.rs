@@ -409,11 +409,6 @@ async fn given_a_send_staged_in_an_earlier_view_when_its_partition_leads_again_s
             .consensus()
     };
 
-    let mut scratch = Vec::new();
-    let leads = || {
-        let consensus = consensus();
-        consensus.view() == RETURN_VIEW && consensus.is_primary() && consensus.is_normal()
-    };
     let late = pumped(&owner, async {
         until(&owner, |owner| {
             owner
@@ -427,27 +422,7 @@ async fn given_a_send_staged_in_an_earlier_view_when_its_partition_leads_again_s
         let late = submit_send_to(&owner, stuck, 1, 100);
         until(&owner, |_| uploader.started() == 1).await;
         assert_eq!(consensus().view(), 0);
-
-        // Nothing here waits, so the pump runs no tick and no event until the
-        // partition leads again.
-        owner
-            .on_start_view_change(start_view_change(stuck, RETURN_VIEW))
-            .await;
-        assert!(!consensus().is_normal());
-        let vote = do_view_change_suffix(stuck, 1, RETURN_VIEW, 0, 0, &DvcSuffix::empty())
-            .transmute_header(|old, header: &mut DoViewChangeHeader| {
-                *header = old;
-                header.flags = DoViewChangeHeader::FLAG_LOG_SCANNED;
-                header.seal();
-            });
-        owner.on_message(MessageBag::DoViewChange(vote)).await;
-        for _ in 0..8 {
-            if leads() {
-                break;
-            }
-            assert!(owner.tick_partitions(&mut scratch).await.is_none());
-        }
-        assert!(leads(), "the partition leads view {RETURN_VIEW}");
+        lead_again(&owner, stuck, RETURN_VIEW).await;
         assert!(late.is_empty(), "nothing answered the send in between");
 
         uploader.settle(0, true);
@@ -462,6 +437,115 @@ async fn given_a_send_staged_in_an_earlier_view_when_its_partition_leads_again_s
         "the send staged in view 0 went to its partition in view {RETURN_VIEW}"
     );
     assert!(not_accepted(&late));
+}
+
+/// Make the partition `stuck`, which leads an earlier view, leave it and
+/// lead `view`. Nothing here waits, so the pump runs no tick and no event
+/// until the partition leads again, as on a shard that stalled.
+async fn lead_again(owner: &IoTestShard, stuck: IggyNamespace, view: u32) {
+    let consensus = || {
+        owner
+            .plane
+            .partitions()
+            .get_by_ns(&stuck)
+            .unwrap()
+            .consensus()
+    };
+    let leads = || {
+        let consensus = consensus();
+        consensus.view() == view && consensus.is_primary() && consensus.is_normal()
+    };
+    owner
+        .on_start_view_change(start_view_change(stuck, view))
+        .await;
+    assert!(!consensus().is_normal());
+    let vote = do_view_change_suffix(stuck, 1, view, 0, 0, &DvcSuffix::empty()).transmute_header(
+        |old, header: &mut DoViewChangeHeader| {
+            *header = old;
+            header.flags = DoViewChangeHeader::FLAG_LOG_SCANNED;
+            header.seal();
+        },
+    );
+    owner.on_message(MessageBag::DoViewChange(vote)).await;
+    let mut scratch = Vec::new();
+    for _ in 0..8 {
+        if leads() {
+            break;
+        }
+        assert!(owner.tick_partitions(&mut scratch).await.is_none());
+    }
+    assert!(leads(), "the partition leads view {view}");
+}
+
+/// The ops the partition `stuck` prepared.
+fn prepared(owner: &IoTestShard, stuck: IggyNamespace) -> u64 {
+    owner
+        .plane
+        .partitions()
+        .get_by_ns(&stuck)
+        .unwrap()
+        .consensus()
+        .sequencer()
+        .current_sequence()
+}
+
+/// A send waits for its upload while its partition leads view 0, and the
+/// partition stops placing its batches, so the next send waits here behind
+/// it. The partition leads view 2 before the pump lets the next send go,
+/// so it is answered as not accepted while the upload still runs, and
+/// never prepares.
+#[compio::test]
+async fn given_a_send_held_behind_an_upload_in_an_earlier_view_when_its_partition_leads_again_should_refuse_it()
+ {
+    const RETURN_VIEW: u32 = 2;
+    let directory = tempfile::tempdir().unwrap();
+    let owner = Box::pin(placing_owner(directory.path())).await;
+    give_publisher(&owner);
+    let uploader = GatedUploader::new();
+    owner.set_fresh_uploader(Some(uploader.clone()));
+    owner.set_fresh_upload_pace(Duration::ZERO, 1);
+    let stuck = place_stuck_partition(&owner);
+    switch_partition(&owner, stuck, true);
+
+    let (staged, held) = pumped(&owner, async {
+        until(&owner, |owner| {
+            owner
+                .plane
+                .partitions()
+                .get_by_ns(&stuck)
+                .unwrap()
+                .takes_placed_sends()
+        })
+        .await;
+        let staged = submit_send_to(&owner, stuck, 1, 100);
+        until(&owner, |_| uploader.started() == 1).await;
+        owner
+            .plane
+            .partitions()
+            .get_mut_by_ns(&stuck)
+            .unwrap()
+            .set_places_batches(false);
+        let held = submit_send_to(&owner, stuck, 2, 100);
+        until(&owner, IoTestShard::holds_routed_sends).await;
+
+        lead_again(&owner, stuck, RETURN_VIEW).await;
+        assert!(held.is_empty(), "nothing answered the send in between");
+        until(&owner, |_| !held.is_empty()).await;
+        assert!(staged.is_empty(), "the upload still runs");
+        assert!(!owner.holds_routed_sends());
+        uploader.settle(0, true);
+        until(&owner, |_| !staged.is_empty()).await;
+        (staged, held)
+    })
+    .await;
+
+    assert!(not_accepted(&held));
+    assert!(not_accepted(&staged));
+    assert_eq!(
+        prepared(&owner, stuck),
+        0,
+        "a send of view 0 prepared in view {RETURN_VIEW}"
+    );
 }
 
 /// A vote of the other replica of `partition`'s group for `view`. Two views
