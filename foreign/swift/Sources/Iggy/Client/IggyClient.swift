@@ -266,7 +266,7 @@ public final class IggyClient: Sendable {
     /// ``IggyErrorCode/invalidIdentifier``, and a partition payload that does
     /// not decode fails with ``IggyErrorCode/invalidCommand``. Each fails
     /// before anything is sent. A deferred poll (106) takes the route of a
-    /// poll, and a fetch (109) the route of its first target, with the fences
+    /// poll, and a fetch (109 or 111) goes as the typed fetch, with the fences
     /// and target limits of its payload.
     /// Options or targets the wire refuses fail with
     /// ``IggyErrorCode/invalidCommand``, and so does a cancellation (108):
@@ -295,7 +295,7 @@ public final class IggyClient: Sendable {
     /// replica answers once it applied the metadata this client saw.
     ///
     /// Replicated commands, `PollMessages`, `GetConsumerOffset`, the deferred
-    /// commands 106 to 108, and session-control codes fail with
+    /// commands 106 to 109 and 111, and session-control codes fail with
     /// ``IggyErrorCode/invalidCommand`` before anything is sent. A
     /// replica the roster does not list after one more roster read fails with
     /// ``IggyErrorCode/invalidIdentifier``. A replica that cannot be reached,

@@ -56,3 +56,16 @@ pub(in crate::types::configuration) fn parse_client_rack(value: &str) -> Result<
     }
     Ok(value.to_owned())
 }
+
+/// Checks the `client_rack` of a TCP, QUIC or WebSocket client config. Only
+/// `None` means a client without a rack, so an empty rack is a mistake.
+///
+/// # Errors
+///
+/// [`IggyError::InvalidConfiguration`] for an empty rack.
+pub fn validate_client_rack(client_rack: Option<&str>) -> Result<(), IggyError> {
+    if client_rack.is_some_and(str::is_empty) {
+        return Err(IggyError::InvalidConfiguration);
+    }
+    Ok(())
+}

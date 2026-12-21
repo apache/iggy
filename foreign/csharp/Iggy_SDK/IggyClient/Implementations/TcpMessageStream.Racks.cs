@@ -15,7 +15,6 @@
 // specific language governing permissions and limitations
 // under the License.
 
-using System.Runtime.ExceptionServices;
 using Apache.Iggy.Contracts;
 using Apache.Iggy.Enums;
 using Apache.Iggy.Exceptions;
@@ -76,77 +75,106 @@ public sealed partial class TcpMessageStream
     }
 
     /// <summary>
-    ///     Sends a fetch once to <paramref name="replica" /> as a FetchMessagesFromReplica. A section that the replica
-    ///     refuses pauses only its partition, and its route stays, because the primary did not move. Null when the
-    ///     whole read failed, so the caller reads from the primary: the replica is paused then, unless the failure
-    ///     was of the session, which the primary path waits to recover.
+    ///     Takes the deferred slot that the replica attempt of a fetch and its fallback to the primary share, so the
+    ///     fallback never waits behind other fetches for a second one. A wait past <paramref name="deadline" /> fails
+    ///     the fetch as the primary path fails it.
     /// </summary>
-    private async Task<FetchedMessages?> FetchFromReplicaAsync(byte replica, TopicKey key, byte[] body,
-        TimeSpan timeout, ulong generation, CancellationToken token)
+    private async Task AdmitDeferredAsync(long deadline, ulong generation, CancellationToken token)
     {
-        await _deferredRequests.WaitAsync(token);
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(token, _clientLifetime.Token);
+        cancellation.CancelAfter((int)Math.Clamp(deadline - Environment.TickCount64, 0, int.MaxValue));
         try
         {
-            var deadline = Environment.TickCount64 + (long)timeout.TotalMilliseconds;
-            VsrAttempt attempt;
-            try
-            {
-                if (await FindReadyReplicaAsync(replica, token) is not { } connection)
-                {
-                    PauseReplica(replica, null);
-                    return null;
-                }
-                attempt = await connection.SendAttemptAsync(CommandCodes.FETCH_MESSAGES_FROM_REPLICA_CODE, body,
-                    deadline, deadline, false, token, retryTransient: false,
-                    context: new PartitionContext(0, 0, _metadataWatermark));
-            }
-            catch (Exception error) when (error is not (ObjectDisposedException or OperationCanceledException))
-            {
-                PauseReplica(replica, error);
-                return null;
-            }
-
-            if (attempt.Error is { } failure)
-            {
-                if (failure is OperationCanceledException && token.IsCancellationRequested
-                    || failure is NotConnectedException or ObjectDisposedException)
-                {
-                    ExceptionDispatchInfo.Throw(CallerError(failure));
-                }
-                if (IsSessionFailure(failure))
-                {
-                    ScheduleSessionRecovery(generation);
-                    return null;
-                }
-                PauseReplica(replica, failure);
-                return null;
-            }
-
-            FetchedMessages fetched;
-            try
-            {
-                fetched = BinaryMapper.MapFetchedMessages(attempt.Response!, _configuration.MessageEncryptor);
-            }
-            catch (MalformedResponseException error)
-            {
-                attempt.Response!.Dispose();
-                PauseReplica(replica, error);
-                return null;
-            }
-
-            var refused = fetched.Sections.Where(section => section.Status != 0)
-                .Select(section => section.PartitionId).ToArray();
-            if (refused.Length > 0)
-            {
-                _racks.PausePartitions(key, refused, Environment.TickCount64);
-            }
-            return fetched;
+            await _deferredRequests.WaitAsync(cancellation.Token);
         }
-        finally
+        catch (OperationCanceledException) when (!token.IsCancellationRequested)
         {
-            _deferredRequests.Release();
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            throw _consensusSession.Ended(generation) ?? PollNotAccepted();
         }
     }
+
+    /// <summary>
+    ///     Sends a fetch once to <paramref name="replica" /> as a FetchMessagesFromReplica, in the deferred slot the
+    ///     caller holds. A section that the replica refuses pauses only its partition, and its route stays, because
+    ///     the primary did not move. Null when the whole read failed, so the caller reads from the primary, and
+    ///     <see cref="PausesReplica" /> decides whether the replica is paused. A stopped or disconnected client and a
+    ///     canceled read end the fetch instead.
+    /// </summary>
+    private async Task<FetchedMessages?> FetchFromReplicaAsync(byte replica, TopicKey key, byte[] body,
+        long deadline, ulong generation, CancellationToken token)
+    {
+        VsrConnection? connection;
+        lock (_pollRoutingGate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            connection = _replicaLinks.TryGetValue(replica, out var slot) ? slot.Connection : null;
+        }
+        // The primary serves the read at once, so a replica whose link is not up is not awaited.
+        if (connection is not { IsReady: true })
+        {
+            PauseReplica(replica, null);
+            return null;
+        }
+
+        var startedUnder = _consensusSession.Generation;
+        var attempt = await connection.SendAttemptAsync(CommandCodes.FETCH_MESSAGES_FROM_REPLICA_CODE, body,
+            deadline, deadline, false, token, retryTransient: false,
+            context: new PartitionContext(0, 0, _metadataWatermark));
+        if (attempt.Error is { } failure)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            token.ThrowIfCancellationRequested();
+            if (State == ConnectionState.Disconnected)
+            {
+                throw _consensusSession.Ended(generation) ?? new NotConnectedException();
+            }
+            if (IsSessionFailure(failure))
+            {
+                ScheduleSessionRecovery(startedUnder);
+            }
+            if (PausesReplica(failure, startedUnder != _consensusSession.Generation,
+                    Environment.TickCount64 >= deadline))
+            {
+                PauseReplica(replica, failure);
+            }
+            return null;
+        }
+
+        FetchedMessages fetched;
+        try
+        {
+            fetched = BinaryMapper.MapFetchedMessages(attempt.Response!, _configuration.MessageEncryptor);
+        }
+        catch (MalformedResponseException error)
+        {
+            attempt.Response!.Dispose();
+            PauseReplica(replica, error);
+            return null;
+        }
+
+        var refused = fetched.Sections.Where(section => section.Status != 0)
+            .Select(section => section.PartitionId).ToArray();
+        if (refused.Length > 0)
+        {
+            _racks.PausePartitions(key, refused, Environment.TickCount64);
+        }
+        return fetched;
+    }
+
+    /// <summary>
+    ///     Whether a replica that failed the whole read of a fetch reads from the primaries for a while. A refusal of
+    ///     the session, also one that only detached the link of the replica from a session that stays bound, says
+    ///     nothing of the replica, and neither does a failure that came back past the deadline of the fetch or under
+    ///     another session. The primary path meets those again, and recovers the session or fails as any read does.
+    /// </summary>
+    internal static bool PausesReplica(Exception failure, bool sessionChanged, bool deadlinePassed) =>
+        !sessionChanged && !deadlinePassed && !IsSessionFailure(failure, binding: true)
+        && failure is not (IggyInvalidStatusCodeException { FromServer: true, StatusCode: VsrError.STALE_CLIENT }
+            or IggyInvalidStatusCodeException
+        {
+            InnerException: IggyInvalidStatusCodeException { StatusCode: VsrError.UNAUTHENTICATED }
+        });
 
     /// <summary>The node that reads each partition, whose primaries are <paramref name="primaries" />.</summary>
     private async ValueTask<byte[]> ReadNodesAsync(Identifier streamId, Identifier topicId,

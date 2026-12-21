@@ -21,9 +21,10 @@
 /// the partitions whose primary is in it for balanced sends, as
 /// `core/sdk/src/driver/racks.rs` in the Rust SDK.
 extension IggyClient {
-    /// The rack of the client, nil when it has none.
+    /// The rack of the client, nil when it has none. The client never
+    /// connects with an empty one.
     var clientRack: String? {
-        configuration.clientRack.flatMap { $0.isEmpty ? nil : $0 }
+        configuration.clientRack
     }
 
     /// The node that reads a partition of the topic, given its primary, after
@@ -71,7 +72,8 @@ extension IggyClient {
     /// its primary for a while, and its route stays, as the primary did not
     /// move. A failure of the whole read, a reply that does not decode
     /// included, has the replica read from the primaries for a while, unless
-    /// the replica took no part in it.
+    /// the replica took no part in it. The caller holds the deferred lease
+    /// that `deferred` marks.
     func fetchFromReplica(
         _ replica: UInt8, streamID: Identifier, topicID: Identifier, partitions: [UInt32], deferred: PollRouter.Deferred, lineage: UInt64
     ) async throws -> (body: [UInt8], sections: [FetchSection])? {

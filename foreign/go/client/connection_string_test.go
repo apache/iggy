@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/apache/iggy/foreign/go/client/tcp"
+	ierror "github.com/apache/iggy/foreign/go/errors"
 	"github.com/apache/iggy/foreign/go/internal/command"
 	. "github.com/apache/iggy/foreign/go/internal/fakevsr"
 	"github.com/apache/iggy/foreign/go/internal/vsr"
@@ -124,7 +125,7 @@ func TestParseConnectionString_ClientRackLandsOnTheClientAndMustNotBeEmpty(t *te
 	assert.Equal(t, "zone-a", applyOptions(t, zone).GetClientRack())
 
 	empty, err := ParseConnectionString("iggy://iggy:secret@localhost:8090?client_rack=")
-	require.Error(t, err)
+	require.ErrorIs(t, err, ierror.ErrInvalidConnectionString)
 	assert.Empty(t, empty)
 }
 

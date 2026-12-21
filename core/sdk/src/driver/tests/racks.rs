@@ -16,11 +16,17 @@
 // under the License.
 
 use super::*;
+use crate::quic::quic_client::QuicClient;
+use crate::websocket::websocket_client::WebSocketClient;
 use iggy_binary_protocol::WireName;
 use iggy_binary_protocol::codes::{GET_NODE_RACKS_CODE, GET_PARTITIONS_CODE};
 use iggy_binary_protocol::responses::PageResponse;
 use iggy_binary_protocol::responses::system::{NodeRackResponse, NodeRacksResponse};
 use iggy_binary_protocol::responses::topics::get_topic::PartitionResponse;
+use iggy_common::{
+    QuicClientConfig, QuicClientConfigBuilder, TcpClientConfig, TcpClientConfigBuilder,
+    WebSocketClientConfig, WebSocketClientConfigBuilder,
+};
 
 const CLIENT_RACK: &str = "zone-a";
 
@@ -106,6 +112,19 @@ impl Fixture {
 
     fn primary_reads(&self) -> Vec<Received> {
         self.cluster.received(FETCH_MESSAGES_CODE)
+    }
+
+    /// The node that reads `partition_id` now, which is [`PRIMARY`] while
+    /// [`LOCAL`] is paused.
+    fn read_node(&self, partition_id: u32) -> u8 {
+        self.driver.racks().read_node(
+            CLIENT_RACK,
+            &self.stream_id,
+            &self.topic_id,
+            partition_id,
+            PRIMARY,
+            Instant::now(),
+        )
     }
 }
 
@@ -218,6 +237,199 @@ async fn given_a_replica_that_fails_a_read_when_fetching_should_read_from_the_pr
     assert_eq!(
         endpoints(&f.primary_reads()),
         [endpoint(PRIMARY), endpoint(PRIMARY)]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_session_refusal_from_the_replica_when_fetching_should_read_from_the_primary_without_pausing_the_replica()
+ {
+    let f = Fixture::in_rack().await;
+    f.groups(&[PARTITION_ID]).await;
+    let binds = f.cluster.count(BIND_SESSION_CODE);
+    f.cluster.script(
+        &endpoint(LOCAL),
+        FETCH_MESSAGES_FROM_REPLICA_CODE,
+        [Answer::Refuse(IggyError::Unauthenticated)],
+    );
+    let request = fetch([PARTITION_ID], false, &WirePollingStrategy::offset(0));
+
+    f.driver.fetch_messages(&request).await.unwrap();
+
+    assert_eq!(endpoints(&f.replica_reads()), [endpoint(LOCAL)]);
+    assert_eq!(endpoints(&f.primary_reads()), [endpoint(PRIMARY)]);
+    assert_eq!(f.read_node(PARTITION_ID), LOCAL);
+    eventually("the detached replica binds the same session again", || {
+        f.cluster.count(BIND_SESSION_CODE) > binds
+            && f.driver.links.ready_replicas().contains(&LOCAL)
+    })
+    .await;
+    f.driver.fetch_messages(&request).await.unwrap();
+    assert_eq!(
+        endpoints(&f.replica_reads()),
+        [endpoint(LOCAL), endpoint(LOCAL)]
+    );
+    assert_eq!(f.primary_reads().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_replica_that_evicts_a_stale_client_when_fetching_should_read_from_the_primary_without_pausing_the_replica()
+ {
+    let f = Fixture::in_rack().await;
+    f.groups(&[PARTITION_ID]).await;
+    f.cluster.script(
+        &endpoint(LOCAL),
+        FETCH_MESSAGES_FROM_REPLICA_CODE,
+        [Answer::Evict(EvictionReason::StaleClient)],
+    );
+
+    f.driver
+        .fetch_messages(&fetch(
+            [PARTITION_ID],
+            false,
+            &WirePollingStrategy::offset(0),
+        ))
+        .await
+        .unwrap();
+
+    assert_eq!(endpoints(&f.replica_reads()), [endpoint(LOCAL)]);
+    assert_eq!(endpoints(&f.primary_reads()), [endpoint(PRIMARY)]);
+    assert_eq!(f.read_node(PARTITION_ID), LOCAL);
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_replica_without_a_link_when_fetching_should_pause_it_and_read_from_the_primary_at_once()
+ {
+    let f = Fixture::in_rack().await;
+    f.groups(&[PARTITION_ID]).await;
+    f.cluster.down.lock().unwrap().insert(endpoint(LOCAL));
+    f.cluster.drop_connections(&endpoint(LOCAL));
+    eventually("the link to the replica is gone", || {
+        !f.driver.links.ready_replicas().contains(&LOCAL)
+    })
+    .await;
+    // A read that waited for the replica would wait for a roster too.
+    for node in 0..REPLICAS {
+        f.cluster.script(
+            &endpoint(node),
+            GET_CLUSTER_METADATA_CODE,
+            repeat_n(Answer::Silence, ENDLESS),
+        );
+    }
+
+    timeout(
+        CALLER_TIMEOUT,
+        f.driver.fetch_messages(&fetch(
+            [PARTITION_ID],
+            false,
+            &WirePollingStrategy::offset(0),
+        )),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    assert!(f.replica_reads().is_empty());
+    assert_eq!(endpoints(&f.primary_reads()), [endpoint(PRIMARY)]);
+    assert_eq!(f.read_node(PARTITION_ID), PRIMARY);
+}
+
+#[tokio::test]
+async fn given_a_replica_reply_that_does_not_decode_when_fetching_should_pause_the_replica_and_read_from_the_primary()
+ {
+    let f = Fixture::in_rack().await;
+    f.groups(&[PARTITION_ID]).await;
+    f.cluster.script(
+        &endpoint(LOCAL),
+        FETCH_MESSAGES_FROM_REPLICA_CODE,
+        [Answer::Body(vec![1, 2, 3])],
+    );
+    let request = fetch([PARTITION_ID], false, &WirePollingStrategy::offset(0));
+
+    let sections = f.driver.fetch_sections(&request).await.unwrap();
+    f.driver.fetch_messages(&request).await.unwrap();
+
+    assert!(sections.is_empty());
+    assert_eq!(endpoints(&f.replica_reads()), [endpoint(LOCAL)]);
+    assert_eq!(
+        endpoints(&f.primary_reads()),
+        [endpoint(PRIMARY), endpoint(PRIMARY)]
+    );
+}
+
+#[tokio::test]
+async fn given_a_raw_fetch_when_sending_should_read_it_as_a_typed_fetch_and_refuse_it_to_a_named_replica()
+ {
+    let f = Fixture::in_rack().await;
+    f.groups(&[PARTITION_ID]).await;
+    let body = fetch([PARTITION_ID], false, &WirePollingStrategy::offset(0)).to_bytes();
+
+    for code in [FETCH_MESSAGES_CODE, FETCH_MESSAGES_FROM_REPLICA_CODE] {
+        assert_eq!(
+            f.driver
+                .send_to_replica(code, body.clone(), LOCAL)
+                .await
+                .unwrap_err(),
+            IggyError::InvalidCommand,
+            "{code}"
+        );
+        f.driver.send_raw(code, body.clone(), None).await.unwrap();
+    }
+
+    assert_eq!(
+        endpoints(&f.replica_reads()),
+        [endpoint(LOCAL), endpoint(LOCAL)]
+    );
+    assert!(f.primary_reads().is_empty());
+}
+
+#[test]
+fn given_an_empty_client_rack_when_building_or_creating_a_client_should_refuse_it() {
+    let empty = Some(String::new());
+
+    assert_eq!(
+        TcpClientConfigBuilder::new()
+            .with_client_rack("")
+            .build()
+            .unwrap_err(),
+        IggyError::InvalidConfiguration
+    );
+    assert_eq!(
+        QuicClientConfigBuilder::new()
+            .with_client_rack("")
+            .build()
+            .unwrap_err(),
+        IggyError::InvalidConfiguration
+    );
+    assert_eq!(
+        WebSocketClientConfigBuilder::new()
+            .with_client_rack("")
+            .build()
+            .unwrap_err(),
+        IggyError::InvalidConfiguration
+    );
+    assert_eq!(
+        TcpClient::create(Arc::new(TcpClientConfig {
+            client_rack: empty.clone(),
+            ..TcpClientConfig::default()
+        }))
+        .unwrap_err(),
+        IggyError::InvalidConfiguration
+    );
+    assert_eq!(
+        QuicClient::create(Arc::new(QuicClientConfig {
+            client_rack: empty.clone(),
+            ..QuicClientConfig::default()
+        }))
+        .unwrap_err(),
+        IggyError::InvalidConfiguration
+    );
+    assert_eq!(
+        WebSocketClient::create(Arc::new(WebSocketClientConfig {
+            client_rack: empty,
+            ..WebSocketClientConfig::default()
+        }))
+        .unwrap_err(),
+        IggyError::InvalidConfiguration
     );
 }
 

@@ -19,6 +19,7 @@
 
 package org.apache.iggy.client.async.tcp;
 
+import org.apache.iggy.client.blocking.tcp.IggyTcpClient;
 import org.apache.iggy.exception.IggyInvalidArgumentException;
 import org.junit.jupiter.api.Test;
 
@@ -87,5 +88,20 @@ class AsyncIggyTcpClientBuilderConnectionStringTest {
         assertThatThrownBy(() -> AsyncIggyTcpClient.builder().clientRack("").build())
                 .isInstanceOf(IggyInvalidArgumentException.class)
                 .hasMessageContaining("ClientRack");
+    }
+
+    @Test
+    void shouldRejectAnEmptyClientRackOfTheBlockingBuilderAndOfAConnectionString() {
+        String emptyRack = "iggy://iggy:iggy@localhost:8090?client_rack=";
+
+        assertThatThrownBy(() -> IggyTcpClient.builder().clientRack("").build())
+                .isInstanceOf(IggyInvalidArgumentException.class)
+                .hasMessageContaining("ClientRack");
+        assertThatThrownBy(() -> AsyncIggyTcpClient.builder().fromConnectionString(emptyRack))
+                .isInstanceOf(IggyInvalidArgumentException.class)
+                .hasMessageContaining("client_rack");
+        assertThatThrownBy(() -> IggyTcpClient.builder().fromConnectionString(emptyRack))
+                .isInstanceOf(IggyInvalidArgumentException.class)
+                .hasMessageContaining("client_rack");
     }
 }

@@ -17,7 +17,7 @@
 
 use crate::{
     AutoLogin, IggyDuration, IggyError, NonZeroIggyDuration, PendingOperationsConfig,
-    WebSocketClientConfig, validate_server_addresses,
+    WebSocketClientConfig, validate_client_rack, validate_server_addresses,
 };
 
 /// Builder for the WebSocket client configuration.
@@ -189,9 +189,11 @@ impl WebSocketClientConfigBuilder {
     ///
     /// `IggyError::InvalidIpAddress` when an endpoint of the trimmed server
     /// address is not `host:port` or `[ipv6]:port` with a valid port.
+    /// `IggyError::InvalidConfiguration` when the client rack is empty.
     pub fn build(mut self) -> Result<WebSocketClientConfig, IggyError> {
         self.config.server_address = self.config.server_address.trim().to_owned();
         validate_server_addresses(&self.config.server_address)?;
+        validate_client_rack(self.config.client_rack.as_deref())?;
 
         Ok(self.config)
     }

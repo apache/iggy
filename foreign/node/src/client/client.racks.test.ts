@@ -38,6 +38,7 @@ const PRIMARY = 0;
 const TOPIC = 'topic';
 const NOT_PRIMARY = 89;
 const INVALID_COMMAND = 3;
+const UNAUTHENTICATED = 40;
 const PARTITIONS_COUNT = 4;
 
 const racks = (): RackCache => {
@@ -300,6 +301,9 @@ const fetchBody = (partitions: number[], strategy: FetchTarget['pollingStrategy'
 const fetch = async (client: CommandResponseStream, body: Buffer) =>
   FETCH_MESSAGES.deserialize(await client.sendCommand(COMMAND_CODE.FetchMessages, body));
 
+const pausedNodes = (client: CommandResponseStream): Map<number, number> =>
+  (client as unknown as { racks: { pausedNodes: Map<number, number> } }).racks.pausedNodes;
+
 describe('rack-aware client', () => {
   it('sends a fetch to the replica in its rack, and groups partitions by the node that reads them', async () => {
     const cluster = await startRackCluster((frame) => reply(frame, servedSections(frame)));
@@ -338,8 +342,8 @@ describe('rack-aware client', () => {
   });
 
   it('pauses only the partition of a section the replica refuses, and keeps its route', async () => {
-    const cluster = await startRackCluster((frame) =>
-      reply(frame, fetchReply([{ partitionId: 0 }, { partitionId: 1, status: NOT_PRIMARY }])));
+    const cluster = await startRackCluster((frame) => reply(frame, fetchReply(fetchedPartitions(frame)
+      .map((partitionId) => ({ partitionId, status: partitionId === 1 ? NOT_PRIMARY : 0 })))));
     try {
       await cluster.client.readinessGroups(1, 2, [0, 1]);
       const refused = await fetch(cluster.client, fetchBody([0, 1]));
@@ -353,11 +357,50 @@ describe('rack-aware client', () => {
     } finally { await cluster.close(); }
   });
 
-  it('refuses a raw FetchMessagesFromReplica', async () => {
-    const cluster = await startRackCluster((frame) => reply(frame));
+  it('reads from the primary when the replica reply does not decode, and pauses the replica', async () => {
+    const cluster = await startRackCluster((frame) => reply(frame, fetchReply([{ partitionId: 0 }]).subarray(0, 8)));
     try {
-      await assert.rejects(cluster.client.sendCommand(COMMAND_CODE.FetchMessagesFromReplica, fetchBody([0])),
+      await cluster.client.readinessGroups(1, 2, [0, 1]);
+      assert.equal((await fetch(cluster.client, fetchBody([0, 1]))).length, 2);
+      await fetch(cluster.client, fetchBody([0, 1]));
+      assert.equal(cluster.count(cluster.local, COMMAND_CODE.FetchMessagesFromReplica), 1);
+      assert.equal(cluster.count(cluster.primary, COMMAND_CODE.FetchMessages), 2);
+      assert.equal(pausedNodes(cluster.client).has(1), true);
+    } finally { await cluster.close(); }
+  });
+
+  it('reads from the primary without pausing the replica when the replica refuses the session', async () => {
+    const cluster = await startRackCluster((frame) => reply(frame, Buffer.alloc(0), UNAUTHENTICATED));
+    try {
+      await cluster.client.readinessGroups(1, 2, [0, 1]);
+      assert.equal((await fetch(cluster.client, fetchBody([0, 1]))).length, 2);
+      assert.equal(cluster.count(cluster.local, COMMAND_CODE.FetchMessagesFromReplica), 1);
+      assert.equal(cluster.count(cluster.primary, COMMAND_CODE.FetchMessages), 1);
+      assert.equal(pausedNodes(cluster.client).has(1), false);
+    } finally { await cluster.close(); }
+  });
+
+  it('sends a raw FetchMessagesFromReplica the way of a raw FetchMessages', async () => {
+    const cluster = await startRackCluster((frame) => reply(frame, servedSections(frame)));
+    try {
+      await cluster.client.readinessGroups(1, 2, [0, 1]);
+      const raw = (body: Buffer) => cluster.client.sendCommand(COMMAND_CODE.FetchMessagesFromReplica, body);
+      assert.deepEqual(FETCH_MESSAGES.deserialize(await raw(fetchBody([0, 1]))).map(({ partitionId }) => partitionId),
+        [0, 1]);
+      await raw(fetchBody([0], PollingStrategy.Offset(0n), true));
+      assert.equal(cluster.count(cluster.local, COMMAND_CODE.FetchMessagesFromReplica), 1);
+      assert.equal(cluster.count(cluster.primary, COMMAND_CODE.FetchMessages), 1);
+      assert.equal(cluster.count(cluster.primary, COMMAND_CODE.FetchMessagesFromReplica), 0);
+    } finally { await cluster.close(); }
+  });
+
+  it('refuses a raw FetchMessagesFromReplica to a replica that the caller names', async () => {
+    const cluster = await startRackCluster((frame) => reply(frame, servedSections(frame)));
+    try {
+      await assert.rejects(
+        cluster.client.sendCommand(COMMAND_CODE.FetchMessagesFromReplica, fetchBody([0]), { replica: 1 }),
         (error: unknown) => (error as { errorCode?: number }).errorCode === INVALID_COMMAND);
+      assert.equal(cluster.local.frames.length, 0);
     } finally { await cluster.close(); }
   });
 

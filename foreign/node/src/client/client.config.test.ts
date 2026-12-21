@@ -145,8 +145,9 @@ describe('normalizeClientConfig', () => {
       assert.throws(() => normalizeClientConfig({ ...config(), maxPendingOperationBytes }), /maxPendingOperationBytes/);
   });
 
-  it('keeps a client rack and refuses an empty one', () => {
+  it('keeps a client rack, takes null for none and refuses an empty one', () => {
     assert.equal(normalizeClientConfig(config()).clientRack, undefined);
+    assert.equal(normalizeClientConfig({ ...config(), clientRack: null as unknown as string }).clientRack, undefined);
     assert.equal(normalizeClientConfig({ ...config(), clientRack: 'zone-a' }).clientRack, 'zone-a');
     assert.throws(() => normalizeClientConfig({ ...config(), clientRack: '' }), /clientRack/);
   });

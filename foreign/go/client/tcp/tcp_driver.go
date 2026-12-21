@@ -158,7 +158,7 @@ func (c *IggyTcpClient) driveWithProtocol(ctx context.Context, code command.Code
 		}
 		// After the lanes, so that a poll queued behind a parked poll of its
 		// partition leaves the slot to deferred calls of other partitions.
-		if budget != nil && !slotTaken {
+		if budget != nil && !slotTaken && ctx.Value(deferredSlotKey{}) == nil {
 			select {
 			case c.deferred <- struct{}{}:
 				slotTaken = true
@@ -724,7 +724,7 @@ func (c *IggyTcpClient) readOnLink(ctx context.Context, link *tcpLink, code comm
 	}
 	if reply.err != nil {
 		if bound && isDetachedError(reply.err) {
-			return nil, ierror.ErrTransientNotCommitted
+			return nil, &detachedLinkError{err: ierror.ErrTransientNotCommitted}
 		}
 		return nil, reply.err
 	}
@@ -736,7 +736,7 @@ func (c *IggyTcpClient) readOnLink(ctx context.Context, link *tcpLink, code comm
 		return nil, ierror.ErrUnauthenticated
 	}
 	if code != command.BindSessionCode && closeIfDetached(link, outcome, bound) && errors.Is(outcome.Err, ierror.ErrUnauthenticated) {
-		return nil, ierror.ErrTransientNotAccepted
+		return nil, &detachedLinkError{err: ierror.ErrTransientNotAccepted}
 	}
 	return outcome.Body, outcome.Err
 }
@@ -755,6 +755,14 @@ func isDetachedError(err error) bool {
 	var eviction *vsr.EvictionError
 	return errors.As(err, &eviction) && (eviction.Reason == vsr.EvictionNoSession || eviction.Reason == vsr.EvictionStaleClient)
 }
+
+// detachedLinkError is the transient error of a link that the server
+// detached from a session that is still bound. The next bind of the link
+// decides, so the failure says nothing of the node behind the link.
+type detachedLinkError struct{ err error }
+
+func (e *detachedLinkError) Error() string { return e.err.Error() }
+func (e *detachedLinkError) Unwrap() error { return e.err }
 
 // Acceptance and credential publication share a lock: a concurrent refusal
 // must compare the credentials from every successful reply already accepted.

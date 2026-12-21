@@ -236,7 +236,7 @@ cli, err := client.NewIggyClient(
 
 `tcp.WithTLSValidateCertificate` controls certificate validation. The client also accepts `client.WithLogger` for a custom `*slog.Logger` and runs a built-in heartbeat loop (every 5 seconds by default) once connected.
 
-`tcp.WithClientRack("eu-west-1a")`, or `client_rack=eu-west-1a` in a connection string, names the rack of the client, so it [reads and sends in its rack](/docs/clustering/client-failover#read-and-send-in-the-clients-rack). The connection string refuses an empty rack.
+`tcp.WithClientRack("eu-west-1a")`, or `client_rack=eu-west-1a` in a connection string, names the rack of the client, so it [reads and sends in its rack](/docs/clustering/client-failover#read-and-send-in-the-clients-rack). An empty rack is refused, by the connection string, and with `ierror.ErrInvalidConfiguration` by `client.NewIggyClient` and `Connect`.
 
 ## Payload encryption
 

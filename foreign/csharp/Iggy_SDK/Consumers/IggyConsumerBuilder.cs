@@ -410,6 +410,11 @@ public class IggyConsumerBuilder
             throw new InvalidOperationException("SendBufferSize must be greater than 0 when set.");
         }
 
+        if (Config.ClientRack is { Length: 0 })
+        {
+            throw new InvalidOperationException("ClientRack must not be empty when set.");
+        }
+
         if (Config.PollOptions is null)
         {
             throw new InvalidOperationException("PollOptions must be set.");

@@ -84,6 +84,20 @@ public class IggyConsumerBuilderTests
     }
 
     [Fact]
+    public void Build_WithAnEmptyClientRack_Throws()
+    {
+        var builder = IggyConsumerBuilder
+            .Create(StreamId, TopicId, Consumer.New(1))
+            .WithPartitions(1)
+            .WithConnection(Protocol.Tcp, "127.0.0.1:8090", "user", "pass");
+        builder.Config.ClientRack = "";
+
+        var error = Assert.Throws<InvalidOperationException>(() => builder.Build());
+
+        Assert.Contains("ClientRack", error.Message);
+    }
+
+    [Fact]
     public void Build_WithEncryptorAndOnReadCommit_Throws()
     {
         var builder = IggyConsumerBuilder

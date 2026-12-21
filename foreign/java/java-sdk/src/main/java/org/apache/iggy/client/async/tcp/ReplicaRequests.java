@@ -27,10 +27,16 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 
-/** A non-replicated request that the caller sends to a replica of its choice, see PollRouter#replicaRequest. */
+/** A non-replicated request that the caller sends to a replica of its choice. */
 final class ReplicaRequests {
     private ReplicaRequests() {}
 
+    /**
+     * Sends a non-replicated request to the replica with {@code replicaId} on its link, stamped with the session's
+     * metadata watermark. An id that the roster does not name after a roster read fails with code 6. A lost link or a
+     * refusal with code 58 goes to the same replica again until the deadline, which ends the call with code 58. Any
+     * other reply, code 89 included, is the caller's, because the caller chose the node.
+     */
     static CompletableFuture<ByteBuf> send(
             PollRouter router,
             Supplier<AsyncTcpConnection> coordinator,
@@ -52,7 +58,7 @@ final class ReplicaRequests {
             byte[] payload,
             long deadline,
             CompletableFuture<ByteBuf> result) {
-        router.replicaLink(replicaId, deadline)
+        router.replicaLink(replicaId, deadline, true)
                 .thenCompose(link -> link.sendRouted(
                         code,
                         Unpooled.wrappedBuffer(payload),

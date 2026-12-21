@@ -169,14 +169,14 @@ final class RackRouting {
 
     /**
      * Sends the fetch whose body is {@code payload} once to {@code replica} as FetchMessagesFromReplica, which takes
-     * the same body and gives the same reply. Unlike the primary path, it never tries again, because the primary can
-     * serve what the replica could not.
+     * the same body and gives the same reply. Unlike the primary path, it never tries again and never waits for the
+     * link of the replica to dial, because the primary can serve what the replica could not.
      */
     CompletableFuture<ByteBuf> fetch(int replica, ByteBuf payload, long deadline) {
         CompletableFuture<ByteBuf> result = new CompletableFuture<>();
         CompletableFuture<AsyncTcpConnection> link;
         try {
-            link = router.replicaLink(replica, deadline);
+            link = router.replicaLink(replica, deadline, false);
         } catch (RuntimeException error) {
             payload.release();
             result.completeExceptionally(error);
@@ -228,6 +228,16 @@ final class RackRouting {
      */
     void pausePartitions(byte[] topic, List<Long> partitions) {
         cache.pausePartitions(TargetKey.of(topic), partitions, System.nanoTime());
+    }
+
+    /** Whether the client holds a session now, so a read on a replica waits for no sign-in. */
+    boolean signedIn() {
+        return coordinator.get().isAuthenticated();
+    }
+
+    /** The generation of the session of the client, which a new session epoch or a reset of the session raises. */
+    long sessionGeneration() {
+        return coordinator.get().sessionOwner().generation();
     }
 
     /**

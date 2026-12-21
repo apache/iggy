@@ -114,7 +114,9 @@ public struct ClientConfiguration: Sendable, Hashable {
     /// fetch that commits nothing and reads no stored offset then goes to an
     /// in-sync replica in this rack, and falls back to the primary when that
     /// read fails. A balanced send prefers the partitions whose primary is in
-    /// this rack. Nil, or empty, reads and sends through the primaries only.
+    /// this rack. Nil reads and sends through the primaries only. An empty
+    /// rack fails ``IggyClient/connect()`` with
+    /// ``IggyErrorCode/invalidConfiguration``.
     public var clientRack: String?
 
     public init(
@@ -133,6 +135,13 @@ public struct ClientConfiguration: Sendable, Hashable {
         self.requestTimeout = requestTimeout
         self.pendingOperations = pendingOperations
         self.clientRack = clientRack
+    }
+
+    /// Refuses an empty rack, which a client must not take for no rack.
+    func validate() throws {
+        if clientRack?.isEmpty == true {
+            throw IggyError(.invalidConfiguration, context: "clientRack must not be empty, nil names no rack")
+        }
     }
 }
 

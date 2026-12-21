@@ -59,8 +59,9 @@ import java.util.function.Supplier;
  *
  * <p>A client in a rack sends a fetch that stores no offset and starts at no stored one to the in-sync replica in its
  * rack that reads every target, as FetchMessagesFromReplica (code 111). A section that the replica refuses makes that
- * partition read from its primary for a while, and leaves its route. A failed read there makes the replica read from
- * the primaries for a while, and the fetch goes to the primary within the same deadline.
+ * partition read from its primary for a while, and leaves its route. A failed read there, or a link to the replica that
+ * is not open, sends the fetch to the primary within the same deadline, and makes the replica read from the primaries
+ * for a while unless the session or the deadline failed the read.
  */
 final class FetchMessages {
     static final int MAX_PARTITIONS_PER_REQUEST = 1000;
@@ -565,6 +566,7 @@ final class FetchMessages {
         private final AtomicBoolean fromReplica;
         private final CompletableFuture<ByteBuf> result = new CompletableFuture<>();
         private final AtomicReference<CompletableFuture<?>> step = new AtomicReference<>();
+        private long generation;
 
         @SuppressWarnings("checkstyle:ParameterNumber")
         NearbyRead(
@@ -601,10 +603,12 @@ final class FetchMessages {
                 return;
             }
             int replica = racks.replicaFor(topic, partitions);
-            if (replica < 0) {
+            // A sign-in that the client owes is for the primary path to wait for, and says nothing of the replica.
+            if (replica < 0 || !racks.signedIn()) {
                 result.complete(null);
                 return;
             }
+            generation = racks.sessionGeneration();
             ByteBuf copy;
             try {
                 copy = payload.retainedDuplicate();
@@ -631,8 +635,11 @@ final class FetchMessages {
             } else if (state.signedOut()) {
                 result.completeExceptionally(state.lineageEnded(failure));
             } else if (!result.isDone()) {
-                // A session error says nothing of the replica, and the primary path recovers the session.
-                if (!RackRouting.isSessionError(failure)) {
+                // A session error, a failure past the deadline and one under a session that changed meanwhile say
+                // nothing of the replica, and the primary path recovers the session or fails as any read does.
+                if (!RackRouting.isSessionError(failure)
+                        && deadline - System.nanoTime() > 0
+                        && racks.sessionGeneration() == generation) {
                     racks.pauseNode(replica, failure);
                 }
                 result.complete(null);

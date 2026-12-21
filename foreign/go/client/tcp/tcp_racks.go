@@ -21,6 +21,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/binary"
+	"errors"
 	"log/slog"
 	"sync"
 	"time"
@@ -77,10 +78,10 @@ func (c *IggyTcpClient) readNodes(ctx context.Context, key topicKey, partitions 
 // stores its offsets or reads a stored one needs the primaries, which alone
 // hold them.
 func (c *IggyTcpClient) replicaFor(ctx context.Context, fetch fetchRequest) (uint8, bool) {
-	rack := c.config.clientRack
-	if rack == "" || isProgressFetch(fetch.body) {
+	if !c.mayReadReplica(fetch) {
 		return 0, false
 	}
+	rack := c.config.clientRack
 	key := topicKeyOf(fetch.topic)
 	c.refreshRacks(ctx, key)
 	count := (len(fetch.body) - fetch.targets) / fetchTargetSize
@@ -107,23 +108,32 @@ func (c *IggyTcpClient) replicaFor(ctx context.Context, fetch fetchRequest) (uin
 	return nodes[0], offPrimary
 }
 
+// mayReadReplica reports whether fetch can go to a replica in the rack of the
+// client. A fetch that stores its offsets or reads a stored one cannot.
+func (c *IggyTcpClient) mayReadReplica(fetch fetchRequest) bool {
+	return c.config.clientRack != "" && !isProgressFetch(fetch.body)
+}
+
 // fetchFromReplica sends fetch once as a FetchMessagesFromReplica to
-// replica. A section that the replica refuses pauses only its partition,
-// whose route stays, because the primary did not move.
+// replica, under the deferred slot that the caller holds for the whole fetch.
+// A section that the replica refuses pauses only its partition, whose route
+// stays, because the primary did not move.
 func (c *IggyTcpClient) fetchFromReplica(ctx context.Context, fetch fetchRequest, replica uint8) ([]byte, []iggcon.FetchMessagesSection, error) {
-	if err := c.stopped(); err != nil {
+	if err := c.clientDown(); err != nil {
 		return nil, nil, err
-	}
-	link := c.links.replica(replica)
-	if link == nil {
-		return nil, nil, ierror.ErrTransientNotAccepted
 	}
 	c.mtx.Lock()
 	fence := c.sessionFence
 	bound := c.session.Bound()
 	c.mtx.Unlock()
+	// Before the link, because a recovery of the session takes every link
+	// down, and that says nothing of the replica.
 	if !bound {
 		return nil, nil, ierror.ErrUnauthenticated
+	}
+	link := c.links.replica(replica)
+	if link == nil {
+		return nil, nil, ierror.ErrTransientNotAccepted
 	}
 	if err := c.bindLink(ctx, link); err != nil {
 		if isSessionError(err) {
@@ -131,14 +141,6 @@ func (c *IggyTcpClient) fetchFromReplica(ctx context.Context, fetch fetchRequest
 		}
 		return nil, nil, err
 	}
-	select {
-	case c.deferred <- struct{}{}:
-	case <-ctx.Done():
-		return nil, nil, ierror.ErrTransientNotAccepted
-	case <-c.closed:
-		return nil, nil, ierror.ErrClientShutdown
-	}
-	defer func() { <-c.deferred }()
 	frame := append(reserveHeader(nil), fetch.body...)
 	attempt, err := newDeferredBudget(command.FetchMessagesFromReplicaCode, frame).attempt(ctx, frame)
 	if err != nil {
@@ -150,7 +152,9 @@ func (c *IggyTcpClient) fetchFromReplica(ctx context.Context, fetch fetchRequest
 	reply, err := c.readOnLink(ctx, link, command.FetchMessagesFromReplicaCode, attempt.data[vsr.HeaderSize:],
 		&iggcon.PartitionContext{MetadataOp: c.metadataWatermark.Load()})
 	if err != nil {
-		if isSessionError(err) {
+		// A StaleClient refusal closed only this link, and its next bind
+		// decides, as for a route lookup.
+		if isSessionError(err) && !errors.Is(err, ierror.ErrStaleClient) {
 			c.recoverSession(fence)
 		}
 		return nil, nil, err
@@ -169,6 +173,55 @@ func (c *IggyTcpClient) fetchFromReplica(ctx context.Context, fetch fetchRequest
 		c.racks.pausePartitions(topicKeyOf(fetch.topic), refused, time.Now())
 	}
 	return reply, sections, nil
+}
+
+// replicaFailure is what a fetch does after its read from a replica failed.
+type replicaFailure uint8
+
+const (
+	// replicaFailureEnds ends the fetch with the failure, which no primary
+	// could serve either.
+	replicaFailureEnds replicaFailure = iota
+	// replicaFailureFallsBack reads from the primary, which recovers the
+	// session or fails as any read does. The failure says nothing of the
+	// replica.
+	replicaFailureFallsBack
+	// replicaFailurePauses reads from the primary and pauses the replica.
+	replicaFailurePauses
+)
+
+// replicaFailureOf classifies err, the failure of a read from a replica that
+// started under the session of fence.
+func (c *IggyTcpClient) replicaFailureOf(ctx context.Context, fence uint64, err error) replicaFailure {
+	if errors.Is(err, ierror.ErrClientShutdown) || errors.Is(err, ierror.ErrNotConnected) ||
+		errors.Is(ctx.Err(), context.Canceled) || c.clientDown() != nil {
+		return replicaFailureEnds
+	}
+	c.mtx.Lock()
+	sessionChanged := c.sessionFence != fence
+	c.mtx.Unlock()
+	var detached *detachedLinkError
+	// A call past its deadline ends on the primary path without a request.
+	if sessionChanged || ctx.Err() != nil || isSessionError(err) || errors.As(err, &detached) {
+		return replicaFailureFallsBack
+	}
+	return replicaFailurePauses
+}
+
+// clientDown is the error of a client that is shut down or disconnected as a
+// whole. It is nil while an automatic recovery replaces the session, which
+// takes every link down for a while.
+func (c *IggyTcpClient) clientDown() error {
+	err := c.stopped()
+	if err == nil || errors.Is(err, ierror.ErrClientShutdown) {
+		return err
+	}
+	c.mtx.Lock()
+	defer c.mtx.Unlock()
+	if c.recovery != nil && c.recovery.Err() == nil {
+		return nil
+	}
+	return err
 }
 
 // balancedPartitions are the partitions of a topic of count that a balanced

@@ -99,6 +99,9 @@ type config struct {
 	heartbeatInterval    time.Duration
 	// clientRack is the rack or zone of the client, empty for none.
 	clientRack string
+	// clientRackSet marks a rack named in code, so that ConfigErr can tell an
+	// empty one from none.
+	clientRackSet bool
 }
 
 func defaultTcpClientConfig() config {
@@ -267,9 +270,13 @@ func WithHeartbeatInterval(interval time.Duration) Option {
 // WithClientRack names the rack or zone of the client. Such a client reads
 // from an in-sync replica in its rack when one serves the partitions of a
 // fetch, and its balanced sends prefer the partitions whose primary is in
-// its rack. An empty rack names none.
+// its rack. Connect refuses an empty rack with ierror.ErrInvalidConfiguration.
+// Leave the option out for a client without a rack.
 func WithClientRack(rack string) Option {
-	return func(opts *Options) { opts.config.clientRack = rack }
+	return func(opts *Options) {
+		opts.config.clientRack = rack
+		opts.config.clientRackSet = true
+	}
 }
 
 func NewIggyTcpClient(logger *slog.Logger, options ...Option) *IggyTcpClient {
@@ -593,8 +600,8 @@ func (c *IggyTcpClient) connect(ctx context.Context) error {
 	if ctx == nil {
 		return ierror.ErrNilContext
 	}
-	if c.config.maxPendingOperations <= 0 || c.config.maxPendingBytes <= 0 {
-		return ierror.ErrInvalidConfiguration
+	if err := c.ConfigErr(); err != nil {
+		return err
 	}
 	epoch := c.callEpoch(ctx)
 	ctx, cancel := context.WithCancel(ctx)
@@ -667,6 +674,21 @@ func (c *IggyTcpClient) GetHeartbeatInterval() time.Duration {
 // GetClientRack reports the rack or zone of the client, empty for none.
 func (c *IggyTcpClient) GetClientRack() string {
 	return c.config.clientRack
+}
+
+// ConfigErr is the ierror.ErrInvalidConfiguration that Connect returns for the
+// options of the client, and nil for options that it accepts. A caller that
+// creates the client can refuse them before it connects.
+func (c *IggyTcpClient) ConfigErr() error {
+	if c.config.maxPendingOperations <= 0 || c.config.maxPendingBytes <= 0 {
+		return ierror.ErrInvalidConfiguration
+	}
+	// Only a client without the option has no rack, so an empty one is a
+	// mistake that would otherwise read every partition from its primary.
+	if c.config.clientRackSet && c.config.clientRack == "" {
+		return fmt.Errorf("%w: the client rack is empty", ierror.ErrInvalidConfiguration)
+	}
+	return nil
 }
 
 // ResolveOperation replays the retained bytes under their original identity.

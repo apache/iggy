@@ -449,6 +449,11 @@ public class IggyPublisherBuilder
             throw new InvalidOperationException("SendBufferSize must be greater than 0 when set.");
         }
 
+        if (Config.ClientRack is { Length: 0 })
+        {
+            throw new InvalidOperationException("ClientRack must not be empty when set.");
+        }
+
         if (Config.EnableBackgroundSending)
         {
             if (Config.BackgroundQueueCapacity <= 0)

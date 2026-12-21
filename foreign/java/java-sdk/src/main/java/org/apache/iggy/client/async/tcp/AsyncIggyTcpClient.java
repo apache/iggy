@@ -490,8 +490,8 @@ public class AsyncIggyTcpClient {
      *
      * <p>The request carries the metadata watermark of the session, so the replica answers after it applied the
      * metadata that this client saw. Replicated commands, PollMessages, deferred polls, FetchMessages,
-     * CancelDeferredRequest, GetConsumerOffset and session-control codes complete the returned future
-     * with an invalid-command error before anything is sent. An id that cluster metadata does not
+     * FetchMessagesFromReplica, CancelDeferredRequest, GetConsumerOffset and session-control codes complete the
+     * returned future with an invalid-command error before anything is sent. An id that cluster metadata does not
      * name after one read of it completes the future with an invalid-identifier error. A replica that cannot be
      * reached, or that answers with code 58, is asked again until the request timeout, which ends the call with code
      * 58. Any other refusal, NotPrimary (89) included, completes the future unchanged and is never sent to another
@@ -518,7 +518,9 @@ public class AsyncIggyTcpClient {
             throw new IggyNotConnectedException();
         }
         return pollRouter.onClientLoop(AsyncTcpConnection.mapResponse(
-                pollRouter.replicaRequest(replicaId, code, payload), AsyncIggyTcpClient::responsePayload));
+                ReplicaRequests.send(
+                        pollRouter, connection::get, replicaId, code, payload, pollRouter.operationDeadline()),
+                AsyncIggyTcpClient::responsePayload));
     }
 
     /**

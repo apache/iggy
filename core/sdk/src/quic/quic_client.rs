@@ -22,7 +22,7 @@ use crate::quic::skip_server_verification::SkipServerVerification;
 use crate::session_owner::SessionOwner;
 use iggy_common::{
     AutoLogin, ConnectionString, ConnectionStringUtils, QuicConnectionStringOptions,
-    TransportProtocol, validate_server_addresses,
+    TransportProtocol, validate_client_rack, validate_server_addresses,
 };
 use iggy_common::{IggyError, QuicClientConfig};
 use quinn::crypto::rustls::QuicClientConfig as QuinnQuicClientConfig;
@@ -98,9 +98,10 @@ impl QuicClient {
     ///
     /// An error of the server address check, [`IggyError::InvalidClientAddress`] when
     /// `client_address` is not a socket address, and [`IggyError::InvalidConfiguration`] when a
-    /// QUIC limit is out of range or the TLS setup fails.
+    /// QUIC limit is out of range, the TLS setup fails or the client rack is empty.
     pub fn create(config: Arc<QuicClientConfig>) -> Result<Self, IggyError> {
         validate_server_addresses(&config.server_address)?;
+        validate_client_rack(config.client_rack.as_deref())?;
         let _: SocketAddr = config
             .client_address
             .parse()

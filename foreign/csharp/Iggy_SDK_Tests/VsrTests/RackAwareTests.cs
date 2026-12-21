@@ -16,6 +16,7 @@
 // under the License.
 
 using System.Buffers.Binary;
+using System.Reflection;
 using System.Text;
 using Apache.Iggy.Configuration;
 using Apache.Iggy.Contracts;
@@ -143,6 +144,34 @@ public sealed class RackAwareTests
     }
 
     [Fact]
+    public void given_a_failed_replica_read_when_judged_should_pause_the_replica_only_for_its_own_failure()
+    {
+        Exception[] ofTheSession =
+        [
+            VsrError.FromServer(VsrError.UNAUTHENTICATED, "unauthenticated"),
+            VsrError.FromServer(VsrError.SESSION_MISMATCH, "mismatched session"),
+            VsrError.FromServer(VsrError.STALE_CLIENT, "stale session"),
+            new VsrSessionEvictedException(EvictionReason.NoSession,
+                VsrError.FromServer(VsrError.UNAUTHENTICATED, "evicted")),
+            new IggyInvalidStatusCodeException(VsrError.TRANSIENT_NOT_ACCEPTED, "detached link", true,
+                VsrError.FromServer(VsrError.UNAUTHENTICATED, "no session on this link"))
+        ];
+        Exception[] ofTheReplica =
+        [
+            VsrError.FromServer(VsrError.INVALID_COMMAND, "unknown command"),
+            VsrError.FromServer(VsrError.NOT_PRIMARY, "not primary"),
+            VsrError.FromServer(VsrError.TRANSIENT_NOT_ACCEPTED, "busy"),
+            new IOException("link lost"),
+            new NotConnectedException()
+        ];
+
+        Assert.All(ofTheSession, failure => Assert.False(TcpMessageStream.PausesReplica(failure, false, false)));
+        Assert.All(ofTheReplica, failure => Assert.True(TcpMessageStream.PausesReplica(failure, false, false)));
+        Assert.All(ofTheReplica, failure => Assert.False(TcpMessageStream.PausesReplica(failure, true, false)));
+        Assert.All(ofTheReplica, failure => Assert.False(TcpMessageStream.PausesReplica(failure, false, true)));
+    }
+
+    [Fact]
     public void given_a_node_racks_reply_when_mapped_should_read_ascending_nodes_and_refuse_a_malformed_one()
     {
         Assert.Equal(new Dictionary<byte, string> { [0] = "zone-b", [2] = Rack },
@@ -222,6 +251,140 @@ public sealed class RackAwareTests
     }
 
     /// <summary>
+    ///     A replica that detaches its link from the session it still holds says nothing of the replica, so the
+    ///     fetch reads from the primary and the replica serves the next one.
+    /// </summary>
+    [Theory]
+    [InlineData(VsrError.UNAUTHENTICATED)]
+    [InlineData(VsrError.STALE_CLIENT)]
+    public async Task given_a_replica_that_detaches_its_link_when_fetched_should_read_from_the_primary_without_a_pause(
+        int status)
+    {
+        using var cluster = new RackCluster(request => Reply(request.Operation, [], (uint)status));
+        using var client = await cluster.ConnectAsync();
+        var token = TestContext.Current.CancellationToken;
+        await client.ReadinessGroupsAsync(Stream, Topic, [0, 1], token);
+
+        using var reply = await client.FetchMessagesAsync(Stream, Topic, Targets(0, 1), Consumer.New(4), 10, false,
+            NoWait, token);
+
+        Assert.Equal(2, reply.Sections.Count);
+        Assert.Equal(1, cluster.Local.Requests(CommandCodes.FETCH_MESSAGES_FROM_REPLICA_CODE));
+        Assert.Equal(1, cluster.Primary.Requests(CommandCodes.FETCH_MESSAGES_CODE));
+        Assert.True(ReadsFromReplica(client));
+    }
+
+    /// <summary>
+    ///     A replica that stays silent until the deadline of the fetch is not paused, because a primary as slow would
+    ///     fail the same read. The fallback gets what the deadline leaves, which is at most a few milliseconds.
+    /// </summary>
+    [Fact]
+    public async Task given_a_replica_silent_past_the_deadline_when_fetched_should_not_pause_it()
+    {
+        using var cluster = new RackCluster(_ => null);
+        using var client = await cluster.ConnectAsync();
+        var token = TestContext.Current.CancellationToken;
+        await client.ReadinessGroupsAsync(Stream, Topic, [0, 1], token);
+
+        var error = await Record.ExceptionAsync(async () => (await client.FetchMessagesAsync(Stream, Topic,
+            Targets(0, 1), Consumer.New(4), 10, false, NoWait with { RequestTimeout = TimeSpan.FromMilliseconds(1_500) },
+            token)).Dispose());
+
+        Assert.True(error is null or IggyInvalidStatusCodeException { StatusCode: VsrError.TRANSIENT_NOT_ACCEPTED },
+            error?.ToString());
+        Assert.Equal(1, cluster.Local.Requests(CommandCodes.FETCH_MESSAGES_FROM_REPLICA_CODE));
+        Assert.True(ReadsFromReplica(client));
+    }
+
+    /// <summary>
+    ///     A replica whose link is not up is paused at once, and the fetch reads from the primary instead of waiting
+    ///     for the link.
+    /// </summary>
+    [Fact]
+    public async Task given_a_replica_whose_link_is_not_up_when_fetched_should_pause_it_and_read_from_the_primary()
+    {
+        using var cluster = new RackCluster(request => Reply(request.Operation, Sections(request)), localBinds: false);
+        using var client = await cluster.ConnectAsync();
+        var token = TestContext.Current.CancellationToken;
+        await client.ReadinessGroupsAsync(Stream, Topic, [0, 1], token);
+
+        using var reply = await client.FetchMessagesAsync(Stream, Topic, Targets(0, 1), Consumer.New(4), 10, false,
+            NoWait, token);
+
+        Assert.Equal(2, reply.Sections.Count);
+        Assert.Equal(0, cluster.Local.Requests(CommandCodes.FETCH_MESSAGES_FROM_REPLICA_CODE));
+        Assert.Equal(1, cluster.Primary.Requests(CommandCodes.FETCH_MESSAGES_CODE));
+        Assert.False(ReadsFromReplica(client));
+    }
+
+    /// <summary>
+    ///     The fallback to the primary keeps the deferred slot that the fetch took before it tried the replica. Every
+    ///     other slot is taken, and a caller waits for one while the replica fails, so a fallback that gave the slot
+    ///     up would wait out its deadline.
+    /// </summary>
+    [Fact]
+    public async Task given_a_replica_that_fails_the_read_when_falling_back_should_keep_the_deferred_slot()
+    {
+        var asked = new TaskCompletionSource<MockRequest>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var cluster = new RackCluster(request =>
+        {
+            asked.TrySetResult(request);
+            return null;
+        });
+        using var client = await cluster.ConnectAsync();
+        var token = TestContext.Current.CancellationToken;
+        await client.ReadinessGroupsAsync(Stream, Topic, [0, 1], token);
+        var slots = (SemaphoreSlim)typeof(TcpMessageStream)
+            .GetField("_deferredRequests", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(client)!;
+        for (var held = 1; held < DeferredPollOptions.MAX_PARKED_REQUESTS; held++)
+        {
+            await slots.WaitAsync(token);
+        }
+
+        var fetch = client.FetchMessagesAsync(Stream, Topic, Targets(0, 1), Consumer.New(4), 10, false, NoWait,
+            token);
+        var request = await asked.Task.WaitAsync(token);
+        var waiting = slots.WaitAsync(token);
+        await cluster.Local.AnswerParkedAsync(request, Reply(request.Operation, [], VsrError.INVALID_COMMAND));
+        using var reply = await fetch;
+        await waiting;
+        slots.Release(DeferredPollOptions.MAX_PARKED_REQUESTS);
+
+        Assert.Equal(2, reply.Sections.Count);
+        Assert.Equal(1, cluster.Primary.Requests(CommandCodes.FETCH_MESSAGES_CODE));
+        Assert.False(ReadsFromReplica(client));
+    }
+
+    /// <summary>
+    ///     A client without a rack asks for no racks, no in-sync replicas and no read from a replica, and its
+    ///     balanced sends go round robin over every partition.
+    /// </summary>
+    [Fact]
+    public async Task given_no_rack_when_fetching_and_sending_should_ask_no_replica_and_spread_the_sends()
+    {
+        using var cluster = new RackCluster(request => Reply(request.Operation, Sections(request)),
+            partition => partition is 0 or 2 ? (byte)1 : (byte)2, partitionsCount: 4);
+        using var client = await cluster.ConnectAsync(rack: null);
+        var token = TestContext.Current.CancellationToken;
+
+        var groups = await client.ReadinessGroupsAsync(Stream, Topic, [0, 1, 2, 3], token);
+        using var reply = await client.FetchMessagesAsync(Stream, Topic, Targets(1, 3), Consumer.New(4), 10, false,
+            NoWait, token);
+        for (var send = 0; send < 4; send++)
+        {
+            await client.SendMessagesAsync(Stream, Topic, Kinds.Partitioning.None(),
+                [new Messages.Message(Guid.NewGuid(), "rack"u8.ToArray())], token);
+        }
+
+        Assert.Equal<IReadOnlyList<uint>>([[0u, 2u], [1u, 3u]], groups);
+        Assert.Equal(1, cluster.Primary.Requests(CommandCodes.FETCH_MESSAGES_CODE));
+        Assert.Equal(new uint[] { 0, 1, 2, 3 }, cluster.SentPartitions);
+        Assert.Equal(0, cluster.Requests(CommandCodes.GET_NODE_RACKS_CODE));
+        Assert.Equal(0, cluster.Requests(CommandCodes.GET_PARTITIONS_CODE));
+        Assert.Equal(0, cluster.Requests(CommandCodes.FETCH_MESSAGES_FROM_REPLICA_CODE));
+    }
+
+    /// <summary>
     ///     A section that the replica refuses pauses only its partition, and its route stays, because its primary
     ///     did not move.
     /// </summary>
@@ -287,6 +450,16 @@ public sealed class RackAwareTests
         return nodes;
     }
 
+    /// <summary>Whether the client reads partition 0, whose primary is node 2, from node 1: neither is paused.</summary>
+    private static bool ReadsFromReplica(TcpMessageStream client)
+    {
+        var racks = (RackCache)typeof(TcpMessageStream)
+            .GetField("_racks", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(client)!;
+        var nodes = new byte[] { 2 };
+        racks.ReadNodes(Rack, Key, [0], nodes, Environment.TickCount64);
+        return nodes[0] == 1;
+    }
+
     private static (uint PartitionId, PollingStrategy Strategy)[] Targets(params uint[] partitions) =>
         [.. partitions.Select(partition => (partition, PollingStrategy.Offset(0).WithContext(Route)))];
 
@@ -308,7 +481,8 @@ public sealed class RackAwareTests
     /// <summary>
     ///     Node 0 in zone-b leads the metadata, node 1 is in zone-a and node 2 in zone-b. Node 2 is the primary of
     ///     every partition unless <c>primaryOf</c> says otherwise. Each partition is in sync on nodes 2, 1 and 0,
-    ///     except partition 3, which is in sync on node 2 only.
+    ///     except partition 3, which is in sync on node 2 only. Without <c>localBinds</c>, node 1 leaves every bind
+    ///     unanswered, so its link never comes up.
     /// </summary>
     private sealed class RackCluster : IDisposable
     {
@@ -317,14 +491,19 @@ public sealed class RackAwareTests
         internal readonly MockNode Primary = new();
         private readonly List<uint> _sent = [];
 
-        internal RackCluster(Func<MockRequest, byte[]> onReplicaFetch, Func<uint, byte>? primaryOf = null,
-            uint partitionsCount = 4)
+        internal RackCluster(Func<MockRequest, byte[]?> onReplicaFetch, Func<uint, byte>? primaryOf = null,
+            uint partitionsCount = 4, bool localBinds = true)
         {
             primaryOf ??= _ => 2;
             Coordinator.Serve(request => Answer(request, true));
-            Local.Serve(request => request.Code == CommandCodes.FETCH_MESSAGES_FROM_REPLICA_CODE
-                ? onReplicaFetch(request)
-                : Answer(request, false));
+            Local.Serve(request => request.Code switch
+            {
+                CommandCodes.FETCH_MESSAGES_FROM_REPLICA_CODE => onReplicaFetch(request),
+                // The server answers no cancel of a deferred request.
+                CommandCodes.CANCEL_DEFERRED_REQUEST_CODE => null,
+                BIND_SESSION_CODE when !localBinds => null,
+                _ => Answer(request, false)
+            });
             Primary.Serve(request => Answer(request, false));
             return;
 
@@ -370,18 +549,20 @@ public sealed class RackAwareTests
             }
         }
 
-        internal int RouteLookups => new[] { Coordinator, Local, Primary }.Sum(node =>
-            node.Requests(CommandCodes.GET_PARTITION_ROUTE_CODE)
-            + node.Requests(CommandCodes.GET_PARTITION_EPOCH_ROUTE_CODE));
+        internal int RouteLookups => Requests(CommandCodes.GET_PARTITION_ROUTE_CODE)
+            + Requests(CommandCodes.GET_PARTITION_EPOCH_ROUTE_CODE);
 
-        internal async Task<TcpMessageStream> ConnectAsync()
+        /// <summary>How many requests with the given command code the three nodes answered together.</summary>
+        internal int Requests(int code) => new[] { Coordinator, Local, Primary }.Sum(node => node.Requests(code));
+
+        internal async Task<TcpMessageStream> ConnectAsync(string? rack = Rack)
         {
             var client = new TcpMessageStream(new IggyClientConfigurator
             {
                 BaseAddress = $"127.0.0.1:{Coordinator.Port}",
                 Protocol = Protocol.Tcp,
                 HeartbeatInterval = TimeSpan.FromHours(1),
-                ClientRack = Rack
+                ClientRack = rack
             }, NullLoggerFactory.Instance);
             await client.ConnectAsync(TestContext.Current.CancellationToken);
             await client.LoginUserAsync("user", "secret", TestContext.Current.CancellationToken);

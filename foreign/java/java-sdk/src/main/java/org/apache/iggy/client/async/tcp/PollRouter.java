@@ -392,16 +392,6 @@ final class PollRouter {
         return send(poll);
     }
 
-    /**
-     * Sends a non-replicated request to the replica with {@code replicaId} on its link, stamped with the session's
-     * metadata watermark. An id that the roster does not name after a roster read fails with code 6. A lost link or a
-     * refusal with code 58 goes to the same replica again until the deadline, which ends the call with code 58. Any
-     * other reply, code 89 included, is the caller's, because the caller chose the node.
-     */
-    CompletableFuture<ByteBuf> replicaRequest(int replicaId, int code, byte[] payload) {
-        return ReplicaRequests.send(this, coordinator, replicaId, code, payload, operationDeadline());
-    }
-
     CompletableFuture<Long> partitionCount(
             StreamId stream, TopicId topic, long deadline, AsyncTcpConnection.TransientFailoverState state) {
         if (state.signedOut()) {
@@ -906,11 +896,15 @@ final class PollRouter {
         return poll.result;
     }
 
-    CompletableFuture<AsyncTcpConnection> replicaLink(int replicaId, long deadline) {
+    /**
+     * The link to the replica with {@code replicaId}. Without {@code wait}, a link that has not dialed or has no open
+     * channel fails with code 58 at once instead of holding the caller until it opens.
+     */
+    CompletableFuture<AsyncTcpConnection> replicaLink(int replicaId, long deadline, boolean wait) {
         AsyncTcpConnection parent = coordinator.get();
         if (!parent.isAuthenticated()) {
             return parent.awaitAuthentication(deadline, new AsyncTcpConnection.TransientFailoverState())
-                    .thenComposeAsync(ignored -> replicaLink(replicaId, deadline), parent.eventLoop());
+                    .thenComposeAsync(ignored -> replicaLink(replicaId, deadline, wait), parent.eventLoop());
         }
         ConnectionInfo known = replicaEndpoint(replicaId);
         CompletableFuture<ConnectionInfo> endpoint = known != null
@@ -922,9 +916,13 @@ final class PollRouter {
                         IggyServerException.fromTcpResponse(IggyErrorCode.INVALID_IDENTIFIER.getCode(), new byte[0]));
             }
             if (coordinatorEndpoint != null && LeaderAwareness.isSameSpelling(target, coordinatorEndpoint.get())) {
-                return CompletableFuture.completedFuture(parent);
+                return wait || parent.hasOpenChannel()
+                        ? CompletableFuture.completedFuture(parent)
+                        : CompletableFuture.failedFuture(notAccepted());
             }
-            return connectionFor(target, deadline);
+            boolean open = wait || slotFor(target).isOpen();
+            CompletableFuture<AsyncTcpConnection> link = connectionFor(target, deadline);
+            return open ? link : CompletableFuture.failedFuture(notAccepted());
         });
     }
 
@@ -1532,6 +1530,11 @@ final class PollRouter {
 
         CompletableFuture<ByteBuf> poll(Route route, Poll poll) {
             return prepare(route, poll.deadline).thenCompose(ignored -> sendPoll(route, poll));
+        }
+
+        /** Whether the link has dialed and has an open channel, so a request on it waits for no dial. */
+        synchronized boolean isOpen() {
+            return connecting != null && connecting.isDone() && connection.hasOpenChannel();
         }
 
         private CompletableFuture<ByteBuf> sendPoll(Route route, Poll poll) {

@@ -71,10 +71,17 @@ private func requests(_ server: FakeVSRServer, _ code: CommandCode) async -> [Fa
     await server.requests.filter { $0.code == code.rawValue }
 }
 
+/// Whether partition 1 still reads from replica 1, which a pause of the
+/// replica moves to the primary.
+private func readsOnReplica(_ client: IggyClient) -> Bool {
+    client.core.racks.readNode(rack: rack, key: topic, partitionID: 1, primary: primary, now: .now) == 1
+}
+
 /// The coordinator, replica 0 in `zone-b` and the primary of every
 /// partition, and replica 1 in `zone-a`, in sync on the partitions of
 /// `inSync`. The replica answers a `FetchMessagesFromReplica` with
-/// `replicaFetch`.
+/// `replicaFetch`, and refuses its first `refusedBinds` binds as
+/// unauthenticated.
 private struct RackCluster {
     let coordinator: FakeVSRServer
     let replica: FakeVSRServer
@@ -83,12 +90,14 @@ private struct RackCluster {
         inSync: [UInt32: [UInt8]] = [0: [0, 1], 1: [0, 1], 2: [0, 1]],
         replicaFetch: @escaping FakeVSRServer.Responder = { request in
             .ok(FakeVSRServer.fetchedBody(fetchedTargets(request) { FakeVSRServer.FetchedSection(partitionID: $0, offsets: [5]) }))
-        }
+        },
+        refusedBinds: Int = 0
     ) async throws -> RackCluster {
         let cluster = RackCluster(coordinator: try await FakeVSRServer.started(), replica: try await FakeVSRServer.started())
         let roster = FakeVSRServer.rosterBody([cluster.coordinator.address, cluster.replica.address])
         let racks = racksBody([(0, "zone-b"), (1, rack)])
         let partitions = FakeVSRServer.pageBody(items: inSync.keys.sorted().map { partitionItem($0, inSync: inSync[$0] ?? []) })
+        let binds = Locked(0)
         for server in [cluster.coordinator, cluster.replica] {
             let address = server.address
             let isReplica = server === cluster.replica
@@ -106,6 +115,12 @@ private struct RackCluster {
                     return .ok(FakeVSRServer.fetchedBody([.init(partitionID: (try? request.fetch)?.targets.first?.partitionID ?? 0, offsets: [9])]))
                 case .fetchMessagesFromReplica where isReplica:
                     return await replicaFetch(request)
+                case .bindSession where isReplica:
+                    let bind = binds.withLock { binds in
+                        binds += 1
+                        return binds
+                    }
+                    return bind <= refusedBinds ? .status(IggyErrorCode.unauthenticated.rawValue) : FakeVSRServer.defaultReply(request, address: address)
                 default:
                     return FakeVSRServer.defaultReply(request, address: address)
                 }
@@ -346,5 +361,167 @@ struct RackAwareTests {
         #expect(try await rackless.readinessGroups(streamID: 1, topicID: 2, partitions: [0, 1, 2]) == [[0, 1, 2]])
         await client.shutdown()
         await rackless.shutdown()
+    }
+
+    @Test func aBindTheReplicaRefusesFallsBackWithoutPausingTheReplica() async throws {
+        let cluster = try await RackCluster.started(refusedBinds: 1)
+        defer { Task { await cluster.stop() } }
+        let client = try await cluster.client()
+        let fallback = try await client.fetchMessages(
+            streamID: 1, topicID: 2, targets: [(1, .offset(5))], count: 1, autoCommit: false, options: Self.options)
+        #expect(try fallback.first?.decode().messages.map(\.offset) == [9])
+        let replicated = try await client.fetchMessages(
+            streamID: 1, topicID: 2, targets: [(1, .offset(5))], count: 1, autoCommit: false, options: Self.options)
+        #expect(try replicated.first?.decode().messages.map(\.offset) == [5])
+        #expect(await requests(cluster.replica, .bindSession).count == 2)
+        #expect(await requests(cluster.replica, .fetchMessagesFromReplica).count == 1)
+        await client.shutdown()
+    }
+
+    @Test func aReadOnTheReplicaPastItsDeadlineDoesNotPauseTheReplica() async throws {
+        let cluster = try await RackCluster.started { _ in .stall }
+        defer { Task { await cluster.stop() } }
+        let client = try await cluster.client()
+        await expectCode(.transientNotAccepted) {
+            _ = try await client.fetchMessages(
+                streamID: 1, topicID: 2, targets: [(1, .offset(5))], count: 1, autoCommit: false,
+                options: DeferredPollOptions(maxWait: .zero, requestTimeout: .seconds(2)))
+        }
+        #expect(await requests(cluster.replica, .fetchMessagesFromReplica).count == 1)
+        #expect(await requests(cluster.coordinator, .fetchMessages).isEmpty)
+        #expect(readsOnReplica(client))
+        await client.shutdown()
+    }
+
+    @Test func aSessionResetUnderTheReadDoesNotPauseTheReplica() async throws {
+        let reply = AsyncSemaphore(permits: 0)
+        let cluster = try await RackCluster.started { _ in
+            _ = try? await reply.acquire(1)
+            return .status(IggyErrorCode.invalidCommand.rawValue)
+        }
+        defer {
+            reply.release(1)
+            Task { await cluster.stop() }
+        }
+        let client = try await cluster.client()
+        let read = Task {
+            try await client.fetchMessages(streamID: 1, topicID: 2, targets: [(1, .offset(5))], count: 1, autoCommit: false, options: Self.options)
+        }
+        #expect(await eventually { await requests(cluster.replica, .fetchMessagesFromReplica).count == 1 })
+        // As the client does when it registers a new session.
+        client.core.pollRouter.clearSession(fence: UInt128Value(low: 7, high: 7))
+        reply.release(1)
+        _ = await read.result
+        #expect(readsOnReplica(client))
+        await client.shutdown()
+    }
+
+    @Test func aCancelledReadOnTheReplicaEndsWithoutPausingTheReplica() async throws {
+        let cluster = try await RackCluster.started { _ in .stall }
+        defer { Task { await cluster.stop() } }
+        let client = try await cluster.client()
+        let read = Task {
+            try await client.fetchMessages(streamID: 1, topicID: 2, targets: [(1, .offset(5))], count: 1, autoCommit: false, options: Self.options)
+        }
+        #expect(await eventually { await requests(cluster.replica, .fetchMessagesFromReplica).count == 1 })
+        read.cancel()
+        await #expect(throws: CancellationError.self) { _ = try await read.value }
+        #expect(await requests(cluster.coordinator, .fetchMessages).isEmpty)
+        #expect(readsOnReplica(client))
+        await client.shutdown()
+    }
+
+    @Test func aClosedConnectionToTheReplicaPausesItWithoutADial() async throws {
+        let served = Locked(false)
+        let cluster = try await RackCluster.started { request in
+            let body = FakeVSRServer.fetchedBody(fetchedTargets(request) { FakeVSRServer.FetchedSection(partitionID: $0, offsets: [5]) })
+            return served.exchange(true) ? .ok(body) : .okThenClose(body)
+        }
+        defer { Task { await cluster.stop() } }
+        let client = try await cluster.client()
+        let replicated = try await client.fetchMessages(
+            streamID: 1, topicID: 2, targets: [(1, .offset(5))], count: 1, autoCommit: false, options: Self.options)
+        #expect(try replicated.first?.decode().messages.map(\.offset) == [5])
+        #expect(await eventually { await cluster.replica.openConnectionCount == 0 })
+        // The client reads the close a moment after the server made it.
+        try await Task.sleep(for: .milliseconds(100))
+
+        let fallback = try await client.fetchMessages(
+            streamID: 1, topicID: 2, targets: [(1, .offset(5))], count: 1, autoCommit: false, options: Self.options)
+        #expect(try fallback.first?.decode().messages.map(\.offset) == [9])
+        #expect(await cluster.replica.connectionCount == 1)
+        #expect(!readsOnReplica(client))
+        await client.shutdown()
+    }
+
+    /// A read waiting for a lease queues before the read on the replica
+    /// fails, so a read from the primary that took a lease of its own would
+    /// wait behind it until its deadline.
+    @Test func theReadFromThePrimaryKeepsTheLeaseOfTheReadOnTheReplica() async throws {
+        let reply = AsyncSemaphore(permits: 0)
+        let cluster = try await RackCluster.started { _ in
+            _ = try? await reply.acquire(1)
+            return .status(IggyErrorCode.invalidCommand.rawValue)
+        }
+        defer {
+            reply.release(1)
+            Task { await cluster.stop() }
+        }
+        let client = try await cluster.client()
+        let router = client.core.pollRouter
+        let deadline = ContinuousClock.now + .seconds(30)
+        for _ in 1..<PollRouter.maxDeferredRequests {
+            try await router.acquireDeferredLease(deadline: deadline)
+        }
+        let read = Task {
+            try await client.fetchMessages(streamID: 1, topicID: 2, targets: [(1, .offset(5))], count: 1, autoCommit: false, options: Self.options)
+        }
+        #expect(await eventually { await requests(cluster.replica, .fetchMessagesFromReplica).count == 1 })
+        let waiting = Task { try await router.acquireDeferredLease(deadline: deadline) }
+        try await Task.sleep(for: .milliseconds(100))
+        reply.release(1)
+
+        #expect(try await read.value.first?.decode().messages.map(\.offset) == [9])
+        try await waiting.value
+        for _ in 0..<PollRouter.maxDeferredRequests {
+            router.releaseDeferredLease()
+        }
+        await client.shutdown()
+    }
+
+    @Test func aRawFetchFromAReplicaGoesAsATypedFetch() async throws {
+        let cluster = try await RackCluster.started()
+        defer { Task { await cluster.stop() } }
+        let client = try await cluster.client()
+        let fetch = try Requests.fetchMessages(
+            consumer: .consumer(5), streamID: 1, topicID: 2,
+            targets: [Requests.FetchTarget(partitionID: 1, strategy: .offset(5), maxBytes: .max, fence: .empty)], count: 1, autoCommit: false,
+            options: DeferredPollOptions(maxWait: .zero, maxBytes: .max, requestTimeout: .seconds(5)))
+        for code in [CommandCode.fetchMessages, .fetchMessagesFromReplica] {
+            let reply = try await client.sendRawRequest(code: code.rawValue, payload: fetch)
+            #expect(try Responses.fetchSections(reply[...]).map(\.partitionID) == [1])
+        }
+        #expect(await requests(cluster.replica, .fetchMessagesFromReplica).count == 2)
+        #expect(await requests(cluster.coordinator, .fetchMessages).isEmpty)
+
+        await expectCode(.invalidCommand) {
+            _ = try await client.sendRawRequest(code: CommandCode.fetchMessagesFromReplica.rawValue, payload: fetch, replica: 1)
+        }
+        #expect(await requests(cluster.replica, .fetchMessagesFromReplica).count == 2)
+        await client.shutdown()
+    }
+
+    @Test func anEmptyRackFailsTheConnect() async throws {
+        let cluster = try await RackCluster.started()
+        defer { Task { await cluster.stop() } }
+        await expectCode(.invalidConfiguration) { _ = try await cluster.client(rack: "") }
+
+        var configuration = ClientConfiguration(address: cluster.coordinator.address, autoLogin: .usernamePassword(username: "iggy", password: "iggy"))
+        configuration.clientRack = ""
+        let client = IggyClient(configuration: configuration, connector: NIOConnector(), logger: testLogger)
+        await expectCode(.invalidConfiguration) {
+            _ = try await client.fetchMessages(streamID: 1, topicID: 2, targets: [(1, .offset(5))], count: 1, autoCommit: false, options: Self.options)
+        }
+        #expect(await cluster.coordinator.connectionCount == 0)
     }
 }

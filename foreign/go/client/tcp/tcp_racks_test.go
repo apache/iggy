@@ -20,6 +20,7 @@ package tcp
 import (
 	"context"
 	"encoding/binary"
+	"sync"
 	"testing"
 	"time"
 
@@ -271,6 +272,13 @@ func (f *rackFixture) requests(node int, code command.Code) int {
 	return requestCount(f.primaries[node-1].recorded(), code)
 }
 
+// paused reports whether the reads skip node as a replica now.
+func (f *rackFixture) paused(node uint8) bool {
+	f.client.racks.mtx.Lock()
+	defer f.client.racks.mtx.Unlock()
+	return time.Now().Before(f.client.racks.pausedNodes[node])
+}
+
 func (f *rackFixture) routeLookups() int {
 	return f.requests(0, command.GetPartitionRouteCode) + f.requests(1, command.GetPartitionRouteCode) +
 		f.requests(2, command.GetPartitionRouteCode)
@@ -346,23 +354,121 @@ func TestFetchMessages_KeepsProgressAndMixedFetchesOnThePrimary(t *testing.T) {
 	assert.Zero(t, fixture.requests(1, command.FetchMessagesFromReplicaCode))
 }
 
-// A replica that fails the whole read is paused, the same fetch goes to the
-// primary, and the next fetches read from the primary until the pause ends.
+// A replica that fails the whole read, or answers what does not decode, is
+// paused, the same fetch goes to the primary, and the next fetches read from
+// the primary until the pause ends.
 func TestFetchMessages_FallsBackToThePrimaryAndPausesAFailedReplica(t *testing.T) {
+	for name, reply := range map[string][]byte{
+		"refused":   statusReplyFrame(vsr.OperationNonReplicated, uint32(ierror.InvalidCommandCode), nil),
+		"malformed": replyFrame(vsr.OperationNonReplicated, []byte{1, 2, 3}),
+	} {
+		t.Run(name, func(t *testing.T) {
+			fixture := newRackFixture(t, func(request) []byte { return reply })
+
+			sections := fixture.fetch(t, iggcon.OffsetPollingStrategy(5), false, 0, 1)
+			require.Len(t, sections, 2)
+			fixture.fetch(t, iggcon.OffsetPollingStrategy(5), false, 0, 1)
+
+			assert.Equal(t, 1, fixture.requests(1, command.FetchMessagesFromReplicaCode), "the replica is asked once")
+			assert.Equal(t, 2, fixture.requests(2, command.FetchMessagesCode))
+			assert.True(t, fixture.paused(1))
+		})
+	}
+}
+
+// A replica that refuses the session says nothing of the node. The same
+// fetch goes to the primary under the same session, and the replica is not
+// paused.
+func TestFetchMessages_FallsBackWithoutAPauseWhenTheReplicaRefusesTheSession(t *testing.T) {
+	for name, status := range map[string]ierror.Code{
+		"detached link": ierror.UnauthenticatedCode,
+		"stale client":  ierror.StaleClientCode,
+	} {
+		t.Run(name, func(t *testing.T) {
+			fixture := newRackFixture(t, func(request) []byte {
+				return statusReplyFrame(vsr.OperationNonReplicated, uint32(status), nil)
+			})
+			fixture.client.mtx.Lock()
+			fence := fixture.client.sessionFence
+			fixture.client.mtx.Unlock()
+
+			sections := fixture.fetch(t, iggcon.OffsetPollingStrategy(5), false, 0, 1)
+
+			require.Len(t, sections, 2)
+			assert.Equal(t, 1, fixture.requests(1, command.FetchMessagesFromReplicaCode))
+			assert.Equal(t, 1, fixture.requests(2, command.FetchMessagesCode))
+			assert.False(t, fixture.paused(1))
+			fixture.client.mtx.Lock()
+			defer fixture.client.mtx.Unlock()
+			assert.Equal(t, fence, fixture.client.sessionFence, "the session stays")
+		})
+	}
+}
+
+// A replica whose link is down is paused at once, and the fetch reads from
+// the primary instead of waiting for the link to come back.
+func TestFetchMessages_PausesAReplicaWhoseLinkIsDownWithoutWaiting(t *testing.T) {
 	fixture := newRackFixture(t, func(read request) []byte {
+		return replyFrame(vsr.OperationNonReplicated, fetchSectionsOf(t, read))
+	})
+	fixture.fetch(t, iggcon.OffsetPollingStrategy(5), false, 0)
+	require.Equal(t, 1, fixture.requests(1, command.FetchMessagesFromReplicaCode))
+	require.NoError(t, fixture.primaries[0].listener.Close())
+	fixture.client.links.replica(1).close(ierror.ErrTransientNotCommitted)
+
+	started := time.Now()
+	sections := fixture.fetch(t, iggcon.OffsetPollingStrategy(5), false, 0)
+
+	require.Len(t, sections, 1)
+	assert.Less(t, time.Since(started), time.Second, "the fetch has two seconds and spends none on the link")
+	assert.Equal(t, 1, fixture.requests(1, command.FetchMessagesFromReplicaCode))
+	assert.Equal(t, 1, fixture.requests(2, command.FetchMessagesCode))
+	assert.True(t, fixture.paused(1))
+}
+
+// The read from a replica and its fallback to the primary hold one deferred
+// slot. A call that waits for a slot meanwhile cannot take it from the
+// fallback, which would then wait until its deadline.
+func TestFetchMessages_TheFallbackKeepsTheSlotOfTheReadFromTheReplica(t *testing.T) {
+	reached, release := make(chan struct{}, 1), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(unblock)
+	fixture := newRackFixture(t, func(request) []byte {
+		reached <- struct{}{}
+		<-release
 		return statusReplyFrame(vsr.OperationNonReplicated, uint32(ierror.InvalidCommandCode), nil)
 	})
+	client := fixture.client
+	for range cap(client.deferred) - 1 {
+		client.deferred <- struct{}{}
+	}
+	fetched := make(chan error, 1)
+	go func() {
+		_, err := client.FetchMessages(context.Background(), fixture.streamId, fixture.topicId, fixture.consumer,
+			[]iggcon.FetchMessagesTarget{{PartitionId: 0, Strategy: iggcon.OffsetPollingStrategy(5)}}, 10, false,
+			deferredOptions(0, 2*time.Second))
+		fetched <- err
+	}()
+	select {
+	case <-reached:
+	case <-time.After(managedLinkTestBudget):
+		t.Fatal("the fetch did not reach the replica")
+	}
+	waited := make(chan struct{})
+	go func() {
+		client.deferred <- struct{}{}
+		close(waited)
+	}()
+	// Lets the waiter queue on the full slots before the replica fails.
+	time.Sleep(50 * time.Millisecond)
+	unblock()
 
-	sections := fixture.fetch(t, iggcon.OffsetPollingStrategy(5), false, 0, 1)
-	require.Len(t, sections, 2)
-	fixture.fetch(t, iggcon.OffsetPollingStrategy(5), false, 0, 1)
-
-	assert.Equal(t, 1, fixture.requests(1, command.FetchMessagesFromReplicaCode), "the replica is asked once")
-	assert.Equal(t, 2, fixture.requests(2, command.FetchMessagesCode))
-	fixture.client.racks.mtx.Lock()
-	until := fixture.client.racks.pausedNodes[1]
-	fixture.client.racks.mtx.Unlock()
-	assert.True(t, time.Now().Before(until))
+	require.NoError(t, <-fetched)
+	<-waited
+	for range cap(client.deferred) {
+		<-client.deferred
+	}
+	assert.Equal(t, 1, fixture.requests(2, command.FetchMessagesCode))
 }
 
 // A section that the replica refuses pauses only its partition, and its
@@ -384,4 +490,15 @@ func TestFetchMessages_ARefusedSectionPausesOnlyItsPartition(t *testing.T) {
 	assert.Equal(t, 2, fixture.requests(1, command.FetchMessagesFromReplicaCode), "partition 0 still reads from the replica")
 	assert.Equal(t, 1, fixture.requests(2, command.FetchMessagesCode), "partition 1 reads from its primary")
 	assert.Equal(t, lookups, fixture.routeLookups(), "no route was looked up again")
+}
+
+// An empty rack set in code is refused before the client dials, because only
+// a client without the option has no rack.
+func TestConnect_RefusesAnEmptyClientRack(t *testing.T) {
+	client := NewIggyTcpClient(nil, WithServerAddress("invalid"), WithClientRack(""))
+	require.ErrorIs(t, client.Connect(context.Background()), ierror.ErrInvalidConfiguration)
+	require.NoError(t, client.Close())
+
+	assert.NoError(t, NewIggyTcpClient(nil, WithClientRack(testRack)).ConfigErr())
+	assert.NoError(t, NewIggyTcpClient(nil).ConfigErr())
 }

@@ -205,21 +205,39 @@ func (c *IggyTcpClient) fetchMessages(ctx context.Context, fetch fetchRequest) (
 	if err := c.fenceTargets(ctx, &fetch); err != nil {
 		return nil, nil, err
 	}
-	if replica, ok := c.replicaFor(ctx, fetch); ok {
-		reply, sections, err := c.fetchFromReplica(ctx, fetch, replica)
-		if err == nil || errors.Is(err, ierror.ErrClientShutdown) || errors.Is(err, ierror.ErrNotConnected) {
-			return reply, sections, err
+	primaryCtx := ctx
+	if c.mayReadReplica(fetch) {
+		// The read from a replica and its fallback to the primary share one
+		// slot, so the fallback never queues behind other deferred calls.
+		select {
+		case c.deferred <- struct{}{}:
+		case <-ctx.Done():
+			return nil, nil, ierror.ErrTransientNotAccepted
+		case <-c.closed:
+			return nil, nil, ierror.ErrClientShutdown
 		}
-		// A session error or the end of the call says nothing of the replica,
-		// and the primary path waits for the recovery of the session.
-		if !isSessionError(err) && ctx.Err() == nil {
+		defer func() { <-c.deferred }()
+		primaryCtx = context.WithValue(ctx, deferredSlotKey{}, struct{}{})
+	}
+	if replica, ok := c.replicaFor(ctx, fetch); ok {
+		c.mtx.Lock()
+		fence := c.sessionFence
+		c.mtx.Unlock()
+		reply, sections, err := c.fetchFromReplica(ctx, fetch, replica)
+		if err == nil {
+			return reply, sections, nil
+		}
+		switch c.replicaFailureOf(ctx, fence, err) {
+		case replicaFailureEnds:
+			return nil, nil, err
+		case replicaFailurePauses:
 			c.logger.Debug("A replica in the rack of the client failed a read, so the reads go to the primaries for a while",
 				slog.Int("replica", int(replica)), slog.Any("error", err))
 			c.racks.pauseNode(replica, time.Now())
 		}
 	}
 	completion := &fetchCompletion{}
-	ctx = context.WithValue(ctx, fetchCompletionKey{}, completion)
+	ctx = context.WithValue(primaryCtx, fetchCompletionKey{}, completion)
 	reply, err := c.do(ctx, rawRequest{code: command.FetchMessagesCode, payload: fetch.body})
 	if err != nil {
 		for offset := fetch.targets; offset < len(fetch.body); offset += fetchTargetSize {
@@ -244,6 +262,10 @@ func (c *IggyTcpClient) fetchMessages(ctx context.Context, fetch fetchRequest) (
 }
 
 type fetchCompletionKey struct{}
+
+// deferredSlotKey marks the context of a fetch that holds its deferred slot
+// already, so that its call to the primary takes no second one.
+type deferredSlotKey struct{}
 
 type fetchCompletion struct {
 	operationID uint64

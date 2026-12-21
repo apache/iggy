@@ -45,7 +45,7 @@ import {
 } from '../wire/message/deferred-poll.utils.js';
 import {
   FETCH_MESSAGES, FETCH_MESSAGES_FIELD, FETCH_MESSAGES_FIELDS_SIZE, FETCH_SECTION_FIELD, FETCH_SECTION_SIZE, FETCH_TARGET_FIELD,
-  FETCH_TARGET_SIZE, fetchReplyHeadSize
+  FETCH_TARGET_SIZE, fetchReplyHeadSize, type FetchMessagesSection
 } from '../wire/message/fetch-messages.command.js';
 import {
   EvictionReason, HEADER_SIZE, REPLY_OFFSET, hasCommittedResult, type PartitionContext,
@@ -256,14 +256,16 @@ export class CommandResponseStream extends EventEmitter {
   get busy(): boolean { return this.pendingSubmissions > 0; }
 
   async sendCommand(command: number, payload: Buffer, options: SendCommandOptions = {}): Promise<CommandResponse> {
-    // Only a link cancels a deferred request, the one that it sent. Only a
-    // fetch that the client routes to a replica in its rack reads from one.
-    if (command === COMMAND_CODE.CancelDeferredRequest || command === COMMAND_CODE.FetchMessagesFromReplica)
+    // Only a link cancels a deferred request, the one that it sent.
+    if (command === COMMAND_CODE.CancelDeferredRequest)
       throw responseError(command, INVALID_COMMAND);
     if (options.replica !== undefined && !isReplicaCommand(command))
       throw responseError(command, INVALID_COMMAND);
     if (options.replica !== undefined && !(Number.isInteger(options.replica) && options.replica >= 0 && options.replica < MAX_REPLICAS))
       throw responseError(command, INVALID_IDENTIFIER);
+    // The client picks the node of every fetch itself, a replica in its rack or the primary.
+    if (command === COMMAND_CODE.FetchMessagesFromReplica)
+      return this.sendCommand(COMMAND_CODE.FetchMessages, payload, options);
     if (isLoginCommand(command)) return this.loginByCaller(command, () => Buffer.from(payload), options);
     const lineage = options.lineage ?? this.lineage;
     payload = Buffer.from(payload);
@@ -598,14 +600,7 @@ export class CommandResponseStream extends EventEmitter {
           mayHaveCommitted = !(attempt.error instanceof ResponseError && attempt.error.fromServer &&
             provesNothingStored(CommitErrorScope.Request, attempt.error.errorCode));
         if (fetch?.commits && operation && !attempt.error) {
-          const sections = FETCH_MESSAGES.deserialize(attempt.response!);
-          const requested = new Set(fetch.targets.map((target) => target.readUInt32LE(FETCH_TARGET_FIELD.partitionId)));
-          const seen = new Set<number>();
-          for (const section of sections) {
-            if (!requested.has(section.partitionId) || seen.has(section.partitionId))
-              throw new DeserializeError('fetch reply names a duplicate or unrequested partition');
-            seen.add(section.partitionId);
-          }
+          const sections = fetchReplySections(attempt.response!, fetch.targets);
           const uncertain = new Set(sections.filter(({ status }) =>
             status !== 0 && !provesNothingStored(CommitErrorScope.Section, status))
             .map(({ partitionId }) => partitionId));
@@ -813,7 +808,7 @@ export class CommandResponseStream extends EventEmitter {
     }
     const replica = await this.replicaFor(topic, targets, progress, { deadline, signal, lineage });
     if (replica !== undefined) {
-      const served = await this.fetchFromReplica(replica, topic, body, options, deadline, signal, lineage);
+      const served = await this.fetchFromReplica(replica, topic, targets, body, options, deadline, signal, lineage);
       if (served) return served;
     }
     let response: CommandResponse;
@@ -954,44 +949,42 @@ export class CommandResponseStream extends EventEmitter {
    * that the replica refuses pauses only its partition, and its route stays,
    * because the primary did not move. Undefined when the whole read failed,
    * so the caller reads from the primary: the replica is paused then, unless
-   * the session failed, which the primary path waits to recover, or the
-   * call ran out of time.
+   * the session was refused or changed, which the primary path recovers, or
+   * the call ran out of time.
    */
-  private async fetchFromReplica(replica: number, topic: Buffer, body: Buffer, options: DriveOptions,
-    deadline: number, signal: AbortSignal, lineage: number): Promise<CommandResponse | undefined> {
+  private async fetchFromReplica(replica: number, topic: Buffer, targets: Buffer[], body: Buffer,
+    options: DriveOptions, deadline: number, signal: AbortSignal, lineage: number): Promise<CommandResponse | undefined> {
     const command = COMMAND_CODE.FetchMessagesFromReplica;
     const generation = this.routingGeneration;
-    const link = this.replicas.get(replica);
-    if (!link?.attached || !link.connection?.connected) {
-      this.pauseReplica(replica);
-      return undefined;
-    }
     let attempt: Attempt;
+    let sections: FetchMessagesSection[] = [];
     try {
       this.ensureLineage(lineage, command);
+      const link = this.replicas.get(replica);
+      // The primary reads at once rather than wait for the replica to reconnect.
+      if (!link?.attached || !link.connection?.connected) throw new Error(`replica ${replica} has no link up`);
       attempt = await this.exchange(link.connection, command, () => {
         this.ensureGeneration(generation, command);
         const frame = this.vsrSession.encode(command, body,
           { ...EMPTY_PARTITION_CONTEXT, metadataOp: this.metadataWatermark });
         return options.budget ? deferredFrame(command, frame, options.budget, deadline) : frame;
       }, deadline, AbortSignal.any([signal, this.sessionLifetime.signal]));
+      if (!attempt.error) sections = fetchReplySections(attempt.response!, targets);
     } catch (error) {
       attempt = { error, committed: false, started: false };
     }
     signal.throwIfAborted();
     if (!attempt.error) {
-      const refused = fetchSections(attempt.response!.data)
-        .filter((section) => section.readUInt32LE(FETCH_SECTION_FIELD.status) !== 0)
-        .map((section) => section.readUInt32LE(FETCH_SECTION_FIELD.partitionId));
+      const refused = sections.filter(({ status }) => status !== 0).map(({ partitionId }) => partitionId);
       if (refused.length > 0) this.racks.pausePartitions(topic.toString('hex'), refused, Date.now());
       return options.handleResponse === false ? attempt.raw as unknown as CommandResponse : attempt.response!;
     }
     if (attempt.error instanceof NotConnectedError) throw attempt.error;
-    if (isSessionFailure(attempt.error)) {
-      this.recoverSession(generation);
-      return undefined;
-    }
-    if (generation === this.routingGeneration && Date.now() < deadline) this.pauseReplica(replica, attempt.error);
+    // A sign-in, sign-out or disconnect of the caller ends the call, as on the primary path.
+    this.ensureLineage(lineage, COMMAND_CODE.FetchMessages);
+    if (isSessionFailure(attempt.error)) this.recoverSession(generation);
+    if (!isSessionRefusal(attempt.error) && generation === this.routingGeneration && Date.now() < deadline)
+      this.pauseReplica(replica, attempt.error);
     return undefined;
   }
 
@@ -1074,6 +1067,8 @@ export class CommandResponseStream extends EventEmitter {
         link._destroy();
         const refusal = responseError(command, TRANSIENT_NOT_ACCEPTED);
         refusal.fromServer = true;
+        // A read from a replica in the rack tells this session refusal apart from a refusal of the replica.
+        refusal.cause = error;
         return { error: refusal, committed: false, started: attempt.started };
       }
       if (error instanceof ResponseError && error.committed)
@@ -1972,6 +1967,12 @@ const isSessionFailure = (error: unknown, binding = false): boolean =>
   (error instanceof ResponseError && error.fromServer &&
     ((error.errorCode === UNAUTHENTICATED && (binding || error.committed)) ||
       (error.errorCode === STALE_CLIENT && error.committed)));
+/** A refusal of the session, also of a link that it no longer binds, rather than of the node that answered. */
+const isSessionRefusal = (error: unknown): boolean => {
+  const refusal = error instanceof Error && isDetachedFailure(error.cause) ? error.cause : error;
+  return refusal instanceof VsrEvictionError || (refusal instanceof ResponseError && refusal.fromServer &&
+    (refusal.errorCode === UNAUTHENTICATED || refusal.errorCode === STALE_CLIENT));
+};
 const laneKey = (incarnation: bigint, partitionId: number): string => `${incarnation}:${partitionId}`;
 const groupKey = (context: PartitionContext, target: PartitionTarget): string =>
   laneKey(context.incarnation, target.query.readUInt32LE(target.query.length - PARTITION_ID_SIZE));
@@ -2087,6 +2088,19 @@ const fetchSections = (data: Buffer): Buffer[] => {
     return [];
   return Array.from({ length: count }, (_, index) => data.subarray(
     POLL_COUNT_SIZE + index * FETCH_SECTION_SIZE, POLL_COUNT_SIZE + (index + 1) * FETCH_SECTION_SIZE));
+};
+
+/** The sections of a fetch reply, after the checks that every section names one of `targets`, and only once. */
+const fetchReplySections = (response: CommandResponse, targets: Buffer[]): FetchMessagesSection[] => {
+  const sections = FETCH_MESSAGES.deserialize(response);
+  const requested = new Set(targets.map((target) => target.readUInt32LE(FETCH_TARGET_FIELD.partitionId)));
+  const seen = new Set<number>();
+  for (const section of sections) {
+    if (!requested.has(section.partitionId) || seen.has(section.partitionId))
+      throw new DeserializeError('fetch reply names a duplicate or unrequested partition');
+    seen.add(section.partitionId);
+  }
+  return sections;
 };
 
 /** The route lookup of a target partition. */

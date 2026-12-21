@@ -55,6 +55,19 @@ public class IggyPublisherBuilderTests
     }
 
     [Fact]
+    public void Build_WithAnEmptyClientRack_Throws()
+    {
+        var builder = IggyPublisherBuilder
+            .Create(StreamId, TopicId)
+            .WithConnection(Protocol.Tcp, "127.0.0.1:8090", "user", "pass");
+        builder.Config.ClientRack = "";
+
+        var error = Assert.Throws<InvalidOperationException>(() => builder.Build());
+
+        Assert.Contains("ClientRack", error.Message);
+    }
+
+    [Fact]
     public void TypedBuild_OverTcp_CreatesTheClient()
     {
         IggyPublisherBuilder<string> builder

@@ -54,8 +54,9 @@ export const normalizeClientConfig = (
   if (!Number.isSafeInteger(maxPendingOperationBytes) || maxPendingOperationBytes <= 0)
     throw new TypeError('maxPendingOperationBytes must be a positive safe integer');
 
-  if (config.clientRack !== undefined &&
-      (typeof config.clientRack !== 'string' || config.clientRack.length === 0))
+  // Only an unset rack means none, so an empty one fails rather than pass for no rack.
+  const clientRack = config.clientRack ?? undefined;
+  if (clientRack !== undefined && (typeof clientRack !== 'string' || clientRack.length === 0))
     throw new TypeError('clientRack must be a non-empty string');
 
   if ((config.poolSize?.min ?? 1) > 1 || (config.poolSize?.max ?? 1) > 1)
@@ -107,6 +108,7 @@ export const normalizeClientConfig = (
     maxPendingOperations,
     maxPendingOperationBytes,
     heartbeatInterval,
+    clientRack,
     poolSize: { min: 1, max: 1 }
   };
 };

@@ -1167,6 +1167,9 @@ actor ClientCore {
     ///
     /// `skipAutoLogin` belongs to the caller whose own request is the sign-in.
     func connect(skipAutoLogin: Bool = false, settleOffLeader: Bool = false) async throws {
+        // The initializers do not throw, and a call before the first connect
+        // reconnects through here too.
+        try configuration.validate()
         try await connectGate.run { [self] in
             try await self.connectInner(skipAutoLogin: skipAutoLogin, settleOffLeader: settleOffLeader)
         }

@@ -486,8 +486,10 @@ internal sealed class VsrConnection : IDisposable
                             && error.StatusCode == VsrError.UNAUTHENTICATED)
                         {
                             detached = error;
-                            var refusal = VsrError.FromServer(VsrError.TRANSIENT_NOT_ACCEPTED,
-                                "The server detached this connection from its session.");
+                            // The verdict stays the cause, so a read in the rack tells a detached link of a bound
+                            // session from a refusal of the request, which pauses the replica.
+                            var refusal = new IggyInvalidStatusCodeException(VsrError.TRANSIENT_NOT_ACCEPTED,
+                                "The server detached this connection from its session.", true, error);
                             refusal.CommandCode = request.Code;
                             result = VsrAttempt.Failed(true, refusal, true);
                         }

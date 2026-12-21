@@ -35,8 +35,11 @@ import org.apache.iggy.message.Message;
 import org.apache.iggy.message.Partitioning;
 import org.apache.iggy.message.PollingStrategy;
 import org.apache.iggy.partition.PartitionContext;
+import org.apache.iggy.serde.BytesSerializer;
 import org.apache.iggy.serde.CommandCode;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.math.BigInteger;
 import java.net.InetAddress;
@@ -80,6 +83,7 @@ class AsyncIggyTcpClientRackAwareTest {
     // The partition id of a send to a numeric stream and topic, after the metadata length and both identifiers.
     private static final int SEND_PARTITION_OFFSET = 18;
     private static final int NOT_PRIMARY = IggyErrorCode.NOT_PRIMARY.getCode();
+    private static final int SESSION_MISMATCH = IggyErrorCode.SESSION_MISMATCH.getCode();
     // The group consumer, stream and topic of numeric ids that lead a fetch, which its limits follow.
     private static final int FETCH_LIMITS = 19;
     private static final long COUNT = 100;
@@ -136,6 +140,58 @@ class AsyncIggyTcpClientRackAwareTest {
 
             assertThat(cluster.replicaFetches).hasSize(1);
             assertThat(cluster.primaryFetches).hasSize(2);
+        }
+    }
+
+    @Test
+    void shouldFetchFromThePrimaryWithoutPausingTheReplicaAfterASessionError() throws Exception {
+        try (Cluster cluster = new Cluster(Map.of(1, List.of(0, 1, 2)))) {
+            cluster.replica = request -> Response.error(OPERATION_NON_REPLICATED, SESSION_MISMATCH);
+            AsyncIggyTcpClient client = cluster.signedIn(RACK);
+
+            fetch(client, offsetsOf(1L), false);
+            fetch(client, offsetsOf(1L), false);
+
+            assertThat(cluster.replicaFetches).hasSize(2);
+            assertThat(cluster.primaryFetches).hasSize(2);
+        }
+    }
+
+    /** The replica serves one link only, so a client that waited for it to dial again would wait for the deadline. */
+    @Test
+    void shouldFetchFromThePrimaryAtOnceAndPauseAReplicaWhoseLinkIsDown() throws Exception {
+        try (Cluster cluster = new Cluster(Map.of(1, List.of(0, 1, 2)))) {
+            cluster.replica = fetch -> Response.successAndDisconnect(OPERATION_NON_REPLICATED, emptySections(fetch));
+            AsyncIggyTcpClient client = cluster.signedIn(RACK);
+            fetch(client, offsetsOf(1L), false);
+            cluster.served.get(1).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            // Lets the client see the closed link before the next read.
+            Thread.sleep(HOLD.toMillis());
+
+            fetch(client, offsetsOf(1L), false);
+            fetch(client, offsetsOf(1L), false);
+
+            assertThat(cluster.replicaFetches).hasSize(1);
+            assertThat(cluster.primaryFetches).hasSize(2);
+        }
+    }
+
+    /** A raw FetchMessagesFromReplica goes where a raw FetchMessages goes: to the replica only in a rack. */
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void shouldSendARawFetchFromReplicaAsARawFetch(boolean inRack) throws Exception {
+        try (Cluster cluster = new Cluster(Map.of(1, List.of(0, 1, 2)))) {
+            cluster.replica = request -> Response.success(OPERATION_NON_REPLICATED, emptySections(request));
+            AsyncIggyTcpClient client = cluster.signedIn(inRack ? RACK : null);
+
+            for (int code : List.of(FETCH_CODE, FETCH_FROM_REPLICA_CODE)) {
+                client.sendBinaryRequest(code, rawFetch(offsetsOf(1L))).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            }
+
+            assertThat(cluster.replicaFetches).hasSize(inRack ? 2 : 0);
+            assertThat(cluster.primaryFetches).hasSize(inRack ? 0 : 2);
+            assertThat(cluster.racksLookups).hasValue(inRack ? 1 : 0);
+            assertThat(cluster.partitionsLookups).hasValue(inRack ? 1 : 0);
         }
     }
 
@@ -242,6 +298,24 @@ class AsyncIggyTcpClientRackAwareTest {
             assertThat(System.nanoTime() - end).isNegative();
             Thread.sleep(10);
         }
+    }
+
+    /** The body of a fetch of {@code targets} by the group consumer that does not commit. */
+    private static byte[] rawFetch(Map<Long, PollingStrategy> targets) {
+        ByteBuf topic = BytesSerializer.toBytes(STREAM);
+        ByteBuf topicId = BytesSerializer.toBytes(TOPIC);
+        try {
+            topic.writeBytes(topicId);
+        } finally {
+            topicId.release();
+        }
+        return PollRouter.takeBytes(FetchMessages.payload(
+                PollRouter.takeBytes(BytesSerializer.toBytes(GROUP)),
+                PollRouter.takeBytes(topic),
+                targets,
+                COUNT,
+                false,
+                FETCH));
     }
 
     private static Map<Long, PollingStrategy> offsetsOf(long... partitions) {

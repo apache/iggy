@@ -20,7 +20,7 @@ use crate::driver::OperationDriver;
 use crate::links::{Dialer, ReconnectPolicy, ReplicaLinks};
 use crate::session_owner::SessionOwner;
 use iggy_common::{ConnectionString, WebSocketConnectionStringOptions};
-use iggy_common::{IggyError, WebSocketClientConfig};
+use iggy_common::{IggyError, WebSocketClientConfig, validate_client_rack};
 use std::sync::Arc;
 use tracing::error;
 
@@ -61,8 +61,9 @@ impl WebSocketClient {
     /// # Errors
     ///
     /// [`IggyError::InvalidConfiguration`] when the WebSocket `max_write_buffer_size` is not
-    /// greater than its `write_buffer_size`.
+    /// greater than its `write_buffer_size`, or when the client rack is empty.
     pub fn create(config: Arc<WebSocketClientConfig>) -> Result<Self, IggyError> {
+        validate_client_rack(config.client_rack.as_deref())?;
         let websocket = config.ws_config.to_tungstenite_config();
         if websocket.max_write_buffer_size <= websocket.write_buffer_size {
             error!(

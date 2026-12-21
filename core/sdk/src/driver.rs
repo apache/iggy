@@ -62,7 +62,7 @@ use iggy_binary_protocol::{
 use iggy_common::{
     BinaryOperationLineage, ClientState, CommitErrorScope, Credentials, DeferredPollOptions,
     DiagnosticEvent, FetchedSection, HeaderKind, Identifier, IggyError, OptionKey, Partitioning,
-    PartitioningKind, RoutedCount, calculate_32,
+    PartitioningKind, RoutedCount, calculate_32, with_binary_lineage,
 };
 use racks::{RackCache, reads_on_replicas};
 use route_cache::RouteCache;
@@ -462,7 +462,9 @@ impl OperationDriver {
 
     /// A fetch that stores no offset and reads no stored one goes to the
     /// replica in the rack of the client that [`Self::replica_for`] names.
-    /// Any failure there pauses that replica and reads from the primary.
+    /// After a failure there the primary reads, in the same slot and by the
+    /// same deadline, and [`Self::read_on_replica`] tells which failures
+    /// pause the replica.
     async fn fetch_response(&self, request: &FetchMessagesRequest) -> Result<CallReply, IggyError> {
         DeferredPollOptions::from(request).validate_fetch(request.count)?;
         let started = Instant::now();
@@ -489,50 +491,88 @@ impl OperationDriver {
             if reads_on_replicas(&request) {
                 self.refresh_racks(&stream_id, &topic_id).await;
             }
-            let replica = self.replica_for(&stream_id, &topic_id, &request);
+            // The choice of the replica follows the wait for the slot, so it
+            // sees the pauses that other reads set meanwhile.
             let _lease = self.deferred_lease().await?;
-            let call = |code| {
-                Call::new(
-                    code,
-                    request.to_bytes(),
-                    RequestTarget::Partition(PartitionTarget {
-                        stream_id: &stream_id,
-                        topic_id: &topic_id,
-                        partition_id,
-                        context: Some(self.read_context()),
-                    }),
-                    operation_deadline(),
-                )
-            };
-            if let Some(replica) = replica {
-                let call = Call {
-                    started,
-                    replica: Some(replica),
-                    fetch: Some(request.clone()),
-                    ..call(FETCH_MESSAGES_FROM_REPLICA_CODE)
+            let replica = self.replica_for(&stream_id, &topic_id, &request);
+            // The read on the primary continues the caller's read on the
+            // replica, so it fails as that read would once the caller signed
+            // in or out meanwhile.
+            with_binary_lineage(Some(self.session.operation_lineage()), async {
+                let call = |code| {
+                    Call::new(
+                        code,
+                        request.to_bytes(),
+                        RequestTarget::Partition(PartitionTarget {
+                            stream_id: &stream_id,
+                            topic_id: &topic_id,
+                            partition_id,
+                            context: Some(self.read_context()),
+                        }),
+                        operation_deadline(),
+                    )
                 };
-                match self.drive_with_retries(call, Attempts::Once).await {
-                    Ok(reply) => return Ok(reply),
-                    Err(failure) if ends_every_call(&failure.error) => return Err(failure.error),
-                    Err(failure) => {
-                        debug!(
-                            "Replica {replica} failed a read in the rack of the client: {}. It reads from the primaries for a while.",
-                            failure.error
-                        );
-                        self.racks().pause_node(replica, Instant::now());
+                if let Some(replica) = replica {
+                    let call = Call {
+                        started,
+                        replica: Some(replica),
+                        fetch: Some(request.clone()),
+                        ..call(FETCH_MESSAGES_FROM_REPLICA_CODE)
+                    };
+                    if let Some(reply) = self.read_on_replica(call, replica).await? {
+                        return Ok(reply);
                     }
                 }
-            }
-            let primary_call = call(FETCH_MESSAGES_CODE);
-            self.drive_reply(Call {
-                started,
-                progress_poll,
-                fetch: Some(request),
-                ..primary_call
+                let primary_call = call(FETCH_MESSAGES_CODE);
+                self.drive_reply(Call {
+                    started,
+                    progress_poll,
+                    fetch: Some(request),
+                    ..primary_call
+                })
+                .await
             })
             .await
         })
         .await
+    }
+
+    /// The one attempt of a read in the rack of the client on `replica`, or
+    /// `None` when the primary reads instead. Only a failure that the
+    /// replica can cause pauses it: a refused session, a deadline that left
+    /// no time, or a session that changed meanwhile tells nothing about it.
+    async fn read_on_replica(
+        &self,
+        call: Call,
+        replica: u8,
+    ) -> Result<Option<CallReply>, IggyError> {
+        let session = self.session.epoch();
+        let last_attempt = call.attempt_deadline();
+        let error = match self.drive_with_retries(call, Attempts::Once).await {
+            Ok(reply) => return Ok(Some(reply)),
+            Err(failure) => failure.error,
+        };
+        if let Some(stopped) = self.stopped() {
+            return Err(stopped);
+        }
+        if ends_every_call(&error) {
+            return Err(error);
+        }
+        let epoch = self.session.epoch();
+        if refuses_session(&error)
+            || Instant::now() >= last_attempt
+            || (epoch.fence, epoch.lineage) != (session.fence, session.lineage)
+        {
+            debug!(
+                "Replica {replica} did not serve a read in the rack of the client: {error}. The primary reads instead."
+            );
+            return Ok(None);
+        }
+        debug!(
+            "Replica {replica} failed a read in the rack of the client: {error}. It reads from the primaries for a while."
+        );
+        self.racks().pause_node(replica, Instant::now());
+        Ok(None)
     }
 
     /// Waits for one of the [`MAX_DEFERRED_REQUESTS`] slots. The wait spends
@@ -948,12 +988,20 @@ impl OperationDriver {
                 ControlFlow::Continue(reply_result) => reply_result,
             },
             // A detached link can still belong to a live session. Its next bind
-            // decides whether the frozen request can be replayed safely.
+            // decides whether the frozen request can be replayed safely. A read
+            // in the rack of the client keeps the refusal and goes to the
+            // primary instead, without a pause of its replica.
             Err(IggyError::Unauthenticated)
-                if request.session != 0 && hop.link.no_session_eviction() =>
+                if request.session != 0
+                    && hop.link.no_session_eviction()
+                    && !call.reads_in_rack() =>
             {
                 Err(IggyError::Disconnected)
             }
+            // A StaleClient eviction removed only the binding of the link, so the
+            // session goes on over a new link, as after a lost one. A read in the
+            // rack of the client keeps the session error, as above.
+            Err(IggyError::StaleClient) if !call.reads_in_rack() => Err(IggyError::Disconnected),
             Err(error) => {
                 call.uncertain |= sent
                     && !lost_link(&error)
@@ -1127,9 +1175,12 @@ impl OperationDriver {
                 && request.operation == Operation::NonReplicated
                 && !call.committing_fetch()
                 && !is_sign_in(call.code)
+                && !call.reads_in_rack()
                 && outcome.result == Err(IggyError::Unauthenticated)
             {
-                // A detached link refused the read before admission.
+                // A detached link refused the read before admission. A read in
+                // the rack of the client keeps the refusal, so the primary reads
+                // it without a pause of the replica.
                 Err(IggyError::TransientNotAccepted)
             } else if call.uncertain
                 && !matches!(
@@ -1424,14 +1475,19 @@ impl OperationDriver {
     }
 
     /// The link of the replica the caller chose. A replica without a ready
-    /// link is waited for. One the roster does not name is looked up in a
-    /// fresh roster once, and then refused.
+    /// link is waited for, except by a read in the rack of the client. One
+    /// the roster does not name is looked up in a fresh roster once, and then
+    /// refused.
     async fn replica_hop(&self, call: &mut Call, replica: u8) -> Result<Hop, Next> {
         let ready_links = match self.links.link_or_wait(Target::Replica(replica)) {
             Ok(link) => return Ok(Hop { link, route: None }),
             Err(ready_links) => ready_links,
         };
         call.refusal = IggyError::TransientNotAccepted;
+        // The primary serves the read at once, so its one attempt ends here.
+        if call.reads_in_rack() {
+            return Err(Next::AwaitLink(ready_links));
+        }
         if call.roster_read {
             return Err(if self.links.has_replica(replica) {
                 Next::AwaitLink(ready_links)
@@ -2183,6 +2239,13 @@ enum Failure {
 }
 
 impl Call {
+    /// A read on the replica in the rack of the client. It never waits for
+    /// that replica, and it leaves a session refusal for its caller, which
+    /// reads from the primary instead.
+    const fn reads_in_rack(&self) -> bool {
+        self.code == FETCH_MESSAGES_FROM_REPLICA_CODE
+    }
+
     fn committing_fetch(&self) -> bool {
         self.fetch
             .as_ref()
@@ -2557,9 +2620,20 @@ const fn takes_route_incarnation(code: u32) -> bool {
 /// Whether `error` ends every call of the client, so a read that failed on
 /// a replica does not go on to the primary.
 const fn ends_every_call(error: &IggyError) -> bool {
+    matches!(error, IggyError::ClientShutdown | IggyError::NotConnected)
+}
+
+/// Whether `error` refuses the session of the client rather than the read.
+/// The primary recovers the session, so it says nothing about the replica
+/// that refused.
+const fn refuses_session(error: &IggyError) -> bool {
     matches!(
         error,
-        IggyError::ClientShutdown | IggyError::NotConnected | IggyError::Unauthenticated
+        IggyError::Unauthenticated
+            | IggyError::StaleClient
+            | IggyError::AlreadyAuthenticated
+            | IggyError::InvalidSession(_)
+            | IggyError::SessionMismatch(..)
     )
 }
 

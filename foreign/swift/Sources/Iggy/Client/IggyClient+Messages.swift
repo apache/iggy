@@ -262,13 +262,23 @@ extension IggyClient {
         // Only the primaries hold the stored offsets, so a fetch that commits
         // or reads one stays on them.
         let partitions = targets.map(\.partitionID)
-        if !autoCommit, targets.allSatisfy({ $0.strategy.kind != .next }),
-            let replica = await readReplica(streamID: streamID, topicID: topicID, partitions: partitions)
-        {
-            let deferred = PollRouter.Deferred(options: options, started: started) { remaining in
+        let readsInRack = clientRack != nil && !autoCommit && targets.allSatisfy { $0.strategy.kind != .next }
+        // The read from the primary that replaces a failed read on a replica
+        // keeps its lease, so it never queues behind other deferred requests.
+        if readsInRack {
+            try await router.acquireDeferredLease(deadline: started + options.requestTimeout)
+        }
+        defer {
+            if readsInRack {
+                router.releaseDeferredLease()
+            }
+        }
+        if readsInRack, let replica = await readReplica(streamID: streamID, topicID: topicID, partitions: partitions) {
+            var deferred = PollRouter.Deferred(options: options, started: started) { remaining in
                 try Requests.fetchMessages(
                     consumer: consumer, streamID: streamID, topicID: topicID, targets: targets, count: count, autoCommit: false, options: remaining)
             }
+            deferred.leased = true
             if let fetched = try await fetchFromReplica(
                 replica, streamID: streamID, topicID: topicID, partitions: partitions, deferred: deferred, lineage: lineage)
             {
@@ -293,6 +303,7 @@ extension IggyClient {
                 }
                 deferred.changesProgress = !progressKeys.isEmpty
                 deferred.fetchAttempt = attempt
+                deferred.leased = readsInRack
                 do {
                     let body = try await router.send(
                         .fetchMessages, body: .deferred(deferred), key: routing, context: .empty, lineage: lineage, coordinator: core,
