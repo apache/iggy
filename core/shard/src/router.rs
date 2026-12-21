@@ -646,6 +646,7 @@ where
             // Before the sends a switch held, which wait behind these: a
             // switch of mode or a lost view ends the hold at once.
             self.end_stale_whole_tail_holds();
+            self.end_holds_of_other_tenures();
             // And here, as the sends a switch of mode held wait for those.
             self.release_held_sends().await;
         }

@@ -221,6 +221,39 @@ fn stuck_partition(owner: &IoTestShard) -> IggyNamespace {
     stuck
 }
 
+/// Answer the prepares `ops` of `partition` for the replica of its group
+/// that never answers by itself.
+pub(super) async fn acknowledge(
+    owner: &IoTestShard,
+    partition: IggyNamespace,
+    ops: RangeInclusive<u64>,
+) {
+    for op in ops {
+        let prepare = owner
+            .plane
+            .partitions()
+            .get_by_ns(&partition)
+            .unwrap()
+            .consensus()
+            .with_pipeline(|pipeline| pipeline.entry_by_op(op).unwrap().header);
+        let ack = Message::<PrepareOkHeader>::new(size_of::<PrepareOkHeader>()).transmute_header(
+            |_, ack: &mut PrepareOkHeader| {
+                ack.command = Command::PrepareOk;
+                ack.cluster = prepare.cluster;
+                ack.replica = 1;
+                ack.view = prepare.view;
+                ack.op = prepare.op;
+                ack.prepare_checksum = prepare.checksum;
+                ack.operation = prepare.operation;
+                ack.group = prepare.group;
+                ack.size = u32::try_from(size_of::<PrepareOkHeader>()).unwrap();
+                ack.seal();
+            },
+        );
+        owner.on_message(MessageBag::PrepareOk(ack)).await;
+    }
+}
+
 /// Submit one send of a message of `payload_len` bytes, as a producer does.
 /// Returns where its answer arrives.
 pub(super) fn submit_send(

@@ -869,6 +869,9 @@ where
     ) -> bool {
         let interval_micros =
             upload_interval.map_or_else(|| self.fresh_writes.interval_micros.get(), micros);
+        // A send of this tenure held behind one of an earlier tenure would be
+        // refused with it.
+        self.end_holds_of_other_tenures();
         let refused = self.admit_fresh_send(request, reply, true, interval_micros, None);
         self.drive_fresh_uploads();
         refused
@@ -1486,8 +1489,9 @@ where
     /// Answer as not accepted the held sends of each partition whose tenure
     /// is no longer the one they arrived in, and every send of it behind
     /// them. The sends of a partition arrived in its tenures in order, so
-    /// the first one tells for all.
-    fn end_holds_of_other_tenures(&self) {
+    /// the first one tells for all. The pump calls it after every event, and
+    /// a send asks for it before it is held.
+    pub(crate) fn end_holds_of_other_tenures(&self) {
         let mut stale = Vec::new();
         self.fresh_writes
             .delayed

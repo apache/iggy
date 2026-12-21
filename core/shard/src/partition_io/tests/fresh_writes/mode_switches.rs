@@ -16,6 +16,7 @@
 // under the License.
 
 use super::*;
+use crate::send_routes::SendRoute;
 use partitions::ExecutorManifestPublisher;
 
 /// Give `owner` a store for the manifests of its partitions, which a
@@ -459,20 +460,22 @@ async fn campaign(owner: &IoTestShard, stuck: IggyNamespace, view: u32) {
 }
 
 /// Give the partition `stuck`, which [`campaign`]s for `view`, the vote of
-/// the other replica, so it leads `view`.
+/// the other replica, which holds every op the partition committed and no
+/// other, so it leads `view`.
 async fn win_campaign(owner: &IoTestShard, stuck: IggyNamespace, view: u32) {
     let leads = || {
         let partitions = owner.plane.partitions();
         let consensus = partitions.get_by_ns(&stuck).unwrap().consensus();
         consensus.view() == view && consensus.is_primary() && consensus.is_normal()
     };
-    let vote = do_view_change_suffix(stuck, 1, view, 0, 0, &DvcSuffix::empty()).transmute_header(
-        |old, header: &mut DoViewChangeHeader| {
+    let committed = committed(owner, stuck);
+    let vote = do_view_change_suffix(stuck, 1, view, 0, committed, &DvcSuffix::empty())
+        .transmute_header(|old, header: &mut DoViewChangeHeader| {
             *header = old;
+            header.commit = committed;
             header.flags = DoViewChangeHeader::FLAG_LOG_SCANNED;
             header.seal();
-        },
-    );
+        });
     owner.on_message(MessageBag::DoViewChange(vote)).await;
     let mut scratch = Vec::new();
     for _ in 0..8 {
@@ -607,6 +610,64 @@ async fn given_a_send_that_arrives_while_its_partition_campaigns_when_the_campai
         "a send that arrived during the campaign prepared in view {CAMPAIGN_VIEW}"
     );
     assert_ne!(status(&late), 0);
+}
+
+/// A send of view 0 waits behind a whole batch that no stored manifest
+/// lists. The partition leads view 2, and the next send, of view 2, comes
+/// before any tick of the fresh writes and waits behind that batch too. The
+/// send of view 0 is answered as not accepted, and the one of view 2 waits
+/// on alone: it did not arrive behind a send of an earlier view.
+#[compio::test]
+async fn given_a_send_held_behind_a_whole_batch_in_an_earlier_view_when_a_send_of_the_new_view_arrives_should_refuse_only_the_earlier_one()
+ {
+    const RETURN_VIEW: u32 = 2;
+    let directory = tempfile::tempdir().unwrap();
+    let owner = Box::pin(unpublished_owner(directory.path())).await;
+    let stuck = stuck_partition(&owner);
+    switch_partition(&owner, stuck, false);
+    let waits_for_whole_tail = |owner: &IoTestShard| {
+        owner
+            .plane
+            .partitions()
+            .get_by_ns(&stuck)
+            .unwrap()
+            .waits_for_whole_tail_publish()
+    };
+
+    let (earlier, later) = pumped(&owner, async {
+        until(&owner, |owner| takes_whole_sends(owner, stuck)).await;
+        let direct = submit_send_to(&owner, stuck, 1, 100);
+        until(&owner, |owner| prepared(owner, stuck) == 1).await;
+        acknowledge(&owner, stuck, 1..=1).await;
+        until(&owner, |_| !direct.is_empty()).await;
+        assert_eq!(status(&direct), 0);
+        switch_partition(&owner, stuck, true);
+        until(&owner, waits_for_whole_tail).await;
+        let earlier = submit_send_to(&owner, stuck, 2, 100);
+        until(&owner, |owner| {
+            owner.delayed_fresh_send_sizes(stuck).len() == 1
+        })
+        .await;
+
+        lead_again(&owner, stuck, RETURN_VIEW).await;
+        assert!(waits_for_whole_tail(&owner));
+        // Handed over as the pump hands over the frame of a send.
+        let request = sized_send_request(stuck, 3, 100);
+        assert_eq!(owner.route_send(request.header()), SendRoute::Place);
+        let (reply, later) = channel(1);
+        assert!(!owner.offer_routed_fresh_send(request, reply));
+        until(&owner, |_| !earlier.is_empty()).await;
+        assert!(
+            later.is_empty(),
+            "the send of view {RETURN_VIEW} was refused"
+        );
+        assert_eq!(owner.delayed_fresh_send_sizes(stuck).len(), 1);
+        (earlier, later)
+    })
+    .await;
+
+    assert!(not_accepted(&earlier));
+    assert!(later.is_empty());
 }
 
 /// A vote of the other replica of `partition`'s group for `view`. Two views

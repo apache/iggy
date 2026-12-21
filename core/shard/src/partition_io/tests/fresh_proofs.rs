@@ -19,9 +19,10 @@
 //! the proof rows that bind the batches that committed to where they did.
 
 use super::fresh_writes::{
-    GatedUploader, LONG_INTERVAL, TestUploader, committed, committed_sends, fresh_objects, layout,
-    past_grace, place_partitions, place_stuck_partition, placing_owner, rewrite_up_to,
-    store_manifest, stored_placed_batches, submit_send, submit_send_to, sweep, swept_owner,
+    GatedUploader, LONG_INTERVAL, TestUploader, acknowledge, committed, committed_sends,
+    fresh_objects, layout, past_grace, place_partitions, place_stuck_partition, placing_owner,
+    rewrite_up_to, store_manifest, stored_placed_batches, submit_send, submit_send_to, sweep,
+    swept_owner,
 };
 use super::segment_uploads::{namespace, pumped, until};
 use super::*;
@@ -486,35 +487,6 @@ fn submit_producer_send_to(
         }))
         .unwrap();
     answer
-}
-
-/// Answer the prepares `ops` of `partition` for the replica of its group
-/// that never answers by itself.
-async fn acknowledge(owner: &IoTestShard, partition: IggyNamespace, ops: RangeInclusive<u64>) {
-    for op in ops {
-        let prepare = owner
-            .plane
-            .partitions()
-            .get_by_ns(&partition)
-            .unwrap()
-            .consensus()
-            .with_pipeline(|pipeline| pipeline.entry_by_op(op).unwrap().header);
-        let ack = Message::<PrepareOkHeader>::new(size_of::<PrepareOkHeader>()).transmute_header(
-            |_, ack: &mut PrepareOkHeader| {
-                ack.command = Command::PrepareOk;
-                ack.cluster = prepare.cluster;
-                ack.replica = 1;
-                ack.view = prepare.view;
-                ack.op = prepare.op;
-                ack.prepare_checksum = prepare.checksum;
-                ack.operation = prepare.operation;
-                ack.group = prepare.group;
-                ack.size = u32::try_from(size_of::<PrepareOkHeader>()).unwrap();
-                ack.seal();
-            },
-        );
-        owner.on_message(MessageBag::PrepareOk(ack)).await;
-    }
 }
 
 /// The offset that the answer to a send, once it is there, confirms.
