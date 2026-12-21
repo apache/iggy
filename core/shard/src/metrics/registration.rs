@@ -361,8 +361,8 @@ impl ShardMetrics {
         registry.register(
             "fresh_objects_proving",
             "fresh objects of this replica past their grace period that its last sweep kept \
-             until a stored manifest lists their batches and those of their proof rows, or \
-             could not read",
+             until a stored manifest lists their batches and those of their proof rows, or for \
+             a partition that has no copy on this node, or could not read",
             self.fresh_objects_proving.clone(),
         );
         registry.register(

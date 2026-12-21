@@ -1254,12 +1254,8 @@ would take the sends that wait on the shard past its cap,
 `[tiered_storage] fresh_pending_bytes`. The later sends of that partition held behind it are
 refused with it in the same step, so none commits ahead of the one sent again. When the
 partition stops placing, as after a switch back to `geo_tiered`, or stops being led here, its
-held sends are refused at once that way. So is every send that waits on the shard of a partition
-whose view changed since the send came, even when this node leads it again: another leader may
-have committed later sends of the same producer in between. A send that comes while this node
-changes the view of the partition, even to one it will lead, waits for nothing and is refused at
-once. A partition is then never placed above a batch that no stored manifest lists, so an
-origin recovery brings back each proven message. The manifest that
+held sends are refused at once that way. A partition is then never placed above a batch that no
+stored manifest lists, so an origin recovery brings back each proven message. The manifest that
 lists the last of those batches is the first one that no longer says the partition may hold
 messages only the local disks hold. After a switch to `geo_tiered`, the leader stores a manifest
 that says so again at once, as [The `geo_tiered` mode](#the-geo_tiered-mode) describes, and
@@ -1267,6 +1263,16 @@ takes sends without waiting for it. Messages stay where they were written: the p
 both kinds, every read serves them in offset order, and the long-term rewrite takes both. A node
 that restarts or a primary that changes during the switch reads the committed mode and goes on
 with it.
+
+A change of the partition's view, or of its configuration as at the cut of a move, refuses with
+`TransientNotAccepted` (58) every send that came before it and still waits on the shard, even
+when this node leads the partition again: another leader may have committed later sends of the
+same producer in between. A held send is refused at once. A staged send, one that waits for the
+upload of its fresh object, is refused at the first of these: the next tick of the shard, which
+comes every 10 ms on a shard that keeps up, the end of the upload, or the next send of the
+partition. An upload that started goes on, and the sweep deletes the object later if no batch
+needs it. A send that comes while this node changes the view of the partition, even to one it
+will lead, waits for nothing and is refused at once.
 
 A switch leaves the durabilities alone: every geo mode is `persisted`, so the topic stays
 `persisted` in both directions. The server refuses a switch into or out of `geo_link`, and any
@@ -2385,17 +2391,17 @@ the `_total` suffix, and histograms the `_bucket`, `_sum` and `_count` suffixes.
 
 The first shard of each node sweeps the fresh objects that this replica wrote.
 
-| Metric                            | Kind    | Meaning                                                                                                                                           |
-| --------------------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `fresh_objects`                   | gauge   | Fresh objects of this replica that the last sweep listed.                                                                                         |
-| `fresh_object_bytes`              | gauge   | Their bytes.                                                                                                                                      |
-| `fresh_object_oldest_age_seconds` | gauge   | Age of the oldest one. It grows when publication stops.                                                                                           |
-| `fresh_objects_unnamed`           | gauge   | Objects that no record names, which wait out their 10 minutes.                                                                                    |
-| `fresh_objects_due`               | gauge   | Objects past their 10 minutes that the last sweep left in the bucket.                                                                             |
-| `fresh_objects_proving`           | gauge   | Objects past their 10 minutes kept until a stored manifest lists their batches and those of their proof rows, or that the bucket refused to read. |
-| `fresh_listings_truncated`        | gauge   | Listings of the last sweep that stopped at their share of keys. `fresh_objects` is then low.                                                      |
-| `fresh_objects_deleted`           | counter | Fresh objects this replica deleted.                                                                                                               |
-| `fresh_sweeps_held`               | gauge   | 1 while the last sweep deleted nothing because a shard could not tell what it reads.                                                              |
+| Metric                            | Kind    | Meaning                                                                                                                                                                                                       |
+| --------------------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `fresh_objects`                   | gauge   | Fresh objects of this replica that the last sweep listed.                                                                                                                                                     |
+| `fresh_object_bytes`              | gauge   | Their bytes.                                                                                                                                                                                                  |
+| `fresh_object_oldest_age_seconds` | gauge   | Age of the oldest one. It grows when publication stops.                                                                                                                                                       |
+| `fresh_objects_unnamed`           | gauge   | Objects that no record names, which wait out their 10 minutes.                                                                                                                                                |
+| `fresh_objects_due`               | gauge   | Objects past their 10 minutes that the last sweep left in the bucket.                                                                                                                                         |
+| `fresh_objects_proving`           | gauge   | Objects past their 10 minutes kept until a stored manifest lists their batches and those of their proof rows, or for a partition that has no copy on this node, or whose index or manifest could not be read. |
+| `fresh_listings_truncated`        | gauge   | Listings of the last sweep that stopped at their share of keys. `fresh_objects` is then low.                                                                                                                  |
+| `fresh_objects_deleted`           | counter | Fresh objects this replica deleted.                                                                                                                                                                           |
+| `fresh_sweeps_held`               | gauge   | 1 while the last sweep deleted nothing because a shard could not tell what it reads.                                                                                                                          |
 
 A sweep deletes nothing while a placing partition of this node is rebuilt, waits for a state
 transfer, recovers its storage after a restart, has yet to prove the log of a view it took, or is
@@ -2410,11 +2416,18 @@ the bucket starts at that manifest. For the batches the object holds, the sweep 
 long-term floor that this node had committed at an earlier sweep that already found the object
 unnamed, up to about 10 minutes before, so a manifest that lags the commit by a second under a
 steady stream of sends does not keep it. While the primary of a partition fails to store its manifest, the objects of the
-partition stay and `fresh_objects_proving` grows. A sweep also
-keeps an object while the bucket refuses to read its index or such a manifest, for example after
-a policy change that denies reads under `<prefix>/meta/fresh/`, or while the index it reads is
-damaged, since the messages behind it can still be whole. It logs a warning with the error, and
-each later sweep reads them again. A policy that also denies the read of
+partition stay and `fresh_objects_proving` grows.
+
+An object with batches or proof rows of a partition that has no copy on this node, as after a
+move, stays however far the stored manifest of that partition got: only the nodes that hold the
+partition know which objects it still reads. This applies to the topics in the `geo` and the
+`geo_tiered` mode, and lasts until the partition is deleted or a copy of it is back on this node.
+So after a move `fresh_objects_proving` can stay above zero with every manifest stored in time.
+
+A sweep also keeps an object while the bucket refuses to read its index or such a manifest, for
+example after a policy change that denies reads under `<prefix>/meta/fresh/`, or while the index
+it reads is damaged, since the messages behind it can still be whole. It logs a warning with the
+error, and each later sweep reads them again. A policy that also denies the read of
 `<prefix>/meta/identity` fails the store identity check instead, and the node then stores and
 sweeps no object until the check passes again.
 
