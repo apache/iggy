@@ -151,6 +151,11 @@ async fn given_an_open_restart_before_target_selection_when_checking_start_gate_
         );
 
         let _: PlanGeneration = controller.cancel().expect("cancel");
+        assert_eq!(
+            start_gate_refusal(controller.journal().state()),
+            Some(StartGateRefusal::RestartInProgress),
+            "{pause}: gate must stay closed after CancelRequested until CancellationApplied"
+        );
         let cancelled = controller.run().await.expect("cancelled");
         assert!(
             matches!(cancelled, RunOutcome::Cancelled(_)),
@@ -162,6 +167,119 @@ async fn given_an_open_restart_before_target_selection_when_checking_start_gate_
             "{pause}: gate must admit the baseline again after cancel"
         );
     }
+}
+
+fn same_build_restart(world: &World) -> (Digest, CoordinatedPlan) {
+    for process in world.state().running.values_mut() {
+        process.executable = target().digest;
+    }
+    let mut inputs = restart_inputs();
+    inputs.request.target = target().identity.key;
+    for slot in &mut inputs.observation.slots {
+        slot.release = Some(target().identity.key);
+        slot.executable = target().digest;
+    }
+    let digest = assess(
+        &compiled_matrix().expect("matrix"),
+        &inputs.request,
+        &inputs.observation,
+        &inputs.control,
+    )
+    .expect("same-build assessment")
+    .digest;
+    let mut same_build = restart_plan(world);
+    same_build.source = target();
+    same_build.target = target();
+    same_build.assessment = Some(Arc::new(inputs));
+    (digest, same_build)
+}
+
+#[tokio::test]
+async fn given_a_first_same_build_restart_when_preflight_or_selection_halts_should_keep_start_gate_closed()
+ {
+    let world = World::new();
+    let (digest, same_build) = same_build_restart(&world);
+    let directory = TempDir::new().expect("journal");
+    let mut controller = controller_over(&world, directory.path());
+    let _: PlanGeneration = controller.accept(digest, same_build).expect("accept");
+
+    // Halt on check_growth right after all preflights finish, before target selection.
+    let _: bool = world.state().refuse.insert("growth 1".to_owned());
+    let halted = controller.run().await.expect("run");
+    assert!(
+        matches!(
+            &halted,
+            RunOutcome::Halted(recovery) if recovery.cause == RecoveryCause::RehearsalFailed
+        ),
+        "expected growth halt on same-build restart: {halted:?}"
+    );
+    assert_eq!(
+        start_gate_refusal(controller.journal().state()),
+        Some(StartGateRefusal::RestartInProgress),
+        "first same-build restart must refuse starts after preflight before post-preflight selection"
+    );
+
+    // Clear growth refusal and inject a selector conflict so post-preflight reconcile halts SelectionUnresolved.
+    let _: bool = world.state().refuse.remove("growth 1");
+    world.state().foreign_selector = Some((NodeSlot(1), SelectionEpoch(9)));
+    controller.resume().expect("resume after preflight");
+    let selection_halted = controller.run().await.expect("run after preflight");
+    assert!(
+        matches!(
+            &selection_halted,
+            RunOutcome::Halted(recovery) if recovery.cause == RecoveryCause::SelectionUnresolved
+        ),
+        "expected SelectionUnresolved on post-preflight reconcile: {selection_halted:?}"
+    );
+    assert_eq!(
+        start_gate_refusal(controller.journal().state()),
+        Some(StartGateRefusal::RestartInProgress),
+        "start gate must stay closed while SelectionUnresolved is pending"
+    );
+
+    // Resolve selector conflict, clear recovery, and verify gate opens once post-preflight selection is settled.
+    world.state().foreign_selector = None;
+    controller.resume().expect("resume after selection");
+    assert_eq!(
+        start_gate_refusal(controller.journal().state()),
+        None,
+        "start gate should admit target starts once post-preflight selection is settled"
+    );
+
+    // Older checkpoints without selected_at_steps still stay closed before StartProcess, and open once StartProcess exists.
+    let mut legacy = controller.journal().state().clone();
+    legacy.plans.last_mut().expect("plan").selected_at_steps = None;
+    assert_eq!(
+        start_gate_refusal(&legacy),
+        Some(StartGateRefusal::RestartInProgress),
+        "legacy checkpoint without selected_at_steps or StartProcess stays closed"
+    );
+    let completed = controller.run().await.expect("complete same-build restart");
+    assert!(
+        matches!(completed, RunOutcome::Completed(_)),
+        "same-build restart should complete cleanly: {completed:?}"
+    );
+
+    // Also verify preflight::refusal() keeps the start gate closed on a first same-build restart.
+    let bad_world = World::new();
+    let (bad_digest, bad_plan) = same_build_restart(&bad_world);
+    bad_world.state().missing_history = true;
+    let bad_dir = TempDir::new().expect("bad journal");
+    let mut bad_ctrl = controller_over(&bad_world, bad_dir.path());
+    let _: PlanGeneration = bad_ctrl.accept(bad_digest, bad_plan).expect("accept bad");
+    let bad_halted = bad_ctrl.run().await.expect("run bad");
+    assert!(
+        matches!(
+            &bad_halted,
+            RunOutcome::Halted(recovery) if recovery.cause == RecoveryCause::PreflightRefused
+        ),
+        "expected PreflightRefused on missing history: {bad_halted:?}"
+    );
+    assert_eq!(
+        start_gate_refusal(bad_ctrl.journal().state()),
+        Some(StartGateRefusal::RestartInProgress),
+        "preflight::refusal() must keep start gate closed on a first same-build restart"
+    );
 }
 
 #[tokio::test(start_paused = true)]

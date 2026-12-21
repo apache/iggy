@@ -2387,8 +2387,8 @@ fn logged_wire(log: &Path) -> Option<u32> {
         let boot = &text[boundary.unwrap_or(0)..];
         if let Some(position) = boot.rfind(WIRE_LOG_FIELD) {
             return boot[position + WIRE_LOG_FIELD.len()..]
-                .split(|character: char| !character.is_ascii_digit())
-                .next()?
+                .split_once(|character: char| !character.is_ascii_digit())?
+                .0
                 .parse()
                 .ok();
         }

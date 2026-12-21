@@ -235,6 +235,11 @@ impl FakeWorld {
         state.faults.push((call, next, fault));
     }
 
+    #[must_use]
+    pub fn call_count(&self, call: Call) -> usize {
+        self.state().calls.get(&call).copied().unwrap_or_default()
+    }
+
     pub fn twist(&self, call: Call, nth: usize, twist: Twist) {
         self.state().twists.push((call, nth, twist));
     }
@@ -428,42 +433,46 @@ impl ClusterControl for FakeWorld {
                     self.state().primary,
                 )));
             }
-            Some(Fault::LoseReply) => {
-                return Err(ControlError::Uncertain(ControlFailure::Timeout));
+            Some(Fault::LoseReply | Fault::CrashAfter) | None => {}
+        }
+        let view = {
+            let mut state = self.state();
+            if !state.primary_reachable() {
+                return Err(ControlError::NoPrimary(ControlFailure::Unavailable(
+                    state.primary,
+                )));
             }
-            Some(Fault::CrashAfter) | None => {}
-        }
-        let mut state = self.state();
-        if !state.primary_reachable() {
-            return Err(ControlError::NoPrimary(ControlFailure::Unavailable(
-                state.primary,
-            )));
-        }
-        let members = state
-            .nodes
-            .iter()
-            .map(|(slot, node)| MemberView {
-                slot: *slot,
-                role: node.role,
-                disk: node.reported_disk.unwrap_or(node.disk),
-                health: node.health(),
-                rack: None,
-            })
-            .collect();
-        for node in state.nodes.values_mut() {
-            if node.process.is_some() && !node.lost {
-                node.catching_up = node.catching_up.saturating_sub(1);
+            let members = state
+                .nodes
+                .iter()
+                .map(|(slot, node)| MemberView {
+                    slot: *slot,
+                    role: node.role,
+                    disk: node.reported_disk.unwrap_or(node.disk),
+                    health: node.health(),
+                    rack: None,
+                })
+                .collect();
+            for node in state.nodes.values_mut() {
+                if node.process.is_some() && !node.lost {
+                    node.catching_up = node.catching_up.saturating_sub(1);
+                }
             }
+            MembersView {
+                configuration_epoch: 1,
+                revision: MembershipRevision(state.revision),
+                observer: state.primary,
+                primary: true,
+                metadata_view: state.view,
+                active_operation: state.active.map(OperationId),
+                members,
+            }
+        };
+        match fault {
+            Some(Fault::CrashAfter) => self.crash().await,
+            Some(Fault::LoseReply) => Err(ControlError::Uncertain(ControlFailure::Timeout)),
+            Some(Fault::CrashBefore | Fault::Refuse) | None => Ok(view),
         }
-        Ok(MembersView {
-            configuration_epoch: 1,
-            revision: MembershipRevision(state.revision),
-            observer: state.primary,
-            primary: true,
-            metadata_view: state.view,
-            active_operation: state.active.map(OperationId),
-            members,
-        })
     }
 
     async fn operation(&self, operation: OperationId) -> Result<OperationView, ControlError> {

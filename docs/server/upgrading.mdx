@@ -357,7 +357,7 @@ If the journal is lost while a maintenance window remains open, stop the origina
 
 If a rolling controller holds the journal, `cancel` leaves a request for the current plan generation. Check `status` to confirm cancellation. A later `resume` also reads the request if the original controller exited. When `assess --json` cannot record its digest because the journal is locked, it writes a warning to standard error.
 
-A cancellation stops new shutdown requests. A server that still answers can already be shutting down. If the journal records a pending stop, the supervisor waits for evidence that the process exited. If it cannot establish the outcome in time, it leaves the stop pending. Keep the maintenance window open until you resolve the stop.
+A cancellation stops new shutdown requests. If the journal proves that stop dispatch was never authorized, the supervisor withholds the prepared stop and closes the maintenance window once the original process is confirmed on its disk. A server that still answers after dispatch was authorized can already be shutting down. If dispatch may have occurred, the supervisor waits for evidence that the process exited. If it cannot establish the outcome in time, it leaves the stop pending. Keep the maintenance window open until you resolve the stop.
 
 A halted plan can leave a maintenance window open. Check `status`, correct the reported cause and use `resume`. If you request `cancel` on a halted rolling plan, the supervisor records the cancellation. Take the recovery action first, then use `resume` to apply the cancellation.
 

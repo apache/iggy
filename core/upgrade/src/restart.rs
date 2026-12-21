@@ -1287,9 +1287,7 @@ impl<E: RestartExecutor> CoordinatedRestart<E> {
                 restored_selection(plan, selection, recovery)
             }
         };
-        if !selection
-            .is_some_and(|current| current.plan == plan.generation && current.same_choice(&target))
-        {
+        if !selection_ready_for_start(coordinated.kind, selection, plan, &target) {
             if coordinated.kind == CoordinatedKind::Restart
                 && let Err(recovery) = self.check_growth(coordinated, &progress)
             {
@@ -2391,15 +2389,34 @@ pub enum StartGateRefusal {
 #[must_use]
 pub fn start_gate_refusal(state: &JournalState<CoordinatedPlan>) -> Option<StartGateRefusal> {
     let plan = state.open_plan()?;
+    let selection_unresolved = plan
+        .recovery
+        .as_ref()
+        .is_some_and(|recovery| recovery.cause == RecoveryCause::SelectionUnresolved);
     match plan.plan.kind {
-        CoordinatedKind::Restore => state
-            .selection
-            .as_ref()
-            .is_none_or(|selection| selection.plan != plan.generation)
-            .then_some(StartGateRefusal::RestoreInProgress),
-        CoordinatedKind::Restart => (!plan.cancel_requested
-            && !target_selected_for_start(state.selection.as_ref(), plan))
+        CoordinatedKind::Restore => (selection_unresolved
+            || state
+                .selection
+                .as_ref()
+                .is_none_or(|selection| selection.plan != plan.generation))
+        .then_some(StartGateRefusal::RestoreInProgress),
+        CoordinatedKind::Restart => (plan.cancel_requested
+            || selection_unresolved
+            || !target_selected_for_start(state.selection.as_ref(), plan))
         .then_some(StartGateRefusal::RestartInProgress),
+    }
+}
+
+fn selection_ready_for_start(
+    kind: CoordinatedKind,
+    selection: Option<&Selection>,
+    plan: &PlanState<CoordinatedPlan>,
+    target: &Selection,
+) -> bool {
+    match kind {
+        CoordinatedKind::Restart => target_selected_for_start(selection, plan),
+        CoordinatedKind::Restore => selection
+            .is_some_and(|current| current.plan == plan.generation && current.same_choice(target)),
     }
 }
 
@@ -2416,10 +2433,36 @@ fn target_selected_for_start(
             .keys()
             .all(|slot| progress.preflighted.contains(slot));
     preflighted
+        && preflight::refusal(plan).is_none()
+        && post_preflight_selection_recorded(plan)
         && selection.is_some_and(|current| {
             current.plan == plan.generation
                 && current.same_choice(&planned_selection(plan, selection, BuildChoice::Target))
         })
+}
+
+fn post_preflight_selection_recorded(plan: &PlanState<CoordinatedPlan>) -> bool {
+    let preflight_steps = plan
+        .steps
+        .iter()
+        .enumerate()
+        .filter_map(|(index, step)| {
+            matches!(
+                step.outcome,
+                Some(StepOutcome::Coordinated(
+                    CoordinatedOutcome::Preflighted { .. }
+                ))
+            )
+            .then_some(index + 1)
+        })
+        .max();
+    preflight_steps.is_some_and(|steps| {
+        plan.selected_at_steps.is_some_and(|at| at >= steps)
+            || plan
+                .steps
+                .iter()
+                .any(|step| matches!(step.intent.effect, IntendedEffect::StartProcess { .. }))
+    })
 }
 
 /// Whether this restart recorded a target choice that differs from the source it could return to.

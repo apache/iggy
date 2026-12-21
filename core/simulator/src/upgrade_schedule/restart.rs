@@ -141,6 +141,11 @@ async fn given_an_open_restart_before_target_selection_when_checking_start_gate_
             "{pause}: start gate must refuse stopped restart slots"
         );
         let _: PlanGeneration = reopened.controller.cancel().expect("cancel");
+        assert_eq!(
+            start_gate_refusal(reopened.controller.journal().state()),
+            Some(StartGateRefusal::RestartInProgress),
+            "{pause}: start gate must stay closed until cancellation is applied"
+        );
         let cancelled = reopened.controller.run().await.expect("cancelled run");
         assert!(
             matches!(cancelled, RunOutcome::Cancelled(_)),

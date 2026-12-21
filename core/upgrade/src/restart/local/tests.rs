@@ -87,6 +87,8 @@ fn given_a_new_boot_when_waiting_for_the_wire_revision_should_ignore_the_previou
     );
     fs::write(&log, &previous).expect("old boot");
     assert_eq!(logged_wire(&log), None);
+    fs::write(&log, format!("{previous}\n{WIRE_LOG_FIELD}1")).expect("unterminated digits");
+    assert_eq!(logged_wire(&log), None);
     fs::write(&log, format!("{previous}\n{WIRE_LOG_FIELD}16\n")).expect("new boot");
     assert_eq!(logged_wire(&log), Some(16));
 }

@@ -539,6 +539,9 @@ pub struct PlanState<P: PlanPayload> {
     pub recovery: Option<RecoveryRequired>,
     /// How the plan ended.
     pub terminal: Option<Terminal>,
+    /// Number of recorded steps when this plan last recorded a selection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_at_steps: Option<usize>,
     /// The migration steps in order, empty for every other plan kind.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub migration: Vec<MigrationStepState>,
@@ -1302,6 +1305,8 @@ impl<P: PlanPayload> JournalState<P> {
                 found: epoch,
             });
         }
+        let plan = self.open_plan_mut(generation)?;
+        plan.selected_at_steps = Some(plan.steps.len());
         self.selection = Some(selection.clone());
         Ok(())
     }
@@ -1350,6 +1355,7 @@ impl<P: PlanPayload> JournalState<P> {
             supersedes_halted: false,
             recovery: None,
             terminal: None,
+            selected_at_steps: None,
             migration: Vec::new(),
             migration_prepared: false,
         });
