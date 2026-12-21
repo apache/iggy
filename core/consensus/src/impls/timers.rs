@@ -655,6 +655,9 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         {
             let mut timeouts = self.timeouts.borrow_mut();
             timeouts.stop(TimeoutKind::NormalHeartbeat);
+            // Nothing is resent until a primary of the new view rebuilds its
+            // pipeline.
+            timeouts.stop(TimeoutKind::Prepare);
             timeouts.start(TimeoutKind::StartViewChangeMessage);
             timeouts.start_view_change_status();
             timeouts.start(TimeoutKind::RequestStartViewMessage);
