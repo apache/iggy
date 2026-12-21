@@ -499,3 +499,79 @@ fn given_a_seated_vote_of_a_retired_voter_when_the_last_vote_arrives_should_keep
         );
     }
 }
+
+/// A primary with one prepare in flight and the sends of other clients
+/// queued behind it loses both backups and steps down into a view probe.
+/// Every waiting client must get its reply then, not after the probe ends.
+#[test]
+fn given_a_primary_with_waiting_clients_when_it_steps_down_into_a_probe_should_answer_them() {
+    const CLIENTS: [u128; 3] = [11, 12, 13];
+    /// Delay of each backup ack, so the prepare stays in flight.
+    const SLOW_ACK_TICKS: u64 = 200;
+    /// How soon after the step-down every waiting client must be answered.
+    const ANSWER_STEPS: usize = 50;
+    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
+        enabled: false,
+        size: iggy_common::IggyByteSize::from(0u64),
+        bucket_capacity: 1,
+    });
+    let options = packet::PacketSimulatorOptions {
+        node_count: 3,
+        client_count: 3,
+        seed: SEED,
+        ..packet::PacketSimulatorOptions::default()
+    };
+    let mut sim = Simulator::with_shards_shell(3, 1, CLIENTS.into_iter(), options);
+    sim.init_partition(namespace());
+    sim.seed_stream_topic_partition(namespace());
+    let clients = CLIENTS.map(SimClient::new);
+    for client in &clients {
+        sim.shell_login(client);
+        sim.discover_partition_contexts(client);
+    }
+    step_until(&mut sim, "replica 0 never led the group", |sim| {
+        group(sim, 0).is_some_and(|group| group.status == Status::Normal && group.primary)
+    });
+
+    let primary = ProcessId::Replica(0);
+    for backup in [1, 2].map(ProcessId::Replica) {
+        *sim.network.link_extra_delay(backup, primary) = SLOW_ACK_TICKS;
+    }
+    let mut waiting = std::collections::HashSet::new();
+    for client in &clients {
+        let request = client.send_messages(namespace(), &[Bytes::from_static(b"waits")]);
+        let _: bool = waiting.insert((client.client_id(), request.header().request));
+        sim.submit_request(client.client_id(), 0, request.into_generic());
+    }
+    for backup in [1, 2].map(ProcessId::Replica) {
+        sim.network.set_link_filter(primary, backup, false);
+        sim.network.set_link_filter(backup, primary, false);
+    }
+
+    let mut stepped_down = None;
+    for step in 0..SETTLE_STEPS {
+        for reply in sim.step() {
+            let _: bool = waiting.remove(&(reply.header().client, reply.header().request));
+        }
+        if stepped_down.is_none()
+            && group(&sim, 0).is_some_and(|group| group.status == Status::Recovering)
+        {
+            assert_eq!(
+                waiting.len(),
+                CLIENTS.len(),
+                "every client must still wait when the primary steps down"
+            );
+            stepped_down = Some(step);
+        }
+        if waiting.is_empty() || stepped_down.is_some_and(|at| step >= at + ANSWER_STEPS) {
+            break;
+        }
+    }
+    assert!(stepped_down.is_some(), "the primary never stepped down");
+    assert!(
+        waiting.is_empty(),
+        "{} of {} clients still wait {ANSWER_STEPS} steps after the primary stepped down",
+        waiting.len(),
+        CLIENTS.len()
+    );
+}
