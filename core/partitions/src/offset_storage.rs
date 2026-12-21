@@ -55,6 +55,11 @@ const GENERATION_SIZE: usize = core::mem::size_of::<u64>();
 /// flipped bit silently rewinds the consumer into redelivery or skips it forward.
 pub const OFFSET_RECORD_SIZE: usize = OFFSET_SIZE + CHECKSUM_SIZE;
 
+/// Bytes a consumer-offset file holds with a link generation: the offset
+/// record, the generation, then a checksum over both.
+pub const GENERATION_OFFSET_RECORD_SIZE: usize =
+    OFFSET_RECORD_SIZE + GENERATION_SIZE + CHECKSUM_SIZE;
+
 /// Disk space an offset file's first record allocates: one block on ext4 and
 /// xfs defaults. The next disk usage sample corrects other block sizes.
 const OFFSET_FILE_BLOCK_BYTES: u64 = 4096;
@@ -289,14 +294,44 @@ pub fn encode_offset_record(offset: u64) -> [u8; OFFSET_RECORD_SIZE] {
 /// writes. With one, the generation and a checksum over the offset record and
 /// the generation follow it.
 #[must_use]
-pub fn encode_offset_record_with_generation(offset: u64, generation: u64) -> Vec<u8> {
-    let mut record = encode_offset_record(offset).to_vec();
-    if generation != 0 {
-        record.extend_from_slice(&generation.to_le_bytes());
-        let checksum = calculate_checksum(&record);
-        record.extend_from_slice(&checksum.to_le_bytes());
+pub fn encode_offset_record_with_generation(offset: u64, generation: u64) -> EncodedOffsetRecord {
+    let mut bytes = [0u8; GENERATION_OFFSET_RECORD_SIZE];
+    bytes[..OFFSET_RECORD_SIZE].copy_from_slice(&encode_offset_record(offset));
+    if generation == 0 {
+        return EncodedOffsetRecord {
+            bytes,
+            len: OFFSET_RECORD_SIZE,
+        };
     }
-    record
+    let checksum_at = OFFSET_RECORD_SIZE + GENERATION_SIZE;
+    bytes[OFFSET_RECORD_SIZE..checksum_at].copy_from_slice(&generation.to_le_bytes());
+    let checksum = calculate_checksum(&bytes[..checksum_at]);
+    bytes[checksum_at..].copy_from_slice(&checksum.to_le_bytes());
+    EncodedOffsetRecord {
+        bytes,
+        len: GENERATION_OFFSET_RECORD_SIZE,
+    }
+}
+
+/// An offset record of [`encode_offset_record_with_generation`], kept inline
+/// so that a retained offset write allocates nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EncodedOffsetRecord {
+    bytes: [u8; GENERATION_OFFSET_RECORD_SIZE],
+    len: usize,
+}
+
+impl AsRef<[u8]> for EncodedOffsetRecord {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+}
+
+// Named in full: in scope, its `is_empty` would shadow the one of slices.
+impl compio::buf::IoBuf for EncodedOffsetRecord {
+    fn as_init(&self) -> &[u8] {
+        self.as_ref()
+    }
 }
 
 /// The link generation that an offset file holds after its offset record:
@@ -382,7 +417,9 @@ pub async fn persist_offset_with_generation(
     generation: u64,
     persisted: bool,
 ) -> Result<(), IggyError> {
-    let record = encode_offset_record_with_generation(offset, generation);
+    let record = encode_offset_record_with_generation(offset, generation)
+        .as_ref()
+        .to_vec();
     let storage = DiskStorage::default();
     if persisted {
         replace_file(&storage, path, record, true).await
@@ -563,7 +600,9 @@ pub(crate) async fn stage_offset_replacement(
     write_replacement(
         &DiskStorage::default(),
         path,
-        encode_offset_record_with_generation(offset, generation),
+        encode_offset_record_with_generation(offset, generation)
+            .as_ref()
+            .to_vec(),
         true,
     )
     .await
@@ -841,6 +880,28 @@ mod tests {
                 checksummed: true
             }
         );
+    }
+
+    #[test]
+    fn given_an_offset_with_and_without_a_link_generation_when_encoding_should_write_the_pinned_bytes()
+     {
+        const OFFSET_RECORD: [u8; OFFSET_RECORD_SIZE] = [
+            114, 0, 0, 0, 0, 0, 0, 0, 37, 248, 24, 237, 184, 214, 215, 244,
+        ];
+        let mut generation_record = OFFSET_RECORD.to_vec();
+        generation_record
+            .extend_from_slice(&[4, 0, 0, 0, 7, 0, 0, 0, 109, 137, 138, 78, 19, 30, 189, 211]);
+
+        assert_eq!(encode_offset_record(114), OFFSET_RECORD);
+        assert_eq!(
+            encode_offset_record_with_generation(114, 0).as_ref(),
+            OFFSET_RECORD
+        );
+        assert_eq!(
+            encode_offset_record_with_generation(114, (7 << 32) | 4).as_ref(),
+            generation_record
+        );
+        assert_eq!(generation_record.len(), GENERATION_OFFSET_RECORD_SIZE);
     }
 
     #[test]
