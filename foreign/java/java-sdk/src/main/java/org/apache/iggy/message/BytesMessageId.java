@@ -43,6 +43,10 @@ public class BytesMessageId implements MessageId {
         return new BigInteger(1, value);
     }
 
+    /**
+     * The id in the little-endian order of the wire. The constructor takes the bytes big-endian, as
+     * {@link #toBigInteger()} reads them.
+     */
     @Override
     public ByteBuf toBytes() {
         var littleEndian = value.clone();

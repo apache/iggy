@@ -29,8 +29,8 @@ import { serializePermissions, type UserPermissions } from './permissions.utils.
 export type UpdatePermissions = {
   /** User identifier (ID or username) */
   userId: Id,
-  /** New permissions to set */
-  permissions: UserPermissions
+  /** New permissions to set. Without them the user has no permissions. */
+  permissions?: UserPermissions
 };
 
 /**
@@ -41,12 +41,18 @@ export const UPDATE_PERMISSIONS = {
   code: COMMAND_CODE.UpdatePermissions,
 
   serialize: ({ userId, permissions }: UpdatePermissions) => {
+    const bUserId = serializeIdentifier(userId);
+    if (permissions === undefined)
+      return Buffer.concat([bUserId, boolToBuf(false)]);
+    // Only an absent field removes every permission, so a wrong value fails here.
+    if (typeof permissions !== 'object' || permissions === null)
+      throw new TypeError(`permissions must be an object, got ${String(permissions)}`);
 
     const bPermissions = serializePermissions(permissions);
 
     return Buffer.concat([
-      serializeIdentifier(userId),
-      boolToBuf(!!permissions),
+      bUserId,
+      boolToBuf(true),
       uint32ToBuf(bPermissions.length),
       bPermissions
     ]);

@@ -57,6 +57,7 @@ std::uint8_t Unsigned8(const Json &value, std::string_view what);
 bool Boolean(const Json &value, std::string_view what);
 
 rust::Vec<std::uint8_t> RustBytes(const std::vector<std::uint8_t> &bytes);
+std::vector<std::uint8_t> TextBytes(const std::string &text);
 
 // A number is an id, text is a name.
 ffi::Identifier Identifier(const Json &value);
@@ -94,5 +95,10 @@ rust::Vec<ffi::IggyMessageToSend> Messages(const Json &value);
 // Sets the start of a metadata changes query, with the cursor or page token in its text form.
 void SetStart(ffi::MetadataChangesQuery &query, const Json &value);
 rust::Vec<std::uint8_t> Groups(const Json *value);
+// The compression and the kinds of a snapshot, by their names in the SDK.
+std::string SnapshotCompression(const Json &value);
+rust::Vec<rust::String> SnapshotTypes(const Json &value);
+// The order of a page, `id` (the default) or `created`.
+ffi::PageOrder PageOrder(const Json *value);
 
 }  // namespace agent

@@ -1059,6 +1059,24 @@ fn should_keep_every_partition_context_field_across_the_bridge() {
 }
 
 #[test]
+fn should_keep_every_consumer_offset_field_across_the_bridge() {
+    let bridged = ffi::ConsumerOffsetInfo::from(RustConsumerOffsetInfo {
+        partition_id: 2,
+        current_offset: 9,
+        stored_offset: 4,
+    });
+
+    assert_eq!(
+        (
+            bridged.partition_id,
+            bridged.current_offset,
+            bridged.stored_offset
+        ),
+        (2, 9, 4)
+    );
+}
+
+#[test]
 fn should_keep_the_partition_context_of_a_topic_partition() {
     let partition = topic_partition(Vec::new(), Vec::new());
 

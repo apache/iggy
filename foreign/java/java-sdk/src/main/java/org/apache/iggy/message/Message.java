@@ -22,6 +22,8 @@ package org.apache.iggy.message;
 import javax.annotation.Nullable;
 import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
+import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -47,18 +49,24 @@ public record Message(MessageHeader header, byte[] payload, Map<HeaderKey, Heade
     }
 
     public static Message of(String payload, Map<HeaderKey, HeaderValue> userHeaders) {
-        final byte[] payloadBytes = payload.getBytes(StandardCharsets.UTF_8);
-        final long userHeadersLength = getUserHeadersSize(userHeaders);
+        return of(MessageId.serverGenerated(), payload.getBytes(StandardCharsets.UTF_8), userHeaders);
+    }
+
+    /**
+     * Creates a new message with the current time in microseconds as its origin timestamp. Over TCP the server stores
+     * this time unchanged. Over HTTP the server ignores it and sets the time at which it reads the request.
+     */
+    public static Message of(MessageId id, byte[] payload, Map<HeaderKey, HeaderValue> userHeaders) {
         final MessageHeader msgHeader = new MessageHeader(
                 BigInteger.ZERO,
-                MessageId.serverGenerated(),
+                id,
                 BigInteger.ZERO,
                 BigInteger.ZERO,
-                BigInteger.ZERO,
-                userHeadersLength,
-                (long) payloadBytes.length,
+                currentTimeMicros(),
+                getUserHeadersSize(userHeaders),
+                (long) payload.length,
                 BigInteger.ZERO);
-        return new Message(msgHeader, payloadBytes, userHeaders);
+        return new Message(msgHeader, payload, userHeaders);
     }
 
     public Message withUserHeaders(Map<HeaderKey, HeaderValue> userHeaders) {
@@ -107,5 +115,9 @@ public record Message(MessageHeader header, byte[] payload, Map<HeaderKey, Heade
             size += 1L + 4L + keyBytes.length + 1L + 4L + valueBytes.length;
         }
         return size;
+    }
+
+    private static BigInteger currentTimeMicros() {
+        return BigInteger.valueOf(ChronoUnit.MICROS.between(Instant.EPOCH, Instant.now()));
     }
 }

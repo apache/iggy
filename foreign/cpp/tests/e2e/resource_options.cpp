@@ -590,7 +590,7 @@ TEST_P(E2E_ResourceOptionsTransport, GivenUserOptionsWhenCreatingAndUpdatingShou
         client.UpdateUser(iggy::Identifier::Numeric(created.Id()),
                           iggy::UserUpdateOptions().SetUsername(renamed).SetStatus(iggy::UserStatus::Inactive)));
     RenameTrackedUser(username, renamed);
-    const auto updated = client.GetUser(iggy::Identifier::Numeric(created.Id()));
+    const auto updated = client.GetUser(iggy::Identifier::Numeric(created.Id())).value();
     EXPECT_EQ(updated.Username(), renamed);
     EXPECT_EQ(updated.Status(), iggy::UserStatus::Inactive);
     EXPECT_EQ(updated.CreatedAt(), created.CreatedAt());
@@ -600,7 +600,7 @@ TEST_P(E2E_ResourceOptionsTransport, GivenUserOptionsWhenCreatingAndUpdatingShou
         client.UpdateUser(iggy::Identifier::String(other_username),
                           iggy::UserUpdateOptions().SetUsername(renamed).SetStatus(iggy::UserStatus::Inactive)),
         iggy::IggyException);
-    const auto other = client.GetUser(iggy::Identifier::String(other_username));
+    const auto other = client.GetUser(iggy::Identifier::String(other_username)).value();
     EXPECT_EQ(other.Username(), other_username);
     EXPECT_EQ(other.Status(), iggy::UserStatus::Active);
 }
@@ -782,7 +782,7 @@ TEST_P(E2E_ResourceOptionsTransport, GivenLoggedInUserRenameWhenReconnectingShou
         client.UpdateStream(iggy::Identifier::Numeric(stream.Id()), iggy::StreamUpdateOptions().SetName(username)));
     ASSERT_NO_THROW(client.Disconnect());
     ASSERT_NO_THROW(client.Connect());
-    EXPECT_EQ(root.GetUser(iggy::Identifier::String(renamed)).Username(), renamed);
+    EXPECT_EQ(root.GetUser(iggy::Identifier::String(renamed)).value().Username(), renamed);
     ASSERT_NO_THROW(client.GetMe());
 }
 

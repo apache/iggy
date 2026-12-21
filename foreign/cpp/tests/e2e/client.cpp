@@ -37,7 +37,26 @@
 #include "tests/e2e/test_helpers.hpp"
 
 class LowLevelE2E_Client : public E2ETestFixture {};
-class E2E_Client : public E2ETestFixture {};
+class E2E_Client : public E2ETestFixture {
+  protected:
+    static void AssertSessionRemoved(iggy::IggyBlockingClient &observer, const std::uint32_t client_id) {
+        constexpr auto removal_timeout       = std::chrono::seconds(5);
+        constexpr auto removal_poll_interval = std::chrono::milliseconds(10);
+        const auto deadline                  = std::chrono::steady_clock::now() + removal_timeout;
+        bool removed                         = false;
+        do {
+            const auto clients = observer.GetClients();
+            removed            = std::none_of(clients.begin(), clients.end(),
+                                              [client_id](const auto &client) { return client.ClientId() == client_id; });
+            if (removed) {
+                break;
+            }
+            std::this_thread::sleep_for(removal_poll_interval);
+        } while (std::chrono::steady_clock::now() < deadline);
+        ASSERT_TRUE(removed);
+        ASSERT_FALSE(observer.GetClient(client_id).has_value());
+    }
+};
 
 TEST_F(LowLevelE2E_Client, ConnectAndLogin) {
     RecordProperty("description",
@@ -298,7 +317,7 @@ TEST_F(E2E_Client, CreateUserWithUsernameOutsideLengthBoundsThrows) {
     for (const auto &username : usernames) {
         SCOPED_TRACE(username.size());
         ASSERT_THROW(client.CreateUser(username, "secret123", iggy::UserStatus::Active), std::exception);
-        ASSERT_THROW(client.GetUser(iggy::Identifier::String(username)), std::exception);
+        ASSERT_FALSE(client.GetUser(iggy::Identifier::String(username)).has_value());
     }
 }
 
@@ -316,7 +335,7 @@ TEST_F(E2E_Client, CreateUserAcceptsNonAsciiAndNonAlphabeticUsernames) {
         ASSERT_LE(username.size(), 50u);
 
         const auto created_user = CreateUser(client, username, "secret123", iggy::UserStatus::Active);
-        const auto fetched_user = client.GetUser(iggy::Identifier::String(username));
+        const auto fetched_user = client.GetUser(iggy::Identifier::String(username)).value();
 
         EXPECT_EQ(fetched_user.Id(), created_user.Id());
         EXPECT_EQ(created_user.Username(), username);
@@ -344,9 +363,9 @@ TEST_F(E2E_Client, CreateUserBeforeLoginThrows) {
     ASSERT_NO_THROW(client.Disconnect());
     ASSERT_THROW(client.CreateUser(disconnected_username, "secret123", iggy::UserStatus::Active), std::exception);
 
-    ASSERT_THROW(root.GetUser(iggy::Identifier::String(before_login_username)), std::exception);
-    ASSERT_THROW(root.GetUser(iggy::Identifier::String(logged_out_username)), std::exception);
-    ASSERT_THROW(root.GetUser(iggy::Identifier::String(disconnected_username)), std::exception);
+    ASSERT_FALSE(root.GetUser(iggy::Identifier::String(before_login_username)).has_value());
+    ASSERT_FALSE(root.GetUser(iggy::Identifier::String(logged_out_username)).has_value());
+    ASSERT_FALSE(root.GetUser(iggy::Identifier::String(disconnected_username)).has_value());
 }
 
 TEST_F(E2E_Client, CreateUserAcceptsUsernameAndPasswordLengthBounds) {
@@ -367,8 +386,8 @@ TEST_F(E2E_Client, CreateUserAcceptsUsernameAndPasswordLengthBounds) {
 
     const auto shortest_user = CreateUser(root_client, shortest_username, shortest_password, iggy::UserStatus::Active);
     const auto longest_user  = CreateUser(root_client, longest_username, longest_password, iggy::UserStatus::Active);
-    const auto fetched_shortest = root_client.GetUser(iggy::Identifier::String(shortest_username));
-    const auto fetched_longest  = root_client.GetUser(iggy::Identifier::String(longest_username));
+    const auto fetched_shortest = root_client.GetUser(iggy::Identifier::String(shortest_username)).value();
+    const auto fetched_longest  = root_client.GetUser(iggy::Identifier::String(longest_username)).value();
     ASSERT_NO_THROW(shortest_client.Connect());
     ASSERT_NO_THROW(longest_client.Connect());
     ASSERT_NO_THROW(shortest_client.Login(shortest_username, shortest_password));
@@ -392,8 +411,8 @@ TEST_F(E2E_Client, CreateUserWithPasswordOutsideLengthBoundsThrows) {
 
     ASSERT_THROW(client.CreateUser(short_username, short_password, iggy::UserStatus::Active), std::exception);
     ASSERT_THROW(client.CreateUser(long_username, long_password, iggy::UserStatus::Active), std::exception);
-    ASSERT_THROW(client.GetUser(iggy::Identifier::String(short_username)), std::exception);
-    ASSERT_THROW(client.GetUser(iggy::Identifier::String(long_username)), std::exception);
+    ASSERT_FALSE(client.GetUser(iggy::Identifier::String(short_username)).has_value());
+    ASSERT_FALSE(client.GetUser(iggy::Identifier::String(long_username)).has_value());
 }
 
 TEST_F(E2E_Client, CreateUserWithInvalidStatusThrows) {
@@ -409,7 +428,7 @@ TEST_F(E2E_Client, CreateUserWithInvalidStatusThrows) {
         const std::string username = GetRandomName(50);
         SCOPED_TRACE(static_cast<std::uint8_t>(status));
         ASSERT_THROW(client.CreateUser(username, "secret123", status), std::exception);
-        ASSERT_THROW(client.GetUser(iggy::Identifier::String(username)), std::exception);
+        ASSERT_FALSE(client.GetUser(iggy::Identifier::String(username)).has_value());
     }
 }
 
@@ -419,7 +438,7 @@ TEST_F(E2E_Client, CreateUserReturnsCreatedActiveUserDetails) {
     const std::string username = GetRandomName(50);
     ASSERT_NO_THROW({
         const auto created_user = CreateUser(client, username, "secret123", iggy::UserStatus::Active);
-        const auto fetched_user = client.GetUser(iggy::Identifier::String(username));
+        const auto fetched_user = client.GetUser(iggy::Identifier::String(username)).value();
 
         EXPECT_EQ(fetched_user.Id(), created_user.Id());
         EXPECT_EQ(created_user.Username(), username);
@@ -448,7 +467,7 @@ TEST_F(E2E_Client, CreateUserRejectsDuplicateUsernameWithoutChangingOriginal) {
             EXPECT_FALSE(error.OperationId().has_value());
         }
 
-        const auto fetched = root_client.GetUser(iggy::Identifier::String(username));
+        const auto fetched = root_client.GetUser(iggy::Identifier::String(username)).value();
         EXPECT_EQ(fetched.Id(), original.Id());
         EXPECT_EQ(fetched.Status(), iggy::UserStatus::Active);
     });
@@ -508,7 +527,7 @@ TEST_F(E2E_Client, CreateUserPreservesNestedPermissionsInCreateAndGetResponses) 
 
     ASSERT_NO_THROW({
         const auto created = CreateUser(client, username, "secret123", iggy::UserStatus::Active, permissions);
-        const auto fetched = client.GetUser(iggy::Identifier::String(username));
+        const auto fetched = client.GetUser(iggy::Identifier::String(username)).value();
         for (const auto *user : {&created, &fetched}) {
             ASSERT_TRUE(user->Permissions().has_value());
             const auto &user_permissions = user->Permissions().value();
@@ -647,7 +666,7 @@ TEST_F(LowLevelE2E_Client, CreateUserRejectsDuplicateStreamPermissionIdsWithoutC
     ASSERT_THROW(client->create_user(username, "secret123", iggy::ffi::UserStatus::Active, true, std::move(permissions),
                                      {}, error_info),
                  std::exception);
-    ASSERT_THROW(client->get_user(make_string_identifier(username), error_info), std::exception);
+    ASSERT_TRUE(client->get_user(make_string_identifier(username), error_info).empty());
 }
 
 TEST_F(LowLevelE2E_Client, CreateUserRejectsDuplicateTopicPermissionIdsWithoutCreatingUser) {
@@ -671,7 +690,7 @@ TEST_F(LowLevelE2E_Client, CreateUserRejectsDuplicateTopicPermissionIdsWithoutCr
     ASSERT_THROW(client->create_user(username, "secret123", iggy::ffi::UserStatus::Active, true, std::move(permissions),
                                      {}, error_info),
                  std::exception);
-    ASSERT_THROW(client->get_user(make_string_identifier(username), error_info), std::exception);
+    ASSERT_TRUE(client->get_user(make_string_identifier(username), error_info).empty());
 }
 
 TEST_F(LowLevelE2E_Client, ReadUsersPermissionDoesNotAllowCreateUser) {
@@ -692,7 +711,7 @@ TEST_F(LowLevelE2E_Client, ReadUsersPermissionDoesNotAllowCreateUser) {
     ASSERT_THROW(user_client->create_user(target, "secret123", iggy::ffi::UserStatus::Active, false,
                                           iggy::ffi::Permissions{}, {}, error_info),
                  std::exception);
-    ASSERT_THROW(root_client->get_user(make_string_identifier(target), error_info), std::exception);
+    ASSERT_TRUE(root_client->get_user(make_string_identifier(target), error_info).empty());
 }
 
 TEST_F(LowLevelE2E_Client, ManageUsersPermissionAllowsGrantingAdditionalPermissions) {
@@ -726,7 +745,8 @@ TEST_F(LowLevelE2E_Client, ManageUsersPermissionAllowsGrantingAdditionalPermissi
     EXPECT_EQ(static_cast<std::string>(child.username), child_username);
     EXPECT_EQ(child.status, iggy::ffi::UserStatus::Active);
     iggy::ffi::UserInfoDetails fetched{};
-    ASSERT_NO_THROW({ fetched = root_client->get_user(make_string_identifier(child_username), error_info); });
+    ASSERT_NO_THROW(
+        { fetched = require_found(root_client->get_user(make_string_identifier(child_username), error_info)); });
     EXPECT_EQ(fetched.id, child.id);
     EXPECT_TRUE(fetched.permissions.global.manage_streams);
 
@@ -761,7 +781,7 @@ TEST_F(LowLevelE2E_Client, CreatedInactiveUserCannotAuthenticate) {
     iggy::ffi::UserInfoDetails created{};
     iggy::ffi::UserInfoDetails fetched{};
     ASSERT_NO_THROW({ created = CreateUser(root_client, username, password, iggy::ffi::UserStatus::Inactive); });
-    ASSERT_NO_THROW({ fetched = root_client->get_user(make_string_identifier(username), error_info); });
+    ASSERT_NO_THROW({ fetched = require_found(root_client->get_user(make_string_identifier(username), error_info)); });
     EXPECT_EQ(created.status, iggy::ffi::UserStatus::Inactive);
     EXPECT_EQ(fetched.status, iggy::ffi::UserStatus::Inactive);
     ASSERT_NO_THROW(user_client->connect(error_info));
@@ -799,7 +819,7 @@ TEST_F(E2E_Client, UpdateUserRejectsUnauthenticatedClientWithoutChangingTarget) 
                               iggy::UserUpdateOptions().SetUsername(replacement).SetStatus(iggy::UserStatus::Inactive)),
             std::exception);
 
-        const auto fetched = root_client.GetUser(iggy::Identifier::String(username));
+        const auto fetched = root_client.GetUser(iggy::Identifier::String(username)).value();
         EXPECT_EQ(fetched.Id(), created.Id());
         EXPECT_EQ(fetched.Username(), username);
         EXPECT_EQ(fetched.Status(), iggy::UserStatus::Active);
@@ -821,7 +841,7 @@ TEST_F(E2E_Client, UpdateUserRejectsUnknownUsernameAndNumericId) {
                      iggy::Identifier::Numeric(unknown_id),
                      iggy::UserUpdateOptions().SetUsername(GetRandomName(50)).SetStatus(iggy::UserStatus::Inactive)),
                  std::exception);
-    ASSERT_THROW(client.GetUser(iggy::Identifier::String(proposed_username)), std::exception);
+    ASSERT_FALSE(client.GetUser(iggy::Identifier::String(proposed_username)).has_value());
 }
 
 TEST_F(E2E_Client, UpdateUserByUsernameChangesUsernameAndStatus) {
@@ -836,8 +856,8 @@ TEST_F(E2E_Client, UpdateUserByUsernameChangesUsernameAndStatus) {
             iggy::UserUpdateOptions().SetUsername(replacement).SetStatus(iggy::UserStatus::Inactive)));
         RenameTrackedUser(username, replacement);
 
-        ASSERT_THROW(client.GetUser(iggy::Identifier::String(username)), std::exception);
-        const auto fetched = client.GetUser(iggy::Identifier::String(replacement));
+        ASSERT_FALSE(client.GetUser(iggy::Identifier::String(username)).has_value());
+        const auto fetched = client.GetUser(iggy::Identifier::String(replacement)).value();
         EXPECT_EQ(fetched.Id(), created.Id());
         EXPECT_EQ(fetched.Username(), replacement);
         EXPECT_EQ(fetched.Status(), iggy::UserStatus::Inactive);
@@ -856,8 +876,8 @@ TEST_F(E2E_Client, UpdateUserByNumericIdChangesUsernameAndStatus) {
                               iggy::UserUpdateOptions().SetUsername(replacement).SetStatus(iggy::UserStatus::Active)));
         RenameTrackedUser(username, replacement);
 
-        const auto by_id   = client.GetUser(iggy::Identifier::Numeric(created.Id()));
-        const auto by_name = client.GetUser(iggy::Identifier::String(replacement));
+        const auto by_id   = client.GetUser(iggy::Identifier::Numeric(created.Id())).value();
+        const auto by_name = client.GetUser(iggy::Identifier::String(replacement)).value();
         EXPECT_EQ(by_id.Id(), created.Id());
         EXPECT_EQ(by_name.Id(), created.Id());
         EXPECT_EQ(by_id.Username(), replacement);
@@ -877,7 +897,7 @@ TEST_F(E2E_Client, UpdateUserAllowsUsernameAndStatusToBeUpdatedIndependently) {
 
         ASSERT_NO_THROW(client.UpdateUser(iggy::Identifier::Numeric(created.Id()),
                                           iggy::UserUpdateOptions().SetStatus(iggy::UserStatus::Inactive)));
-        const auto status_updated = client.GetUser(iggy::Identifier::Numeric(created.Id()));
+        const auto status_updated = client.GetUser(iggy::Identifier::Numeric(created.Id())).value();
         EXPECT_EQ(status_updated.Username(), username);
         EXPECT_EQ(status_updated.Status(), iggy::UserStatus::Inactive);
 
@@ -885,7 +905,7 @@ TEST_F(E2E_Client, UpdateUserAllowsUsernameAndStatusToBeUpdatedIndependently) {
                                           iggy::UserUpdateOptions().SetUsername(replacement)));
         RenameTrackedUser(username, replacement);
 
-        const auto username_updated = client.GetUser(iggy::Identifier::Numeric(created.Id()));
+        const auto username_updated = client.GetUser(iggy::Identifier::Numeric(created.Id())).value();
         EXPECT_EQ(username_updated.Username(), replacement);
         EXPECT_EQ(username_updated.Status(), iggy::UserStatus::Inactive);
     });
@@ -905,7 +925,7 @@ TEST_F(E2E_Client, UpdateUserWithoutChangesIsRefusedWithoutChangingUser) {
             EXPECT_EQ(error.Kind(), "invalid_command");
         }
 
-        const auto fetched = client.GetUser(iggy::Identifier::Numeric(created.Id()));
+        const auto fetched = client.GetUser(iggy::Identifier::Numeric(created.Id())).value();
         EXPECT_EQ(fetched.Id(), created.Id());
         EXPECT_EQ(fetched.CreatedAt(), created.CreatedAt());
         EXPECT_EQ(fetched.Username(), created.Username());
@@ -934,8 +954,8 @@ TEST_F(E2E_Client, UpdateUserAcceptsUsernameLengthBounds) {
             iggy::UserUpdateOptions().SetUsername(second_replacement).SetStatus(iggy::UserStatus::Active)));
         RenameTrackedUser(second_username, second_replacement);
 
-        const auto fetched_first  = client.GetUser(iggy::Identifier::String(first_replacement));
-        const auto fetched_second = client.GetUser(iggy::Identifier::String(second_replacement));
+        const auto fetched_first  = client.GetUser(iggy::Identifier::String(first_replacement)).value();
+        const auto fetched_second = client.GetUser(iggy::Identifier::String(second_replacement)).value();
         EXPECT_EQ(fetched_first.Id(), first.Id());
         EXPECT_EQ(fetched_second.Id(), second.Id());
         EXPECT_EQ(fetched_first.Username(), first_replacement);
@@ -958,7 +978,7 @@ TEST_F(E2E_Client, UpdateUserRejectsUsernameOutsideLengthBounds) {
                              iggy::UserUpdateOptions().SetUsername(replacement).SetStatus(iggy::UserStatus::Active)),
                          std::exception);
         }
-        const auto fetched = client.GetUser(iggy::Identifier::String(source));
+        const auto fetched = client.GetUser(iggy::Identifier::String(source)).value();
         EXPECT_EQ(fetched.Id(), created.Id());
         EXPECT_EQ(fetched.Status(), iggy::UserStatus::Active);
         EXPECT_EQ(fetched.Username(), source);
@@ -981,7 +1001,7 @@ TEST_F(E2E_Client, UpdateUserAcceptsNonAsciiAndNonAlphabeticUsername) {
                 iggy::Identifier::String(sources[index]),
                 iggy::UserUpdateOptions().SetUsername(replacements[index]).SetStatus(iggy::UserStatus::Active)));
             RenameTrackedUser(sources[index], replacements[index]);
-            const auto fetched = client.GetUser(iggy::Identifier::String(replacements[index]));
+            const auto fetched = client.GetUser(iggy::Identifier::String(replacements[index])).value();
             EXPECT_EQ(fetched.Id(), created.Id());
             EXPECT_EQ(fetched.Username(), replacements[index]);
         });
@@ -1004,9 +1024,9 @@ TEST_F(E2E_Client, UpdateUserRejectsInvalidStatusWithoutRenamingTarget) {
             ASSERT_THROW(client.UpdateUser(iggy::Identifier::String(username),
                                            iggy::UserUpdateOptions().SetUsername(replacement).SetStatus(status)),
                          std::exception);
-            ASSERT_THROW(client.GetUser(iggy::Identifier::String(replacement)), std::exception);
+            ASSERT_FALSE(client.GetUser(iggy::Identifier::String(replacement)).has_value());
         }
-        const auto fetched = client.GetUser(iggy::Identifier::String(username));
+        const auto fetched = client.GetUser(iggy::Identifier::String(username)).value();
         EXPECT_EQ(fetched.Id(), created.Id());
         EXPECT_EQ(fetched.Status(), iggy::UserStatus::Active);
         EXPECT_EQ(fetched.Username(), username);
@@ -1026,8 +1046,8 @@ TEST_F(E2E_Client, UpdateUserRejectsDuplicateUsernameWithoutChangingStatus) {
                 iggy::Identifier::String(target_username),
                 iggy::UserUpdateOptions().SetUsername(conflict_username).SetStatus(iggy::UserStatus::Inactive)),
             std::exception);
-        const auto fetched_target   = client.GetUser(iggy::Identifier::String(target_username));
-        const auto fetched_conflict = client.GetUser(iggy::Identifier::String(conflict_username));
+        const auto fetched_target   = client.GetUser(iggy::Identifier::String(target_username)).value();
+        const auto fetched_conflict = client.GetUser(iggy::Identifier::String(conflict_username)).value();
         EXPECT_EQ(fetched_target.Id(), target.Id());
         EXPECT_EQ(fetched_conflict.Id(), conflict.Id());
         EXPECT_EQ(fetched_target.Status(), iggy::UserStatus::Active);
@@ -1044,7 +1064,7 @@ TEST_F(E2E_Client, UpdateUserAllowsCurrentUsernameWhileChangingStatus) {
         ASSERT_NO_THROW(
             client.UpdateUser(iggy::Identifier::String(username),
                               iggy::UserUpdateOptions().SetUsername(username).SetStatus(iggy::UserStatus::Inactive)));
-        const auto fetched = client.GetUser(iggy::Identifier::String(username));
+        const auto fetched = client.GetUser(iggy::Identifier::String(username)).value();
         EXPECT_EQ(fetched.Id(), created.Id());
         EXPECT_EQ(fetched.Status(), iggy::UserStatus::Inactive);
         EXPECT_EQ(fetched.Username(), username);
@@ -1068,7 +1088,7 @@ TEST_F(E2E_Client, UpdateUserPreservesPasswordPermissionsAndCreationData) {
             iggy::Identifier::String(username),
             iggy::UserUpdateOptions().SetUsername(replacement).SetStatus(iggy::UserStatus::Active)));
         RenameTrackedUser(username, replacement);
-        const auto fetched = root_client.GetUser(iggy::Identifier::String(replacement));
+        const auto fetched = root_client.GetUser(iggy::Identifier::String(replacement)).value();
         EXPECT_EQ(fetched.Id(), created.Id());
         EXPECT_EQ(fetched.CreatedAt(), created.CreatedAt());
         ASSERT_TRUE(fetched.Permissions().has_value());
@@ -1111,8 +1131,8 @@ TEST_F(E2E_Client, UpdateUserRenameMakesOldUsernameReusable) {
                               iggy::UserUpdateOptions().SetUsername(new_username).SetStatus(iggy::UserStatus::Active)));
         RenameTrackedUser(old_username, new_username);
         const auto second = CreateUser(client, old_username, "secret123", iggy::UserStatus::Active);
-        EXPECT_EQ(client.GetUser(iggy::Identifier::String(new_username)).Username(), new_username);
-        EXPECT_EQ(client.GetUser(iggy::Identifier::String(old_username)).Username(), old_username);
+        EXPECT_EQ(client.GetUser(iggy::Identifier::String(new_username)).value().Username(), new_username);
+        EXPECT_EQ(client.GetUser(iggy::Identifier::String(old_username)).value().Username(), old_username);
         EXPECT_NE(first.Id(), second.Id());
     });
 }
@@ -1127,8 +1147,8 @@ TEST_F(E2E_Client, UpdateUserRejectsRenameToRootUsername) {
             client.UpdateUser(iggy::Identifier::String(username),
                               iggy::UserUpdateOptions().SetUsername("iggy").SetStatus(iggy::UserStatus::Inactive)),
             std::exception);
-        const auto root    = client.GetUser(iggy::Identifier::String("iggy"));
-        const auto fetched = client.GetUser(iggy::Identifier::String(username));
+        const auto root    = client.GetUser(iggy::Identifier::String("iggy")).value();
+        const auto fetched = client.GetUser(iggy::Identifier::String(username)).value();
         EXPECT_EQ(root.Id(), 0u);
         EXPECT_EQ(root.Username(), "iggy");
         EXPECT_EQ(root.Status(), iggy::UserStatus::Active);
@@ -1152,11 +1172,11 @@ TEST_F(E2E_Client, UpdateUserWithUnsupportedOptionsRejectsAndPreservesUser) {
 
         ASSERT_THROW(client.UpdateUser(iggy::Identifier::String(username), options), iggy::IggyException);
 
-        const auto fetched = client.GetUser(iggy::Identifier::String(username));
+        const auto fetched = client.GetUser(iggy::Identifier::String(username)).value();
         EXPECT_EQ(fetched.Id(), created.Id());
         EXPECT_EQ(fetched.Username(), username);
         EXPECT_EQ(fetched.Status(), iggy::UserStatus::Active);
-        ASSERT_THROW(client.GetUser(iggy::Identifier::String(replacement)), iggy::IggyException);
+        ASSERT_FALSE(client.GetUser(iggy::Identifier::String(replacement)).has_value());
     });
 }
 
@@ -1186,7 +1206,8 @@ TEST_F(LowLevelE2E_Client, ReadUsersPermissionDoesNotAllowUpdateUser) {
                      make_user_update_options(GetRandomName(50), iggy::ffi::UserStatus::Inactive), error_info),
                  std::exception);
     iggy::ffi::UserInfoDetails fetched{};
-    ASSERT_NO_THROW({ fetched = root_client->get_user(make_string_identifier(target_username), error_info); });
+    ASSERT_NO_THROW(
+        { fetched = require_found(root_client->get_user(make_string_identifier(target_username), error_info)); });
     EXPECT_EQ(fetched.id, target.id);
     EXPECT_EQ(fetched.status, iggy::ffi::UserStatus::Active);
 }
@@ -1214,7 +1235,8 @@ TEST_F(LowLevelE2E_Client, ManageUsersPermissionAllowsUpdateWithoutReadUsers) {
                                                 error_info));
     RenameTrackedUser(target_username, replacement);
     iggy::ffi::UserInfoDetails fetched{};
-    ASSERT_NO_THROW({ fetched = root_client->get_user(make_string_identifier(replacement), error_info); });
+    ASSERT_NO_THROW(
+        { fetched = require_found(root_client->get_user(make_string_identifier(replacement), error_info)); });
     EXPECT_EQ(fetched.id, target.id);
     EXPECT_EQ(fetched.status, iggy::ffi::UserStatus::Inactive);
     EXPECT_EQ(static_cast<std::string>(fetched.username), replacement);
@@ -1239,7 +1261,7 @@ TEST_F(E2E_Client, GetUserByUsernameReturnsRootDetails) {
     RecordProperty("description", "Returns deterministic root details for a username lookup.");
     auto client = GetLoggedInHighLevelClient();
 
-    const auto user = client.GetUser(iggy::Identifier::String("iggy"));
+    const auto user = client.GetUser(iggy::Identifier::String("iggy")).value();
 
     EXPECT_EQ(user.Id(), 0u);
     EXPECT_EQ(user.Username(), "iggy");
@@ -1251,8 +1273,8 @@ TEST_F(E2E_Client, GetUserByNumericIdMatchesUsernameLookup) {
     auto client = GetLoggedInHighLevelClient();
 
     ASSERT_NO_THROW({
-        const auto by_username = client.GetUser(iggy::Identifier::String("iggy"));
-        const auto by_id       = client.GetUser(iggy::Identifier::Numeric(0));
+        const auto by_username = client.GetUser(iggy::Identifier::String("iggy")).value();
+        const auto by_id       = client.GetUser(iggy::Identifier::Numeric(0)).value();
 
         EXPECT_EQ(by_id.Id(), by_username.Id());
         EXPECT_EQ(by_id.Status(), by_username.Status());
@@ -1275,13 +1297,13 @@ TEST_F(E2E_Client, GetUserByNumericIdMatchesUsernameLookup) {
     });
 }
 
-TEST_F(E2E_Client, GetUserWithUnknownIdentifierThrows) {
-    RecordProperty("description", "Rejects lookups for unknown username and numeric identifiers.");
+TEST_F(E2E_Client, GetUserWithUnknownIdentifierReturnsNone) {
+    RecordProperty("description", "Finds no user for an unknown username or numeric identifier.");
     auto client                    = GetLoggedInHighLevelClient();
     const std::string unknown_user = GetRandomName(50);
 
-    ASSERT_THROW(client.GetUser(iggy::Identifier::String(unknown_user)), std::exception);
-    ASSERT_THROW(client.GetUser(iggy::Identifier::Numeric(std::numeric_limits<std::uint32_t>::max())), std::exception);
+    ASSERT_FALSE(client.GetUser(iggy::Identifier::String(unknown_user)).has_value());
+    ASSERT_FALSE(client.GetUser(iggy::Identifier::Numeric(std::numeric_limits<std::uint32_t>::max())).has_value());
 }
 
 TEST_F(E2E_Client, GetUsersBeforeLoginThrows) {
@@ -1390,8 +1412,8 @@ TEST_F(E2E_Client, GetUserAllowsSelfLookupWithoutReadUsersPermission) {
         ASSERT_NO_THROW(user_client.Connect());
         ASSERT_NO_THROW(user_client.Login(username, "secret123"));
 
-        const auto by_username = user_client.GetUser(iggy::Identifier::String(username));
-        const auto by_id       = user_client.GetUser(iggy::Identifier::Numeric(created_user.Id()));
+        const auto by_username = user_client.GetUser(iggy::Identifier::String(username)).value();
+        const auto by_id       = user_client.GetUser(iggy::Identifier::Numeric(created_user.Id())).value();
 
         EXPECT_EQ(by_username.Id(), created_user.Id());
         EXPECT_EQ(by_id.Id(), created_user.Id());
@@ -1442,7 +1464,7 @@ TEST_F(LowLevelE2E_Client, ReadUsersPermissionAllowsUserQueries) {
 
     iggy::ffi::UserInfoDetails root{};
     rust::Vec<iggy::ffi::UserInfo> users;
-    ASSERT_NO_THROW({ root = user_client->get_user(make_numeric_identifier(0), error_info); });
+    ASSERT_NO_THROW({ root = require_found(user_client->get_user(make_numeric_identifier(0), error_info)); });
     ASSERT_NO_THROW({ users = user_client->get_users(error_info); });
 
     EXPECT_EQ(root.id, 0u);
@@ -1474,7 +1496,7 @@ TEST_F(LowLevelE2E_Client, ManageUsersPermissionImpliesReadUsers) {
 
     iggy::ffi::UserInfoDetails root{};
     rust::Vec<iggy::ffi::UserInfo> users;
-    ASSERT_NO_THROW({ root = user_client->get_user(make_numeric_identifier(0), error_info); });
+    ASSERT_NO_THROW({ root = require_found(user_client->get_user(make_numeric_identifier(0), error_info)); });
     ASSERT_NO_THROW({ users = user_client->get_users(error_info); });
 
     EXPECT_EQ(root.id, 0u);
@@ -1557,7 +1579,7 @@ TEST_F(E2E_Client, GetUsersMatchesGetUserDetails) {
     ASSERT_NO_THROW({
         const auto created_user = CreateUser(client, username, "secret123", iggy::UserStatus::Active);
 
-        const auto user_details = client.GetUser(iggy::Identifier::String(username));
+        const auto user_details = client.GetUser(iggy::Identifier::String(username)).value();
         const auto users        = client.GetUsers();
 
         EXPECT_EQ(user_details.Id(), created_user.Id());
@@ -1585,7 +1607,7 @@ TEST_F(LowLevelE2E_Client, DeletedUserDisappearsFromGetUserAndGetUsers) {
     ASSERT_NO_THROW(client->delete_user(make_string_identifier(username), error_info));
     ForgetUser(username);
 
-    ASSERT_THROW(client->get_user(make_string_identifier(username), error_info), std::exception);
+    ASSERT_TRUE(client->get_user(make_string_identifier(username), error_info).empty());
     rust::Vec<iggy::ffi::UserInfo> users;
     ASSERT_NO_THROW({ users = client->get_users(error_info); });
 
@@ -1612,7 +1634,7 @@ TEST_F(E2E_Client, DeleteUserRejectsUnauthenticatedClientWithoutDeletingTarget) 
         ASSERT_NO_THROW(client.Disconnect());
         ASSERT_THROW(client.DeleteUser(iggy::Identifier::String(username)), std::exception);
 
-        const auto fetched_user = root_client.GetUser(iggy::Identifier::String(username));
+        const auto fetched_user = root_client.GetUser(iggy::Identifier::String(username)).value();
         EXPECT_EQ(fetched_user.Id(), created_user.Id());
     });
 }
@@ -1631,16 +1653,16 @@ TEST_F(E2E_Client, DeleteUserRejectsRootWithoutChangingRoot) {
     RecordProperty("description", "Rejects root deletion by username and numeric ID without changing root.");
     auto client = GetLoggedInHighLevelClient();
     ASSERT_NO_THROW({
-        const auto before_by_username = client.GetUser(iggy::Identifier::String("iggy"));
-        const auto before_by_id       = client.GetUser(iggy::Identifier::Numeric(0));
+        const auto before_by_username = client.GetUser(iggy::Identifier::String("iggy")).value();
+        const auto before_by_id       = client.GetUser(iggy::Identifier::Numeric(0)).value();
         ASSERT_EQ(before_by_username.Id(), 0u);
         ASSERT_EQ(before_by_id.Id(), 0u);
 
         ASSERT_THROW(client.DeleteUser(iggy::Identifier::String("iggy")), std::exception);
         ASSERT_THROW(client.DeleteUser(iggy::Identifier::Numeric(0)), std::exception);
 
-        const auto after_by_username = client.GetUser(iggy::Identifier::String("iggy"));
-        const auto after_by_id       = client.GetUser(iggy::Identifier::Numeric(0));
+        const auto after_by_username = client.GetUser(iggy::Identifier::String("iggy")).value();
+        const auto after_by_id       = client.GetUser(iggy::Identifier::Numeric(0)).value();
         for (const auto *root : {&after_by_username, &after_by_id}) {
             EXPECT_EQ(root->Id(), 0u);
             EXPECT_EQ(root->Username(), "iggy");
@@ -1659,7 +1681,7 @@ TEST_F(E2E_Client, DeleteUserByNumericIdRemovesTarget) {
         ASSERT_NO_THROW(client.DeleteUser(iggy::Identifier::Numeric(created_user.Id())));
         ForgetUser(username);
 
-        ASSERT_THROW(client.GetUser(iggy::Identifier::String(username)), std::exception);
+        ASSERT_FALSE(client.GetUser(iggy::Identifier::String(username)).has_value());
         const auto users = client.GetUsers();
         for (const auto &user : users) {
             EXPECT_FALSE(user.Id() == created_user.Id() && user.Username() == username);
@@ -1710,8 +1732,10 @@ TEST_F(LowLevelE2E_Client, ReadUsersPermissionDoesNotAllowDeleteUser) {
 
     iggy::ffi::UserInfoDetails fetched_caller{};
     iggy::ffi::UserInfoDetails fetched_target{};
-    ASSERT_NO_THROW({ fetched_caller = root_client->get_user(make_string_identifier(caller_name), error_info); });
-    ASSERT_NO_THROW({ fetched_target = root_client->get_user(make_string_identifier(target_name), error_info); });
+    ASSERT_NO_THROW(
+        { fetched_caller = require_found(root_client->get_user(make_string_identifier(caller_name), error_info)); });
+    ASSERT_NO_THROW(
+        { fetched_target = require_found(root_client->get_user(make_string_identifier(target_name), error_info)); });
     EXPECT_EQ(fetched_caller.id, caller.id);
     EXPECT_EQ(fetched_target.id, target.id);
 }
@@ -1738,7 +1762,7 @@ TEST_F(LowLevelE2E_Client, ManageUsersPermissionAllowsDeleteUser) {
     ASSERT_NO_THROW(manager_client->delete_user(make_string_identifier(target_name), error_info));
     ForgetUser(target_name);
 
-    ASSERT_THROW(root_client->get_user(make_string_identifier(target_name), error_info), std::exception);
+    ASSERT_TRUE(root_client->get_user(make_string_identifier(target_name), error_info).empty());
     rust::Vec<iggy::ffi::UserInfo> users;
     ASSERT_NO_THROW({ users = root_client->get_users(error_info); });
     for (const auto &user : users) {
@@ -1759,13 +1783,13 @@ TEST_F(E2E_Client, DeleteUserRemovesOnlyTheTarget) {
         ASSERT_NO_THROW(root_client.DeleteUser(iggy::Identifier::Numeric(target.Id())));
         ForgetUser(target_name);
 
-        ASSERT_THROW(root_client.GetUser(iggy::Identifier::String(target_name)), std::exception);
+        ASSERT_FALSE(root_client.GetUser(iggy::Identifier::String(target_name)).has_value());
         const auto users = root_client.GetUsers();
         for (const auto &user : users) {
             EXPECT_FALSE(user.Id() == target.Id() && user.Username() == target_name);
         }
 
-        const auto fetched_survivor = root_client.GetUser(iggy::Identifier::String(survivor_name));
+        const auto fetched_survivor = root_client.GetUser(iggy::Identifier::String(survivor_name)).value();
         EXPECT_EQ(fetched_survivor.Id(), survivor.Id());
         EXPECT_EQ(fetched_survivor.Username(), survivor_name);
         EXPECT_EQ(fetched_survivor.Status(), survivor.Status());
@@ -1785,7 +1809,7 @@ TEST_F(LowLevelE2E_Client, DeleteInactiveUserSucceeds) {
     ASSERT_NO_THROW(client->delete_user(make_string_identifier(username), error_info));
     ForgetUser(username);
 
-    ASSERT_THROW(client->get_user(make_string_identifier(username), error_info), std::exception);
+    ASSERT_TRUE(client->get_user(make_string_identifier(username), error_info).empty());
     rust::Vec<iggy::ffi::UserInfo> users;
     ASSERT_NO_THROW({ users = client->get_users(error_info); });
     for (const auto &user : users) {
@@ -1844,7 +1868,8 @@ TEST_F(LowLevelE2E_Client, DeletedUsernameCanBeRecreatedWithoutOldCredentialsOrP
     EXPECT_TRUE(replacement.permissions.streams.empty());
 
     iggy::ffi::UserInfoDetails fetched_replacement{};
-    ASSERT_NO_THROW({ fetched_replacement = root_client->get_user(make_string_identifier(username), error_info); });
+    ASSERT_NO_THROW(
+        { fetched_replacement = require_found(root_client->get_user(make_string_identifier(username), error_info)); });
     EXPECT_EQ(fetched_replacement.id, replacement.id);
 
     ASSERT_NO_THROW(new_password_client->connect(error_info));
@@ -2114,21 +2139,7 @@ TEST_F(E2E_Client, GetClientsReflectsSessionRemovalAfterShutdown) {
     const auto first_client_id = first_client.GetMe().ClientId();
 
     ASSERT_NO_THROW(first_client.Shutdown());
-    constexpr auto removal_timeout       = std::chrono::seconds(5);
-    constexpr auto removal_poll_interval = std::chrono::milliseconds(10);
-    const auto deadline                  = std::chrono::steady_clock::now() + removal_timeout;
-    bool removed                         = false;
-    do {
-        const auto clients = second_client.GetClients();
-        removed            = std::none_of(clients.begin(), clients.end(),
-                                          [first_client_id](const auto &client) { return client.ClientId() == first_client_id; });
-        if (removed) {
-            break;
-        }
-        std::this_thread::sleep_for(removal_poll_interval);
-    } while (std::chrono::steady_clock::now() < deadline);
-    ASSERT_TRUE(removed);
-    ASSERT_THROW(second_client.GetClient(first_client_id), iggy::IggyException);
+    AssertSessionRemoved(second_client, first_client_id);
 }
 
 TEST_F(E2E_Client, GetClientsReflectsSessionRemovalAfterDisconnect) {
@@ -2140,21 +2151,7 @@ TEST_F(E2E_Client, GetClientsReflectsSessionRemovalAfterDisconnect) {
     const auto first_client_id = first_client.GetMe().ClientId();
 
     ASSERT_NO_THROW(first_client.Disconnect());
-    constexpr auto removal_timeout       = std::chrono::seconds(5);
-    constexpr auto removal_poll_interval = std::chrono::milliseconds(10);
-    const auto deadline                  = std::chrono::steady_clock::now() + removal_timeout;
-    bool removed                         = false;
-    do {
-        const auto clients = second_client.GetClients();
-        removed            = std::none_of(clients.begin(), clients.end(),
-                                          [first_client_id](const auto &client) { return client.ClientId() == first_client_id; });
-        if (removed) {
-            break;
-        }
-        std::this_thread::sleep_for(removal_poll_interval);
-    } while (std::chrono::steady_clock::now() < deadline);
-    ASSERT_TRUE(removed);
-    ASSERT_THROW(second_client.GetClient(first_client_id), iggy::IggyException);
+    AssertSessionRemoved(second_client, first_client_id);
 }
 
 TEST_F(E2E_Client, GetClientsReflectsLoggedOutSessionAsUnauthenticated) {
@@ -2168,21 +2165,7 @@ TEST_F(E2E_Client, GetClientsReflectsLoggedOutSessionAsUnauthenticated) {
     // session is not tracked), unlike the legacy server which kept it visible
     // without a user id.
     ASSERT_NO_THROW(first_client.Logout());
-    constexpr auto removal_timeout       = std::chrono::seconds(5);
-    constexpr auto removal_poll_interval = std::chrono::milliseconds(10);
-    const auto deadline                  = std::chrono::steady_clock::now() + removal_timeout;
-    bool removed                         = false;
-    do {
-        const auto clients = second_client.GetClients();
-        removed            = std::none_of(clients.begin(), clients.end(),
-                                          [first_client_id](const auto &client) { return client.ClientId() == first_client_id; });
-        if (removed) {
-            break;
-        }
-        std::this_thread::sleep_for(removal_poll_interval);
-    } while (std::chrono::steady_clock::now() < deadline);
-    ASSERT_TRUE(removed);
-    ASSERT_THROW(second_client.GetClient(first_client_id), iggy::IggyException);
+    AssertSessionRemoved(second_client, first_client_id);
 }
 
 TEST_F(LowLevelE2E_Client, LoginWithoutConnect) {
@@ -2797,8 +2780,8 @@ TEST_F(E2E_Client, GetClientBeforeLoginThrows) {
     ASSERT_THROW(client.GetClient(1), iggy::IggyException);
 }
 
-TEST_F(E2E_Client, GetClientWithWrongClientIdThrows) {
-    RecordProperty("description", "Rejects querying invalid or non-existent client ids.");
+TEST_F(E2E_Client, GetClientWithWrongClientIdReturnsNone) {
+    RecordProperty("description", "Finds no client for an id that no connection has.");
     auto client = GetLoggedInHighLevelClient();
 
     std::uint32_t non_existent_client_id = 1u;
@@ -2815,7 +2798,7 @@ TEST_F(E2E_Client, GetClientWithWrongClientIdThrows) {
     const std::uint32_t wrong_client_ids[] = {0u, non_existent_client_id};
     for (const std::uint32_t wrong_client_id : wrong_client_ids) {
         SCOPED_TRACE(wrong_client_id);
-        ASSERT_THROW(client.GetClient(wrong_client_id), iggy::IggyException);
+        ASSERT_FALSE(client.GetClient(wrong_client_id).has_value());
     }
 }
 
@@ -2824,7 +2807,7 @@ TEST_F(E2E_Client, GetClientReturnsDetailsForMatchingClientId) {
     auto client = GetLoggedInHighLevelClient();
 
     const auto current_client   = client.GetMe();
-    const auto looked_up_client = client.GetClient(current_client.ClientId());
+    const auto looked_up_client = client.GetClient(current_client.ClientId()).value();
 
     EXPECT_NE(current_client.ClientId(), 0u);
     EXPECT_TRUE(current_client.UserId().has_value());
@@ -2843,8 +2826,8 @@ TEST_F(E2E_Client, GetClientIsStableAcrossBackToBackCalls) {
     auto client = GetLoggedInHighLevelClient();
 
     const auto current_client = client.GetMe();
-    const auto first_lookup   = client.GetClient(current_client.ClientId());
-    const auto second_lookup  = client.GetClient(current_client.ClientId());
+    const auto first_lookup   = client.GetClient(current_client.ClientId()).value();
+    const auto second_lookup  = client.GetClient(current_client.ClientId()).value();
 
     EXPECT_NE(current_client.ClientId(), 0u);
     EXPECT_TRUE(current_client.UserId().has_value());
@@ -2949,22 +2932,25 @@ TEST_F(E2E_Client, GetClientsIsStableAcrossBackToBackCalls) {
 }
 
 TEST_F(E2E_Client, GetClientsMatchesGetClientForReturnedIds) {
-    RecordProperty("description", "Returns list entries that agree with GetClient for each returned client id.");
+    RecordProperty("description", "Returns list entries that agree with GetClient for the two clients of the test.");
     auto first_client  = GetLoggedInHighLevelClient();
     auto second_client = GetLoggedInHighLevelClient();
 
     const auto clients = first_client.GetClients();
-    ASSERT_GE(clients.size(), 2u);
 
-    for (const auto &client : clients) {
-        SCOPED_TRACE(client.ClientId());
-        const auto details = first_client.GetClient(client.ClientId());
+    for (const std::uint32_t client_id : {first_client.GetMe().ClientId(), second_client.GetMe().ClientId()}) {
+        SCOPED_TRACE(client_id);
+        const auto listed = std::find_if(clients.begin(), clients.end(),
+                                         [client_id](const auto &client) { return client.ClientId() == client_id; });
+        ASSERT_NE(listed, clients.end());
+        const auto details = first_client.GetClient(client_id);
+        ASSERT_TRUE(details.has_value());
 
-        EXPECT_EQ(details.ClientId(), client.ClientId());
-        EXPECT_EQ(details.UserId(), client.UserId());
-        EXPECT_EQ(details.Address(), client.Address());
-        EXPECT_EQ(details.Transport(), client.Transport());
-        EXPECT_EQ(details.ConsumerGroupsCount(), client.ConsumerGroupsCount());
+        EXPECT_EQ(details->ClientId(), listed->ClientId());
+        EXPECT_EQ(details->UserId(), listed->UserId());
+        EXPECT_EQ(details->Address(), listed->Address());
+        EXPECT_EQ(details->Transport(), listed->Transport());
+        EXPECT_EQ(details->ConsumerGroupsCount(), listed->ConsumerGroupsCount());
     }
 }
 
@@ -3426,6 +3412,45 @@ TEST_F(E2E_Client, CreatePersonalAccessTokenRoundTripLoginWithToken) {
     auto pat_client = iggy::IggyBlockingClient::Builder().WithPersonalAccessToken(token).Build();
     ASSERT_NO_THROW(pat_client.Connect());
     ASSERT_NO_THROW({ EXPECT_EQ(pat_client.GetMe().UserId(), client.GetMe().UserId()); });
+}
+
+TEST_F(E2E_Client, LoginWithPersonalAccessTokenSignsInAsTheTokenOwner) {
+    RecordProperty("description", "Signs a connected client in with a token and returns the identity of its owner.");
+    auto root_client           = GetLoggedInHighLevelClient();
+    const std::string username = GetRandomName(30);
+    std::uint32_t user_id      = 0;
+    ASSERT_NO_THROW({ user_id = CreateUser(root_client, username, "secret123", iggy::UserStatus::Active).Id(); });
+    auto client = GetLoggedInHighLevelClient(username, "secret123");
+
+    std::string token;
+    ASSERT_NO_THROW({ token = client.CreatePersonalAccessToken(GetRandomName(30), iggy::Expiry::NeverExpire()); });
+
+    auto token_client = GetLoggedOutHighLevelClient();
+    ASSERT_NO_THROW(token_client.Connect());
+    ASSERT_NO_THROW({ EXPECT_EQ(token_client.LoginWithPersonalAccessToken(token).UserId(), user_id); });
+    ASSERT_NO_THROW({ EXPECT_EQ(token_client.GetMe().UserId(), user_id); });
+}
+
+TEST_F(E2E_Client, LoginWithDeletedPersonalAccessTokenThrows) {
+    RecordProperty("description", "Rejects a sign-in with a token that its owner deleted.");
+    auto root_client           = GetLoggedInHighLevelClient();
+    const std::string username = GetRandomName(30);
+    ASSERT_NO_THROW({ CreateUser(root_client, username, "secret123", iggy::UserStatus::Active); });
+    auto client                  = GetLoggedInHighLevelClient(username, "secret123");
+    const std::string token_name = GetRandomName(30);
+
+    std::string token;
+    ASSERT_NO_THROW({ token = client.CreatePersonalAccessToken(token_name, iggy::Expiry::NeverExpire()); });
+    ASSERT_NO_THROW(client.DeletePersonalAccessToken(token_name));
+
+    auto token_client = GetLoggedOutHighLevelClient();
+    ASSERT_NO_THROW(token_client.Connect());
+    try {
+        (void)token_client.LoginWithPersonalAccessToken(token);
+        FAIL() << "a deleted token must not sign a client in";
+    } catch (const iggy::IggyException &error) {
+        EXPECT_EQ(error.Code(), 53u);
+    }
 }
 
 TEST_F(E2E_Client, CreatePersonalAccessTokenLimitIsPerUser) {
