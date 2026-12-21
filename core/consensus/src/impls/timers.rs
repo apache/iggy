@@ -526,6 +526,8 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     pub(super) fn joins_view_change_vote(&self, voter: u8, view: u32) -> bool {
         let current = self.view.get();
         view >= self.start_view_change_view.get()
+            // In a view below one this life voted in, every ack is fenced.
+            && view >= self.vote_view.get()
             && !self.has_observed_newer_view()
             && (self.status.get() == Status::ViewChange
                 || self.votes_to_leave_view()

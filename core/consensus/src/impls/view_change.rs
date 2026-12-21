@@ -327,8 +327,9 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             return Vec::new();
         };
 
-        // Ignore DVCs for old views
-        if msg_view < self.view.get() {
+        // Ignore DVCs for old views, and for views below one this life voted in:
+        // it may acknowledge nothing there, so it must neither enter nor lead one.
+        if msg_view < self.view.get() || msg_view < self.vote_view.get() {
             return Vec::new();
         }
 
