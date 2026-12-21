@@ -319,6 +319,9 @@ first-time contributor, GitHub holds the workflows until a maintainer
 approves them. Until then these labels catch up on the same schedule, and a
 review, from anyone, moves no label and does not clear `S-stale`.
 
+If a maintainer manually changes either waiting label after a review is
+submitted, a delayed run of that review keeps the maintainer's choice.
+
 When a PR is opened, including a draft, `PR Triage Apply` checks its author once.
 It adds `Prolific Author` if a human author opened PRs in more than 20 visible
 repositories over the last 30 days, unless they have at least 10 merged PRs in Iggy.

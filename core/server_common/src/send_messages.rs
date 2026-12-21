@@ -531,10 +531,62 @@ pub fn convert_request_message(
     message: Message<RoutedRequestHeader>,
     checksum: ChecksumMode,
 ) -> Result<Message<RoutedRequestHeader>, IggyError> {
-    let request_header = *message.header();
-    let total_size = request_header.size as usize;
-    let body = &message.as_slice()[std::mem::size_of::<RoutedRequestHeader>()..total_size];
+    let header_size = std::mem::size_of::<RoutedRequestHeader>();
+    let total_size = message.header().size as usize;
+    let body = message
+        .as_slice()
+        .get(header_size..total_size)
+        .ok_or(IggyError::InvalidCommand)?;
 
+    match validate_request_body(namespace, body)? {
+        RequestBodyForm::Canonical => Ok(message),
+        RequestBodyForm::Wire(admitted) => {
+            compact_wire_request(namespace, message, &admitted, checksum)
+        }
+    }
+}
+
+/// Validate a `SendMessages` request and return its prepared frame size in
+/// bytes without compacting or mutating the buffer.
+///
+/// Matches the validation of [`convert_request_message`] for both canonical
+/// and wire-form bodies.
+///
+/// # Errors
+/// See [`convert_request_message`].
+pub fn validated_request_size(
+    namespace: IggyNamespace,
+    message: &Message<RoutedRequestHeader>,
+) -> Result<usize, IggyError> {
+    let header_size = std::mem::size_of::<RoutedRequestHeader>();
+    let total_size = message.header().size as usize;
+    let body = message
+        .as_slice()
+        .get(header_size..total_size)
+        .ok_or(IggyError::InvalidCommand)?;
+
+    match validate_request_body(namespace, body)? {
+        RequestBodyForm::Canonical => Ok(message.as_slice().len()),
+        RequestBodyForm::Wire(admitted) => {
+            let converted_size = header_size
+                .checked_add(admitted.header.total_size())
+                .ok_or(IggyError::InvalidCommand)?;
+            let _: u32 = u32::try_from(converted_size).map_err(|_| IggyError::InvalidCommand)?;
+            Ok(converted_size)
+        }
+    }
+}
+
+/// Shape of a validated `SendMessages` body.
+enum RequestBodyForm {
+    Canonical,
+    Wire(AdmittedBatch),
+}
+
+fn validate_request_body(
+    namespace: IggyNamespace,
+    body: &[u8],
+) -> Result<RequestBodyForm, IggyError> {
     if let Ok(batch) = decode_batch_slice(body) {
         if batch.message_count() == 0
             || body.len() != batch.header.total_size()
@@ -543,11 +595,10 @@ pub fn convert_request_message(
         {
             return Err(IggyError::InvalidCommand);
         }
-        return Ok(message);
+        return Ok(RequestBodyForm::Canonical);
     }
 
-    let admitted = admit_wire_request(body)?;
-    compact_wire_request(namespace, message, &admitted, checksum)
+    admit_wire_request(body).map(RequestBodyForm::Wire)
 }
 
 /// A validated producer body: where its batch starts inside the body, and the
@@ -1408,6 +1459,33 @@ mod tests {
         let size = converted.header().size as usize;
         assert!(size < wire_size, "the metadata prefix must be gone");
         assert_eq!(converted.as_slice().len(), size);
+    }
+
+    #[test]
+    fn validated_request_size_matches_converted_size_without_mutating() {
+        let namespace = IggyNamespace::new(1, 1, 3);
+        let raw_wire = wire_send_messages_body(&sample_messages());
+        let wire = wire_request_message(&raw_wire);
+        let before = wire.as_slice().to_vec();
+
+        let predicted = validated_request_size(namespace, &wire).expect("wire validates");
+        assert_eq!(wire.as_slice(), before.as_slice());
+
+        let converted =
+            convert_request_message(namespace, wire, ChecksumMode::Compute).expect("wire converts");
+        assert_eq!(predicted, converted.as_slice().len());
+        assert_eq!(
+            validated_request_size(namespace, &converted).expect("canonical validates"),
+            converted.as_slice().len()
+        );
+
+        let mut tampered = raw_wire;
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0xFF;
+        assert!(matches!(
+            validated_request_size(namespace, &wire_request_message(&tampered)),
+            Err(IggyError::InvalidMessageChecksum(..))
+        ));
     }
 
     #[test]

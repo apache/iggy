@@ -1545,6 +1545,12 @@ where
                 self.on_migration_import(frame.namespace, frame.step, frame.reply)
                     .await;
             }
+            LifecycleFrame::MigrationReceipt(frame) => {
+                let result = self
+                    .on_migration_receipt(frame.request, frame.attachment)
+                    .await;
+                let _: Option<()> = frame.reply.try_send(result).ok();
+            }
             LifecycleFrame::PeerCopyPass { now, targets } => {
                 self.on_peer_copy_pass(now, targets);
             }
