@@ -1971,6 +1971,17 @@ where
         // primary sends on every pass until it reaches the watermark.
         let mut link_hold = None;
         if let Some(partition) = self.plane.partitions().get_mut_by_ns(&namespace) {
+            // A later pass enforces the watermark once the metadata here
+            // names every group whose position the partition applied.
+            if self.link_holders_pending(namespace, partition) {
+                tracing::debug!(
+                    shard = self.id,
+                    namespace_raw = namespace.inner(),
+                    up_to_offset,
+                    "truncate-partition waits for the metadata of a group that stored a position"
+                );
+                return;
+            }
             link_hold = self.link_hold(namespace, partition);
             let removal = match (&link_hold, partition.link_trim_point()) {
                 (Some(hold), Some(trim_point)) => {

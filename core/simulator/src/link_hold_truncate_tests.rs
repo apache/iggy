@@ -45,6 +45,7 @@ use iggy_common::{
 };
 use message_bus::{AUTO_COMMIT_CLIENT_ID, MessageBus};
 use metadata::impls::metadata::StreamsFrontend;
+use metadata::stm::stream::GeoLinkHolder;
 use partitions::{IggyPartition, LinkHoldCap};
 use server_common::Message;
 use server_common::sharding::IggyNamespace;
@@ -197,12 +198,87 @@ fn given_hold_past_sealed_segment_when_truncation_commits_should_remove_it_on_ev
     }
 }
 
+#[test]
+fn given_a_member_whose_metadata_lacks_the_link_group_when_it_enforces_an_earlier_truncation_should_keep_held_segment()
+ {
+    let mut origin = LinkOrigin::without_link_group(0x11CE_0004);
+    origin.send_and_seal();
+    origin.retain_on(origin.primary);
+    origin.await_watermark(MESSAGES - 1, SETTLE_STEPS);
+    let metadata_primary = origin.metadata_primary();
+    let lagging = origin.backups[0];
+    let namespace = origin.namespace;
+    assert!(
+        step_until_true(&mut origin.sim, SETTLE_STEPS, |sim| watermark(
+            sim, lagging, namespace
+        ) == Some(MESSAGES - 1)),
+        "member {lagging} applies the truncation"
+    );
+
+    for (from, to) in [(lagging, metadata_primary), (metadata_primary, lagging)] {
+        origin
+            .sim
+            .network
+            .set_link_filter(ProcessId::Replica(from), ProcessId::Replica(to), false);
+    }
+    let create_group = origin
+        .client
+        .create_consumer_group(STREAM, TOPIC, &link_group_name(PEER));
+    commit_write(&mut origin.sim, CLIENT_ID, metadata_primary, create_group);
+    let primary = origin.primary;
+    assert!(
+        step_until_true(&mut origin.sim, SETTLE_STEPS, |sim| link_holders(
+            sim, primary, namespace
+        )
+        .len()
+            == 1),
+        "the primary applies the link group"
+    );
+    origin.group_id = link_holders(&origin.sim, primary, namespace)[0].group_id;
+    origin.store_hold_on_members(0);
+    assert!(
+        link_holders(&origin.sim, lagging, namespace).is_empty(),
+        "member {lagging} applied the hold before the link group"
+    );
+
+    origin.enforce_on_members();
+
+    origin.assert_held_on(primary);
+    origin.assert_held_on(lagging);
+
+    for (from, to) in [(lagging, metadata_primary), (metadata_primary, lagging)] {
+        origin
+            .sim
+            .network
+            .set_link_filter(ProcessId::Replica(from), ProcessId::Replica(to), true);
+    }
+    assert!(
+        step_until_true(&mut origin.sim, ELECTION_STEPS, |sim| link_holders(
+            sim, lagging, namespace
+        )
+        .len()
+            == 1),
+        "member {lagging} catches up with the link group"
+    );
+    origin.enforce_on_members();
+    origin.assert_held_on(lagging);
+}
+
 impl LinkOrigin {
     /// A five-node origin cluster with one `geo_link` topic of one partition
     /// on three nodes, whose messages expire after a second, and the link
     /// group of [`PEER`] that holds it. Every node names the peer and caps
     /// its hold at the default age.
     fn new(seed: u64) -> Self {
+        Self::build(seed, true)
+    }
+
+    /// [`Self::new`] before the peer created its link group.
+    fn without_link_group(seed: u64) -> Self {
+        Self::build(seed, false)
+    }
+
+    fn build(seed: u64, link_group: bool) -> Self {
         server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
             enabled: false,
             size: iggy_common::IggyByteSize::from(0u64),
@@ -233,18 +309,17 @@ impl LinkOrigin {
         }
         let client = SimClient::new(CLIENT_ID);
         sim.shell_login(&client);
-        let created = create_link_topic(&mut sim, &client);
+        let created = create_link_topic(&mut sim, &client, link_group);
         let namespace = namespace_of(&sim, TOPIC);
         sim.init_partition(namespace_of(&sim, FILLER));
         sim.init_partition(namespace);
-        let holders = sim.replicas[0].shards[0]
-            .plane
-            .metadata()
-            .mux_stm
-            .streams()
-            .geo_link_holders(namespace, &[PEER.to_owned()]);
-        assert_eq!(holders.len(), 1, "the link group of {PEER} holds the topic");
-        let group_id = holders[0].group_id;
+        let holders = link_holders(&sim, 0, namespace);
+        assert_eq!(
+            holders.len(),
+            usize::from(link_group),
+            "the link group of {PEER} holds the topic once it exists"
+        );
+        let group_id = holders.first().map_or(0, |holder| holder.group_id);
 
         sim.discover_partition_contexts(&client);
         for replica in 1..REPLICAS {
@@ -617,10 +692,10 @@ impl LinkOrigin {
     }
 }
 
-/// Create the stream, the filler topic, the `geo_link` topic and the link
-/// group of [`PEER`], and wait for every node to apply them. Returns the op
-/// of the last.
-fn create_link_topic(sim: &mut Simulator, client: &SimClient) -> u64 {
+/// Create the stream, the filler topic, the `geo_link` topic and, with
+/// `link_group`, the link group of [`PEER`], and wait for every node to
+/// apply them. Returns the op of the last.
+fn create_link_topic(sim: &mut Simulator, client: &SimClient, link_group: bool) -> u64 {
     commit_write(sim, CLIENT_ID, 0, client.create_stream(STREAM));
     commit_write(
         sim,
@@ -628,13 +703,15 @@ fn create_link_topic(sim: &mut Simulator, client: &SimClient) -> u64 {
         0,
         client.create_topic_with_factor(STREAM, FILLER, 1, Some(FACTOR)),
     );
-    commit_write(sim, CLIENT_ID, 0, link_topic_request(client));
-    let created = commit_write(
-        sim,
-        CLIENT_ID,
-        0,
-        client.create_consumer_group(STREAM, TOPIC, &link_group_name(PEER)),
-    );
+    let mut created = commit_write(sim, CLIENT_ID, 0, link_topic_request(client));
+    if link_group {
+        created = commit_write(
+            sim,
+            CLIENT_ID,
+            0,
+            client.create_consumer_group(STREAM, TOPIC, &link_group_name(PEER)),
+        );
+    }
     assert!(
         step_until_true(sim, SETTLE_STEPS, |sim| (0..REPLICAS)
             .all(|replica| metadata_commit(sim, replica) >= created)),
@@ -663,6 +740,16 @@ fn link_topic_request(client: &SimClient) -> Message<RoutedRequestHeader> {
         .expect("valid geo_link topic options"),
     };
     client.build_request(Operation::CreateTopic, &request.to_bytes())
+}
+
+/// The link groups that hold `namespace` in the metadata `replica` applied.
+fn link_holders(sim: &Simulator, replica: u8, namespace: IggyNamespace) -> Vec<GeoLinkHolder> {
+    sim.replicas[usize::from(replica)].shards[0]
+        .plane
+        .metadata()
+        .mux_stm
+        .streams()
+        .geo_link_holders(namespace, &[PEER.to_owned()])
 }
 
 fn namespace_of(sim: &Simulator, topic: &str) -> IggyNamespace {

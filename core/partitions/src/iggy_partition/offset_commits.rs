@@ -236,6 +236,16 @@ where
             .map(|state| state.committed_offset)
     }
 
+    /// Whether an external group whose id is `first_group_id` or higher
+    /// stored an offset here.
+    #[must_use]
+    pub fn stores_external_group_from(&self, first_group_id: u64) -> bool {
+        self.durable_consumer_offsets
+            .with_entries(ConsumerKind::ExternalGroup, |entries| {
+                entries.keys().any(|&id| u64::from(id) >= first_group_id)
+            })
+    }
+
     /// Cooperative-rebalance classification: a group's `(last_polled, committed)`
     /// offsets on this partition, so the join enrichment can tell an in-flight
     /// partition (committed < last-polled) from a never-polled/drained one.

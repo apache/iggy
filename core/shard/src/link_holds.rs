@@ -193,6 +193,27 @@ where
             cap: settings.cap,
         })
     }
+
+    /// Whether the partition of `namespace` applied the position of an
+    /// external group that the metadata here has not created yet. The two
+    /// replicate apart, so until the metadata catches up this replica cannot
+    /// tell whether that group is a peer's link group and holds the
+    /// partition.
+    pub(crate) fn link_holders_pending(
+        &self,
+        namespace: IggyNamespace,
+        partition: &IggyPartition<B, SB>,
+    ) -> bool
+    where
+        M: StreamsFrontend,
+    {
+        self.plane
+            .metadata()
+            .mux_stm
+            .streams()
+            .geo_link_group_ids_end(namespace)
+            .is_some_and(|ids_end| partition.stores_external_group_from(ids_end))
+    }
 }
 
 impl<B, MJ, S, M, T, SB> IggyShard<B, MJ, S, M, T, SB>
