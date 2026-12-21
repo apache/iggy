@@ -72,14 +72,14 @@ async fn given_a_tiered_topic_when_its_segments_leave_the_disk_should_read_them_
     let data_path = harness.server().data_path();
     let uploaded = wait_for_eviction(store.path(), &data_path).await;
 
-    assert_reads_every_message(&client, &stream, &topic).await;
+    assert_reads_every_message(&client, &stream, &topic, MESSAGES).await;
     assert_manifest_lists_stored_segments(store.path()).await;
 
     drop(client);
     harness.restart_server().await.expect("the server restarts");
     let client = harness.tcp_root_client().await.expect("tcp root client");
 
-    assert_reads_every_message(&client, &stream, &topic).await;
+    assert_reads_every_message(&client, &stream, &topic, MESSAGES).await;
     assert!(
         segment_logs(store.path()).len() >= uploaded,
         "the store lost segments over the restart"
@@ -106,7 +106,8 @@ async fn given_segments_read_once_from_the_store_when_reading_them_again_should_
     wait_until_only_the_open_segment_is_local(store.path(), &harness.server().data_path()).await;
 
     // One message a poll, so that the polls of a segment read it in order.
-    if let Err(error) = read_every_message_in_polls_of(&client, &stream, &topic, 1).await {
+    if let Err(error) = read_every_message_in_polls_of(&client, &stream, &topic, 1, MESSAGES).await
+    {
         panic!("first pass: {error}");
     }
     let first =
@@ -115,7 +116,8 @@ async fn given_segments_read_once_from_the_store_when_reading_them_again_should_
         first.blocks_fetched_ahead > 0,
         "readahead fetched nothing in front of the first pass: {first:?}"
     );
-    if let Err(error) = read_every_message_in_polls_of(&client, &stream, &topic, 1).await {
+    if let Err(error) = read_every_message_in_polls_of(&client, &stream, &topic, 1, MESSAGES).await
+    {
         panic!("second pass: {error}");
     }
     let second =
@@ -165,7 +167,9 @@ async fn given_a_tiered_topic_that_caches_nothing_when_an_update_gives_it_a_cach
     wait_until_only_the_open_segment_is_local(store.path(), &harness.server().data_path()).await;
 
     for pass in ["first", "second"] {
-        if let Err(error) = read_every_message_in_polls_of(&client, &stream, &topic, 1).await {
+        if let Err(error) =
+            read_every_message_in_polls_of(&client, &stream, &topic, 1, MESSAGES).await
+        {
             panic!("{pass} pass without a cache: {error}");
         }
     }
@@ -194,12 +198,14 @@ async fn given_a_tiered_topic_that_caches_nothing_when_an_update_gives_it_a_cach
         )
         .await
         .expect("the topic takes a read cache");
-    if let Err(error) = read_every_message_in_polls_of(&client, &stream, &topic, 1).await {
+    if let Err(error) = read_every_message_in_polls_of(&client, &stream, &topic, 1, MESSAGES).await
+    {
         panic!("first pass with a cache: {error}");
     }
     let first =
         settled_read_cache_counts(&http, METRICS_DEADLINE, |counts| counts.demand_bytes > 0).await;
-    if let Err(error) = read_every_message_in_polls_of(&client, &stream, &topic, 1).await {
+    if let Err(error) = read_every_message_in_polls_of(&client, &stream, &topic, 1, MESSAGES).await
+    {
         panic!("second pass with a cache: {error}");
     }
     let second =
@@ -248,7 +254,8 @@ async fn given_a_tiered_topic_with_a_small_read_cache_when_a_pass_reads_more_tha
     send_every_message(&client, &stream, &topic).await;
     wait_until_only_the_open_segment_is_local(store.path(), &harness.server().data_path()).await;
 
-    if let Err(error) = read_every_message_in_polls_of(&client, &stream, &topic, 1).await {
+    if let Err(error) = read_every_message_in_polls_of(&client, &stream, &topic, 1, MESSAGES).await
+    {
         panic!("pass: {error}");
     }
     let counts =
@@ -295,7 +302,8 @@ async fn given_an_evicted_front_when_the_chain_file_is_lost_should_rebuild_the_c
         .expect("the server starts again");
     let client = harness.tcp_root_client().await.expect("tcp root client");
 
-    if let Err(error) = read_every_message_within(&client, &stream, &topic, TIERING_DEADLINE).await
+    if let Err(error) =
+        read_every_message_within(&client, &stream, &topic, MESSAGES, TIERING_DEADLINE).await
     {
         panic!("after the chain file was lost: {error}");
     }
@@ -449,7 +457,7 @@ async fn given_every_segment_on_disk_when_the_chain_file_is_lost_should_serve_wi
         .expect("the server starts again");
     let client = harness.tcp_root_client().await.expect("tcp root client");
 
-    assert_reads_every_message(&client, &stream, &topic).await;
+    assert_reads_every_message(&client, &stream, &topic, MESSAGES).await;
     let http = HttpClient::login_root(&harness).await;
     assert_eq!(metric(&http, CHAIN_REBUILDS).await, 0);
     assert_eq!(metric(&http, CHAIN_REBUILD_REFUSALS).await, 0);
@@ -479,7 +487,7 @@ async fn given_every_segment_on_disk_when_the_chain_file_is_lost_should_serve_wi
 
     assert!(latest > floor, "the floor stayed at {floor}");
     assert_manifest_lists_stored_segments(store.path()).await;
-    assert_reads_every_message(&client, &stream, &topic).await;
+    assert_reads_every_message(&client, &stream, &topic, 2 * MESSAGES).await;
     assert_eq!(metric(&http, CHAIN_REBUILDS).await, 0);
 }
 
@@ -522,7 +530,7 @@ async fn given_a_stored_segment_deleted_from_the_store_when_the_primary_verifies
     let client = harness.tcp_root_client().await.expect("tcp root client");
     let stream = Identifier::named(STREAM).expect("stream identifier");
     let topic = Identifier::named(TOPIC).expect("topic identifier");
-    assert_reads_every_message(&client, &stream, &topic).await;
+    assert_reads_every_message(&client, &stream, &topic, MESSAGES).await;
 }
 
 /// Other bytes under a stored segment's key, of the same length and with the
@@ -959,19 +967,22 @@ pub async fn assert_reads_every_message(
     client: &IggyClient,
     stream: &Identifier,
     topic: &Identifier,
+    total: u64,
 ) {
-    if let Err(error) = read_every_message(client, stream, topic).await {
+    if let Err(error) = read_every_message(client, stream, topic, total).await {
         panic!("{error}");
     }
 }
 
-/// Reads every message the test sent and compares it with what was sent.
+/// Reads the `total` messages the test sent and compares each with what was
+/// sent.
 pub async fn read_every_message(
     client: &IggyClient,
     stream: &Identifier,
     topic: &Identifier,
+    total: u64,
 ) -> Result<(), String> {
-    read_every_message_in_polls_of(client, stream, topic, 10).await
+    read_every_message_in_polls_of(client, stream, topic, 10, total).await
 }
 
 /// [`read_every_message`] until it succeeds, within `within`. Returns the
@@ -980,11 +991,12 @@ async fn read_every_message_within(
     client: &IggyClient,
     stream: &Identifier,
     topic: &Identifier,
+    total: u64,
     within: Duration,
 ) -> Result<(), String> {
     let deadline = Instant::now() + within;
     loop {
-        match read_every_message(client, stream, topic).await {
+        match read_every_message(client, stream, topic, total).await {
             Ok(()) => return Ok(()),
             Err(error) if Instant::now() >= deadline => {
                 return Err(format!("within {within:?}: {error}"));
@@ -1000,9 +1012,10 @@ async fn read_every_message_in_polls_of(
     stream: &Identifier,
     topic: &Identifier,
     count: u32,
+    total: u64,
 ) -> Result<(), String> {
     let mut offset = 0;
-    while offset < MESSAGES {
+    while offset < total {
         let polled = client
             .poll_messages(
                 stream,

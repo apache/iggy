@@ -906,7 +906,7 @@ async fn expect_records(
 
 async fn read_within(client: &IggyClient, stream: &Identifier, topic: &Identifier) {
     let deadline = Instant::now() + MOVE_DEADLINE;
-    while let Err(error) = read_every_message(client, stream, topic).await {
+    while let Err(error) = read_every_message(client, stream, topic, MESSAGES).await {
         assert!(
             Instant::now() < deadline,
             "within {MOVE_DEADLINE:?} the moved tiered partition did not serve every message: \
