@@ -16,11 +16,11 @@
 // under the License.
 
 use super::eviction::{KEEP_NOTHING, confirm, evict};
-use super::object_delete::{pass, past_the_grace_period};
+use super::object_delete::{after, grace, pass, past_the_grace_period};
 use super::remote_poll::{attach, layout};
 use super::segment_chain::{PREFIX, tiered_partition};
 use super::*;
-use crate::{ExecutorDeleter, SegmentLocation, upload_segment};
+use crate::{ExecutorDeleter, ObjectDeleteWork, SegmentLocation, upload_segment};
 use iggy_common::PollingStrategy;
 use iggy_object_store::{
     DeleteOutcome, InlineTierExecutor, ListPage, ListRequest, MemoryStore, ObjectMeta, ObjectRange,
@@ -320,4 +320,49 @@ async fn given_a_trim_point_above_a_committed_offset_when_a_new_primary_sweeps_s
     for (start_offset, _) in SEALED {
         assert!(holds(&store, start_offset), "segment {start_offset}");
     }
+}
+
+/// The listing of a new primary keeps what a committed offset needs, and the
+/// objects go a grace period after the consumer moved past them.
+#[compio::test]
+async fn given_objects_a_committed_offset_kept_when_the_consumer_moves_past_them_should_delete_them_after_the_grace_period()
+ {
+    let records = segment_records(RECEIVER_OPS);
+    let (_directory, mut partition) = Box::pin(tiered_partition(&records, 0)).await;
+    let store = Rc::new(MemoryStore::new());
+    while let Some(next) = partition.next_segment_upload() {
+        upload_segment(&*store, &layout(), &next).await.unwrap();
+        partition.note_segment_uploaded(&next.record);
+    }
+    let watermark = SEALED[1].1;
+    Box::pin(enforce(&mut partition, watermark)).await;
+    Box::pin(commit_store(&mut partition, 0)).await;
+    lead(&mut partition);
+    let deleter = deleter_of(&store);
+    Box::pin(delete_passes(&mut partition, &deleter, watermark)).await;
+
+    Box::pin(commit_store(&mut partition, watermark)).await;
+    let moved_on = past_the_grace_period();
+    assert_eq!(
+        pass(&mut partition, &deleter, moved_on, watermark).await,
+        None
+    );
+    assert!(
+        SEALED
+            .iter()
+            .all(|(start_offset, _)| holds(&store, *start_offset))
+    );
+    assert_eq!(
+        pass(
+            &mut partition,
+            &deleter,
+            after(moved_on, grace()),
+            watermark
+        )
+        .await,
+        Some(ObjectDeleteWork::Delete {
+            start_offsets: SEALED.map(|(start_offset, _)| start_offset).to_vec(),
+        })
+    );
+    assert_eq!(store.keys(), Vec::<String>::new());
 }

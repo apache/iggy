@@ -21,7 +21,7 @@ use crate::consumer_offset_capacity::{
 use crate::journal::{PartitionJournal, PartitionJournalMemStorage, RetainedBatchMeta};
 use crate::log::JournalInfo;
 use crate::log::SegmentedLog;
-use crate::object_delete::{RetiredSegment, RetiredSegments};
+use crate::object_delete::{KeptSegments, RetiredSegment, RetiredSegments};
 use crate::persistence::PartitionPersistence;
 
 use crate::producer_state::ProducerTable;
@@ -1718,9 +1718,13 @@ struct ObjectDeletes {
     swept: bool,
     /// The segments whose objects wait for their delete.
     retired: RetiredSegments,
+    /// The segments the listing proved gone that wait for the bound to pass
+    /// them.
+    kept: KeptSegments,
     /// The job in flight: its number, what it does, and the scope whose end
-    /// stops it.
-    running: Option<(u64, RunningObjectDelete, iggy_object_store::TierScope)>,
+    /// stops it. Boxed, since a partition holds one only while it runs and an
+    /// idle partition fits one allocation size class.
+    running: Option<Box<(u64, RunningObjectDelete, iggy_object_store::TierScope)>>,
 }
 
 /// What the object-delete job in flight was started with.

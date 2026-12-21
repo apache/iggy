@@ -520,9 +520,10 @@ straight from the watermark, because `DeleteSegments` resolves its offset unclam
 watermark can sit above segments every replica still keeps. A replica that becomes primary lists
 the prefix once and deletes every object whose segment ends at or below `deleted_up_to_offset`, its
 own verified trim point and every consumer offset it committed, which covers a primary move
-mid-deletion and an upload that landed after its segment was deleted. It never deletes merely below
-its own front, since a replica that expired further before tiering has a front above segments its
-peers still hold as markers.
+mid-deletion and an upload that landed after its segment was deleted. It keeps a bounded number of
+those between that bound and its trim point, and deletes each once the bound passes it. It never
+deletes merely below its own front, since a replica that expired further before tiering has a front
+above segments its peers still hold as markers.
 
 Deletion is two-phase: an object becomes deletable only a grace period after the removal that
 retired it was accepted, and no housekeeping job deletes an object younger than the grace period,

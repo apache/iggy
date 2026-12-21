@@ -225,7 +225,7 @@ pub(super) fn after(moment: IggyTimestamp, micros: u64) -> IggyTimestamp {
     IggyTimestamp::from(moment.as_micros() + micros)
 }
 
-fn grace() -> u64 {
+pub(super) fn grace() -> u64 {
     u64::try_from(RETIRED_OBJECT_GRACE.as_micros()).unwrap()
 }
 
@@ -264,6 +264,7 @@ fn sweep_of(partition: &IggyPartition<IggyMessageBus>, committed_up_to: u64) -> 
         bound: partition
             .object_delete_bound(Some(committed_up_to))
             .unwrap(),
+        keep_up_to: partition.chain_trim_point().unwrap(),
     }
 }
 
@@ -281,6 +282,11 @@ fn swept_of(segments: &[(u64, u64)]) -> SweptObjects {
 
 fn queued(partition: &IggyPartition<IggyMessageBus>) -> Vec<u64> {
     partition.object_deletes.retired.start_offsets()
+}
+
+/// The segments the listing kept for the bound to pass them.
+fn kept(partition: &IggyPartition<IggyMessageBus>) -> Vec<u64> {
+    partition.object_deletes.kept.start_offsets()
 }
 
 /// Make the replica the primary of a later view, as after primacy moved away
@@ -649,18 +655,32 @@ async fn given_a_committed_watermark_below_the_trim_point_when_sweeping_should_k
     let (_directory, mut partition, deleter, _swept) =
         Box::pin(new_primary_after_removals(SEALED[0].1)).await;
     assert_eq!(queued(&partition), [SEALED[0].0]);
+    assert_eq!(kept(&partition), [SEALED[1].0]);
 
-    // A watermark that moved on does not bring the listing back.
+    // A watermark that moved on queues what the listing found above the
+    // earlier one, to wait its grace period from then.
     let later = past_the_grace_period();
     assert_eq!(
         pass(&mut partition, &deleter, later, SEALED[1].1).await,
         Some(delete_of(&[SEALED[0].0]))
     );
+    assert_eq!(queued(&partition), [SEALED[1].0]);
     assert_eq!(
-        pass(&mut partition, &deleter, later, SEALED[1].1).await,
+        pass(
+            &mut partition,
+            &deleter,
+            after(later, grace() - 1),
+            SEALED[1].1
+        )
+        .await,
         None
     );
     assert_eq!(store(&deleter).inner.keys(), keys_of(SEALED[1].0));
+    assert_eq!(
+        pass(&mut partition, &deleter, after(later, grace()), SEALED[1].1).await,
+        Some(delete_of(&[SEALED[1].0]))
+    );
+    assert!(store(&deleter).inner.is_empty());
 }
 
 /// The second segment left this replica's list without a trim, as when its
@@ -787,9 +807,11 @@ async fn given_an_object_that_records_an_end_at_the_bound_when_a_primary_sweeps_
         Some(delete_of(&[SEALED[0].0]))
     );
 
-    assert_eq!(store(&deleter).inner.keys(), [second]);
-    // The second segment can end above the watermark, so nothing asked it.
-    assert_eq!(store(&deleter).head_calls.take(), [first]);
+    assert_eq!(store(&deleter).inner.keys(), std::slice::from_ref(&second));
+    // The second segment can end above the watermark, so the sweep reads it
+    // only to keep it until the watermark passes it.
+    assert_eq!(store(&deleter).head_calls.take(), [first, second]);
+    assert_eq!(kept(&partition), [SEALED[1].0]);
 }
 
 /// Two primaries that sealed at different offsets: the object at the first
@@ -815,8 +837,8 @@ async fn given_an_object_that_records_an_end_above_the_bound_when_a_primary_swee
     assert_eq!(sweep_then_delete(&mut partition, &deleter).await, None);
 
     assert_eq!(queued(&partition), [0_u64; 0]);
-    assert_eq!(store(&deleter).inner.keys(), [wide.clone(), next]);
-    assert_eq!(store(&deleter).head_calls.take(), [wide]);
+    assert_eq!(store(&deleter).inner.keys(), [wide.clone(), next.clone()]);
+    assert_eq!(store(&deleter).head_calls.take(), [wide, next]);
     assert!(store(&deleter).delete_calls.borrow().is_empty());
 }
 
@@ -835,8 +857,8 @@ async fn given_an_object_that_records_another_start_than_its_key_when_a_primary_
     assert_eq!(sweep_then_delete(&mut partition, &deleter).await, None);
 
     assert_eq!(queued(&partition), [0_u64; 0]);
-    assert_eq!(store(&deleter).inner.keys(), [stray.clone(), next]);
-    assert_eq!(store(&deleter).head_calls.take(), [stray]);
+    assert_eq!(store(&deleter).inner.keys(), [stray.clone(), next.clone()]);
+    assert_eq!(store(&deleter).head_calls.take(), [stray, next]);
 }
 
 #[compio::test]
@@ -855,8 +877,8 @@ async fn given_a_log_object_without_decodable_metadata_when_a_primary_sweeps_sho
     assert_eq!(sweep_then_delete(&mut partition, &deleter).await, None);
 
     assert_eq!(queued(&partition), [0_u64; 0]);
-    assert_eq!(store(&deleter).inner.keys(), [bare.clone(), next]);
-    assert_eq!(store(&deleter).head_calls.take(), [bare]);
+    assert_eq!(store(&deleter).inner.keys(), [bare.clone(), next.clone()]);
+    assert_eq!(store(&deleter).head_calls.take(), [bare, next]);
 }
 
 #[compio::test]
@@ -879,10 +901,10 @@ async fn given_an_index_without_its_log_when_a_primary_sweeps_should_keep_it_and
         "a missing object is an answer"
     );
     assert_eq!(queued(&partition), [0_u64; 0]);
-    assert_eq!(store(&deleter).inner.keys(), [index, next]);
+    assert_eq!(store(&deleter).inner.keys(), [index, next.clone()]);
     assert_eq!(
         store(&deleter).head_calls.take(),
-        [key_of(PREFIX, SEALED[0].0, SegmentObject::Log)]
+        [key_of(PREFIX, SEALED[0].0, SegmentObject::Log), next]
     );
 }
 
