@@ -301,6 +301,11 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             return Vec::new();
         }
         let from_replica = header.replica;
+        // `merge_quorums` stops waiting for a retired voter, so its vote must not
+        // count either. A parked vote replayed after the retirement ends here.
+        if self.is_retired_member(from_replica) {
+            return Vec::new();
+        }
         // Refused before the vote can pull this replica into its view: an earlier
         // life of the sender may have sent it before losing what it promised.
         if !self.admits_vote_of(from_replica, header.incarnation) {
