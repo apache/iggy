@@ -1274,7 +1274,7 @@ impl RetentionIoJob {
         for (index, directory) in directories.iter().enumerate() {
             if let Some(directory) = directory
                 && !directories[..index].contains(&Some(*directory))
-                && let Err(error) = DiskStorage.sync_directory(directory).await
+                && let Err(error) = DiskStorage::default().sync_directory(directory).await
             {
                 warn!(namespace_raw = self.namespace.inner(), path = %directory.display(), %error, "failed to sync directory after retention unlinks");
                 if index == 0 {

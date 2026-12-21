@@ -120,6 +120,7 @@ where
             offsets_bytes,
             chain_bytes,
             peer,
+            false,
         )?;
         self.cancel_primary_transfer();
         self.transition = Some(crate::iggy_partition::PendingPartitionTransition::Install(
@@ -1555,12 +1556,13 @@ where
     }
 
     fn prepare_state_transfer_install(
-        &self,
+        &mut self,
         commit_op: u64,
         mut staged: Vec<StagedSegmentMeta>,
         offsets_bytes: &[u8],
         chain_bytes: Option<&[u8]>,
         peer: u8,
+        reuse_floor: bool,
     ) -> Result<PendingInstall, PartitionInstallError> {
         // ---- check phase: nothing below may mutate live state. Staging
         // writes only sibling files the install can abandon. ----
@@ -1596,7 +1598,7 @@ where
         {
             return Err(ConsumerOffsetsWireError::MissingPrepareChecksum.into());
         }
-        let floor = self.check_checkpoint_prepare(&offsets_wire, commit_op)?;
+        let checkpoint = self.check_checkpoint_prepare(&offsets_wire, commit_op)?;
         // Anti-rewind against the LOCAL OFFSET COUNTER, not the commit
         // frontier: the partition journal is memory-only and
         // `restore_partition_view` restores view/log_view alone, so `commit_min`
@@ -1650,8 +1652,13 @@ where
             Vec::new()
         };
         let queued_at_micros = self.consensus().message_bus().monotonic_micros();
+        // Admit the floor last: nothing fallible may follow a handoff.
+        let floor = match checkpoint {
+            Some((operation, len)) => self.admit_checkpoint_floor(operation, len, reuse_floor)?,
+            None => None,
+        };
         Ok(PendingInstall {
-            _floor: floor,
+            floor,
             transfer_slot: None,
             queued_at_micros,
             last_progress_micros: queued_at_micros,
@@ -1681,6 +1688,27 @@ where
             failure: None,
             disposition: InstallDisposition::Prepared,
         })
+    }
+
+    fn admit_checkpoint_floor(
+        &mut self,
+        operation: Operation,
+        len: usize,
+        reuse_floor: bool,
+    ) -> Result<Option<InstallFloor>, PartitionInstallError> {
+        // Only the isolated retry has settled the old install's file work.
+        let previous = match &mut self.transition {
+            Some(crate::iggy_partition::PendingPartitionTransition::Install(previous))
+                if reuse_floor =>
+            {
+                Some(&mut previous.floor)
+            }
+            _ => None,
+        };
+        self.log
+            .journal()
+            .inner
+            .reserve_install_floor(operation, len, previous)
     }
 
     /// The install wipes the journal. The primary may have counted this
@@ -1725,7 +1753,7 @@ where
         &self,
         offsets_wire: &ConsumerOffsetsWire,
         commit_op: u64,
-    ) -> Result<Option<InstallFloor>, PartitionInstallError> {
+    ) -> Result<Option<(Operation, usize)>, PartitionInstallError> {
         if !offsets_wire.checkpoint_prepare.is_empty() {
             let prepare = Message::<PrepareHeader>::try_from(Owned::copy_from_slice(
                 &offsets_wire.checkpoint_prepare,
@@ -1748,11 +1776,7 @@ where
             {
                 return Err(ConsumerOffsetsWireError::InvalidPrepareChecksum.into());
             }
-            return self
-                .log
-                .journal()
-                .inner
-                .reserve_install_floor(header.operation, prepare.as_slice().len());
+            return Ok(Some((header.operation, prepare.as_slice().len())));
         }
         Ok(None)
     }
@@ -1947,6 +1971,7 @@ where
             offsets_bytes,
             chain_bytes,
             peer,
+            true,
         )?;
         if let Some(crate::iggy_partition::PendingPartitionTransition::Install(previous)) =
             &self.transition
