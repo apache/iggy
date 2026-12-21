@@ -707,6 +707,70 @@ fn given_one_member_that_takes_and_one_that_declines_when_handing_off_should_not
     assert_eq!(handoffs_given(&shard)[usize::from(TARGET)], 1);
 }
 
+/// A transfer can end without a view change while this node still leads the
+/// partition, for example when a view frame cancels its drain. The pass hands
+/// the partition off again rather than leave it to a heartbeat timeout.
+#[test]
+fn given_a_handoff_whose_transfer_is_cancelled_when_the_node_still_leads_should_hand_it_off_again()
+{
+    let (shard, _inbox) = owner();
+    let namespace = IggyNamespace::new(1, 1, 0);
+    insert_led_partition(&shard, namespace);
+    shard.begin_primary_handoff();
+    answer_heartbeats(&shard, &[SOURCE, TARGET], 0);
+    shard.tick_primary_handoff();
+    let partitions = shard.plane.partitions();
+    let request = handed_off_transfer(&shard);
+    let partition = partitions.get_mut_by_ns(&namespace).unwrap();
+    assert!(partition.cancel_primary_transfer_of(&request));
+
+    shard.tick_primary_handoff();
+
+    assert!(shard.primary_handoff_pending());
+    let partition = partitions.get_by_ns(&namespace).unwrap();
+    assert!(partition.primary_transfer_pending());
+    assert_eq!(handoffs_given(&shard).iter().sum::<u32>(), 1);
+}
+
+/// A drain that outlasts its grant would outlast the next one too, so the
+/// pass leaves the partition to this node.
+#[compio::test]
+async fn given_a_handoff_whose_grant_expires_in_its_drain_when_the_pass_ticks_should_not_hand_it_off_again()
+ {
+    let (shard, _inbox) = owner();
+    let namespace = IggyNamespace::new(1, 1, 0);
+    insert_led_partition(&shard, namespace);
+    shard.begin_primary_handoff();
+    answer_heartbeats(&shard, &[SOURCE, TARGET], 0);
+    shard.tick_primary_handoff();
+    let request = handed_off_transfer(&shard);
+    shard.bus.now.set(Some(request.expires_at));
+    let partitions = shard.plane.partitions();
+    let partition = partitions.get_mut_by_ns(&namespace).unwrap();
+    let step = partition.resume_io(partitions.config()).await;
+    assert!(!matches!(
+        step,
+        partitions::PartitionIoStep::PrimaryTransfer(_)
+    ));
+    assert!(!partition.primary_transfer_pending());
+
+    shard.tick_primary_handoff();
+
+    assert!(!shard.primary_handoff_pending());
+    let partition = partitions.get_by_ns(&namespace).unwrap();
+    assert!(!partition.primary_transfer_pending());
+}
+
+/// The transfer that the pass in progress asked for first.
+fn handed_off_transfer(shard: &TestShard) -> PreparedPrimaryTransfer {
+    match &*shard.primary_handoff.borrow() {
+        PrimaryHandoff::Walking { handed_off, .. } => handed_off[0].1,
+        other @ (PrimaryHandoff::Off | PrimaryHandoff::Done | PrimaryHandoff::Shed { .. }) => {
+            panic!("no pass in progress: {other:?}")
+        }
+    }
+}
+
 /// The ticks a pass waits for a member in sync to answer a heartbeat of the
 /// partition `namespace`.
 fn heartbeat_answer_wait(shard: &TestShard, namespace: IggyNamespace) -> u64 {

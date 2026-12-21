@@ -407,7 +407,7 @@ async fn given_planned_primary_transfer_when_a_view_frame_arrives_should_preserv
         },
     );
     partition.defer_view_transition(server_common::MessageBag::StartView(message));
-    partition.cancel_primary_transfer();
+    partition.cancel_primary_transfer(crate::iggy_partition::TransferCancel::Requested);
     assert!(matches!(
         partition.transition,
         Some(PendingPartitionTransition::View { .. })

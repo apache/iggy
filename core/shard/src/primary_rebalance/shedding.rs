@@ -44,6 +44,17 @@ pub const SHED_PASS_INTERVAL: Duration = Duration::from_secs(5);
 /// leaves and the primary never moves.
 pub(super) const SHED_GRANT_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// What a pass does with a handoff it started.
+enum HandoffWait {
+    /// The handoff still needs this node.
+    Waits,
+    /// The handoff ended, or the pass stops waiting for it.
+    Ends,
+    /// The transfer ended without a view change, and this node still leads
+    /// the partition, so the pass hands it off again.
+    Cancelled,
+}
+
 impl<B, MJ, S, M, T, SB> IggyShard<B, MJ, S, M, T, SB>
 where
     B: MessageBus,
@@ -67,11 +78,23 @@ where
                 next_pass: now + SHED_PASS_INTERVAL,
             };
         }
-        tracing::info!(
-            shard = self.id,
-            requested,
-            "ended the primary handoff of this shard before shutdown"
-        );
+        // Each partition it still leads waits for a heartbeat timeout once
+        // the node stops.
+        let led = self.local_primaries().len();
+        if led > 0 {
+            tracing::warn!(
+                shard = self.id,
+                requested,
+                partitions = led,
+                "ended the primary handoff of this shard before shutdown, still leading partitions"
+            );
+        } else {
+            tracing::info!(
+                shard = self.id,
+                requested,
+                "ended the primary handoff of this shard before shutdown"
+            );
+        }
         PrimaryHandoff::Done
     }
 
@@ -232,24 +255,18 @@ where
         };
         let partitions = self.plane.partitions();
         let now = self.bus.monotonic_now();
-        // The node waits for its own handoffs only. A view change that a peer
-        // started ends without it, and one that lost its quorum never ends.
-        // A target that cannot lead after all holds its view change until the
-        // status timeout. So the wait for each handoff has its own deadline.
         handed_off.retain(|(namespace, request)| {
-            // The transfer starts before it expires, and its view change gets
-            // one more grant to end.
-            now < request.expires_at + GRANT_TIMEOUT
-                && partitions.peek_by_ns(namespace).is_some_and(|partition| {
-                    let consensus = partition.consensus();
-                    // A view change whose next primary went away cannot end
-                    // before the status timeout.
-                    partition.primary_transfer_pending()
-                        || (consensus.status() == Status::ViewChange
-                            && self
-                                .bus
-                                .replica_is_up(consensus.primary_node(consensus.view())))
-                })
+            match self.handoff_wait(*namespace, request, now) {
+                HandoffWait::Waits => true,
+                HandoffWait::Ends => false,
+                HandoffWait::Cancelled => {
+                    remaining.push_front(*namespace);
+                    if let Some(requested) = given.get_mut(usize::from(request.target)) {
+                        *requested = requested.saturating_sub(1);
+                    }
+                    false
+                }
+            }
         });
         let waiting_for_answers = partitions.tick_clock().now() < *answers_due_at;
         for _ in 0..remaining.len().min(STATUS_ENTRIES_PER_FRAME) {
@@ -317,6 +334,47 @@ where
         // moves no primary, so this is not the number that moved.
         let requested = given.iter().sum::<u32>();
         *handoff = self.ended_primary_handoff(*shedding, requested, now);
+    }
+
+    /// What the pass does with the handoff of `namespace` that asked for
+    /// `request`. The node waits for its own handoffs only. A view change
+    /// that a peer started ends without it, and one that lost its quorum
+    /// never ends. A target that cannot lead after all holds its view change
+    /// until the status timeout. So the wait for each handoff has its own
+    /// deadline: the transfer starts before it expires, and its view change
+    /// gets one more grant to end.
+    fn handoff_wait(
+        &self,
+        namespace: IggyNamespace,
+        request: &PreparedPrimaryTransfer,
+        now: Instant,
+    ) -> HandoffWait {
+        let partitions = self.plane.partitions();
+        let Some(partition) = partitions
+            .peek_by_ns(&namespace)
+            .filter(|_| now < request.expires_at + GRANT_TIMEOUT)
+        else {
+            return HandoffWait::Ends;
+        };
+        let consensus = partition.consensus();
+        // A view change whose next primary went away cannot end before the
+        // status timeout.
+        if partition.primary_transfer_pending()
+            || (consensus.status() == Status::ViewChange
+                && self
+                    .bus
+                    .replica_is_up(consensus.primary_node(consensus.view())))
+        {
+            return HandoffWait::Waits;
+        }
+        // A drain that outlasted its grant would outlast the next one too.
+        if now < request.expires_at
+            && consensus.is_primary()
+            && consensus.status() == Status::Normal
+        {
+            return HandoffWait::Cancelled;
+        }
+        HandoffWait::Ends
     }
 
     /// Whether metadata moves the replicas of incarnation `created_revision`

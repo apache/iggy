@@ -98,6 +98,8 @@ mod polls;
 mod settings;
 mod whole_tail;
 
+pub use io_work::TransferCancel;
+
 const PREPARE_GAP_LOG_INTERVAL_MICROS: u64 = 1_000_000;
 
 /// Which of a partition's offset counters are live.

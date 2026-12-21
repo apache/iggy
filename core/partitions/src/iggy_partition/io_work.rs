@@ -39,13 +39,32 @@ use server_common::sharding::IggyNamespace;
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
-use tracing::warn;
+use tracing::{debug, warn};
 
 /// How long a primary transfer waits for the prepares in the pipeline to
 /// commit. The transfer refuses new requests meanwhile, and a starved primary
 /// commits late. Past the wait, the view change leaves the prepares to the next
 /// primary, as a failover does, and a client sends the same request there.
 const PRIMARY_TRANSFER_PIPELINE_WAIT: Duration = Duration::from_millis(500);
+
+/// Why a deferred primary transfer ends without a view change.
+#[derive(Debug, Clone, Copy)]
+pub enum TransferCancel {
+    /// The shard asked for it.
+    Requested,
+    /// A view frame waits for the history writes to drain.
+    ViewFrame,
+    /// A view change cuts the log of this replica.
+    ViewTruncation,
+    /// The grant expired, or the partition no longer matches it.
+    NotCurrent,
+    /// The I/O work of the partition failed.
+    IoFailure,
+    /// A state transfer replaces the history of this replica.
+    StateInstall,
+    /// The partition goes into quarantine.
+    Quarantine,
+}
 
 impl<B, SB> IggyPartition<B, SB>
 where
@@ -342,21 +361,31 @@ where
         ) {
             return false;
         }
-        self.cancel_primary_transfer();
+        self.cancel_primary_transfer(TransferCancel::Requested);
         true
     }
 
-    pub(crate) fn cancel_primary_transfer(&mut self) {
-        if !matches!(
-            self.transition,
-            Some(PendingPartitionTransition::PrimaryTransfer { .. })
-        ) {
+    pub(crate) fn cancel_primary_transfer(&mut self, cause: TransferCancel) {
+        let Some(PendingPartitionTransition::PrimaryTransfer { request, drain, .. }) =
+            self.transition.take_if(|transition| {
+                matches!(
+                    transition,
+                    PendingPartitionTransition::PrimaryTransfer { .. }
+                )
+            })
+        else {
             return;
-        }
-        if let Some(PendingPartitionTransition::PrimaryTransfer { drain, .. }) =
-            self.transition.take()
-            && let (Some(persistence), Some(drain)) = (&self.persistence, drain)
-        {
+        };
+        debug!(
+            target: "partitions::iggy_partition",
+            namespace_raw = self.namespace().inner(),
+            created_revision = request.created_revision,
+            view = request.expected_view,
+            target = request.target,
+            ?cause,
+            "cancelled a deferred primary transfer"
+        );
+        if let (Some(persistence), Some(drain)) = (&self.persistence, drain) {
             persistence.finish_drain(&drain);
         }
         self.notify_io();
@@ -370,7 +399,7 @@ where
         if sender >= self.consensus.replica_count() {
             return;
         }
-        self.cancel_primary_transfer();
+        self.cancel_primary_transfer(TransferCancel::ViewFrame);
         if let Some(pending) = self.deferred_views.iter_mut().find(|pending| {
             deferred_view_order(pending).is_some_and(|(_, pending_phase, pending_sender)| {
                 pending_phase == phase && pending_sender == sender
@@ -403,7 +432,7 @@ where
         actions: Vec<consensus::VsrAction>,
         peer: Option<u8>,
     ) {
-        self.cancel_primary_transfer();
+        self.cancel_primary_transfer(TransferCancel::ViewTruncation);
         self.transition = Some(PendingPartitionTransition::Truncate {
             ops,
             drain: None,
@@ -453,7 +482,7 @@ where
         let step = match self.resume_io_inner(config).await {
             Ok(step) => step,
             Err(error) => {
-                self.cancel_primary_transfer();
+                self.cancel_primary_transfer(TransferCancel::IoFailure);
                 self.fail_io_work(&error, false);
                 if self.maintenance.shutdown.is_some() {
                     self.maintenance.shutdown = Some(PartitionShutdownPhase::Complete);
@@ -474,7 +503,7 @@ where
         if let Some(PendingPartitionTransition::PrimaryTransfer { request, .. }) = &self.transition
             && !self.primary_transfer_is_current(request)
         {
-            self.cancel_primary_transfer();
+            self.cancel_primary_transfer(TransferCancel::NotCurrent);
         }
         if self.transition.is_none() && !self.deferred_views.is_empty() {
             self.transition = Some(PendingPartitionTransition::View { drain: None });
