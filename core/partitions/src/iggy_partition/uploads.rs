@@ -102,7 +102,10 @@ where
         let upload = self.next_segment_upload()?;
         // A segment whose advance cannot be sent stays local: storing it
         // would spend disk reads on bytes no replica may evict.
-        let _: crate::tiered_floor::AdvanceTieredFloor = self.floor_advance_over(&upload.record)?;
+        if self.floor_advance_over(&upload.record).is_none() {
+            self.request_owed_trim_point();
+            return None;
+        }
         if !admit(upload.record.size) {
             return None;
         }
@@ -112,6 +115,23 @@ where
         let attempt = crate::SegmentUploadAttempt(self.segment_upload_attempts);
         self.segment_upload = Some((attempt, scope));
         Some((upload, token, attempt))
+    }
+
+    /// Ask the tiering lane for the trim point below the first segment when
+    /// the chain lacks it: the truncation an advance waits for is committed
+    /// only from a recorded trim point, and nothing else wakes an idle lane
+    /// for it.
+    fn request_owed_trim_point(&mut self) {
+        let owed = self
+            .log
+            .segments()
+            .first()
+            .and_then(|front| front.start_offset.checked_sub(1))
+            .is_some_and(|removed| self.chain_trim_point() < Some(removed));
+        if owed && let Some(prefix) = self.object_prefix() {
+            self.request_tiering(prefix);
+            self.notify_io();
+        }
     }
 
     /// The upload this partition waits for the result of.
@@ -674,8 +694,10 @@ where
     /// truncation watermark.
     ///
     /// Below a first segment that starts after a gap, the log held no
-    /// offset, so the last one this replica removed is the chain's trim
-    /// point, not the one before the segment.
+    /// offset, but retention can have removed the segments before the gap,
+    /// and the chain records the gap's last offset as the trim point only
+    /// once an append of it succeeds. So the last offset removed is the
+    /// one before the segment unless the trim point is above it.
     fn floor_advance_over(
         &self,
         record: &crate::segment_chain::SegmentRecord,
@@ -684,10 +706,11 @@ where
             .tiered_floor()
             .map_or(0, |floor| floor.saturating_add(1));
         let front = self.log.segments().first()?;
+        let before_front = front.start_offset.checked_sub(1);
         let last_removed = if front.starts_after_gap {
-            self.chain_trim_point()
+            self.chain_trim_point().max(before_front)
         } else {
-            front.start_offset.checked_sub(1)
+            before_front
         };
         if let Some(last_removed) = last_removed
             && last_removed >= next

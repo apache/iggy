@@ -45,6 +45,8 @@ use crate::{RemoteObjects, RemoteSegments, SegmentLocation};
 use iggy_common::PollingStrategy;
 use iggy_object_store::{MemoryStore, ObjectStore, SegmentKey, SegmentMetadata, SegmentObject};
 use std::collections::BTreeMap;
+use std::fs::Permissions;
+use std::os::unix::fs::PermissionsExt;
 
 pub(super) const REMOTE: SegmentLocation = SegmentLocation::Remote;
 pub(super) const LOCAL: SegmentLocation = SegmentLocation::Local;
@@ -98,13 +100,17 @@ async fn tiered_linked_primary(
 }
 
 /// Upload up to `count` sealed segments oldest first, as the primary does,
-/// and commit the floor advance of each, which evicts it. Returns the first
-/// and last offset of each advance.
+/// and commit the floor advance of each, which evicts it. The truncation the
+/// primary offers is committed first, as its timed pass commits it. Returns
+/// the first and last offset of each advance.
 async fn tier<S: ObjectStore>(
     partition: &mut IggyPartition<IggyMessageBus>,
     store: &S,
     count: usize,
 ) -> Vec<(u64, u64)> {
+    if let Some(trim_point) = partition.trim_point_to_commit(None) {
+        partition.note_committed_truncation(Some(trim_point));
+    }
     let mut advanced = Vec::new();
     while advanced.len() < count {
         let Some(upload) = partition.next_segment_upload() else {
@@ -234,10 +240,14 @@ async fn given_a_linked_log_above_zero_when_its_segments_are_tiered_should_mark_
         ]
     );
 
+    // Nothing tells a gap the log never held from one below which retention
+    // removed segments, so the first advance from zero waits for the
+    // truncation of the gap.
+    assert_eq!(partition.chain_trim_point(), Some(99));
+    assert_eq!(partition.trim_point_to_commit(None), Some(99));
+
     let advanced = Box::pin(tier(&mut partition, &*store, usize::MAX)).await;
 
-    // The log never held the offsets below its first segment, so its first
-    // advance needs no committed truncation to start at zero.
     assert_eq!(advanced, [(0, 104), (105, 201)]);
     assert_eq!(partition.tiered_floor(), Some(201));
     assert_eq!(
@@ -539,6 +549,116 @@ async fn given_an_empty_front_left_by_retention_when_a_batch_continues_after_a_g
         poll_from(&mut partition, PollingStrategy::offset(0)).await,
         (Some(101), 2)
     );
+}
+
+/// This replica's own retention removed 0..=2 before the topic was tiered,
+/// and another replica can still hold them. The first append of the trim
+/// point fails, and the log goes on above a gap before it is retried.
+#[compio::test]
+async fn given_a_failed_trim_append_when_the_log_continues_after_a_gap_should_wait_for_the_committed_truncation()
+ {
+    const READ_ONLY: u32 = 0o444;
+    let root = tempfile::tempdir().unwrap();
+    let (config, mut partition) = Box::pin(linked_primary_on_disk(root.path())).await;
+    Box::pin(commit_linked(
+        &mut partition,
+        &config,
+        &[origin_batch(0, 3)],
+    ))
+    .await;
+    Box::pin(partition.rotate_segment(&config)).await.unwrap();
+    Box::pin(partition.remove_sealed_segments_up_to(2)).await;
+    Box::pin(settle_partition_io(&mut partition, &config)).await;
+    assert_eq!(shape(&partition), [(3, 3, LOCAL, false)]);
+    Box::pin(partition.open_segment_chain(PREFIX))
+        .await
+        .unwrap();
+    let chain = chain_path(&config.get_partition_path(1, 1, 0));
+    let mode = std::fs::metadata(&chain).unwrap().permissions().mode();
+    std::fs::set_permissions(&chain, Permissions::from_mode(READ_ONLY)).unwrap();
+    // Root ignores the mode, so the append cannot be made to fail.
+    if std::fs::OpenOptions::new().write(true).open(&chain).is_ok() {
+        return;
+    }
+    partition.enable_tiering(PREFIX);
+    Box::pin(settle_partition_io(&mut partition, &config)).await;
+    std::fs::set_permissions(&chain, Permissions::from_mode(mode)).unwrap();
+    assert_eq!(partition.chain_trim_point(), None);
+    assert_eq!(partition.pending_tiering(), Some(PREFIX));
+
+    Box::pin(commit_linked(
+        &mut partition,
+        &config,
+        &[origin_batch(100, 2)],
+    ))
+    .await;
+    Box::pin(partition.rotate_segment(&config)).await.unwrap();
+    let stored = partition.next_segment_upload().unwrap().record;
+    assert_eq!((stored.start_offset, stored.end_offset), (100, 101));
+
+    assert_eq!(
+        stored_advance(&mut partition),
+        None,
+        "an advance covers 0..=2 before their delete"
+    );
+    assert_eq!(partition.chain_trim_point(), Some(99));
+    assert_eq!(partition.trim_point_to_commit(None), Some(99));
+    partition.note_committed_truncation(Some(99));
+    assert_eq!(
+        stored_advance(&mut partition),
+        Some(AdvanceTieredFloor {
+            start: 0,
+            up_to: 101,
+            hash: stored.hash,
+        })
+    );
+}
+
+/// A build that retired an empty front above a gap without moving the trim
+/// point left a chain with none below the new front.
+#[compio::test]
+async fn given_a_gap_front_left_without_a_trim_point_when_its_segment_is_stored_should_record_it_first()
+ {
+    let root = tempfile::tempdir().unwrap();
+    let store = Rc::new(MemoryStore::new());
+    let (config, mut partition) = Box::pin(linked_primary_on_disk(root.path())).await;
+    let batches = [origin_batch(0, 3), origin_batch(100, 2)];
+    Box::pin(commit_linked(&mut partition, &config, &batches[..1])).await;
+    Box::pin(partition.rotate_segment(&config)).await.unwrap();
+    Box::pin(partition.remove_sealed_segments_up_to(2)).await;
+    Box::pin(commit_linked(&mut partition, &config, &batches[1..])).await;
+    Box::pin(partition.rotate_segment(&config)).await.unwrap();
+    partition.enable_tiering(PREFIX);
+    Box::pin(settle_partition_io(&mut partition, &config)).await;
+    drop(partition);
+    let directory = config.get_partition_path(1, 1, 0);
+    let records: Vec<_> = chain_records(Path::new(&directory))
+        .await
+        .into_iter()
+        .filter(|record| !matches!(record, ChainRecord::TrimPoint(_)))
+        .collect();
+    let chain = Chain {
+        prefix: PREFIX,
+        valid_len: (HEADER_SIZE + records.len() * RECORD_SIZE) as u64,
+        records,
+        torn_tail: false,
+    };
+    write_chain(&directory, &chain).await.unwrap();
+    let mut partition = Box::pin(rebooted(&config, store)).await;
+    assert_eq!(partition.chain_trim_point(), None);
+    assert_eq!(shape(&partition)[0], (100, 101, LOCAL, true));
+
+    assert_eq!(stored_advance(&mut partition), None);
+    assert_eq!(partition.pending_tiering(), Some(PREFIX));
+    Box::pin(settle_partition_io(&mut partition, &config)).await;
+    assert_eq!(partition.chain_trim_point(), Some(99));
+    assert_eq!(partition.trim_point_to_commit(None), Some(99));
+}
+
+/// The advance a primary sends once the store holds its next segment.
+fn stored_advance(partition: &mut IggyPartition<IggyMessageBus>) -> Option<AdvanceTieredFloor> {
+    let (upload, _scope, attempt) = partition.begin_segment_upload()?;
+    partition.finish_segment_upload(attempt, &upload.record, &Ok(Ok(())))
 }
 
 #[compio::test]
