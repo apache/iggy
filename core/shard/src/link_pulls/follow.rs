@@ -594,14 +594,22 @@ impl Skips {
 /// each idle partition costs the origin one replicated store per period.
 const POSITION_REFRESH: Duration = Duration::from_secs(30);
 
+/// How often the link warns at most while the origin refuses the stores of
+/// one partition's position for their link generation.
+const REFUSAL_WARNING_INTERVAL: Duration = Duration::from_secs(300);
+
 /// When the link stores the shadow's committed offset on the origin: once
 /// per `interval` at most, one store at a time, and only when it moved or
-/// when [`POSITION_REFRESH`] passed since the last try.
+/// when [`POSITION_REFRESH`] passed since the last try. After a store that
+/// the origin refused for its link generation, the wait doubles with each
+/// refusal in a row, up to [`POSITION_REFRESH`].
 #[derive(Debug, Default)]
 pub struct PositionPacer {
     stored: Option<u64>,
     storing: bool,
     last_attempt: Option<Instant>,
+    refusals: u32,
+    refusal_warned: Option<Instant>,
 }
 
 impl PositionPacer {
@@ -614,7 +622,8 @@ impl PositionPacer {
             interval.max(POSITION_REFRESH)
         } else {
             interval
-        };
+        }
+        .max(self.refused_wait(interval));
         if self.storing
             || self
                 .last_attempt
@@ -630,10 +639,37 @@ impl PositionPacer {
     pub const fn on_stored(&mut self, offset: u64) {
         self.storing = false;
         self.stored = Some(offset);
+        self.refusals = 0;
+        self.refusal_warned = None;
     }
 
     pub const fn on_failed(&mut self) {
         self.storing = false;
+    }
+
+    /// The origin refused the store for its link generation at `now`.
+    /// `true` when the link should warn of it: on the first refusal, and
+    /// again once [`REFUSAL_WARNING_INTERVAL`] passed since it last did.
+    pub fn on_refused(&mut self, now: Instant) -> bool {
+        self.storing = false;
+        self.refusals = self.refusals.saturating_add(1);
+        let warns = self
+            .refusal_warned
+            .is_none_or(|warned| now.saturating_duration_since(warned) >= REFUSAL_WARNING_INTERVAL);
+        if warns {
+            self.refusal_warned = Some(now);
+        }
+        warns
+    }
+
+    fn refused_wait(&self, interval: Duration) -> Duration {
+        if self.refusals == 0 {
+            return Duration::ZERO;
+        }
+        let doublings = self.refusals.min(u32::BITS - 1);
+        interval
+            .saturating_mul(1 << doublings)
+            .min(POSITION_REFRESH.max(interval))
     }
 
     /// The last offset the origin took.

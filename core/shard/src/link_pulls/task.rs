@@ -1607,6 +1607,22 @@ impl<L: LinkedLogs> TopicPull<L> {
         };
         match result {
             Ok(()) => pulled.pacer.on_stored(offset),
+            Err(error) if is_refused_generation(&error) => {
+                if pulled.pacer.on_refused(Instant::now()) {
+                    warn!(
+                        target: "shard",
+                        origin = %self.key.origin,
+                        group = %self.group,
+                        namespace_raw = pulled.member.namespace.inner(),
+                        offset,
+                        %error,
+                        "the origin refuses the position of the linked shadow partition: it keeps \
+                         one that a newer link generation stored, as after a restore of this \
+                         cluster from a backup. The link stores it less often until the position \
+                         is reset on the origin: delete the offsets of the link group there"
+                    );
+                }
+            }
             Err(error) => {
                 pulled.pacer.on_failed();
                 if is_missing_group(&error) {
@@ -1741,6 +1757,15 @@ fn log_state(
 
 fn partition_id(namespace: IggyNamespace) -> u32 {
     u32::try_from(namespace.partition_id()).unwrap_or(u32::MAX)
+}
+
+/// Whether the origin refused a store of the position because it keeps one
+/// that a newer link generation stored.
+const fn is_refused_generation(error: &LinkError) -> bool {
+    matches!(
+        error,
+        LinkError::Rejected(IggyError::ConsumerGroupPartitionNotOwned(..))
+    )
 }
 
 const fn is_missing_group(error: &LinkError) -> bool {

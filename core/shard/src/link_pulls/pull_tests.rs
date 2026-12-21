@@ -523,3 +523,61 @@ async fn given_an_origin_on_protocol_0_12_7_when_a_leading_replica_stores_its_po
         "an origin on 0.12.7 refuses an external group store that names a generation"
     );
 }
+
+#[compio::test]
+async fn given_an_origin_that_refuses_the_generation_when_storing_the_position_should_store_it_less_often()
+ {
+    const POSITION_INTERVAL: Duration = Duration::from_millis(100);
+    const STORES: usize = 4;
+    let stores = Rc::new(RefCell::new(Vec::new()));
+    let refused = Rc::clone(&stores);
+    let peer = FakePeer::start(move |request: &Request| match request.code {
+        GET_CLUSTER_IDENTITY_CODE => Some(Answer::Payload(identity())),
+        GET_PARTITION_EPOCH_ROUTE_CODE => Some(route()),
+        FETCH_MESSAGES_CODE => Some(Answer::Silent),
+        _ if request.header.operation == Operation::StoreConsumerOffset => {
+            refused.borrow_mut().push(Instant::now());
+            Some(Answer::Status(IggyError::ConsumerGroupPartitionNotOwned(
+                0, 0,
+            )))
+        }
+        _ => None,
+    })
+    .await;
+    let shadow = Rc::new(shadow_of(&peer));
+    shadow.next.set(15);
+    shadow.committed.set(15);
+    shadow.generation.set(VIEW_GENERATION);
+    let mut settings = LinkPullSettings::new("dc-b".to_owned());
+    settings.tick = Duration::from_millis(10);
+    settings.position_interval = POSITION_INTERVAL;
+    let pull = TopicPull::new(
+        Rc::clone(&shadow),
+        TopicKey::of(&shadow.partition),
+        Rc::new(TopicMembers::new(vec![shadow.partition.clone()])),
+        Rc::new(settings),
+        Rc::new(RefCell::new(HashSet::new())),
+    );
+    let (_signal, token) = Shutdown::new();
+    let running = pull.run(token);
+    let waited = async {
+        while stores.borrow().len() < STORES {
+            compio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    futures::pin_mut!(running);
+    let stored = compio::time::timeout(
+        PULL_LIMIT,
+        futures::future::select(running, Box::pin(waited)),
+    )
+    .await
+    .is_ok_and(|first| matches!(first, futures::future::Either::Right(_)));
+    assert!(stored, "the pull stored the position {STORES} times");
+
+    let stores = stores.borrow();
+    let last_gap = stores[STORES - 1].duration_since(stores[STORES - 2]);
+    assert!(
+        last_gap >= POSITION_INTERVAL * 3,
+        "the third retry of a refused store went out {last_gap:?} after the second"
+    );
+}
