@@ -73,9 +73,10 @@ where
         })
     }
 
-    /// Start the next upload, when this replica is the primary and none is in
-    /// flight. The caller runs it under the returned scope and hands the
-    /// result to [`Self::finish_segment_upload`] with the returned attempt.
+    /// Start the next upload, when this replica is the primary, applied every
+    /// command committed before its view started, and none is in flight. The
+    /// caller runs it under the returned scope and hands the result to
+    /// [`Self::finish_segment_upload`] with the returned attempt.
     ///
     /// A replica that is no longer the primary cancels the upload it started,
     /// so a scan of a demoted replica is what stops its job.
@@ -94,6 +95,9 @@ where
         if !self.consensus.is_primary() || !self.consensus.is_normal() {
             self.segment_upload = None;
             self.upload_cursor = None;
+            return None;
+        }
+        if !self.state_machines_current() {
             return None;
         }
         if self.segment_upload.is_some() {
@@ -148,7 +152,8 @@ where
 
     /// Take the result of upload `attempt`, of the segment in `record`.
     /// Returns the advance to commit when the segment is stored and this
-    /// replica is still the primary that started the upload.
+    /// replica is still the primary that started the upload, with every
+    /// command committed before its view started applied.
     ///
     /// The result of an attempt other than the one in flight changes nothing.
     /// A failure leaves the segment local, so a later scan offers it again. A
@@ -184,9 +189,7 @@ where
             return None;
         }
         match outcome {
-            Ok(Ok(())) if self.consensus.is_primary() && self.consensus.is_normal() => {
-                self.note_segment_uploaded(record)
-            }
+            Ok(Ok(())) if self.state_machines_current() => self.note_segment_uploaded(record),
             Ok(Ok(())) | Err(_) => None,
             Ok(Err(failure)) => {
                 if failure.is_transient() {

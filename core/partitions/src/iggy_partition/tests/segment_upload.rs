@@ -22,7 +22,7 @@ use super::segment_chain::{PREFIX, tiered_partition};
 use super::*;
 use crate::iggy_index::IGGY_INDEX_SIZE;
 use crate::state_transfer::ChunkHasher;
-use crate::tiered_floor::AdvanceTieredFloor;
+use crate::tiered_floor::{ADVANCE_TIERED_FLOOR, AdvanceTieredFloor};
 use crate::{
     ExecutorUploader, LocalEnvelope, SegmentLocation, SegmentUpload, SegmentUploader, UploadDemand,
     UploadError, UploadPace, upload_segment,
@@ -643,6 +643,129 @@ async fn given_an_upload_that_ends_after_primacy_moved_when_it_finishes_should_n
     partition.consensus.set_view(view);
 
     // No scan ran in between, so the result is still the awaited one.
+    assert_eq!(
+        partition.finish_segment_upload(attempt, &first.record, &Ok(Ok(()))),
+        None
+    );
+    assert_eq!(local_starts(&partition), [0, 2]);
+}
+
+/// Make the fixture's primary, of three, the primary of view 3. The log of
+/// that view ends with `advance`, which the primary of view 1 prepared and
+/// the other replicas committed. This replica holds it but has not applied
+/// it.
+async fn lead_behind_view_start(
+    partition: &mut IggyPartition<IggyMessageBus>,
+    advance: AdvanceTieredFloor,
+) {
+    const BACKUP_VIEW: u32 = 1;
+    const LEADING_VIEW: u32 = 3;
+    partition.register_builtin_state_machines().unwrap();
+    let head = partition.consensus.sequencer().current_sequence();
+    let op = head + 1;
+    let parent = partition.consensus.last_prepare_checksum();
+    let incarnation = partition.created_revision();
+    let prepare = command_prepare_of(op, parent, ADVANCE_TIERED_FLOOR.0, &advance.encode())
+        .transmute_header(|mut header, next: &mut PrepareHeader| {
+            header.view = BACKUP_VIEW;
+            header.replica = 1;
+            header.commit = head;
+            header.timestamp = op;
+            header.partition_incarnation = incarnation;
+            header.checksum = header.identity_checksum();
+            *next = header;
+        });
+    partition.consensus.set_view(BACKUP_VIEW);
+    partition.consensus.set_log_view(BACKUP_VIEW);
+    Box::pin(partition.on_replicate(prepare.clone())).await;
+    assert_eq!(partition.consensus.sequencer().current_sequence(), op);
+
+    let suffix = bytemuck::bytes_of(prepare.header()).to_vec();
+    let size = size_of::<iggy_binary_protocol::DoViewChangeHeader>() + suffix.len();
+    let mut dvc = Message::<iggy_binary_protocol::GenericHeader>::new(size);
+    dvc.as_mut_slice()[size_of::<iggy_binary_protocol::DoViewChangeHeader>()..]
+        .copy_from_slice(&suffix);
+    let group = partition.consensus.group();
+    let dvc = dvc.transmute_header(|_, header: &mut iggy_binary_protocol::DoViewChangeHeader| {
+        header.command = Command::DoViewChange;
+        header.size = u32::try_from(size).unwrap();
+        header.group = group;
+        header.cluster = TEST_CLUSTER;
+        header.view = LEADING_VIEW;
+        header.log_view = BACKUP_VIEW;
+        header.replica = 1;
+        header.op = op;
+        header.commit = op;
+        header.present_bitset = 0b1;
+    });
+    partition.consensus.handle_do_view_change(
+        consensus::PlaneKind::Partitions,
+        dvc.header(),
+        &dvc.as_slice()[size_of::<iggy_binary_protocol::DoViewChangeHeader>()..],
+    );
+    assert!(partition.consensus.is_primary_elect());
+    partition.consensus.settle_view_log_proof();
+    let _ = partition
+        .consensus
+        .start_pending_view(consensus::PlaneKind::Partitions);
+    assert!(partition.consensus.is_primary() && partition.consensus.is_normal());
+    assert_eq!(partition.consensus.commit_min(), head);
+    assert_eq!(partition.consensus.commit_max(), op);
+    assert!(!partition.state_machines_current());
+}
+
+/// The advance that tells every replica the store holds the segment in
+/// `record`, as the primary that stored it builds it.
+fn stored_by_another_primary(record: &crate::segment_chain::SegmentRecord) -> AdvanceTieredFloor {
+    AdvanceTieredFloor {
+        start: record.start_offset,
+        up_to: record.end_offset,
+        hash: record.hash,
+    }
+}
+
+/// A primary acts on the floor only once it applied every command committed
+/// before its view started: its own floor is stale until then.
+#[compio::test]
+async fn given_a_primary_behind_its_view_start_when_beginning_an_upload_should_start_none_until_applied()
+ {
+    let (_directory, mut partition) =
+        Box::pin(tiered_partition(&segment_records(RECEIVER_OPS), 0)).await;
+    let first = partition.sealed_segment_record(0).unwrap();
+    Box::pin(lead_behind_view_start(
+        &mut partition,
+        stored_by_another_primary(&first),
+    ))
+    .await;
+
+    assert_eq!(
+        partition
+            .begin_segment_upload()
+            .map(|(upload, _, _)| upload.record.start_offset),
+        None
+    );
+
+    Box::pin(partition.commit_journal(&repair_config())).await;
+    Box::pin(settle_partition_io(&mut partition, &repair_config())).await;
+    assert!(partition.state_machines_current());
+    assert_eq!(partition.tiered_floor(), Some(first.end_offset));
+    let (next, _scope, _attempt) = partition.begin_segment_upload().unwrap();
+    assert_eq!(next.record.start_offset, 2);
+}
+
+/// The upload ran on while this replica lost primacy and led again, and no
+/// pass in between cancelled it.
+#[compio::test]
+async fn given_a_primary_behind_its_view_start_when_its_upload_finishes_should_not_advance() {
+    let (_directory, mut partition) =
+        Box::pin(tiered_partition(&segment_records(RECEIVER_OPS), 0)).await;
+    let (first, _scope, attempt) = partition.begin_segment_upload().unwrap();
+    Box::pin(lead_behind_view_start(
+        &mut partition,
+        stored_by_another_primary(&first.record),
+    ))
+    .await;
+
     assert_eq!(
         partition.finish_segment_upload(attempt, &first.record, &Ok(Ok(()))),
         None
