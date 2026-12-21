@@ -19,8 +19,8 @@ use super::{PipelineEntry, Sequencer, Status, VsrAction, VsrConsensus};
 use crate::vsr_timeout::TimeoutKind;
 use crate::{
     ControlActionLogEvent, DvcHeaderKind, MergedLog, Pipeline, PlaneKind, RepairEvidence,
-    ReplicaLogContext, SimEventKind, StoredDvc, dvc_header_kind, dvc_iter, emit_replica_event,
-    emit_sim_event,
+    ReplicaLogContext, SimEventKind, StoredDvc, ViewChangeReason, dvc_header_kind, dvc_iter,
+    emit_replica_event, emit_sim_event,
 };
 use iggy_binary_protocol::PrepareHeader;
 use message_bus::MessageBus;
@@ -424,6 +424,9 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         let Some(merged) = self.pending_view_log.borrow_mut().take() else {
             return Vec::new();
         };
+        if merged.op_head < self.commit_min() {
+            return self.forfeit_lagging_merge(plane, merged.op_head);
+        }
         if self.adopted_view.borrow_mut().take().is_some() {
             self.adopted_view_dirty.set(true);
         }
@@ -560,5 +563,25 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             });
         }
         actions
+    }
+
+    /// Give up a merged view whose head is below the applied commit point.
+    ///
+    /// A checkpoint installed while the merge waited for repair can carry the
+    /// commit point past the merged head. Starting there would stamp ops this
+    /// replica already applied, so it votes for the next view instead, as a
+    /// lagging `TigerBeetle` primary forfeits, and a replica with the newer
+    /// log leads.
+    fn forfeit_lagging_merge(&self, plane: PlaneKind, op_head: u64) -> Vec<VsrAction> {
+        tracing::warn!(
+            target: "consensus::impls",
+            replica = self.replica.get(),
+            namespace_raw = self.group,
+            view = self.view.get(),
+            op_head,
+            commit_min = self.commit_min(),
+            "forfeiting the view: the merged log ends below the applied commit point"
+        );
+        self.vote_for_next_view(plane, ViewChangeReason::MergedLogBelowCommit)
     }
 }
