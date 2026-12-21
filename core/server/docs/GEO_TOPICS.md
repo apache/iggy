@@ -1145,7 +1145,9 @@ commits without effect. A shadow topic adopted again later has a newer incarnati
 before. A shadow whose partitions come back with an older incarnation or lower views, such as
 one restored from a backup, is refused until the position is reset: delete the offsets of
 `__link_<origin of the peer>` on the topic, or the group, as a user that may manage the topic.
-The next store of the peer then starts the position over.
+The next store of the peer then starts the position over. Until then the shadow logs a warning
+for the partition when the first store is refused and at most every five minutes after, and
+doubles the wait between its stores with each refusal, up to 30 s.
 
 The origin's retention never removes a message above the lowest offset that such a group
 stored, so a peer that lags or is down holds the origin's retention, beside the consumers of the
