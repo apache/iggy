@@ -456,8 +456,8 @@ where
     /// segments an earlier primary queued are not known here, and reads
     /// where the ones that may be gone end. Every later
     /// job deletes the objects of the queued segments whose grace period
-    /// ended by `now` and that end at or below [`Self::object_delete_bound`]
-    /// of `committed_up_to`, the truncation watermark metadata holds. A
+    /// ended by `now` and that end at or below `object_delete_bound` of
+    /// `committed_up_to`, the truncation watermark metadata holds. A
     /// segment the listing kept is queued once that bound passes it, to wait
     /// its grace period from `now`. When nothing is due and a listing
     /// stopped reading above the bound, the job lists again and reads on

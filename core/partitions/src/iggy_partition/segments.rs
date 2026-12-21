@@ -498,9 +498,9 @@ where
     }
 
     /// The lowest offset a consumer or a consumer group committed on this
-    /// replica, `None` while none is stored. Unlike
-    /// [`Self::min_committed_offset`], it does not move with a poll the
-    /// primary served before the poll's automatic commit applied.
+    /// replica, `None` while none is stored. Unlike `min_committed_offset`,
+    /// it does not move with a poll the primary served before the poll's
+    /// automatic commit applied.
     #[must_use]
     pub fn committed_offset_barrier(&self) -> Option<u64> {
         [ConsumerKind::Consumer, ConsumerKind::ConsumerGroup]

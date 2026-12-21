@@ -97,7 +97,7 @@ pub enum ObjectDeleteWork {
     /// List the first offset of every segment object of the incarnation, and
     /// read the offsets that the `.log` object records for each segment from
     /// `from` on that [`sweepable`] takes for the partition's
-    /// `segment_starts` and `bound`, and for up to [`SWEPT_KEPT_MAX`] more
+    /// `segment_starts` and `bound`, and for up to `SWEPT_KEPT_MAX` more
     /// that it takes for `keep_up_to`.
     Sweep {
         /// The first offsets of the partition's own segments, ascending.
@@ -502,7 +502,7 @@ pub async fn list_segment_starts<S: ObjectStore>(
 /// `from` on ends that [`sweepable`] takes for `segment_starts` and `bound`.
 ///
 /// Of the others that it takes for `keep_up_to`, the first
-/// [`SWEPT_KEPT_MAX`] are read too, for the primary to keep. The reads stop
+/// `SWEPT_KEPT_MAX` are read too, for the primary to keep. The reads stop
 /// there, or at the first of them that fails, and
 /// [`SweptObjects::unread_from`] says where, so the primary reads on from
 /// there later.
