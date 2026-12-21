@@ -72,9 +72,11 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import tools.jackson.core.JacksonException;
 import tools.jackson.core.type.TypeReference;
+import tools.jackson.databind.DeserializationFeature;
 import tools.jackson.databind.JavaType;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.ObjectReader;
 import tools.jackson.databind.node.ObjectNode;
 
 import java.io.ByteArrayOutputStream;
@@ -116,7 +118,11 @@ final class InternalHttpClient implements Closeable {
     private static final String SNAPSHOT_RESPONSE = "iggy.snapshot-response";
     private static final ContentType SNAPSHOT_TYPE = ContentType.create("application/zip");
     private static final int MAX_SNAPSHOT_BYTES = 64 * 1024 * 1024;
-    private static final int MAX_SNAPSHOT_ERROR_BYTES = 64 * 1024;
+    private static final int MAX_ERROR_BYTES = 64 * 1024;
+    private static final ObjectReader SEGMENT_DELETE_ERRORS = ObjectMapperFactory.getInstance()
+            .reader(
+                    DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY,
+                    DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
     private static final Set<IggyErrorCode> SETTLED_REFUSALS = EnumSet.of(
             IggyErrorCode.HISTORY_UNAVAILABLE,
             IggyErrorCode.LIFECYCLE_BUSY,
@@ -402,21 +408,28 @@ final class InternalHttpClient implements Closeable {
 
     /** A proxy or a failing peer can answer with a body that is no Iggy error, such as an HTML 503 page. */
     private IggyException errorResponse(int status, byte[] body) {
-        String unreadable = "HTTP " + status + " response carries no Iggy error";
         JsonNode error;
         try {
             error = objectMapper.readTree(body);
         } catch (JacksonException parseFailure) {
-            return new IggyMalformedResponseException(unreadable, parseFailure);
+            return new IggyMalformedResponseException(missingError(status), parseFailure);
         }
+        return errorResponse(status, error);
+    }
+
+    private static IggyException errorResponse(int status, JsonNode error) {
         if (!(error instanceof ObjectNode)) {
-            return new IggyMalformedResponseException(unreadable);
+            return new IggyMalformedResponseException(missingError(status));
         }
         return IggyServerException.fromHttpResponse(
                 textOrNull(error, "id"),
                 textOrNull(error, "code"),
                 textOrNull(error, "reason"),
                 textOrNull(error, "field"));
+    }
+
+    private static String missingError(int status) {
+        return "HTTP " + status + " response carries no Iggy error";
     }
 
     private static String textOrNull(JsonNode node, String field) {
@@ -483,17 +496,32 @@ final class InternalHttpClient implements Closeable {
             context.setRequestConfig(noRedirects);
         }
         executeRequest(request, context, response -> {
+            int status = response.getCode();
             try {
+                if (retry == WriteRetry.NEVER && !isSuccessful(status)) {
+                    throw segmentDeleteError(response);
+                }
                 handleErrorResponse(response);
                 return "";
             } catch (IggyException failure) {
-                int status = response.getCode();
                 if (status == HttpStatus.SC_SERVICE_UNAVAILABLE) {
                     throw retry == WriteRetry.NEVER ? segmentDeleteUnavailable(failure) : failure;
                 }
                 throw status >= HttpStatus.SC_SERVER_ERROR ? deferredFailure(true, failure) : failure;
             }
         });
+    }
+
+    private static IggyException segmentDeleteError(ClassicHttpResponse response) throws IOException {
+        try {
+            var body = readErrorBody(response.getEntity(), MAX_ERROR_BYTES, "Segment delete");
+            return errorResponse(response.getCode(), SEGMENT_DELETE_ERRORS.readTree(body));
+        } catch (JacksonException invalid) {
+            return new IggyMalformedResponseException(missingError(response.getCode()), invalid);
+        } catch (IOException | IggyMalformedResponseException unread) {
+            ((ModalCloseable) response).close(CloseMode.IMMEDIATE);
+            throw unread;
+        }
     }
 
     private static IggyException segmentDeleteUnavailable(IggyException failure) {
@@ -723,6 +751,22 @@ final class InternalHttpClient implements Closeable {
         return statusCode >= 200 && statusCode < 300;
     }
 
+    private static byte[] readErrorBody(HttpEntity entity, int limit, String operation) throws IOException {
+        if (entity == null) {
+            return new byte[0];
+        }
+        if (entity.getContentLength() <= limit) {
+            var content = entity.getContent();
+            var body = content.readNBytes(limit + 1);
+            if (body.length <= limit) {
+                content.close();
+                return body;
+            }
+        }
+        throw new IggyMalformedResponseException(
+                operation + " error response exceeds the limit of " + limit + " bytes");
+    }
+
     private static final class SnapshotResponse {
         private final int maxBodyBytes;
         private Snapshot archive;
@@ -736,7 +780,7 @@ final class InternalHttpClient implements Closeable {
             int status = response.getCode();
             var entity = response.getEntity();
             if (!isSuccessful(status)) {
-                errorBody = readError(entity);
+                errorBody = readErrorBody(entity, Math.min(maxBodyBytes, MAX_ERROR_BYTES), "Snapshot");
                 return;
             }
             if (status != HttpStatus.SC_OK) {
@@ -753,28 +797,6 @@ final class InternalHttpClient implements Closeable {
             var content = entity.getContent();
             archive = new Snapshot(content, entity.getContentLength(), maxBodyBytes);
             content.close();
-        }
-
-        private byte[] readError(HttpEntity entity) throws IOException {
-            if (entity == null) {
-                return new byte[0];
-            }
-            int limit = Math.min(maxBodyBytes, MAX_SNAPSHOT_ERROR_BYTES);
-            if (entity.getContentLength() > limit) {
-                throw oversized(limit);
-            }
-            var content = entity.getContent();
-            var body = content.readNBytes(limit + 1);
-            if (body.length > limit) {
-                throw oversized(limit);
-            }
-            content.close();
-            return body;
-        }
-
-        private static IggyMalformedResponseException oversized(int limit) {
-            return new IggyMalformedResponseException(
-                    "Snapshot error response exceeds the limit of " + limit + " bytes");
         }
     }
 

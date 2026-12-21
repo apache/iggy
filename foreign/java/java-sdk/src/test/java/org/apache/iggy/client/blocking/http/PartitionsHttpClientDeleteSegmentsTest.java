@@ -110,6 +110,9 @@ class PartitionsHttpClientDeleteSegmentsTest {
     @ParameterizedTest
     @CsvSource(delimiter = '|', textBlock = """
             503 | Service unavailable                        | TRANSIENT_NOT_COMMITTED
+            503 | {"code":{}}                                | TRANSIENT_NOT_COMMITTED
+            503 | {"id":57,"id":58,"code":"server_busy"}     | TRANSIENT_NOT_COMMITTED
+            503 | {"id":58,"code":"server_busy"} {}          | TRANSIENT_NOT_COMMITTED
             503 | {"id":57,"code":"transient_not_committed"} | TRANSIENT_NOT_COMMITTED
             503 | {"id":57,"code":"transient_not_accepted"}  | TRANSIENT_NOT_COMMITTED
             503 | {"id":58,"code":"transient_not_committed"} | TRANSIENT_NOT_COMMITTED
@@ -122,18 +125,28 @@ class PartitionsHttpClientDeleteSegmentsTest {
             throws IOException {
         try (var server = new RecordingServer();
                 var client = new IggyHttpClient(server.url())) {
-            server.scriptedAnswers.add(exchange -> {
-                byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
-                exchange.sendResponseHeaders(status, bytes.length);
-                try (var out = exchange.getResponseBody()) {
-                    out.write(bytes);
-                }
-            });
+            server.scriptedAnswers.add(reply(status, body, false));
 
             assertThat(deleteOnce(client, server))
                     .isInstanceOfSatisfying(
                             IggyServerException.class,
                             error -> assertThat(error.getErrorCode()).isEqualTo(expected));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void shouldTreatAnOversizedRefusalAsUncertain(boolean chunked) throws IOException {
+        try (var server = new RecordingServer();
+                var client = new IggyHttpClient(server.url())) {
+            String body = "{\"id\":58,\"code\":\"transient_not_accepted\"}" + " ".repeat(64 * 1024);
+            server.scriptedAnswers.add(reply(HttpStatus.SC_SERVICE_UNAVAILABLE, body, chunked));
+
+            assertThat(deleteOnce(client, server))
+                    .isInstanceOfSatisfying(
+                            IggyServerException.class,
+                            error -> assertThat(error.getErrorCode()).isEqualTo(IggyErrorCode.TRANSIENT_NOT_COMMITTED))
+                    .hasCauseInstanceOf(IggyMalformedResponseException.class);
         }
     }
 
@@ -184,6 +197,16 @@ class PartitionsHttpClientDeleteSegmentsTest {
                 release.countDown();
             }
         }
+    }
+
+    private static HttpHandler reply(int status, String body, boolean chunked) {
+        return exchange -> {
+            byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(status, chunked ? 0 : bytes.length);
+            try (var out = exchange.getResponseBody()) {
+                out.write(bytes);
+            }
+        };
     }
 
     private static Throwable deleteOnce(IggyHttpClient client, RecordingServer server) {
