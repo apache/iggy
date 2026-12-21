@@ -88,7 +88,7 @@ use partitions::{
 use rand::RngExt;
 use rand_xoshiro::Xoshiro256PlusPlus;
 use rand_xoshiro::rand_core::SeedableRng;
-use replica::{Replica, SIM_INBOX_CAPACITY, ShardParams, new_shard};
+use replica::{ClusterMode, Replica, SIM_INBOX_CAPACITY, ShardParams, new_shard};
 use seeds::SimSeeds;
 use server_common::Message;
 use server_common::disk_io::DiskIo;
@@ -386,6 +386,7 @@ pub struct Simulator {
     /// [`shard::IggyShard::deliver_client_request`]) instead of raw `dispatch`
     /// routing. Set at construction by [`Simulator::with_shards_shell`].
     shell: bool,
+    cluster_mode: ClusterMode,
     seed_root: bool,
     /// Set by [`Self::visit_every_partition`].
     every_partition_due: bool,
@@ -555,7 +556,11 @@ impl Simulator {
         })
     }
 
-    fn build_inner(
+    fn build_inner(params: BuildParams<'_, impl Iterator<Item = u128>>) -> Self {
+        Self::build_configured(params, ClusterMode::Default)
+    }
+
+    fn build_configured(
         BuildParams {
             replica_count,
             shards_per_replica,
@@ -568,6 +573,7 @@ impl Simulator {
             disk_io,
             fenced_bootstrap,
         }: BuildParams<'_, impl Iterator<Item = u128>>,
+        cluster_mode: ClusterMode,
     ) -> Self {
         assert!(
             shards_per_replica >= 1,
@@ -612,6 +618,7 @@ impl Simulator {
             deferred_client_replies: Vec::new(),
             seed,
             shell,
+            cluster_mode,
             seed_root,
             every_partition_due: false,
             repair_ring_bytes_max,
@@ -702,6 +709,7 @@ impl Simulator {
                 reply_inbox,
                 clock: consensus_clock.clone(),
                 shell: self.shell,
+                cluster_mode: self.cluster_mode,
                 seed_root: self.seed_root,
                 reader_bundle: metadata_bundle.clone(),
                 superblock: shard_superblock,
@@ -2175,6 +2183,7 @@ impl Simulator {
                 reply_inbox,
                 clock: consensus_clock.clone(),
                 shell: self.shell,
+                cluster_mode: self.cluster_mode,
                 seed_root: self.seed_root,
                 reader_bundle: metadata_bundle.clone(),
                 superblock: shard_superblock,
