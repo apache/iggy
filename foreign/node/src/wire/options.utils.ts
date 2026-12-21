@@ -290,6 +290,12 @@ export const deserializeOptions = (
 /**
  * Deserializes a `u32_le`-length-prefixed options block at `pos`.
  *
+ * A response carries two of these blocks in order, explicit then derived. The
+ * server writes each key into one block only, so a key never appears in both.
+ * Where a decoder resolves a key either block could carry, explicit wins, the
+ * order `resource_options_from_wire_split` uses in
+ * `core/common/src/wire_conversions.rs`.
+ *
  * @param p - Buffer containing `[options_len:u32_le][options TLV]`
  * @param pos - Starting position of the length prefix
  * @returns Bytes consumed (prefix included) and deserialized options
