@@ -27,6 +27,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math"
 	"math/big"
 	"strconv"
 	"unicode/utf8"
@@ -181,6 +182,19 @@ type memberResult struct {
 	Partitions      []uint32 `json:"partitions"`
 }
 
+type consumerGroupSummaryResult struct {
+	ID              uint32 `json:"id"`
+	Name            string `json:"name"`
+	PartitionsCount uint32 `json:"partitions_count"`
+	MembersCount    uint32 `json:"members_count"`
+}
+
+type consumerOffsetResult struct {
+	PartitionID   uint32  `json:"partition_id"`
+	CurrentOffset wireU64 `json:"current_offset"`
+	StoredOffset  wireU64 `json:"stored_offset"`
+}
+
 type rawResult struct {
 	PayloadHex string `json:"payload_hex"`
 }
@@ -195,6 +209,14 @@ type optionSpecResult struct {
 	Critical   bool   `json:"critical"`
 }
 
+type userResult struct {
+	ID        uint32                 `json:"id"`
+	Username  string                 `json:"username"`
+	Status    string                 `json:"status"`
+	CreatedAt wireU64                `json:"created_at"`
+	Options   map[string]optionEntry `json:"options"`
+}
+
 type userDetailsResult struct {
 	ID          uint32                 `json:"id"`
 	Username    string                 `json:"username"`
@@ -206,6 +228,17 @@ type userDetailsResult struct {
 
 type permissionsResult struct {
 	Global map[string]bool `json:"global"`
+}
+
+// personalAccessTokenResult has a null expiry_at for a token that never
+// expires. The field is never absent.
+type personalAccessTokenResult struct {
+	Name     string   `json:"name"`
+	ExpiryAt *wireU64 `json:"expiry_at"`
+}
+
+type rawPersonalAccessTokenResult struct {
+	Token string `json:"token"`
 }
 
 type receivedMessageResult struct {
@@ -238,22 +271,111 @@ type endpointsResult struct {
 	WebSocket uint16 `json:"websocket"`
 }
 
-func canonicalUser(user *iggcon.UserInfoDetails) (userDetailsResult, error) {
+type clientInfoResult struct {
+	ClientID            uint32  `json:"client_id"`
+	UserID              *uint32 `json:"user_id"`
+	Address             string  `json:"address"`
+	Transport           string  `json:"transport"`
+	ConsumerGroupsCount uint32  `json:"consumer_groups_count"`
+}
+
+type clientInfoDetailsResult struct {
+	clientInfoResult
+	ConsumerGroups []clientConsumerGroupResult `json:"consumer_groups"`
+}
+
+type clientConsumerGroupResult struct {
+	StreamID uint32 `json:"stream_id"`
+	TopicID  uint32 `json:"topic_id"`
+	GroupID  uint32 `json:"group_id"`
+}
+
+type statsResult struct {
+	ProcessID           uint32  `json:"process_id"`
+	CPUUsage            float64 `json:"cpu_usage"`
+	TotalCPUUsage       float64 `json:"total_cpu_usage"`
+	MemoryUsage         wireU64 `json:"memory_usage"`
+	TotalMemory         wireU64 `json:"total_memory"`
+	AvailableMemory     wireU64 `json:"available_memory"`
+	RunTime             wireU64 `json:"run_time"`
+	StartTime           wireU64 `json:"start_time"`
+	ReadBytes           wireU64 `json:"read_bytes"`
+	WrittenBytes        wireU64 `json:"written_bytes"`
+	MessagesSizeBytes   wireU64 `json:"messages_size_bytes"`
+	StreamsCount        uint32  `json:"streams_count"`
+	TopicsCount         uint32  `json:"topics_count"`
+	PartitionsCount     uint32  `json:"partitions_count"`
+	SegmentsCount       uint32  `json:"segments_count"`
+	MessagesCount       wireU64 `json:"messages_count"`
+	ClientsCount        uint32  `json:"clients_count"`
+	ConsumerGroupsCount uint32  `json:"consumer_groups_count"`
+	Hostname            string  `json:"hostname"`
+	OSName              string  `json:"os_name"`
+	OSVersion           string  `json:"os_version"`
+	KernelVersion       string  `json:"kernel_version"`
+	IggyServerVersion   string  `json:"iggy_server_version"`
+	// The SDK has no absent semver. It keeps the wire value, 0 for a version
+	// that is not a semantic version.
+	IggyServerSemver uint32               `json:"iggy_server_semver"`
+	CacheMetrics     []cacheMetricsResult `json:"cache_metrics"`
+	ThreadsCount     uint32               `json:"threads_count"`
+	FreeDiskSpace    wireU64              `json:"free_disk_space"`
+	TotalDiskSpace   wireU64              `json:"total_disk_space"`
+	OpenFilesCount   wireU64              `json:"open_files_count"`
+	OpenFilesLimit   wireU64              `json:"open_files_limit"`
+}
+
+type cacheMetricsResult struct {
+	StreamID    uint32  `json:"stream_id"`
+	TopicID     uint32  `json:"topic_id"`
+	PartitionID uint32  `json:"partition_id"`
+	Hits        wireU64 `json:"hits"`
+	Misses      wireU64 `json:"misses"`
+	HitRatio    float64 `json:"hit_ratio"`
+}
+
+// pageResult has a null next on the last page. The field is never absent.
+type pageResult[T any] struct {
+	Items []T     `json:"items"`
+	Next  *string `json:"next"`
+}
+
+func canonicalUserInfo(user iggcon.UserInfo) (userResult, error) {
 	options, err := canonicalOptions(user.Options, user.DerivedOptions)
-	if err != nil {
-		return userDetailsResult{}, err
-	}
-	converted := userDetailsResult{
+	return userResult{
 		ID:        user.Id,
 		Username:  user.Username,
 		Status:    statusName(user.Status),
 		CreatedAt: wireU64(user.CreatedAt),
 		Options:   options,
+	}, err
+}
+
+func canonicalUser(user *iggcon.UserInfoDetails) (userDetailsResult, error) {
+	base, err := canonicalUserInfo(user.UserInfo)
+	if err != nil {
+		return userDetailsResult{}, err
+	}
+	converted := userDetailsResult{
+		ID:        base.ID,
+		Username:  base.Username,
+		Status:    base.Status,
+		CreatedAt: base.CreatedAt,
+		Options:   base.Options,
 	}
 	if user.Permissions != nil {
 		converted.Permissions = &permissionsResult{Global: globalView(user.Permissions.Global)}
 	}
 	return converted, nil
+}
+
+func canonicalToken(token iggcon.PersonalAccessTokenInfo) personalAccessTokenResult {
+	converted := personalAccessTokenResult{Name: token.Name}
+	if token.Expiry != nil {
+		expiryAt := wireU64(token.Expiry.UnixMicro())
+		converted.ExpiryAt = &expiryAt
+	}
+	return converted
 }
 
 func canonicalOptionSpec(spec iggcon.OptionSpec) optionSpecResult {
@@ -326,14 +448,7 @@ func canonicalTopicDetails(topic *iggcon.TopicDetails) (topicDetailsResult, erro
 	}
 	partitions := make([]partitionResult, 0, len(topic.Partitions))
 	for _, partition := range topic.Partitions {
-		partitions = append(partitions, partitionResult{
-			ID:            partition.Id,
-			CreatedAt:     wireU64(partition.CreatedAt),
-			SegmentsCount: partition.SegmentsCount,
-			CurrentOffset: wireU64(partition.CurrentOffset),
-			SizeBytes:     wireU64(partition.SizeBytes),
-			MessagesCount: wireU64(partition.MessagesCount),
-		})
+		partitions = append(partitions, canonicalPartition(partition))
 	}
 	return topicDetailsResult{
 		ID:              base.ID,
@@ -345,6 +460,17 @@ func canonicalTopicDetails(topic *iggcon.TopicDetails) (topicDetailsResult, erro
 		Partitions:      partitions,
 		Options:         base.Options,
 	}, nil
+}
+
+func canonicalPartition(partition iggcon.PartitionContract) partitionResult {
+	return partitionResult{
+		ID:            partition.Id,
+		CreatedAt:     wireU64(partition.CreatedAt),
+		SegmentsCount: partition.SegmentsCount,
+		CurrentOffset: wireU64(partition.CurrentOffset),
+		SizeBytes:     wireU64(partition.SizeBytes),
+		MessagesCount: wireU64(partition.MessagesCount),
+	}
 }
 
 func canonicalPolled(polled *iggcon.PolledMessage) (polledMessagesResult, error) {
@@ -423,6 +549,23 @@ func canonicalGroup(group *iggcon.ConsumerGroupDetails) consumerGroupResult {
 	}
 }
 
+func canonicalGroupSummary(group iggcon.ConsumerGroup) consumerGroupSummaryResult {
+	return consumerGroupSummaryResult{
+		ID:              group.Id,
+		Name:            group.Name,
+		PartitionsCount: group.PartitionsCount,
+		MembersCount:    group.MembersCount,
+	}
+}
+
+func canonicalOffset(offset *iggcon.ConsumerOffsetInfo) consumerOffsetResult {
+	return consumerOffsetResult{
+		PartitionID:   offset.PartitionId,
+		CurrentOffset: wireU64(offset.CurrentOffset),
+		StoredOffset:  wireU64(offset.StoredOffset),
+	}
+}
+
 func canonicalClusterMetadata(metadata *iggcon.ClusterMetadata) clusterMetadataResult {
 	nodes := make([]clusterNodeResult, 0, len(metadata.Nodes))
 	for _, node := range metadata.Nodes {
@@ -441,6 +584,127 @@ func canonicalClusterMetadata(metadata *iggcon.ClusterMetadata) clusterMetadataR
 		})
 	}
 	return clusterMetadataResult{Name: metadata.Name, Nodes: nodes}
+}
+
+func canonicalClient(client iggcon.ClientInfo) clientInfoResult {
+	return clientInfoResult{
+		ClientID:            client.ID,
+		UserID:              signedInUser(client.UserID),
+		Address:             client.Address,
+		Transport:           canonicalTransport(client.Transport),
+		ConsumerGroupsCount: client.ConsumerGroupsCount,
+	}
+}
+
+func canonicalClientDetails(client *iggcon.ClientInfoDetails) clientInfoDetailsResult {
+	base := canonicalClient(client.ClientInfo)
+	groups := make([]clientConsumerGroupResult, 0, len(client.ConsumerGroups))
+	for _, group := range client.ConsumerGroups {
+		groups = append(groups, clientConsumerGroupResult{
+			StreamID: group.StreamId,
+			TopicID:  group.TopicId,
+			GroupID:  group.GroupId,
+		})
+	}
+	return clientInfoDetailsResult{clientInfoResult: base, ConsumerGroups: groups}
+}
+
+// signedInUser is nil for a client that has not signed in. The SDK keeps the
+// wire value for that client, u32::MAX, because its user id is a uint32.
+func signedInUser(userID uint32) *uint32 {
+	if userID == math.MaxUint32 {
+		return nil
+	}
+	return &userID
+}
+
+// canonicalTransport turns the transport name of the SDK, such as tcp, into
+// the name of the corpus, such as TCP. Other names pass through.
+func canonicalTransport(transport string) string {
+	switch transport {
+	case string(iggcon.Tcp):
+		return "TCP"
+	case string(iggcon.Quic):
+		return "QUIC"
+	case string(iggcon.Http):
+		return "HTTP"
+	case string(iggcon.WebSocket):
+		return "WebSocket"
+	case iggcon.TransportIpc:
+		return "IPC"
+	default:
+		return transport
+	}
+}
+
+func canonicalStats(stats *iggcon.Stats) statsResult {
+	metrics := make([]cacheMetricsResult, 0, len(stats.CacheMetrics))
+	for _, metric := range stats.CacheMetrics {
+		metrics = append(metrics, cacheMetricsResult{
+			StreamID:    metric.StreamId,
+			TopicID:     metric.TopicId,
+			PartitionID: metric.PartitionId,
+			Hits:        wireU64(metric.Hits),
+			Misses:      wireU64(metric.Misses),
+			HitRatio:    float64(metric.HitRatio),
+		})
+	}
+	return statsResult{
+		ProcessID:           stats.ProcessId,
+		CPUUsage:            float64(stats.CpuUsage),
+		TotalCPUUsage:       float64(stats.TotalCpuUsage),
+		MemoryUsage:         wireU64(stats.MemoryUsage),
+		TotalMemory:         wireU64(stats.TotalMemory),
+		AvailableMemory:     wireU64(stats.AvailableMemory),
+		RunTime:             wireU64(stats.RunTime),
+		StartTime:           wireU64(stats.StartTime),
+		ReadBytes:           wireU64(stats.ReadBytes),
+		WrittenBytes:        wireU64(stats.WrittenBytes),
+		MessagesSizeBytes:   wireU64(stats.MessagesSizeBytes),
+		StreamsCount:        stats.StreamsCount,
+		TopicsCount:         stats.TopicsCount,
+		PartitionsCount:     stats.PartitionsCount,
+		SegmentsCount:       stats.SegmentsCount,
+		MessagesCount:       wireU64(stats.MessagesCount),
+		ClientsCount:        stats.ClientsCount,
+		ConsumerGroupsCount: stats.ConsumerGroupsCount,
+		Hostname:            stats.Hostname,
+		OSName:              stats.OsName,
+		OSVersion:           stats.OsVersion,
+		KernelVersion:       stats.KernelVersion,
+		IggyServerVersion:   stats.IggyServerVersion,
+		IggyServerSemver:    stats.IggyServerSemver,
+		CacheMetrics:        metrics,
+		ThreadsCount:        stats.ThreadsCount,
+		FreeDiskSpace:       wireU64(stats.FreeDiskSpace),
+		TotalDiskSpace:      wireU64(stats.TotalDiskSpace),
+		OpenFilesCount:      wireU64(stats.OpenFilesCount),
+		OpenFilesLimit:      wireU64(stats.OpenFilesLimit),
+	}
+}
+
+// canonicalPage converts the items of a page in their order, and writes its
+// cursor in the text form of the SDK.
+func canonicalPage[S, T any](page *iggcon.Page[S], convert func(S) (T, error)) (pageResult[T], error) {
+	items := make([]T, 0, len(page.Items))
+	for _, item := range page.Items {
+		value, err := convert(item)
+		if err != nil {
+			return pageResult[T]{}, err
+		}
+		items = append(items, value)
+	}
+	paged := pageResult[T]{Items: items}
+	if page.Next != nil {
+		next := page.Next.String()
+		paged.Next = &next
+	}
+	return paged, nil
+}
+
+// infallible adapts a converter that cannot fail to canonicalPage.
+func infallible[S, T any](convert func(S) T) func(S) (T, error) {
+	return func(item S) (T, error) { return convert(item), nil }
 }
 
 // canonicalOptions joins the keys that the client set and the keys that the

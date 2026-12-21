@@ -16,9 +16,10 @@
 // under the License.
 
 use std::future::Future;
+use std::str::FromStr;
 use std::time::Duration;
 
-use iggy_common::IggyError;
+use iggy_common::{IggyError, IggyMessage};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
@@ -26,7 +27,8 @@ use tokio::net::TcpListener;
 use super::{RustAgent, hello};
 use crate::api::Method;
 use crate::format::Transport;
-use crate::protocol::{EntityKind, Reply};
+use crate::protocol::{EntityKind, Reply, Request};
+use crate::sync::Unpoisoned;
 
 const REQUEST_ID: &str = "fedcba98765432100123456789abcdef";
 const VECTORS: &str = include_str!("../../../common/fixtures/cluster_scaling.json");
@@ -238,6 +240,55 @@ async fn given_invalid_cluster_arguments_when_called_should_return_sdk_error_cod
             "{method}: {reply}"
         );
     }
+    agent.reset().await;
+}
+
+#[tokio::test]
+async fn given_a_background_poll_when_cancelled_should_leave_no_checkpoint_until_one_is_awaited() {
+    let (agent, listener) = signed_in().await;
+    let poll = || Request::Start {
+        task: "poll".to_owned(),
+        entity: "client".to_owned(),
+        method: "poll_messages".to_owned(),
+        args: json!({"stream_id": "orders", "topic_id": "events", "partition_id": 0, "strategy": "first", "count": 1}),
+    };
+    let message = IggyMessage::from_str("first").unwrap();
+    let context = json!({"incarnation": 1, "owner_generation": 1, "metadata_op": 1});
+    let batch = json!({"context": context, "partition_id": 0, "current_offset": 0, "count": 1, "messages": [message]});
+    let messages = "GET /streams/orders/topics/events/messages/deferred";
+
+    let (cancelled_start, _, _) = exchange(&listener, messages, &batch, async {
+        agent.handle(poll()).await.reply
+    })
+    .await;
+    assert_eq!(cancelled_start, Reply::Result(Value::Null));
+    while !agent.state.tasks.locked()["poll"].is_finished() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let cancelled = agent
+        .handle(Request::Cancel {
+            task: "poll".to_owned(),
+        })
+        .await;
+    assert_eq!(cancelled.reply, Reply::Result(Value::Null));
+    assert!(agent.client("client").unwrap().checkpoint(0).is_none());
+
+    let (awaited_start, _, _) = exchange(&listener, messages, &batch, async {
+        agent.handle(poll()).await.reply
+    })
+    .await;
+    assert_eq!(awaited_start, Reply::Result(Value::Null));
+    let awaited = agent
+        .handle(Request::Await {
+            task: "poll".to_owned(),
+        })
+        .await;
+    assert!(
+        matches!(awaited.reply, Reply::Result(_)),
+        "{}",
+        awaited.reply
+    );
+    assert!(agent.client("client").unwrap().checkpoint(0).is_some());
     agent.reset().await;
 }
 

@@ -38,6 +38,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::fmt;
+use std::future::Future;
 use std::net::SocketAddr;
 use std::str::FromStr;
 use std::time::{Duration, Instant};
@@ -601,6 +602,10 @@ impl Runner {
     /// Records what a create call left on the server: the identity of a
     /// created stream or user, or the name of one whose create has an unknown
     /// outcome.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one arm per method, so that a new method needs a decision here"
+    )]
     fn note_creation(state: &mut TestState, method: Method, args: &Value, reply: &Reply) {
         let kind = match method {
             Method::CreateStream => CreatedKind::Stream,
@@ -624,6 +629,22 @@ impl Runner {
             | Method::CreateConsumerGroup
             | Method::GetConsumerGroup
             | Method::DeleteConsumerGroup
+            | Method::StoreConsumerOffset
+            | Method::GetConsumerOffset
+            | Method::DeleteConsumerOffset
+            | Method::StoreConsumerPosition
+            | Method::DeleteConsumerPosition
+            | Method::GetStreamsPage
+            | Method::GetTopicsPage
+            | Method::GetConsumerGroupsPage
+            | Method::GetUsersPage
+            | Method::GetPartitionsPage
+            | Method::CreatePartitions
+            | Method::DeletePartitions
+            | Method::DeleteSegments
+            | Method::GetConsumerGroups
+            | Method::JoinConsumerGroup
+            | Method::LeaveConsumerGroup
             | Method::BuildReader
             | Method::BuildConsumer
             | Method::ResolveOperation
@@ -631,7 +652,20 @@ impl Runner {
             | Method::SendBinaryRequest
             | Method::SendBinaryRequestToReplica
             | Method::DescribeOptions
+            | Method::GetMe
+            | Method::GetClient
+            | Method::GetClients
+            | Method::GetStats
+            | Method::Snapshot
+            | Method::RetireGeoOrigin
             | Method::GetUser
+            | Method::GetUsers
+            | Method::UpdatePermissions
+            | Method::ChangePassword
+            | Method::GetPersonalAccessTokens
+            | Method::CreatePersonalAccessToken
+            | Method::DeletePersonalAccessToken
+            | Method::LoginWithPersonalAccessToken
             | Method::UpdateUser
             | Method::DeleteUser
             | Method::GetMetadataChanges
@@ -711,6 +745,22 @@ impl Runner {
             | Method::CreateConsumerGroup
             | Method::GetConsumerGroup
             | Method::DeleteConsumerGroup
+            | Method::StoreConsumerOffset
+            | Method::GetConsumerOffset
+            | Method::DeleteConsumerOffset
+            | Method::StoreConsumerPosition
+            | Method::DeleteConsumerPosition
+            | Method::GetStreamsPage
+            | Method::GetTopicsPage
+            | Method::GetConsumerGroupsPage
+            | Method::GetUsersPage
+            | Method::GetPartitionsPage
+            | Method::CreatePartitions
+            | Method::DeletePartitions
+            | Method::DeleteSegments
+            | Method::GetConsumerGroups
+            | Method::JoinConsumerGroup
+            | Method::LeaveConsumerGroup
             | Method::BuildReader
             | Method::BuildConsumer
             | Method::ResolveOperation
@@ -718,8 +768,21 @@ impl Runner {
             | Method::SendBinaryRequest
             | Method::SendBinaryRequestToReplica
             | Method::DescribeOptions
+            | Method::GetMe
+            | Method::GetClient
+            | Method::GetClients
+            | Method::GetStats
+            | Method::Snapshot
+            | Method::RetireGeoOrigin
             | Method::CreateUser
             | Method::GetUser
+            | Method::GetUsers
+            | Method::UpdatePermissions
+            | Method::ChangePassword
+            | Method::GetPersonalAccessTokens
+            | Method::CreatePersonalAccessToken
+            | Method::DeletePersonalAccessToken
+            | Method::LoginWithPersonalAccessToken
             | Method::UpdateUser
             | Method::GetMetadataChanges
             | Method::GetConnectionInfo
@@ -791,7 +854,7 @@ impl Runner {
                 "strategy": "first",
                 "count": 1,
             });
-            let reply = self.admin_call(created.admin, "poll_messages", args).await;
+            let reply = self.admin_probe(created.admin, "poll_messages", args).await;
             if matches!(reply, Reply::Result(_)) {
                 return Ok(());
             }
@@ -830,22 +893,31 @@ impl Runner {
             ));
         }
         let admin = Self::admin_of(test);
-        let mutates_cluster = file
-            .file
-            .initial_data
-            .iter()
-            .chain(&test.outcome)
-            .map(|call| call.name.as_str())
-            .chain(
-                test.operations
-                    .iter()
-                    .map(|operation| operation.name.as_str()),
-            )
-            .any(cluster_mutation);
+        let calls = || {
+            file.file
+                .initial_data
+                .iter()
+                .chain(&test.outcome)
+                .map(|call| call.name.as_str())
+                .chain(
+                    test.operations
+                        .iter()
+                        .map(|operation| operation.name.as_str()),
+                )
+        };
+        let mutates_cluster = calls().any(cluster_mutation);
         if mutates_cluster && (!self.config.disposable || admin != CLUSTER_ADMIN) {
             return Err(Step::Skipped(
                 SkipCause::Topology,
                 "cluster changes require a disposable two-voter cluster".to_owned(),
+            ));
+        }
+        // The server keeps a retired origin for good, also one that it never
+        // followed.
+        if !self.config.disposable && calls().any(|name| name == Method::RetireGeoOrigin.name()) {
+            return Err(Step::Skipped(
+                SkipCause::Topology,
+                "a retire of a geo origin is permanent, so it needs a disposable server".to_owned(),
             ));
         }
         if admin == CLUSTER_ADMIN
@@ -882,6 +954,10 @@ impl Runner {
             }
         }
         state.admin = admin;
+        // The checkpoints of a test come only from its own polls.
+        for entity in self.admin_entities() {
+            self.admin.forget_poll(entity);
+        }
         // Tests refer to the root credentials of the run with `$$ref`.
         state.captures.insert(
             "root_username",
@@ -895,6 +971,11 @@ impl Runner {
         state
             .captures
             .insert("server_address", Value::from(self.server_address()));
+        // And to the transport of the run, which a client info names.
+        state.captures.insert(
+            "transport",
+            Value::from(self.config.transport.server_name()),
+        );
         if self.config.cluster.is_some() {
             for (name, node) in [
                 ("leader_address", Node::Leader),
@@ -1021,6 +1102,7 @@ impl Runner {
             topologies,
             transport: self.config.transport,
             capabilities: &self.hello.capabilities,
+            disposable: self.config.disposable,
         }
     }
 
@@ -1471,7 +1553,18 @@ impl Runner {
     /// A call of the admin client, which fails instead of waiting without
     /// end for a server that hangs.
     async fn admin_call(&self, admin: &str, method: &str, args: Value) -> Reply {
-        tokio::time::timeout(ADMIN_TIMEOUT, self.admin.call(admin, method, args, None))
+        Self::in_time(method, self.admin.call(admin, method, args, None)).await
+    }
+
+    /// A call of the admin client as `admin_call` makes it, but one that
+    /// keeps no poll, so that a readiness poll changes no checkpoint of the
+    /// test.
+    async fn admin_probe(&self, admin: &str, method: &str, args: Value) -> Reply {
+        Self::in_time(method, self.admin.probe(admin, method, args)).await
+    }
+
+    async fn in_time(method: &str, call: impl Future<Output = Reply>) -> Reply {
+        tokio::time::timeout(ADMIN_TIMEOUT, call)
             .await
             .unwrap_or_else(|_| {
                 Reply::Failure(format!(
@@ -1748,12 +1841,13 @@ fn same_address(left: &str, right: &str) -> bool {
     }
 }
 
-/// What a run offers a test: its deployments, its transport and the
-/// capabilities of its agent.
+/// What a run offers a test: its deployments, its transport, the
+/// capabilities of its agent, and whether its servers belong to it.
 struct Offer<'a> {
     topologies: Vec<Topology>,
     transport: Transport,
     capabilities: &'a [String],
+    disposable: bool,
 }
 
 impl Offer<'_> {
@@ -1770,14 +1864,17 @@ impl Offer<'_> {
         let mut deployment = SkipCause::Topology;
         for set in sets {
             let mut unmet = Vec::new();
-            let mut deployable = if let Some(topology) = set.topology
-                && !self.topologies.contains(&topology)
-            {
+            let topology = set
+                .topology
+                .filter(|topology| !self.topologies.contains(topology));
+            if let Some(topology) = topology {
                 unmet.push(format!("no {topology:?} deployment"));
-                false
-            } else {
-                true
-            };
+            }
+            let owned = self.disposable || !set.disposable;
+            if !owned {
+                unmet.push("no disposable server".to_owned());
+            }
+            let mut deployable = topology.is_none() && owned;
             if !set.transports.is_empty() && !set.transports.contains(&self.transport) {
                 unmet.push(format!(
                     "needs {:?}, the run uses {:?}",
@@ -2201,6 +2298,7 @@ mod tests {
             topologies: vec![Topology::Single, Topology::NoQuorum],
             transport: Transport::Tcp,
             capabilities,
+            disposable: false,
         }
     }
 
@@ -2213,6 +2311,7 @@ mod tests {
             topology,
             transports: transports.to_vec(),
             capabilities: capabilities.iter().map(|name| (*name).to_owned()).collect(),
+            disposable: false,
         }
     }
 
@@ -2241,6 +2340,21 @@ mod tests {
             cause(offer.check(&[set(None, &[Transport::Quic], &[])])),
             SkipCause::Transport
         );
+        let disposable = Requirements {
+            disposable: true,
+            ..set(None, &[], &[])
+        };
+        assert_eq!(
+            cause(offer.check(std::slice::from_ref(&disposable))),
+            SkipCause::Topology
+        );
+        let owned = Offer {
+            topologies: vec![Topology::Single],
+            transport: Transport::Tcp,
+            capabilities: &capabilities,
+            disposable: true,
+        };
+        assert!(owned.check(&[disposable]).is_ok());
         // A set that the run could not serve anyway does not make its
         // missing capability the cause, so the skip stays free.
         assert_eq!(

@@ -21,8 +21,9 @@
 import { Failure, Unsupported } from './canonical.js';
 import {
   CommitAfter, CommitEvery, CommitPolicy, Consumer, HeaderKeyFactory, HeaderValue,
-  MetadataChangeCursor, MetadataChangeStart, MetadataCurrentPageToken, OptionsScope, Partitioning,
-  PollingStrategy, UserStatus, type CreateMessage, type HeaderKey, type Id, type UserPermissions
+  MetadataChangeCursor, MetadataChangeStart, MetadataCurrentPageToken, OptionsScope, PageCursor, PageOrder,
+  Partitioning, PollingStrategy, UserStatus, type CreateMessage, type HeaderKey, type Id, type NamedPageQuery,
+  type PageQuery, type SnapshotCompression, type SnapshotType, type UserPermissions
 } from './iggy.js';
 
 export type Args = Record<string, unknown>;
@@ -170,6 +171,39 @@ export const scope = (value: unknown): OptionsScope => {
   }
 };
 
+// The package entry of the SDK exports no names for the snapshot codes, so the
+// agent writes the codes of foreign/node/src/wire/system/snapshot.command.ts.
+
+/** `stored`, `deflated`, `bzip2`, `zstd`, `lzma` or `xz`. */
+export const snapshotCompression = (value: unknown): SnapshotCompression => {
+  switch (value) {
+    case 'stored': return 1;
+    case 'deflated': return 2;
+    case 'bzip2': return 3;
+    case 'zstd': return 4;
+    case 'lzma': return 5;
+    case 'xz': return 6;
+    default: throw new Failure(`unknown snapshot compression ${show(value)}`);
+  }
+};
+
+/**
+ * A list of `filesystem_overview`, `process_list`, `resource_usage`, `test`,
+ * `server_logs`, `server_config` and `all`.
+ */
+export const snapshotTypes = (value: unknown): SnapshotType[] => list(value).map((name) => {
+  switch (name) {
+    case 'filesystem_overview': return 1;
+    case 'process_list': return 2;
+    case 'resource_usage': return 3;
+    case 'test': return 4;
+    case 'server_logs': return 5;
+    case 'server_config': return 6;
+    case 'all': return 100;
+    default: throw new Failure(`unknown snapshot type ${show(name)}`);
+  }
+});
+
 /** Global permissions, each flag false unless set. */
 export const permissions = (value: unknown): UserPermissions => {
   const global = fields(fields(value, ['global']).global, [
@@ -199,6 +233,27 @@ export const metadataStart = (value: unknown): MetadataChangeStart => {
     case 'current':
       return MetadataChangeStart.Current(optional(argument, (token) => MetadataCurrentPageToken.parse(text(token))));
     default: throw new Failure(`unknown metadata start ${key}`);
+  }
+};
+
+/** `order`, `descending`, `limit` and `cursor`. The SDK keeps its default for each absent one. */
+export const pageQuery = (args: Args): PageQuery => ({
+  order: optional(args.order, pageOrder),
+  descending: optional(args.descending, boolean),
+  limit: optional(args.limit, u32),
+  cursor: optional(args.cursor, (cursor) => PageCursor.parse(text(cursor)))
+});
+
+/** A page query and `name`, which keeps the entries whose name holds the text. */
+export const namedPageQuery = (args: Args): NamedPageQuery =>
+  ({ ...pageQuery(args), name: optional(args.name, text) });
+
+/** `id`, the default, or `created`. */
+const pageOrder = (value: unknown): PageOrder => {
+  switch (value) {
+    case 'id': return PageOrder.Id;
+    case 'created': return PageOrder.Created;
+    default: throw new Failure(`unknown page order ${show(value)}`);
   }
 };
 

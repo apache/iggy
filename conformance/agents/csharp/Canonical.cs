@@ -60,6 +60,11 @@ internal static class Canonical
         return JsonSerializer.SerializeToNode(value, Json);
     }
 
+    internal static PageResult<TResult> Page<TItem, TResult>(Page<TItem> page, Func<TItem, TResult> item)
+    {
+        return new PageResult<TResult>([.. page.Items.Select(item)], page.Next?.ToString());
+    }
+
     internal static ulong Micros(DateTimeOffset time)
     {
         return (ulong)((time - DateTimeOffset.UnixEpoch).Ticks / TimeSpan.TicksPerMicrosecond);
@@ -68,6 +73,20 @@ internal static class Canonical
     internal static string StatusName(UserStatus status)
     {
         return status == UserStatus.Inactive ? "inactive" : "active";
+    }
+
+    /// <summary>The name of the transport byte of a client info, as the Rust SDK writes it.</summary>
+    internal static string TransportName(ClientTransport transport)
+    {
+        return transport switch
+        {
+            ClientTransport.Tcp => "TCP",
+            ClientTransport.Quic => "QUIC",
+            ClientTransport.Http => "HTTP",
+            ClientTransport.WebSocket => "WebSocket",
+            ClientTransport.Ipc => "IPC",
+            _ => "Unknown"
+        };
     }
 
     /// <summary>The options that a client set and the options that the server derived, in one map.</summary>
@@ -254,6 +273,22 @@ internal sealed record MemberResult(uint Id, uint PartitionsCount, IReadOnlyList
     }
 }
 
+internal sealed record ConsumerGroupSummaryResult(uint Id, string Name, uint PartitionsCount, uint MembersCount)
+{
+    internal static ConsumerGroupSummaryResult From(ConsumerGroupResponse group)
+    {
+        return new ConsumerGroupSummaryResult(group.Id, group.Name, group.PartitionsCount, group.MembersCount);
+    }
+}
+
+internal sealed record ConsumerOffsetResult(uint PartitionId, ulong CurrentOffset, ulong StoredOffset)
+{
+    internal static ConsumerOffsetResult From(OffsetResponse offset)
+    {
+        return new ConsumerOffsetResult(offset.PartitionId, offset.CurrentOffset, offset.StoredOffset);
+    }
+}
+
 internal sealed record RawResult(string PayloadHex);
 
 internal sealed record OptionSpecResult(
@@ -269,6 +304,20 @@ internal sealed record OptionSpecResult(
     {
         return new OptionSpecResult(spec.Key, ValueText.KindName(spec.Kind), spec.Updatable, spec.Resettable,
             spec.Secret, spec.ReadOnly, spec.Critical);
+    }
+}
+
+internal sealed record UserResult(
+    uint Id,
+    string Username,
+    string Status,
+    ulong CreatedAt,
+    IReadOnlyDictionary<string, OptionEntry> Options)
+{
+    internal static UserResult From(UserResponse user)
+    {
+        return new UserResult(user.Id, user.Username, Canonical.StatusName(user.Status), user.CreatedAt,
+            Canonical.Options(user.Options, user.DerivedOptions));
     }
 }
 
@@ -317,6 +366,17 @@ internal sealed record GlobalPermissionsResult(
     }
 }
 
+internal sealed record PersonalAccessTokenResult(string Name, ulong? ExpiryAt)
+{
+    internal static PersonalAccessTokenResult From(PersonalAccessTokenResponse accessToken)
+    {
+        return new PersonalAccessTokenResult(accessToken.Name,
+            accessToken.ExpiryAt is { } expiryAt ? Canonical.Micros(expiryAt) : null);
+    }
+}
+
+internal sealed record RawPersonalAccessTokenResult(string Token);
+
 internal sealed record ReceivedMessageResult(uint PartitionId, MessageResult Message)
 {
     internal static ReceivedMessageResult From(ReceivedMessage received)
@@ -326,6 +386,111 @@ internal sealed record ReceivedMessageResult(uint PartitionId, MessageResult Mes
 }
 
 internal sealed record ConnectionInfoResult(string ServerAddress);
+
+internal sealed record ClientInfoResult(
+    uint ClientId,
+    uint? UserId,
+    string Address,
+    string Transport,
+    uint ConsumerGroupsCount)
+{
+    internal static ClientInfoResult From(ClientResponse client)
+    {
+        return new ClientInfoResult(client.ClientId, client.UserId, client.Address,
+            Canonical.TransportName(client.Transport), client.ConsumerGroupsCount);
+    }
+}
+
+internal sealed record ClientInfoDetailsResult(
+    uint ClientId,
+    uint? UserId,
+    string Address,
+    string Transport,
+    uint ConsumerGroupsCount,
+    IReadOnlyList<ClientConsumerGroupResult> ConsumerGroups)
+{
+    internal static ClientInfoDetailsResult From(ClientResponse client)
+    {
+        return new ClientInfoDetailsResult(client.ClientId, client.UserId, client.Address,
+            Canonical.TransportName(client.Transport), client.ConsumerGroupsCount,
+            [.. client.ConsumerGroups.Select(ClientConsumerGroupResult.From)]);
+    }
+}
+
+internal sealed record ClientConsumerGroupResult(uint StreamId, uint TopicId, uint GroupId)
+{
+    internal static ClientConsumerGroupResult From(ConsumerGroupInfo group)
+    {
+        return new ClientConsumerGroupResult(group.StreamId, group.TopicId, group.GroupId);
+    }
+}
+
+internal sealed record StatsResult(
+    uint ProcessId,
+    double CpuUsage,
+    double TotalCpuUsage,
+    ulong MemoryUsage,
+    ulong TotalMemory,
+    ulong AvailableMemory,
+    ulong RunTime,
+    ulong StartTime,
+    ulong ReadBytes,
+    ulong WrittenBytes,
+    ulong MessagesSizeBytes,
+    uint StreamsCount,
+    uint TopicsCount,
+    uint PartitionsCount,
+    uint SegmentsCount,
+    ulong MessagesCount,
+    uint ClientsCount,
+    uint ConsumerGroupsCount,
+    string Hostname,
+    string OsName,
+    string OsVersion,
+    string KernelVersion,
+    string IggyServerVersion,
+    // The SDK has no absent semver. It keeps the wire value, 0 for a version that is not semantic.
+    uint IggyServerSemver,
+    IReadOnlyList<CacheMetricsResult> CacheMetrics,
+    uint ThreadsCount,
+    ulong FreeDiskSpace,
+    ulong TotalDiskSpace,
+    ulong OpenFilesCount,
+    ulong OpenFilesLimit)
+{
+    internal static StatsResult From(StatsResponse stats)
+    {
+        return new StatsResult(stats.ProcessId, stats.CpuUsage, stats.TotalCpuUsage, stats.MemoryUsage,
+            stats.TotalMemory, stats.AvailableMemory, stats.RunTime, Canonical.Micros(stats.StartTime),
+            stats.ReadBytes, stats.WrittenBytes, stats.MessagesSizeBytes, stats.StreamsCount, stats.TopicsCount,
+            stats.PartitionsCount, stats.SegmentsCount, stats.MessagesCount, stats.ClientsCount,
+            stats.ConsumerGroupsCount, stats.Hostname, stats.OsName, stats.OsVersion, stats.KernelVersion,
+            stats.IggyServerVersion, stats.IggyServerSemver,
+            [.. stats.CacheMetrics.Select(CacheMetricsResult.From)], stats.ThreadsCount, stats.FreeDiskSpace,
+            stats.TotalDiskSpace, stats.OpenFilesCount, stats.OpenFilesLimit);
+    }
+}
+
+internal sealed record CacheMetricsResult(
+    uint StreamId,
+    uint TopicId,
+    uint PartitionId,
+    ulong Hits,
+    ulong Misses,
+    double HitRatio)
+{
+    internal static CacheMetricsResult From(KeyValuePair<CacheMetricsKey, CacheMetrics> entry)
+    {
+        var (key, metrics) = entry;
+        return new CacheMetricsResult(key.StreamId, key.TopicId, key.PartitionId, metrics.Hits, metrics.Misses,
+            metrics.HitRatio);
+    }
+}
+
+internal sealed record SnapshotResult(string PayloadHex);
+
+/// <summary>The items of a page and the cursor of the next page in its text form, null on the last page.</summary>
+internal sealed record PageResult<T>(IReadOnlyList<T> Items, string? Next);
 
 internal sealed record ClusterMetadataResult(string Name, IReadOnlyList<ClusterNodeResult> Nodes)
 {

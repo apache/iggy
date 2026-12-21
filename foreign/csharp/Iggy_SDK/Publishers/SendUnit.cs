@@ -50,6 +50,12 @@ internal abstract class SendUnit : IDisposable
     public virtual int ReadyBytes => 0;
 
     /// <summary>
+    ///     The earliest and latest origin timestamps, in microseconds, of the messages this unit contributes to a
+    ///     flush. Read before the unit joins a batch, so the batch stays within the span that one TCP batch holds.
+    /// </summary>
+    public abstract (ulong Earliest, ulong Latest) OriginTimestampRange { get; }
+
+    /// <summary>
     ///     Releases any pooled buffer this unit owns. Called once, after the unit's flush.
     /// </summary>
     public virtual void Dispose()
@@ -94,6 +100,23 @@ internal sealed class ReadyUnit : SendUnit
         }
     }
 
+    public override (ulong Earliest, ulong Latest) OriginTimestampRange
+    {
+        get
+        {
+            var earliest = ulong.MaxValue;
+            var latest = ulong.MinValue;
+            for (var i = 0; i < _messages.Count; i++)
+            {
+                var originTimestamp = _messages[i].Header.OriginTimestamp;
+                earliest = Math.Min(earliest, originTimestamp);
+                latest = Math.Max(latest, originTimestamp);
+            }
+
+            return (earliest, latest);
+        }
+    }
+
     public ReadyUnit(IList<Message> messages, IDisposable? owner)
     {
         _messages = messages;
@@ -122,14 +145,18 @@ internal sealed class ReadyUnit : SendUnit
 /// </summary>
 /// <remarks>
 ///     Because serialization is deferred, a value is captured by reference when queued: mutating a queued mutable
-///     reference type before the flush changes what is sent. Pass an immutable value or a snapshot.
+///     reference type before the flush changes what is sent. Pass an immutable value or a snapshot. The messages
+///     carry the time the unit was queued as their origin timestamp, as a direct send does.
 /// </remarks>
 internal sealed class TypedUnit<T> : SendUnit
 {
     private readonly Item[] _items;
+    private readonly ulong _originTimestamp;
     private readonly ISerializer<T> _serializer;
 
     public override int Count => _items.Length;
+
+    public override (ulong Earliest, ulong Latest) OriginTimestampRange => (_originTimestamp, _originTimestamp);
 
     public override object?[] DroppedValues
     {
@@ -149,6 +176,8 @@ internal sealed class TypedUnit<T> : SendUnit
     {
         _items = items;
         _serializer = serializer;
+        // Stamped at queue time, not at the flush, so the processor knows the range before it takes the unit.
+        _originTimestamp = DateTimeOffsetUtils.ToUnixTimeMicroSeconds(DateTimeOffset.UtcNow);
     }
 
     public static TypedUnit<T> Single(T value, UInt128 id, Dictionary<HeaderKey, HeaderValue>? headers,
@@ -223,6 +252,7 @@ internal sealed class TypedUnit<T> : SendUnit
         {
             ref var item = ref _items[i];
             var message = new Message(item.Id, payloadBuffer.Slice(item.Offset, item.Length), item.Headers);
+            message.Header = message.Header with { OriginTimestamp = _originTimestamp };
             wire.Add(message);
         }
     }
