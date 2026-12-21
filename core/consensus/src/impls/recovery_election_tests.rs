@@ -841,6 +841,62 @@ fn given_barred_replica_when_it_only_hears_a_view_change_should_stay_recovering(
 /// A restarted replica still probing may yet elect on its log, which can
 /// hold ops nobody else has. It must not cast an empty vote that would let
 /// the others start a view without that log.
+/// A barred copy whose durable view is one above a healthy group refuses
+/// every `StartView` below that view, so the group comes up to it.
+#[test]
+fn given_a_barred_replica_whose_durable_view_is_ahead_when_the_group_stays_healthy_should_rejoin() {
+    let mut barred = VsrConsensus::new(
+        1,
+        SURVIVOR,
+        REPLICA_COUNT,
+        group(),
+        NoopBus,
+        LocalPipeline::new(),
+    );
+    barred.restore_view(ViewRestore {
+        durable_view: Some((OLD_VIEW + 1, OLD_VIEW)),
+        view_fallback: None,
+        seed_view: None,
+    });
+    barred.sequencer().set_sequence(COMMITTED);
+    barred.restore_commit_state(COMMITTED - 1, COMMITTED - 1);
+    barred.set_last_prepare_checksum(prepare(COMMITTED).checksum);
+    barred.set_incarnation(0x2222);
+    barred.set_recovery_election_allowed(false);
+    barred.set_recovered_log_complete(false);
+    barred.join(JoinMode::ProbeAsBackup {
+        await_state_transfer: true,
+    });
+    barred.require_recovery_view();
+    for member in [RESTARTED_PRIMARY, LAGGING_BACKUP] {
+        barred.record_recovery_view(RecoveryReply {
+            member,
+            view: OLD_VIEW,
+            trusted: true,
+            history: CopyHistory::Recorded,
+            unserved: false,
+            retired: 0,
+        });
+    }
+    assert_eq!(barred.view(), OLD_VIEW + 1);
+    let mut cluster = Cluster {
+        replicas: vec![
+            backup_in_old_view(RESTARTED_PRIMARY),
+            backup_in_old_view(LAGGING_BACKUP),
+            barred,
+        ],
+        plane: PlaneKind::Partitions,
+        do_view_changes: Vec::new(),
+        broadcast_do_view_changes: false,
+        delivered: 0,
+    };
+    assert!(cluster.replica(RESTARTED_PRIMARY).is_acting_primary());
+
+    cluster.run(TICKS, |_, _| true);
+
+    cluster.assert_settled(COMMITTED);
+}
+
 #[test]
 fn given_full_restart_when_a_replica_still_probes_should_wait_for_its_log() {
     let plane = PlaneKind::Partitions;

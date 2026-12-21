@@ -608,6 +608,17 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         if self.log_view.get() != self.view.get() {
             return Vec::new();
         }
+        // The prober's view is above this one, and it refuses every `StartView`
+        // below its view. Lead the group up to it, as a TigerBeetle replica
+        // joins the view change of a message from a newer view. Only a voter
+        // can pull the group along.
+        if header.view > self.view.get() && header.replica < self.replica_count.get() {
+            return self.enter_view_change(
+                plane,
+                header.view.max(self.vote_view.get()),
+                ViewChangeReason::ProbeFromNewerView,
+            );
+        }
         // Echo the requester's incarnation so it can prove this StartView
         // post-dates its restart (a probe reply, not a stale in-flight message).
         // Addressed to the requester alone: the nonce proves freshness for that
