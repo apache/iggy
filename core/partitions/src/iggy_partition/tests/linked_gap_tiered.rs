@@ -601,6 +601,7 @@ async fn given_a_lost_chain_of_an_evicted_linked_log_when_rebuilt_from_the_store
             )
             .await
             .unwrap(),
+            consumer_barrier: None,
         },
     )
     .unwrap();

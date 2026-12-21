@@ -1802,7 +1802,7 @@ async fn rebuild_lost_chain(
         .collect();
     let view_request = StoreViewRequest {
         prefix: lost.prefix,
-        from: local.first_kept(),
+        from: local.walk_from(),
         front,
         local_sealed: local_sealed.iter().map(|(start, _)| *start).collect(),
     };
@@ -1826,6 +1826,7 @@ async fn rebuild_lost_chain(
             local_sealed: &local_sealed,
             checkpoint_start: lost.checkpoint_start,
             front_gap_start,
+            consumer_barrier: partition.committed_offset_barrier(),
         },
     ) {
         Ok(rebuilt) => rebuilt,

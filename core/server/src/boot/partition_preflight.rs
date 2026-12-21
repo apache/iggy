@@ -39,9 +39,9 @@ use metadata::ReplicaIdentity;
 use metadata::stm::cluster::MoveRecord;
 use metadata::stm::stream::{Partition, Streams};
 use partitions::inspection::{
-    builtin_state_machines, inspect_offsets, inspect_retry_checkpoint, install_backup_path,
-    prepared_data_end, recovered_import_end, recovered_tiered_floor, unowned_commands,
-    verify_remote_segments,
+    OffsetsInspection, builtin_state_machines, inspect_offsets, inspect_retry_checkpoint,
+    install_backup_path, prepared_data_end, recovered_import_end, recovered_tiered_floor,
+    unowned_commands, verify_remote_segments,
 };
 use partitions::release_activation::PartitionReleaseFloor;
 use partitions::segment_chain::{CHAIN_FILE, ChainRecord};
@@ -637,7 +637,7 @@ impl Preflight<'_> {
                 )
             });
         let rebuild = if initialized && segments.missing_chain {
-            self.check_missing_chain(copy, located, wal, &mut segments)
+            self.check_missing_chain(copy, located, wal, &mut segments, &offsets)
                 .await?
         } else {
             None
@@ -718,6 +718,7 @@ impl Preflight<'_> {
         located: &LocatedCopy,
         wal: &WalFacts,
         segments: &mut SegmentInspection,
+        offsets: &OffsetsInspection,
     ) -> Result<Option<String>, RefusalReason> {
         let local = LocalFront {
             front: segments.first_start,
@@ -740,7 +741,7 @@ impl Preflight<'_> {
             .retain(|(_, end)| wal.tiered_floor.is_some_and(|floor| *end <= floor));
         let request = StoreViewRequest {
             prefix: object_prefix(copy.namespace, created_revision),
-            from: local.first_kept(),
+            from: local.walk_from(),
             front,
             local_sealed: segments
                 .local_sealed
@@ -767,6 +768,11 @@ impl Preflight<'_> {
                 local_sealed: &segments.local_sealed,
                 checkpoint_start: wal.segment_checkpoint.map(|position| position.start_offset),
                 front_gap_start: segments.first_gap_start,
+                consumer_barrier: offsets
+                    .positions
+                    .iter()
+                    .map(|position| position.offset)
+                    .min(),
             },
         )
         .map_err(|error| match error {

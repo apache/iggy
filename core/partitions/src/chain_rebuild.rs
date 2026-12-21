@@ -79,6 +79,18 @@ impl LocalFront<'_> {
     pub const fn first_kept(&self) -> u64 {
         first_kept(self.watermark)
     }
+
+    /// Where a rebuild may start its walk: the first offset of the lowest
+    /// segment below [`Self::first_kept`] that left its `.index` or its
+    /// `.anchor` on disk, else the first offset retention kept. A consumer
+    /// barrier can keep segments that end at or below the watermark.
+    #[must_use]
+    pub fn walk_from(&self) -> u64 {
+        let first_kept = self.first_kept();
+        self.stems_without_log
+            .first()
+            .map_or(first_kept, |stem| (*stem).min(first_kept))
+    }
 }
 
 /// The first offset retention kept under the truncation `watermark`.
@@ -318,7 +330,7 @@ pub struct StoreViewRequest {
     /// The object prefix of the incarnation, which names every object the
     /// walk reads.
     pub prefix: ObjectPrefix,
-    /// The first offset retention kept, where the walk starts.
+    /// The lowest offset the walk may start from, [`LocalFront::walk_from`].
     pub from: u64,
     /// The first offset of the first `.log` on disk, where the walk stops.
     pub front: u64,
@@ -329,11 +341,12 @@ pub struct StoreViewRequest {
 
 impl StoreViewRequest {
     /// Whether the partition of incarnation `created_revision`, trimmed
-    /// through `watermark`, may still ask this. Another incarnation or trim
-    /// asks another range, or nothing of the store at all.
+    /// through `watermark`, may still ask this: a walk from at or below the
+    /// first offset retention kept reads all that the partition needs.
+    /// Another incarnation asks another range.
     #[must_use]
     pub const fn is_for(&self, created_revision: u64, watermark: Option<u64>) -> bool {
-        self.prefix.created_revision == created_revision && self.from == first_kept(watermark)
+        self.prefix.created_revision == created_revision && self.from <= first_kept(watermark)
     }
 }
 
@@ -406,6 +419,10 @@ pub struct RebuildInput<'a> {
     /// batch says that the log holds no offset between the segment before
     /// it and the front.
     pub front_gap_start: Option<u64>,
+    /// The lowest offset a consumer or a consumer group committed, `None`
+    /// while none is stored. Retention keeps every segment that ends above
+    /// it.
+    pub consumer_barrier: Option<u64>,
 }
 
 /// Why a rebuild wrote no chain.
@@ -442,14 +459,22 @@ pub struct RebuiltFront {
     pub confirmed_local: usize,
     /// The trim point the records open with. It is the offset before the
     /// first segment the walk took, or before the local front when it took
-    /// none, if that segment starts above the first offset retention kept.
-    /// Else it is the committed watermark, and `None` while that is 0.
+    /// none, if that segment starts above the first offset retention kept,
+    /// or if the walk started below that offset. Else it is the committed
+    /// watermark. `None` stands for neither below offset 0.
     pub trim_point: Option<u64>,
 }
 
 /// Walk what `view` holds from the first offset retention kept, following
 /// each segment's end, up to the local front, and return the chain that
 /// describes it.
+///
+/// The walk starts lower, at the lowest segment below that offset that left
+/// its `.index` or its `.anchor` on disk, when the store records that the
+/// segment ends above the consumer barrier and the walk from it reaches the
+/// front. Retention kept that segment for a consumer, and eviction left
+/// those files. Another such file is one a removal did not finish
+/// unlinking.
 ///
 /// The walk stays at or below the floor and stops exactly at the front. A gap
 /// is taken only where an anchor on disk names the segment before it, or,
@@ -459,10 +484,11 @@ pub struct RebuiltFront {
 /// the walk took, as the walk took it.
 ///
 /// The trim point is the committed watermark, whatever the store or the
-/// manifest hold below it, or the offset before the first segment when an
-/// anchor proves the offsets between them a gap. Recovery refuses a chain
-/// whose first segment starts above the offset after its trim point, so the
-/// chain it writes opens by the same rules as any other.
+/// manifest hold below it, the offset before the first segment when an
+/// anchor proves the offsets between them a gap, or the offset before the
+/// segment a lower walk starts at. Recovery refuses a chain whose first
+/// segment starts above the offset after its trim point, so the chain it
+/// writes opens by the same rules as any other.
 ///
 /// # Errors
 /// The first range the walk cannot account for, or the failed read of an
@@ -472,10 +498,10 @@ pub fn rebuild_front(
     input: &RebuildInput<'_>,
 ) -> Result<RebuiltFront, RebuildFailure> {
     let local = input.local;
-    let from = local.first_kept();
+    let first_kept = local.first_kept();
     let Some(front) = local.front else {
         return Err(ChainLost {
-            from,
+            from: first_kept,
             to: u64::MAX,
             reason: ChainLostReason::NoLocalLog,
         }
@@ -489,17 +515,21 @@ pub fn rebuild_front(
         checkpoint_start: input.checkpoint_start,
         front_gap_start: input.front_gap_start,
     };
-    let mut walked = walk.objects(from)?;
-    walk.cross_check(&mut walked, from)?;
-    walk.check_stems(&walked, from, local.stems_without_log)?;
-
-    let first_start = walked
-        .first()
-        .map_or(front, |object| object.metadata.start_offset);
-    let trim_point = if first_start > from {
-        Some(first_start - 1)
+    let (from, walked, trim_point) = if let Some((stem, walked)) =
+        walk.kept_below(first_kept, local.stems_without_log, input.consumer_barrier)
+    {
+        (stem, walked, stem.checked_sub(1))
     } else {
-        local.watermark
+        let walked = walk.checked(first_kept, local.stems_without_log)?;
+        let first_start = walked
+            .first()
+            .map_or(front, |object| object.metadata.start_offset);
+        let trim_point = if first_start > first_kept {
+            Some(first_start - 1)
+        } else {
+            local.watermark
+        };
+        (first_kept, walked, trim_point)
     };
     let mut records = Vec::with_capacity(walked.len() + input.local_sealed.len() + 1);
     records.extend(trim_point.map(ChainRecord::TrimPoint));
@@ -748,6 +778,46 @@ struct Walk<'a> {
 }
 
 impl Walk<'_> {
+    /// The lowest of `stems` below `first_kept` whose object records an end
+    /// above `barrier`, and the walk from it, when that walk takes the
+    /// object first and knows the CRC32C of every object it takes.
+    fn kept_below(
+        &self,
+        first_kept: u64,
+        stems: &[u64],
+        barrier: Option<u64>,
+    ) -> Option<(u64, Vec<Walked>)> {
+        let barrier = barrier?;
+        stems
+            .iter()
+            .copied()
+            .take_while(|stem| *stem < first_kept)
+            .filter(|stem| {
+                self.recorded(*stem)
+                    .is_some_and(|metadata| metadata.end_offset > barrier)
+            })
+            .find_map(|stem| {
+                self.checked(stem, stems)
+                    .ok()
+                    .filter(|walked| {
+                        walked
+                            .first()
+                            .is_some_and(|object| object.metadata.start_offset == stem)
+                            && walked.iter().all(|object| object.crc32c.is_some())
+                    })
+                    .map(|walked| (stem, walked))
+            })
+    }
+
+    /// [`Self::objects`] from `from`, checked against the manifest and
+    /// against the `stems` on disk.
+    fn checked(&self, from: u64, stems: &[u64]) -> Result<Vec<Walked>, RebuildFailure> {
+        let mut walked = self.objects(from)?;
+        self.cross_check(&mut walked, from)?;
+        self.check_stems(&walked, from, stems)?;
+        Ok(walked)
+    }
+
     /// The objects from the one that holds `from` up to the front, each
     /// starting right after the one before it, past a gap an anchor names,
     /// or past one the next segment says it starts after.
