@@ -32,14 +32,17 @@ The SDK provides two layers. The snippets below assume an async Tokio context wi
 ```rust
 use iggy::prelude::*;
 
-// Connect with a connection string
-let client = IggyClient::from_connection_string("iggy://iggy:iggy@127.0.0.1:8090")?;
+// Connect with a connection string.
+// `reconnection_max_retries=0` fails fast when the server is unreachable
+// instead of retrying forever.
+let client = IggyClient::from_connection_string("iggy://iggy:iggy@127.0.0.1:8090?reconnection_max_retries=0")?;
 client.connect().await?;
 
 // Or use the builder
 let client = IggyClientBuilder::new()
     .with_tcp()
     .with_server_address("127.0.0.1:8090".to_string())
+    .with_reconnection_max_retries(Some(0))
     .build()?;
 client.connect().await?;
 client.login_user("iggy", "iggy").await?;
@@ -86,7 +89,9 @@ use std::str::FromStr;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let client = IggyClient::from_connection_string("iggy://iggy:iggy@127.0.0.1:8090")?;
+    // `reconnection_max_retries=0` fails fast when the server is unreachable
+    // instead of retrying forever.
+    let client = IggyClient::from_connection_string("iggy://iggy:iggy@127.0.0.1:8090?reconnection_max_retries=0")?;
     client.connect().await?;
 
     // Re-running this example is fine: an existing stream or topic is not an error.

@@ -57,8 +57,10 @@ PARTITION_ID = 0
 
 
 async def main():
+    # `reconnection_max_retries=0` fails fast when the server is unreachable
+    # instead of retrying forever.
     client = IggyClient.from_connection_string(
-        "iggy+tcp://iggy:iggy@127.0.0.1:8090"
+        "iggy+tcp://iggy:iggy@127.0.0.1:8090?reconnection_max_retries=0"
     )
     await client.connect()
 
@@ -101,8 +103,10 @@ PARTITION_ID = 0
 
 
 async def main():
+    # `reconnection_max_retries=0` fails fast when the server is unreachable
+    # instead of retrying forever.
     client = IggyClient.from_connection_string(
-        "iggy+tcp://iggy:iggy@127.0.0.1:8090"
+        "iggy+tcp://iggy:iggy@127.0.0.1:8090?reconnection_max_retries=0"
     )
     await client.connect()
 
