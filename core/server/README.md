@@ -783,8 +783,11 @@ offsets and hash, beside an `.index` of a whole number of entries, proves the
 segment stored: the replica records the advance in its chain, and the segment
 leaves the disk as the topic's local retention says. The timestamps in the
 metadata are not compared. A segment that the store lacks, or holds
-otherwise, is logged as a warning, stays on disk and is checked again once the
-floor moves. A store that does not answer is asked again at the next run.
+otherwise, is logged as a warning and stays on disk. It is checked again once
+the floor moves, or else after two runs, a wait that doubles with each such
+answer up to 64 runs, so a segment the primary stores again later still
+leaves the disk of an idle partition. A store that does not answer is asked
+again at the next run.
 Boot never waits for the store for this.
 
 A committed delete of a partition, or of the topic or stream that holds it,

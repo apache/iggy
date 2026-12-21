@@ -361,6 +361,14 @@ where
             }
             return VerifyBegin::Idle;
         }
+        if let Some(state) = self
+            .segment_chain
+            .as_deref_mut()
+            .and_then(|chain| chain.floor_repair.as_deref_mut())
+            .filter(|state| state.grant == grant)
+        {
+            state.retry_in = state.retry_in.saturating_sub(1);
+        }
         let (Some(prefix), Some(floor)) = (self.object_prefix(), self.tiered_floor()) else {
             return VerifyBegin::Idle;
         };
@@ -403,8 +411,10 @@ where
     /// for a result this replica does not wait for.
     ///
     /// A segment the store lacks, or holds otherwise, is asked for again once
-    /// the floor moved. One the store did not answer for is asked for again
-    /// by the next job.
+    /// the floor moved, or after a number of passes of the segment cleaner
+    /// that doubles with each such answer at the same floor, up to
+    /// [`FLOOR_REPAIR_RETRY_PASSES_MAX`]. One the store did not answer for is
+    /// asked for again by the next job.
     pub fn finish_floor_repair(
         &mut self,
         id: u64,
@@ -432,6 +442,7 @@ where
             .as_ref()
             .map(|unanswered| unanswered.start_offset);
         let mut stored = Vec::new();
+        let mut refused = false;
         for heads in &report.answered {
             let record = &heads.record;
             // The chain may have moved on while the job ran, and a segment
@@ -451,13 +462,17 @@ where
                         end_offset = record.end_offset,
                         %finding,
                         "the object store does not hold a segment at or below the tiered floor \
-                         as this replica records it, which stays on disk until the floor moves"
+                         as this replica records it, which stays on disk until it is asked for again"
                     );
                     if let Some(state) = chain.floor_repair.as_deref_mut() {
                         state.refuse(started_at, record.start_offset);
+                        refused = true;
                     }
                 }
             }
+        }
+        if refused && let Some(state) = chain.floor_repair.as_deref_mut() {
+            state.back_off();
         }
         if let Some(Unanswered {
             start_offset,
@@ -528,9 +543,24 @@ pub struct FloorRepair {
     refused_at: u64,
     /// The start offsets of the segments that the store lacks, or holds
     /// otherwise than this replica records them. They wait for the floor to
-    /// move.
+    /// move, or for `retry_in` to run out.
     refused: BTreeSet<u64>,
+    /// The passes of the segment cleaner left before `refused` is asked for
+    /// again while the floor stays. An idle partition's floor does not
+    /// move, and the primary can store a missing segment again.
+    retry_in: u32,
+    /// The passes the next refusal waits, doubled by each refusal at the
+    /// same floor up to [`FLOOR_REPAIR_RETRY_PASSES_MAX`].
+    backoff: u32,
 }
+
+/// The passes of the segment cleaner that the floor repair waits after the
+/// first refusal at a floor before it asks the store again.
+const FLOOR_REPAIR_RETRY_PASSES_MIN: u32 = 2;
+
+/// The most passes of the segment cleaner a refused segment waits to be
+/// asked for again: an hour at the default interval of one minute.
+const FLOOR_REPAIR_RETRY_PASSES_MAX: u32 = 64;
 
 /// A floor repair job in flight.
 #[derive(Debug)]
@@ -549,21 +579,34 @@ impl FloorRepair {
             running: None,
             refused_at: 0,
             refused: BTreeSet::new(),
+            retry_in: 0,
+            backoff: FLOOR_REPAIR_RETRY_PASSES_MIN,
         }
     }
 
     /// Whether the store refused the segment starting at `start_offset` at
-    /// the tiered floor `floor`.
+    /// the tiered floor `floor`, and its retry is not due yet.
     fn refused(&self, floor: u64, start_offset: u64) -> bool {
-        self.refused_at == floor && self.refused.contains(&start_offset)
+        self.refused_at == floor && self.retry_in > 0 && self.refused.contains(&start_offset)
     }
 
     fn refuse(&mut self, floor: u64, start_offset: u64) {
         if self.refused_at != floor {
             self.refused.clear();
             self.refused_at = floor;
+            self.backoff = FLOOR_REPAIR_RETRY_PASSES_MIN;
         }
         let _: bool = self.refused.insert(start_offset);
+    }
+
+    /// Wait before the refused segments are asked for again, twice as long
+    /// as after the refusal before.
+    fn back_off(&mut self) {
+        self.retry_in = self.backoff;
+        self.backoff = self
+            .backoff
+            .saturating_mul(2)
+            .min(FLOOR_REPAIR_RETRY_PASSES_MAX);
     }
 }
 

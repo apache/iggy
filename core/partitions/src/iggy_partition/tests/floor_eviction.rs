@@ -736,7 +736,7 @@ async fn given_a_store_that_holds_other_bytes_when_the_floor_repair_runs_should_
     assert_eq!(locations(&partition), [LOCAL, LOCAL, LOCAL]);
     assert!(
         matches!(partition.begin_floor_repair(0), VerifyBegin::Idle),
-        "the store is asked again only once the floor moves"
+        "the store is asked again on the very next pass"
     );
 
     let second = Box::pin(advance_over(&directory, SEALED[1])).await;
@@ -744,6 +744,52 @@ async fn given_a_store_that_holds_other_bytes_when_the_floor_repair_runs_should_
     assert_eq!(floor_repair_job(&mut partition).1, asked);
     assert_eq!(locations(&partition), [LOCAL, LOCAL, LOCAL]);
 }
+
+/// The store lacked the segment when the floor repair asked, and holds it
+/// once the primary stores it again. The floor of an idle partition does
+/// not move, so the repair has to ask again on its own.
+#[compio::test]
+async fn given_a_store_that_lacked_a_segment_when_it_holds_it_again_should_ask_again_while_the_floor_stays()
+ {
+    let root = tempfile::tempdir().unwrap();
+    let (_directory, mut partition) =
+        Box::pin(partition_with_an_unrecorded_floor(root.path())).await;
+    let (id, asked) = floor_repair_job(&mut partition);
+    let missing = SegmentVerifyReport {
+        answered: vec![SegmentHeads {
+            log: ObjectHead::NotFound,
+            index: None,
+            record: asked[0],
+        }],
+        unanswered: None,
+    };
+    assert_eq!(partition.finish_floor_repair(id, &Ok(missing)), Some(0));
+
+    let mut passes = 0;
+    let (id, asked_again) = loop {
+        passes += 1;
+        assert!(
+            passes <= RETRY_PASSES_MAX,
+            "the store was not asked again within {RETRY_PASSES_MAX} cleaner passes"
+        );
+        if let VerifyBegin::Job { id, job, .. } = partition.begin_floor_repair(0) {
+            break (id, job.segments);
+        }
+    };
+    assert!(passes > 1, "the store was asked again on the next pass");
+    assert_eq!(asked_again, asked);
+    let stored = SegmentVerifyReport {
+        answered: vec![stored_heads(asked[0], &SegmentMetadata::from(&asked[0]))],
+        unanswered: None,
+    };
+    assert_eq!(partition.finish_floor_repair(id, &Ok(stored)), Some(1));
+    Box::pin(settle_partition_io(&mut partition, &repair_config())).await;
+    assert_eq!(locations(&partition), [REMOTE, LOCAL, LOCAL]);
+}
+
+/// Cleaner passes within which a refused segment is asked for again: an
+/// hour at the default interval of one minute.
+const RETRY_PASSES_MAX: u32 = 64;
 
 #[compio::test]
 async fn given_a_store_that_does_not_answer_when_the_floor_repair_runs_should_ask_again_at_the_next_run()
