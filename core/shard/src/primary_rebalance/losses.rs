@@ -203,11 +203,11 @@ where
                 continue;
             };
             let ceded = CededView::from(&previous);
-            let planned = state.grants.contains(ceded)
-                || state
-                    .moves
-                    .get(&namespace)
-                    .is_some_and(|moved| CededView::from(&moved.plan) == ceded);
+            let planned = state.grants.explains(ceded, report.view)
+                || state.moves.get(&namespace).is_some_and(|moved| {
+                    CededView::from(&moved.plan) == ceded
+                        && self.reaches_aimed_view(&moved.plan, report)
+                });
             // A node down or cut off at the loss returns like one that
             // restarted.
             if planned

@@ -132,45 +132,77 @@ impl From<&PrimaryRebalanceHeader> for CededView {
 /// looks its partition up here.
 #[derive(Default)]
 pub(super) struct GrantLog {
-    /// How many grants of `expiry` cede each view. A transfer that timed out
-    /// can be granted again before its first grant expires.
-    ceded: BTreeMap<CededView, usize>,
-    /// Oldest first.
-    expiry: VecDeque<(Instant, CededView)>,
+    /// How many grants of `expiry` cede each view, by the view that each one
+    /// asks for. A transfer that timed out can be granted again before its
+    /// first grant expires, to the same target or another.
+    ceded: BTreeMap<(CededView, u32), usize>,
+    /// Oldest first, each with the view it asks for.
+    expiry: VecDeque<(Instant, CededView, u32)>,
 }
 
 impl GrantLog {
-    pub(super) fn record(&mut self, ceded: CededView, now: Instant) {
-        *self.ceded.entry(ceded).or_default() += 1;
-        self.expiry.push_back((now, ceded));
+    /// Note `grant`, a `PrimaryTransfer` frame, of a partition with the voters
+    /// `members`. Consensus refuses a transfer with no view to aim at, so such
+    /// a grant explains no view change.
+    pub(super) fn record_grant(
+        &mut self,
+        grant: &PrimaryRebalanceHeader,
+        members: &ReplicaSet,
+        now: Instant,
+    ) {
+        if let Some(aimed) = aimed_view(members, grant.partition_view, grant.target) {
+            self.record(CededView::from(grant), aimed, now);
+        }
+    }
+
+    pub(super) fn record(&mut self, ceded: CededView, aimed_view: u32, now: Instant) {
+        *self.ceded.entry((ceded, aimed_view)).or_default() += 1;
+        self.expiry.push_back((now, ceded, aimed_view));
     }
 
     /// Drop the latest grant of `ceded`, which never reached the source.
     pub(super) fn forget(&mut self, ceded: CededView) {
-        if let Some(latest) = self.expiry.iter().rposition(|(_, grant)| *grant == ceded) {
-            let _: Option<(Instant, CededView)> = self.expiry.remove(latest);
-            self.release(ceded);
+        if let Some(latest) = self
+            .expiry
+            .iter()
+            .rposition(|(_, grant, _)| *grant == ceded)
+            && let Some((_, _, aimed_view)) = self.expiry.remove(latest)
+        {
+            self.release(ceded, aimed_view);
         }
     }
 
     pub(super) fn expire(&mut self, now: Instant) {
-        while let Some(&(granted_at, ceded)) = self.expiry.front()
+        while let Some(&(granted_at, ceded, aimed_view)) = self.expiry.front()
             && now.duration_since(granted_at) > GRANT_RETENTION
         {
-            let _: Option<(Instant, CededView)> = self.expiry.pop_front();
-            self.release(ceded);
+            let _: Option<(Instant, CededView, u32)> = self.expiry.pop_front();
+            self.release(ceded, aimed_view);
         }
     }
 
-    pub(super) fn contains(&self, ceded: CededView) -> bool {
-        self.ceded.contains_key(&ceded)
+    /// Whether a grant explains the change of the view `ceded` to `view`: one
+    /// of its transfers asks for `view` or an earlier one. A lower view came
+    /// from an election or from a handoff of the source before any transfer
+    /// ran.
+    pub(super) fn explains(&self, ceded: CededView, view: u32) -> bool {
+        self.ceded
+            .range((ceded, 0)..=(ceded, view))
+            .next()
+            .is_some()
     }
 
-    fn release(&mut self, ceded: CededView) {
-        if let Some(grants) = self.ceded.get_mut(&ceded) {
+    #[cfg(test)]
+    pub(super) fn contains(&self, ceded: CededView) -> bool {
+        self.explains(ceded, u32::MAX)
+    }
+
+    fn release(&mut self, ceded: CededView, aimed_view: u32) {
+        let key = (ceded, aimed_view);
+        if let Some(grants) = self.ceded.get_mut(&key) {
             *grants -= 1;
             if *grants == 0 {
-                let _: Option<usize> = self.ceded.remove(&ceded);
+                let _: Option<usize> = self.ceded.remove(&key);
             }
         }
     }

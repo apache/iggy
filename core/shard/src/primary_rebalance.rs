@@ -2347,7 +2347,7 @@ where
             pending.phase = MovePhase::Transfer;
             pending.since = now;
             let grant = pending.probe;
-            state.grants.record(CededView::from(&grant), now);
+            state.grants.record_grant(&grant, &members, now);
             (source, grant)
         };
         let (source, grant) = outgoing;
