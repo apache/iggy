@@ -347,10 +347,11 @@ fn given_a_head_above_the_checkpoint_when_the_checkpoint_passes_the_adopted_head
     assert_eq!(backup.sequencer().current_sequence(), LIVE_HEAD);
 }
 
-/// A primary-elect starts its view from the merge it parked. A checkpoint
-/// above the merged head must not drop that log, or the view never starts.
+/// A primary-elect keeps the merge it parked when a checkpoint passes the
+/// merged head. Starting the view from it would stamp ops the replica already
+/// applied, so the elect forfeits the view instead.
 #[test]
-fn given_a_primary_elect_when_a_checkpoint_passes_its_merged_head_should_keep_the_parked_log() {
+fn given_a_primary_elect_when_a_checkpoint_passes_its_merged_head_should_forfeit_the_view() {
     const PASSED: u64 = HEAD + 3;
     let history = history_in(PARTITION_GROUP);
     let plane = plane_of(PARTITION_GROUP);
@@ -391,17 +392,16 @@ fn given_a_primary_elect_when_a_checkpoint_passes_its_merged_head_should_keep_th
     assert!(elect.is_primary_elect());
     assert!(elect.view_log_unproven());
 
-    // Known gap: the start takes the merged head as it is and compares
-    // nothing with the commit point, so the view opens below the checkpoint.
     let actions = elect.start_pending_view(plane);
     assert!(
         matches!(
             actions.first(),
-            Some(VsrAction::SendStartView { op: HEAD, .. })
+            Some(VsrAction::SendStartViewChange { view, .. }) if *view == MERGED_VIEW + 1
         ),
-        "view {MERGED_VIEW} must start from the parked log: {actions:?}"
+        "view {MERGED_VIEW} must not start below the checkpoint: {actions:?}"
     );
-    assert_eq!(elect.sequencer().current_sequence(), HEAD);
+    assert!(!elect.is_primary_elect());
+    assert_ne!(elect.status(), Status::Normal);
     assert_eq!(elect.commit_min(), PASSED);
 }
 
