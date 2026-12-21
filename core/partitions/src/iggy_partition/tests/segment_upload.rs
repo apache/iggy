@@ -775,6 +775,30 @@ async fn given_a_primary_behind_its_view_start_when_its_upload_finishes_should_n
     assert_eq!(local_starts(&partition), [0, 2]);
 }
 
+/// The advance of a stored upload was lost, and another primary committed
+/// the same one before this replica led again. A timed pass that resends it
+/// from the floor held before the view start applies resends a stale one,
+/// which the command handler refuses.
+#[compio::test]
+async fn given_a_stored_upload_when_its_primary_leads_again_behind_the_view_start_should_owe_no_advance()
+ {
+    let (_directory, mut partition) =
+        Box::pin(tiered_partition(&segment_records(RECEIVER_OPS), 0)).await;
+    let (first, _scope, attempt) = partition.begin_segment_upload().unwrap();
+    let lost = partition
+        .finish_segment_upload(attempt, &first.record, &Ok(Ok(())))
+        .unwrap();
+    Box::pin(lead_behind_view_start(&mut partition, lost)).await;
+
+    assert_eq!(partition.pending_floor_advance(), None);
+
+    Box::pin(partition.commit_journal(&repair_config())).await;
+    Box::pin(settle_partition_io(&mut partition, &repair_config())).await;
+    assert!(partition.state_machines_current());
+    assert_eq!(partition.tiered_floor(), Some(first.record.end_offset));
+    assert_eq!(partition.pending_floor_advance(), None);
+}
+
 fn regain_primacy(partition: &mut IggyPartition<IggyMessageBus>) {
     while !partition.consensus.is_primary() {
         let view = partition.consensus.view() + 1;

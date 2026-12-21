@@ -654,8 +654,14 @@ where
     /// starts right after the floor. `None` while that segment is still
     /// local, so no advance reaches over a segment the store does not hold,
     /// and while offsets this replica removed are not committed as deleted.
+    /// `None` too until this replica is the primary and applied every
+    /// command committed before its view started, as the floor is stale
+    /// until then.
     #[must_use]
     pub fn pending_floor_advance(&self) -> Option<crate::tiered_floor::AdvanceTieredFloor> {
+        if !self.state_machines_current() {
+            return None;
+        }
         let segment = self.oldest_sealed_segment_above_floor()?;
         if segment.location != SegmentLocation::Uploaded {
             return None;
