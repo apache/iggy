@@ -50,6 +50,7 @@ pub mod inspection;
 pub mod install_backup;
 mod io;
 mod journal;
+pub mod link_trim;
 mod linked_append;
 pub use linked_append::{
     LinkedAppendError, LinkedBatchError, LinkedGap, linked_batches, linked_request,

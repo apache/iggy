@@ -25,7 +25,9 @@ use super::{
     settle_cleaned_segment,
 };
 use crate::PartitionsConfig;
+use crate::link_trim::{LinkTrimHold, TrimLinkedSegments};
 use crate::segment::{Segment, SegmentLocation};
+use crate::state_machine::MachineCommand;
 use iggy_binary_protocol::{Operation, PrepareHeader};
 use iggy_common::{ConsumerKind, IggyByteSize, IggyError, IggyExpiry, IggyTimestamp};
 use journal::superblock::SuperblockStore;
@@ -616,6 +618,78 @@ where
             &self.external_group_offsets(&hold.holders),
             hold.cap,
         )
+    }
+
+    /// The trim that the primary commits for a truncation through
+    /// `watermark` that metadata committed: as far as `hold` lets it reach
+    /// over this copy. `None` on any replica but a current primary, and when
+    /// the committed trim reaches as far already.
+    #[must_use]
+    pub fn link_trim(&self, watermark: u64, hold: &LinkHold) -> Option<TrimLinkedSegments> {
+        if !self.state_machines_current() {
+            return None;
+        }
+        let up_to = self
+            .link_hold_limit(hold)
+            .map_or(watermark, |limit| limit.min(watermark));
+        if self.link_trim_point().is_some_and(|point| point >= up_to) {
+            return None;
+        }
+        let holds = hold
+            .holders
+            .iter()
+            .map(|&group_id| LinkTrimHold {
+                group_id,
+                offset: self.external_group_offset(group_id),
+            })
+            .collect();
+        Some(TrimLinkedSegments { up_to, holds })
+    }
+
+    /// Why the primary refuses a link trim: a hold it names is lower than
+    /// when the trim was judged, or a store of one waits in the pipeline or
+    /// the request queue. The log would then order a hold that the trim did
+    /// not respect before it.
+    pub(crate) fn link_trim_refusal(
+        &self,
+        command: MachineCommand<'_>,
+    ) -> Option<(IggyError, &'static str)> {
+        let Ok(trim) = TrimLinkedSegments::try_from(command.payload) else {
+            return Some((IggyError::InvalidCommand, "malformed link trim"));
+        };
+        let named = |kind: ConsumerKind, consumer_id: u32| {
+            kind == ConsumerKind::ExternalGroup
+                && trim.holds.iter().any(|hold| hold.group_id == consumer_id)
+        };
+        let lower = trim.holds.iter().any(|hold| {
+            match (hold.offset, self.external_group_offset(hold.group_id)) {
+                (Some(judged), Some(stored)) => stored < judged,
+                (None, stored) => stored.is_some(),
+                (Some(_), None) => false,
+            }
+        });
+        let in_flight = self
+            .pending_consumer_offset_commits
+            .values()
+            .any(|pending| named(pending.kind, pending.consumer_id))
+            || self
+                .no_ack
+                .iter()
+                .any(|pending| named(pending.pending.kind, pending.pending.consumer_id))
+            || self.consensus.with_pipeline(|pipeline| {
+                pipeline.pending_requests().any(|entry| {
+                    let operation = entry.message.header().operation;
+                    matches!(
+                        operation,
+                        Operation::StoreConsumerOffset | Operation::DeleteConsumerOffset
+                    ) && Self::parse_consumer_offset_request(operation, &entry.message)
+                        .is_ok_and(|(kind, consumer_id, _, _)| named(kind, consumer_id))
+                })
+            });
+        (lower || in_flight).then_some((
+            IggyError::TransientNotAccepted,
+            "a hold that the link trim names moved lower or is in flight",
+        ))
     }
 
     fn external_group_offsets(&self, group_ids: &[u32]) -> Vec<Option<u64>> {

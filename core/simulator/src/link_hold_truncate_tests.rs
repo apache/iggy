@@ -76,6 +76,9 @@ const ELECTION_STEPS: u32 = 5_000;
 /// election in these tests outlasts.
 const STALL_EVERY: u64 = 1_000_000;
 const TRANSIENT_RETRIES: usize = 64;
+/// Enforcement passes before the primary's trim commits and every member
+/// removes up to it.
+const TRIM_PASSES: usize = 4;
 const RETRY_STEPS: usize = 10;
 
 struct LinkOrigin {
@@ -115,6 +118,13 @@ fn given_deposed_partition_primary_when_its_truncate_commits_after_view_change_s
 
     origin.enforce_on_members();
     origin.assert_held_on(elected);
+
+    let deposed = origin.primary;
+    origin.reconnect_members();
+    origin.await_hold_on(deposed, 0);
+    origin.enforce_on_members();
+    origin.elect(deposed);
+    origin.assert_held_on(deposed);
 }
 
 #[test]
@@ -155,6 +165,36 @@ fn given_truncate_in_flight_when_peer_first_holds_after_view_change_should_keep_
 
     origin.enforce_on_members();
     origin.assert_held_on(elected);
+}
+
+#[test]
+fn given_hold_past_sealed_segment_when_truncation_commits_should_remove_it_on_every_member() {
+    let mut origin = LinkOrigin::new(0x11CE_0003);
+    origin.send_and_seal();
+    origin.store_hold_on_members(MESSAGES - 1);
+    origin.retain_on(origin.primary);
+    origin.await_watermark(MESSAGES - 1, SETTLE_STEPS);
+
+    // The first pass sends the primary's trim, a later one removes up to it.
+    let members = origin.members();
+    for _ in 0..TRIM_PASSES {
+        origin.enforce_on_members();
+        if members
+            .iter()
+            .all(|&member| segments(&origin.sim, member, origin.namespace)[0].0 == MESSAGES)
+        {
+            break;
+        }
+    }
+
+    for member in members {
+        assert_eq!(
+            segments(&origin.sim, member, origin.namespace),
+            [(MESSAGES, MESSAGES, false)],
+            "member {member} removes the segment that {PEER} pulled"
+        );
+        assert_eq!(origin.link_trim_point(member), Some(MESSAGES - 1));
+    }
 }
 
 impl LinkOrigin {
@@ -368,6 +408,58 @@ impl LinkOrigin {
         }
     }
 
+    /// Let every member reach every other one again.
+    fn reconnect_members(&mut self) {
+        self.set_member_links(&self.members(), true);
+    }
+
+    fn set_member_links(&mut self, members: &[u8], enabled: bool) {
+        for &from in members {
+            for to in self.members() {
+                if from != to {
+                    for (from, to) in [(from, to), (to, from)] {
+                        self.sim.network.set_link_filter(
+                            ProcessId::Replica(from),
+                            ProcessId::Replica(to),
+                            enabled,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn await_hold_on(&mut self, replica: u8, offset: u64) {
+        let (namespace, group_id) = (self.namespace, self.group_id);
+        assert!(
+            step_until_true(&mut self.sim, ELECTION_STEPS, |sim| {
+                hold(sim, replica, namespace, group_id) == Some(offset)
+            }),
+            "replica {replica} applies the hold at {offset}"
+        );
+    }
+
+    /// Cut off whichever member leads until `replica` leads a normal view.
+    fn elect(&mut self, replica: u8) {
+        let namespace = self.namespace;
+        for _ in 0..usize::from(REPLICAS) {
+            let (leader, view) = step_until_some(&mut self.sim, ELECTION_STEPS, |sim| {
+                newest_primary(sim, namespace)
+            })
+            .expect("a member leads the partition");
+            if leader == replica {
+                return;
+            }
+            self.reconnect_members();
+            self.set_member_links(&[leader], false);
+            step_until_some(&mut self.sim, ELECTION_STEPS, |sim| {
+                normal_primary(sim, namespace, Some(leader)).filter(|(_, next)| *next > view)
+            })
+            .expect("the other members elect one of them");
+        }
+        panic!("replica {replica} never leads the partition");
+    }
+
     /// Step until the backups elect one of them in a view past `view`.
     fn elect_new_primary(&mut self, view: u32) -> u8 {
         let (namespace, deposed) = (self.namespace, self.primary);
@@ -409,6 +501,36 @@ impl LinkOrigin {
             hold(&self.sim, self.primary, self.namespace, self.group_id),
             None
         );
+    }
+
+    /// Store `offset` under the link group of [`PEER`] through the primary
+    /// and wait for every member to apply it.
+    fn store_hold_on_members(&mut self, offset: u64) {
+        let reply = submit_and_wait_for_reply(
+            &mut self.sim,
+            CLIENT_ID,
+            self.primary,
+            self.client.store_consumer_offset(
+                self.namespace,
+                KIND_EXTERNAL_GROUP,
+                self.group_id,
+                offset,
+                AckLevel::Quorum,
+            ),
+        );
+        assert_eq!(reply.header().status, 0, "the hold commits");
+        for member in self.members() {
+            self.await_hold_on(member, offset);
+        }
+    }
+
+    fn link_trim_point(&self, replica: u8) -> Option<u64> {
+        self.sim.replicas[usize::from(replica)]
+            .partition_shard(self.namespace)
+            .plane
+            .partitions()
+            .with_partition(&self.namespace, IggyPartition::link_trim_point)
+            .flatten()
     }
 
     /// Stage a retention pass on `replica` with the messages past their
@@ -577,6 +699,18 @@ fn normal_primary(
                 .filter(|state| state.is_primary && state.status == Status::Normal)
                 .map(|state| (replica, state.view))
         })
+}
+
+/// The member of `namespace` that leads the newest normal view, and its
+/// view. A member cut off can still lead an older one.
+fn newest_primary(sim: &Simulator, namespace: IggyNamespace) -> Option<(u8, u32)> {
+    (0..REPLICAS)
+        .filter_map(|replica| {
+            sim.partition_consensus_state(usize::from(replica), namespace)
+                .filter(|state| state.is_primary && state.status == Status::Normal)
+                .map(|state| (replica, state.view))
+        })
+        .max_by_key(|(_, view)| *view)
 }
 
 fn step_until_some<T>(

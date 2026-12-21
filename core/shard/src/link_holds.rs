@@ -26,19 +26,22 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use consensus::MetadataHandle;
+use consensus::{MetadataHandle, PartitionsHandle};
+use iggy_binary_protocol::PrepareHeader;
 use iggy_common::IggyTimestamp;
 use journal::superblock::SuperblockStore;
+use journal::{Journal, JournalHandle};
 use message_bus::MessageBus;
 use metadata::impls::metadata::StreamsFrontend;
 use metadata::stm::stream::GeoLinkHolder;
 use partitions::{HeldRetention, IggyPartition, LinkHold, LinkHoldCap, partition_size_budget};
+use server_common::Message;
 use server_common::sharding::IggyNamespace;
-use tracing::warn;
+use tracing::{error, warn};
 
-use crate::IggyShard;
 use crate::metrics::LinkHoldLabel;
 use crate::shards_table::ShardsTable;
+use crate::{IggyShard, RestorableMetadataStm, channel};
 
 /// Which peers hold the retention of this cluster's `geo_link` topics, and
 /// how far.
@@ -189,6 +192,55 @@ where
             holders: holders.iter().map(|holder| holder.group_id).collect(),
             cap: settings.cap,
         })
+    }
+}
+
+impl<B, MJ, S, M, T, SB> IggyShard<B, MJ, S, M, T, SB>
+where
+    B: MessageBus + 'static,
+    MJ: JournalHandle,
+    <MJ as JournalHandle>::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    M: RestorableMetadataStm,
+    T: ShardsTable,
+    SB: SuperblockStore,
+{
+    /// On the primary of the partition of `namespace`, commit how far a
+    /// truncation through `watermark` may reach while `hold` stands, as the
+    /// partition's own log orders it after every hold applied here. Nothing
+    /// waits for the reply: a trim refused or lost is judged again on the
+    /// next pass.
+    pub(crate) async fn propose_link_trim(
+        &self,
+        namespace: IggyNamespace,
+        watermark: u64,
+        hold: &LinkHold,
+    ) {
+        let request = {
+            let Some(partition) = self.plane.partitions().get_by_ns(&namespace) else {
+                return;
+            };
+            let Some(trim) = partition.link_trim(watermark, hold) else {
+                return;
+            };
+            let number = self.floor_advance_requests.get().wrapping_add(1);
+            self.floor_advance_requests.set(number);
+            match partition.trim_linked_segments_request(&trim, number) {
+                Ok(request) => request,
+                Err(error) => {
+                    error!(
+                        target: "shard",
+                        shard = self.id,
+                        namespace_raw = namespace.inner(),
+                        %error,
+                        "a link trim cannot be encoded as a command"
+                    );
+                    return;
+                }
+            }
+        };
+        let (reply, _unread) = channel(1);
+        self.dispatch_partition_submit(request, reply, None, None)
+            .await;
     }
 }
 

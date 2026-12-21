@@ -24,6 +24,7 @@
 
 use super::*;
 use crate::geo_positions::GeoPositions;
+use crate::link_trim::{LINK_TRIM_MACHINE, LinkTrim, TRIM_LINKED_SEGMENTS};
 use crate::state_machine::PartitionStateMachine;
 use iggy_binary_protocol::Operation;
 use iggy_binary_protocol::primitives::partition_history::ConsumerGroupOwner;
@@ -111,6 +112,20 @@ fn partition_transfer_formats_match_replica_wire_revision() {
     StateMachineSnapshot::default().encode_into(&mut snapshot);
     let mut geo_positions = Vec::new();
     GeoPositions::default().snapshot_into(&mut geo_positions);
+    let mut link_trim = LinkTrim::default();
+    let trim = crate::link_trim::TrimLinkedSegments {
+        up_to: 1,
+        holds: Vec::new(),
+    };
+    let _: crate::state_machine::Applied = link_trim.apply(
+        1,
+        crate::state_machine::MachineCommand {
+            kind: TRIM_LINKED_SEGMENTS,
+            payload: &trim.encode(),
+        },
+    );
+    let mut link_trim_snapshot = Vec::new();
+    link_trim.snapshot_into(&mut link_trim_snapshot);
     assert_eq!(
         (
             iggy_binary_protocol::REPLICA_WIRE_REVISION,
@@ -120,8 +135,20 @@ fn partition_transfer_formats_match_replica_wire_revision() {
             CONSUMER_OFFSETS_ACTIVATED_VERSION,
             &snapshot[..8],
             geo_positions[0],
+            (LINK_TRIM_MACHINE.0, TRIM_LINKED_SEGMENTS.0),
+            link_trim_snapshot.as_slice(),
         ),
-        (20, *b"ICO1", 8, 9, 12, b"IGGYSMS1".as_slice(), 2)
+        (
+            20,
+            *b"ICO1",
+            8,
+            9,
+            12,
+            b"IGGYSMS1".as_slice(),
+            2,
+            (9, 17),
+            1u64.to_le_bytes().as_slice(),
+        )
     );
 }
 
