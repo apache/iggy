@@ -27,7 +27,7 @@ use iggy_common::Client;
 use iggy_common::{
     AutoCommit, CommitAfter, CommitPolicy, Consumer, HeaderKey, HeaderKind, Identifier,
     IggyByteSize, IggyDuration, IggyMessage, IggyTimestamp, NonZeroIggyDuration, PollOptions,
-    PollingStrategy, Sizeable, wire_conversions::user_headers_from_wire,
+    PolledMessages, PollingStrategy, Sizeable, wire_conversions::user_headers_from_wire,
 };
 use std::collections::HashSet;
 use std::io::Write;
@@ -40,8 +40,8 @@ use tracing::{Level, event};
 /// Idle time after which a group poll without `--follow` stops. A new group member can take
 /// several seconds to receive its first message.
 const GROUP_IDLE_WAIT: Duration = Duration::from_secs(5);
-/// Lets the server hold an idle group poll, so a new message shows without a client retry.
-const GROUP_POLL_WAIT: Duration = Duration::from_secs(1);
+/// Lets the server hold an idle poll, so a new message shows without a client retry.
+const POLL_WAIT: Duration = Duration::from_secs(1);
 /// Stored with `--auto-commit` at this interval, and again on shutdown.
 const GROUP_COMMIT_INTERVAL: Duration = Duration::from_secs(1);
 const ROW_HEADER: &str = "Offset\tPartition\tTimestamp\tID\tLength\tPayload";
@@ -133,7 +133,7 @@ impl PollMessagesCmd {
             .polling_strategy(self.strategy)
             .poll_options(PollOptions {
                 count: self.options.count,
-                max_wait: IggyDuration::new(GROUP_POLL_WAIT),
+                max_wait: IggyDuration::new(POLL_WAIT),
                 commit: self.group_commit_policy(),
                 ..PollOptions::default()
             })
@@ -274,6 +274,47 @@ impl PollMessagesCmd {
         match idle {
             None => consumer.next().await,
             Some(idle) => time::timeout(idle, consumer.next()).await.ok().flatten(),
+        }
+    }
+
+    async fn follow_partition<Fut: Future<Output = anyhow::Result<PolledMessages>>>(
+        &self,
+        mut output: Option<OutputFile<'_>>,
+        mut poll: impl FnMut(PollingStrategy, PollOptions) -> Fut,
+        interrupt: impl Future<Output = std::io::Result<()>>,
+    ) -> anyhow::Result<()> {
+        let options = PollOptions {
+            max_wait: IggyDuration::new(POLL_WAIT),
+            ..self.options
+        };
+        let mut strategy = self.strategy;
+        tokio::pin!(interrupt);
+        if output.is_none() {
+            write_line(ROW_HEADER).context("Problem writing to standard output")?;
+        }
+        loop {
+            let batch = tokio::select! {
+                result = &mut interrupt => return result.context("Problem waiting for Ctrl-C"),
+                result = poll(strategy, options) => result?,
+            };
+            strategy = batch.continuation();
+            if batch.messages.is_empty() {
+                continue;
+            }
+            if let Some(file) = output.as_mut() {
+                let _saved = file
+                    .store(&batch.messages)
+                    .await
+                    .with_context(|| format!("Problem writing message to file: {}", file.path))?;
+                file.flush()
+                    .await
+                    .with_context(|| format!("Problem writing message to file: {}", file.path))?;
+            } else {
+                for message in &batch.messages {
+                    write_line(&row(self.show_headers, batch.partition_id, message))
+                        .context("Problem writing to standard output")?;
+                }
+            }
         }
     }
 
@@ -437,31 +478,36 @@ impl CliCommand for PollMessagesCmd {
             Some(path) => Some(OutputFile::open(path).await?),
             None => None,
         };
+        let stream = &self.stream_id;
+        let topic = &self.topic_id;
+        let consumer = &self.consumer;
+        let poll = |strategy, options| async move {
+            client
+                .poll_messages(stream, topic, partition_id, consumer, &strategy, options)
+                .await
+                .with_context(|| {
+                    format!("Problem polling messages to topic with ID: {topic} and stream with ID: {stream}")
+                })
+        };
+        if self.follow {
+            return self
+                .follow_partition(output, poll, tokio::signal::ctrl_c())
+                .await;
+        }
         let mut strategy = self.strategy;
         let mut polled_count = 0;
         // One reply holds at most `max_bytes`, so the command reads on until it has
         // `--message-count` messages or gets an empty batch.
         while polled_count < self.options.count {
             let start = std::time::Instant::now();
-            let polled_messages = client
-                .poll_messages(
-                    &self.stream_id,
-                    &self.topic_id,
-                    partition_id,
-                    &self.consumer,
-                    &strategy,
-                    PollOptions {
-                        count: self.options.count - polled_count,
-                        ..self.options
-                    },
-                )
-                .await
-                .with_context(|| {
-                    format!(
-                        "Problem polling messages to topic with ID: {} and stream with ID: {}",
-                        self.topic_id, self.stream_id
-                    )
-                })?;
+            let polled_messages = poll(
+                strategy,
+                PollOptions {
+                    count: self.options.count - polled_count,
+                    ..self.options
+                },
+            )
+            .await?;
             let elapsed = IggyDuration::new(start.elapsed());
 
             // An empty first batch is still printed, so the operator sees that nothing matched.
@@ -610,6 +656,89 @@ mod tests {
             .flat_map(|batch| batch.iter())
             .flat_map(iggy_common::IggyMessage::to_bytes)
             .collect()
+    }
+
+    #[tokio::test]
+    async fn follow_partition_resumes_without_committing() {
+        check_partition_follow(false, CommitPolicy::Manual).await;
+    }
+
+    #[tokio::test]
+    async fn follow_partition_commits_on_read_when_requested() {
+        check_partition_follow(true, CommitPolicy::OnRead).await;
+    }
+
+    async fn check_partition_follow(auto_commit: bool, expected_commit: CommitPolicy) {
+        use iggy_binary_protocol::primitives::partition_history::PartitionContext;
+        use iggy_common::PollingKind::{First, Offset};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("follow.bin");
+        let output = OutputFile::open(path.to_str().unwrap()).await.unwrap();
+        let id = Identifier::numeric(1).unwrap();
+        let cmd = PollMessagesCmd::new(
+            id.clone(),
+            id.clone(),
+            Some(1),
+            1,
+            auto_commit,
+            PollingStrategy::first(),
+            id,
+            false,
+            None,
+            None,
+            true,
+        );
+        let mut first = batch(&["one", "two"]);
+        first[1].header.offset = 1;
+        let mut second = batch(&["three"]);
+        second[0].header.offset = 2;
+        let expected = stored_bytes(&[&first, &second]);
+        let mut replies = [vec![], first, vec![], second].into_iter();
+        let mut starts = Vec::new();
+        let stop = tokio::sync::Notify::new();
+        let poll = |strategy: PollingStrategy, options: PollOptions| {
+            assert_eq!(options.commit, expected_commit);
+            assert!(options.max_wait.get_duration() > Duration::ZERO);
+            starts.push((strategy.kind, strategy.value));
+            let messages = replies.next();
+            let stop = &stop;
+            async move {
+                let Some(messages) = messages else {
+                    stop.notify_one();
+                    return std::future::pending().await;
+                };
+                let count = u32::try_from(messages.len()).unwrap();
+                let context = PartitionContext {
+                    incarnation: 1,
+                    owner_generation: 1,
+                    metadata_op: 1,
+                };
+                let mut reply = PolledMessages::new(context, 1, 2, count, messages);
+                reply.set_request_start(&strategy);
+                Ok(reply)
+            }
+        };
+        let follow = cmd.follow_partition(Some(output), poll, async {
+            stop.notified().await;
+            Ok(())
+        });
+        time::timeout(Duration::from_secs(5), follow)
+            .await
+            .expect("follow did not stop while waiting for messages")
+            .unwrap();
+
+        assert_eq!(
+            starts,
+            [
+                (First, 0),
+                (Offset, 0),
+                (Offset, 2),
+                (Offset, 2),
+                (Offset, 3)
+            ]
+        );
+        assert_eq!(tokio::fs::read(path).await.unwrap(), expected);
     }
 
     #[tokio::test]

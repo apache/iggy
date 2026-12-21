@@ -53,6 +53,7 @@ pub enum MessageAction {
     ///  iggy message poll --timestamp 2026-10-08T10:00:00Z stream topic 1
     ///  iggy message poll --timestamp 1791453600000000 stream topic 1
     ///  iggy message poll --since 15min stream topic 1
+    ///  iggy message poll --first --follow stream topic 0
     ///  iggy message poll --consumer-group group --next stream topic
     ///  iggy message poll --consumer-group group --next --follow stream topic
     #[clap(verbatim_doc_comment, visible_alias = "p")]
@@ -278,12 +279,14 @@ pub struct PollMessagesArgs {
     pub(crate) consumer_group: Option<String>,
     /// Keep polling until interrupted with Ctrl-C
     ///
-    /// Requires --consumer-group. Each message is printed as it arrives.
+    /// Follow one partition or a consumer group. Each message is printed as it arrives.
+    /// A partition poll continues from the next offset after each batch.
+    /// Only --auto-commit updates the stored offset.
     /// Cannot be combined with --message-count. With --consumer-group and
     /// without this flag, the command stops after --message-count messages
     /// or once no message arrives for five seconds.
     #[clap(verbatim_doc_comment)]
-    #[clap(long, requires = "consumer_group", conflicts_with = "message_count")]
+    #[clap(long, conflicts_with = "message_count")]
     pub(crate) follow: bool,
     /// Include the message headers in the output
     ///
@@ -317,11 +320,6 @@ impl PollMessagesArgs {
     }
 
     pub(crate) fn validate(&self) -> anyhow::Result<()> {
-        // clap skips `requires` when the missing argument conflicts with one that is present,
-        // as `--consumer-group` does with `PARTITION_ID`.
-        if self.follow && self.consumer_group.is_none() {
-            anyhow::bail!("--follow requires --consumer-group");
-        }
         if self.auto_commit && self.consumer_group.is_some() && !self.next {
             anyhow::bail!("--auto-commit with --consumer-group requires --next");
         }
@@ -499,7 +497,7 @@ mod tests {
     }
 
     #[test]
-    fn given_follow_without_consumer_group_when_validating_should_fail() {
+    fn given_follow_with_partition_when_validating_should_succeed() {
         let parsed = IggyConsoleArgs::try_parse_from([
             "iggy", "message", "poll", "--follow", "--first", "stream", "topic", "0",
         ])
@@ -507,7 +505,19 @@ mod tests {
         let Some(Command::Message(MessageAction::Poll(args))) = parsed.command else {
             panic!("Expected the message poll command");
         };
-        assert!(args.validate().is_err());
+        args.validate().unwrap();
+    }
+
+    #[test]
+    fn given_follow_without_partition_or_group_should_fail() {
+        let error = IggyConsoleArgs::try_parse_from([
+            "iggy", "message", "poll", "--follow", "--first", "stream", "topic",
+        ])
+        .unwrap_err();
+        assert_eq!(
+            error.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument
+        );
     }
 
     #[test]
