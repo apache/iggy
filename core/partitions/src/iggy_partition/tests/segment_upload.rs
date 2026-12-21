@@ -139,16 +139,16 @@ async fn given_sealed_segments_when_the_primary_uploads_should_store_each_oldest
                 next.record.hash
             )
         );
-        uploaded.push(partition.note_segment_uploaded(&next.record).unwrap());
+        uploaded.push(partition.note_segment_uploaded(&next.record));
     }
 
-    // The active segment is not sealed, so it stays out. Both advances start
-    // at zero, because the floor has not moved between them.
-    let starts: Vec<_> = uploaded
+    // The active segment is not sealed, so it stays out. The second segment
+    // has no advance while the first one's has not moved the floor.
+    let advances: Vec<_> = uploaded
         .iter()
-        .map(|advance| (advance.start, advance.up_to))
+        .map(|advance| advance.map(|advance| (advance.start, advance.up_to)))
         .collect();
-    assert_eq!(starts, [(0, 1), (0, 3)]);
+    assert_eq!(advances, [Some((0, 1)), None]);
     assert_eq!(store.len(), 4);
     assert_eq!(
         partition
@@ -563,6 +563,11 @@ async fn given_a_primary_when_uploads_run_should_keep_one_in_flight_and_yield_ea
         None
     );
 
+    assert!(
+        partition.begin_segment_upload().is_none(),
+        "the next upload waits for the first advance"
+    );
+    Box::pin(apply(&mut partition, 100, advance)).await;
     let (second, _scope, _attempt) = partition.begin_segment_upload().unwrap();
     assert_eq!(second.record.start_offset, 2);
 }
@@ -792,6 +797,61 @@ async fn given_uploaded_segments_when_the_floor_trails_should_owe_the_oldest_adv
     Box::pin(apply(&mut partition, 101, second_advance)).await;
     assert_eq!(partition.tiered_floor(), Some(second.end_offset));
     assert_eq!(partition.pending_floor_advance(), None);
+}
+
+/// An advance carries the hash of one segment. One that also covered an
+/// earlier stored segment would move the floor past it unconfirmed, and no
+/// replica could ever evict it or anything after it.
+#[compio::test]
+async fn given_an_uploaded_segment_whose_advance_was_refused_when_a_later_upload_finishes_should_build_no_advance_over_it()
+ {
+    let (_directory, mut partition) =
+        Box::pin(tiered_partition(&segment_records(RECEIVER_OPS), 0)).await;
+    partition.set_local_envelope(Some(KEEP_NOTHING));
+    let first = partition.next_segment_upload().unwrap().record;
+    let refused = partition.note_segment_uploaded(&first).unwrap();
+    let second = partition.sealed_segment_record(2).unwrap();
+
+    assert_eq!(
+        partition
+            .begin_segment_upload()
+            .map(|(upload, _, _)| upload.record.start_offset),
+        None,
+        "the next upload waits for the advance the first segment owes"
+    );
+    assert_eq!(partition.note_segment_uploaded(&second), None);
+
+    assert_eq!(partition.pending_floor_advance(), Some(refused));
+    Box::pin(apply(&mut partition, 100, refused)).await;
+    let second_advance = partition.pending_floor_advance().unwrap();
+    assert_eq!(
+        (second_advance.start, second_advance.up_to),
+        (second.start_offset, second.end_offset)
+    );
+    Box::pin(apply(&mut partition, 101, second_advance)).await;
+
+    assert_eq!(
+        partition
+            .log
+            .segments()
+            .iter()
+            .map(|segment| segment.location)
+            .collect::<Vec<_>>(),
+        [
+            SegmentLocation::Remote,
+            SegmentLocation::Remote,
+            SegmentLocation::Local
+        ]
+    );
+    let manifest = partition.manifest(IggyTimestamp::now()).unwrap();
+    assert_eq!(
+        manifest
+            .segments
+            .iter()
+            .map(|segment| segment.start_offset)
+            .collect::<Vec<_>>(),
+        [first.start_offset, second.start_offset]
+    );
 }
 
 /// An advance starts right after the floor, so one sent for a segment behind
@@ -1063,6 +1123,22 @@ async fn given_a_primary_whose_segments_sealed_when_asked_should_want_an_upload_
     assert!(!partition.take_upload_wanted());
 }
 
+/// The next upload waits for the advance of the one before it, so an
+/// applied advance has to start it rather than leave it for a timed pass.
+#[compio::test]
+async fn given_a_primary_when_an_advance_applies_should_want_an_upload() {
+    let (_directory, mut partition) =
+        Box::pin(tiered_partition(&segment_records(RECEIVER_OPS), 0)).await;
+    let _: bool = partition.take_upload_wanted();
+    let first = partition.next_segment_upload().unwrap().record;
+    let advance = partition.note_segment_uploaded(&first).unwrap();
+    assert!(!partition.take_upload_wanted());
+
+    Box::pin(apply(&mut partition, 100, advance)).await;
+
+    assert!(partition.take_upload_wanted());
+}
+
 #[compio::test]
 async fn given_a_backup_when_a_segment_becomes_uploadable_should_want_no_upload() {
     let (_directory, mut partition) =
@@ -1099,7 +1175,7 @@ async fn given_sealed_segments_when_asked_for_the_upload_demand_should_follow_th
     assert_eq!(partition.upload_demand(sealed_at), demand(100));
 
     let newest = partition.next_segment_upload().unwrap().record;
-    partition.note_segment_uploaded(&newest).unwrap();
+    partition.note_segment_uploaded(&newest);
     let same = "the next segment fills as this one did";
     assert_eq!(partition.upload_demand(sealed_at), demand(100), "{same}");
 
@@ -1116,7 +1192,7 @@ async fn given_sealed_segments_when_asked_for_the_upload_demand_should_follow_th
 /// Marks the two sealed segments of the fixture as stored.
 fn store_sealed_segments(partition: &mut IggyPartition<IggyMessageBus>) {
     while let Some(upload) = partition.next_segment_upload() {
-        partition.note_segment_uploaded(&upload.record).unwrap();
+        partition.note_segment_uploaded(&upload.record);
     }
 }
 

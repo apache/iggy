@@ -617,11 +617,11 @@ where
     /// Account for a finished upload of the segment in `record`, and return
     /// the advance that tells every replica the store holds it.
     ///
-    /// `None` when the advance would reach over offsets that this replica
-    /// removed and nothing committed as deleted, as for
-    /// `floor_advance_over`. The segment counts as uploaded either
-    /// way, and [`Self::pending_floor_advance`] offers its advance once the
-    /// watermark covers them.
+    /// `None` when `floor_advance_over` builds none: an older segment above
+    /// the floor still owes its advance, or the advance would reach over
+    /// offsets that this replica removed and nothing committed as deleted.
+    /// The segment counts as uploaded either way, and
+    /// [`Self::pending_floor_advance`] offers its advance once it can be sent.
     pub fn note_segment_uploaded(
         &mut self,
         record: &crate::segment_chain::SegmentRecord,
@@ -653,14 +653,20 @@ where
     /// and while offsets this replica removed are not committed as deleted.
     #[must_use]
     pub fn pending_floor_advance(&self) -> Option<crate::tiered_floor::AdvanceTieredFloor> {
-        let segment = self.log.segments()[self.first_slot_above_floor()..]
-            .iter()
-            .find(|segment| segment.sealed && segment.size.as_bytes_u64() > 0)?;
+        let segment = self.oldest_sealed_segment_above_floor()?;
         if segment.location != SegmentLocation::Uploaded {
             return None;
         }
         let record = self.undisputed_segment_record(segment.start_offset)?;
         self.floor_advance_over(&record)
+    }
+
+    /// The oldest sealed segment above the tiered floor that holds messages:
+    /// the only one the next advance may confirm.
+    fn oldest_sealed_segment_above_floor(&self) -> Option<&Segment> {
+        self.log.segments()[self.first_slot_above_floor()..]
+            .iter()
+            .find(|segment| segment.sealed && segment.size.as_bytes_u64() > 0)
     }
 
     /// The chain's record of the sealed segment at `start_offset`, unless an
@@ -686,8 +692,12 @@ where
     /// requires, so it also covers every offset between the floor and the
     /// segment.
     ///
-    /// The store holds the ones in this replica's earlier segments, since
-    /// uploads go oldest first. It holds none below this replica's first
+    /// `None` unless `record` is the oldest sealed segment above the floor
+    /// that holds messages. The advance carries the hash of that one segment,
+    /// so one that also covered an earlier segment would leave it unconfirmed.
+    ///
+    /// The offsets it covers below the segment hold no message on this
+    /// replica. The store holds none below this replica's first
     /// segment, and only a committed truncation says no other replica holds
     /// them either: each replica expired its own segments before the topic
     /// was tiered. `None` while one of those is above the committed
@@ -702,6 +712,12 @@ where
         &self,
         record: &crate::segment_chain::SegmentRecord,
     ) -> Option<crate::tiered_floor::AdvanceTieredFloor> {
+        if self
+            .oldest_sealed_segment_above_floor()
+            .is_none_or(|segment| segment.start_offset != record.start_offset)
+        {
+            return None;
+        }
         let next = self
             .tiered_floor()
             .map_or(0, |floor| floor.saturating_add(1));
@@ -763,7 +779,11 @@ where
     /// Take a floor advance this replica applied. The store holds the
     /// segment, so this replica may evict its own copy, but only once it has
     /// recorded the advance and its own sealed record carries the same hash.
+    ///
+    /// The next upload of a primary waits for this advance, so it asks for a
+    /// pass rather than leave that upload to the timer.
     pub(crate) fn note_tiered_advance(&mut self, advance: crate::tiered_floor::AdvanceTieredFloor) {
+        self.want_upload();
         self.pending_advances.push_back(advance);
         if let Some(prefix) = self.object_prefix() {
             self.request_tiering(prefix);
