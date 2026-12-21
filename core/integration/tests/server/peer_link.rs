@@ -421,6 +421,7 @@ async fn store_and_read_offset(link: &PeerLink, offset: u64) -> u64 {
         },
         incarnation: None,
         owner_generation: 0,
+        link_generation: 0,
     };
     link.send_partition(
         STORE_CONSUMER_OFFSET_CODE,
