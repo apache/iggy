@@ -146,10 +146,13 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             // op's retransmit fires too rarely to recover a lost backup ack,
             // stalling commit. `start` (not `reset`) forces the timer ticking
             // at the base interval - `reset` leaves a timer stopped earlier
-            // stopped, so it would never fire. When nothing is pending the
-            // timer self-stops via the empty-pipeline branch in
-            // `handle_prepare_timeout`.
-            if self.sequencer.current_sequence() > commit {
+            // stopped, so it would never fire. Only the pipeline of an acting
+            // primary holds a prepare to resend, so a backup, or a primary with
+            // nothing pending, leaves the timer stopped.
+            if self.sequencer.current_sequence() > commit
+                && self.is_acting_primary()
+                && !self.pipeline.borrow().is_empty()
+            {
                 self.timeouts.borrow_mut().start(TimeoutKind::Prepare);
             }
         }

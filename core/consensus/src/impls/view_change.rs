@@ -1153,7 +1153,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         self.view_log_unproven.set(needs_reconciliation);
         self.view_log_unproven_through.set(u64::MAX);
         self.view_log_missing_op.set(None);
-        self.pipeline.borrow_mut().clear();
+        self.clear_pipeline();
 
         // Cross-check the announced head against the headers published with it: a
         // suffix head disagreeing with `header.op` means an inconsistently built

@@ -431,6 +431,22 @@ fn given_a_commit_point_that_reaches_the_head_when_advancing_should_keep_the_ret
     assert!(consensus.timeouts.borrow().fired(TimeoutKind::Prepare));
 }
 
+/// Only a primary's pipeline holds a prepare to resend, so a commit point
+/// that a backup learns leaves the timer stopped.
+#[test]
+fn given_a_backup_when_a_commit_leaves_ops_above_it_should_not_start_the_prepare_timer() {
+    let consensus = VsrConsensus::new(1, 1, 3, 0, StageNoopBus, LocalPipeline::new());
+    consensus.init();
+    consensus.sequencer().set_sequence(2);
+
+    consensus.advance_commit_max(1);
+
+    assert!(
+        !prepare_ticking(&consensus),
+        "a backup with an empty pipeline runs the prepare retransmit timer"
+    );
+}
+
 #[test]
 fn given_a_sequencer_when_allocating_should_hand_out_the_next_op_and_keep_it() {
     let sequencer = LocalSequencer::new(41);
