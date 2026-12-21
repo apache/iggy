@@ -248,6 +248,10 @@ where
         if self.transition.is_some()
             || !self.deferred_views.is_empty()
             || !self.primary_transfer_is_current(&request)
+            // A cut journaled above the commit point was proposed in a
+            // drain, which each lane turn checks, so only a grant scans the
+            // journal for one.
+            || self.open_cut().is_some()
         {
             return false;
         }
@@ -320,6 +324,12 @@ where
             && !self.materialization_missing
             && !self.io_active.is_retiring()
             && !self.is_shutting_down()
+            // A transfer would end the drain or the cut of a move early, and
+            // the next primary would start the staging of the move again.
+            && self.handover_drain.is_none()
+            && self
+                .handover()
+                .is_none_or(|handover| handover.open_cut().is_none())
     }
 
     pub(crate) fn cancel_primary_transfer(&mut self) {

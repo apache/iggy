@@ -465,6 +465,24 @@ fn given_a_new_lifecycle_intent_when_picking_within_a_round_should_count_again()
     );
 }
 
+/// A move drains and cuts the group of its source, and a primary move in
+/// between ends that drain.
+#[test]
+fn given_a_partition_whose_replicas_move_when_picking_should_skip_it() {
+    let (streams, mut placement) = observed_topics(&[0, 0, 0]);
+    let moving = IggyNamespace::new(0, 0, 0);
+    let mut inner = streams.read(Clone::clone);
+    let created_revision = inner.committed_partition(moving).unwrap().created_revision;
+    inner.set_partition_transition(moving, created_revision, Some(100));
+    let streams = Streams::from(inner);
+
+    let transfer = placement
+        .primary_rebalance_candidate(&streams, 3, &[true; 3], None, &NO_MOVES)
+        .unwrap();
+
+    assert_ne!(transfer.namespace, moving);
+}
+
 #[test]
 fn given_failed_and_returned_replica_when_rebalancing_should_restore_even_ownership() {
     let views = (0..100).map(|topic| topic % 5).collect::<Vec<_>>();

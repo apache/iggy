@@ -23,7 +23,7 @@ use super::{
     partition_kept_up, partition_log_ready,
 };
 use crate::{IggyShard, RestorableMetadataStm, ShardsTable};
-use consensus::{PartitionsHandle, Status, VsrConsensus};
+use consensus::{MetadataHandle, PartitionsHandle, Status, VsrConsensus};
 use iggy_binary_protocol::{CommitReplyEntry, PrepareHeader};
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
@@ -243,6 +243,12 @@ where
             let Some(partition) = partitions.peek_by_ns(&namespace) else {
                 continue;
             };
+            // A transfer would end the drain of a move early. A node that
+            // leaves still hands the partition off, or it would lead it until
+            // the move ends, which a stalled move never does.
+            if *shedding && self.replicas_move(namespace, partition.created_revision()) {
+                continue;
+            }
             let consensus = partition.consensus();
             let candidates = self.handoff_candidates(consensus, *leaving);
             let takers = answers.takers(namespace);
@@ -292,6 +298,16 @@ where
         // moves no primary, so this is not the number that moved.
         let requested = given.iter().sum::<u32>();
         *handoff = self.ended_primary_handoff(*shedding, requested, now);
+    }
+
+    /// Whether metadata moves the replicas of incarnation `created_revision`
+    /// of `namespace`.
+    fn replicas_move(&self, namespace: IggyNamespace, created_revision: u64) -> bool {
+        self.plane.metadata().mux_stm.streams().read(|inner| {
+            inner
+                .partition_transition(namespace, created_revision)
+                .is_some()
+        })
     }
 
     /// The in-sync members of `consensus` that frames reach, except this node

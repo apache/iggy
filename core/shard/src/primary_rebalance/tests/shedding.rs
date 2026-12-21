@@ -63,6 +63,42 @@ fn given_an_overloaded_node_when_it_leads_partitions_should_hand_them_off_withou
     assert!(shard.node_handoff_state().refuses_handoffs());
 }
 
+/// A transfer would cut short the drain of a move and send its staging back
+/// to the start. A node that leaves still hands the partition off, or it
+/// would lead it until the move ends, which a stalled move never does.
+#[test]
+fn given_a_partition_whose_replicas_move_when_handing_off_should_keep_it_only_while_shedding() {
+    for overloaded in [true, false] {
+        let (shard, _inbox) = owner();
+        let namespace = IggyNamespace::new(1, 1, 0);
+        let streams = shard.plane.metadata().mux_stm.streams();
+        streams.seed_namespace_on(
+            namespace,
+            namespace.inner(),
+            0,
+            iggy_common::Durability::Persisted,
+            &[0, SOURCE],
+        );
+        streams.seed_partition_move(namespace, 0b111, &[0, TARGET], 10);
+        insert_led_partition(&shard, namespace);
+
+        if overloaded {
+            set_overloaded(&shard, true);
+            shard.tick_primary_shedding();
+        } else {
+            shard.begin_primary_handoff();
+        }
+        answer_heartbeats(&shard, &[SOURCE, TARGET], 0);
+        shard.tick_primary_handoff();
+
+        assert_eq!(
+            transfers_pending(&shard, &[namespace]),
+            usize::from(!overloaded),
+            "overloaded={overloaded}"
+        );
+    }
+}
+
 #[test]
 fn given_four_voters_when_shedding_should_require_a_view_change_quorum() {
     const VOTERS: u8 = 4;

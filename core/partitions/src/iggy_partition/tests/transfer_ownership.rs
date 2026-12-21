@@ -417,6 +417,22 @@ async fn given_planned_primary_transfer_when_a_view_frame_arrives_should_preserv
         if message.header().view == 1));
 }
 
+/// A transfer would end the drain of a move early, and the next primary
+/// would start the staging of the move again. The move wins.
+#[compio::test]
+async fn given_a_move_drain_when_a_primary_transfer_is_granted_should_refuse_or_cancel_it() {
+    let (mut partition, _) = recording_partition_at(0, 3);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    partition.begin_handover_drain(deadline);
+    assert!(!partition.defer_primary_transfer(primary_transfer_grant(&partition)));
+
+    partition.end_handover_drain();
+    assert!(partition.defer_primary_transfer(primary_transfer_grant(&partition)));
+    partition.begin_handover_drain(deadline);
+    let _: crate::PartitionIoStep = partition.resume_io(&repair_config()).await;
+    assert!(!partition.primary_transfer_pending());
+}
+
 #[compio::test]
 async fn given_queued_requests_when_primary_transfer_drains_should_refuse_them_and_hand_off() {
     const GROUP_ID: u64 = 8;

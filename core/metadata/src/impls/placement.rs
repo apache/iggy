@@ -594,7 +594,8 @@ impl PlacementState {
     ///
     /// Those rules read only the class of a partition, so each class is judged
     /// once, and only the classes of the best gap and source are walked. A
-    /// topic with a pending lifecycle intent takes no part in the rebalance.
+    /// topic with a pending lifecycle intent takes no part in the rebalance,
+    /// nor does a partition whose replicas move.
     ///
     /// A move in `inflight` counts as done: its source leads one partition
     /// fewer and its target one more, and its partition does not move again.
@@ -682,7 +683,11 @@ impl PlacementState {
             {
                 return None;
             }
-            let report = self.matching_view(namespace, inner.committed_partition(namespace)?)?;
+            // A move drains and cuts the group of its source until it ends.
+            let committed = inner
+                .committed_partition(namespace)
+                .filter(|partition| partition.transition.is_none())?;
+            let report = self.matching_view(namespace, committed)?;
             Some(PartitionPrimaryTransfer {
                 namespace,
                 created_revision: report.created_revision,
