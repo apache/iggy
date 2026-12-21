@@ -485,9 +485,9 @@ async fn first_position_store(protocol: u32) -> RequestHeader {
     .is_ok_and(|first| matches!(first, futures::future::Either::Right(_)));
     assert!(stored_first, "the pull stored no position");
 
-    let stores = peer.with_operation(Operation::StoreConsumerOffset);
-    assert_eq!(stores.len(), 1);
-    stores[0].header
+    let store_requests = peer.with_operation(Operation::StoreConsumerOffset);
+    assert_eq!(store_requests.len(), 1);
+    store_requests[0].header
 }
 
 /// A sign-in reply of an origin whose newest protocol is `protocol`.
@@ -529,8 +529,8 @@ async fn given_an_origin_that_refuses_the_generation_when_storing_the_position_s
  {
     const POSITION_INTERVAL: Duration = Duration::from_millis(100);
     const STORES: usize = 4;
-    let stores = Rc::new(RefCell::new(Vec::new()));
-    let refused = Rc::clone(&stores);
+    let store_times = Rc::new(RefCell::new(Vec::new()));
+    let refused = Rc::clone(&store_times);
     let peer = FakePeer::start(move |request: &Request| match request.code {
         GET_CLUSTER_IDENTITY_CODE => Some(Answer::Payload(identity())),
         GET_PARTITION_EPOCH_ROUTE_CODE => Some(route()),
@@ -561,21 +561,21 @@ async fn given_an_origin_that_refuses_the_generation_when_storing_the_position_s
     let (_signal, token) = Shutdown::new();
     let running = pull.run(token);
     let waited = async {
-        while stores.borrow().len() < STORES {
+        while store_times.borrow().len() < STORES {
             compio::time::sleep(Duration::from_millis(10)).await;
         }
     };
     futures::pin_mut!(running);
-    let stored = compio::time::timeout(
+    let stored_often = compio::time::timeout(
         PULL_LIMIT,
         futures::future::select(running, Box::pin(waited)),
     )
     .await
     .is_ok_and(|first| matches!(first, futures::future::Either::Right(_)));
-    assert!(stored, "the pull stored the position {STORES} times");
+    assert!(stored_often, "the pull stored the position {STORES} times");
 
-    let stores = stores.borrow();
-    let last_gap = stores[STORES - 1].duration_since(stores[STORES - 2]);
+    let store_times = store_times.borrow();
+    let last_gap = store_times[STORES - 1].duration_since(store_times[STORES - 2]);
     assert!(
         last_gap >= POSITION_INTERVAL * 3,
         "the third retry of a refused store went out {last_gap:?} after the second"

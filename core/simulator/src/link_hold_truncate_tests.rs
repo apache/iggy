@@ -703,15 +703,17 @@ fn create_link_topic(sim: &mut Simulator, client: &SimClient, link_group: bool) 
         0,
         client.create_topic_with_factor(STREAM, FILLER, 1, Some(FACTOR)),
     );
-    let mut created = commit_write(sim, CLIENT_ID, 0, link_topic_request(client));
-    if link_group {
-        created = commit_write(
+    let topic_created = commit_write(sim, CLIENT_ID, 0, link_topic_request(client));
+    let created = if link_group {
+        commit_write(
             sim,
             CLIENT_ID,
             0,
             client.create_consumer_group(STREAM, TOPIC, &link_group_name(PEER)),
-        );
-    }
+        )
+    } else {
+        topic_created
+    };
     assert!(
         step_until_true(sim, SETTLE_STEPS, |sim| (0..REPLICAS)
             .all(|replica| metadata_commit(sim, replica) >= created)),

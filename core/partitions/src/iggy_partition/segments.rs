@@ -1013,20 +1013,20 @@ where
         let Some(segment) = self.log.segments().first() else {
             return false;
         };
-        let Some(hold) = self.maintenance.retention_hold.as_ref() else {
+        let Some(link_hold) = self.maintenance.retention_hold.as_ref() else {
             return false;
         };
         // The cap only lets a removal past the lowest hold, so a segment
         // that ends at or below it is never held.
         if self
-            .link_hold_offsets(hold)
+            .link_hold_offsets(link_hold)
             .flatten()
             .min()
             .is_none_or(|lowest_hold| segment.end_offset <= lowest_hold)
         {
             return false;
         }
-        let Some(limit) = self.link_hold_limit(hold) else {
+        let Some(limit) = self.link_hold_limit(link_hold) else {
             return false;
         };
         let held = segment.end_offset > limit && !self.holds_a_local_copy(segment);
