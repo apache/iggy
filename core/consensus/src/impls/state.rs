@@ -100,6 +100,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         if (metadata && !self.pipeline_is_empty())
             || view != expected_view
             || !self.is_acting_primary()
+            || self.acks_fenced()
             || self.is_transferring()
             || self.view_log_unproven()
             || self.observed_newer_view.get() > view
