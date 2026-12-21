@@ -704,7 +704,11 @@ A node that finds the chain file refuses the partition the same way when the
 first `.log` starts more than one offset above the chain's trim point, or
 above a segment that the chain records as sealed. Retention raises the trim
 point, and an eviction records the segment as remote, before either unlinks a
-`.log`, so such a front left the disk some other way.
+`.log`, so such a front left the disk some other way. A new chain file holds
+the trim point of the front from its first write, so a replicated partition
+whose chain file records no trim point is refused too when its first `.log`
+starts above the first offset that the committed truncation kept. A partition
+with one replica serves that front, as it does when its chain file is lost.
 
 The primary of each partition of a tiered topic checks once a day that the
 store still holds the segments its chain records as stored, and once more each

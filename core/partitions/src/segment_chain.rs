@@ -857,6 +857,9 @@ pub enum TieringJob {
         directory: String,
         /// The prefix a new chain holds.
         prefix: ObjectPrefix,
+        /// The trim point a new chain holds: the last offset retention
+        /// removed before the partition's first segment.
+        trim_point: Option<u64>,
     },
     /// Record the front that retention had left before tiering was enabled,
     /// or a floor advance the replica applied.
@@ -894,9 +897,11 @@ pub enum TieringResult {
 impl TieringJob {
     pub(crate) async fn execute(self) -> TieringResult {
         match self {
-            Self::Open { directory, prefix } => {
-                TieringResult::Opened(open(&directory, prefix).await)
-            }
+            Self::Open {
+                directory,
+                prefix,
+                trim_point,
+            } => TieringResult::Opened(open(&directory, prefix, trim_point).await),
             Self::Append(append) => {
                 TieringResult::Appended(append.execute().await.map(|()| append.record))
             }
@@ -936,8 +941,13 @@ async fn hash_step(
     Ok(TieringResult::Appended(Ok(append.record)))
 }
 
-/// The chain in `directory`, created holding `prefix` when there is none.
-async fn open(directory: &str, prefix: ObjectPrefix) -> Result<Chain, ChainError> {
+/// The chain in `directory`, created holding `prefix` and `trim_point` when
+/// there is none.
+async fn open(
+    directory: &str,
+    prefix: ObjectPrefix,
+    trim_point: Option<u64>,
+) -> Result<Chain, ChainError> {
     if let Some(chain) = read_chain(directory).await? {
         if chain.prefix != prefix {
             return Err(ChainError::Prefix {
@@ -949,13 +959,17 @@ async fn open(directory: &str, prefix: ObjectPrefix) -> Result<Chain, ChainError
         fsync_dir(directory).await?;
         return Ok(chain);
     }
-    create_chain(directory, &prefix).await?;
-    Ok(Chain {
+    // With the header, so no crash leaves a chain without the trim point its
+    // front needs, which boot refuses on a copy with peers.
+    let records: Vec<ChainRecord> = trim_point.map(ChainRecord::TrimPoint).into_iter().collect();
+    let chain = Chain {
         prefix,
-        records: Vec::new(),
-        valid_len: HEADER_SIZE as u64,
+        valid_len: (HEADER_SIZE + records.len() * RECORD_SIZE) as u64,
+        records,
         torn_tail: false,
-    })
+    };
+    write_chain(directory, &chain).await?;
+    Ok(chain)
 }
 
 /// Evicts one sealed segment: a durable remote record first, so no crash
@@ -1502,7 +1516,7 @@ where
     /// be created or read, or it records another prefix.
     pub async fn open_segment_chain(&mut self, prefix: ObjectPrefix) -> Result<(), ChainError> {
         let directory = self.partition_dir.clone().ok_or(ChainError::NoDirectory)?;
-        let chain = open(&directory, prefix).await?;
+        let chain = open(&directory, prefix, self.front_trim_point()).await?;
         self.adopt_segment_chain(&chain)
     }
 

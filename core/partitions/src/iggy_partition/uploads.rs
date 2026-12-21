@@ -926,6 +926,7 @@ where
             return Some(crate::segment_chain::TieringJob::Open {
                 directory: self.partition_dir.clone()?,
                 prefix: pending.prefix,
+                trim_point: self.front_trim_point(),
             });
         };
         let segments = self.log.segments();
@@ -955,6 +956,12 @@ where
             append: chain.hash_from_disk(&segments[index], self.created_revision())?,
             digest,
         })
+    }
+
+    /// The trim point of the first segment: the last offset retention
+    /// removed before it, `None` for a front at zero.
+    pub(crate) fn front_trim_point(&self) -> Option<u64> {
+        self.log.segments().first()?.start_offset.checked_sub(1)
     }
 
     /// A step that fails leaves the chain as it was and runs again after a

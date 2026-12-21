@@ -37,7 +37,9 @@ use crate::chain_rebuild::{
     rebuild_front,
 };
 use crate::object_delete::ObjectDeleteWork;
-use crate::segment_chain::{Chain, ChainRecord, HEADER_SIZE, RECORD_SIZE, chain_path, write_chain};
+use crate::segment_chain::{
+    Chain, ChainRecord, HEADER_SIZE, RECORD_SIZE, chain_path, create_chain, write_chain,
+};
 use crate::segment_upload::upload_segment;
 use crate::state_transfer::PartitionStateTransferOffer;
 use crate::tiered_floor::AdvanceTieredFloor;
@@ -552,8 +554,10 @@ async fn given_an_empty_front_left_by_retention_when_a_batch_continues_after_a_g
 }
 
 /// This replica's own retention removed 0..=2 before the topic was tiered,
-/// and another replica can still hold them. The first append of the trim
-/// point fails, and the log goes on above a gap before it is retried.
+/// and another replica can still hold them. The chain holds only its
+/// header, as a build that appended the trim point after creating the chain
+/// left it. That append fails, and the log goes on above a gap before it is
+/// retried.
 #[compio::test]
 async fn given_a_failed_trim_append_when_the_log_continues_after_a_gap_should_wait_for_the_committed_truncation()
  {
@@ -570,10 +574,12 @@ async fn given_a_failed_trim_append_when_the_log_continues_after_a_gap_should_wa
     Box::pin(partition.remove_sealed_segments_up_to(2)).await;
     Box::pin(settle_partition_io(&mut partition, &config)).await;
     assert_eq!(shape(&partition), [(3, 3, LOCAL, false)]);
+    let directory = config.get_partition_path(1, 1, 0);
+    create_chain(&directory, &PREFIX).await.unwrap();
     Box::pin(partition.open_segment_chain(PREFIX))
         .await
         .unwrap();
-    let chain = chain_path(&config.get_partition_path(1, 1, 0));
+    let chain = chain_path(&directory);
     let mode = std::fs::metadata(&chain).unwrap().permissions().mode();
     std::fs::set_permissions(&chain, Permissions::from_mode(READ_ONLY)).unwrap();
     // Root ignores the mode, so the append cannot be made to fail.

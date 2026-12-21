@@ -52,6 +52,7 @@ use partitions::{
     PartitionRecoveryError, PartitionsConfig, RebuildFailure, RebuildInput, SegmentFiles,
     SegmentInspection, SegmentInspectionError, StoreViewRequest, chain_loss, inspect_segments,
     install_backup, object_prefix, read_revision_record, read_store_view, rebuild_front,
+    untrimmed_front,
 };
 use server_common::PartitionRuntimeOptions;
 use server_common::sharding::IggyNamespace;
@@ -644,6 +645,7 @@ impl Preflight<'_> {
                     position.kind, position.id, position.offset
                 )
             });
+        check_untrimmed_chain(copy, located, &segments, initialized, replica_count)?;
         let rebuild = if initialized && segments.missing_chain {
             self.check_missing_chain(copy, located, wal, &mut segments, replica_count)
                 .await?
@@ -968,6 +970,34 @@ fn owned_copies(streams: &Streams, topology: &TcpTopology) -> Vec<OwnedCopy> {
         }
         owned
     })
+}
+
+/// Refuse, as boot does, an initialized copy whose chain file records no
+/// trim point under a front it does not account for, see [`untrimmed_front`].
+fn check_untrimmed_chain(
+    copy: &OwnedCopy,
+    located: &LocatedCopy,
+    segments: &SegmentInspection,
+    initialized: bool,
+    replica_count: u8,
+) -> Result<(), RefusalReason> {
+    let refusal = untrimmed_front(
+        segments.first_start,
+        copy.metadata.delete_watermark(),
+        replica_count,
+    );
+    match refusal {
+        Some(reason) if initialized && segments.untrimmed_chain => Err(RefusalReason::Segments(
+            SegmentInspectionError::Recovery(PartitionRecoveryError::Refused {
+                dir: located.effective.clone(),
+                stream_id: copy.namespace.stream_id(),
+                topic_id: copy.namespace.topic_id(),
+                partition_id: copy.namespace.partition_id(),
+                reason,
+            }),
+        )),
+        _ => Ok(()),
+    }
 }
 
 fn classify_history(

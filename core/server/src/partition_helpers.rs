@@ -58,14 +58,14 @@ use metadata::{IdentityField, ReplicaIdentity};
 use partitions::segment_anchor::{SegmentAnchor, read_anchor};
 use partitions::segment_chain::{Chain, HEADER_SIZE, ObjectPrefix, RECORD_SIZE, write_chain};
 use partitions::{
-    ChainLoss, ChainLost, IggyPartition, IggyPartitions, LocalFront,
-    MANIFEST_CROSS_CHECK_BYTES_MAX, ManifestRead, PartitionPersistence, PartitionRecoveryError,
-    PartitionRecoveryRefusal, PartitionsConfig, RebuildFailure, RebuildInput, RecoveredLog,
-    RevisionRecord, StoreView, StoreViewRequest, chain_loss, clamp_consumer_offsets,
-    copy_has_prior_life, create_partition_file_hierarchy, ensure_initial_segment,
-    holds_neither_chain_nor_log, hydrate_partition_log, load_long_term_segments,
-    load_persisted_segments, load_persisted_segments_with_checkpoint, load_tiered_segments,
-    read_gap_start, rebuild_front, recover_consumer_offsets,
+    ChainLoss, IggyPartition, IggyPartitions, LocalFront, MANIFEST_CROSS_CHECK_BYTES_MAX,
+    ManifestRead, PartitionPersistence, PartitionRecoveryError, PartitionRecoveryRefusal,
+    PartitionsConfig, RebuildFailure, RebuildInput, RecoveredLog, RevisionRecord, StoreView,
+    StoreViewRequest, chain_loss, clamp_consumer_offsets, copy_has_prior_life,
+    create_partition_file_hierarchy, ensure_initial_segment, holds_neither_chain_nor_log,
+    hydrate_partition_log, load_long_term_segments, load_persisted_segments,
+    load_persisted_segments_with_checkpoint, load_tiered_segments, read_gap_start, rebuild_front,
+    recover_consumer_offsets, untrimmed_front,
 };
 use server_common::PartitionRuntimeOptions;
 use server_common::fatal::is_descriptor_exhaustion;
@@ -1378,7 +1378,7 @@ async fn check_loaded_history(
             replica_count: placement.replica_count(),
         };
         if let ChainLoss::Refuse(lost) = chain_loss(&local) {
-            return Err(chain_lost(partition_dir, namespace, lost));
+            return Err(refused_copy(partition_dir, namespace, lost));
         }
     }
     Ok(unbuilt_learner)
@@ -1663,6 +1663,23 @@ async fn recover_loaded_log(
         segment_checkpoint,
     )
     .await?;
+    if keeps_chain(runtime_options.topic)
+        && history_published
+        && recovered
+            .chain
+            .as_ref()
+            .is_some_and(|chain| chain.trim_point().is_none())
+        && let Some(refusal) = untrimmed_front(
+            recovered
+                .segments
+                .first()
+                .map(|recovered| recovered.segment.start_offset),
+            partition_metadata.delete_watermark(),
+            partition.consensus().replica_count(),
+        )
+    {
+        return Err(refused_copy(partition_dir, namespace, refusal));
+    }
     // Only a directory this incarnation initialized and wrote history to:
     // the store may extend a local log backwards, and never stands in for one.
     let lost_chain =
@@ -1722,7 +1739,7 @@ async fn settle_lost_chain(
         ChainLoss::Fresh => Ok(()),
         ChainLoss::Refuse(refusal) => {
             partition.stats.zero_out_all();
-            Err(chain_lost(partition_dir, lost.namespace, refusal))
+            Err(refused_copy(partition_dir, lost.namespace, refusal))
         }
         ChainLoss::Rebuild => {
             let rebuilt =
@@ -1834,7 +1851,7 @@ async fn rebuild_lost_chain(
     ) {
         Ok(rebuilt) => rebuilt,
         Err(RebuildFailure::Lost(refusal)) => {
-            return Err(chain_lost(partition_dir, namespace, refusal));
+            return Err(refused_copy(partition_dir, namespace, refusal));
         }
         Err(RebuildFailure::Unread { start, error }) => {
             warn!(
@@ -1933,7 +1950,11 @@ async fn read_front_gap_start(
 
 /// The refusal of a partition whose lost chain leaves `refusal` unaccounted
 /// for.
-fn chain_lost(partition_dir: &str, namespace: IggyNamespace, refusal: ChainLost) -> ServerError {
+fn refused_copy(
+    partition_dir: &str,
+    namespace: IggyNamespace,
+    refusal: impl Into<PartitionRecoveryRefusal>,
+) -> ServerError {
     ServerError::PartitionRecovery(PartitionRecoveryError::Refused {
         dir: PathBuf::from(partition_dir),
         stream_id: namespace.stream_id(),

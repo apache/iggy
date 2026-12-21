@@ -475,6 +475,19 @@ pub enum PartitionRecoveryRefusal {
         /// The start offset of the sealed segment the chain file records.
         sealed_start: u64,
     },
+    /// The chain file of a replicated partition records no trim point, and
+    /// the log starts above the first offset the committed truncation kept:
+    /// a front its peers may still hold is gone.
+    #[error(
+        "the chain records no trim point, and the log starts at {first_start}, above \
+         {first_kept}, the first offset the committed truncation kept"
+    )]
+    FrontWithoutTrimPoint {
+        /// The start offset of the log's first segment.
+        first_start: u64,
+        /// The first offset the committed truncation kept.
+        first_kept: u64,
+    },
     /// The chain file of a tiered partition is gone, and the offsets from
     /// `from` to `to` below the local front are accounted for neither on
     /// disk nor in the store.

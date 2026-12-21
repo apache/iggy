@@ -290,6 +290,24 @@ fn given_a_sole_copy_with_a_front_above_the_trim_and_no_trace_of_an_eviction_whe
     );
 }
 
+/// A chain without a trim point accounts for no front above the first
+/// offset retention kept, and a sole copy has no peer to restore it from.
+#[test]
+fn given_a_chain_without_a_trim_point_when_deciding_should_refuse_only_a_front_above_the_first_kept_offset_with_peers()
+ {
+    assert!(matches!(
+        untrimmed_front(Some(50), Some(20), REPLICAS),
+        Some(PartitionRecoveryRefusal::FrontWithoutTrimPoint {
+            first_start: 50,
+            first_kept: 21,
+        })
+    ));
+    assert!(untrimmed_front(Some(21), Some(20), REPLICAS).is_none());
+    assert!(untrimmed_front(Some(0), None, REPLICAS).is_none());
+    assert!(untrimmed_front(None, None, REPLICAS).is_none());
+    assert!(untrimmed_front(Some(50), None, 1).is_none());
+}
+
 #[test]
 fn given_a_front_above_the_trim_and_a_floor_or_a_stem_when_deciding_should_rebuild() {
     assert_eq!(local_front(Some(50), 0, Some(49), &[]), ChainLoss::Rebuild);

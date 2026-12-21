@@ -46,6 +46,7 @@ use crate::iggy_index::IGGY_INDEX_SIZE;
 use crate::object_delete::{ListedSegment, list_incarnation};
 use crate::segment_anchor::SegmentAnchor;
 use crate::segment_chain::{ChainRecord, HashSource, SegmentRecord};
+use crate::segment_recovery::PartitionRecoveryRefusal;
 use crate::tiered_floor::AdvanceTieredFloor;
 
 #[cfg(test)]
@@ -327,6 +328,35 @@ pub fn chain_loss(local: &LocalFront<'_>) -> ChainLoss {
         });
     }
     ChainLoss::Fresh
+}
+
+/// Whether a copy whose chain file records no trim point is refused, for a
+/// log that starts at `front` under the truncation `watermark`, in a group
+/// of `replica_count` replicas.
+///
+/// A new chain holds the trim point of a front above zero from its first
+/// write, and retention raises the trim point before it unlinks anything.
+/// So a front above the first offset retention kept left the disk some
+/// other way after the chain was created. A copy with peers is refused for
+/// a state transfer: its primary would commit the trim point of that front
+/// as a truncation of every replica. A sole copy serves it, as one that
+/// lost its chain does.
+#[must_use]
+pub const fn untrimmed_front(
+    front: Option<u64>,
+    watermark: Option<u64>,
+    replica_count: u8,
+) -> Option<PartitionRecoveryRefusal> {
+    let first_kept = first_kept(watermark);
+    match front {
+        Some(first_start) if first_start > first_kept && replica_count > 1 => {
+            Some(PartitionRecoveryRefusal::FrontWithoutTrimPoint {
+                first_start,
+                first_kept,
+            })
+        }
+        _ => None,
+    }
 }
 
 /// What a rebuild asks of the store.
