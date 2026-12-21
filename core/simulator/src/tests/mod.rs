@@ -54,6 +54,7 @@ mod checkpoints;
 mod fixtures;
 mod metadata_views;
 mod partition_view_changes;
+mod prepare_timer;
 mod recovery;
 mod restarts;
 mod sessions;
