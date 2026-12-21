@@ -25,7 +25,8 @@ use super::{
 use crate::shards_table::ShardsTable;
 use crate::vsr_dispatch::{dispatch_partition_journal_actions, dispatch_vsr_actions};
 use consensus::{
-    Consensus, PartitionsHandle, PlaneKind, StartViewRefusal, VsrAction, VsrConsensus,
+    Consensus, PartitionsHandle, PlaneKind, Sequencer, StartViewRefusal, VsrAction, VsrConsensus,
+    is_empty_vote,
 };
 use iggy_binary_protocol::{
     Command, DoViewChangeHeader, PrepareHeader, StartViewChangeHeader, StartViewHeader,
@@ -86,7 +87,10 @@ where
             return;
         };
         self.note_group_given_up(partition.consensus(), &header);
-        if header.view == partition.consensus().view() && partition.consensus().is_normal() {
+        // Consensus drops both, and deferring one cancels a planned primary transfer.
+        if (header.view == partition.consensus().view() && partition.consensus().is_normal())
+            || primary_refuses_vote(partition.consensus(), header.replica, header.view)
+        {
             return;
         }
         if partition.history_is_busy() {
@@ -165,12 +169,6 @@ where
         ) else {
             return;
         };
-        if partition.history_is_busy() {
-            partition.defer_view_transition(MessageBag::DoViewChange(msg));
-            return;
-        }
-        refresh_partition_dvc_suffix(partition);
-        let consensus = partition.consensus();
         let Some(suffix_body) = control_suffix_body_verified(&msg, header.checksum_body) else {
             tracing::warn!(
                 target: "shard",
@@ -181,6 +179,17 @@ where
             );
             return;
         };
+        // Deferring a vote that consensus drops would cancel a planned primary
+        // transfer.
+        if ignores_do_view_change(partition.consensus(), &header, suffix_body) {
+            return;
+        }
+        if partition.history_is_busy() {
+            partition.defer_view_transition(MessageBag::DoViewChange(msg));
+            return;
+        }
+        refresh_partition_dvc_suffix(partition);
+        let consensus = partition.consensus();
         self.park_unregistered_vote(consensus, &msg);
         let actions = consensus.handle_do_view_change(PlaneKind::Partitions, &header, suffix_body);
         let (local_actions, wire_actions) = split_local_actions(actions);
@@ -231,6 +240,12 @@ where
         ) else {
             return;
         };
+        // Deferring a frame that consensus drops would cancel a planned primary
+        // transfer. An idle partition still handles one: with an unproven log
+        // it asks the sender for repair.
+        if partition.history_is_busy() && ignores_start_view(partition.consensus(), &header) {
+            return;
+        }
         self.on_partition_start_view(partition, msg, &header).await;
     }
 
@@ -358,10 +373,6 @@ where
             Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
         M: MetadataStm,
     {
-        if partition.history_is_busy() {
-            partition.defer_view_transition(MessageBag::StartView(msg));
-            return;
-        }
         let Some(suffix_body) = control_suffix_body_verified(&msg, header.checksum_body) else {
             tracing::warn!(
                 target: "shard",
@@ -372,6 +383,10 @@ where
             );
             return;
         };
+        if partition.history_is_busy() {
+            partition.defer_view_transition(MessageBag::StartView(msg));
+            return;
+        }
         partition.ensure_materialization_recovery();
         let prior_log_view = partition.consensus().log_view();
         let actions = match partition.consensus().try_handle_start_view(
@@ -532,4 +547,63 @@ where
         let _: bool = self.maybe_request_partition_repair(partition, peer).await;
         partition.notify_io();
     }
+}
+
+/// Whether a normal primary that heard its quorum refuses the vote of `voter`
+/// to leave its view for `view`. Mirrors the rule consensus applies before it
+/// joins a vote: only a vote for the next view, from a backup, is refused for
+/// sure, as a further view shows that its sender left this one.
+pub fn primary_refuses_vote<B: MessageBus>(
+    consensus: &VsrConsensus<B>,
+    voter: u8,
+    view: u32,
+) -> bool {
+    consensus.is_primary()
+        && consensus.is_normal()
+        && !consensus.has_ceded_primaryship()
+        && !consensus.votes_to_leave_view()
+        && consensus.view().checked_add(1) == Some(view)
+        && voter != consensus.primary_index(consensus.view())
+}
+
+/// Whether consensus drops a `DoViewChange` with `suffix_body`: a late one for
+/// the view a normal replica is in, or the empty vote of a barred replica that
+/// counts as a lone vote. A vote from a boot it has not admitted draws a
+/// challenge instead.
+pub fn ignores_do_view_change<B: MessageBus>(
+    consensus: &VsrConsensus<B>,
+    header: &DoViewChangeHeader,
+    suffix_body: &[u8],
+) -> bool {
+    if !consensus.admits_vote_of(header.replica, header.incarnation) {
+        return false;
+    }
+    if header.view == consensus.view() {
+        return consensus.is_normal();
+    }
+    is_empty_vote(
+        header.untrusted_log(),
+        header.log_scanned(),
+        header.log_view,
+        header.op,
+        header.commit,
+        suffix_body.is_empty(),
+    ) && primary_refuses_vote(consensus, header.replica, header.view)
+}
+
+/// Whether consensus drops a `StartView`: one the primary of its view did not
+/// send, or one for the view a normal primary leads that names nothing past
+/// its log.
+pub fn ignores_start_view<B: MessageBus>(
+    consensus: &VsrConsensus<B>,
+    header: &StartViewHeader,
+) -> bool {
+    header.replica != consensus.primary_index(header.view)
+        || (consensus.is_primary()
+            && consensus.is_normal()
+            && !consensus.view_log_unproven()
+            && header.view == consensus.view()
+            && header.view == consensus.log_view()
+            && header.op <= consensus.sequencer().current_sequence()
+            && header.commit <= consensus.commit_max())
 }

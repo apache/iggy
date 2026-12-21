@@ -1,0 +1,336 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+use super::handoffs::insert_led_partition;
+use super::*;
+use iggy_binary_protocol::{PrepareHeader, StateTransferTargetHeader};
+
+const LED_VIEW: u32 = 0;
+
+fn led() -> IggyNamespace {
+    IggyNamespace::new(1, 1, 0)
+}
+
+/// A shard whose partition [`led`] drains for a transfer of its primary.
+fn draining_primary() -> TestShard {
+    let (shard, _inbox) = owner();
+    insert_led_partition(&shard, led());
+    let partitions = shard.plane.partitions();
+    let partition = partitions.get_mut_by_ns(&led()).unwrap();
+    let request = PreparedPrimaryTransfer {
+        created_revision: partition.created_revision(),
+        configuration_epoch: partition.consensus().configuration_epoch(),
+        expected_view: LED_VIEW,
+        target: TARGET,
+        expires_at: shard.bus.monotonic_now() + GRANT_TIMEOUT,
+    };
+    assert!(partition.defer_primary_transfer(request));
+    assert!(partition.history_is_busy());
+    shard
+}
+
+fn led_incarnation(shard: &TestShard) -> u64 {
+    shard
+        .plane
+        .partitions()
+        .get_by_ns(&led())
+        .unwrap()
+        .created_revision()
+}
+
+fn do_view_change(shard: &TestShard, view: u32, replica: u8, flags: u8) -> MessageBag {
+    let partition_incarnation = led_incarnation(shard);
+    MessageBag::DoViewChange(
+        Message::<DoViewChangeHeader>::new(HEADER_SIZE).transmute_header(
+            |_, header: &mut DoViewChangeHeader| {
+                header.cluster = CLUSTER;
+                header.group = led().inner();
+                header.partition_incarnation = partition_incarnation;
+                header.view = view;
+                header.replica = replica;
+                header.flags = flags;
+                header.command = Command::DoViewChange;
+                header.size = u32::try_from(HEADER_SIZE).unwrap();
+            },
+        ),
+    )
+}
+
+/// A `StartView` that carries numbers only, or with `corrupt_body` a suffix
+/// entry that its checksum does not match.
+fn start_view(shard: &TestShard, view: u32, replica: u8, corrupt_body: bool) -> MessageBag {
+    let partition_incarnation = led_incarnation(shard);
+    let size = if corrupt_body {
+        HEADER_SIZE + size_of::<PrepareHeader>()
+    } else {
+        HEADER_SIZE
+    };
+    MessageBag::StartView(Message::<StartViewHeader>::new(size).transmute_header(
+        |_, header: &mut StartViewHeader| {
+            header.cluster = CLUSTER;
+            header.group = led().inner();
+            header.partition_incarnation = partition_incarnation;
+            header.view = view;
+            header.replica = replica;
+            header.checksum_body = u128::from(corrupt_body);
+            header.command = Command::StartView;
+            header.size = u32::try_from(size).unwrap();
+        },
+    ))
+}
+
+fn transfer_target(shard: &TestShard, nonce: u128) -> MessageBag {
+    let partition_incarnation = led_incarnation(shard);
+    MessageBag::StateTransferTarget(
+        Message::<StateTransferTargetHeader>::new(HEADER_SIZE).transmute_header(
+            |_, header: &mut StateTransferTargetHeader| {
+                header.cluster = CLUSTER;
+                header.group = led().inner();
+                header.partition_incarnation = partition_incarnation;
+                header.view = LED_VIEW;
+                header.replica = SOURCE;
+                header.nonce = nonce;
+                header.available = 1;
+                header.command = Command::StateTransferTarget;
+                header.size = u32::try_from(HEADER_SIZE).unwrap();
+            },
+        ),
+    )
+}
+
+fn transfer_pending(shard: &TestShard) -> bool {
+    shard
+        .plane
+        .partitions()
+        .get_by_ns(&led())
+        .unwrap()
+        .primary_transfer_pending()
+}
+
+/// Only a frame that consensus acts on ends the drain of a granted transfer.
+/// Nobody tells the coordinator or the handoff pass of a cancel, so a frame
+/// that changes nothing would leave both waiting for a view change that never
+/// comes.
+#[compio::test]
+async fn given_a_draining_primary_when_a_view_frame_consensus_ignores_arrives_should_keep_the_transfer()
+ {
+    type Frame = fn(&TestShard) -> MessageBag;
+    let cases: [(&str, Frame); 7] = [
+        ("lone vote for the next view", |shard| {
+            vote_of_node_1(led().inner(), led_incarnation(shard), LED_VIEW + 1)
+        }),
+        ("late do_view_change of the current view", |shard| {
+            do_view_change(
+                shard,
+                LED_VIEW,
+                SOURCE,
+                DoViewChangeHeader::FLAG_LOG_SCANNED,
+            )
+        }),
+        ("empty vote of a barred replica", |shard| {
+            do_view_change(
+                shard,
+                LED_VIEW + 1,
+                SOURCE,
+                DoViewChangeHeader::FLAG_UNTRUSTED_LOG,
+            )
+        }),
+        (
+            "start_view of a replica that is not the view's primary",
+            |shard| start_view(shard, LED_VIEW + 1, TARGET, false),
+        ),
+        ("start_view whose body fails its checksum", |shard| {
+            start_view(shard, LED_VIEW + 1, SOURCE, true)
+        }),
+        ("start_view of the view the primary leads", |shard| {
+            start_view(shard, LED_VIEW, 0, false)
+        }),
+        ("transfer descriptor of no session", |shard| {
+            transfer_target(shard, NONCE)
+        }),
+    ];
+    let mut cancelled = Vec::new();
+    for (case, frame) in cases {
+        let shard = draining_primary();
+        let message = frame(&shard);
+        shard.dispatch_message(message, None).await;
+        if !transfer_pending(&shard) {
+            cancelled.push(case);
+        }
+    }
+    assert!(cancelled.is_empty(), "cancelled by: {cancelled:?}");
+}
+
+/// A vote two views ahead shows that its sender left the view, so the primary
+/// joins it, and the drain must give way.
+#[compio::test]
+async fn given_a_draining_primary_when_a_vote_consensus_joins_arrives_should_cancel_the_transfer() {
+    let shard = draining_primary();
+    let vote = vote_of_node_1(led().inner(), led_incarnation(&shard), LED_VIEW + 2);
+    shard.dispatch_message(vote, None).await;
+    assert!(!transfer_pending(&shard));
+}
+
+const GROUP: u64 = 5;
+const VIEW: u32 = 3;
+
+fn partition_consensus(replica: u8) -> VsrConsensus<Rc<RecordingBus>> {
+    let bus = Rc::new(RecordingBus::default());
+    bus.now.set(Some(Instant::now()));
+    let mut consensus =
+        VsrConsensus::new(CLUSTER, replica, REPLICAS, GROUP, bus, LocalPipeline::new());
+    consensus.init();
+    consensus.set_view(VIEW);
+    consensus.set_log_view(VIEW);
+    consensus
+}
+
+/// What a frame that consensus ignores leaves as it was.
+fn observed(
+    consensus: &VsrConsensus<Rc<RecordingBus>>,
+) -> (consensus::Status, u32, u32, bool, bool, bool, u64) {
+    (
+        consensus.status(),
+        consensus.view(),
+        consensus.log_view(),
+        consensus.votes_to_leave_view(),
+        consensus.declined_early_vote(),
+        consensus.has_observed_newer_view(),
+        consensus.commit_max(),
+    )
+}
+
+/// A normal primary, a normal backup, and a primary that already joined a
+/// vote to leave its view.
+fn replica_states() -> [(&'static str, VsrConsensus<Rc<RecordingBus>>); 3] {
+    let voted = partition_consensus(0);
+    let vote = Message::<StartViewChangeHeader>::new(HEADER_SIZE).transmute_header(
+        |_, header: &mut StartViewChangeHeader| {
+            header.cluster = CLUSTER;
+            header.group = GROUP;
+            header.view = VIEW + 2;
+            header.replica = 1;
+            header.command = Command::StartViewChange;
+            header.size = u32::try_from(HEADER_SIZE).unwrap();
+        },
+    );
+    let _: Vec<_> = voted.handle_start_view_change(PlaneKind::Partitions, vote.header());
+    [
+        ("primary", partition_consensus(0)),
+        ("backup", partition_consensus(1)),
+        ("primary that voted", voted),
+    ]
+}
+
+/// The shard drops view frames that consensus ignores, by rules that mirror
+/// those of consensus. Each frame a rule drops goes to consensus here, so a
+/// consensus that starts to act on one fails this test.
+#[test]
+fn given_a_view_frame_the_shard_drops_when_consensus_handles_it_should_change_nothing() {
+    let mut dropped = Vec::new();
+    for view in VIEW - 1..=VIEW + 3 {
+        for sender in 0..REPLICAS {
+            for (state, consensus) in replica_states() {
+                let header = *Message::<StartViewChangeHeader>::new(HEADER_SIZE)
+                    .transmute_header(|_, header: &mut StartViewChangeHeader| {
+                        header.cluster = CLUSTER;
+                        header.group = GROUP;
+                        header.view = view;
+                        header.replica = sender;
+                        header.command = Command::StartViewChange;
+                        header.size = u32::try_from(HEADER_SIZE).unwrap();
+                    })
+                    .header();
+                if !crate::view_changes::primary_refuses_vote(&consensus, sender, view) {
+                    continue;
+                }
+                let before = observed(&consensus);
+                let actions = consensus.handle_start_view_change(PlaneKind::Partitions, &header);
+                let case = format!("{state}: start_view_change({view}) of {sender}");
+                assert!(actions.is_empty(), "{case}");
+                assert_eq!(observed(&consensus), before, "{case}");
+                dropped.push(case);
+            }
+            for flags in [
+                DoViewChangeHeader::FLAG_UNTRUSTED_LOG,
+                DoViewChangeHeader::FLAG_LOG_SCANNED,
+            ] {
+                for (state, consensus) in replica_states() {
+                    let header = *Message::<DoViewChangeHeader>::new(HEADER_SIZE)
+                        .transmute_header(|_, header: &mut DoViewChangeHeader| {
+                            header.cluster = CLUSTER;
+                            header.group = GROUP;
+                            header.view = view;
+                            header.replica = sender;
+                            header.flags = flags;
+                            header.command = Command::DoViewChange;
+                            header.size = u32::try_from(HEADER_SIZE).unwrap();
+                        })
+                        .header();
+                    if !crate::view_changes::ignores_do_view_change(&consensus, &header, &[]) {
+                        continue;
+                    }
+                    let before = observed(&consensus);
+                    let actions =
+                        consensus.handle_do_view_change(PlaneKind::Partitions, &header, &[]);
+                    let case = format!("{state}: do_view_change({view}, {flags}) of {sender}");
+                    assert!(actions.is_empty(), "{case}");
+                    assert_eq!(observed(&consensus), before, "{case}");
+                    dropped.push(case);
+                }
+            }
+            for (state, consensus) in replica_states() {
+                let header = *Message::<StartViewHeader>::new(HEADER_SIZE)
+                    .transmute_header(|_, header: &mut StartViewHeader| {
+                        header.cluster = CLUSTER;
+                        header.group = GROUP;
+                        header.view = view;
+                        header.replica = sender;
+                        header.command = Command::StartView;
+                        header.size = u32::try_from(HEADER_SIZE).unwrap();
+                    })
+                    .header();
+                if !crate::view_changes::ignores_start_view(&consensus, &header) {
+                    continue;
+                }
+                let before = observed(&consensus);
+                let actions =
+                    consensus.try_handle_start_view(PlaneKind::Partitions, &header, &[], |_| None);
+                let case = format!("{state}: start_view({view}) of {sender}");
+                assert!(actions.is_ok_and(|actions| actions.is_empty()), "{case}");
+                assert_eq!(observed(&consensus), before, "{case}");
+                dropped.push(case);
+            }
+        }
+    }
+    for expected in [
+        format!("primary: start_view_change({}) of 1", VIEW + 1),
+        format!(
+            "primary: do_view_change({}, {}) of 1",
+            VIEW + 1,
+            DoViewChangeHeader::FLAG_UNTRUSTED_LOG
+        ),
+        format!(
+            "backup: do_view_change({VIEW}, {}) of 0",
+            DoViewChangeHeader::FLAG_LOG_SCANNED
+        ),
+        format!("primary: start_view({VIEW}) of 0"),
+        format!("backup: start_view({}) of 2", VIEW + 1),
+    ] {
+        assert!(dropped.contains(&expected), "not dropped: {expected}");
+    }
+}
