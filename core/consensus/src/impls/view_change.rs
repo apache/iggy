@@ -454,6 +454,10 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         self.status.set(Status::Recovering);
         self.probe_attempts.set(0);
         self.withdraw_view_change_vote();
+        // A primary that steps down here leaves its view as surely as one that
+        // starts a view change, so its waiters retry on the next primary. The
+        // parked log stays: a backup checks repaired bodies against it.
+        self.release_waiters();
         self.heartbeat_due.set(false);
         let mut timeouts = self.timeouts.borrow_mut();
         timeouts.stop(TimeoutKind::Prepare);
