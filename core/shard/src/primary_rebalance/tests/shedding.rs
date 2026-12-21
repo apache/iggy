@@ -111,6 +111,45 @@ fn given_an_overloaded_node_when_its_drain_outlasts_the_grant_of_a_node_that_lea
     assert_eq!(transfers_pending(&shard, &[namespace]), 1);
 }
 
+/// A partition that drains the handoff of an overload refuses a grant, so its
+/// answer to the capture of a coordinator's move is not ready.
+#[compio::test]
+async fn given_a_source_draining_a_handoff_when_the_coordinator_captures_its_partition_should_answer_not_ready()
+ {
+    let (source, _inbox) = owner();
+    let namespace = IggyNamespace::new(1, 1, 0);
+    insert_led_partition(&source, namespace);
+    let consensus = source.plane.metadata().consensus.as_ref().unwrap();
+    let mut capture = probe_header(consensus, NONCE);
+    capture.kind = PrimaryRebalanceKind::SourceProbe;
+    capture.replica = TARGET;
+    capture.namespace = namespace.inner();
+    capture.created_revision = source
+        .plane
+        .metadata()
+        .mux_stm
+        .streams()
+        .created_revision_for_namespace(namespace)
+        .unwrap();
+    capture.partition_view = 0;
+    set_overloaded(&source, true);
+    source.tick_primary_shedding();
+    answer_heartbeats(&source, &[SOURCE, TARGET], 0);
+    source.tick_primary_handoff();
+    assert_eq!(transfers_pending(&source, &[namespace]), 1);
+
+    source
+        .on_local_rebalance(LocalRebalance::Capture(capture))
+        .await;
+
+    let (coordinator, reply) = *source.bus.sent.borrow().last().unwrap();
+    assert_eq!(
+        (coordinator, reply.kind),
+        (TARGET, PrimaryRebalanceKind::SourceReply)
+    );
+    assert_eq!(reply.ready, 0, "the partition would refuse the grant");
+}
+
 /// The partitions of this shard that the next tick skips.
 fn asleep(shard: &TestShard) -> Vec<IggyNamespace> {
     let partitions = shard.plane.partitions();

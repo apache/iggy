@@ -2440,7 +2440,9 @@ where
                 header.ready = u8::from(partition.is_some_and(|partition| {
                     self.rebalance_incarnation_current(namespace, header.created_revision)
                         && if capture {
+                            // A partition that drains a transfer refuses another grant.
                             !self.is_leaving()
+                                && !partition.primary_transfer_pending()
                                 && partition_history_ready(partition, &header)
                                 && partition.consensus().is_primary()
                         } else {
