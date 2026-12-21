@@ -166,14 +166,14 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     }
 
     /// The journal proved it holds the installed view's log: clear the
-    /// unproven and untrusted marks, finish storage recovery when `Normal`,
-    /// and record the proven `log_view` of a partition.
+    /// unproven mark, clear the untrusted mark and finish storage recovery
+    /// when `Normal`, and record the proven `log_view` of a partition.
     pub fn settle_view_log_proof(&self) {
         self.view_log_unproven.set(false);
-        self.untrusted_log.set(false);
         // The journal holds every op of the view it is normal in again. A
-        // primary-elect waits until its view starts.
+        // primary-elect waits until its view starts, which clears both marks.
         if self.status.get() == Status::Normal {
+            self.untrusted_log.set(false);
             self.finish_storage_recovery(self.sequencer.current_sequence());
         }
         self.view_log_merged.set(self.is_primary_elect());
