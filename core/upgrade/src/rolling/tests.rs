@@ -16,16 +16,24 @@
 // under the License.
 
 use super::*;
-use crate::assessment::{AssessmentRequest, BlockerKind, ControlProof, Supervision, assess};
+use crate::assessment::{
+    AssessmentRequest, BlockerKind, ControlProof, GroupRevision, SlotHealth, Supervision, assess,
+};
 use crate::catalog::{candidate_identity, compiled_matrix, historical_identities};
-use crate::cluster_control::ServerBlocker;
 use crate::cluster_control::fake::{Call, Event, FakeWorld, Fault, GraceExpiry, Twist};
+use crate::cluster_control::{
+    ClusterControl, ControlFailure, MutationView, NodeEvidence, OperationView, ReleaseState,
+    ServerBlocker,
+};
 use crate::ids::BootIdentity;
 use crate::journal::{MAX_FRAME_BYTES, PlanStatus, StepState};
 use crate::matrix::{DeploymentProfile, RefusedRoute, RouteRefusal};
 use crate::release::{ActivationLevel, ReleaseIdentity, ReleaseKey, WireRevision};
+use async_trait::async_trait;
 use iggy::prelude::ClusterOperationBlocker;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tempfile::TempDir;
 
 const SOURCE: Digest = TARGET;
@@ -2067,4 +2075,231 @@ async fn given_a_target_no_qualified_step_reaches_when_assessing_should_report_n
         vec![BlockerKind::NoRoute]
     );
     assert!(!assessment.is_executable());
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_cancel_after_a_stop_interrupted_before_dispatch_when_resuming_should_withhold_and_keep_source()
+ {
+    let world = world(3);
+    let directory = TempDir::new().expect("journal directory");
+    let lock_path = directory.path().join("dispatch.lock");
+    let lock_file = fs::File::create(&lock_path).expect("lock file");
+    lock_file.try_lock().expect("hold dispatch lock");
+    world.state().dispatch_lock = Some(lock_path);
+    let original_boot = world.snapshot().nodes[&NodeSlot(2)]
+        .process
+        .expect("node 2 running")
+        .boot;
+    let mut controller = planned(&world, directory.path(), None).await;
+
+    let halted = controller.drive(false).await.expect("halt on lock");
+    assert!(matches!(halted, RollProgress::Halted(_)), "{halted:?}");
+    assert_eq!(
+        controller
+            .open_plan()
+            .unwrap()
+            .outstanding()
+            .unwrap()
+            .effect,
+        IntendedEffect::StopProcess
+    );
+    assert_eq!(world.snapshot().events, Vec::<Event>::new());
+
+    drop(lock_file);
+    controller.request_cancel().expect("request cancel");
+    drop(controller);
+
+    let mut resumed = controller_over(&world, directory.path());
+    let progress = resumed.drive(true).await.expect("resume cancel");
+
+    assert_eq!(progress, RollProgress::Cancelled);
+    let state = world.snapshot();
+    assert_eq!(state.active, None);
+    assert_eq!(state.events, Vec::<Event>::new());
+    assert_eq!(
+        state.nodes[&NodeSlot(2)]
+            .process
+            .map(|process| process.boot),
+        Some(original_boot)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_restarted_slot_not_ready_when_another_voter_is_lost_should_halt_with_another_node_lost()
+ {
+    let world = world(3);
+    let directory = TempDir::new().expect("journal directory");
+    let mut controller = planned(&world, directory.path(), None).await;
+    world.state().rejoin_reads = u32::MAX;
+    world.twist(Call::Start, 1, Twist::Lose(NodeSlot(3)));
+
+    let progress = controller.drive(false).await.expect("drive");
+
+    let RollProgress::Halted(halt) = progress else {
+        panic!("expected halt, got {progress:?}");
+    };
+    assert_eq!(halt.cause, RecoveryCause::AnotherNodeLost);
+    assert_eq!(halt.slot, Some(NodeSlot(3)));
+    assert_eq!(halt.choice, RecoveryChoice::RestoreNodeThenResume);
+
+    // Also verify verify_final_set attributes a lost voter rather than a reachable slot.
+    let final_world = self::world(3);
+    let final_dir = TempDir::new().expect("final journal directory");
+    let mut final_ctrl = planned(&final_world, final_dir.path(), None).await;
+    final_world.fault(Call::Cancel, 3, Fault::CrashAfter);
+    tokio::select! {
+        result = final_ctrl.drive(false) => panic!("expected crash after close: {result:?}"),
+        () = final_world.crashed() => {}
+    }
+    let order = final_ctrl.open_plan().unwrap().plan.order;
+    drop(final_ctrl);
+    let primary = final_world.snapshot().primary;
+    let followers: Vec<NodeSlot> = order.into_iter().filter(|slot| *slot != primary).collect();
+    let (reachable, lost) = (followers[0], followers[1]);
+    {
+        let mut state = final_world.state();
+        state.nodes.get_mut(&reachable).unwrap().catching_up = u32::MAX;
+        state.nodes.get_mut(&lost).unwrap().lost = true;
+    }
+    let mut resumed = controller_over(&final_world, final_dir.path());
+    let final_halt = resumed.drive(false).await.expect("final checks");
+    let RollProgress::Halted(final_halt) = final_halt else {
+        panic!("expected final check halt, got {final_halt:?}");
+    };
+    assert_eq!(final_halt.cause, RecoveryCause::AnotherNodeLost);
+    assert_eq!(final_halt.slot, Some(lost));
+    assert_eq!(final_halt.choice, RecoveryChoice::RestoreNodeThenResume);
+}
+
+#[derive(Clone)]
+struct FinalReadNoPrimary {
+    inner: FakeWorld,
+    remaining_failures: Arc<AtomicUsize>,
+    skip_reads: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl ClusterControl for FinalReadNoPrimary {
+    async fn partition_groups(
+        &self,
+        members: &MembersView,
+    ) -> Result<Vec<crate::assessment::GroupEvidence>, ControlError> {
+        self.inner.partition_groups(members).await
+    }
+
+    async fn release_state(&self, members: &MembersView) -> Result<ReleaseState, ControlError> {
+        self.inner.release_state(members).await
+    }
+
+    async fn lifetime(&self) -> Result<ClusterLifetime, ControlError> {
+        self.inner.lifetime().await
+    }
+
+    async fn members(&self) -> Result<MembersView, ControlError> {
+        let skipped = self.skip_reads.load(Ordering::Relaxed);
+        if skipped > 0 {
+            let _: usize = self.skip_reads.fetch_sub(1, Ordering::Relaxed);
+            return self.inner.members().await;
+        }
+        let remaining = self.remaining_failures.load(Ordering::Relaxed);
+        if remaining > 0 {
+            let _: usize = self.remaining_failures.fetch_sub(1, Ordering::Relaxed);
+            return Err(ControlError::NoPrimary(ControlFailure::Unavailable(
+                NodeSlot(1),
+            )));
+        }
+        self.inner.members().await
+    }
+
+    async fn operation(&self, operation: OperationId) -> Result<OperationView, ControlError> {
+        self.inner.operation(operation).await
+    }
+
+    async fn operation_by_request(
+        &self,
+        request: RequestKey,
+    ) -> Result<Option<OperationView>, ControlError> {
+        self.inner.operation_by_request(request).await
+    }
+
+    async fn open_maintenance(
+        &self,
+        request: RequestKey,
+        revision: MembershipRevision,
+        slot: NodeSlot,
+    ) -> Result<MutationView, ControlError> {
+        self.inner.open_maintenance(request, revision, slot).await
+    }
+
+    async fn cancel_operation(
+        &self,
+        request: RequestKey,
+        revision: MembershipRevision,
+        operation: OperationId,
+    ) -> Result<MutationView, ControlError> {
+        self.inner
+            .cancel_operation(request, revision, operation)
+            .await
+    }
+
+    async fn process_id(&self, slot: NodeSlot) -> Result<u32, ControlError> {
+        self.inner.process_id(slot).await
+    }
+
+    async fn node_evidence(&self, slot: NodeSlot) -> Result<NodeEvidence, ControlError> {
+        self.inner.node_evidence(slot).await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_transient_no_primary_during_final_checks_when_driving_should_retry_and_complete_or_halt_cleanly()
+ {
+    for (skip_reads, failures, expect_complete) in [(0, 1, true), (1, 1, true), (0, 10_000, false)]
+    {
+        let world = world(3);
+        let directory = TempDir::new().expect("journal directory");
+        let mut controller = planned(&world, directory.path(), None).await;
+        world.fault(Call::Cancel, 3, Fault::CrashAfter);
+        tokio::select! {
+            result = controller.drive(false) => panic!("expected crash after last close: {result:?}"),
+            () = world.crashed() => {}
+        }
+        drop(controller);
+
+        let wrapped = FinalReadNoPrimary {
+            inner: world.clone(),
+            remaining_failures: Arc::new(AtomicUsize::new(failures)),
+            skip_reads: Arc::new(AtomicUsize::new(skip_reads)),
+        };
+        let (journal, _) = ControlJournal::open(directory.path()).expect("reopen journal");
+        let mut resumed = RollingController::new(
+            journal,
+            wrapped,
+            world.clone(),
+            RollingPolicy {
+                poll_interval: Duration::from_millis(10),
+                stop_budget: Duration::from_secs(2),
+                rejoin_budget: Duration::from_secs(2),
+                request_budget: Duration::from_secs(2),
+            },
+            Supervision::ExclusiveLocal,
+        );
+        let progress = resumed
+            .drive(false)
+            .await
+            .expect("final checks must never abort with Err on NoPrimary");
+        if expect_complete {
+            assert_eq!(
+                progress,
+                RollProgress::Completed,
+                "skip={skip_reads}, failures={failures}"
+            );
+        } else {
+            let RollProgress::Halted(halt) = progress else {
+                panic!("expected typed halt, got {progress:?}");
+            };
+            assert_eq!(halt.cause, RecoveryCause::VerificationFailed);
+            assert_eq!(halt.choice, RecoveryChoice::FixThenResume);
+        }
+    }
 }

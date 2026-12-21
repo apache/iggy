@@ -229,6 +229,12 @@ impl FakeWorld {
         self.state().faults.push((call, nth, fault));
     }
 
+    pub fn fault_next(&self, call: Call, fault: Fault) {
+        let mut state = self.state();
+        let next = state.calls.get(&call).copied().unwrap_or_default() + 1;
+        state.faults.push((call, next, fault));
+    }
+
     pub fn twist(&self, call: Call, nth: usize, twist: Twist) {
         self.state().twists.push((call, nth, twist));
     }
@@ -414,7 +420,19 @@ impl ClusterControl for FakeWorld {
     }
 
     async fn members(&self) -> Result<MembersView, ControlError> {
-        let _: Option<Fault> = self.enter(Call::Members);
+        let fault = self.enter(Call::Members);
+        match fault {
+            Some(Fault::CrashBefore) => self.crash().await,
+            Some(Fault::Refuse) => {
+                return Err(ControlError::NoPrimary(ControlFailure::Unavailable(
+                    self.state().primary,
+                )));
+            }
+            Some(Fault::LoseReply) => {
+                return Err(ControlError::Uncertain(ControlFailure::Timeout));
+            }
+            Some(Fault::CrashAfter) | None => {}
+        }
         let mut state = self.state();
         if !state.primary_reachable() {
             return Err(ControlError::NoPrimary(ControlFailure::Unavailable(

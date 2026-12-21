@@ -62,9 +62,17 @@ mod tests {
         replica_wire_revision: u32,
         storage_marker: &'static [u8],
         min_readable_snapshot_version: u32,
-        snapshot_version: u32,
+        snapshot_written_version: u32,
+        snapshot_movement_version: u32,
+        snapshot_activated_version: u32,
+        snapshot_migration_version: u32,
+        checkpoint_min_readable: u8,
+        checkpoint_written: u8,
+        checkpoint_handover: u8,
+        checkpoint_activated: u8,
         client_table_magic: [u8; 4],
         state_manifest_magic: [u8; 4],
+        state_manifest_entry_len: u8,
     }
 
     const BUILD_FORMATS: Formats = Formats {
@@ -73,9 +81,17 @@ mod tests {
         storage_marker: crate::STORAGE_FORMAT,
         min_readable_snapshot_version:
             metadata::stm::snapshot::MIN_READABLE_SNAPSHOT_FORMAT_VERSION,
-        snapshot_version: metadata::stm::snapshot::MIGRATION_SNAPSHOT_FORMAT_VERSION,
+        snapshot_written_version: metadata::stm::snapshot::SNAPSHOT_FORMAT_VERSION,
+        snapshot_movement_version: metadata::stm::snapshot::MOVEMENT_SNAPSHOT_FORMAT_VERSION,
+        snapshot_activated_version: metadata::stm::snapshot::ACTIVATED_SNAPSHOT_FORMAT_VERSION,
+        snapshot_migration_version: metadata::stm::snapshot::MIGRATION_SNAPSHOT_FORMAT_VERSION,
+        checkpoint_min_readable: partitions::state_transfer::CONSUMER_OFFSETS_VERSION_MIN,
+        checkpoint_written: partitions::state_transfer::CONSUMER_OFFSETS_VERSION,
+        checkpoint_handover: partitions::state_transfer::CONSUMER_OFFSETS_HANDOVER_VERSION,
+        checkpoint_activated: partitions::state_transfer::CONSUMER_OFFSETS_ACTIVATED_VERSION,
         client_table_magic: consensus::client_table::CLIENT_TABLE_MAGIC,
         state_manifest_magic: consensus::state_manifest::STATE_MANIFEST_MAGIC,
+        state_manifest_entry_len: consensus::state_manifest::STATE_MANIFEST_ENTRY_LEN,
     };
 
     #[derive(Clone, Copy)]
@@ -93,9 +109,17 @@ mod tests {
         replica_wire_revision: 5,
         storage_marker: b"IGGY-TIERED-SEGMENT-CHAIN-2\n",
         min_readable_snapshot_version: 21,
-        snapshot_version: 21,
+        snapshot_written_version: 21,
+        snapshot_movement_version: 21,
+        snapshot_activated_version: 21,
+        snapshot_migration_version: 21,
+        checkpoint_min_readable: 8,
+        checkpoint_written: 9,
+        checkpoint_handover: 9,
+        checkpoint_activated: 9,
         client_table_magic: *b"ICT6",
         state_manifest_magic: *b"ISM1",
+        state_manifest_entry_len: 25,
     };
     const RELEASES: [PublishedRelease; 3] = [
         PublishedRelease {
@@ -272,22 +296,37 @@ mod tests {
     #[test]
     fn metadata_transfer_formats_match_replica_wire_revision() {
         assert_eq!(
-            (
-                iggy_binary_protocol::REPLICA_WIRE_REVISION,
-                metadata::stm::snapshot::MIN_READABLE_SNAPSHOT_FORMAT_VERSION,
-                metadata::stm::snapshot::MIGRATION_SNAPSHOT_FORMAT_VERSION,
-                consensus::client_table::CLIENT_TABLE_MAGIC,
-                consensus::state_manifest::STATE_MANIFEST_MAGIC
-            ),
-            (20, 21, 30, *b"ICT6", *b"ISM1")
+            BUILD_FORMATS,
+            Formats {
+                client_protocol: iggy_binary_protocol::IGGY_PROTOCOL_VERSION,
+                replica_wire_revision: 20,
+                storage_marker: crate::STORAGE_FORMAT,
+                min_readable_snapshot_version: 21,
+                snapshot_written_version: 25,
+                snapshot_movement_version: 28,
+                snapshot_activated_version: 29,
+                snapshot_migration_version: 30,
+                checkpoint_min_readable: 8,
+                checkpoint_written: 9,
+                checkpoint_handover: 11,
+                checkpoint_activated: 12,
+                client_table_magic: *b"ICT6",
+                state_manifest_magic: *b"ISM1",
+                state_manifest_entry_len: 25,
+            },
+            "bump REPLICA_WIRE_REVISION before changing any state transfer format constant"
         );
         assert_eq!(
             (
                 consensus::artifact_kind::METADATA_SNAPSHOT,
                 consensus::artifact_kind::CLIENT_TABLE,
-                consensus::artifact_kind::METADATA_STREAM_SEGMENT
+                consensus::artifact_kind::SEGMENT_LOG,
+                consensus::artifact_kind::CONSUMER_OFFSETS,
+                consensus::artifact_kind::SEGMENT_CHAIN,
+                consensus::artifact_kind::METADATA_STREAM_SEGMENT,
             ),
-            (0, 1, 5)
+            (0, 1, 2, 3, 4, 5),
+            "bump REPLICA_WIRE_REVISION before changing any state transfer artifact kind"
         );
     }
 
@@ -360,7 +399,35 @@ mod tests {
                 ..RELEASE_FORMATS
             },
             Formats {
-                snapshot_version: 22,
+                snapshot_written_version: 22,
+                ..RELEASE_FORMATS
+            },
+            Formats {
+                snapshot_movement_version: 22,
+                ..RELEASE_FORMATS
+            },
+            Formats {
+                snapshot_activated_version: 22,
+                ..RELEASE_FORMATS
+            },
+            Formats {
+                snapshot_migration_version: 22,
+                ..RELEASE_FORMATS
+            },
+            Formats {
+                checkpoint_min_readable: 7,
+                ..RELEASE_FORMATS
+            },
+            Formats {
+                checkpoint_written: 10,
+                ..RELEASE_FORMATS
+            },
+            Formats {
+                checkpoint_handover: 10,
+                ..RELEASE_FORMATS
+            },
+            Formats {
+                checkpoint_activated: 10,
                 ..RELEASE_FORMATS
             },
             Formats {
@@ -369,6 +436,10 @@ mod tests {
             },
             Formats {
                 state_manifest_magic: *b"ISM2",
+                ..RELEASE_FORMATS
+            },
+            Formats {
+                state_manifest_entry_len: 26,
                 ..RELEASE_FORMATS
             },
         ] {

@@ -1062,8 +1062,8 @@ impl RestartExecutor for LocalRestartExecutor {
                         process.pid.0
                     ))
                 })?;
+            let logged = logged_wire(&launch.log_file);
             if (log.dev(), log.ino()) != (stdout.dev(), stdout.ino())
-                || logged_wire(&launch.log_file) != Some(build.identity.key.wire.0)
                 || supervisor.probe(process)? != ProcessState::Running
             {
                 return Err(refused(
@@ -1071,8 +1071,33 @@ impl RestartExecutor for LocalRestartExecutor {
                     format!("cannot verify boot log and process lifetime for {slot}"),
                 ));
             }
+            match logged {
+                Some(logged) if logged == build.identity.key.wire.0 => {}
+                Some(logged) => {
+                    return Err(refused(
+                        ExecutorRefusal::IdentityMismatch,
+                        format!(
+                            "{slot} logged replica wire revision {logged}, the build declares {}",
+                            build.identity.key.wire.0
+                        ),
+                    ));
+                }
+                None => {
+                    return Err(ExecutorError::Uncertain(format!(
+                        "{slot} logged no replica wire revision yet"
+                    )));
+                }
+            }
         }
         Ok(occupants)
+    }
+
+    fn start_settle_budget(&self) -> Duration {
+        self.settings.boot_budget
+    }
+
+    fn start_settle_poll_interval(&self) -> Duration {
+        self.settings.poll_interval
     }
 
     async fn stop(&mut self, process: &ProcessIdentity) -> Result<StopReport, ExecutorError> {

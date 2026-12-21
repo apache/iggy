@@ -482,7 +482,9 @@ A cancellation retains the backup directory. If no recovery record exists, inspe
 
 Before the first coordinated selection, the start gate accepts configured slots with no selector. An orphan selector blocks startup. A completed roll on a selected deployment records the new executable and reconciles every selector before reporting success. If the controller exits between those steps, use `resume` to finish selection from the recorded process starts, even if a process has since exited.
 
-After a successful switch, update the deployment file and any service unit to name the selected executable and configuration before enabling normal restarts. Use `select --check` with both the slot and the executable. It refuses starts during a partially installed restore. If a coordinated controller is still running, stop it before using `cancel`. The `restart --cancel` form applies only to a restart. Once the new target has been selected, repair forward or restore the coordinated backup.
+After a successful switch, update the deployment file and any service unit to name the selected executable and configuration before enabling normal restarts. Use `select --check` with both the slot and the executable. It refuses starts during an open restart before target selection and during a partially installed restore.
+
+If a coordinated controller is still running, stop it before using `cancel`. The `restart --cancel` form applies only to a restart. Once the new target has been selected, repair forward or restore the coordinated backup.
 
 ## Move to an independent cluster
 

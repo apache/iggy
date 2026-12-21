@@ -32,14 +32,14 @@ use upgrade::ids::{
     BootIdentity, ClusterLifetime, Digest, DiskIncarnation, MetadataPosition, NodeSlot,
     PlanGeneration,
 };
-use upgrade::journal::{ControlJournal, RecoveryCause, Terminal};
+use upgrade::journal::{ControlJournal, RecoveryCause, RecoveryChoice, Terminal};
 use upgrade::matrix::{DeploymentProfile, StepMode};
 use upgrade::release::ActivationLevel;
 use upgrade::restart::{
     AssessmentInputs, BackupCopy, BackupRecord, BackupSettings, Canary, CanaryLedger,
     CoordinatedKind, CoordinatedPlan, CoordinatedRestart, IdentityProof, Ledger, LedgerEntry,
     PinnedBuild, PlannedSlot, RecoveryRecord, RehearsalReport, RestartExecutor, RestoreOutcome,
-    RunOutcome, StartReport, recovery_point,
+    RunOutcome, StartGateRefusal, StartReport, recovery_point, start_gate_refusal,
 };
 use upgrade::rolling::METADATA_NAMESPACE;
 use upgrade::selection::{Reconciliation, RootIdentity, Selection, SelectionEpoch, SelectionError};
@@ -114,6 +114,100 @@ async fn given_a_supervisor_death_before_and_after_every_restart_effect_when_res
     }
 }
 
+#[tokio::test]
+async fn given_an_open_restart_before_target_selection_when_checking_start_gate_should_refuse_stopped_slots_and_admit_after_cancel()
+ {
+    let clean = Restart::accepted(None).complete().await;
+    let calls = clean.world.state().calls.clone();
+    for pause in ["back_up", "rehearse", "preflight 0", "preflight 2"] {
+        let index = calls
+            .iter()
+            .position(|call| call == pause)
+            .unwrap_or_else(|| panic!("missing call {pause}: {calls:?}"));
+        let mut restart = Restart::accepted(Some((index, Moment::Before)));
+        let crashed = restart.world.crashed.clone();
+        tokio::select! {
+            outcome = restart.controller.run() => panic!("missing pause before {pause}: {outcome:?}"),
+            () = crashed.notified() => {}
+        }
+        let mut reopened = restart.reopen(Crash::Process);
+        assert!(
+            reopened.world.state().running.is_empty(),
+            "{pause}: every slot must be stopped"
+        );
+        assert_eq!(
+            start_gate_refusal(reopened.controller.journal().state()),
+            Some(StartGateRefusal::RestartInProgress),
+            "{pause}: start gate must refuse stopped restart slots"
+        );
+        let _: PlanGeneration = reopened.controller.cancel().expect("cancel");
+        let cancelled = reopened.controller.run().await.expect("cancelled run");
+        assert!(
+            matches!(cancelled, RunOutcome::Cancelled(_)),
+            "{pause}: {cancelled:?}"
+        );
+        assert_eq!(
+            start_gate_refusal(reopened.controller.journal().state()),
+            None,
+            "{pause}: start gate must admit the baseline after cancel"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_booting_target_without_wire_log_when_resuming_after_start_crash_should_wait_and_adopt()
+ {
+    let clean = Restart::accepted(None).complete().await;
+    let reference = clean.world.state().end_state();
+    let start_zero = clean
+        .world
+        .state()
+        .calls
+        .iter()
+        .position(|call| call == "start 0")
+        .expect("start 0");
+
+    let mut restart = Restart::accepted(Some((start_zero, Moment::After)));
+    let crashed = restart.world.crashed.clone();
+    tokio::select! {
+        outcome = restart.controller.run() => panic!("missing crash after start 0: {outcome:?}"),
+        () = crashed.notified() => {}
+    }
+    let started_pid = restart.world.state().running[&NodeSlot(0)].pid;
+    let _: Option<usize> = restart
+        .world
+        .state()
+        .pending_boot_log
+        .insert(NodeSlot(0), 2);
+    let resumed = restart.reopen(Crash::Process).complete().await;
+    assert_eq!(resumed.world.state().running[&NodeSlot(0)].pid, started_pid);
+    assert_eq!(resumed.world.state().end_state(), reference);
+
+    let mut stalled = Restart::accepted(Some((start_zero, Moment::After)));
+    let stalled_crashed = stalled.world.crashed.clone();
+    tokio::select! {
+        outcome = stalled.controller.run() => panic!("missing crash after start 0: {outcome:?}"),
+        () = stalled_crashed.notified() => {}
+    }
+    let _: Option<usize> = stalled
+        .world
+        .state()
+        .pending_boot_log
+        .insert(NodeSlot(0), usize::MAX);
+    let mut stalled = stalled.reopen(Crash::Process);
+    let outcome = stalled.controller.run().await.expect("stalled run");
+    assert!(
+        matches!(
+            &outcome,
+            RunOutcome::Halted(recovery)
+                if recovery.slot == Some(NodeSlot(0))
+                    && recovery.cause == RecoveryCause::TargetStartFailed
+                    && recovery.choice == RecoveryChoice::RepairForwardOrCoordinatedRestore
+        ),
+        "deadline expiry must halt TargetStartFailed: {outcome:?}"
+    );
+}
+
 /// One coordinated restart whose supervisor journal lives on a crashable disk.
 struct Restart {
     _deployment: TempDir,
@@ -138,6 +232,7 @@ struct WorldState {
     crash: Option<(usize, Moment)>,
     calls: Vec<String>,
     next_pid: u32,
+    pending_boot_log: BTreeMap<NodeSlot, usize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -348,6 +443,35 @@ impl RestartExecutor for SimExecutor {
             .copied()
             .into_iter()
             .collect())
+    }
+
+    async fn occupants_for(
+        &mut self,
+        slot: NodeSlot,
+        _build: &PinnedBuild,
+        selected: Option<&Selection>,
+    ) -> Result<Vec<ProcessIdentity>, ExecutorError> {
+        if selected.is_some() {
+            let mut state = self.world.state();
+            if state.running.contains_key(&slot)
+                && let Some(remaining) = state.pending_boot_log.get_mut(&slot)
+                && *remaining > 0
+            {
+                *remaining -= 1;
+                return Err(ExecutorError::Uncertain(format!(
+                    "{slot} logged no replica wire revision yet"
+                )));
+            }
+        }
+        self.occupants(slot).await
+    }
+
+    fn start_settle_budget(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(2)
+    }
+
+    fn start_settle_poll_interval(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(10)
     }
 
     async fn exited(
