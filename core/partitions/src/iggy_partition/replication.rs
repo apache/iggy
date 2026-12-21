@@ -1167,6 +1167,14 @@ where
                 return Err(IggyError::CannotAppendMessage);
             }
             validated.base_offset == expected_offset
+                // The view this backup adopted dropped committed messages that
+                // the primary had stamped, and it never mints their offsets
+                // again. A backup without a live append counter or a journal
+                // takes the primary's stamping, as repair does.
+                || (self.consensus.adopted_below_known_commit()
+                    && !self.offset_space.append_live
+                    && self.log.journal().inner.last_op().is_none()
+                    && validated.base_offset > expected_offset)
         };
         if continues_log {
             return self

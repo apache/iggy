@@ -1878,6 +1878,10 @@ where
     /// kept since: every op in it was acknowledged in `log_view`, so a late
     /// `StartView` of that view must not rewind it.
     probing_acknowledged_log: Cell<bool>,
+    /// The last `StartView` this replica adopted ended below a commit it had
+    /// heard of and never held, so the view dropped messages whose offsets the
+    /// primary will not mint again.
+    adopted_below_known_commit: Cell<bool>,
     /// This replica left `Recovering` through the probe-exhaustion election
     /// on a log read back after a restart (see
     /// [`Self::rejoined_on_recovered_log`]) while

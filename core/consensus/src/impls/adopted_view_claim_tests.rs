@@ -483,6 +483,65 @@ fn given_a_replica_bound_at_its_own_view_when_an_unsolicited_start_view_of_that_
     );
 }
 
+/// A `StartView` of `ADOPTED_VIEW` with an empty log, in the partition group.
+fn empty_partition_view() -> Message<StartViewHeader> {
+    let start_view = make_start_view(ADOPTED_VIEW, 0, 0, ADOPTED_VIEW_PRIMARY, 0);
+    let original = *start_view.header();
+    start_view.transmute_header(|_, header: &mut StartViewHeader| {
+        *header = StartViewHeader {
+            group: PARTITION_GROUP,
+            ..original
+        };
+    })
+}
+
+/// Under `replicated` durability a view change can drop an op with every
+/// copy of it. A backup that heard of its commit and never held the op
+/// adopts the view and forgets the commit.
+#[test]
+fn given_a_backup_that_knows_a_lost_commit_when_the_view_starts_below_it_should_adopt_the_view() {
+    let plane = PlaneKind::Partitions;
+    let knower = backup_in(PARTITION_GROUP, OLD_VIEW, OLD_VIEW, 0, 0);
+    knower.set_recovered_log_complete(false);
+    knower.advance_commit_max(1);
+    knower.enter_view_change(
+        plane,
+        ADOPTED_VIEW,
+        ViewChangeReason::ReceivedStartViewChange,
+    );
+
+    knower.handle_start_view(plane, empty_partition_view().header(), &[]);
+    assert_eq!(
+        knower.status(),
+        Status::Normal,
+        "no replica holds op 1 any more, so refusing the view keeps the backup out"
+    );
+    assert_eq!(
+        knower.commit_max(),
+        0,
+        "a commit the view lost must not apply the op that reuses its number"
+    );
+    assert!(knower.adopted_below_known_commit());
+}
+
+/// Where every acknowledged prepare survives a restart, no valid view change
+/// starts below a known commit, so the backup refuses the view.
+#[test]
+fn given_complete_logs_when_the_view_starts_below_a_known_commit_should_refuse_it() {
+    let plane = PlaneKind::Partitions;
+    let knower = backup_in(PARTITION_GROUP, OLD_VIEW, OLD_VIEW, 0, 0);
+    knower.advance_commit_max(1);
+    knower.enter_view_change(
+        plane,
+        ADOPTED_VIEW,
+        ViewChangeReason::ReceivedStartViewChange,
+    );
+
+    knower.handle_start_view(plane, empty_partition_view().header(), &[]);
+    assert_eq!(knower.status(), Status::ViewChange);
+    assert_eq!(knower.commit_max(), 1);
+}
+
 #[test]
 fn given_a_snapshot_when_a_start_view_replaces_the_head_at_the_same_numbers_should_drop_it() {
     let history = history();
