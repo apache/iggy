@@ -370,7 +370,7 @@ async fn given_objects_a_committed_offset_kept_when_the_consumer_moves_past_them
 /// The consumer rewinds into the segments after the pass that selected them
 /// for their delete and before the job sends its first request.
 #[compio::test]
-async fn given_a_consumer_that_rewinds_while_a_delete_waits_to_run_should_keep_the_objects_until_it_moves_past_them()
+async fn given_a_delete_that_waits_to_run_when_a_consumer_rewinds_should_keep_the_objects_until_it_moves_past_them()
  {
     let records = segment_records(RECEIVER_OPS);
     let (_directory, mut partition) = Box::pin(tiered_partition(&records, 0)).await;
