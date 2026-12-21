@@ -226,7 +226,7 @@ type Client interface {
 	// deferred polls at once, and a call waits for a free slot within its
 	// deadline.
 	//
-	// Uncompressed payloads and user headers alias the reply buffer; copy
+	// Payloads and user headers alias the reply buffer; copy
 	// those bytes to retain only the message you need.
 	PollMessages(
 		ctx context.Context,

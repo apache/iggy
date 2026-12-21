@@ -29,7 +29,6 @@ import (
 	iggcon "github.com/apache/iggy/foreign/go/contracts"
 	ierror "github.com/apache/iggy/foreign/go/errors"
 	"github.com/apache/iggy/foreign/go/internal/batch"
-	"github.com/klauspost/compress/s2"
 )
 
 func DeserializeLogInResponse(payload []byte) *iggcon.IdentityInfo {
@@ -164,9 +163,9 @@ const pollPrefixLength = 16 + iggcon.PartitionContextSize
 // batch length, with each frame's deltas resolved to absolute values. A
 // truncated body is a decode error rather than a shorter batch: silently
 // dropping the tail would let a consumer that commits CurrentOffset skip
-// messages it never saw. Uncompressed payloads and user headers alias the
-// reply buffer; retaining those slices pins it. S2 payloads are copied.
-func DeserializeFetchMessagesResponse(payload []byte, compression iggcon.IggyMessageCompression) (*iggcon.PolledMessage, error) {
+// messages it never saw. Payloads and user headers alias the reply buffer;
+// retaining those slices pins it.
+func DeserializeFetchMessagesResponse(payload []byte) (*iggcon.PolledMessage, error) {
 	if len(payload) == 0 {
 		return &iggcon.PolledMessage{
 			PartitionId:   0,
@@ -186,7 +185,7 @@ func DeserializeFetchMessagesResponse(payload []byte, compression iggcon.IggyMes
 	if err := partitionContext.UnmarshalBinary(payload[16:pollPrefixLength]); err != nil {
 		return nil, err
 	}
-	messages, err := decodeRecords("poll response", payload[pollPrefixLength:], messagesCount, compression)
+	messages, err := decodeRecords("poll response", payload[pollPrefixLength:], messagesCount)
 	if err != nil {
 		return nil, err
 	}
@@ -217,10 +216,9 @@ const (
 // DeserializeFetchSections decodes a fetch reply,
 // [sections_count u32][section header x n][records of each section], into
 // its sections in reply order. The records of each section stay encoded and
-// alias payload, and each section keeps compression for their decode. A
-// refused section carries a nonzero status and no records, and the records
+// alias payload. A refused section carries a nonzero status and no records, and the records
 // of all sections fill the body exactly.
-func DeserializeFetchSections(payload []byte, compression iggcon.IggyMessageCompression) ([]iggcon.FetchMessagesSection, error) {
+func DeserializeFetchSections(payload []byte) ([]iggcon.FetchMessagesSection, error) {
 	if len(payload) < fetchSectionsCountSize {
 		return nil, fmt.Errorf("fetch response: %d bytes is short of the section count", len(payload))
 	}
@@ -239,7 +237,6 @@ func DeserializeFetchSections(payload []byte, compression iggcon.IggyMessageComp
 			CurrentOffset: binary.LittleEndian.Uint64(header[sectionCurrentOffsetAt:]),
 			MessageCount:  binary.LittleEndian.Uint32(header[sectionMessageCountAt:]),
 			NextOffset:    binary.LittleEndian.Uint64(header[sectionNextOffsetAt:]),
-			Compression:   compression,
 		}
 		if err := section.Context.UnmarshalBinary(header[sectionContextAt:sectionNextOffsetAt]); err != nil {
 			return nil, err
@@ -265,14 +262,14 @@ func DeserializeFetchSections(payload []byte, compression iggcon.IggyMessageComp
 }
 
 // DeserializeSectionMessages decodes the records of a served fetch section
-// as DeserializeFetchMessagesResponse decodes a poll reply, with the
-// compression of the section and the same aliasing. A refused section
+// as DeserializeFetchMessagesResponse decodes a poll reply, with the same
+// aliasing. A refused section
 // returns its Err.
 func DeserializeSectionMessages(section iggcon.FetchMessagesSection) (*iggcon.PolledMessage, error) {
 	if section.Err != nil {
 		return nil, section.Err
 	}
-	messages, err := decodeRecords("fetch section", section.Records, section.MessageCount, section.Compression)
+	messages, err := decodeRecords("fetch section", section.Records, section.MessageCount)
 	if err != nil {
 		return nil, err
 	}
@@ -287,7 +284,7 @@ func DeserializeSectionMessages(section iggcon.FetchMessagesSection) (*iggcon.Po
 
 // decodeRecords decodes the batch records of the reply named reply, which
 // declares messagesCount messages.
-func decodeRecords(reply string, records []byte, messagesCount uint32, compression iggcon.IggyMessageCompression) ([]iggcon.IggyMessage, error) {
+func decodeRecords(reply string, records []byte, messagesCount uint32) ([]iggcon.IggyMessage, error) {
 	length := len(records)
 	// The declared count is server-controlled; the allocation hint is capped
 	// by what the body could possibly hold.
@@ -321,28 +318,14 @@ func decodeRecords(reply string, records []byte, messagesCount uint32, compressi
 					"%s: message of %d payload and %d user-header bytes overruns the batch record",
 					reply, frame.PayloadLength, frame.UserHeadersLength)
 			}
-			payloadSlice := records[payloadStart:payloadEnd]
+			// The slices end at their own length, so an append to one copies
+			// it instead of writing over the bytes that follow in the reply.
+			payload := records[payloadStart:payloadEnd:payloadEnd]
 			var userHeaders []byte
 			if frame.UserHeadersLength > 0 {
-				userHeaders = records[payloadEnd:userHeadersEnd]
+				userHeaders = records[payloadEnd:userHeadersEnd:userHeadersEnd]
 			}
 			cursor = userHeadersEnd
-
-			switch compression {
-			case iggcon.MESSAGE_COMPRESSION_S2, iggcon.MESSAGE_COMPRESSION_S2_BETTER, iggcon.MESSAGE_COMPRESSION_S2_BEST:
-				// S2 output is never 0 bytes, so an empty payload was sent raw
-				// and s2.Decode would refuse it as corrupt. A fresh slice keeps
-				// it apart from the reply, as a decoded payload is: the view's
-				// spare capacity runs into the user headers.
-				if len(payloadSlice) == 0 {
-					payloadSlice = []byte{}
-				} else {
-					payloadSlice, err = s2.Decode(nil, payloadSlice)
-					if err != nil {
-						return nil, fmt.Errorf("failed to decode s2 payload: %w", err)
-					}
-				}
-			}
 
 			messages = append(messages, iggcon.IggyMessage{
 				Header: iggcon.MessageHeader{
@@ -357,9 +340,9 @@ func decodeRecords(reply string, records []byte, messagesCount uint32, compressi
 					Timestamp:        record.BaseTimestamp,
 					OriginTimestamp:  record.OriginTimestamp + uint64(frame.TimestampDelta),
 					UserHeaderLength: frame.UserHeadersLength,
-					PayloadLength:    uint32(len(payloadSlice)),
+					PayloadLength:    frame.PayloadLength,
 				},
-				Payload:     payloadSlice,
+				Payload:     payload,
 				UserHeaders: userHeaders,
 			})
 		}

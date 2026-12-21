@@ -44,31 +44,30 @@ type Options struct{ config config }
 func GetDefaultOptions() Options { return Options{config: defaultTcpClientConfig()} }
 
 type IggyTcpClient struct {
-	mtx                sync.Mutex
-	connectMu          sync.Mutex
-	connectionAttempt  *connectAttempt
-	recovery           context.Context
-	recoveryCancel     context.CancelFunc
-	registerGate       chan struct{}
-	closed             chan struct{}
-	closeOnce          sync.Once
-	config             config
-	logger             *slog.Logger
-	MessageCompression iggcon.IggyMessageCompression
-	session            *vsr.Session
-	sessionFence       uint64
-	sessionProtocol    uint32
-	sessionUserID      uint32
-	loggedOut          bool
-	autoLoginBlocked   bool
-	rememberedLogin    AutoLogin
-	epoch              atomic.Pointer[signInEpoch]
-	metadataWatermark  atomic.Uint64
-	operations         *operationRegistry
-	links              *replicaLinks
-	polls              pollRouter
-	groups             groupAssignmentCache
-	topics             topicCache
+	mtx               sync.Mutex
+	connectMu         sync.Mutex
+	connectionAttempt *connectAttempt
+	recovery          context.Context
+	recoveryCancel    context.CancelFunc
+	registerGate      chan struct{}
+	closed            chan struct{}
+	closeOnce         sync.Once
+	config            config
+	logger            *slog.Logger
+	session           *vsr.Session
+	sessionFence      uint64
+	sessionProtocol   uint32
+	sessionUserID     uint32
+	loggedOut         bool
+	autoLoginBlocked  bool
+	rememberedLogin   AutoLogin
+	epoch             atomic.Pointer[signInEpoch]
+	metadataWatermark atomic.Uint64
+	operations        *operationRegistry
+	links             *replicaLinks
+	polls             pollRouter
+	groups            groupAssignmentCache
+	topics            topicCache
 	// deferred holds one slot for each deferred poll and fetch
 	// in flight.
 	deferred chan struct{}
@@ -328,14 +327,9 @@ func (c *IggyTcpClient) SessionDone(ctx context.Context) <-chan struct{} {
 	return c.callEpoch(ctx).ended
 }
 
-// PayloadCompression is the compression that SendMessages applies to payloads.
-func (c *IggyTcpClient) PayloadCompression() iggcon.IggyMessageCompression {
-	return c.MessageCompression
-}
-
 // CheckSendSize fails as SendMessages does for a batch that is too long for
 // one request. payloads and userHeaders are the total bytes of those fields as
-// they are sent, so after compression.
+// they are sent.
 func (c *IggyTcpClient) CheckSendSize(
 	streamId iggcon.Identifier,
 	topicId iggcon.Identifier,
