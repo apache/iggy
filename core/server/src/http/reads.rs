@@ -89,7 +89,7 @@ pub(in crate::http) fn authorize_read(
             users.authorize(|permissioner| rule(permissioner, identity.user_id))
         })
         .map_err(ReadError::Rejected)?;
-    if consistency == Consistency::Linearizable && !state.is_metadata_primary() {
+    if consistency == Consistency::Linearizable && !state.is_settled_metadata_primary() {
         return Err(state.not_primary_read_error(&identity.path_and_query, identity.client_ip));
     }
     Ok(())
@@ -697,8 +697,8 @@ pub(in crate::http) fn topic_durability(
 )]
 pub(in crate::http) mod tests {
     use super::{
-        BarrierWait, FrontierWait, ReadError, authorize_offset_write, barrier_state,
-        hold_for_frontier, read_needs_metadata_frontier,
+        BarrierWait, Consistency, FrontierWait, ReadError, authorize_offset_write, authorize_read,
+        barrier_state, hold_for_frontier, read_needs_metadata_frontier,
     };
     use crate::cluster_meta::ClusterRoster;
     use crate::consumer_group::lease::SessionActivity;
@@ -2397,5 +2397,33 @@ pub(in crate::http) mod tests {
                 assert_eq!(outcome.is_ok(), allowed, "{reason}: {outcome:?}");
             }
         }
+    }
+
+    #[compio::test]
+    async fn given_stepped_down_metadata_primary_when_authorizing_linearizable_read_should_fail_closed()
+     {
+        let state = read_state();
+        let identity =
+            authenticated_identity(&state, ROOT_USER_ID, ROOT_USER_CREATED_AT_MICROS).await;
+        assert!(
+            authorize_read(&state, &identity, Consistency::Linearizable, |_, _| Ok(())).is_ok()
+        );
+
+        state
+            .shard
+            .plane
+            .metadata()
+            .consensus
+            .as_ref()
+            .expect("metadata consensus exists")
+            .begin_view_probe();
+
+        assert!(
+            matches!(
+                authorize_read(&state, &identity, Consistency::Linearizable, |_, _| Ok(())),
+                Err(ReadError::NotPrimary)
+            ),
+            "stepped-down metadata primary must fail closed on linearizable reads"
+        );
     }
 }

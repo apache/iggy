@@ -479,6 +479,8 @@ where
         && !consensus.has_ceded_primaryship()
         && consensus.is_normal()
         && !consensus.is_transferring()
+        && !consensus.has_observed_newer_view()
+        && consensus.has_quorum_lease()
 }
 
 /// Build + best-effort send `Eviction`. `SendError` dropped: eviction is
@@ -514,7 +516,8 @@ mod tests {
     use crate::impls::{ConsensusClock, FixedClock};
     use crate::{CLIENTS_TABLE_MAX, LocalPipeline, RequestEntry};
     use iggy_binary_protocol::{
-        Command, Operation, PrepareHeader, ReplyHeader, RoutedRequestHeader,
+        Command, CommitEntry, HeartbeatState, Operation, PrepareHeader, ReplyHeader,
+        RoutedRequestHeader,
     };
     use message_bus::{BusMessage, SendError};
 
@@ -545,6 +548,10 @@ mod tests {
         reason = "the spy records sends in memory and never waits"
     )]
     impl MessageBus for ClientSpyBus {
+        fn monotonic_micros(&self) -> u64 {
+            0
+        }
+
         fn track_background(&self, _handle: message_bus::JoinHandle<()>) {}
 
         async fn send_to_client(
@@ -1437,5 +1444,47 @@ mod tests {
             ..ReplyHeader::default()
         };
         msg
+    }
+
+    #[test]
+    fn given_primary_that_observed_newer_view_when_checking_primary_gates_should_refuse() {
+        let consensus = VsrConsensus::new(1, 0, 3, 0, ClientSpyBus::new(), LocalPipeline::new());
+        consensus.init();
+        let client_table = fresh_client_table();
+        assert!(is_settled_primary(&consensus));
+        assert!(is_caught_up_primary(&consensus));
+        assert!(is_caught_up_primary_except_barrier(&consensus));
+
+        let newer_commit = CommitEntry::new(0, 0, 1, 5, 1, HeartbeatState::Busy, 1, 0);
+        let _: crate::CommitOutcome = consensus.handle_commit(&newer_commit);
+        assert!(consensus.has_observed_newer_view());
+        assert!(consensus.is_normal());
+
+        assert!(
+            !is_settled_primary(&consensus),
+            "primary that observed a newer view must not count as settled"
+        );
+        assert!(
+            !is_caught_up_primary(&consensus),
+            "primary that observed a newer view must not count as caught up"
+        );
+        assert!(
+            !is_caught_up_primary_except_barrier(&consensus),
+            "primary that observed a newer view must not pass barrier-exempt check"
+        );
+        assert!(
+            matches!(
+                request_preflight(
+                    &consensus,
+                    &client_table,
+                    0xCAFE,
+                    1,
+                    1,
+                    Operation::CreateStream,
+                ),
+                PreflightOutcome::NotReady
+            ),
+            "stale primary that observed a newer view must return NotReady instead of evicting"
+        );
     }
 }

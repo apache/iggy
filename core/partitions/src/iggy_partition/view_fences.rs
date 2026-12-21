@@ -108,6 +108,7 @@ where
         if !self.consensus.is_normal()
             || self.consensus.is_transferring()
             || self.consensus.has_untrusted_log()
+            || self.consensus.needs_superblock_persist()
             || self.view_fenced()
             || self.read_history_is_changing()
         {

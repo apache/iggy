@@ -80,6 +80,7 @@
 //! the one its producer sends again. The held sends of a partition that
 //! stops placing, or that refuses requests, are refused that way at once.
 
+use crate::poll::ConsumerAttachment;
 use crate::rewrite_pacing::backlog_delay;
 use crate::send_routes::SendRoutes;
 use crate::shards_table::ShardsTable;
@@ -187,6 +188,7 @@ struct StagedSend {
     /// and from then on the request that commits where they sit.
     request: Message<RoutedRequestHeader>,
     reply: SubmitReply,
+    attachment: Option<ConsumerAttachment>,
     /// The number of the object that holds the messages.
     object: u64,
     object_id: FreshObjectId,
@@ -204,6 +206,7 @@ struct StagedSend {
 struct DelayedSend {
     request: Message<RoutedRequestHeader>,
     reply: SubmitReply,
+    attachment: Option<ConsumerAttachment>,
     /// The bus's monotonic clock when the shard takes it.
     due_at: u64,
     /// The upload interval of the send, see [`Window::interval_micros`].
@@ -217,6 +220,7 @@ impl DelayedSend {
     const fn new(
         request: Message<RoutedRequestHeader>,
         reply: SubmitReply,
+        attachment: Option<ConsumerAttachment>,
         due_at: u64,
         interval_micros: u64,
         whole_tail_deadline: Option<u64>,
@@ -224,6 +228,7 @@ impl DelayedSend {
         Self {
             request,
             reply,
+            attachment,
             due_at,
             interval_micros,
             whole_tail_deadline,
@@ -745,6 +750,7 @@ where
         &self,
         request: Message<RoutedRequestHeader>,
         reply: SubmitReply,
+        attachment: Option<ConsumerAttachment>,
     ) -> bool
     where
         M: StreamsFrontend,
@@ -753,7 +759,7 @@ where
             .geo_durations(IggyNamespace::from_raw(request.header().group))
             .fresh_upload_interval
             .map(|interval| interval.get_duration());
-        self.offer_fresh_send(request, reply, upload_interval)
+        self.offer_fresh_send_attached(request, reply, attachment, upload_interval)
     }
 
     /// The share of the shard's pending bytes that the waiting sends of one
@@ -812,15 +818,27 @@ where
     /// Whether it refused the send. The caller then refuses the sends of the
     /// partition it keeps behind this one, which would otherwise commit
     /// ahead of the send its producer sends again.
+    #[cfg(test)]
     pub(crate) fn offer_fresh_send(
         &self,
         request: Message<RoutedRequestHeader>,
         reply: SubmitReply,
         upload_interval: Option<Duration>,
     ) -> bool {
+        self.offer_fresh_send_attached(request, reply, None, upload_interval)
+    }
+
+    fn offer_fresh_send_attached(
+        &self,
+        request: Message<RoutedRequestHeader>,
+        reply: SubmitReply,
+        attachment: Option<ConsumerAttachment>,
+        upload_interval: Option<Duration>,
+    ) -> bool {
         let interval_micros =
             upload_interval.map_or_else(|| self.fresh_writes.interval_micros.get(), micros);
-        let refused = self.admit_fresh_send(request, reply, true, interval_micros, None);
+        let refused =
+            self.admit_fresh_send(request, reply, attachment, true, interval_micros, None);
         self.drive_fresh_uploads();
         refused
     }
@@ -833,6 +851,7 @@ where
         &self,
         request: Message<RoutedRequestHeader>,
         reply: SubmitReply,
+        attachment: Option<ConsumerAttachment>,
         may_delay: bool,
         interval_micros: u64,
         whole_tail_deadline: Option<u64>,
@@ -868,7 +887,14 @@ where
                 }
                 self.hold_fresh_send(
                     namespace,
-                    DelayedSend::new(request, reply, due_at, interval_micros, Some(deadline)),
+                    DelayedSend::new(
+                        request,
+                        reply,
+                        attachment,
+                        due_at,
+                        interval_micros,
+                        Some(deadline),
+                    ),
                 );
                 return false;
             }
@@ -882,7 +908,7 @@ where
             self.metrics.record_long_term_delayed_send();
             self.hold_fresh_send(
                 namespace,
-                DelayedSend::new(request, reply, due_at, interval_micros, None),
+                DelayedSend::new(request, reply, attachment, due_at, interval_micros, None),
             );
             return false;
         }
@@ -893,21 +919,16 @@ where
         }
         let admitted = match convert_request_message(namespace, request, ChecksumMode::Skip) {
             Ok(admitted) => admitted,
-            Err(error) => {
-                return deny(&error);
-            }
+            Err(error) => return deny(&error),
         };
         // Checked here as the seal places it, so that no send in a window
         // keeps it from being sealed.
-        let admitted_send = admitted_batch(&admitted).and_then(|batch| {
+        let (batch, blob_checksum, bytes) = match admitted_batch(&admitted).and_then(|batch| {
             let blob = admitted_blob(&admitted)?;
             Ok((batch, placement::blob_checksum(blob), blob.len() as u64))
-        });
-        let (batch, blob_checksum, bytes) = match admitted_send {
+        }) {
             Ok(admitted_send) => admitted_send,
-            Err(error) => {
-                return deny(&error);
-            }
+            Err(error) => return deny(&error),
         };
         // A send is never split, and one that does not fit starts the next
         // object.
@@ -936,6 +957,7 @@ where
             StagedSend {
                 request: admitted,
                 reply,
+                attachment,
                 object: window.sequence,
                 object_id: window.id,
                 bytes,
@@ -1354,6 +1376,7 @@ where
             while let Some(DelayedSend {
                 request,
                 reply,
+                attachment,
                 interval_micros,
                 whole_tail_deadline,
                 ..
@@ -1370,6 +1393,7 @@ where
                 if self.admit_fresh_send(
                     request,
                     reply,
+                    attachment,
                     false,
                     interval_micros,
                     whole_tail_deadline,
@@ -1974,6 +1998,7 @@ where
             let Some(StagedSend {
                 request,
                 reply,
+                attachment,
                 object_id,
                 bytes,
                 ..
@@ -1982,6 +2007,18 @@ where
                 return;
             };
             self.release_staged_send(namespace, bytes);
+            if let Err(error) = self.authorize_partition_write(&request, attachment.as_ref()) {
+                let object = object_id.get();
+                if settle_awaited(&fresh.awaited, object)
+                    && let Some(remote) = partitions.remote_segments()
+                {
+                    remote.settle_fresh_object(object);
+                }
+                self.metrics.record_fresh_send_denied();
+                let _: bool =
+                    Self::answer_partition_submit_deny(request.header(), Some(reply), &error);
+                continue;
+            }
             let (sender, receiver) = consensus::oneshot_channel();
             partitions
                 .on_placed_request_with_reply(request, Some(sender))

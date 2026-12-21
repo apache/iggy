@@ -57,6 +57,10 @@ struct NoopBus;
     reason = "the stub accepts every send at once and never waits"
 )]
 impl MessageBus for NoopBus {
+    fn monotonic_micros(&self) -> u64 {
+        0
+    }
+
     fn track_background(&self, _handle: message_bus::JoinHandle<()>) {}
 
     async fn send_to_client(
@@ -1629,6 +1633,10 @@ impl SpyBus {
     reason = "the spy records sends in memory and never waits"
 )]
 impl MessageBus for SpyBus {
+    fn monotonic_micros(&self) -> u64 {
+        0
+    }
+
     fn track_background(&self, _handle: message_bus::JoinHandle<()>) {}
 
     async fn send_to_client(

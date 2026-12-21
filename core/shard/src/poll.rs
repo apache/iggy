@@ -43,7 +43,10 @@ use iggy_binary_protocol::primitives::partition_history::ConsumerGroupOwner;
 use iggy_binary_protocol::requests::messages::FETCH_REPLY_MARGIN_US;
 use iggy_binary_protocol::requests::system::SessionIdentity;
 use iggy_binary_protocol::requests::users::login_register::CredentialProof;
-use iggy_binary_protocol::{Operation, RoutedRequestHeader};
+use iggy_binary_protocol::{
+    KIND_CONSUMER_GROUP, KIND_EXTERNAL_GROUP, Operation, RoutedRequestHeader, WireConsumer,
+    WireDecode,
+};
 use iggy_common::{IggyError, IggyTimestamp};
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
@@ -245,6 +248,107 @@ where
     M: StreamsFrontend,
     SB: SuperblockStore,
 {
+    /// Re-verify metadata freshness, attached session validity, and write
+    /// permission before a partition write enters consensus (including after
+    /// parking, mode-switch/backlog holds, or fresh-object upload staging).
+    pub(crate) fn authorize_partition_write(
+        &self,
+        request: &Message<RoutedRequestHeader>,
+        attachment: Option<&ConsumerAttachment>,
+    ) -> Result<(), IggyError> {
+        if !self.partition_requests_allowed() {
+            return Err(IggyError::TransientNotAccepted);
+        }
+        let header = request.header();
+        let namespace = IggyNamespace::from_raw(header.group);
+        let streams = self.plane.metadata().mux_stm.streams();
+        if let Some(attachment) = attachment {
+            attachment.validate_write(header.operation, self.bus.realtime_micros())?;
+            if !attachment.metadata.is_valid_for_offset(streams, namespace) {
+                return Err(IggyError::TransientNotAccepted);
+            }
+        }
+        let users = self.plane.metadata().mux_stm.users();
+        // Raw protocol tests without a user table pass `attachment: None` and
+        // leave `users` empty; all production nodes and shell clusters seed
+        // root and always run the permissioner.
+        if attachment.is_none() && users.read(|state| state.items.is_empty()) {
+            return Ok(());
+        }
+        let user_id = attachment.map_or(header.user_id, |attached| attached.session.user_id());
+        let stream_id = namespace.stream_id();
+        let topic_id = namespace.topic_id();
+        let link_group = matches!(
+            header.operation,
+            Operation::StoreConsumerOffset | Operation::DeleteConsumerOffset
+        ) && WireConsumer::decode(request.body()).is_ok_and(|(consumer, _)| {
+            matches!(consumer.kind, KIND_CONSUMER_GROUP | KIND_EXTERNAL_GROUP)
+                && streams.names_link_group(stream_id, topic_id, &consumer.id)
+        });
+        users.authorize(|permissioner| match header.operation {
+            Operation::SendMessages => permissioner.append_messages(user_id, stream_id, topic_id),
+            Operation::StoreConsumerOffset => {
+                permissioner.store_consumer_offset(user_id, stream_id, topic_id)?;
+                if link_group {
+                    permissioner.manage_link_group(user_id, stream_id, topic_id)?;
+                }
+                Ok(())
+            }
+            Operation::DeleteConsumerOffset => {
+                permissioner.delete_consumer_offset(user_id, stream_id, topic_id)?;
+                if link_group {
+                    permissioner.manage_link_group(user_id, stream_id, topic_id)?;
+                }
+                Ok(())
+            }
+            Operation::Reserved
+            | Operation::Register
+            | Operation::NonReplicated
+            | Operation::Logout
+            | Operation::CreateTopicWithAssignments
+            | Operation::CreatePartitionsWithAssignments
+            | Operation::RemoveConsumerGroupMember
+            | Operation::CompleteConsumerGroupRevocation
+            | Operation::TruncatePartition
+            | Operation::FinalizeSession
+            | Operation::CompleteLifecycle
+            | Operation::UpdateStreamResolved
+            | Operation::UpdateTopicResolved
+            | Operation::UpdateUserResolved
+            | Operation::RewrapStreamKeys
+            | Operation::ShadowTopic
+            | Operation::ManageClusterResolved
+            | Operation::BindClusterNode
+            | Operation::ReportClusterTransition
+            | Operation::CreateStream
+            | Operation::DeleteStream
+            | Operation::CreateTopic
+            | Operation::DeleteTopic
+            | Operation::CreatePartitions
+            | Operation::DeletePartitions
+            | Operation::DeleteSegments
+            | Operation::CreateConsumerGroup
+            | Operation::DeleteConsumerGroup
+            | Operation::CreateUser
+            | Operation::DeleteUser
+            | Operation::ChangePassword
+            | Operation::UpdatePermissions
+            | Operation::CreatePersonalAccessToken
+            | Operation::DeletePersonalAccessToken
+            | Operation::JoinConsumerGroup
+            | Operation::LeaveConsumerGroup
+            | Operation::UpdateResource
+            | Operation::RetireGeoOrigin
+            | Operation::ManageCluster
+            | Operation::RetireSession
+            | Operation::InstallConsumerGroupOwner
+            | Operation::TransitionPartitionHistory
+            | Operation::RetireConsumerGroupOwners
+            | Operation::StateMachineCommand
+            | Operation::RollSegment => Ok(()),
+        })
+    }
+
     pub(crate) fn validate_partition_attachment(
         &self,
         request: &Message<RoutedRequestHeader>,
@@ -797,7 +901,7 @@ where
     /// tests that before a read reaches this shard, and a hold can end after
     /// the proof does. Session and permission tests on stale metadata prove
     /// nothing, so a held read must not serve then.
-    fn partition_requests_allowed(&self) -> bool {
+    pub(crate) fn partition_requests_allowed(&self) -> bool {
         self.plane
             .metadata()
             .applied_frontier()
@@ -1138,6 +1242,8 @@ where
                         || !consensus.is_normal()
                         || consensus.is_transferring()
                         || consensus.needs_superblock_persist()
+                        || consensus.has_observed_newer_view()
+                        || !consensus.has_quorum_lease()
                     {
                         return Some(IggyError::TransientNotAccepted);
                     }
@@ -1187,6 +1293,8 @@ where
                     if !consensus.is_primary()
                         || !consensus.is_normal()
                         || consensus.is_transferring()
+                        || consensus.has_observed_newer_view()
+                        || !consensus.has_quorum_lease()
                         || !attachment
                             .metadata
                             .matches_partition(self.shards_table.epoch_for(namespace))
@@ -1313,6 +1421,16 @@ where
             }
         };
         if reply.is_disconnected() {
+            return;
+        }
+        if !self.partition_requests_allowed() {
+            // The only reply on this channel of one slot: an error means that
+            // the requester stopped waiting.
+            let _: Option<()> = reply
+                .try_send(PartitionReadReply::Rejected(
+                    IggyError::TransientNotAccepted,
+                ))
+                .ok();
             return;
         }
         if let Some(attachment) = &attachment {

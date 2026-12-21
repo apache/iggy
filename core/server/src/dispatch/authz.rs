@@ -308,6 +308,14 @@ where
     S: 'static,
     SB: SuperblockStore + 'static,
 {
+    if !shard
+        .plane
+        .metadata()
+        .applied_frontier()
+        .partition_requests_allowed(shard.bus.monotonic_now())
+    {
+        return Err(IggyError::TransientNotAccepted);
+    }
     authorize_attached(attachment, shard.bus.realtime_micros(), || {
         authorize_uid(
             shard,
@@ -865,5 +873,33 @@ mod tests {
                 assert_eq!(verdict_of, verdict, "{operation:?}: {reason}");
             }
         }
+    }
+
+    #[test]
+    fn given_expired_partition_freshness_when_authorizing_served_topic_read_should_refuse() {
+        let now = std::time::Instant::now();
+        let frontier = std::sync::Arc::new(
+            metadata::AppliedFrontier::default()
+                .with_partition_freshness(now, std::time::Duration::from_secs(5)),
+        );
+        // Leave freshness uncredited (expired) on a multi-replica node.
+        assert!(!frontier.partition_requests_allowed(now));
+        let bus = crate::dispatch::test_support::SpyBus::default();
+        let shard = std::rc::Rc::new(crate::dispatch::test_support::test_shard_with_frontier(
+            &bus, 0, 3, 1, frontier,
+        ));
+        let namespace = crate::dispatch::test_support::create_one_partition(&shard);
+        let attachment = crate::dispatch::test_support::attach_root_session(&shard, 1, 1);
+
+        let result = authorize_served_topic_read(
+            &shard,
+            Some(&attachment),
+            namespace,
+            Permissioner::get_consumer_offset,
+        );
+        assert!(
+            matches!(result, Err(IggyError::TransientNotAccepted)),
+            "served topic read must fail closed with TransientNotAccepted once freshness expires, got {result:?}"
+        );
     }
 }

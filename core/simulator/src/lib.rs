@@ -44,6 +44,7 @@ pub mod bus;
 pub mod client;
 mod deps;
 mod executor;
+mod frame_invariants;
 mod geo;
 pub mod geo_fuzz;
 pub mod geo_world;
@@ -62,18 +63,21 @@ use client::SimClient;
 use clock::Clock;
 use consensus::{
     Consensus, ConsensusClock, MetadataHandle, PartitionsHandle, Sequencer, Status, VsrState,
-    is_empty_vote,
 };
 use deps::SimClock;
 use deps::SimSuperblock;
 use deps::{MemStorage, SimJournal};
 use executor::{DetExecutor, RunOutcome, TaskId};
+#[cfg(test)]
+pub(crate) use frame_invariants::single_commit_entry;
+use frame_invariants::{check_partition_ack, view_scoped_partition_frame};
 use iggy_binary_protocol::primitives::partition_history::{ConsumerGroupOwner, PartitionContext};
 use iggy_binary_protocol::requests::cluster::ReportClusterTransitionRequest;
 use iggy_binary_protocol::{
-    Command, CommitEntry, CommitHeader, DoViewChangeHeader, GenericHeader, PrepareHeader,
-    PrepareOkHeader, ReplyHeader, RequestHeader, RoutedRequestHeader, StartViewHeader,
+    Command, GenericHeader, PrepareHeader, ReplyHeader, RequestHeader, RoutedRequestHeader,
 };
+#[cfg(test)]
+use iggy_binary_protocol::{CommitEntry, DoViewChangeHeader};
 use iggy_common::{Durability, IggyError, StorageIncarnation};
 use message_bus::MessageBus;
 use message_bus::installer::conn_info::{ClientConnMeta, ClientTransportKind};
@@ -92,7 +96,10 @@ use replica::{Replica, SIM_INBOX_CAPACITY, ShardParams, new_shard};
 use seeds::SimSeeds;
 use server_common::Message;
 use server_common::disk_io::DiskIo;
-use server_common::sharding::{IggyNamespace, METADATA_GROUP, PartitionLocation, ShardId};
+#[cfg(test)]
+use server_common::sharding::METADATA_GROUP;
+use server_common::sharding::{IggyNamespace, PartitionLocation, ShardId};
+#[cfg(test)]
 use shard::commit_batch;
 use shard::shards_table::ShardsTable;
 use shard::{CONSENSUS_TICK_INTERVAL, PartitionMaterialisation};
@@ -3156,117 +3163,6 @@ fn geo_partitions(inner: &metadata::stm::stream::StreamsInner) -> Vec<IggyNamesp
     namespaces
 }
 
-/// The partition group, incarnation and view of a message the persist gate
-/// holds until the replica's view is durable, or `None` for any other message.
-/// `PrepareOk` names no incarnation, so it is left out. A `StartViewChange` is
-/// left out too, because a replica votes for a view before it enters it.
-#[expect(
-    clippy::wildcard_enum_match_arm,
-    reason = "only `Prepare`, `Commit`, `DoViewChange` and `StartView` carry a view that the gate \
-              holds, and every other of the 37 commands of `Command` passes"
-)]
-fn view_scoped_partition_frame(
-    message: &Message<GenericHeader>,
-) -> Option<(IggyNamespace, u64, (u64, u32))> {
-    let (group, incarnation, epoch) = match message.header().command {
-        Command::Prepare => {
-            let header = message.try_as_typed::<PrepareHeader>().ok()?.header();
-            (
-                header.group,
-                header.partition_incarnation,
-                header.configuration_epoch,
-            )
-        }
-        Command::Commit => {
-            let entry = single_commit_entry(message)?;
-            return (entry.group != METADATA_GROUP).then(|| {
-                (
-                    IggyNamespace::from_raw(entry.group),
-                    entry.partition_incarnation,
-                    (entry.configuration_epoch, entry.view),
-                )
-            });
-        }
-        Command::DoViewChange => {
-            let header = message.try_as_typed::<DoViewChangeHeader>().ok()?.header();
-            // An empty vote leaves its sender in its own view by design: it
-            // holds no log and the sender acks nothing until a transfer.
-            if is_empty_vote(
-                header.untrusted_log(),
-                header.log_scanned(),
-                header.log_view,
-                header.op,
-                header.commit,
-                header.size as usize == size_of::<DoViewChangeHeader>(),
-            ) {
-                return None;
-            }
-            (
-                header.group,
-                header.partition_incarnation,
-                header.configuration_epoch,
-            )
-        }
-        Command::StartView => {
-            let header = message.try_as_typed::<StartViewHeader>().ok()?.header();
-            (
-                header.group,
-                header.partition_incarnation,
-                header.configuration_epoch,
-            )
-        }
-        _ => return None,
-    };
-    (group != METADATA_GROUP).then(|| {
-        (
-            IggyNamespace::from_raw(group),
-            incarnation,
-            (epoch, message.header().view),
-        )
-    })
-}
-
-fn check_partition_ack(replica: &SimReplica, message: &Message<GenericHeader>, seed: u64) {
-    if message.header().command != Command::PrepareOk {
-        return;
-    }
-    let Ok(frame) = message.try_as_typed::<PrepareOkHeader>() else {
-        return;
-    };
-    let header = frame.header();
-    if header.group == METADATA_GROUP {
-        return;
-    }
-    let namespace = IggyNamespace::from_raw(header.group);
-    let Some(copy) = replica
-        .partition_shard(namespace)
-        .plane
-        .partitions()
-        .peek_by_ns(&namespace)
-    else {
-        return;
-    };
-    let group = copy.consensus();
-    if group.configuration_epoch() == header.configuration_epoch && group.view() == header.view {
-        assert!(
-            !copy.requires_state_transfer(),
-            "node {} sent PrepareOk for {namespace:?} op {} while missing its history in epoch {} (seed={seed:#x})",
-            group.node_id(),
-            header.op,
-            header.configuration_epoch
-        );
-    }
-}
-
-/// The entry of a `Commit` frame. The simulated bus sends one entry per
-/// frame, so the first entry is the only one.
-pub(crate) fn single_commit_entry(message: &Message<GenericHeader>) -> Option<CommitEntry> {
-    let batch = message.try_as_typed::<CommitHeader>().ok()?;
-    commit_batch::verified_entries(batch, batch.header().checksum_body)?
-        .first()
-        .copied()
-}
-
 /// How long the reconciler lets a revocation wait for its drain, in microseconds.
 pub(crate) fn rebalancing_timeout_micros() -> u64 {
     configs::server::ServerConfig::default()
@@ -3405,3 +3301,6 @@ mod power_cut_tests;
 
 #[cfg(test)]
 mod selector_volume_tests;
+
+#[cfg(test)]
+mod vsr_serving_tests;

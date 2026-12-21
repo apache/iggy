@@ -1491,6 +1491,68 @@ pub enum PrepareOkOutcome {
     },
 }
 
+/// One heartbeat emitted by the primary in the current quorum window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SentHeartbeat {
+    /// Per-view heartbeat counter (`timestamp_monotonic`).
+    seq: u64,
+    /// Consensus tick when this heartbeat was emitted.
+    sent_tick: u64,
+    /// Bus monotonic microseconds when this heartbeat was emitted.
+    sent_micros: u64,
+}
+
+/// Monotonic heartbeat evidence recorded for one member in the current term.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct QuorumEvidence {
+    /// Heartbeat counter (`timestamp_monotonic`) of the newest reply seen.
+    heartbeat_seq: u64,
+    /// Consensus tick when that heartbeat was sent.
+    sent_tick: u64,
+    /// Bus monotonic microseconds when that heartbeat was sent.
+    sent_micros: u64,
+    /// Whether that reply confirmed the member can acknowledge in this view.
+    acknowledging: bool,
+}
+
+impl QuorumEvidence {
+    fn record(
+        slot: &mut Option<Self>,
+        heartbeat_seq: u64,
+        sent_tick: u64,
+        sent_micros: u64,
+        acknowledging: bool,
+    ) {
+        if slot.is_none_or(|last| {
+            heartbeat_seq > last.heartbeat_seq
+                || (heartbeat_seq == last.heartbeat_seq && !acknowledging)
+        }) {
+            *slot = Some(Self {
+                heartbeat_seq,
+                sent_tick,
+                sent_micros,
+                acknowledging,
+            });
+        }
+    }
+
+    const fn acknowledging_tick(self) -> Option<u64> {
+        if self.acknowledging {
+            Some(self.sent_tick)
+        } else {
+            None
+        }
+    }
+
+    const fn acknowledging_micros(self) -> Option<u64> {
+        if self.acknowledging {
+            Some(self.sent_micros)
+        } else {
+            None
+        }
+    }
+}
+
 /// Eager commits wait for each backup's confirmed durable progress. A peer
 /// paused for progress must not repair fresh operations still waiting to be sent.
 #[derive(Debug)]
@@ -1928,14 +1990,18 @@ where
     /// View and counter of the last emitted or accepted heartbeat. A new
     /// primary's counter can be lower, so freshness is scoped to its view.
     heartbeat_watermark: Cell<(u32, u64)>,
-    /// The counter and the consensus tick of each heartbeat sent in the
-    /// current quorum window, oldest first. A reply counts only if it echoes
-    /// one of them.
-    heartbeats_sent: RefCell<VecDeque<(u64, u64)>>,
-    /// For each member, the send tick of the newest heartbeat that it
-    /// answered in this term as primary. The quorum holds while a quorum of
-    /// members has a tick within the window.
-    quorum_evidence: RefCell<Vec<Option<u64>>>,
+    /// The counter, consensus tick, and monotonic microseconds of each
+    /// heartbeat sent in the current quorum window, oldest first. A reply
+    /// counts only if it echoes one of them.
+    heartbeats_sent: RefCell<VecDeque<SentHeartbeat>>,
+    /// For each member, the newest heartbeat reply seen in this term as
+    /// primary and whether it confirmed an acknowledging member. The quorum
+    /// holds while a quorum of acknowledging members has evidence within the
+    /// window on both the tick clock and the bus's monotonic clock.
+    quorum_evidence: RefCell<Vec<Option<QuorumEvidence>>>,
+    /// Bus monotonic microseconds when the current primary quorum window
+    /// started (or was held behind a pending superblock write).
+    quorum_window_started_micros: Cell<u64>,
     heartbeat_schedule: Cell<HeartbeatSchedule>,
     /// The heartbeat timer expired, or this replica became primary. The
     /// heartbeat leaves on the next grid tick.

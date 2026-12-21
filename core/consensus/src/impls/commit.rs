@@ -15,7 +15,10 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::{CommitOutcome, PREPARE_QUEUE_CEILING, PipelineEntry, Status, VsrAction, VsrConsensus};
+use super::{
+    CommitOutcome, PREPARE_QUEUE_CEILING, PipelineEntry, QuorumEvidence, Status, VsrAction,
+    VsrConsensus,
+};
 
 use crate::vsr_timeout::TimeoutKind;
 use crate::{
@@ -134,25 +137,28 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             return;
         }
         let sent = self.heartbeats_sent.borrow();
-        let Ok(index) = sent.binary_search_by_key(&entry.timestamp_monotonic, |&(ts, _)| ts) else {
+        let Ok(index) = sent.binary_search_by_key(&entry.timestamp_monotonic, |hb| hb.seq) else {
             return;
         };
-        let sent_tick = sent[index].1;
+        let heartbeat = sent[index];
+        drop(sent);
         let mut announcements = self.commit_announcements.borrow_mut();
         let progress = &mut announcements.replicas[usize::from(entry.replica)];
         progress.record_service_reply(
-            sent_tick,
+            heartbeat.sent_tick,
             !entry.acks_fenced() && !entry.storage_recovering() && !entry.copy_unavailable(),
         );
         drop(announcements);
         let mut evidence = self.quorum_evidence.borrow_mut();
-        let member = &mut evidence[usize::from(entry.replica)];
-        // A member that acknowledges nothing in this view keeps no write quorum alive.
-        *member = if entry.acks_fenced() {
-            None
-        } else {
-            (*member).max(Some(sent_tick))
-        };
+        // A member that acknowledges nothing in this view keeps no write quorum
+        // alive, and an older unfenced reply cannot revive a fenced member.
+        QuorumEvidence::record(
+            &mut evidence[usize::from(entry.replica)],
+            heartbeat.seq,
+            heartbeat.sent_tick,
+            heartbeat.sent_micros,
+            !entry.acks_fenced(),
+        );
     }
 
     /// Start a new term as primary. Replies to earlier heartbeats no longer
@@ -160,35 +166,99 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     pub(super) fn reset_quorum_window(&self) {
         self.heartbeats_sent.borrow_mut().clear();
         self.quorum_evidence.borrow_mut().fill(None);
+        self.quorum_window_started_micros
+            .set(self.message_bus.monotonic_micros());
         for member in &mut self.commit_announcements.borrow_mut().replicas {
             member.service_reply = None;
         }
     }
 
+    /// Whether this acting primary still holds a quorum lease on the bus's
+    /// monotonic clock. Independent of tick cadence so a CPU-starved primary
+    /// stops serving reads once the quorum window passes in wall time.
+    #[must_use]
+    pub fn has_quorum_lease(&self) -> bool {
+        if !self.is_acting_primary() {
+            return false;
+        }
+        let quorum = self.quorum_replication();
+        if quorum == 1 {
+            return !self.acks_fenced();
+        }
+        let now_micros = self.message_bus.monotonic_micros();
+        let window_micros = self
+            .heartbeat_schedule
+            .get()
+            .quorum_window_micros(self.group_idle.get());
+        if self.quorum_monotonic_expires_at(now_micros, window_micros, quorum) > now_micros {
+            return true;
+        }
+        self.quorum_window_started_micros
+            .get()
+            .saturating_add(window_micros)
+            > now_micros
+    }
+
+    fn quorum_monotonic_expires_at(
+        &self,
+        now_micros: u64,
+        window_micros: u64,
+        quorum: usize,
+    ) -> u64 {
+        let mut evidence: Vec<Option<u64>> = self
+            .quorum_evidence
+            .borrow()
+            .iter()
+            .map(|entry| entry.and_then(QuorumEvidence::acknowledging_micros))
+            .collect();
+        evidence[usize::from(self.replica.get())] = (!self.acks_fenced()).then_some(now_micros);
+        evidence.sort_unstable_by(|left, right| right.cmp(left));
+        evidence[quorum - 1].map_or(0, |held_since| held_since.saturating_add(window_micros))
+    }
+
     /// Step down when no replication quorum of members that acknowledge in this
-    /// view answered a heartbeat within the last window. Otherwise check again
-    /// on the tick when the current quorum expires.
+    /// view answered a heartbeat within the last window on either the tick
+    /// clock or the bus's monotonic clock. Otherwise check again on the tick
+    /// when the current quorum expires.
     pub(super) fn handle_check_quorum_timeout(&self) {
         if !self.is_acting_primary() {
             return;
         }
         let now = self.now_ticks();
-        let window = self
-            .heartbeat_schedule
-            .get()
-            .quorum_window_ticks(self.group_idle.get());
+        let now_micros = self.message_bus.monotonic_micros();
+        let schedule = self.heartbeat_schedule.get();
+        let idle = self.group_idle.get();
+        let window = schedule.quorum_window_ticks(idle);
+        let window_micros = schedule.quorum_window_micros(idle);
         let quorum = self.quorum_replication();
-        let mut evidence = self.quorum_evidence.borrow().clone();
+        let mut evidence: Vec<Option<u64>> = self
+            .quorum_evidence
+            .borrow()
+            .iter()
+            .map(|entry| entry.and_then(QuorumEvidence::acknowledging_tick))
+            .collect();
         evidence[usize::from(self.replica.get())] = (!self.acks_fenced()).then_some(now);
         evidence.sort_unstable_by(|left, right| right.cmp(left));
         // The quorum holds since the oldest tick among its newest members.
         let expires =
             evidence[quorum - 1].map_or(0, |held_since| held_since.saturating_add(window));
-        if expires <= now {
-            let responding = evidence
+        if expires <= now || !self.has_quorum_lease() {
+            let responding = self
+                .quorum_evidence
+                .borrow()
                 .iter()
-                .flatten()
-                .filter(|&&tick| tick.saturating_add(window) > now)
+                .enumerate()
+                .filter(|&(replica, entry)| {
+                    if replica == usize::from(self.replica.get()) {
+                        !self.acks_fenced()
+                    } else {
+                        entry.is_some_and(|ev| {
+                            ev.acknowledging
+                                && ev.sent_tick.saturating_add(window) > now
+                                && ev.sent_micros.saturating_add(window_micros) > now_micros
+                        })
+                    }
+                })
                 .count();
             tracing::warn!(
                 target: "consensus::impls",

@@ -196,6 +196,13 @@ pub(crate) fn queue_commit_reply<B, P>(
     if consensus.is_learner() {
         return;
     }
+    debug_assert!(
+        !consensus.needs_superblock_persist(),
+        "durable-before-send violated: queueing CommitReply for namespace {} \
+         while the superblock is behind the in-memory view {}",
+        consensus.group(),
+        consensus.view(),
+    );
     let Some(peer) = consensus.members().node(commit.replica) else {
         return;
     };
