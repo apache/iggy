@@ -15,11 +15,13 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use crate::Sender;
 use crate::migration_import::{MigrationImportReply, MigrationImportStep};
+use crate::{ConsumerAttachment, Sender};
 use iggy_binary_protocol::requests::cluster::AttestMigrationRequest;
 use iggy_binary_protocol::responses::cluster::MigrationAttestationResponse;
+use iggy_binary_protocol::{ReplyHeader, RoutedRequestHeader};
 use iggy_common::IggyError;
+use server_common::Message;
 use server_common::sharding::IggyNamespace;
 
 /// The challenge shard zero answers from the applied decision.
@@ -42,4 +44,12 @@ pub struct PartitionImport {
     pub step: MigrationImportStep,
     /// The channel for the answer.
     pub reply: Sender<MigrationImportReply>,
+}
+
+/// A retry that can only read the partition's committed receipt.
+#[derive(Debug)]
+pub struct PartitionReceipt {
+    pub(super) request: Message<RoutedRequestHeader>,
+    pub(super) attachment: Option<ConsumerAttachment>,
+    pub(super) reply: Sender<Result<Message<ReplyHeader>, IggyError>>,
 }

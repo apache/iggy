@@ -139,6 +139,10 @@ Before sealing, check the retained range on every source replica. If the range d
 
 Pause clients before sealing. From `seal_migration`, the server refuses application writes, including polls and fetches that commit offsets. Reads without an offset commit remain possible. A shard checks up to 16 local partition slots per tick and reports a receipt only after a durable checkpoint. Allow for several passes over all slots, checkpoint I/O and replication before the export reaches `Sealed`.
 
+Between `seal_migration` and a grant, a client that lost the reply to a message send or a consumer offset store or delete can still recover its committed receipt. Retry the original request on the same authenticated session with its original request ID (for example through `resolve_operation` in [Client Failover](/docs/clustering/client-failover#retain-uncertain-mutations)).
+
+If the write committed before the partition sealed, the owning shard returns the cached reply without admitting a new write. Otherwise the server returns `ClusterOperationActive` (15002). Do not resend under a new request ID or start a new session while the original write is uncertain. After a grant, the source returns `ClusterMigrated` (15057).
+
 Offset commits can still change during capture. Copy each offset table once, after the source seals.
 
 Set `SealMigration.deadline_us` to the absolute deadline in Unix microseconds. The current primary can request an abort at expiry. A pending grant request alone cannot establish the decision. If a grant reply is lost, resolve the original request before taking any other action. An abort during capture lets ordinary sends and offset commits continue while each partition confirms the abort. Once sealing starts, writes resume only after all partitions unseal.
