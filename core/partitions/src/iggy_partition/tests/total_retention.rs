@@ -15,13 +15,15 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::eviction::{KEEP_NOTHING, chain_records, confirm, evict};
+use super::eviction::{
+    KEEP_NOTHING, chain_records, confirm, evict, reboot, tiered_partition_on_disk,
+};
 use super::segment_chain::tiered_partition;
 use super::*;
 use crate::iggy_partition::retention_end;
 use crate::segment_chain::ChainRecord;
 use crate::{Segment, SegmentLocation, SegmentRemoval};
-use iggy_common::{IggyDuration, IggyExpiry, IggyTimestamp};
+use iggy_common::{IggyDuration, IggyExpiry, IggyTimestamp, PollingStrategy};
 use std::time::Duration;
 
 /// Sealed segments of a partition with [`RECEIVER_OPS`] one-message ops, as
@@ -310,6 +312,59 @@ async fn given_a_remote_segment_when_a_truncation_is_enforced_should_record_the_
         partition.stats.messages_count_inconsistent(),
         messages - (first_end - first_start + 1)
     );
+}
+
+/// A failed unlink, or a power loss before the unlink reached the disk,
+/// leaves the files of a removed segment behind the trim point that the
+/// chain records, and boot loads them as a live segment.
+#[compio::test]
+async fn given_a_removed_segment_whose_files_came_back_when_the_partition_boots_should_poll_past_the_trim_point()
+ {
+    let root = tempfile::tempdir().unwrap();
+    let (config, mut partition) = Box::pin(tiered_partition_on_disk(root.path())).await;
+    let directory = PathBuf::from(config.get_partition_path(1, 1, 0));
+    let (first_start, first_end) = SEALED[0];
+    let leftovers = ["log", "index"].map(|extension| {
+        let path = file(&directory, first_start, extension);
+        let bytes = std::fs::read(&path).unwrap();
+        (path, bytes)
+    });
+    Box::pin(partition.remove_sealed_segments_up_to(first_end)).await;
+    Box::pin(settle_partition_io(&mut partition, &repair_config())).await;
+    assert_eq!(partition.chain_trim_point(), Some(first_end));
+    drop(partition);
+    for (path, bytes) in &leftovers {
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    let mut rebooted = Box::pin(reboot(&config)).await;
+    assert_eq!(starts(&rebooted)[0], first_start);
+    assert_eq!(rebooted.chain_trim_point(), Some(first_end));
+    let last_offset = RECEIVER_OPS - 1;
+    rebooted.offset.store(last_offset, Ordering::Release);
+    rebooted.dirty_offset.store(last_offset, Ordering::Relaxed);
+    rebooted.set_offset_space_used(true);
+    // A consumer that stored an offset in the trimmed range to rewind.
+    commit_consumer_offset(&rebooted, first_start);
+
+    for strategy in [
+        PollingStrategy::offset(first_start),
+        PollingStrategy::first(),
+        PollingStrategy::next(),
+        PollingStrategy::timestamp(IggyTimestamp::from(0)),
+    ] {
+        let args = PollingArgs::new(strategy, 1, false);
+        let result = rebooted
+            .build_poll_plan(PollingConsumer::Consumer(7, 0), &args, false)
+            .execute()
+            .await;
+        assert_eq!(result.read_error, None, "{strategy}");
+        assert_eq!(
+            result.last_matching_offset,
+            Some(first_end + 1),
+            "{strategy} read an offset that the trim removed"
+        );
+    }
 }
 
 #[compio::test]
