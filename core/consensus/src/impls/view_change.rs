@@ -941,7 +941,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         let msg_op = header.op;
         let msg_commit = header.commit;
 
-        if let Some(recovery) = self.recovery_view.get()
+        if let Some(recovery) = self.recovery_view()
             && (!recovery.established
                 || msg_view < recovery.highest
                 || (msg_view == recovery.highest && header.incarnation != self.incarnation()))

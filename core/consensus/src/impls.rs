@@ -1893,7 +1893,7 @@ where
     /// holds. See [`Self::begin_storage_recovery`].
     storage_recovering: Cell<bool>,
     storage_recovering_durable: Cell<bool>,
-    recovery_view: Cell<Option<RecoveryView>>,
+    recovery_view: RefCell<Option<Box<RecoveryView>>>,
     /// This learner's disk may be an old copy of one that already voted, so it
     /// enters a configuration as a recovering voter.
     entry_fenced: Cell<bool>,
@@ -2151,8 +2151,13 @@ struct RecoveryView {
     /// Voters whose copy is gone from a disk that began after the partition.
     gone: u32,
     highest: u32,
-    /// Nodes every counted responder reported retired as lost.
+    /// Nodes that every responder of the current round reported retired as
+    /// lost.
     retired_reports: u32,
+    /// The responders whose answers the current round holds. A round restarts
+    /// when this node retires a node the round's intersection lacks, or when an
+    /// answer names one. Retirements only grow, so such an answer is newer.
+    retired_round: u32,
     /// Members whose latest reply said they retired this node.
     retired_by: u32,
     established: bool,

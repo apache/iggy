@@ -523,6 +523,7 @@ fn given_sparse_members_when_counting_the_roster_should_address_members_not_node
     let recovery = RecoveryView {
         responders: 0b001,
         retired_reports: 1 << 7,
+        retired_round: 0b001,
         ..RecoveryView::default()
     };
     assert_eq!(consensus.waived_members(&recovery), 0b010);

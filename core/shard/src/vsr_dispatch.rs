@@ -347,7 +347,7 @@ where
         let consensus = self.consensus;
         if consensus.awaits_recovery_view() {
             let probe = consensus.storage_view_probe().into_generic().into_frozen();
-            let awaited = consensus.recovery_view_awaited();
+            let awaited = consensus.recovery_probe_targets();
             tracing::trace!(
                 target: "iggy.recovery",
                 namespace_raw = group,
