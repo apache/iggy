@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::eviction::KEEP_NOTHING;
+use super::eviction::{KEEP_NOTHING, chain_records, reboot, tiered_partition_on_disk};
 use super::floor_eviction::apply;
 use super::remote_poll::{attach, layout, polled_all};
 use super::segment_chain::{PREFIX, tiered_partition};
@@ -1293,11 +1293,11 @@ async fn given_sealed_segments_when_asked_for_the_upload_demand_should_follow_th
     let twice = "two wait, so twice the rate";
     assert_eq!(partition.upload_demand(sealed_at), demand(200), "{twice}");
 
-    let oldest = partition.next_segment_upload().unwrap().record;
+    let oldest = partition.sealed_segment_record(0).unwrap();
     partition.note_segment_uploaded(&oldest).unwrap();
     assert_eq!(partition.upload_demand(sealed_at), demand(100));
 
-    let newest = partition.next_segment_upload().unwrap().record;
+    let newest = partition.sealed_segment_record(2).unwrap();
     partition.note_segment_uploaded(&newest);
     let same = "the next segment fills as this one did";
     assert_eq!(partition.upload_demand(sealed_at), demand(100), "{same}");
@@ -1312,10 +1312,13 @@ async fn given_sealed_segments_when_asked_for_the_upload_demand_should_follow_th
     );
 }
 
-/// Marks the two sealed segments of the fixture as stored.
+/// Marks the two sealed segments of the fixture as stored. Their records
+/// are taken from the chain, since a fill set in memory no longer matches
+/// them, and the upload path offers no record that does not.
 fn store_sealed_segments(partition: &mut IggyPartition<IggyMessageBus>) {
-    while let Some(upload) = partition.next_segment_upload() {
-        partition.note_segment_uploaded(&upload.record);
+    for start_offset in [0, 2] {
+        let record = partition.sealed_segment_record(start_offset).unwrap();
+        partition.note_segment_uploaded(&record);
     }
 }
 
@@ -1359,7 +1362,7 @@ async fn given_no_segment_that_waits_when_the_next_seal_is_late_should_lower_the
         bytes_per_sec,
         segment_bytes,
     };
-    let oldest = partition.next_segment_upload().unwrap().record;
+    let oldest = partition.sealed_segment_record(0).unwrap();
     partition.note_segment_uploaded(&oldest).unwrap();
     let waits = "a segment waits";
     let late = after(8_000);
@@ -1520,4 +1523,102 @@ async fn given_segments_sealed_before_tiering_when_their_records_are_hashed_shou
     assert!(partition.take_upload_wanted());
     assert!(partition.upload_lag(now).is_some());
     assert!(partition.eviction_awaits_upload(now));
+}
+
+/// Uploads every segment the primary offers, oldest first, into an empty
+/// store, and applies the advance of each before the next upload starts, as
+/// its commit does. Returns the advances. Fails at the first upload that
+/// does not succeed.
+async fn upload_every_segment(
+    partition: &mut IggyPartition<IggyMessageBus>,
+) -> Vec<AdvanceTieredFloor> {
+    let uploader = uploader(MemoryStore::new());
+    let mut advances = Vec::new();
+    let mut op = 100;
+    while let Some((next, scope, attempt)) = partition.begin_segment_upload() {
+        let outcome = uploader.upload(next.clone(), scope).await;
+        assert!(
+            matches!(outcome, Ok(Ok(()))),
+            "the upload of segment {} failed: {outcome:?}",
+            next.record.start_offset
+        );
+        let advance = partition
+            .finish_segment_upload(attempt, &next.record, &outcome)
+            .unwrap();
+        Box::pin(apply(partition, op, advance)).await;
+        op += 1;
+        advances.push(advance);
+    }
+    advances
+}
+
+/// A power loss after a seal synced the second segment's record but not its
+/// bytes: boot cuts the segment back to its first batch, drops the segment
+/// planted after it, and seals the shorter segment again. `cut` says whether
+/// the power loss cut the segment.
+async fn reseal_after_a_power_loss(
+    config: &PartitionsConfig,
+    partition: IggyPartition<IggyMessageBus>,
+    cut: bool,
+) -> IggyPartition<IggyMessageBus> {
+    let directory = PathBuf::from(config.get_partition_path(1, 1, 0));
+    let planted = partition.log.active_segment().start_offset;
+    drop(partition);
+    for extension in ["log", "index"] {
+        std::fs::remove_file(directory.join(format!("{planted:020}.{extension}"))).unwrap();
+    }
+    if cut {
+        let log = directory.join(format!("{:020}.log", 2));
+        let bytes = std::fs::read(&log).unwrap();
+        let first_batch = usize::try_from(batch_length(&bytes, 0)).unwrap();
+        std::fs::write(&log, &bytes[..first_batch]).unwrap();
+    }
+    let mut partition = Box::pin(reboot(config)).await;
+    assert_eq!(partition.log.active_segment().start_offset, 2);
+    Box::pin(partition.rotate_segment(config)).await.unwrap();
+    Box::pin(settle_partition_io(&mut partition, config)).await;
+    partition
+}
+
+#[compio::test]
+async fn given_a_sealed_record_a_power_loss_outlived_when_the_shorter_segment_seals_should_upload_it()
+ {
+    let root = tempfile::tempdir().unwrap();
+    let (config, partition) = Box::pin(tiered_partition_on_disk(root.path())).await;
+    let mut partition = Box::pin(reseal_after_a_power_loss(&config, partition, true)).await;
+    let segment = partition.log.segments()[1].clone();
+    assert_eq!((segment.start_offset, segment.end_offset), (2, 2));
+
+    let advances = Box::pin(upload_every_segment(&mut partition)).await;
+
+    let ends: Vec<_> = advances.iter().map(|advance| advance.up_to).collect();
+    assert_eq!(ends, [1, 2]);
+    let record = partition.sealed_segment_record(2).unwrap();
+    assert_eq!(
+        (record.end_offset, record.size),
+        (segment.end_offset, segment.size.as_bytes_u64()),
+        "the record describes the segment on disk"
+    );
+    assert_eq!(advances[1].hash, record.hash);
+}
+
+#[compio::test]
+async fn given_a_sealed_record_that_still_matches_when_the_segment_seals_again_should_keep_it() {
+    let root = tempfile::tempdir().unwrap();
+    let (config, partition) = Box::pin(tiered_partition_on_disk(root.path())).await;
+    let recorded = partition.sealed_segment_record(2).unwrap();
+    let directory = PathBuf::from(config.get_partition_path(1, 1, 0));
+    let records = chain_records(&directory).await;
+
+    let mut partition = Box::pin(reseal_after_a_power_loss(&config, partition, false)).await;
+
+    assert_eq!(partition.sealed_segment_record(2), Some(recorded));
+    assert_eq!(
+        chain_records(&directory).await,
+        records,
+        "nothing is hashed again"
+    );
+    let advances = Box::pin(upload_every_segment(&mut partition)).await;
+    let ends: Vec<_> = advances.iter().map(|advance| advance.up_to).collect();
+    assert_eq!(ends, [1, 3]);
 }

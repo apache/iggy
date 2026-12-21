@@ -62,7 +62,7 @@ where
     pub fn next_segment_upload(&self) -> Option<crate::SegmentUpload> {
         let slot = self.oldest_unuploaded_segment()?;
         let (segment, storage) = (&self.log.segments()[slot], &self.log.storages()[slot]);
-        let record = self.undisputed_segment_record(segment.start_offset)?;
+        let record = self.undisputed_segment_record(segment)?;
         let (log_path, index_path) = storage.segment_and_index_paths();
         Some(crate::SegmentUpload {
             disk_io: self.disk_io(),
@@ -660,7 +660,7 @@ where
         if segment.location != SegmentLocation::Uploaded {
             return None;
         }
-        let record = self.undisputed_segment_record(segment.start_offset)?;
+        let record = self.undisputed_segment_record(segment)?;
         self.floor_advance_over(&record)
     }
 
@@ -672,22 +672,24 @@ where
             .find(|segment| segment.sealed && segment.size.as_bytes_u64() > 0)
     }
 
-    /// The chain's record of the sealed segment at `start_offset`, unless an
-    /// advance contradicted it.
+    /// The chain's record of the sealed `segment`, unless an advance
+    /// contradicted it or it is outdated and waits for its hash from disk.
     fn undisputed_segment_record(
         &self,
-        start_offset: u64,
+        segment: &Segment,
     ) -> Option<crate::segment_chain::SegmentRecord> {
         let chain = self.segment_chain.as_ref()?;
-        self.sealed_segment_record(start_offset).filter(|record| {
-            // An advance that ends anywhere inside the segment and does
-            // not match it means the store holds other bytes there.
-            chain
-                .diverged()
-                .range(record.start_offset..=record.end_offset)
-                .next()
-                .is_none()
-        })
+        self.sealed_segment_record(segment.start_offset)
+            .filter(|record| {
+                // An advance that ends anywhere inside the segment and does
+                // not match it means the store holds other bytes there.
+                !chain.outdated(record, segment)
+                    && chain
+                        .diverged()
+                        .range(record.start_offset..=record.end_offset)
+                        .next()
+                        .is_none()
+            })
     }
 
     /// The advance that tells every replica the store holds the segment in

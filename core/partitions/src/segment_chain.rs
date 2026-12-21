@@ -1327,12 +1327,29 @@ impl SegmentChain {
     }
 
     /// Whether the chain holds neither a record of `segment` nor a trim point
-    /// that retires it.
+    /// that retires it. A record that [`Self::outdated`] calls outdated is no
+    /// record, so the segment is hashed from disk again and its new record
+    /// replaces the old one.
     pub(crate) fn lacks_record(&self, segment: &Segment) -> bool {
-        !self.sealed.contains_key(&segment.start_offset)
+        self.sealed
+            .get(&segment.start_offset)
+            .is_none_or(|record| self.outdated(record, segment))
             && self
                 .trim_point
                 .is_none_or(|trim_point| segment.end_offset > trim_point)
+    }
+
+    /// Whether `record` describes other bytes than `segment` holds, while
+    /// neither an advance nor an eviction vouches for it. A seal syncs the
+    /// record before the segment's bytes, so a power loss can cut a segment
+    /// that boot then seals again shorter. The largest timestamp is left
+    /// out, since boot does not always recover it exactly.
+    pub(crate) fn outdated(&self, record: &SegmentRecord, segment: &Segment) -> bool {
+        !self.confirmed.contains(&record.start_offset)
+            && !self.remote.contains(&record.start_offset)
+            && (record.end_offset != segment.end_offset
+                || record.size != segment.size.as_bytes_u64()
+                || record.end_timestamp != segment.end_timestamp)
     }
 
     /// The record of `segment` hashed from disk, with the hash still to fill
