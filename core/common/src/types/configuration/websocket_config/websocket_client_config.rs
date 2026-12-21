@@ -28,7 +28,9 @@ use tungstenite::protocol::WebSocketConfig as TungsteniteConfig;
 /// Configuration for the WebSocket client.
 #[derive(Debug, Clone)]
 pub struct WebSocketClientConfig {
-    /// The address of the Iggy server.
+    /// The address of the Iggy server, or the addresses of several nodes of one cluster separated by
+    /// commas. The client signs in on the first node that answers. While another node follows, it
+    /// waits at most 5 s for a sign-in that a node accepted the connection for.
     pub server_address: String,
     /// Whether to automatically login user after establishing connection.
     pub auto_login: AutoLogin,

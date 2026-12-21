@@ -30,6 +30,7 @@ import (
 	ierror "github.com/apache/iggy/foreign/go/errors"
 	"github.com/apache/iggy/foreign/go/internal/command"
 	"github.com/apache/iggy/foreign/go/internal/hash"
+	"github.com/apache/iggy/foreign/go/internal/vsr"
 )
 
 // SendMessages payload layout a raw request is parsed by.
@@ -46,6 +47,30 @@ func (c *IggyTcpClient) SendMessages(
 	topicId iggcon.Identifier,
 	partitioning iggcon.Partitioning,
 	messages []iggcon.IggyMessage,
+) (*iggcon.SendMessagesResponse, error) {
+	return c.sendMessages(ctx, streamId, topicId, partitioning, messages, c.MessageCompression)
+}
+
+// SendCompressedMessages is SendMessages for payloads that already have the
+// compression of PayloadCompression, so it sends them as they are. A wrapper
+// that compresses them itself can check their size one by one.
+func (c *IggyTcpClient) SendCompressedMessages(
+	ctx context.Context,
+	streamId iggcon.Identifier,
+	topicId iggcon.Identifier,
+	partitioning iggcon.Partitioning,
+	messages []iggcon.IggyMessage,
+) (*iggcon.SendMessagesResponse, error) {
+	return c.sendMessages(ctx, streamId, topicId, partitioning, messages, iggcon.MESSAGE_COMPRESSION_NONE)
+}
+
+func (c *IggyTcpClient) sendMessages(
+	ctx context.Context,
+	streamId iggcon.Identifier,
+	topicId iggcon.Identifier,
+	partitioning iggcon.Partitioning,
+	messages []iggcon.IggyMessage,
+	compression iggcon.IggyMessageCompression,
 ) (*iggcon.SendMessagesResponse, error) {
 	if ctx == nil {
 		return nil, ierror.ErrNilContext
@@ -68,17 +93,31 @@ func (c *IggyTcpClient) SendMessages(
 	}
 
 	request := &command.SendMessages{
-		Compression: c.MessageCompression, StreamId: streamId, TopicId: topicId,
+		Compression: compression, StreamId: streamId, TopicId: topicId,
 		Partitioning: resolved, Messages: messages,
 	}
-	payload, err := request.MarshalBinary()
+	// The request is encoded once, behind the room of its frame header, into a
+	// pooled buffer. Each attempt copies the frame that it sends, so nothing
+	// holds the buffer once this call returns. The encoder keeps the buffer of
+	// a frame that fits the pool within the capacity that the pool takes back.
+	bp := acquireRequestBuf()
+	defer releaseRequestBuf(bp)
+	frame, err := request.AppendBinaryWithin(reserveHeader(*bp), maxPooledBufSize)
+	*bp = frame
 	if err != nil {
 		return nil, err
 	}
+	payload := frame[vsr.HeaderSize:]
 	partitionOffset := sendMetadataLengthSize + int(binary.LittleEndian.Uint32(payload)) - sendMessagesCountSize - partitionIdSize
 	var response []byte
 	for attempt := 0; ; attempt++ {
-		response, err = c.do(ctx, rawRequest{code: command.SendMessagesCode, payload: payload})
+		// The query names the partition, and the operation of an attempt keeps
+		// it, so an attempt after a reroute takes a query of its own.
+		query, queryErr := partitionQuery(command.SendMessagesCode, payload)
+		if queryErr != nil {
+			return nil, queryErr
+		}
+		response, err = c.drive(ctx, command.SendMessagesCode, query, frame, nil, nil)
 		if err == nil {
 			break
 		}

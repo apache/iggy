@@ -39,7 +39,7 @@ on:
         type: string
         required: true
       publish_crates:
-        description: "Rust crates to publish (comma-separated: rust-sdk, rust-cli, rust-binary-protocol, rust-common)"
+        description: "Rust crates to publish (comma-separated: rust-sdk, rust-cli, rust-binary-protocol, rust-common, rust-ipc)"
         type: string
         required: false
         default: ""
@@ -48,8 +48,13 @@ on:
         type: string
         required: false
         default: ""
+      ui_version:
+        description: "Stable Web UI version used for the approved server chart, if different from the Web UI manifest"
+        type: string
+        required: false
+        default: ""
       publish_other:
-        description: "Other SDKs to publish (comma-separated: python, node, java, csharp, go, swift)"
+        description: "Other SDKs to publish (comma-separated: python, node, java, csharp, go, php)"
         type: string
         required: false
         default: ""
@@ -156,6 +161,30 @@ jobs:
           echo "Commit details:"
           git log -1 --pretty=format:"  Author: %an <%ae>%n  Date: %ad%n  Subject: %s" "$COMMIT"
 
+      - name: Check the server chart Web UI version before publishing
+        if: >-
+          !inputs.skip_tag_creation && !inputs.create_edge_docker_tag &&
+          contains(inputs.publish_dockerhub, 'rust-server')
+        env:
+          REVISION: ${{ steps.resolve.outputs.commit }}
+          UI_VERSION: ${{ inputs.ui_version }}
+          COMPONENTS: ${{ inputs.publish_dockerhub }}
+        run: |
+          set -euo pipefail
+          stable='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+          server=$(git show "$REVISION:core/server/Cargo.toml" | python3 -c 'import sys,tomllib; print(tomllib.load(sys.stdin.buffer)["package"]["version"])')
+          if [[ "$server" =~ $stable ]]; then
+            manifest=$(git show "$REVISION:core/web_ui/Cargo.toml" | python3 -c 'import sys,tomllib; print(tomllib.load(sys.stdin.buffer)["package"]["version"])')
+            UI_VERSION=${UI_VERSION:-$manifest}
+            if [[ ! "$UI_VERSION" =~ $stable || "$UI_VERSION" =~ ^0\.([0-4]\.|5\.0$) ]]; then
+              echo "::error::Set ui_version to the approved stable Dioxus Web UI release after 0.5.0."
+              exit 1
+            fi
+            if [[ ",${COMPONENTS//[[:space:]]/}," != *,web-ui,* || "$UI_VERSION" != "$manifest" ]]; then
+              docker buildx imagetools inspect "apache/iggy-web-ui:$UI_VERSION" >/dev/null
+            fi
+          fi
+
   validate-licenses:
     name: Validate third-party licenses (release gate)
     needs: validate
@@ -185,7 +214,7 @@ jobs:
       docker_components: ${{ steps.mk.outputs.docker_components }}
       count: ${{ steps.mk.outputs.count }}
       has_python: ${{ steps.mk.outputs.has_python }}
-      has_swift: ${{ steps.mk.outputs.has_swift }}
+      has_php: ${{ steps.mk.outputs.has_php }}
       has_docker: ${{ steps.mk.outputs.has_docker }}
     steps:
       - name: Download latest copy script from master
@@ -240,14 +269,14 @@ jobs:
             const { execFileSync } = require('node:child_process');
             const componentsB64 = '${{ steps.cfg.outputs.components_b64 }}';
             const cfg = JSON.parse(Buffer.from(componentsB64, 'base64').toString('utf-8') || "{}");
-            const skipReleased = '${{ inputs.create_edge_docker_tag }}' === 'true' &&
-              '${{ inputs.skip_tag_creation }}' !== 'true';
+            const edgeDockerTag = '${{ inputs.create_edge_docker_tag }}' === 'true';
+            const skipReleased = edgeDockerTag && '${{ inputs.skip_tag_creation }}' !== 'true';
 
             const wants = [];
 
             // Parse Rust crates
             ('${{ inputs.publish_crates }}').split(',').map(s => s.trim()).filter(Boolean).forEach(crate => {
-              if (['rust-sdk','rust-cli','rust-binary-protocol','rust-common'].includes(crate)) wants.push(crate);
+              if (['rust-sdk','rust-cli','rust-binary-protocol','rust-common','rust-ipc'].includes(crate)) wants.push(crate);
               else core.warning(`Unknown crate: ${crate}`);
             });
 
@@ -270,7 +299,19 @@ jobs:
 
             // Parse other SDKs
             ('${{ inputs.publish_other }}').split(',').map(s => s.trim()).filter(Boolean).forEach(sdk => {
-              if (['python','node','java','csharp','go','swift'].includes(sdk)) {
+              if (sdk === 'swift') {
+                throw new Error('Run Publish in apache/iggy-swift-sdk to release Swift.');
+              }
+              if (sdk === 'php') {
+                const php = cfg['sdk-php'];
+                if (php?.registry !== 'packagist' || !php.tag_pattern) {
+                  throw new Error('The selected config lacks the sdk-php release definition. Use a commit with PHP publishing support.');
+                }
+                if (edgeDockerTag) {
+                  throw new Error('PHP releases require create_edge_docker_tag=false. Use dev-main for snapshots.');
+                }
+              }
+              if (['python','node','java','csharp','go','php'].includes(sdk)) {
                 wants.push(`sdk-${sdk}`);
               } else {
                 core.warning(`Unknown SDK: ${sdk}`);
@@ -285,7 +326,7 @@ jobs:
               maven: 'java',
               nuget: 'csharp',
               none: 'go',
-              swiftpm: 'swift'
+              packagist: 'php'
             }[entry.registry] || 'unknown');
 
             const targets = [];
@@ -377,7 +418,7 @@ jobs:
               core.setOutput('has_python', 'false');
             }
 
-            core.setOutput('has_swift', String(targets.some(t => t.key === 'sdk-swift')));
+            core.setOutput('has_php', String(targets.some(t => t.key === 'sdk-php')));
 
   check-tags:
     name: Existing tags
@@ -479,17 +520,23 @@ jobs:
             VERSION=$(scripts/extract-version.sh "$KEY" 2>/dev/null || echo "ERROR")
             TAG=$(scripts/extract-version.sh "$KEY" --tag 2>/dev/null || echo "ERROR")
 
-            # Consult --should-tag as the single source of truth for
-            # taggability. It handles SNAPSHOT and "no tag_pattern" in
-            # one place (extract-version.sh:348-360), which keeps this
-            # check in sync with the SDK matrix's own should_tag gate.
-            # A previous inline `[[ $VERSION =~ -SNAPSHOT$ ]]` check
-            # duplicated the rule and would silently drift when a new
-            # SDK added another SNAPSHOT-style pre-release marker.
+            # Use the same version rules as the SDK matrix.
             SHOULD_TAG=$(scripts/extract-version.sh "$KEY" --should-tag 2>/dev/null || echo "false")
+            if [[ "$KEY" == sdk-php ]]; then
+              if [[ "$SHOULD_TAG" != true ]]; then
+                echo "::error::Only stable PHP versions get release tags. Use dev-main for snapshots."
+                exit 1
+              fi
+              for file in composer.json config.m4 Makefile.frag LICENSE NOTICE; do
+                if [[ ! -s "foreign/php/$file" ]]; then
+                  echo "::error::Missing foreign/php/$file at the release commit"
+                  exit 1
+                fi
+              done
+            fi
             if [ "$SHOULD_TAG" = "false" ]; then
-              echo "ℹ️ $NAME: no tag will be created (SNAPSHOT or no tag_pattern)"
-              echo "| $NAME | $VERSION | _(none)_ | ℹ️ No tag (SNAPSHOT / no pattern) |" >> "$GITHUB_STEP_SUMMARY"
+              echo "ℹ️ $NAME: no tag will be created for $VERSION"
+              echo "| $NAME | $VERSION | _(none)_ | ℹ️ No tag |" >> "$GITHUB_STEP_SUMMARY"
               continue
             fi
 
@@ -598,7 +645,7 @@ jobs:
                 echo "" >> "$GITHUB_STEP_SUMMARY"
                 echo "To recover from a wrong-target tag:" >> "$GITHUB_STEP_SUMMARY"
                 echo "1. Verify the intended release commit." >> "$GITHUB_STEP_SUMMARY"
-                echo "2. Delete the existing tag on origin: \`git push --delete origin <tag>\`" >> "$GITHUB_STEP_SUMMARY"
+                echo "2. For PHP, keep the source tag and release a new version. For other components, delete the incorrect tag with \`git push --delete origin <tag>\`." >> "$GITHUB_STEP_SUMMARY"
                 echo "3. Rerun this workflow." >> "$GITHUB_STEP_SUMMARY"
                 echo "" >> "$GITHUB_STEP_SUMMARY"
                 echo "To republish without touching tags, set \`skip_tag_creation: true\` on the workflow dispatch." >> "$GITHUB_STEP_SUMMARY"
@@ -652,9 +699,8 @@ jobs:
               echo "Failing fast to save 20-40 minutes of wasted publishing work; \`create-git-tag\` would hard-fail at tag push time anyway."
               echo ""
               echo "Recovery (verify the intended release commit first):"
-              echo "1. Delete the wrong tag(s) on origin: \`git push --delete origin <tag>\`"
-              echo "2. Or bump the version(s) and rerun the workflow"
-              echo "3. Or rerun with \`skip_tag_creation: true\` to republish artifacts only"
+              echo "- Bump the version and rerun the workflow. Always preserve PHP tags because the mirror refuses to move a published version."
+              echo "- For other components, you can delete the incorrect tag with \`git push --delete origin <tag>\` or set \`skip_tag_creation: true\` to republish artifacts only."
             } >> "$GITHUB_STEP_SUMMARY"
             echo "❌ Wrong-target tags detected: ${WRONG_TARGET_TAGS[*]}"
             echo "See the Wrong-target tags block in the step summary for recovery steps."
@@ -676,49 +722,21 @@ jobs:
       use_latest_ci: ${{ inputs.use_latest_ci }}
       commit: ${{ needs.validate.outputs.commit }}
 
-  # Without a lockfile SwiftPM runs the newest dependency manifests, unsandboxed
-  # on Linux, so the build a consumer would get runs without a write token.
-  build-swift-package:
-    name: Build Swift package
+  build-php-extension:
+    name: Build PHP extension
     needs: [validate, plan, check-tags]
-    if: |
-      needs.validate.outputs.has_targets == 'true' &&
-      needs.plan.outputs.has_swift == 'true'
+    if: needs.plan.outputs.has_php == 'true'
     runs-on: ubuntu-26.04
     permissions:
       contents: read
     steps:
-      - name: Download latest copy script from master
-        if: inputs.use_latest_ci
-        run: |
-          curl -fsSL --retry 5 --retry-all-errors "https://raw.githubusercontent.com/${{ github.repository }}/master/scripts/copy-latest-from-master.sh" \
-            -o /tmp/copy-latest-from-master.sh
-          chmod +x /tmp/copy-latest-from-master.sh
-          echo "✅ Downloaded latest copy script from master"
-
-      - name: Checkout at commit
-        uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           ref: ${{ needs.validate.outputs.commit }}
           persist-credentials: false
-
-      - name: Save and apply latest CI from master
-        if: inputs.use_latest_ci
-        run: |
-          /tmp/copy-latest-from-master.sh save \
-            .github \
-            scripts
-
-          /tmp/copy-latest-from-master.sh apply
-
-      # A cold resolve is what a consumer gets, so this build reads no cache.
-      - name: Setup Swift
-        uses: ./.github/actions/utils/setup-swift
+      - uses: ./.github/actions/php/pre-merge
         with:
-          read-cache: "false"
-
-      - name: Build the published package
-        run: swift build -c release --product Iggy
+          task: build
 
   # Sequential Rust crate publishing to handle dependencies properly
   publish-rust-crates:
@@ -1035,18 +1053,33 @@ jobs:
             Commit: ${{ needs.validate.outputs.commit }}
             Released by: GitHub Actions (workflow ${{ github.run_id }})
 
-  # Non-Docker, non-Rust publishing (Python, Node, Java, C#, Go, Swift SDKs)
+  helm-charts:
+    name: Helm charts
+    needs: [validate, docker-manifests]
+    if: >-
+      !cancelled() && needs.docker-manifests.result == 'success' &&
+      !inputs.dry_run && !inputs.skip_tag_creation && !inputs.create_edge_docker_tag &&
+      (contains(inputs.publish_dockerhub, 'rust-server') || contains(inputs.publish_dockerhub, 'rust-kafka-gateway'))
+    uses: ./.github/workflows/helm.yml
+    permissions:
+      contents: read
+    with:
+      commit: ${{ needs.validate.outputs.commit }}
+      components: ${{ inputs.publish_dockerhub }}
+      ui_version: ${{ inputs.ui_version }}
+
+  # Non-Docker, non-Rust publishing (Python, Node, Java, C#, Go, PHP SDKs)
   # Note: This job runs in parallel with Docker publishing - no dependency between them
   publish:
     name: ${{ matrix.name }}
-    needs: [validate, plan, check-tags, build-python-wheels, build-swift-package, publish-rust-crates]
+    needs: [validate, plan, check-tags, build-python-wheels, build-php-extension, publish-rust-crates]
     if: |
       !cancelled() &&
       needs.check-tags.result == 'success' &&
       needs.validate.outputs.has_targets == 'true' &&
       fromJson(needs.plan.outputs.non_docker_targets).include[0].key != 'noop' &&
       (needs.build-python-wheels.result == 'success' || needs.build-python-wheels.result == 'skipped') &&
-      (needs.build-swift-package.result == 'success' || needs.build-swift-package.result == 'skipped') &&
+      (needs.build-php-extension.result == 'success' || needs.build-php-extension.result == 'skipped') &&
       (needs.publish-rust-crates.result == 'success' || needs.publish-rust-crates.result == 'skipped')
     runs-on: ubuntu-26.04
     permissions:
@@ -1206,24 +1239,12 @@ jobs:
           dry_run: ${{ inputs.dry_run }}
 
       # ─────────────────────────────────────────
-      # Swift Package (Tag-only, root Package.swift)
-      # ─────────────────────────────────────────
-      - name: Prepare Swift tag
-        if: matrix.type == 'swift'
-        uses: ./.github/actions/swift/post-merge
-        with:
-          version: ${{ steps.ver.outputs.version }}
-          tag: ${{ steps.ver.outputs.tag }}
-          dry_run: ${{ inputs.dry_run }}
-
-      # ─────────────────────────────────────────
       # Wait gates: do not push the git tag until the registry is actually
       # serving the new version. The Rust path already does this via
       # wait-for-crate; mirroring it here closes the "artifact published,
       # tag never created" rc1 failure class for foreign SDKs.
       #
-      # Go and Swift have no registry wait: the tag IS the release (the Go
-      # proxy and SwiftPM fetch from git on demand).
+      # Go and PHP require the source tag before consumers can resolve a version.
       # ─────────────────────────────────────────
       - name: Wait for PyPI availability
         if: |
@@ -1321,11 +1342,10 @@ jobs:
 
       # Inline per-row tagging: tightly couple the git tag to the publish that
       # just succeeded for THIS matrix row. should_tag was computed by
-      # extract-version.sh and encodes both the SNAPSHOT skip (mutable Java
-      # releases) and the "no tag_pattern" skip in one place — keeping the
-      # rule symmetric with the docker-manifests job above. The wait gates
+      # extract-version.sh and excludes mutable versions and components
+      # without a tag pattern, as in docker-manifests. The wait gates
       # above ensure the tag is never pushed before the registry is serving
-      # the artifact (Go and Swift are exempt: the tag IS the release).
+      # the artifact. Go and PHP are tag-driven.
       - name: Tag SDK release (${{ matrix.key }})
         if: |
           success() &&
@@ -1358,10 +1378,11 @@ jobs:
         plan,
         check-tags,
         build-python-wheels,
-        build-swift-package,
+        build-php-extension,
         publish-rust-crates,
         publish-docker,
         docker-manifests,
+        helm-charts,
         publish,
       ]
     if: ${{ !cancelled() && needs.validate.outputs.has_targets == 'true' }}
@@ -1437,6 +1458,11 @@ jobs:
               # Determine status emoji based on dry run
               if [ "${{ inputs.dry_run }}" = "true" ]; then
                 STATUS="🔍 Dry run"
+              elif [[ "$REGISTRY" == packagist ]]; then
+                STATUS="Source tag only, check mirror sync"
+                if [[ "${{ inputs.skip_tag_creation }}" == true || "${{ needs.publish.result }}" != success ]]; then
+                  STATUS="Check tag step"
+                fi
               else
                 STATUS="✅ Published"
               fi
@@ -1450,7 +1476,7 @@ jobs:
                 maven)      REGISTRY_DISPLAY="Maven" ;;
                 nuget)      REGISTRY_DISPLAY="NuGet" ;;
                 none)       REGISTRY_DISPLAY="Tag only" ;;
-                swiftpm)    REGISTRY_DISPLAY="Tag only (SwiftPM)" ;;
+                packagist)  REGISTRY_DISPLAY="Packagist via iggy-php-sdk" ;;
                 *)          REGISTRY_DISPLAY="$REGISTRY" ;;
               esac
 
@@ -1492,16 +1518,6 @@ jobs:
               echo
             fi
 
-            if [ "${{ needs.plan.outputs.has_swift }}" = "true" ]; then
-              echo "### Swift Package Build"
-              case "${{ needs.build-swift-package.result }}" in
-                success)   echo "✅ **Swift package built from the root manifest**" ;;
-                failure)   echo "❌ **Swift package build failed**" ;;
-                skipped)   echo "⏭️ **Swift package build was skipped**" ;;
-              esac
-              echo
-            fi
-
             # Rust crates publishing status
             if [ -n "${{ inputs.publish_crates }}" ]; then
               echo "### Rust Crates Publishing (Sequential)"
@@ -1529,6 +1545,15 @@ jobs:
                 skipped)   echo "⏭️ **Manifest creation was skipped**" ;;
               esac
               echo
+              if [ "${{ needs.helm-charts.result }}" != "skipped" ]; then
+                echo "### Helm Charts"
+                case "${{ needs.helm-charts.result }}" in
+                  success)   echo "Stable Helm charts packaged as workflow artifacts: ${{ needs.helm-charts.outputs.chart_count }}" ;;
+                  failure)   echo "❌ **Helm chart packaging failed - check logs for details**" ;;
+                  cancelled) echo "🚫 **Helm chart packaging was cancelled**" ;;
+                esac
+                echo
+              fi
             fi
 
             # SDK publishing status
@@ -1561,10 +1586,11 @@ jobs:
         validate,
         plan,
         build-python-wheels,
-        build-swift-package,
+        build-php-extension,
         publish-rust-crates,
         publish-docker,
         docker-manifests,
+        helm-charts,
         publish,
         summary,
       ]

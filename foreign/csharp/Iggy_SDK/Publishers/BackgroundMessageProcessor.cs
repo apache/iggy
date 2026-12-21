@@ -325,7 +325,9 @@ internal sealed partial class BackgroundMessageProcessor : IAsyncDisposable
     ///     <see cref="IggyPublisherConfig.BackgroundMaxBatchBytes" />. A unit is never split, so either limit may
     ///     overshoot by the last unit's contribution and a unit larger than the byte limit ships whole. A unit
     ///     whose serializer throws is rolled back out and recorded in <see cref="_failed" /> so the wire pass
-    ///     skips it; the remaining units still ship.
+    ///     skips it; the remaining units still ship. The drain also stops before a unit that puts the batch's
+    ///     origin timestamps more than <see cref="uint.MaxValue" /> microseconds apart, and that unit starts the
+    ///     next flush.
     /// </summary>
     private bool AccumulateBatch()
     {
@@ -335,10 +337,24 @@ internal sealed partial class BackgroundMessageProcessor : IAsyncDisposable
         var maxBytes = _config.BackgroundMaxBatchBytes;
         var count = 0;
         var bytes = 0;
+        var earliest = ulong.MaxValue;
+        var latest = ulong.MinValue;
         while (count < _config.BackgroundBatchSize
                && (maxBytes <= 0 || bytes < maxBytes)
-               && _reader.TryRead(out var unit))
+               && _reader.TryPeek(out var unit))
         {
+            // The TCP encoder refuses a batch with a wider span, and with it every send merged into the batch.
+            var (unitEarliest, unitLatest) = unit.OriginTimestampRange;
+            var batchEarliest = Math.Min(earliest, unitEarliest);
+            var batchLatest = Math.Max(latest, unitLatest);
+            if (_units.Count > 0 && batchLatest - batchEarliest > uint.MaxValue)
+            {
+                break;
+            }
+
+            earliest = batchEarliest;
+            latest = batchLatest;
+            _reader.TryRead(out _);
             _units.Add(unit);
             count += unit.Count;
 

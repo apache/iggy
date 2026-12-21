@@ -16,6 +16,9 @@
 // under the License.
 
 use super::*;
+use crate::selector_volume_tests::modes_for;
+use journal::partition_journal::FRONTIER_FILE_NAME;
+use std::collections::BTreeMap;
 
 #[test]
 fn process_crash_preserves_completed_writes_but_power_loss_requires_file_and_directory_sync() {
@@ -72,6 +75,7 @@ fn process_crash_preserves_completed_writes_but_power_loss_requires_file_and_dir
 #[test]
 fn wal_fault_sweep_preserves_acknowledged_history_at_every_io_boundary() {
     block_on(async {
+        let chain = expected_chain();
         let mut cases = 0;
         for mutation in [
             Mutation::Append,
@@ -90,17 +94,28 @@ fn wal_fault_sweep_preserves_acknowledged_history_at_every_io_boundary() {
                     for crash in [Crash::Process, Crash::PowerLoss] {
                         for writeback in [false, true] {
                             let (storage, mut journal) = baseline().await;
-                            storage.fail_at(cut, mode);
+                            storage.fail_at(cut, mode.clone());
                             let completed = mutate(&storage, &mut journal, mutation).await.is_ok();
                             drop(journal);
                             if writeback {
                                 storage.writeback();
                             }
                             storage.crash(crash);
-                            let recovered = PartitionPrepareJournal::open_with_storage(Path::new(WAL), 42, 7, storage.clone()).await.unwrap_or_else(|error| {
-                                panic!("{mutation:?} cut {cut} {operation:?} {mode:?} {crash:?} writeback={writeback}: {error}");
-                            });
-                            assert_recovery(&storage, &recovered, mutation, completed).await;
+                            let case = format!(
+                                "{mutation:?} cut {cut} {operation:?} {mode:?} {crash:?} writeback={writeback}"
+                            );
+                            let recovered = PartitionPrepareJournal::open_with_storage(
+                                Path::new(WAL),
+                                42,
+                                7,
+                                storage.clone(),
+                            )
+                            .await
+                            .unwrap_or_else(|error| panic!("{case}: {error}"));
+                            assert_recovery(
+                                &storage, recovered, mutation, completed, &chain, &case,
+                            )
+                            .await;
                             cases += 1;
                         }
                     }
@@ -133,7 +148,7 @@ fn referenced_wal_fault_sweep_preserves_bodies_through_publication_and_reclamati
                     for crash in [Crash::Process, Crash::PowerLoss] {
                         for writeback in [false, true] {
                             let (storage, mut journal) = referenced_baseline().await;
-                            storage.fail_at(cut, mode);
+                            storage.fail_at(cut, mode.clone());
                             let completed = mutate_referenced(&storage, &mut journal, mutation)
                                 .await
                                 .is_ok();
@@ -177,7 +192,7 @@ fn transfer_fault_sweep_restores_one_complete_materialization_including_the_wal(
             for mode in [FaultMode::Before, FaultMode::After, FaultMode::TornWrite] {
                 for crash in [Crash::Process, Crash::PowerLoss] {
                     let (storage, mut journal) = baseline().await;
-                    storage.fail_at(cut, mode);
+                    storage.fail_at(cut, mode.clone());
                     let completed = install(&storage, &mut journal).await.is_ok();
                     drop(journal);
                     storage.crash(crash);
@@ -389,7 +404,7 @@ fn interrupted_rollback_can_itself_restart_at_every_io_boundary() {
             for mode in [FaultMode::Before, FaultMode::After, FaultMode::TornWrite] {
                 for crash in [Crash::Process, Crash::PowerLoss] {
                     let storage = interrupted_install().await;
-                    storage.fail_at(cut, mode);
+                    storage.fail_at(cut, mode.clone());
                     let _ =
                         install_backup::recover_with_storage(Path::new(DIRECTORY), &storage).await;
                     storage.crash(crash);
@@ -452,7 +467,7 @@ fn failed_durable_completion_never_releases_a_prepare_ack() {
                 persistence
                     .append(first.clone().into_frozen(), true)
                     .unwrap();
-                storage.fail_at(cut, mode);
+                storage.fail_at(cut, mode.clone());
                 assert!(persistence.start());
                 Rc::clone(&persistence).run().await;
                 assert!(persistence.failure().is_some());
@@ -461,6 +476,304 @@ fn failed_durable_completion_never_releases_a_prepare_ack() {
             }
         }
     });
+}
+
+/// A device that writes half a record and reports success leaves bytes no
+/// barrier can vouch for. Recovery may refuse the open or drop the torn
+/// record, and must never surface it as a valid prepare.
+#[test]
+fn given_a_silent_tear_at_any_wal_write_when_recovering_should_surface_no_torn_record() {
+    block_on(async {
+        let chain = expected_chain();
+        let mut cases = 0;
+        let mut refused = 0;
+        for mutation in [
+            Mutation::Append,
+            Mutation::CertifyView,
+            Mutation::Checkpoint,
+            Mutation::CheckpointBufferedTail,
+            Mutation::Truncate,
+            Mutation::Reset,
+        ] {
+            let (storage, mut journal) = baseline().await;
+            storage.clear_trace();
+            mutate(&storage, &mut journal, mutation).await.unwrap();
+            let writes: Vec<usize> = storage
+                .trace()
+                .iter()
+                .enumerate()
+                .filter(|(_, operation)| **operation == StorageOperation::Write)
+                .map(|(cut, _)| cut)
+                .collect();
+            for cut in writes {
+                for crash in [Crash::Process, Crash::PowerLoss] {
+                    for writeback in [false, true] {
+                        let (storage, mut journal) = baseline().await;
+                        storage.fail_at(cut, FaultMode::SilentTornWrite);
+                        let completed = mutate(&storage, &mut journal, mutation).await.is_ok();
+                        drop(journal);
+                        if writeback {
+                            storage.writeback();
+                        }
+                        storage.crash(crash);
+                        let case =
+                            format!("{mutation:?} cut {cut} {crash:?} writeback={writeback}");
+                        match PartitionPrepareJournal::open_with_storage(
+                            Path::new(WAL),
+                            42,
+                            7,
+                            storage.clone(),
+                        )
+                        .await
+                        {
+                            Err(error) => {
+                                assert_eq!(
+                                    error.kind(),
+                                    io::ErrorKind::InvalidData,
+                                    "{case}: {error}"
+                                );
+                                // A silent tear can survive a successful sync and a published frontier.
+                                // Recovery must refuse that case instead of dropping a promised record.
+                                refused += 1;
+                            }
+                            Ok(recovered) => {
+                                assert_recovery(
+                                    &storage, recovered, mutation, completed, &chain, &case,
+                                )
+                                .await;
+                            }
+                        }
+                        cases += 1;
+                    }
+                }
+            }
+        }
+        assert!(cases > 0, "no write was torn");
+        assert!(refused > 0, "no damaged published history was refused");
+    });
+}
+
+async fn assert_recovery(
+    storage: &SimStorage,
+    mut recovered: PartitionPrepareJournal<SimStorage>,
+    mutation: Mutation,
+    completed: bool,
+    chain: &BTreeMap<u64, Vec<u8>>,
+    case: &str,
+) {
+    let checkpoint = recovered.checkpoint_op();
+    let expected = match checkpoint {
+        2 => Some(b"1,2"),
+        7 => Some(b"1-7"),
+        _ => None,
+    };
+    if let Some(expected) = expected {
+        let file = storage
+            .open(Path::new("/partition/materialized"), OpenMode::Read)
+            .await
+            .unwrap();
+        assert_eq!(
+            file.read(0, expected.len()).await.unwrap(),
+            expected,
+            "{case}"
+        );
+    }
+    let valid_checkpoint = match mutation {
+        Mutation::Checkpoint | Mutation::CheckpointBufferedTail => matches!(checkpoint, 0 | 2),
+        Mutation::Reset if recovered.head() == 7 => checkpoint == 7,
+        Mutation::Append | Mutation::CertifyView | Mutation::Truncate | Mutation::Reset => {
+            checkpoint == 0
+        }
+    };
+    assert!(
+        valid_checkpoint && checkpoint <= recovered.head(),
+        "{case}: unexpected checkpoint {checkpoint}"
+    );
+    let head = recovered.head();
+    match mutation {
+        Mutation::Truncate => {
+            assert!([2, 3].contains(&head), "{case}");
+            if completed {
+                assert_eq!(head, 2, "{case}");
+            }
+        }
+        Mutation::Reset => {
+            assert!([3, 7].contains(&head), "{case}");
+            if completed {
+                assert_eq!(head, 7, "{case}");
+            }
+        }
+        Mutation::Checkpoint | Mutation::CheckpointBufferedTail => {
+            let maximum = if matches!(mutation, Mutation::Checkpoint) {
+                3
+            } else {
+                4
+            };
+            assert!((3..=maximum).contains(&head), "{case}");
+            if completed {
+                assert_eq!(checkpoint, 2, "{case}");
+            }
+        }
+        Mutation::Append | Mutation::CertifyView => {
+            assert!((3..=4).contains(&head), "{case}");
+            if completed || recovered.certified_log_view() == Some(2) {
+                assert_eq!(head, 4, "{case}");
+            }
+            if completed && matches!(mutation, Mutation::CertifyView) {
+                assert_eq!(recovered.certified_log_view(), Some(2), "{case}");
+            }
+        }
+    }
+    let entries = recovered.take_recovered_prepares();
+    let expected = chain
+        .range(checkpoint..=head)
+        .map(|(_, bytes)| bytes.as_slice());
+    assert!(
+        entries.iter().map(Message::as_slice).eq(expected),
+        "{case}: recovered prepares differ from the retained chain at checkpoint {checkpoint}, head {head}"
+    );
+}
+
+#[test]
+fn given_an_unpublished_torn_append_when_reopening_should_keep_the_acknowledged_prefix() {
+    block_on(async {
+        let (probe, mut journal) = baseline().await;
+        let entries = journal.prepares().await.unwrap();
+        let last = bytemuck::checked::from_bytes::<PrepareHeader>(
+            &entries.last().unwrap().as_slice()[..size_of::<PrepareHeader>()],
+        );
+        let fourth = prepare(4, last.checksum);
+        probe.clear_trace();
+        journal
+            .append_buffered(fourth.deep_copy().into_frozen())
+            .await
+            .unwrap();
+        let cut = probe
+            .trace()
+            .iter()
+            .position(|op| *op == StorageOperation::Write)
+            .expect("tail write");
+        for crash in [Crash::Process, Crash::PowerLoss] {
+            let (storage, mut wal) = baseline().await;
+            storage.fail_at(cut, FaultMode::SilentTornWrite);
+            wal.append_buffered(fourth.deep_copy().into_frozen())
+                .await
+                .unwrap();
+            drop(wal);
+            storage.writeback();
+            storage.crash(crash);
+            let restored =
+                PartitionPrepareJournal::open_with_storage(Path::new(WAL), 42, 7, storage)
+                    .await
+                    .expect("unpublished tail is repairable");
+            assert_eq!(restored.head(), 3);
+            let held = restored.prepares().await.unwrap();
+            assert!(
+                held.iter()
+                    .map(server_common::Message::as_slice)
+                    .eq(entries.iter().map(server_common::Message::as_slice))
+            );
+        }
+    });
+}
+
+/// A first failure at every I/O boundary of each mutation, a power loss,
+/// then a second failure at every I/O boundary of the recovering open and
+/// another power loss. The third open must preserve acknowledged history or
+/// refuse a frontier whose installation silently wrote a partial slot.
+#[test]
+fn given_a_second_failure_while_recovering_a_wal_when_reopened_should_keep_acknowledged_history() {
+    block_on(async {
+        let chain = expected_chain();
+        let mut cases = 0;
+        for mutation in [
+            Mutation::Append,
+            Mutation::CertifyView,
+            Mutation::Checkpoint,
+            Mutation::Truncate,
+            Mutation::Reset,
+        ] {
+            let (storage, mut journal) = baseline().await;
+            storage.clear_trace();
+            mutate(&storage, &mut journal, mutation).await.unwrap();
+            let first_cuts = storage.trace().len();
+            for cut in 0..first_cuts {
+                for first in [FaultMode::Before, FaultMode::After] {
+                    let (image, completed) = first_failure(mutation, cut, first.clone()).await;
+                    let probe = image.fork();
+                    drop(
+                        PartitionPrepareJournal::open_with_storage(
+                            Path::new(WAL),
+                            42,
+                            7,
+                            probe.clone(),
+                        )
+                        .await,
+                    );
+                    for (second_cut, operation) in probe.trace().into_iter().enumerate() {
+                        for mode in modes_for(operation) {
+                            for writeback in [false, true] {
+                                let storage = image.fork();
+                                storage.fail_at(second_cut, mode.clone());
+                                drop(
+                                    PartitionPrepareJournal::open_with_storage(
+                                        Path::new(WAL),
+                                        42,
+                                        7,
+                                        storage.clone(),
+                                    )
+                                    .await,
+                                );
+                                if writeback {
+                                    storage.writeback();
+                                }
+                                storage.crash(Crash::PowerLoss);
+                                let case = format!(
+                                    "{mutation:?} cut {cut} {first:?}, second cut {second_cut} {mode:?} writeback={writeback}"
+                                );
+                                check_second_recovery(
+                                    &storage, mutation, completed, &mode, &chain, &case,
+                                )
+                                .await;
+                                cases += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(cases > 0, "no recovery was interrupted");
+    });
+}
+
+async fn check_second_recovery(
+    storage: &SimStorage,
+    mutation: Mutation,
+    completed: bool,
+    mode: &FaultMode,
+    chain: &BTreeMap<u64, Vec<u8>>,
+    case: &str,
+) {
+    let path = Path::new(WAL).join(FRONTIER_FILE_NAME);
+    let frontier = storage.open(&path, OpenMode::Read).await.unwrap();
+    let length = frontier.length().await.unwrap();
+    let slot = PARTITION_WAL_BLOCK_SIZE as u64;
+    let result =
+        PartitionPrepareJournal::open_with_storage(Path::new(WAL), 42, 7, storage.clone()).await;
+    if *mode == FaultMode::SilentTornWrite && length == slot + slot / 2 {
+        let Err(error) = result else {
+            panic!("{case}: accepted a partial second frontier slot");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{case}");
+        assert_eq!(
+            error.to_string(),
+            "unknown partition WAL frontier size",
+            "{case}"
+        );
+        return;
+    }
+    let recovered = result.unwrap_or_else(|error| panic!("{case}: {error}"));
+    assert_recovery(storage, recovered, mutation, completed, chain, case).await;
 }
 
 async fn interrupted_install() -> SimStorage {
@@ -667,97 +980,6 @@ async fn mutate(
     }
 }
 
-/// The buffered record is acknowledged by nothing, so recovery may keep or drop
-/// it. Refusing the open is the failure this covers.
-fn assert_buffered_tail_checkpoint(journal: &PartitionPrepareJournal<SimStorage>, completed: bool) {
-    assert!((3..=4).contains(&journal.head()));
-    assert!([0, 2].contains(&journal.checkpoint_op()));
-    if completed {
-        assert_eq!(journal.checkpoint_op(), 2);
-    }
-}
-
-async fn assert_recovery(
-    storage: &SimStorage,
-    journal: &PartitionPrepareJournal<SimStorage>,
-    mutation: Mutation,
-    completed: bool,
-) {
-    match mutation {
-        Mutation::Append => {
-            assert!((3..=4).contains(&journal.head()));
-            if completed {
-                assert_eq!(journal.head(), 4);
-            }
-        }
-        Mutation::CertifyView => {
-            assert!((3..=4).contains(&journal.head()));
-            if completed {
-                assert_eq!(journal.certified_log_view(), Some(2));
-            }
-            if journal.certified_log_view() == Some(2) {
-                assert_eq!(journal.head(), 4);
-            }
-        }
-        Mutation::CheckpointBufferedTail => assert_buffered_tail_checkpoint(journal, completed),
-        Mutation::Checkpoint => {
-            assert_eq!(journal.head(), 3);
-            assert!([0, 2].contains(&journal.checkpoint_op()));
-            if journal.checkpoint_op() == 2 {
-                assert_eq!(
-                    storage
-                        .open(Path::new("/partition/materialized"), OpenMode::Read)
-                        .await
-                        .unwrap()
-                        .read(0, 3)
-                        .await
-                        .unwrap(),
-                    b"1,2"
-                );
-            }
-            if completed {
-                assert_eq!(journal.checkpoint_op(), 2);
-            }
-        }
-        Mutation::Truncate => {
-            assert!([2, 3].contains(&journal.head()));
-            if completed {
-                assert_eq!(journal.head(), 2);
-            }
-        }
-        Mutation::Reset => {
-            assert!([3, 7].contains(&journal.head()));
-            if journal.head() == 7 {
-                assert_eq!(journal.checkpoint_op(), 7);
-                assert_eq!(
-                    storage
-                        .open(Path::new("/partition/materialized"), OpenMode::Read)
-                        .await
-                        .unwrap()
-                        .read(0, 3)
-                        .await
-                        .unwrap(),
-                    b"1-7"
-                );
-            }
-            if completed {
-                assert_eq!(journal.head(), 7);
-            }
-        }
-    }
-    let entries = journal.prepares().await.unwrap();
-    assert_eq!(
-        entries.len() as u64,
-        journal.head() - journal.checkpoint_op()
-            + u64::from(
-                matches!(
-                    mutation,
-                    Mutation::Checkpoint | Mutation::CheckpointBufferedTail
-                ) && journal.checkpoint_op() > 0,
-            )
-    );
-}
-
 async fn install(
     storage: &SimStorage,
     journal: &mut PartitionPrepareJournal<SimStorage>,
@@ -769,4 +991,27 @@ async fn install(
     }
     journal.reset(7, None).await?;
     install_backup::finish_with_storage(Path::new(DIRECTORY), storage).await
+}
+
+/// Every prepare the baseline and its mutations write, by op.
+fn expected_chain() -> BTreeMap<u64, Vec<u8>> {
+    let mut parent = 0;
+    let mut chain = BTreeMap::new();
+    for op in 1..=4 {
+        let prepare = prepare(op, parent);
+        parent = prepare.header().checksum;
+        chain.insert(op, prepare.into_frozen().as_slice().to_vec());
+    }
+    chain
+}
+
+/// The baseline with `mutation` failed at its `cut`th operation and a
+/// power loss after it, and whether the mutation completed.
+async fn first_failure(mutation: Mutation, cut: usize, mode: FaultMode) -> (SimStorage, bool) {
+    let (storage, mut journal) = baseline().await;
+    storage.fail_at(cut, mode);
+    let completed = mutate(&storage, &mut journal, mutation).await.is_ok();
+    drop(journal);
+    storage.crash(Crash::PowerLoss);
+    (storage, completed)
 }

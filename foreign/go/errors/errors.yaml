@@ -1539,6 +1539,18 @@
   code: 15046
   format: "cluster node has no replica certificate pin, which this cluster requires of every voter"
   fields: []
+- name: ClusterMetadataQuorumUnavailable
+  code: 15047
+  format: "metadata voter change needs a live quorum and primary among its target voters"
+  fields: []
+- name: ClusterCutCommitted
+  code: 15048
+  format: "cluster operation already committed its cut and continues to its target"
+  fields: []
+- name: ClusterMetadataVoterRemoved
+  code: 15049
+  format: "cluster node disk was removed from the metadata group and stays fenced"
+  fields: []
 - name: ClusterStoreClaimHeld
   code: 15051
   format: "cluster node claims the store root until the claim moves to a successor"
@@ -1549,11 +1561,11 @@
   fields: []
 - name: ClusterActivationRequiresAuth
   code: 15053
-  format: "release activation requires authenticated replica links"
+  format: "this operation requires authenticated replica links"
   fields: []
 - name: ClusterActivationLevelMismatch
   code: 15054
-  format: "release activation source level differs from the active cluster level"
+  format: "this operation requires a different active cluster level"
   fields: []
 - name: ClusterActivationCancellationClosed
   code: 15055
@@ -1562,4 +1574,36 @@
 - name: ClusterStoreAuthorityUnknown
   code: 15056
   format: "no node claims the store root required for release activation"
+  fields: []
+- name: ClusterMigrated
+  code: 15057
+  format: "this cluster completed a migration. Connect to the destination cluster"
+  fields: []
+- name: ClusterImportClosed
+  code: 15058
+  format: "this cluster is closed for import"
+  fields: []
+- name: ClusterMigrationProducerState
+  code: 15059
+  format: "migration cannot preserve this cluster's idempotent producer state"
+  fields: []
+- name: ClusterAttestationMismatch
+  code: 15060
+  format: "migration attestation does not match the requested operation or challenge"
+  fields: []
+- name: ClusterMigrationUnsupportedProfile
+  code: 15061
+  format: "export requires supported streams and persisted three-copy topics with at most 1000 partitions"
+  fields: []
+- name: ClusterImportNotEmpty
+  code: 15062
+  format: "import requires an empty destination with no previous migration"
+  fields: []
+- name: ClusterMigrationReceiptMismatch
+  code: 15063
+  format: "migration receipt or manifest differs from the frozen inventory"
+  fields: []
+- name: ClusterImportSignatureInvalid
+  code: 15064
+  format: "import signature does not verify the prepared destination and grant evidence"
   fields: []

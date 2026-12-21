@@ -25,15 +25,6 @@ extension Arguments {
         guard let id = ClusterUID(request) else { throw IggyError(.invalidFormat) }
         return id.value
     }
-
-    mutating func clusterPage() throws -> PageQuery {
-        let order: String = try optional("order") ?? "id"
-        guard order == "id" || order == "created" else { throw Fault("unknown cluster page order") }
-        let cursor: String? = try optional("cursor")
-        return try PageQuery(
-            order: order == "id" ? .id : .created, descending: optional("descending") ?? false,
-            limit: optional("limit") ?? PageQuery.defaultLimit, cursor: cursor.map { try PageCursor(text: $0) })
-    }
 }
 
 extension ClusterNodeEndpoint: ArgumentForm {
@@ -137,6 +128,7 @@ private extension ClusterObserverRole {
 private extension ClusterOperationKind {
     func canonical() -> JSON {
         switch self {
+        case .unknown: .string("unknown")
         case .admission: .string("admission")
         case .partitionMove: .string("partition_move")
         case .evacuation: .string("evacuation")

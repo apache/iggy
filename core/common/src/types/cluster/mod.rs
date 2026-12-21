@@ -25,6 +25,7 @@ mod identity;
 mod join_grant;
 mod members;
 mod metadata;
+mod migration;
 mod node;
 mod node_id;
 mod operation;
@@ -44,6 +45,13 @@ pub use members::{
     ClusterObservation, ClusterObserverRole, ClusterReachability, MemberObservation,
 };
 pub use metadata::ClusterMetadata;
+pub use migration::{
+    AttestMigration, BeginImport, BeginMigration, ClusterMigrationBlocker,
+    ClusterMigrationBlockerReason, ClusterMigrationDecision, ClusterMigrationPhase,
+    ClusterMigrationStatus, DecideMigration, MIGRATION_DIGEST_LEN, MigrationAttestation,
+    MigrationDecision, MigrationDigest, MigrationId, MigrationOpening, MigrationSignature,
+    OpenImport, PrepareImport, SealMigration,
+};
 pub use node::ClusterNode;
 pub use node_id::ClusterNodeId;
 /// Earlier name for the cancellation request, retained for existing callers.
@@ -52,12 +60,13 @@ pub type CancelClusterAdmission = CancelClusterOperation;
 pub use operation::{
     ActivateRelease, AdmitClusterNode, CancelClusterOperation, ClusterActivationBlocker,
     ClusterActivationBlockerReason, ClusterActivationStatus, ClusterGroupActivation,
-    ClusterGroupMovePhase, ClusterGroupMovement, ClusterGroupProgress, ClusterMetadataTransition,
-    ClusterMutation, ClusterNodeStop, ClusterOperation, ClusterOperationBlocker,
-    ClusterOperationChoice, ClusterOperationKind, ClusterOperationSelector, ClusterOperationState,
-    ClusterPlacementPhase, ClusterPlacementStatus, ClusterRequestId, ClusterStoreBlocker,
-    EvacuateClusterNode, MaintainClusterNode, MoveClusterPartition, PartitionStoreBlocker,
-    PromoteMetadataVoters, RedistributeClusterNodes, RemoveMetadataVoter, ReplaceClusterNode,
+    ClusterGroupMovePhase, ClusterGroupMovement, ClusterGroupProgress, ClusterMetadataQuorum,
+    ClusterMetadataTransition, ClusterMutation, ClusterNodeStop, ClusterOperation,
+    ClusterOperationBlocker, ClusterOperationChoice, ClusterOperationKind,
+    ClusterOperationSelector, ClusterOperationState, ClusterPlacementPhase, ClusterPlacementStatus,
+    ClusterRequestId, ClusterStoreBlocker, EvacuateClusterNode, MaintainClusterNode,
+    MoveClusterPartition, PartitionStoreBlocker, PromoteMetadataVoters, RedistributeClusterNodes,
+    RemoveMetadataVoter, ReplaceClusterNode,
 };
 pub use role::ClusterNodeRole;
 pub use status::ClusterNodeStatus;

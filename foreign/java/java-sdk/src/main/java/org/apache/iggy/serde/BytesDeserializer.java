@@ -118,6 +118,9 @@ public final class BytesDeserializer {
     private static final int MIN_PARTITION_BYTES =
             2 * Integer.BYTES + 4 * Long.BYTES + PartitionContext.ENCODED_SIZE + 2;
     private static final int OPEN_FILES_FIELDS_BYTES = 2 * Long.BYTES;
+    // The user id of a client that has not signed in, WIRE_NO_USER_ID in core/common/src/wire_conversions.rs. The
+    // root user has id 0.
+    private static final long NO_USER_ID = 0xFFFF_FFFFL;
 
     private BytesDeserializer() {}
 
@@ -619,13 +622,14 @@ public final class BytesDeserializer {
         var clientId = response.readUnsignedIntLE();
         var userId = response.readUnsignedIntLE();
         var userIdOptional = Optional.<Long>empty();
-        if (userId != 0) {
+        if (userId != NO_USER_ID) {
             userIdOptional = Optional.of(userId);
         }
         var transport = switch (response.readUnsignedByte()) {
             case 1 -> "Tcp";
             case 2 -> "Quic";
             case 4 -> "WebSocket";
+            case 5 -> "Ipc";
             default -> "Unknown";
         };
         var addressLength = response.readUnsignedIntLE();

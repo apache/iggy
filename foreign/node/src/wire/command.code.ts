@@ -31,6 +31,7 @@ export const COMMAND_CODE = {
   GetMe: 20,
   GetClient: 21,
   GetClients: 22,
+  GetIpcKey: 23,
   GetUser: 31,
   GetUsers: 32,
   CreateUser: 33,
@@ -84,6 +85,8 @@ export const COMMAND_CODE = {
   GetClusterMembers: 700,
   GetClusterOperation: 701,
   ManageCluster: 702,
+  AttestMigration: 703,
+  ImportPartition: 704,
 };
 
 const reverseCommandCodeMap = reverseRecord(COMMAND_CODE);

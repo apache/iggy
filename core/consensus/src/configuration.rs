@@ -498,7 +498,11 @@ impl GroupConfiguration {
 
     /// Whether this configuration binds `node` to the disk `storage`. A
     /// static configuration binds no disk.
-    pub(crate) fn binds(
+    ///
+    /// # Errors
+    /// Returns [`ConfigurationMismatch::ForeignDisk`] when the configuration
+    /// binds `node` to a different disk incarnation.
+    pub fn binds(
         &self,
         node: u8,
         storage: StorageIncarnation,

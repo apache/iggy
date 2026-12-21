@@ -19,6 +19,8 @@
 use super::common_move::expect_offset;
 use super::common_move::{MOVE_BUDGET, POLL_INTERVAL, create_topic, expect_messages, send};
 use super::membership_admin::assert_unauthorized;
+#[cfg(target_os = "linux")]
+use super::metadata_changes::node_reader;
 use super::metadata_membership::metadata_primary;
 #[cfg(target_os = "linux")]
 use super::metadata_membership::refused_boot;
@@ -988,7 +990,7 @@ async fn given_an_activated_candidate_checkpoint_when_the_previous_build_reopens
         candidate.select(harness.node_mut(slot));
         assert!(
             refusal.contains(
-                "snapshot format version 26 is incompatible with this build, which reads version 25"
+                "snapshot format version 29 is incompatible with this build, which reads version 25"
             ),
             "the previous reader refused for an unexpected reason: {refusal}"
         );
@@ -1020,6 +1022,106 @@ async fn given_an_activated_candidate_checkpoint_when_the_previous_build_reopens
     expect_messages(&restored, &stream, &topic, 0, 8).await;
     send(&restored, &stream, &topic, 0, 8..9).await;
     expect_messages(&restored, &stream, &topic, 0, 9).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn given_an_open_readiness_obligation_when_another_disk_takes_the_slot_should_keep_it_until_the_original_disk_returns()
+ {
+    let responses = Arc::new(Mutex::new(BTreeMap::new()));
+    let observed = Arc::clone(&responses);
+    let held = Arc::new(AtomicU32::new(0));
+    let blocked = Arc::clone(&held);
+    let mut harness = activation_cluster(move |frame| {
+        let Some((node, readiness)) = readiness_response(frame) else {
+            return true;
+        };
+        observed
+            .lock()
+            .expect("lock captured readiness")
+            .insert(node, readiness);
+        blocked.load(Ordering::Acquire) & (1 << node) == 0
+    })
+    .await;
+    let primary = metadata_primary(&harness, &VOTERS).await;
+    let replaced = VOTERS
+        .into_iter()
+        .find(|&node| node != primary)
+        .expect("a backup");
+    held.store(1 << replaced, Ordering::Release);
+    let client = harness
+        .root_client_for_node(usize::from(primary))
+        .await
+        .expect("primary client");
+    let (_, operation) = submit_activation(&client).await;
+    let original = await_readiness(&responses, replaced, |frame| {
+        frame.generation == operation.operation_id
+    })
+    .await;
+    harness
+        .kill_node(usize::from(replaced))
+        .expect("stop the voter that owes readiness");
+    let disk = harness.node(usize::from(replaced)).data_path();
+    let aside = disk.with_extension("original");
+    fs::rename(&disk, &aside).expect("move the stopped disk aside");
+    fs::create_dir(&disk).expect("put an empty disk in its place");
+    held.store(0, Ordering::Release);
+    let replacement = usize::from(replaced);
+    if let Err(error) = harness.start_node(replacement) {
+        harness
+            .kill_node(replacement)
+            .expect("stop any surviving process after the start failure");
+        panic!("start the replacement disk: {error}");
+    }
+    let reader = node_reader(&harness, replacement).await;
+    let stats = reader
+        .get_stats()
+        .await
+        .expect("read fresh local stats from the replacement");
+    assert_eq!(
+        Some(stats.process_id),
+        harness.node(replacement).process_id()
+    );
+    let pending = await_operation(&client, operation.operation_id, |state| {
+        state.state == ClusterOperationState::Pending
+            && state
+                .activation
+                .and_then(|status| status.blocker)
+                .is_some_and(|blocker| {
+                    blocker.node_id.get() == replaced
+                        && u128::from(blocker.storage_incarnation) == original.disk
+                })
+    })
+    .await;
+    harness
+        .kill_node(replacement)
+        .expect("stop the voter on the other disk");
+    let before_return = await_operation(&client, operation.operation_id, |_| true).await;
+    fs::remove_dir_all(&disk).expect("remove the other disk");
+    fs::rename(&aside, &disk).expect("return the original disk");
+    harness
+        .start_node(usize::from(replaced))
+        .expect("reopen the original disk");
+    let complete = await_operation(&client, operation.operation_id, |state| {
+        state.state == ClusterOperationState::Completed
+    })
+    .await;
+
+    assert_eq!(
+        pending
+            .activation
+            .expect("activation status")
+            .groups_crossed,
+        0
+    );
+    assert_eq!(before_return.state, ClusterOperationState::Pending);
+    assert_eq!(
+        complete
+            .activation
+            .expect("activation status")
+            .groups_crossed,
+        3
+    );
 }
 
 #[cfg(target_os = "linux")]
@@ -1060,27 +1162,7 @@ async fn activation_cluster(filter: impl Fn(&[u8]) -> bool + Send + Sync + 'stat
         .expect("activation harness");
     harness.start().await.expect("start the voters");
     let client = harness.tcp_root_client().await.expect("root client");
-    let deadline = Instant::now() + MOVE_BUDGET;
-    loop {
-        let members = client
-            .get_cluster_members_page(&PageQuery::default())
-            .await
-            .expect("read members");
-        if members.members.items.len() == VOTERS.len()
-            && harness.all_servers().iter().all(|server| {
-                registered_disks(server, members.revision)
-                    .into_iter()
-                    .eq(VOTERS)
-            })
-        {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "all required votes must have a bound disk"
-        );
-        sleep(POLL_INTERVAL).await;
-    }
+    await_registered_disks(&harness, &client).await;
     create_topic(
         &client,
         STREAM_NAME,
@@ -1099,7 +1181,34 @@ async fn activation_cluster(filter: impl Fn(&[u8]) -> bool + Send + Sync + 'stat
     harness
 }
 
-fn registered_disks(server: &ServerHandle, revision: u64) -> BTreeSet<u8> {
+pub(super) async fn await_registered_disks(
+    harness: &TestHarness,
+    client: &IggyClient,
+) -> ClusterMembers {
+    let deadline = Instant::now() + MOVE_BUDGET;
+    loop {
+        let members = client
+            .get_cluster_members_page(&PageQuery::default())
+            .await
+            .expect("read members");
+        if members.members.items.len() == VOTERS.len()
+            && harness.all_servers().iter().all(|server| {
+                registered_disks(server, members.revision)
+                    .into_iter()
+                    .eq(VOTERS)
+            })
+        {
+            return members;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "all required votes must have a bound disk"
+        );
+        sleep(POLL_INTERVAL).await;
+    }
+}
+
+pub(super) fn registered_disks(server: &ServerHandle, revision: u64) -> BTreeSet<u8> {
     let data = fs::read(server.data_path().join("metadata/journal.wal"))
         .expect("read the new cluster's metadata journal");
     let size_offset = std::mem::offset_of!(GenericHeader, size);
@@ -1156,7 +1265,7 @@ fn prepare_group(frame: &[u8]) -> Option<u64> {
     ))
 }
 
-async fn submit_activation(client: &impl Client) -> (ActivateRelease, ClusterMutation) {
+pub(super) async fn submit_activation(client: &impl Client) -> (ActivateRelease, ClusterMutation) {
     let request_id = ClusterRequestId::generate().expect("activation id");
     let deadline = Instant::now() + MOVE_BUDGET;
     loop {
@@ -1184,7 +1293,7 @@ async fn submit_activation(client: &impl Client) -> (ActivateRelease, ClusterMut
     }
 }
 
-async fn await_operation(
+pub(super) async fn await_operation(
     client: &IggyClient,
     operation_id: u64,
     ready: impl Fn(&ClusterOperation) -> bool,

@@ -35,7 +35,7 @@ pub use crate::clients::client_builder::IggyClientBuilder;
 pub use crate::clients::consumer::{IggyConsumer, IggyConsumerState, ReceivedMessage};
 pub use crate::clients::consumer_builder::IggyConsumerBuilder;
 pub use crate::clients::geo_consumer::{
-    GeoOrigin, GeoReadError, GeoReceivedMessage, GeoSources, IggyGeoConsumer,
+    GeoOrigin, GeoRead, GeoReadError, GeoReceivedMessage, GeoSources, IggyGeoConsumer,
 };
 pub use crate::clients::geo_consumer_builder::IggyGeoConsumerBuilder;
 pub use crate::clients::producer::IggyProducer;
@@ -62,15 +62,15 @@ pub use iggy_common::{
     CancelClusterOperation, ClusterActivationBlocker, ClusterActivationBlockerReason,
     ClusterActivationStatus, ClusterCommittedRole, ClusterGroupActivation, ClusterGroupMovePhase,
     ClusterGroupMovement, ClusterGroupProgress, ClusterIdentity, ClusterMember,
-    ClusterMemberIntent, ClusterMembers, ClusterMetadataTransition, ClusterMutation,
-    ClusterNodeEndpoint, ClusterNodeId, ClusterNodeStop, ClusterObservation, ClusterObserverRole,
-    ClusterOperation, ClusterOperationBlocker, ClusterOperationChoice, ClusterOperationKind,
-    ClusterOperationSelector, ClusterOperationState, ClusterPlacementPhase, ClusterPlacementStatus,
-    ClusterReachability, ClusterRequestId, ClusterStoreBlocker, EvacuateClusterNode,
-    JoinGrantSecret, JoinGrantVerifier, MAX_ADMISSION_TTL_US, MaintainClusterNode,
-    MemberObservation, MoveClusterPartition, PartitionStoreBlocker, PromoteMetadataVoters,
-    RedistributeClusterNodes, RemoveMetadataVoter, ReplaceClusterNode, ReplicaEndpoint,
-    ReplicaEndpointError, StorageIncarnation,
+    ClusterMemberIntent, ClusterMembers, ClusterMetadataQuorum, ClusterMetadataTransition,
+    ClusterMutation, ClusterNodeEndpoint, ClusterNodeId, ClusterNodeStop, ClusterObservation,
+    ClusterObserverRole, ClusterOperation, ClusterOperationBlocker, ClusterOperationChoice,
+    ClusterOperationKind, ClusterOperationSelector, ClusterOperationState, ClusterPlacementPhase,
+    ClusterPlacementStatus, ClusterReachability, ClusterRequestId, ClusterStoreBlocker,
+    EvacuateClusterNode, JoinGrantSecret, JoinGrantVerifier, MAX_ADMISSION_TTL_US,
+    MaintainClusterNode, MemberObservation, MoveClusterPartition, PartitionStoreBlocker,
+    PromoteMetadataVoters, RedistributeClusterNodes, RemoveMetadataVoter, ReplaceClusterNode,
+    ReplicaEndpoint, ReplicaEndpointError, StorageIncarnation,
 };
 pub use iggy_common::{
     Aes256GcmEncryptor, Args, ArgsOptional, AutoCommit, AutoLogin, BatchProducer, CacheMetrics,
@@ -96,6 +96,13 @@ pub use iggy_common::{
     UndecodedRecord, UserCreateOptions, UserId, UserInfo, UserInfoDetails, UserStatus,
     UserUpdateOptions, Validatable, WebSocketClientConfig, WebSocketClientConfigBuilder,
     WebSocketClientReconnectionConfig, WebSocketConfig, defaults, locking, topic_option_keys,
+};
+pub use iggy_common::{
+    AttestMigration, BeginImport, BeginMigration, ClusterMigrationBlocker,
+    ClusterMigrationBlockerReason, ClusterMigrationDecision, ClusterMigrationPhase,
+    ClusterMigrationStatus, ClusterUid, DecideMigration, MigrationAttestation, MigrationDecision,
+    MigrationDigest, MigrationId, MigrationOpening, MigrationSignature, OpenImport, PrepareImport,
+    SealMigration,
 };
 pub use iggy_common::{
     Client, ClusterClient, ConsumerGroupClient, ConsumerOffsetClient, MessageClient,

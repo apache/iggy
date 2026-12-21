@@ -738,6 +738,7 @@ async fn given_a_manifest_of_a_later_view_in_the_store_when_publishing_should_st
     let newer = PartitionManifest {
         writer: ManifestWriter {
             cluster_uid: 0,
+            configuration_epoch: partition.consensus.configuration_epoch(),
             view: view + 1,
         },
         ..partition.manifest(now).unwrap()

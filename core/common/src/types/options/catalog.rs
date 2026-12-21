@@ -438,7 +438,7 @@ pub static CATALOG: [OptionDescriptor; 35] = [
              in geo or geo_tiered a segment its long-term segments hold, in microseconds or a \
              humantime string (e.g. 6h), or never. A value above a finite message_expiry is \
              refused, and the default yields to a shorter message_expiry. No effect without \
-             tiered_storage on a normal topic"
+             tiered_storage on a normal or a geo_link topic"
                 .to_owned()
         },
     },
@@ -456,7 +456,7 @@ pub static CATALOG: [OptionDescriptor; 35] = [
              the segments a geo topic in geo or geo_tiered keeps there once its long-term segments \
              hold them, split across all partitions, in bytes or a byte-size string (e.g. 10 \
              GiB), or unlimited. A value above a finite max_topic_size is refused. No effect \
-             without tiered_storage on a normal topic"
+             without tiered_storage on a normal or a geo_link topic"
                 .to_owned()
         },
     },
@@ -472,11 +472,11 @@ pub static CATALOG: [OptionDescriptor; 35] = [
         critical: true,
         description: || {
             "normal or geo, fixed at creation. A geo topic's messages also become readable in \
-             the other datacenters, and its geo_mode says how they get there. Geo needs an \
-             object store on every node of the cluster: while one is not ready, it is refused. \
-             A geo topic refuses an encrypted stream and a tiered_storage other than the one \
-             its geo_mode fixes, keeps its name and options, and can add partitions but never \
-             delete one"
+             the other datacenters, and its geo_mode says how they get there. Every mode but \
+             geo_link needs an object store on every node of the cluster: while one is not \
+             ready, it is refused. A geo topic refuses an encrypted stream, takes \
+             tiered_storage only in the geo_link mode, keeps its name and options, and can add \
+             partitions but never delete one"
                 .to_owned()
         },
     },
@@ -495,9 +495,9 @@ pub static CATALOG: [OptionDescriptor; 35] = [
             "How a geo topic writes its messages: geo uploads a batch to the object store \
              before it commits, and the other datacenters read it there. geo_tiered \
              replicates it first and rewrites it into the same long-term segments later. \
-             geo_link replicates it first as a local log that always tiers its sealed \
-             segments, and each peer cluster pulls the committed messages over the client \
-             protocol. It needs [geo] origin. Every mode runs persisted durability and \
+             geo_link replicates it first as a local log, which tiers its sealed segments \
+             with tiered_storage, and each peer cluster pulls the committed messages over the \
+             client protocol. It needs [geo] origin. Every mode runs persisted durability and \
              consumer_offset_durability, whatever the create names. Only on a geo topic, \
              where it defaults to geo. An update can switch between geo and geo_tiered"
                 .to_owned()
@@ -631,11 +631,11 @@ pub static CATALOG: [OptionDescriptor; 35] = [
         critical: false,
         description: || {
             format!(
-                "The memory that each node keeps for what the reads of the topic fetch from the \
-                 object store, divided between the topic's partitions, in bytes or a byte-size \
-                 string (e.g. 16 MiB). 0 keeps nothing that they fetch, otherwise at least {} \
-                 KiB. The share of a partition is a limit within the read cache of its shard, \
-                 not a reservation, and a share below {} blocks of the node's \
+                "Cache budget for object store reads and, in direct mode, local segment reads. \
+                 Each node divides it evenly across the topic's partitions. Set bytes or a \
+                 byte-size string (e.g. 16 MiB). 0 disables caching and readahead, otherwise \
+                 at least {} KiB. Each share caps a partition's use of the shared shard cache \
+                 without reserving space. A share below {} blocks of the node's \
                  read_cache_block_size keeps nothing. Overrides [tiered_storage] \
                  read_cache_size. An update can change it but not reset it. Unset, each node \
                  applies its server setting of the same name, and only the read cache of the \
@@ -656,8 +656,8 @@ pub static CATALOG: [OptionDescriptor; 35] = [
         critical: false,
         description: || {
             format!(
-                "The most bytes that readahead fetches from the object store in front of a \
-                 sequential reader of the topic, in bytes or a byte-size string (e.g. 1 MiB). \
+                "How far to read ahead for sequential polls of the object store and, in \
+                 direct mode, local segments. Set bytes or a byte-size string (e.g. 1 MiB). \
                  0 turns readahead off, otherwise at least {} KiB, and at most one part in {} \
                  of a positive read_cache_size that the topic sets. A partition reads ahead at most one \
                  part in {} of its share of read_cache_size. Overrides [tiered_storage] \
@@ -949,9 +949,8 @@ pub fn descriptors_for(scope: OptionsScope) -> impl Iterator<Item = &'static Opt
 ///
 /// A geo topic's values differ from the catalog's: its partition resize
 /// policy is `grow_only`, it has the `geo` mode unless `explicit` names one,
-/// both of [`Durability::KEYS`] are [`GeoMode::DURABILITY`], which
-/// [`drop_options_fixed_by_type`] removed from `explicit`, and the `geo_link`
-/// mode turns `tiered_storage` on.
+/// and both of [`Durability::KEYS`] are [`GeoMode::DURABILITY`], which
+/// [`drop_options_fixed_by_type`] removed from `explicit`.
 ///
 /// # Errors
 ///
@@ -985,8 +984,6 @@ pub fn derived_defaults(
             fixed_durability.clone()
         } else if geo && descriptor.key == OptionKey::GeoMode {
             Some(GeoMode::Geo.encode()?)
-        } else if descriptor.key == OptionKey::TieredStorage && topic.fixes_tiered_storage() {
-            Some(HeaderValue::from(true))
         } else {
             descriptor.default_value()?
         };
@@ -1024,15 +1021,14 @@ pub fn drop_options_fixed_by_type(explicit: &mut ResourceOptions) -> bool {
 ///
 /// Its partitions and every read of it take those entries:
 /// [`GeoMode::DURABILITY`] for each of [`Durability::KEYS`] on a geo topic
-/// and on a shadow topic, and `tiered_storage` for a mode that always tiers.
+/// and on a shadow topic.
 ///
 /// A topic created before its mode fixed them holds another value in a
 /// snapshot or in the log, so this runs whenever a topic's options are
 /// loaded, not only on a create. `shadow` is the mode of the peer's topic
 /// for a topic of a shadow stream, which is stored as a normal topic. The
 /// shadow of a `geo_link` topic keeps its own log, see
-/// [`TopicRuntimeOptions::geo_link_shadow`], and tiers it as its origin
-/// does.
+/// [`TopicRuntimeOptions::geo_link_shadow`].
 ///
 /// [`TopicRuntimeOptions::geo_link_shadow`]: super::TopicRuntimeOptions::geo_link_shadow
 #[must_use]
@@ -1049,13 +1045,6 @@ pub fn fix_options_by_mode(
                 OptionValue::derived(HeaderValue::from(GeoMode::DURABILITY)),
             );
         }
-    }
-    // A create that names `tiered_storage = true` keeps its explicit entry.
-    if mode.is_some_and(GeoMode::fixes_tiered_storage) && stored.tiered_storage != Some(true) {
-        let _: Option<OptionValue> = options.insert(
-            HeaderKey::from(OptionKey::TieredStorage),
-            OptionValue::derived(HeaderValue::from(true)),
-        );
     }
     let mut resolved = TopicResolvedOptions::from(&*options);
     resolved.runtime.geo_link_shadow = shadow.is_some_and(GeoMode::is_link);
@@ -1231,12 +1220,13 @@ fn check_keys(
     }
     // Only a caller that read the stored map knows the topic is geo. Apply
     // refuses the patch again for a caller that did not.
-    let stored_geo = (operation == OptionOperation::Update && scope == OptionsScope::Topic)
+    let stored_mode = (operation == OptionOperation::Update && scope == OptionsScope::Topic)
         .then_some(context.current.as_ref())
         .flatten()
-        .map(|current| TopicCreateOptions::from_resource_options(current).is_geo());
-    if stored_geo == Some(true)
-        && let Some(key) = all_keys().find(|key| !key.is_geo_updatable())
+        .map(|current| TopicCreateOptions::from_resource_options(current).resolved_geo_mode());
+    let stored_geo = stored_mode.map(|mode| mode.is_some());
+    if let Some(mode) = stored_mode.flatten()
+        && let Some(key) = all_keys().find(|key| !key.is_updatable_in_geo_mode(mode))
     {
         return Err(IggyError::OptionNotUpdatable(key.to_string()));
     }

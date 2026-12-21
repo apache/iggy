@@ -219,16 +219,19 @@ where
     pub fn topic_runtime_options(
         &self,
         namespace: IggyNamespace,
-    ) -> iggy_common::TopicRuntimeOptions
+    ) -> server_common::PartitionRuntimeOptions
     where
         M: metadata::impls::metadata::StreamsFrontend,
     {
         self.plane.metadata().mux_stm.streams().read(|inner| {
+            let Some(partition) = inner.committed_partition(namespace) else {
+                return server_common::PartitionRuntimeOptions::default();
+            };
             inner
                 .items
                 .get(namespace.stream_id())
                 .and_then(|stream| stream.topics.get(namespace.topic_id()))
-                .map_or_default(|topic| topic.resolved.runtime)
+                .map_or_default(|topic| inner.partition_runtime(topic, partition))
         })
     }
 
@@ -395,6 +398,10 @@ where
             built_consensus,
             partitions.config().segment_size,
         );
+        // Simulator partitions have no on-disk segment files, so even single-copy
+        // partitions must keep their committed batches in the in-memory journal
+        // ring for polls and learner pre-copy.
+        partition.log.journal().inner.set_repair_retention(true);
         #[expect(
             clippy::expect_used,
             reason = "the partition was built just above and has registered, restored and \
@@ -432,6 +439,7 @@ where
         // the restore at all, a simulator replica rebuilt against a retained
         // store resumes minting at 0 while its group is at N.
         partition.restore_offset_frontier(recovered_state);
+        partition.set_disk_io(partitions.config().disk_io);
         partition.attach_simulated_persistence(persistence);
         partition.consensus().resume_adopted_view();
         // Match production's solo reservation handling. A replicated WAL may

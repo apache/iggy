@@ -45,6 +45,7 @@ use configs::{ConfigEnv, DisplayFromStrOrNumber};
 use iggy_common::{IggyByteSize, IggyDuration, Validatable};
 use serde::{Deserialize, Serialize};
 use serde_with::serde_as;
+use server_common::disk_io::DiskIo;
 use std::num::NonZeroU32;
 use std::time::Duration;
 
@@ -255,6 +256,10 @@ pub struct PartitionConfig {
     #[serde(default = "default_wal_group_commit_delay_micros")]
     #[config_env(leaf)]
     pub wal_group_commit_delay_micros: u64,
+    /// I/O policy for segment bodies and partition WAL data files.
+    #[serde(default)]
+    #[config_env(leaf)]
+    pub disk_io: DiskIo,
     /// Verify the checksum of batches read from segment storage. A batch that
     /// fails the check is reported, not served.
     #[serde(default = "default_validate_checksum")]
@@ -386,6 +391,10 @@ pub struct PartitionConfig {
 
 impl Validatable<ConfigurationError> for PartitionConfig {
     fn validate(&self) -> Result<(), ConfigurationError> {
+        if self.disk_io == DiskIo::Direct && !cfg!(target_os = "linux") {
+            eprintln!("{COMPONENT} partition.disk_io = \"direct\" requires Linux");
+            return Err(ConfigurationError::InvalidConfigurationValue);
+        }
         self.validate_wal_and_queues()?;
         self.validate_memory_budgets()
     }
@@ -554,6 +563,21 @@ const fn default_validate_checksum() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn given_partition_disk_io_when_loading_should_default_to_buffered_and_require_linux_for_direct()
+     {
+        let mut table: serde_json::Value = serde_json::from_str(&partial_table(None)).unwrap();
+        let omitted: PartitionConfig = serde_json::from_value(table.clone()).unwrap();
+        assert_eq!(omitted.disk_io, DiskIo::Buffered);
+        assert_eq!(PartitionConfig::default().disk_io, DiskIo::Buffered);
+        table["disk_io"] = "direct".into();
+        let direct: PartitionConfig = serde_json::from_value(table.clone()).unwrap();
+        assert_eq!(direct.disk_io, DiskIo::Direct);
+        assert_eq!(direct.validate().is_ok(), cfg!(target_os = "linux"));
+        table["disk_io"] = "auto".into();
+        assert!(serde_json::from_value::<PartitionConfig>(table).is_err());
+    }
 
     #[test]
     fn wal_capacity_requires_aligned_bounds_and_defaults_when_omitted() {

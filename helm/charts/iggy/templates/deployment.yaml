@@ -34,8 +34,23 @@
   {{- include "iggy.validateSecrets" . }}
   {{- $ports := include "iggy.serverPorts" . | fromJson }}
   {{- $replicas := .Values.server.replicaCount }}
+  {{- $startupAttempts := 30 }}
   {{- if $statefulSet.enabled }}
     {{- $replicas = ternary 0 (int $statefulSet.voters) $statefulSet.stopped }}
+    {{- $startupAttempts = $statefulSet.startupProbeFailureThreshold }}
+  {{- else }}
+    {{- if hasKey .Values.server "startupProbeFailureThreshold" }}
+      {{- $startupAttempts = .Values.server.startupProbeFailureThreshold }}
+    {{- end }}
+    {{- if not (regexMatch "^[1-9][0-9]{0,9}$" (toJson $startupAttempts)) }}
+      {{- fail "Set server.startupProbeFailureThreshold to a positive integer." }}
+    {{- end }}
+    {{- if $join.enabled }}
+      {{- $startupAttempts = add $startupAttempts (mul 2 (len $join.seeds)) }}
+    {{- end }}
+    {{- if gt (int64 $startupAttempts) 2147483647 }}
+      {{- fail "server.startupProbeFailureThreshold including join attempts must be at most 2147483647." }}
+    {{- end }}
   {{- end }}
   {{- $emptyDiscovery := and $join.enabled (empty .Values.server.cluster.nodes) }}
   {{- if $emptyDiscovery }}
@@ -292,6 +307,10 @@ spec:
               value: {{ printf "0.0.0.0:%d" (int (get $ports $transport)) | quote }}
     {{- end }}
   {{- end }}
+  {{- if not (hasKey $env "MIMALLOC_ALLOW_THP") }}
+            - name: MIMALLOC_ALLOW_THP
+              value: "0"
+  {{- end }}
   {{- if .Values.server.env }}
     {{- range .Values.server.env }}
             - name: {{ .name }}
@@ -323,7 +342,7 @@ spec:
             {{- toYaml $probe | nindent 12 }}
             periodSeconds: 10
   {{- /* Allow two seed passes (initial bind and retry) at the default 10 s handshake grace. */}}
-            failureThreshold: {{ if $statefulSet.enabled }}{{ $statefulSet.startupProbeFailureThreshold }}{{ else if $join.enabled }}{{ add 30 (mul 2 (len $join.seeds)) }}{{ else }}30{{ end }}
+            failureThreshold: {{ $startupAttempts }}
           livenessProbe:
             {{- toYaml $probe | nindent 12 }}
   {{- if $statefulSet.enabled }}

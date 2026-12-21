@@ -73,6 +73,16 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
 
         if msg_view > self.view.get() {
             if !self.joins_view_change_vote(from_replica, msg_view) {
+                // A peer may time out a few ticks before us. Give our own vote
+                // an earlier turn once due, without counting the peer's vote.
+                if matches!(plane, PlaneKind::Partitions)
+                    && self.status.get() == Status::Normal
+                    && !self.is_acting_primary()
+                    && !self.votes_to_leave_view()
+                    && !self.has_observed_newer_view()
+                {
+                    self.timeouts.borrow_mut().early_view_change = true;
+                }
                 return Vec::new();
             }
             return self.count_view_change_vote(

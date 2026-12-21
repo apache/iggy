@@ -754,7 +754,11 @@ jobs:
       issues: read
     uses: ./.github/workflows/_rust.yml
     with:
-      plan: '{"checks":[{"component":"rust-scaling-compat","task":"test-scaling-compat"}]}'
+      plan: >-
+        {"checks":[
+          {"component":"rust-scaling-compat","task":"test-scaling-compat","partition":"storage"},
+          {"component":"rust-scaling-compat","task":"test-scaling-compat","partition":"upgrade"}
+        ]}
       warm-scaling-cache: true
 
   warm-cache-macos:

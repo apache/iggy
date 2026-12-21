@@ -19,7 +19,37 @@
 //! issuer, per-credential VSR session table, cluster roster) plus the axum
 //! `State` newtype and the per-response view-header stamp.
 
+use crate::cluster_meta::ClusterRoster;
+use crate::consumer_group::lease::{ConsumerGroupLiveness, SessionActivity};
+use crate::dispatch::session_ops::{submit_logout_on_owner, submit_register_on_owner};
+use crate::external_auth::{AccountRejection, validate_provisioned_account};
+use crate::http::admission::RelayTargets;
+use crate::http::error::{AuthError, ReadError, primary_http_authority, primary_redirect_location};
+use crate::http::jwt::{JwtManager, TrustedIssuer};
+use crate::http::metrics::HttpMetrics;
+use crate::http::peer::PeerResolver;
+use crate::http::relay_proof::RelayKey;
+use crate::http::session::{
+    BarrierEntry, FIRST_REQUEST_ID, FRESH_ENTRY_WATERMARK, HttpSession, RegistrationBarrier,
+    forget_if_same, live_entry, sweep_expired,
+};
+use crate::shell::ServerShard;
+use crate::store_identity::own_cluster_uid;
+use axum::http::{HeaderMap, HeaderName, HeaderValue};
+use axum::response::Response;
+use configs::cluster::MAX_CLUSTER_REPLICAS;
+use configs::server::ServerConfig;
+use consensus::{Consensus, MetadataHandle, VsrConsensus};
+use futures::channel::oneshot;
+use iggy_binary_protocol::requests::users::login_register::{CredentialProof, RegisterRequest};
+use iggy_common::{ClusterIdentity, ClusterMetadata, IggyError, IggyTimestamp};
 use iggy_common::{ReplicaEndpoint, StorageIncarnation};
+use message_bus::InstanceToken;
+use message_bus::MessageBus;
+use metadata::MetadataSubmitError;
+use metadata::impls::metadata::StreamsFrontend;
+use metadata::stm::cluster::ClusterState;
+use send_wrapper::SendWrapper;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::future::{Future, poll_fn};
@@ -28,41 +58,8 @@ use std::ops::ControlFlow;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::task::{Poll, Waker};
-
-use axum::http::{HeaderName, HeaderValue};
-use axum::response::Response;
-use configs::cluster::MAX_CLUSTER_REPLICAS;
-use configs::server::ServerConfig;
-use consensus::{Consensus, MetadataHandle, VsrConsensus};
-use futures::channel::oneshot;
-use iggy_binary_protocol::requests::users::login_register::{CredentialProof, RegisterRequest};
-use iggy_common::{ClusterIdentity, ClusterMetadata, IggyError, IggyTimestamp};
-use message_bus::InstanceToken;
-use message_bus::MessageBus;
-use metadata::MetadataSubmitError;
-use metadata::impls::metadata::StreamsFrontend;
-use metadata::stm::cluster::ClusterState;
-use send_wrapper::SendWrapper;
 use tokio::sync::Mutex;
 use tracing::warn;
-
-use crate::cluster_meta::ClusterRoster;
-use crate::consumer_group::lease::{ConsumerGroupLiveness, SessionActivity};
-use crate::dispatch::session_ops::{submit_logout_on_owner, submit_register_on_owner};
-use crate::external_auth::{AccountRejection, validate_provisioned_account};
-use crate::http::admission::RelayTargets;
-use crate::http::error::{AuthError, ReadError, primary_http_authority, primary_redirect_location};
-use crate::http::relay_proof::RelayKey;
-
-use crate::http::jwt::{JwtManager, TrustedIssuer};
-use crate::http::metrics::HttpMetrics;
-use crate::http::peer::PeerResolver;
-use crate::http::session::{
-    BarrierEntry, FIRST_REQUEST_ID, FRESH_ENTRY_WATERMARK, HttpSession, RegistrationBarrier,
-    forget_if_same, live_entry, sweep_expired,
-};
-use crate::shell::ServerShard;
-use crate::store_identity::own_cluster_uid;
 
 /// Response header carrying the current VSR view number. Stamped by
 /// `insert_view_header` on success and redirect responses only (never on
@@ -413,6 +410,35 @@ impl HttpOwners {
 }
 
 impl HttpInner {
+    pub(in crate::http) fn release_headers(&self) -> HeaderMap {
+        let cluster = &self.server_config.cluster;
+        let auth = if cluster.enabled && cluster.auth.enabled {
+            "true"
+        } else {
+            "false"
+        };
+        self.shard
+            .plane
+            .metadata()
+            .mux_stm
+            .streams()
+            .read(|streams| {
+                let activation = &streams.cluster.activation;
+                let pending = activation
+                    .active()
+                    .map_or(0, |operation| operation.target_level);
+                let mut headers = HeaderMap::new();
+                let _auth = headers.insert("iggy-replica-auth", HeaderValue::from_static(auth));
+                let _level = headers.insert(
+                    "iggy-activation-level",
+                    HeaderValue::from(activation.level()),
+                );
+                let _pending =
+                    headers.insert("iggy-pending-activation", HeaderValue::from(pending));
+                headers
+            })
+    }
+
     /// True when this shard-0 node is the current VSR metadata primary, i.e.
     /// `primary_index(current_view) == own_replica_id` - the check consensus
     /// `is_primary` already encapsulates over the live view and this replica's
@@ -876,18 +902,34 @@ impl HttpInner {
         client_ip: Option<IpAddr>,
     ) -> ClusterMetadata {
         let metadata = self.shard.plane.metadata();
-        let primary = metadata
-            .consensus
-            .as_ref()
-            .and_then(consensus::VsrConsensus::advertised_primary_node);
-        metadata.mux_stm.streams().read(|streams| {
+        let consensus = metadata.consensus.as_ref();
+        let primary = consensus.and_then(consensus::VsrConsensus::advertised_primary_node);
+        let local_normal = consensus.is_none_or(consensus::VsrConsensus::is_normal);
+        let observations = if consensus.is_some_and(consensus::VsrConsensus::is_primary) {
+            self.shard.peer_observations()
+        } else {
+            Vec::new()
+        };
+        let mut metadata = metadata.mux_stm.streams().read(|streams| {
             self.roster.voter_metadata(
                 &streams.cluster,
                 self.shard.replica_topology().self_replica_id,
                 primary,
+                local_normal,
+                &observations,
                 client_ip,
             )
-        })
+        });
+        // HTTP has no protocol version negotiation, so map unprobed peers to
+        // `Healthy` to keep older HTTP clients (such as released Java SDKs)
+        // decoding backup discovery responses; `/cluster/members` still exposes
+        // `reachability: "unknown"`.
+        for node in &mut metadata.nodes {
+            if node.status == iggy_common::ClusterNodeStatus::Unknown {
+                node.status = iggy_common::ClusterNodeStatus::Healthy;
+            }
+        }
+        metadata
     }
 
     /// Build the [`ClusterIdentity`] for `GET /cluster/identity`, the same

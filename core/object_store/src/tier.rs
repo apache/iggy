@@ -58,17 +58,42 @@ pub enum TierJobClass {
     /// Verify passes, manifests and the orphan sweep, which run when the shard
     /// is idle.
     Housekeeping,
+    /// The copies of a geo peer's segments into this cluster's store. A copy
+    /// inside the store holds no byte of the node, so it has slots of its own
+    /// and never waits behind an [`Self::Upload`].
+    PeerCopy,
+    /// The small reads of those copies: of their manifests, which decide what
+    /// a shadow partition may serve, and of the sizes of the peer's objects.
+    /// They never wait behind a
+    /// [`Self::PeerCopy`], a [`Self::PeerCopyVersion`] or a
+    /// [`Self::PeerCopyListing`].
+    PeerCopyControl,
+    /// The small writes of those copies: the versions of their manifests,
+    /// which let a shadow partition serve what a [`Self::PeerCopy`] stored,
+    /// and their removal markers.
+    PeerCopyVersion,
+    /// The pages of the listings of those copies.
+    PeerCopyListing,
+    /// The reads of the removal markers of those copies. A partition stops
+    /// reading its copy when its marker could not be read for a while, so no
+    /// other request of another partition may hold that read back.
+    PeerCopyMarker,
 }
 
 impl TierJobClass {
     /// Every class, in the order of their declaration.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 11] = [
         Self::DemandFetch,
         Self::Upload,
         Self::FreshUpload,
         Self::SpeculativeFetch,
         Self::Delete,
         Self::Housekeeping,
+        Self::PeerCopy,
+        Self::PeerCopyControl,
+        Self::PeerCopyVersion,
+        Self::PeerCopyListing,
+        Self::PeerCopyMarker,
     ];
 }
 

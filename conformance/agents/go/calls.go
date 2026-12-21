@@ -57,6 +57,11 @@ type topicArgs struct {
 	TopicID  id `json:"topic_id"`
 }
 
+type topicsPageArgs struct {
+	namedPageArgs
+	StreamID id `json:"stream_id"`
+}
+
 type createTopicArgs struct {
 	StreamID        id         `json:"stream_id"`
 	Name            string     `json:"name"`
@@ -72,6 +77,25 @@ type updateTopicArgs struct {
 	MessageExpiry *expiry    `json:"message_expiry"`
 	MaxTopicSize  *topicSize `json:"max_topic_size"`
 	Reset         []string   `json:"reset"`
+}
+
+type partitionsArgs struct {
+	StreamID        id     `json:"stream_id"`
+	TopicID         id     `json:"topic_id"`
+	PartitionsCount uint32 `json:"partitions_count"`
+}
+
+type deleteSegmentsArgs struct {
+	StreamID      id     `json:"stream_id"`
+	TopicID       id     `json:"topic_id"`
+	PartitionID   uint32 `json:"partition_id"`
+	SegmentsCount uint32 `json:"segments_count"`
+}
+
+type partitionsPageArgs struct {
+	pageArgs
+	StreamID id `json:"stream_id"`
+	TopicID  id `json:"topic_id"`
 }
 
 type sendArgs struct {
@@ -103,6 +127,34 @@ type groupArgs struct {
 	StreamID id `json:"stream_id"`
 	TopicID  id `json:"topic_id"`
 	GroupID  id `json:"group_id"`
+}
+
+type groupsPageArgs struct {
+	namedPageArgs
+	StreamID id `json:"stream_id"`
+	TopicID  id `json:"topic_id"`
+}
+
+type offsetArgs struct {
+	Consumer    consumer `json:"consumer"`
+	StreamID    id       `json:"stream_id"`
+	TopicID     id       `json:"topic_id"`
+	PartitionID uint32   `json:"partition_id"`
+}
+
+type storeOffsetArgs struct {
+	Consumer    consumer `json:"consumer"`
+	StreamID    id       `json:"stream_id"`
+	TopicID     id       `json:"topic_id"`
+	PartitionID uint32   `json:"partition_id"`
+	Offset      wireU64  `json:"offset"`
+}
+
+type positionArgs struct {
+	Consumer   consumer      `json:"consumer"`
+	StreamID   id            `json:"stream_id"`
+	TopicID    id            `json:"topic_id"`
+	Checkpoint checkpointArg `json:"checkpoint"`
 }
 
 type buildReaderArgs struct {
@@ -139,6 +191,15 @@ type describeOptionsArgs struct {
 	Scope string `json:"scope"`
 }
 
+type clientArgs struct {
+	ClientID uint32 `json:"client_id"`
+}
+
+type snapshotArgs struct {
+	Compression   string   `json:"compression"`
+	SnapshotTypes []string `json:"snapshot_types"`
+}
+
 type globalPermissionsArg struct {
 	ManageServers bool `json:"manage_servers"`
 	ReadServers   bool `json:"read_servers"`
@@ -152,13 +213,15 @@ type globalPermissionsArg struct {
 	SendMessages  bool `json:"send_messages"`
 }
 
+type permissionsArg struct {
+	Global globalPermissionsArg `json:"global"`
+}
+
 type createUserArgs struct {
-	Username    string  `json:"username"`
-	Password    string  `json:"password"`
-	Status      *string `json:"status"`
-	Permissions *struct {
-		Global globalPermissionsArg `json:"global"`
-	} `json:"permissions"`
+	Username    string          `json:"username"`
+	Password    string          `json:"password"`
+	Status      *string         `json:"status"`
+	Permissions *permissionsArg `json:"permissions"`
 }
 
 type userArgs struct {
@@ -169,6 +232,30 @@ type updateUserArgs struct {
 	UserID   id      `json:"user_id"`
 	Username *string `json:"username"`
 	Status   *string `json:"status"`
+}
+
+type updatePermissionsArgs struct {
+	UserID      id              `json:"user_id"`
+	Permissions *permissionsArg `json:"permissions"`
+}
+
+type changePasswordArgs struct {
+	UserID          id     `json:"user_id"`
+	CurrentPassword string `json:"current_password"`
+	NewPassword     string `json:"new_password"`
+}
+
+type createTokenArgs struct {
+	Name   string `json:"name"`
+	Expiry expiry `json:"expiry"`
+}
+
+type tokenArgs struct {
+	Name string `json:"name"`
+}
+
+type loginWithTokenArgs struct {
+	Token string `json:"token"`
 }
 
 type metadataChangesArgs struct {
@@ -184,6 +271,10 @@ type resolveArgs struct {
 
 type abandonArgs struct {
 	OperationID wireU64 `json:"operation_id"`
+}
+
+type retireGeoOriginArgs struct {
+	Origin string `json:"origin"`
 }
 
 // disconnecter is the SDK client that can drop its links and connect again.
@@ -204,7 +295,8 @@ func disconnectable(client iggcon.Client) disconnecter {
 	}
 }
 
-func (a *agent) call(ctx context.Context, entity, method string, raw json.RawMessage, saveAs string) reply {
+func (a *agent) call(ctx context.Context, entity, method string, raw json.RawMessage, saveAs string) (answer reply) {
+	defer answerSDKPanic(&answer)
 	if method == "next" {
 		if err := decode(raw, &noArgs{}); err != nil {
 			return argumentError(err)
@@ -273,6 +365,20 @@ func (a *agent) call(ctx context.Context, entity, method string, raw json.RawMes
 			results = append(results, converted)
 		}
 		return result(results)
+	case "get_streams_page":
+		var args namedPageArgs
+		if err := decode(raw, &args); err != nil {
+			return argumentError(err)
+		}
+		query, err := args.namedQuery()
+		if err != nil {
+			return argumentError(err)
+		}
+		page, err := cli.GetStreamsPage(ctx, query)
+		if err != nil {
+			return sdkError(err)
+		}
+		return converted(canonicalPage(page, canonicalStream))
 	case "create_stream":
 		var args createStreamArgs
 		if err := decode(raw, &args); err != nil {
@@ -335,6 +441,20 @@ func (a *agent) call(ctx context.Context, entity, method string, raw json.RawMes
 			results = append(results, converted)
 		}
 		return result(results)
+	case "get_topics_page":
+		var args topicsPageArgs
+		if err := decode(raw, &args); err != nil {
+			return argumentError(err)
+		}
+		query, err := args.namedQuery()
+		if err != nil {
+			return argumentError(err)
+		}
+		page, err := cli.GetTopicsPage(ctx, args.StreamID.identifier, query)
+		if err != nil {
+			return sdkError(err)
+		}
+		return converted(canonicalPage(page, canonicalTopic))
 	case "create_topic":
 		var args createTopicArgs
 		if err := decode(raw, &args); err != nil {
@@ -371,6 +491,39 @@ func (a *agent) call(ctx context.Context, entity, method string, raw json.RawMes
 			return argumentError(err)
 		}
 		return nullOrError(cli.DeleteTopic(ctx, args.StreamID.identifier, args.TopicID.identifier))
+	case "create_partitions":
+		var args partitionsArgs
+		if err := decode(raw, &args); err != nil {
+			return argumentError(err)
+		}
+		return nullOrError(cli.CreatePartitions(ctx, args.StreamID.identifier, args.TopicID.identifier, args.PartitionsCount))
+	case "delete_partitions":
+		var args partitionsArgs
+		if err := decode(raw, &args); err != nil {
+			return argumentError(err)
+		}
+		return nullOrError(cli.DeletePartitions(ctx, args.StreamID.identifier, args.TopicID.identifier, args.PartitionsCount))
+	case "delete_segments":
+		var args deleteSegmentsArgs
+		if err := decode(raw, &args); err != nil {
+			return argumentError(err)
+		}
+		return nullOrError(cli.DeleteSegments(ctx, args.StreamID.identifier, args.TopicID.identifier,
+			args.PartitionID, args.SegmentsCount))
+	case "get_partitions_page":
+		var args partitionsPageArgs
+		if err := decode(raw, &args); err != nil {
+			return argumentError(err)
+		}
+		query, err := args.query()
+		if err != nil {
+			return argumentError(err)
+		}
+		page, err := cli.GetPartitionsPage(ctx, args.StreamID.identifier, args.TopicID.identifier, query)
+		if err != nil {
+			return sdkError(err)
+		}
+		return converted(canonicalPage(page, infallible(canonicalPartition)))
 	case "send_messages":
 		var args sendArgs
 		if err := decode(raw, &args); err != nil {
@@ -415,7 +568,12 @@ func (a *agent) call(ctx context.Context, entity, method string, raw json.RawMes
 		if err != nil {
 			return sdkError(err)
 		}
-		return converted(canonicalPolled(polled))
+		if err := ctx.Err(); err != nil {
+			return cancelled(err)
+		}
+		answer := converted(canonicalPolled(polled))
+		answer.polled = &polledBatch{entity: entity, client: cli, batch: polled}
+		return answer
 	case "create_consumer_group":
 		var args createGroupArgs
 		if err := decode(raw, &args); err != nil {
@@ -445,6 +603,78 @@ func (a *agent) call(ctx context.Context, entity, method string, raw json.RawMes
 			return argumentError(err)
 		}
 		return nullOrError(cli.DeleteConsumerGroup(ctx, args.StreamID.identifier, args.TopicID.identifier, args.GroupID.identifier))
+	case "get_consumer_groups":
+		var args topicArgs
+		if err := decode(raw, &args); err != nil {
+			return argumentError(err)
+		}
+		groups, err := cli.GetConsumerGroups(ctx, args.StreamID.identifier, args.TopicID.identifier)
+		if err != nil {
+			return sdkError(err)
+		}
+		results := make([]consumerGroupSummaryResult, 0, len(groups))
+		for _, group := range groups {
+			results = append(results, canonicalGroupSummary(group))
+		}
+		return result(results)
+	case "get_consumer_groups_page":
+		var args groupsPageArgs
+		if err := decode(raw, &args); err != nil {
+			return argumentError(err)
+		}
+		query, err := args.namedQuery()
+		if err != nil {
+			return argumentError(err)
+		}
+		page, err := cli.GetConsumerGroupsPage(ctx, args.StreamID.identifier, args.TopicID.identifier, query)
+		if err != nil {
+			return sdkError(err)
+		}
+		return converted(canonicalPage(page, infallible(canonicalGroupSummary)))
+	case "join_consumer_group":
+		var args groupArgs
+		if err := decode(raw, &args); err != nil {
+			return argumentError(err)
+		}
+		return nullOrError(cli.JoinConsumerGroup(ctx, args.StreamID.identifier, args.TopicID.identifier, args.GroupID.identifier))
+	case "leave_consumer_group":
+		var args groupArgs
+		if err := decode(raw, &args); err != nil {
+			return argumentError(err)
+		}
+		return nullOrError(cli.LeaveConsumerGroup(ctx, args.StreamID.identifier, args.TopicID.identifier, args.GroupID.identifier))
+	case "store_consumer_offset":
+		var args storeOffsetArgs
+		if err := decode(raw, &args); err != nil {
+			return argumentError(err)
+		}
+		return nullOrError(cli.StoreConsumerOffset(ctx, args.Consumer.value, args.StreamID.identifier,
+			args.TopicID.identifier, uint64(args.Offset), &args.PartitionID))
+	case "get_consumer_offset":
+		var args offsetArgs
+		if err := decode(raw, &args); err != nil {
+			return argumentError(err)
+		}
+		offset, err := cli.GetConsumerOffset(ctx, args.Consumer.value, args.StreamID.identifier,
+			args.TopicID.identifier, &args.PartitionID)
+		if err != nil {
+			return sdkError(err)
+		}
+		if offset == nil {
+			return result(nil)
+		}
+		return result(canonicalOffset(offset))
+	case "delete_consumer_offset":
+		var args offsetArgs
+		if err := decode(raw, &args); err != nil {
+			return argumentError(err)
+		}
+		return nullOrError(cli.DeleteConsumerOffset(ctx, args.Consumer.value, args.StreamID.identifier,
+			args.TopicID.identifier, &args.PartitionID))
+	case "store_consumer_position":
+		return a.positionCall(ctx, entity, raw, cli.StoreConsumerPosition)
+	case "delete_consumer_position":
+		return a.positionCall(ctx, entity, raw, cli.DeleteConsumerPosition)
 	case "build_reader":
 		var args buildReaderArgs
 		if err := decode(raw, &args); err != nil {
@@ -560,6 +790,72 @@ func (a *agent) call(ctx context.Context, entity, method string, raw json.RawMes
 			results = append(results, canonicalOptionSpec(spec))
 		}
 		return result(results)
+	case "get_me":
+		if err := decode(raw, &noArgs{}); err != nil {
+			return argumentError(err)
+		}
+		me, err := cli.GetMe(ctx)
+		if err != nil {
+			return sdkError(err)
+		}
+		return result(canonicalClientDetails(me))
+	case "get_client":
+		var args clientArgs
+		if err := decode(raw, &args); err != nil {
+			return argumentError(err)
+		}
+		found, err := cli.GetClient(ctx, args.ClientID)
+		if err != nil {
+			return sdkError(err)
+		}
+		if found == nil {
+			return result(nil)
+		}
+		return result(canonicalClientDetails(found))
+	case "get_clients":
+		if err := decode(raw, &noArgs{}); err != nil {
+			return argumentError(err)
+		}
+		clients, err := cli.GetClients(ctx)
+		if err != nil {
+			return sdkError(err)
+		}
+		results := make([]clientInfoResult, 0, len(clients))
+		for _, client := range clients {
+			results = append(results, canonicalClient(client))
+		}
+		return result(results)
+	case "get_stats":
+		if err := decode(raw, &noArgs{}); err != nil {
+			return argumentError(err)
+		}
+		stats, err := cli.GetStats(ctx)
+		if err != nil {
+			return sdkError(err)
+		}
+		return result(canonicalStats(stats))
+	case "snapshot":
+		var args snapshotArgs
+		if err := decode(raw, &args); err != nil {
+			return argumentError(err)
+		}
+		compression, err := snapshotCompression(args.Compression)
+		if err != nil {
+			return argumentError(err)
+		}
+		types := make([]iggcon.SystemSnapshotType, 0, len(args.SnapshotTypes))
+		for _, name := range args.SnapshotTypes {
+			kind, err := snapshotType(name)
+			if err != nil {
+				return argumentError(err)
+			}
+			types = append(types, kind)
+		}
+		archive, err := cli.Snapshot(ctx, compression, types)
+		if err != nil {
+			return sdkError(err)
+		}
+		return result(rawResult{PayloadHex: hex.EncodeToString(archive)})
 	case "create_user":
 		var args createUserArgs
 		if err := decode(raw, &args); err != nil {
@@ -569,18 +865,7 @@ func (a *agent) call(ctx context.Context, entity, method string, raw json.RawMes
 		if err != nil {
 			return argumentError(err)
 		}
-		var permissions *iggcon.Permissions
-		if args.Permissions != nil {
-			global := args.Permissions.Global
-			permissions = &iggcon.Permissions{Global: iggcon.GlobalPermissions{
-				ManageServers: global.ManageServers, ReadServers: global.ReadServers,
-				ManageUsers: global.ManageUsers, ReadUsers: global.ReadUsers,
-				ManageStreams: global.ManageStreams, ReadStreams: global.ReadStreams,
-				ManageTopics: global.ManageTopics, ReadTopics: global.ReadTopics,
-				PollMessages: global.PollMessages, SendMessages: global.SendMessages,
-			}}
-		}
-		user, err := cli.CreateUser(ctx, args.Username, args.Password, status, permissions, nil)
+		user, err := cli.CreateUser(ctx, args.Username, args.Password, status, sdkPermissions(args.Permissions), nil)
 		if err != nil {
 			return sdkError(err)
 		}
@@ -618,6 +903,88 @@ func (a *agent) call(ctx context.Context, entity, method string, raw json.RawMes
 			return argumentError(err)
 		}
 		return nullOrError(cli.DeleteUser(ctx, args.UserID.identifier))
+	case "get_users":
+		if err := decode(raw, &noArgs{}); err != nil {
+			return argumentError(err)
+		}
+		users, err := cli.GetUsers(ctx)
+		if err != nil {
+			return sdkError(err)
+		}
+		results := make([]userResult, 0, len(users))
+		for _, user := range users {
+			converted, err := canonicalUserInfo(user)
+			if err != nil {
+				return failure("result: %v", err)
+			}
+			results = append(results, converted)
+		}
+		return result(results)
+	case "get_users_page":
+		var args namedPageArgs
+		if err := decode(raw, &args); err != nil {
+			return argumentError(err)
+		}
+		query, err := args.namedQuery()
+		if err != nil {
+			return argumentError(err)
+		}
+		page, err := cli.GetUsersPage(ctx, query)
+		if err != nil {
+			return sdkError(err)
+		}
+		return converted(canonicalPage(page, canonicalUserInfo))
+	case "update_permissions":
+		var args updatePermissionsArgs
+		if err := decode(raw, &args); err != nil {
+			return argumentError(err)
+		}
+		return nullOrError(cli.UpdatePermissions(ctx, args.UserID.identifier, sdkPermissions(args.Permissions)))
+	case "change_password":
+		var args changePasswordArgs
+		if err := decode(raw, &args); err != nil {
+			return argumentError(err)
+		}
+		return nullOrError(cli.ChangePassword(ctx, args.UserID.identifier, args.CurrentPassword, args.NewPassword))
+	case "get_personal_access_tokens":
+		if err := decode(raw, &noArgs{}); err != nil {
+			return argumentError(err)
+		}
+		tokens, err := cli.GetPersonalAccessTokens(ctx)
+		if err != nil {
+			return sdkError(err)
+		}
+		results := make([]personalAccessTokenResult, 0, len(tokens))
+		for _, token := range tokens {
+			results = append(results, canonicalToken(token))
+		}
+		return result(results)
+	case "create_personal_access_token":
+		var args createTokenArgs
+		if err := decode(raw, &args); err != nil {
+			return argumentError(err)
+		}
+		token, err := cli.CreatePersonalAccessToken(ctx, args.Name, args.Expiry.value)
+		if err != nil {
+			return sdkError(err)
+		}
+		return result(rawPersonalAccessTokenResult{Token: token.Token})
+	case "delete_personal_access_token":
+		var args tokenArgs
+		if err := decode(raw, &args); err != nil {
+			return argumentError(err)
+		}
+		return nullOrError(cli.DeletePersonalAccessToken(ctx, args.Name))
+	case "login_with_personal_access_token":
+		var args loginWithTokenArgs
+		if err := decode(raw, &args); err != nil {
+			return argumentError(err)
+		}
+		identity, err := cli.LoginWithPersonalAccessToken(ctx, args.Token)
+		if err != nil {
+			return sdkError(err)
+		}
+		return result(identityResult{UserID: identity.UserId})
 	case "get_metadata_changes":
 		var args metadataChangesArgs
 		if err := decode(raw, &args); err != nil {
@@ -667,6 +1034,12 @@ func (a *agent) call(ctx context.Context, entity, method string, raw json.RawMes
 			return sdkError(err)
 		}
 		return result(canonicalClusterMetadata(metadata))
+	case "retire_geo_origin":
+		var args retireGeoOriginArgs
+		if err := decode(raw, &args); err != nil {
+			return argumentError(err)
+		}
+		return nullOrError(cli.RetireGeoOrigin(ctx, args.Origin))
 	case "resolve_operation":
 		var args resolveArgs
 		if err := decode(raw, &args); err != nil {
@@ -735,6 +1108,33 @@ func noArgsCall(raw json.RawMessage, call func() error) reply {
 		return argumentError(err)
 	}
 	return nullOrError(call())
+}
+
+// positionCall calls write with the position of a message of the last poll of
+// the client entity.
+func (a *agent) positionCall(ctx context.Context, entity string, raw json.RawMessage,
+	write func(context.Context, iggcon.Consumer, iggcon.Identifier, iggcon.Identifier, iggcon.ConsumerPosition) error,
+) reply {
+	var args positionArgs
+	if err := decode(raw, &args); err != nil {
+		return argumentError(err)
+	}
+	checkpoint, found, err := a.checkpoint(ctx, entity, args.Checkpoint.Message)
+	if err != nil {
+		return sdkError(err)
+	}
+	if !found {
+		return failure("the last poll of %s has no message %d", entity, args.Checkpoint.Message)
+	}
+	// The position calls take a ConsumerPosition, and the SDK has no public
+	// call that turns a Checkpoint into one. Its reader copies the three parts
+	// of the checkpoint, as here.
+	position := iggcon.ConsumerPosition{
+		PartitionId: checkpoint.PartitionID(),
+		Offset:      checkpoint.Offset(),
+		Context:     checkpoint.Context(),
+	}
+	return nullOrError(write(ctx, args.Consumer.value, args.StreamID.identifier, args.TopicID.identifier, position))
 }
 
 func nullOrError(err error) reply {

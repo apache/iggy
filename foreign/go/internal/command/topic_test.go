@@ -406,7 +406,7 @@ func TestCreateTopic_TieringFieldsRideTheBlock(t *testing.T) {
 	}
 	if value := options[string(iggcon.TopicOptionLocalRetentionSize)]; value.Kind != iggcon.Uint64 ||
 		binary.LittleEndian.Uint64(value.Value) != 10<<30 {
-		t.Errorf("local_retention_size = %+v, want Uint64 %d", value, 10<<30)
+		t.Errorf("local_retention_size = %+v, want Uint64 %d", value, uint64(10<<30))
 	}
 
 	serverDefaultAge := iggcon.IggyExpiryServerDefault
@@ -464,7 +464,7 @@ func TestUpdateTopic_TieringFieldsRideTheBlock(t *testing.T) {
 	}
 	if value := byKey[string(iggcon.TopicOptionLocalRetentionSize)]; value.Kind != iggcon.Uint64 ||
 		binary.LittleEndian.Uint64(value.Value) != 10<<30 {
-		t.Errorf("local_retention_size = %+v, want Uint64 %d", value, 10<<30)
+		t.Errorf("local_retention_size = %+v, want Uint64 %d", value, uint64(10<<30))
 	}
 
 	reset := UpdateTopic{

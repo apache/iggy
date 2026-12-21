@@ -17,7 +17,7 @@
 
 # Auto-publish: detects pre-release crate/SDK versions without tags
 # and publishes them to crates.io, Docker Hub, PyPI, npm, Maven, NuGet,
-# or as git tags for Go and Swift.
+# or as git tags for Go.
 # Runs on every push to master.
 
 name: Post-merge
@@ -115,7 +115,7 @@ jobs:
 
           # Check Rust crates for pre-release versions without tags
           CRATES_TO_PUBLISH=""
-          for crate in rust-common rust-binary-protocol rust-sdk rust-cli; do
+          for crate in rust-common rust-binary-protocol rust-ipc rust-sdk rust-cli; do
             VERSION=$(scripts/extract-version.sh "$crate")
             TAG=$(scripts/extract-version.sh "$crate" --tag)
 
@@ -137,9 +137,9 @@ jobs:
           echo "crates_to_publish=$CRATES_TO_PUBLISH" >> "$GITHUB_OUTPUT"
           echo "Crates to publish: ${CRATES_TO_PUBLISH:-<none>}"
 
-          # Check SDKs for pre-release versions without tags
+          # The Swift mirror tags edge versions. PHP snapshots use dev-main.
           SDKS_TO_PUBLISH=""
-          for sdk in sdk-python sdk-node sdk-java sdk-csharp sdk-go sdk-swift; do
+          for sdk in sdk-python sdk-node sdk-java sdk-csharp sdk-go; do
             VERSION=$(scripts/extract-version.sh "$sdk")
             TAG=$(scripts/extract-version.sh "$sdk" --tag)
 

@@ -40,7 +40,8 @@ use message_bus::replica::handshake::{
 use message_bus::replica::listener::{self, MessageHandler};
 use message_bus::replica::preamble::{Preamble, read_preamble};
 use message_bus::transports::tls::{
-    AcceptAnyServerCert, REPLICA_ALPN, install_default_crypto_provider, self_signed_for_loopback,
+    AcceptAnyServerCert, REPLICA_ALPN, default_crypto_provider, install_default_crypto_provider,
+    self_signed_for_loopback,
 };
 use message_bus::{
     AcceptedClientFn, AcceptedQuicClientFn, AcceptedQuicConn, AcceptedReplicaFn,
@@ -206,17 +207,19 @@ pub fn set_replica_ctx_with_tls(
 pub fn self_signed_replica_tls_ctx(replica_count: u8) -> Rc<ReplicaTlsCtx> {
     install_default_crypto_provider();
     let creds = self_signed_for_loopback();
-    let mut server =
-        rustls::ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
-            .with_no_client_auth()
-            .with_single_cert(creds.cert_chain, creds.key_der)
-            .expect("server config from self-signed credentials");
+    let mut server = rustls::ServerConfig::builder_with_provider(default_crypto_provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("TLS 1.3 protocol version")
+        .with_no_client_auth()
+        .with_single_cert(creds.cert_chain, creds.key_der)
+        .expect("server config from self-signed credentials");
     server.alpn_protocols = vec![REPLICA_ALPN.to_vec()];
-    let mut client =
-        rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCert))
-            .with_no_client_auth();
+    let mut client = rustls::ClientConfig::builder_with_provider(default_crypto_provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("TLS 1.3 protocol version")
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCert))
+        .with_no_client_auth();
     client.alpn_protocols = vec![REPLICA_ALPN.to_vec()];
     let peer_names = (0..replica_count)
         .map(|replica_id| {

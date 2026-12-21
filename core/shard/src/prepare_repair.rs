@@ -20,8 +20,7 @@ use super::{
     fenced_serve_admits, partition_repair_next_chunk, prove_partition_view_log_again,
     repair_chunk_walked, repair_op_in_scope, repair_serve_ceiling, send_replayed_prepare,
 };
-use partitions::state_transfer::TransferPeer;
-
+use crate::metrics::PrepareDelivery;
 use crate::served_reads::{LandedRead, ServedReadKey};
 use consensus::{
     Consensus, DvcHeaderKind, Pipeline, RepairEvidence, ReplicationSend, Sequencer, Status,
@@ -37,6 +36,7 @@ use journal::{Journal, JournalHandle};
 use message_bus::MessageBus;
 use metadata::impls::metadata::StreamsFrontend;
 use metadata::{CommitWalkStop, IggyMetadata};
+use partitions::state_transfer::TransferPeer;
 use partitions::{IggyPartition, PartitionsConfig, RepairIngest};
 use server_common::iobuf::Frozen;
 use server_common::sharding::IggyNamespace;
@@ -393,7 +393,8 @@ where
         if landed.is_none() && !taken.released.is_empty() {
             // Bodies that lie back to back in a segment take one read. Nothing
             // goes out before they land, so the frames keep op order.
-            let read = partitions::ReleasedRead::new(&partition.log, taken.released);
+            let read =
+                partitions::ReleasedRead::new(&partition.log, taken.released, partition.disk_io());
             let request = msg.clone();
             self.served_reads.start(&self.bus, read_key, async move {
                 LandedRead::Prepares {
@@ -634,6 +635,11 @@ where
             );
             return;
         }
+        self.metrics.record_partition_prepare_received(
+            PrepareDelivery::Repair,
+            u64::from(header.size),
+            partition.holds_prepare(&header),
+        );
         let closes_proof_gap = partition
             .consensus()
             .view_log_repair_op()
@@ -1238,7 +1244,6 @@ where
                     header.replica,
                     "RepairRangeReply",
                 ) {
-                    partition.consensus().begin_state_transfer_await();
                     self.arm_partition_transfer(partition, header.replica).await;
                 }
             } else {
@@ -1281,17 +1286,28 @@ where
                 })
                 .or_else(|| partition.next_proof_walk_pull())
                 .or_else(|| partition.next_floor_pull());
+            let flow_replays = self
+                .plane
+                .inner()
+                .1
+                .0
+                .primary_replays_missing_ops(IggyNamespace::from_raw(header.group), partition);
             let next = pull_from.and_then(|from_op| {
-                if !partition.repair_fetch_ready() {
+                // The stall retry pulls the window once the flow of the
+                // primary stops bringing it.
+                if !partition.repair_fetch_ready() || flow_replays {
                     partition.repair_mut()?.requested_from = None;
                     return None;
                 }
                 let live = partition.repair_mut()?;
                 live.from_op = from_op;
                 live.requested_from = Some(from_op);
+                live.idle_ticks = 0;
                 Some((live.peer, live.nonce, from_op, live.fetch_to_op))
             });
             if let Some((peer, nonce, from_op, to_op)) = next {
+                partition.note_repair_request();
+                let to_op = partition.repair_request_to_op(from_op, to_op);
                 self.send_request_prepares(
                     partition.consensus(),
                     PreparesRequest {
@@ -1301,7 +1317,7 @@ where
                         to_op,
                         namespace: header.group,
                         partition_incarnation: partition.created_revision(),
-                        held_below_hole: partition.note_proof_walk_request(),
+                        held_below_hole: partition.note_requested_ops(from_op, to_op),
                     },
                 )
                 .await;
@@ -1314,8 +1330,35 @@ where
     /// `RepairDone` (prefixed by `RangeEvicted` when the front of the range
     /// is no longer retained). `held_below_hole` is the highest op that a
     /// partition holds below the hole of its unproven proof walk.
-    #[expect(clippy::cast_possible_truncation, reason = "the frame is one header")]
     pub(super) async fn send_request_prepares<P>(
+        &self,
+        consensus: &VsrConsensus<B, P>,
+        mut request: PreparesRequest,
+    ) where
+        B: MessageBus,
+        P: Pipeline<Entry = consensus::PipelineEntry>,
+    {
+        // Proof walks backward. End the chunk at its hole instead of re-serving
+        // the already held suffix for every missing predecessor.
+        if let Some(missing) = consensus.view_log_repair_op() {
+            if consensus.view_log_entry_proven(missing) {
+                request.from_op = missing;
+                request.to_op = request.to_op.max(missing);
+            } else {
+                request.from_op = missing
+                    .saturating_sub(self.repair_chunk_max.get() - 1)
+                    .max(consensus.commit_min() + 1)
+                    .max(request.held_below_hole.map_or(0, |held| held + 1));
+                request.to_op = missing;
+            }
+        }
+        self.send_exact_prepares_request(consensus, request).await;
+    }
+
+    /// The cut repair exchange binds each nonce to exactly one op. Ordinary
+    /// repair can expand its range to bridge holes before calling this.
+    #[expect(clippy::cast_possible_truncation, reason = "the frame is one header")]
+    pub(super) async fn send_exact_prepares_request<P>(
         &self,
         consensus: &VsrConsensus<B, P>,
         PreparesRequest {
@@ -1325,29 +1368,12 @@ where
             to_op,
             namespace,
             partition_incarnation,
-            held_below_hole,
+            ..
         }: PreparesRequest,
     ) where
         B: MessageBus,
         P: Pipeline<Entry = consensus::PipelineEntry>,
     {
-        // Proof walks backward. End the chunk at its hole instead of re-serving
-        // the already held suffix for every missing predecessor, and start it
-        // above the ops held below the hole, which the donor would serve first.
-        let (from_op, to_op) = consensus
-            .view_log_repair_op()
-            .map_or((from_op, to_op), |missing| {
-                if consensus.view_log_entry_proven(missing) {
-                    return (missing, to_op.max(missing));
-                }
-                (
-                    missing
-                        .saturating_sub(self.repair_chunk_max.get() - 1)
-                        .max(consensus.commit_min() + 1)
-                        .max(held_below_hole.map_or(0, |held| held + 1)),
-                    missing,
-                )
-            });
         if from_op == 0 || from_op > to_op {
             return;
         }

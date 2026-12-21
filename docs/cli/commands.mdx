@@ -284,7 +284,7 @@ iggy client get 42
 
 ## cluster
 
-Every subcommand but `metadata` needs the `manage_servers` permission.
+Every subcommand but `metadata` needs the `manage_servers` permission. See [Scale a running cluster](/docs/clustering/deploy#scale-a-running-cluster) for the order of the steps. The placement examples below show separate choices.
 
 ```bash
 iggy cluster metadata
@@ -314,6 +314,13 @@ iggy cluster remove-voter 2 --primary 0
 # Use the revision reported by cluster members
 iggy cluster activate-release 1 2 --expected-revision 41
 
+# Export to another cluster: begin with a target cluster uid, generation and
+# verifier, seal with a deadline, then grant with the sealed manifest and proof or abort
+iggy cluster migration begin 000000000000000000000000000000bb 1 --verifier <HEX>
+iggy cluster migration seal 42 --deadline-us 1800000000000000
+iggy cluster migration grant 42 --evidence <HEX> --final-manifest <HEX> --target-root <HEX> --proof <HEX>
+iggy cluster migration attest 42 <CHALLENGE> --node 1
+
 # Cancel an admission, stop starting placement moves, or close maintenance
 iggy cluster cancel 42
 ```
@@ -331,6 +338,18 @@ To repeat a request whose reply was lost, repeat the original arguments with the
 Placement and voter changes print their request ID before sending, including with `--quiet`. If the reply is lost, repeat the same arguments with the printed `--request-id`. Use `cluster operation --request-id` to look up the result. Cancelling a placement lets moves already in progress finish.
 
 `cancel` prints its request id before it sends the request, and a lost cancel is repeated with `--request-id`. A repeated `cancel` that the cluster applied before ends with `cancelled before`. A repeated `admit` ends with `before, now <state>`, the state of the operation read after the reply, such as `pending`, `bound`, `cancelled` or `expired`. `iggy cluster operation --request-id` finds the operation that a request started.
+
+### Migration decisions
+
+`iggy cluster migration` controls the source export. Choose either `grant` or `abort`. Before granting, finish the import, compare the destination with the sealed source and confirm every partition fence. A grant permanently stops writes on the source.
+
+To abandon export 42 before the grant, use `iggy cluster migration abort 42`. Wait for the source to unseal. Keep the abandoned destination isolated.
+
+For `begin`, use the destination cluster UID as 32 hexadecimal digits and pass `--verifier` with the 64-hex-digit Ed25519 public key. Record the migration ID and generation. If a reply is lost, repeat the original arguments with `--request-id` and `--expected-revision`. A retry of `begin` also requires the original `--migration-id`. For `seal`, `grant`, `abort` and `attest`, use the source operation ID. Pass `--deadline-us` to `seal` with the absolute pause deadline in Unix microseconds, and repeat the exact deadline on retry.
+
+Each digest, verifier and challenge takes 64 hexadecimal digits, and `--proof` on `grant` takes a 128-hex-digit Ed25519 signature over the prepared destination. Use a fresh nonzero challenge. `attest` prints one voter's reply as JSON. A single reply cannot authorize the destination to open. See [Migration status and requests](/docs/binary-protocol/commands#migration-status-and-requests) for the signed fields.
+
+### Release activation
 
 To inspect release activation, run `iggy cluster operation --operation-id 42` with the returned operation ID. Before dispatch is authorized, `iggy cluster cancel 42 --expected-revision 42` cancels the intent if the current cluster revision is 42. To repeat a lost activation or cancellation, use the original arguments, including the printed request ID and expected revision.
 

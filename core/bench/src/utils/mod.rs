@@ -21,8 +21,8 @@ use bench_report::{
     numeric_parameter::BenchmarkNumericParameter,
     options::{
         BenchmarkClientOptions, BenchmarkConsumerOptions, BenchmarkDurability,
-        BenchmarkMaxTopicSize, BenchmarkMessageExpiry, BenchmarkOptions, BenchmarkTcpOptions,
-        BenchmarkTopicOptions, BenchmarkTopicStorage,
+        BenchmarkMaxTopicSize, BenchmarkMessageExpiry, BenchmarkOffsets, BenchmarkOptions,
+        BenchmarkTcpOptions, BenchmarkTopicOptions, BenchmarkTopicStorage,
     },
     params::{BenchmarkDataVolume, BenchmarkParams},
     transport::BenchmarkTransport,
@@ -56,6 +56,7 @@ pub mod client_factory;
 pub mod command_line;
 pub mod cpu_name;
 pub mod finish_condition;
+pub mod ipc_link;
 pub mod rate_limiter;
 pub mod readiness;
 pub mod warmup;
@@ -231,12 +232,14 @@ pub fn options_from_args(args: &IggyBenchArgs) -> BenchmarkOptions {
         BenchmarkTransportCommand::Tcp(tcp) => BenchmarkTcpOptions {
             nodelay: tcp.nodelay,
             tls: tcp.tls,
+            ipc: tcp.ipc,
         },
         BenchmarkTransportCommand::Http(_)
         | BenchmarkTransportCommand::Quic(_)
         | BenchmarkTransportCommand::WebSocket(_) => BenchmarkTcpOptions {
             nodelay: false,
             tls: false,
+            ipc: false,
         },
     };
     BenchmarkOptions {
@@ -252,6 +255,7 @@ pub fn options_from_args(args: &IggyBenchArgs) -> BenchmarkOptions {
             max_wait_us: args.max_wait.as_micros(),
             min_count: args.min_count,
             max_bytes: args.max_bytes,
+            offsets: args.offsets(),
         }),
         client: BenchmarkClientOptions {
             warmup_time_us: args.warmup_time().as_micros(),
@@ -406,6 +410,20 @@ fn add_benchmark_kind_arguments(parts: &mut Vec<String>, args: &IggyBenchArgs) {
     };
     parts.push(kind_str.to_string());
 
+    match args.offsets() {
+        Some(BenchmarkOffsets::Sequential { start_offset }) => {
+            parts.push(format!(
+                "--start-offset {start_offset} --offset-pattern sequential"
+            ));
+        }
+        Some(BenchmarkOffsets::Random { start_offset, seed }) => {
+            parts.push(format!(
+                "--start-offset {start_offset} --offset-pattern random --seed {seed}"
+            ));
+        }
+        None => {}
+    }
+
     add_actor_arguments(parts, args);
 }
 
@@ -457,8 +475,8 @@ fn add_infrastructure_arguments(parts: &mut Vec<String>, args: &IggyBenchArgs) {
         | BenchmarkKind::BalancedConsumerGroup
         | BenchmarkKind::BalancedProducer
         | BenchmarkKind::EndToEndProducingConsumerGroup => DEFAULT_BALANCED_NUMBER_OF_STREAMS.get(),
+        BenchmarkKind::PinnedConsumer => args.consumers(),
         BenchmarkKind::PinnedProducer
-        | BenchmarkKind::PinnedConsumer
         | BenchmarkKind::PinnedProducerAndConsumer
         | BenchmarkKind::EndToEndProducingConsumer => DEFAULT_PINNED_NUMBER_OF_STREAMS.get(),
     };
@@ -532,8 +550,8 @@ mod tests {
     use crate::args::common::IggyBenchArgs;
     use bench_report::options::{
         BenchmarkClientOptions, BenchmarkConsumerOptions, BenchmarkDurability,
-        BenchmarkMaxTopicSize, BenchmarkMessageExpiry, BenchmarkOptions, BenchmarkTcpOptions,
-        BenchmarkTopicOptions, BenchmarkTopicStorage,
+        BenchmarkMaxTopicSize, BenchmarkMessageExpiry, BenchmarkOffsets, BenchmarkOptions,
+        BenchmarkTcpOptions, BenchmarkTopicOptions, BenchmarkTopicStorage,
     };
     use clap::{Command, CommandFactory, Parser};
     use std::io;
@@ -565,11 +583,15 @@ mod tests {
         "max_wait",
         "min_count",
         "max_bytes",
+        "start_offset",
+        "offset_pattern",
+        "seed",
         "warmup_time",
         "high_level_api",
         "reuse_streams",
         "nodelay",
         "tls",
+        "ipc",
     ];
 
     /// Args that don't change a result: addresses, certificates, credentials, output and labels.
@@ -603,6 +625,15 @@ mod tests {
     fn reproduced_commands_preserve_consumer_only_and_end_to_end_topologies() {
         for arguments in [
             vec!["iggy-bench", "pinned-consumer", "tcp"],
+            vec![
+                "iggy-bench",
+                "pinned-consumer",
+                "-c",
+                "12",
+                "-s",
+                "6",
+                "tcp",
+            ],
             vec!["iggy-bench", "balanced-consumer-group", "tcp"],
             vec!["iggy-bench", "end-to-end-producing-consumer-group", "tcp"],
             vec![
@@ -626,6 +657,7 @@ mod tests {
             let mut reproduced = IggyBenchArgs::try_parse_from(arguments).unwrap();
             reproduced.validate();
             assert_eq!(reproduced.streams(), original.streams(), "{command}");
+            assert_eq!(reproduced.consumers(), original.consumers(), "{command}");
             assert_eq!(
                 reproduced.number_of_partitions(),
                 original.number_of_partitions(),
@@ -660,6 +692,45 @@ mod tests {
             original.poll_options(),
             "{command}"
         );
+    }
+
+    #[test]
+    fn pinned_consumer_offsets_survive_reporting_and_command_replay() {
+        for (command, offsets) in [
+            ("pc tcp", None),
+            (
+                "pc --start-offset 12 tcp",
+                Some(BenchmarkOffsets::Sequential { start_offset: 12 }),
+            ),
+            (
+                "pc --offset-pattern random tcp",
+                Some(BenchmarkOffsets::Random {
+                    start_offset: 0,
+                    seed: 0,
+                }),
+            ),
+            (
+                "pc -c 1 --start-offset 1 --offset-pattern random --seed 42 tcp",
+                Some(BenchmarkOffsets::Random {
+                    start_offset: 1,
+                    seed: 42,
+                }),
+            ),
+        ] {
+            let mut original = IggyBenchArgs::try_parse_from(
+                std::iter::once("iggy-bench").chain(command.split_ascii_whitespace()),
+            )
+            .unwrap();
+            original.validate();
+            assert_eq!(
+                options_from_args(&original).consumer.unwrap().offsets,
+                offsets
+            );
+            let replay = recreate_bench_command(&original);
+            let mut parsed = IggyBenchArgs::try_parse_from(shell_words(&replay)).unwrap();
+            parsed.validate();
+            assert_eq!(parsed.offsets(), offsets, "{replay}");
+        }
     }
 
     /// Splits on spaces outside single quotes, as a shell does for these commands.
@@ -816,6 +887,7 @@ mod tests {
             "tcp",
             "--nodelay",
             "--tls",
+            "--ipc",
         ])
         .unwrap();
 
@@ -834,6 +906,7 @@ mod tests {
                     max_wait_us: 250_000,
                     min_count: 10,
                     max_bytes: Some(2_097_152),
+                    offsets: None,
                 }),
                 client: BenchmarkClientOptions {
                     warmup_time_us: 5_000_000,
@@ -843,6 +916,7 @@ mod tests {
                 tcp: BenchmarkTcpOptions {
                     nodelay: true,
                     tls: true,
+                    ipc: true,
                 },
             }
         );

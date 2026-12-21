@@ -306,6 +306,7 @@ fn fenced_bootstrap(seed: u64) -> Simulator {
         data_dir_root: None,
         seed_root: true,
         repair_ring_bytes_max: None,
+        disk_io: DiskIo::Buffered,
         fenced_bootstrap: true,
     })
 }

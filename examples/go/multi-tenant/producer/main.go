@@ -47,7 +47,7 @@ const (
 )
 
 func main() {
-	serverAddr, tcpOptions := common.ServerOptions()
+	serverAddr, tcpOptions := common.ServerOptions(common.DefaultServerAddress)
 	tenantsCount := common.TenantsFromEnv()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
@@ -175,7 +175,11 @@ func ensureTopic(ctx context.Context, cli iggcon.Client, streamID uint32, name s
 	if err != nil {
 		return err
 	}
-	if _, err := cli.GetTopic(ctx, streamIdentifier, topicIdentifier); err == nil {
+	topic, err := cli.GetTopic(ctx, streamIdentifier, topicIdentifier)
+	if err != nil {
+		return fmt.Errorf("read topic %q of stream %d: %w", name, streamID, err)
+	}
+	if topic != nil {
 		log.Printf("Reusing topic %q of stream %d", name, streamID)
 		return nil
 	}

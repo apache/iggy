@@ -13,10 +13,12 @@ IGGY_ROOT_USERNAME=iggy IGGY_ROOT_PASSWORD=... cargo run --bin iggy-server --rel
 The leader needs `IGGY_ROOT_USERNAME` and `IGGY_ROOT_PASSWORD` to create root. For local development, `--with-default-root-credentials` sets both to `iggy`. The leader records root in the metadata journal and replicates the same username and password hash to followers. Restarts recover root without these inputs. The server never generates a root password or writes either credential value to its output or log files.
 
 Missing or empty storage is initialized automatically. Existing incompatible
-storage is refused without modification. `--fresh` deletes existing data in
-the configured system path and must be an explicit reset, never a restart
-default. A new cluster starts automatically when its metadata WAL and
-superblock are absent. A node with retained metadata rejoins through recovery.
+storage is refused without modification. `--fresh` deletes all contents of
+`IGGY_PATH` (`local_data` by default), keeping the directory itself in place.
+Use a dedicated directory, especially when it is a mount point. Never keep
+`--fresh` in a restart command. A new cluster starts automatically when its
+metadata WAL and superblock are absent. A node with retained metadata rejoins
+through recovery.
 Loss of a replica's entire metadata directory is outside the automatic recovery
 guarantee, including loss on every replica. Empty metadata cannot distinguish a
 new cluster from a previously used one. Restore a verified consistent backup
@@ -113,6 +115,10 @@ To move from revision 8, 9, 10 or 12 to 13, stop every node, keep its data direc
 
 Revision 17 records the initial segment count when a client creates a topic. Shadow adoption and restoration keep their revision 16 layout. Before the first start on revision 17, stop all replicas and [back up all replica directories and object-store roots together](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-16-to-17).
 
+Revision 18 reports partition copy health separately from primary handoff eligibility. A backup can decline handoff under overload or primary probation and still count as in sync. Revision 17 rejects the new flag. [Stop all replicas before upgrading](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-17-to-18).
+
+Revision 20 adds move abandonment, deadline aborts, producer state in import fences and signed preparation, writing metadata snapshot formats 28 through 30. [Stop all replicas before upgrading](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-18-to-20).
+
 For a storage marker older than `IGGY-TIERED-SEGMENT-CHAIN-2`, use an offline cutover with logical re-ingestion:
 
 1. Stop application writes, consumers that advance offsets, and administrative
@@ -188,50 +194,65 @@ Cluster membership, quorum and replica addressing live under `[cluster]`.
 New partition primaries are spread across the configured replicas using each
 partition's last observed primary, or its committed initial view before an
 observation arrives. Concurrent creates count pending assignments too. Once
-readiness probes identify responsive replicas, new primaries are assigned only
-to those replicas. Before readiness is known, all configured replicas remain
-eligible. After the responsive replica set
-has been stable for five seconds, the metadata primary balances existing primary
-counts, with up to 512 moves in flight. For each move it confirms the source's
-committed frontier and the target's applied history, then grants the move to
-the source primary. The
-source finishes its accepted writes before it requests a persisted consensus
-view change.
-Recovering partitions are skipped without delaying transfers of other partitions.
-Every replica still stores every partition.
+readiness probes identify eligible replicas, the coordinator assigns new
+primaries only to those replicas. The metadata primary waits for five seconds
+of stable eligibility before balancing existing primary counts, with up to
+512 moves in flight. If a voter is ineligible, the coordinator can wait up to
+30 seconds in total for local shards to reach their idle heartbeat deadlines
+and finish pending elections. A change in eligibility or loss of contact
+restarts this wait.
+
+Before granting a move, the coordinator captures the source's commit point.
+It requires confirmation from a view-change quorum of that partition in the
+same view, including the target. The source stops accepting new writes,
+applies known commits and waits up to 500 ms for outstanding prepares to
+commit. The next primary settles any remaining prepares.
+
+The coordinator avoids assigning primaries to a node when its receive slots
+are full or its recovery backlog reaches the smaller of four and the node's
+boot-time `transfer_slots` count. A move target checks capacity again on the
+partition probe. The node can still serve as a follower or give up a primary.
+Elections remain available.
 Balancing primary counts does not balance bytes, throughput or CPU load. A hot
 partition still has one ordering primary.
 
 On the first stop signal, a node of a cluster hands off the partitions it leads
 before it shuts down. Without the handoff, each of them waits for a heartbeat
-timeout before it elects a new primary. Each shard spreads them over the members
-that are in sync and reachable, and the node takes no primaries while it leaves.
+timeout before it elects a new primary. Each shard uses the partition's
+heartbeat replies to choose an in-sync, reachable member. These shutdown
+handoffs can target a node with full receive slots. The node that is leaving
+takes no primaries.
 The shutdown waits for every shard to finish, at most
 `sharding.shutdown_primary_handoff_timeout` (15 s by default). `"0 s"` skips
 the handoff, and so do `"disabled"`, `"none"` and `"unlimited"`, which also read
-as zero. A second stop signal ends the handoff. The metadata group has no
-handoff and still waits for the timeout.
+as zero. Handoff is best effort. Each shard starts at most four transfers
+per tick and waits for heartbeat answers first. Partitions still led by the
+stopping node at the deadline need elections. A second stop signal ends the
+handoff. The metadata group has no handoff and still waits for the timeout.
 
 When a node fails, each partition it led elects a new primary after a heartbeat
-timeout. Each shard starts at most 4 of these elections per 10 ms tick, and none
-while 128 of its partitions are in a view change. A view change stops counting
+timeout. Each shard admits up to four local heartbeat-timeout votes per
+10 ms tick. Early peer requests get priority once the local heartbeat expires.
+The shard reserves one vote for ordinary timeouts when any are due. It holds
+local votes while 128 view changes count against the limit. Backups can still
+join a peer's vote. A view change stops counting
 once `cluster.view_change_status_timeout` (5 s by default) passes after its
 replica wrote the new view to disk. Each view change in a row doubles that
 time, up to 16x. Thus partitions that lost their quorum do not stop the
 elections of other partitions.
 `/metrics` reports `partitions_in_view_change`, every partition of a shard in a
-view change, and `partition_view_change_votes_held`, the elections it holds
-back.
+view change, and `partition_view_change_votes_held`, the local heartbeat
+votes delayed by the shard's limits.
 
 After a quorum restart under `replicated` durability, a partition can lose every copy of an acknowledged operation. If a replica reports that commit point, the partition can start a view only when a replica can serve the missing prepare. Iggy has no operator override for this loss.
 
 On each shard, `partitions_merge_deadlocked` counts local partition replicas in a view change whose latest merge deadlocked. The candidate logs the partition in `namespace_raw`, the view in `view`, and the blocked operation in `undecided_op`.
 
 The 10 ms tick of a shard visits only the partitions with work. A partition
-with nothing to commit, replicate, persist or repair sleeps until its next
-timeout, and a frame for it or a finished I/O step makes it due on the next
-tick. `/metrics` reports `partition_tick_visits`, the visits of a shard, and
-`partition_missed_wakeups`, the sleeping partitions that a check found with
+with no immediate work sleeps until its next timeout, replication retry or
+replica lag deadline. A frame for it or a finished I/O step makes it due on
+the next tick. `/metrics` reports `partition_tick_visits_total`, the visits of a shard, and
+`partition_missed_wakeups_total`, the sleeping partitions that a check found with
 work and woke. That check tests a few sleeping partitions per tick. Its
 counter stays at 0 on a correct server, so report a value above 0 as a bug.
 
@@ -504,7 +525,8 @@ partition's next primary pays it before serving sessions again, and refuses
 their requests and polls that commit their offset on read with
 `TransientNotAccepted` (58) until it has. `/metrics`
 reports `partitions_owing_retirement`, the partitions still refusing sessions
-for that reason, and `retirement_debts_paid`, the payments a node made.
+for that reason, and `retirement_debts_paid`, the debts that a node paid as the
+primary of a partition.
 
 A node that comes back with empty storage refuses to serve a factor-1
 partition created before it, because that data was only on this node and
@@ -922,6 +944,9 @@ logs that once. Each shard exports `object_store_parts_uploads_total`,
 `object_store_parts_uploads_aborted_total`, `object_store_parts_fallbacks_total`
 and `object_store_parts_sent_total`.
 
+The merged segments that the node builds from its copy of a geo peer share the
+slots of `jobs.parts_in_flight` for their part copies.
+
 A crash or a cancelled put can leave an upload in parts behind: the parts of an
 S3 multipart upload, which S3 keeps and charges for until it is aborted, or the
 temporary objects of a GCS upload. Shard 0 of the caught-up metadata primary
@@ -1042,7 +1067,14 @@ Each shard exports two gauges for its node:
   node that passed keeps passing through an outage.
 
 Uploads that fail on a store that answers the check show in
-`partition_segment_upload_lag_seconds`, not in these gauges.
+`partition_segment_upload_lag_seconds`, not in these gauges. It is the age of
+the oldest sealed segment that a partition still has to upload, taken once per
+pass of the segment cleaner (`data_maintenance.messages.interval`). A shard
+spreads the uploads of its partitions over most of the time in which they fill
+their next segments, so under a steady load the gauge rises to an estimated
+80 % of that time and falls back. It stays far below that on a shard that takes
+few writes, because uploads read at least 16 MiB/s. A value that keeps rising
+means that uploads are behind.
 
 The object holds two lines of text, and each line ends with a newline:
 
@@ -1117,10 +1149,15 @@ the peer's topics, as `"<stream>/<topic>"` or `"<stream>/*"` with the names the
 peer gives them. Empty, the default, copies every topic. The [geo topics
 guide](docs/GEO_TOPICS.md#keep-a-copy-of-a-peer) describes what it copies, what
 it costs and what it does not cover. Each shard exports, per peer, the
-segments and bytes its copies stored (`geo_peer_copied_segments_total`,
-`geo_peer_copied_bytes_total`), the passes that stopped early
+segments its copies stored and the bytes they read from the peer's store
+(`geo_peer_copied_segments_total`, `geo_peer_copied_bytes_total`), the merged
+segments built inside this cluster's store from the copies of their sources
+(`geo_peer_composed_segments_total`, `geo_peer_composed_bytes_total`) and
+those copied from the peer instead (`geo_peer_compose_fallbacks_total`), the
+passes that stopped early
 (`geo_peer_copy_failures_total`), the segments served from the peer because
-their copy kept failing (`geo_peer_copy_exposed_segments_total`), the copied
+they waited 30 seconds for their copy
+(`geo_peer_copy_exposed_segments_total`), the copied
 objects it deleted
 (`geo_peer_copy_deleted_objects_total`), and the segments its copies still lack
 (`geo_peer_copy_behind_segments`).
@@ -1159,8 +1196,9 @@ The server never writes to a peer's store. Each shard reads a peer through a
 store that refuses every put, conditional create and delete before the request
 leaves the node. Read-only credentials are therefore enough. Each shard runs
 one tier service per peer, with the timeouts and job caps of
-`[tiered_storage]`. A slow peer takes no job slot of this cluster's store or of
-another peer.
+`[tiered_storage]`. A slow peer takes no job slot of another peer, and one of
+this cluster's store only while a copy of `keep_copy` streams through the node,
+see [Following peer manifests](#following-peer-manifests).
 
 When the node starts, shard 0 reads each peer's store identity object,
 `<prefix>/meta/identity`. After that it reads the object every minute. While the node
@@ -1384,9 +1422,15 @@ manifest, seconds after its commit: see the [delays](docs/GEO_TOPICS.md#delays).
 A shadow partition never serves an offset past the end of the last segment
 that the manifest it committed lists.
 
-The listings and reads go to the peer's own tier service, in its
-housekeeping class. A slow or unreachable peer therefore takes no job slot of
-this cluster's store, and none that a poll of a shadow partition waits for.
+The listings and the reads of the manifests go to the peer's own tier service,
+in its housekeeping class. A slow or unreachable peer therefore holds none of
+them in a job slot of this cluster's store, nor in one that a poll of a shadow
+partition waits for. The copies that `keep_copy` makes are different. One that
+streams through the node holds a slot of `[tiered_storage.jobs] peer_copies` in
+the peer's service while it reads, and a slot of `jobs.uploads` in the service
+of this cluster's store while it puts what it reads. While a peer answers
+slowly, such copies can hold every upload slot of a shard, and the shard's own
+segment uploads wait for them.
 After a listing that fails, the node waits twice as long before the next
 one, up to a minute.
 
@@ -1627,15 +1671,17 @@ A peer on another release is admitted only when the release compatibility table 
 
 A node with a row sends the identities of its listed releases in its ReplicaHello and runs the link under the identity of the listed release, so the other node needs no knowledge of the first one.
 
-This checkout accepts client protocols 0.12.3 through 0.12.5 at login. Servers check replica wire revision 17 when connecting to peers. Upgrading from revision 16 requires a coordinated restart of all voters and learners. Back up all stopped replicas and any object-store roots together before starting revision 17.
+This checkout accepts client protocols 0.12.3 through 0.12.7 at login. Servers check replica wire revision 20 when connecting to peers. Upgrading from revision 17, 18 or 19 requires a coordinated restart of all voters and learners. Back up all stopped replicas and any object-store roots together before starting revision 20.
 
 REST has no version handshake, so a 0.11 HTTP client is not refused at login. A create body that sends an option beside `options`, such as a top-level `message_expiry`, and an update body with a nested member, such as the `{"name": ..., "options": {}}` stream update older SDKs send, are refused with `InvalidCommand` (3), and the error's `field` names the member.
 
-Revisions 14 through 17 read metadata snapshot formats 21 through 26. They write format 25 before the metadata activation barrier and format 26 afterward. Format 24 records disk bindings, group membership, partition epochs and moves alongside the segment list introduced in format 23, and format 25 adds the clusters an origin recovery took over.
+Revisions 14 through 18 read metadata snapshot formats 21 through 26. They write format 25 before the metadata activation barrier and format 26 afterward. Format 24 records disk bindings, group membership, partition epochs and moves alongside the segment list introduced in format 23, and format 25 adds the clusters an origin recovery took over.
 
 Registration, password changes and client-table receipts use the new replicated layouts. Upgrades from an incompatible storage or snapshot format require fresh storage on every replica.
 
-A revision 4, 5, 6, 7, 8, 9, 10, 12, 13, 14, 15 or 16 cluster on storage marker `IGGY-TIERED-SEGMENT-CHAIN-2`, `IGGY-REVISION-CHECKSUMS-1` or `IGGY-METADATA-SEGMENTS-1` and a readable snapshot format can reuse its directories in a coordinated restart to revision 17. A build from before `IGGY-METADATA-SEGMENTS-1` then refuses them by marker, a revision 10 build fails when it decodes a format 24 snapshot, a revision 12 build refuses format 25, and a revision 13 build refuses format 26.
+A revision 4, 5, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 17, 18 or 19 cluster on storage marker `IGGY-TIERED-SEGMENT-CHAIN-2`, `IGGY-REVISION-CHECKSUMS-1` or `IGGY-METADATA-SEGMENTS-1` and a readable snapshot format can reuse its directories in a coordinated restart to revision 20.
+
+A build from before `IGGY-METADATA-SEGMENTS-1` then refuses them by marker, a revision 10 build fails when it decodes a format 24 snapshot, a revision 12 build refuses format 25, a revision 13 build refuses format 26, revisions 14 through 18 refuse format 27, and revisions 14 through 19 refuse formats 28 through 30.
 
 Revision 16 can open a revision 17 directory but cannot replay a new `CreateTopic` entry. To roll back, stop every replica and restore the [coordinated backup](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-16-to-17) of all data directories and object-store roots before starting revision 16.
 
@@ -1709,11 +1755,13 @@ partition directories and `partition-initialization`. To roll back, stop every
 node, restore the copies on all of them and start the old build. Everything
 written after the copy is lost.
 
-A directory that an older server made has no such file. A delete that did not
-finish before a restart leaves such a directory on disk, and a later create
-with the same stream, topic and partition ids finds it. Recovery then loads the
-leftover directory as the new partition. Only a leftover superblock with a
-nonzero `log_view` below `created_view` trips the superblock refusal. The WAL
+A directory that an older server made has no such file. If the stream, topic
+and partition IDs are reused while a copy waits to load, the reconciler
+detects the changed creation revision and discards the old unmarked directory.
+If the delete and recreate both predate the first revision the node observes,
+recovery can still adopt an unmarked directory left by an incomplete delete.
+Only a leftover superblock with a nonzero `log_view` below `created_view`
+trips the superblock refusal. The WAL
 refusal does not apply, because each partition has its own `prepares-{revision}`
 WAL directory. Recovery logs `adopting a nonempty partition directory without
 created.revision` before adopting such a directory, since it cannot distinguish
@@ -1782,6 +1830,18 @@ data may be discarded, delete and recreate it through the metadata API. This
 creates a new partition incarnation and removes the old data. Missing files
 alone are not evidence that discarding that data is safe. Do not create a WAL
 frontier or remove initialization records or recovery fences manually.
+
+## Direct I/O tests
+
+Use an ext4 or XFS directory for temporary files and the integration harness. A tmpfs mount can fail the direct I/O probe. Set `IGGY_REQUIRE_DIRECT_IO=1` to fail a test if the probe fails. `IGGY_PARTITION_DISK_IO=direct` also selects direct mode for the WAL recovery suite and the servers that the harness starts.
+
+```bash
+mkdir -p target/tmp
+export TMPDIR="$PWD/target/tmp" IGGY_REQUIRE_DIRECT_IO=1 IGGY_PARTITION_DISK_IO=direct
+cargo test -p server_common -p journal -p partitions --lib
+cargo build --bin iggy-server --bin iggy-mcp
+cargo test -p integration -- cluster::partition_state_transfer::disk_io
+```
 
 ## Validation limits
 

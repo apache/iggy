@@ -112,6 +112,10 @@ TCP, QUIC, and WebSocket support `ResolveOperation` and `AbandonOperation`.
 HTTP reports `feature_unavailable` for `ResolveOperation`, and its
 `AbandonOperation` releases only the poll operations of `fetch_progress_uncertain`.
 
+`IggyBlockingClient::LoginWithPersonalAccessToken` signs a connected client in with a personal access token, as `Login` does with a password. It returns the identity of the owner of the token. `Builder::WithPersonalAccessToken` instead signs in with the token at each `Connect`.
+
+Over TCP, QUIC and WebSocket, a token or a password that the server rejects in `LoginWithPersonalAccessToken` or `Login` also stops the automatic login. A reconnect or another `Connect` then leaves the client signed out, also with credentials from the `Builder` or the connection string. Call `Login` or `LoginWithPersonalAccessToken` again to sign in.
+
 The blocking wrapper populates `IggyException::Code()` and `Kind()` for a Rust SDK
 error from every method that sends a request, from `PendingPoll::Wait`, and from
 the calls of `PartitionReader` and `IggyConsumer`.
@@ -179,6 +183,8 @@ With `ConsumerOptions::SetCreateGroup(false)` it joins only a group that exists,
 
 `IggyConsumer::Next` returns `std::nullopt` when its timeout runs out, and under `CommitAfter::Processing` it counts the message handed over before. `Close` stores as the commit policy says.
 
+`IggyBlockingClient::GeoGroupConsumer` builds an `IggyGeoConsumer`, which reads a [geo topic](../../core/server/docs/GEO_TOPICS.md#consumers) and its shadow topics as one consumer. Each topic has its own group of the same name, with its own offsets. A `GeoReceivedMessage` has the accessors of a `ReceivedMessage` and an `Origin()`, and a `GeoReadException` is a `ReadException` with the `Origin()` and the `Stream()` of its topic.
+
 `IggyBlockingClient::StartPollMessages` runs the poll of `PollMessages` in the background and returns a `PendingPoll` at once. `Wait` returns its batch, or `std::nullopt` while the poll still runs, and `Cancel` drops the request, which cancels a parked deferred poll on the server. Destroying a `PendingPoll` cancels it. A parked poll holds its connection, so start it on a client that sends nothing else meanwhile.
 
 The generated bridge offers the same reads as `Client::poll_messages` and `Client::reader`, with `default_poll_options()` and a `ReadErrorInfo` for the errors of `next`.
@@ -229,6 +235,8 @@ Each transport reads pages through the Rust SDK, and the Rust integration tests 
 `GetStreams()`, `GetTopics()`, `GetConsumerGroups()` and `GetUsers()` return the whole list. Over TCP, QUIC and WebSocket, they read pages of 1000 in id order, so the result is not one consistent read. If the server answers a page with the cursor it was sent, they throw, because such a walk never ends. Over HTTP, the server builds the list from its pages and sends one reply.
 
 `GetStream()`, `GetTopic()` and `GetConsumerGroup()` return `std::nullopt` for a resource that does not exist, as the Rust SDK returns `None`. `GetTopic()` also returns `std::nullopt` when the stream does not exist, but `GetConsumerGroup()` throws when the stream or the topic does not exist. Over HTTP, it returns `std::nullopt` in these cases too, because the server answers a missing stream, topic or group with the same status, 404.
+
+`GetUser()` returns `std::nullopt` for a user that does not exist, and `GetClient()` for an id that no connection has. `GetConsumerOffset()` returns `std::nullopt` for a consumer or a consumer group without a stored offset in the partition, also for a group that does not exist. For a stream, topic or partition that does not exist, it throws over TCP, QUIC and WebSocket. Over HTTP, it returns `std::nullopt` for those too, because the server answers them with 404 as well.
 
 The generated bridge returns an empty vector in place of `std::nullopt`, because cxx has no `Option`.
 

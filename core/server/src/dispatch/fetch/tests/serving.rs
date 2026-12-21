@@ -65,6 +65,7 @@ async fn given_refused_reads_when_serving_should_answer_error_sections_beside_th
         4,
         PartitionReadReply::Poll {
             context: fixture.context(4),
+            empty_permit: None,
             fragments: whole(&record),
             current_offset: CURRENT_OFFSET,
             encryptor: None,
@@ -224,6 +225,7 @@ async fn given_records_split_across_fragments_when_serving_should_answer_them_wh
         .remove(&0)
         .expect("the ready target is read")
         .answer(PartitionReadReply::Poll {
+            empty_permit: None,
             context: PartitionContext {
                 metadata_op: 0,
                 ..fixture.context(0)
@@ -484,6 +486,7 @@ async fn given_an_encrypted_partition_when_serving_should_answer_plaintext_and_a
         let partition = u32::try_from(partition_id).expect("the partition id fits u32");
         read.answer(PartitionReadReply::Poll {
             context: fixture.context(partition),
+            empty_permit: None,
             fragments,
             current_offset: CURRENT_OFFSET,
             encryptor: Some(Arc::clone(&encryptor)),

@@ -28,6 +28,7 @@ Official Rust client SDK for [Apache Iggy](https://iggy.apache.org), the persist
 - **Transports**: TCP (custom binary), QUIC, HTTP, WebSocket. One unified `IggyClient` API across all four.
 - **TLS**: TCP and WebSocket expose TLS connection-string options; QUIC always uses TLS; HTTP uses an HTTPS URL configured through the builder.
 - **Connection strings**: `iggy://` (TCP default), `iggy+tcp://`, `iggy+quic://`, `iggy+http://`, `iggy+ws://`. Binary transports apply credentials on `connect()`; HTTP requires an explicit login. Option keys and reconnection support differ by transport.
+- **Shared memory link**: with the optional Cargo feature `ipc` (Linux only), a TCP client can move its connections to a server on the same host to shared memory. See [Installation](#installation).
 - **Authentication**: username/password and Personal Access Tokens (PAT).
 - **Async, non-blocking** client built on Tokio with custom zero-copy (de)serialization.
 - **High-level builders** on `IggyClient`: `producer(stream, topic)`, `consumer(name, stream, topic)`, `consumer_group(name, stream, topic)`, and `reader(stream, topic, consumer)`.
@@ -50,13 +51,24 @@ unreleased changes, build the SDK and server from the same source checkout.
 This checkout requires matching servers and SDKs. Incompatible data
 directories are refused without modification; `--fresh` deletes existing data
 in the configured directory. See the [server recovery guide](../server/README.md#upgrade-recovery).
-Mixed versions and rolling upgrades are unsupported. Binary clients share one logical session across replica links using BindSession (15). The SDK signs in with protocol 0.12.3 and negotiates up to 0.12.5. With 0.12.4 or later it sets bit 30 and discovers partition primaries with GetPartitionEpochRoute (110). With 0.12.3 it uses GetPartitionRoute (105). Commands 14, 103, 104, 107, 123 and 124 are retired. HTTP clients use server-side forwarding.
+Mixed versions and rolling upgrades are unsupported. Binary clients share one logical session across replica links using BindSession (15). The SDK signs in with protocol 0.12.3 and negotiates up to 0.12.7. With 0.12.4 or later it sets bit 30 and discovers partition primaries with GetPartitionEpochRoute (110). With 0.12.3 it uses GetPartitionRoute (105). Commands 14, 103, 104, 107, 123 and 124 are retired. HTTP clients use server-side forwarding.
 
 ```bash
 cargo add iggy
 ```
 
-All four transports are included; this crate declares no optional Cargo features.
+All four transports are included. The shared memory link needs the optional Cargo feature `ipc`:
+
+```bash
+cargo add iggy --features ipc
+```
+
+With `ipc`, a TCP client can move its connections to a server on the same host
+to a shared memory link. The feature is Linux only. See
+[Shared memory link](https://iggy.apache.org/docs/sdk/rust/intro/#shared-memory-link).
+
+`TcpClientConfig` adds the public field `ipc_enabled`, so a struct literal must
+name it or end with `..Default::default()`.
 
 The durable session API adds required `session_identity` and `session_bind_secret`
 methods to `VsrSessionControl`. External transport implementations must provide
@@ -652,7 +664,7 @@ For exactly-once delivery, give the topic `persisted` durability. With `replicat
 
 The client puts the producer id, the epoch and the sequence of the first message in the batch header. The epoch is a counter that fences an older copy of the same producer. `BatchProducer::new` returns `None` for an id above `i64::MAX`, an epoch above `i16::MAX` or a sequence above `i32::MAX`. These are Kafka's ranges, so the Kafka gateway passes the epoch and the sequence of a Kafka batch through unchanged. A sequence wraps to 0 after `i32::MAX`, and `BatchProducer::next` does the wrap.
 
-`next_producer_id` returns a producer id that no other client of the cluster gets. It sends no request, because the id holds the session number of the client and a local index. One session hands out 2^20 ids. After that, the call fails with `ProducerIdsExhausted` (91), and a new sign-in starts a new range. An id stays unique after its session ends, so a producer can store its id and use it again after a restart.
+`next_producer_id` returns a random nonzero 63-bit producer id without contacting the server. An id stays valid after its session ends and across a cluster migration, so a producer can store its id and use it again after a restart.
 
 `send_producer_messages` sends one batch with its producer to the partition that you name, because each partition counts the sequence of a producer separately. The partition keeps the last five batches of each producer and answers as follows:
 
@@ -825,6 +837,7 @@ Stable releases follow semver (`x.y.z`). Edge releases (`x.y.z-edge.N`) are cut 
 
 - [`iggy_common`](https://crates.io/crates/iggy_common): shared types and traits.
 - [`iggy_binary_protocol`](https://crates.io/crates/iggy_binary_protocol): wire protocol codec.
+- [`iggy_ipc`](https://crates.io/crates/iggy_ipc): shared memory link to a server on the same host, behind the `ipc` feature.
 - [`iggy-cli`](https://crates.io/crates/iggy-cli): command-line tool, `cargo install iggy-cli`.
 
 ## License

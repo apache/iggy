@@ -43,7 +43,9 @@ public interface CommandCode {
         GET_ALL_CLIENTS(22),
         GET_CLUSTER_MEMBERS(700),
         GET_CLUSTER_OPERATION(701),
-        MANAGE_CLUSTER(702);
+        MANAGE_CLUSTER(702),
+        ATTEST_MIGRATION(703),
+        IMPORT_PARTITION(704);
 
         private final int value;
 
@@ -186,6 +188,21 @@ public interface CommandCode {
         private final int value;
 
         Partition(int value) {
+            this.value = value;
+        }
+
+        @Override
+        public int getValue() {
+            return value;
+        }
+    }
+
+    enum Segment implements CommandCode {
+        DELETE(503);
+
+        private final int value;
+
+        Segment(int value) {
             this.value = value;
         }
 

@@ -31,7 +31,7 @@ use crate::store_identity::{own_cluster_uid, recovered_predecessors};
 use crate::sysinfo_probe::probe_system_stats;
 use crate::wire::{transport_kind_to_wire, usize_to_u32};
 use bytes::Bytes;
-use consensus::MetadataHandle;
+use consensus::{Consensus, MetadataHandle};
 use iggy_binary_protocol::PrepareHeader;
 use iggy_binary_protocol::codes::{
     DESCRIBE_OPTIONS_CODE, GET_CLUSTER_IDENTITY_CODE, GET_CLUSTER_METADATA_CODE,
@@ -62,7 +62,9 @@ use iggy_binary_protocol::responses::personal_access_tokens::get_personal_access
 use iggy_binary_protocol::responses::streams::StreamResponse;
 use iggy_binary_protocol::responses::streams::get_stream::{GetStreamResponse, TopicResponse};
 use iggy_binary_protocol::responses::system::DescribeOptionsResponse;
-use iggy_binary_protocol::responses::system::get_cluster_identity::ClusterIdentityResponse;
+use iggy_binary_protocol::responses::system::get_cluster_identity::{
+    ClusterIdentityResponse, PeerIdentityResponse,
+};
 use iggy_binary_protocol::responses::system::get_cluster_metadata::{
     ClusterMetadataResponse, ClusterNodeResponse,
 };
@@ -355,10 +357,8 @@ where
 /// (the PAT list) and by the stream and topic lists, which return only the
 /// entries the caller may read. Every other arm ignores it. Every other
 /// authorization stays with the per-transport gates that run before this
-/// builder. `client_ip`
-/// is the caller's transport-level peer address, used only by the
-/// cluster-metadata read to pick each node's advertised address; `None`
-/// degrades to the catch-all address. `clients_count` is the cross-shard
+/// builder. `caller` is used only by the cluster-metadata read, to pick each
+/// node's advertised address and the layout the client decodes. `clients_count` is the cross-shard
 /// connected-client total, used only by the stats read: it comes from the async
 /// `ListClients` scatter-gather, which this sync builder cannot run, so both
 /// transport callers gather it up front (0 for every other opcode).
@@ -368,8 +368,8 @@ pub fn build_non_replicated_response<B, MJ, S, SB>(
     body: &[u8],
     user_id: Option<u32>,
     roster: &ClusterRoster,
-    client_ip: Option<IpAddr>,
-    clients_count: u32,
+    caller: ReadCaller,
+    extras: ReadExtras<'_>,
 ) -> Result<NonReplicatedResponse, IggyError>
 where
     B: ShellBus,
@@ -390,17 +390,17 @@ where
             .to_bytes(),
         )),
         GET_CLUSTER_METADATA_CODE => Ok(NonReplicatedResponse::Bytes(
-            build_cluster_metadata_response(roster, shard, client_ip).to_bytes(),
+            build_cluster_metadata_response(roster, shard, caller.ip, extras.discovery)
+                .to_bytes_for_protocol(caller.protocol_version),
         )),
-        GET_CLUSTER_IDENTITY_CODE => Ok(NonReplicatedResponse::Bytes(
-            ClusterIdentityResponse {
-                predecessors: recovered_predecessors(shard),
-                ..ClusterIdentityResponse::from(roster.identity(own_cluster_uid(shard)))
-            }
-            .to_bytes(),
-        )),
+        GET_CLUSTER_IDENTITY_CODE => {
+            let identity = ClusterIdentityResponse::from(roster.identity(own_cluster_uid(shard)));
+            Ok(NonReplicatedResponse::Bytes(
+                with_recovery(shard, identity).to_bytes(),
+            ))
+        }
         GET_STATS_CODE => Ok(NonReplicatedResponse::Bytes(
-            build_stats_response(shard, clients_count)?.to_bytes(),
+            build_stats_response(shard, extras.clients_count)?.to_bytes(),
         )),
         GET_STREAM_CODE => {
             let request =
@@ -482,6 +482,26 @@ where
     }
 }
 
+/// `identity` with the origin recoveries of this cluster, which a peer's link
+/// reads.
+fn with_recovery<B, MJ, S, SB>(
+    shard: &ShellShard<B, MJ, S, SB>,
+    identity: ClusterIdentityResponse,
+) -> PeerIdentityResponse
+where
+    B: ShellBus,
+    SB: SuperblockStore,
+{
+    let (predecessors, restored_revision) = recovered_predecessors(shard);
+    PeerIdentityResponse {
+        identity: ClusterIdentityResponse {
+            predecessors,
+            ..identity
+        },
+        restored_revision,
+    }
+}
+
 fn build_consumer_group_response<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     body: &[u8],
@@ -528,10 +548,38 @@ where
         .read(|streams| consumer_groups_page(streams, request, PAGE_BUDGET))
 }
 
+/// Read shard 0's metadata consensus state and peer observations for cluster
+/// discovery on any shard.
+pub fn cluster_discovery_on_shard_zero<B, MJ, S, SB>(
+    shard: &Rc<ShellShard<B, MJ, S, SB>>,
+) -> shard::ClusterDiscovery
+where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
+    let consensus = shard.plane.metadata().consensus.as_ref();
+    let primary = consensus.and_then(consensus::VsrConsensus::advertised_primary_node);
+    let local_normal = consensus.is_none_or(Consensus::is_normal);
+    let observations = if consensus.is_some_and(consensus::VsrConsensus::is_primary) {
+        shard.peer_observations()
+    } else {
+        Vec::new()
+    };
+    shard::ClusterDiscovery {
+        primary,
+        local_normal,
+        observations,
+    }
+}
+
 fn build_cluster_metadata_response<B, MJ, S, SB>(
     roster: &ClusterRoster,
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     client_ip: Option<IpAddr>,
+    discovery: Option<&shard::ClusterDiscovery>,
 ) -> ClusterMetadataResponse
 where
     B: ShellBus,
@@ -541,15 +589,30 @@ where
     SB: SuperblockStore + 'static,
 {
     let metadata = shard.plane.metadata();
-    let primary = metadata.consensus.as_ref().map_or_else(
-        || roster.current_primary_replica_id(),
-        consensus::VsrConsensus::advertised_primary_node,
-    );
+    let local;
+    let (primary, local_normal, observations) = if let Some(discovery) = discovery {
+        (
+            discovery.primary,
+            discovery.local_normal,
+            discovery.observations.as_slice(),
+        )
+    } else if metadata.consensus.is_some() {
+        local = cluster_discovery_on_shard_zero(shard);
+        (
+            local.primary,
+            local.local_normal,
+            local.observations.as_slice(),
+        )
+    } else {
+        (roster.current_primary_replica_id(), true, &[][..])
+    };
     let metadata = metadata.mux_stm.streams().read(|streams| {
         roster.voter_metadata(
             &streams.cluster,
             shard.replica_topology().self_replica_id,
             primary,
+            local_normal,
+            observations,
             client_ip,
         )
     });
@@ -1218,6 +1281,11 @@ fn partitions_page(
         .partitions_after(after, query.descending)
         .map(|partition| (WirePageCursor::Id(partition.id as u64), partition));
     collect_page(walk, query.limit as usize, PAGE_BUDGET, |partition| {
+        // A snapshot install publishes the partitions before the frontier, and
+        // a caller takes the page's op as one at which they existed.
+        if partition.created_op > metadata_op {
+            return Err(IggyError::TransientNotAccepted);
+        }
         partition_response(streams, stream_id, topic_id, partition, metadata_op, nodes).map(Some)
     })
 }
@@ -1526,6 +1594,24 @@ const fn created_cursor(created_at: u64, id: usize) -> WirePageCursor {
 /// substring.
 fn matches_name(name: &str, filter: Option<&str>) -> bool {
     filter.is_none_or(|filter| name.contains(filter))
+}
+
+/// The caller of a non-replicated read.
+#[derive(Debug, Clone, Copy)]
+pub struct ReadCaller {
+    /// Transport-level peer address. `None` degrades to the catch-all address.
+    pub ip: Option<IpAddr>,
+    /// The negotiated client protocol.
+    pub protocol_version: u32,
+}
+
+/// Async inputs gathered before calling [`build_non_replicated_response`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ReadExtras<'a> {
+    /// Connected client count across all shards for `GetStats`.
+    pub clients_count: u32,
+    /// Shard 0 discovery state for off-shard `GetClusterMetadata`.
+    pub discovery: Option<&'a shard::ClusterDiscovery>,
 }
 
 pub enum NonReplicatedResponse {

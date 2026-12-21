@@ -40,6 +40,8 @@ public enum ClusterObserverRole: UInt8, Sendable, Hashable, CaseIterable {
 }
 
 public enum ClusterOperationKind: UInt8, Sendable, Hashable, CaseIterable {
+    /// A kind this SDK does not model, such as a migration export or import.
+    case unknown = 0
     case admission = 1
     case partitionMove = 8
     case evacuation = 9
@@ -252,6 +254,8 @@ public struct ClusterMetadataTransition: Sendable, Hashable {
     public let stagedNodes: [UInt8]
     public let cutOp: UInt64
     public let confirmOp: UInt64
+    public let requiredVoters: UInt8
+    public let missingVoters: [UInt8]
 }
 
 public struct ClusterGroupProgress: Sendable, Hashable {

@@ -18,20 +18,28 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { DeserializeError } from '../error.utils.js';
-import { deserializeClient } from './client.utils.js';
+import { deserializeClient, deserializeClientDetails } from './client.utils.js';
 import { GET_CLIENT } from './get-client.command.js';
 import { GET_CLIENTS } from './get-clients.command.js';
+import { GET_ME } from './get-me.command.js';
 
-const clientRecord = (transport: number): Buffer => {
+const clientRecord = (transport: number, userId = 1, groupCount = 2): Buffer => {
   const address = Buffer.from('127.0.0.1:50000');
   const head = Buffer.alloc(13);
   head.writeUInt32LE(7, 0);
-  head.writeUInt32LE(1, 4);
+  head.writeUInt32LE(userId, 4);
   head.writeUInt8(transport, 8);
   head.writeUInt32LE(address.length, 9);
   const consumerGroupCount = Buffer.alloc(4);
-  consumerGroupCount.writeUInt32LE(2);
+  consumerGroupCount.writeUInt32LE(groupCount);
   return Buffer.concat([head, address, consumerGroupCount]);
+};
+
+/** A client record followed by its consumer groups, each a stream id, a topic id and a group id. */
+const clientDetailsRecord = (groups: readonly (readonly number[])[]): Buffer => {
+  const ids = Buffer.alloc(groups.length * 12);
+  groups.forEach((group, index) => group.forEach((id, field) => ids.writeUInt32LE(id, index * 12 + field * 4)));
+  return Buffer.concat([clientRecord(1, 1, groups.length), ids]);
 };
 
 describe('deserializeClient', () => {
@@ -39,6 +47,7 @@ describe('deserializeClient', () => {
     [1, 'tcp'],
     [2, 'quic'],
     [4, 'ws'],
+    [5, 'ipc'],
     [3, 'unknown_transport_3'],
   ] as const) {
     it(`maps transport code ${code} to ${expected}`, () => {
@@ -56,6 +65,10 @@ describe('deserializeClient', () => {
       address: '127.0.0.1:50000',
       consumerGroupCount: 2,
     });
+  });
+
+  it('reads no user id for a client that has not signed in', () => {
+    assert.equal(deserializeClient(clientRecord(1, 0xffff_ffff)).data.userId, null);
   });
 
   it('reads a client at a nonzero offset and reports only its own size', () => {
@@ -90,6 +103,44 @@ describe('deserializeClient', () => {
         DeserializeError,
         `second client length ${tail.length}`
       );
+    }
+  });
+});
+
+describe('deserializeClientDetails', () => {
+  const groups = [[1, 2, 3], [4, 5, 6]];
+
+  it('reads the consumer groups that follow the client', () => {
+    const record = clientDetailsRecord(groups);
+    const { bytesRead, data } = deserializeClientDetails(record);
+    assert.equal(bytesRead, record.length);
+    assert.equal(data.consumerGroupCount, 2);
+    assert.deepEqual(data.consumerGroups, [
+      { streamId: 1, topicId: 2, groupId: 3 },
+      { streamId: 4, topicId: 5, groupId: 6 },
+    ]);
+  });
+
+  it('reads a client without consumer groups', () => {
+    assert.deepEqual(deserializeClientDetails(clientDetailsRecord([])).data.consumerGroups, []);
+  });
+
+  it('sorts the consumer groups by group id', () => {
+    const { data } = deserializeClientDetails(clientDetailsRecord([[1, 1, 9], [2, 2, 4], [3, 3, 7]]));
+    assert.deepEqual(data.consumerGroups.map(({ streamId, groupId }) => [streamId, groupId]), [[2, 4], [3, 7], [1, 9]]);
+  });
+
+  it('gives the consumer groups to the replies of GetMe and GetClient', () => {
+    const data = clientDetailsRecord(groups);
+    const reply = { status: 0, length: data.length, data };
+    assert.deepEqual(GET_ME.deserialize(reply).consumerGroups.map(({ groupId }) => groupId), [3, 6]);
+    assert.deepEqual(GET_CLIENT.deserialize(reply)?.consumerGroups.map(({ groupId }) => groupId), [3, 6]);
+  });
+
+  it('rejects a reply that ends inside the consumer groups', () => {
+    const record = clientDetailsRecord(groups);
+    for (let length = clientRecord(1).length; length < record.length; length++) {
+      assert.throws(() => deserializeClientDetails(record.subarray(0, length)), DeserializeError, `length ${length}`);
     }
   });
 });

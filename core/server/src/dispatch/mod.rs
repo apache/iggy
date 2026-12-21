@@ -37,8 +37,10 @@ pub mod cluster;
 mod failure;
 mod fetch;
 pub mod host;
+pub mod import;
 pub mod login_error;
 pub mod metadata_changes;
+pub mod migration;
 pub mod partition;
 pub mod reads;
 mod segment_delete;
@@ -1003,6 +1005,7 @@ async fn handle_client_request<B, MJ, S, SB>(
 
     let include_attachment = request.header().operation == Operation::NonReplicated;
     let context = touch_client_connection(shard, sessions, transport_client_id, include_attachment);
+    let origin = origin.with_protocol_version(context.protocol_version);
     let origin = if iggy_binary_protocol::routes_by_epoch(context.protocol_version) {
         origin
     } else {

@@ -56,8 +56,8 @@ use consensus::{
     build_incompatible_protocol_eviction_message, build_result_rejection_reply,
 };
 use iggy_binary_protocol::{
-    EvictionReason, HEADER_SIZE, Operation, PrepareHeader, ReplyHeader, RequestHeader,
-    RoutedRequestHeader,
+    EvictionReason, HEADER_SIZE, IGGY_PROTOCOL_VERSION, Operation, PrepareHeader, ReplyHeader,
+    RequestHeader, RoutedRequestHeader,
 };
 use iggy_common::IggyError;
 use journal::superblock::SuperblockStore;
@@ -116,6 +116,9 @@ pub struct ClientOrigin {
     /// The connection's client routes partitions by view alone, see
     /// [`Self::routing_by_view`].
     routes_by_view: bool,
+    /// Negotiated binary protocol version, or [`IGGY_PROTOCOL_VERSION`] for
+    /// HTTP and internal origins.
+    protocol_version: u32,
 }
 
 impl ClientOrigin {
@@ -128,6 +131,7 @@ impl ClientOrigin {
             queued: false,
             arrived_us: bus.monotonic_micros(),
             routes_by_view: false,
+            protocol_version: IGGY_PROTOCOL_VERSION,
         }
     }
 
@@ -157,6 +161,17 @@ impl ClientOrigin {
 
     pub(in crate::dispatch) const fn routes_by_view(self) -> bool {
         self.routes_by_view
+    }
+
+    pub(in crate::dispatch) const fn with_protocol_version(self, protocol_version: u32) -> Self {
+        Self {
+            protocol_version,
+            ..self
+        }
+    }
+
+    pub(in crate::dispatch) const fn protocol_version(self) -> u32 {
+        self.protocol_version
     }
 }
 
@@ -362,18 +377,11 @@ pub(in crate::dispatch) async fn send_non_replicated_deny<B, MJ, S, SB>(
     S: 'static,
     SB: SuperblockStore + 'static,
 {
-    let commit = current_metadata_commit(shard);
-    let reply = build_deny_reply(
-        request.header(),
-        request.header().client,
-        request.header().session,
-        commit,
-        status,
-    );
-    send_host_frame(
+    send_non_replicated_result(
         shard,
+        request.header(),
         origin,
-        reply.into_generic().into_frozen(),
+        Err(status),
         FrameChannel::TypedDeny,
         "non_replicated_denial",
     )
@@ -524,13 +532,39 @@ pub(in crate::dispatch) async fn send_non_replicated_bytes<B, MJ, S, SB>(
     S: 'static,
     SB: SuperblockStore + 'static,
 {
+    send_non_replicated_result(shard, request.header(), origin, Ok(bytes), channel, context).await;
+}
+
+pub(in crate::dispatch) async fn send_non_replicated_result<B, MJ, S, SB>(
+    shard: &Rc<ShellShard<B, MJ, S, SB>>,
+    header: &RoutedRequestHeader,
+    origin: ClientOrigin,
+    result: Result<Bytes, u32>,
+    channel: FrameChannel,
+    context: &'static str,
+) where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
     let commit = current_metadata_commit(shard);
-    let reply = NonReplicatedResponse::Bytes(bytes).into_reply(
-        request.header(),
-        request.header().client,
-        request.header().session,
-        commit,
-    );
+    let (reply, channel) = match result {
+        Ok(bytes) => (
+            NonReplicatedResponse::Bytes(bytes).into_reply(
+                header,
+                header.client,
+                header.session,
+                commit,
+            ),
+            channel,
+        ),
+        Err(status) => (
+            build_deny_reply(header, header.client, header.session, commit, status),
+            FrameChannel::TypedDeny,
+        ),
+    };
     send_host_frame(
         shard,
         origin,

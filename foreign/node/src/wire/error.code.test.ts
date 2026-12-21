@@ -137,11 +137,34 @@ it('translates the cluster membership error range', () => {
   assert.equal(translateErrorCode(15006), 'Joining a cluster requires replica authentication');
   assert.equal(translateErrorCode(15007), 'Cluster admission refused');
   assert.equal(translateErrorCode(15008), 'Cluster admission expiry is outside the allowed TTL window');
+  assert.equal(
+    translateErrorCode(15047),
+    'Metadata voter change needs a live quorum and primary among its target voters'
+  );
+  assert.equal(
+    translateErrorCode(15048),
+    'Cluster operation already committed its cut and continues to its target'
+  );
+  assert.equal(
+    translateErrorCode(15049),
+    'Cluster node disk was removed from the metadata group and stays fenced'
+  );
 });
 
 it('reports why release activation or cancellation was refused', () => {
-  assert.equal(translateErrorCode(15053), 'Release activation requires authenticated replica links');
-  assert.equal(translateErrorCode(15054), 'Release activation source level differs from the active cluster level');
+  assert.equal(translateErrorCode(15053), 'This operation requires authenticated replica links');
+  assert.equal(translateErrorCode(15054), 'This operation requires a different active cluster level');
   assert.equal(translateErrorCode(15055), 'Release activation cancellation closed when dispatch was authorized');
   assert.equal(translateErrorCode(15056), 'No node claims the store root required for release activation');
+});
+
+it('explains migration refusals', () => {
+  assert.equal(translateErrorCode(15057), 'This cluster completed a migration. Connect to the destination cluster');
+  assert.equal(translateErrorCode(15058), 'This cluster is closed for import');
+  assert.equal(translateErrorCode(15059), "Migration cannot preserve this cluster's idempotent producer state");
+  assert.equal(translateErrorCode(15060), 'Migration attestation does not match the requested operation or challenge');
+  assert.equal(translateErrorCode(15061), 'Export requires supported streams and persisted three-copy topics with at most 1000 partitions');
+  assert.equal(translateErrorCode(15062), 'Import requires an empty destination with no previous migration');
+  assert.equal(translateErrorCode(15063), 'Migration receipt or manifest differs from the frozen inventory');
+  assert.equal(translateErrorCode(15064), 'Import signature does not verify the prepared destination and grant evidence');
 });

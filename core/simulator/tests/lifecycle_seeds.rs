@@ -57,43 +57,27 @@ const LIFECYCLE_ARGS: &[&str] = &[
 
 /// [`LIFECYCLE_ARGS`] on the consumer plane, which polls and joins and leaves
 /// the fixture group but replaces no fixture topic.
-const CONSUMER_ARGS: &[&str] = &[
-    "--plane",
-    "consumer",
-    "--shell",
-    "--clients",
-    "3",
-    "--crash-prob",
-    "0.003",
-    "--restart-prob",
-    "0.02",
-    "--ticks",
-    "40000",
-    "--heal-before-quiesce",
-    "--faults",
-    "swarm",
-    "--crash-primary",
-];
+const CONSUMER_ARGS: &[&str] = &consumer_args("0.003", "40000");
 
-/// [`CONSUMER_ARGS`] with fewer crashes. A restarted voter of three waits for
-/// both of its peers, and at the higher rate seed 7 serves no group poll.
-const CONSUMER_FEWER_CRASHES_ARGS: &[&str] = &[
-    "--plane",
-    "consumer",
-    "--shell",
-    "--clients",
-    "3",
-    "--crash-prob",
-    "0.002",
-    "--restart-prob",
-    "0.02",
-    "--ticks",
-    "40000",
-    "--heal-before-quiesce",
-    "--faults",
-    "swarm",
-    "--crash-primary",
-];
+const fn consumer_args(crash_probability: &'static str, ticks: &'static str) -> [&'static str; 15] {
+    [
+        "--plane",
+        "consumer",
+        "--shell",
+        "--clients",
+        "3",
+        "--crash-prob",
+        crash_probability,
+        "--restart-prob",
+        "0.02",
+        "--ticks",
+        ticks,
+        "--heal-before-quiesce",
+        "--faults",
+        "swarm",
+        "--crash-primary",
+    ]
+}
 
 /// Makes every shard tick visit every partition, also the sleeping ones.
 const VISIT_EVERY_PARTITION: &str = "--visit-every-partition";
@@ -127,15 +111,21 @@ fuzz_seeds! {
 }
 
 fuzz_seeds! {
-    CONSUMER_ARGS,
+    // Seed 3 fences every group poll in its first 80,000 ticks.
+    &consumer_args("0.003", "90000"),
     given_seed_3_when_consumers_poll_should_pass_every_floor => 3,
+}
+
+fuzz_seeds! {
+    CONSUMER_ARGS,
     given_seed_4_when_consumers_poll_should_pass_every_floor => 4,
     // Polls below the prefix that its partition flushed out of the journal.
     given_seed_17_when_consumers_poll_should_pass_every_floor => 17,
 }
 
 fuzz_seeds! {
-    CONSUMER_FEWER_CRASHES_ARGS,
+    // At higher crash rates seed 7 serves no group poll.
+    &consumer_args("0.001", "40000"),
     given_seed_7_when_consumers_poll_with_fewer_crashes_should_pass_every_floor => 7,
 }
 

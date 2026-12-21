@@ -78,7 +78,7 @@ HTTP is the most accessible protocol but has the highest overhead due to JSON se
 The HTTP server also hosts:
 
 - **Prometheus metrics** at `/metrics` (endpoint configurable via `[http.metrics]`). The route authenticates like every other read: scrapers must present a bearer credential (JWT or personal access token). CORS preflight responses and enabled `/ui` static assets are public. Login and refresh routes prove credentials in the request body.
-- **Public health probes** use `GET /ping` for liveness and `GET /ready` for local metadata readiness. The latter returns an empty 200 when the node has verified its storage, settled its metadata view and applied the recovery barrier. It returns an empty 503 during recovery or primary handoff. Neither probe checks quorum or individual partitions.
+- **Public health probes** use `GET /ping` for liveness and `GET /ready` for local metadata readiness. The latter returns an empty 200 when the node has verified its storage, settled its metadata view and applied the recovery barrier. It returns an empty 503 during recovery or the primary handoff of a stopping node. A node that hands off its partition primaries because it is overloaded stays ready. Neither probe checks quorum or individual partitions.
 - **Embedded Web UI** at `/ui`, which requires `web_ui = true` in `[http]` (**off by default**) on a server built with the `iggy-web` feature (part of the default build) and the Web UI static assets. Build the assets before compiling the server. See [Configuration](/docs/server/configuration).
 
 ## WebSocket
@@ -91,6 +91,10 @@ The `[websocket]` section exposes the frame-tuning knobs (`read_buffer_size`, `w
 
 - Producer avg latency: TCP 2.61ms vs WebSocket 3.43ms (+31%)
 - Consumer avg latency: TCP 0.70ms vs WebSocket 1.44ms (+106%)
+
+## Shared memory link
+
+The server can also serve clients on its own host over shared memory. The link is on by default on Linux. See [Shared memory link](/docs/server/shared-memory-link).
 
 ## TLS
 

@@ -112,6 +112,8 @@ filenames = [
     "Dockerfile.test",
     "Dockerfile.flink2_10-java21",
     "Gemfile",
+    "Makefile.frag",
+    "config.m4",
     "server.conf.template",
     "justfile",
 ]

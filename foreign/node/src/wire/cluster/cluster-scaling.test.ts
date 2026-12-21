@@ -28,6 +28,7 @@ import { Operation, operationForCode } from '../vsr/operation.js';
 import { negotiatedProtocolVersion } from '../vsr/register.js';
 import { GET_CLUSTER_MEMBERS, GET_CLUSTER_OPERATION } from './cluster-scaling.command.js';
 import { deserializeClusterMembers, deserializeClusterOperation } from './cluster-scaling.js';
+import { mapClusterNodeStatus } from './cluster.type.js';
 import { deriveJoinGrantVerifier, generateJoinGrantSecret, generateClusterRequestId } from './join-grant.js';
 
 const fixture = JSON.parse(readFileSync(
@@ -40,6 +41,11 @@ const high = 1n << 63n;
 const common = { requestId, expectedRevision };
 
 describe('cluster scaling', () => {
+  it('distinguishes missing observations from invalid status codes', () => {
+    assert.equal(mapClusterNodeStatus(5), 'Unknown');
+    assert.throws(() => mapClusterNodeStatus(6), /Invalid ClusterNodeStatus/);
+  });
+
   it('derives the join grant verifier from both 128-bit cluster ids', () => {
     for (const { cluster_id_hex, verifier_hex } of grant.cases) {
       const verifier = deriveJoinGrantVerifier(BigInt('0x' + cluster_id_hex), bytes(grant.secret_hex));
@@ -69,7 +75,7 @@ describe('cluster scaling', () => {
       context: { incarnation: expectedRevision, ownerGeneration: 0n, metadataOp: high },
       configurationEpoch: (1n << 64n) - 1n, view: 0, partitionsCount: 16, primaryReplica: 31
     });
-    for (const code of [110, 700, 701]) assert.equal(operationForCode(code), Operation.NonReplicated);
+    for (const code of [110, 700, 701, protocol.commands.attest_migration, protocol.commands.import_partition]) assert.equal(operationForCode(code), Operation.NonReplicated);
     assert.equal(operationForCode(702), 152);
   });
 
@@ -122,6 +128,16 @@ describe('cluster scaling', () => {
     assert.throws(() => deserializeClusterOperation(Buffer.concat([encoded, Buffer.alloc(1)])), DeserializeError);
   });
 
+  it('refuses migration status, which the server never sends to a 0.12.5 session', () => {
+    const negotiated = negotiatedProtocolVersion(protocol.migration);
+    assert.equal(negotiated, protocol.activation | protocol.routes_by_epoch_bit);
+    const migrations = Object.keys(operations).filter(key => key.startsWith('migration_') && key.endsWith('_hex'));
+    assert.equal(migrations.length, 11);
+    for (const key of migrations)
+      for (const version of [negotiated, protocol.migration | protocol.routes_by_epoch_bit])
+        assert.throws(() => deserializeClusterOperation(bytes(operations[key]), version), DeserializeError, key);
+  });
+
   it('returns a tagged reason for both kinds of partition store blocker', () => {
     const encoded = bytes(operations.activation_nonempty_0_12_5_hex);
     const movement = 266;
@@ -160,6 +176,7 @@ describe('cluster scaling', () => {
     });
     await api.evacuateClusterNode({ ...common, nodeId: 2 });
     await api.redistributeClusterNodes({ ...common, nodeIds: [3, 31] });
+    await api.redistributeClusterNodes({ ...common, nodeIds: Array.from({ length: 32 }, (_, slot) => slot) });
     await api.replaceClusterNode({ ...common, nodeId: 2, spareNodeId: 31 });
     await api.maintainClusterNode({ ...common, nodeId: 1 });
     await api.promoteMetadataVoters({ ...common, nodes: [31, 4], primaryNode: 31 });
@@ -179,7 +196,7 @@ describe('cluster scaling', () => {
     }
     assert.deepEqual(requests, [
       mutations.admit_hex, mutations.cancel_hex, mutations.move_partition_hex, mutations.evacuate_hex,
-      mutations.redistribute_hex, mutations.replace_hex, mutations.maintain_hex, mutations.promote_voters_hex,
+      mutations.redistribute_hex, mutations.redistribute_all_slots_hex, mutations.replace_hex, mutations.maintain_hex, mutations.promote_voters_hex,
       mutations.remove_voter_hex, mutations.activate_release_hex
     ]);
   });

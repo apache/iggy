@@ -32,6 +32,20 @@ fn given_a_source_only_copy_when_target_witnesses_are_missing_should_hold_it() {
 }
 
 #[test]
+fn given_one_waived_target_when_releasing_the_last_source_donor_should_hold_it_until_a_real_ack() {
+    let mut record = moved([0, 1, 2], [0, 1, 3], confirmed());
+    record.acked_nodes = node_mask(&[0, 1]);
+    record.waived_nodes = node_mask(&[INCOMING]);
+    assert_eq!(copy_duty(record.clone(), SOURCE_ONLY), SourceCopyDuty::Hold);
+    record.acked_nodes |= node_mask(&[INCOMING]);
+    record.waived_nodes = 0;
+    assert_eq!(
+        copy_duty(record.clone(), SOURCE_ONLY),
+        SourceCopyDuty::Release(Box::new(record))
+    );
+}
+
+#[test]
 fn given_every_target_node_witnessed_when_judging_a_source_only_copy_should_release_it() {
     let mut record = moved([0, 1, 2], [0, 1, 3], confirmed());
     record.acked_nodes = node_mask(&[0, 1, INCOMING]);
@@ -59,6 +73,35 @@ fn given_a_move_before_its_confirmation_or_a_kept_node_when_judging_should_owe_n
     let mut kept = moved([0, 1, 2], [0, 1, 3], confirmed());
     kept.acked_nodes = node_mask(&[0, 1, INCOMING]);
     assert_eq!(copy_duty(kept, 0), SourceCopyDuty::None);
+}
+
+#[test]
+fn given_a_replacement_move_with_retained_donors_when_staging_and_confirming_should_hold_until_targets_settle()
+ {
+    let mut staging = moved([0, 1, 3], [0, 1, 4], MovePhase::Staging);
+    staging
+        .retained_donors
+        .insert(SOURCE_ONLY, StorageIncarnation::from(102));
+    assert_eq!(
+        copy_duty(staging.clone(), SOURCE_ONLY),
+        SourceCopyDuty::Hold
+    );
+
+    let mut confirmed_partial = moved([0, 1, 3], [0, 1, 4], confirmed());
+    confirmed_partial
+        .retained_donors
+        .insert(SOURCE_ONLY, StorageIncarnation::from(102));
+    confirmed_partial.acked_nodes = node_mask(&[0, 1]);
+    assert_eq!(
+        copy_duty(confirmed_partial.clone(), SOURCE_ONLY),
+        SourceCopyDuty::Hold
+    );
+
+    confirmed_partial.acked_nodes = node_mask(&[0, 1, 4]);
+    assert_eq!(
+        copy_duty(confirmed_partial.clone(), SOURCE_ONLY),
+        SourceCopyDuty::Release(Box::new(confirmed_partial))
+    );
 }
 
 #[test]
@@ -164,6 +207,10 @@ fn moved(source: [u8; 3], target: [u8; 3], phase: MovePhase) -> MoveRecord {
         acked_nodes: 0,
         released_nodes: 0,
         store_checks: BTreeMap::new(),
+        waived_nodes: 0,
+        abandonment: None,
+        retained_donors: BTreeMap::new(),
+        superseded_by: None,
         created_at_us: 0,
         updated_op: 0,
         staged_nodes: 0,

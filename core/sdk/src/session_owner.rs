@@ -27,7 +27,6 @@ use iggy_common::{
 };
 use lanes::{Lanes, ProvedOutcomes};
 use pending::PendingOperations;
-use producer_ids::ProducerIds;
 use secrecy::{ExposeSecret, SecretString};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -37,16 +36,15 @@ mod lanes;
 mod pending;
 mod producer_ids;
 
-pub use lanes::{LaneKey, LaneTicket, RetainedOperation};
+pub use lanes::{FetchSettlement, LaneKey, LaneTicket, RetainedOperation};
 
 /// The session state that every link of one client shares: the consensus
-/// session, its epoch, the lanes, the metadata watermark, the sign-in and the
-/// producer ids.
+/// session, its epoch, the lanes, the metadata watermark and the sign-in.
 ///
 /// Lock order is session, lanes, then either the proved outcomes or the
-/// pending-operation usage. The sign-in and the producer ids also come after
-/// the session. The epoch is read and written under session or lanes, never
-/// the other way round. No lock is held across an await.
+/// pending-operation usage. The sign-in also comes after the session. The epoch
+/// is read and written under session or lanes, never the other way round. No
+/// lock is held across an await.
 #[derive(Debug)]
 pub struct SessionOwner {
     /// The initial client id identifies this owner even after session replacement.
@@ -67,7 +65,6 @@ pub struct SessionOwner {
     protocol: AtomicU32,
     sign_in: Mutex<SignIn>,
     auto_login: AutoLogin,
-    producer_ids: Mutex<ProducerIds>,
 }
 
 /// The fence of the current session, whether the session is bound, and the
@@ -134,7 +131,6 @@ impl SessionOwner {
             protocol: AtomicU32::new(IGGY_PROTOCOL_VERSION_MIN),
             sign_in: Mutex::default(),
             auto_login,
-            producer_ids: Mutex::default(),
         }
     }
 
@@ -156,20 +152,13 @@ impl SessionOwner {
         Arc::clone(&self.consumer_group_state)
     }
 
-    /// The next producer id of the current session. See [`ProducerIds`].
-    #[expect(
-        clippy::significant_drop_tightening,
-        reason = "a reset before the id is taken restarts the id range of the old session"
-    )]
+    /// A fresh random producer id for the authenticated client.
     pub(crate) fn next_producer_id(&self) -> Result<u64, IggyError> {
-        // Hold the session until the id is taken. A reset in between would
-        // restart the range of the old session and hand out its ids again.
-        let session = self.session()?;
-        let number = session.session().ok_or(IggyError::Unauthenticated)?;
-        self.producer_ids
-            .lock()
-            .map_err(|_| IggyError::InvalidConfiguration)?
-            .next(number)
+        let number = self
+            .session()?
+            .session()
+            .ok_or(IggyError::Unauthenticated)?;
+        producer_ids::next(number)
     }
 
     /// The caller must not replace the session through the guard, because
@@ -680,12 +669,16 @@ fn matches_session_user(user: &Identifier, user_id: u32, username: &str) -> bool
 mod tests {
     use super::*;
     use crate::vsr::metadata_reply_header;
+    use iggy_binary_protocol::batch::BatchProducer;
     use secrecy::ExposeSecret;
+    use std::collections::HashSet;
 
     const SESSION_USER_ID: u32 = 7;
     const BOUND_SESSION: u64 = 3;
     const NEXT_SESSION: u64 = 4;
     const METADATA_COMMIT: u64 = 11;
+    /// A source session whose producers a destination imported.
+    const IMPORTED_SESSION: u64 = 4711;
 
     #[test]
     fn given_shared_group_assignments_when_any_link_resets_should_invalidate_the_session_cache() {
@@ -935,6 +928,47 @@ mod tests {
         assert_eq!(
             username_and_password(owner.sign_in_credentials()).0,
             "new-name"
+        );
+    }
+
+    #[test]
+    fn given_clients_of_two_clusters_with_one_session_number_when_taking_producer_ids_should_never_share_one()
+     {
+        let source = SessionOwner::new(AutoLogin::Disabled);
+        let destination = SessionOwner::new(AutoLogin::Disabled);
+        source.bind(IMPORTED_SESSION).unwrap();
+        destination.bind(IMPORTED_SESSION).unwrap();
+
+        let imported: Vec<u64> = (0..1_000)
+            .map(|_| source.next_producer_id().unwrap())
+            .collect();
+        let created: Vec<u64> = (0..1_000)
+            .map(|_| destination.next_producer_id().unwrap())
+            .collect();
+
+        assert!(
+            created.iter().all(|id| !imported.contains(id)),
+            "a destination producer took the id of an imported one"
+        );
+    }
+
+    #[test]
+    fn given_many_producer_ids_across_sessions_when_taking_them_should_never_repeat_one() {
+        let owner = SessionOwner::new(AutoLogin::Disabled);
+        owner.bind(BOUND_SESSION).unwrap();
+        let mut ids: Vec<u64> = (0..1_000)
+            .map(|_| owner.next_producer_id().unwrap())
+            .collect();
+        owner.reset().unwrap();
+        owner.bind(NEXT_SESSION).unwrap();
+        ids.extend((0..1_000).map(|_| owner.next_producer_id().unwrap()));
+
+        let distinct: HashSet<u64> = ids.iter().copied().collect();
+        assert_eq!(distinct.len(), ids.len(), "an id came twice");
+        assert!(
+            ids.iter()
+                .all(|id| *id != 0 && BatchProducer::new(*id, 0, 0).is_some()),
+            "an id outside the producer id range"
         );
     }
 

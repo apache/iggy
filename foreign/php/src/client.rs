@@ -53,6 +53,7 @@ use crate::consumer::{ConsumerOffsetInfo, IggyConsumer};
 use crate::consumer_group::ConsumerGroupDetails;
 use crate::durability::Durability as PhpDurability;
 use crate::error::to_php_exception;
+use crate::geo_consumer::{GeoSources, IggyGeoConsumer};
 use crate::identifier::PhpIdentifier;
 use crate::metadata_changes::{MetadataChangeGroup, MetadataChangeStart, MetadataChanges};
 use crate::options::{OptionSpec, OptionsScope, StreamOptionKey, TopicOptionKey, reset_names};
@@ -685,8 +686,8 @@ impl IggyClient {
     /// local retention, the durations and the read cache settings below, and can add partitions
     /// but never delete one.
     /// `geo_mode` says how a geo topic writes its messages, `geo`, `geo_tiered` or `geo_link`,
-    /// and null resolves to `geo` there. `geo_link` needs a `[geo] origin` on the cluster, and
-    /// fixes `tiered_storage` to true. Every mode fixes both durabilities to `persisted`. A
+    /// and null resolves to `geo` there. `geo_link` needs a `[geo] origin` on the cluster, and an
+    /// object store only for `tiered_storage`. Every mode fixes both durabilities to `persisted`. A
     /// topic update switches a geo topic between `geo` and `geo_tiered`. The server refuses any
     /// mode on a normal topic.
     ///
@@ -1657,23 +1658,75 @@ impl IggyClient {
             init_retry_interval_micros,
             allow_replay,
         )?;
-        let stream = self.identifier(stream)?;
-        let topic = self.identifier(topic)?;
-        // The Rust SDK takes the stream and the topic as names, so `stream()` and `topic()` then
-        // set them as the caller gives them: an id stays an id.
-        let builder = self
-            .inner
-            .consumer_group(name, &stream.to_string(), &topic.to_string())
-            .map_err(to_php_exception)?
-            .stream(stream)
-            .topic(topic)
-            .without_encryptor();
-        let builder = if create_consumer_group_if_not_exists {
-            builder.create_consumer_group_if_not_exists()
-        } else {
-            builder.do_not_create_consumer_group_if_not_exists()
-        };
+        let builder =
+            self.group_builder(name, stream, topic, create_consumer_group_if_not_exists)?;
         initialized_consumer(settings.apply(builder))
+    }
+
+    /// Creates and initializes a consumer group that reads a geo topic together with its shadow
+    /// topics, the topics in this cluster that serve the logs of the other datacenters.
+    ///
+    /// `stream` and `topic` name the topic in this cluster, and the consumer joins a group called
+    /// `name` on each topic. `sources` says which of these topics it reads, `GeoSources::Both`
+    /// when null, and `discovery_interval_micros` how often it looks for shadow topics that
+    /// appeared or went away, 5 seconds when null. The other arguments are those of
+    /// `consumerGroup()` and apply to the consumer of each topic. The call waits for the group of
+    /// the topic in this cluster and not for those of the shadow topics. It always creates a
+    /// missing group on a shadow topic. `create_consumer_group_if_not_exists` decides about the
+    /// one on the topic in this cluster.
+    ///
+    /// It throws `InvalidConfiguration` (2) when it reads the topic in this cluster and that is
+    /// not a geo topic or its stream is a shadow stream, and `FeatureUnavailable` (5) over HTTP.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the PHP method exposes these arguments separately"
+    )]
+    #[php(defaults(create_consumer_group_if_not_exists = true, allow_replay = false))]
+    pub fn geo_consumer_group(
+        &self,
+        name: &str,
+        stream: PhpIdentifier,
+        topic: PhpIdentifier,
+        sources: Option<GeoSources>,
+        discovery_interval_micros: Option<&Zval>,
+        polling_strategy: Option<&PollingStrategy>,
+        poll_options: Option<&PollOptions>,
+        prefetch_bytes: Option<&Zval>,
+        prefetch_messages: Option<&Zval>,
+        create_consumer_group_if_not_exists: bool,
+        polling_retry_interval_micros: Option<&Zval>,
+        init_retries: Option<&Zval>,
+        init_retry_interval_micros: Option<&Zval>,
+        allow_replay: bool,
+    ) -> PhpResult<IggyGeoConsumer> {
+        let discovery_interval =
+            optional_unsigned::<u64>(discovery_interval_micros, "discovery_interval_micros")?
+                .map(|micros| non_zero_duration_micros("discovery_interval_micros", micros))
+                .transpose()?;
+        let settings = ConsumerSettings::new(
+            polling_strategy,
+            poll_options,
+            prefetch_bytes,
+            prefetch_messages,
+            polling_retry_interval_micros,
+            init_retries,
+            init_retry_interval_micros,
+            allow_replay,
+        )?;
+        let builder =
+            self.group_builder(name, stream, topic, create_consumer_group_if_not_exists)?;
+        let mut builder = settings
+            .apply(builder)
+            .with_shadows()
+            .sources(sources.unwrap_or(GeoSources::Both).into());
+        if let Some(interval) = discovery_interval {
+            builder = builder.discovery_interval(interval);
+        }
+        let mut consumer = builder.build();
+        runtime()
+            .block_on(consumer.init())
+            .map_err(to_php_exception)?;
+        Ok(IggyGeoConsumer::new(consumer))
     }
 
     /// Creates and initializes a standalone consumer of `partitions`, identified by `name`: it
@@ -1780,6 +1833,31 @@ impl IggyClient {
             )));
         }
         value.try_into()
+    }
+
+    fn group_builder(
+        &self,
+        name: &str,
+        stream: PhpIdentifier,
+        topic: PhpIdentifier,
+        create_if_not_exists: bool,
+    ) -> PhpResult<IggyConsumerBuilder> {
+        let stream = self.identifier(stream)?;
+        let topic = self.identifier(topic)?;
+        // The Rust SDK takes the stream and the topic as names, so `stream()` and `topic()` then
+        // set them as the caller gives them: an id stays an id.
+        let builder = self
+            .inner
+            .consumer_group(name, &stream.to_string(), &topic.to_string())
+            .map_err(to_php_exception)?
+            .stream(stream)
+            .topic(topic)
+            .without_encryptor();
+        Ok(if create_if_not_exists {
+            builder.create_consumer_group_if_not_exists()
+        } else {
+            builder.do_not_create_consumer_group_if_not_exists()
+        })
     }
 
     /// The consumer identity of a client call: a consumer group when `group` is true.

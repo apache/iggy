@@ -20,9 +20,13 @@
 package org.apache.iggy.client.blocking;
 
 import org.apache.iggy.consumergroup.Consumer;
+import org.apache.iggy.exception.IggyException;
+import org.apache.iggy.exception.IggyInvalidArgumentException;
+import org.apache.iggy.exception.IggyServerException;
 import org.apache.iggy.identifier.ConsumerId;
 import org.apache.iggy.message.Message;
 import org.apache.iggy.message.Partitioning;
+import org.apache.iggy.message.PollingStrategy;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
@@ -33,6 +37,7 @@ import java.util.Optional;
 import static org.apache.iggy.TestConstants.STREAM_NAME;
 import static org.apache.iggy.TestConstants.TOPIC_NAME;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 public abstract class ConsumerOffsetsClientBaseTest extends IntegrationTest {
 
@@ -62,5 +67,131 @@ public abstract class ConsumerOffsetsClientBaseTest extends IntegrationTest {
 
         // then
         assertThat(consumerOffset).isPresent();
+    }
+
+    @Test
+    void shouldDeleteConsumerOffset() {
+        // given
+        client.messages()
+                .sendMessages(STREAM_NAME, TOPIC_NAME, Partitioning.partitionId(0L), List.of(Message.of("test")));
+        var consumer = new Consumer(Consumer.Kind.Consumer, ConsumerId.of(1224L));
+        consumerOffsetsClient.storeConsumerOffset(STREAM_NAME, TOPIC_NAME, Optional.of(0L), consumer, BigInteger.ZERO);
+
+        // when
+        consumerOffsetsClient.deleteConsumerOffset(STREAM_NAME, TOPIC_NAME, Optional.of(0L), consumer);
+
+        // then
+        assertThat(consumerOffsetsClient.getConsumerOffset(STREAM_NAME, TOPIC_NAME, Optional.of(0L), consumer))
+                .isEmpty();
+    }
+
+    @Test
+    void shouldDeleteConsumerOffsetByNumericIds() {
+        // given
+        client.messages()
+                .sendMessages(STREAM_NAME, TOPIC_NAME, Partitioning.partitionId(0L), List.of(Message.of("test")));
+        Long streamId = client.streams().getStream(STREAM_NAME).orElseThrow().id();
+        Long topicId =
+                client.topics().getTopic(STREAM_NAME, TOPIC_NAME).orElseThrow().id();
+        Long consumerId = 1226L;
+        consumerOffsetsClient.storeConsumerOffset(streamId, topicId, Optional.of(0L), consumerId, BigInteger.ZERO);
+
+        // when
+        consumerOffsetsClient.deleteConsumerOffset(streamId, topicId, Optional.of(0L), consumerId);
+
+        // then
+        assertThat(consumerOffsetsClient.getConsumerOffset(streamId, topicId, Optional.of(0L), consumerId))
+                .isEmpty();
+    }
+
+    @Test
+    void shouldFailToDeleteConsumerOffsetThatWasNeverStored() {
+        // given: no offset was stored for this consumer
+        var consumer = new Consumer(Consumer.Kind.Consumer, ConsumerId.of(1225L));
+
+        // when / then
+        assertThatThrownBy(() ->
+                        consumerOffsetsClient.deleteConsumerOffset(STREAM_NAME, TOPIC_NAME, Optional.of(0L), consumer))
+                .isInstanceOf(IggyServerException.class);
+    }
+
+    @Test
+    void shouldRefuseToDeleteConsumerOffsetOutsideTheU32Partitions() {
+        // given
+        client.messages()
+                .sendMessages(STREAM_NAME, TOPIC_NAME, Partitioning.partitionId(0L), List.of(Message.of("test")));
+        var consumer = new Consumer(Consumer.Kind.Consumer, ConsumerId.of(1228L));
+        consumerOffsetsClient.storeConsumerOffset(STREAM_NAME, TOPIC_NAME, Optional.of(0L), consumer, BigInteger.ZERO);
+
+        // when / then
+        assertThatThrownBy(() -> consumerOffsetsClient.deleteConsumerOffset(
+                        STREAM_NAME, TOPIC_NAME, Optional.of(4294967296L), consumer))
+                .isInstanceOf(IggyException.class);
+        assertThat(consumerOffsetsClient.getConsumerOffset(STREAM_NAME, TOPIC_NAME, Optional.of(0L), consumer))
+                .isPresent();
+    }
+
+    @Test
+    void shouldRefuseToDeleteConsumerOffsetForUnpairedSurrogateName() {
+        // given
+        client.messages()
+                .sendMessages(STREAM_NAME, TOPIC_NAME, Partitioning.partitionId(0L), List.of(Message.of("test")));
+        var consumer = new Consumer(Consumer.Kind.Consumer, ConsumerId.of("team?"));
+        consumerOffsetsClient.storeConsumerOffset(STREAM_NAME, TOPIC_NAME, Optional.of(0L), consumer, BigInteger.ZERO);
+
+        // when / then
+        assertThatThrownBy(() -> consumerOffsetsClient.deleteConsumerOffset(
+                        STREAM_NAME,
+                        TOPIC_NAME,
+                        Optional.of(0L),
+                        new Consumer(Consumer.Kind.Consumer, ConsumerId.of("team\uD83D"))))
+                .isInstanceOf(IggyInvalidArgumentException.class)
+                .hasMessageContaining("Name must be valid Unicode");
+
+        assertThat(consumerOffsetsClient.getConsumerOffset(STREAM_NAME, TOPIC_NAME, Optional.of(0L), consumer))
+                .isPresent();
+    }
+
+    @Test
+    void shouldRefuseToDeleteConsumerOffsetWithoutPartition() {
+        // given
+        client.messages()
+                .sendMessages(STREAM_NAME, TOPIC_NAME, Partitioning.partitionId(0L), List.of(Message.of("test")));
+        var consumer = new Consumer(Consumer.Kind.Consumer, ConsumerId.of(1227L));
+        consumerOffsetsClient.storeConsumerOffset(STREAM_NAME, TOPIC_NAME, Optional.of(0L), consumer, BigInteger.ZERO);
+
+        // when / then
+        assertThatThrownBy(() ->
+                        consumerOffsetsClient.deleteConsumerOffset(STREAM_NAME, TOPIC_NAME, Optional.empty(), consumer))
+                .isInstanceOf(IggyException.class);
+        assertThat(consumerOffsetsClient.getConsumerOffset(STREAM_NAME, TOPIC_NAME, Optional.of(0L), consumer))
+                .isPresent();
+    }
+
+    @Test
+    void shouldReadNoOffsetAfterTheDeleteOfItsPosition() {
+        // given
+        client.messages()
+                .sendMessages(STREAM_NAME, TOPIC_NAME, Partitioning.partitionId(0L), List.of(Message.of("test")));
+        var consumer = new Consumer(Consumer.Kind.Consumer, ConsumerId.of(1223L));
+        var checkpoint = client.messages()
+                .pollMessages(
+                        STREAM_NAME,
+                        TOPIC_NAME,
+                        Optional.of(0L),
+                        consumer,
+                        PollingStrategy.offset(BigInteger.ZERO),
+                        1L,
+                        false)
+                .checkpoint()
+                .orElseThrow();
+        consumerOffsetsClient.storeConsumerPosition(STREAM_NAME, TOPIC_NAME, consumer, checkpoint);
+
+        // when
+        consumerOffsetsClient.deleteConsumerPosition(STREAM_NAME, TOPIC_NAME, consumer, checkpoint);
+
+        // then
+        assertThat(consumerOffsetsClient.getConsumerOffset(STREAM_NAME, TOPIC_NAME, Optional.of(0L), consumer))
+                .isEmpty();
     }
 }

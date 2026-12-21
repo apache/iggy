@@ -37,17 +37,21 @@ use super::register_forwarding::connect_without_login;
 #[cfg(target_os = "linux")]
 use super::release_compatibility::{ServerBuild, assert_stopped_cleanly};
 use super::replication_factor::root_client;
+use crate::server::http_client::{HttpClient, node_url};
+use crate::server::raw_tcp;
 use bytes::{Bytes, BytesMut};
 use iggy::prelude::*;
 use iggy_binary_protocol::batch::decode_batch_slice;
 use iggy_binary_protocol::codes::{
     BIND_SESSION_CODE, GET_PARTITION_EPOCH_ROUTE_CODE, GET_PARTITION_ROUTE_CODE,
-    POLL_MESSAGES_CODE, SEND_MESSAGES_CODE,
+    POLL_MESSAGES_CODE, POLL_MESSAGES_DEFERRED_CODE, SEND_MESSAGES_CODE,
 };
 use iggy_binary_protocol::consensus::{GenericHeader, PrepareHeader, RequestHeader};
 use iggy_binary_protocol::requests::cluster::ReportClusterTransitionRequest;
 use iggy_binary_protocol::requests::messages::send_messages::{RawMessage, SendMessagesEncoder};
-use iggy_binary_protocol::requests::messages::{GetPartitionRouteRequest, PollMessagesRequest};
+use iggy_binary_protocol::requests::messages::{
+    DeferredPollMessagesRequest, GetPartitionRouteRequest, PollMessagesRequest,
+};
 use iggy_binary_protocol::requests::system::BindSessionRequest;
 use iggy_binary_protocol::responses::messages::PartitionEpochRouteResponse;
 use iggy_binary_protocol::{
@@ -62,14 +66,13 @@ use iggy_common::{
 };
 #[cfg(target_os = "linux")]
 use integration::harness::disk::read_replicated_consumer_offset;
+use integration::harness::disk::{SegmentReader, installed_payloads_complete};
 use integration::harness::{
     TestBinary, TestHarness, TestServerConfig, wait_for_consumer_group_assignment,
 };
 use reqwest::StatusCode;
+use tokio::net::TcpStream;
 use tokio::time::{Instant, sleep, timeout};
-
-use crate::server::http_client::{HttpClient, node_url};
-use crate::server::raw_tcp;
 
 const STREAM_NAME: &str = "partition-move-stream";
 const TOPIC_NAME: &str = "partition-move-topic";
@@ -646,6 +649,20 @@ async fn assert_target_copies_survive_restart(
     ids: (u32, u32),
     served: &[IggyMessage],
 ) {
+    // A quorum can serve the relayed write while the restarted voter is still catching up.
+    let last = [format!("{MOVED_PARTITION}-{}", MESSAGES_RELAYED - 1)];
+    let deadline = Instant::now() + MOVE_BUDGET;
+    for node in &planned.target {
+        let path = harness
+            .node(usize::from(*node))
+            .data_path()
+            .join(&planned.directory);
+        while let Err(missing) = installed_payloads_complete(&path, &last) {
+            assert!(Instant::now() < deadline, "target {node}: {missing}");
+            sleep(POLL_INTERVAL).await;
+        }
+    }
+
     // Every target copy stops, then all restart from their own disks.
     for node in &planned.target {
         harness
@@ -656,7 +673,11 @@ async fn assert_target_copies_survive_restart(
     let stored: Vec<_> = planned
         .target
         .iter()
-        .map(|node| segment_bytes(harness, *node, &planned.directory))
+        .map(|node| {
+            let segments = segment_bytes(harness, *node, &planned.directory);
+            assert_local_records(*node, &segments, MESSAGES_RELAYED);
+            segments
+        })
         .collect();
     assert!(
         stored.windows(2).all(|pair| pair[0] == pair[1]),
@@ -913,12 +934,14 @@ async fn records(
 }
 
 fn segment_bytes(harness: &TestHarness, node: u8, directory: &str) -> BTreeMap<String, Vec<u8>> {
-    fs::read_dir(harness.node(usize::from(node)).data_path().join(directory))
+    let root = harness.node(usize::from(node)).data_path();
+    let reader = SegmentReader::new(&root).expect("open this node's segment reader");
+    fs::read_dir(root.join(directory))
         .expect("read the partition directory")
         .map(|entry| entry.expect("a directory entry").path())
         .filter(|path| path.extension().is_some_and(|extension| extension == "log"))
         .map(|path| {
-            let bytes = fs::read(&path).expect("read a segment log");
+            let bytes = reader.read(&path).expect("read a segment log");
             let name = path.file_name().expect("a file name").to_string_lossy();
             (name.into_owned(), bytes)
         })
@@ -956,13 +979,10 @@ async fn expect_metadata_proven_first(
     }
 }
 
-async fn expect_epoch_routes_required(
+async fn bound_partition_socket(
     harness: &TestHarness,
-    stream: &Identifier,
-    topic: &Identifier,
     node: u8,
-    context: PartitionContext,
-) {
+) -> (TcpClient, TcpStream, RequestHeader) {
     let address = harness
         .node(usize::from(node))
         .tcp_addr()
@@ -997,6 +1017,17 @@ async fn expect_epoch_routes_required(
         .await
         .expect("bind a session that routes by view");
 
+    (probe, socket, request)
+}
+
+async fn expect_epoch_routes_required(
+    harness: &TestHarness,
+    stream: &Identifier,
+    topic: &Identifier,
+    node: u8,
+    context: PartitionContext,
+) {
+    let (_probe, mut socket, mut request) = bound_partition_socket(harness, node).await;
     let route = GetPartitionRouteRequest {
         stream_id: identifier_to_wire(stream).expect("stream id"),
         topic_id: identifier_to_wire(topic).expect("topic id"),
@@ -1452,4 +1483,123 @@ async fn relocate_with_traffic(
     }
     finished.store(true, Ordering::Release);
     planned
+}
+
+#[tokio::test]
+async fn given_a_real_single_copy_when_sending_through_a_move_should_complete() {
+    let (harness, gate) = moving_cluster().await;
+    gate.store(u64::MAX, Ordering::Release);
+    let admin = root_client(&harness, 0).await;
+    let writer = root_client(&harness, 1).await;
+    let ids = create_topic(
+        &admin,
+        STREAM_NAME,
+        ONE_COPY_TOPIC,
+        &TopicCreateOptions {
+            partitions_count: Some(1),
+            replication_factor: Some(1),
+            ..TopicCreateOptions::default()
+        },
+    )
+    .await;
+    let stream = Identifier::named(STREAM_NAME).expect("stream");
+    let topic = Identifier::named(ONE_COPY_TOPIC).expect("topic");
+    send(&writer, &stream, &topic, 0, 0..20).await;
+    let primary = partition_route(&admin, &stream, &topic, 0)
+        .await
+        .primary_replica;
+    let planned = plan_move(&harness, ids, 0, 1, primary, FirstPrimary::Incoming);
+    let admitted = admit_move(&admin, &planned.request).await;
+    let mut count = 20;
+    let mut complete = Box::pin(await_move(&harness, &planned));
+    let moved = timeout(Duration::from_secs(40), async {
+        loop {
+            tokio::select! {
+                () = &mut complete => break,
+                () = sleep(Duration::from_millis(5)) => {
+                    send(&writer,&stream,&topic,0,count..count+1).await;
+                    count+=1;
+                }
+            }
+        }
+    })
+    .await;
+    assert!(count > 20, "the move was not exercised under traffic");
+    assert!(moved.is_ok());
+    expect_messages(&admin, &stream, &topic, 0, count).await;
+    expect_single_move(&admin, admitted.operation_id).await;
+}
+
+#[tokio::test]
+async fn given_a_real_parked_poll_when_cut_is_committed_should_wake() {
+    let (harness, gate) = moving_cluster().await;
+    let admin = root_client(&harness, 0).await;
+    let ids = create_topic(
+        &admin,
+        STREAM_NAME,
+        TOPIC_NAME,
+        &TopicCreateOptions {
+            partitions_count: Some(1),
+            replication_factor: Some(3),
+            ..TopicCreateOptions::default()
+        },
+    )
+    .await;
+    let stream = Identifier::named(STREAM_NAME).expect("stream");
+    let topic = Identifier::named(TOPIC_NAME).expect("topic");
+    send(&admin, &stream, &topic, 0, 0..20).await;
+    let primary = partition_route(&admin, &stream, &topic, 0)
+        .await
+        .primary_replica;
+    let planned = plan_move(&harness, ids, 0, 3, primary, FirstPrimary::Incoming);
+    let (_probe, mut socket, mut request) = bound_partition_socket(&harness, primary).await;
+    let context = epoch_route(&admin, &stream, &topic).await.context();
+    let body = DeferredPollMessagesRequest {
+        poll: PollMessagesRequest {
+            consumer: consumer_to_wire(&Consumer::default()).expect("consumer"),
+            stream_id: identifier_to_wire(&stream).expect("stream"),
+            topic_id: identifier_to_wire(&topic).expect("topic"),
+            partition_id: Some(MOVED_PARTITION),
+            strategy: polling_strategy_to_wire(&PollingStrategy::offset(20)),
+            count: 1,
+            auto_commit: false,
+        },
+        wait_us: 30_000_000,
+        min_count: 1,
+        max_bytes: 1_048_576,
+        request_timeout_us: 35_000_000,
+    }
+    .to_bytes();
+    let mut poll = Box::pin(data_request(
+        &mut socket,
+        &mut request,
+        POLL_MESSAGES_DEFERRED_CODE,
+        &body,
+        Some(context),
+    ));
+    assert!(
+        timeout(Duration::from_millis(300), &mut poll)
+            .await
+            .is_err()
+    );
+    let admitted = admit_move(&admin, &planned.request).await;
+    let cut = timeout(Duration::from_secs(12), async {
+        while gate.load(Ordering::Acquire) != admitted.operation_id {
+            sleep(PHASE_POLL).await;
+        }
+    })
+    .await;
+    assert!(cut.is_ok(), "cut did not reach metadata");
+    let before = timeout(Duration::from_secs(3), &mut poll).await;
+    gate.store(u64::MAX, Ordering::Release);
+    assert!(
+        matches!(
+            before,
+            Ok(Err(IggyError::TransientNotAccepted | IggyError::NotPrimary))
+        ),
+        "parked source poll did not release on cut: {before:?}"
+    );
+    expect_single_move(&admin, admitted.operation_id).await;
+    send(&admin, &stream, &topic, 0, 20..21).await;
+    expect_messages(&admin, &stream, &topic, 0, 21).await;
 }

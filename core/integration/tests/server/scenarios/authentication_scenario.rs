@@ -32,6 +32,10 @@ use iggy::prelude::*;
 use iggy_binary_protocol::WireEncode;
 use iggy_binary_protocol::codes::*;
 use iggy_binary_protocol::dispatch::COMMAND_TABLE;
+use iggy_binary_protocol::requests::cluster::{
+    ImportPartitionRequest, ManageClusterRequest, WireClusterAction, WireImportCatalog,
+    WireImportPartitionStep, WireImportStep, WireImportUsers,
+};
 use iggy_binary_protocol::requests::consumer_offsets::GetGeoPositionsRequest;
 use iggy_binary_protocol::requests::messages::{
     DeferredPollMessagesRequest, FetchMessagesRequest, FetchMessagesTarget,
@@ -44,7 +48,9 @@ use iggy_binary_protocol::{ClientVersionInfo, IGGY_PROTOCOL_VERSION, WireName};
 use iggy_common::wire_conversions::{
     consumer_to_wire, identifier_to_wire, polling_strategy_to_wire,
 };
-use iggy_common::{DeferredPollOptions, MetadataChangeGroups, VsrSessionControl};
+use iggy_common::{
+    DeferredPollOptions, MIGRATION_DIGEST_LEN, MetadataChangeGroups, VsrSessionControl,
+};
 use integration::harness::{TestHarness, login_root};
 
 const STREAM_NAME: &str = "auth-test-stream";
@@ -225,6 +231,31 @@ async fn call_system_command(
             .get_cluster_operation(ClusterOperationSelector::Active, &PageQuery::default())
             .await
             .map(|_| ()),
+        ATTEST_MIGRATION_CODE => client
+            .attest_migration(
+                ClusterNodeId::try_from(0).expect("first replica"),
+                &AttestMigration {
+                    operation_id: 1,
+                    challenge: MigrationDigest::from([1; MIGRATION_DIGEST_LEN]),
+                },
+            )
+            .await
+            .map(|_| ()),
+        IMPORT_PARTITION_CODE => client
+            .send_binary_request(
+                code,
+                ImportPartitionRequest {
+                    operation_id: 1,
+                    generation: 1,
+                    stream_id: 1,
+                    topic_id: 1,
+                    partition_id: 0,
+                    step: WireImportPartitionStep::ReadEnd,
+                }
+                .to_bytes(),
+            )
+            .await
+            .map(|_| ()),
         MANAGE_CLUSTER_CODE => client
             .cancel_cluster_operation(&CancelClusterOperation {
                 request_id: ClusterRequestId::generate().unwrap(),
@@ -255,6 +286,10 @@ async fn call_system_command(
                 }
                 .to_bytes(),
             )
+            .await
+            .map(|_| ()),
+        GET_IPC_KEY_CODE => client
+            .send_binary_request(code, Bytes::new())
             .await
             .map(|_| ()),
         _ => return None,
@@ -732,4 +767,206 @@ async fn cleanup_test_resources(client: &IggyClient) {
         ),
         "deleting the token must end the session it opened, got {refused:?}"
     );
+}
+
+#[tokio::test]
+async fn given_a_standalone_server_when_migrating_should_enforce_permissions_on_both_transports() {
+    let mut harness = TestHarness::builder()
+        .cluster_nodes(1)
+        .default_server()
+        .build()
+        .expect("server");
+    harness.start().await.expect("boot");
+    let tcp = harness.tcp_root_client().await.expect("TCP root");
+    let http = harness.http_root_client().await.expect("HTTP root");
+    let digest = MigrationDigest::from([1; MIGRATION_DIGEST_LEN]);
+    for client in [&tcp, &http] {
+        assert_migration_mutations_refused(client, 1, digest, &IggyError::FeatureUnavailable).await;
+        let attestation = client
+            .attest_migration(
+                ClusterNodeId::try_from(0).expect("node"),
+                &AttestMigration {
+                    operation_id: 1,
+                    challenge: digest,
+                },
+            )
+            .await;
+        assert_eq!(
+            &attestation.expect_err("root attestation refused on standalone"),
+            &IggyError::FeatureUnavailable
+        );
+    }
+    let catalog = ManageClusterRequest {
+        request_id: 1,
+        expected_revision: 0,
+        action: WireClusterAction::ImportCatalog(WireImportCatalog {
+            operation_id: 1,
+            generation: 1,
+            step: WireImportStep::Users(WireImportUsers { users: Vec::new() }),
+        }),
+    };
+    let root_catalog = tcp
+        .send_binary_request(MANAGE_CLUSTER_CODE, catalog.to_bytes())
+        .await;
+    assert_eq!(
+        &root_catalog.expect_err("root catalog import refused on standalone"),
+        &IggyError::FeatureUnavailable
+    );
+    for (username, manage_servers, expected) in [
+        (METADATA_READER_USERNAME, false, IggyError::Unauthorized),
+        (
+            METADATA_SERVER_MANAGER_USERNAME,
+            true,
+            IggyError::FeatureUnavailable,
+        ),
+    ] {
+        tcp.create_user(
+            username,
+            METADATA_USER_PASSWORD,
+            UserStatus::Active,
+            Some(Permissions {
+                global: GlobalPermissions {
+                    manage_servers,
+                    read_servers: true,
+                    ..GlobalPermissions::default()
+                },
+                streams: None,
+            }),
+            &UserCreateOptions::default(),
+        )
+        .await
+        .expect("create user");
+        let binary = harness.tcp_new_client().await.expect("TCP client");
+        let rest = harness.http_new_client().await.expect("HTTP client");
+        for client in [&binary, &rest] {
+            client
+                .login_user(username, METADATA_USER_PASSWORD)
+                .await
+                .expect("user login");
+        }
+        assert_migration_refusal(&binary, &rest, &expected, &IggyError::Unauthorized).await;
+    }
+}
+
+async fn assert_migration_refusal(
+    tcp: &IggyClient,
+    http: &IggyClient,
+    expected: &IggyError,
+    root_only: &IggyError,
+) {
+    let operation_id = 1;
+    let digest = MigrationDigest::from([1; MIGRATION_DIGEST_LEN]);
+    for client in [tcp, http] {
+        assert_migration_mutations_refused(client, operation_id, digest, root_only).await;
+        let attestation = client
+            .attest_migration(
+                ClusterNodeId::try_from(0).expect("node"),
+                &AttestMigration {
+                    operation_id,
+                    challenge: digest,
+                },
+            )
+            .await;
+        assert_eq!(&attestation.expect_err("attestation refused"), expected);
+        client
+            .ping()
+            .await
+            .expect("normal requests remain available");
+    }
+    let import = ImportPartitionRequest {
+        operation_id,
+        generation: 1,
+        stream_id: 1,
+        topic_id: 1,
+        partition_id: 0,
+        step: WireImportPartitionStep::ReadEnd,
+    };
+    let read = tcp
+        .send_binary_request(IMPORT_PARTITION_CODE, import.to_bytes())
+        .await;
+    assert_eq!(&read.expect_err("import read refused"), root_only);
+    let catalog = ManageClusterRequest {
+        request_id: 1,
+        expected_revision: 0,
+        action: WireClusterAction::ImportCatalog(WireImportCatalog {
+            operation_id,
+            generation: 1,
+            step: WireImportStep::Users(WireImportUsers { users: Vec::new() }),
+        }),
+    };
+    let mutation = tcp
+        .send_binary_request(MANAGE_CLUSTER_CODE, catalog.to_bytes())
+        .await;
+    assert_eq!(&mutation.expect_err("catalog import refused"), root_only);
+}
+
+async fn assert_migration_mutations_refused(
+    client: &IggyClient,
+    operation_id: u64,
+    digest: MigrationDigest,
+    expected: &IggyError,
+) {
+    let migration_id = MigrationId::try_from(9).expect("migration");
+    let expected_revision = 0;
+    let request_id = || ClusterRequestId::generate().expect("request");
+    let replies = [
+        client
+            .begin_migration(&BeginMigration {
+                verifier: None,
+                request_id: request_id(),
+                expected_revision,
+                migration_id,
+                generation: 1,
+                target_cluster: ClusterUid::from(2),
+            })
+            .await,
+        client
+            .seal_migration(&SealMigration {
+                deadline_us: None,
+                request_id: request_id(),
+                expected_revision,
+                operation_id,
+            })
+            .await,
+        client
+            .decide_migration(&DecideMigration {
+                proof: None,
+                request_id: request_id(),
+                expected_revision,
+                operation_id,
+                decision: MigrationDecision::Abort,
+            })
+            .await,
+        client
+            .begin_import(&BeginImport {
+                request_id: request_id(),
+                expected_revision,
+                migration_id,
+                generation: 1,
+                source_cluster: ClusterUid::from(3),
+                manifest: digest,
+                verification_key: digest,
+            })
+            .await,
+        client
+            .prepare_import(&PrepareImport {
+                request_id: request_id(),
+                expected_revision,
+                operation_id,
+                target_root: digest,
+            })
+            .await,
+        client
+            .open_import(&OpenImport {
+                request_id: request_id(),
+                expected_revision,
+                operation_id,
+                evidence: digest,
+                signature: [1; 64].into(),
+            })
+            .await,
+    ];
+    for reply in replies {
+        assert_eq!(&reply.expect_err("migration action refused"), expected);
+    }
 }

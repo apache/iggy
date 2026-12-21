@@ -19,8 +19,7 @@
 //! read / partition-write error enums, their `IntoResponse` renderings, the
 //! `?consistency=` and `?ack=` query DTOs, and the primary-redirect helpers.
 
-use std::net::IpAddr;
-
+use crate::cluster_meta::ClusterRoster;
 use axum::Json;
 use axum::http::header::{LOCATION, RETRY_AFTER};
 use axum::http::{HeaderValue, StatusCode};
@@ -30,10 +29,9 @@ use iggy_binary_protocol::Operation;
 use iggy_common::{IggyError, ReplicaEndpoint};
 use serde::de::IntoDeserializer;
 use serde::{Deserialize, Serialize};
+use std::net::IpAddr;
 use thiserror::Error;
 use tracing::error;
-
-use crate::cluster_meta::ClusterRoster;
 
 #[derive(Debug, Error)]
 pub(in crate::http) enum CustomError {
@@ -87,6 +85,13 @@ impl IntoResponse for CustomError {
                     | IggyError::ClusterRevisionChanged
                     | IggyError::ClusterRequestMismatch
                     | IggyError::ClusterOperationActive
+                    | IggyError::ClusterMigrated
+                    | IggyError::ClusterImportClosed
+                    | IggyError::ClusterMigrationProducerState
+                    | IggyError::ClusterMigrationUnsupportedProfile
+                    | IggyError::ClusterImportNotEmpty
+                    | IggyError::ClusterMigrationReceiptMismatch
+                    | IggyError::ClusterImportSignatureInvalid
                     | IggyError::ClusterNodeConflict
                     | IggyError::ClusterHistoryFull
                     | IggyError::ClusterAdmissionRefused
@@ -111,7 +116,10 @@ impl IntoResponse for CustomError {
                     | IggyError::ClusterActivationLevelMismatch
                     | IggyError::ClusterActivationCancellationClosed
                     | IggyError::ClusterStoreAuthorityUnknown
-                    | IggyError::ClusterVoterCertificateUnpinned => StatusCode::CONFLICT,
+                    | IggyError::ClusterVoterCertificateUnpinned
+                    | IggyError::ClusterMetadataQuorumUnavailable
+                    | IggyError::ClusterCutCommitted
+                    | IggyError::ClusterMetadataVoterRemoved => StatusCode::CONFLICT,
                     // Stored state this build cannot read, not a caller error.
                     IggyError::UnsupportedCriticalOption(_) => StatusCode::INTERNAL_SERVER_ERROR,
                     // The write path ran out of replays of a request id whose
@@ -293,6 +301,10 @@ pub(in crate::http) enum WriteError {
     /// next request re-register cleanly instead of 401-looping on it.
     Evicted(IggyError),
     Unavailable,
+    /// The body exceeds `http.max_request_size`. Answered with the same 413
+    /// as a forwarding node, so one oversized body gets one status wherever it
+    /// lands.
+    PayloadTooLarge,
 }
 
 impl IntoResponse for WriteError {
@@ -310,6 +322,11 @@ impl IntoResponse for WriteError {
             )
                 .into_response(),
             Self::Unavailable => service_unavailable(),
+            Self::PayloadTooLarge => error_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "payload_too_large",
+                "request body exceeds http.max_request_size",
+            ),
         }
     }
 }
@@ -754,7 +771,6 @@ fn primary_node(roster: &ClusterRoster, primary_index: u8) -> Option<(&ResolvedC
 #[cfg(test)]
 mod tests {
     use super::*;
-
     use axum::body::to_bytes;
     use configs::cluster::{ClusterNodeConfig, TransportPorts};
     use serde_json::Value;
@@ -1076,6 +1092,12 @@ mod tests {
             (IggyError::ClusterRevisionChanged, StatusCode::CONFLICT),
             (IggyError::ClusterRequestMismatch, StatusCode::CONFLICT),
             (IggyError::ClusterOperationActive, StatusCode::CONFLICT),
+            (IggyError::ClusterMigrated, StatusCode::CONFLICT),
+            (IggyError::ClusterImportClosed, StatusCode::CONFLICT),
+            (
+                IggyError::ClusterMigrationProducerState,
+                StatusCode::CONFLICT,
+            ),
             (IggyError::ClusterNodeConflict, StatusCode::CONFLICT),
             (IggyError::ClusterHistoryFull, StatusCode::CONFLICT),
             (IggyError::ClusterJoinRequiresAuth, StatusCode::BAD_REQUEST),
@@ -1139,6 +1161,12 @@ mod tests {
                 IggyError::ClusterVoterCertificateUnpinned,
                 StatusCode::CONFLICT,
             ),
+            (
+                IggyError::ClusterMetadataQuorumUnavailable,
+                StatusCode::CONFLICT,
+            ),
+            (IggyError::ClusterCutCommitted, StatusCode::CONFLICT),
+            (IggyError::ClusterMetadataVoterRemoved, StatusCode::CONFLICT),
         ] {
             let response = WriteError::Rejected(error.clone()).into_response();
             assert_eq!(response.status(), status, "{error:?}");

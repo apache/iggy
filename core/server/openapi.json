@@ -2,8 +2,8 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Apache Iggy HTTP API",
-    "version": "0.10.1-edge.4",
-    "description": "REST API of the Apache Iggy server. Most routes need a bearer credential: an access token from a login or refresh route, a raw personal access token, or a token from an issuer listed in `http.jwt.trusted_issuers`. A path segment that names a stream, topic, consumer group, user or consumer is read as a numeric ID when it parses as an unsigned 32-bit integer, and as a name otherwise, so a resource whose name is all digits can only be addressed by its ID. In a cluster, a follower forwards control plane writes to the metadata primary, and a node relays message sends, polls and consumer offset calls to the partition's primary. Forwarding and relaying need `http.jwt` secrets or `cluster.auth`, identical on every node. Without them, access tokens work only on the node that issued them, and a node that is not the primary answers 503 to those writes, sends, polls and offset calls. It still serves reads from its own state, and redirects a `linearizable` read to the primary with 307, or answers 503 when it has no address for the primary. The web UI routes under `/ui` are not described here.",
+    "version": "0.10.1-edge.14",
+    "description": "REST API of the Apache Iggy server. Most routes need a bearer credential: an access token from a login or refresh route, a raw personal access token, or a token from an issuer listed in `http.jwt.trusted_issuers`. A path segment that names a stream, topic, consumer group, user or consumer is read as a numeric ID when it parses as an unsigned 32-bit integer, and as a name otherwise, so a resource whose name parses that way, such as `42`, `007` or `+42`, can only be addressed by its ID. In a cluster, a follower forwards control plane writes to the metadata primary, and a node relays message sends, polls and consumer offset calls to the partition's primary. Forwarding and relaying need `http.jwt` secrets or `cluster.auth`, identical on every node. Without them, access tokens work only on the node that issued them, and a node that is not the primary answers 503 to those writes, sends, polls and offset calls. It still serves reads from its own state, and redirects a `linearizable` read to the primary with 307, or answers 503 when it has no address for the primary. The web UI routes under `/ui` and the internal node-to-node route `GET /cluster/metadata-floor` are not described here.",
     "license": {
       "name": "Apache-2.0",
       "identifier": "Apache-2.0"
@@ -27,7 +27,7 @@
     },
     {
       "name": "Cluster",
-      "description": "Cluster topology, membership, placement, release activations and geo origin retirement."
+      "description": "Cluster topology, membership, placement, release activations, cross-cluster migrations and imports, and geo origin retirement."
     },
     {
       "name": "Clients",
@@ -63,7 +63,7 @@
     },
     {
       "name": "Consumer offsets",
-      "description": "Offsets stored for regular consumers."
+      "description": "Stored consumer offsets. Reads also take consumer groups; stores and deletes do not."
     },
     {
       "name": "Messages",
@@ -327,7 +327,7 @@
         "tags": [
           "Cluster"
         ],
-        "description": "Any authenticated user may call this route. Node addresses are chosen for the caller's network when the cluster config has matching address selectors.",
+        "description": "Any authenticated user may call this route. Node addresses are chosen for the caller's network when the cluster config has matching address selectors. Only the metadata voters are listed, so use `GET /cluster/members` for every node.",
         "responses": {
           "200": {
             "description": "The cluster name and its nodes.",
@@ -363,7 +363,7 @@
         "tags": [
           "Cluster"
         ],
-        "description": "Any authenticated user may call this route. Any node answers from its configuration and the id of the metadata change log, so every node of one cluster gives the same answer. A caller given an address and a name checks them against this answer before it trusts the cluster behind the address.",
+        "description": "Any authenticated user may call this route. Each node answers from its own configuration and its own copy of the metadata change log, so nodes configured alike give the same answer once each has applied the first metadata operation. A caller given an address and a name checks them against this answer before it trusts the cluster behind the address.",
         "responses": {
           "200": {
             "description": "The cluster's name, geo origin and `cluster_uid`.",
@@ -426,6 +426,15 @@
               },
               "Iggy-Applied-Op": {
                 "$ref": "#/components/headers/IggyAppliedOp"
+              },
+              "Iggy-Replica-Auth": {
+                "$ref": "#/components/headers/IggyReplicaAuth"
+              },
+              "Iggy-Activation-Level": {
+                "$ref": "#/components/headers/IggyActivationLevel"
+              },
+              "Iggy-Pending-Activation": {
+                "$ref": "#/components/headers/IggyPendingActivation"
               }
             },
             "content": {
@@ -465,7 +474,7 @@
         "tags": [
           "Cluster"
         ],
-        "description": "Requires root or the global `manage_servers` permission. Admits a node absent from the static roster as a nonvoting learner. The server must authenticate its replica links, or the request answers 400. A bound node keeps its slot and replica endpoint. A retry with the same `request_id` and action returns the operation the first attempt started, whatever its `expected_revision`. The same `request_id` with another action answers 409, and so does a new request whose `expected_revision` is stale. The server keeps the last 1024 admissions. When that history is full, a new one drops the oldest admission that has expired, or that was cancelled or completed and whose `expires_at` has passed, together with its `request_id`. A retry of a dropped request is then a new request: with its original `expected_revision` it answers 409, and `GET /cluster/operations/requests/{request_id}` answers 404. If none can be dropped, the request answers 409. A server with clustering off answers 400. `expires_at` must be later than the time the request commits and at most 7 days after it, or the request answers 400. While another admission is pending, a metadata voter change has cut but not yet confirmed, or a release activation runs, a new request answers 409 `cluster_operation_active`. A taken slot, a cluster with no free slot, or a replica endpoint that a roster node or an admitted node holds answers 409.",
+        "description": "Requires root or the global `manage_servers` permission. Admits a node absent from the static roster as a nonvoting learner. The server must authenticate its replica links, or the request answers 400. A bound node keeps its slot and replica endpoint. A retry with the same `request_id` and action returns the operation the first attempt started, whatever its `expected_revision`. The same `request_id` with another action answers 409, and so does a new request whose `expected_revision` is stale. The server keeps the last 1024 admissions. When that history is full, a new one drops the oldest admission that has expired, or that was cancelled or completed and whose `expires_at` has passed, together with its `request_id`. A retry of a dropped request is then a new request: with its original `expected_revision` it answers 409, and `GET /cluster/operations/requests/{request_id}` answers 404. If none can be dropped, the request answers 409. A server with clustering off answers 400. `expires_at` must be later than the time the metadata primary prepares the request and at most 7 days after it, or the request answers 400. While another admission is pending, a metadata voter change has cut but not yet confirmed, a release activation runs, or a cross-cluster export or import is in progress, a new request answers 409 `cluster_operation_active`. A cluster that granted a migration answers 409 `cluster_migrated`. A taken slot, a cluster with no free slot, or a replica endpoint that a roster node or an admitted node holds answers 409.",
         "requestBody": {
           "required": true,
           "content": {
@@ -694,7 +703,7 @@
         "tags": [
           "Cluster"
         ],
-        "description": "Requires root or the global `manage_servers` permission. Cancels a pending or expired admission and revokes its grant, stops a placement operation from starting more moves, closes a maintenance window, or cancels a release activation until the metadata primary authorises the dispatch of its group barriers, leaving the cluster at its current release level. Moves already started run on. Once the metadata primary has authorised the dispatch, the activation runs to completion and a cancel answers 409 `cluster_activation_cancellation_closed` (id 15055). The ID of a move, a metadata voter change or an unknown operation answers 404. While a release activation runs, cancelling any other operation answers 409. A retry with the same `request_id` and operation returns the first result. For an admission, evacuation, redistribution, replacement or maintenance window the retry is matched whatever its `expected_revision`; for a release activation `expected_revision` must match too. The same `request_id` with other fields answers 409, and so does a new request whose `expected_revision` is stale.",
+        "description": "Requires root or the global `manage_servers` permission. Cancels a pending or expired admission and revokes its grant, stops a placement operation from starting more moves, closes a maintenance window, cancels a partition move or a metadata voter change that has not cut yet, or cancels a release activation until the metadata primary authorises the dispatch of its group barriers, leaving the cluster at its current release level. Moves already started run on. Once the metadata primary has authorised the dispatch, the activation runs to completion and a cancel answers 409 `cluster_activation_cancellation_closed` (id 15055). An unknown operation ID answers 404. A move or a metadata voter change that has cut answers 409 `cluster_cut_committed`, and one that has finished answers 409 `cluster_operation_finished`. An admission that is bound, completed or cancelled, and a move already being cancelled, answer 409 `cluster_admission_refused`. A move that still holds source nodes of the move it replaced answers 409 `cluster_operation_active`. While a release activation runs, a cross-cluster export or import is in progress, or a metadata voter change has cut but not yet confirmed, cancelling any other operation answers 409 `cluster_operation_active`. A cluster that granted a migration answers 409 `cluster_migrated`. A retry with the same `request_id` and operation returns the operation the first attempt cancelled, with the current `revision`. For an admission, partition move, metadata voter change, evacuation, redistribution, replacement or maintenance window the retry is matched whatever its `expected_revision`; for a release activation `expected_revision` must match too. The same `request_id` with other fields answers 409, and so does a new request whose `expected_revision` is stale.",
         "parameters": [
           {
             "$ref": "#/components/parameters/OperationId"
@@ -757,7 +766,7 @@
         "tags": [
           "Cluster"
         ],
-        "description": "Requires root or the global `manage_servers` permission. Starts moving one partition's group to another ordered set of as many nodes. A retry with the same `request_id` and action returns the operation the first attempt started, whatever its `expected_revision`. The same `request_id` with another action answers 409, and so does a new request whose `expected_revision` is stale. The server keeps the last 1024 partition moves. When that history is full, a new one drops the oldest move that has ended and that no running placement is waiting on, together with its `request_id`. A later retry of that request is then a new request: with its original `expected_revision` it answers 409. If none can be dropped, the request answers 409. An unknown stream, topic or partition answers 404, and a partition with a pending delete answers 400 `lifecycle_busy`. `target_nodes` must hold as many nodes as the partition has now, each once, or the request answers 400, and so does a `primary_node` outside it. A target equal to the current nodes, a partition that is already moving, and a target node with no recorded disk or that a placement operation is draining answer 409. While a metadata voter change has cut but not yet confirmed, or a release activation runs, a new request answers 409 `cluster_operation_active`.",
+        "description": "Requires root or the global `manage_servers` permission. Starts moving one partition's group to another ordered set of as many nodes. A retry with the same `request_id` and action returns the operation the first attempt started, whatever its `expected_revision`. The same `request_id` with another action answers 409, and so does a new request whose `expected_revision` is stale. The server keeps the last 1024 partition moves. When that history is full, a new one drops the oldest move that has ended that no running placement is waiting on and that holds no source nodes for a later move, together with its `request_id`. A later retry of that request is then a new request: with its original `expected_revision` it answers 409. If none can be dropped, the request answers 409. An unknown stream, topic or partition answers 404, and a partition with a pending delete answers 400 `lifecycle_busy`. `target_nodes` must hold as many nodes as the partition has now, each once, or the request answers 400, and so does a `primary_node` outside it. A target equal to the current nodes, a partition that is already moving, a target node with no recorded disk or in a retired static slot, a new target node whose disk was removed from the metadata voters, a new or primary target node that is leaving, in maintenance or being removed from the metadata voters, and a target that keeps a node being replaced while bringing in its spare answer 409. A partition whose configuration epoch cannot advance answers 409 `cluster_configuration_epoch_exhausted`. The move cuts only once every target node is a voter of the metadata group. Until then it stays in `staging` with the blocker `awaiting_metadata_membership`: make a bound learner a voter with `POST /cluster/metadata/voters`. While a metadata voter change has cut but not yet confirmed, a release activation runs, or a cross-cluster export or import is in progress, a new request answers 409 `cluster_operation_active`. A cluster that granted a migration answers 409 `cluster_migrated`. While another membership change, a create or delete of a topic or partitions, or a delete of a stream is still being committed, the server retries the request for up to 30 seconds and then answers 503. If the change that commits is a membership change, the retried request answers 409, because its `expected_revision` is then stale.",
         "requestBody": {
           "required": true,
           "content": {
@@ -815,7 +824,7 @@
         "tags": [
           "Cluster"
         ],
-        "description": "Requires root or the global `manage_servers` permission. Starts moving every copy off one node, then retires it. A retry with the same `request_id` and action returns the operation the first attempt started, whatever its `expected_revision`. The same `request_id` with another action answers 409, and so does a new request whose `expected_revision` is stale. The server keeps the last 1024 evacuations, redistributions, replacements and maintenance windows. When that history is full, a new one drops the oldest one that has ended, except the latest completed one for each node that left, together with its `request_id`. A later retry of that request is then a new request: with its original `expected_revision` it answers 409. If none can be dropped, the request answers 409. A node that is not a member answers 404. A node with no recorded disk, a node already under another evacuation, redistribution, replacement or maintenance window, and a node that a running move brings in answer 409. While a metadata voter change has cut but not yet confirmed, or a release activation runs, a new request answers 409 `cluster_operation_active`.",
+        "description": "Requires root or the global `manage_servers` permission. Starts moving every copy off one node, then retires it. A retry with the same `request_id` and action returns the operation the first attempt started, whatever its `expected_revision`. The same `request_id` with another action answers 409, and so does a new request whose `expected_revision` is stale. The server keeps the last 1024 evacuations, redistributions, replacements and maintenance windows. When that history is full, a new one drops the oldest one that has ended, except the latest completed one for each node that left, together with its `request_id`. A later retry of that request is then a new request: with its original `expected_revision` it answers 409. If none can be dropped, the request answers 409. A node that is not a member answers 404. A node with no recorded disk, a node already under another evacuation, redistribution, replacement or maintenance window, a node that an active metadata voter change promotes, and a node that is not a metadata voter and that a staging move brings in answer 409. While a metadata voter change has cut but not yet confirmed, a release activation runs, or a cross-cluster export or import is in progress, a new request answers 409 `cluster_operation_active`. A cluster that granted a migration answers 409 `cluster_migrated`. While another membership change, a create or delete of a topic or partitions, or a delete of a stream is still being committed, the server retries the request for up to 30 seconds and then answers 503. If the change that commits is a membership change, the retried request answers 409, because its `expected_revision` is then stale.",
         "requestBody": {
           "required": true,
           "content": {
@@ -873,7 +882,7 @@
         "tags": [
           "Cluster"
         ],
-        "description": "Requires root or the global `manage_servers` permission. Starts spreading copies onto nodes that joined with their disks recorded. A retry with the same `request_id` and action returns the operation the first attempt started, whatever its `expected_revision`. The same `request_id` with another action answers 409, and so does a new request whose `expected_revision` is stale. The server keeps the last 1024 evacuations, redistributions, replacements and maintenance windows. When that history is full, a new one drops the oldest one that has ended, except the latest completed one for each node that left, together with its `request_id`. A later retry of that request is then a new request: with its original `expected_revision` it answers 409. If none can be dropped, the request answers 409. `node_ids` must be in strictly ascending order with no repeats, or the request answers 400. A node that is not a member answers 404. A node with no recorded disk or in a retired static slot, and a node already under another placement operation, answer 409. While a metadata voter change has cut but not yet confirmed, or a release activation runs, a new request answers 409 `cluster_operation_active`.",
+        "description": "Requires root or the global `manage_servers` permission. Starts spreading copies onto nodes that joined with their disks recorded. A retry with the same `request_id` and action returns the operation the first attempt started, whatever its `expected_revision`. The same `request_id` with another action answers 409, and so does a new request whose `expected_revision` is stale. The server keeps the last 1024 evacuations, redistributions, replacements and maintenance windows. When that history is full, a new one drops the oldest one that has ended, except the latest completed one for each node that left, together with its `request_id`. A later retry of that request is then a new request: with its original `expected_revision` it answers 409. If none can be dropped, the request answers 409. `node_ids` must be in strictly ascending order with no repeats, or the request answers 400. A node that is not a member answers 404. A node with no recorded disk, in a retired static slot or whose disk was removed from the metadata voters, and a node already under another placement operation, answer 409. While a metadata voter change has cut but not yet confirmed, a release activation runs, or a cross-cluster export or import is in progress, a new request answers 409 `cluster_operation_active`. A cluster that granted a migration answers 409 `cluster_migrated`. While another membership change, a create or delete of a topic or partitions, or a delete of a stream is still being committed, the server retries the request for up to 30 seconds and then answers 503. If the change that commits is a membership change, the retried request answers 409, because its `expected_revision` is then stale.",
         "requestBody": {
           "required": true,
           "content": {
@@ -931,7 +940,7 @@
         "tags": [
           "Cluster"
         ],
-        "description": "Requires root or the global `manage_servers` permission. Starts moving every copy of one node to a spare node that stores nothing yet. A retry with the same `request_id` and action returns the operation the first attempt started, whatever its `expected_revision`. The same `request_id` with another action answers 409, and so does a new request whose `expected_revision` is stale. The server keeps the last 1024 evacuations, redistributions, replacements and maintenance windows. When that history is full, a new one drops the oldest one that has ended, except the latest completed one for each node that left, together with its `request_id`. A later retry of that request is then a new request: with its original `expected_revision` it answers 409. If none can be dropped, the request answers 409. A `spare_node_id` equal to `node_id` answers 400. A node that is not a member answers 404. A spare that stores a copy or sits in a retired static slot, a node with no recorded disk, and a node already under another placement operation answer 409. While a metadata voter change has cut but not yet confirmed, or a release activation runs, a new request answers 409 `cluster_operation_active`.",
+        "description": "Requires root or the global `manage_servers` permission. Starts moving every copy of one node to a spare node that stores nothing yet. A retry with the same `request_id` and action returns the operation the first attempt started, whatever its `expected_revision`. The same `request_id` with another action answers 409, and so does a new request whose `expected_revision` is stale. The server keeps the last 1024 evacuations, redistributions, replacements and maintenance windows. When that history is full, a new one drops the oldest one that has ended, except the latest completed one for each node that left, together with its `request_id`. A later retry of that request is then a new request: with its original `expected_revision` it answers 409. If none can be dropped, the request answers 409. A `spare_node_id` equal to `node_id` answers 400. A node that is not a member answers 404. A spare that stores a copy, sits in a retired static slot or whose disk was removed from the metadata voters, a node or spare with no recorded disk, and a node already under another placement operation answer 409. So does a node that an active metadata voter change promotes, and one that is not a metadata voter and that a staging move brings in. While a metadata voter change has cut but not yet confirmed, a release activation runs, or a cross-cluster export or import is in progress, a new request answers 409 `cluster_operation_active`. A cluster that granted a migration answers 409 `cluster_migrated`. While another membership change, a create or delete of a topic or partitions, or a delete of a stream is still being committed, the server retries the request for up to 30 seconds and then answers 503. If the change that commits is a membership change, the retried request answers 409, because its `expected_revision` is then stale.",
         "requestBody": {
           "required": true,
           "content": {
@@ -989,7 +998,7 @@
         "tags": [
           "Cluster"
         ],
-        "description": "Requires root or the global `manage_servers` permission. Opens a maintenance window on one node. Cancel the operation to close it. A retry with the same `request_id` and action returns the operation the first attempt started, whatever its `expected_revision`. The same `request_id` with another action answers 409, and so does a new request whose `expected_revision` is stale. The server keeps the last 1024 evacuations, redistributions, replacements and maintenance windows. When that history is full, a new one drops the oldest one that has ended, except the latest completed one for each node that left, together with its `request_id`. A later retry of that request is then a new request: with its original `expected_revision` it answers 409. If none can be dropped, the request answers 409. A node that is not a member answers 404, and a node already under another placement operation or that a running move brings in answers 409. While a metadata voter change has cut but not yet confirmed, or a release activation runs, a new request answers 409 `cluster_operation_active`.",
+        "description": "Requires root or the global `manage_servers` permission. Opens a maintenance window on one node. Cancel the operation to close it. A retry with the same `request_id` and action returns the operation the first attempt started, whatever its `expected_revision`. The same `request_id` with another action answers 409, and so does a new request whose `expected_revision` is stale. The server keeps the last 1024 evacuations, redistributions, replacements and maintenance windows. When that history is full, a new one drops the oldest one that has ended, except the latest completed one for each node that left, together with its `request_id`. A later retry of that request is then a new request: with its original `expected_revision` it answers 409. If none can be dropped, the request answers 409. A node that is not a member answers 404, and a node already under another placement operation answers 409. While the window is open the node takes no new copies or primary duties: a move that brings it in or names it primary answers 409. While a metadata voter change has cut but not yet confirmed, a release activation runs, or a cross-cluster export or import is in progress, a new request answers 409 `cluster_operation_active`. A cluster that granted a migration answers 409 `cluster_migrated`.",
         "requestBody": {
           "required": true,
           "content": {
@@ -1047,7 +1056,7 @@
         "tags": [
           "Cluster"
         ],
-        "description": "Requires root or the global `manage_servers` permission. Makes bound learners voters of the metadata group. A retry with the same `request_id` and action returns the operation the first attempt started, whatever its `expected_revision`. The same `request_id` with another action answers 409, and so does a new request whose `expected_revision` is stale. The server keeps the last 1024 metadata voter changes. When that history is full, a new one drops the oldest confirmed change, except the one that records each removed voter, together with its `request_id`. A later retry of that request is then a new request: with its original `expected_revision` it answers 409. If none can be dropped, the request answers 409. An empty or repeated `nodes` list, and a `primary_node` outside the new voters, answer 400. A node that is already a voter, that is not a bound learner, that is leaving or whose certificate is not pinned answers 409, and so does a request while another metadata voter change or a release activation runs.",
+        "description": "Requires root or the global `manage_servers` permission. Makes bound learners voters of the metadata group. A retry with the same `request_id` and action returns the operation the first attempt started, whatever its `expected_revision`. The same `request_id` with another action answers 409, and so does a new request whose `expected_revision` is stale. The server keeps the last 1024 metadata voter changes. When that history is full, a new one drops the oldest change that was confirmed or cancelled, except the one that records each removed voter, together with its `request_id`. A later retry of that request is then a new request: with its original `expected_revision` it answers 409. If none can be dropped, the request answers 409. An empty or repeated `nodes` list, and a `primary_node` outside the new voters, answer 400. A node that is already a voter, that is not a bound learner, that is leaving or whose certificate is not pinned answers 409, and so does a request while another metadata voter change, a release activation, or a cross-cluster export or import runs. A cluster that granted a migration answers 409 `cluster_migrated`. While another membership change, a create or delete of a topic or partitions, or a delete of a stream is still being committed, the server retries the request for up to 30 seconds and then answers 503. If the change that commits is a membership change, the retried request answers 409, because its `expected_revision` is then stale. A node whose disk was removed from the voters answers 409 `cluster_metadata_voter_removed`. The primary first probes the new voters: when they cannot form a quorum with a ready primary, the request answers 409 `cluster_metadata_quorum_unavailable`.",
         "requestBody": {
           "required": true,
           "content": {
@@ -1102,7 +1111,7 @@
         "tags": [
           "Cluster"
         ],
-        "description": "Requires root or the global `manage_servers` permission. Takes one node out of the voters of the metadata group. The node stays a member of the cluster. A retry with the same `request_id` and action returns the operation the first attempt started, whatever its `expected_revision`. The same `request_id` with another action answers 409, and so does a new request whose `expected_revision` is stale. The server keeps the last 1024 metadata voter changes. When that history is full, a new one drops the oldest confirmed change, except the one that records each removed voter, together with its `request_id`. A later retry of that request is then a new request: with its original `expected_revision` it answers 409. If none can be dropped, the request answers 409. A node that is not a voter, that still stores a copy or holds a duty in the object store, or that is the last voter answers 409. A `primary_node` that is not one of the remaining voters answers 400. While a metadata voter change has cut but not yet confirmed, or a release activation runs, a new request answers 409 `cluster_operation_active`.",
+        "description": "Requires root or the global `manage_servers` permission. Takes one node out of the voters of the metadata group. The node stays a member of the cluster. A retry with the same `request_id` and action returns the operation the first attempt started, whatever its `expected_revision`. The same `request_id` with another action answers 409, and so does a new request whose `expected_revision` is stale. The server keeps the last 1024 metadata voter changes. When that history is full, a new one drops the oldest change that was confirmed or cancelled, except the one that records each removed voter, together with its `request_id`. A later retry of that request is then a new request: with its original `expected_revision` it answers 409. If none can be dropped, the request answers 409. A node that is not a voter, that still stores a copy or holds a duty in the object store, or that is the last voter answers 409. A `primary_node` that is not one of the remaining voters answers 400. While a metadata voter change has cut but not yet confirmed, a release activation runs, or a cross-cluster export or import is in progress, a new request answers 409 `cluster_operation_active`. A cluster that granted a migration answers 409 `cluster_migrated`. The primary first probes the remaining voters: when they cannot form a quorum with a ready primary, the request answers 409 `cluster_metadata_quorum_unavailable`. The disk of the removed node cannot vote again, serve as a spare or take redistributed copies.",
         "requestBody": {
           "required": true,
           "content": {
@@ -1157,7 +1166,7 @@
         "tags": [
           "Cluster"
         ],
-        "description": "Requires root or the global `manage_servers` permission. Starts moving the cluster from its current release level to the next. It can be cancelled with `POST /cluster/operations/{operation_id}/cancel` until the metadata primary authorises the dispatch of its group barriers. Reuse the same request on uncertain retries. A retry with the same `request_id` and fields returns the operation the first attempt started. The same `request_id` with other fields, or a stale `expected_revision`, answers 409. A server with clustering off answers 400, and one that does not authenticate its replica links answers 409. `target_level` must be `source_level` + 1 and at most the highest level this build supports, or the request answers 400. A `source_level` other than the current level answers 409, and so does a request while another cluster operation runs. A pending stream, topic or partition delete answers 400 `lifecycle_busy`.",
+        "description": "Requires root or the global `manage_servers` permission. Starts moving the cluster from its current release level to the next. It can be cancelled with `POST /cluster/operations/{operation_id}/cancel` until the metadata primary authorises the dispatch of its group barriers. Reuse the same request on uncertain retries. A retry with the same `request_id`, fields and `expected_revision` returns the operation the first attempt started, even after the membership revision has moved on. The same `request_id` with other fields or another `expected_revision` answers 409, and so does a new request whose `expected_revision` is stale. A server with clustering off answers 400, and one that does not authenticate its replica links answers 409. `target_level` must be `source_level` + 1 and at most the highest level this build supports, or the request answers 400. A `source_level` other than the current level answers 409, and so does a request while another cluster operation, a migration or an object store handover runs. A cluster too large for the activation inventory answers 409 `cluster_history_full`. A cluster that granted a migration answers 409 `cluster_migrated`. A pending stream, topic, partition or consumer group delete answers 400 `lifecycle_busy`.",
         "requestBody": {
           "required": true,
           "content": {
@@ -1180,6 +1189,415 @@
           },
           "403": {
             "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/ClusterConflict"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/UnprocessableEntity"
+          },
+          "502": {
+            "$ref": "#/components/responses/BadGateway"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/GatewayTimeout"
+          }
+        }
+      }
+    },
+    "/cluster/migrations": {
+      "post": {
+        "operationId": "manage_cluster_with_begin_migration",
+        "summary": "Begin a migration export",
+        "tags": [
+          "Cluster"
+        ],
+        "description": "Requires the root user: any other user answers 403, even with the global `manage_servers` permission. A server with clustering off answers 400, and one that does not authenticate its replica links answers 409. Freezes the catalog and begins exporting this cluster to `target_cluster`. Application traffic continues until `POST /cluster/migrations/seal`. Reuse the same request on uncertain retries. A retry with the same `request_id`, fields and `expected_revision` returns the operation the first attempt started, even after the membership revision has moved on. The same `request_id` with other fields or another `expected_revision` answers 409, and so does a new request whose `expected_revision` is stale. The cluster must be at release level 2 with no release activation running, or the request answers 409 `cluster_activation_level_mismatch`. Another migration, cluster operation, partition move, placement or object store handover in progress answers 409 `cluster_operation_active`. The metadata group must have exactly three voters: fewer answers 409 `cluster_metadata_group_too_small`, and more answers 409 `cluster_migration_unsupported_profile`. A voter with no recorded disk answers 409 `cluster_node_storage_unknown`. A cluster that already granted a migration answers 409 `cluster_migrated`. A pending stream, topic, partition or consumer group delete answers 400 `lifecycle_busy`. Every partition must have three replicas, or the request answers 400 `invalid_replication_factor`. An encrypted or shadow stream, a shadow topic, and a topic with tiered storage, geo replication, a long-term log or durability other than `persisted` for messages or offsets answer 409 `cluster_migration_unsupported_profile`, and so do topics with too many partitions or consumer groups. A partition inventory beyond the export's bound answers 409 `cluster_history_full`. A stream whose ID is more than 65,536 above its position in the stream list answers 409 `cluster_migration_unsupported_profile`. A cluster whose import was aborted answers 409 `cluster_operation_active` to every export. When the migration history is full and holds no finished export it can drop, the request answers 409 `cluster_history_full`.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BeginMigration"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/ClusterMutation"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/ClusterConflict"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/UnprocessableEntity"
+          },
+          "502": {
+            "$ref": "#/components/responses/BadGateway"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/GatewayTimeout"
+          }
+        }
+      }
+    },
+    "/cluster/migrations/seal": {
+      "post": {
+        "operationId": "manage_cluster_with_seal_migration",
+        "summary": "Seal a migration export",
+        "tags": [
+          "Cluster"
+        ],
+        "description": "Requires the root user: any other user answers 403, even with the global `manage_servers` permission. A server with clustering off answers 400, and one that does not authenticate its replica links answers 409. Closes application admission and seals every frozen partition of an export in the `capturing` phase. The export reaches `sealed` once every durable seal receipt arrives. Reuse the same request on uncertain retries. A retry with the same `request_id`, fields and `expected_revision` returns the operation the first attempt started, even after the membership revision has moved on. The same `request_id` with other fields or another `expected_revision` answers 409, and so does a new request whose `expected_revision` is stale. A second seal, or a seal after a grant, answers 409 `cluster_operation_active`, and a seal of an aborted export answers 409 `cluster_operation_finished`.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SealMigration"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/ClusterMutation"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/ClusterConflict"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/UnprocessableEntity"
+          },
+          "502": {
+            "$ref": "#/components/responses/BadGateway"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/GatewayTimeout"
+          }
+        }
+      }
+    },
+    "/cluster/migrations/decisions": {
+      "post": {
+        "operationId": "manage_cluster_with_decide_migration",
+        "summary": "Grant or abort a migration",
+        "tags": [
+          "Cluster"
+        ],
+        "description": "Requires the root user: any other user answers 403, even with the global `manage_servers` permission. A server with clustering off answers 400, and one that does not authenticate its replica links answers 409. Commits the one decision of an export: `grant` hands write authority to the destination, after which this cluster refuses application writes with 409 `cluster_migrated`, and `abort` keeps authority here and unseals the partitions. On an importing cluster, `abort` with `proof` aborts a closed or prepared import, and the proof must verify against the import's `verification_key`. Reuse the same request on uncertain retries. A retry with the same `request_id`, fields and `expected_revision` returns the operation the first attempt started, even after the membership revision has moved on. The same `request_id` with other fields or another `expected_revision` answers 409, and so does a new request whose `expected_revision` is stale. On an importing cluster a grant, or an abort without `proof`, answers 404, and an abort of an import that opened or was already aborted answers 409 `cluster_operation_finished`. An aborted import leaves this cluster closed to applications for good: they get 409 `cluster_import_closed`, and every later export or import answers 409 `cluster_operation_active`.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DecideMigration"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/ClusterMutation"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/ClusterConflict"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/UnprocessableEntity"
+          },
+          "502": {
+            "$ref": "#/components/responses/BadGateway"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/GatewayTimeout"
+          }
+        }
+      }
+    },
+    "/cluster/migrations/attest": {
+      "post": {
+        "operationId": "attest_cluster_migration",
+        "summary": "Attest a migration decision",
+        "tags": [
+          "Cluster"
+        ],
+        "description": "Requires root or the global `manage_servers` permission. Answers from the node that receives the request, never forwarded, because a verifier needs one answer from each voter. Returns the node's keyed attestation of the export decision it applied. A decision this node has not applied yet answers 409 `cluster_operation_active`. A server outside a cluster, or a node with no attestation key or no bound disk, answers 400. Do not send `consistency=linearizable`: a node that is not the metadata primary then answers 307 or 503 instead of its own attestation.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Consistency"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AttestMigration"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The attestation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MigrationAttestation"
+                }
+              }
+            }
+          },
+          "307": {
+            "$ref": "#/components/responses/TemporaryRedirect"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/ClusterConflict"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/UnprocessableEntity"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        }
+      }
+    },
+    "/cluster/imports": {
+      "post": {
+        "operationId": "manage_cluster_with_begin_import",
+        "summary": "Begin a migration import",
+        "tags": [
+          "Cluster"
+        ],
+        "description": "Requires the root user: any other user answers 403, even with the global `manage_servers` permission. A server with clustering off answers 400, and one that does not authenticate its replica links answers 409. Begins a closed import of another cluster's state. The import stays closed to applications until `POST /cluster/imports/open`. Reuse the same request on uncertain retries. A retry with the same `request_id`, fields and `expected_revision` returns the operation the first attempt started, even after the membership revision has moved on. The same `request_id` with other fields or another `expected_revision` answers 409, and so does a new request whose `expected_revision` is stale. The cluster must be at release level 2 with no release activation running, or the request answers 409 `cluster_activation_level_mismatch`. Another migration, cluster operation, partition move, placement or object store handover in progress answers 409 `cluster_operation_active`. The metadata group must have exactly three voters: fewer answers 409 `cluster_metadata_group_too_small`, and more answers 409 `cluster_migration_unsupported_profile`. A voter with no recorded disk answers 409 `cluster_node_storage_unknown`. A cluster that already granted a migration answers 409 `cluster_migrated`. A cluster that holds any stream, or that ever recorded a migration, answers 409 `cluster_import_not_empty`.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BeginImport"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/ClusterMutation"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/ClusterConflict"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/UnprocessableEntity"
+          },
+          "502": {
+            "$ref": "#/components/responses/BadGateway"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/GatewayTimeout"
+          }
+        }
+      }
+    },
+    "/cluster/imports/prepare": {
+      "post": {
+        "operationId": "manage_cluster_with_prepare_import",
+        "summary": "Prepare a migration import",
+        "tags": [
+          "Cluster"
+        ],
+        "description": "Requires the root user: any other user answers 403, even with the global `manage_servers` permission. A server with clustering off answers 400, and one that does not authenticate its replica links answers 409. Records the target root of an import in the `closed` phase and moves it to `prepared`. Reuse the same request on uncertain retries. A retry with the same `request_id`, fields and `expected_revision` returns the operation the first attempt started, even after the membership revision has moved on. The same `request_id` with other fields or another `expected_revision` answers 409, and so does a new request whose `expected_revision` is stale. An import in another phase answers 409 `cluster_operation_active`. Every imported partition must have three replicas, or the request answers 400 `invalid_replication_factor`, whatever `operation_id` names.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PrepareImport"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/ClusterMutation"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/ClusterConflict"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/UnprocessableEntity"
+          },
+          "502": {
+            "$ref": "#/components/responses/BadGateway"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/GatewayTimeout"
+          }
+        }
+      }
+    },
+    "/cluster/imports/open": {
+      "post": {
+        "operationId": "manage_cluster_with_open_import",
+        "summary": "Open a migration import",
+        "tags": [
+          "Cluster"
+        ],
+        "description": "Requires the root user: any other user answers 403, even with the global `manage_servers` permission. A server with clustering off answers 400, and one that does not authenticate its replica links answers 409. Opens a prepared import to application traffic once every imported partition is fenced. Reuse the same request on uncertain retries. A retry with the same `request_id`, fields and `expected_revision` returns the operation the first attempt started, even after the membership revision has moved on. The same `request_id` with other fields or another `expected_revision` answers 409, and so does a new request whose `expected_revision` is stale. An import that is not prepared or not yet fenced answers 409 `cluster_operation_active`.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OpenImport"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/ClusterMutation"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
           },
           "409": {
             "$ref": "#/components/responses/ClusterConflict"
@@ -1261,7 +1679,7 @@
         "tags": [
           "Clients"
         ],
-        "description": "Requires the `read_servers` or `manage_servers` permission. Only this node's TCP, QUIC and WebSocket connections are listed: HTTP callers hold no connection and never appear. A shard that does not answer within 3 seconds is left out, and the answer is still 200.",
+        "description": "Requires the `read_servers` or `manage_servers` permission. Only this node's TCP, QUIC, WebSocket and IPC connections are listed: HTTP callers hold no connection and never appear. A shard that does not answer within 3 seconds is left out, and the answer is still 200. Clients are sorted by `client_id`.",
         "parameters": [
           {
             "$ref": "#/components/parameters/Consistency"
@@ -1370,7 +1788,7 @@
         "tags": [
           "Users"
         ],
-        "description": "Unauthenticated. Wrong credentials, an inactive user and a user holding options this build cannot read are answered with 400. With external authentication enabled, an unknown username is checked with the external service. A refusal is 400, and so is an allowed name that is not an active Iggy user other than root. A timeout, a transport error, a 5xx or 429 from the service, or too many checks at once is 503. Any other answer from the service, or a request refused before the call, is 400. Also answers 503 if the node has not finished replaying its log after a restart. Only the metadata primary checks an unknown username with the external service. Every other node answers 503 to such a login on each retry, so send it to the metadata primary. A node that has not loaded any user yet also answers 503. The route is never forwarded: it answers from the node that receives it.",
+        "description": "Unauthenticated. Wrong credentials, an inactive user and a user holding options this build cannot read are answered with 400. With external authentication enabled, an unknown username is checked with the external service. A refusal is 400, and so is an allowed name that is not an active Iggy user other than root. A timeout, a transport error, a 5xx or 429 from the service, or too many checks at once is 503. Any other answer from the service is 400. A username outside 3 to 50 bytes or a password outside 3 to 100 bytes answers 400 before the service is asked. If the account changes while the service is being asked, the login answers 503. Also answers 503 if the node has not finished replaying its log after a restart. Only the metadata primary checks an unknown username with the external service. Every other node answers 503 to such a login on each retry, so send it to the metadata primary. A node that has not loaded any user yet also answers 503. The route is never forwarded: it answers from the node that receives it.",
         "requestBody": {
           "required": true,
           "content": {
@@ -1488,7 +1906,7 @@
         "tags": [
           "Users"
         ],
-        "description": "Ends the server-side session for the presented credential. The bearer token itself is not revoked. It stays valid until it expires unless the user changes their password, is deactivated or deleted, and presenting it again opens a new session. Logout ends only the session on the node that serves it.",
+        "description": "Ends the server-side session for the presented credential. The bearer token itself is not revoked. It stays valid until it expires unless the user changes their password, is deactivated or deleted, or the personal access token it was exchanged from is deleted or expires, and presenting it again opens a new session. Logout ends only the session on the node that serves it.",
         "responses": {
           "204": {
             "description": "The server tried to end the session. The teardown is best effort: if it fails the answer is still 204, and the session lasts until the server expires it.",
@@ -1605,7 +2023,7 @@
         "tags": [
           "Users"
         ],
-        "description": "Requires the `manage_users` permission. An option key sent at the top level instead of inside `options` answers 400 naming that key. A permission grant on a stream or topic that does not exist answers 404. A taken username answers 400. A username made only of digits that fit a u32 is read as a numeric ID in `/users/{user_id}`, so it cannot be addressed by name. `GET /users/me` always reads the caller, so a user named `me` is read by ID. `/users/login`, `/users/logout` and `/users/refresh-token` are their own routes, so users with those names are read, changed and deleted by numeric ID.",
+        "description": "Requires the `manage_users` permission. An option key sent at the top level instead of inside `options` answers 400 naming that key. A permission grant on a stream or topic that does not exist answers 404. A taken username answers 400. A username that parses as an unsigned 32-bit integer, such as `42`, `007` or `+42`, is read as a numeric ID in `/users/{user_id}`, so it cannot be addressed by name. `GET /users/me` always reads the caller, so a user named `me` is read by ID. `/users/login`, `/users/logout` and `/users/refresh-token` are their own routes, so users with those names are read, changed and deleted by numeric ID.",
         "requestBody": {
           "required": true,
           "content": {
@@ -1648,7 +2066,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "$ref": "#/components/responses/SessionConflict"
+            "$ref": "#/components/responses/AccountConflict"
           },
           "413": {
             "$ref": "#/components/responses/PayloadTooLarge"
@@ -1748,7 +2166,7 @@
         "tags": [
           "Users"
         ],
-        "description": "Changes the username, the status, or both. Requires the `manage_users` permission. A body larger than `http.max_request_size` answers 400 `invalid_command`, not 413. Only a node that forwards the request to the primary answers 413. Renaming root as another user, or deactivating root, answers 400 `cannot_modify_root_user`. A taken username answers 400 `user_already_exists`. Changing a user from `active` to `inactive` ends its sessions and permanently deletes all its personal access tokens. Reactivating the user does not restore them, so the user needs new tokens. Address users named `login`, `logout` or `refresh-token` by numeric ID. By name, the request reaches the login, logout or token refresh route and answers 405.",
+        "description": "Changes the username, the status, or both. Requires the `manage_users` permission. A body larger than `http.max_request_size` answers 413 `payload_too_large` on every node. Setting root's username or status as another user, or deactivating root, answers 400 `cannot_modify_root_user`. A taken username answers 400 `user_already_exists`. Changing a user from `active` to `inactive` ends its sessions and permanently deletes all its personal access tokens. Reactivating the user does not restore them, so the user needs new tokens. Address users named `login`, `logout` or `refresh-token` by numeric ID. By name, the request reaches the login, logout or token refresh route and answers 405.",
         "parameters": [
           {
             "$ref": "#/components/parameters/UserId"
@@ -1789,7 +2207,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "$ref": "#/components/responses/SessionConflict"
+            "$ref": "#/components/responses/AccountConflict"
           },
           "413": {
             "$ref": "#/components/responses/PayloadTooLarge"
@@ -1842,7 +2260,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "$ref": "#/components/responses/SessionConflict"
+            "$ref": "#/components/responses/AccountConflict"
           },
           "502": {
             "$ref": "#/components/responses/BadGateway"
@@ -1904,7 +2322,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "$ref": "#/components/responses/SessionConflict"
+            "$ref": "#/components/responses/AccountConflict"
           },
           "413": {
             "$ref": "#/components/responses/PayloadTooLarge"
@@ -1975,7 +2393,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "$ref": "#/components/responses/SessionConflict"
+            "$ref": "#/components/responses/AccountConflict"
           },
           "413": {
             "$ref": "#/components/responses/PayloadTooLarge"
@@ -2085,7 +2503,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "$ref": "#/components/responses/SessionConflict"
+            "$ref": "#/components/responses/AccountConflict"
           },
           "502": {
             "$ref": "#/components/responses/BadGateway"
@@ -2197,7 +2615,7 @@
             "$ref": "#/components/responses/Unauthenticated"
           },
           "409": {
-            "$ref": "#/components/responses/SessionConflict"
+            "$ref": "#/components/responses/AccountConflict"
           },
           "413": {
             "$ref": "#/components/responses/PayloadTooLarge"
@@ -2255,7 +2673,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "$ref": "#/components/responses/SessionConflict"
+            "$ref": "#/components/responses/AccountConflict"
           },
           "502": {
             "$ref": "#/components/responses/BadGateway"
@@ -2412,7 +2830,7 @@
             "$ref": "#/components/responses/GatewayTimeout"
           }
         },
-        "description": "Requires the global `manage_streams` permission. A name starting with `__shadow_` is kept for shadow streams and answers 400 `invalid_stream_name`. When all 1,048,576 stream IDs are taken, shadow streams included, a create answers 400 `too_many_streams`."
+        "description": "Requires the global `manage_streams` permission. A name starting with `__shadow_` is kept for shadow streams and answers 400 `invalid_stream_name`. When all 1,048,576 stream IDs are taken, shadow streams included, a create answers 400 `too_many_streams`. A name already in use answers 400 `stream_name_already_exists`."
       }
     },
     "/streams/{stream_id}": {
@@ -2547,7 +2965,7 @@
             "$ref": "#/components/responses/GatewayTimeout"
           }
         },
-        "description": "Requires `manage_streams`, or `manage_stream` on the stream. A body larger than `http.max_request_size` answers 400 `invalid_command`, not 413. Only a node that forwards the request to the primary answers 413. A new name starting with `__shadow_` answers 400 `invalid_stream_name`. A shadow stream answers 400 `shadow_stream_read_only`. While a delete of anything in the stream is pending, consumer group deletes included, the update answers 400 `lifecycle_busy`."
+        "description": "Requires `manage_streams`, or `manage_stream` on the stream. A body larger than `http.max_request_size` answers 413 `payload_too_large` on every node. A new name starting with `__shadow_` answers 400 `invalid_stream_name`. A shadow stream answers 400 `shadow_stream_read_only`. While a delete of anything in the stream, consumer group deletes included, is pending, the server retries the update for up to 30 seconds and then answers 503. One admitted just before the delete commits answers 400 `lifecycle_busy`."
       },
       "delete": {
         "operationId": "delete_stream",
@@ -2562,7 +2980,7 @@
         ],
         "responses": {
           "204": {
-            "description": "The delete is committed. A stream without partitions is removed at once. A stream with partitions is removed once each of them has applied the delete. Until then it is still listed, and other changes to it answer 400 `lifecycle_busy`.",
+            "description": "The delete is committed. A stream without partitions is removed at once. A stream with partitions is removed once each of them has applied the delete. Until then it is still listed, and other changes to it are retried for up to 30 seconds and then answer 503, except a segment trim, which answers 400 `lifecycle_busy` at once.",
             "headers": {
               "Iggy-View": {
                 "$ref": "#/components/headers/IggyView"
@@ -2597,7 +3015,7 @@
             "$ref": "#/components/responses/GatewayTimeout"
           }
         },
-        "description": "Requires `manage_streams`, or `manage_stream` on the stream. A shadow stream answers 400 `shadow_stream_read_only` until its origin is retired. While a delete of the stream, or of a topic or partitions in it, is pending, another delete answers 400 `lifecycle_busy`."
+        "description": "Requires `manage_streams`, or `manage_stream` on the stream. A shadow stream answers 400 `shadow_stream_read_only` until its origin is retired. While a delete of the stream, or of a topic or partitions in it, is pending, the server retries the request for up to 30 seconds and then answers 503. One admitted just before the delete commits answers 400 `lifecycle_busy`."
       }
     },
     "/streams/{stream_id}/topics": {
@@ -2757,7 +3175,7 @@
             "$ref": "#/components/responses/GatewayTimeout"
           }
         },
-        "description": "Requires the global `manage_streams` or `manage_topics` permission, or `manage_stream` or `manage_topics` on the stream. A shadow stream answers 400 `shadow_stream_read_only`. While a delete of the stream is pending, the create answers 400 `lifecycle_busy`. The topic gets the lowest free ID in the stream, so the ID of a deleted topic can be reused. The reply waits until this node has built the new partitions it stores, at most 30 seconds from the start of the request."
+        "description": "Requires the global `manage_streams` or `manage_topics` permission, or `manage_stream` or `manage_topics` on the stream. A shadow stream answers 400 `shadow_stream_read_only`. While a delete of the stream is pending, the server retries the create for up to 30 seconds and then answers 503. One admitted just before the delete commits answers 400 `lifecycle_busy`. The topic gets the lowest free ID in the stream, so the ID of a deleted topic can be reused. The reply waits until this node has built the new partitions it stores, at most 30 seconds from the start of the request. A name already in use in the stream answers 400 `topic_name_already_exists`, and a stream that holds as many topics as it can answers 400 `too_many_topics`."
       }
     },
     "/streams/{stream_id}/topics/{topic_id}": {
@@ -2898,7 +3316,7 @@
             "$ref": "#/components/responses/GatewayTimeout"
           }
         },
-        "description": "Requires the global `manage_streams` or `manage_topics` permission, `manage_stream` or `manage_topics` on the stream, or `manage_topic` on the topic. A body larger than `http.max_request_size` answers 400 `invalid_command`, not 413. Only a node that forwards the request to the primary answers 413. While a delete of the stream, the topic, its partitions or one of its consumer groups is pending, the update answers 400 `lifecycle_busy`."
+        "description": "Requires the global `manage_streams` or `manage_topics` permission, `manage_stream` or `manage_topics` on the stream, or `manage_topic` on the topic. A body larger than `http.max_request_size` answers 413 `payload_too_large` on every node. While a delete of the stream, the topic, its partitions or one of its consumer groups is pending, the server retries the update for up to 30 seconds and then answers 503. One admitted just before the delete commits answers 400 `lifecycle_busy`."
       },
       "delete": {
         "operationId": "delete_topic",
@@ -2916,7 +3334,7 @@
         ],
         "responses": {
           "204": {
-            "description": "The delete is committed. A topic without partitions is removed at once. A topic with partitions is removed once each of them has applied the delete. Until then it is still listed, and other changes to it answer 400 `lifecycle_busy`.",
+            "description": "The delete is committed. A topic without partitions is removed at once. A topic with partitions is removed once each of them has applied the delete. Until then it is still listed, and other changes to it are retried for up to 30 seconds and then answer 503, except a segment trim, which answers 400 `lifecycle_busy` at once.",
             "headers": {
               "Iggy-View": {
                 "$ref": "#/components/headers/IggyView"
@@ -2951,7 +3369,7 @@
             "$ref": "#/components/responses/GatewayTimeout"
           }
         },
-        "description": "Requires the global `manage_streams` or `manage_topics` permission, `manage_stream` or `manage_topics` on the stream, or `manage_topic` on the topic. Deleting a topic also deletes its partitions, consumer groups and stored offsets, and removes every permission granted on it. A topic in a shadow stream answers 400 `shadow_stream_read_only` until the origin is retired. While a delete of the stream, the topic or its partitions is pending, another delete answers 400 `lifecycle_busy`."
+        "description": "Requires the global `manage_streams` or `manage_topics` permission, `manage_stream` or `manage_topics` on the stream, or `manage_topic` on the topic. Deleting a topic also deletes its partitions, consumer groups and stored offsets, and removes every permission granted on it. A topic in a shadow stream answers 400 `shadow_stream_read_only` until the origin is retired. While a delete of the stream, the topic or its partitions is pending, the server retries the request for up to 30 seconds and then answers 503. One admitted just before the delete commits answers 400 `lifecycle_busy`."
       }
     },
     "/streams/{stream_id}/topics/{topic_id}/partitions": {
@@ -3100,7 +3518,7 @@
             "$ref": "#/components/responses/GatewayTimeout"
           }
         },
-        "description": "Requires the global `manage_streams` or `manage_topics` permission, `manage_stream` or `manage_topics` on the stream, or `manage_topic` on the topic. Adds partitions after the highest-numbered one. Refused with 400 when the topic's `partition_resize_policy` is `fixed`. The topic's consumer groups are rebalanced to include the new partitions. The reply waits until this node has built the new partitions it stores, at most 30 seconds from the start of the request."
+        "description": "Requires the global `manage_streams` or `manage_topics` permission, `manage_stream` or `manage_topics` on the stream, or `manage_topic` on the topic. Adds partitions after the highest-numbered one. Refused with 400 when the topic's `partition_resize_policy` is `fixed`. The topic's consumer groups are rebalanced to include the new partitions. The reply waits until this node has built the new partitions it stores, at most 30 seconds from the start of the request. While a delete of the stream, the topic, its partitions or one of its consumer groups is pending, the server retries the request for up to 30 seconds and then answers 503. One admitted just before the delete commits answers 400 `lifecycle_busy`."
       },
       "delete": {
         "operationId": "delete_partitions",
@@ -3130,7 +3548,7 @@
         ],
         "responses": {
           "204": {
-            "description": "The delete is committed. The partitions are removed once each of them has applied it. Until then they are still listed, and other changes to the topic answer 400 `lifecycle_busy`.",
+            "description": "The delete is committed. The partitions are removed once each of them has applied it. Until then they are still listed, and other changes to the topic are retried for up to 30 seconds and then answer 503, except a segment trim, which answers 400 `lifecycle_busy` at once.",
             "headers": {
               "Iggy-View": {
                 "$ref": "#/components/headers/IggyView"
@@ -3165,7 +3583,7 @@
             "$ref": "#/components/responses/GatewayTimeout"
           }
         },
-        "description": "Requires the global `manage_streams` or `manage_topics` permission, `manage_stream` or `manage_topics` on the stream, or `manage_topic` on the topic. Removes the topic's highest-numbered partitions and their data. Refused with 400 when the topic's `partition_resize_policy` is `fixed` or `grow_only`, or when `partitions_count` is above the topic's partition count. Consumer groups are rebalanced off the removed partitions, and the offsets stored on them are deleted. While a delete of the stream, the topic, its partitions or one of its consumer groups is pending, the request answers 400 `lifecycle_busy`."
+        "description": "Requires the global `manage_streams` or `manage_topics` permission, `manage_stream` or `manage_topics` on the stream, or `manage_topic` on the topic. Removes the topic's highest-numbered partitions and their data. Refused with 400 when the topic's `partition_resize_policy` is `fixed` or `grow_only`, or when `partitions_count` is above the topic's partition count. Consumer groups are rebalanced off the removed partitions, and the offsets stored on them are deleted. While a delete of the stream, the topic, its partitions or one of its consumer groups is pending, the server retries the request for up to 30 seconds and then answers 503. One admitted just before the delete commits answers 400 `lifecycle_busy`."
       }
     },
     "/streams/{stream_id}/topics/{topic_id}/partitions/{partition_id}": {
@@ -3223,7 +3641,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "The session ID minted for this credential is owned by another user, or the partition was deleted and re-created between resolving the trim and committing it (`partition_history_changed`, id 3014). For that error, check which partition now exists before sending another delete.",
+            "description": "The session ID minted for this credential is owned by another user, or the partition was deleted and re-created between resolving the trim and committing it (`partition_history_changed`, id 3014). For that error, check which partition now exists before sending another delete. A cross-cluster migration also refuses the trim: `cluster_operation_active` from the start of an export, `cluster_migrated` once it is granted, and `cluster_import_closed` on a destination whose import is not open.",
             "content": {
               "application/json": {
                 "schema": {
@@ -3390,7 +3808,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "$ref": "#/components/responses/SessionConflict"
+            "$ref": "#/components/responses/AccountConflict"
           },
           "413": {
             "$ref": "#/components/responses/PayloadTooLarge"
@@ -3411,7 +3829,7 @@
             "$ref": "#/components/responses/GatewayTimeout"
           }
         },
-        "description": "Requires a permission that reads the topic, as for `GET /streams/{stream_id}/topics/{topic_id}`. On a `geo_link` topic, a group whose name starts with `__link_` is a link group, and a link group also needs a permission that manages the topic, as for `PUT /streams/{stream_id}/topics/{topic_id}`."
+        "description": "Requires a permission that reads the topic, as for `GET /streams/{stream_id}/topics/{topic_id}`. On a `geo_link` topic, a group whose name starts with `__link_` is a link group, and a link group also needs a permission that manages the topic, as for `PUT /streams/{stream_id}/topics/{topic_id}`. While a delete of the stream, the topic or its partitions is pending, the server retries the create for up to 30 seconds and then answers 503. One admitted just before the delete commits answers 400 `lifecycle_busy`. A name already in use on the topic answers 400 `consumer_group_name_already_exists`."
       }
     },
     "/streams/{stream_id}/topics/{topic_id}/consumer-groups/{group_id}": {
@@ -3535,7 +3953,7 @@
             "$ref": "#/components/responses/GatewayTimeout"
           }
         },
-        "description": "Requires a permission that reads the topic, as for `GET /streams/{stream_id}/topics/{topic_id}`. On a `geo_link` topic, a group whose name starts with `__link_` is a link group, and a link group also needs a permission that manages the topic, as for `PUT /streams/{stream_id}/topics/{topic_id}`. Deleting a group drops its members and its stored offsets on every partition."
+        "description": "Requires a permission that reads the topic, as for `GET /streams/{stream_id}/topics/{topic_id}`. On a `geo_link` topic, a group whose name starts with `__link_` is a link group, and a link group also needs a permission that manages the topic, as for `PUT /streams/{stream_id}/topics/{topic_id}`. Deleting a group drops its members and its stored offsets on every partition. While a delete of the stream, the topic, its partitions or one of its consumer groups is pending, the server retries the request for up to 30 seconds and then answers 503. One admitted just before the delete commits answers 400 `lifecycle_busy`."
       }
     },
     "/streams/{stream_id}/topics/{topic_id}/consumer-offsets": {
@@ -3621,6 +4039,9 @@
           "404": {
             "$ref": "#/components/responses/NotFound"
           },
+          "409": {
+            "$ref": "#/components/responses/PollConflict"
+          },
           "413": {
             "$ref": "#/components/responses/PayloadTooLarge"
           },
@@ -3688,7 +4109,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "$ref": "#/components/responses/SessionConflict"
+            "$ref": "#/components/responses/TrafficConflict"
           },
           "413": {
             "$ref": "#/components/responses/PayloadTooLarge"
@@ -3779,7 +4200,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "$ref": "#/components/responses/SessionConflict"
+            "$ref": "#/components/responses/TrafficConflict"
           },
           "413": {
             "$ref": "#/components/responses/PayloadTooLarge"
@@ -3836,7 +4257,7 @@
             "name": "count",
             "in": "query",
             "required": false,
-            "description": "Maximum number of messages to return. Defaults to 10. This poll has no byte limit: the reply holds up to `count` messages whatever their size. For large reads, use `GET .../messages/deferred` with `max_bytes`.",
+            "description": "Maximum number of messages to return. Defaults to 10. With `partition.disk_io = \"buffered\"`, the default, this poll has no byte limit: the reply holds up to `count` messages whatever their size. With `direct`, a poll selects about 32 MiB at most, and less while other polls of the same shard hold reply memory. A larger first message is still returned, alone. The reply can then hold fewer than `count` messages while more are available, so poll again from the next offset. For large reads, use `GET .../messages/deferred` with `max_bytes`.",
             "schema": {
               "type": "integer",
               "format": "int64",
@@ -3894,6 +4315,9 @@
           "404": {
             "$ref": "#/components/responses/NotFound"
           },
+          "409": {
+            "$ref": "#/components/responses/PollConflict"
+          },
           "413": {
             "$ref": "#/components/responses/PayloadTooLarge"
           },
@@ -3920,7 +4344,7 @@
         "tags": [
           "Messages"
         ],
-        "description": "Requires the `send_messages` permission for the topic. Sends are not deduplicated: each request is a new write, so a resend after a 502 or 504 can append the batch twice. Sends and offset stores of one credential to one partition run one at a time, and a write still queued after 10 seconds answers 503. An `ack=none` send keeps its place until its commit reply arrives, so it adds no throughput on one partition. Spread writes over partitions to send faster. A send to a shadow stream, which mirrors another cluster's stream, is refused with 400 `shadow_stream_read_only`. A send to a topic with no partitions answers 400.",
+        "description": "Requires the `send_messages` permission for the topic. Sends are not deduplicated: each request is a new write, so a resend after a 502 or 504 can append the batch twice. Sends and offset stores of one credential to one partition run one at a time, and a write still queued after 10 seconds answers 503. An `ack=none` send keeps its place until its commit reply arrives, so it adds no throughput on one partition. Spread writes over partitions to send faster. A send to a shadow stream, which mirrors another cluster's stream, is refused with 400 `shadow_stream_read_only`. A send to a topic with no partitions answers 400 with `balanced` or `messages_key` partitioning, and 404 with `partition_id`.",
         "parameters": [
           {
             "$ref": "#/components/parameters/StreamId"
@@ -4002,7 +4426,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "$ref": "#/components/responses/SessionConflict"
+            "$ref": "#/components/responses/TrafficConflict"
           },
           "413": {
             "$ref": "#/components/responses/PayloadTooLarge"
@@ -4035,7 +4459,7 @@
         "tags": [
           "Messages"
         ],
-        "description": "Requires the `poll_messages` permission for the topic. Waits until `min_count` messages are available, the selection reaches `max_bytes`, or `wait_us` passes, then answers like `GET .../messages`. A request without a bearer token answers 401 first. The wait limits are then checked before the token is verified, so a bad limit answers 400 even with an invalid token. `min_count` above `count` is refused after authentication. Answers 503 with Retry-After when too many deferred polls are waiting: `sharding.deferred_poll_max_pending` per shard, 1024 by default, or `sharding.deferred_poll_max_pending_per_session` for one user, 64 by default, since an HTTP poll counts against its user.",
+        "description": "Requires the `poll_messages` permission for the topic. Waits until `min_count` messages are available, the selection reaches `max_bytes`, or `wait_us` passes, then answers like `GET .../messages`. A request without a bearer token answers 401 first. The wait limits are then checked before the token is verified, so a bad limit answers 400 even with an invalid token. `min_count` above `count` is refused after authentication. Answers 503 with Retry-After when too many deferred polls wait on the shard that owns the partition: `sharding.deferred_poll_max_pending` in all, 1024 by default, or `sharding.deferred_poll_max_pending_per_session` for one user, 64 by default, since an HTTP poll counts against its user.",
         "parameters": [
           {
             "$ref": "#/components/parameters/StreamId"
@@ -4125,6 +4549,9 @@
           "404": {
             "$ref": "#/components/responses/NotFound"
           },
+          "409": {
+            "$ref": "#/components/responses/PollConflict"
+          },
           "413": {
             "$ref": "#/components/responses/PayloadTooLarge"
           },
@@ -4151,7 +4578,7 @@
         "tags": [
           "Messages"
         ],
-        "description": "Requires the `poll_messages` permission for the topic. Waits until `min_count` messages are available, the selection reaches `max_bytes`, or `wait_us` passes, then answers like `GET .../messages`. A request without a bearer token answers 401 first. The wait limits are then checked before the token is verified, so a bad limit answers 400 even with an invalid token. `min_count` above `count` is refused after authentication. Answers 503 with Retry-After when too many deferred polls are waiting: `sharding.deferred_poll_max_pending` per shard, 1024 by default, or `sharding.deferred_poll_max_pending_per_session` for one user, 64 by default, since an HTTP poll counts against its user. With `auto_commit=true` the poll stores the consumer offset and counts as a write. A node that relays this poll to the partition primary refuses a JSON reply above 64 MiB with 502. The primary may already have stored the offset by then, so the next poll can skip messages this caller never received. Keep `max_bytes` and message sizes well below that limit when the poll may be forwarded.",
+        "description": "Requires the `poll_messages` permission for the topic. Waits until `min_count` messages are available, the selection reaches `max_bytes`, or `wait_us` passes, then answers like `GET .../messages`. A request without a bearer token answers 401 first. The wait limits are then checked before the token is verified, so a bad limit answers 400 even with an invalid token. `min_count` above `count` is refused after authentication. Answers 503 with Retry-After when too many deferred polls wait on the shard that owns the partition: `sharding.deferred_poll_max_pending` in all, 1024 by default, or `sharding.deferred_poll_max_pending_per_session` for one user, 64 by default, since an HTTP poll counts against its user. With `auto_commit=true` the poll stores the consumer offset and counts as a write. A node that relays this poll streams the primary's reply whatever its size, and cuts it only when no data arrives for 35 seconds. The primary may already have stored the offset when a relay answers 502, the body is cut or the client gives up, so the next poll can skip messages this caller never received. Bound the wait for data rather than the whole request. To lose none, poll with `auto_commit=false` and store the offset after processing.",
         "parameters": [
           {
             "$ref": "#/components/parameters/StreamId"
@@ -4240,6 +4667,9 @@
           "404": {
             "$ref": "#/components/responses/NotFound"
           },
+          "409": {
+            "$ref": "#/components/responses/PollConflict"
+          },
           "413": {
             "$ref": "#/components/responses/PayloadTooLarge"
           },
@@ -4301,7 +4731,8 @@
             "description": "Token from `current_page_token`. Only with `from=current`, and with the same `groups` as the request that returned it, or the request is refused with 400.",
             "schema": {
               "type": "string",
-              "pattern": "^cs1_[A-Za-z0-9_-]+$"
+              "pattern": "^cs1_[A-Za-z0-9_-]+$",
+              "maxLength": 426
             }
           },
           {
@@ -4405,7 +4836,7 @@
         "type": "http",
         "scheme": "bearer",
         "bearerFormat": "JWT",
-        "description": "`Authorization: Bearer <token>`, with `Bearer` written exactly so. The token is an access token from `POST /users/login`, `POST /personal-access-tokens/login` or `POST /users/refresh-token`, or a raw personal access token. The server tries it as a JWT first and then as a personal access token. An access token stops working once its user is deleted, even if the ID is reused. Tokens from configured trusted external issuers are also accepted, and act as the user the issuer names, who must exist, be active and not be root. In a cluster, access tokens verify on every node only when the nodes share `http.jwt` secrets or `cluster.auth`. Otherwise another node answers 401."
+        "description": "`Authorization: Bearer <token>`, with `Bearer` written exactly so. The token is an access token from `POST /users/login`, `POST /personal-access-tokens/login` or `POST /users/refresh-token`, or a raw personal access token. The server tries it as a JWT first and then as a personal access token. An access token stops working once its user is deleted, even if the ID is reused. Tokens from configured trusted external issuers are also accepted, and act as the user the issuer names, who must exist, be active, not be root and hold no critical options this build cannot read. If that user's credentials change while the token is being verified, the request answers 503. In a cluster, access tokens verify on every node only when the nodes share `http.jwt` secrets or `cluster.auth`. Otherwise another node answers 401."
       }
     },
     "parameters": {
@@ -4440,7 +4871,7 @@
         "name": "user_id",
         "in": "path",
         "required": true,
-        "description": "User ID or username. Users named `login`, `logout` or `refresh-token` must be given by numeric ID.",
+        "description": "User ID or username. On `PUT` and `DELETE /users/{user_id}`, users named `login`, `logout` or `refresh-token` must be given by numeric ID.",
         "schema": {
           "$ref": "#/components/schemas/Identifier"
         }
@@ -4516,7 +4947,7 @@
         "name": "consistency",
         "in": "query",
         "required": false,
-        "description": "`serializable` reads from this node's local state, which may lag the primary. A serializable read first waits for the metadata writes the same user made through this node, relayed writes included, and answers 503 if they do not apply in time. Message polls, consumer offset reads and `/snapshot` are the exception and do not wait, so right after the same user creates a topic they can answer 404 until this node applies it. `linearizable` reads at the primary. On a follower that forwards requests, reads of streams, topics, partitions, consumer groups, users, personal access tokens and cluster members and operations are relayed to the primary, and message and offset reads wait for the primary's commit point. `/stats`, `/snapshot`, `/clients` and `/clients/{client_id}` describe the node that serves them and are never relayed: a follower redirects them with 307 even when it forwards requests. A follower that does not forward redirects every linearizable read. A redirect needs the primary's address; without it the follower answers 503. Unknown values are rejected with 400.",
+        "description": "`serializable` reads from this node's local state, which may lag the primary. A serializable read first waits for the metadata writes the same user made through this node, relayed writes included, and answers 503 if they do not apply in time. Message polls, consumer offset reads and `/snapshot` are the exception and do not wait, so right after the same user creates a topic they can answer 404 until this node applies it. `linearizable` reads at the primary. On a follower that forwards requests, reads of streams, topics, partitions, consumer groups, users, personal access tokens and cluster members and operations are relayed to the primary, and message and offset reads wait for the primary's commit point. `/stats`, `/snapshot`, `/cluster/migrations/attest`, `/clients` and `/clients/{client_id}` describe the node that serves them and are never relayed: a follower redirects them with 307 even when it forwards requests. A follower that does not forward redirects every linearizable read. A redirect needs the primary's address; without it the follower answers 503. Unknown values are rejected with 400.",
         "schema": {
           "type": "string",
           "enum": [
@@ -4784,7 +5215,7 @@
         "name": "request_timeout_us",
         "in": "query",
         "required": false,
-        "description": "Server-side budget for the whole request, a relay to the partition primary included, in microseconds, from 1 to 630000000. The server shortens the wait so that the reply fits in the budget. When `wait_us` is above 0 it must be at least `wait_us` plus 1000000. On a relayed `GET`, the budget ends once the primary starts its reply. The node then streams the body and cuts it only when no data arrives for 35 seconds, so a client timeout set to this budget can lose a successful reply.",
+        "description": "Server-side budget for the whole request, a relay to the partition primary included, in microseconds, from 1 to 630000000. The server shortens the wait so that the reply fits in the budget. When `wait_us` is above 0 it must be at least `wait_us` plus 1000000. On a relayed poll, the budget ends once the primary starts its reply. The node then streams the body and cuts it only when no data arrives for 35 seconds, so a client timeout set to this budget can lose a successful reply.",
         "schema": {
           "type": "integer",
           "format": "int64",
@@ -4847,11 +5278,35 @@
         "schema": {
           "type": "string"
         }
+      },
+      "IggyReplicaAuth": {
+        "description": "`true` when the serving node runs with clustering and `cluster.auth` on, otherwise `false`. Absent from a `linearizable` read that a follower forwarded to the primary.",
+        "schema": {
+          "type": "string",
+          "enum": [
+            "true",
+            "false"
+          ]
+        }
+      },
+      "IggyActivationLevel": {
+        "description": "Release level the cluster runs at. Absent from a `linearizable` read that a follower forwarded to the primary.",
+        "schema": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "IggyPendingActivation": {
+        "description": "Target level of the running release activation, 0 when none runs. Absent from a `linearizable` read that a follower forwarded to the primary.",
+        "schema": {
+          "type": "integer",
+          "minimum": 0
+        }
       }
     },
     "responses": {
       "TemporaryRedirect": {
-        "description": "Only for `consistency=linearizable` on a follower: on any read when the follower does not forward requests, and on `/stats`, `/snapshot`, `/clients` and `/clients/{client_id}` even when it does. Repeat the request against the primary at `Location`.",
+        "description": "Only for `consistency=linearizable` on a follower: on any read when the follower does not forward requests, and on `/stats`, `/snapshot`, `/cluster/migrations/attest`, `/clients` and `/clients/{client_id}` even when it does. Repeat the request against the primary at `Location`.",
         "headers": {
           "Location": {
             "$ref": "#/components/headers/Location"
@@ -4865,7 +5320,7 @@
         }
       },
       "BadRequest": {
-        "description": "The request was rejected: an invalid identifier, a failed validation, or a business error such as a duplicate name. A path or query string that cannot be parsed, or malformed JSON, is answered with a plain text body instead, with three exceptions that answer JSON with code `invalid_command`: a body of `PUT /streams/{stream_id}`, `PUT /streams/{stream_id}/topics/{topic_id}` or `PUT /users/{user_id}` that cannot be read, an unknown, repeated or malformed paging key of a list route, and a wait key of a deferred poll that cannot be parsed. A typed user header the server cannot decode is answered with 400 JSON.",
+        "description": "The request was rejected: an invalid identifier, a failed validation, or a business error such as a duplicate name. A path or query string that cannot be parsed, or malformed JSON, is answered with a plain text body instead, with these exceptions, which answer JSON: a body of `PUT /streams/{stream_id}`, `PUT /streams/{stream_id}/topics/{topic_id}` or `PUT /users/{user_id}` that cannot be read, an unknown, repeated or malformed query key of a paged list route or a paged cluster read, `consistency` included (not `GET /clients` or `GET /personal-access-tokens`), the query of `GET /metadata/changes`, a wait key of a deferred poll that cannot be parsed, and the `request_id` and `scope` path segments. A typed user header the server cannot decode is answered with 400 JSON.",
         "content": {
           "application/json": {
             "schema": {
@@ -4920,7 +5375,37 @@
         }
       },
       "CatalogConflict": {
-        "description": "The server session ID minted for this credential is owned by another user, which retrying will not fix. Or a release activation is running, which holds stream, topic and partition changes, consumer group deletes and geo origin retirement: `cluster_operation_active` (id 15002). Retry that one once the activation ends.",
+        "description": "The server session ID minted for this credential is owned by another user, which retrying will not fix. Or a release activation is running, which holds stream, topic and partition changes, consumer group deletes and geo origin retirement: `cluster_operation_active` (id 15002). Retry that one once the activation ends. A cross-cluster migration also refuses these changes: `cluster_operation_active` (id 15002) from the start of an export, `cluster_migrated` (id 15057) once it is granted, and `cluster_import_closed` (id 15058) on a destination whose import is not open. An aborted import never opens.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrorResponse"
+            }
+          }
+        }
+      },
+      "AccountConflict": {
+        "description": "The server session ID minted for this credential is owned by another user, which retrying will not fix. A cross-cluster migration also refuses these changes: `cluster_operation_active` (id 15002) from the start of an export, `cluster_migrated` (id 15057) once it is granted, and `cluster_import_closed` (id 15058) on a destination whose import is not open. An aborted import never opens.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrorResponse"
+            }
+          }
+        }
+      },
+      "TrafficConflict": {
+        "description": "The server session ID minted for this credential is owned by another user, which retrying will not fix. Or a cross-cluster migration has closed application writes: `cluster_operation_active` (id 15002) once an export is asked to seal and until an abort finishes unsealing, `cluster_migrated` (id 15057) once it is granted, and `cluster_import_closed` (id 15058) on a destination whose import is not open.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrorResponse"
+            }
+          }
+        }
+      },
+      "PollConflict": {
+        "description": "This cluster is the destination of a cross-cluster import that is not open: `cluster_import_closed` (id 15058). Root can still read. A poll with `auto_commit=true` is refused for root too, and also on the source: `cluster_operation_active` (id 15002) once an export is asked to seal and until an abort finishes unsealing, and `cluster_migrated` (id 15057) once it is granted.",
         "content": {
           "application/json": {
             "schema": {
@@ -4930,7 +5415,7 @@
         }
       },
       "PayloadTooLarge": {
-        "description": "The body is larger than `http.max_request_size`, 2 MB by default. The limit counts the JSON body, so base64 payloads reach it at about 1.5 MB of raw bytes. The body is JSON with code `payload_too_large` on message and offset routes and when the node was forwarding the request, and plain text otherwise. The connection is closed on HTTP/1.",
+        "description": "The body is larger than `http.max_request_size`, 2 MB by default. The limit counts the JSON body, so base64 payloads reach it at about 1.5 MB of raw bytes. The body is JSON with code `payload_too_large` on message and offset routes, on `PUT /streams/{stream_id}`, `PUT /streams/{stream_id}/topics/{topic_id}` and `PUT /users/{user_id}`, and when the node was forwarding the request, and plain text otherwise. The connection is closed on HTTP/1.",
         "content": {
           "application/json": {
             "schema": {
@@ -4980,7 +5465,7 @@
         }
       },
       "BadGateway": {
-        "description": "The node forwarded the request to the primary and the forward failed after sending, or the primary's reply was too large to relay. The outcome is unknown.",
+        "description": "The node forwarded the request to the primary and the forward failed after sending, or the primary's reply was too large to relay. A successful message or offset reply has no size limit: it is streamed. The outcome is unknown.",
         "content": {
           "application/json": {
             "schema": {
@@ -5005,7 +5490,7 @@
         }
       },
       "GatewayTimeout": {
-        "description": "No reply arrived in time. Message and offset requests other than deferred polls have 10 seconds, so set client timeouts above that. For writes the outcome is unknown and the write may still commit. A relayed `GET` of messages or an offset streams its body once the primary starts a successful reply, and the node cuts it only when no data arrives for 35 seconds. Such a body can arrive after these limits.",
+        "description": "No reply arrived in time. Message and offset requests other than deferred polls have 10 seconds, so set client timeouts above that. For writes the outcome is unknown and the write may still commit. A relayed message or offset request, `POST .../messages/deferred` included, streams its body once the primary starts a successful reply, and the node cuts it only when no data arrives for 35 seconds. Such a body can arrive after these limits.",
         "content": {
           "application/json": {
             "schema": {
@@ -5015,7 +5500,7 @@
         }
       },
       "ClusterConflict": {
-        "description": "The cluster refused the change, for example because the membership `revision` changed since `expected_revision`, the same `request_id` came with another action, or with another `expected_revision` for a release activation or its cancellation, another operation is active, or the operation already finished. Read the membership or operation again before deciding to retry. A session ID owned by another user also answers 409.",
+        "description": "The cluster refused the change, for example because the membership `revision` changed since `expected_revision`, the same `request_id` came with another action, or with another `expected_revision` for a release activation, its cancellation or a migration step, another operation is active, or the operation already finished. Read the membership or operation again before deciding to retry. A session ID owned by another user also answers 409.",
         "content": {
           "application/json": {
             "schema": {
@@ -5086,7 +5571,7 @@
             "type": "integer",
             "format": "int64",
             "minimum": 0,
-            "description": "Iggy error code, or the HTTP status code for errors raised by the HTTP layer itself.",
+            "description": "Iggy error code, or the HTTP status code for errors raised by the HTTP layer itself, except `server_busy`, `forward_busy`, `relay_refused` and the `not_primary` of a linearizable read, which carry 58, the ID of `transient_not_accepted`. A `not_primary` from a cluster read on a node removed from the metadata voters carries 89.",
             "maximum": 4294967295
           },
           "code": {
@@ -6067,7 +6552,7 @@
       },
       "UpdateTopic": {
         "type": "object",
-        "description": "Topic options to change, as one flat object. `GET /options/topic` lists every key and whether an update can set it; the keys here are the updatable ones. Send only the keys to change. `null` keeps the current value. A body with no keys, only `null` values or only zero sentinels such as `\"message_expiry\": 0` is refused with 400. A body that repeats the current values answers 204. On a geo topic, only `geo_mode`, `local_retention_age`, `local_retention_size`, `read_cache_size`, `read_ahead` and the geo durations can change, and any other key is refused with 400 `option_not_updatable`. A topic in a shadow stream cannot be updated. `0` for `message_expiry`, `max_topic_size`, `local_retention_age` or `local_retention_size` leaves the value unchanged; use `reset` to return to the default.",
+        "description": "Topic options to change, as one flat object. `GET /options/topic` lists every key and whether an update can set it; the keys here are the updatable ones. Send only the keys to change. `null` keeps the current value. A body with no keys, only `null` values or only zero sentinels such as `\"message_expiry\": 0` is refused with 400. A body that repeats the current values answers 204. On a geo topic, only `geo_mode`, `local_retention_age`, `local_retention_size`, `read_cache_size`, `read_ahead`, the geo durations and, on a `geo_link` topic, `tiered_storage` can change, and any other key is refused with 400 `option_not_updatable`. A topic in a shadow stream cannot be updated. `0` for `message_expiry`, `max_topic_size`, `local_retention_age` or `local_retention_size` leaves the value unchanged; use `reset` to return to the default.",
         "properties": {
           "name": {
             "type": [
@@ -6083,7 +6568,7 @@
             "$ref": "#/components/schemas/OptionValueUpdate"
           },
           "max_topic_size": {
-            "description": "Topic-wide sealed-segment size cap, split across all partitions, in bytes or a byte-size string such as `1 GiB`. A finite value must be at least the segment size.",
+            "description": "Topic-wide sealed-segment size cap, split across all partitions, in bytes or a byte-size string such as `1 GiB`. A finite value must be at least the segment size. Each partition gets an equal share, raised to at least one full sealed segment: `segment_size` plus `message_bus.max_message_size`, or 64 MiB on a topic that keeps a long-term log. When the shares are smaller than that, the topic can keep up to that minimum times its partition count, which is more than this size. The active segment of each partition is on top of it.",
             "$ref": "#/components/schemas/OptionValueUpdate"
           },
           "tiered_storage": {
@@ -6095,11 +6580,11 @@
             ]
           },
           "local_retention_age": {
-            "description": "How long a tiered topic, or a geo topic in `geo` or `geo_tiered`, keeps a segment on local disk once it is uploaded, in microseconds or a humantime string such as `6h`, or `never_expire`. A value above a finite `message_expiry` is refused. No effect without `tiered_storage` on a normal topic.",
+            "description": "How long a tiered topic, or a geo topic in `geo` or `geo_tiered`, keeps a segment on local disk once it is uploaded, in microseconds or a humantime string such as `6h`, or `never_expire`. A value above a finite `message_expiry` is refused. No effect without `tiered_storage` on a normal or a `geo_link` topic.",
             "$ref": "#/components/schemas/OptionValueUpdate"
           },
           "local_retention_size": {
-            "description": "Topic-wide cap on the uploaded segments kept on local disk, split across all partitions, in bytes or a byte-size string such as `10 GiB`, or `unlimited`. A value above a finite `max_topic_size` is refused. No effect without `tiered_storage` on a normal topic.",
+            "description": "Topic-wide cap on the uploaded segments kept on local disk, split across all partitions, in bytes or a byte-size string such as `10 GiB`, or `unlimited`. A value above a finite `max_topic_size` is refused. No effect without `tiered_storage` on a normal or a `geo_link` topic.",
             "$ref": "#/components/schemas/OptionValueUpdate"
           },
           "geo_mode": {
@@ -6114,7 +6599,7 @@
             "$ref": "#/components/schemas/OptionValueUpdate"
           },
           "consumer_offset_upload_interval": {
-            "description": "Geo topics only: the shortest time between two uploads of the positions that consumer group offset stores wait for, up to 1 s. `0` or `disabled` answers such a store at its local commit.",
+            "description": "Geo topics only: the shortest time between two uploads of the positions that offset stores wait for, up to 1 s. On a topic in `geo` or `geo_tiered`, a store for a `consumer` or an `external_group` commits and then waits for the upload before it answers. A store that waits 10 seconds answers 504, and its offset stays committed. `0` or `disabled` answers at the local commit, and a `geo_link` topic always does.",
             "$ref": "#/components/schemas/OptionValueUpdate"
           },
           "positions_publish_interval": {
@@ -6126,7 +6611,7 @@
             "$ref": "#/components/schemas/OptionValueUpdate"
           },
           "positions_resume_timeout": {
-            "description": "Geo topics only: how long, after a node starts, group polls wait for the positions of the geo peers.",
+            "description": "Geo topics only: how long, after a node starts, consumer positions wait for those of the geo peers. Until they arrive or this time passes, every poll of the topic, `consumer` polls included, and every read of an `external_group` offset answers 503 with Retry-After. Retry after that delay.",
             "$ref": "#/components/schemas/OptionValueUpdate"
           },
           "long_term_rewrite_max_interval": {
@@ -6134,11 +6619,11 @@
             "$ref": "#/components/schemas/OptionValueUpdate"
           },
           "read_cache_size": {
-            "description": "Memory each node keeps for what reads of the topic fetch from the object store, in bytes or a byte-size string such as `16 MiB`. `0` keeps nothing. Any other value is at least 512 KiB, or the request is refused with 400.",
+            "description": "Cache budget of each node for object store reads and, with direct disk I/O, local segment reads, split evenly across the topic's partitions, in bytes or a byte-size string such as `16 MiB`. `0` turns caching and readahead off. Any other value is at least 512 KiB, or the request is refused with 400.",
             "$ref": "#/components/schemas/OptionValueUpdate"
           },
           "read_ahead": {
-            "description": "Most bytes readahead fetches from the object store ahead of a sequential reader, in bytes or a byte-size string such as `1 MiB`. `0` turns readahead off. Any other value is at least 128 KiB. When the topic sets both options and `read_cache_size` is not 0, `read_ahead` is at most one eighth of it. Either breach is refused with 400.",
+            "description": "Most bytes readahead fetches ahead of a sequential reader from the object store and, with direct disk I/O, local segments, in bytes or a byte-size string such as `1 MiB`. `0` turns readahead off. Any other value is at least 128 KiB. When the topic sets both options and `read_cache_size` is not 0, `read_ahead` is at most one eighth of it. Either breach is refused with 400.",
             "$ref": "#/components/schemas/OptionValueUpdate"
           },
           "reset": {
@@ -6681,7 +7166,7 @@
               "maintenance",
               "unknown"
             ],
-            "description": "This server reports `healthy` for every node, even one that is down. It is not a health check: read `GET /cluster/members` for what the answering node observed of each node."
+            "description": "`starting` appears only for the answering node itself. Only the metadata primary probes the other nodes, so only it reports `unreachable`, and a node it has not heard from yet reads `healthy`. Any other node reports its peers as `healthy`, except a metadata primary in maintenance. A node that is down or in maintenance can therefore read `healthy`. It is not a health check: read `GET /cluster/members` for what the answering node observed of each node."
           }
         },
         "required": [
@@ -6860,7 +7345,7 @@
           "kind",
           "value"
         ],
-        "description": "A value that breaks these rules is refused with 400. A send to a topic without partitions is refused with 400."
+        "description": "A value that breaks these rules is refused with 400. A `balanced` or `messages_key` send to a topic without partitions is refused with 400. A `partition_id` send there answers 404."
       },
       "HeaderField": {
         "type": "object",
@@ -7219,7 +7704,7 @@
       },
       "PartitionContext": {
         "type": "object",
-        "description": "Partition history a request is fenced with. Send back the context from an earlier reply so the server refuses the request if the partition was recreated or changed owner since. If `metadata_op` is ahead of the serving node, the request waits and may be refused with 503 and Retry-After; retry it. A poll whose context names an earlier incarnation of the partition is refused with 400 `history_unavailable`.",
+        "description": "Partition history a request is fenced with. Send back the context from an earlier reply so the server refuses the request if the partition was recreated or changed owner since. If `metadata_op` is ahead of the serving node, a send or offset write waits for the node to catch up and may be refused with 503 and Retry-After. A poll sent to the primary of the partition is refused that way at once, and a poll that another node relays waits like a send. Retry it. A poll whose context names an earlier incarnation of the partition is refused with 400 `history_unavailable`.",
         "properties": {
           "incarnation": {
             "type": "integer",
@@ -7282,7 +7767,7 @@
               "expired",
               "reset"
             ],
-            "description": "`ok`: the page holds the records or items after the position. `behind`: this node has not applied the requested position yet. Repeat the same request later, or against a node that is caught up. The route is served by the node that receives it and is never redirected. `expired`: this node no longer holds every record after the position. `reset`: the position belongs to another history. After `expired` or `reset`, start again with `from=current`."
+            "description": "`ok`: the page holds the records after the position, or one page of current state items during a `from=current` scan. `behind`: this node has not applied the requested position yet. Repeat the same request later, or against a node that is caught up. The route is served by the node that receives it and is never redirected. `expired`: this node no longer holds every record after the position. `reset`: the position belongs to another history. After `expired` or `reset`, start again with `from=current`."
           },
           "phase": {
             "type": "string",
@@ -7319,7 +7804,7 @@
               "string",
               "null"
             ],
-            "description": "Cursor to pass as `after` for the next page. On `behind` it repeats the request's `after` cursor, or the position held in its `current_after` token, and is null when the request had neither. It is null on `expired` and `reset`."
+            "description": "Cursor to pass as `after` for the next page of changes. During a `from=current` scan it is the position the scan was taken at: fetch the remaining pages with `current_page_token` first, then pass `next` as `after`. On `behind` it repeats the request's `after` cursor, or the position held in its `current_after` token, and is null when the request had neither. It is null on `expired` and `reset`."
           },
           "has_more": {
             "type": "boolean"
@@ -7428,7 +7913,7 @@
       },
       "ClusterRequestId": {
         "$ref": "#/components/schemas/Hex128",
-        "description": "Identity of one membership change, kept across its retries, reconnects and logins. A retry with it returns the operation the first attempt started while the server keeps the request. Once the server drops a finished operation from its full history, a retry is a new request: with its original `expected_revision` it answers 409, and `GET /cluster/operations/requests/{request_id}` answers 404. All zeros answers 422 in a request body and 400 as the `request_id` path parameter.",
+        "description": "Identity of one cluster change, such as a membership change, a move, a release activation or a migration step, kept across its retries, reconnects and logins. A retry with it and the same body returns the operation the first attempt started while the server keeps the request. Other fields answer 409. Another `expected_revision` alone answers 409 only for a release activation, its cancellation and a migration step. Once the server drops a finished operation from its full history, a retry is a new request: with its original `expected_revision` it answers 409, and `GET /cluster/operations/requests/{request_id}` answers 404. All zeros answers 422 in a request body and 400 as the `request_id` path parameter.",
         "not": {
           "pattern": "^0{32}$"
         }
@@ -7457,7 +7942,7 @@
       },
       "ClusterIdentity": {
         "type": "object",
-        "description": "What tells this cluster apart from every other one. Every node of one cluster gives the same answer.",
+        "description": "What tells this cluster apart from every other one. Nodes of one cluster with the same `cluster.name` and `geo.origin` give the same answer once each has applied the first metadata operation.",
         "properties": {
           "name": {
             "type": "string",
@@ -7483,7 +7968,7 @@
                 "type": "null"
               }
             ],
-            "description": "The id of the cluster's metadata change log, the one value two clusters with the same names cannot share. Null until the cluster's first metadata operation committed."
+            "description": "The id of the cluster's metadata change log, the one value two clusters with the same names cannot share. Null until the answering node has applied the cluster's first metadata operation."
           }
         },
         "required": [
@@ -7674,7 +8159,7 @@
           },
           "storage_incarnation": {
             "$ref": "#/components/schemas/StorageIncarnation",
-            "description": "The disk bound to the slot, all zeros for a static slot that no disk is bound to yet."
+            "description": "The disk bound to the slot, all zeros for a static slot or an admitted node that no disk is bound to yet."
           },
           "observation": {
             "$ref": "#/components/schemas/MemberObservation"
@@ -7872,21 +8357,21 @@
             "items": {
               "$ref": "#/components/schemas/ClusterNodeId"
             },
-            "description": "Target nodes that acknowledged the target configuration, or that a placement waived because they leave the cluster."
+            "description": "Target nodes that acknowledged the target configuration. A node waived because it leaves the cluster is not listed."
           },
           "missing_nodes": {
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/ClusterNodeId"
             },
-            "description": "Target nodes the next step still waits for."
+            "description": "While the move stages, new target nodes that have not staged their copy yet. After the cut, target nodes that have not acknowledged the target configuration, a waived one included. Empty once the move ended."
           },
           "released_nodes": {
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/ClusterNodeId"
             },
-            "description": "Source-only nodes that released their copy, or that a placement waived because they leave the cluster."
+            "description": "Source-only nodes that released their copy. A node waived because it leaves the cluster is not listed."
           },
           "store_blocker": {
             "$ref": "#/components/schemas/ClusterStoreBlocker",
@@ -8152,7 +8637,7 @@
             "type": "integer",
             "format": "uint64",
             "minimum": 0,
-            "description": "Started moves that ended without completing, because their partition was deleted."
+            "description": "Started moves that ended without completing, because their partition was deleted or the move was cancelled before its cut."
           },
           "last_progress_op": {
             "type": "integer",
@@ -8240,9 +8725,10 @@
             "enum": [
               "staging",
               "cut_committed",
-              "confirmed"
+              "confirmed",
+              "abandoned"
             ],
-            "description": "The step of the change."
+            "description": "The step of the change, `abandoned` once it was cancelled before its cut."
           },
           "target_epoch": {
             "type": "integer",
@@ -8286,6 +8772,29 @@
             "format": "uint64",
             "minimum": 0,
             "description": "The first op of the target, 0 before it is confirmed."
+          },
+          "quorum": {
+            "type": "object",
+            "description": "Voters the change still lacks. Present only when the metadata primary answers and the new voters cannot yet form a quorum with a ready primary.",
+            "properties": {
+              "required_voters": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 255,
+                "description": "Live voters the new group needs."
+              },
+              "missing_voters": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/ClusterNodeId"
+                },
+                "description": "Voters of the new group, kept ones included, that the metadata primary has not freshly confirmed, in ascending order, the target primary included when it is not ready."
+              }
+            },
+            "required": [
+              "required_voters",
+              "missing_voters"
+            ]
           }
         },
         "required": [
@@ -8455,7 +8964,9 @@
               "replacement",
               "maintenance",
               "metadata_membership",
-              "release_activation"
+              "release_activation",
+              "migration_export",
+              "migration_import"
             ],
             "description": "What the operation does."
           },
@@ -8480,7 +8991,7 @@
           },
           "node_id": {
             "$ref": "#/components/schemas/ClusterNodeId",
-            "description": "The node the operation names: the slot an admission admits, the primary node of a move's target, the evacuated, replaced or maintained node, the lowest node of a redistribution, the lowest node that joins or leaves the metadata voters, or the first voter of the frozen metadata group of a release activation."
+            "description": "The node the operation names: the slot an admission admits, the primary node of a move's target, the evacuated, replaced or maintained node, the lowest node of a redistribution, the lowest node that joins or leaves the metadata voters, or the first voter of the frozen metadata group of a release activation, a migration export or an import."
           },
           "created_at": {
             "$ref": "#/components/schemas/Timestamp",
@@ -8520,7 +9031,7 @@
               "store_duty",
               "configuration_epoch_exhausted"
             ],
-            "description": "The first thing the operation waits for. An admission reports only `awaiting_joiner`, `expired` or `none`. Partition moves, metadata voter changes and release activations always report `none`; an activation names its wait in `activation.blocker`. A placement operation read from a node that is not the metadata primary reports only `awaiting_metadata_membership` or `none`. For a placement operation, `placement.blocked_group` and `placement.blocked_node` name the group or node the blocker concerns."
+            "description": "The first thing the operation waits for. An admission reports only `awaiting_joiner`, `expired` or `none`. Release activations, exports and imports always report `none`: an activation names its wait in `activation.blocker`, and an export in `migration.blocker`. An import names none. While a partition move stages, it reports `awaiting_metadata_membership` when a target node is not an eligible metadata voter, or else `store_duty` when a store check failed. It reports `awaiting_moves` while it is being cancelled, and otherwise `none`. A metadata voter change that has not cut yet reports `unavailable_voter` when the metadata primary answers and the new voters lack a live quorum or a ready primary. Otherwise it reports `none`. A placement operation read from a node that is not the metadata primary reports only `awaiting_metadata_membership` or `none`. For a placement operation, `placement.blocked_group` and `placement.blocked_node` name the group or node the blocker concerns."
           },
           "observation": {
             "$ref": "#/components/schemas/ClusterObservation"
@@ -8553,6 +9064,10 @@
           },
           "groups": {
             "$ref": "#/components/schemas/ClusterGroupProgressPage"
+          },
+          "migration": {
+            "$ref": "#/components/schemas/ClusterMigrationStatus",
+            "description": "Set for a migration export or import. Absent otherwise."
           }
         },
         "required": [
@@ -8587,7 +9102,7 @@
             "type": "integer",
             "format": "uint64",
             "minimum": 0,
-            "description": "The membership revision after the change."
+            "description": "The current membership revision. After a new request it is the revision the change committed. When `existing` is true it is the revision at the time of the retry, not the one the first attempt returned."
           },
           "node_id": {
             "$ref": "#/components/schemas/ClusterNodeId",
@@ -8632,7 +9147,7 @@
           },
           "endpoint": {
             "$ref": "#/components/schemas/ClusterNodeEndpoint",
-            "description": "Addresses of the joining node. `ip` must be a literal IP address other than the unspecified one, or a DNS name whose last label is not numeric, with no port, and `replica` must be nonzero. Any other value answers 400.",
+            "description": "Addresses of the joining node. `ip` must be a literal IP address other than the unspecified one, or a DNS name, with no port, and `replica` must be nonzero. A DNS name has at most 253 characters, in labels of 1 to 63 ASCII letters, digits and hyphens that neither start nor end with a hyphen. Its last label is neither all digits nor `0x`, alone or followed only by hex digits, and an `xn--` label must be valid IDNA. Any other value answers 400.",
             "properties": {
               "replica": {
                 "minimum": 1
@@ -8659,7 +9174,7 @@
           },
           "expires_at": {
             "$ref": "#/components/schemas/Timestamp",
-            "description": "After this time the grant binds no disk. It must be later than the time the request commits and at most seven days after it, or the request answers 400."
+            "description": "After this time the grant binds no disk. It must be later than the time the metadata primary prepares the request and at most seven days after it, or the request answers 400. The commit can come later, so a 200 can name a grant that has already expired."
           }
         },
         "required": [
@@ -8682,7 +9197,7 @@
             "type": "integer",
             "format": "uint64",
             "minimum": 0,
-            "description": "The `revision` of the membership read this request follows. A new request with a stale revision answers 409. A retry of a request that already applied is matched without it."
+            "description": "The `revision` of the membership read this request follows. A new request with a stale revision answers 409. A retry that cancels an admission, partition move, metadata voter change, evacuation, redistribution, replacement or maintenance window is matched without it. A retry that cancels a release activation must send the revision its first attempt sent: another one answers 409."
           }
         },
         "required": [
@@ -8730,7 +9245,7 @@
             "items": {
               "$ref": "#/components/schemas/ClusterNodeId"
             },
-            "description": "The nodes that store the partition once the move completes, in member order, as many as it has now. Each needs its disk recorded.",
+            "description": "The nodes that store the partition once the move completes, in member order, as many as it has now. Each needs its disk recorded, and must be a voter of the metadata group before the move can cut.",
             "minItems": 1,
             "maxItems": 32,
             "uniqueItems": true
@@ -8939,7 +9454,7 @@
             "type": "integer",
             "format": "uint64",
             "minimum": 0,
-            "description": "The `revision` of the membership read this request follows. A stale revision answers 409, on a retry too."
+            "description": "The `revision` of the membership read this request follows. A new request with a stale revision answers 409. A retry must send the revision its first attempt sent: another one answers 409."
           },
           "source_level": {
             "type": "integer",
@@ -8961,6 +9476,550 @@
           "expected_revision",
           "source_level",
           "target_level"
+        ]
+      },
+      "MigrationDigest": {
+        "type": "string",
+        "pattern": "^[0-9a-fA-F]{64}$",
+        "description": "A 32-byte digest or key as exactly 64 hex characters. The server writes lowercase. All zeros means none."
+      },
+      "MigrationSignature": {
+        "type": "string",
+        "pattern": "^[0-9a-fA-F]{128}$",
+        "description": "An Ed25519 signature as exactly 128 hex characters. The opening bytes are the text `apache.iggy migration opening v1`, then `migration_id` (16 bytes), `generation` (8), the source and target `cluster_uid` (16 each), `manifest` (32), `operation_id` (8), `target_root` (32), `fence_root` (32) and `evidence` (32), with `migration_id`, both `cluster_uid` values and the integers in little-endian order, so the bytes of an ID are the reverse of its hex text. The preparation bytes are the text `apache.iggy destination preparation v1` followed by the opening bytes. For a grant, `manifest` is the final manifest and `operation_id` names the export. For an import abort, `target_root`, `fence_root` and `evidence` are all zeros. `fence_root` is BLAKE3 in key derivation mode, with the context `apache.iggy import fence ranges v1`, over the packed namespace, first retained offset and exclusive end offset of each sealed partition, 8 bytes each in little-endian order, sorted by namespace."
+      },
+      "MigrationId": {
+        "$ref": "#/components/schemas/Hex128",
+        "description": "Identity of one migration, kept by every attempt of it. All zeros answers 422.",
+        "not": {
+          "pattern": "^0{32}$"
+        }
+      },
+      "ClusterMigrationStatus": {
+        "type": "object",
+        "description": "Progress, digests and decision of a migration export or import.",
+        "properties": {
+          "migration_id": {
+            "$ref": "#/components/schemas/MigrationId",
+            "description": "Identity of the migration."
+          },
+          "generation": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0,
+            "description": "The attempt."
+          },
+          "peer_cluster": {
+            "$ref": "#/components/schemas/Hex128",
+            "description": "`cluster_uid` of the destination of an export or the source of an import."
+          },
+          "phase": {
+            "type": "string",
+            "enum": [
+              "capturing",
+              "sealing",
+              "sealed",
+              "granted",
+              "aborting",
+              "aborted",
+              "closed",
+              "prepared",
+              "opened"
+            ],
+            "description": "Where the operation stands. An export moves from `capturing` (catalog frozen, application traffic continues) to `sealing` and `sealed`, then to `granted`, or to `aborting` and `aborted`. An import moves from `closed` to `prepared` and `opened`, or to `aborted`."
+          },
+          "catalog_revision": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0,
+            "description": "The catalog revision the export froze. Zero for an import."
+          },
+          "groups_total": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0,
+            "description": "Partition groups in the frozen inventory."
+          },
+          "groups_sealed": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0,
+            "description": "Groups with every durable seal receipt."
+          },
+          "groups_unsealed": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0,
+            "description": "Groups that unsealed after an abort."
+          },
+          "receipts_total": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0,
+            "description": "Seal receipts the frozen inventory needs."
+          },
+          "receipts_present": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0,
+            "description": "Seal receipts recorded."
+          },
+          "manifest": {
+            "$ref": "#/components/schemas/MigrationDigest",
+            "description": "For an export, the final manifest, all zeros until sealed. For an import, the transfer manifest."
+          },
+          "target_root": {
+            "$ref": "#/components/schemas/MigrationDigest",
+            "description": "Target root of a grant or a prepared import, all zeros when none."
+          },
+          "evidence": {
+            "$ref": "#/components/schemas/MigrationDigest",
+            "description": "Evidence of a grant or an opened import, all zeros when none."
+          },
+          "decision": {
+            "type": "object",
+            "description": "The committed decision of an export. Absent until one commits, and for an import.",
+            "properties": {
+              "grant": {
+                "type": "boolean",
+                "description": "Whether the export granted. Otherwise it aborted."
+              },
+              "op": {
+                "type": "integer",
+                "format": "uint64",
+                "minimum": 0,
+                "description": "The metadata op that committed the decision."
+              },
+              "checksum": {
+                "$ref": "#/components/schemas/Hex128",
+                "description": "Checksum of the decision prepare."
+              },
+              "digest": {
+                "$ref": "#/components/schemas/MigrationDigest",
+                "description": "Digest of the decision record."
+              }
+            },
+            "required": [
+              "grant",
+              "op",
+              "checksum",
+              "digest"
+            ]
+          },
+          "blocker": {
+            "type": "object",
+            "description": "The participant whose receipt is outstanding. Absent when none.",
+            "properties": {
+              "reason": {
+                "type": "string",
+                "enum": [
+                  "seal",
+                  "unseal",
+                  "producer_state",
+                  "range_conflict",
+                  "unknown"
+                ],
+                "description": "`seal`: a durable seal receipt. `unseal`: the unseal of the group after an abort. `producer_state`: producer history on this copy cannot cross the migration. `range_conflict`: participants reported conflicting retained offset ranges for the same seal. `unknown` is what a client should assume for a reason a newer server adds."
+              },
+              "namespace": {
+                "type": "integer",
+                "format": "uint64",
+                "minimum": 0,
+                "description": "Packed namespace of the participant's partition group."
+              },
+              "incarnation": {
+                "type": "integer",
+                "format": "uint64",
+                "minimum": 0,
+                "description": "Creation revision of the group."
+              },
+              "configuration_epoch": {
+                "type": "integer",
+                "format": "uint64",
+                "minimum": 0,
+                "description": "Frozen configuration epoch of the group."
+              },
+              "node_id": {
+                "$ref": "#/components/schemas/ClusterNodeId",
+                "description": "Slot of the participant."
+              },
+              "storage_incarnation": {
+                "$ref": "#/components/schemas/StorageIncarnation",
+                "description": "Disk bound to the slot."
+              }
+            },
+            "required": [
+              "reason",
+              "namespace",
+              "incarnation",
+              "configuration_epoch",
+              "node_id",
+              "storage_incarnation"
+            ]
+          }
+        },
+        "required": [
+          "migration_id",
+          "generation",
+          "peer_cluster",
+          "phase",
+          "catalog_revision",
+          "groups_total",
+          "groups_sealed",
+          "groups_unsealed",
+          "receipts_total",
+          "receipts_present",
+          "manifest",
+          "target_root",
+          "evidence"
+        ]
+      },
+      "BeginMigration": {
+        "type": "object",
+        "description": "Begin exporting this cluster to another one.",
+        "properties": {
+          "request_id": {
+            "$ref": "#/components/schemas/ClusterRequestId",
+            "description": "Identity of the request. Send the same value on every retry of it."
+          },
+          "expected_revision": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0,
+            "description": "The `revision` of the membership read this request follows. A new request with a stale revision answers 409. A retry must send the revision its first attempt sent: another one answers 409."
+          },
+          "migration_id": {
+            "$ref": "#/components/schemas/MigrationId",
+            "description": "Identity of the migration, the same on every attempt of it."
+          },
+          "generation": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0,
+            "description": "The attempt. Zero answers 400, and a value at or below an attempt this cluster finished answers 409 `cluster_operation_finished`. After a grant every new export answers 409 `cluster_migrated`, and after an aborted import 409 `cluster_operation_active`, whatever the generation."
+          },
+          "target_cluster": {
+            "$ref": "#/components/schemas/Hex128",
+            "description": "`cluster_uid` of the destination cluster, as `GET /cluster/identity` gives it. All zeros, or this cluster's own `cluster_uid`, answers 400."
+          },
+          "verifier": {
+            "$ref": "#/components/schemas/MigrationDigest",
+            "description": "Public key that the destination's preparation proof must verify against. All zeros answers 400. A new request without it answers 400 `invalid_command`, or 409 `cluster_migration_producer_state` while any producer is registered."
+          }
+        },
+        "required": [
+          "request_id",
+          "expected_revision",
+          "migration_id",
+          "generation",
+          "target_cluster",
+          "verifier"
+        ]
+      },
+      "SealMigration": {
+        "type": "object",
+        "description": "Close application admission and seal every frozen partition of an export.",
+        "properties": {
+          "request_id": {
+            "$ref": "#/components/schemas/ClusterRequestId",
+            "description": "Identity of the request. Send the same value on every retry of it."
+          },
+          "expected_revision": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0,
+            "description": "The `revision` of the membership read this request follows. A new request with a stale revision answers 409. A retry must send the revision its first attempt sent: another one answers 409."
+          },
+          "operation_id": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0,
+            "description": "ID of the operation, as the request that began the export or import returned it. An unknown ID, or the ID of an operation of the other kind, answers 404."
+          },
+          "deadline_us": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0,
+            "description": "Deadline for the write pause, in Unix microseconds. Optional. Once it passes with no decision, the metadata primary commits an abort and the partitions unseal. A decision that commits before that abort still stands, even after the deadline. A deadline at or before the time the metadata primary prepares the request answers 400. While any producer is registered, a request without it, or for an export that began without `verifier`, answers 409 `cluster_migration_producer_state`."
+          }
+        },
+        "required": [
+          "request_id",
+          "expected_revision",
+          "operation_id"
+        ]
+      },
+      "DecideMigration": {
+        "type": "object",
+        "description": "The one decision of an export: `grant` hands authority to the prepared destination, and `abort` keeps it on this cluster and unseals the partitions. On an importing cluster, `abort` with `proof` aborts a closed or prepared import instead.",
+        "properties": {
+          "request_id": {
+            "$ref": "#/components/schemas/ClusterRequestId",
+            "description": "Identity of the request. Send the same value on every retry of it."
+          },
+          "expected_revision": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0,
+            "description": "The `revision` of the membership read this request follows. A new request with a stale revision answers 409. A retry must send the revision its first attempt sent: another one answers 409."
+          },
+          "operation_id": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0,
+            "description": "ID of the operation, as the request that began the export or import returned it. An unknown ID, or the ID of an operation of the other kind, answers 404."
+          },
+          "decision": {
+            "type": "string",
+            "enum": [
+              "grant",
+              "abort"
+            ],
+            "description": "`grant` needs a sealed export. A grant before the seal completes answers 409 `cluster_operation_active`, and a decision after one committed answers 409 `cluster_operation_finished`."
+          },
+          "evidence": {
+            "$ref": "#/components/schemas/MigrationDigest",
+            "description": "For `grant`: digest of the archived pre-grant evidence. All zeros answers 409 `cluster_migration_receipt_mismatch`."
+          },
+          "final_manifest": {
+            "$ref": "#/components/schemas/MigrationDigest",
+            "description": "For `grant`: the final manifest digest this cluster recorded when it sealed. Another value answers 409 `cluster_migration_receipt_mismatch`."
+          },
+          "target_root": {
+            "$ref": "#/components/schemas/MigrationDigest",
+            "description": "For `grant`: the root the destination recomputed from its readback. All zeros answers 409 `cluster_migration_receipt_mismatch`."
+          },
+          "proof": {
+            "$ref": "#/components/schemas/MigrationSignature",
+            "description": "The destination's signature of its preparation, bound to this export. Every new grant needs it: one without it, or with a proof that does not verify, answers 409 `cluster_import_signature_invalid`. It signs the preparation bytes that `MigrationSignature` describes. An export abort must not carry it, or the request answers 409 `cluster_import_signature_invalid`."
+          }
+        },
+        "required": [
+          "request_id",
+          "expected_revision",
+          "operation_id",
+          "decision"
+        ],
+        "oneOf": [
+          {
+            "properties": {
+              "decision": {
+                "const": "grant"
+              }
+            },
+            "required": [
+              "evidence",
+              "final_manifest",
+              "target_root"
+            ]
+          },
+          {
+            "properties": {
+              "decision": {
+                "const": "abort"
+              }
+            }
+          }
+        ]
+      },
+      "AttestMigration": {
+        "type": "object",
+        "description": "Ask the answering node to attest the decision of an export it applied.",
+        "properties": {
+          "operation_id": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0,
+            "description": "ID of the export operation. Zero answers 400. An unknown ID, or one that is not an export, answers 404."
+          },
+          "challenge": {
+            "$ref": "#/components/schemas/MigrationDigest",
+            "description": "A fresh challenge from the verifier, echoed inside the keyed digest. All zeros answers 400."
+          }
+        },
+        "required": [
+          "operation_id",
+          "challenge"
+        ]
+      },
+      "MigrationAttestation": {
+        "type": "object",
+        "description": "What one node applied for an export decision, keyed under its own attestation key.",
+        "properties": {
+          "operation_id": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0,
+            "description": "ID of the export operation."
+          },
+          "node_id": {
+            "$ref": "#/components/schemas/ClusterNodeId",
+            "description": "Slot of the answering node."
+          },
+          "storage_incarnation": {
+            "$ref": "#/components/schemas/StorageIncarnation",
+            "description": "Disk of the answering node."
+          },
+          "boot": {
+            "$ref": "#/components/schemas/Hex128",
+            "description": "Boot identity of the answering process."
+          },
+          "decision_op": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0,
+            "description": "The metadata op that committed the decision."
+          },
+          "decision_checksum": {
+            "$ref": "#/components/schemas/Hex128",
+            "description": "Checksum of the decision prepare."
+          },
+          "configuration_epoch": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0,
+            "description": "The metadata configuration epoch the node runs when it answers."
+          },
+          "decision_digest": {
+            "$ref": "#/components/schemas/MigrationDigest",
+            "description": "Digest of the decision record."
+          },
+          "challenge": {
+            "$ref": "#/components/schemas/MigrationDigest",
+            "description": "The verifier's challenge."
+          },
+          "mac": {
+            "$ref": "#/components/schemas/MigrationDigest",
+            "description": "Keyed BLAKE3 over the canonical encoding of every field above."
+          }
+        },
+        "required": [
+          "operation_id",
+          "node_id",
+          "storage_incarnation",
+          "boot",
+          "decision_op",
+          "decision_checksum",
+          "configuration_epoch",
+          "decision_digest",
+          "challenge",
+          "mac"
+        ]
+      },
+      "BeginImport": {
+        "type": "object",
+        "description": "Begin a closed import of another cluster's state on this empty cluster.",
+        "properties": {
+          "request_id": {
+            "$ref": "#/components/schemas/ClusterRequestId",
+            "description": "Identity of the request. Send the same value on every retry of it."
+          },
+          "expected_revision": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0,
+            "description": "The `revision` of the membership read this request follows. A new request with a stale revision answers 409. A retry must send the revision its first attempt sent: another one answers 409."
+          },
+          "migration_id": {
+            "$ref": "#/components/schemas/MigrationId",
+            "description": "Identity of the migration the source began."
+          },
+          "generation": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0,
+            "description": "The attempt the source began. Zero answers 400, and a value at or below an attempt this cluster finished answers 409 `cluster_operation_finished`. After a grant every new import answers 409 `cluster_migrated`, and after an aborted import 409 `cluster_operation_active`, whatever the generation."
+          },
+          "source_cluster": {
+            "$ref": "#/components/schemas/Hex128",
+            "description": "`cluster_uid` of the source cluster. All zeros, or this cluster's own `cluster_uid`, answers 400."
+          },
+          "manifest": {
+            "$ref": "#/components/schemas/MigrationDigest",
+            "description": "Digest of the transfer manifest. All zeros answers 400."
+          },
+          "verification_key": {
+            "$ref": "#/components/schemas/MigrationDigest",
+            "description": "Ed25519 public key that verifies the supervisor's signatures for this import. All zeros answers 400."
+          }
+        },
+        "required": [
+          "request_id",
+          "expected_revision",
+          "migration_id",
+          "generation",
+          "source_cluster",
+          "manifest",
+          "verification_key"
+        ]
+      },
+      "PrepareImport": {
+        "type": "object",
+        "description": "Record the target root of a closed import.",
+        "properties": {
+          "request_id": {
+            "$ref": "#/components/schemas/ClusterRequestId",
+            "description": "Identity of the request. Send the same value on every retry of it."
+          },
+          "expected_revision": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0,
+            "description": "The `revision` of the membership read this request follows. A new request with a stale revision answers 409. A retry must send the revision its first attempt sent: another one answers 409."
+          },
+          "operation_id": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0,
+            "description": "ID of the operation, as the request that began the export or import returned it. An unknown ID, or the ID of an operation of the other kind, answers 404."
+          },
+          "target_root": {
+            "$ref": "#/components/schemas/MigrationDigest",
+            "description": "Root recomputed from this cluster's readback of the imported state. All zeros answers 400."
+          }
+        },
+        "required": [
+          "request_id",
+          "expected_revision",
+          "operation_id",
+          "target_root"
+        ]
+      },
+      "OpenImport": {
+        "type": "object",
+        "description": "Open a prepared import to application traffic.",
+        "properties": {
+          "request_id": {
+            "$ref": "#/components/schemas/ClusterRequestId",
+            "description": "Identity of the request. Send the same value on every retry of it."
+          },
+          "expected_revision": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0,
+            "description": "The `revision` of the membership read this request follows. A new request with a stale revision answers 409. A retry must send the revision its first attempt sent: another one answers 409."
+          },
+          "operation_id": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0,
+            "description": "ID of the operation, as the request that began the export or import returned it. An unknown ID, or the ID of an operation of the other kind, answers 404."
+          },
+          "evidence": {
+            "$ref": "#/components/schemas/MigrationDigest",
+            "description": "Digest of the archived grant evidence. All zeros answers 400."
+          },
+          "signature": {
+            "$ref": "#/components/schemas/MigrationSignature",
+            "description": "The supervisor's authorization, made with the key whose public half the import began with. It signs the opening bytes that `MigrationSignature` describes. One that does not verify answers 409 `cluster_import_signature_invalid`."
+          }
+        },
+        "required": [
+          "request_id",
+          "expected_revision",
+          "operation_id",
+          "evidence",
+          "signature"
         ]
       },
       "StreamPage": {

@@ -325,7 +325,7 @@ async fn given_waiting_backup_of_two_when_it_holds_a_stored_consumer_offset_shou
     backup.set_partition_dir(partition_dir);
     // The order of boot: recover the offsets, open the WAL, then clamp.
     crate::partition_storage::recover_consumer_offsets_with_storage(
-        &DiskStorage,
+        &DiskStorage::default(),
         &mut backup,
         &config,
         namespace,

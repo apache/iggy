@@ -346,11 +346,13 @@ fn given_a_held_vote_when_the_heartbeat_timer_fires_should_send_nothing_until_re
     let consensus = replica(BACKUP);
 
     let mut held = hold_vote_until_due(&consensus);
+    let deadline = consensus.tick_clock().now();
     held.extend(held_tick(&consensus));
 
     assert!(held.is_empty(), "{held:?}");
     assert!(!consensus.votes_to_leave_view());
     assert!(consensus.heartbeat_timed_out());
+    assert_eq!(consensus.expired_heartbeat_tick(), Some(deadline));
     assert_eq!(
         (consensus.status(), consensus.view()),
         (Status::Normal, VIEW)
@@ -360,6 +362,7 @@ fn given_a_held_vote_when_the_heartbeat_timer_fires_should_send_nothing_until_re
 
     assert!(votes_for(&released, NEXT_VIEW), "{released:?}");
     assert!(!consensus.heartbeat_timed_out());
+    assert_eq!(consensus.expired_heartbeat_tick(), None);
 }
 
 #[test]

@@ -950,6 +950,13 @@ fn typed_refusal(body: &str) -> Option<IggyError> {
         IggyError::ClusterRevisionChanged,
         IggyError::ClusterRequestMismatch,
         IggyError::ClusterOperationActive,
+        IggyError::ClusterMigrated,
+        IggyError::ClusterImportClosed,
+        IggyError::ClusterMigrationProducerState,
+        IggyError::ClusterMigrationUnsupportedProfile,
+        IggyError::ClusterImportNotEmpty,
+        IggyError::ClusterMigrationReceiptMismatch,
+        IggyError::ClusterImportSignatureInvalid,
         IggyError::ClusterOperationNotFound,
         IggyError::ClusterNodeConflict,
         IggyError::ClusterHistoryFull,
@@ -975,6 +982,9 @@ fn typed_refusal(body: &str) -> Option<IggyError> {
         IggyError::ClusterMoveTargetNotMetadataVoter,
         IggyError::ClusterNodeHoldsCopies,
         IggyError::ClusterVoterCertificateUnpinned,
+        IggyError::ClusterMetadataQuorumUnavailable,
+        IggyError::ClusterCutCommitted,
+        IggyError::ClusterMetadataVoterRemoved,
         IggyError::ClusterStoreClaimHeld,
         IggyError::ClusterStoreObjectsHeld,
         IggyError::ClusterActivationRequiresAuth,
@@ -1228,6 +1238,13 @@ mod tests {
             IggyError::ClusterRevisionChanged,
             IggyError::ClusterRequestMismatch,
             IggyError::ClusterOperationActive,
+            IggyError::ClusterMigrated,
+            IggyError::ClusterImportClosed,
+            IggyError::ClusterMigrationProducerState,
+            IggyError::ClusterMigrationUnsupportedProfile,
+            IggyError::ClusterImportNotEmpty,
+            IggyError::ClusterMigrationReceiptMismatch,
+            IggyError::ClusterImportSignatureInvalid,
             IggyError::ClusterOperationNotFound,
             IggyError::ClusterNodeConflict,
             IggyError::ClusterHistoryFull,
@@ -1253,6 +1270,9 @@ mod tests {
             IggyError::ClusterMoveTargetNotMetadataVoter,
             IggyError::ClusterNodeHoldsCopies,
             IggyError::ClusterVoterCertificateUnpinned,
+            IggyError::ClusterMetadataQuorumUnavailable,
+            IggyError::ClusterCutCommitted,
+            IggyError::ClusterMetadataVoterRemoved,
             IggyError::ClusterStoreClaimHeld,
             IggyError::ClusterStoreObjectsHeld,
             IggyError::ClusterActivationRequiresAuth,
@@ -1272,6 +1292,13 @@ mod tests {
                     | IggyError::ClusterActivationLevelMismatch
                     | IggyError::ClusterActivationCancellationClosed
                     | IggyError::ClusterStoreAuthorityUnknown
+                    | IggyError::ClusterMigrated
+                    | IggyError::ClusterImportClosed
+                    | IggyError::ClusterMigrationProducerState
+                    | IggyError::ClusterMigrationUnsupportedProfile
+                    | IggyError::ClusterImportNotEmpty
+                    | IggyError::ClusterMigrationReceiptMismatch
+                    | IggyError::ClusterImportSignatureInvalid
             ) {
                 StatusCode::CONFLICT
             } else {

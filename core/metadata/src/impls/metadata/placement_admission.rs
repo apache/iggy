@@ -28,7 +28,7 @@ use consensus::{
     Pipeline, PipelineEntry, Sequencer, VsrConsensus, is_caught_up_primary,
     verify_prepare_integrity,
 };
-use iggy_binary_protocol::primitives::cluster::CLUSTER_NODE_SLOTS;
+use iggy_binary_protocol::primitives::cluster::{CLUSTER_NODE_SLOTS, WireReachability};
 use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssignment;
 use iggy_binary_protocol::requests::partitions::CreatePartitionsRequest as WireCreatePartitionsRequest;
 use iggy_binary_protocol::requests::topics::CreateTopicRequest as WireCreateTopicRequest;
@@ -93,12 +93,16 @@ where
     }
 
     /// Initial placement uses readiness only within the metadata view that observed it.
-    /// An empty slice clears the evidence when the coordinator loses authority.
-    pub fn observe_replica_readiness(&self, eligible: &[bool]) {
+    /// A full receiver can follow. An unconfirmed peer ranks below ready
+    /// followers but ahead of an unreachable peer when the factor demands it.
+    pub fn observe_replica_readiness(&self, eligible: &[bool], followers: u32, unconfirmed: u32) {
         if let Some(consensus) = self.consensus.as_ref() {
-            self.placement
-                .borrow_mut()
-                .observe_replicas(consensus.view(), eligible);
+            self.placement.borrow_mut().observe_replicas(
+                consensus.view(),
+                eligible,
+                followers,
+                unconfirmed,
+            );
         }
     }
 
@@ -367,13 +371,33 @@ where
         Ok(())
     }
 
-    /// What the placement coordinator plans with: the nodes of `available`,
-    /// the rack of every node, the partitions each leads at its observed
-    /// view and the node the metadata view names primary. `None` without a
-    /// consensus.
+    /// Combine observations of each node, its reachability and its readiness
+    /// with the current placement counts. Only a failed probe can waive a
+    /// leaving node's release, even if it cannot accept a primary.
     #[must_use]
-    pub fn placement_context(&self, available: u32) -> Option<PlacementContext> {
+    pub fn placement_context(
+        &self,
+        peers: impl IntoIterator<Item = (u8, WireReachability, bool)>,
+        sustained_unreachable: u32,
+        report_cutoff: Option<std::time::Instant>,
+    ) -> Option<PlacementContext> {
         let consensus = self.consensus.as_ref()?;
+        let mut available = 0;
+        let mut reachable = 0;
+        let mut unreachable = 0;
+        for (node, reachability, ready) in peers {
+            let bit = 1_u32.checked_shl(u32::from(node)).unwrap_or(0);
+            match reachability {
+                WireReachability::Reachable => {
+                    reachable |= bit;
+                    if ready {
+                        available |= bit;
+                    }
+                }
+                WireReachability::Unreachable => unreachable |= bit,
+                WireReachability::Unknown => {}
+            }
+        }
         let streams = self.mux_stm.streams();
         let mut placement = self.placement.borrow_mut();
         streams.read(|inner| {
@@ -384,10 +408,14 @@ where
             }
             Some(PlacementContext {
                 available,
+                reachable,
+                unreachable,
+                sustained_unreachable: sustained_unreachable & unreachable,
                 racks: placement.placement_racks(inner),
                 primaries,
                 metadata_primary: Some(consensus.primary_node(consensus.view())),
                 revisions: (inner.revision, inner.cluster.revision),
+                report_cutoff,
             })
         })
     }
@@ -520,7 +548,12 @@ where
                         | Operation::ShadowTopic
                 )
         })?;
-        if headers.iter().any(changes_membership) {
+        // An imported topic reserves partitions under ManageClusterResolved. Other
+        // cluster changes still block placement until the roster is committed.
+        if headers
+            .iter()
+            .any(|header| changes_membership(header) && !self.placement.borrow().contains(header))
+        {
             return Err(IggyError::TransientNotAccepted);
         }
         Ok(headers)

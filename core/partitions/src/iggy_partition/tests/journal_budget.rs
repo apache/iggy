@@ -211,7 +211,9 @@ async fn given_held_commands_past_the_budget_when_shedding_should_checkpoint_the
     let (config, backup, _) = backup_with_commands(root.path()).await;
     let journal = &backup.log.journal().inner;
     let probe = Rc::new(RepairRingBudget::new(usize::MAX));
-    journal.attach_ring_budget(Rc::clone(&probe), namespace());
+    journal
+        .attach_ring_budget(Rc::clone(&probe), namespace())
+        .unwrap();
     let held = probe.usage().command_bytes;
     let command = held / usize::try_from(COMMAND_OPS).unwrap();
     // One and a half commands past the budget, so the excess takes two.

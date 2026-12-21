@@ -17,14 +17,15 @@
 
 use super::{
     BatchRetirement, IggyPartition, InstalledConsumerGroupOwner, InstalledPartitionHistory,
-    LazyMaintenance, ObjectDeletes, OffsetSpace, RetirementDebtStatus,
-    checkpoint_policy::CheckpointPolicy,
+    LazyMaintenance, ObjectDeletes, OffsetSpace, PrimaryTenure, RetirementDebtStatus,
+    RetirementSlice, checkpoint_policy::CheckpointPolicy,
 };
 
 use crate::consumer_offset_capacity::{
     ConsumerOffsetCapacity, DurableConsumerOffsets, ExplicitOffsetStores,
 };
 use crate::log::SegmentedLog;
+use crate::migration_import::IMPORTED_OFFSET_GENERATION;
 use crate::producer_state::ProducerTable;
 use crate::remote_segments::IndexFetches;
 use crate::state_machine::StateMachines;
@@ -96,6 +97,7 @@ where
             peer_copy: None,
             peer_log: None,
             linked: false,
+            migration_import: false,
             retired_peer_indexes: Vec::new(),
             pending_advances: VecDeque::new(),
             local_envelope: None,
@@ -104,7 +106,7 @@ where
             upload_cursor: None,
             upload_wanted: Cell::new(false),
             long_term_changed: Cell::new(false),
-            committed_truncation: 0,
+            committed_truncation: None,
             object_deletes: ObjectDeletes::default(),
             long_term_deletes: Box::default(),
             object_delete_jobs: 0,
@@ -122,7 +124,6 @@ where
             segment_verify_jobs: 0,
             index_fetches: Rc::new(IndexFetches::new(Rc::clone(&io_active), poll_history)),
             stats,
-            widest_batch_bytes: Cell::new(0),
             committed_bytes: 0,
             created_at: IggyTimestamp::now(),
             offset_space: OffsetSpace::default(),
@@ -140,7 +141,11 @@ where
             acknowledged_op: Cell::new(0),
             repair: None,
             gap_ticks: Cell::new(0),
+            gap_journal_head: Cell::new(None),
+            catch_up: Box::default(),
+            primary_tenure: PrimaryTenure::default(),
             prepare_gap_drops: Cell::new(0),
+            prepare_gap_skipped_op: Cell::new(0),
             prepare_gap_log_after: Cell::new(0),
             #[cfg(any(test, feature = "fault-injection"))]
             injected_commit_failure: false,
@@ -156,7 +161,7 @@ where
             proof_walk: (0, 0),
             proof_walk_memory: None,
             served_repair_tails: RefCell::new(HashMap::new()),
-            proof_walk_requested: Cell::new((0, None)),
+            requested_ops: Cell::default(),
             storage_recovery_seen: Cell::new(false),
             pending_commit: None,
             local_request_order: Cell::new(0),
@@ -187,7 +192,7 @@ where
             truncated_since_scan: Cell::new(false),
             offset_reservations_scan_state: None,
             consumer_group_offsets_dirty: Rc::default(),
-            fence_published: Rc::default(),
+            commit_signals: Rc::default(),
             consumer_offset_dirs_dirty: std::array::from_fn(|_| Cell::new(false)),
             consumer_offset_dirs_touched: std::array::from_fn(|_| Cell::new(None)),
             #[cfg(test)]
@@ -213,6 +218,10 @@ where
             transfer_attempts: 0,
             repair_attempts: 0,
             repair_rotations: 0,
+            repair_silent_retries: 0,
+            repair_peer_served: false,
+            repair_unanswered_ticks: None,
+            repair_answer_ticks: 0,
             repair_walked_to: 0,
             repair_charged_view: 0,
             transfer_failures: 0,
@@ -310,9 +319,12 @@ where
         }
     }
 
-    /// Arms the session gate for `debt_op`. Only a normal primary with an
-    /// empty pipeline lists its retry slice: the gate then keeps every session
-    /// request out until the payment built from that list commits.
+    /// Arms the session gate for `debt_op`. Only a normal primary whose
+    /// pipeline holds every op above its commit point lists its retry slice
+    /// and the sessions of that pipeline. The gate keeps new session requests
+    /// out, so a payment built from those lists commits behind the requests
+    /// admitted before it, and automatic commits, which pass the gate, cannot
+    /// hold it off by never letting the pipeline drain.
     #[must_use]
     pub fn observe_retirement_debt(&self, debt_op: u64) -> RetirementDebtStatus {
         self.retirement_debt
@@ -321,18 +333,30 @@ where
             return RetirementDebtStatus::Paid;
         }
         let consensus = &self.consensus;
+        // An op above `commit_min` that left the pipeline before it applied
+        // would write a receipt neither list shows.
+        let unapplied_in_pipeline = consensus.pipeline_head_header().map_or_else(
+            || consensus.commit_min() == consensus.commit_max(),
+            |head| head.op == consensus.commit_min() + 1,
+        );
+        // A payment that outlived the wait of the sweep that sent it is still
+        // in flight, and a second one would only lengthen the pipeline.
         let can_pay = self.fatal.is_none()
             && !self.requires_state_transfer()
             && consensus.is_primary()
             && consensus.is_normal()
             && !consensus.is_transferring()
-            && consensus.commit_min() == consensus.commit_max()
-            && consensus.pipeline_is_empty();
+            && unapplied_in_pipeline
+            && !self.pipeline_holds_retirement(|retirement| retirement.paid_through >= debt_op);
         RetirementDebtStatus::Unpaid(can_pay.then(|| {
-            self.dedup
-                .active_sessions()
-                .map(|(client_id, _, session)| (client_id, session))
-                .collect()
+            RetirementSlice {
+                sessions: self
+                    .dedup
+                    .active_sessions()
+                    .map(|(client_id, _, session)| (client_id, session))
+                    .collect(),
+                pending: self.pipeline_sessions(),
+            }
         }))
     }
 
@@ -342,42 +366,68 @@ where
         self.retirement_debt.get() > self.retirement_paid_through
     }
 
-    #[expect(
-        clippy::expect_used,
-        reason = "`prepare_head` and `prepare_tail` of `LocalPipeline` are the front and the back \
-                  of the same `prepare_queue`, so a queue with a head has a tail"
-    )]
     pub(super) fn pending_session_retirement(&self, client_id: u128, session: u64) -> bool {
-        let matches_identity = |body: &[u8]| {
-            RetireSessionsRequest::decode_from(body).is_ok_and(|request| {
-                request
-                    .identities
-                    .iter()
-                    .any(|identity| identity.client_id == client_id && identity.session == session)
-            })
+        self.pipeline_holds_retirement(|retirement| {
+            retirement
+                .identities
+                .iter()
+                .any(|identity| identity.client_id == client_id && identity.session == session)
+        })
+    }
+
+    /// Whether a session retirement in the pipeline `matches`. A prepare whose
+    /// body the journal does not hold counts as a match.
+    fn pipeline_holds_retirement(&self, matches: impl Fn(&RetireSessionsRequest) -> bool) -> bool {
+        let body_matches = |body: &[u8]| {
+            RetireSessionsRequest::decode_from(body).is_ok_and(|retirement| matches(&retirement))
         };
         self.consensus.with_pipeline(|pipeline| {
             pipeline.pending_requests().any(|entry| {
                 entry.message.header().operation == Operation::RetireSession
-                    && matches_identity(entry.message.body())
-            }) || pipeline.prepare_head().is_some_and(|head| {
-                let tail = pipeline.prepare_tail().expect("pipeline head implies tail");
-                (head.header.op..=tail.header.op).any(|op| {
-                    pipeline.message_by_op(op).is_some_and(|entry| {
-                        entry.header.operation == Operation::RetireSession
-                            && self
-                                .log
-                                .journal()
-                                .inner
-                                .repair_entry(op)
-                                .is_none_or(|prepare| {
-                                    matches_identity(
-                                        &prepare.as_slice()[iggy_binary_protocol::HEADER_SIZE..],
-                                    )
-                                })
+                    && body_matches(entry.message.body())
+            }) || pipeline
+                .prepare_head()
+                .zip(pipeline.prepare_tail())
+                .is_some_and(|(head, tail)| {
+                    (head.header.op..=tail.header.op).any(|op| {
+                        pipeline.message_by_op(op).is_some_and(|entry| {
+                            entry.header.operation == Operation::RetireSession
+                                && self
+                                    .log
+                                    .journal()
+                                    .inner
+                                    .repair_entry(op)
+                                    .is_none_or(|prepare| {
+                                        body_matches(
+                                            &prepare.as_slice()
+                                                [iggy_binary_protocol::HEADER_SIZE..],
+                                        )
+                                    })
+                        })
                     })
                 })
-            })
+        })
+    }
+
+    /// `(client_id, session)` of every request in the pipeline, prepares
+    /// first, the automatic commit client's left out.
+    fn pipeline_sessions(&self) -> Vec<(u128, u64)> {
+        self.consensus.with_pipeline(|pipeline| {
+            let prepares = pipeline
+                .prepare_head()
+                .zip(pipeline.prepare_tail())
+                .map(|(head, tail)| head.header.op..=tail.header.op);
+            prepares
+                .into_iter()
+                .flatten()
+                .filter_map(|op| pipeline.message_by_op(op))
+                .map(|entry| (entry.header.client, entry.header.session))
+                .chain(pipeline.pending_requests().map(|entry| {
+                    let header = entry.message.header();
+                    (header.client, header.session)
+                }))
+                .filter(|&(client_id, _)| !is_auto_commit_client(client_id))
+                .collect()
         })
     }
 
@@ -471,6 +521,12 @@ where
         owner_generation: u64,
         operation: Operation,
     ) -> bool {
+        // The import stores the source's offsets before any owner exists.
+        if owner_generation == IMPORTED_OFFSET_GENERATION {
+            return self.imports_open()
+                && operation == Operation::StoreConsumerOffset
+                && is_auto_commit_client(client_id);
+        }
         if kind != ConsumerKind::ConsumerGroup {
             return owner_generation == 0;
         }
@@ -574,7 +630,7 @@ where
         self.required_metadata_frontier =
             self.required_metadata_frontier.max(transition.metadata_op);
         self.pending_history_transition.set(None);
-        self.fence_published.set(true);
+        self.commit_signals.fence_published.set(true);
         Ok(())
     }
 
@@ -628,7 +684,7 @@ where
             .borrow_mut()
             .remove(&ConsumerGroupId(group_id as usize));
         self.mark_consumer_group_offsets_dirty();
-        self.fence_published.set(true);
+        self.commit_signals.fence_published.set(true);
         self.publish_poll_visibility();
         Ok(())
     }

@@ -357,7 +357,7 @@ func decodeRecords(reply string, records []byte, messagesCount uint32, compressi
 					Timestamp:        record.BaseTimestamp,
 					OriginTimestamp:  record.OriginTimestamp + uint64(frame.TimestampDelta),
 					UserHeaderLength: frame.UserHeadersLength,
-					PayloadLength:    frame.PayloadLength,
+					PayloadLength:    uint32(len(payloadSlice)),
 				},
 				Payload:     payloadSlice,
 				UserHeaders: userHeaders,
@@ -462,7 +462,7 @@ func readLengthPrefixed(payload []byte, position int, field string) ([]byte, int
 func DeserializeTopic(payload []byte) (*iggcon.TopicDetails, error) {
 	topic, position, err := DeserializeToTopic(payload, 0)
 	if err != nil {
-		return &iggcon.TopicDetails{}, err
+		return nil, err
 	}
 
 	// The header's count delimits the entries, so a body short of it is
@@ -965,6 +965,8 @@ func MapClientInfo(payload []byte, position int) (iggcon.ClientInfo, int) {
 		transport = string(iggcon.Quic)
 	case 4:
 		transport = string(iggcon.WebSocket)
+	case 5:
+		transport = iggcon.TransportIpc
 	}
 
 	addressLength := int(binary.LittleEndian.Uint32(payload[position+9 : position+13]))

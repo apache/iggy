@@ -46,6 +46,13 @@ components:
     version_file: "core/common/Cargo.toml"
     version_regex: '(?m)^\s*version\s*=\s*"([^"]+)"'
 
+  rust-ipc:
+    tag_pattern: "^ipc-([0-9]+\\.[0-9]+\\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\\+[0-9A-Za-z.-]+)?)$"
+    registry: crates
+    package: iggy_ipc
+    version_file: "core/ipc/Cargo.toml"
+    version_regex: '(?m)^\s*version\s*=\s*"([^"]+)"'
+
   # ── DockerHub images ───────────────────────────────────────────────────────
   # Post-merge refreshes each image's :edge tag only when its row in
   # .github/config/edge-image-variants.json selects it. Every dockerhub
@@ -128,9 +135,14 @@ components:
     version_file: "foreign/go/contracts/version.go"
     version_regex: 'const\s+Version\s*=\s*"([^"]+)"'
 
-  # ── Swift (tag only, SwiftPM resolves the root Package.swift) ──────────────
+  # The PHP mirror turns approved source tags into vX.Y.Z package tags.
+  sdk-php:
+    tag_pattern: "^php-sdk-([0-9]+\\.[0-9]+\\.[0-9]+)$"
+    registry: packagist
+    version_file: "foreign/php/Cargo.toml"
+    version_regex: '(?m)^version\s*=\s*"([^"]+)"'
+
+  # Version lookup only. apache/iggy-swift-sdk owns all SwiftPM tags.
   sdk-swift:
-    tag_pattern: "^v([0-9]+\\.[0-9]+\\.[0-9]+(?:-[0-9A-Za-z.-]+)?)$"
-    registry: swiftpm
     version_file: "foreign/swift/Sources/Iggy/Iggy.swift"
     version_regex: 'sdkVersion\s*=\s*"([^"]+)"'

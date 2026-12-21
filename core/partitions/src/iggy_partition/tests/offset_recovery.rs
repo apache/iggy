@@ -80,7 +80,7 @@ async fn given_unwritable_offsets_dir_when_recovering_should_report_why_the_exte
     partition.set_partition_dir(config.get_partition_path(1, 1, 0));
 
     let error = crate::partition_storage::configure_consumer_offsets_with_storage(
-        &DiskStorage,
+        &DiskStorage::default(),
         &mut partition,
         &config,
         IggyNamespace::new(1, 1, 0),
@@ -115,7 +115,7 @@ async fn given_layout_without_external_groups_dir_when_checkpointing_after_boot_
     partition.set_partition_dir(config.get_partition_path(1, 1, 0));
     partition.runtime_options.durability = iggy_common::Durability::Persisted;
     crate::partition_storage::configure_consumer_offsets_with_storage(
-        &DiskStorage,
+        &DiskStorage::default(),
         &mut partition,
         &config,
         IggyNamespace::new(1, 1, 0),
@@ -1328,6 +1328,12 @@ async fn shutdown_ignores_commit_heartbeats_beyond_the_local_journal() {
 
 #[compio::test]
 async fn shutdown_with_missing_materialization_drains_wal_without_collapsing_reservation() {
+    for retired in [false, true] {
+        Box::pin(shutdown_missing_copy(retired)).await;
+    }
+}
+
+async fn shutdown_missing_copy(retired: bool) {
     let directory = tempfile::tempdir().unwrap();
     let mut partition = partition_at_view(1, 1);
     let store = Rc::new(RecordingSuperblock::default());
@@ -1344,9 +1350,19 @@ async fn shutdown_with_missing_materialization_drains_wal_without_collapsing_res
         Rc::new(|_, _| {}),
         crate::largest_legal_job_charge().unwrap(),
     );
+    if retired {
+        assert!(partition.io_active.begin_local_work());
+        partition.teardown_handle().retire();
+    }
     partition.begin_shutdown_io();
     settle_partition_io(&mut partition, &repair_config()).await;
     assert!(!partition.shutdown_io_complete());
+    if retired {
+        assert!(partition.maintenance.shutdown_drain.is_none());
+        partition.io_active.settle_local_work();
+        settle_partition_io(&mut partition, &repair_config()).await;
+        assert!(!partition.shutdown_io_complete());
+    }
     Rc::clone(&persistence).run().await;
     settle_partition_io(&mut partition, &repair_config()).await;
     assert!(partition.shutdown_io_complete());

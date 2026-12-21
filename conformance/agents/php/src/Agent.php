@@ -23,6 +23,7 @@ namespace Iggy\Conformance;
 use Iggy\Client;
 use Iggy\Consumer;
 use Iggy\PartitionReader;
+use Iggy\PolledMessages;
 
 const PROTOCOL_VERSION = 1;
 
@@ -46,13 +47,15 @@ final class Agent
     private array $tasks = [];
     /** @var array<int, Call|Task> the running calls that answer a request, by its id */
     private array $waiting = [];
+    /** @var array<string, PolledMessages> the SDK result of the last poll_messages of each client, by its name */
+    private array $lastPolls = [];
     /** @var list<string> the chunks of a request whose end has not arrived */
     private array $partialLine = [];
 
     /** Serves the requests on stdin until it closes. */
     public function serve(): void
     {
-        $version = phpversion('iggy-php') ?: throw new Failure('PHP did not load the iggy-php extension');
+        $version = phpversion('iggy_php') ?: throw new Failure('PHP did not load the iggy_php extension');
         $this->write(json(['hello' => [
             'sdk' => 'php',
             'sdk_version' => $version,
@@ -89,6 +92,7 @@ final class Agent
                 continue;
             }
             unset($this->waiting[$id]);
+            $call->keep();
             $this->answer($id, $answer);
         }
 
@@ -196,7 +200,7 @@ final class Agent
         if ($method === 'next' || $method === 'poll_messages') {
             return $this->wait($id, $this->background($entity, $method, $arguments));
         }
-        $result = client_call($this->client($entity), $method, $arguments);
+        $result = client_call($this->client($entity), $method, $arguments, $this->lastPolls[$entity] ?? null);
         if ($result instanceof PartitionReader || $result instanceof Consumer) {
             $this->entities[$saveAs ?? throw new Failure("{$method} needs save_as")] = $result;
             $result = null;
@@ -235,10 +239,26 @@ final class Agent
     private function background(string $entity, string $method, array $arguments): Call
     {
         return match ($method) {
-            'poll_messages' => new BackgroundPoll(start_poll($this->client($entity), $arguments)),
+            'poll_messages' => $this->poll($entity, $arguments),
             'next' => $this->next($entity, ...$arguments),
             default => throw new Unsupported("the SDK blocks in {$method}, so it cannot run in the background"),
         };
+    }
+
+    /** The result of a poll becomes the last poll of its client, for the checkpoints of later calls of it. */
+    private function poll(string $entity, array $arguments): Call
+    {
+        $client = $this->client($entity);
+
+        return new BackgroundPoll(
+            start_poll($client, $arguments),
+            function (PolledMessages $polled) use ($entity, $client): void {
+                // A close can drop the client while the poll runs, and a later create can reuse its name.
+                if (($this->entities[$entity] ?? null) === $client) {
+                    $this->lastPolls[$entity] = $polled;
+                }
+            },
+        );
     }
 
     private function next(string $name): Call
@@ -285,7 +305,7 @@ final class Agent
     private function close(string $name): Reply
     {
         $entity = $this->entities[$name] ?? null;
-        unset($this->entities[$name]);
+        unset($this->entities[$name], $this->lastPolls[$name]);
         try {
             match (true) {
                 $entity instanceof PartitionReader => $entity->close(),
@@ -322,6 +342,7 @@ final class Agent
         }
         $this->tasks = [];
         $this->waiting = [];
+        $this->lastPolls = [];
         // Readers and consumers use the connection of their client, so the clients close last.
         uasort($this->entities, static fn (object $left, object $right): int =>
             ($left instanceof Client) <=> ($right instanceof Client));

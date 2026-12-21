@@ -53,9 +53,9 @@ class ProtocolParityTest {
     // A unit, tuple or struct variant at the indent of the enum body, up to its explicit discriminant.
     private static final Pattern RUST_ERROR_VARIANT =
             Pattern.compile("(?ms)^ {4}([A-Z][A-Za-z0-9]*)(?:\\([^\\n]*\\)| \\{.*?^ {4}\\})? = ([0-9_]+),$");
-    // The SDK has no segment, geo positions or shadow partition API.
+    // The SDK has no geo positions, shadow partition or shared memory link API.
     private static final Set<String> UNSENT_COMMAND_CODES =
-            Set.of("GET_GEO_POSITIONS_CODE", "GET_SHADOW_PARTITION_CODE", "DELETE_SEGMENTS_CODE");
+            Set.of("GET_GEO_POSITIONS_CODE", "GET_SHADOW_PARTITION_CODE", "GET_IPC_KEY_CODE");
     // The SDK names its command codes otherwise than Rust, and only a comparison by name finds two swapped codes.
     private static final Map<CommandCode, String> RUST_COMMAND_NAMES = Map.ofEntries(
             Map.entry(CommandCode.System.PING, "PING_CODE"),
@@ -71,6 +71,8 @@ class ProtocolParityTest {
             Map.entry(CommandCode.System.GET_CLUSTER_MEMBERS, "GET_CLUSTER_MEMBERS_CODE"),
             Map.entry(CommandCode.System.GET_CLUSTER_OPERATION, "GET_CLUSTER_OPERATION_CODE"),
             Map.entry(CommandCode.System.MANAGE_CLUSTER, "MANAGE_CLUSTER_CODE"),
+            Map.entry(CommandCode.System.ATTEST_MIGRATION, "ATTEST_MIGRATION_CODE"),
+            Map.entry(CommandCode.System.IMPORT_PARTITION, "IMPORT_PARTITION_CODE"),
             Map.entry(CommandCode.System.GET_ME, "GET_ME_CODE"),
             Map.entry(CommandCode.System.GET_CLIENT, "GET_CLIENT_CODE"),
             Map.entry(CommandCode.System.GET_ALL_CLIENTS, "GET_CLIENTS_CODE"),
@@ -109,6 +111,7 @@ class ProtocolParityTest {
             Map.entry(CommandCode.Partition.CREATE, "CREATE_PARTITIONS_CODE"),
             Map.entry(CommandCode.Partition.DELETE, "DELETE_PARTITIONS_CODE"),
             Map.entry(CommandCode.Partition.GET_ALL, "GET_PARTITIONS_CODE"),
+            Map.entry(CommandCode.Segment.DELETE, "DELETE_SEGMENTS_CODE"),
             Map.entry(CommandCode.ConsumerGroup.GET, "GET_CONSUMER_GROUP_CODE"),
             Map.entry(CommandCode.ConsumerGroup.GET_ALL, "GET_CONSUMER_GROUPS_CODE"),
             Map.entry(CommandCode.ConsumerGroup.CREATE, "CREATE_CONSUMER_GROUP_CODE"),

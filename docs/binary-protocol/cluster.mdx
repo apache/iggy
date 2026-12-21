@@ -228,7 +228,7 @@ Each batched `CommitReplyEntry` is 40 bytes. Offsets are relative to the start o
 | 30 | 2 | Reserved, zero |
 | 32 | 8 | Configuration epoch |
 
-Bit 0 (`STORAGE_RECOVERING`) excludes the sender from handoff. Bit 1 (`ACKS_FENCED`) excludes it from the write quorum. Bit 2 (`LEAVING`) excludes a departing sender from handoff while its heartbeat still counts toward quorum if it can acknowledge. Receivers reject unknown bits.
+Bit 0 (`STORAGE_RECOVERING`) excludes the sender from handoff. Bit 1 (`ACKS_FENCED`) excludes it from the write quorum. Bit 2 (`LEAVING`) declines a primary handoff, including during overload or primary probation. Bit 3 (`COPY_UNAVAILABLE`) excludes a partition copy from in-sync reports while it lacks known commits, needs repair or transfer, or its node is shutting down. Bits 2 and 3 allow the reply to count toward write quorum unless bit 1 is set. Receivers reject unknown bits.
 
 ### PrepareProgressHeader
 
@@ -424,16 +424,24 @@ A metadata voter behind a configuration cut can request its next source operatio
 
 State transfer handles larger gaps. RequestStateTransfer obtains a manifest, then RequestStateChunk and StateChunk transfer artifacts. The receiver checks each complete artifact against its manifest length and checksum before using it. The manifest has magic `ISM1`, a u32 entry count, a u8 entry length and a trailing XxHash3-64 checksum. Entries contain kind, frontier, length and checksum.
 
-Server 0.10.0 uses replica wire revision 1, writes metadata snapshot format 15, reads formats 14 and 15, and transfers the client table as `ICT5`. Server 0.10.1-edge.2 builds use revisions 4, 5, 6 and 7. Server 0.10.1-edge.3 builds use revisions 8, 9 and 10. Server 0.10.1-edge.4 builds use revisions 12 through 17. No build uses revision 11: it was reserved for the `geo_link` change, which landed after 12 as revision 13. Revision 17 uses the formats below.
+Server 0.10.0 uses replica wire revision 1, writes metadata snapshot format 15, reads formats 14 and 15, and transfers the client table as `ICT5`. Server 0.10.1-edge.2 builds use revisions 4, 5, 6 and 7. Server 0.10.1-edge.3 builds use revisions 8, 9 and 10. Server 0.10.1-edge.4 builds use revisions 12 through 17. Servers 0.10.1-edge.9 and 0.10.1-edge.10 use revision 17. Server 0.10.1-edge.11 and 0.10.1-edge.12 use revision 18.
+
+Server 0.10.1-edge.13 adds migration support on revision 19. Server 0.10.1-edge.14 uses revision 20. Check the build identity before selecting a restart path.
+
+No build uses revision 11. It was reserved for the `geo_link` change, which landed after 12 as revision 13. Revision 20 uses the formats below.
 
 | Kind | Artifact | Current format |
 | --- | --- | --- |
-| 0 | Metadata snapshot | MessagePack version 25 before the metadata barrier and 26 after it, readers accept 21 through 26 |
+| 0 | Metadata snapshot | MessagePack version 25 for ordinary state, 28 with move or membership transition records, 29 after activation, and 30 once a migration record exists. Readers accept 21 through 30 |
 | 1 | Client table | `ICT6` |
 | 2 | Segment log | Canonical batch records |
-| 3 | Consumer offsets and partition state | `ICO1` version 9 before activation and 10 with a release floor, readers accept 8 through 10 |
+| 3 | Consumer offsets and partition state | `ICO1` version 9 for ordinary state, 11 with handover state, and 12 after activation. Readers accept 8 through 12 |
 | 4 | Segment chain | The `remote.chain` of a tiered partition, reduced to its trim point and the latest record of every segment, with the offer's `commit_op` as its frontier |
 | 5 | Metadata stream segment | The payload of one segment file that the snapshot lists, with the segment id as its frontier |
+
+Revision 20 adds move abandonment, deadline aborts, producer state in import fences and signed preparation on top of revision 19 migration records and partition seals. See [Upgrading](/docs/server/upgrading#upgrade-from-replica-wire-revision-18-to-20).
+
+Revision 18 adds bit 3 to the `CommitReplyEntry` flags. Revision 17 rejects that bit. The two revisions keep the same transfer formats and require a [coordinated restart](/docs/server/upgrading#upgrade-from-replica-wire-revision-17-to-18).
 
 Revision 17 records the initial segment count in `CreateTopicWithAssignments` for client requests. Older entries omit the count and replay with zero segments per partition. `AdoptTopic` and `RestoreTopic` still omit the count because they use only the status code. Revision 16 cannot replay entries that include the count. See [Upgrading](/docs/server/upgrading#upgrade-from-replica-wire-revision-16-to-17).
 

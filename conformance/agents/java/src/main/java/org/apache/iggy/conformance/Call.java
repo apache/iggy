@@ -34,6 +34,7 @@ final class Call {
 
     private CompletableFuture<?> waiting;
     private boolean cancelled;
+    private Runnable whenAnswered;
 
     /**
      * Starts an SDK call and returns its value, or its error as a {@link java.util.concurrent.CompletionException}. The
@@ -75,6 +76,25 @@ final class Call {
         cancelled = true;
         if (waiting != null) {
             waiting.cancel(true);
+        }
+    }
+
+    /**
+     * Keeps what the call read once the agent answers with it: at once for a call, and at the await for a started
+     * call. A cancel takes the task away, so a cancelled call keeps nothing.
+     */
+    synchronized void whenAnswered(Runnable keeping) {
+        whenAnswered = keeping;
+    }
+
+    /** Keeps what the call read, because the agent answered with it. */
+    void answered() {
+        Runnable keeping;
+        synchronized (this) {
+            keeping = whenAnswered;
+        }
+        if (keeping != null) {
+            keeping.run();
         }
     }
 

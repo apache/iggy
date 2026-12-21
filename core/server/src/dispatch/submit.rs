@@ -29,18 +29,21 @@
 
 use crate::consumer_group::lease::ConsumerGroupLiveness;
 use crate::dispatch::cluster::evidence_on_shard_zero;
+use crate::dispatch::migration::attest_on_shard_zero;
 use crate::dispatch::session_ops::{
     answer_forwarded_logout, answer_forwarded_register, submit_logout_local_or_forward,
     submit_register_local_or_forward,
 };
 use crate::reply_frame::committed_reply_header;
+use crate::responses::cluster_discovery_on_shard_zero;
 use crate::shell::{ShellBus, ShellShard};
 use ahash::AHashMap;
 use consensus::client_table::SessionAttachment;
-use consensus::{Consensus, MetadataHandle};
+use consensus::{Consensus, MetadataHandle, build_result_rejection_reply};
 use futures::future::join_all;
-
-use iggy_binary_protocol::requests::cluster::{ReportClusterTransitionRequest, WireStoreDuty};
+use iggy_binary_protocol::requests::cluster::{
+    ManageClusterRequest, ReportClusterTransitionRequest, WireStoreDuty,
+};
 use iggy_binary_protocol::requests::messages::MIN_DEFERRED_POLL_REPLY_MARGIN_US;
 use iggy_binary_protocol::requests::partitions::{
     CreatePartitionsRequest, InstallConsumerGroupOwnerRequest,
@@ -57,6 +60,7 @@ use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
 use metadata::MetadataSubmitError;
 use metadata::impls::metadata::StreamsFrontend;
+use metadata::stm::cluster::metadata_target_quorum_check;
 use metadata::stm::consumer_group::CompleteConsumerGroupRevocationRequest;
 use metadata::stm::lifecycle::CompleteLifecycleRequest;
 use metadata::stm::stream::{Streams, TruncatePartitionRequest};
@@ -282,6 +286,15 @@ pub(in crate::dispatch) fn handle_metadata_submit<B, MJ, S, SB>(
                     evidence_on_shard_zero(&shard, user_id, rule, with_placement),
                 );
             }
+            shard::MetadataSubmit::ClusterDiscovery { reply } => {
+                answer_submit(&reply, cluster_discovery_on_shard_zero(&shard));
+            }
+            shard::MetadataSubmit::AttestMigration(frame) => {
+                answer_submit(
+                    &frame.reply,
+                    attest_on_shard_zero(&shard, frame.user_id, &frame.request),
+                );
+            }
         }
     });
 }
@@ -362,7 +375,7 @@ async fn report_cluster_transition<B, MJ, S, SB>(
     }
     if relay_cluster_transition(shard, report).await
         || !shard.store_heir_ready(report)
-        || !shard.placement_step_current(report)
+        || !shard.placement_step_current(report).await
     {
         return;
     }
@@ -444,17 +457,100 @@ where
     SB: SuperblockStore + 'static,
 {
     match request.try_into_typed::<RoutedRequestHeader>() {
-        Ok(typed) => shard
-            .plane
-            .metadata()
-            .submit_request_in_process(typed)
-            .await
-            .ok(),
+        Ok(typed) => submit_client_request_on_shard_zero(shard, typed).await,
         Err(error) => {
             warn!(?error, "ClientRequest submit: undecodable request header");
             None
         }
     }
+}
+
+/// Runs primary admission checks that require live peer probes (never read
+/// inside deterministic apply) before submitting a client request to shard 0's
+/// metadata consensus pipeline.
+async fn submit_client_request_on_shard_zero<B, MJ, S, SB>(
+    shard: &Rc<ShellShard<B, MJ, S, SB>>,
+    request: Message<RoutedRequestHeader>,
+) -> Option<Message<GenericHeader>>
+where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
+    if request.header().operation == Operation::ManageCluster
+        && let Ok(manage) = ManageClusterRequest::decode_from(request.body())
+    {
+        let metadata = shard.plane.metadata();
+        let primary_view = || {
+            metadata
+                .consensus
+                .as_ref()
+                .filter(|consensus| consensus.is_primary() && consensus.is_normal())
+                .map(consensus::VsrConsensus::view)
+        };
+        let view = primary_view();
+        let target = metadata.consensus.as_ref().and_then(|consensus| {
+            let _: u32 = view?;
+            let static_roster = (0..consensus.replica_count())
+                .filter_map(|slot| 1_u32.checked_shl(u32::from(slot)))
+                .fold(0, |mask, bit| mask | bit);
+            metadata.mux_stm.streams().read(|inner| {
+                // Preserve idempotent retries of committed requests, revision
+                // mismatch checks, and active-operation conflicts in apply.
+                if inner.cluster.has_request(manage.request_id)
+                    || manage.expected_revision != inner.cluster.revision
+                {
+                    return None;
+                }
+                inner
+                    .cluster
+                    .proposed_metadata_target(&manage.action, static_roster, inner)
+            })
+        });
+        if let Some((target_members, primary_node)) = target {
+            let reachable = shard.probe_metadata_target_voters(&target_members).await;
+            // A view change or a commit during the probe leaves the answer to
+            // the ordinary submit, which refuses a backup and replays a commit.
+            let still_new = primary_view() == view
+                && metadata.mux_stm.streams().read(|inner| {
+                    !inner.cluster.has_request(manage.request_id)
+                        && manage.expected_revision == inner.cluster.revision
+                });
+            if still_new
+                && let Err(error) =
+                    metadata_target_quorum_check(&target_members, primary_node, reachable)
+            {
+                warn!(
+                    request_id = manage.request_id,
+                    required_quorum = error.required_quorum,
+                    missing_members = ?error.missing_members,
+                    primary_ready = error.primary_ready,
+                    "Refusing metadata voter change {}: {error}",
+                    manage.request_id
+                );
+                let commit = metadata
+                    .consensus
+                    .as_ref()
+                    .map_or(0, consensus::VsrConsensus::commit_max);
+                return Some(
+                    build_result_rejection_reply(
+                        request.header(),
+                        commit,
+                        IggyError::ClusterMetadataQuorumUnavailable.as_code(),
+                    )
+                    .into_generic(),
+                );
+            }
+        }
+    }
+    shard
+        .plane
+        .metadata()
+        .submit_request_in_process(request)
+        .await
+        .ok()
 }
 
 /// Relay a lifecycle completion to the metadata primary, or propose it here.
@@ -625,12 +721,7 @@ where
     SB: SuperblockStore + 'static,
 {
     if shard.id == 0 {
-        shard
-            .plane
-            .metadata()
-            .submit_request_in_process(request)
-            .await
-            .ok()
+        submit_client_request_on_shard_zero(shard, request).await
     } else {
         let (reply, rx) = shard::channel::<Option<Message<GenericHeader>>>(1);
         shard.forward_metadata_submit(shard::MetadataSubmit::ClientRequest {
@@ -803,11 +894,10 @@ fn retention_truncate_request(
 ) -> Option<TruncatePartitionRequest> {
     let committed_up_to = streams
         .with_committed_partition(namespace, |partition| {
-            (partition.created_revision == created_revision)
-                .then_some(partition.deleted_up_to_offset)
+            (partition.created_revision == created_revision).then(|| partition.delete_watermark())
         })
         .flatten()?;
-    (up_to_offset > committed_up_to).then(|| TruncatePartitionRequest {
+    (Some(up_to_offset) > committed_up_to).then(|| TruncatePartitionRequest {
         stream_id: WireIdentifier::numeric(namespace.stream_id() as u32),
         topic_id: WireIdentifier::numeric(namespace.topic_id() as u32),
         partition_id: namespace.partition_id() as u32,
@@ -940,7 +1030,10 @@ fn reports_for_itself(report: &ReportClusterTransitionRequest, reporter: u8) -> 
         | ReportClusterTransitionRequest::Released { node, .. }
         | ReportClusterTransitionRequest::BoundSourceReleased { node, .. }
         | ReportClusterTransitionRequest::MetadataStaged { node, .. }
-        | ReportClusterTransitionRequest::ActivationCrossed { node, .. } => node == reporter,
+        | ReportClusterTransitionRequest::ActivationCrossed { node, .. }
+        | ReportClusterTransitionRequest::MigrationProducerState { node, .. }
+        | ReportClusterTransitionRequest::MigrationSealed { node, .. }
+        | ReportClusterTransitionRequest::MigrationUnsealed { node, .. } => node == reporter,
         ReportClusterTransitionRequest::Confirmed { acked_nodes, .. } => {
             1u32.checked_shl(u32::from(reporter)) == Some(acked_nodes)
         }
@@ -948,14 +1041,22 @@ fn reports_for_itself(report: &ReportClusterTransitionRequest, reporter: u8) -> 
             .checked_shl(u32::from(reporter))
             .is_some_and(|bit| staged_nodes & bit == 0),
         ReportClusterTransitionRequest::CutCommitted { .. }
+        | ReportClusterTransitionRequest::MoveAbandoned { .. }
         | ReportClusterTransitionRequest::MetadataCut { .. }
         | ReportClusterTransitionRequest::MetadataConfirmed { .. } => true,
-        // Only the metadata primary plans a placement step or names the next
-        // claimer, and in process.
+        // Only the metadata primary plans a placement step, names the next
+        // claimer, or releases a proven-fenced departing store owner, and in process.
         ReportClusterTransitionRequest::StoreDuty { node, duty } => {
-            node == reporter && !matches!(duty, WireStoreDuty::TransferClaim)
+            node == reporter
+                && !matches!(
+                    duty,
+                    WireStoreDuty::TransferClaim
+                        | WireStoreDuty::ReplaceClaimSuccessor
+                        | WireStoreDuty::FencedOwnerReleased { .. }
+                )
         }
-        ReportClusterTransitionRequest::AdvancePlacement { .. }
+        ReportClusterTransitionRequest::MigrationExpired { .. }
+        | ReportClusterTransitionRequest::AdvancePlacement { .. }
         | ReportClusterTransitionRequest::AuthorizeActivation { .. }
         | ReportClusterTransitionRequest::OrderMetadataActivationBarrier { .. }
         | ReportClusterTransitionRequest::FinishActivation { .. } => false,
@@ -1123,6 +1224,61 @@ where
     true
 }
 
+async fn propose_relayed_transition<B, MJ, S, SB>(
+    shard: &Rc<ShellShard<B, MJ, S, SB>>,
+    message: &Message<ForwardCompletionHeader>,
+) where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
+    let header = *message.header();
+    let metadata = shard.plane.metadata();
+    let streams = metadata.mux_stm.streams();
+    let Ok(report) = ReportClusterTransitionRequest::decode_from(message.body()) else {
+        trace!(
+            header.replica,
+            "dropping an undecodable relayed cluster transition report"
+        );
+        return;
+    };
+    if let ReportClusterTransitionRequest::MoveAbandoned { operation_id, .. }
+    | ReportClusterTransitionRequest::CutCommitted { operation_id, .. } = report
+        && !streams.read(|inner| {
+            inner
+                .cluster
+                .move_record(operation_id)
+                .is_some_and(|movement| movement.source.members.contains(&header.replica))
+        })
+    {
+        return;
+    }
+    if !reports_for_itself(&report, header.replica) {
+        warn!(
+            header.replica,
+            kind = ?report.kind(),
+            "dropping a relayed cluster transition report for another node"
+        );
+        return;
+    }
+    if !shard.store_heir_ready(&report) {
+        return;
+    }
+    let applied = metadata
+        .submit_report_cluster_transition_in_process(&report)
+        .await;
+    if !matches!(applied, Ok(true)) {
+        trace!(
+            ?applied,
+            header.replica,
+            kind = ?report.kind(),
+            "relayed cluster transition report not committed"
+        );
+    }
+}
+
 /// Proposes a relayed completion in process and never relays it again, so a
 /// relay takes one hop. A node that lost primaryship refuses, and the backup
 /// relays to the primary of its own view on a later wake. A completion that
@@ -1150,35 +1306,7 @@ async fn propose_relayed_completion<B, MJ, S, SB>(
     // `validate` admits only the two completion operations, the truncation
     // and the cluster transition report.
     if header.operation == Operation::ReportClusterTransition {
-        let Ok(report) = ReportClusterTransitionRequest::decode_from(message.body()) else {
-            trace!(
-                header.replica,
-                "dropping an undecodable relayed cluster transition report"
-            );
-            return;
-        };
-        if !reports_for_itself(&report, header.replica) {
-            warn!(
-                header.replica,
-                kind = ?report.kind(),
-                "dropping a relayed cluster transition report for another node"
-            );
-            return;
-        }
-        if !shard.store_heir_ready(&report) {
-            return;
-        }
-        let applied = metadata
-            .submit_report_cluster_transition_in_process(&report)
-            .await;
-        if !matches!(applied, Ok(true)) {
-            trace!(
-                ?applied,
-                header.replica,
-                kind = ?report.kind(),
-                "relayed cluster transition report not committed"
-            );
-        }
+        propose_relayed_transition(shard, message).await;
     } else if header.operation == Operation::TruncatePartition {
         let Some((namespace, created_revision, up_to_offset)) =
             decode_relayed_truncation(message.body())

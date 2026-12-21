@@ -327,12 +327,23 @@ public enum IggyErrorCode: UInt32, Sendable, Hashable, CaseIterable, Codable {
     case clusterMoveTargetNotMetadataVoter = 15044
     case clusterNodeHoldsCopies = 15045
     case clusterVoterCertificateUnpinned = 15046
+    case clusterMetadataQuorumUnavailable = 15047
+    case clusterCutCommitted = 15048
+    case clusterMetadataVoterRemoved = 15049
     case clusterStoreClaimHeld = 15051
     case clusterStoreObjectsHeld = 15052
     case clusterActivationRequiresAuth = 15053
     case clusterActivationLevelMismatch = 15054
     case clusterActivationCancellationClosed = 15055
     case clusterStoreAuthorityUnknown = 15056
+    case clusterMigrated = 15057
+    case clusterImportClosed = 15058
+    case clusterMigrationProducerState = 15059
+    case clusterAttestationMismatch = 15060
+    case clusterMigrationUnsupportedProfile = 15061
+    case clusterImportNotEmpty = 15062
+    case clusterMigrationReceiptMismatch = 15063
+    case clusterImportSignatureInvalid = 15064
 }
 
 extension IggyErrorCode {
@@ -639,12 +650,23 @@ extension IggyErrorCode {
         case .clusterMoveTargetNotMetadataVoter: "cluster_move_target_not_metadata_voter"
         case .clusterNodeHoldsCopies: "cluster_node_holds_copies"
         case .clusterVoterCertificateUnpinned: "cluster_voter_certificate_unpinned"
+        case .clusterMetadataQuorumUnavailable: "cluster_metadata_quorum_unavailable"
+        case .clusterCutCommitted: "cluster_cut_committed"
+        case .clusterMetadataVoterRemoved: "cluster_metadata_voter_removed"
         case .clusterStoreClaimHeld: "cluster_store_claim_held"
         case .clusterStoreObjectsHeld: "cluster_store_objects_held"
         case .clusterActivationRequiresAuth: "cluster_activation_requires_auth"
         case .clusterActivationLevelMismatch: "cluster_activation_level_mismatch"
         case .clusterActivationCancellationClosed: "cluster_activation_cancellation_closed"
         case .clusterStoreAuthorityUnknown: "cluster_store_authority_unknown"
+        case .clusterMigrated: "cluster_migrated"
+        case .clusterImportClosed: "cluster_import_closed"
+        case .clusterMigrationProducerState: "cluster_migration_producer_state"
+        case .clusterAttestationMismatch: "cluster_attestation_mismatch"
+        case .clusterMigrationUnsupportedProfile: "cluster_migration_unsupported_profile"
+        case .clusterImportNotEmpty: "cluster_import_not_empty"
+        case .clusterMigrationReceiptMismatch: "cluster_migration_receipt_mismatch"
+        case .clusterImportSignatureInvalid: "cluster_import_signature_invalid"
         }
     }
 }

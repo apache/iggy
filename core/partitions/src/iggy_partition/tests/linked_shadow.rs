@@ -49,7 +49,7 @@ fn link_origin_options() -> TopicRuntimeOptions {
 async fn given_the_options_of_a_linked_shadow_topic_when_a_partition_takes_them_should_append_the_link_and_refuse_sends()
  {
     let options = linked_shadow_options();
-    assert!(options.geo_link_shadow && options.tiered_storage);
+    assert!(options.geo_link_shadow && !options.tiered_storage);
     let mut partition = test_partition();
     partition.set_runtime_options(options);
     assert!(partition.is_linked());

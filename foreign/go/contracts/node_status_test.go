@@ -38,8 +38,8 @@ func TestClusterNodeStatus_TryFrom(t *testing.T) {
 		{2, Stopping, nil},
 		{3, Unreachable, nil},
 		{4, Maintenance, nil},
-		// Unknown exists as a constant but is not a valid wire value.
-		{5, 0, ierror.ErrInvalidCommand},
+		{5, Unknown, nil},
+		{6, 0, ierror.ErrInvalidCommand},
 		{255, 0, ierror.ErrInvalidCommand},
 	}
 	for _, test := range tests {
@@ -54,7 +54,7 @@ func TestClusterNodeStatus_TryFrom(t *testing.T) {
 }
 
 func TestClusterNodeStatus_BinaryRoundTrip(t *testing.T) {
-	for _, status := range []ClusterNodeStatus{Healthy, Starting, Stopping, Unreachable, Maintenance} {
+	for _, status := range []ClusterNodeStatus{Healthy, Starting, Stopping, Unreachable, Maintenance, Unknown} {
 		b, err := status.MarshalBinary()
 		if err != nil {
 			t.Fatalf("ClusterNodeStatus(%d).MarshalBinary() error = %v", status, err)
@@ -74,7 +74,7 @@ func TestClusterNodeStatus_BinaryRoundTrip(t *testing.T) {
 }
 
 func TestClusterNodeStatus_UnmarshalBinaryRejectsInvalidInput(t *testing.T) {
-	for _, input := range [][]byte{{}, {byte(Unknown)}} {
+	for _, input := range [][]byte{{}, {6}, {255}} {
 		got := Maintenance
 		if err := got.UnmarshalBinary(input); !errors.Is(err, ierror.ErrInvalidCommand) {
 			t.Errorf("UnmarshalBinary(%v) error = %v, want %v", input, err, ierror.ErrInvalidCommand)

@@ -89,7 +89,7 @@ await publisher.WaitUntilAllSendsAsync();
 | `flushInterval` | `TimeSpan?` | `100ms` | Interval at which pending messages are flushed |
 | `disposalTimeout` | `TimeSpan?` | `5s` | How long `DisposeAsync` waits for the processor to stop. Pending sends may be discarded |
 
-A batch also flushes once its accumulated payload reaches `IggyPublisherConfig.BackgroundMaxBatchBytes` (default 256 KiB, `0` disables the byte gate) - whichever of `batchSize` or the byte limit is hit first. This knob has no builder method. Set it on the config directly if needed. Await `WaitUntilAllSendsAsync` before disposal to finish queued sends. Disposal alone can discard them. Background send calls return an empty confirmation list before delivery, and failures are reported through the subscribed events.
+A batch also flushes once its accumulated payload reaches `IggyPublisherConfig.BackgroundMaxBatchBytes` (default 256 KiB, `0` disables the byte gate) - whichever of `batchSize` or the byte limit is hit first. This knob has no builder method. Set it on the config directly if needed. If the next queued send spreads the origin timestamps of a batch more than `uint.MaxValue` microseconds apart, the batch flushes before that send. This span is the most that one TCP batch holds. Await `WaitUntilAllSendsAsync` before disposal to finish queued sends. Disposal alone can discard them. Background send calls return an empty confirmation list before delivery, and failures are reported through the subscribed events.
 
 ### Publishing with rented batches
 
@@ -217,6 +217,40 @@ Use `Consumer.Group("my-group")` and `WithConsumerGroup("my-group", createIfNotE
 Use `WithPollOptions` for count, wait, minimum count, byte budget and commit policy. Use `WithPartitions` for standalone partition selection, and `WithPollingStrategy` for the initial position. The previous `WithBatchSize`, `WithPollingInterval`, `WithPartitionId` and `WithAutoCommitMode` consumer methods are replaced.
 
 A read error that stops a partition ends enumeration with `ReadException`. Inspect `StopsPartition`, `IsResumable` and `Skip` before selecting a new start with `SeekAsync`. Automatic retries do not discard an undecodable record without an application decision.
+
+### Geo topics and their shadow topics
+
+> Unreleased: `Apache.Iggy` 0.10.0 has no geo consumer. Build the SDK from source until a later release ships it.
+
+A geo topic exists in each datacenter under the same stream and topic name. The messages written in another datacenter are in a read-only shadow topic of the same name, such as `payments` in the stream `__shadow_dc-b_orders`. `WithShadows` turns the builder into one of an `IggyGeoConsumer`, which reads the topic in this cluster and each of its shadow topics as one consumer:
+
+```csharp
+await using var consumer = IggyConsumerBuilder.Create(
+    client, Identifier.String("orders"), Identifier.String("payments"), Consumer.Group("billing"))
+    .WithShadows()
+    .SubscribeOnError(args =>
+    {
+        Console.WriteLine($"Read error: {args.Error.Message}");
+        return Task.CompletedTask;
+    })
+    .Build();
+await consumer.InitAsync();
+await foreach (var received in consumer.ReceiveAsync())
+{
+    Console.WriteLine($"From {received.Origin}: {Encoding.UTF8.GetString(received.Message.Payload)}");
+    await consumer.CommitAsync(received.Checkpoint);
+}
+```
+
+| Method | Default | Behavior |
+| --- | --- | --- |
+| `WithSources` | `GeoSources.Both` | Read the topic in this cluster, its shadow topics, or both |
+| `WithDiscoveryInterval` | Five seconds | How often the consumer looks for shadow topics that appeared or went away |
+| `SubscribeOnError` | None | Receives the errors that end no loop |
+
+The settings made before `WithShadows` apply to the reader of each topic. Each topic is an ordinary group of the same name, with its own offsets and its own partition assignment. The consumer creates the group on a shadow topic that has none. `WithConsumerGroup` decides whether it also creates the one on the topic in this cluster.
+
+`CommitAsync` stores the checkpoint in the topic that handed it over. Order holds within one origin and partition only, and shadow messages arrive seconds after local ones. An error that stops a partition ends the loop with a `GeoReadException`. Pass its `Origin` to `SeekAsync` to move that partition, and start the loop again. The consumer needs a TCP client and a consumer group. When it reads the topic in this cluster, the consumer refuses a topic that is not a geo topic and a shadow stream. See [Geo topics](https://github.com/apache/iggy/blob/master/core/server/docs/GEO_TOPICS.md#consumers) for how positions move between datacenters.
 
 ### Consuming with rented buffers
 

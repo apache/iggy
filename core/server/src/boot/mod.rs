@@ -25,24 +25,22 @@
 
 mod credentials;
 mod fd_limit;
+mod fresh;
 mod handoff;
+pub(crate) mod ipc;
 mod learners;
 mod listeners;
 mod memory;
 /// Shard 0's driver of the local steps of a metadata voter transition.
 pub mod metadata_transition;
+mod partition_preflight;
 mod recovery;
+pub(crate) mod rehearsal;
 mod storage_preflight;
 #[cfg(feature = "systemd")]
 pub mod systemd;
 mod threads;
 mod topology;
-
-pub use crate::dispatch::host::ServerHost;
-pub use credentials::{apply_default_root_credentials, initialize_root_user};
-pub use fd_limit::{OpenFileLimit, OpenFileLimitError, raise_open_file_limit};
-pub use storage_preflight::storage_preflight;
-pub use threads::ShardHandles;
 
 use crate::STORAGE_FORMAT;
 use crate::boot::credentials::{RootCredentials, load_replica_tls_ctx, resolve_root_credentials};
@@ -71,6 +69,7 @@ use crate::boot::topology::{
     warn_listener_bindings,
 };
 use crate::consumer_group::lease::ConsumerGroupLiveness;
+pub use crate::dispatch::host::ServerHost;
 use crate::dispatch::reads::{partition_frontier_budget, read_frontier_budget};
 use crate::dispatch::session_ops::warm_dummy_password_hash;
 use crate::geo_links::NodeLinks;
@@ -100,6 +99,8 @@ use configs::partition::PartitionConfig;
 use configs::server::ServerConfig;
 use configs::sharding::ShardingConfig;
 use consensus::{Learner, MetadataBootstrap, MetadataHandle, PartitionsHandle};
+pub use credentials::{apply_default_root_credentials, initialize_root_user};
+pub use fd_limit::{OpenFileLimit, OpenFileLimitError, raise_open_file_limit};
 use iggy_binary_protocol::primitives::cluster::CLUSTER_NODE_SLOTS;
 use iggy_binary_protocol::{Operation, PrepareHeader};
 use iggy_common::{IggyDuration, StorageIncarnation, Validatable};
@@ -117,7 +118,6 @@ use metadata::{AppliedFrontier, ReplicaIdentity};
 use partitions::{FatalCommit, StoreViewRequest};
 use server_common::Message;
 use server_common::bootstrap::create_directories;
-use server_common::fs_utils::remove_dir_all;
 use server_common::log::{Logging, LoggingSettings, TelemetrySettings};
 use server_common::sharding::IggyNamespace;
 use shard::metrics::{ShardMetrics, frame_drop_reason, frame_drop_variant};
@@ -135,6 +135,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
+pub use storage_preflight::storage_preflight;
+pub use threads::ShardHandles;
 use tracing::{error, info, warn};
 
 const STORAGE_FORMAT_FILE: &str = "storage-format";
@@ -187,6 +189,7 @@ pub async fn load_boot_config(node: Option<u8>, fresh: bool) -> Result<ServerCon
         && config.cluster.enabled
         && let Some(node) = node
     {
+        rehearsal::configure(&mut config, node).map_err(ServerError::Config)?;
         let directory = Path::new(&config.path);
         let cluster = cluster_domain_id(&config.cluster.name);
         if let Some(record) = metadata_bootstrap::load(directory, cluster, node).await? {
@@ -220,6 +223,7 @@ pub async fn load_boot_config(node: Option<u8>, fresh: bool) -> Result<ServerCon
                 }
             }
             config.cluster.nodes = formation;
+            rehearsal::remap_nodes(&mut config.cluster.nodes).map_err(ServerError::Config)?;
             if config.cluster.join.enabled
                 && let Some(admission) =
                     crate::join::inspect_join_record(&config, Some(node)).await?
@@ -259,8 +263,14 @@ pub async fn prepare_runtime_dirs(
     } else {
         validate_storage_format(&system_path)?
     };
+    config
+        .partition
+        .disk_io
+        .probe(Path::new(&config.get_streams_path()))
+        .await
+        .map_err(ServerError::DiskIoProbe)?;
     if fresh {
-        wipe_system_path(config).await?;
+        fresh::wipe_system_path(config).await?;
     }
     if format == Some(STORAGE_FORMAT) {
         // The boot that published this marker can have stopped between the
@@ -385,39 +395,6 @@ fn persist_storage_format(system_path: &Path) -> Result<(), ServerError> {
         })
 }
 
-/// Delete the configured system path so the server boots on empty state.
-async fn wipe_system_path(config: &ServerConfig) -> Result<(), ServerError> {
-    let path = config.get_system_path();
-    // `path` is relative by default and IGGY_PATH-overridable,
-    // so report what is actually about to be deleted, not what was configured.
-    let resolved = std::path::absolute(&path).unwrap_or_else(|_| PathBuf::from(&path));
-
-    if config.cluster.enabled {
-        warn!(
-            path = %resolved.display(),
-            "--fresh wipes only this replica; recovery after erasing its entire metadata \
-             directory is outside the automatic recovery guarantee. Wiping a quorum \
-             destroys committed data. Do not keep --fresh in a restart service command"
-        );
-    }
-
-    if !Path::new(&path).exists() {
-        info!(path = %resolved.display(), "--fresh: system path does not exist, nothing to remove");
-        return Ok(());
-    }
-
-    warn!(path = %resolved.display(), "--fresh: removing the system path, ALL local data will be deleted");
-    // A half-removed directory is worse than no removal at all: the surviving
-    // superblock and snapshot no longer pair up, and boot would report the
-    // leftovers as a durability violation rather than as a failed wipe.
-    remove_dir_all(&path)
-        .await
-        .map_err(|source| ServerError::FreshWipeFailed {
-            path: resolved,
-            source,
-        })
-}
-
 /// Spawn the multi-shard `server` runtime.
 ///
 /// Resolves shard count + CPU affinities from
@@ -445,6 +422,11 @@ async fn wipe_system_path(config: &ServerConfig) -> Result<(), ServerError> {
 /// Panics if [`shard_mesh_channels`] returns an inbox slot already
 /// consumed - a bootstrap programming error that would only fire if this
 /// function were called twice with the same inboxes.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one flat sequence of boot steps, which must run in this order before the shard \
+              threads start"
+)]
 pub fn bootstrap(
     mut config: ServerConfig,
     current_replica_id: Option<u8>,
@@ -464,6 +446,7 @@ pub fn bootstrap(
     warm_dummy_password_hash();
     crate::external_auth::preflight(&config.external_auth)?;
     crate::tiered_storage::preflight(&config.tiered_storage)?;
+    let ipc_boot = ipc::prepare(&config)?;
     // The node's stores that take the same role share one refresher.
     let mut s3_roles = RoleCredentials::default();
     let tiered_store = SharedStore::new(&config.tiered_storage, &mut s3_roles)?;
@@ -489,7 +472,7 @@ pub fn bootstrap(
         config.cluster.coordinator.skip_shard_zero_for_partitions,
     );
     check_partition_shards(partition_shards)?;
-    let partition_memory = PartitionMemory::resolve(&mut config, partition_shards.owner_count())?;
+    let partition_memory = PartitionMemory::resolve(&mut config, partition_shards)?;
     let shards_count = assignments.len();
 
     // Re-check the full valid range, not just the zero floor: a caller
@@ -548,6 +531,10 @@ pub fn bootstrap(
     // drains them all before binding listeners. Bounded to the peer
     // count so a sender never blocks (each peer sends exactly once).
     let (ready_tx, ready_rx) = crossfire::mpmc::bounded_async::<u16>(metadata_peers);
+    // The same shape for the shared memory link: every peer sends one signal
+    // once its endpoint exists, and shard 0 drains them all before it binds
+    // its own sockets and recovers (see `ipc::start_shard`).
+    let ipc_endpoints = ipc_boot.map(|boot| ipc::IpcEndpoints::new(boot, metadata_peers));
 
     // Shard 0 blocks on this at exit until every peer thread is done (see
     // `PeerExitCountdown`). Sized to the real peer count, not the clamped
@@ -587,6 +574,7 @@ pub fn bootstrap(
             retirement_requests,
             ready_tx,
             ready_rx,
+            ipc_endpoints,
             roster_cells: &roster_cells,
             metadata_applied_frontier: &metadata_applied_frontier,
             shard_metrics_all: &shard_metrics_all,
@@ -704,8 +692,8 @@ type ShardThreads = Vec<(u16, thread::JoinHandle<Result<(), ServerError>>)>;
 
 /// What [`bootstrap`] gives the shard threads it spawns: the shared state that
 /// each shard gets a clone of, and the receiving ends of the shard channels.
-/// The four handoff channel ends are owned, so that the spawn loop can drop
-/// them before it joins or returns.
+/// The handoff channel ends are owned, so that the spawn loop can drop them
+/// before it joins or returns.
 struct ShardSpawn<'a> {
     total_shards: u16,
     shards_count: usize,
@@ -724,6 +712,9 @@ struct ShardSpawn<'a> {
     retirement_requests: u32,
     ready_tx: crossfire::MAsyncTx<crossfire::mpmc::Array<u16>>,
     ready_rx: crossfire::MAsyncRx<crossfire::mpmc::Array<u16>>,
+    /// The boot value of the shared memory link and the channel of its
+    /// endpoint signals, `None` when the link is off.
+    ipc_endpoints: Option<ipc::IpcEndpoints>,
     roster_cells: &'a RosterCells,
     metadata_applied_frontier: &'a Arc<AppliedFrontier>,
     shard_metrics_all: &'a Vec<ShardMetrics>,
@@ -759,6 +750,7 @@ fn spawn_shard_threads(
                 drop(spawn.metadata_bundle_rx);
                 drop(spawn.ready_tx);
                 drop(spawn.ready_rx);
+                drop(spawn.ipc_endpoints);
                 // Shard 0 spawns first, so the vec holds it plus every peer
                 // that made it; the rest are peers shard 0's exit wait would
                 // otherwise sit out its whole budget for.
@@ -784,6 +776,7 @@ fn spawn_shard_threads(
     drop(spawn.metadata_bundle_rx);
     drop(spawn.ready_tx);
     drop(spawn.ready_rx);
+    drop(spawn.ipc_endpoints);
     Ok(shard_threads)
 }
 
@@ -837,6 +830,11 @@ fn spawn_shard_thread(
         }
     };
 
+    let ipc_boot_for_shard = spawn
+        .ipc_endpoints
+        .as_ref()
+        .map(|endpoints| endpoints.for_shard(shard_id));
+
     let roster_cells_for_shard = spawn.roster_cells.clone();
     let applied_frontier_for_shard = Arc::clone(spawn.metadata_applied_frontier);
     let shard_metrics_for_shard = spawn.shard_metrics_all.clone();
@@ -877,6 +875,7 @@ fn spawn_shard_thread(
                     geo_peer_auth: geo_peer_auth_for_shard,
                     geo_links: geo_links_for_shard,
                     primary_handoff: primary_handoff_for_shard,
+                    ipc_boot: ipc_boot_for_shard,
                 },
                 &assignment,
                 config_for_shard,
@@ -909,12 +908,17 @@ pub(in crate::boot) struct ShardThread {
     pub geo_peer_auth: PeerAuth,
     pub geo_links: NodeLinks,
     pub primary_handoff: Arc<PrimaryHandoffGate>,
+    pub ipc_boot: Option<ipc::IpcBoot>,
 }
 
 /// Per-shard async lifecycle. Builds the bus, recovers metadata,
 /// constructs the `IggyShard` for this shard's slice of partitions,
 /// wires listeners on shard 0, and runs the message pump until
 /// shutdown.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one flat sequence of shard start steps, which must run in this order"
+)]
 async fn shard_main(
     ShardThread {
         shard_id,
@@ -939,6 +943,7 @@ async fn shard_main(
         geo_peer_auth,
         geo_links,
         primary_handoff,
+        ipc_boot,
     }: ShardThread,
     config: &ServerConfig,
 ) -> Result<(), ServerError> {
@@ -952,6 +957,17 @@ async fn shard_main(
         &senders,
         recorded.as_ref(),
     )?;
+    // Before this shard creates a file (see `ipc::start_shard`). A name
+    // that iceoryx2 refuses also stops the boot here, before the recovery.
+    let ipc_started = ipc::start_shard(
+        &bus,
+        config,
+        &topology,
+        ipc_boot,
+        total_shards,
+        &shutdown_flag,
+    )
+    .await?;
 
     let drain_timeout = config.sharding.shutdown_drain_timeout.get_duration();
     let poll_interval = config.sharding.shutdown_poll_interval.get_duration();
@@ -1078,6 +1094,7 @@ async fn shard_main(
         &built,
         consumer_group_liveness,
         root_credentials.as_ref(),
+        ipc_started,
         primary_handoff,
         &mut stop_signals,
         &mut pump_handle,
@@ -1335,11 +1352,7 @@ async fn recover_owner_metadata(
         &recovered.restore,
         recorded.map(|record| &record.source),
     )?;
-    let voting_group = match &metadata_group {
-        Some(group) if group.learner.is_some() => None,
-        Some(group) => Some(group.configuration.members().len()),
-        None => Some(topology.replica_count),
-    };
+    let voting_group = metadata_voters(topology, metadata_group.as_ref());
     let snapshot_op = recovered
         .snapshot
         .as_ref()
@@ -1396,6 +1409,17 @@ async fn recover_owner_metadata(
         }),
         root_credentials,
     ))
+}
+
+const fn metadata_voters(
+    topology: &TcpTopology,
+    group: Option<&recovery::RestoredMetadataGroup>,
+) -> Option<u8> {
+    match group {
+        Some(group) if group.learner.is_some() => None,
+        Some(group) => Some(group.configuration.members().len()),
+        None => Some(topology.replica_count),
+    }
 }
 
 /// A learner has no voting group. A sole voter has no peer to answer a
@@ -1717,7 +1741,7 @@ async fn start_shard_tasks(
     senders_for_notifier: Vec<TaggedSender>,
     metrics_for_notifier: ShardMetrics,
     recorded: Option<MetadataBootstrap>,
-    unbuilt: Vec<IggyNamespace>,
+    unbuilt: Vec<(IggyNamespace, u64)>,
     chain_rebuilds: Vec<(IggyNamespace, StoreViewRequest)>,
 ) -> Result<(Option<PumpHandle>, Rc<ReconcilerCtx>, StopSignals), ServerError> {
     let BuiltShard {
@@ -1924,7 +1948,7 @@ fn spawn_message_pump(
 /// build left unbuilt. Returns its context.
 fn start_reconciler(
     built: &BuiltShard<'_>,
-    unbuilt: Vec<IggyNamespace>,
+    unbuilt: Vec<(IggyNamespace, u64)>,
     chain_rebuilds: Vec<(IggyNamespace, StoreViewRequest)>,
     reconcile_wake_rx: ShardReceiver<()>,
     reconcile_stop_rx: ShardReceiver<()>,
@@ -2178,10 +2202,15 @@ async fn pass_bootstrap_barrier(
 /// Serve until the bus stops: shard 0 binds the listeners and starts the
 /// consumer group liveness loop and the sysinfo printer, then the shard arms its
 /// primary handoff, waits for the stop, and drains.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shard 0 needs the started shared memory link beside the other listener inputs"
+)]
 async fn serve_shard(
     built: &BuiltShard<'_>,
     consumer_group_liveness: Rc<RefCell<ConsumerGroupLiveness>>,
     root_credentials: Option<&RootCredentials>,
+    ipc_started: Option<ipc::IpcStarted>,
     primary_handoff: Arc<PrimaryHandoffGate>,
     stop_signals: &mut StopSignals,
     pump_handle: &mut Option<PumpHandle>,
@@ -2206,6 +2235,7 @@ async fn serve_shard(
             built,
             &consumer_group_liveness,
             root_credentials,
+            ipc_started,
             stop_signals,
             pump_handle,
             shutdown_watchdog,
@@ -2268,6 +2298,7 @@ async fn start_listeners(
     built: &BuiltShard<'_>,
     consumer_group_liveness: &Rc<RefCell<ConsumerGroupLiveness>>,
     root_credentials: Option<&RootCredentials>,
+    ipc_started: Option<ipc::IpcStarted>,
     stop_signals: &StopSignals,
     pump_handle: &mut Option<PumpHandle>,
     shutdown_watchdog: &mut Option<compio::runtime::JoinHandle<()>>,
@@ -2310,27 +2341,33 @@ async fn start_listeners(
         close_coord.close_replica_link(owner, link);
     }));
     let connections = Rc::new(client_connection_cap(config.message_bus.connections_max));
+    let ipc_listening = ipc::start_listener(shard, &coord, &connections, config, ipc_started);
     let accepted_client =
         make_shard_zero_client_accept_fns(coord, bus, shard.client_request_handler(), &connections);
     let roster = sessions.borrow().cluster_roster();
 
-    if let Err(error) = start_tcp_runtime(
-        shard,
-        Rc::clone(consumer_group_liveness),
-        config,
-        topology,
-        ListenerWiring {
-            roster,
-            accepted_replica,
-            dialed_replica,
-            accepted_clients: accepted_client,
-            connections: &connections,
-        },
-        shard_metrics_all,
-        root_credentials,
-    )
-    .await
-    {
+    let started = match ipc_listening {
+        Ok(()) => {
+            start_tcp_runtime(
+                shard,
+                Rc::clone(consumer_group_liveness),
+                config,
+                topology,
+                ListenerWiring {
+                    roster,
+                    accepted_replica,
+                    dialed_replica,
+                    accepted_clients: accepted_client,
+                    connections: &connections,
+                },
+                shard_metrics_all,
+                root_credentials,
+            )
+            .await
+        }
+        Err(error) => Err(error),
+    };
+    if let Err(error) = started {
         stop_signals.fire();
         // The bind failure is the primary fault; the drain verdict only
         // matters for the log it emits.

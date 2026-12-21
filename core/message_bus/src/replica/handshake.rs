@@ -170,6 +170,24 @@ impl ReplicaHandshakeCtx {
         Some((own, other))
     }
 
+    /// Build a [`crate::replica::join_handshake::JoinerCtx`] from this
+    /// handshake context when cluster auth is enabled.
+    #[must_use]
+    pub fn joiner_ctx(&self) -> Option<crate::replica::join_handshake::JoinerCtx> {
+        let auth = self.auth.clone()?;
+        Some(crate::replica::join_handshake::JoinerCtx {
+            cluster_id: self.cluster_id,
+            binary_identity: self.binary_identity,
+            compatible_releases: std::rc::Rc::clone(&self.compatible_releases),
+            heartbeat: self.heartbeat,
+            auth,
+            tls: self
+                .tls
+                .as_ref()
+                .map(|tls| std::sync::Arc::clone(&tls.client)),
+        })
+    }
+
     fn listed(&self, identity: &[u8; auth::IDENTITY_LEN]) -> Option<&CompatibleRelease> {
         self.compatible_releases
             .iter()

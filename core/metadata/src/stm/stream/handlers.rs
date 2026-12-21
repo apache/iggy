@@ -321,7 +321,7 @@ impl StateHandler for CreateTopicWithAssignmentsRequest {
 
 /// Where a topic goes whose create does not pick its id.
 #[derive(Debug, Clone, Copy)]
-pub enum FixedTopic {
+pub enum FixedTopic<'a> {
     /// A shadow topic: at the peer's topic id, serving the peer's
     /// incarnation.
     Shadow {
@@ -336,19 +336,36 @@ pub enum FixedTopic {
         created_revision: u64,
         retired_cluster_uid: u128,
     },
+    /// A topic a migration imports: at the source cluster's topic id.
+    Imported {
+        topic_id: usize,
+        deleted_up_to_offsets: &'a [u64],
+    },
 }
 
-impl FixedTopic {
+impl FixedTopic<'_> {
     const fn topic_id(self) -> usize {
         match self {
-            Self::Shadow { topic_id, .. } | Self::Restored { topic_id, .. } => topic_id,
+            Self::Shadow { topic_id, .. }
+            | Self::Restored { topic_id, .. }
+            | Self::Imported { topic_id, .. } => topic_id,
+        }
+    }
+
+    const fn deleted_up_to_offset(self, partition_id: usize) -> u64 {
+        match self {
+            Self::Imported {
+                deleted_up_to_offsets,
+                ..
+            } => deleted_up_to_offsets[partition_id],
+            Self::Shadow { .. } | Self::Restored { .. } => 0,
         }
     }
 
     const fn shadow(self) -> Option<ShadowTopic> {
         match self {
             Self::Shadow { shadow, .. } => Some(shadow),
-            Self::Restored { .. } => None,
+            Self::Restored { .. } | Self::Imported { .. } => None,
         }
     }
 
@@ -358,7 +375,7 @@ impl FixedTopic {
                 retired_cluster_uid,
                 ..
             } => Some(retired_cluster_uid),
-            Self::Shadow { .. } => None,
+            Self::Shadow { .. } | Self::Imported { .. } => None,
         }
     }
 }
@@ -368,7 +385,7 @@ impl FixedTopic {
 pub fn create_topic(
     state: &mut StreamsInner,
     stream_id: usize,
-    fixed: Option<FixedTopic>,
+    fixed: Option<FixedTopic<'_>>,
     request: &CreateTopicWithAssignmentsRequest,
     timestamp: IggyTimestamp,
 ) -> ApplyReply {
@@ -405,9 +422,6 @@ pub fn create_topic(
     };
     state.revision = new_revision;
     state.namespace_revision = state.revision;
-    if let Some(retired_cluster_uid) = fixed.and_then(FixedTopic::recovered_from) {
-        let _: bool = state.predecessors.insert(retired_cluster_uid);
-    }
 
     let Some(topic_stats) = new_topic_stats(state, stream_id, topic_id) else {
         return ApplyReply::err(CreateTopicResult::StreamNotFound);
@@ -452,13 +466,14 @@ pub fn create_topic(
     if let Some(topic) = stream.topics.get_mut(inserted) {
         let skips_object_deletes = topic.skips_object_deletes();
         for (partition, members) in request.partitions.iter().zip(partition_members) {
+            let id = partition.partition_id as usize;
             let partition = Partition {
-                id: partition.partition_id as usize,
+                id,
                 consensus_group_id: partition.consensus_group_id,
                 created_at: timestamp,
                 created_revision: new_revision,
                 created_view: partition.initial_view,
-                deleted_up_to_offset: 0,
+                deleted_up_to_offset: fixed.map_or(0, |source| source.deleted_up_to_offset(id)),
                 members,
                 retirement_debt_op: 0,
                 created_op: state.apply_context.metadata_op,
@@ -466,6 +481,7 @@ pub fn create_topic(
                 incarnations: Vec::new(),
                 epoch_view: 0,
                 transition: None,
+                first_offset_deleted: false,
             };
             state.placement_index.insert(&partition);
             state.recent_partition_changes.push(
@@ -515,7 +531,7 @@ fn new_topic_stats(
 fn created_topic_id(
     state: &StreamsInner,
     stream_id: usize,
-    fixed: Option<FixedTopic>,
+    fixed: Option<FixedTopic<'_>>,
     request: &CreateTopicWithAssignmentsRequest,
     name_arc: &Arc<str>,
 ) -> ControlFlow<ApplyReply, usize> {
@@ -551,7 +567,7 @@ fn created_topic_id(
 
 /// The options a created topic stores: the derived block, the explicit block
 /// over it, and every typed key at its resolved value.
-fn committed_topic_options(
+pub fn committed_topic_options(
     state: &StreamsInner,
     stream_id: usize,
     request: &CreateTopicWithAssignmentsRequest,
@@ -843,9 +859,10 @@ fn geo_patch_fault(
     topic: &Topic,
 ) -> Option<UpdateTopicResult> {
     if topic.resolved.topic_type == TopicType::Geo {
+        let mode = topic.resolved.geo_mode.unwrap_or_default();
         if request.name.is_some()
-            || !sets_only_geo_updatable(&request.explicit_options)
-            || !sets_only_geo_updatable(&request.derived_options)
+            || !sets_only_geo_updatable(&request.explicit_options, mode)
+            || !sets_only_geo_updatable(&request.derived_options, mode)
         {
             return Some(UpdateTopicResult::OptionNotUpdatable);
         }
@@ -981,13 +998,13 @@ pub enum PatchError {
 }
 
 /// Whether every key that `block` sets names one that an update can change
-/// on a geo topic. The names alone decide, so every build gives the same
-/// verdict for them. The primary adds the `critical_keys` marker to a patch
+/// on a geo topic in `mode`. The names and the mode alone decide, so every
+/// build gives the same verdict for them. The primary adds the `critical_keys` marker to a patch
 /// that sets or resets `geo_mode`, a critical key, so the marker passes too.
-fn sets_only_geo_updatable(block: &WireOptions) -> bool {
+fn sets_only_geo_updatable(block: &WireOptions, mode: GeoMode) -> bool {
     block.into_iter().all(|entry| {
         names_a(entry.key, |key| {
-            key == OptionKey::CriticalKeys || key.is_geo_updatable()
+            key == OptionKey::CriticalKeys || key.is_updatable_in_geo_mode(mode)
         })
     })
 }
@@ -999,7 +1016,7 @@ fn sets_a_geo_duration(explicit: &WireOptions) -> bool {
         .any(|entry| names_a(entry.key, OptionKey::is_geo_duration))
 }
 
-fn names_a(key: &[u8], kind: fn(OptionKey) -> bool) -> bool {
+fn names_a(key: &[u8], kind: impl Fn(OptionKey) -> bool) -> bool {
     str::from_utf8(key)
         .ok()
         .and_then(|name| name.parse::<OptionKey>().ok())
@@ -1214,6 +1231,7 @@ pub fn add_partitions(
             incarnations: Vec::new(),
             epoch_view: 0,
             transition: None,
+            first_offset_deleted: false,
         };
         state.placement_index.insert(&partition);
         state.recent_partition_changes.push(

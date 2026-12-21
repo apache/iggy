@@ -688,7 +688,7 @@ async fn given_a_placing_partition_when_a_delete_pass_runs_should_list_its_long_
         until(&owner, |owner| floor(owner) == Some(1)).await;
         assert_eq!(owner.metrics().long_term_unannounced_objects_value(), 0);
 
-        owner.request_delete_objects(namespace(), revision, IggyTimestamp::now(), 0);
+        owner.request_delete_objects(namespace(), revision, IggyTimestamp::now(), None);
         until(&owner, |owner| {
             owner.metrics().long_term_unannounced_objects_value() == 1
         })
@@ -705,7 +705,7 @@ async fn given_a_placing_partition_when_a_delete_pass_runs_should_list_its_long_
         .unwrap();
     assert!(
         !matches!(
-            partition.begin_object_delete(IggyTimestamp::now(), 0),
+            partition.begin_object_delete(IggyTimestamp::now(), None),
             Some((job, _)) if matches!(job.work, ObjectDeleteWork::SweepLongTerm { .. })
         ),
         "the partition listed its objects in this view"

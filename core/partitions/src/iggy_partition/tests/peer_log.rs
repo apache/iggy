@@ -83,7 +83,21 @@ pub(super) async fn origin_in(
     Box<IggyPartition<IggyMessageBus>>,
     PartitionManifest,
 ) {
-    let (directory, origin) = Box::pin(tiered_partition(&segment_records(RECEIVER_OPS), 0)).await;
+    let origin = Box::pin(origin_of(store, &segment_records(RECEIVER_OPS))).await;
+    assert_eq!(origin.2.floor, Some(ORIGIN_FLOOR));
+    origin
+}
+
+/// [`origin_in`] of an origin that committed `records`.
+async fn origin_of(
+    store: &FsStore,
+    records: &[Vec<u8>],
+) -> (
+    tempfile::TempDir,
+    Box<IggyPartition<IggyMessageBus>>,
+    PartitionManifest,
+) {
+    let (directory, origin) = Box::pin(tiered_partition(records, 0)).await;
     let mut origin = Box::new(origin);
     let mut op = 100;
     while let Some(next) = origin.next_segment_upload() {
@@ -95,7 +109,6 @@ pub(super) async fn origin_in(
         op += 1;
     }
     let manifest = origin.manifest(IggyTimestamp::now()).unwrap();
-    assert_eq!(manifest.floor, Some(ORIGIN_FLOOR));
     store
         .put(
             &origin_layout().manifest_key(&PREFIX),
@@ -487,6 +500,43 @@ async fn given_an_origins_manifest_in_an_fs_store_when_a_follower_polls_should_r
     }
 }
 
+/// A follower commits no batch, so only its reads tell it how wide the
+/// origin's are.
+#[compio::test]
+async fn given_a_follower_when_a_read_finds_a_wide_batch_should_expect_it_from_later_polls() {
+    const WIDE: u32 = 400 << 10;
+    const WIDE_OFFSET: u64 = 2;
+    let bucket = tempfile::tempdir().unwrap();
+    let store = FsStore::new(bucket.path());
+    let mut records = segment_records(RECEIVER_OPS);
+    records[usize::try_from(WIDE_OFFSET).unwrap()] = build_segment_record_with_payload(
+        IggyNamespace::new(1, 1, 0),
+        0,
+        Bytes::from(vec![7; WIDE as usize]),
+    );
+    let (_origin_directory, _origin, manifest) = Box::pin(origin_of(&store, &records)).await;
+    let (_directory, mut follower) = follower(Rc::new(FsStore::new(bucket.path())));
+    let _: crate::PeerManifestApplied = follower.apply_peer_manifest(&manifest).unwrap();
+    let wide = PollingStrategy::offset(WIDE_OFFSET);
+    assert!(
+        follower.expected_poll_bytes(1).unwrap() < WIDE,
+        "nothing told it of the wide batch"
+    );
+
+    let refused = Box::pin(
+        plan(&mut follower, wide, 1)
+            .with_first_batch_limit(Some(WIDE as usize))
+            .execute(),
+    )
+    .await;
+    assert!(refused.first_batch_over_limit());
+    assert_eq!(refused.message_count(), 0);
+
+    let (last, count, _) = Box::pin(polled(&mut follower, wide, 1)).await;
+    assert_eq!((last, count), (Some(WIDE_OFFSET), 1));
+    assert!(follower.expected_poll_bytes(1).unwrap() > WIDE);
+}
+
 #[compio::test]
 async fn given_a_follower_when_it_polls_takes_manifests_and_runs_every_tiering_pass_should_only_read_under_the_origins_prefix()
  {
@@ -514,7 +564,7 @@ async fn given_a_follower_when_it_polls_takes_manifests_and_runs_every_tiering_p
         assert!(follower.next_segment_upload().is_none());
         assert!(follower.begin_segment_upload().is_none());
         assert!(follower.begin_manifest_publish(now).is_none());
-        assert!(follower.begin_object_delete(now, u64::MAX).is_none());
+        assert!(follower.begin_object_delete(now, Some(u64::MAX)).is_none());
         let shape = log_shape(&follower);
         let evicted = Box::pin(evict(&mut follower, u64::MAX, KEEP_NOTHING)).await;
         assert_eq!(evicted.segments, 0);
@@ -545,7 +595,8 @@ async fn given_a_follower_when_it_polls_takes_manifests_and_runs_every_tiering_p
             | StoreCall::Head { .. }
             | StoreCall::Delete { .. }
             | StoreCall::List { .. }
-            | StoreCall::Copy { .. }) => panic!("the follower sent {other:?}"),
+            | StoreCall::Copy { .. }
+            | StoreCall::Compose { .. }) => panic!("the follower sent {other:?}"),
         }
     }
 }

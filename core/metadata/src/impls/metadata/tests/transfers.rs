@@ -668,7 +668,7 @@ async fn given_state_recovery_would_refuse_when_persisting_a_checkpoint_should_w
             metadata.change_log.snapshot(),
         )
         .unwrap();
-    let persisted = coordinator.persist_capture(capture, false).await;
+    let persisted = Box::pin(coordinator.persist_capture(capture, false)).await;
 
     assert!(matches!(persisted, Err(SnapshotError::InvalidState(_))));
     assert!(!coordinator.snapshot_path().exists());
@@ -1199,7 +1199,9 @@ async fn given_a_source_superblock_write_when_entering_a_late_view_should_persis
     };
     let written = consensus::VsrState::try_from(bytes.as_slice()).unwrap();
     assert_eq!(written.configuration.unwrap().configuration, target);
-    assert_eq!((written.view, written.log_view), (8, 5));
+    // The target's first view is fixed by the cut. The earlier, higher
+    // source view belongs to a different configuration epoch.
+    assert_eq!((written.view, written.log_view), (5, 5));
 }
 
 /// What a restart from `image` decides about its WAL, and the WAL head left

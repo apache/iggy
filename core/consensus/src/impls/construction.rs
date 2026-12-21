@@ -82,8 +82,6 @@ where
         if commit != op || !self.pipeline.borrow().is_empty() {
             return Err(EntryError::Uncommitted { commit, op });
         }
-        let current = self.view.get();
-        let late = view <= current;
         let pipeline = std::mem::take(&mut *self.pipeline.borrow_mut());
         let mut entered = Self::with_member_index(
             self.cluster,
@@ -136,10 +134,14 @@ where
         entered
             .last_prepare_checksum
             .set(self.last_prepare_checksum.get());
-        if !late {
-            entered.view_durable.set(self.view_durable.get());
-            entered.log_view_durable.set(self.log_view_durable.get());
-        }
+        entered.configuration_epoch.set(target);
+        // Entering a strictly newer epoch has no prior votes in `target`, so a
+        // source view above `view` does not invalidate this entry. Leaving the
+        // durable epoch at `installed` forces a superblock write before any
+        // vote or acknowledgement leaves in `target`.
+        entered.configuration_epoch_durable.set(installed);
+        entered.view_durable.set(0);
+        entered.log_view_durable.set(0);
         entered.retired_nodes.set(self.retired_nodes.get());
         *entered.loopback_notifier.get_mut() = self.loopback_notifier.borrow_mut().take();
         *entered.loopback_queue.get_mut() = std::mem::take(&mut *self.loopback_queue.borrow_mut());
@@ -150,13 +152,13 @@ where
             installed_at: CONFIGURATION_INSTALLS.fetch_add(1, Ordering::SeqCst) + 1,
             node,
         }));
-        entered.set_view(view.max(current));
+        entered.set_view(view);
         entered.log_view.set(view);
         entered.view_start_head.set(op);
         let recovering = self.is_storage_recovering();
         self.adopt(entered);
         self.init();
-        if recovering || late {
+        if recovering {
             if self.replica_count() == 1 {
                 // The committed cut is the sole voter's head. No other
                 // voter can answer a probe in this configuration.
@@ -188,6 +190,8 @@ where
             partition_incarnation,
             view,
             log_view,
+            configuration_epoch,
+            configuration_epoch_durable,
             view_durable,
             log_view_durable,
             incarnation,
@@ -279,6 +283,10 @@ where
             .replace(partition_incarnation.into_inner());
         self.view.replace(view.into_inner());
         self.log_view.replace(log_view.into_inner());
+        self.configuration_epoch
+            .replace(configuration_epoch.into_inner());
+        self.configuration_epoch_durable
+            .replace(configuration_epoch_durable.into_inner());
         self.view_durable.replace(view_durable.into_inner());
         self.log_view_durable.replace(log_view_durable.into_inner());
         self.incarnation.replace(incarnation.into_inner());
@@ -716,6 +724,9 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             pipeline,
             clock,
         );
+        consensus
+            .configuration_epoch
+            .set(u64::from(configuration.epoch()));
         *consensus.installed.get_mut() = Some(Box::new(InstalledConfiguration {
             configuration,
             learners,
@@ -757,6 +768,9 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             pipeline,
             clock,
         );
+        consensus
+            .configuration_epoch
+            .set(u64::from(configuration.epoch()));
         *consensus.installed.get_mut() = Some(Box::new(InstalledConfiguration {
             configuration,
             learners,
@@ -777,16 +791,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         clock: ConsensusClock,
     ) -> Self {
         let replica_count = members.len();
-        // Consensus-control routing distinguishes metadata frames from
-        // partition frames by the group id: metadata uses the sentinel,
-        // partitions use `IggyNamespace::inner()` which lives strictly
-        // inside the packed range. A group outside both ranges would
-        // route to neither and silently warn-drop on every receiving peer.
-        debug_assert!(
-            group == METADATA_GROUP || IggyNamespace::is_packable(group),
-            "VsrConsensus group must be METADATA_GROUP or a packable \
-             IggyNamespace; got {group:#x}"
-        );
+        Self::assert_group(group);
         let prepare_queue_max = pipeline.prepare_queue_max();
         // A metadata replica with no history holds view 0's empty log until boot
         // restores what recovery decided. Partitions keep no certificate.
@@ -800,6 +805,8 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             group,
             view: Cell::new(0),
             log_view: Cell::new(0),
+            configuration_epoch: Cell::new(0),
+            configuration_epoch_durable: Cell::new(0),
             view_durable: Cell::new(0),
             log_view_durable: Cell::new(0),
             incarnation: Cell::new(0),
@@ -821,7 +828,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             pipeline_used: Cell::new(false),
             prepare_queue_max,
             message_bus,
-            loopback_queue: RefCell::new(VecDeque::with_capacity(prepare_queue_max)),
+            loopback_queue: RefCell::new(VecDeque::new()),
             loopback_notifier: RefCell::new(None),
             start_view_change_from_all_replicas: RefCell::new(BitSet::with_capacity(REPLICAS_MAX)),
             start_view_change_view: Cell::new(0),
@@ -882,6 +889,19 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             contradiction_reported_view: Cell::new(None),
             clock,
         }
+    }
+
+    fn assert_group(group: u64) {
+        // Consensus-control routing distinguishes metadata frames from
+        // partition frames by the group id: metadata uses the sentinel,
+        // partitions use `IggyNamespace::inner()` which lives strictly
+        // inside the packed range. A group outside both ranges would
+        // route to neither and silently warn-drop on every receiving peer.
+        debug_assert!(
+            group == METADATA_GROUP || IggyNamespace::is_packable(group),
+            "VsrConsensus group must be METADATA_GROUP or a packable \
+             IggyNamespace; got {group:#x}"
+        );
     }
 
     /// Set the Commit heartbeat schedule, from the five `[cluster]
@@ -1429,6 +1449,8 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
 
     /// Drop every vote seated from a life of `member` this replica no longer registers.
     fn unseat_votes_of(&self, member: u8) {
+        self.commit_announcements.borrow_mut().replicas[usize::from(member)]
+            .record_service_reply(self.now_ticks(), false);
         if let Some(dvcs) = self
             .do_view_change_from_all_replicas
             .borrow_mut()

@@ -27,13 +27,15 @@
 )]
 
 use super::dial::test_support::{Accepted, ScriptedDialer};
-use super::test_support::{DUPLEX_CAPACITY, LOCALHOST, read_request_header, refusal, reply};
+use super::test_support::{
+    DUPLEX_CAPACITY, LOCALHOST, read_request_header, refusal, refusal_in_view, reply,
+};
 use super::{Dialer, ReconnectPolicy, ReplicaLinks};
 use crate::session_owner::SessionOwner;
 use futures::FutureExt;
 use iggy_binary_protocol::codes::{
     BIND_SESSION_CODE, CANCEL_DEFERRED_REQUEST_CODE, DELETE_CONSUMER_OFFSET_CODE,
-    FETCH_MESSAGES_CODE, GET_CLUSTER_METADATA_CODE, GET_CONSUMER_OFFSET_CODE,
+    FETCH_MESSAGES_CODE, GET_CLUSTER_METADATA_CODE, GET_CONSUMER_OFFSET_CODE, GET_IPC_KEY_CODE,
     GET_PARTITION_EPOCH_ROUTE_CODE, GET_STATS_CODE, LOGIN_REGISTER_CODE, LOGOUT_USER_CODE,
     STORE_CONSUMER_OFFSET_CODE,
 };
@@ -62,10 +64,14 @@ use tokio::task::AbortHandle;
 use tokio::time::{Instant, sleep, timeout};
 
 pub const PORT: u16 = 8090;
+pub const CLUSTER_NAME: &str = "fake";
 pub const FIRST_SESSION: u64 = 100;
 pub const INTERVAL: Duration = Duration::from_secs(1);
 pub const REESTABLISH_AFTER: Duration = Duration::from_secs(5);
 pub const TEST_BUDGET: Duration = Duration::from_secs(120);
+/// The key of the shared memory link that every replica sends.
+pub const IPC_KEY: &str = "0/00000000000000fa";
+pub const IPC_CONNECTION_ID: u128 = 0x1234_5678_9abc_def0_fedc_ba98_7654_3210;
 /// A request code that the fake replicas never answer.
 pub const UNANSWERED_CODE: u32 = GET_STATS_CODE;
 const USER_ID: u32 = 1;
@@ -85,6 +91,8 @@ pub enum Answer {
     },
     /// A refusal with the status of this error.
     Refuse(IggyError),
+    /// A refusal with the status of this error from a replica in this view.
+    RefuseInView(IggyError, u32),
     /// The reply of a committed metadata request at this commit.
     Commit(u64),
     CommitBody(u64, Vec<u8>),
@@ -217,6 +225,15 @@ impl FakeCluster {
             .entry((endpoint.to_owned(), code))
             .or_default()
             .extend(answers);
+    }
+
+    /// Drops the answers that [`Self::script`] queued and no request took.
+    pub(crate) fn unscript(&self, endpoint: &str, code: u32) {
+        let _: Option<VecDeque<Answer>> = self
+            .script
+            .lock()
+            .unwrap()
+            .remove(&(endpoint.to_owned(), code));
     }
 
     /// Installs the owner of every group partition: its history, generation and installation op.
@@ -361,6 +378,9 @@ impl FakeCluster {
                         continue;
                     }
                     Answer::Refuse(error) => refusal(request.request, &error),
+                    Answer::RefuseInView(error, view) => {
+                        refusal_in_view(request.request, &error, view)
+                    }
                     Answer::Detached => refusal(request.request, &IggyError::StaleClient),
                     Answer::Commit(commit) => committed(&request, commit, None, &[]),
                     Answer::CommitBody(commit, body) => committed(&request, commit, None, &body),
@@ -515,6 +535,9 @@ impl FakeCluster {
             }
             BIND_SESSION_CODE => Answer::Refuse(IggyError::Unauthenticated),
             GET_CLUSTER_METADATA_CODE => Answer::Body(self.roster()),
+            GET_IPC_KEY_CODE => {
+                Answer::Body(format!("{IPC_KEY}:{IPC_CONNECTION_ID:032x}").into_bytes())
+            }
             GET_PARTITION_EPOCH_ROUTE_CODE => {
                 let route = *self.route.lock().unwrap();
                 route.map_or_else(
@@ -560,9 +583,10 @@ impl FakeCluster {
         })
     }
 
-    fn roster(&self) -> Vec<u8> {
+    /// The body of the roster that the replicas send.
+    pub(crate) fn roster(&self) -> Vec<u8> {
         ClusterMetadataResponse {
-            name: "fake".to_owned(),
+            name: CLUSTER_NAME.to_owned(),
             nodes: self.nodes.lock().unwrap().clone(),
         }
         .to_bytes()

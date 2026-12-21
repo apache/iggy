@@ -245,7 +245,46 @@ impl ShardMetrics {
         );
     }
 
+    fn register_direct_io(&self, registry: &mut Registry) {
+        registry.register(
+            "direct_io_append_bytes_in_flight",
+            "aligned direct I/O append buffers held by this shard in bytes",
+            self.direct_append_bytes_in_flight.clone(),
+        );
+        registry.register(
+            "direct_io_extents",
+            "direct I/O segment append requests",
+            self.direct_extents.clone(),
+        );
+        registry.register(
+            "direct_io_bytes",
+            "direct I/O physical segment append bytes",
+            self.direct_bytes.clone(),
+        );
+        registry.register(
+            "direct_io_rewrites",
+            "direct I/O tail blocks rewritten",
+            self.direct_rewrites.clone(),
+        );
+        registry.register(
+            "direct_io_padding",
+            "direct I/O padding bytes written at segment tails",
+            self.direct_padding.clone(),
+        );
+        registry.register(
+            "direct_io_repair_read_bytes",
+            "logical segment bytes read through direct I/O to restore released prepare bodies for repair",
+            self.direct_repair_read_bytes.clone(),
+        );
+        registry.register(
+            "direct_io_cached_pages",
+            "direct I/O unexpected cached pages at segment roll",
+            self.direct_cached_pages.clone(),
+        );
+    }
+
     pub(super) fn register_persistence(&self, registry: &mut Registry) {
+        self.register_direct_io(registry);
         registry.register(
             "partition_wal_disk_bytes",
             "active partition WAL bytes",
@@ -345,6 +384,18 @@ impl ShardMetrics {
         waiting: usize,
         quarantined: usize,
     ) {
+        let direct = journal::partition_journal::DirectIoStats::take();
+        let _: i64 = self
+            .direct_append_bytes_in_flight
+            .set(i64::try_from(direct.in_flight_bytes).unwrap_or(i64::MAX));
+        let _: u64 = self.direct_extents.inc_by(direct.extents);
+        let _: u64 = self.direct_bytes.inc_by(direct.bytes);
+        let _: u64 = self.direct_rewrites.inc_by(direct.rewrites);
+        let _: u64 = self.direct_padding.inc_by(direct.padding);
+        let _: u64 = self.direct_cached_pages.inc_by(direct.cached_pages);
+        let _: u64 = self
+            .direct_repair_read_bytes
+            .inc_by(partitions::ReleasedRead::take_direct_bytes());
         let _: i64 = self
             .partition_io_active_jobs
             .set(i64::try_from(active).unwrap_or(i64::MAX));
@@ -368,6 +419,12 @@ impl ShardMetrics {
     /// multiply by the partition count on every replica, so this is the only
     /// place an operator can see the real cost of raising them.
     pub fn set_partition_levels(&self, levels: &partitions::GaugeShare) {
+        let _: i64 = self
+            .partition_poll_window_offsets
+            .set(i64::try_from(levels.poll_window_offsets).unwrap_or(i64::MAX));
+        let _: i64 = self
+            .partition_poll_window_bytes
+            .set(i64::try_from(levels.poll_window_bytes).unwrap_or(i64::MAX));
         let _: i64 = self
             .partition_wal_disk_bytes
             .set(i64::try_from(levels.wal_disk_bytes).unwrap_or(i64::MAX));

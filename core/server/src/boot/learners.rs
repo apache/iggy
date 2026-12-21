@@ -77,7 +77,10 @@ impl LearnerSync {
             for admission in inner.cluster.bound_nodes() {
                 let slot = admission.slot.get();
                 if slot != self_node
-                    && let Some(endpoint) = admission.endpoint.replica_target()
+                    && let Some(endpoint) = admission
+                        .endpoint
+                        .replica_target()
+                        .and_then(|endpoint| super::rehearsal::replica(slot, endpoint))
                 {
                     peers.push(DirectoryPeer {
                         slot,

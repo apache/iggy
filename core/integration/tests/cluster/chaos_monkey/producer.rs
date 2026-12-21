@@ -20,7 +20,7 @@ use super::*;
 pub(super) struct ProducerOutcome {
     pub(super) producer: u32,
     pub(super) partition: u32,
-    batch_size: u32,
+    pub(super) batch_size: u32,
     /// Batches `0..acked_batches` were acknowledged, in order.
     pub(super) acked_batches: u64,
     /// The send attempts of every batch that was sent, by batch. One entry

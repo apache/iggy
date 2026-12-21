@@ -17,10 +17,9 @@
 
 #[cfg(any(test, feature = "simulator"))]
 use super::TaggedSender;
-use super::{IggyShard, LifecycleFrame, MetadataSubmit, ReconcileOp, ShardFrame};
-
 #[cfg(any(test, feature = "simulator"))]
 use super::validate_sender_ordering;
+use super::{IggyShard, LifecycleFrame, MetadataSubmit, ReconcileOp, ShardFrame};
 #[cfg(any(test, feature = "simulator"))]
 use crate::shards_table::PartitionShards;
 use crate::shards_table::ShardsTable;
@@ -29,7 +28,8 @@ use iggy_common::{IggyExpiry, IggyTimestamp};
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
 use metadata::impls::metadata::StreamsFrontend;
-use server_common::sharding::{IggyNamespace, LocalIdx, PartitionLocation, ShardId};
+use partitions::IggyPartition;
+use server_common::sharding::{IggyNamespace, PartitionLocation, ShardId};
 use std::collections::BTreeSet;
 use std::rc::Rc;
 
@@ -219,10 +219,11 @@ where
         }
     }
 
-    /// Stage a retention pass for `namespace`, a partition of a tiered topic,
+    /// Stage a retention pass for `namespace`, a partition of a tiered or a
+    /// `geo_link` topic,
     /// on this shard's pump. `created_revision` is the incarnation the policy
     /// belongs to, and `committed_up_to` the truncation watermark metadata
-    /// already holds for it. A refused frame is picked up by the cleaner's
+    /// already holds for it, `None` while nothing was trimmed. A refused frame is picked up by the cleaner's
     /// next tick.
     pub fn request_retain_partition(
         &self,
@@ -231,7 +232,7 @@ where
         now: IggyTimestamp,
         message_expiry: IggyExpiry,
         max_bytes: Option<u64>,
-        committed_up_to: u64,
+        committed_up_to: Option<u64>,
     ) {
         let Some(sender) = self.senders.get(self.id as usize) else {
             return;
@@ -250,7 +251,8 @@ where
     }
 
     /// Run a retention pass over `namespace` on the pump: when its partition
-    /// is the incarnation `created_revision` and a tiered primary whose
+    /// is the incarnation `created_revision` and a primary, tiered or of a
+    /// `geo_link` topic, whose
     /// retention removes segments past `committed_up_to`, hand the offset to
     /// shard 0 to commit.
     pub(crate) fn on_retain_partition(
@@ -260,7 +262,7 @@ where
         now: IggyTimestamp,
         message_expiry: IggyExpiry,
         max_bytes: Option<u64>,
-        committed_up_to: u64,
+        committed_up_to: Option<u64>,
     ) where
         M: StreamsFrontend,
     {
@@ -297,7 +299,7 @@ where
         // enforce it, and committing it again would only wake every
         // reconciler.
         if let Some(up_to_offset) = decision
-            && up_to_offset > committed_up_to
+            && Some(up_to_offset) > committed_up_to
         {
             self.forward_metadata_submit(MetadataSubmit::RetentionTruncate {
                 namespace,
@@ -378,7 +380,7 @@ where
             match op {
                 ReconcileOp::InsertOwned {
                     namespace,
-                    mut partition,
+                    partition,
                     epoch,
                 } => {
                     // The shutdown drain owns a fixed set of partition owners.
@@ -439,14 +441,7 @@ where
                         drop(partition);
                         continue;
                     }
-                    self.prepare_partition_mount(partition.as_mut());
-                    let _: LocalIdx = partitions.insert(namespace, *partition);
-                    self.shards_table.insert(
-                        namespace,
-                        PartitionLocation::new(ShardId::new(self_shard_id), epoch),
-                    );
-                    self.metrics.record_partition_materialised();
-                    let _: bool = self.redispatch_parked_frames(namespace, epoch);
+                    self.mount_partition(namespace, *partition, epoch);
                 }
                 ReconcileOp::InsertRouted {
                     namespace,
@@ -474,6 +469,7 @@ where
                     self.retract_removed_partition(namespace);
                     let removed = partitions.remove(&namespace);
                     partitions.untombstone(&namespace);
+                    self.note_partition_departed(namespace);
                     // A topic created then deleted before its `InsertOwned`
                     // pass never drains parked frames the normal way; reclaim
                     // them here so they cannot leak across many create-delete
@@ -514,6 +510,7 @@ where
                 }
                 ReconcileOp::RemoveRouted { namespace } => {
                     let _: Option<PartitionLocation> = self.shards_table.remove(&namespace);
+                    self.note_partition_departed(namespace);
                     self.discard_parked_partition_frames(namespace);
                 }
             }
@@ -528,6 +525,39 @@ where
             // redundant handler borrows on a bulk DeleteStream.
             let _: bool = self.signal_reconcile_wake();
         }
+    }
+
+    fn mount_partition(
+        &self,
+        namespace: IggyNamespace,
+        mut partition: IggyPartition<B, SB>,
+        epoch: u64,
+    ) where
+        M: StreamsFrontend,
+    {
+        self.prepare_partition_mount(&mut partition);
+        let recovering = partition.consensus().is_storage_recovering();
+        let partitions = self.plane.partitions();
+        if let Err(error) = partitions.try_insert(namespace, partition) {
+            tracing::warn!(
+                target: "shard",
+                shard = self.id,
+                ns_raw = namespace.inner(),
+                %error,
+                "deferring partition mount until its repair floor fits"
+            );
+            partitions.await_load(namespace);
+            return;
+        }
+        if recovering {
+            self.metrics.record_recovering_partition_mount();
+        }
+        self.shards_table.insert(
+            namespace,
+            PartitionLocation::new(ShardId::new(self.id), epoch),
+        );
+        self.metrics.record_partition_materialised();
+        let _: bool = self.redispatch_parked_frames(namespace, epoch);
     }
 
     fn refresh_topic_options(&self, namespace: IggyNamespace, epoch: u64)
