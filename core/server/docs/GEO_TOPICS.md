@@ -2376,22 +2376,26 @@ the `_total` suffix, and histograms the `_bucket`, `_sum` and `_count` suffixes.
 
 The first shard of each node sweeps the fresh objects that this replica wrote.
 
-| Metric                            | Kind    | Meaning                                                                                      |
-| --------------------------------- | ------- | -------------------------------------------------------------------------------------------- |
-| `fresh_objects`                   | gauge   | Fresh objects of this replica that the last sweep listed.                                    |
-| `fresh_object_bytes`              | gauge   | Their bytes.                                                                                 |
-| `fresh_object_oldest_age_seconds` | gauge   | Age of the oldest one. It grows when publication stops.                                      |
-| `fresh_objects_unnamed`           | gauge   | Objects that no record names, which wait out their 10 minutes.                               |
-| `fresh_objects_due`               | gauge   | Objects past their 10 minutes that the last sweep left in the bucket.                        |
-| `fresh_objects_proving`           | gauge   | Objects past their 10 minutes kept for proof rows of batches not in long-term segments yet.  |
-| `fresh_listings_truncated`        | gauge   | Listings of the last sweep that stopped at their share of keys. `fresh_objects` is then low. |
-| `fresh_objects_deleted`           | counter | Fresh objects this replica deleted.                                                          |
-| `fresh_sweeps_held`               | gauge   | 1 while the last sweep deleted nothing because a shard could not tell what it reads.         |
+| Metric                            | Kind    | Meaning                                                                                                                        |
+| --------------------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| `fresh_objects`                   | gauge   | Fresh objects of this replica that the last sweep listed.                                                                      |
+| `fresh_object_bytes`              | gauge   | Their bytes.                                                                                                                   |
+| `fresh_object_oldest_age_seconds` | gauge   | Age of the oldest one. It grows when publication stops.                                                                        |
+| `fresh_objects_unnamed`           | gauge   | Objects that no record names, which wait out their 10 minutes.                                                                 |
+| `fresh_objects_due`               | gauge   | Objects past their 10 minutes that the last sweep left in the bucket.                                                          |
+| `fresh_objects_proving`           | gauge   | Objects past their 10 minutes kept for proof rows of batches not in long-term segments yet, or whose index the bucket refused. |
+| `fresh_listings_truncated`        | gauge   | Listings of the last sweep that stopped at their share of keys. `fresh_objects` is then low.                                   |
+| `fresh_objects_deleted`           | counter | Fresh objects this replica deleted.                                                                                            |
+| `fresh_sweeps_held`               | gauge   | 1 while the last sweep deleted nothing because a shard could not tell what it reads.                                           |
 
 A sweep deletes nothing while a placing partition of this node is rebuilt or waits for a state
 transfer, since the rebuilt copy still reads those objects. `fresh_sweeps_held` is then 1, and
 `fresh_objects` and `fresh_object_oldest_age_seconds` grow until the partition is back. A hold
 that lasts longer than the 10 minutes of grace is also logged as a warning.
+
+A sweep also keeps an object past its 10 minutes while the bucket refuses to read its index, for
+example after a policy change that denies reads of `<prefix>/meta/fresh/`, and logs a warning
+with the error. Each later sweep reads the index again.
 
 ### Long-term segments
 

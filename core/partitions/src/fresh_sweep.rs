@@ -48,7 +48,9 @@
 //! long-term segment holds its batch. So before an object that is due goes,
 //! the delete reads its index, and keeps the object while one of its rows
 //! is of a batch above the long-term floor of its partition on this replica.
-//! A kept object is due again at the next sweep, which reads it again.
+//! A store that fails the read, for a moment or for good, keeps the object
+//! too: it may refuse a read and still take a delete. A kept object is due
+//! again at the next sweep, which reads it again.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
@@ -59,7 +61,7 @@ use futures::FutureExt;
 use futures::future::LocalBoxFuture;
 use iggy_common::IggyTimestamp;
 use iggy_object_store::{
-    ErrorClass, FreshIndex, FreshObjectError, FreshObjectId, KeyLayout, ListRequest, ObjectStore,
+    FreshIndex, FreshObjectError, FreshObjectId, KeyLayout, ListRequest, ObjectStore,
     ObjectStoreError, TierExecutor, TierJobCancelled, TierJobClass, TierJobRequest, TierScopeToken,
 };
 use journal::superblock::SuperblockStore;
@@ -361,11 +363,26 @@ impl<E: TierExecutor> FreshObjectSweeper for ExecutorFreshSweeper<E> {
                 move |store| async move {
                     let mut kept = Vec::new();
                     let mut keys = Vec::with_capacity(objects.len());
+                    let mut unread = 0_usize;
+                    let mut first_failure = None;
                     for id in objects {
                         match needs_proofs(&*store, &layout, id, &floors).await {
                             Ok(false) => keys.push(layout.fresh_key(id)),
-                            Ok(true) | Err(_) => kept.push(id),
+                            Ok(true) => kept.push(id),
+                            Err(error) => {
+                                kept.push(id);
+                                unread += 1;
+                                let _: &mut ObjectStoreError = first_failure.get_or_insert(error);
+                            }
                         }
+                    }
+                    if let Some(error) = first_failure {
+                        warn!(
+                            %error,
+                            objects = unread,
+                            "reading the index of fresh objects due for a delete failed; they \
+                             stay until a later sweep reads it"
+                        );
                     }
                     let failed = delete_objects(&*store, &keys)
                         .await
@@ -380,12 +397,13 @@ impl<E: TierExecutor> FreshObjectSweeper for ExecutorFreshSweeper<E> {
 }
 
 /// Whether the fresh object `id` holds a proof row that `floors` needs, from
-/// a read of its index. An object that is gone, or that holds no index this
-/// build reads, needs nothing.
+/// a read of its index. An object that is gone, that is empty, or that holds
+/// no index this build reads, needs nothing.
 ///
 /// # Errors
-/// A transient error of the store, after which the object is kept until a
-/// later sweep reads it.
+/// Any other error of the store, transient or not, after which the object is
+/// kept until a later sweep reads it: a store that refuses the read may
+/// still take the delete.
 async fn needs_proofs<S: ObjectStore>(
     store: &S,
     layout: &KeyLayout,
@@ -400,8 +418,10 @@ async fn needs_proofs<S: ObjectStore>(
     loop {
         let prefix = match store.get_range(&key, 0..read).await {
             Ok(range) => range.bytes,
-            Err(error) if error.class() == ErrorClass::Transient => return Err(error),
-            Err(_) => return Ok(false),
+            Err(ObjectStoreError::NotFound { .. } | ObjectStoreError::InvalidRange { .. }) => {
+                return Ok(false);
+            }
+            Err(error) => return Err(error),
         };
         match FreshIndex::decode(&prefix, FreshObjectId::from_raw(id)) {
             Ok(index) => return Ok(floors.needs(&index)),
@@ -752,9 +772,13 @@ mod tests {
     use bytes::Bytes;
     use consensus::{LocalPipeline, VsrConsensus};
     use iggy_common::{IggyByteSize, PartitionStats};
-    use iggy_object_store::{InlineTierExecutor, MemoryStore, PutBody, PutOptions, TierScope};
+    use iggy_object_store::{
+        DeleteOutcome, InlineTierExecutor, ListPage, MemoryStore, ObjectMeta, ObjectRange, PutBody,
+        PutOptions, PutOutcome, TierScope,
+    };
     use message_bus::IggyMessageBus;
     use server_common::sharding::ShardId;
+    use std::cell::Cell;
     use std::sync::Arc;
     use std::time::UNIX_EPOCH;
 
@@ -1484,5 +1508,102 @@ mod tests {
             assert_eq!(deleted, FreshDeleted::default());
             assert_eq!(store.keys(), Vec::<String>::new());
         }
+    }
+
+    /// The error a store gives for a read of `key`.
+    type Refusal = fn(&str) -> ObjectStoreError;
+
+    /// A memory store whose reads fail with the error `refusal` makes, while
+    /// it still takes every other call.
+    #[derive(Default)]
+    struct RefusesReads {
+        inner: MemoryStore,
+        refusal: Cell<Option<Refusal>>,
+    }
+
+    impl ObjectStore for RefusesReads {
+        async fn put(
+            &self,
+            key: &str,
+            body: PutBody,
+            options: &PutOptions,
+        ) -> Result<PutOutcome, ObjectStoreError> {
+            self.inner.put(key, body, options).await
+        }
+
+        async fn get_range(
+            &self,
+            key: &str,
+            range: std::ops::Range<u64>,
+        ) -> Result<ObjectRange, ObjectStoreError> {
+            match self.refusal.get() {
+                Some(refusal) => Err(refusal(key)),
+                None => self.inner.get_range(key, range).await,
+            }
+        }
+
+        async fn head(&self, key: &str) -> Result<ObjectMeta, ObjectStoreError> {
+            self.inner.head(key).await
+        }
+
+        async fn delete(&self, keys: &[String]) -> Result<DeleteOutcome, ObjectStoreError> {
+            self.inner.delete(keys).await
+        }
+
+        async fn list(&self, request: &ListRequest<'_>) -> Result<ListPage, ObjectStoreError> {
+            self.inner.list(request).await
+        }
+    }
+
+    /// A store that refuses reads for good, as one that lost the permission
+    /// to read or moved the object to an archive, tells nothing of the proof
+    /// rows the object holds.
+    #[compio::test]
+    async fn given_a_store_that_refuses_index_reads_when_deleting_objects_proving_batches_above_the_floor_should_keep_them()
+     {
+        let sweeper =
+            ExecutorFreshSweeper::new(InlineTierExecutor::new(RefusesReads::default()), layout());
+        let store = sweeper.executor().store();
+        let (proof, proof_bytes) = proving_object(5, 1, 10, 2);
+        store_bytes(&store.inner, proof, proof_bytes).await;
+        let refusals: [Refusal; 4] = [
+            |_| ObjectStoreError::Auth("403 AccessDenied".to_owned()),
+            |key| ObjectStoreError::Archived {
+                key: key.to_owned(),
+            },
+            |_| ObjectStoreError::InvalidRequest("400".to_owned()),
+            |_| ObjectStoreError::Malformed("no body".to_owned()),
+        ];
+
+        for refusal in refusals {
+            store.refusal.set(Some(refusal));
+            let deleted = sweeper
+                .delete(vec![proof], floors(Some(9)), TierScope::new().token())
+                .await
+                .unwrap();
+            assert_eq!(deleted.kept, [proof], "{}", refusal("the key"));
+            assert_eq!(store.inner.keys(), vec![layout().fresh_key(proof)]);
+        }
+    }
+
+    /// An object that is gone, or empty, holds no index that keeps it.
+    #[compio::test]
+    async fn given_objects_without_an_index_when_deleting_them_should_delete_them() {
+        let sweeper = sweeper();
+        let store = sweeper.executor().store();
+        let empty = id(REPLICA, 3);
+        store_object(store, &layout().fresh_key(empty), b"").await;
+
+        let deleted = sweeper
+            .delete(
+                vec![id(REPLICA, 2), empty],
+                floors(Some(9)),
+                TierScope::new().token(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(deleted, FreshDeleted::default());
+        assert_eq!(store.keys(), Vec::<String>::new());
     }
 }
