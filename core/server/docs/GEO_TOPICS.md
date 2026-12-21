@@ -2407,10 +2407,12 @@ the 10 minutes of grace is also logged as a warning.
 A sweep keeps an object past its 10 minutes until the stored manifest of each partition with
 batches or proof rows in it reaches the long-term floor that this node committed, because a
 recovery from the bucket starts at that manifest. While the primary of a partition fails to store
-its manifest, the objects of the partition stay and `fresh_objects_proving` grows. A sweep also keeps an object while the
-bucket refuses to read its index or such a manifest, for example after a policy change that
-denies reads under `<prefix>/meta/`, and logs a warning with the error. Each later sweep reads
-them again.
+its manifest, the objects of the partition stay and `fresh_objects_proving` grows. A sweep also
+keeps an object while the bucket refuses to read its index or such a manifest, for example after
+a policy change that denies reads under `<prefix>/meta/fresh/`, and logs a warning with the
+error. Each later sweep reads them again. A policy that also denies the read of
+`<prefix>/meta/identity` fails the store identity check instead, and the node then stores and
+sweeps no object until the check passes again.
 
 ### Long-term segments
 
