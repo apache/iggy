@@ -16,10 +16,10 @@
 // under the License.
 
 //! A `StartView` that reaches a replica long after its primary sent it must
-//! not rewind a log that the replica acknowledged since. A TCP link drops
-//! such a frame with the connection of a restart, so each scenario runs on an
-//! ordered network as well: the explicit late delivery triggers the defect
-//! on both.
+//! not rewind a log that the replica acknowledged since. One TCP link
+//! delivers in order and drops its frames with the connection, so each
+//! scenario also runs on an ordered network. On both networks, the late
+//! frame is an explicit resubmission of a held one.
 
 use super::*;
 use crate::packet::Packet;
@@ -29,22 +29,25 @@ const SEED: u64 = 0x5EED_0910;
 const CLIENT: u128 = 1;
 /// Over twice the idle heartbeat timeout, so a view change or a probe settles.
 const SETTLE_STEPS: usize = 5_000;
+/// Long enough for a resubmitted frame to arrive on either network.
+const LATE_DELIVERY_STEPS: usize = 200;
 
-/// Three replicas with metadata only, on an ordered or the default network.
-fn metadata_cluster(ordered: bool) -> (Simulator, SimClient) {
+/// `replicas` replicas with metadata only, on an ordered or the default
+/// network.
+fn metadata_cluster(replicas: u8, ordered: bool) -> (Simulator, SimClient) {
     server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
         enabled: false,
         size: iggy_common::IggyByteSize::from(0u64),
         bucket_capacity: 1,
     });
     let options = packet::PacketSimulatorOptions {
-        node_count: 3,
+        node_count: replicas,
         client_count: 1,
         seed: SEED,
         ordered,
         ..packet::PacketSimulatorOptions::default()
     };
-    let mut sim = Simulator::new(3, std::iter::once(CLIENT), options);
+    let mut sim = Simulator::new(usize::from(replicas), std::iter::once(CLIENT), options);
     let client = SimClient::new(CLIENT);
     sim.register_client_with_primary(&client);
     (sim, client)
@@ -75,6 +78,22 @@ fn normal_in(sim: &Simulator, replica: u8, view: u32) -> bool {
         .is_some_and(|consensus| consensus.status() == Status::Normal && consensus.view() == view)
 }
 
+/// Hold back the first metadata `StartView` on the link `from -> to` while
+/// `sim` runs, deliver a copy of it, and return the original.
+fn hold_a_start_view(sim: &mut Simulator, from: u8, to: u8, what: &str) -> Packet {
+    let (from, to) = (ProcessId::Replica(from), ProcessId::Replica(to));
+    *sim.network.link_capture_packet_fn(from, to) = Some(is_metadata_start_view);
+    let held = (0..SETTLE_STEPS)
+        .find_map(|_| {
+            sim.step();
+            sim.network.take_captured().into_iter().next()
+        })
+        .unwrap_or_else(|| panic!("{what}"));
+    *sim.network.link_capture_packet_fn(from, to) = None;
+    sim.network.resubmit(held.clone());
+    held
+}
+
 /// The metadata header that `replica` journaled at `op`.
 fn journaled(sim: &Simulator, replica: u8, op: u64) -> Option<u128> {
     sim.replicas[usize::from(replica)]
@@ -91,7 +110,7 @@ fn deliver_a_start_view_of_the_bound_view_late(ordered: bool) {
     const STALE: u8 = 0;
     const PRIMARY: u8 = 1;
     const ACKER: u8 = 2;
-    let (mut sim, client) = metadata_cluster(ordered);
+    let (mut sim, client) = metadata_cluster(3, ordered);
     let warmup = client.create_stream("warmup");
     assert_eq!(
         result_code(submit_and_wait_for_reply(&mut sim, CLIENT, STALE, warmup).body()),
@@ -101,16 +120,13 @@ fn deliver_a_start_view_of_the_bound_view_late(ordered: bool) {
     // Replicas 1 and 2 start view 1. The network holds its StartView to
     // replica 2 and delivers a copy.
     let (primary, acker) = (ProcessId::Replica(PRIMARY), ProcessId::Replica(ACKER));
-    *sim.network.link_capture_packet_fn(primary, acker) = Some(is_metadata_start_view);
     sim.replica_crash(STALE);
-    let stale = (0..SETTLE_STEPS)
-        .find_map(|_| {
-            sim.step();
-            sim.network.take_captured().into_iter().next()
-        })
-        .expect("the primary of view 1 never sent its StartView");
-    *sim.network.link_capture_packet_fn(primary, acker) = None;
-    sim.network.resubmit(stale.clone());
+    let stale = hold_a_start_view(
+        &mut sim,
+        PRIMARY,
+        ACKER,
+        "the primary of view 1 never sent its StartView",
+    );
     step_until(&mut sim, "replica 2 never joined view 1", |sim| {
         normal_in(sim, PRIMARY, 1) && normal_in(sim, ACKER, 1)
     });
@@ -147,7 +163,7 @@ fn deliver_a_start_view_of_the_bound_view_late(ordered: bool) {
     });
     assert_eq!(
         sim.metadata_consensus(usize::from(ACKER))
-            .map(|consensus| consensus.view()),
+            .map(consensus::VsrConsensus::view),
         Some(1),
         "replica 2 must bind at its own view, above every answer"
     );
@@ -182,4 +198,117 @@ fn given_a_replica_bound_at_its_own_view_when_an_old_start_view_of_it_arrives_sh
 fn given_an_ordered_network_when_an_old_start_view_of_the_bound_view_arrives_should_keep_the_acknowledged_op()
  {
     deliver_a_start_view_of_the_bound_view_late(true);
+}
+
+/// A live backup probes behind a newer view: its primary stopped reaching
+/// it, and the heartbeats of a newer primary arrived instead. Then the
+/// `StartView` that opened its own view arrives a second time, with a head
+/// below the stream that the backup acknowledged since.
+fn deliver_a_start_view_of_its_own_view_to_a_probing_backup(ordered: bool) {
+    const OLD_PRIMARY: u8 = 1;
+    const PROBER: u8 = 3;
+    const OTHERS: [u8; 3] = [0, 2, 4];
+    let (mut sim, client) = metadata_cluster(5, ordered);
+    let warmup = client.create_stream("warmup");
+    assert_eq!(
+        result_code(submit_and_wait_for_reply(&mut sim, CLIENT, 0, warmup).body()),
+        Some(0)
+    );
+    sim.replica_crash(0);
+    let stale = hold_a_start_view(
+        &mut sim,
+        OLD_PRIMARY,
+        PROBER,
+        "the primary of view 1 never sent its StartView",
+    );
+    sim.replica_restart(0);
+    step_until(&mut sim, "the group never settled in view 1", |sim| {
+        (0..5).all(|replica| normal_in(sim, replica, 1))
+    });
+
+    let reply = submit_and_wait_for_reply(
+        &mut sim,
+        CLIENT,
+        OLD_PRIMARY,
+        client.create_stream("acknowledged"),
+    );
+    assert_eq!(result_code(reply.body()), Some(0));
+    let op = sim
+        .metadata_consensus(usize::from(OLD_PRIMARY))
+        .expect("the primary runs metadata")
+        .sequencer()
+        .current_sequence();
+    let checksum = journaled(&sim, OLD_PRIMARY, op);
+    assert!(checksum.is_some());
+    step_until(&mut sim, "the backup never journaled the stream", |sim| {
+        journaled(sim, PROBER, op) == checksum
+    });
+
+    // The old primary keeps only the backup. The others elect a newer view,
+    // which the backup hears of through heartbeats alone.
+    let (old_primary, prober) = (ProcessId::Replica(OLD_PRIMARY), ProcessId::Replica(PROBER));
+    for other in OTHERS.map(ProcessId::Replica) {
+        sim.network.set_link_filter(old_primary, other, false);
+        sim.network.set_link_filter(other, old_primary, false);
+        let inbound = sim.network.link_filter_mut(other, prober);
+        for command in [
+            Command::StartViewChange,
+            Command::DoViewChange,
+            Command::StartView,
+        ] {
+            inbound.remove(command);
+        }
+        let outbound = sim.network.link_filter_mut(prober, other);
+        for command in [
+            Command::StartViewChange,
+            Command::DoViewChange,
+            Command::RequestStartView,
+        ] {
+            outbound.remove(command);
+        }
+    }
+    step_until(&mut sim, "the backup never heard of a newer view", |sim| {
+        normal_in(sim, PROBER, 1)
+            && sim
+                .metadata_consensus(usize::from(PROBER))
+                .is_some_and(consensus::VsrConsensus::has_observed_newer_view)
+    });
+
+    // Its primary stops reaching it, so it probes behind the newer view.
+    sim.network
+        .link_filter_mut(old_primary, prober)
+        .remove(Command::Commit);
+    sim.network
+        .link_filter_mut(prober, old_primary)
+        .remove(Command::RequestStartView);
+    step_until(&mut sim, "the backup never started its probe", |sim| {
+        sim.metadata_consensus(usize::from(PROBER))
+            .is_some_and(|consensus| consensus.status() == Status::Recovering)
+    });
+
+    sim.network.resubmit(stale);
+    for _ in 0..LATE_DELIVERY_STEPS {
+        sim.step();
+    }
+    let consensus = sim
+        .metadata_consensus(usize::from(PROBER))
+        .expect("the backup runs metadata");
+    assert!(
+        consensus.sequencer().current_sequence() >= op,
+        "the StartView of view 1 rewound the backup to op {}, below op {op} that it acknowledged",
+        consensus.sequencer().current_sequence()
+    );
+    assert_eq!(journaled(&sim, PROBER, op), checksum);
+}
+
+#[test]
+fn given_a_probing_backup_when_an_old_start_view_of_its_view_arrives_should_keep_its_acknowledged_head()
+ {
+    deliver_a_start_view_of_its_own_view_to_a_probing_backup(false);
+}
+
+#[test]
+fn given_an_ordered_network_when_an_old_start_view_reaches_a_probing_backup_should_keep_its_acknowledged_head()
+ {
+    deliver_a_start_view_of_its_own_view_to_a_probing_backup(true);
 }
