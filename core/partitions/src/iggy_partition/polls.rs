@@ -567,22 +567,10 @@ where
         let refusal = match self.check_producer_batch(message) {
             Ok(ProducerAdmission::Append) => return true,
             Ok(ProducerAdmission::Duplicate { base_offset }) => {
-                // The batch committed, so the answer is a committed result,
-                // which also settles a send the client holds as uncertain.
-                let duplicate = build_reply_from_request(
-                    &self.consensus,
-                    header,
-                    send_confirmation_body(header.group, base_offset),
-                )
-                .transmute_header(|mut duplicate, output: &mut ReplyHeader| {
-                    duplicate.reserved[0] = ReplyHeader::COMMITTED_RESULT;
-                    duplicate.partition_incarnation = header.partition_incarnation;
-                    *output = duplicate;
-                });
                 Self::deliver_reply_or_log(
                     &self.consensus,
                     header,
-                    CachedReply::from(duplicate),
+                    CachedReply::from(self.producer_duplicate_reply(header, base_offset)),
                     reply.take(),
                     "producer duplicate reply send failed",
                 )
@@ -608,7 +596,27 @@ where
         false
     }
 
-    fn check_producer_batch(
+    /// The answer to a batch that the partition committed at `base_offset`.
+    /// It is a committed result, which also settles a send the client holds
+    /// as uncertain.
+    pub(super) fn producer_duplicate_reply(
+        &self,
+        header: &RoutedRequestHeader,
+        base_offset: u64,
+    ) -> Message<ReplyHeader> {
+        build_reply_from_request(
+            &self.consensus,
+            header,
+            send_confirmation_body(header.group, base_offset),
+        )
+        .transmute_header(|mut duplicate, output: &mut ReplyHeader| {
+            duplicate.reserved[0] = ReplyHeader::COMMITTED_RESULT;
+            duplicate.partition_incarnation = header.partition_incarnation;
+            *output = duplicate;
+        })
+    }
+
+    pub(super) fn check_producer_batch(
         &self,
         message: &Message<RoutedRequestHeader>,
     ) -> Result<ProducerAdmission, IggyError> {

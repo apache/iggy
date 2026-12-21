@@ -50,11 +50,15 @@
 //! same producers in between.
 //!
 //! The partition checks a request again when it gets it. A send it then
-//! refuses, such as a duplicate, leaves its messages in the object with
-//! nothing that names them. Each object claims the offsets its batches are
-//! expected to take, from what the partition minted and holds queued when
-//! the object is sealed and from the sends that wait here ahead of them, so
-//! a refused send counts in no claim of an object sealed after the refusal.
+//! refuses, such as one that skips a batch of its producer, leaves its
+//! messages in the object with nothing that names them. Each object claims
+//! the offsets its batches are expected to take, from what the partition
+//! minted and holds queued when the object is sealed and from the sends that
+//! wait here ahead of them, so a refused send counts in no claim of an
+//! object sealed after the refusal. An object sealed before it counts the
+//! send, so a send known to be a copy goes into no object: it is answered at
+//! once, as its partition answers a copy, or as not known to have committed
+//! while the first copy waits here.
 //!
 //! An object describes itself: its index names the partition of each batch,
 //! and carries the proof rows of the batches that the partitions this shard
@@ -102,7 +106,7 @@ use iggy_object_store::{
 };
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
-use message_bus::MessageBus;
+use message_bus::{MessageBus, is_auto_commit_client};
 use metadata::impls::metadata::StreamsFrontend;
 use partitions::{
     FreshObjectUploader, FreshProofs, FreshUploadOutcome, IggyPartition, RebuiltProofs,
@@ -204,6 +208,50 @@ struct StagedSend {
     blob_checksum: u64,
     tenure: Option<SendTenure>,
 }
+
+/// What a producer repeats when it sends a send again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum SendIdentity {
+    /// The request of a session.
+    Request {
+        client: u128,
+        session: u64,
+        request: u64,
+    },
+    /// The batch of an idempotent producer, which can come again through
+    /// another client.
+    Batch {
+        producer_id: u64,
+        epoch: u16,
+        base_sequence: u32,
+        message_count: u32,
+    },
+}
+
+impl SendIdentity {
+    /// The identities of the send with the header `header` and the batch
+    /// `batch`.
+    fn all_of(
+        header: &RoutedRequestHeader,
+        batch: &BatchHeader,
+    ) -> impl Iterator<Item = Self> + use<> {
+        let request = (!is_auto_commit_client(header.client)).then_some(Self::Request {
+            client: header.client,
+            session: header.session,
+            request: header.request,
+        });
+        let batch = batch.producer.map(|producer| Self::Batch {
+            producer_id: producer.producer_id(),
+            epoch: producer.epoch(),
+            base_sequence: producer.base_sequence(),
+            message_count: batch.message_count,
+        });
+        request.into_iter().chain(batch)
+    }
+}
+
+/// The sends of each partition that are not answered, by what names them.
+type UnansweredSends = BTreeSet<(IggyNamespace, SendIdentity)>;
 
 /// A send held back because the rewrites of its partition fell behind, or
 /// because its partition holds whole batches no stored manifest lists.
@@ -411,6 +459,9 @@ pub struct FreshWrites {
     /// may be in no journal yet, so nothing else says that its object is
     /// needed.
     awaited: Rc<RefCell<BTreeMap<u128, usize>>>,
+    /// The sends counted in [`Self::awaited`]. No two of them are copies of
+    /// one another, see [`IggyShard::answer_copied_send`].
+    unanswered: Rc<RefCell<UnansweredSends>>,
     /// Of each partition this shard sealed for, where that stands.
     cursors: RefCell<BTreeMap<IggyNamespace, SealCursor>>,
     /// The partitions whose proof rows wait for an object, each with when
@@ -461,6 +512,7 @@ impl FreshWrites {
             started_at,
             undelivered: Rc::default(),
             awaited: Rc::default(),
+            unanswered: Rc::default(),
             cursors: RefCell::default(),
             proofs_waiting: RefCell::default(),
             cluster_uid: Cell::new(0),
@@ -493,8 +545,13 @@ impl FreshWrites {
     }
 
     /// Keep `send` at the end of the queue of `namespace`, its bytes in the
-    /// share of its partition, and its object among the awaited ones.
+    /// share of its partition, its object among the awaited ones, and itself
+    /// among the unanswered sends.
     fn stage_send(&self, namespace: IggyNamespace, send: StagedSend) {
+        self.unanswered.borrow_mut().extend(
+            SendIdentity::all_of(send.request.header(), &send.batch)
+                .map(|identity| (namespace, identity)),
+        );
         *self
             .awaited
             .borrow_mut()
@@ -943,20 +1000,21 @@ where
         if self.fresh_send_over_pending_bytes(namespace, u64::from(header.size)) {
             return deny(&IggyError::TransientNotAccepted);
         }
-        let admitted = match convert_request_message(namespace, request, ChecksumMode::Skip) {
-            Ok(admitted) => admitted,
+        // Checked here as the seal places it, so that no send in a window
+        // keeps it from being sealed.
+        let admission = convert_request_message(namespace, request, ChecksumMode::Skip)
+            .and_then(|admitted| Ok((admitted_batch(&admitted)?, admitted)));
+        let (batch, admitted) = match admission {
+            Ok(admission) => admission,
             Err(error) => {
                 return deny(&error);
             }
         };
-        // Checked here as the seal places it, so that no send in a window
-        // keeps it from being sealed.
-        let admitted_send = admitted_batch(&admitted).and_then(|batch| {
-            let blob = admitted_blob(&admitted)?;
-            Ok((batch, placement::blob_checksum(blob), blob.len() as u64))
-        });
-        let (batch, blob_checksum, bytes) = match admitted_send {
-            Ok(admitted_send) => admitted_send,
+        if self.answer_copied_send(namespace, &admitted, &batch, &reply) {
+            return false;
+        }
+        let (blob_checksum, bytes) = match admitted_blob(&admitted) {
+            Ok(blob) => (placement::blob_checksum(blob), blob.len() as u64),
             Err(error) => {
                 return deny(&error);
             }
@@ -1001,6 +1059,46 @@ where
             let _: Option<u64> = self.close_fresh_window();
         }
         false
+    }
+
+    /// Answer `admitted`, the send of `batch` to `namespace` in its admitted
+    /// form, when it is a copy of an earlier one: as the partition that
+    /// holds that one answers it, or as not known to have committed while it
+    /// waits here or its answer is on the way. Returns whether it did.
+    ///
+    /// A copy takes no offset. In an object, it would shift the offsets that
+    /// every later batch sealed before its refusal claims.
+    fn answer_copied_send(
+        &self,
+        namespace: IggyNamespace,
+        admitted: &Message<RoutedRequestHeader>,
+        batch: &BatchHeader,
+        reply: &SubmitReply,
+    ) -> bool {
+        let header = admitted.header();
+        let held = self
+            .plane
+            .partitions()
+            .get_by_ns(&namespace)
+            .and_then(|partition| partition.answer_to_copy(admitted));
+        if let Some(answer) = held {
+            // A producer that stopped waiting has no use for the answer.
+            let _: Option<()> = reply.try_send(Some(answer.into_generic())).ok();
+            return true;
+        }
+        let waits = {
+            let unanswered = self.fresh_writes.unanswered.borrow();
+            SendIdentity::all_of(header, batch)
+                .any(|identity| unanswered.contains(&(namespace, identity)))
+        };
+        if waits {
+            let _: bool = Self::answer_partition_submit_deny(
+                header,
+                Some(reply.clone()),
+                &IggyError::TransientNotCommitted,
+            );
+        }
+        waits
     }
 
     /// A window numbered next, for a first send whose upload interval is
@@ -2063,11 +2161,13 @@ where
                 reply,
                 object_id,
                 bytes,
+                batch,
                 ..
             }) = send
             else {
                 return;
             };
+            let identities = SendIdentity::all_of(request.header(), &batch);
             self.release_staged_send(namespace, bytes);
             let (sender, receiver) = consensus::oneshot_channel();
             partitions
@@ -2076,6 +2176,7 @@ where
             // Awaited off the pump, as for any other submit: the commit that
             // fires the receiver needs the pump to keep draining acks.
             let awaited = Rc::clone(&fresh.awaited);
+            let unanswered = Rc::clone(&fresh.unanswered);
             let object = object_id.get();
             let commit_latency = self.metrics.fresh_commit_latency();
             let handed_at = Instant::now();
@@ -2083,6 +2184,7 @@ where
             self.bus.spawn(async move {
                 let committed = receiver.await.ok().map(Message::into_generic);
                 commit_latency.observe(handed_at.elapsed().as_secs_f64());
+                forget_unanswered(&unanswered, namespace, identities);
                 if settle_awaited(&awaited, object)
                     && let Some(remote) = remote
                 {
@@ -2144,6 +2246,11 @@ where
     /// backlog or for unpublished whole batches.
     fn deny_staged_send(&self, namespace: IggyNamespace, send: StagedSend) {
         self.release_staged_send(namespace, send.bytes);
+        forget_unanswered(
+            &self.fresh_writes.unanswered,
+            namespace,
+            SendIdentity::all_of(send.request.header(), &send.batch),
+        );
         let object = send.object_id.get();
         if settle_awaited(&self.fresh_writes.awaited, object)
             && let Some(remote) = self.plane.partitions().remote_segments()
@@ -2199,6 +2306,18 @@ fn sends_of(
         let first = queue.partition_point(|send| send.object < sequence);
         queue.range(first..)
     })
+}
+
+/// The send of `namespace` that `identities` name was answered.
+fn forget_unanswered(
+    unanswered: &RefCell<UnansweredSends>,
+    namespace: IggyNamespace,
+    identities: impl Iterator<Item = SendIdentity>,
+) {
+    let mut unanswered = unanswered.borrow_mut();
+    for identity in identities {
+        let _: bool = unanswered.remove(&(namespace, identity));
+    }
 }
 
 /// One send of `object` was answered. Returns whether it was the last.

@@ -271,10 +271,18 @@ pub(super) fn submit_send_to(
     request: u64,
     payload_len: usize,
 ) -> Receiver<Option<Message<GenericHeader>>> {
+    submit_request(owner, sized_send_request(partition, request, payload_len))
+}
+
+/// Submit `request`, as its producer does. Returns where its answer arrives.
+pub(super) fn submit_request(
+    owner: &IoTestShard,
+    request: Message<RoutedRequestHeader>,
+) -> Receiver<Option<Message<GenericHeader>>> {
     let (reply, answer) = channel(1);
     owner.senders[0]
         .try_send(ShardFrame::lifecycle(LifecycleFrame::PartitionSubmit {
-            request: sized_send_request(partition, request, payload_len),
+            request,
             reply,
             attachment: None,
         }))
@@ -315,6 +323,18 @@ async fn submit_send_to_when_room(
             Err(crossfire::TrySendError::Disconnected(_)) => panic!("the shard's inbox is gone"),
         }
     }
+}
+
+/// The status of the answer to a send, once it is there.
+pub(super) fn status(answer: &Receiver<Option<Message<GenericHeader>>>) -> u32 {
+    answer
+        .try_recv()
+        .unwrap()
+        .unwrap()
+        .try_into_typed::<iggy_binary_protocol::ReplyHeader>()
+        .unwrap()
+        .header()
+        .status
 }
 
 /// Objects with data this shard stored: every object it stored but those
@@ -562,8 +582,12 @@ impl GatedUploader {
         settle.send(stores).unwrap();
     }
 
+    pub(super) fn store(&self) -> &MemoryStore {
+        self.uploader.executor().store()
+    }
+
     fn keys(&self) -> Vec<String> {
-        self.uploader.executor().store().keys()
+        self.store().keys()
     }
 }
 

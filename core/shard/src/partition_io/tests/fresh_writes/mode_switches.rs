@@ -81,17 +81,6 @@ fn placed_at(owner: &IoTestShard, offset: u64) -> bool {
         .holds_placed
 }
 
-fn status(answer: &Receiver<Option<Message<GenericHeader>>>) -> u32 {
-    answer
-        .try_recv()
-        .unwrap()
-        .unwrap()
-        .try_into_typed::<iggy_binary_protocol::ReplyHeader>()
-        .unwrap()
-        .header()
-        .status
-}
-
 /// The topic switches to `geo_tiered` while a send waits for its upload.
 /// The sends after the switch wait for it and then go to the partition
 /// with their messages, in the order they came, so none overtakes it and
