@@ -444,15 +444,21 @@ where
                 cut_checksum,
                 target_view,
                 ..
-            } => drive_post_cut(
-                &mut handovers,
-                record,
-                namespace,
-                partition,
-                installed,
-                (cut_op, cut_checksum, target_view),
-                now,
-            ),
+            } => {
+                let action = drive_post_cut(
+                    &mut handovers,
+                    record,
+                    namespace,
+                    partition,
+                    installed,
+                    (cut_op, cut_checksum, target_view),
+                    now,
+                );
+                if partition.consensus().configuration_epoch() != installed {
+                    self.drop_transfers_of_left_epoch(namespace.inner());
+                }
+                action
+            }
             MovePhase::Staging
             | MovePhase::Cancelling
             | MovePhase::Completed
@@ -916,7 +922,7 @@ fn report_once(
     }
 }
 
-fn group_cut(record: &MoveRecord) -> Option<GroupCut> {
+pub fn group_cut(record: &MoveRecord) -> Option<GroupCut> {
     let target = GroupConfiguration::try_from(&record.target).ok()?;
     let designated = record
         .target

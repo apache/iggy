@@ -204,6 +204,55 @@ fn given_a_child_move_under_a_cancelled_evacuation_when_cancelled_should_abandon
 }
 
 #[test]
+fn given_a_cancelling_move_when_its_incoming_node_restarts_should_remount_the_learner_copy() {
+    let mut moving = joining(CANCEL_SEED);
+    let movement = stage(&mut moving);
+    let record = moving.record(movement);
+    let primary = moving
+        .source_primary(&record)
+        .expect("the source serves while the learner stages");
+    // Without acknowledgements the source commits no abandonment, so the
+    // move stays cancelling and its cut could still win.
+    let backups: Vec<u8> = moving
+        .source
+        .iter()
+        .copied()
+        .filter(|node| *node != primary)
+        .collect();
+    for backup in backups {
+        set_link_drops(&mut moving.sim, backup, primary, Some(is_moved_prepare_ok));
+    }
+    cancel_move(&mut moving, movement);
+    let incoming = moving.incoming()[0];
+    moving.persist_applied_metadata(&[incoming]);
+    moving.sim.replica_crash(incoming);
+    moving.sim.replica_restart(incoming);
+    assert_eq!(
+        moving
+            .applied_record(incoming, movement)
+            .map(|record| record.phase),
+        Some(MovePhase::Cancelling),
+        "node {incoming} remounts from metadata that holds the cancel"
+    );
+    let remounted = (0..SETUP_STEPS).any(|_| {
+        moving.sim.step();
+        assert_eq!(moving.record(movement).phase, MovePhase::Cancelling);
+        moving.with_copy(incoming, |copy| copy.consensus().is_learner()) == Some(true)
+    });
+    assert!(
+        remounted,
+        "node {incoming} lost its learner copy while the move was cancelling: {:?}",
+        moving.states()
+    );
+    heal(&mut moving);
+    let decided = (0..MOVE_STEPS).any(|_| {
+        moving.sim.step();
+        moving.record(movement).phase == MovePhase::Abandoned
+    });
+    assert!(decided, "{:?}", moving.record(movement));
+}
+
+#[test]
 fn given_a_prepared_abandonment_when_the_source_primary_stops_before_its_commit_should_decide_it_once()
  {
     for every_backup in [true, false] {

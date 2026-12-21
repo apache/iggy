@@ -33,6 +33,7 @@ use super::common_move::{
 use super::partition_primary_routing::{
     RAW_REQUEST_START, data_request, partition_route, pause_node,
 };
+use super::partition_state_transfer::{FULLY_SERVED_MARKER, INSTALL_MARKER};
 use super::register_forwarding::connect_without_login;
 #[cfg(target_os = "linux")]
 use super::release_compatibility::{ServerBuild, assert_stopped_cleanly};
@@ -68,7 +69,8 @@ use iggy_common::{
 use integration::harness::disk::read_replicated_consumer_offset;
 use integration::harness::disk::{SegmentReader, installed_payloads_complete};
 use integration::harness::{
-    TestBinary, TestHarness, TestServerConfig, wait_for_consumer_group_assignment,
+    TestBinary, TestHarness, TestServerConfig, resolve_config_paths,
+    wait_for_consumer_group_assignment,
 };
 use reqwest::StatusCode;
 use tokio::net::TcpStream;
@@ -95,6 +97,14 @@ const PRODUCER_ID: u64 = 13_000;
 const PHASE_POLL: Duration = Duration::from_millis(5);
 const BOOT_MARKER: &str = "The disk of this node has storage incarnation";
 const RECOVERY_EXIT: &str = "left storage recovery";
+const SERVING_MARKER: &str = "serving partition state transfer";
+/// Repair ring entries a partition keeps, so a longer history stages through
+/// a state transfer.
+const EVICTED_RING_CAPACITY: &str = "64";
+/// One op per message, past the repair ring.
+const HISTORY_OPS: u32 = 100;
+/// How long the move must keep staging while its learner pulls no chunk.
+const CHUNK_HOLD: Duration = Duration::from_secs(5);
 
 #[tokio::test]
 async fn given_a_three_copy_partition_on_four_voters_when_its_source_primary_stops_after_the_cut_should_move_it_once_and_keep_every_message()
@@ -1602,4 +1612,108 @@ async fn given_a_real_parked_poll_when_cut_is_committed_should_wake() {
     expect_single_move(&admin, admitted.operation_id).await;
     send(&admin, &stream, &topic, 0, 20..21).await;
     expect_messages(&admin, &stream, &topic, 0, 21).await;
+}
+
+/// A four-node cluster that drops each state chunk pull while `held` is set.
+fn chunk_held_cluster() -> (TestHarness, Arc<AtomicBool>) {
+    let held = Arc::new(AtomicBool::new(false));
+    let observed = Arc::clone(&held);
+    let overrides = HashMap::from([
+        ("sharding.cpu_allocation".to_owned(), "2".to_owned()),
+        (
+            "partition.evicted_ring_capacity".to_owned(),
+            EVICTED_RING_CAPACITY.to_owned(),
+        ),
+    ]);
+    let env = resolve_config_paths(&overrides).expect("valid server config paths");
+    let harness = TestHarness::builder()
+        .cluster_nodes(4)
+        .server(TestServerConfig::builder().extra_envs(env).build())
+        .filter_peer_frames(move |frame| {
+            !observed.load(Ordering::Acquire)
+                || frame[std::mem::offset_of!(GenericHeader, command)]
+                    != Command::RequestStateChunk as u8
+        })
+        .build()
+        .expect("chunk-held cluster");
+    (harness, held)
+}
+
+#[tokio::test]
+async fn given_a_learner_that_pulls_no_chunk_when_its_move_runs_should_not_cut_before_it_holds_the_history()
+ {
+    let (mut harness, held) = chunk_held_cluster();
+    harness.start().await.expect("start cluster");
+    let client = root_client(&harness, 0).await;
+    let ids = create_topic(
+        &client,
+        STREAM_NAME,
+        TOPIC_NAME,
+        &TopicCreateOptions {
+            partitions_count: Some(1),
+            replication_factor: Some(3),
+            messages_required_to_save: Some(1),
+            ..TopicCreateOptions::default()
+        },
+    )
+    .await;
+    let stream = Identifier::numeric(ids.0).expect("stream id");
+    let topic = Identifier::numeric(ids.1).expect("topic id");
+    for index in 0..HISTORY_OPS {
+        send(&client, &stream, &topic, MOVED_PARTITION, index..index + 1).await;
+    }
+    let primary = partition_route(&client, &stream, &topic, MOVED_PARTITION)
+        .await
+        .primary_replica;
+    let planned = plan_move(
+        &harness,
+        ids,
+        MOVED_PARTITION,
+        3,
+        primary,
+        FirstPrimary::Kept,
+    );
+    held.store(true, Ordering::Release);
+    let admitted = admit_move(&client, &planned.request).await;
+    let deadline = Instant::now() + MOVE_BUDGET;
+    while (0..harness.cluster_size())
+        .all(|node| harness.node(node).stdout_occurrences(SERVING_MARKER) == 0)
+    {
+        assert!(
+            Instant::now() < deadline,
+            "no source offered node {} a state transfer",
+            planned.incoming
+        );
+        sleep(POLL_INTERVAL).await;
+    }
+    // Far fewer sends than the staged lag, so a learner that the manifest
+    // alone staged would still count as staged.
+    let mut sent = HISTORY_OPS;
+    let release_at = Instant::now() + CHUNK_HOLD;
+    while Instant::now() < release_at {
+        let moved = movement(&client, admitted.operation_id).await;
+        assert_eq!(
+            (moved.phase, moved.cut_op),
+            (ClusterGroupMovePhase::Staging, 0),
+            "the move cut while node {} held only its transfer manifest: {moved:?}",
+            planned.incoming
+        );
+        send(&client, &stream, &topic, MOVED_PARTITION, sent..sent + 1).await;
+        sent += 1;
+        sleep(POLL_INTERVAL).await;
+    }
+    held.store(false, Ordering::Release);
+    await_move(&harness, &planned).await;
+    expect_single_move(&client, admitted.operation_id).await;
+    expect_messages(&client, &stream, &topic, MOVED_PARTITION, sent).await;
+    assert!(
+        harness
+            .node(usize::from(planned.incoming))
+            .stdout_occurrences(INSTALL_MARKER)
+            > 0
+            && (0..harness.cluster_size())
+                .any(|node| harness.node(node).stdout_occurrences(FULLY_SERVED_MARKER) > 0),
+        "node {} staged the history without a state transfer",
+        planned.incoming
+    );
 }

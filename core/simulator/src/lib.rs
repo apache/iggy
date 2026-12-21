@@ -1180,10 +1180,6 @@ impl Simulator {
     /// # Panics
     /// As [`Self::step`].
     pub fn step_with_senders(&mut self) -> Vec<(u8, Message<ReplyHeader>)> {
-        // Ahead of this step's own traffic, so a driver sees replies in delivery
-        // order rather than the order a handshake happened to interrupt.
-        let mut client_replies = std::mem::take(&mut self.deferred_client_replies);
-
         // Phase 0: Fire the pumps' consensus-tick timers (view change,
         // retransmits) and run them to quiescence. Crashed replicas have no
         // live pump tasks, so they are skipped implicitly.
@@ -1192,6 +1188,16 @@ impl Simulator {
         self.executor.advance_time(CONSENSUS_TICK_INTERVAL);
         self.run_pumps();
         self.persist_retirements();
+        self.exchange_packets()
+    }
+
+    /// Phases 1 to 3 of [`Self::step_with_senders`] without the consensus tick
+    /// of phase 0. The network time advances, but the replica clocks do not,
+    /// so no timer of a pump fires.
+    fn exchange_packets(&mut self) -> Vec<(u8, Message<ReplyHeader>)> {
+        // Ahead of this step's own traffic, so a driver sees replies in delivery
+        // order rather than the order a handshake happened to interrupt.
+        let mut client_replies = std::mem::take(&mut self.deferred_client_replies);
 
         // Phase 1: Deliver ready packets from the network into the shard
         // routers. `dispatch` classifies and enqueues onto the owning

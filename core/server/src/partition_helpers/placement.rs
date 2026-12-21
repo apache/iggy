@@ -43,17 +43,20 @@ pub struct GroupPlacement {
     pub committed_view: Option<u32>,
     /// The open move, with the first view of its target once its cut committed.
     pub transition: Option<(AuthorizedTransition, Option<u32>)>,
-    pub(super) singleton_cut: Option<SingletonCut>,
+    pub(super) staged_cut: Option<StagedCut>,
 }
 
+/// The committed cut of a move whose target is a single node or holds only
+/// incoming nodes. No other target voter holds the history then, so an
+/// incoming node keeps staging through the cut as a source-epoch learner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct SingletonCut {
+pub(super) struct StagedCut {
     pub(super) operation: u64,
     pub(super) op: u64,
     pub(super) checksum: u128,
 }
 
-impl SingletonCut {
+impl StagedCut {
     pub(super) fn confirmed_by(self, handover: &Handover, target: &GroupConfiguration) -> bool {
         handover.epoch() == target.epoch()
             && handover.confirmed_cut().is_some_and(|confirmed| {
@@ -70,7 +73,7 @@ impl From<ReplicaSet> for GroupPlacement {
             committed: GroupConfiguration::derived(members),
             committed_view: None,
             transition: None,
-            singleton_cut: None,
+            staged_cut: None,
         }
     }
 }
@@ -91,8 +94,10 @@ impl GroupPlacement {
         } else {
             partition.configuration(nodes)?
         };
-        let (singleton_cut, transition) = match transition.map(|record| (record, record.phase)) {
-            Some((record, MovePhase::Staging)) => (
+        let (staged_cut, transition) = match transition.map(|record| (record, record.phase)) {
+            // A cut can still win the race against a cancel in the source
+            // log, so a cancelling move keeps staging its incoming nodes.
+            Some((record, MovePhase::Staging | MovePhase::Cancelling)) => (
                 None,
                 Some((
                     AuthorizedTransition {
@@ -111,11 +116,13 @@ impl GroupPlacement {
                     ..
                 },
             )) => (
-                (record.target.members.len() == 1).then_some(SingletonCut {
-                    operation: record.operation_id,
-                    op: cut_op,
-                    checksum: cut_checksum,
-                }),
+                (record.target.members.len() == 1 || record.all_targets_incoming()).then_some(
+                    StagedCut {
+                        operation: record.operation_id,
+                        op: cut_op,
+                        checksum: cut_checksum,
+                    },
+                ),
                 Some((
                     AuthorizedTransition {
                         target: GroupConfiguration::try_from(&record.target)?,
@@ -124,11 +131,15 @@ impl GroupPlacement {
                     Some(target_view),
                 )),
             ),
-            _ => (None, None),
+            Some((
+                _,
+                MovePhase::Confirmed { .. } | MovePhase::Completed | MovePhase::Abandoned,
+            ))
+            | None => (None, None),
         };
         Ok(Self {
             committed,
-            singleton_cut,
+            staged_cut,
             committed_view: (partition.configuration_epoch != 0).then_some(partition.epoch_view),
             transition,
         })
@@ -136,12 +147,14 @@ impl GroupPlacement {
 
     /// Whether `node` copies the group as a learner of its open move, which
     /// adds `node` to a committed configuration that does not hold it.
-    /// A singleton target keeps its source-epoch learner after the cut until it confirms the new configuration. It has no other target voter to copy from.
+    /// Past the cut, only a target that is a single node or holds only
+    /// incoming nodes keeps its source-epoch learners until they enter it.
+    /// No other target voter holds the history for them to copy from.
     #[must_use]
     pub fn stages(&self, node: u8) -> bool {
         self.committed.members().member(node).is_none()
             && self.transition.is_some_and(|(transition, _)| {
-                (!transition.cut_committed || self.singleton_cut.is_some())
+                (!transition.cut_committed || self.staged_cut.is_some())
                     && transition.target.members().member(node).is_some()
             })
     }
@@ -186,7 +199,7 @@ impl GroupPlacement {
             transition: self.transition.map(|(transition, _)| transition),
         };
         let restored = authority.restore(node, storage, recorded)?;
-        let role = if self.singleton_cut.is_some() && self.stages(node) {
+        let role = if self.staged_cut.is_some() && self.stages(node) {
             RestoredRole::Learner(self.committed)
         } else {
             restored
@@ -216,14 +229,15 @@ impl GroupPlacement {
         }
     }
 
-    /// Resolve a singleton move after the local WAL reopens.
+    /// Once the local WAL reopens, promote a staging learner that already
+    /// holds the staged cut to a voter of the target.
     #[must_use]
     pub fn recover_group(
         &self,
         resolved: ResolvedGroup,
         persistence: &PartitionPersistence,
     ) -> ResolvedGroup {
-        if let Some(cut) = self.singleton_cut
+        if let Some(cut) = self.staged_cut
             && let Some((transition, view)) = self.transition
             && resolved.learners.is_some()
             && (persistence.checksum(cut.op) == Some(cut.checksum)
@@ -251,13 +265,14 @@ impl GroupPlacement {
         checkpoint_op: u64,
         handover: Option<&Handover>,
     ) -> bool {
-        let Some(cut) = self.singleton_cut else {
+        let Some(cut) = self.staged_cut else {
             return false;
         };
         let Some((transition, _)) = self.transition else {
             return false;
         };
-        transition.target.members().member(node).is_some()
+        transition.target.members().len() == 1
+            && transition.target.members().member(node).is_some()
             && checkpoint_op > cut.op
             && !handover.is_some_and(|handover| cut.confirmed_by(handover, &transition.target))
     }

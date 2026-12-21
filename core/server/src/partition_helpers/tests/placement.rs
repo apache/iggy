@@ -16,8 +16,15 @@
 // under the License.
 
 use super::*;
+use crate::partition_reconciler::incoming_copy;
+use metadata::stm::cluster::{MovePhase, MoveRecord, StoredConfiguration};
 use partitions::handover::{CONFIRM_GROUP, CUT_GROUP, GroupCut};
 use partitions::state_machine::{Applied, MachineCommand, PartitionStateMachine};
+use std::collections::BTreeMap;
+
+/// Nodes of the cluster the move fixtures run in: room for a disjoint target.
+const MOVE_NODES: u8 = 6;
+const INCOMING: u8 = 3;
 
 #[test]
 fn given_a_static_group_without_a_move_when_resolving_should_keep_the_derived_voters() {
@@ -237,7 +244,7 @@ async fn given_a_singleton_cut_when_the_wal_matches_should_restore_the_target_as
         .unwrap();
     for (recorded, learner) in [(checksum, false), (checksum ^ 1, true)] {
         let mut placement = singleton_move(true);
-        placement.singleton_cut = Some(SingletonCut {
+        placement.staged_cut = Some(StagedCut {
             operation: 8,
             op: 1,
             checksum: recorded,
@@ -252,7 +259,7 @@ async fn given_a_singleton_cut_when_the_wal_matches_should_restore_the_target_as
 #[test]
 fn given_a_checkpoint_past_the_cut_when_restoring_should_require_the_same_confirmed_move() {
     let placement = singleton_move(true);
-    let expected = placement.singleton_cut.unwrap();
+    let expected = placement.staged_cut.unwrap();
     let target = placement.transition.unwrap().0.target;
     let cut = GroupCut {
         authorized_op: expected.operation,
@@ -288,14 +295,14 @@ fn given_a_checkpoint_past_the_cut_when_restoring_should_require_the_same_confir
     restored.restore(&bytes).unwrap();
     assert!(expected.confirmed_by(&restored, &target));
     assert!(
-        !SingletonCut {
+        !StagedCut {
             operation: expected.operation + 1,
             ..expected
         }
         .confirmed_by(&restored, &target)
     );
     assert!(
-        !SingletonCut {
+        !StagedCut {
             op: expected.op + 1,
             ..expected
         }
@@ -315,7 +322,7 @@ fn singleton_move(cut_committed: bool) -> GroupPlacement {
     .unwrap();
     GroupPlacement {
         committed: GroupConfiguration::derived(ReplicaSet::all(1)),
-        singleton_cut: cut_committed.then_some(SingletonCut {
+        staged_cut: cut_committed.then_some(StagedCut {
             operation: 8,
             op: 9,
             checksum: 5,
@@ -348,7 +355,7 @@ fn moving(cut_committed: bool, target_view: Option<u32>) -> GroupPlacement {
             },
             target_view,
         )),
-        singleton_cut: None,
+        staged_cut: None,
     }
 }
 
@@ -362,4 +369,191 @@ fn resolve(
 
 fn incarnation(node: u8) -> StorageIncarnation {
     StorageIncarnation::from(u128::from(node) + 100)
+}
+
+#[test]
+fn given_a_move_in_any_phase_when_a_node_mounts_an_incoming_copy_should_resolve_its_role() {
+    let metadata = moving_partition();
+    for target in [[0, 1, INCOMING], [INCOMING, 4, 5]] {
+        for phase in [
+            MovePhase::Staging,
+            MovePhase::Cancelling,
+            cut_committed(),
+            MovePhase::Confirmed {
+                cut_op: 9,
+                cut_checksum: 5,
+                target_view: TARGET_VIEW,
+                confirm_op: 10,
+            },
+            MovePhase::Completed,
+            MovePhase::Abandoned,
+        ] {
+            let record = move_record(target, phase);
+            let placement =
+                GroupPlacement::committed(&metadata, Some(&record), MOVE_NODES).expect("placement");
+            for node in (0..MOVE_NODES).filter(|node| incoming_copy(&record, *node)) {
+                assert!(
+                    resolve(&placement, node, incarnation(node)).is_ok(),
+                    "{phase:?} to {target:?}: placement refuses the incoming copy of node {node}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn given_a_cut_to_only_incoming_nodes_when_a_target_copy_restarts_should_stage_it_from_the_source()
+{
+    let metadata = moving_partition();
+    let disjoint = GroupPlacement::committed(
+        &metadata,
+        Some(&move_record([INCOMING, 4, 5], cut_committed())),
+        MOVE_NODES,
+    )
+    .expect("placement");
+    for node in [INCOMING, 4, 5] {
+        assert!(disjoint.stages(node), "node {node}");
+        let resolved = resolve(&disjoint, node, incarnation(node)).expect("learner");
+        assert_eq!(
+            resolved.configuration, disjoint.committed,
+            "node {node} copies the sealed source, no target voter holds the history"
+        );
+        assert!(resolved.learners.is_some(), "node {node}");
+    }
+    let overlapping = GroupPlacement::committed(
+        &metadata,
+        Some(&move_record([0, 1, INCOMING], cut_committed())),
+        MOVE_NODES,
+    )
+    .expect("placement");
+    assert!(
+        !overlapping.stages(INCOMING),
+        "retained voters carry the history into the target"
+    );
+}
+
+#[compio::test]
+async fn given_a_cancelling_move_when_its_incoming_copy_reloads_should_keep_staging_it() {
+    let namespace = IggyNamespace::new(1, 1, 0);
+    let metadata = moving_partition();
+    let placement = |phase| {
+        GroupPlacement::committed(
+            &metadata,
+            Some(&move_record([0, 1, INCOMING], phase)),
+            MOVE_NODES,
+        )
+        .expect("placement")
+    };
+    let root = tempfile::tempdir().unwrap();
+    let config = solo_config(&root);
+    let partitions = solo_partitions(&config);
+    let dates = || StorageDates {
+        revision: Some(9),
+        birth: Some(9),
+        incarnation: Some(incarnation(INCOMING)),
+        ..StorageDates::default()
+    };
+    let built = build_partition_fresh(
+        &config,
+        dates(),
+        &solo_partitions_config(&config),
+        FreshPartition {
+            namespace,
+            stats: Arc::new(PartitionStats::default()),
+            created_revision: metadata.created_revision,
+            created_op: metadata.created_op,
+            created_at_us: 0,
+            runtime_options: TopicRuntimeOptions::default().into(),
+            cluster_id: CLUSTER,
+            self_replica_id: INCOMING,
+        },
+        placement(MovePhase::Staging),
+        0,
+        Rc::new(IggyMessageBus::new(0)),
+    )
+    .await
+    .expect("incoming learner");
+    assert!(built.consensus().is_learner());
+    drop(built);
+
+    let (loaded, _) = load_partition_or_fence(
+        PartitionLoad {
+            config: &config,
+            dates: dates(),
+            namespace,
+            partition_stats: Arc::new(PartitionStats::default()),
+            partition_metadata: &metadata,
+            topic_runtime: TopicRuntimeOptions::default().into(),
+            cluster_id: CLUSTER,
+            self_replica_id: INCOMING,
+        },
+        placement(MovePhase::Cancelling),
+        Rc::new(IggyMessageBus::new(0)),
+        &partitions,
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(
+        !partitions.is_tombstoned(&namespace),
+        "the cut can still win the race, so the copy must survive the cancel"
+    );
+    assert!(loaded.expect("reloaded copy").consensus().is_learner());
+}
+
+/// Partition 1/1/0 committed on nodes 0, 1 and 2 at epoch 0.
+fn moving_partition() -> Partition {
+    Partition {
+        created_op: 7,
+        members: Some(ReplicaSet::new(&[0, 1, 2]).expect("source")),
+        ..Partition::new(
+            0,
+            IggyNamespace::new(1, 1, 0).inner(),
+            IggyTimestamp::now(),
+            7,
+            0,
+        )
+    }
+}
+
+fn cut_committed() -> MovePhase {
+    MovePhase::CutCommitted {
+        cut_op: 9,
+        cut_checksum: 5,
+        cut_view: 1,
+        target_view: TARGET_VIEW,
+    }
+}
+
+/// A move of [`moving_partition`] to `target`, with the disks of
+/// [`incarnation`].
+fn move_record(target: [u8; 3], phase: MovePhase) -> MoveRecord {
+    MoveRecord {
+        operation_id: 8,
+        request_id: 1,
+        namespace: IggyNamespace::new(1, 1, 0).inner(),
+        partition_incarnation: 7,
+        source: StoredConfiguration {
+            epoch: 0,
+            members: vec![0, 1, 2],
+            incarnations: Vec::new(),
+        },
+        target: StoredConfiguration {
+            epoch: 1,
+            members: target.to_vec(),
+            incarnations: target.iter().copied().map(incarnation).collect(),
+        },
+        primary_node: target[0],
+        phase,
+        acked_nodes: 0,
+        released_nodes: 0,
+        store_checks: BTreeMap::new(),
+        waived_nodes: 0,
+        abandonment: None,
+        retained_donors: BTreeMap::new(),
+        superseded_by: None,
+        created_at_us: 0,
+        updated_op: 0,
+        staged_nodes: 0,
+    }
 }

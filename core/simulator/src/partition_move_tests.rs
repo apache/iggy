@@ -39,11 +39,12 @@ use partitions::state_machine::MachineCommand;
 use server_common::sharding::IggyNamespace;
 use server_common::{Message, MessageBag};
 use std::cell::Cell;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use strum::{EnumIter, IntoEnumIterator};
 
 mod cancellation;
 mod cut_report;
+mod epoch_entry;
 mod scaling;
 
 const STREAM: &str = "moves";
@@ -60,6 +61,11 @@ const DOWN_STEPS: usize = 1_500;
 const REBUILD_STEPS: usize = 200_000;
 const SENDS_BEFORE: usize = 3;
 const SENDS_AFTER: usize = 3;
+/// How long cut-off learners stay cut off past the stranded-copy grace.
+const STRANDED_MARGIN: Duration = Duration::from_secs(10);
+/// A stream created only to journal a metadata prepare after the move's
+/// last phase change.
+const FOLLOW_UP_STREAM: &str = "follow-up";
 
 thread_local! {
     static MOVED_GROUP: Cell<u64> = const { Cell::new(0) };
@@ -211,6 +217,137 @@ fn given_a_reorder_when_a_member_misses_the_cut_should_rebuild_its_copy_in_the_t
     );
     moving.send_until_acked();
     moving.settle(Fault::None);
+}
+
+/// A learner cut off from the cut converts its repair to a state transfer,
+/// which the simulator does not serve, so this test ends at the grace.
+#[test]
+fn given_a_move_to_only_incoming_nodes_when_its_learners_miss_the_cut_past_the_grace_should_keep_their_copies()
+ {
+    let mut moving = placed(DISJOINT_SEED, 6, &|_, idle| {
+        idle.iter().copied().take(3).collect()
+    });
+    moving.send_until_acked();
+    let operation_id = moving.admit();
+    let incoming = moving.incoming();
+    let mut cut_off = false;
+    let mut staged = Vec::new();
+    let mut keep_until = None;
+    for step in 0..MOVE_STEPS {
+        let record = moving.record(operation_id);
+        if !cut_off {
+            cut_off = moving.cut_off_learners_at_drain(&record);
+        }
+        let now = moving.sim.executor.timer().monotonic_now();
+        if cut_off && keep_until.is_none() && matches!(record.phase, MovePhase::CutCommitted { .. })
+        {
+            staged = incoming
+                .iter()
+                .map(|node| moving.with_copy(*node, |copy| copy.consensus().commit_min()))
+                .collect();
+            keep_until = Some(
+                now + Duration::from_micros(crate::STRANDED_COPY_GRACE_MICROS) + STRANDED_MARGIN,
+            );
+        }
+        if keep_until.is_some_and(|at| now >= at) {
+            for (&node, &staged) in incoming.iter().zip(&staged) {
+                assert_eq!(
+                    moving.with_copy(node, |copy| (
+                        copy.consensus().is_learner(),
+                        copy.consensus().configuration_epoch(),
+                        copy.consensus().commit_min()
+                    )),
+                    staged.map(|commit| (true, record.source.epoch, commit)),
+                    "node {node} must keep its staged learner copy while no target voter holds \
+                     the history: {:?}",
+                    moving.states()
+                );
+            }
+            return;
+        }
+        if step % 200 == 0 {
+            moving.try_send();
+        }
+        moving.sim.step();
+    }
+    panic!(
+        "the learners were never cut off past the grace: {:?}",
+        moving.record(operation_id)
+    );
+}
+
+/// A restarted learner pulls its history through a state transfer, which the
+/// simulator does not serve, so this test ends at the remount.
+#[test]
+fn given_a_move_to_only_incoming_nodes_when_its_learners_restart_after_the_cut_should_remount_their_learner_copies()
+ {
+    let mut moving = placed(DISJOINT_SEED, 6, &|_, idle| {
+        idle.iter().copied().take(3).collect()
+    });
+    moving.send_until_acked();
+    let operation_id = moving.admit();
+    let incoming = moving.incoming();
+    let mut cut_off = false;
+    let record = (0..MOVE_STEPS)
+        .find_map(|step| {
+            let record = moving.record(operation_id);
+            if !cut_off {
+                cut_off = moving.cut_off_learners_at_drain(&record);
+            }
+            if cut_off
+                && incoming.iter().all(|node| {
+                    moving
+                        .applied_record(*node, operation_id)
+                        .is_some_and(|record| {
+                            matches!(record.phase, MovePhase::CutCommitted { .. })
+                        })
+                })
+            {
+                return Some(record);
+            }
+            if step % 200 == 0 {
+                moving.try_send();
+            }
+            moving.sim.step();
+            None
+        })
+        .expect("each learner applies the cut while it is cut off");
+    moving.persist_applied_metadata(&incoming);
+    for &node in &incoming {
+        moving.sim.replica_crash(node);
+        moving.sim.replica_restart(node);
+        assert!(
+            moving
+                .applied_record(node, operation_id)
+                .is_some_and(|record| matches!(record.phase, MovePhase::CutCommitted { .. })),
+            "node {node} remounts from metadata that holds the cut"
+        );
+    }
+    let mut remounted = vec![None; incoming.len()];
+    for _ in 0..SETUP_STEPS {
+        if remounted.iter().all(Option::is_some) {
+            break;
+        }
+        moving.sim.step();
+        for (role, &node) in remounted.iter_mut().zip(&incoming) {
+            if role.is_none() {
+                *role = moving.with_copy(node, |copy| {
+                    (
+                        copy.consensus().is_learner(),
+                        copy.consensus().configuration_epoch(),
+                    )
+                });
+            }
+        }
+    }
+    for (role, &node) in remounted.iter().zip(&incoming) {
+        assert_eq!(
+            *role,
+            Some((true, record.source.epoch)),
+            "node {node} must restage from the source, which alone holds the cut: {:?}",
+            moving.states()
+        );
+    }
 }
 
 fn run_move(seed: u64, nodes: u8, fault: Fault, choose: impl Fn(&[u8], &[u8]) -> Vec<u8>) {
@@ -639,6 +776,27 @@ impl Moving {
             .collect()
     }
 
+    /// Once the source drains, drop each frame of the moved group from the
+    /// source to the incoming nodes, so the cut commits while no learner holds
+    /// it. `true` once the drops are in place.
+    fn cut_off_learners_at_drain(&mut self, record: &MoveRecord) -> bool {
+        let draining = self.source_primary(record).is_some_and(|primary| {
+            self.with_copy(primary, |copy| copy.handover_drain_deadline().is_some()) == Some(true)
+        });
+        if draining {
+            self.set_learner_drops(Some(is_moved_group));
+        }
+        draining
+    }
+
+    fn set_learner_drops(&mut self, drops: Option<fn(&Packet) -> bool>) {
+        for node in self.incoming() {
+            for peer in self.source.clone() {
+                set_link_drops(&mut self.sim, peer, node, drops);
+            }
+        }
+    }
+
     fn witness_node(&self) -> u8 {
         *self
             .target
@@ -797,6 +955,33 @@ impl Moving {
         self.streams()
             .move_record(operation_id)
             .expect("metadata keeps the record of an admitted move")
+    }
+
+    /// The record as `node` applied it. A restarted node remounts its copies
+    /// from the metadata it replays, not from the cluster's newest view.
+    fn applied_record(&self, node: u8, operation_id: u64) -> Option<MoveRecord> {
+        self.sim.replicas[usize::from(node)].shards[0]
+            .plane
+            .metadata()
+            .mux_stm
+            .streams()
+            .move_record(operation_id)
+    }
+
+    /// Journal one more metadata prepare on `nodes`. A restarted node replays
+    /// only through the commit point that its last journaled prepare carries.
+    fn persist_applied_metadata(&mut self, nodes: &[u8]) {
+        let request = self.client.create_stream(FOLLOW_UP_STREAM);
+        let write = commit_write(&mut self.sim, self.client.client_id(), 0, request);
+        let journaled = (0..SETUP_STEPS).any(|_| {
+            self.sim.step();
+            nodes.iter().all(|node| {
+                self.sim
+                    .metadata_consensus(usize::from(*node))
+                    .is_some_and(|consensus| consensus.commit_min() >= write)
+            })
+        });
+        assert!(journaled, "{nodes:?} never committed metadata op {write}");
     }
 
     fn streams(&self) -> &metadata::stm::stream::Streams {

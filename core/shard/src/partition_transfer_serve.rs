@@ -542,11 +542,7 @@ where
                 TransferDescriptor::available(&offer.manifest(), offer.commit_op, view, commit_max),
             )
             .await;
-        if offered {
-            if let TransferPeer::Learner(node) = requester {
-                partition.note_staged(node, offer.commit_op);
-            }
-        } else {
+        if !offered {
             // Nothing pulls an offer that went out as a refusal. Its entry
             // would hold an admission slot for as long as the requester asks,
             // its lease would keep later writes in repair memory until it
@@ -782,6 +778,12 @@ where
         };
         if artifact == last_artifact && end >= artifact_bytes.len() && !served.fully_served {
             served.fully_served = true;
+            // A learner counts as staged only once it pulled the whole
+            // history. The manifest alone would let the cut seal the source
+            // before the learner holds anything.
+            if let TransferPeer::Learner(node) = requester {
+                partition.note_staged(node, offer.commit_op);
+            }
             // Once per transfer, at the last byte of the last artifact.
             // The descriptor log only proves a REQUEST arrived; this is
             // the serving side's proof that the pull ran to completion.
@@ -959,6 +961,19 @@ where
     {
         partition.clear_state_transfer_offer_cache();
         self.drop_served_state_for(namespace.inner());
+    }
+
+    /// Drop the parked transfer requests and the served offers of `namespace`
+    /// once its partition entered a new configuration epoch. Each one names
+    /// its requester by a member index or a learner of the epoch that the
+    /// partition left, and the new epoch gives these to other nodes. The
+    /// binding drops the requester's frames of the old epoch, so nothing
+    /// pulls the offers.
+    pub(crate) fn drop_transfers_of_left_epoch(&self, namespace: u64) {
+        self.parked_partition_transfer_requests
+            .borrow_mut()
+            .retain(|(group, _), _| *group != namespace);
+        self.drop_served_state_for(namespace);
     }
 
     fn drop_served_state_for(&self, namespace: u64) {

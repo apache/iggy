@@ -334,6 +334,13 @@ impl MoveRecord {
         node_mask(&self.target.members) & !node_mask(&self.source.members)
     }
 
+    /// Whether every target node is incoming. No source voter then carries
+    /// the history across the cut, only the target's own learners.
+    #[must_use]
+    pub fn all_targets_incoming(&self) -> bool {
+        self.incoming_nodes() == node_mask(&self.target.members)
+    }
+
     /// Report a release using the source's disk lookup rule.
     #[must_use]
     pub const fn release_report(

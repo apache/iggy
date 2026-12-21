@@ -335,6 +335,24 @@ where
         self.notify_io();
     }
 
+    /// Drop the view-change frames that wait for history writes, and the
+    /// transition that would replay them.
+    pub(crate) fn drop_deferred_views(&mut self) {
+        self.deferred_views.clear();
+        if !matches!(
+            self.transition,
+            Some(PendingPartitionTransition::View { .. })
+        ) {
+            return;
+        }
+        if let Some(PendingPartitionTransition::View { drain }) = self.transition.take()
+            && let (Some(persistence), Some(drain)) = (&self.persistence, drain)
+        {
+            persistence.finish_drain(&drain);
+        }
+        self.notify_io();
+    }
+
     /// Keep the newest frame per phase and sender until history writes drain.
     pub fn defer_view_transition(&mut self, message: server_common::MessageBag) {
         let Some((view, phase, sender)) = deferred_view_order(&message) else {

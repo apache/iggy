@@ -22,7 +22,7 @@
               step"
 )]
 
-use super::placement::SingletonCut;
+use super::placement::StagedCut;
 use super::*;
 use bytes::Bytes;
 use configs::server::ServerConfig;

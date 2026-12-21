@@ -156,6 +156,33 @@ fn given_a_copy_when_its_move_passed_it_by_should_name_it_left_behind() {
 }
 
 #[test]
+fn given_a_cut_to_only_incoming_nodes_when_a_learner_still_copies_should_keep_it() {
+    let cut = MovePhase::CutCommitted {
+        cut_op: 9,
+        cut_checksum: 5,
+        cut_view: 1,
+        target_view: 3,
+    };
+    assert!(
+        !left_behind_copy(Some(&moved([0, 1, 2], [3, 4, 5], cut)), true, 0, None),
+        "the sealed source is the only copy of the history the target can reach"
+    );
+    assert!(
+        left_behind_copy(Some(&moved([0, 1, 2], [0, 4, 5], cut)), true, 0, None),
+        "a retained voter carries the history, so the learner rebuilds in the target"
+    );
+    assert!(
+        left_behind_copy(
+            Some(&moved([0, 1, 2], [3, 4, 5], confirmed())),
+            true,
+            0,
+            None
+        ),
+        "a confirming target quorum holds the history to rebuild from"
+    );
+}
+
+#[test]
 fn given_a_voter_below_the_committed_epoch_when_no_move_covers_it_should_name_it_left_behind() {
     let later = moved([1, 0, 2], [1, 0, 3], MovePhase::Staging);
     let mut source = later.source.clone();

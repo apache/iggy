@@ -78,7 +78,10 @@ pub fn incoming_copy(record: &MoveRecord, node: u8) -> bool {
 /// voter of the committed configuration at an epoch below it, with or
 /// without the move that passed it.
 ///
-/// Keep the source-epoch learner through a committed singleton cut. It holds the only target copy until the new voter confirms.
+/// Keep a source-epoch learner through the committed cut when every target
+/// node is incoming. No target voter holds the history to rebuild it from
+/// until the learners carry it across, and the sealed source still serves
+/// them.
 #[must_use]
 pub fn left_behind_copy(
     record: Option<&MoveRecord>,
@@ -91,7 +94,7 @@ pub fn left_behind_copy(
             record.phase != MovePhase::Staging
                 && record.phase != MovePhase::Cancelling
                 && !(matches!(record.phase, MovePhase::CutCommitted { .. })
-                    && record.target.members.len() == 1
+                    && record.all_targets_incoming()
                     && epoch == record.source.epoch)
         });
     }

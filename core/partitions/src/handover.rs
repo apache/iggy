@@ -934,7 +934,11 @@ where
     /// Enter the target of the cut this replica committed, at `target_view`,
     /// the first view of the target that metadata recorded with the cut.
     /// The caller persists the superblock before the replica votes, as for
-    /// any view change.
+    /// any view change. Entry drops what the replica holds for the source:
+    /// the view-change frames that wait for history writes, which count the
+    /// source's views and members, the object store work it began as a
+    /// source primary, whose view can have the number of the target view,
+    /// and the transfers it serves, which name their peers as the source does.
     ///
     /// # Errors
     /// If no cut is open, this replica already left the source, or consensus
@@ -953,6 +957,9 @@ where
         }
         self.consensus_mut()
             .enter_configuration(open.cut.target, target_view)?;
+        self.drop_deferred_views();
+        self.drop_tier_work_of_view();
+        self.drop_served_transfers();
         // The open cut seals the group until its confirmation, so the drain is over.
         self.end_handover_drain();
         self.publish_poll_visibility();
