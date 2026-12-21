@@ -24,6 +24,8 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tracing::{error, trace};
 
+/// Writes the sparse index entries of one segment to its `.index` file and
+/// tracks the bytes it holds.
 #[derive(Debug)]
 pub struct IggyIndexWriter {
     file_path: String,
@@ -45,12 +47,9 @@ impl IggyIndexWriter {
         fsync: bool,
         file_exists: bool,
     ) -> Result<Self, IggyError> {
-        let mut opts = OpenOptions::new();
-        opts.write(true);
-        if !file_exists {
-            opts.create(true);
-        }
-        let file = opts
+        let file = OpenOptions::new()
+            .write(true)
+            .create(!file_exists)
             .open(file_path)
             .await
             .note_descriptor_exhaustion(|| format!("opening {file_path}"))
@@ -152,7 +151,7 @@ impl IggyIndexWriter {
     /// out of the save so the index and segment cursors advance together, only
     /// once both halves have succeeded.
     pub(crate) fn advance(&self, bytes: u64) {
-        self.index_size_bytes.fetch_add(bytes, Ordering::Release);
+        let _: u64 = self.index_size_bytes.fetch_add(bytes, Ordering::Release);
     }
 
     pub(crate) fn path(&self) -> &str {

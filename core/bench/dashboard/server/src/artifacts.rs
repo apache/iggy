@@ -20,10 +20,10 @@
 use std::fs::{self, File};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
-#[cfg(unix)]
-use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use tempfile::NamedTempFile;
+#[cfg(unix)]
+use walkdir::os::unix::MetadataExt;
 use walkdir::{DirEntry, WalkDir};
 use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
 
@@ -110,19 +110,19 @@ fn build_zip(run_dir: &Path, zip_path: &Path, fingerprint: &str) -> io::Result<(
             Err(e) => return Err(e),
         };
         zip.start_file(relative_path(run_dir, &entry)?.to_string_lossy(), options)?;
-        io::copy(&mut file, &mut zip)?;
+        let _: u64 = io::copy(&mut file, &mut zip)?;
     }
 
-    let temp_file = zip.finish()?;
-    temp_file.as_file().sync_all()?;
-    temp_file.persist(zip_path)?;
+    let zip_file = zip.finish()?;
+    zip_file.as_file().sync_all()?;
+    let _: File = zip_file.persist(zip_path)?;
     Ok(())
 }
 
 /// Drops an entry that went away between the directory read and its use. Its parent directory
 /// changed with it, so the next fingerprint differs. A missing `run_dir` stays an error, so a
 /// deleted run never becomes an empty zip.
-fn skip_vanished<T>(result: walkdir::Result<T>) -> io::Result<Option<T>> {
+fn skip_vanished<T>(result: Result<T, walkdir::Error>) -> io::Result<Option<T>> {
     match result {
         Ok(value) => Ok(Some(value)),
         Err(e) if e.io_error().is_some_and(|io| is_vanished(e.depth(), io)) => Ok(None),
@@ -142,6 +142,10 @@ fn relative_path<'a>(run_dir: &Path, entry: &'a DirEntry) -> io::Result<&'a Path
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code discards the results that it does not assert on"
+)]
 mod tests {
     use super::*;
     use std::io::Read;

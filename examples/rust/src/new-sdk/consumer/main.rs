@@ -15,6 +15,10 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Polls order envelopes with the high-level `IggyConsumer`, as a single
+//! consumer or in a consumer group (`--consumer-kind`). Run `new-sdk-producer`
+//! to send them. `--help` lists the flags.
+
 use futures_util::StreamExt;
 use iggy::prelude::*;
 use iggy_examples::shared::args::Args;
@@ -30,11 +34,15 @@ use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{EnvFilter, Registry};
 
 #[tokio::main]
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "`consume_messages` polls with `consumer` up to the last line of `main`"
+)]
 async fn main() -> anyhow::Result<(), Box<dyn Error>> {
     let args = Args::parse_with_defaults("new-sdk-consumer");
     Registry::default()
         .with(tracing_subscriber::fmt::layer())
-        .with(EnvFilter::try_from_default_env().unwrap_or(EnvFilter::new("INFO")))
+        .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("INFO")))
         .init();
     info!(
         "New SDK consumer has started, selected transport: {}",
@@ -70,7 +78,7 @@ async fn main() -> anyhow::Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-pub async fn consume_messages(
+async fn consume_messages(
     args: &Args,
     client: &IggyClient,
     consumer: &mut IggyConsumer,
@@ -82,7 +90,7 @@ pub async fn consume_messages(
         args.consumer_id, args.stream_id, args.topic_id, args.partition_id
     );
 
-    let total_messages_to_consume = args.message_batches_limit * args.messages_per_batch as u64;
+    let total_messages_to_consume = args.message_batches_limit * u64::from(args.messages_per_batch);
 
     while let Some(message) = consumer.next().await {
         if let Ok(message) = message {

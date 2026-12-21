@@ -21,7 +21,6 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
-	"math"
 	"slices"
 	"sync"
 	"time"
@@ -29,6 +28,7 @@ import (
 	iggcon "github.com/apache/iggy/foreign/go/contracts"
 	ierror "github.com/apache/iggy/foreign/go/errors"
 	"github.com/apache/iggy/foreign/go/internal/command"
+	"github.com/apache/iggy/foreign/go/internal/vsr"
 )
 
 const (
@@ -40,12 +40,13 @@ const (
 )
 
 type pollRoute struct {
-	context iggcon.PartitionContext
-	primary uint8
-	view    uint32
-	fence   uint64
-	age     uint64
-	key     laneKey
+	configurationEpoch uint64
+	context            iggcon.PartitionContext
+	primary            uint8
+	view               uint32
+	fence              uint64
+	age                uint64
+	key                laneKey
 	// generation is the generation of the hint that the route was accepted
 	// under. The route is stale once the hint moves past it.
 	generation uint64
@@ -54,16 +55,20 @@ type pollRoute struct {
 	cleared uint64
 }
 type routeHint struct {
-	fence         uint64
-	floor         uint32
-	view          uint32
-	primary       uint8
-	preferred     uint8
-	hasPreferred  bool
-	lastFailed    uint8
-	hasFailed     bool
-	metadataFirst bool
-	generation    uint64
+	refusal            uint64
+	metadataOp         uint64
+	configurationEpoch uint64
+	floorEpoch         uint64
+	fence              uint64
+	floor              uint64
+	view               uint32
+	primary            uint8
+	preferred          uint8
+	hasPreferred       bool
+	lastFailed         uint8
+	hasFailed          bool
+	metadataFirst      bool
+	generation         uint64
 }
 type routeAge struct {
 	key string
@@ -190,11 +195,16 @@ func (p *pollRouter) invalidate(route pollRoute, refused bool) {
 	}
 	hint.lastFailed, hint.hasFailed = route.primary, true
 	if refused {
-		floor := route.view
-		if floor < math.MaxUint32 {
-			floor++
+		if route.configurationEpoch > 0 {
+			p.clock++
+			hint.refusal = p.clock
 		}
-		hint.floor = max(hint.floor, floor)
+		floor := uint64(route.view) + 1
+		if route.configurationEpoch > hint.floorEpoch {
+			hint.floorEpoch, hint.floor = route.configurationEpoch, floor
+		} else if route.configurationEpoch == hint.floorEpoch {
+			hint.floor = max(hint.floor, floor)
+		}
 		hint.preferred = route.primary
 		hint.hasPreferred = true
 	}
@@ -245,7 +255,7 @@ func (p *pollRouter) relookupLocked(route pollRoute) {
 // returns its hint, unless route belongs to another session.
 func (p *pollRouter) staleLocked(route pollRoute) (routeHint, bool) {
 	hint, known := p.hints[route.key]
-	if !known || hint.fence != route.fence {
+	if !known || hint.fence != route.fence || hint.configurationEpoch != route.configurationEpoch || hint.view != route.view || hint.primary != route.primary {
 		return routeHint{}, false
 	}
 	hint.generation++
@@ -289,7 +299,13 @@ func (c *IggyTcpClient) consumerRoute(ctx context.Context, query []byte) (_ poll
 		watermark = max(watermark, cached.context.MetadataOp)
 	}
 	hint := c.polls.hints[cached.key]
-	if found && cached.cleared == c.polls.cleared && cached.generation == hint.generation && cached.fence == fence && cached.context.MetadataOp >= watermark && cached.view >= hint.floor && cached.view == hint.view && cached.primary == hint.primary {
+	if found && hint.fence == fence {
+		watermark = max(watermark, hint.metadataOp)
+	}
+	if found && cached.cleared == c.polls.cleared && cached.generation == hint.generation &&
+		cached.fence == fence && cached.context.MetadataOp >= watermark &&
+		cached.configurationEpoch == hint.configurationEpoch && cached.view == hint.view &&
+		cached.primary == hint.primary && hint.atFloor(cached) {
 		c.polls.mu.Unlock()
 		return cached, nil
 	}
@@ -315,6 +331,7 @@ func (c *IggyTcpClient) consumerRoute(ctx context.Context, query []byte) (_ poll
 			}
 		}
 	}
+	lookupSequence := c.polls.clock
 	c.polls.mu.Unlock()
 	for _, link := range c.links.lookupCandidates(preferred, after) {
 		if ctx.Err() != nil {
@@ -336,7 +353,25 @@ func (c *IggyTcpClient) consumerRoute(ctx context.Context, query []byte) (_ poll
 			}
 			return pollRoute{}, err
 		}
-		body, err := c.readOnLink(attempt, link, command.GetPartitionRouteCode, query, &iggcon.PartitionContext{MetadataOp: watermark})
+		code := command.GetPartitionRouteCode
+		if link.protocolAt(fence)&vsr.RoutesByEpoch != 0 {
+			code = command.GetPartitionEpochRouteCode
+		}
+		body, err := c.readOnLink(attempt, link, code, query, &iggcon.PartitionContext{MetadataOp: watermark})
+		if errors.Is(err, ierror.ErrEpochRoutesRequired) && code == command.GetPartitionRouteCode {
+			link.mu.Lock()
+			if link.boundFence == fence && link.protocol&vsr.RoutesByEpoch == 0 {
+				link.boundFence = 0
+			}
+			link.mu.Unlock()
+			err = c.bindLink(attempt, link)
+			if err == nil && link.protocolAt(fence)&vsr.RoutesByEpoch != 0 {
+				code = command.GetPartitionEpochRouteCode
+				body, err = c.readOnLink(attempt, link, code, query, &iggcon.PartitionContext{MetadataOp: watermark})
+			} else if err == nil {
+				err = ierror.ErrEpochRoutesRequired
+			}
+		}
 		cancel()
 		if err != nil {
 			// A deny with StaleClient closed only this link, and its bind decides.
@@ -355,7 +390,12 @@ func (c *IggyTcpClient) consumerRoute(ctx context.Context, query []byte) (_ poll
 			return pollRoute{}, err
 		}
 		var decoded iggcon.PartitionRoute
-		if err := decoded.UnmarshalBinary(body); err != nil {
+		if code == command.GetPartitionEpochRouteCode {
+			err = decoded.UnmarshalEpochBinary(body)
+		} else {
+			err = decoded.UnmarshalBinary(body)
+		}
+		if err != nil {
 			return pollRoute{}, err
 		}
 		if decoded.PartitionsCount == 0 || decoded.MetadataOp < watermark {
@@ -363,7 +403,11 @@ func (c *IggyTcpClient) consumerRoute(ctx context.Context, query []byte) (_ poll
 			continue
 		}
 		// Only an accepted route stores its key, so a cached lookup copies nothing.
-		route, err := c.acceptRoute(fence, string(query), query, decoded)
+		var confirmation uint64
+		if code == command.GetPartitionEpochRouteCode && c.links.replica(decoded.PrimaryReplica) == link && link.protocolAt(fence)&vsr.RoutesByEpoch != 0 {
+			confirmation = lookupSequence
+		}
+		route, err := c.acceptLookup(fence, string(query), query, decoded, confirmation)
 		if err == nil {
 			return route, nil
 		}
@@ -433,8 +477,17 @@ func (c *IggyTcpClient) recordLookupFailure(fence uint64, cached pollRoute, foun
 	}
 }
 
-func (c *IggyTcpClient) acceptRoute(fence uint64, key string, query []byte, decoded iggcon.PartitionRoute) (pollRoute, error) {
-	route := pollRoute{context: decoded.Context(), primary: decoded.PrimaryReplica, view: decoded.View, fence: fence, key: laneKey{incarnation: decoded.Incarnation, partition: binary.LittleEndian.Uint32(query[len(query)-partitionIdSize:])}}
+func (hint routeHint) atFloor(route pollRoute) bool {
+	return route.configurationEpoch > hint.floorEpoch ||
+		route.configurationEpoch == hint.floorEpoch && uint64(route.view) >= hint.floor
+}
+
+func (c *IggyTcpClient) acceptLookup(fence uint64, key string, query []byte, decoded iggcon.PartitionRoute, confirmation uint64) (pollRoute, error) {
+	route := pollRoute{
+		configurationEpoch: decoded.ConfigurationEpoch, context: decoded.Context(),
+		primary: decoded.PrimaryReplica, view: decoded.View, fence: fence,
+		key: laneKey{incarnation: decoded.Incarnation, partition: binary.LittleEndian.Uint32(query[len(query)-partitionIdSize:])},
+	}
 	c.mtx.Lock()
 	defer c.mtx.Unlock()
 	if c.sessionFence != fence || decoded.MetadataOp < c.metadataWatermark.Load() {
@@ -448,8 +501,22 @@ func (c *IggyTcpClient) acceptRoute(fence uint64, key string, query []byte, deco
 		c.polls.aliases = make(map[laneKey]int)
 		c.polls.idle = make(map[laneKey]struct{})
 	}
+	streamEnd := fieldPrefixSize + int(query[1])
 	hint, known := c.polls.hints[route.key]
-	if route.view < hint.floor || known && (route.view < hint.view || route.view == hint.view && route.primary != hint.primary) {
+	if previous, exists := c.polls.routes[key]; exists && previous.fence == fence {
+		named := query[0] == byte(iggcon.StringId) || query[streamEnd] == byte(iggcon.StringId)
+		if decoded.MetadataOp < previous.context.MetadataOp ||
+			route.key.incarnation < previous.key.incarnation && (!named || decoded.MetadataOp == previous.context.MetadataOp) {
+			return pollRoute{}, ierror.ErrTransientNotAccepted
+		}
+	}
+	if hint.refusal != 0 && confirmation >= hint.refusal && hint.fence == fence &&
+		route.configurationEpoch == hint.configurationEpoch && route.view == hint.view && route.primary == hint.primary &&
+		hint.floorEpoch == route.configurationEpoch && hint.floor == uint64(route.view)+1 {
+		hint.floor = uint64(route.view)
+	}
+	if !hint.atFloor(route) || known && (decoded.MetadataOp < hint.metadataOp || route.configurationEpoch < hint.configurationEpoch ||
+		route.configurationEpoch == hint.configurationEpoch && (route.view < hint.view || route.view == hint.view && route.primary != hint.primary)) {
 		return pollRoute{}, ierror.ErrTransientNotAccepted
 	}
 	if len(c.polls.routes) >= maxPollRoutes {
@@ -462,13 +529,16 @@ func (c *IggyTcpClient) acceptRoute(fence uint64, key string, query []byte, deco
 			return pollRoute{}, ierror.ErrTransientNotAccepted
 		}
 	}
-	c.polls.hints[route.key] = routeHint{fence: route.fence, floor: hint.floor, view: route.view, primary: route.primary, generation: hint.generation}
+	c.polls.hints[route.key] = routeHint{
+		fence: route.fence, metadataOp: decoded.MetadataOp,
+		configurationEpoch: route.configurationEpoch, view: route.view, primary: route.primary,
+		floorEpoch: hint.floorEpoch, floor: hint.floor, generation: hint.generation,
+	}
 	c.polls.clock++
 	route.age = c.polls.clock
 	route.generation = hint.generation
 	route.cleared = c.polls.cleared
 	c.polls.storeLocked(key, route)
-	streamEnd := fieldPrefixSize + int(query[1])
 	topicEnd := len(query) - partitionIdSize
 	c.topics.setPartitionsCount(topicKey{stream: string(query[:streamEnd]), topic: string(query[streamEnd:topicEnd])}, decoded.PartitionsCount)
 	return route, nil

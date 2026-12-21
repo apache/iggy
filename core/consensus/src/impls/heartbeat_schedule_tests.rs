@@ -15,6 +15,11 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    clippy::let_underscore_untyped,
+    reason = "test code discards the results that it does not assert on"
+)]
+
 use super::*;
 use crate::test_bus::NoopBus;
 use iggy_binary_protocol::{CommitReplyEntry, RequestStartViewHeader};
@@ -73,6 +78,7 @@ fn run_primary(
                     view,
                     timestamp_monotonic,
                     BACKUP,
+                    0,
                 ));
             }
         }
@@ -131,7 +137,7 @@ fn given_a_commit_state_when_the_primary_goes_silent_should_wait_the_matching_ti
         (HeartbeatState::Idle, idle_wait),
     ] {
         let backup = member(BACKUP, 3);
-        let commit = CommitEntry::new(METADATA_GROUP, 0, 0, 0, 1, state, PRIMARY);
+        let commit = CommitEntry::new(METADATA_GROUP, 0, 0, 0, 1, state, PRIMARY, 0);
         assert!(matches!(
             backup.handle_commit(&commit),
             CommitOutcome::Accepted
@@ -148,7 +154,7 @@ fn given_a_commit_state_when_the_primary_goes_silent_should_wait_the_matching_ti
 #[test]
 fn given_an_unknown_heartbeat_state_when_a_backup_handles_it_should_ignore_the_entry() {
     let backup = member(BACKUP, 3);
-    let mut commit = CommitEntry::new(METADATA_GROUP, 0, 0, 5, 1, HeartbeatState::Idle, PRIMARY);
+    let mut commit = CommitEntry::new(METADATA_GROUP, 0, 0, 5, 1, HeartbeatState::Idle, PRIMARY, 0);
     commit.heartbeat_state = 3;
     assert!(matches!(
         backup.handle_commit(&commit),
@@ -181,6 +187,7 @@ fn given_a_group_state_when_the_quorum_window_restarts_should_last_the_matching_
             0,
             timestamp_monotonic,
             BACKUP,
+            0,
         ));
         primary.handle_check_quorum_timeout();
         for tick in 1..window {
@@ -206,7 +213,7 @@ fn given_a_reply_batch_with_invalid_entries_when_the_window_ends_should_count_on
             unreachable!();
         };
         let valid =
-            |replica| CommitReplyEntry::new(METADATA_GROUP, 0, 0, timestamp_monotonic, replica);
+            |replica| CommitReplyEntry::new(METADATA_GROUP, 0, 0, timestamp_monotonic, replica, 0);
         let mut batch = vec![
             CommitReplyEntry {
                 view: 1,
@@ -238,7 +245,7 @@ fn given_a_reply_batch_with_invalid_entries_when_the_window_ends_should_count_on
 #[test]
 fn given_an_idle_group_when_its_primary_probes_the_view_should_vote_at_once() {
     let backup = member(BACKUP, 3);
-    let commit = CommitEntry::new(METADATA_GROUP, 0, 0, 0, 1, HeartbeatState::Idle, PRIMARY);
+    let commit = CommitEntry::new(METADATA_GROUP, 0, 0, 0, 1, HeartbeatState::Idle, PRIMARY, 0);
     let _ = backup.handle_commit(&commit);
     let probe = RequestStartViewHeader {
         checksum: 0,
@@ -249,7 +256,8 @@ fn given_an_idle_group_when_its_primary_probes_the_view_should_vote_at_once() {
         release: 0,
         command: Command::RequestStartView,
         replica: PRIMARY,
-        reserved_frame: [0; 66],
+        reserved_frame: [0; 58],
+        configuration_epoch: 0,
         group: METADATA_GROUP,
         partition_incarnation: 0,
         reserved: [0; 96],

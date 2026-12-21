@@ -21,12 +21,14 @@
 /// Used by the `ConfigEnv` derive macro to generate compile-time mappings.
 #[derive(Debug, Clone, Copy)]
 pub struct EnvVarMapping {
-    /// The environment variable name (e.g., "IGGY_HTTP_ENABLED")
+    /// The environment variable name (e.g., `IGGY_HTTP_ENABLED`)
     pub env_name: &'static str,
     /// The config path (e.g., "http.enabled")
     pub config_path: &'static str,
     /// Whether this field contains secret data
     pub is_secret: bool,
+    /// Preserve the environment value without type inference.
+    pub raw_string: bool,
 }
 
 /// Compact representation of a configuration environment variable.
@@ -41,6 +43,8 @@ pub struct EnvVarTemplate {
     pub config_path: &'static str,
     /// Whether this field contains secret data.
     pub is_secret: bool,
+    /// Preserve the environment value without type inference.
+    pub raw_string: bool,
     /// Maximum element count for each `<N>` placeholder, from left to right.
     pub max_elements: &'static [usize],
 }
@@ -55,21 +59,25 @@ pub trait ConfigEnvMappings {
     fn env_templates() -> &'static [EnvVarTemplate];
 
     /// Finds a mapping by environment variable name.
+    #[must_use]
     fn find_by_env_name(env_name: &str) -> Option<&'static EnvVarMapping> {
         Self::env_mappings().iter().find(|m| m.env_name == env_name)
     }
 
     /// Finds a mapping by config path.
+    #[must_use]
     fn find_by_config_path(path: &str) -> Option<&'static EnvVarMapping> {
         Self::env_mappings().iter().find(|m| m.config_path == path)
     }
 
     /// Returns all valid environment variable names.
+    #[must_use]
     fn all_env_var_names() -> Vec<&'static str> {
         Self::env_mappings().iter().map(|m| m.env_name).collect()
     }
 
     /// Returns environment variable names marked as secrets.
+    #[must_use]
     fn secret_env_names() -> Vec<&'static str> {
         Self::env_mappings()
             .iter()
@@ -113,6 +121,7 @@ impl EnvVarTemplate {
                 env_name: Box::leak(env_name.into_boxed_str()),
                 config_path: Box::leak(config_path.into_boxed_str()),
                 is_secret: self.is_secret,
+                raw_string: self.raw_string,
             })
             .collect()
     }
@@ -138,6 +147,7 @@ mod tests {
             env_name: "ITEMS_<N>_VALUES_<N>",
             config_path: "items.<N>.values.<N>",
             is_secret: false,
+            raw_string: false,
             max_elements: &[2, 2],
         }]);
 
@@ -150,23 +160,25 @@ mod tests {
     #[test]
     #[should_panic(expected = "env template placeholder count must match max_elements")]
     fn template_with_missing_env_placeholder_panics() {
-        expand_env_templates(&[EnvVarTemplate {
+        drop(expand_env_templates(&[EnvVarTemplate {
             env_name: "ITEMS",
             config_path: "items.<N>",
             is_secret: false,
+            raw_string: false,
             max_elements: &[2],
-        }]);
+        }]));
     }
 
     #[cfg(debug_assertions)]
     #[test]
     #[should_panic(expected = "config path placeholder count must match max_elements")]
     fn template_with_missing_config_path_placeholder_panics() {
-        expand_env_templates(&[EnvVarTemplate {
+        drop(expand_env_templates(&[EnvVarTemplate {
             env_name: "ITEMS_<N>",
             config_path: "items",
             is_secret: false,
+            raw_string: false,
             max_elements: &[2],
-        }]);
+        }]));
     }
 }

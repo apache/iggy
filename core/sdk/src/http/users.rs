@@ -97,7 +97,7 @@ impl UserClient for HttpClient {
     }
 
     async fn delete_user(&self, user_id: &Identifier) -> Result<(), IggyError> {
-        self.delete(&user_path(user_id)?).await?;
+        let _: reqwest::Response = self.delete(&user_path(user_id)?).await?;
         Ok(())
     }
 
@@ -106,7 +106,8 @@ impl UserClient for HttpClient {
         user_id: &Identifier,
         options: &UserUpdateOptions,
     ) -> Result<(), IggyError> {
-        self.put(&user_path(user_id)?, &options.to_update_body()?)
+        let _: reqwest::Response = self
+            .put(&user_path(user_id)?, &options.to_update_body()?)
             .await?;
         Ok(())
     }
@@ -116,14 +117,15 @@ impl UserClient for HttpClient {
         user_id: &Identifier,
         permissions: Option<Permissions>,
     ) -> Result<(), IggyError> {
-        self.put(
-            &format!("{}/permissions", user_path(user_id)?),
-            &UpdatePermissions {
-                user_id: user_id.clone(),
-                permissions,
-            },
-        )
-        .await?;
+        let _: reqwest::Response = self
+            .put(
+                &format!("{}/permissions", user_path(user_id)?),
+                &UpdatePermissions {
+                    user_id: user_id.clone(),
+                    permissions,
+                },
+            )
+            .await?;
         Ok(())
     }
 
@@ -133,15 +135,16 @@ impl UserClient for HttpClient {
         current_password: &str,
         new_password: &str,
     ) -> Result<(), IggyError> {
-        self.put(
-            &format!("{}/password", user_path(user_id)?),
-            &ChangePassword {
-                user_id: user_id.clone(),
-                current_password: SecretString::from(current_password),
-                new_password: SecretString::from(new_password),
-            },
-        )
-        .await?;
+        let _: reqwest::Response = self
+            .put(
+                &format!("{}/password", user_path(user_id)?),
+                &ChangePassword {
+                    user_id: user_id.clone(),
+                    current_password: SecretString::from(current_password),
+                    new_password: SecretString::from(new_password),
+                },
+            )
+            .await?;
         Ok(())
     }
 
@@ -153,7 +156,7 @@ impl UserClient for HttpClient {
                     username: username.to_string(),
                     password: SecretString::from(password),
                     version: Some(env!("CARGO_PKG_VERSION").to_string()),
-                    context: Some("".to_string()),
+                    context: Some(String::new()),
                 },
             )
             .await?;
@@ -198,6 +201,10 @@ fn user_path(user_id: &Identifier) -> Result<String, IggyError> {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::shadow_unrelated,
+    reason = "test code reuses names for each step"
+)]
 mod tests {
     use super::*;
     use crate::http::scripted_server::{Reply, ScriptedServer};

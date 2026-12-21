@@ -73,7 +73,7 @@ async fn should_fill_data_and_verify_after_restart() {
     // Create consumer groups to test persistence
     let consumer_group_names = ["test-cg-1", "test-cg-2", "test-cg-3"];
     for (idx, cg_name) in consumer_group_names.iter().enumerate() {
-        let stream_id = Identifier::numeric(idx as u32).unwrap();
+        let stream_id = Identifier::numeric(u32::try_from(idx).unwrap()).unwrap();
         client
             .create_consumer_group(&stream_id, &topic_id, cg_name)
             .await
@@ -137,7 +137,7 @@ async fn should_fill_data_and_verify_after_restart() {
 
     // Verify consumer groups exist after restart
     for (idx, cg_name) in consumer_group_names.iter().enumerate() {
-        let stream_id = Identifier::numeric(idx as u32).unwrap();
+        let stream_id = Identifier::numeric(u32::try_from(idx).unwrap()).unwrap();
         let consumer_group = client_after_restart
             .get_consumer_group(
                 &stream_id,
@@ -148,8 +148,7 @@ async fn should_fill_data_and_verify_after_restart() {
             .unwrap();
         assert!(
             consumer_group.is_some(),
-            "Consumer group {} should exist after restart",
-            cg_name
+            "Consumer group {cg_name} should exist after restart"
         );
         assert_eq!(
             consumer_group.unwrap().name,
@@ -221,7 +220,7 @@ async fn should_fill_data_and_verify_after_restart() {
 
     // Verify consumer groups still exist after second benchmark run
     for (idx, cg_name) in consumer_group_names.iter().enumerate() {
-        let stream_id = Identifier::numeric(idx as u32).unwrap();
+        let stream_id = Identifier::numeric(u32::try_from(idx).unwrap()).unwrap();
         let consumer_group = client
             .get_consumer_group(
                 &stream_id,
@@ -232,8 +231,7 @@ async fn should_fill_data_and_verify_after_restart() {
             .unwrap();
         assert!(
             consumer_group.is_some(),
-            "Consumer group {} should still exist after second benchmark",
-            cg_name
+            "Consumer group {cg_name} should still exist after second benchmark"
         );
         assert_eq!(
             consumer_group.unwrap().name,
@@ -303,7 +301,7 @@ async fn should_handle_resource_deletion_and_restart() {
             let topic = client
                 .create_topic(
                     &stream_ident,
-                    &format!("topic-{}", topic_idx),
+                    &format!("topic-{topic_idx}"),
                     &TopicCreateOptions {
                         partitions_count: Some(3),
                         message_expiry: Some(IggyExpiry::NeverExpire),
@@ -337,7 +335,7 @@ async fn should_handle_resource_deletion_and_restart() {
             // Create 3 consumer groups per topic
             for cg_idx in 0..3 {
                 client
-                    .create_consumer_group(&stream_ident, &topic_ident, &format!("cg-{}", cg_idx))
+                    .create_consumer_group(&stream_ident, &topic_ident, &format!("cg-{cg_idx}"))
                     .await
                     .unwrap();
             }
@@ -426,8 +424,7 @@ async fn should_handle_resource_deletion_and_restart() {
     let stream_ids: Vec<u32> = streams.iter().map(|s| s.id).collect();
     assert!(
         stream_ids.contains(&0) && stream_ids.contains(&1) && stream_ids.contains(&2),
-        "Expected streams 0, 1, 2 after ID reuse, got: {:?}",
-        stream_ids
+        "Expected streams 0, 1, 2 after ID reuse, got: {stream_ids:?}"
     );
 
     // Deletes roll their bytes out of the parent totals at commit time; a
@@ -463,8 +460,7 @@ async fn should_handle_resource_deletion_and_restart() {
     let stream_ids: Vec<u32> = streams.iter().map(|s| s.id).collect();
     assert!(
         stream_ids.contains(&0) && stream_ids.contains(&1) && stream_ids.contains(&2),
-        "Expected streams 0, 1, 2 after restart, got: {:?}",
-        stream_ids
+        "Expected streams 0, 1, 2 after restart, got: {stream_ids:?}"
     );
 
     // Verify the reused stream 1 has the correct name
@@ -485,8 +481,7 @@ async fn should_handle_resource_deletion_and_restart() {
     let topic_ids_0: Vec<u32> = topics_stream_0.iter().map(|t| t.id).collect();
     assert!(
         topic_ids_0.contains(&0) && topic_ids_0.contains(&2),
-        "Stream 0 should have topics 0 and 2, got: {:?}",
-        topic_ids_0
+        "Stream 0 should have topics 0 and 2, got: {topic_ids_0:?}"
     );
 
     // Verify the reused topic has correct name
@@ -523,8 +518,7 @@ async fn should_handle_resource_deletion_and_restart() {
     let cg_ids: Vec<u32> = cgs_topic_2.iter().map(|c| c.id).collect();
     assert!(
         cg_ids.contains(&0) && cg_ids.contains(&2),
-        "Topic 2 in stream 0 should have consumer groups 0 and 2, got: {:?}",
-        cg_ids
+        "Topic 2 in stream 0 should have consumer groups 0 and 2, got: {cg_ids:?}"
     );
 
     // Verify stream 2 structure (unchanged from original test)
@@ -533,8 +527,7 @@ async fn should_handle_resource_deletion_and_restart() {
     let topic_ids_2: Vec<u32> = topics_stream_2.iter().map(|t| t.id).collect();
     assert!(
         topic_ids_2.contains(&0) && topic_ids_2.contains(&2),
-        "Stream 2 should have topics 0 and 2, got: {:?}",
-        topic_ids_2
+        "Stream 2 should have topics 0 and 2, got: {topic_ids_2:?}"
     );
 
     for topic_id in [0u32, 2u32] {
@@ -547,8 +540,7 @@ async fn should_handle_resource_deletion_and_restart() {
 
         assert_eq!(
             topic.partitions_count, 2,
-            "Topic {} in stream 2 should have 2 partitions",
-            topic_id
+            "Topic {topic_id} in stream 2 should have 2 partitions"
         );
 
         let cgs = client
@@ -558,15 +550,12 @@ async fn should_handle_resource_deletion_and_restart() {
         assert_eq!(
             cgs.len(),
             2,
-            "Topic {} in stream 2 should have 2 consumer groups",
-            topic_id
+            "Topic {topic_id} in stream 2 should have 2 consumer groups"
         );
         let cg_ids: Vec<u32> = cgs.iter().map(|c| c.id).collect();
         assert!(
             cg_ids.contains(&0) && cg_ids.contains(&2),
-            "Topic {} in stream 2 should have consumer groups 0 and 2, got: {:?}",
-            topic_id,
-            cg_ids
+            "Topic {topic_id} in stream 2 should have consumer groups 0 and 2, got: {cg_ids:?}"
         );
     }
 }

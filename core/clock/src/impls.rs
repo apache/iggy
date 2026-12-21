@@ -18,6 +18,7 @@
 use crate::Clock;
 use iggy_common::IggyTimestamp;
 
+/// The [`Clock`] that reads the system time.
 pub struct IggySystemClock;
 
 impl Clock for IggySystemClock {

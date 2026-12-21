@@ -17,8 +17,10 @@
 
 use super::{
     IggyPartition, JournaledMessages, PREPARE_GAP_LOG_INTERVAL_MICROS, PartitionLifecycle,
+    PendingConsumerOffsetCommit, PendingConsumerOffsetMutation,
     journaled_prepare_matches_retransmit, prepare_body_length,
 };
+use crate::state_machine::MachineCommand;
 use crate::types::{COMMIT_WALK_OPS_MAX, FatalCommit};
 use crate::view_fence::ViewWindowVerdict;
 use crate::{AppendResult, PartitionsConfig};
@@ -42,16 +44,87 @@ use tracing::{debug, warn};
 
 use journal::Journal;
 
+pub enum ReplicatedOperation {
+    Append,
+    Send,
+    Offset(PendingConsumerOffsetCommit),
+}
+
+impl TryFrom<&Message<PrepareHeader>> for ReplicatedOperation {
+    type Error = IggyError;
+
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "only partition operations have a replayable body in the partition journal"
+    )]
+    fn try_from(message: &Message<PrepareHeader>) -> Result<Self, Self::Error> {
+        let header = message.header();
+        let body = message.body();
+        match header.operation {
+            operation if operation.is_partition_lifecycle() => {
+                let _: PartitionLifecycle = PartitionLifecycle::decode(operation, body)?;
+            }
+            Operation::StateMachineCommand => {
+                // Command ownership is checked at apply. Replay still requires a valid envelope.
+                let _: MachineCommand<'_> =
+                    MachineCommand::decode(body).map_err(|_| IggyError::InvalidCommand)?;
+            }
+            Operation::RollSegment if body.is_empty() => {}
+            Operation::RetireSession => {
+                let retirement = RetireSessionsRequest::decode_from(body)
+                    .map_err(|_| IggyError::InvalidCommand)?;
+                if retirement
+                    .identities
+                    .iter()
+                    .any(|identity| is_auto_commit_client(identity.client_id))
+                {
+                    return Err(IggyError::InvalidCommand);
+                }
+            }
+            Operation::SendMessages => return Ok(Self::Send),
+            Operation::StoreConsumerOffset | Operation::DeleteConsumerOffset => {
+                return PendingConsumerOffsetCommit::decode(header, body).map(Self::Offset);
+            }
+            _ => return Err(IggyError::InvalidCommand),
+        }
+        Ok(Self::Append)
+    }
+}
+
+pub fn checked_batch_last_offset(batch: &BatchHeader) -> Result<u64, IggyError> {
+    let delta = batch
+        .message_count
+        .checked_sub(1)
+        .ok_or(IggyError::InvalidCommand)?;
+    batch
+        .base_offset
+        .checked_add(u64::from(delta))
+        .ok_or(IggyError::CannotAppendMessage)
+}
+
 impl<B, SB> IggyPartition<B, SB>
 where
     B: MessageBus,
     SB: SuperblockStore,
 {
+    /// Whether this replica applied the op of `header` already or holds this
+    /// prepare, so a prepare that arrives again carries nothing new. A replay
+    /// in a newer view rewrites only the view, so the checksum still matches.
+    #[must_use]
+    pub fn holds_prepare(&self, header: &PrepareHeader) -> bool {
+        header.op <= self.consensus.commit_min()
+            || self
+                .log
+                .journal()
+                .inner
+                .header_by_op(header.op)
+                .is_some_and(|held| held.checksum == header.checksum)
+    }
+
     /// # Panics
     /// Panics on a primary when a prepare's op is ahead of the local
     /// sequencer: journaling it would make the next op assignment collide,
     /// which is unrecoverable in place.
-    #[allow(clippy::future_not_send, clippy::too_many_lines)]
     pub async fn on_replicate(&mut self, message: Message<PrepareHeader>) {
         if self.refuses_prepares() {
             self.notify_io();
@@ -104,43 +177,9 @@ where
                 }
             }
         };
-        #[allow(clippy::cast_possible_truncation)]
         let fenced_by_commit = fence_old_prepare_by_commit(self.consensus(), &header);
         if fenced_by_commit {
-            if self.consensus().contradicts_applied_log(
-                PlaneKind::Partitions,
-                ContradictionSource::Prepare,
-                header.view,
-                [&header],
-                |op| self.applied_header(op),
-            ) {
-                return;
-            }
-            emit_partition_diag(
-                tracing::Level::DEBUG,
-                &PartitionDiagEvent::new(
-                    self.diag_ctx(),
-                    "received committed prepare retransmission",
-                )
-                .with_operation(header.operation)
-                .with_op(header.op),
-            );
-            // A new primary may still need quorum for an op committed here.
-            // Retained bytes prove its identity, or the header and the batch
-            // checksum kept for a body that went back to its segment. The ack
-            // gate proves durability.
-            let journal = &self.log.journal().inner;
-            let same_prepare = journal.repair_entry(header.op).map_or_else(
-                || {
-                    journal
-                        .evicted_header(header.op)
-                        .is_some_and(|released| released.matches_retransmit(&message))
-                },
-                |journaled| journaled_prepare_matches_retransmit(&journaled, &message),
-            );
-            if same_prepare {
-                self.send_prepare_ok(&header).await;
-            }
+            self.answer_committed_retransmit(&message, &header).await;
             return;
         }
         // A Break drops the window from the broken op, inline or on the I/O lane
@@ -158,89 +197,7 @@ where
 
         let journal_holds_op = self.log.journal().inner.holds_op(header.op);
         if journal_holds_op {
-            // Re-ack retransmissions so a lost acknowledgement cannot stall commit.
-            emit_partition_diag(
-                tracing::Level::DEBUG,
-                &PartitionDiagEvent::new(
-                    self.diag_ctx(),
-                    "journal already holds prepare, re-acking",
-                )
-                .with_operation(header.operation)
-                .with_op(header.op),
-            );
-            let Some(journaled) = self.log.journal().inner.repair_entry(header.op) else {
-                emit_partition_diag(
-                    tracing::Level::ERROR,
-                    &PartitionDiagEvent::new(
-                        self.diag_ctx(),
-                        "journal header exists without matching prepare bytes",
-                    )
-                    .with_operation(header.operation)
-                    .with_op(header.op),
-                );
-                return;
-            };
-            if !journaled_prepare_matches_retransmit(&journaled, &message) {
-                emit_partition_diag(
-                    tracing::Level::WARN,
-                    &PartitionDiagEvent::new(
-                        self.diag_ctx(),
-                        "rejecting retransmitted prepare that differs from the journaled entry",
-                    )
-                    .with_operation(header.operation)
-                    .with_op(header.op),
-                );
-                return;
-            }
-            let Some(frozen_for_forward) = restamp_prepare_view(journaled, header.view) else {
-                emit_partition_diag(
-                    tracing::Level::ERROR,
-                    &PartitionDiagEvent::new(
-                        self.diag_ctx(),
-                        "failed to restamp journaled prepare for retransmission",
-                    )
-                    .with_operation(header.operation)
-                    .with_op(header.op),
-                );
-                return;
-            };
-            let prepare_to_persist = self
-                .persistence
-                .as_ref()
-                .map(|_| frozen_for_forward.clone());
-            let consensus = self.consensus();
-            if consensus.is_follower() && header.op > consensus.sequencer().current_sequence() {
-                // Repair can hold this op above a hole, so the head moves only
-                // along the contiguous run.
-                self.advance_head_over_journaled_run();
-                consensus.observe_prepare_timestamp(header.timestamp);
-            }
-            if let Err(error) = replicate_frozen_prepare(consensus, frozen_for_forward).await {
-                let is_transport_error = error.is_transport();
-                emit_partition_diag(
-                    if is_transport_error {
-                        tracing::Level::WARN
-                    } else {
-                        tracing::Level::ERROR
-                    },
-                    &PartitionDiagEvent::new(
-                        self.diag_ctx(),
-                        "failed to enqueue retransmitted prepare for replication",
-                    )
-                    .with_operation(header.operation)
-                    .with_op(header.op)
-                    .with_error(error.to_string()),
-                );
-                if !is_transport_error {
-                    return;
-                }
-            }
-            if let Some(prepare) = prepare_to_persist
-                && !self.submit_prepare_persistence(prepare, header.operation)
-            {
-                return;
-            }
-            self.send_prepare_ok(&header).await;
+            self.reack_journaled_prepare(&message, &header).await;
             return;
         }
 
@@ -249,25 +206,178 @@ where
         // parked log names another prepare there; repair frames above commit
         // still require the elected canonical headers.
         let is_backup = self.consensus().is_follower();
+        if !self.admits_sequenced_prepare(&header, current_op, is_backup) {
+            return;
+        }
+        let Some(frozen_for_forward) = self
+            .apply_sequenced_prepare(message, &header, is_backup)
+            .await
+        else {
+            return;
+        };
+        self.forward_sequenced_prepare(frozen_for_forward, &header, current_op, is_backup)
+            .await;
+    }
+
+    /// Answer a retransmit of an op this replica committed: re-ack it when the
+    /// retained bytes prove it is the same prepare, unless it contradicts the
+    /// applied log.
+    async fn answer_committed_retransmit(
+        &self,
+        message: &Message<PrepareHeader>,
+        header: &PrepareHeader,
+    ) {
+        if self.consensus().contradicts_applied_log(
+            PlaneKind::Partitions,
+            ContradictionSource::Prepare,
+            header.view,
+            [header],
+            |op| self.applied_header(op),
+        ) {
+            return;
+        }
+        emit_partition_diag(
+            tracing::Level::DEBUG,
+            &PartitionDiagEvent::new(self.diag_ctx(), "received committed prepare retransmission")
+                .with_operation(header.operation)
+                .with_op(header.op),
+        );
+        // A new primary may still need quorum for an op committed here.
+        // Retained bytes prove its identity, or the header and the batch
+        // checksum kept for a body that went back to its segment. The ack
+        // gate proves durability.
+        let journal = &self.log.journal().inner;
+        let same_prepare = journal.repair_entry(header.op).map_or_else(
+            || {
+                journal
+                    .evicted_header(header.op)
+                    .is_some_and(|released| released.matches_retransmit(message))
+            },
+            |journaled| journaled_prepare_matches_retransmit(&journaled, message),
+        );
+        if same_prepare {
+            let _: bool = self.send_prepare_ok(header).await;
+        }
+    }
+
+    /// Re-ack a retransmit of a prepare the journal holds, and forward it
+    /// again, restamped for the current view. A copy that differs from the
+    /// journaled entry is refused.
+    async fn reack_journaled_prepare(
+        &self,
+        message: &Message<PrepareHeader>,
+        header: &PrepareHeader,
+    ) {
+        // Re-ack retransmissions so a lost acknowledgement cannot stall commit.
+        emit_partition_diag(
+            tracing::Level::DEBUG,
+            &PartitionDiagEvent::new(self.diag_ctx(), "journal already holds prepare, re-acking")
+                .with_operation(header.operation)
+                .with_op(header.op),
+        );
+        let Some(journaled) = self.log.journal().inner.repair_entry(header.op) else {
+            emit_partition_diag(
+                tracing::Level::ERROR,
+                &PartitionDiagEvent::new(
+                    self.diag_ctx(),
+                    "journal header exists without matching prepare bytes",
+                )
+                .with_operation(header.operation)
+                .with_op(header.op),
+            );
+            return;
+        };
+        if !journaled_prepare_matches_retransmit(&journaled, message) {
+            emit_partition_diag(
+                tracing::Level::WARN,
+                &PartitionDiagEvent::new(
+                    self.diag_ctx(),
+                    "rejecting retransmitted prepare that differs from the journaled entry",
+                )
+                .with_operation(header.operation)
+                .with_op(header.op),
+            );
+            return;
+        }
+        let Some(frozen_for_forward) = restamp_prepare_view(journaled, header.view) else {
+            emit_partition_diag(
+                tracing::Level::ERROR,
+                &PartitionDiagEvent::new(
+                    self.diag_ctx(),
+                    "failed to restamp journaled prepare for retransmission",
+                )
+                .with_operation(header.operation)
+                .with_op(header.op),
+            );
+            return;
+        };
+        let prepare_to_persist = self
+            .persistence
+            .as_ref()
+            .map(|_| frozen_for_forward.clone());
+        let consensus = self.consensus();
+        if consensus.is_follower() && header.op > consensus.sequencer().current_sequence() {
+            // Repair can hold this op above a hole, so the head moves only
+            // along the contiguous run.
+            self.advance_head_over_journaled_run();
+            consensus.observe_prepare_timestamp(header.timestamp);
+        }
+        if let Err(error) = replicate_frozen_prepare(consensus, frozen_for_forward).await {
+            let is_transport_error = error.is_transport();
+            emit_partition_diag(
+                if is_transport_error {
+                    tracing::Level::WARN
+                } else {
+                    tracing::Level::ERROR
+                },
+                &PartitionDiagEvent::new(
+                    self.diag_ctx(),
+                    "failed to enqueue retransmitted prepare for replication",
+                )
+                .with_operation(header.operation)
+                .with_op(header.op)
+                .with_error(error.to_string()),
+            );
+            if !is_transport_error {
+                return;
+            }
+        }
+        if let Some(prepare) = prepare_to_persist
+            && !self.submit_prepare_persistence(prepare, header.operation)
+        {
+            return;
+        }
+        let _: bool = self.send_prepare_ok(header).await;
+    }
+
+    /// Whether a prepare that no earlier gate answered goes on to the journal:
+    /// a backup drops one above a gap, and a primary drops one ahead of its
+    /// sequencer.
+    fn admits_sequenced_prepare(
+        &self,
+        header: &PrepareHeader,
+        current_op: u64,
+        is_backup: bool,
+    ) -> bool {
         if is_backup {
             let fills_announced_gap = header.op <= current_op
-                && self.view_log_admits(&header)
+                && self.view_log_admits(header)
                 && self
                     .log
                     .journal()
                     .inner
                     .repaired_window_shape(self.consensus().commit_min(), header.op - 1)
                     .complete
-                && self.chains_to_journaled_predecessor(&header);
+                && self.chains_to_journaled_predecessor(header);
             if header.op != current_op + 1 && !fills_announced_gap {
                 // `sequence` is what separates the two shapes this line covers:
                 // a forward gap (op above the sequencer, the hole the repair
                 // driver closes) and a retransmit of an op this replica already
                 // sequenced. Without it they read identically.
-                self.record_prepare_gap(&header, current_op, "dropping out-of-order prepare (gap)");
+                self.record_prepare_gap(header, current_op, "dropping out-of-order prepare (gap)");
                 // An op at or below the head is a retransmit, which the primary
                 // sends straight to every backup that has not acknowledged it.
-                return;
+                return false;
             }
             // While a transfer re-arm waits, an op above a hole only grows a
             // journal that the install wipes. A `StartView` adopted in the wait
@@ -276,11 +386,11 @@ where
             // fill the hole.
             if self.transfer_rearm.is_some() && header.op > self.held_through() + 1 {
                 self.record_prepare_gap(
-                    &header,
+                    header,
                     current_op,
                     "dropping prepare above a hole while a transfer re-arm waits",
                 );
-                return;
+                return false;
             }
         } else {
             // Primary: `push_prepare_entry` pre-advanced the sequencer, so a
@@ -321,7 +431,7 @@ where
                     .with_operation(header.operation)
                     .with_op(header.op),
                 );
-                return;
+                return false;
             }
             if header.op < current_op {
                 emit_partition_diag(
@@ -336,6 +446,17 @@ where
                 );
             }
         }
+        true
+    }
+
+    /// Journal and apply the prepare, and return the frozen copy to forward.
+    /// `None` when the apply failed, after a primary fenced the partition.
+    async fn apply_sequenced_prepare(
+        &mut self,
+        message: Message<PrepareHeader>,
+        header: &PrepareHeader,
+        is_backup: bool,
+    ) -> Option<Frozen<4096>> {
         // The journal and primary fanout share the frozen allocation.
         let replicated_result = if is_backup && header.operation == Operation::SendMessages {
             self.append_received_send_messages_to_journal(message).await
@@ -396,15 +517,26 @@ where
                         operation: Some(header.operation),
                     });
                 }
-                return;
+                return None;
             }
         };
+        Some(frozen_for_forward)
+    }
 
+    /// Advance a backup's head over the journaled prepare, forward it, submit
+    /// it for persistence and ack it.
+    async fn forward_sequenced_prepare(
+        &self,
+        frozen_for_forward: Frozen<4096>,
+        header: &PrepareHeader,
+        current_op: u64,
+        is_backup: bool,
+    ) {
         let prepare_to_persist = self
             .persistence
             .as_ref()
             .map(|_| frozen_for_forward.clone());
-        let consensus = self.consensus();
+        let forward_consensus = self.consensus();
         // Backup only: advance sequencer + checksum after journal append.
         // Pre-advance on failing apply would leave consensus claiming op N
         // while the journal has nothing. Retransmit of N would silently drop
@@ -415,8 +547,8 @@ where
         if is_backup {
             // Filling a lower slot must not rewind the announced head or parent.
             if header.op >= current_op {
-                consensus.sequencer().set_sequence(header.op);
-                consensus.set_last_prepare_checksum(header.checksum);
+                forward_consensus.sequencer().set_sequence(header.op);
+                forward_consensus.set_last_prepare_checksum(header.checksum);
                 // A filled hole joins the run that repair journaled above it.
                 if header
                     .op
@@ -430,11 +562,11 @@ where
                 // A parked log can name its head only by op. The body that
                 // fills that head gives the view-log proof its header, as a
                 // repaired body does.
-                consensus.note_repaired_view_header(header, RepairEvidence::Proven);
+                forward_consensus.note_repaired_view_header(*header, RepairEvidence::Proven);
             }
-            consensus.observe_prepare_timestamp(header.timestamp);
+            forward_consensus.observe_prepare_timestamp(header.timestamp);
         }
-        if let Err(error) = replicate_frozen_prepare(consensus, frozen_for_forward).await {
+        if let Err(error) = replicate_frozen_prepare(forward_consensus, frozen_for_forward).await {
             let is_transport_error = error.is_transport();
             emit_partition_diag(
                 if is_transport_error {
@@ -470,7 +602,7 @@ where
         {
             return;
         }
-        self.send_prepare_ok(&header).await;
+        let _: bool = self.send_prepare_ok(header).await;
     }
 
     /// Whether the parked log of the adopted view lets a live prepare fill a
@@ -513,6 +645,10 @@ where
     fn record_prepare_gap(&self, header: &PrepareHeader, sequence: u64, message: &'static str) {
         self.prepare_gap_drops
             .set(self.prepare_gap_drops.get().saturating_add(1));
+        if header.op > sequence.saturating_add(1) {
+            self.prepare_gap_skipped_op
+                .set(self.prepare_gap_skipped_op.get().max(header.op));
+        }
         let now = self.consensus().message_bus().monotonic_micros();
         if now < self.prepare_gap_log_after.get() {
             return;
@@ -555,7 +691,8 @@ where
         }
     }
 
-    #[allow(clippy::future_not_send)]
+    /// Handle a backup's `PrepareOk`: once the prepare has its quorum and no
+    /// checkpoint holds the commit, commit what the pipeline can persist.
     pub async fn on_ack(&mut self, message: Message<PrepareOkHeader>, config: &PartitionsConfig) {
         if self.fatal.is_some() {
             return;
@@ -640,7 +777,6 @@ where
     /// by bytes rather than by walk, and what stays un-applied sits above the
     /// `commit_min` the superblock records, which is what makes the restarted
     /// replica ask its peers for it.
-    #[allow(clippy::future_not_send)]
     pub async fn commit_journal(&mut self, config: &PartitionsConfig) {
         self.refresh_proof_walk_memory();
         if self.transition.is_some() || self.io_active.is_retiring() {
@@ -665,7 +801,7 @@ where
         // After the in-flight commit: a proof that breaks truncates the journal.
         if self.view_fenced() {
             if !self.view_proof_deferred() {
-                self.prove_view_window().await;
+                let _: Option<ViewWindowVerdict> = self.prove_view_window().await;
             }
             if self.view_fenced() && self.recovered_commit <= self.consensus.commit_min() {
                 return;
@@ -729,6 +865,15 @@ where
             return Vec::new();
         };
         self.persist_repaired_prefix();
+        // `select_commit` would turn the whole run down, so the primary does not
+        // collect it again for each quorum that advances during the flush.
+        if self.running_flush_blocks_commit(
+            first.op,
+            first.operation == Operation::SendMessages,
+            config,
+        ) {
+            return Vec::new();
+        }
         let through = self.persistence.as_ref().map_or_else(
             || self.consensus.commit_max(),
             |persistence| self.consensus.commit_max().min(persistence.head()),
@@ -800,6 +945,18 @@ where
         if self.view_fenced() && self.recovered_commit < from_op {
             return Vec::new();
         }
+        // `select_commit` would turn the whole run down, so a follower does not
+        // collect it again for each prepare that arrives during the flush.
+        if self.materialization.is_some()
+            && let Some(first) = self.log.journal().inner.header_by_op(from_op)
+            && self.running_flush_blocks_commit(
+                from_op,
+                first.operation == Operation::SendMessages,
+                config,
+            )
+        {
+            return Vec::new();
+        }
         // Stop below the pipeline head. The drain above holds rather than pops
         // when the head is not the op owed next; walking that op out of the
         // journal instead advances `commit_min` past a still-resident entry, and
@@ -836,7 +993,6 @@ where
             .collect()
     }
 
-    #[allow(clippy::too_many_lines)]
     pub(super) async fn apply_replicated_operation(
         &mut self,
         message: Message<PrepareHeader>,
@@ -845,42 +1001,13 @@ where
         let replica_id = self.consensus.replica();
         let namespace_raw = self.consensus.group();
 
-        match header.operation {
-            operation if operation.is_partition_lifecycle() => {
-                PartitionLifecycle::decode(operation, message.body())?;
+        match ReplicatedOperation::try_from(&message) {
+            Ok(ReplicatedOperation::Append) => {
                 let frozen = message.into_frozen();
                 self.journal_append(frozen.clone()).await?;
                 Ok(frozen)
             }
-            Operation::StateMachineCommand => {
-                Self::check_replicated_command(message.body())?;
-                let frozen = message.into_frozen();
-                self.journal_append(frozen.clone()).await?;
-                Ok(frozen)
-            }
-            Operation::RollSegment => {
-                if !message.body().is_empty() {
-                    return Err(IggyError::InvalidCommand);
-                }
-                let frozen = message.into_frozen();
-                self.journal_append(frozen.clone()).await?;
-                Ok(frozen)
-            }
-            Operation::RetireSession => {
-                let retirement = RetireSessionsRequest::decode_from(message.body())
-                    .map_err(|_| IggyError::InvalidCommand)?;
-                if retirement
-                    .identities
-                    .iter()
-                    .any(|identity| is_auto_commit_client(identity.client_id))
-                {
-                    return Err(IggyError::InvalidCommand);
-                }
-                let frozen = message.into_frozen();
-                self.journal_append(frozen.clone()).await?;
-                Ok(frozen)
-            }
-            Operation::SendMessages => {
+            Ok(ReplicatedOperation::Send) => {
                 let frozen = self.append_send_messages_to_journal(message).await?;
                 debug!(
                     target: "iggy.partitions.diag",
@@ -893,60 +1020,11 @@ where
                 );
                 Ok(frozen)
             }
-            Operation::StoreConsumerOffset | Operation::DeleteConsumerOffset => {
-                // Replication semantics do not depend on the acknowledgement
-                // byte. Multi-replica `NoAck` requests enter this same path.
-                let (kind, consumer_id, offset, _ack, owner_generation) =
-                    Self::parse_staged_consumer_offset_commit(header.operation, &message)?;
-                let write_lock = self.write_lock.clone();
-                let _guard = write_lock.lock().await;
-
-                // Journal the prepare before staging so
-                // `VsrAction::RetransmitPrepares` can read this op back
-                // on a view change. Without the journal entry, the
-                // `header_by_op` lookup in `on_replicate` would miss,
-                // the gap check would drop the retransmit, and the
-                // primary's pipeline would wedge indefinitely. Skip
-                // the `journal.info` accounting: it counts SendMessages
-                // batches for segment-commit thresholds, which do not
-                // apply to offset ops.
-                let frozen = message.into_frozen();
-                self.journal_append(frozen.clone()).await?;
-
-                match header.operation {
-                    Operation::StoreConsumerOffset => {
-                        self.stage_consumer_offset_upsert(
-                            header.op,
-                            kind,
-                            consumer_id,
-                            offset.expect("store_consumer_offset must include offset"),
-                            is_auto_commit_client(header.client),
-                        );
-                    }
-                    Operation::DeleteConsumerOffset => {
-                        self.stage_consumer_offset_delete(header.op, kind, consumer_id);
-                    }
-                    _ => unreachable!(),
-                }
-                if let Some(pending) = self.pending_consumer_offset_commits.get_mut(&header.op) {
-                    pending.owner_generation = owner_generation;
-                }
-
-                debug!(
-                    target: "iggy.partitions.diag",
-                    plane = "partitions",
-                    replica = replica_id,
-                    op = header.op,
-                    namespace_raw,
-                    operation = ?header.operation,
-                    consumer_kind = ?kind,
-                    consumer_id,
-                    offset = ?offset,
-                    "replicated consumer offset journaled and staged"
-                );
-                Ok(frozen)
+            Ok(ReplicatedOperation::Offset(pending)) => {
+                self.apply_replicated_offset_change(message, &header, pending)
+                    .await
             }
-            _ => {
+            Err(error) => {
                 warn!(
                     target: "iggy.partitions.diag",
                     plane = "partitions",
@@ -954,11 +1032,76 @@ where
                     namespace_raw,
                     op = header.op,
                     operation = ?header.operation,
-                    "unexpected replicated partition operation"
+                    %error,
+                    "invalid replicated partition operation"
                 );
-                Err(IggyError::InvalidCommand)
+                Err(error)
             }
         }
+    }
+
+    /// Journal a replicated consumer offset store or delete and stage it under the partition write lock.
+    async fn apply_replicated_offset_change(
+        &mut self,
+        message: Message<PrepareHeader>,
+        header: &PrepareHeader,
+        pending: PendingConsumerOffsetCommit,
+    ) -> Result<Frozen<4096>, IggyError> {
+        let PendingConsumerOffsetCommit {
+            kind,
+            consumer_id,
+            mutation,
+            auto_commit,
+            owner_generation,
+        } = pending;
+        let write_lock = self.write_lock.clone();
+        let _guard = write_lock.lock().await;
+
+        // Journal the prepare before staging so
+        // `VsrAction::RetransmitPrepares` can read this op back
+        // on a view change. Without the journal entry, the
+        // `header_by_op` lookup in `on_replicate` would miss,
+        // the gap check would drop the retransmit, and the
+        // primary's pipeline would wedge indefinitely. Skip
+        // the `journal.info` accounting: it counts SendMessages
+        // batches for segment-commit thresholds, which do not
+        // apply to offset ops.
+        let frozen = message.into_frozen();
+        self.journal_append(frozen.clone()).await?;
+
+        let offset = match mutation {
+            PendingConsumerOffsetMutation::Upsert(offset) => {
+                self.stage_consumer_offset_upsert(
+                    header.op,
+                    kind,
+                    consumer_id,
+                    offset,
+                    auto_commit,
+                );
+                Some(offset)
+            }
+            PendingConsumerOffsetMutation::Delete => {
+                self.stage_consumer_offset_delete(header.op, kind, consumer_id);
+                None
+            }
+        };
+        if let Some(staged) = self.pending_consumer_offset_commits.get_mut(&header.op) {
+            staged.owner_generation = owner_generation;
+        }
+
+        debug!(
+            target: "iggy.partitions.diag",
+            plane = "partitions",
+            replica = self.consensus.replica(),
+            op = header.op,
+            namespace_raw = self.consensus.group(),
+            operation = ?header.operation,
+            consumer_kind = ?kind,
+            consumer_id,
+            offset = ?offset,
+            "replicated consumer offset journaled and staged"
+        );
+        Ok(frozen)
     }
 
     /// Journal one prepare and record the mutation.
@@ -971,9 +1114,10 @@ where
     /// merge takes a header no sender can serve as proof that sender never
     /// journaled the op.
     pub(super) async fn journal_append(&self, entry: Frozen<4096>) -> Result<(), IggyError> {
-        let appended = self.log.journal().inner.append(entry).await;
+        let appended = self.log.journal().inner.append(entry.clone()).await;
         self.consensus.note_journal_mutation();
         if appended.is_ok() {
+            self.note_journaled_batch(&entry);
             self.stamp_checkpoint_op();
         }
         appended.map_err(|_| IggyError::CannotAppendMessage)
@@ -1000,7 +1144,8 @@ where
         if header.operation != Operation::SendMessages {
             return Err(IggyError::CannotAppendMessage);
         }
-        let validated = self.decode_received_batch(&message)?;
+        let received = self.decode_received_batch(&message)?;
+        let validated = received.header;
         if validated.message_count == 0 {
             return Err(IggyError::InvalidCommand);
         }
@@ -1012,10 +1157,18 @@ where
         } else {
             0
         };
-        if validated.base_timestamp != header.timestamp {
-            return Err(IggyError::CannotAppendMessage);
-        }
-        if validated.base_offset == expected_offset {
+        // A linked batch keeps the stamps of the cluster that wrote it, so
+        // its timestamp is not the prepare's, and the primary may have let
+        // it continue the log above the next offset.
+        let continues_log = if let Some(start) = received.linked {
+            Self::linked_batch_continues_log(start, validated.base_offset, expected_offset)
+        } else {
+            if validated.base_timestamp != header.timestamp {
+                return Err(IggyError::CannotAppendMessage);
+            }
+            validated.base_offset == expected_offset
+        };
+        if continues_log {
             return self
                 .append_stamped_messages(message, validated)
                 .await

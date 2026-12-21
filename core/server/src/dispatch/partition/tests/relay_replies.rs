@@ -184,9 +184,11 @@ async fn given_more_requests_than_the_reply_queue_holds_when_the_client_reads_pr
         enqueue_client_request(
             &bus,
             &shard_handle,
-            &sessions,
-            &server_config,
-            &queues,
+            ClientDispatch {
+                sessions: &sessions,
+                server_config: &server_config,
+                queues: &queues,
+            },
             &active,
             CLIENT,
             non_replicated_request(CLIENT, PING_CODE),
@@ -218,6 +220,7 @@ fn origin_shard_over_bus(name: &str) -> (Rc<IggyMessageBus>, Rc<BusShard>, Recei
         PartitionsConfig {
             messages_required_to_save: 1,
             size_of_messages_required_to_save: iggy_common::IggyByteSize::from(1024_u64),
+            disk_io: server_common::disk_io::DiskIo::Buffered,
             validate_checksum: true,
             segment_size: iggy_common::IggyByteSize::from(1_048_576_u64),
             preallocate_segments: false,

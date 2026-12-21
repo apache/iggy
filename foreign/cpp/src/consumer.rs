@@ -41,7 +41,7 @@ pub struct Consumer {
 }
 
 impl Consumer {
-    pub(crate) fn new(consumer: RustIggyConsumer) -> Self {
+    pub(crate) const fn new(consumer: RustIggyConsumer) -> Self {
         Self {
             inner: Mutex::new(Some(consumer)),
         }
@@ -161,7 +161,7 @@ impl Consumer {
 impl From<ReceivedMessage> for ffi::ReceivedMessage {
     fn from(received: ReceivedMessage) -> Self {
         let checkpoint = Box::new(Checkpoint(received.checkpoint()));
-        ffi::ReceivedMessage {
+        Self {
             partition_id: received.partition_id,
             current_offset: received.current_offset,
             message: received.message.into(),

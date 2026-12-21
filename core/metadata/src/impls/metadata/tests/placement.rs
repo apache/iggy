@@ -15,9 +15,23 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use super::admission::primary_with_clients;
+use super::topic_options::update_resource_request;
 use super::*;
+use crate::stm::cluster::tests::{apply_at, client, partition_mut, resolved_request};
+use crate::stm::stream::PlacementIndex;
+use consensus::ReplicaSet;
+use iggy_binary_protocol::primitives::cluster::WireReachability;
+use iggy_binary_protocol::requests::cluster::{
+    WireClusterAction, WireImportCatalog, WireImportStep, WireImportTopic,
+};
+use message_bus::{IggyMessageBus, MessageBusConfig};
 
-fn placement_request(client: u128, name: &str, count: u32) -> Message<RoutedRequestHeader> {
+pub(super) fn placement_request(
+    client: u128,
+    name: &str,
+    count: u32,
+) -> Message<RoutedRequestHeader> {
     create_topic_request_with_count(client, 0, WireIdentifier::numeric(0), name, count)
 }
 
@@ -28,6 +42,49 @@ fn assigned_views(prepare: &Message<PrepareHeader>) -> Vec<u32> {
         .into_iter()
         .map(|partition| partition.initial_view)
         .collect()
+}
+
+#[compio::test]
+async fn given_a_create_topic_when_the_prepare_exceeds_the_frame_limit_should_refuse_before_placement()
+ {
+    let request = || placement_request(1, "events", 2);
+    let required = placement_metadata()
+        .prepare_request(request())
+        .unwrap()
+        .as_slice()
+        .len();
+    let with_limit = |max_message_size| {
+        placement_metadata_with_bus(Rc::new(IggyMessageBus::with_tunables(
+            0,
+            MessageBusConfig {
+                max_message_size,
+                ..MessageBusConfig::default()
+            },
+        )))
+    };
+    let exact = with_limit(required);
+    assert_eq!(
+        exact.prepare_request(request()).unwrap().as_slice().len(),
+        required
+    );
+
+    for limit in [required - 1, request().as_slice().len()] {
+        let limited = with_limit(limit);
+        let reply = limited
+            .submit_request_in_process(request())
+            .await
+            .unwrap()
+            .try_into_typed::<ReplyHeader>()
+            .unwrap();
+        assert_eq!(
+            iggy_binary_protocol::result_code(reply.body()),
+            Some(IggyError::TooBigMessagePayload.as_code()),
+            "frame limit {limit}"
+        );
+        assert!(!reply.header().has_committed_result());
+        assert_eq!(limited.allocator.highest(), 0);
+        assert_eq!(limited.consensus.as_ref().unwrap().pipeline_len(), 0);
+    }
 }
 
 #[test]
@@ -107,9 +164,89 @@ fn given_a_configured_default_factor_when_admitting_a_create_without_one_should_
 }
 
 #[test]
+fn given_a_promoted_node_when_placing_new_partitions_should_use_its_admission_rack() {
+    let mut inner = movable();
+    inner.cluster.admissions.get_mut(&10).unwrap().rack = Some("a".to_owned());
+    let metadata = primary_with_clients(NoopBus, Users::default(), inner.clone(), 0, []);
+    metadata.set_node_racks(&[
+        Some("a".to_owned()),
+        Some("b".to_owned()),
+        Some("a".to_owned()),
+    ]);
+    metadata.set_default_replication_factor(Some(2));
+    let prepare = metadata
+        .prepare_request(placement_request(1, "other", 4))
+        .unwrap();
+    let request = PersistedCreateTopicRequest::decode_from(prepare.body()).unwrap();
+    for partition in request.partitions {
+        assert!(partition.members.contains(&1), "{:?}", partition.members);
+    }
+    let snapshot = metadata
+        .placement_context(
+            (0..4).map(|node| (node, WireReachability::Reachable, true)),
+            0,
+            Some(std::time::Instant::now()),
+        )
+        .unwrap();
+    assert!(snapshot.is_current(&inner));
+    inner.cluster.revision += 1;
+    assert!(!snapshot.is_current(&inner));
+    inner.cluster.revision -= 1;
+    inner.revision += 1;
+    assert!(!snapshot.is_current(&inner));
+}
+
+/// Nodes 0 and 1 share a rack, so each partition with two copies keeps one
+/// in node 2, the only node of the other rack, to survive the loss of either.
+#[test]
+fn given_named_racks_when_admitting_a_create_should_put_a_copy_in_each_rack() {
+    const PARTITIONS: u32 = 3;
+    const LONE_RACK_NODE: u8 = 2;
+    let metadata = placement_metadata();
+    let rack = |name: &str| Some(name.to_owned());
+    metadata.set_node_racks(&[rack("a"), rack("a"), rack("b")]);
+    metadata.set_default_replication_factor(Some(2));
+
+    let prepare = metadata
+        .prepare_request(placement_request(1, "topic", PARTITIONS))
+        .unwrap();
+
+    let request = PersistedCreateTopicRequest::decode_from(prepare.body()).unwrap();
+    assert_eq!(request.partitions.len(), PARTITIONS as usize);
+    for partition in &request.partitions {
+        assert_eq!(partition.members.len(), 2);
+        assert!(
+            partition.members.contains(&LONE_RACK_NODE),
+            "members {:?}",
+            partition.members
+        );
+    }
+}
+
+#[test]
+fn given_a_live_receiver_without_capacity_when_planning_should_require_its_release() {
+    let snapshot = placement_metadata()
+        .placement_context(
+            [
+                (0, WireReachability::Reachable, true),
+                (1, WireReachability::Reachable, false),
+                (2, WireReachability::Unreachable, false),
+                (3, WireReachability::Unknown, false),
+            ],
+            0b0110,
+            Some(std::time::Instant::now()),
+        )
+        .unwrap();
+    assert_eq!(snapshot.available, 0b0001);
+    assert_eq!(snapshot.reachable, 0b0011);
+    assert_eq!(snapshot.unreachable, 0b0100);
+    assert_eq!(snapshot.sustained_unreachable, 0b0100);
+}
+
+#[test]
 fn given_an_offline_replica_when_admitting_creates_should_spread_over_responsive_replicas() {
     let metadata = placement_metadata();
-    metadata.observe_replica_readiness(&[false, true, true]);
+    metadata.observe_replica_readiness(&[false, true, true], 0, 0);
     let first = metadata
         .prepare_request(placement_request(1, "first", 4))
         .unwrap();
@@ -123,11 +260,56 @@ fn given_an_offline_replica_when_admitting_creates_should_spread_over_responsive
         .prepare_request(placement_request(2, "second", 2))
         .unwrap();
     assert_eq!(assigned_views(&second), [1, 2]);
-    metadata.observe_replica_readiness(&[true; 3]);
+    metadata.observe_replica_readiness(&[true; 3], 0, 0);
     let returned = metadata
         .prepare_request(placement_request(3, "returned", 2))
         .unwrap();
     assert_eq!(assigned_views(&returned), [0, 0]);
+}
+
+#[test]
+fn given_a_partition_cap_when_importing_should_count_pending_topics_and_allow_retries() {
+    let inner = stream_with_one_partition();
+    let existing = inner.items[0].topics[0].created_at.as_micros();
+    let users = Users::default();
+    users.ensure_root_user("iggy", "password");
+    let metadata = primary_with_clients(NoopBus, users, inner, 0, []);
+    let import = |topic_id, name: &str, count| {
+        let action = WireClusterAction::ImportCatalog(WireImportCatalog {
+            operation_id: 1,
+            generation: 1,
+            step: WireImportStep::Topic(WireImportTopic {
+                topic_id,
+                created_at_us: existing,
+                request: WireCreateTopicRequest {
+                    stream_id: WireIdentifier::numeric(0),
+                    name: WireName::new(name).unwrap(),
+                    partitions_count: count,
+                    options: WireOptions::empty(),
+                },
+                deleted_up_to_offsets: vec![0; count as usize],
+                derived_options: WireOptions::empty(),
+                partitions: Vec::new(),
+            }),
+        });
+        let body = resolved_request(1, 0, action).request.to_bytes();
+        metadata.prepare_request(pat_request(1, 1, Operation::ManageCluster, &body))
+    };
+    metadata.set_partitions_max(1);
+    assert!(matches!(
+        import(1, "new", 1),
+        Err(IggyError::PartitionsLimitReached)
+    ));
+    assert!(import(0, "existing", 1).is_ok());
+    metadata.set_partitions_max(3);
+    let first = import(1, "first", 2).unwrap();
+    let consensus = metadata.consensus.as_ref().unwrap();
+    consensus.pipeline_message(PlaneKind::Metadata, &first);
+    assert_eq!(metadata.pending_partitions().unwrap(), 2);
+    assert!(matches!(
+        import(2, "second", 1),
+        Err(IggyError::TransientNotAccepted)
+    ));
 }
 
 #[test]
@@ -148,6 +330,104 @@ fn given_pending_placement_when_admitting_another_batch_should_spread_before_wal
         "admitted assignments reserve load before append can yield"
     );
     assert!(metadata.journal.is_none());
+}
+
+#[test]
+fn given_a_legacy_topic_without_a_factor_when_extending_should_use_the_original_factor_after_growth()
+ {
+    for (mut inner, expected_members) in [(learner_fixture(), 0), (movable(), 3)] {
+        let metadata = primary_with_clients(NoopBus, Users::default(), inner.clone(), 0, []);
+        let extension = WireCreatePartitionsRequest {
+            stream_id: WireIdentifier::numeric(0),
+            topic_id: WireIdentifier::numeric(0),
+            partitions_count: 1,
+        };
+        metadata.allocator.observe(2);
+        let prepare = metadata
+            .prepare_request(pat_request(
+                2,
+                1,
+                Operation::CreatePartitions,
+                &extension.to_bytes(),
+            ))
+            .expect("prepare extension");
+        let assignments = PersistedCreatePartitionsRequest::decode_from(prepare.body())
+            .expect("assigned extension");
+        assert_eq!(assignments.partitions[0].members.len(), expected_members);
+        assert_eq!(
+            assignments.apply(&mut inner, IggyTimestamp::from(20)).code,
+            0
+        );
+        let stored = inner.items[0].topics[0].partitions[2].members;
+        assert_eq!(
+            stored.map_or(0, |members| usize::from(members.len())),
+            expected_members
+        );
+    }
+}
+
+#[test]
+fn given_maintenance_when_extending_should_only_refuse_an_existing_legacy_topic() {
+    let mut inner = learner_fixture();
+    let action = resolved_request(
+        20,
+        inner.cluster.revision,
+        WireClusterAction::MaintainNode { node: 1 },
+    );
+    assert_eq!(apply_at(&mut inner, &action, client(20)).code, 0);
+    let metadata = primary_with_clients(NoopBus, Users::default(), inner, 0, []);
+    metadata.set_static_roster(3);
+    let extend = |topic| {
+        let extension = WireCreatePartitionsRequest {
+            stream_id: WireIdentifier::numeric(0),
+            topic_id: WireIdentifier::numeric(topic),
+            partitions_count: 1,
+        };
+        metadata.prepare_request(pat_request(
+            2,
+            1,
+            Operation::CreatePartitions,
+            &extension.to_bytes(),
+        ))
+    };
+    assert!(matches!(extend(0), Err(IggyError::ClusterOperationActive)));
+    assert!(extend(9).is_ok());
+}
+
+#[compio::test]
+async fn given_a_departing_voter_when_a_create_needs_all_voters_should_refuse_without_eviction() {
+    let mut inner = learner_fixture();
+    for partition in 0..2 {
+        partition_mut(&mut inner, partition).members = Some(ReplicaSet::new(&[0, 1]).unwrap());
+    }
+    inner.placement_index = PlacementIndex::build(&inner.items);
+    let remove = resolved_request(
+        20,
+        inner.cluster.revision,
+        WireClusterAction::RemoveMetadataVoter {
+            node: 2,
+            primary_node: 0,
+        },
+    );
+    assert_eq!(apply_at(&mut inner, &remove, client(20)).code, 0);
+    let metadata =
+        primary_with_clients(ClientSendSpyBus::default(), Users::default(), inner, 0, []);
+    metadata.set_default_replication_factor(Some(3));
+    metadata
+        .on_request(placement_request(2, "during-removal", 1))
+        .await;
+    let consensus = metadata.consensus.as_ref().unwrap();
+    let replies = consensus.message_bus().client_replies.borrow();
+    assert_eq!(replies.len(), 1);
+    let frame = replies[0].first();
+    assert_eq!(
+        iggy_binary_protocol::result_code(&frame[size_of::<ReplyHeader>()..]),
+        Some(IggyError::TransientNotAccepted.as_code())
+    );
+    assert_eq!(
+        resolve_acting_user_id(Operation::CreateTopic, 2, &metadata.client_table).unwrap(),
+        Some(0)
+    );
 }
 
 #[test]
@@ -198,6 +478,10 @@ fn given_rolled_back_placement_when_admitting_another_batch_should_release_reser
         .prepare_request(placement_request(2, "second", 1))
         .unwrap();
     assert_eq!(assigned_views(&second), [0]);
+    assert!(
+        !metadata.placement.borrow().contains(first.header()),
+        "a create that left the pipeline must not keep its reservation"
+    );
 }
 
 #[test]
@@ -295,6 +579,7 @@ fn given_a_shadow_adoption_when_assigning_its_partitions_should_mint_each_within
         },
         derived_options: WireOptions::empty(),
         partitions: Vec::new(),
+        initial_segments_count: 1,
     };
 
     let create = assigned(&metadata, adoption(2)).unwrap();
@@ -336,25 +621,30 @@ fn given_a_restored_geo_topic_when_assigning_its_partitions_should_store_persist
         },
         derived_options: WireOptions::empty(),
         partitions: Vec::new(),
+        initial_segments_count: 1,
     };
     let replicated = OptionValue::explicit(Durability::Replicated.encode().unwrap());
     let persisted = OptionValue::derived(Durability::Persisted.encode().unwrap());
 
-    let restored = assigned(
-        &metadata,
-        create(&TopicCreateOptions {
-            topic_type: Some(TopicType::Geo),
-            geo_mode: Some(GeoMode::Geo),
-            ..TopicCreateOptions::default()
-        }),
-    )
-    .unwrap();
-    let explicit = resource_options_from_wire(&restored.request.options, true).unwrap();
-    let derived = resource_options_from_wire(&restored.derived_options, false).unwrap();
-    for key in Durability::KEYS {
-        let key = HeaderKey::from(key);
-        assert!(!explicit.contains_key(&key), "{key:?}");
-        assert_eq!(derived.get(&key), Some(&persisted), "{key:?}");
+    // The topic object in the bucket records no durability, so a restored
+    // create names the default, and the mode of each geo topic caps it.
+    for geo_mode in [GeoMode::Geo, GeoMode::GeoTiered, GeoMode::GeoLink] {
+        let restored = assigned(
+            &metadata,
+            create(&TopicCreateOptions {
+                topic_type: Some(TopicType::Geo),
+                geo_mode: Some(geo_mode),
+                ..TopicCreateOptions::default()
+            }),
+        )
+        .unwrap();
+        let explicit = resource_options_from_wire(&restored.request.options, true).unwrap();
+        let derived = resource_options_from_wire(&restored.derived_options, false).unwrap();
+        for key in Durability::KEYS {
+            let key = HeaderKey::from(key);
+            assert!(!explicit.contains_key(&key), "{geo_mode} {key:?}");
+            assert_eq!(derived.get(&key), Some(&persisted), "{geo_mode} {key:?}");
+        }
     }
 
     // A shadow adoption is stored as a normal topic and keeps its block.
@@ -479,21 +769,25 @@ fn given_partition_observations_when_creating_should_keep_highest_matching_incar
         PartitionPlacementView {
             namespace,
             created_revision: revision,
+            configuration_epoch: 0,
             view: 6,
         },
         PartitionPlacementView {
             namespace,
             created_revision: revision,
+            configuration_epoch: 0,
             view: 4,
         },
         PartitionPlacementView {
             namespace,
             created_revision: revision - 1,
+            configuration_epoch: 0,
             view: 100,
         },
         PartitionPlacementView {
             namespace,
             created_revision: revision + 1,
+            configuration_epoch: 0,
             view: 101,
         },
     ]);
@@ -531,6 +825,7 @@ fn given_partition_observations_when_creating_should_keep_highest_matching_incar
     metadata.observe_partition_views(&[PartitionPlacementView {
         namespace,
         created_revision: revision,
+        configuration_epoch: 0,
         view: 102,
     }]);
     let next = metadata
@@ -635,6 +930,47 @@ async fn given_missing_placement_summary_when_wire_or_queue_submits_should_reply
         resolve_acting_user_id(Operation::CreateTopic, 3, &metadata.client_table).unwrap(),
         Some(0)
     );
+}
+
+/// A body the primary cannot decode is no admission refusal: a result code
+/// would only make the client resend it, so the client is evicted.
+#[compio::test]
+async fn given_an_undecodable_request_when_received_should_evict_the_client() {
+    const CLIENT: u128 = 1;
+    let metadata = placement_metadata_with_bus(ClientSendSpyBus::default());
+
+    metadata
+        .on_request(update_resource_request(CLIENT, &[u8::MAX]))
+        .await;
+    let relayed = metadata
+        .submit_request_in_process(update_resource_request(CLIENT + 1, &[u8::MAX]))
+        .await
+        .unwrap();
+    assert_eq!(
+        relayed.header().command,
+        Command::Eviction,
+        "a relayed request gets the eviction for its home shard to send"
+    );
+    // Queued requests are projected only at promotion.
+    let consensus = metadata.consensus.as_ref().unwrap();
+    let queued = consensus::RequestEntry::new(update_resource_request(CLIENT + 2, &[u8::MAX]));
+    assert!(consensus.push_queued_request(queued).is_ok());
+    metadata.drain_request_queue_into_prepares().await;
+
+    let bus = consensus.message_bus();
+    let commands: Vec<Command> = bus
+        .client_replies
+        .borrow()
+        .iter()
+        .map(|reply| {
+            let frame = reply.first();
+            bytemuck::checked::from_bytes::<GenericHeader>(&frame[..size_of::<GenericHeader>()])
+                .command
+        })
+        .collect();
+    assert_eq!(commands, [Command::Eviction, Command::Eviction]);
+    assert_eq!(*bus.client_sends.borrow(), [CLIENT, CLIENT + 2]);
+    assert_eq!(consensus.pipeline_len(), 0);
 }
 
 #[compio::test]

@@ -27,6 +27,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -122,6 +123,8 @@ type fakeClient struct {
 	// caller stops waiting, as the client does.
 	holdsCommits bool
 	leaveErr     error
+	// joinErr is the refusal of each join that the server applies.
+	joinErr error
 	// uncertainJoins and uncertainLeaves are the numbers of the next joins and
 	// leaves that apply and end with an unknown outcome. Such a write blocks the
 	// metadata lane, as the client does, until its resolve or abandon.
@@ -438,7 +441,7 @@ func (f *fakeClient) AbandonOperation(_ context.Context, operationID uint64) err
 func (f *fakeClient) JoinConsumerGroup(context.Context, iggcon.Identifier, iggcon.Identifier, iggcon.Identifier) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	err := f.writeMembershipLocked("join", &f.uncertainJoins, nil)
+	err := f.writeMembershipLocked("join", &f.uncertainJoins, f.joinErr)
 	if err == nil {
 		f.watermark = max(f.watermark, f.installOp)
 	}
@@ -791,7 +794,7 @@ func queued(reader *PartitionReader) int {
 func waiting(reader *PartitionReader) int {
 	reader.mu.Lock()
 	defer reader.mu.Unlock()
-	return reader.waiting
+	return len(reader.waiters)
 }
 
 func next(t *testing.T, reader *PartitionReader) *iggcon.PolledMessage {
@@ -1080,6 +1083,43 @@ func TestPartitionReader_ReadsOnDemandUnderOnReadAndReadsAgainWhatALostReplyStor
 	client.mu.Lock()
 	assert.Equal(t, []uint64{42}, client.abandoned)
 	client.mu.Unlock()
+}
+
+// A cancelled Next leaves the waiters only once it takes the mutex again, so
+// the test holds the mutex across the cancel and the pump.
+func TestPartitionReader_StartsNoReadForACancelledNextThatStillWaitsUnderOnRead(t *testing.T) {
+	client := newFakeClient()
+	reader := standalone(t, client, withCommit(waitOneSecond, iggcon.OnReadCommit()), 1)
+	first := make(chan *iggcon.PolledMessage, 1)
+	go func() {
+		batch, _ := reader.Next(context.Background())
+		first <- batch
+	}()
+	client.nextRead(t).answer(section(1, 0, 1))
+	assert.Equal(t, []uint64{0, 1}, offsets(<-first))
+
+	reader.mu.Lock()
+	reader.partitions[1].retryAt = time.Now().Add(time.Hour)
+	reader.mu.Unlock()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cancelled := make(chan error, 1)
+	go func() {
+		_, err := reader.Next(ctx)
+		cancelled <- err
+	}()
+	require.Eventually(t, func() bool { return waiting(reader) == 1 }, testTimeout, time.Millisecond)
+	require.True(t, client.readsNothingFor(100*time.Millisecond))
+
+	reader.mu.Lock()
+	cancel()
+	reader.partitions[1].retryAt = time.Time{}
+	reader.pumpLocked()
+	inFlight := reader.partitions[1].inFlight
+	reader.mu.Unlock()
+	assert.False(t, inFlight, "a committing read would store a batch that no Next takes")
+	assert.ErrorIs(t, <-cancelled, context.Canceled)
+	assert.True(t, client.readsNothingFor(300*time.Millisecond))
 }
 
 func TestPartitionReader_CommitsADeliveredCheckpointUnderManualAndRefusesOneUnderOnRead(t *testing.T) {
@@ -2362,6 +2402,68 @@ func TestPartitionReader_ClosesAMemberThatTheServerNoLongerKnows(t *testing.T) {
 	assert.Equal(t, []string{"join", "leave"}, client.membership)
 }
 
+// The server refuses the join of a missing group with the error of a missing
+// group id, also for a group that the caller names. The reader reports the
+// error of a missing group name, as the Rust SDK does, and keeps the refusal
+// of the server in the chain. The message names the requested IDs only,
+// because the refusal decodes with zeros for both.
+func TestPartitionReader_ReportsAMissingGroupAsTheRustSDKDoes(t *testing.T) {
+	client := newFakeClient()
+	client.joinErr = ierror.ErrConsumerGroupIdNotFound
+	group, err := iggcon.NewIdentifier("missing")
+	require.NoError(t, err)
+
+	_, err = NewPartitionReader(context.Background(), client, identifier(t, 1), identifier(t, 2), iggcon.NewGroupConsumer(group))
+
+	var reported ierror.IggyError
+	require.ErrorAs(t, err, &reported)
+	assert.Equal(t, ierror.ConsumerGroupNameNotFound{Name: "missing", TopicId: "2"}, reported)
+	assert.ErrorIs(t, err, ierror.ErrConsumerGroupIdNotFound, "the refusal of the server stays in the chain")
+	assert.EqualError(t, err,
+		"consumer group with name: missing for topic with id: 2 was not found. The server answered with code 5000.")
+}
+
+// Any other refusal of the first join ends the build as it is.
+func TestPartitionReader_ReturnsAnotherRefusalOfTheFirstJoinAsItIs(t *testing.T) {
+	client := newFakeClient()
+	client.joinErr = ierror.ErrTopicIdNotFound
+
+	_, err := NewPartitionReader(context.Background(), client, identifier(t, 1), identifier(t, 2),
+		iggcon.NewGroupConsumer(identifier(t, 9)))
+
+	assert.Equal(t, ierror.ErrTopicIdNotFound, err)
+}
+
+// A group that disappears before the first assignment leaves the reader
+// without partitions, so no read reports it. The reader joins again, and Next
+// returns the refused join as an error of the whole reader instead of waiting
+// forever.
+func TestPartitionReader_NextReportsAGroupThatDisappearsBeforeTheFirstAssignment(t *testing.T) {
+	client := newFakeClient()
+	reader := member(t, client, waitOneSecond)
+	require.Eventually(t, func() bool {
+		client.mu.Lock()
+		defer client.mu.Unlock()
+		return len(client.syncs) > 0
+	}, testTimeout, 5*time.Millisecond, "the first sync reads an assignment without partitions")
+	client.mu.Lock()
+	client.memberMissing = true
+	client.joinErr = ierror.ErrConsumerGroupIdNotFound
+	client.mu.Unlock()
+	// A sync that waits already for the next assignment misses no member.
+	client.assignments <- nil
+	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+	defer cancel()
+
+	_, err := reader.Next(ctx)
+
+	var readErr *ReadError
+	require.ErrorAs(t, err, &readErr)
+	assert.Nil(t, readErr.PartitionID, "the error is one of the whole reader")
+	assert.ErrorIs(t, err, ierror.ErrConsumerGroupNameNotFound)
+	assert.Empty(t, reader.Partitions())
+}
+
 // A group write with an unknown outcome blocks the metadata writes of the
 // client, also those of the application. No reader remains to resolve a first
 // join, so the reader abandons it.
@@ -2409,6 +2511,99 @@ func TestPartitionReader_AbandonsALeaveWithAnUnknownOutcomeOnClose(t *testing.T)
 	assert.Equal(t, []uint64{uncertainOperation}, client.abandoned)
 	assert.Nil(t, client.metadataBlocked, "the metadata writes of the client go on")
 	assert.Equal(t, "leave", client.membership[len(client.membership)-1])
+}
+
+// The check passes before the join and finds another topic after it, so the
+// member leaves again.
+func TestPartitionReader_LeavesATopicThatWasReplacedDuringARejoin(t *testing.T) {
+	client := newFakeClient()
+	var checks atomic.Int32
+	memberWith(t, client, nil, WithPollOptions(waitOneSecond), func(cfg *config) {
+		cfg.rejoinCheck = func(context.Context) error {
+			if checks.Add(1) == 1 {
+				return nil
+			}
+			return ierror.ErrTopicIdNotFound
+		}
+	})
+	require.Eventually(t, func() bool {
+		client.mu.Lock()
+		defer client.mu.Unlock()
+		return len(client.syncs) > 0
+	}, testTimeout, 5*time.Millisecond, "the first sync reads the assignment")
+	client.mu.Lock()
+	client.memberMissing = true
+	client.mu.Unlock()
+	// A sync that waits already for the next assignment misses no member.
+	client.assignments <- []uint32{1}
+
+	require.Eventually(t, func() bool {
+		client.mu.Lock()
+		defer client.mu.Unlock()
+		return slices.Equal(client.membership, []string{"join", "join", "leave"})
+	}, testTimeout, 5*time.Millisecond, "the reader joins again and leaves")
+}
+
+// The rejoin lands in a topic that took the id, and its reply is lost. The
+// reader must not take the assignment of that topic, nor read it.
+func TestPartitionReader_ReadsNothingOfATopicThatWasReplacedDuringAnUncertainRejoin(t *testing.T) {
+	client := newFakeClient()
+	var checks atomic.Int32
+	reader := memberWith(t, client, nil, WithPollOptions(waitOneSecond), func(cfg *config) {
+		cfg.rejoinCheck = func(context.Context) error {
+			if checks.Add(1) == 1 {
+				return nil
+			}
+			return ierror.ErrTopicIdNotFound
+		}
+	})
+	rejoinUncertainly(t, client)
+
+	require.Eventually(t, func() bool { return checks.Load() > 2 }, testTimeout, 5*time.Millisecond,
+		"the reader checks the topic again before each later join")
+
+	assert.Empty(t, reader.Partitions(), "the assignment of the other topic waits for the check")
+	select {
+	case read := <-client.reads:
+		t.Fatalf("read partitions %v of a topic that no check passed", partitionsOf(read))
+	case <-time.After(5 * testRetryInterval):
+	}
+	client.mu.Lock()
+	defer client.mu.Unlock()
+	assert.Equal(t, []string{"join", "join"}, client.membership)
+}
+
+// A partition that the member keeps must not read either until the join after
+// a lost session passed its check.
+func TestPartitionReader_PausesItsReadsUntilARejoinPassesTheCheck(t *testing.T) {
+	client := newFakeClient()
+	var checks atomic.Int32
+	release := make(chan struct{})
+	memberWith(t, client, []uint32{1}, WithPollOptions(waitOneSecond), func(cfg *config) {
+		cfg.rejoinCheck = func(ctx context.Context) error {
+			if checks.Add(1) == 1 {
+				return nil
+			}
+			select {
+			case <-release:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+	})
+	first := client.nextRead(t)
+	rejoinUncertainly(t, client)
+	require.Eventually(t, func() bool { return checks.Load() > 1 }, testTimeout, 5*time.Millisecond, "the second join is checked")
+	first.answer(section(1, 0))
+
+	select {
+	case <-client.reads:
+		t.Fatal("a read started before the check passed")
+	case <-time.After(5 * testRetryInterval):
+	}
+	close(release)
+	client.nextRead(t)
 }
 
 // rejoinUncertainly makes a sync of a group reader after its first one miss
@@ -4804,4 +4999,43 @@ func TestPartitionReader_SeeksAPartitionWhileACommitOfItReadsForTheInstalledOwne
 
 	require.NoError(t, <-committed)
 	assert.Equal(t, []store{{1, 4}}, client.recordedStores(), "the commit goes once more under the installed owner")
+}
+
+// A membership lost while a probe runs leaves the group unchecked, so the
+// read that the probe prepared waits for the check of the next join.
+func TestPartitionReader_StartsNoReadThatAProbeAcrossARejoinPreparedUnderOnRead(t *testing.T) {
+	client := newFakeClient()
+	client.probeStarted, client.probeRelease = make(chan struct{}, 1), make(chan struct{})
+	var checks atomic.Int32
+	release := make(chan struct{})
+	reader := memberWith(t, client, []uint32{1}, WithPollOptions(withCommit(waitOneSecond, iggcon.OnReadCommit())), func(cfg *config) {
+		cfg.rejoinCheck = func(ctx context.Context) error {
+			if checks.Add(1) == 1 {
+				return nil
+			}
+			select {
+			case <-release:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+	})
+	nextInBackground(reader)
+	select {
+	case <-client.probeStarted:
+	case <-time.After(testTimeout):
+		t.Fatal("the read probes its partition")
+	}
+	rejoinUncertainly(t, client)
+	require.Eventually(t, func() bool { return checks.Load() > 1 }, testTimeout, 5*time.Millisecond, "the second join is checked")
+	close(client.probeRelease)
+
+	select {
+	case <-client.reads:
+		t.Fatal("a read started before the check passed")
+	case <-time.After(5 * testRetryInterval):
+	}
+	close(release)
+	client.nextRead(t)
 }

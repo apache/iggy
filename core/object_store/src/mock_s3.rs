@@ -23,7 +23,8 @@ use crate::error::ObjectStoreError;
 use crate::memory::{Objects, checked_crc32c, read_body};
 use crate::store::{
     DeleteOutcome, ListPage, ListRequest, ObjectMeta, ObjectRange, ObjectStore, PutBody,
-    PutOptions, validate_delete, validate_key, validate_metadata, validate_prefix, validate_range,
+    PutOptions, PutOutcome, validate_delete, validate_key, validate_metadata, validate_prefix,
+    validate_range,
 };
 
 /// An [`ObjectStore`] in the memory of the process that answers each call
@@ -68,22 +69,19 @@ impl MockS3Store {
         }
     }
 
-    #[must_use]
-    pub const fn latency(&self) -> MockS3Latency {
-        self.latency
-    }
-
     /// Every key, in byte order.
     #[must_use]
     pub fn keys(&self) -> Vec<String> {
         self.read(Objects::keys)
     }
 
+    /// How many objects the store holds.
     #[must_use]
     pub fn len(&self) -> usize {
         self.read(Objects::len)
     }
 
+    /// Whether the store holds no object.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
@@ -120,7 +118,7 @@ impl ObjectStore for MockS3Store {
         key: &str,
         body: PutBody,
         options: &PutOptions,
-    ) -> Result<(), ObjectStoreError> {
+    ) -> Result<PutOutcome, ObjectStoreError> {
         validate_key(key)?;
         validate_metadata(&options.metadata)?;
         let bytes = read_body(body).await?;
@@ -216,7 +214,7 @@ mod tests {
             let (missing, missing_took) = timed(store.get_range("a/missing", 0..1)).await;
             let (deleted, delete_took) = timed(store.delete(&["a/b".to_owned()])).await;
 
-            put.unwrap();
+            let _: crate::PutOutcome = put.unwrap();
             assert_eq!(read.unwrap().bytes, "bytes");
             assert_eq!(head.unwrap().size, 5);
             assert_eq!(page.unwrap().objects.len(), 1);
@@ -301,7 +299,7 @@ mod tests {
         let bytes = Bytes::from(vec![7u8; 4096]);
 
         let read = shard_runtime().block_on(async {
-            store
+            let _: crate::PutOutcome = store
                 .put(
                     "a/b",
                     PutBody::from_bytes(bytes.clone()),
@@ -331,7 +329,7 @@ mod tests {
             })
             .collect();
         for writer in writers {
-            writer.join().unwrap().unwrap();
+            let _: crate::PutOutcome = writer.join().unwrap().unwrap();
         }
 
         let reader = store.clone();

@@ -26,9 +26,11 @@ use crate::omb::setup::{OmbEnvironment, OmbPropertyValue, OmbSetup};
 use crate::omb::summary::OmbRunSummary;
 use crate::omb::workload::OmbWorkloadField;
 
-/// How comparable two OMB runs are. The driver doesn't count, so two driver configurations of one
-/// workload compare like for like. Properties don't count either, because the dashboard can't
-/// know which of them changes a result, so the pages name the properties that differ.
+/// How comparable two OMB runs are.
+///
+/// The driver doesn't count, so two driver configurations of one workload compare like for like.
+/// Properties don't count either, because the dashboard can't know which of them changes a
+/// result, so the pages name the properties that differ.
 ///
 /// The levels go from closest to furthest, so the furthest level among several pairs is their
 /// maximum. A known difference is further than an unknown one, so "Setup differs" comes after
@@ -53,9 +55,13 @@ pub enum OmbComparability {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OmbSetupField {
+    /// `[environment] server_instance`: the machine type of the server nodes.
     ServerInstance,
+    /// `[environment] server_nodes`: the server nodes in the cluster.
     ServerNodes,
+    /// `[environment] client_instance`: the machine type of the OMB worker hosts.
     ClientInstance,
+    /// `[environment] client_hosts`: the hosts that run the OMB workers.
     ClientHosts,
     /// `[omb] gitref`: the OMB build holds the driver code.
     OmbGitref,
@@ -64,13 +70,14 @@ pub enum OmbSetupField {
 /// A sidecar property: a group title and a key.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct OmbPropertyKey {
-    pub group: String,
-    pub key: String,
+    pub(crate) group: String,
+    pub(crate) key: String,
 }
 
 /// One property across a set of runs, for the configuration table of the compare page.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OmbPropertyRow {
+    /// The group title and the key of the property.
     pub key: OmbPropertyKey,
     /// One value per run, in the order of the runs. `None` if the run doesn't set the property.
     pub values: Vec<Option<OmbPropertyValue>>,
@@ -82,6 +89,7 @@ impl OmbComparability {
     /// The level of `other` against `baseline`. The workload key decides first. Then a value that
     /// both sidecars record and that differs gives "Setup differs". Then sidecars without a
     /// machine value in common give "Setup unknown".
+    #[must_use]
     pub fn between(baseline: &OmbRunSummary, other: &OmbRunSummary) -> Self {
         let workload = baseline.workload.differences(&other.workload);
         if !workload.is_empty() {
@@ -106,6 +114,7 @@ impl OmbComparability {
     }
 
     /// One plain sentence for a reader who doesn't know OMB.
+    #[must_use]
     pub const fn explanation(&self) -> &'static str {
         match self {
             Self::LikeForLike => {
@@ -132,6 +141,7 @@ impl OmbComparability {
 impl OmbPropertyKey {
     /// The properties that differ across `runs`, in group and key order. A property that a run
     /// doesn't set differs, and a run without a sidecar sets none.
+    #[must_use]
     pub fn differing(runs: &[&OmbRunSummary]) -> Vec<Self> {
         OmbPropertyRow::of_runs(runs)
             .into_iter()
@@ -287,11 +297,11 @@ mod tests {
         run
     }
 
-    fn integer(text: &str) -> Option<OmbPropertyValue> {
-        Some(OmbPropertyValue {
+    fn integer(text: &str) -> OmbPropertyValue {
+        OmbPropertyValue {
             text: text.to_owned(),
             kind: OmbScalarKind::Integer,
-        })
+        }
     }
 
     fn key(group: &str, key: &str) -> OmbPropertyKey {
@@ -546,17 +556,17 @@ mod tests {
             [
                 OmbPropertyRow {
                     key: key("kernel", "vm.dirty_bytes"),
-                    values: vec![integer("2147483648"), integer("4294967296")],
+                    values: vec![Some(integer("2147483648")), Some(integer("4294967296"))],
                     differs: true,
                 },
                 OmbPropertyRow {
                     key: key("kernel", "vm.swappiness"),
-                    values: vec![integer("10"), integer("10")],
+                    values: vec![Some(integer("10")), Some(integer("10"))],
                     differs: false,
                 },
                 OmbPropertyRow {
                     key: key("server", "huge_pages"),
-                    values: vec![integer("2048"), integer("2048")],
+                    values: vec![Some(integer("2048")), Some(integer("2048"))],
                     differs: false,
                 },
             ]

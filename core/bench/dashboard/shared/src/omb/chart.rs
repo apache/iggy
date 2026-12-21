@@ -16,9 +16,11 @@
 // under the License.
 
 //! The charts of one OMB run: its numbers over the 10 second windows, its latency quantile curves
-//! and its percentile ladder. The run page draws the window and quantile charts on cards and the
-//! embeds draw them under a title, so a chart of a run has the same lines in both. Only the embeds
-//! draw the ladder as a chart. Each builder takes the empty chart that it draws on.
+//! and its percentile ladder.
+//!
+//! The run page draws the window and quantile charts on cards and the embeds draw them under a
+//! title, so a chart of a run has the same lines in both. Only the embeds draw the ladder as a
+//! chart. Each builder takes the empty chart that it draws on.
 
 use bench_report::plotting::chart::IggyChart;
 use charming::Chart;
@@ -29,6 +31,7 @@ use crate::omb::quantile::{QuantileCurve, quantile_options};
 use crate::omb::result::OmbPercentiles;
 use crate::omb::summary::OmbRunSummary;
 
+/// The name of a latency axis in milliseconds.
 pub const LATENCY_AXIS_NAME: &str = "Latency [ms]";
 /// The lines of the OMB charts are solid, as on the iggy-bench run page.
 pub const LINE_OPACITY: f64 = 1.0;
@@ -38,7 +41,9 @@ pub const PERCENTILE_LABELS: [&str; 7] = ["P50", "P75", "P95", "P99", "P99.9", "
 const DELAY_AXIS_NAME: &str = "Delay [µs]";
 /// The ladder's labels name the percentiles, so its x axis needs no name.
 const NO_AXIS_NAME: &str = "";
+/// The legend name of a publish line, for throughput or latency.
 pub const PUBLISH_NAME: &str = "Publish";
+/// The legend name of an end-to-end latency line.
 pub const END_TO_END_NAME: &str = "End-to-end";
 
 /// A number of the run that OMB records once per window.
@@ -46,10 +51,15 @@ pub const END_TO_END_NAME: &str = "End-to-end";
 pub enum WindowMetric {
     /// Publish and consume, in MiB/s.
     Throughput,
+    /// P50, P99 and P99.9 of the publish latency, in ms.
     PublishLatency,
+    /// P50, P99 and P99.9 of the end-to-end latency, in ms. A run without consumers has none.
     EndToEndLatency,
+    /// P50, P99 and P99.9 of the publish delay, in µs. A file from an older OMB has none.
     PublishDelay,
+    /// Messages sent but not yet received at the end of each window.
     Backlog,
+    /// Failed sends per second. A file from an older OMB has none.
     PublishErrors,
 }
 
@@ -79,6 +89,8 @@ struct LadderLine {
 }
 
 impl WindowMetric {
+    /// The heading of the chart, for example `Publish latency`.
+    #[must_use]
     pub const fn title(self) -> &'static str {
         match self {
             Self::Throughput => "Throughput",
@@ -103,6 +115,7 @@ impl WindowMetric {
 
 /// The lines of `metric` on `chart`, one point per window at its end. `None` when the run didn't
 /// measure `metric`.
+#[must_use]
 pub fn window_options(
     chart: IggyChart,
     metric: WindowMetric,
@@ -127,6 +140,11 @@ pub fn window_options(
 
 /// One `[seconds since the test started, value]` point per window, for a chart with a time axis.
 /// `window_ends` comes from the series of the run detail.
+#[must_use]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a window end in seconds since the test started is far below 2^53, so `f64` holds it exactly"
+)]
 pub fn window_points(window_ends: &[u64], values: &[f64]) -> Vec<Vec<f64>> {
     window_ends
         .iter()
@@ -176,7 +194,7 @@ impl<'a> WindowLine<'a> {
 }
 
 impl QuantileGroup {
-    pub const fn axis_name(self) -> &'static str {
+    pub(crate) const fn axis_name(self) -> &'static str {
         match self {
             Self::Latency => LATENCY_AXIS_NAME,
             Self::PublishDelay => DELAY_AXIS_NAME,
@@ -185,6 +203,7 @@ impl QuantileGroup {
 }
 
 /// The curves of `group` on `chart`. `None` when the run measured none of them.
+#[must_use]
 pub fn quantile_group_options(
     chart: IggyChart,
     group: QuantileGroup,
@@ -213,6 +232,7 @@ fn quantile_curves(group: QuantileGroup, detail: &OmbRunDetail) -> Vec<QuantileC
 }
 
 /// The values of `latency` in the order of [`PERCENTILE_LABELS`].
+#[must_use]
 pub const fn percentile_values(latency: &OmbPercentiles) -> [f64; 7] {
     [
         latency.p50,
@@ -226,8 +246,9 @@ pub const fn percentile_values(latency: &OmbPercentiles) -> [f64; 7] {
 }
 
 /// The ladders of the run on `chart` against the percentiles, on a log axis, as the iggy-bench run
-/// page draws its percentiles. The values come from the merged histograms of the whole run. `None`
-/// when no ladder has a value.
+/// page draws its percentiles.
+///
+/// The values come from the merged histograms of the whole run. `None` when no ladder has a value.
 pub fn ladder_options(chart: IggyChart, summary: &OmbRunSummary) -> Option<Chart> {
     let lines = ladder_lines(summary);
     if lines.is_empty() {
@@ -360,6 +381,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "the fixture run lasts minutes, far below 2^53 seconds"
+    )]
     fn given_fixture_detail_when_charted_should_give_one_point_per_window() {
         let detail = RC1_DEFAULT.detail();
         let series = &detail.series;

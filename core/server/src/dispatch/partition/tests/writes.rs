@@ -127,6 +127,68 @@ async fn checkpoint_index_failure_is_returned_by_the_same_partition_tick() {
     assert_eq!(persistence.checkpoint_op(), 0);
 }
 
+/// A client that routes by view alone can name the primary of the sealed
+/// source of a moved partition, so its write must not reach the partition.
+/// A partition that never moved, and a client that routes by epoch, pass.
+#[compio::test]
+async fn given_a_moved_partition_when_a_client_routing_by_view_writes_should_refuse_it_before_any_owner()
+ {
+    const CLIENT: u128 = 1;
+    const TRANSPORT: u128 = 91;
+    let bus = SpyBus::default();
+    let mut shard = test_shard(&bus, 0, 1, 1);
+    let (sender, owner_inbox, _owner_replies) = shard_channel(0, 1, 1);
+    shard.attach_senders(vec![sender]);
+    let shard = Rc::new(shard);
+    let metadata = shard.plane.metadata();
+    metadata.mux_stm.users().ensure_root_user("iggy", "hash");
+    let streams = metadata.mux_stm.streams();
+    let [unmoved, moved] = [0, 1].map(|id| IggyNamespace::new(0, 0, id));
+    streams.seed_namespace_on(moved, moved.inner(), 0, Durability::Persisted, &[0, 1]);
+    streams.seed_partition_move(moved, 0b111, &[0, 2], 10);
+    metadata.applied_frontier().advance(20);
+    let write = |namespace: IggyNamespace, origin: ClientOrigin| {
+        dispatch_partition_request(
+            &shard,
+            request_message(Operation::SendMessages, CLIENT, 1, 1, &[]),
+            PartitionRequester {
+                vsr_client_id: CLIENT,
+                bound_session: 1,
+                origin,
+                acting_user_id: Some(DEFAULT_ROOT_USER_ID),
+            },
+            None,
+            Some(namespace.inner()),
+            None,
+        )
+    };
+    let view_routing = ClientOrigin::capture(&shard.bus, TRANSPORT).routing_by_view();
+
+    write(moved, view_routing).await;
+    let (client, frame) = bus.client_replies.borrow_mut().pop().unwrap();
+    let reply = bytemuck::checked::try_pod_read_unaligned::<ReplyHeader>(
+        &frame[..size_of::<ReplyHeader>()],
+    )
+    .unwrap();
+    assert_eq!(
+        (client, reply.status),
+        (TRANSPORT, IggyError::EpochRoutesRequired.as_code())
+    );
+    assert!(owner_inbox.try_recv().is_err(), "no owner saw the write");
+
+    for (namespace, origin) in [
+        (unmoved, view_routing),
+        (moved, ClientOrigin::capture(&shard.bus, TRANSPORT)),
+    ] {
+        let mut dispatched = Box::pin(write(namespace, origin));
+        assert!(futures::poll!(dispatched.as_mut()).is_pending());
+        assert!(
+            owner_inbox.try_recv().is_ok(),
+            "{namespace:?} passes the gate to its owner"
+        );
+    }
+}
+
 #[compio::test]
 async fn pre_resolved_balanced_write_keeps_its_namespace_and_admission_frontier() {
     const CLIENT: u128 = 1;
@@ -180,6 +242,7 @@ async fn pre_resolved_balanced_write_keeps_its_namespace_and_admission_frontier(
                         members: Vec::new(),
                     },
                 ],
+                initial_segments_count: 1,
             }
             .to_bytes(),
         ))
@@ -205,6 +268,7 @@ async fn pre_resolved_balanced_write_keeps_its_namespace_and_admission_frontier(
         metadata.applied_frontier().advance(LATER_FRONTIER);
         reply
             .try_send(PartitionReadReply::Primary {
+                configuration_epoch: 0,
                 view: 0,
                 primary: 0,
             })
@@ -214,10 +278,12 @@ async fn pre_resolved_balanced_write_keeps_its_namespace_and_admission_frontier(
         dispatch_partition_request(
             &shard,
             request_message(Operation::SendMessages, CLIENT, 1, 1, &body),
-            CLIENT,
-            1,
-            ClientOrigin::capture(&shard.bus, CLIENT),
-            Some(DEFAULT_ROOT_USER_ID),
+            PartitionRequester {
+                vsr_client_id: CLIENT,
+                bound_session: 1,
+                origin: ClientOrigin::capture(&shard.bus, CLIENT),
+                acting_user_id: Some(DEFAULT_ROOT_USER_ID),
+            },
             None,
             Some(namespace),
             None,
@@ -501,6 +567,7 @@ async fn given_topics_that_swap_names_after_the_namespace_resolved_when_rewritin
                 initial_view: 0,
                 members: Vec::new(),
             }],
+            initial_segments_count: 1,
         }
         .to_bytes(),
     );
@@ -607,10 +674,12 @@ async fn given_expired_metadata_when_partition_writes_name_revoked_or_missing_to
             let admission = dispatch_partition_request(
                 &shard,
                 request_message(operation, 1, 1, count, &body),
-                1,
-                1,
-                ClientOrigin::capture(&shard.bus, 91),
-                Some(READER),
+                PartitionRequester {
+                    vsr_client_id: 1,
+                    bound_session: 1,
+                    origin: ClientOrigin::capture(&shard.bus, 91),
+                    acting_user_id: Some(READER),
+                },
                 None,
                 None,
                 None,
@@ -665,6 +734,7 @@ async fn given_invalid_partition_writes_when_resolving_should_answer_typed_error
             consensus_group_id: 1,
             members: Vec::new(),
         }],
+        initial_segments_count: 1,
     };
     md.mux_stm
         .update(prepare_message(
@@ -684,6 +754,7 @@ async fn given_invalid_partition_writes_when_resolving_should_answer_typed_error
         },
         derived_options: WireOptions::empty(),
         partitions: Vec::new(),
+        initial_segments_count: 1,
     };
     md.mux_stm
         .update(prepare_message(
@@ -863,10 +934,12 @@ async fn given_invalid_partition_writes_when_resolving_should_answer_typed_error
         dispatch_partition_request(
             &shard,
             request,
-            1,
-            1,
-            ClientOrigin::capture(&shard.bus, 91),
-            Some(DEFAULT_ROOT_USER_ID),
+            PartitionRequester {
+                vsr_client_id: 1,
+                bound_session: 1,
+                origin: ClientOrigin::capture(&shard.bus, 91),
+                acting_user_id: Some(DEFAULT_ROOT_USER_ID),
+            },
             None,
             None,
             None,

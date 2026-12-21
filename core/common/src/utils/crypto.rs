@@ -29,28 +29,53 @@ const AES_GCM_TAG_SIZE: usize = 16;
 const AES_GCM_SIV_NONCE_SIZE: usize = 12;
 const AES_GCM_SIV_TAG_SIZE: usize = 16;
 
+/// The client-side cipher that encrypts message payloads and user headers.
 #[derive(Debug, Clone)]
 pub enum EncryptorKind {
+    /// AES-256-GCM with a random nonce per call.
     Aes256Gcm(Aes256GcmEncryptor),
+    /// AES-256-GCM-SIV with a random nonce per call.
     Aes256GcmSiv(Aes256GcmSivEncryptor),
 }
 
 impl EncryptorKind {
+    /// Encrypts `data` with the inner cipher, as [`Encryptor::encrypt`] does.
+    ///
+    /// # Errors
+    ///
+    /// [`IggyError::CannotEncryptData`] when the cipher fails.
     pub fn encrypt(&self, data: &[u8]) -> Result<Vec<u8>, IggyError> {
         match self {
-            EncryptorKind::Aes256Gcm(e) => e.encrypt(data),
-            EncryptorKind::Aes256GcmSiv(e) => e.encrypt(data),
+            Self::Aes256Gcm(e) => e.encrypt(data),
+            Self::Aes256GcmSiv(e) => e.encrypt(data),
         }
     }
+
+    /// Decrypts `data` with the inner cipher, as [`Encryptor::decrypt`] does.
+    ///
+    /// # Errors
+    ///
+    /// [`IggyError::CannotDecryptData`] for data that is too short, was made
+    /// with another key, or was changed.
     pub fn decrypt(&self, data: &[u8]) -> Result<Vec<u8>, IggyError> {
         match self {
-            EncryptorKind::Aes256Gcm(e) => e.decrypt(data),
-            EncryptorKind::Aes256GcmSiv(e) => e.decrypt(data),
+            Self::Aes256Gcm(e) => e.decrypt(data),
+            Self::Aes256GcmSiv(e) => e.decrypt(data),
         }
     }
 
     /// Replaces the payload and the user headers of a polled `message` with
     /// their plaintext.
+    ///
+    /// # Errors
+    ///
+    /// [`IggyError::CannotDecryptData`] when the payload or the user headers do
+    /// not decrypt. The message can then hold a decrypted payload with its
+    /// user headers still encrypted.
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "a plaintext is shorter than its ciphertext, whose length came from a u32 field of the polled header"
+    )]
     pub fn decrypt_message(&self, message: &mut IggyMessage) -> Result<(), IggyError> {
         message.payload = Bytes::from(self.decrypt(&message.payload)?);
         message.header.payload_length = message.payload.len() as u32;
@@ -63,11 +88,27 @@ impl EncryptorKind {
     }
 }
 
+/// A symmetric cipher for message payloads and user headers.
 pub trait Encryptor {
+    /// Encrypts `data` under a new random nonce. The output starts with the
+    /// nonce and holds the authentication tag.
+    ///
+    /// # Errors
+    ///
+    /// [`IggyError::CannotEncryptData`] when the cipher fails.
     fn encrypt(&self, data: &[u8]) -> Result<Vec<u8>, IggyError>;
+
+    /// Decrypts the output of [`Self::encrypt`] and checks its tag.
+    ///
+    /// # Errors
+    ///
+    /// [`IggyError::CannotDecryptData`] for data shorter than a nonce and a
+    /// tag, made with another key, or changed after encryption.
     fn decrypt(&self, data: &[u8]) -> Result<Vec<u8>, IggyError>;
 }
 
+/// AES-256-GCM. The output is the 12-byte nonce, then the ciphertext with its
+/// 16-byte tag.
 #[derive(Clone)]
 pub struct Aes256GcmEncryptor {
     cipher: Aes256Gcm,
@@ -80,12 +121,23 @@ impl Debug for Aes256GcmEncryptor {
 }
 
 impl Aes256GcmEncryptor {
+    /// Creates the cipher from a raw key.
+    ///
+    /// # Errors
+    ///
+    /// [`IggyError::InvalidEncryptionKey`] for a key that is not 32 bytes.
     pub fn new(key: &[u8]) -> Result<Self, IggyError> {
         Ok(Self {
             cipher: Aes256Gcm::new_from_slice(key).map_err(|_| IggyError::InvalidEncryptionKey)?,
         })
     }
 
+    /// Creates the cipher from a key in standard base64.
+    ///
+    /// # Errors
+    ///
+    /// [`IggyError::InvalidFormat`] for text that is not base64, and
+    /// [`IggyError::InvalidEncryptionKey`] for a key that is not 32 bytes.
     pub fn from_base64_key(key: &str) -> Result<Self, IggyError> {
         Self::new(&text::from_base64_as_bytes(key)?)
     }
@@ -94,11 +146,11 @@ impl Aes256GcmEncryptor {
 impl Encryptor for Aes256GcmEncryptor {
     fn encrypt(&self, data: &[u8]) -> Result<Vec<u8>, IggyError> {
         let nonce = Nonce::generate();
-        let encrypted_data = self.cipher.encrypt(&nonce, data);
-        if encrypted_data.is_err() {
-            return Err(IggyError::CannotEncryptData);
-        }
-        let payload = [&nonce, encrypted_data.unwrap().as_slice()].concat();
+        let encrypted_data = self
+            .cipher
+            .encrypt(&nonce, data)
+            .map_err(|_| IggyError::CannotEncryptData)?;
+        let payload = [&nonce, encrypted_data.as_slice()].concat();
         Ok(payload)
     }
 
@@ -114,6 +166,8 @@ impl Encryptor for Aes256GcmEncryptor {
     }
 }
 
+/// AES-256-GCM-SIV. The output is the 12-byte nonce, the ciphertext, then the
+/// 16-byte tag.
 #[derive(Clone)]
 pub struct Aes256GcmSivEncryptor {
     cipher: Aes256GcmSiv,
@@ -126,6 +180,11 @@ impl Debug for Aes256GcmSivEncryptor {
 }
 
 impl Aes256GcmSivEncryptor {
+    /// Creates the cipher from a raw key.
+    ///
+    /// # Errors
+    ///
+    /// [`IggyError::InvalidEncryptionKey`] for a key that is not 32 bytes.
     pub fn new(key: &[u8]) -> Result<Self, IggyError> {
         Ok(Self {
             cipher: Aes256GcmSiv::new_from_slice(key)
@@ -166,6 +225,10 @@ impl Encryptor for Aes256GcmSivEncryptor {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code discards the results that it does not assert on"
+)]
 mod tests {
     use super::*;
     use crate::{HeaderKey, HeaderValue, IggyMessage};
@@ -191,7 +254,7 @@ mod tests {
             encryptor.decrypt(&tampered_ciphertext),
             Err(IggyError::CannotDecryptData)
         );
-        let mut tampered_tag = first.clone();
+        let mut tampered_tag = first;
         *tampered_tag.last_mut().expect("tag exists") ^= 1;
         assert_eq!(
             encryptor.decrypt(&tampered_tag),
@@ -302,10 +365,10 @@ mod tests {
         let original_headers = message.user_headers.clone().unwrap();
 
         message.payload = Bytes::from(encryptor.encrypt(&message.payload).unwrap());
-        message.header.payload_length = message.payload.len() as u32;
+        message.header.payload_length = u32::try_from(message.payload.len()).unwrap();
 
         let encrypted_headers = encryptor.encrypt(&original_headers).unwrap();
-        message.header.user_headers_length = encrypted_headers.len() as u32;
+        message.header.user_headers_length = u32::try_from(encrypted_headers.len()).unwrap();
         message.user_headers = Some(Bytes::from(encrypted_headers));
 
         assert_ne!(message.payload, original_payload);
@@ -313,12 +376,12 @@ mod tests {
 
         let decrypted_payload = encryptor.decrypt(&message.payload).unwrap();
         message.payload = Bytes::from(decrypted_payload);
-        message.header.payload_length = message.payload.len() as u32;
+        message.header.payload_length = u32::try_from(message.payload.len()).unwrap();
 
         let decrypted_headers = encryptor
             .decrypt(message.user_headers.as_ref().unwrap())
             .unwrap();
-        message.header.user_headers_length = decrypted_headers.len() as u32;
+        message.header.user_headers_length = u32::try_from(decrypted_headers.len()).unwrap();
         message.user_headers = Some(Bytes::from(decrypted_headers));
 
         assert_eq!(message.payload, original_payload);

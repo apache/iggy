@@ -59,7 +59,9 @@ pub const STATE_TRANSFER_MAX_DECODE_RETRIES: u32 = 5;
 /// disk empties `buf` afterwards and tracks completion out of band.
 #[derive(Debug)]
 pub struct ArtifactProgress {
+    /// The manifest entry: kind, frontier, declared length and checksum.
     pub entry: StateArtifact,
+    /// The bytes received so far, in order.
     pub buf: Vec<u8>,
 }
 
@@ -70,7 +72,9 @@ pub struct ArtifactProgress {
 /// buffer with staged metadata -- while both planes share one chunk cursor:
 /// a spilled artifact simply reports itself complete and is skipped.
 pub trait ChunkProgress {
+    /// Length of the artifact that the manifest declares, in bytes.
     fn declared_len(&self) -> u64;
+    /// Bytes received so far, which is also the offset of the next chunk.
     fn received_len(&self) -> u64;
     /// Only called after the cursor checks `received + payload <= declared`,
     /// so an impl whose slot cannot grow (already complete) never sees it.
@@ -80,6 +84,7 @@ pub trait ChunkProgress {
     /// do not accumulate in memory. Reserving at accept time instead would
     /// commit address space for every manifest entry at once.
     fn reserve_declared(&mut self) {}
+    /// Whether every declared byte arrived.
     fn complete(&self) -> bool {
         self.received_len() == self.declared_len()
     }
@@ -102,7 +107,10 @@ impl ChunkProgress for ArtifactProgress {
         // Exact rather than geometric: `entry.len` already passed the caller's
         // per-kind caps, and doubling to gigabyte sizes copies roughly twice the
         // bytes at a ~1.5x transient peak.
-        #[allow(clippy::cast_possible_truncation)]
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "`entry.len` passed the caller's per-kind caps, which fit in memory"
+        )]
         self.buf.reserve_exact(self.entry.len as usize);
     }
 }
@@ -123,9 +131,15 @@ pub fn next_pending_chunk<T: ChunkProgress>(
         .find(|(_, artifact)| !artifact.complete())?;
     let offset = artifact.received_len();
     let remaining = artifact.declared_len() - offset;
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "callers clamp `chunk_len_max` to `STATE_CHUNK_LEN`, which fits a `u32`"
+    )]
     let len = remaining.min(chunk_len_max) as u32;
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "a manifest holds at most `STATE_MANIFEST_ENTRIES_MAX` (2^16) artifacts"
+    )]
     Some((index as u32, offset, len))
 }
 
@@ -263,6 +277,22 @@ mod tests {
         assert!(!append_chunk(&mut artifacts, 0, 2, b"xyz"), "overrun");
         assert!(!append_chunk(&mut artifacts, 0, 2, b""), "empty payload");
         assert_eq!(artifacts[0].buf, b"ab", "rejected frames must not mutate");
+    }
+
+    #[test]
+    fn given_a_first_chunk_longer_than_the_artifact_when_appended_should_drop_it() {
+        let mut artifacts = vec![progress(0, 4)];
+        assert!(!append_chunk(&mut artifacts, 0, 0, b"abcde"));
+        assert_eq!(artifacts[0].buf, b"", "a refused frame must not mutate");
+        assert!(append_chunk(&mut artifacts, 0, 0, b"abcd"));
+    }
+
+    #[test]
+    fn given_a_first_chunk_when_appended_should_reserve_the_whole_artifact() {
+        const DECLARED: u64 = 4096;
+        let mut artifacts = vec![progress(0, DECLARED)];
+        assert!(append_chunk(&mut artifacts, 0, 0, b"ab"));
+        assert!(artifacts[0].buf.capacity() >= 4096);
     }
 
     #[test]

@@ -20,6 +20,19 @@
 //! notification per link close, so shard 0 tears the bundle of the peer
 //! down once.
 
+#![expect(
+    clippy::future_not_send,
+    reason = "compio runs each test on one thread, and the buses it drives hold `Rc` and `RefCell` state"
+)]
+#![expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code stops at the first broken assumption and ignores the results it does not assert on"
+)]
+
 mod common;
 
 use common::{
@@ -68,7 +81,7 @@ async fn connection_lost_fires_exactly_once_per_peer_disconnect() {
     start_connector(
         &bus0,
         0,
-        vec![(1u8, addr1)],
+        vec![(1u8, addr1.try_into().unwrap())],
         dial_0,
         bus0.config().reconnect_period,
     )

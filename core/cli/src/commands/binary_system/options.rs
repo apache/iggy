@@ -33,7 +33,9 @@ pub struct DescribeOptionsCmd {
 }
 
 impl DescribeOptionsCmd {
-    pub fn new(scope: OptionsScope) -> Self {
+    /// Creates the command for the options of `scope`.
+    #[must_use]
+    pub const fn new(scope: OptionsScope) -> Self {
         Self { scope }
     }
 }
@@ -57,9 +59,10 @@ impl CliCommand for DescribeOptionsCmd {
         }
 
         let mut table = Table::new();
-        table.set_header(vec!["Key", "Kind", "Default", "Mutability", "Description"]);
+        let _: &mut Table =
+            table.set_header(vec!["Key", "Kind", "Default", "Mutability", "Description"]);
         for spec in &specs {
-            table.add_row(vec![
+            let _: &mut Table = table.add_row(vec![
                 spec.key.as_str(),
                 spec.kind.to_string().as_str(),
                 render_default(spec).as_str(),
@@ -99,11 +102,11 @@ fn render_default(spec: &OptionSpec) -> String {
     if spec.default_value.is_empty() {
         return String::new();
     }
-    match HeaderValue::from_raw(spec.kind, &spec.default_value) {
-        Ok(value) => value.to_string_value(),
-        // A kind this build cannot name still has a readable byte count.
-        Err(_) => format!("<{} bytes>", spec.default_value.len()),
-    }
+    // A kind this build cannot name still has a readable byte count.
+    HeaderValue::from_raw(spec.kind, &spec.default_value).map_or_else(
+        |_| format!("<{} bytes>", spec.default_value.len()),
+        |value| value.to_string_value(),
+    )
 }
 
 #[cfg(test)]

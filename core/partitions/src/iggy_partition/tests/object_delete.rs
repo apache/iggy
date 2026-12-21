@@ -31,7 +31,7 @@ use crate::{
 use iggy_object_store::{
     DeleteFailure, DeleteOutcome, InlineTierExecutor, ListPage, ListRequest, ListedObject,
     LongTermKey, MAX_KEYS_PER_REQUEST, MemoryStore, ObjectMeta, ObjectPrefix, ObjectRange,
-    ObjectStore, ObjectStoreError, PutBody, PutOptions, SEGMENT_HASH_LEN, SegmentKey,
+    ObjectStore, ObjectStoreError, PutBody, PutOptions, PutOutcome, SEGMENT_HASH_LEN, SegmentKey,
     SegmentMetadata, SegmentObject, TierJobClass, UserMetadata,
 };
 use std::collections::BTreeSet;
@@ -75,7 +75,7 @@ impl ObjectStore for Faulty {
         key: &str,
         body: PutBody,
         options: &PutOptions,
-    ) -> Result<(), ObjectStoreError> {
+    ) -> Result<PutOutcome, ObjectStoreError> {
         self.inner.put(key, body, options).await
     }
 
@@ -186,6 +186,7 @@ fn recording(start_offset: u64, end_offset: u64) -> UserMetadata {
         max_timestamp: 0,
         size: 1,
         hash: [0; SEGMENT_HASH_LEN],
+        starts_after_gap: false,
     })
 }
 
@@ -229,18 +230,20 @@ fn grace() -> u64 {
 }
 
 /// A moment by which everything retired so far has waited its grace period.
-fn past_the_grace_period() -> IggyTimestamp {
+pub(super) fn past_the_grace_period() -> IggyTimestamp {
     after(IggyTimestamp::now(), grace())
 }
 
 /// One pass: start the next job, run it and hand its result back. Returns
-/// what the job did, `None` when the pass started none.
-async fn pass(
+/// what the job did, `None` when the pass started none. A `committed_up_to` of
+/// zero stands for no committed watermark.
+pub(super) async fn pass(
     partition: &mut IggyPartition<IggyMessageBus>,
     deleter: &dyn ObjectDeleter,
     now: IggyTimestamp,
     committed_up_to: u64,
 ) -> Option<ObjectDeleteWork> {
+    let committed_up_to = (committed_up_to > 0).then_some(committed_up_to);
     let (job, scope) = partition.begin_object_delete(now, committed_up_to)?;
     let (id, work) = (job.id, job.work.clone());
     let outcome = deleter.run(job, scope).await;
@@ -258,7 +261,9 @@ fn delete_of(start_offsets: &[u64]) -> ObjectDeleteWork {
 fn sweep_of(partition: &IggyPartition<IggyMessageBus>, committed_up_to: u64) -> ObjectDeleteWork {
     ObjectDeleteWork::Sweep {
         segment_starts: partition.segment_start_offsets(),
-        bound: partition.object_delete_bound(committed_up_to).unwrap(),
+        bound: partition
+            .object_delete_bound(Some(committed_up_to))
+            .unwrap(),
     }
 }
 
@@ -957,7 +962,7 @@ async fn given_a_listing_that_fails_when_it_finishes_should_list_again_on_the_ne
     let committed = SEALED[0].1;
     let now = IggyTimestamp::now();
 
-    let (job, _scope) = partition.begin_object_delete(now, committed).unwrap();
+    let (job, _scope) = partition.begin_object_delete(now, Some(committed)).unwrap();
     assert_eq!(job.work, sweep_of(&partition, committed));
     partition.finish_object_delete(
         job.id,
@@ -967,7 +972,7 @@ async fn given_a_listing_that_fails_when_it_finishes_should_list_again_on_the_ne
         now,
     );
 
-    let (job, _scope) = partition.begin_object_delete(now, committed).unwrap();
+    let (job, _scope) = partition.begin_object_delete(now, Some(committed)).unwrap();
     assert_eq!(job.work, sweep_of(&partition, committed));
 }
 
@@ -1020,7 +1025,7 @@ async fn given_an_upload_that_lands_after_its_segment_was_removed_when_it_finish
     // advance reaches over the removed one, so it waits for a pass that
     // brings the watermark of that truncation.
     assert!(partition.begin_segment_upload().is_none());
-    partition.note_committed_truncation(committed);
+    partition.note_committed_truncation(Some(committed));
     let (next, _scope, _attempt) = partition.begin_segment_upload().unwrap();
     assert_eq!(next.record.start_offset, SEALED[1].0);
 }
@@ -1087,9 +1092,11 @@ async fn given_a_job_in_flight_when_passes_run_should_start_no_other_and_cancel_
     let committed = SEALED[0].1;
     let now = IggyTimestamp::now();
 
-    let (job, scope) = partition.begin_object_delete(now, committed).unwrap();
+    let (job, scope) = partition.begin_object_delete(now, Some(committed)).unwrap();
     assert!(
-        partition.begin_object_delete(now, committed).is_none(),
+        partition
+            .begin_object_delete(now, Some(committed))
+            .is_none(),
         "one job at a time"
     );
     // A result of another job is not the one this partition waits for.
@@ -1098,13 +1105,21 @@ async fn given_a_job_in_flight_when_passes_run_should_start_no_other_and_cancel_
         Ok(ObjectDeleteDone::Swept(Ok(SweptObjects::default()))),
         now,
     );
-    assert!(partition.begin_object_delete(now, committed).is_none());
+    assert!(
+        partition
+            .begin_object_delete(now, Some(committed))
+            .is_none()
+    );
     assert!(!partition.object_deletes.swept);
 
     // The next view's primary is another replica.
     let view = partition.consensus.view() + 1;
     partition.consensus.set_view(view);
-    assert!(partition.begin_object_delete(now, committed).is_none());
+    assert!(
+        partition
+            .begin_object_delete(now, Some(committed))
+            .is_none()
+    );
     assert!(
         scope.is_cancelled(),
         "the pass stops the demoted replica's job"
@@ -1118,7 +1133,7 @@ async fn given_a_job_in_flight_when_passes_run_should_start_no_other_and_cancel_
         Ok(ObjectDeleteDone::Swept(Ok(SweptObjects::default()))),
         now,
     );
-    let (again, _scope) = partition.begin_object_delete(now, committed).unwrap();
+    let (again, _scope) = partition.begin_object_delete(now, Some(committed)).unwrap();
     assert_eq!(
         again.work,
         sweep_of(&partition, committed),
@@ -1134,7 +1149,9 @@ async fn given_a_listing_that_ends_after_primacy_moved_when_it_finishes_should_q
     truncate(&mut partition, SEALED[1].1).await;
     regain_primacy(&mut partition);
     let now = IggyTimestamp::now();
-    let (job, _scope) = partition.begin_object_delete(now, SEALED[1].1).unwrap();
+    let (job, _scope) = partition
+        .begin_object_delete(now, Some(SEALED[1].1))
+        .unwrap();
     let listed = Ok(ObjectDeleteDone::Swept(Ok(swept_of(&SEALED))));
 
     let view = partition.consensus.view() + 1;
@@ -1154,7 +1171,9 @@ async fn given_a_listing_of_an_earlier_view_when_it_finishes_should_queue_nothin
     truncate(&mut partition, SEALED[1].1).await;
     regain_primacy(&mut partition);
     let now = IggyTimestamp::now();
-    let (job, _scope) = partition.begin_object_delete(now, SEALED[1].1).unwrap();
+    let (job, _scope) = partition
+        .begin_object_delete(now, Some(SEALED[1].1))
+        .unwrap();
 
     regain_primacy(&mut partition);
     partition.finish_object_delete(
@@ -1173,7 +1192,9 @@ async fn given_a_primary_in_a_state_transfer_when_passes_run_should_queue_and_st
         Box::pin(tiered_partition(&segment_records(RECEIVER_OPS), 0)).await;
     truncate(&mut partition, SEALED[0].1).await;
     let now = IggyTimestamp::now();
-    let (job, scope) = partition.begin_object_delete(now, SEALED[1].1).unwrap();
+    let (job, scope) = partition
+        .begin_object_delete(now, Some(SEALED[1].1))
+        .unwrap();
 
     partition.consensus.begin_state_transfer_await();
     assert!(partition.consensus.is_primary());
@@ -1191,7 +1212,7 @@ async fn given_a_primary_in_a_state_transfer_when_passes_run_should_queue_and_st
     assert_eq!(queued(&partition), [0_u64; 0]);
     assert!(
         partition
-            .begin_object_delete(past_the_grace_period(), SEALED[1].1)
+            .begin_object_delete(past_the_grace_period(), Some(SEALED[1].1))
             .is_none()
     );
 }
@@ -1211,7 +1232,7 @@ async fn given_a_partition_without_a_chain_when_it_removes_a_segment_should_queu
     assert_eq!(queued(&partition), [0_u64; 0]);
     assert!(
         partition
-            .begin_object_delete(past_the_grace_period(), u64::MAX)
+            .begin_object_delete(past_the_grace_period(), Some(u64::MAX))
             .is_none()
     );
 }

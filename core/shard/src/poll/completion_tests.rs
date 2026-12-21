@@ -15,6 +15,12 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code discards the results that it does not assert on and reuses names for each step"
+)]
+
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::future::Future;
@@ -53,9 +59,12 @@ use journal::Journal;
 use journal::prepare_journal::PrepareJournal;
 use message_bus::IggyMessageBus;
 use metadata::impls::METADATA_DIR;
-use metadata::impls::metadata::{IggySnapshot, StreamsFrontend};
+use metadata::impls::metadata::{IggySnapshot, StreamsFrontend, checkpoint_checksum};
 use metadata::stm::StateMachine;
 use metadata::stm::consumer_group::{ConsumerGroup, ConsumerGroupMember, JoinConsumerGroupRequest};
+use metadata::stm::segment::StreamSegmentRef;
+use metadata::stm::snapshot::{FillSnapshot, MetadataSnapshot};
+use metadata::stm::stamped_slab::WITHOUT_OP;
 use metadata::stm::stream::{Partition, Stream, StreamsInner, Topic};
 use metadata::stm::user::{
     ChangePasswordRequest, ROOT_USER_ACCESS_REVISION, ROOT_USER_CREATED_AT_MICROS, Users,
@@ -156,6 +165,7 @@ fn primary_commit_at(
         0,
         HeartbeatState::Busy,
         replica,
+        0,
     );
     encode_commit_batch(1, replica, &[entry]).unwrap()
 }

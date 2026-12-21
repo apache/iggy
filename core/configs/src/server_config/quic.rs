@@ -24,33 +24,54 @@ use iggy_common::{IggyByteSize, IggyDuration, Validatable};
 use serde::{Deserialize, Serialize};
 use serde_with::serde_as;
 
+/// The `[quic]` section: the binary protocol listener over QUIC.
 #[serde_as]
 #[derive(Debug, Deserialize, Serialize, Clone, ConfigEnv)]
 pub struct QuicConfig {
+    /// Start the QUIC listener.
     pub enabled: bool,
+    /// Bind address as `HOST:PORT`.
     pub address: String,
+    /// Most bidirectional streams that one client connection keeps open at
+    /// once, at least 1 and at most `u32::MAX`. The SDK opens one stream per
+    /// command, so this caps the commands in flight on one connection.
     pub max_concurrent_bidi_streams: u64,
+    /// Path MTU before MTU discovery runs, 1200 to 65535 bytes.
     #[config_env(leaf)]
     pub initial_mtu: IggyByteSize,
+    /// Flow-control budget for data the server has in flight on one
+    /// connection, at most 2^62 - 1 bytes.
     #[config_env(leaf)]
     pub send_window: IggyByteSize,
+    /// Flow-control budget for data the server buffers from one connection,
+    /// shared by its streams. It must fit in a `u32`.
     #[config_env(leaf)]
     pub receive_window: IggyByteSize,
+    /// Share of `receive_window` that one stream can use, nonzero and at
+    /// most `receive_window`.
     #[config_env(leaf)]
     pub stream_receive_window: IggyByteSize,
+    /// Time between two keep-alive pings. 0 turns them off.
     #[config_env(leaf)]
     #[serde_as(as = "DisplayFromStrOrNumber")]
     pub keep_alive_interval: IggyDuration,
+    /// Idle time after which a connection closes. 0 turns the limit off.
     #[config_env(leaf)]
     #[serde_as(as = "DisplayFromStrOrNumber")]
     pub max_idle_timeout: IggyDuration,
+    /// The certificate of the listener.
     pub certificate: QuicCertificateConfig,
 }
 
+/// The `[quic.certificate]` section. QUIC always runs TLS.
 #[derive(Debug, Deserialize, Serialize, Clone, ConfigEnv)]
 pub struct QuicCertificateConfig {
+    /// Always make a temporary loopback certificate and skip `cert_file`
+    /// and `key_file`, even when they exist. When false, both must exist.
     pub self_signed: bool,
+    /// Path of the PEM certificate file.
     pub cert_file: String,
+    /// Path of the PEM private key file.
     pub key_file: String,
 }
 
@@ -60,6 +81,8 @@ pub struct QuicCertificateConfig {
 /// into a `ConfigurationError` instead of a panic in the bus crate.
 impl Validatable<ConfigurationError> for QuicConfig {
     fn validate(&self) -> Result<(), ConfigurationError> {
+        const QUINN_VARINT_MAX: u64 = (1u64 << 62) - 1;
+
         // QUIC requires at least one bidi stream per connection.
         if self.max_concurrent_bidi_streams == 0 {
             eprintln!("{COMPONENT} quic.max_concurrent_bidi_streams must be >= 1");
@@ -83,7 +106,7 @@ impl Validatable<ConfigurationError> for QuicConfig {
             return Err(ConfigurationError::InvalidConfigurationValue);
         }
         if u16::try_from(initial_mtu).is_err() {
-            eprintln!("{COMPONENT} quic.initial_mtu ({initial_mtu}) exceeds u16::MAX (65535)",);
+            eprintln!("{COMPONENT} quic.initial_mtu ({initial_mtu}) exceeds u16::MAX (65535)");
             return Err(ConfigurationError::InvalidConfigurationValue);
         }
         // quinn VarInt for `receive_window` accepts u32; rejecting
@@ -120,7 +143,6 @@ impl Validatable<ConfigurationError> for QuicConfig {
         }
         // `send_window` is u64-sized in QuicTuning, but quinn's VarInt
         // protocol-level cap is 2^62 - 1; reject anything above that.
-        const QUINN_VARINT_MAX: u64 = (1u64 << 62) - 1;
         if self.send_window.as_bytes_u64() > QUINN_VARINT_MAX {
             eprintln!(
                 "{COMPONENT} quic.send_window ({} bytes) exceeds quinn VarInt max (2^62 - 1)",

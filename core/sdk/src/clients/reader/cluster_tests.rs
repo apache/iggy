@@ -17,16 +17,26 @@
 
 //! End-to-end tests of the reader on fake replicas.
 
+#![expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    clippy::significant_drop_tightening,
+    reason = "test code discards the results that it does not assert on, reuses names for each step and holds guards until its last check"
+)]
+
 use std::iter::{once, repeat_n};
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 use std::task::{Context, Waker};
 use std::time::Duration;
 
 use bytes::Bytes;
+use futures::FutureExt;
+use futures::future::ready;
 use iggy_binary_protocol::codes::{
     CREATE_CONSUMER_GROUP_CODE, DELETE_CONSUMER_OFFSET_CODE, FETCH_MESSAGES_CODE,
-    GET_CONSUMER_GROUP_CODE, GET_CONSUMER_OFFSET_CODE, GET_PARTITION_ROUTE_CODE, GET_STREAMS_CODE,
-    JOIN_CONSUMER_GROUP_CODE, LEAVE_CONSUMER_GROUP_CODE, LOGIN_REGISTER_CODE,
+    GET_CONSUMER_GROUP_CODE, GET_CONSUMER_OFFSET_CODE, GET_PARTITION_EPOCH_ROUTE_CODE,
+    GET_STREAMS_CODE, JOIN_CONSUMER_GROUP_CODE, LEAVE_CONSUMER_GROUP_CODE, LOGIN_REGISTER_CODE,
     POLL_MESSAGES_DEFERRED_CODE, STORE_CONSUMER_OFFSET_CODE, SYNC_CONSUMER_GROUP_CODE,
 };
 use iggy_binary_protocol::consensus::EvictionReason;
@@ -39,7 +49,9 @@ use iggy_binary_protocol::requests::messages::{DeferredPollMessagesRequest, Fetc
 use iggy_binary_protocol::responses::consumer_groups::{
     ConsumerGroupDetailsResponse, ConsumerGroupResponse, SyncConsumerGroupResponse,
 };
-use iggy_binary_protocol::responses::messages::{FetchMessagesResponse, PartitionRouteResponse};
+use iggy_binary_protocol::responses::messages::{
+    FetchMessagesResponse, PartitionEpochRouteResponse,
+};
 use iggy_binary_protocol::{WireDecode, WireEncode, WireName};
 use iggy_common::locking::{IggyRwLock, IggyRwLockFn};
 use iggy_common::{
@@ -107,9 +119,10 @@ async fn connect_to_three_replicas() -> (TcpClient, Arc<FakeCluster>) {
     (TcpClient::from_links(links), cluster)
 }
 
-fn route_to(primary: u8, view: u32) -> PartitionRouteResponse {
-    PartitionRouteResponse {
+fn route_to(primary: u8, view: u32) -> PartitionEpochRouteResponse {
+    PartitionEpochRouteResponse {
         incarnation: INCARNATION,
+        configuration_epoch: 0,
         metadata_op: METADATA_OP,
         view,
         partitions_count: PARTITIONS_COUNT,
@@ -256,7 +269,7 @@ impl ServerOffset {
         lookup_answer(PARTITION, self.stored)
     }
 
-    fn store(&self, offset: u64) -> Answer {
+    fn store(offset: u64) -> Answer {
         if offset < PARTITION_END {
             Answer::Commit(COMMIT_OP)
         } else {

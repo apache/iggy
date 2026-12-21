@@ -45,6 +45,17 @@
 //! Prerequisites are Docker, the two client images and an `iggy-server` built into the same target
 //! directory. Missing any skips, unless `KAFKA_E2E_REQUIRED=1` is set, as in
 //! `kafka_client_e2e_tests.rs`.
+#![expect(
+    clippy::expect_used,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    clippy::panic,
+    clippy::shadow_unrelated,
+    clippy::unwrap_used,
+    unused_results,
+    reason = "test code stops at the first broken assumption, discards the results that it does \
+              not assert on and reuses names from one step to the next"
+)]
 
 #[path = "common/codec.rs"]
 mod codec;

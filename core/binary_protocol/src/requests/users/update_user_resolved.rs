@@ -38,10 +38,15 @@ use std::borrow::Cow;
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateUserResolvedRequest {
+    /// User, by numeric id or by name.
     pub user_id: WireIdentifier,
+    /// New user name, `None` to keep the current one.
     pub username: Option<WireName>,
+    /// New status code, `None` to keep the current one.
     pub status: Option<u8>,
+    /// The keys to set, in canonical form. They are stored as options that the client set.
     pub explicit_options: WireOptions,
+    /// The keys to reset, with the defaults that the primary resolved for them.
     pub derived_options: WireOptions,
 }
 

@@ -18,7 +18,7 @@
 use clap::{Args, Subcommand};
 
 #[derive(Debug, Clone, Subcommand)]
-pub(crate) enum GeoAction {
+pub enum GeoAction {
     /// Retire a geo peer whose datacenter never returns
     ///
     /// The cluster then follows nothing of the origin again. Its shadow
@@ -33,7 +33,7 @@ pub(crate) enum GeoAction {
 }
 
 #[derive(Debug, Clone, Args)]
-pub(crate) struct GeoRetireArgs {
+pub struct GeoRetireArgs {
     /// Origin name of the peer, as its `[geo] origin` names it
     pub(crate) origin: String,
 }

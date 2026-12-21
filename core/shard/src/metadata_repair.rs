@@ -23,6 +23,9 @@ use super::{
     reconcile_partition_view_divergence, split_local_actions, stalled_repair_from_op,
     view_repair_sources,
 };
+use crate::prepare_repair::PreparesRequest;
+use crate::refresh_partition_dvc_suffix;
+use iggy_binary_protocol::Command;
 
 use crate::refresh_metadata_dvc_suffix;
 use crate::vsr_dispatch::{
@@ -41,6 +44,8 @@ use iggy_binary_protocol::{CommitEntry, PrepareHeader, RequestStartViewHeader};
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
 use message_bus::MessageBus;
+use metadata::CommitWalkStop;
+use partitions::ViewWindowVerdict;
 use partitions::state_transfer::TransferPeer;
 use server_common::sharding::IggyNamespace;
 use server_common::{Message, MessageBag};
@@ -55,7 +60,6 @@ where
     /// No `RequestPrepares` stream to arm: the partition journal is not durable
     /// yet, so coverage either holds or a peer must retransmit. Same invariant
     /// either way: the view does not start until this replica can serve its log.
-    #[allow(clippy::future_not_send)]
     pub(super) async fn advance_pending_partition_view(&self, namespace: IggyNamespace)
     where
         B: MessageBus + 'static,
@@ -104,7 +108,7 @@ where
             }
             reconcile_partition_view_divergence(self.id, partition, Some(&pending)).await;
             if fence_below {
-                partition.prove_view_window().await;
+                let _: Option<ViewWindowVerdict> = partition.prove_view_window().await;
             }
             if partition.view_truncation_pending()
                 || (partition.consensus().view_log_unproven()
@@ -200,7 +204,6 @@ where
     /// never answers is a different problem, and
     /// [`Self::rotate_stalled_metadata_repair`] owns it: the target lives on the
     /// session, so it must be replaced there rather than shadowed for one send.
-    #[allow(clippy::future_not_send)]
     pub(super) async fn retry_stalled_metadata_repair<P>(&self, consensus: &VsrConsensus<B, P>)
     where
         B: MessageBus,
@@ -296,13 +299,15 @@ where
                 );
                 self.send_request_prepares(
                     consensus,
-                    peer,
-                    nonce,
-                    from_op,
-                    to_op,
-                    consensus.group(),
-                    consensus.partition_incarnation(),
-                    None,
+                    PreparesRequest {
+                        target: peer,
+                        nonce,
+                        from_op,
+                        to_op,
+                        namespace: consensus.group(),
+                        partition_incarnation: consensus.partition_incarnation(),
+                        held_below_hole: None,
+                    },
                 )
                 .await;
             }
@@ -327,7 +332,6 @@ where
     /// Does NOT spend the budget. It lives on the shard so rotation cannot reset it
     /// (see [`Self::metadata_repair_attempts`]); clearing it here would bound one
     /// round and re-target forever.
-    #[allow(clippy::future_not_send)]
     pub(super) async fn rotate_stalled_metadata_repair<P>(
         &self,
         consensus: &VsrConsensus<B, P>,
@@ -404,7 +408,6 @@ where
     /// peer's late terminator, and the window restarts where a stall retry would.
     /// Nothing to do once the primary serves the session: a refused frame then
     /// comes from an earlier peer's late stream.
-    #[allow(clippy::future_not_send)]
     pub(super) async fn retarget_metadata_repair<P>(&self, consensus: &VsrConsensus<B, P>)
     where
         B: MessageBus,
@@ -445,13 +448,15 @@ where
         );
         self.send_request_prepares(
             consensus,
-            primary,
-            nonce,
-            from_op,
-            to_op,
-            consensus.group(),
-            consensus.partition_incarnation(),
-            None,
+            PreparesRequest {
+                target: primary,
+                nonce,
+                from_op,
+                to_op,
+                namespace: consensus.group(),
+                partition_incarnation: consensus.partition_incarnation(),
+                held_below_hole: None,
+            },
         )
         .await;
     }
@@ -460,7 +465,6 @@ where
     // exclude append itself, and an in-process submit appends on its caller's
     // task, not the pump's. The journal gate serializes these rewrites with it:
     // a write in flight lands first and is reconciled, and none starts during.
-    #[allow(clippy::future_not_send)]
     pub(super) async fn reconcile_metadata_view_divergence(&self)
     where
         B: MessageBus,
@@ -498,7 +502,6 @@ where
     /// Check coverage, then start the view or pull missing bodies from a peer that
     /// offered them in its DVC. Only those peers: a cleared present bit means the
     /// body was never held or cannot be read back.
-    #[allow(clippy::future_not_send)]
     pub(super) async fn advance_pending_metadata_view(&self)
     where
         B: MessageBus,
@@ -580,7 +583,7 @@ where
                 .any(|action| matches!(action, VsrAction::CommitJournal))
                 && !consensus.is_transferring()
             {
-                metadata.commit_journal().await;
+                let _: CommitWalkStop = metadata.commit_journal().await;
             }
             return;
         };
@@ -640,7 +643,6 @@ where
     /// shipping a window its own retry cannot reproduce.
     ///
     /// Callers decide whether to arm; this decides what an armed session is.
-    #[allow(clippy::future_not_send)]
     async fn arm_metadata_repair_session<P>(
         &self,
         consensus: &VsrConsensus<B, P>,
@@ -663,13 +665,15 @@ where
         });
         self.send_request_prepares(
             consensus,
-            peer,
-            nonce,
-            from_op,
-            to_op,
-            consensus.group(),
-            consensus.partition_incarnation(),
-            None,
+            PreparesRequest {
+                target: peer,
+                nonce,
+                from_op,
+                to_op,
+                namespace: consensus.group(),
+                partition_incarnation: consensus.partition_incarnation(),
+                held_below_hole: None,
+            },
         )
         .await;
     }
@@ -688,7 +692,6 @@ where
     /// toward a parked merged log rather than the commit frontier, from a sender
     /// that named the op rather than the primary, so none of the guards below fit.
     /// All three share [`Self::arm_metadata_repair_session`].
-    #[allow(clippy::future_not_send)]
     pub(super) async fn maybe_request_metadata_repair<P>(
         &self,
         consensus: &VsrConsensus<B, P>,
@@ -763,7 +766,6 @@ where
         }
     }
 
-    #[allow(clippy::future_not_send)]
     pub(super) async fn apply_heartbeat(
         &self,
         consensus: &VsrConsensus<B>,
@@ -782,24 +784,41 @@ where
             let now = self.ticks();
             let due = self
                 .learner_start_view_requested_at
-                .get()
+                .borrow()
+                .get(&header.group)
                 .is_none_or(|sent| {
-                    now.saturating_sub(sent) >= consensus.request_start_view_ticks()
+                    now.saturating_sub(*sent) >= consensus.request_start_view_ticks()
                 });
             if due {
-                self.learner_start_view_requested_at.set(Some(now));
+                let _: Option<u64> = self
+                    .learner_start_view_requested_at
+                    .borrow_mut()
+                    .insert(header.group, now);
                 let request =
                     request_start_view_message(consensus, consensus.view(), consensus.group());
-                let _ = consensus.send_to_member(header.replica, request).await;
+                // A lost request is not sent again here: a later heartbeat of
+                // the primary asks again once `request_start_view_ticks` passed.
+                let _: Option<()> = consensus.send_to_member(header.replica, request).await.ok();
             }
             return CommitOutcome::Ignored;
+        }
+        if consensus.is_learner() {
+            let _: Option<u64> = self
+                .learner_start_view_requested_at
+                .borrow_mut()
+                .remove(&header.group);
         }
         consensus.handle_commit(header)
     }
 
-    /// Answer a metadata pull of the learner node `learner` at that node.
-    #[allow(clippy::future_not_send)]
-    pub(crate) async fn on_metadata_learner_pull(&self, message: MessageBag, learner: u8)
+    /// Answer a pull of the learner node `learner` at that node, for the
+    /// metadata group or a partition group that stages it.
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "`MessageBag` has 25 variants, and a learner is served only the four requests \
+                  named here; every other frame is logged and dropped"
+    )]
+    pub(crate) async fn on_learner_pull(&self, message: MessageBag, learner: u8)
     where
         B: MessageBus,
         MJ: JournalHandle,
@@ -817,25 +836,25 @@ where
                     .await;
             }
             MessageBag::RequestPrepares(ref request) => {
-                self.serve_prepares(request, false, None, Some(learner))
+                let _: Option<u64> = self
+                    .serve_prepares(request, false, None, Some(learner))
                     .await;
             }
             MessageBag::RequestStartView(ref request) => {
                 self.serve_learner_start_view(request, learner).await;
             }
             message => tracing::debug!(
-                target: "shard",
                 shard = self.id,
                 learner,
                 command = ?message.command(),
-                "Node {learner} learns the metadata group, which serves it no {:?}.",
+                "Node {learner} learns group {:#x}, which serves it no {:?}.",
+                message.routing().1,
                 message.command()
             ),
         }
     }
 
     /// Send `learner` the `StartView` of the current view once it is durable.
-    #[allow(clippy::future_not_send)]
     async fn serve_learner_start_view(&self, request: &Message<RequestStartViewHeader>, learner: u8)
     where
         B: MessageBus,
@@ -845,19 +864,51 @@ where
     {
         let header = *request.header();
         let planes = self.plane.inner();
-        let Some(consensus) = planes
+        let namespace = IggyNamespace::from_raw(header.group);
+        let (consensus, actions, served_partition) = if let Some(consensus) = planes
             .0
             .consensus
             .as_ref()
-            .filter(|consensus| consensus.group() == header.group && consensus.is_primary())
-        else {
-            return;
+            .filter(|group| group.group() == header.group)
+        {
+            if !consensus.is_primary() {
+                return;
+            }
+            refresh_metadata_dvc_suffix(consensus, planes.0.journal.as_ref());
+            let actions = consensus.handle_request_start_view(PlaneKind::Metadata, &header);
+            if actions.is_empty() || !planes.0.persist_superblock_if_needed(consensus).await {
+                return;
+            }
+            (consensus, actions, None)
+        } else {
+            let Some(partition) = planes.1.0.get_mut_by_ns(&namespace) else {
+                return;
+            };
+            if !self.partition_incarnation_matches(
+                partition,
+                header.partition_incarnation,
+                Command::RequestStartView,
+            ) {
+                return;
+            }
+            let consensus = partition.consensus();
+            if !consensus.is_primary()
+                || !consensus.is_normal()
+                || consensus.log_view() != consensus.view()
+                || partition.read_history_is_changing()
+                || partition.requires_state_transfer()
+            {
+                return;
+            }
+            refresh_partition_dvc_suffix(partition);
+            let actions = partition
+                .consensus()
+                .handle_request_start_view(PlaneKind::Partitions, &header);
+            if actions.is_empty() || !partition.persist_superblock_if_needed().await {
+                return;
+            }
+            (partition.consensus(), actions, Some(&*partition))
         };
-        refresh_metadata_dvc_suffix(consensus, planes.0.journal.as_ref());
-        let actions = consensus.handle_request_start_view(PlaneKind::Metadata, &header);
-        if actions.is_empty() || !planes.0.persist_superblock_if_needed(consensus).await {
-            return;
-        }
         for action in actions {
             if let VsrAction::SendStartView {
                 view,
@@ -871,8 +922,13 @@ where
             {
                 let frame =
                     start_view_message(consensus, view, op, commit, incarnation, group, &suffix);
-                let _ = self.bus.send_to_replica(learner, frame).await;
+                // A lost `StartView` is not sent again here: the learner asks
+                // again with its next `RequestStartView`.
+                let _: Option<()> = self.bus.send_to_replica(learner, frame).await.ok();
             }
+        }
+        if let Some(partition) = served_partition {
+            partition.note_view_served(learner);
         }
     }
 }

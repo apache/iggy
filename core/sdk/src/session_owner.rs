@@ -16,18 +16,19 @@
 // under the License.
 
 use crate::session::ConsensusSession;
-use iggy_binary_protocol::HEADER_SIZE;
 use iggy_binary_protocol::requests::system::SessionIdentity;
 use iggy_binary_protocol::requests::users::login_register::BindSecret;
+use iggy_binary_protocol::{
+    ClientVersionInfo, HEADER_SIZE, IGGY_PROTOCOL_VERSION_MIN, ROUTES_BY_EPOCH,
+};
 use iggy_common::{
     AutoLogin, BinaryOperationLineage, ConsumerGroupClientState, Credentials, IdKind, Identifier,
     IggyError, PendingOperationsConfig,
 };
 use lanes::{Lanes, ProvedOutcomes};
 use pending::PendingOperations;
-use producer_ids::ProducerIds;
 use secrecy::{ExposeSecret, SecretString};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use tokio::sync::watch;
 
@@ -35,18 +36,17 @@ mod lanes;
 mod pending;
 mod producer_ids;
 
-pub(crate) use lanes::{LaneKey, LaneTicket, RetainedOperation};
+pub use lanes::{FetchSettlement, LaneKey, LaneTicket, RetainedOperation};
 
 /// The session state that every link of one client shares: the consensus
-/// session, its epoch, the lanes, the metadata watermark, the sign-in and the
-/// producer ids.
+/// session, its epoch, the lanes, the metadata watermark and the sign-in.
 ///
 /// Lock order is session, lanes, then either the proved outcomes or the
-/// pending-operation usage. The sign-in and the producer ids also come after
-/// the session. The epoch is read and written under session or lanes, never
-/// the other way round. No lock is held across an await.
+/// pending-operation usage. The sign-in also comes after the session. The epoch
+/// is read and written under session or lanes, never the other way round. No
+/// lock is held across an await.
 #[derive(Debug)]
-pub(crate) struct SessionOwner {
+pub struct SessionOwner {
     /// The initial client id identifies this owner even after session replacement.
     operation_owner: u128,
     session: Mutex<ConsensusSession>,
@@ -62,15 +62,15 @@ pub(crate) struct SessionOwner {
     consumer_group_state: Arc<ConsumerGroupClientState>,
     /// The highest metadata commit a reply showed. A reset keeps it.
     metadata_watermark: AtomicU64,
+    protocol: AtomicU32,
     sign_in: Mutex<SignIn>,
     auto_login: AutoLogin,
-    producer_ids: Mutex<ProducerIds>,
 }
 
 /// The fence of the current session, whether the session is bound, and the
 /// lineage of its sign-in.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct SessionEpoch {
+pub struct SessionEpoch {
     pub(crate) fence: u64,
     pub(crate) bound: bool,
     /// A link reset the session because the server lost it, so the client
@@ -128,26 +128,37 @@ impl SessionOwner {
             pending_fetches: Arc::new(PendingOperations::new(pending_operations)),
             consumer_group_state: Arc::default(),
             metadata_watermark: AtomicU64::new(0),
+            protocol: AtomicU32::new(IGGY_PROTOCOL_VERSION_MIN),
             sign_in: Mutex::default(),
             auto_login,
-            producer_ids: Mutex::default(),
         }
+    }
+
+    pub(crate) fn record_protocol(&self, version: u32) {
+        self.protocol.store(version, Ordering::Release);
+    }
+
+    pub(crate) fn uses_static_routes(&self) -> bool {
+        self.protocol.load(Ordering::Acquire) & ROUTES_BY_EPOCH == 0
+    }
+
+    pub(crate) fn sdk_version_info(&self, version: &str) -> Result<ClientVersionInfo, IggyError> {
+        let mut info = iggy_common::rust_sdk_version_info(version)?;
+        info.protocol_version = self.protocol.load(Ordering::Acquire);
+        Ok(info)
     }
 
     pub(crate) fn consumer_group_state(&self) -> Arc<ConsumerGroupClientState> {
         Arc::clone(&self.consumer_group_state)
     }
 
-    /// The next producer id of the current session. See [`ProducerIds`].
+    /// A fresh random producer id for the authenticated client.
     pub(crate) fn next_producer_id(&self) -> Result<u64, IggyError> {
-        // Hold the session until the id is taken. A reset in between would
-        // restart the range of the old session and hand out its ids again.
-        let session = self.session()?;
-        let number = session.session().ok_or(IggyError::Unauthenticated)?;
-        self.producer_ids
-            .lock()
-            .map_err(|_| IggyError::InvalidConfiguration)?
-            .next(number)
+        let number = self
+            .session()?
+            .session()
+            .ok_or(IggyError::Unauthenticated)?;
+        producer_ids::next(number)
     }
 
     /// The caller must not replace the session through the guard, because
@@ -182,13 +193,38 @@ impl SessionOwner {
     /// true on the first bind of the session. A resume binds the session
     /// again and keeps the fence.
     pub(crate) fn bind_at(&self, fence: u64, session: u64) -> Result<bool, IggyError> {
+        self.bind_session_at(fence, session, None)
+    }
+
+    pub(crate) fn publish_registered(
+        &self,
+        fence: u64,
+        session: u64,
+        protocol: u32,
+    ) -> Result<bool, IggyError> {
+        self.bind_session_at(fence, session, Some(protocol))
+    }
+
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the session stays locked until the epoch shows the bind, so no reset comes in between"
+    )]
+    fn bind_session_at(
+        &self,
+        fence: u64,
+        session: u64,
+        protocol: Option<u32>,
+    ) -> Result<bool, IggyError> {
         let mut consensus_session = self.session()?;
         if self.fence() != fence {
             return Err(IggyError::InvalidSession(session));
         }
         let first_bind = !consensus_session.is_bound();
         consensus_session.bind(session)?;
-        self.epoch.send_if_modified(|epoch| {
+        if let Some(version) = protocol {
+            self.record_protocol(version);
+        }
+        let _: bool = self.epoch.send_if_modified(|epoch| {
             let before = *epoch;
             epoch.bound = true;
             epoch.sign_in_owed = false;
@@ -271,6 +307,10 @@ impl SessionOwner {
         disconnect();
     }
 
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the sign-in is remembered and published under the lock that checked the epoch"
+    )]
     pub(crate) fn finish_sign_in(
         &self,
         lineage: u64,
@@ -321,11 +361,16 @@ impl SessionOwner {
         }
     }
 
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the sign-in and the epoch change under one lock"
+    )]
     pub(crate) fn forget_in_operation(&self) {
         self.in_operation_lineage(|| {
             let mut sign_in = self.sign_in();
             sign_in.remembered = None;
-            self.epoch
+            let _: bool = self
+                .epoch
                 .send_if_modified(|epoch| std::mem::take(&mut epoch.sign_in_owed));
         });
     }
@@ -360,7 +405,7 @@ impl SessionOwner {
 
     /// Raises the watermark to the commit of a read whose answer the session acts on.
     pub(crate) fn observe_metadata_commit(&self, commit: u64) {
-        self.metadata_watermark.fetch_max(commit, Ordering::Release);
+        let _: u64 = self.metadata_watermark.fetch_max(commit, Ordering::Release);
     }
 
     #[cfg(test)]
@@ -394,11 +439,16 @@ impl SessionOwner {
 
     /// Also clears an owed sign-in, so that after a logout or a disconnect the
     /// keepalive does not sign in again.
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the sign-in and the epoch change under one lock"
+    )]
     pub(crate) fn forget(&self) {
         if let Ok(_session) = self.session() {
             let mut sign_in = self.sign_in();
             sign_in.remembered = None;
-            self.epoch
+            let _: bool = self
+                .epoch
                 .send_if_modified(|epoch| std::mem::take(&mut epoch.sign_in_owed));
         }
     }
@@ -409,6 +459,10 @@ impl SessionOwner {
     /// that comes after another sign-in replaced or bound that session leaves
     /// the newer sign-in alone. Returns true when a committed credential update
     /// superseded the rejected credentials and the same owner should retry.
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the sign-in and the epoch change under one lock"
+    )]
     pub(crate) fn refuse_sign_in(&self, started: SessionEpoch, rejected: &Credentials) -> bool {
         let Ok(_session) = self.session() else {
             return false;
@@ -427,9 +481,9 @@ impl SessionOwner {
         sign_in.remembered = None;
         sign_in.blocked = true;
         self.consumer_group_state.clear_session_scoped();
-        self.epoch.send_modify(|epoch| {
-            epoch.sign_in_owed = false;
-            epoch.lineage += 1;
+        self.epoch.send_modify(|current| {
+            current.sign_in_owed = false;
+            current.lineage += 1;
         });
         false
     }
@@ -470,6 +524,10 @@ impl SessionOwner {
 
     /// Applies a committed password change to the remembered sign-in and to
     /// the configured `AutoLogin`, each only if the change targets its user.
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the remembered and the configured sign-in change under one lock"
+    )]
     pub(crate) fn refresh_password(&self, user: &Identifier, new_password: &str) {
         let mut sign_in = self.sign_in();
         let SignIn {
@@ -489,7 +547,8 @@ impl SessionOwner {
             }
             _ => None,
         };
-        let Some(configured) = configured_user(&self.auto_login, configured_username) else {
+        let Some(configured) = configured_user(&self.auto_login, configured_username.as_deref())
+        else {
             return;
         };
         // Only the remembered login reports a user id, so a numeric id names
@@ -506,6 +565,10 @@ impl SessionOwner {
         }
     }
 
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the remembered and the configured sign-in change under one lock"
+    )]
     pub(crate) fn refresh_username(&self, user: &Identifier, new_username: &str) {
         let mut sign_in = self.sign_in();
         let SignIn {
@@ -522,7 +585,8 @@ impl SessionOwner {
             }
             _ => None,
         };
-        let Some(configured) = configured_user(&self.auto_login, configured_username) else {
+        let Some(configured) = configured_user(&self.auto_login, configured_username.as_deref())
+        else {
             return;
         };
         if renamed.as_deref() == Some(configured)
@@ -581,11 +645,11 @@ fn same_credentials(left: &Credentials, right: &Credentials) -> bool {
 
 /// The username a configured `AutoLogin` signs in as, after the renames this
 /// client committed.
-fn configured_user<'a>(auto_login: &'a AutoLogin, renamed: &'a Option<String>) -> Option<&'a str> {
+fn configured_user<'a>(auto_login: &'a AutoLogin, renamed: Option<&'a str>) -> Option<&'a str> {
     let AutoLogin::Enabled(Credentials::UsernamePassword(configured, _)) = auto_login else {
         return None;
     };
-    Some(renamed.as_deref().unwrap_or(configured))
+    Some(renamed.unwrap_or(configured))
 }
 
 fn matches_session_user(user: &Identifier, user_id: u32, username: &str) -> bool {
@@ -598,15 +662,23 @@ fn matches_session_user(user: &Identifier, user_id: u32, username: &str) -> bool
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code discards the results that it does not assert on"
+)]
 mod tests {
     use super::*;
     use crate::vsr::metadata_reply_header;
+    use iggy_binary_protocol::batch::BatchProducer;
     use secrecy::ExposeSecret;
+    use std::collections::HashSet;
 
     const SESSION_USER_ID: u32 = 7;
     const BOUND_SESSION: u64 = 3;
     const NEXT_SESSION: u64 = 4;
     const METADATA_COMMIT: u64 = 11;
+    /// A source session whose producers a destination imported.
+    const IMPORTED_SESSION: u64 = 4711;
 
     #[test]
     fn given_shared_group_assignments_when_any_link_resets_should_invalidate_the_session_cache() {
@@ -856,6 +928,47 @@ mod tests {
         assert_eq!(
             username_and_password(owner.sign_in_credentials()).0,
             "new-name"
+        );
+    }
+
+    #[test]
+    fn given_clients_of_two_clusters_with_one_session_number_when_taking_producer_ids_should_never_share_one()
+     {
+        let source = SessionOwner::new(AutoLogin::Disabled);
+        let destination = SessionOwner::new(AutoLogin::Disabled);
+        source.bind(IMPORTED_SESSION).unwrap();
+        destination.bind(IMPORTED_SESSION).unwrap();
+
+        let imported: Vec<u64> = (0..1_000)
+            .map(|_| source.next_producer_id().unwrap())
+            .collect();
+        let created: Vec<u64> = (0..1_000)
+            .map(|_| destination.next_producer_id().unwrap())
+            .collect();
+
+        assert!(
+            created.iter().all(|id| !imported.contains(id)),
+            "a destination producer took the id of an imported one"
+        );
+    }
+
+    #[test]
+    fn given_many_producer_ids_across_sessions_when_taking_them_should_never_repeat_one() {
+        let owner = SessionOwner::new(AutoLogin::Disabled);
+        owner.bind(BOUND_SESSION).unwrap();
+        let mut ids: Vec<u64> = (0..1_000)
+            .map(|_| owner.next_producer_id().unwrap())
+            .collect();
+        owner.reset().unwrap();
+        owner.bind(NEXT_SESSION).unwrap();
+        ids.extend((0..1_000).map(|_| owner.next_producer_id().unwrap()));
+
+        let distinct: HashSet<u64> = ids.iter().copied().collect();
+        assert_eq!(distinct.len(), ids.len(), "an id came twice");
+        assert!(
+            ids.iter()
+                .all(|id| *id != 0 && BatchProducer::new(*id, 0, 0).is_some()),
+            "an id outside the producer id range"
         );
     }
 

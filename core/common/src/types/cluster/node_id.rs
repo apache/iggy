@@ -28,6 +28,7 @@ use std::fmt::{Display, Formatter};
 pub struct ClusterNodeId(u8);
 
 impl ClusterNodeId {
+    /// The slot number.
     #[must_use]
     pub const fn get(self) -> u8 {
         self.0

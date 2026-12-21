@@ -19,6 +19,7 @@ use std::sync::Arc;
 
 use crate::{
     actors::{
+        BatchMetrics,
         consumer::client::{BenchmarkConsumerClient, interface::BenchmarkConsumerConfig},
         producer::client::{BenchmarkProducerClient, interface::BenchmarkProducerConfig},
     },
@@ -63,83 +64,8 @@ where
     P: BenchmarkProducerClient,
     C: BenchmarkConsumerClient,
 {
-    #[allow(clippy::too_many_arguments)]
-    pub const fn new(
-        producer: P,
-        consumer: C,
-        benchmark_kind: BenchmarkKind,
-        send_finish_condition: Arc<BenchmarkFinishCondition>,
-        poll_finish_condition: Arc<BenchmarkFinishCondition>,
-        sampling_time: IggyDuration,
-        moving_average_window: u32,
-        limit_bytes_per_second: Option<IggyByteSize>,
-        producer_config: BenchmarkProducerConfig,
-        consumer_config: BenchmarkConsumerConfig,
-    ) -> Self {
-        Self {
-            producer,
-            consumer,
-            benchmark_kind,
-            send_finish_condition,
-            poll_finish_condition,
-            sampling_time,
-            moving_average_window,
-            limit_bytes_per_second,
-            producer_config,
-            consumer_config,
-        }
-    }
-    #[allow(clippy::too_many_lines)]
-    #[allow(clippy::cognitive_complexity)]
     pub async fn run(mut self) -> Result<BenchmarkIndividualMetrics, IggyError> {
-        info!(
-            "ProducingConsumer #{producer_id} → sending {send_status} and polling {poll_status} ({messages_per_batch} msgs/batch) on stream {stream_id}, rate limit: {rate_limit:?}",
-            producer_id = self.producer_config.producer_id,
-            send_status = self.send_finish_condition.total_str(),
-            poll_status = self.poll_finish_condition.total_str(),
-            messages_per_batch = self.producer_config.messages_per_batch,
-            stream_id = self.producer_config.stream_id,
-            rate_limit = self.limit_bytes_per_second,
-        );
-        self.producer.setup().await?;
-        self.consumer.setup().await?;
-        let mut batch_generator = BenchmarkBatchGenerator::new(
-            self.producer_config.message_size,
-            self.producer_config.messages_per_batch,
-        );
-        let mut rate_limiter = self.limit_bytes_per_second.map(BenchmarkRateLimiter::new);
-        let warmup = self.producer_config.warmup;
-        // Only a group member can receive a batch that another actor sent as measured. Without a
-        // group, a late batch is a warmup batch of this actor or of an actor on the same stream,
-        // which leaves this actor more batches than its total.
-        let measures_late_batch = self.consumer_config.consumer_group_id.is_some();
-        let mut late_batch = None;
-        if warmup.is_enabled() {
-            self.log_warmup_info();
-
-            // Warmup sends under the same limiter as the measured phase, so the phase boundary
-            // is a step rather than a burst far above the rate being measured.
-            while !warmup.is_over() {
-                let mut user_data_bytes = 0;
-                if let Some(batch) = self.producer.produce_batch(&mut batch_generator).await? {
-                    user_data_bytes += batch.user_data_bytes;
-                }
-                if let Some(batch) = self
-                    .consumer
-                    .consume_batch_until(sleep_until(warmup.end()))
-                    .await?
-                {
-                    if measures_late_batch && warmup.is_over() {
-                        late_batch = Some(batch);
-                    } else {
-                        user_data_bytes += batch.user_data_bytes;
-                    }
-                }
-                if let Some(limiter) = &mut rate_limiter {
-                    limiter.wait_until_necessary(user_data_bytes).await;
-                }
-            }
-        }
+        let (mut batch_generator, mut rate_limiter, mut late_batch) = self.set_up().await?;
 
         // No offset reset here, unlike the standalone consumer: this kind reports the age of
         // the message, so re-reading warmup messages would report the whole warmup as latency.
@@ -161,8 +87,8 @@ where
         let mut recv_messages = 0;
         let mut recv_batches = 0;
 
-        let is_producer = self.send_finish_condition.total() > 0;
-        let is_consumer = self.poll_finish_condition.total() > 0;
+        let is_producer = self.produces();
+        let is_consumer = self.consumes();
 
         let require_reply =
             is_producer && is_consumer && self.consumer_config.consumer_group_id.is_none();
@@ -228,11 +154,17 @@ where
                     total_bytes: sent_total_bytes + recv_total_bytes,
                 });
 
-                self.poll_finish_condition
+                let _: bool = self
+                    .poll_finish_condition
                     .account_and_check(batch.user_data_bytes);
                 if require_reply {
                     awaiting_reply = false;
                 }
+            }
+
+            // Like the pacing below, the checks run after the reply, out of the latency.
+            if !require_reply || !awaiting_reply {
+                self.ensure_uses_ipc().await?;
             }
 
             // Wait after the reply so pacing does not enter the latency measurement.
@@ -245,8 +177,135 @@ where
             }
         }
 
+        Ok(self.report(&records, recv_messages, recv_batches))
+    }
+
+    fn produces(&self) -> bool {
+        self.send_finish_condition.total() > 0
+    }
+
+    fn consumes(&self) -> bool {
+        self.poll_finish_condition.total() > 0
+    }
+
+    async fn ensure_uses_ipc(&self) -> Result<(), IggyError> {
+        let actor_id = self.producer_config.producer_id;
+        if self.produces() {
+            self.producer
+                .ensure_uses_ipc(ActorKind::ProducingConsumer, actor_id)
+                .await?;
+        }
+        if self.consumes() {
+            self.consumer
+                .ensure_uses_ipc(ActorKind::ProducingConsumer, actor_id)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Starts the active clients and runs the warmup. Returns the state of the measured phase: the
+    /// batch generator, the limiter and the batch polled after the warmup end.
+    async fn set_up(
+        &mut self,
+    ) -> Result<
+        (
+            BenchmarkBatchGenerator,
+            Option<BenchmarkRateLimiter>,
+            Option<BatchMetrics>,
+        ),
+        IggyError,
+    > {
+        info!(
+            "ProducingConsumer #{producer_id} → sending {send_status} and polling {poll_status} ({messages_per_batch} msgs/batch) on stream {stream_id}, rate limit: {rate_limit:?}",
+            producer_id = self.producer_config.producer_id,
+            send_status = self.send_finish_condition.total_str(),
+            poll_status = self.poll_finish_condition.total_str(),
+            messages_per_batch = self.producer_config.messages_per_batch,
+            stream_id = self.producer_config.stream_id,
+            rate_limit = self.limit_bytes_per_second,
+        );
+        if self.produces() {
+            self.producer.setup().await?;
+        }
+        if self.consumes() {
+            self.consumer.setup().await?;
+        }
+        // Both clients sign in before the first wait, so they move to the link at the same time.
+        let actor_id = self.producer_config.producer_id;
+        if self.produces() {
+            self.producer
+                .wait_until_uses_ipc(ActorKind::ProducingConsumer, actor_id)
+                .await?;
+        }
+        if self.consumes() {
+            self.consumer
+                .wait_until_uses_ipc(ActorKind::ProducingConsumer, actor_id)
+                .await?;
+        }
+        let mut batch_generator = BenchmarkBatchGenerator::new(
+            self.producer_config.message_size,
+            self.producer_config.messages_per_batch,
+        );
+        let mut rate_limiter = self.limit_bytes_per_second.map(BenchmarkRateLimiter::new);
+        let late_batch = self
+            .warm_up(&mut batch_generator, &mut rate_limiter)
+            .await?;
+        Ok((batch_generator, rate_limiter, late_batch))
+    }
+
+    /// Returns the batch polled after the warmup end, when the measured phase counts it.
+    async fn warm_up(
+        &mut self,
+        batch_generator: &mut BenchmarkBatchGenerator,
+        rate_limiter: &mut Option<BenchmarkRateLimiter>,
+    ) -> Result<Option<BatchMetrics>, IggyError> {
+        let warmup = self.producer_config.warmup;
+        if !warmup.is_enabled() {
+            return Ok(None);
+        }
+        // Only a group member can receive a batch that another actor sent as measured. Without a
+        // group, a late batch is a warmup batch of this actor or of an actor on the same stream,
+        // which leaves this actor more batches than its total.
+        let measures_late_batch = self.consumer_config.consumer_group_id.is_some();
+        let mut late_batch = None;
+        self.log_warmup_info();
+
+        // Warmup sends under the same limiter as the measured phase, so the phase boundary
+        // is a step rather than a burst far above the rate being measured.
+        while !warmup.is_over() {
+            let mut user_data_bytes = 0;
+            if self.produces()
+                && let Some(batch) = self.producer.produce_batch(batch_generator).await?
+            {
+                user_data_bytes += batch.user_data_bytes;
+            }
+            if self.consumes()
+                && let Some(batch) = self
+                    .consumer
+                    .consume_batch_until(sleep_until(warmup.end()))
+                    .await?
+            {
+                if measures_late_batch && warmup.is_over() {
+                    late_batch = Some(batch);
+                } else {
+                    user_data_bytes += batch.user_data_bytes;
+                }
+            }
+            if let Some(limiter) = rate_limiter {
+                limiter.wait_until_necessary(user_data_bytes).await;
+            }
+        }
+        Ok(late_batch)
+    }
+
+    fn report(
+        &self,
+        records: &[BenchmarkRecord],
+        recv_messages: u64,
+        recv_batches: u64,
+    ) -> BenchmarkIndividualMetrics {
         let metrics = from_records(
-            &records,
+            records,
             self.benchmark_kind,
             ActorKind::ProducingConsumer,
             self.producer_config.producer_id,
@@ -262,7 +321,7 @@ where
             &metrics,
             self.producer_config.pretty,
         );
-        Ok(metrics)
+        metrics
     }
 
     fn log_setup_info(&self) {
@@ -370,51 +429,49 @@ where
         metrics: &BenchmarkIndividualMetrics,
     ) {
         let mut summary_table = Table::new();
-        summary_table
+        let _: &mut Table = summary_table
             .load_style(UTF8_FULL)
-            .set_content_arrangement(ContentArrangement::Dynamic);
-
-        summary_table.add_row(vec![
-            format!("ProducingConsumer #{}", actor_id),
-            format!("{} msgs (sent & recv)", total_messages.human_count_bare()),
-            format!(
-                "{} x {}",
-                total_batches.human_count_bare(),
-                messages_per_batch
-            ),
-            IggyByteSize::from(metrics.summary.total_user_data_bytes).to_string(),
-            format!("{:.2} s", metrics.summary.total_time_secs),
-            format!(
-                "{:.2} MB/s",
-                metrics.summary.throughput_megabytes_per_second
-            ),
-        ]);
+            .set_content_arrangement(ContentArrangement::Dynamic)
+            .add_row(vec![
+                format!("ProducingConsumer #{}", actor_id),
+                format!("{} msgs (sent & recv)", total_messages.human_count_bare()),
+                format!(
+                    "{} x {}",
+                    total_batches.human_count_bare(),
+                    messages_per_batch
+                ),
+                IggyByteSize::from(metrics.summary.total_user_data_bytes).to_string(),
+                format!("{:.2} s", metrics.summary.total_time_secs),
+                format!(
+                    "{:.2} MB/s",
+                    metrics.summary.throughput_megabytes_per_second
+                ),
+            ]);
 
         println!("\n{summary_table}");
 
         let mut latency_table = Table::new();
-        latency_table
+        let _: &mut Table = latency_table
             .load_style(UTF8_FULL)
-            .set_content_arrangement(ContentArrangement::Dynamic);
-
-        latency_table.add_row(vec![
-            "Latency", "p50", "p90", "p95", "p99", "p999", "p9999", "avg", "median", "min", "max",
-            "std dev",
-        ]);
-        latency_table.add_row(vec![
-            "(ms)".to_string(),
-            format!("{:.2}", metrics.summary.p50_latency_ms),
-            format!("{:.2}", metrics.summary.p90_latency_ms),
-            format!("{:.2}", metrics.summary.p95_latency_ms),
-            format!("{:.2}", metrics.summary.p99_latency_ms),
-            format!("{:.2}", metrics.summary.p999_latency_ms),
-            format!("{:.2}", metrics.summary.p9999_latency_ms),
-            format!("{:.2}", metrics.summary.avg_latency_ms),
-            format!("{:.2}", metrics.summary.median_latency_ms),
-            format!("{:.2}", metrics.summary.min_latency_ms),
-            format!("{:.2}", metrics.summary.max_latency_ms),
-            format!("{:.2}", metrics.summary.std_dev_latency_ms),
-        ]);
+            .set_content_arrangement(ContentArrangement::Dynamic)
+            .add_row(vec![
+                "Latency", "p50", "p90", "p95", "p99", "p999", "p9999", "avg", "median", "min",
+                "max", "std dev",
+            ])
+            .add_row(vec![
+                "(ms)".to_string(),
+                format!("{:.2}", metrics.summary.p50_latency_ms),
+                format!("{:.2}", metrics.summary.p90_latency_ms),
+                format!("{:.2}", metrics.summary.p95_latency_ms),
+                format!("{:.2}", metrics.summary.p99_latency_ms),
+                format!("{:.2}", metrics.summary.p999_latency_ms),
+                format!("{:.2}", metrics.summary.p9999_latency_ms),
+                format!("{:.2}", metrics.summary.avg_latency_ms),
+                format!("{:.2}", metrics.summary.median_latency_ms),
+                format!("{:.2}", metrics.summary.min_latency_ms),
+                format!("{:.2}", metrics.summary.max_latency_ms),
+                format!("{:.2}", metrics.summary.std_dev_latency_ms),
+            ]);
 
         println!("{latency_table}");
     }
@@ -427,103 +484,107 @@ where
         metrics: &BenchmarkIndividualMetrics,
     ) {
         let mut table = Table::new();
-        table
+        let _: &mut Table = table
             .load_style(UTF8_FULL)
             .set_content_arrangement(ContentArrangement::Dynamic)
-            .set_width(60);
-
-        table.add_row(vec![
-            format!("ProducingConsumer #{}", actor_id),
-            String::new(),
-        ]);
-
-        table.add_row(vec!["Summary", ""]);
-        table.add_row(vec![
-            "Messages (sent & received)".to_string(),
-            total_messages.human_count_bare().to_string(),
-        ]);
-        table.add_row(vec![
-            "Batches".to_string(),
-            format!(
-                "{} x {}",
-                total_batches.human_count_bare(),
-                messages_per_batch
-            ),
-        ]);
-        table.add_row(vec![
-            "Total Size".to_string(),
-            IggyByteSize::from(metrics.summary.total_user_data_bytes).to_string(),
-        ]);
-        table.add_row(vec![
-            "Duration".to_string(),
-            format!("{:.2} s", metrics.summary.total_time_secs),
-        ]);
-
-        table.add_row(vec!["Throughput", ""]);
-        table.add_row(vec![
-            "MB/s".to_string(),
-            format!("{:.2}", metrics.summary.throughput_megabytes_per_second),
-        ]);
-
-        table.add_row(vec!["Latency", ""]);
-        table.add_row(vec![
-            "p50".to_string(),
-            format!("{:.2} ms", metrics.summary.p50_latency_ms),
-        ]);
-        table.add_row(vec![
-            "p90".to_string(),
-            format!("{:.2} ms", metrics.summary.p90_latency_ms),
-        ]);
-        table.add_row(vec![
-            "p95".to_string(),
-            format!("{:.2} ms", metrics.summary.p95_latency_ms),
-        ]);
-        table.add_row(vec![
-            "p99".to_string(),
-            format!("{:.2} ms", metrics.summary.p99_latency_ms),
-        ]);
-        table.add_row(vec![
-            "p999".to_string(),
-            format!("{:.2} ms", metrics.summary.p999_latency_ms),
-        ]);
-        table.add_row(vec![
-            "p9999".to_string(),
-            format!("{:.2} ms", metrics.summary.p9999_latency_ms),
-        ]);
-        table.add_row(vec![
-            "avg".to_string(),
-            format!("{:.2} ms", metrics.summary.avg_latency_ms),
-        ]);
-        table.add_row(vec![
-            "median".to_string(),
-            format!("{:.2} ms", metrics.summary.median_latency_ms),
-        ]);
-        table.add_row(vec![
-            "min".to_string(),
-            format!("{:.2} ms", metrics.summary.min_latency_ms),
-        ]);
-        table.add_row(vec![
-            "max".to_string(),
-            format!("{:.2} ms", metrics.summary.max_latency_ms),
-        ]);
-        table.add_row(vec![
-            "std dev".to_string(),
-            format!("{:.2} ms", metrics.summary.std_dev_latency_ms),
-        ]);
+            .set_width(60)
+            .add_row(vec![
+                format!("ProducingConsumer #{}", actor_id),
+                String::new(),
+            ])
+            .add_row(vec!["Summary", ""])
+            .add_row(vec![
+                "Messages (sent & received)".to_string(),
+                total_messages.human_count_bare().to_string(),
+            ])
+            .add_row(vec![
+                "Batches".to_string(),
+                format!(
+                    "{} x {}",
+                    total_batches.human_count_bare(),
+                    messages_per_batch
+                ),
+            ])
+            .add_row(vec![
+                "Total Size".to_string(),
+                IggyByteSize::from(metrics.summary.total_user_data_bytes).to_string(),
+            ])
+            .add_row(vec![
+                "Duration".to_string(),
+                format!("{:.2} s", metrics.summary.total_time_secs),
+            ])
+            .add_row(vec!["Throughput", ""])
+            .add_row(vec![
+                "MB/s".to_string(),
+                format!("{:.2}", metrics.summary.throughput_megabytes_per_second),
+            ])
+            .add_row(vec!["Latency", ""])
+            .add_row(vec![
+                "p50".to_string(),
+                format!("{:.2} ms", metrics.summary.p50_latency_ms),
+            ])
+            .add_row(vec![
+                "p90".to_string(),
+                format!("{:.2} ms", metrics.summary.p90_latency_ms),
+            ])
+            .add_row(vec![
+                "p95".to_string(),
+                format!("{:.2} ms", metrics.summary.p95_latency_ms),
+            ])
+            .add_row(vec![
+                "p99".to_string(),
+                format!("{:.2} ms", metrics.summary.p99_latency_ms),
+            ])
+            .add_row(vec![
+                "p999".to_string(),
+                format!("{:.2} ms", metrics.summary.p999_latency_ms),
+            ])
+            .add_row(vec![
+                "p9999".to_string(),
+                format!("{:.2} ms", metrics.summary.p9999_latency_ms),
+            ])
+            .add_row(vec![
+                "avg".to_string(),
+                format!("{:.2} ms", metrics.summary.avg_latency_ms),
+            ])
+            .add_row(vec![
+                "median".to_string(),
+                format!("{:.2} ms", metrics.summary.median_latency_ms),
+            ])
+            .add_row(vec![
+                "min".to_string(),
+                format!("{:.2} ms", metrics.summary.min_latency_ms),
+            ])
+            .add_row(vec![
+                "max".to_string(),
+                format!("{:.2} ms", metrics.summary.max_latency_ms),
+            ])
+            .add_row(vec![
+                "std dev".to_string(),
+                format!("{:.2} ms", metrics.summary.std_dev_latency_ms),
+            ]);
 
         println!("\n{table}");
     }
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code discards the results that it does not assert on"
+)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
     use clap::Parser;
     use tokio::time::{sleep, timeout};
 
     use super::*;
-    use crate::actors::fakes::{FakeConsumer, FakeLateConsumer, FakeProducer};
+    use crate::actors::fakes::{
+        FALLBACK_BATCH, FakeConsumer, FakeFallbackClient, FakeLateConsumer, FakeProducer,
+        FakeTcpClient,
+    };
     use crate::args::common::IggyBenchArgs;
     use crate::utils::finish_condition::BenchmarkFinishConditionMode;
     use crate::utils::warmup::BenchmarkWarmup;
@@ -531,6 +592,7 @@ mod tests {
     // Sends and polls each get half of the total, and each fake batch carries 32 bytes.
     const ONE_BATCH_EACH: &str = "64B";
     const TWO_BATCHES_EACH: &str = "128B";
+    const FIVE_BATCHES_EACH: &str = "320B";
     const NO_WARMUP: &str = "0s";
     const LONG_WARMUP: &str = "1s";
     const STREAM_ID: &str = "bench-stream-1";
@@ -584,7 +646,7 @@ mod tests {
             let args = bench_args(ONE_BATCH_EACH, LONG_WARMUP);
             let warmup = BenchmarkWarmup::start(args.warmup_time());
             let consumer = FakeLateConsumer::new(warmup.end());
-            let actor = producing_consumer_with(&args, consumer, warmup);
+            let actor = producing_consumer_with(&args, FakeProducer, consumer, warmup);
 
             timeout(
                 args.warmup_time().get_duration() + TIMER_RESOLUTION,
@@ -593,6 +655,77 @@ mod tests {
             .await
             .expect("a batch received at the warmup end must count toward the poll total")
             .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn given_an_idle_role_on_tcp_when_warming_up_and_measuring_should_use_only_the_active_role()
+     {
+        let args = bench_args(ONE_BATCH_EACH, "10ms");
+        let warmup = || BenchmarkWarmup::start(args.warmup_time());
+        let consumer = FakeConsumer {
+            resets: Arc::default(),
+            blocked: false,
+        };
+        let mut polling = producing_consumer_with(&args, FakeTcpClient, consumer, warmup());
+        polling.send_finish_condition = BenchmarkFinishCondition::new_empty();
+        polling.run().await.expect("only the consumer has work");
+
+        let mut sending = producing_consumer_with(&args, FakeProducer, FakeTcpClient, warmup());
+        sending.poll_finish_condition = BenchmarkFinishCondition::new_empty();
+        sending.run().await.expect("only the producer has work");
+    }
+
+    #[tokio::test]
+    async fn given_a_client_on_tcp_when_running_should_fail_before_the_first_batch() {
+        let args = bench_args(ONE_BATCH_EACH, NO_WARMUP);
+        let warmup = BenchmarkWarmup::start(args.warmup_time());
+        let consumer = FakeConsumer {
+            resets: Arc::default(),
+            blocked: true,
+        };
+
+        let producer_on_tcp = producing_consumer_with(&args, FakeTcpClient, consumer, warmup);
+        let consumer_on_tcp = producing_consumer_with(&args, FakeProducer, FakeTcpClient, warmup);
+
+        for run in [producer_on_tcp.run().await, consumer_on_tcp.run().await] {
+            assert!(
+                matches!(run, Err(IggyError::CannotEstablishConnection)),
+                "{run:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn given_a_client_that_leaves_the_link_when_running_should_stop_after_that_batch() {
+        let args = bench_args(FIVE_BATCHES_EACH, NO_WARMUP);
+        let warmup = BenchmarkWarmup::start(args.warmup_time());
+        let consumer = FakeConsumer {
+            resets: Arc::default(),
+            blocked: false,
+        };
+        let sent = Arc::new(AtomicUsize::new(0));
+        let polled = Arc::new(AtomicUsize::new(0));
+        let leaving_producer = FakeFallbackClient {
+            batches: Arc::clone(&sent),
+        };
+        let leaving_consumer = FakeFallbackClient {
+            batches: Arc::clone(&polled),
+        };
+
+        let producer_leaves = producing_consumer_with(&args, leaving_producer, consumer, warmup);
+        let consumer_leaves =
+            producing_consumer_with(&args, FakeProducer, leaving_consumer, warmup);
+
+        for (run, batches) in [
+            (producer_leaves.run().await, sent),
+            (consumer_leaves.run().await, polled),
+        ] {
+            assert!(
+                matches!(run, Err(IggyError::CannotEstablishConnection)),
+                "{run:?}"
+            );
+            assert_eq!(batches.load(Ordering::Relaxed), FALLBACK_BATCH);
         }
     }
 
@@ -619,24 +752,36 @@ mod tests {
             resets: Arc::default(),
             blocked: true,
         };
-        producing_consumer_with(args, consumer, BenchmarkWarmup::start(args.warmup_time()))
-    }
-
-    fn producing_consumer_with<C: BenchmarkConsumerClient>(
-        args: &IggyBenchArgs,
-        consumer: C,
-        warmup: BenchmarkWarmup,
-    ) -> BenchmarkProducingConsumer<FakeProducer, C> {
-        BenchmarkProducingConsumer::new(
+        producing_consumer_with(
+            args,
             FakeProducer,
             consumer,
-            args.kind(),
-            BenchmarkFinishCondition::new(args, BenchmarkFinishConditionMode::SharedHalf),
-            BenchmarkFinishCondition::new(args, BenchmarkFinishConditionMode::SharedHalf),
-            args.sampling_time(),
-            args.moving_average_window(),
-            None,
-            BenchmarkProducerConfig {
+            BenchmarkWarmup::start(args.warmup_time()),
+        )
+    }
+
+    fn producing_consumer_with<P: BenchmarkProducerClient, C: BenchmarkConsumerClient>(
+        args: &IggyBenchArgs,
+        producer: P,
+        consumer: C,
+        warmup: BenchmarkWarmup,
+    ) -> BenchmarkProducingConsumer<P, C> {
+        BenchmarkProducingConsumer {
+            producer,
+            consumer,
+            benchmark_kind: args.kind(),
+            send_finish_condition: BenchmarkFinishCondition::new(
+                args,
+                BenchmarkFinishConditionMode::SharedHalf,
+            ),
+            poll_finish_condition: BenchmarkFinishCondition::new(
+                args,
+                BenchmarkFinishConditionMode::SharedHalf,
+            ),
+            sampling_time: args.sampling_time(),
+            moving_average_window: args.moving_average_window(),
+            limit_bytes_per_second: None,
+            producer_config: BenchmarkProducerConfig {
                 producer_id: 1,
                 stream_id: STREAM_ID.to_owned(),
                 partitions: 1,
@@ -645,7 +790,7 @@ mod tests {
                 warmup,
                 pretty: false,
             },
-            BenchmarkConsumerConfig {
+            consumer_config: BenchmarkConsumerConfig {
                 consumer_id: 1,
                 consumer_group_id: Some(1),
                 stream_id: STREAM_ID.to_owned(),
@@ -656,6 +801,6 @@ mod tests {
                 origin_timestamp_latency_calculation: true,
                 pretty: false,
             },
-        )
+        }
     }
 }

@@ -164,6 +164,93 @@ describe('deserializeBaseTopic', () => {
     assert.deepEqual(topic.options, { topic_type: 'geo' });
     assert.deepEqual(topic.derivedOptions, { geo_mode: 'geo_tiered' });
   });
+
+  it('reads a geo_link topic with the tiering and durabilities its mode fixes', () => {
+    const fixed = Buffer.alloc(34);
+    fixed.writeUInt8(1, 32);
+    fixed.write('l', 33);
+    const prefix = (block: Buffer) => {
+      const len = Buffer.alloc(4);
+      len.writeUInt32LE(block.length, 0);
+      return Buffer.concat([len, block]);
+    };
+    const explicit = serializeOptions([
+      { key: 'geo_mode', value: HeaderValue.String('geo_link') },
+      { key: 'topic_type', value: HeaderValue.String('geo') }
+    ]);
+    const derived = serializeOptions([
+      { key: 'consumer_offset_durability', value: HeaderValue.String('persisted') },
+      { key: 'durability', value: HeaderValue.String('persisted') },
+      { key: 'tiered_storage', value: HeaderValue.Bool(true) }
+    ]);
+
+    const { data: topic } = deserializeBaseTopic(Buffer.concat([fixed, prefix(explicit), prefix(derived)]));
+
+    assert.equal(topic.topicType, TopicType.Geo);
+    assert.equal(topic.geoMode, GeoMode.GeoLink);
+    assert.equal(topic.tieredStorage, true);
+    assert.deepEqual(topic.options, { geo_mode: 'geo_link', topic_type: 'geo' });
+    assert.deepEqual(topic.derivedOptions, {
+      consumer_offset_durability: 'persisted', durability: 'persisted', tiered_storage: true
+    });
+  });
+
+  it('reads a mode this build does not know as geo, and no mode on a normal topic', () => {
+    const topicWith = (topicType: string) => {
+      const fixed = Buffer.alloc(34);
+      fixed.writeUInt8(1, 32);
+      fixed.write('u', 33);
+      const explicit = serializeOptions([
+        { key: 'geo_mode', value: HeaderValue.String('geo_later') },
+        { key: 'topic_type', value: HeaderValue.String(topicType) }
+      ]);
+      const length = Buffer.alloc(4);
+      length.writeUInt32LE(explicit.length, 0);
+      return deserializeBaseTopic(Buffer.concat([fixed, length, explicit, Buffer.alloc(4)])).data;
+    };
+
+    assert.equal(topicWith('geo').geoMode, GeoMode.Geo);
+    assert.equal(topicWith('normal').geoMode, null);
+  });
+
+  it('rejects a header carrying real options, cut anywhere before its last byte', () => {
+    // A header with empty blocks can only be cut inside a 4-byte length prefix,
+    // so it never reaches the cut-inside-the-block path.
+    const block = serializeOptions([
+      { key: 'compression_algorithm', value: HeaderValue.String('gzip') }
+    ]);
+    const len = Buffer.alloc(4);
+    len.writeUInt32LE(block.length, 0);
+    const header = Buffer.concat([topicHeader(3).subarray(0, 34), Buffer.alloc(4), len, block]);
+
+    for (let length = 0; length < header.length; length++)
+      assert.throws(
+        () => deserializeBaseTopic(header.subarray(0, length)),
+        DeserializeError,
+        `accepted a ${length}-byte prefix`
+      );
+  });
+
+  it('names the topic, not its options, when the cut lands inside the name', () => {
+    // topicHeader carries a 1-byte name, so 33 falls one byte short of it.
+    assert.throws(
+      () => deserializeBaseTopic(topicHeader(3).subarray(0, 33)),
+      /cannot deserialize topic/
+    );
+  });
+
+  it('rejects a header cut anywhere before its last byte', () => {
+    // deserializeTopic owns the empty-buffer message, so this inner decoder
+    // treats a zero-length buffer as a truncated reply too.
+    const header = topicHeader(3);
+
+    for (let length = 0; length < header.length; length++)
+      assert.throws(
+        () => deserializeBaseTopic(header.subarray(0, length)),
+        DeserializeError,
+        `accepted a ${length}-byte prefix`
+      );
+  });
 });
 
 describe('deserializeBaseTopic durations', () => {

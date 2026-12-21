@@ -99,3 +99,35 @@ fn given_an_older_view_primary_when_observed_after_a_newer_one_should_keep_the_n
     consensus.observe_primary(12, 2);
     assert_eq!(consensus.primary_hint(), Some(1));
 }
+
+/// A primary that ceded at boot advertises no primary, since it serves as
+/// a backup. Every other replica names the primary of its view.
+#[test]
+fn given_each_role_when_advertising_should_name_the_view_primary_unless_it_ceded() {
+    for (replica, view, ceded, advertised) in [
+        (0, 0, false, Some(0)),
+        (0, 0, true, None),
+        (1, 0, true, Some(0)),
+        (2, 1, false, Some(1)),
+    ] {
+        let mut consensus = VsrConsensus::new(1, replica, 3, 7, NoopBus, LocalPipeline::new());
+        consensus.set_view(view);
+        if ceded {
+            consensus.init_as_backup();
+        } else {
+            consensus.init();
+        }
+        assert_eq!(
+            consensus.advertised_primary_node(),
+            advertised,
+            "replica {replica}, view {view}, ceded {ceded}"
+        );
+    }
+}
+#[test]
+fn given_an_older_view_primary_when_a_newer_one_is_observed_should_name_the_newer() {
+    let consensus = replica(58, 11);
+    consensus.observe_primary(12, 2);
+    consensus.observe_primary(21, 1);
+    assert_eq!(consensus.primary_hint(), Some(1));
+}

@@ -130,7 +130,6 @@ async fn given_a_body_from_a_peer_outside_the_session_when_nothing_vouches_for_i
 /// proof walk removes the branch from the view's head down, and the old
 /// peer's late bodies and terminator change nothing.
 #[compio::test]
-#[allow(clippy::too_many_lines)]
 async fn given_an_abandoned_branch_from_the_previous_peer_when_repair_rotates_should_never_splice_it()
  {
     const REPLICAS: u8 = 5;
@@ -397,7 +396,6 @@ fn probe_capturing_bus() -> (Rc<IggyMessageBus>, Rc<RefCell<Vec<RequestStartView
 /// and then received the history up to `head` through repair, in bodies stamped
 /// by an older view that the view's log does not vouch for. With `journaled`, it
 /// held that history before the adoption.
-#[allow(clippy::future_not_send)]
 async fn blank_head_backup(
     owner: &IoTestShard,
     bus: &Rc<IggyMessageBus>,
@@ -586,7 +584,6 @@ const STALE_SHAPE_NONCE: u128 = 1;
 /// [`STALE_SHAPE_VIEW`] at op 2 and learned commit 3 from its primary, with a
 /// repair session for op 3 against `peer`. Returns view 1's op 3, which the
 /// view replaced, and the op 3 the view's primary prepared.
-#[allow(clippy::future_not_send)]
 async fn requester_past_an_abandoned_op(
     owner: &IoTestShard,
     bus: &Rc<IggyMessageBus>,
@@ -653,7 +650,6 @@ async fn requester_past_an_abandoned_op(
 
 /// The primary of [`STALE_SHAPE_VIEW`] serves `committed` to the session
 /// `nonce`, which then commits it.
-#[allow(clippy::future_not_send)]
 async fn commit_from_primary(
     owner: &IoTestShard,
     namespace: IggyNamespace,
@@ -733,4 +729,127 @@ fn capture_repair_requests(bus: &IggyMessageBus) -> Rc<RefCell<Vec<(u8, RequestP
         Ok(())
     }));
     requests
+}
+
+/// The primary of the view that [`backup_whose_proof_climbed`] adopts.
+const NEW_PRIMARY: u8 = 0;
+
+/// A backup whose view proof climbed to the head of the new view, the last op
+/// it lacks and the one it asked for, with the prepare of that op.
+async fn backup_whose_proof_climbed() -> (IoTestShard, IggyNamespace, Message<PrepareHeader>) {
+    const APPLIED: u64 = 2;
+    const NEW_HEAD: u64 = 6;
+    const NEW_VIEW: u32 = 3;
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let requests = capture_repair_requests(&bus);
+    crate::test_support::connect_replica_on(&bus, NEW_PRIMARY, 1);
+    let (owner, _sender) = test_owner(&bus, None);
+    let namespace = IggyNamespace::new(0, 0, 0);
+    let mut prepares = primary_prepares(&bus, namespace, NEW_HEAD).await;
+    let applied = usize::try_from(APPLIED).unwrap();
+    let mut partition =
+        repairing_replica(&bus, namespace, (REPAIR_BACKUP, 3), REPAIR_PRIMARY, 0, 0);
+    partition.set_repair(None);
+    for prepare in &prepares[..applied] {
+        partition.on_replicate(prepare.clone()).await;
+    }
+    partition.consensus().advance_commit_max(APPLIED);
+    partition
+        .commit_journal(owner.plane.partitions().config())
+        .await;
+    owner.plane.partitions().remove(&namespace).unwrap();
+    owner.plane.partitions().insert(namespace, partition);
+    owner
+        .on_start_view(start_view_suffix(
+            namespace,
+            NEW_VIEW,
+            NEW_HEAD,
+            NEW_HEAD,
+            &[*prepares.last().unwrap().header()],
+        ))
+        .await;
+    for prepare in prepares[applied..prepares.len() - 1].iter().rev() {
+        owner
+            .on_repair_prepare(as_repair_prepare(prepare.clone()))
+            .await;
+    }
+    let last = requests
+        .borrow()
+        .last()
+        .map(|(peer, request)| (*peer, request.from_op));
+    assert_eq!(
+        last,
+        Some((NEW_PRIMARY, NEW_HEAD)),
+        "the climbed proof op is requested"
+    );
+    (owner, namespace, prepares.pop().unwrap())
+}
+
+/// The request for an op that the view proof climbed to is a request of its
+/// own, so the stall retry waits by how late that op arrived.
+#[compio::test]
+async fn given_a_view_proof_that_climbs_when_its_op_arrives_late_should_wait_longer_before_asking_again()
+ {
+    const WAITED_TICKS: u32 = 50;
+    const RETRY_TICKS: u32 = 1_000;
+    let (owner, namespace, head) = Box::pin(backup_whose_proof_climbed()).await;
+
+    for _ in 0..WAITED_TICKS {
+        owner
+            .plane
+            .partitions()
+            .get_mut_by_ns(&namespace)
+            .unwrap()
+            .age_repair_request();
+    }
+    owner.on_repair_prepare(as_repair_prepare(head)).await;
+
+    let partition = owner.plane.partitions().get_by_ns(&namespace).unwrap();
+    assert_eq!(
+        partition.repair_answer_wait_ticks(RETRY_TICKS),
+        2 * WAITED_TICKS
+    );
+}
+
+/// What a donor served, and how long its answer took, says nothing about the
+/// primary that replaces it.
+#[compio::test]
+async fn given_a_donor_that_served_when_repair_turns_to_the_primary_should_count_none_of_it_for_the_primary()
+ {
+    const DONOR: u8 = REPAIR_PRIMARY;
+    const DONOR_WAITED_TICKS: u32 = 50;
+    const RETRY_TICKS: u32 = 1_000;
+    let (owner, namespace, head) = Box::pin(backup_whose_proof_climbed()).await;
+    {
+        let partition = owner.plane.partitions().get_mut_by_ns(&namespace).unwrap();
+        partition.repair_mut().unwrap().peer = DONOR;
+        partition.note_silent_repair_retry();
+        assert_eq!(
+            partition.repair_retry_backoff_shift(),
+            1,
+            "the donor served"
+        );
+        for _ in 0..DONOR_WAITED_TICKS {
+            partition.age_repair_request();
+        }
+    }
+
+    let refused = head
+        .clone()
+        .transmute_header(|previous, header: &mut PrepareHeader| {
+            *header = previous;
+            header.timestamp += 1;
+            header.checksum = header.identity_checksum();
+        });
+    owner.on_repair_prepare(as_repair_prepare(refused)).await;
+
+    {
+        let partition = owner.plane.partitions().get_mut_by_ns(&namespace).unwrap();
+        assert_eq!(partition.repair().unwrap().peer, NEW_PRIMARY);
+        partition.note_silent_repair_retry();
+        assert_eq!(partition.repair_retry_backoff_shift(), 0);
+    }
+    owner.on_repair_prepare(as_repair_prepare(head)).await;
+    let partition = owner.plane.partitions().get_by_ns(&namespace).unwrap();
+    assert_eq!(partition.repair_answer_wait_ticks(RETRY_TICKS), 0);
 }

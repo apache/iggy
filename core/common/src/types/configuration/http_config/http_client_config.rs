@@ -34,8 +34,9 @@ pub struct HttpClientConfig {
 }
 
 impl Default for HttpClientConfig {
-    fn default() -> HttpClientConfig {
-        HttpClientConfig {
+    #[expect(clippy::unwrap_used, reason = "\"5s\" parses to a non-zero duration")]
+    fn default() -> Self {
+        Self {
             api_url: "http://127.0.0.1:3000".to_string(),
             retries: 3,
             jwt: None,
@@ -44,9 +45,14 @@ impl Default for HttpClientConfig {
     }
 }
 
+#[expect(
+    clippy::fallible_impl_from,
+    clippy::unwrap_used,
+    reason = "HttpConnectionStringOptions::retries always returns Some"
+)]
 impl From<ConnectionString<HttpConnectionStringOptions>> for HttpClientConfig {
     fn from(connection_string: ConnectionString<HttpConnectionStringOptions>) -> Self {
-        HttpClientConfig {
+        Self {
             api_url: format!("http://{}", connection_string.server_address()),
             retries: connection_string.options().retries().unwrap(),
             jwt: None,

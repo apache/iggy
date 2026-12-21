@@ -15,23 +15,94 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code discards the results that it does not assert on and reuses names for \
+              each step"
+)]
+
 use super::*;
 use crate::geo_positions::GeoPositions;
 use crate::state_machine::PartitionStateMachine;
 use iggy_binary_protocol::Operation;
 use iggy_binary_protocol::primitives::partition_history::ConsumerGroupOwner;
+use server_common::disk_io::direct_test_supported;
+use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 
 #[test]
 fn given_a_cancelled_receive_when_staging_still_owns_its_buffer_should_keep_the_node_slot() {
-    let available = Arc::new(AtomicUsize::new(0));
+    let available = Arc::new(AtomicUsize::new(1));
     let inflight = Rc::new(Cell::new(0));
-    let session = TransferSlot::with_permit(&inflight, Some(Arc::clone(&available)));
-    let staging = session.node.clone();
+    let session = TransferSlot::try_acquire(&inflight, None, Some(&available), 1).unwrap();
+    let staging = session.node_permit.clone();
     drop(session);
     assert_eq!(inflight.get(), 0);
     assert_eq!(available.load(Ordering::Relaxed), 0);
     drop(staging);
     assert_eq!(available.load(Ordering::Relaxed), 1);
+}
+
+#[compio::test]
+async fn given_direct_io_when_reusing_a_staged_link_should_require_exact_length_and_keep_the_live_log_uncached()
+ {
+    let directory = tempfile::tempdir().unwrap();
+    if !direct_test_supported(directory.path()).await {
+        return;
+    }
+    let mode = DiskIo::Direct;
+    let live = directory.path().join("source.log");
+    let staged = directory.path().join("source.log.staging");
+    let bytes = vec![0x71; OFFER_HASH_CHUNK_LEN + 17];
+    let entry =
+        consensus::StateArtifact::for_bytes(consensus::artifact_kind::SEGMENT_LOG, 0, &bytes);
+    let mut padded = bytes.clone();
+    padded.resize(padded.len().next_multiple_of(BLOCK_SIZE), 0);
+    write_staging_file(&staged, padded, mode).await.unwrap();
+    compio::fs::hard_link(&staged, &live).await.unwrap();
+    let name = live.to_str().unwrap();
+    let data = DataFile::open(&live, mode).await.unwrap();
+    assert_eq!(data.cached_pages().unwrap(), 0);
+    assert!(read_reusable_segment(&staged, &entry, mode).await.is_none());
+    assert_eq!(
+        load_verified_segment_artifact(name, &entry, mode)
+            .await
+            .unwrap(),
+        bytes
+    );
+    let tail = bytes.len() - BLOCK_SIZE;
+    assert_eq!(
+        load_segment_chunk(name, tail as u64, BLOCK_SIZE, mode)
+            .await
+            .unwrap(),
+        bytes[tail..]
+    );
+    assert_eq!(data.cached_pages().unwrap(), 0);
+
+    write_staging_file(&staged, bytes.clone(), mode)
+        .await
+        .unwrap();
+    assert_eq!(
+        read_reusable_segment(&staged, &entry, mode)
+            .await
+            .unwrap()
+            .as_slice(),
+        bytes
+    );
+    assert_eq!(
+        data.length().await.unwrap(),
+        bytes.len().next_multiple_of(BLOCK_SIZE) as u64
+    );
+    assert_eq!(
+        DataFile::open(&staged, mode)
+            .await
+            .unwrap()
+            .cached_pages()
+            .unwrap(),
+        0
+    );
 }
 
 #[test]
@@ -46,10 +117,11 @@ fn partition_transfer_formats_match_replica_wire_revision() {
             CONSUMER_OFFSETS_MAGIC,
             CONSUMER_OFFSETS_VERSION_MIN,
             CONSUMER_OFFSETS_VERSION,
+            CONSUMER_OFFSETS_ACTIVATED_VERSION,
             &snapshot[..8],
             geo_positions[0],
         ),
-        (9, *b"ICO1", 8, 9, b"IGGYSMS1".as_slice(), 2)
+        (20, *b"ICO1", 8, 9, 12, b"IGGYSMS1".as_slice(), 2)
     );
 }
 
@@ -422,7 +494,7 @@ fn given_truncated_bytes_when_decoded_should_reject() {
 fn given_unknown_version_when_decoded_should_reject() {
     for version in [
         CONSUMER_OFFSETS_VERSION_MIN - 1,
-        CONSUMER_OFFSETS_VERSION + 1,
+        CONSUMER_OFFSETS_ACTIVATED_VERSION + 1,
     ] {
         let mut wrong = table().encode();
         wrong[CONSUMER_OFFSETS_MAGIC.len()] = version;

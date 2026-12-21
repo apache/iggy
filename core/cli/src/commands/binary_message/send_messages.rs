@@ -20,12 +20,16 @@ use anyhow::Context;
 use async_trait::async_trait;
 use bytes::Bytes;
 use iggy_common::Client;
-use iggy_common::{HeaderKey, HeaderValue, Identifier, IggyMessage, Partitioning, Sizeable};
+use iggy_common::{
+    HeaderKey, HeaderValue, Identifier, IggyMessage, Partitioning, SendMessagesResponse, Sizeable,
+};
 use std::collections::BTreeMap;
 use std::io::{self, Read};
 use tokio::io::AsyncReadExt;
 use tracing::{Level, event};
 
+/// Sends messages to a topic. The messages come from a binary file, from
+/// the arguments, or from stdin with one message per line.
 pub struct SendMessagesCmd {
     stream_id: Identifier,
     topic_id: Identifier,
@@ -37,7 +41,15 @@ pub struct SendMessagesCmd {
 }
 
 impl SendMessagesCmd {
-    pub fn new(
+    /// Creates the command for topic `topic_id` of stream `stream_id`.
+    ///
+    /// The partition is `partition_id`, else the one that `message_key`
+    /// picks, else the default partitioning. `input_file` is a binary file of
+    /// messages; without it, `messages` are the payloads, and without those,
+    /// stdin is read. `headers` are the user headers of each message built
+    /// from text.
+    #[must_use]
+    pub const fn new(
         stream_id: Identifier,
         topic_id: Identifier,
         partition_id: Option<u32>,
@@ -57,10 +69,10 @@ impl SendMessagesCmd {
         }
     }
 
-    fn read_message_from_stdin(&self) -> Result<String, io::Error> {
+    fn read_message_from_stdin() -> Result<String, io::Error> {
         let mut buffer = String::new();
 
-        io::stdin().read_to_string(&mut buffer)?;
+        let _: usize = io::stdin().read_to_string(&mut buffer)?;
 
         Ok(buffer)
     }
@@ -96,7 +108,8 @@ impl CliCommand for SendMessagesCmd {
                 .await
                 .with_context(|| format!("Problem opening file for reading: {input_file}"))?;
             let mut buffer = Vec::new();
-            file.read_to_end(&mut buffer)
+            let _: usize = file
+                .read_to_end(&mut buffer)
                 .await
                 .with_context(|| format!("Problem reading file: {input_file}"))?;
 
@@ -132,8 +145,8 @@ impl CliCommand for SendMessagesCmd {
             messages
         } else {
             let headers = self.get_headers();
-            match &self.messages {
-                Some(messages) => messages
+            if let Some(messages) = &self.messages {
+                messages
                     .iter()
                     .map(|s| {
                         IggyMessage::builder()
@@ -142,25 +155,24 @@ impl CliCommand for SendMessagesCmd {
                             .build()
                     })
                     .collect::<Result<Vec<_>, _>>()
-                    .with_context(|| "Failed to create messages from provided strings")?,
-                None => {
-                    let input = self.read_message_from_stdin()?;
+                    .with_context(|| "Failed to create messages from provided strings")?
+            } else {
+                let input = Self::read_message_from_stdin()?;
 
-                    input
-                        .lines()
-                        .map(|m| {
-                            IggyMessage::builder()
-                                .payload(m.to_owned().into())
-                                .user_headers(headers.clone().unwrap_or_default())
-                                .build()
-                        })
-                        .collect::<Result<Vec<_>, _>>()
-                        .with_context(|| "Failed to create messages from stdin")?
-                }
+                input
+                    .lines()
+                    .map(|m| {
+                        IggyMessage::builder()
+                            .payload(m.to_owned().into())
+                            .user_headers(headers.clone().unwrap_or_default())
+                            .build()
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+                    .with_context(|| "Failed to create messages from stdin")?
             }
         };
 
-        client
+        let _: SendMessagesResponse = client
             .send_messages(
                 &self.stream_id,
                 &self.topic_id,

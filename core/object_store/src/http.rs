@@ -96,7 +96,15 @@ pub async fn within<T>(
 /// The error of a request that the client failed. A failure to connect, in
 /// the name lookup, the TCP connect or the TLS handshake, comes before any
 /// byte of the request is written, so the request was never sent.
-#[allow(clippy::needless_pass_by_value)]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "callers pass it to map_err, which hands the error over by value"
+)]
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "the variants of cyper::Error depend on the features that the workspace enables, \
+              and every one but a failed connect is a transport error"
+)]
 pub fn transport(error: cyper::Error) -> ObjectStoreError {
     match &error {
         cyper::Error::HyperClient(client) if client.is_connect() => {
@@ -111,7 +119,8 @@ fn with_sources(error: &dyn Error) -> String {
     let mut text = error.to_string();
     let mut source = error.source();
     while let Some(cause) = source {
-        let _ = write!(text, ": {cause}");
+        // Writing to a String cannot fail.
+        let _: Option<()> = write!(text, ": {cause}").ok();
         source = cause.source();
     }
     text
@@ -120,7 +129,7 @@ fn with_sources(error: &dyn Error) -> String {
 /// A TLS config that trusts no authority, for a client that dials only plain
 /// http.
 fn plain_http_tls_config() -> Result<rustls::ClientConfig, ObjectStoreError> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     Ok(rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|error| ObjectStoreError::Transport(error.to_string()))?
@@ -131,6 +140,12 @@ fn plain_http_tls_config() -> Result<rustls::ClientConfig, ObjectStoreError> {
 /// Endpoints for the tests of the providers that tell a request that never
 /// left from one whose answer was lost, and that drop a request.
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    reason = "test code stops at the first broken assumption"
+)]
 pub mod test_endpoints {
     use std::collections::BTreeMap;
     use std::fmt::Write as _;
@@ -138,6 +153,33 @@ pub mod test_endpoints {
     use std::net::{TcpListener, TcpStream};
     use std::sync::{Arc, Mutex, mpsc};
     use std::time::Duration;
+
+    use compio::runtime::Runtime;
+
+    use crate::contract::shard_runtime;
+
+    /// How long a runtime goes on after its last request.
+    const CLOSING_TIME: Duration = Duration::from_millis(20);
+
+    thread_local! {
+        static RUNTIME: TestRuntime = TestRuntime(shard_runtime());
+    }
+
+    /// The runtime of the test on this thread, which ends with the thread.
+    struct TestRuntime(Runtime);
+
+    impl Drop for TestRuntime {
+        // The ring shuts a socket down by its number. A shutdown left behind
+        // by its runtime hits the next socket of the process with that number.
+        fn drop(&mut self) {
+            self.0.block_on(compio::time::sleep(CLOSING_TIME));
+        }
+    }
+
+    /// The output of `call`, run on the one runtime of the test.
+    pub fn run<T>(call: impl Future<Output = T>) -> T {
+        RUNTIME.with(|runtime| runtime.0.block_on(call))
+    }
 
     /// An `http` endpoint on this host where nothing listens, so a connect
     /// is refused.

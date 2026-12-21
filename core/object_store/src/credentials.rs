@@ -54,11 +54,16 @@ pub enum CredentialError {
     /// can change, such as a role that does not trust the token.
     #[error("the credential service refused the request: {0}")]
     Refused(String),
+    /// The answer, or a header of the request, is not in the form that the
+    /// source reads. It holds what is wrong.
     #[error("malformed answer of the credential service: {0}")]
     Malformed(String),
+    /// The web identity token file could not be read.
     #[error("the web identity token file {path:?}: {source}")]
     TokenFile {
+        /// The path of the token file.
         path: PathBuf,
+        /// Why the read failed.
         #[source]
         source: io::Error,
     },
@@ -67,16 +72,22 @@ pub enum CredentialError {
 /// One HTTP request of a credential source. `Debug` shows neither the
 /// headers nor the body, which can hold tokens.
 pub struct CredentialRequest {
+    /// HTTP method to use for this request.
     pub method: Method,
+    /// The URL that the request goes to, query included.
     pub url: String,
+    /// The headers of the request by name, which can hold a token.
     pub headers: Vec<(&'static str, String)>,
+    /// The body of the request, empty for one without a body.
     pub body: String,
 }
 
 /// The answer to a [`CredentialRequest`]. `Debug` shows only the status and
 /// the length of the body, which can hold credentials.
 pub struct CredentialResponse {
+    /// The HTTP status of the answer.
     pub status: u16,
+    /// The whole body of the answer.
     pub body: Bytes,
 }
 
@@ -210,11 +221,11 @@ pub mod testing {
     #[derive(Default)]
     pub struct RecordedTransport {
         answers: RefCell<VecDeque<Result<CredentialResponse, CredentialError>>>,
-        pub requests: RefCell<Vec<CredentialRequest>>,
+        pub(crate) requests: RefCell<Vec<CredentialRequest>>,
     }
 
     impl RecordedTransport {
-        pub fn answering(answers: impl IntoIterator<Item = (u16, &'static str)>) -> Self {
+        pub(crate) fn answering(answers: impl IntoIterator<Item = (u16, &'static str)>) -> Self {
             Self {
                 answers: RefCell::new(
                     answers

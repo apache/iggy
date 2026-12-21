@@ -16,7 +16,10 @@
 # under the License.
 
 schema_version: "1.0"
-description: An SDK sends messages to one partition and polls them back in order.
+description: >-
+  An SDK sends messages to one partition and polls them back in order. The first test then sends
+  an empty message with the largest message id to a second partition, polls it back, and reads the
+  topics of the stream.
 
 tests:
   - description: Create a stream and a topic, send ten messages and poll them from offset 0.
@@ -83,6 +86,36 @@ tests:
             - {offset: 7, id: "8", payload: test message 7}
             - {offset: 8, id: "9", payload: test message 8}
             - {offset: 9, id: "10", payload: test message 9}
+      - object: client0
+        name: send_messages
+        arguments:
+          stream_id: {$$ref: stream_id}
+          topic_id: {$$ref: topic_id}
+          partitioning: {partition_id: 1}
+          messages:
+            - {id: "340282366920938463463374607431768211455", payload: ""}
+      - object: client0
+        name: poll_messages
+        arguments:
+          stream_id: {$$ref: stream_id}
+          topic_id: {$$ref: topic_id}
+          partition_id: 1
+          consumer: {consumer: 1}
+          strategy: {offset: 0}
+          count: 100
+        expect_result:
+          partition_id: 1
+          current_offset: 0
+          count: 1
+          messages:
+            - {offset: 0, id: "340282366920938463463374607431768211455", payload: "", payload_hex: ""}
+      - object: client0
+        name: get_stream
+        arguments: {stream_id: {$$ref: stream_id}}
+        expect_result:
+          topics_count: 1
+          topics:
+            - {id: {$$ref: topic_id}, name: test-topic, partitions_count: 3}
 
   - description: A text key and a raw key with the same bytes stay two headers.
     create_entities:
@@ -115,3 +148,32 @@ tests:
                 $$unordered:
                   - {key: {kind: string, value: trace}, value: {kind: string, value: text-key}}
                   - {key: {kind: raw, value: dHJhY2U=}, value: {kind: uint32, value: "7"}}
+
+  - description: A message that the SDK makes carries its creation time as its origin timestamp.
+    create_entities:
+      - client: {id: client0}
+    operations:
+      - object: admin
+        name: create_stream
+        arguments: {name: origin-time}
+      - object: admin
+        name: create_topic
+        arguments: {stream_id: origin-time, name: events, partitions_count: 1, message_expiry: never}
+      - object: client0
+        name: send_messages
+        arguments:
+          stream_id: origin-time
+          topic_id: events
+          partitioning: {partition_id: 0}
+          messages:
+            - payload: stamped
+      - object: client0
+        name: poll_messages
+        arguments: {stream_id: origin-time, topic_id: events, partition_id: 0, strategy: first, count: 1}
+        expect_result:
+          messages:
+            - payload: stamped
+              # From 2020-09-13 to 2286-11-20 in microseconds. A time in seconds or milliseconds stays
+              # below the range, and a time in nanoseconds or ticks above it. The matcher has no
+              # conjunction, so the expectation rejects a value below the range or at or above its end.
+              origin_timestamp: {$$not: {$$any: [{$$not: {$$gte: 1600000000000000}}, {$$gte: 10000000000000000}]}}

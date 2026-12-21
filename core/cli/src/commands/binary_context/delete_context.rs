@@ -23,12 +23,15 @@ use iggy_common::Client;
 
 use super::common::ContextManager;
 
+/// Removes a context from `contexts.toml`.
 pub struct DeleteContextCmd {
     context_name: String,
 }
 
 impl DeleteContextCmd {
-    pub fn new(context_name: String) -> Self {
+    /// Creates the command for the context `context_name`.
+    #[must_use]
+    pub const fn new(context_name: String) -> Self {
         Self { context_name }
     }
 }

@@ -17,29 +17,21 @@
 
 //! Shard OS threads: thread entry, pin, join, and the shutdown plumbing.
 
-use crate::boot::handoff::{BootstrapBarrier, MetadataHandoff};
-use crate::boot::memory::{PartitionMemory, partition_io_limits};
-use crate::boot::shard_main;
-use crate::boot::topology::RosterCells;
-use crate::geo_peers::PeerAuth;
-use crate::join::JoinRecord;
+use crate::boot::memory::partition_io_limits;
+use crate::boot::{ShardThread, shard_main};
 use crate::server_error::{ServerError, ShardJoinFailure, ShardJoinFailureKind};
 use crate::shard_allocator::{ShardAllocator, ShardInfo};
 use crate::shell::ServerShard;
-use crate::tiered_storage::SharedStore;
 use compio::runtime::ResumeUnwind;
 use configs::server::ServerConfig;
 use configs::sharding::{
     INBOX_CAPACITY_MAX, RECONCILE_PERIODIC_INTERVAL_MAX, SHUTDOWN_DRAIN_TIMEOUT_MAX,
     SHUTDOWN_JOIN_TIMEOUT_MAX, SHUTDOWN_POLL_INTERVAL_MAX, SHUTDOWN_PRIMARY_HANDOFF_TIMEOUT_MAX,
 };
-use message_bus::{IggyMessageBus, ReplicaOwnerTable};
-use metadata::AppliedFrontier;
+use message_bus::{DrainOutcome, IggyMessageBus};
 use partitions::FatalCommit;
 use server_common::executor::create_shard_executor;
-use shard::metrics::ShardMetrics;
-use shard::peers::SharedPeerStatus;
-use shard::{Receiver as ShardReceiver, Sender, ShardFrame, TaggedSender};
+use shard::Sender;
 use std::backtrace::Backtrace;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -106,7 +98,7 @@ impl ShardHandles {
     /// A shard whose thread is still running when the post-shutdown
     /// deadline passes is abandoned (its `JoinHandle` dropped, the OS
     /// thread left to die with the process) and reported as
-    /// [`ShardJoinFailureKind::Wedged`]: a wedged pump or listener must
+    /// `ShardJoinFailureKind::Wedged`: a wedged pump or listener must
     /// not block process exit forever. Shard 0 gets the peer-wait floor
     /// as grace on top, because its `PeerExitWait` is allowed to hold the
     /// metadata writer that long past a spent budget.
@@ -223,9 +215,12 @@ pub(in crate::boot) fn install_panic_hook(shutdown_flag: Arc<AtomicBool>) -> Arc
         let message = panic_payload_to_string(info.payload());
         let backtrace = Backtrace::force_capture();
         error!(thread = thread_name, location = %location, backtrace = %backtrace, "{message}");
-        let _ = recorded.set(format!(
-            "thread '{thread_name}' panicked at {location}: {message}"
-        ));
+        // Only the first panic is kept; the log line above has every one.
+        let _: Option<()> = recorded
+            .set(format!(
+                "thread '{thread_name}' panicked at {location}: {message}"
+            ))
+            .ok();
         shutdown_flag.store(true, Ordering::Relaxed);
         previous_hook(info);
     }));
@@ -305,7 +300,9 @@ pub(in crate::boot) fn join_partial_shard_survivors(
         let mut still_running = Vec::with_capacity(remaining.len());
         for (shard_id, survivor) in remaining {
             if survivor.is_finished() {
-                let _ = survivor.join();
+                // Boot reports the spawn failure. A survivor's own result is
+                // dropped, and the panic hook has already logged its panic.
+                let _: Option<Result<(), ServerError>> = survivor.join().ok();
                 info!(shard_id, "survivor shard thread drained");
             } else {
                 still_running.push((shard_id, survivor));
@@ -417,7 +414,7 @@ struct HandoffShard {
 
 impl HandoffShard {
     fn new(gate: Arc<PrimaryHandoffGate>, shutdown_flag: Arc<AtomicBool>) -> Self {
-        gate.shards.fetch_add(1, Ordering::Relaxed);
+        let _: usize = gate.shards.fetch_add(1, Ordering::Relaxed);
         Self {
             gate,
             shutdown_flag,
@@ -668,7 +665,7 @@ pub(in crate::boot) fn validate_sharding_runtime_knobs(
     sharding: &configs::sharding::ShardingConfig,
 ) -> Result<(), ServerError> {
     let inbox_capacity = sharding.inbox_capacity;
-    partition_io_limits(sharding)?;
+    let _: shard::PartitionIoLimits = partition_io_limits(sharding)?;
     if inbox_capacity == 0 || inbox_capacity > INBOX_CAPACITY_MAX {
         return Err(ServerError::InvalidInboxCapacity {
             value: inbox_capacity,
@@ -749,40 +746,21 @@ pub(in crate::boot) fn validate_sharding_runtime_knobs(
 
 /// Per-shard OS thread entry. Pins CPU + memory, builds the compio
 /// runtime, and `block_on`s `shard_main`.
-#[allow(clippy::needless_pass_by_value, clippy::too_many_arguments)]
 pub(in crate::boot) fn run_shard_thread(
-    shard_id: u16,
-    total_shards: u16,
-    replica_id: Option<u8>,
-    admission: Option<JoinRecord>,
-    assignment: ShardInfo,
-    senders: Vec<TaggedSender>,
-    inbox: ShardReceiver<ShardFrame>,
-    reply_inbox: ShardReceiver<ShardFrame>,
+    thread: ShardThread,
+    assignment: &ShardInfo,
     config: Arc<ServerConfig>,
-    shutdown_flag: Arc<AtomicBool>,
-    metadata_handoff: MetadataHandoff,
-    barrier: BootstrapBarrier,
-    owner_table: Arc<ReplicaOwnerTable>,
-    partition_memory: PartitionMemory,
-    roster_cells: RosterCells,
-    metadata_applied_frontier: Arc<AppliedFrontier>,
-    shard_metrics_all: Vec<ShardMetrics>,
-    peer_exit: Arc<PeerExitCountdown>,
-    shutdown_deadline: Arc<ShutdownDeadline>,
-    tiered_store: SharedStore,
-    geo_peer_statuses: Vec<SharedPeerStatus>,
-    geo_peer_auth: PeerAuth,
-    primary_handoff: Arc<PrimaryHandoffGate>,
 ) -> Result<(), ServerError> {
+    let shard_id = thread.shard_id;
     // Armed for the whole thread body: a post-spawn error `?` or a panic
     // unwind here must flip `shutdown_flag` so sibling watchdogs drive
     // their bus shutdown instead of parking forever on `bus.token().wait()`.
-    let mut shutdown_guard = ShutdownOnDrop::new(Arc::clone(&shutdown_flag));
+    let mut shutdown_guard = ShutdownOnDrop::new(Arc::clone(&thread.shutdown_flag));
     // Declared before the runtime so it drops after it: a peer counts
     // itself out only once no task of its runtime can read shard 0's
     // metadata any more.
-    let _peer_exit_guard = (shard_id != 0).then(|| PeerExitGuard::new(Arc::clone(&peer_exit)));
+    let _peer_exit_guard =
+        (shard_id != 0).then(|| PeerExitGuard::new(Arc::clone(&thread.peer_exit)));
 
     assignment
         .bind_cpu()
@@ -807,31 +785,7 @@ pub(in crate::boot) fn run_shard_thread(
         // I/O in one state machine). Heap-pin it so the top-level
         // `block_on` future stays small; one allocation per startup buys
         // the stack budget back.
-        Box::pin(shard_main(
-            shard_id,
-            total_shards,
-            replica_id,
-            admission,
-            senders,
-            inbox,
-            reply_inbox,
-            &config,
-            shutdown_flag,
-            metadata_handoff,
-            barrier,
-            owner_table,
-            partition_memory,
-            roster_cells,
-            metadata_applied_frontier,
-            shard_metrics_all,
-            peer_exit,
-            shutdown_deadline,
-            tiered_store,
-            geo_peer_statuses,
-            geo_peer_auth,
-            primary_handoff,
-        ))
-        .await
+        Box::pin(shard_main(thread, &config)).await
     });
 
     if result.is_ok() {
@@ -964,14 +918,13 @@ pub(in crate::boot) fn spawn_primary_handoff(
 /// (self-deadlock). The await is bounded: once the token fires the loop
 /// stands down within one poll interval, and the shutdown call itself is
 /// capped by `drain_timeout`.
-#[allow(clippy::needless_pass_by_value)]
 pub(in crate::boot) fn spawn_shutdown_watchdog(
-    bus: Rc<IggyMessageBus>,
+    bus: &Rc<IggyMessageBus>,
     shutdown_flag: Arc<AtomicBool>,
     drain_timeout: Duration,
     poll_interval: Duration,
 ) -> compio::runtime::JoinHandle<()> {
-    let bus_for_task = Rc::clone(&bus);
+    let bus_for_task = Rc::clone(bus);
     let bus_token = bus.token();
     compio::runtime::spawn(async move {
         loop {
@@ -985,7 +938,7 @@ pub(in crate::boot) fn spawn_shutdown_watchdog(
             }
             compio::time::sleep(poll_interval).await;
         }
-        let _ = bus_for_task.shutdown(drain_timeout).await;
+        let _: DrainOutcome = bus_for_task.shutdown(drain_timeout).await;
     })
 }
 
@@ -1007,8 +960,8 @@ pub(in crate::boot) struct StopSignals {
 impl StopSignals {
     /// Best-effort: a loop that already exited has dropped its receiver.
     pub(in crate::boot) fn fire(&self) {
-        let _ = self.pump.try_send(());
-        let _ = self.reconciler.try_send(());
+        let _: Option<()> = self.pump.try_send(()).ok();
+        let _: Option<()> = self.reconciler.try_send(()).ok();
         for stop in [
             &self.heartbeat,
             &self.pat_cleaner,
@@ -1022,7 +975,7 @@ impl StopSignals {
         .into_iter()
         .flatten()
         {
-            let _ = stop.try_send(());
+            let _: Option<()> = stop.try_send(()).ok();
         }
     }
 }

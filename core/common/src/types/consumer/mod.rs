@@ -15,8 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
-pub(crate) mod consumer_group;
-pub(crate) mod consumer_group_id;
-pub(crate) mod consumer_kind;
-pub(crate) mod consumer_offset;
-pub(crate) mod consumer_offset_info;
+pub mod consumer_group;
+pub mod consumer_group_id;
+pub mod consumer_kind;
+pub mod consumer_offset;
+pub mod consumer_offset_info;

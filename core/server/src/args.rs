@@ -18,6 +18,10 @@
 use clap::Parser;
 
 #[derive(Parser, Debug)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Clap flags retain their established presence syntax"
+)]
 #[command(
     author = "Apache Iggy",
     version,
@@ -90,9 +94,11 @@ CLUSTER:
 
 For more information, visit: https://iggy.apache.org/docs/introduction/getting-started/"#
 )]
-// These doc comments are rendered verbatim as `--help` output, so environment
-// variable names and paths must stay unquoted rather than wear rustdoc backticks.
-#[allow(clippy::doc_markdown)]
+#[expect(
+    clippy::doc_markdown,
+    reason = "clap renders these doc comments verbatim as `--help` output, so environment \
+              variable names and paths stay without rustdoc backticks"
+)]
 pub struct Args {
     #[arg(
         long,
@@ -113,16 +119,28 @@ Example:
     )]
     pub list_config_env_vars: bool,
 
-    /// Remove the system path before starting (WARNING: THIS WILL DELETE ALL DATA!)
+    #[arg(
+        long,
+        conflicts_with_all = ["fresh", "lost_voters", "list_config_env_vars"],
+        help = "Check a stopped replica's metadata, disk binding and partition copies without modifying storage"
+    )]
+    pub storage_preflight: bool,
+
+    #[arg(
+        long,
+        conflicts_with_all = ["fresh", "lost_voters", "list_config_env_vars", "storage_preflight"],
+        help = "Print the formats and revisions of this build as JSON and exit"
+    )]
+    pub build_identity: bool,
+
+    /// Empty the system path before starting (WARNING: THIS WILL DELETE ALL DATA!)
     ///
-    /// Deletes the configured system data directory ('local_data' by default,
-    /// see IGGY_PATH) before the server boots, so it starts on empty
-    /// state. Intended for clean development setups and testing.
+    /// Deletes everything inside IGGY_PATH ('local_data' by default).
+    /// The directory itself stays in place, including when it is a mount point.
     ///
-    /// In cluster mode this wipes THIS replica only; it rejoins and refills by
-    /// state transfer from the others. Wiping a quorum at the same time destroys
-    /// committed data, and a service unit file carrying --fresh re-transfers the
-    /// whole dataset on every restart.
+    /// In cluster mode this wipes THIS replica only. Recovery after losing
+    /// the entire metadata directory is not guaranteed. Wiping a quorum
+    /// destroys committed data. Never keep --fresh in a restart command.
     ///
     /// Examples:
     ///   iggy-server --fresh                             # Start with a fresh data directory

@@ -106,6 +106,8 @@ The TCP client pings the server on its own every `HeartbeatInterval` while conne
 
 > **Warning:** TCP reconnection is **on by default** with **unlimited retries**. A failed pass tries the known roster addresses before consuming one retry. Connection and TLS handshake failures can be retried. An invalid local CA file stops after the pass, and rejected login credentials are surfaced. Pass a `CancellationToken` or set `MaxRetries` to bound connection attempts, or set `Enabled = false` to disable reconnection. Request replay also has its own deadline and requires configured or remembered login credentials.
 
+During startup, a replica can accept TCP before it is ready to bind a session. If it temporarily refuses `BindSession`, the client retries on the same connection until the request deadline, even with `Enabled = false`.
+
 #### `AutoLoginSettings`
 
 | Property | Type | Default | Description |
@@ -557,6 +559,9 @@ var stats = await client.GetStatsAsync();
 
 // Cluster metadata and node information
 var metadata = await client.GetClusterMetadataAsync();
+
+// Cluster name, geo origin and cluster id, to check which cluster the client reached
+var identity = await client.GetClusterIdentityAsync();
 
 // Connected clients
 var clients = await client.GetClientsAsync();

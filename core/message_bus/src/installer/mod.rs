@@ -32,6 +32,8 @@
 mod common;
 
 pub mod conn_info;
+#[cfg(target_os = "linux")]
+pub mod ipc;
 pub mod quic;
 pub mod replica;
 pub mod tcp;
@@ -164,6 +166,18 @@ pub trait ConnectionInstaller {
         on_request: RequestHandler,
     );
 
+    /// Handle a frame of shard 0 about shared memory clients. The default
+    /// drops the frame, for a bus without shared memory. Shard 0 then
+    /// finds the answer channel of a setup closed and refuses the client.
+    #[cfg(target_os = "linux")]
+    fn on_ipc_frame(&self, _frame: ipc::IpcFrame, _on_request: RequestHandler) {}
+
+    /// The key of the shared memory link of this shard. `None` while the
+    /// link is off.
+    fn ipc_key(&self) -> Option<String> {
+        None
+    }
+
     /// Per-connection metadata stored at install time, or `None` if the client
     /// is not (or no longer) connected on this bus. Dispatch reads `peer_addr`
     /// + `transport` from it to seed the shard's session manager.
@@ -226,12 +240,12 @@ impl ConnectionInstaller for Rc<IggyMessageBus> {
     }
 
     fn replica_inbound_handshake_done(&self, slot: u64, link: ReplicaLinkId) {
-        self.release_replica_handshake_slot(slot);
+        let _: bool = self.release_replica_handshake_slot(slot);
         self.refresh_replica_bundle(link.replica);
     }
 
     fn replica_outbound_handshake_done(&self, link: ReplicaLinkId) {
-        self.clear_dial_pending(link.replica, link.link);
+        let _: bool = self.clear_dial_pending(link.replica, link.link);
         self.refresh_replica_bundle(link.replica);
     }
 
@@ -316,6 +330,16 @@ impl ConnectionInstaller for Rc<IggyMessageBus> {
         install_client_wss(self, meta, stream, config, permit, on_request);
     }
 
+    #[cfg(target_os = "linux")]
+    fn on_ipc_frame(&self, frame: ipc::IpcFrame, on_request: RequestHandler) {
+        IggyMessageBus::on_ipc_frame(self, frame, on_request);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn ipc_key(&self) -> Option<String> {
+        self.ipc_key.get().map(ToString::to_string)
+    }
+
     fn client_meta(&self, client_id: u128) -> Option<Rc<ClientConnMeta>> {
         IggyMessageBus::client_meta(self, client_id)
     }
@@ -328,7 +352,11 @@ impl ConnectionInstaller for Rc<IggyMessageBus> {
         IggyMessageBus::client_instance(self, client_id)
     }
 
-    #[allow(clippy::future_not_send)]
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "the socket path only enqueues the reply, so it is ready on the first poll; \
+                  the trait is async for buses that wait"
+    )]
     async fn send_to_client_instance(
         &self,
         client_id: u128,
@@ -338,7 +366,6 @@ impl ConnectionInstaller for Rc<IggyMessageBus> {
         IggyMessageBus::send_to_client_instance(self, client_id, instance, message)
     }
 
-    #[allow(clippy::future_not_send)]
     async fn send_to_client_instance_waiting(
         &self,
         client_id: u128,

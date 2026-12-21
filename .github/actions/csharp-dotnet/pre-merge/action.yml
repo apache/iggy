@@ -27,7 +27,10 @@ runs:
   using: "composite"
   steps:
     - name: Setup .NET
-      uses: actions/setup-dotnet@v5
+      uses: actions/setup-dotnet@v6
+      # Self-hosted runners have no sudo to write /usr/share/dotnet.
+      env:
+        DOTNET_INSTALL_DIR: ${{ runner.environment == 'self-hosted' && format('{0}/dotnet', runner.temp) || '' }}
       with:
         dotnet-version: |
           8.0.x
@@ -41,25 +44,25 @@ runs:
 
     - name: Restore dependencies
       run: |
-        dotnet restore foreign/csharp/Iggy_SDK.sln
-        dotnet restore examples/csharp/Iggy_SDK.Examples.sln
+        dotnet restore foreign/csharp/Iggy_SDK.slnx
+        dotnet restore examples/csharp/Iggy_SDK.Examples.slnx
       shell: bash
 
     - name: Build
       run: |
-        dotnet build foreign/csharp/Iggy_SDK.sln --no-restore
-        dotnet build examples/csharp/Iggy_SDK.Examples.sln --no-restore
+        dotnet build foreign/csharp/Iggy_SDK.slnx --no-restore
+        dotnet build examples/csharp/Iggy_SDK.Examples.slnx --no-restore
       shell: bash
 
     - name: Lint (Code Analysis)
       if: inputs.task == 'lint'
       run: |
         # Run code analysis
-        dotnet build foreign/csharp/Iggy_SDK.sln --no-restore /p:EnforceCodeStyleInBuild=true /p:TreatWarningsAsErrors=false
-        dotnet build examples/csharp/Iggy_SDK.Examples.sln --no-restore /p:EnforceCodeStyleInBuild=true /p:TreatWarningsAsErrors=false
+        dotnet build foreign/csharp/Iggy_SDK.slnx --no-restore /p:EnforceCodeStyleInBuild=true /p:TreatWarningsAsErrors=false
+        dotnet build examples/csharp/Iggy_SDK.Examples.slnx --no-restore /p:EnforceCodeStyleInBuild=true /p:TreatWarningsAsErrors=false
 
-        dotnet format examples/csharp/Iggy_SDK.Examples.sln --verify-no-changes --verbosity diagnostic
-        dotnet format foreign/csharp/Iggy_SDK.sln --verify-no-changes --verbosity diagnostic
+        dotnet format examples/csharp/Iggy_SDK.Examples.slnx --verify-no-changes --verbosity diagnostic
+        dotnet format foreign/csharp/Iggy_SDK.slnx --verify-no-changes --verbosity diagnostic
 
       shell: bash
 
@@ -68,7 +71,8 @@ runs:
       working-directory: foreign/csharp
       run: |
         # Run unit tests
-        dotnet test --project Iggy_SDK_Tests \
+        dotnet test --project Iggy_SDK_Tests --framework net8.0 --no-build --verbosity normal
+        dotnet test --project Iggy_SDK_Tests --framework net10.0 \
           --no-build \
           --verbosity normal \
           --coverage \
@@ -134,7 +138,7 @@ runs:
       working-directory: foreign/csharp
       run: |
         # Build in Release mode
-        dotnet build Iggy_SDK.sln -c Release --no-restore
+        dotnet build Iggy_SDK.slnx -c Release --no-restore
 
         # List build output
         echo "Build output:"

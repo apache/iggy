@@ -21,6 +21,7 @@ fn own_status(namespace: u64, view: u32, in_sync_nodes: u32) -> PartitionStatusE
     PartitionStatusEntry {
         namespace,
         created_revision: 1,
+        configuration_epoch: 0,
         view,
         commit: 0,
         current_offset: 0,
@@ -31,8 +32,6 @@ fn own_status(namespace: u64, view: u32, in_sync_nodes: u32) -> PartitionStatusE
     }
 }
 
-/// Shards report a partition only when its report changes, so a quiet one is
-/// never refreshed and must stay.
 #[test]
 fn given_outbox_reports_when_no_shard_refreshes_them_should_keep_cycling_them() {
     let outbox = PartitionStatusOutbox::default();
@@ -98,6 +97,24 @@ fn given_a_retraction_when_a_batch_carries_it_should_leave_the_outbox() {
         [kept],
         "the cycle no longer carries it"
     );
+}
+
+/// A new voter set restarts its views, so its primary can report the view a
+/// source primary already reported.
+#[test]
+fn given_a_report_when_its_partition_moves_to_the_same_view_should_send_it_as_a_change() {
+    let outbox = PartitionStatusOutbox::default();
+    let reports: Vec<_> = (1..=2)
+        .map(|namespace| own_status(namespace, 5, 0b11))
+        .collect();
+    outbox.record(&reports);
+    outbox.next_batch(reports.len());
+    let moved = PartitionStatusEntry {
+        configuration_epoch: 1,
+        ..reports[1]
+    };
+    outbox.record(&[moved]);
+    assert_eq!(outbox.next_batch(1).0, [moved], "the move is a change");
 }
 
 #[test]
@@ -167,6 +184,119 @@ async fn given_a_refused_reply_when_the_next_probe_arrives_should_carry_its_chan
     assert_eq!(outbox.next_batch(1).0, [retraction]);
 }
 
+#[compio::test]
+async fn given_a_report_backlog_when_probing_should_drain_changes_then_resume_normal_pacing() {
+    const PARTITIONS: usize = STATUS_ENTRIES_PER_FRAME * 2;
+    let (shard, _inbox) = owner();
+    let consensus = shard.plane.metadata().consensus.as_ref().unwrap();
+    let streams = shard.plane.metadata().mux_stm.streams();
+    let namespace = |id| IggyNamespace::new(1, 1, id);
+    let last = namespace(PARTITIONS - 1);
+    streams.seed_namespace(last, last.inner(), 0);
+    let retractions: Vec<_> = (0..PARTITIONS)
+        .map(|id| PartitionStatusEntry {
+            created_revision: streams
+                .created_revision_for_namespace(namespace(id))
+                .unwrap(),
+            ..own_status(namespace(id).inner(), 0, 0)
+        })
+        .collect();
+    shard.record_partition_statuses(&retractions);
+    let outbox = PartitionStatusOutbox::default();
+    let winners: Vec<_> = retractions
+        .iter()
+        .map(|status| PartitionStatusEntry {
+            view: 1,
+            in_sync_nodes: 0b111,
+            ..*status
+        })
+        .collect();
+    outbox.record(&winners);
+
+    let probe = |at| {
+        shard.bus.now.set(Some(at));
+        shard
+            .plan_rebalance_tick(consensus, at)
+            .outgoing
+            .into_iter()
+            .find_map(|(replica, probe)| (replica == SOURCE).then_some(probe))
+    };
+    let start = shard.bus.monotonic_now();
+    let mut at = start;
+    for (changed, expected_mask) in [
+        (STATUS_ENTRIES_PER_FRAME, 0),
+        (STATUS_ENTRIES_PER_FRAME / 2, 0),
+        (STATUS_ENTRIES_PER_FRAME / 2, 0b111),
+        (0, 0b111),
+    ] {
+        let mut reply = probe(at).expect("a full batch of changes warrants a follow-up");
+        reply.replica = SOURCE;
+        reply.kind = PrimaryRebalanceKind::MetadataReply;
+        let (batch, sent) = outbox.next_batch(STATUS_ENTRIES_PER_FRAME);
+        assert_eq!(sent.changes_sent, changed);
+        assert_eq!(batch.len(), STATUS_ENTRIES_PER_FRAME);
+        shard.on_primary_rebalance(reply, batch).await;
+        assert_eq!(
+            streams.partition_status(last).unwrap().in_sync_nodes,
+            expected_mask,
+            "keep the old retraction until superseded"
+        );
+        assert!(probe(at + STATUS_BURST_INTERVAL / 2).is_none());
+        at += STATUS_BURST_INTERVAL;
+    }
+    assert!(at < start + PROBE_INTERVAL);
+    assert!(
+        probe(at).is_none(),
+        "a full quiet cycle must not sustain the burst"
+    );
+    assert!(!shard.primary_rebalance.borrow().eligible[usize::from(SOURCE)]);
+    let remaining = PROBE_INTERVAL.checked_sub(STATUS_BURST_INTERVAL).unwrap();
+    assert!(probe(at + remaining).is_some());
+}
+
+#[compio::test]
+async fn given_busy_voters_when_a_burst_reply_is_lost_should_preserve_probe_fairness_and_freshness()
+{
+    let replicas = u8::try_from(PROBES_PER_TICK + 2).unwrap();
+    let (shard, _inbox) = owner_at::<PingPongSuperblock>(None, 0, replicas, 0);
+    let consensus = shard.plane.metadata().consensus.as_ref().unwrap();
+    let start = shard.bus.monotonic_now();
+    let first = shard.plan_rebalance_tick(consensus, start).outgoing;
+    assert_eq!(first.len(), PROBES_PER_TICK);
+    for (replica, mut reply) in first {
+        reply.replica = replica;
+        reply.kind = PrimaryRebalanceKind::MetadataReply;
+        let batch = (0..STATUS_ENTRIES_PER_FRAME)
+            .map(|id| own_status(IggyNamespace::new(1, 1, id).inner(), u32::from(replica), 0))
+            .collect();
+        shard.on_primary_rebalance(reply, batch).await;
+    }
+    let at = start + STATUS_BURST_INTERVAL;
+    let burst = shard.plan_rebalance_tick(consensus, at).outgoing;
+    assert_eq!(burst.len(), PROBES_PER_TICK);
+    assert!(
+        burst.iter().any(|(replica, _)| *replica == replicas - 1),
+        "the first tick skipped this voter"
+    );
+    let (peer, dropped) = burst
+        .into_iter()
+        .find(|(peer, _)| *peer != replicas - 1)
+        .unwrap();
+    let frontier = shard.plane.metadata().applied_frontier();
+    assert!(frontier.partition_requests_allowed(at));
+    let during_timeout = shard.plan_rebalance_tick(consensus, at + PROBE_TIMEOUT);
+    assert!(
+        !during_timeout
+            .outgoing
+            .iter()
+            .any(|(replica, _)| *replica == peer)
+    );
+    let state = shard.primary_rebalance.borrow();
+    assert_eq!(state.peers[usize::from(peer)].nonce, Some(dropped.nonce));
+    assert_eq!(state.peers[usize::from(peer)].answered_at, Some(start));
+    assert!(!frontier.partition_requests_allowed(start + FRESHNESS_WINDOW));
+}
+
 /// A peer that does not store a partition routes from what the metadata
 /// primary relays, so a new primary must go out in the next probe rather than
 /// once the cycle through every partition reaches it again.
@@ -184,6 +314,7 @@ async fn given_more_reports_than_a_probe_carries_when_a_primary_changes_should_s
         created_revision: streams
             .created_revision_for_namespace(namespace(id))
             .unwrap(),
+        configuration_epoch: 0,
         view,
         commit: 0,
         current_offset: 0,
@@ -227,6 +358,7 @@ async fn given_a_new_metadata_view_when_a_primary_changes_should_send_it_before_
         created_revision: streams
             .created_revision_for_namespace(namespace(id))
             .unwrap(),
+        configuration_epoch: 0,
         view,
         commit: 0,
         current_offset: 0,
@@ -274,6 +406,7 @@ async fn given_own_reports_from_before_the_metadata_view_when_it_starts_should_s
         created_revision: streams
             .created_revision_for_namespace(namespace(id))
             .unwrap(),
+        configuration_epoch: 0,
         view,
         commit: 0,
         current_offset: 0,
@@ -315,6 +448,7 @@ async fn given_an_unsent_probe_when_probing_again_should_carry_its_reports() {
         &[PartitionStatusEntry {
             namespace: namespace.inner(),
             created_revision: streams.created_revision_for_namespace(namespace).unwrap(),
+            configuration_epoch: 0,
             view: 2,
             commit: 0,
             current_offset: 0,
@@ -333,7 +467,7 @@ async fn given_an_unsent_probe_when_probing_again_should_carry_its_reports() {
     shard
         .primary_rebalance
         .borrow_mut()
-        .forget_unsent(PEER, NONCE, unsent);
+        .forget_unsent(PEER, PEER, NONCE, unsent);
     let (again, _) = shard.next_status_batch(PEER);
     assert_eq!(again, sent);
 }
@@ -364,6 +498,7 @@ async fn given_a_report_no_primary_refreshes_when_the_coordinator_scans_should_c
         &[PartitionStatusEntry {
             namespace: namespace.inner(),
             created_revision: streams.created_revision_for_namespace(namespace).unwrap(),
+            configuration_epoch: 0,
             view: 0,
             commit: 0,
             current_offset: 0,
@@ -413,8 +548,41 @@ async fn given_a_report_no_primary_refreshes_when_the_coordinator_scans_should_c
     );
 }
 
+/// A stop assessment trusts an unmarked report only once a whole pass of the
+/// coordinator's view could mark it stale.
+#[compio::test]
+async fn given_a_new_metadata_view_when_assessing_a_stop_should_use_the_later_cutoff() {
+    let (shard, _inbox) = owner();
+    let streams = shard.plane.metadata().mux_stm.streams();
+    streams.seed_namespace(IggyNamespace::new(1, 1, 0), 1, 0);
+    // The probes carry reports, which the recording bus does not take.
+    shard.bus.disconnected.set(true);
+    shard.primary_rebalance.borrow_mut().view = None;
+    shard.tick_primary_rebalance().await;
+    let start = shard.bus.monotonic_now();
+    let scan = async |at: Instant| {
+        for peer in &mut shard.primary_rebalance.borrow_mut().peers {
+            peer.heard = true;
+            peer.live_at = Some(at);
+        }
+        shard.bus.now.set(Some(at));
+        shard.tick_primary_rebalance().await;
+        shard.partition_report_cutoff()
+    };
+
+    assert_eq!(
+        scan(start + PROBE_INTERVAL).await,
+        Some(shard.primary_rebalance.borrow().view_since)
+    );
+    assert_eq!(
+        scan(start + report_stale_after(streams.partition_status_count()) + PROBE_INTERVAL).await,
+        Some(start + PROBE_INTERVAL)
+    );
+    shard.primary_rebalance.borrow_mut().view = None;
+    assert!(shard.partition_report_cutoff().is_none());
+}
+
 /// Answers the newest probe sent to `peer`, reporting `tiered_storage_ready`.
-#[allow(clippy::future_not_send)]
 async fn answer_newest_probe(shard: &TestShard, peer: u8, tiered_storage_ready: u8) {
     let (_, mut reply) = *shard
         .bus
@@ -435,7 +603,6 @@ async fn answer_newest_probe(shard: &TestShard, peer: u8, tiered_storage_ready: 
 }
 
 /// Moves the clock one probe interval on, probes, and has both peers answer.
-#[allow(clippy::future_not_send)]
 async fn probe_round(shard: &TestShard, tiered_storage_ready: [u8; 2]) -> bool {
     let at = shard.bus.monotonic_now() + PROBE_INTERVAL;
     shard.bus.now.set(Some(at));
@@ -469,7 +636,13 @@ async fn given_peer_tiered_storage_reports_when_the_coordinator_ticks_should_adm
     );
 
     assert!(!probe_round(&shard, [1, 0]).await, "a peer reports 0");
+    let heir = ReportClusterTransitionRequest::StoreDuty {
+        node: 1,
+        duty: WireStoreDuty::ObjectsSettled { successor: Some(2) },
+    };
+    assert!(!shard.store_heir_ready(&heir));
     assert!(probe_round(&shard, [1, 1]).await, "every member is ready");
+    assert!(shard.store_heir_ready(&heir));
 
     frontier.set_tiered_storage_ready(false);
     shard.tick_primary_rebalance().await;
@@ -484,8 +657,31 @@ async fn given_peer_tiered_storage_reports_when_the_coordinator_ticks_should_adm
     let_one_peer_age_out(&shard).await;
 }
 
+#[compio::test]
+async fn given_a_bound_learner_when_checking_store_readiness_should_require_its_verified_root() {
+    let (shard, _inbox) = coordinator_of(&[0, 1, 2], &[LEARNER_NODE]);
+    let metadata = shard.plane.metadata();
+    let frontier = metadata.applied_frontier();
+    frontier.set_store_identity_verified(true);
+    frontier.set_tiered_storage_ready(true);
+    assert!(
+        !probe_round(&shard, [1, 1]).await,
+        "learner has not answered"
+    );
+    answer_newest_probe(&shard, LEARNER_NODE, 1).await;
+    shard.tick_primary_rebalance().await;
+    assert!(metadata.tiered_storage_cluster_ready());
+    let at = shard.bus.monotonic_now() + PROBE_INTERVAL;
+    shard.bus.now.set(Some(at));
+    shard.tick_primary_rebalance().await;
+    answer_newest_probe(&shard, LEARNER_NODE, 0).await;
+    assert!(
+        !metadata.tiered_storage_cluster_ready(),
+        "the learner lost its root"
+    );
+}
+
 /// From a ready cluster: one peer stops answering, and its report ages out.
-#[allow(clippy::future_not_send)]
 async fn let_one_peer_age_out(shard: &TestShard) {
     let metadata = shard.plane.metadata();
     let reported = shard.bus.monotonic_now();
@@ -627,11 +823,22 @@ async fn given_a_metadata_probe_when_a_node_answers_should_report_its_tiered_sto
     }
 }
 
-/// The metadata primary never probes itself, so no reply refreshes its own
-/// reports, and its shards report a quiet partition only once.
+#[test]
+fn given_no_shard_confirmation_when_replying_to_probes_should_expire_the_mask() {
+    let outbox = PartitionStatusOutbox::default();
+    let report = own_status(1, 0, 0b111);
+    let at = Instant::now();
+    outbox.record_at(&[report], at);
+    assert_eq!(outbox.next_batch_at(1, at).0, [report]);
+    let later = at + PROBE_TIMEOUT;
+    assert_eq!(outbox.next_batch_at(1, later).0[0].in_sync_nodes, 0);
+    outbox.record_at(&[report], later);
+    assert_eq!(outbox.next_batch_at(1, later).0, [report]);
+}
+
 #[compio::test]
-async fn given_a_quiet_own_partition_when_the_metadata_primary_scans_past_the_wait_should_keep_it_in_sync()
- {
+async fn given_a_stalled_partition_shard_when_the_metadata_primary_scans_should_expire_its_report()
+{
     let (shard, _inbox) = owner();
     let streams = shard.plane.metadata().mux_stm.streams();
     let namespace = IggyNamespace::new(1, 1, 0);
@@ -639,6 +846,7 @@ async fn given_a_quiet_own_partition_when_the_metadata_primary_scans_past_the_wa
     let own = [PartitionStatusEntry {
         namespace: namespace.inner(),
         created_revision: streams.created_revision_for_namespace(namespace).unwrap(),
+        configuration_epoch: 0,
         view: 0,
         commit: 0,
         current_offset: 0,
@@ -668,12 +876,8 @@ async fn given_a_quiet_own_partition_when_the_metadata_primary_scans_past_the_wa
         shard.tick_primary_rebalance().await;
     }
     assert_eq!(
-        shard.primary_rebalance.borrow().partition_replication(),
-        PartitionReplication::default()
-    );
-    assert_eq!(
         streams.partition_status(namespace).unwrap().in_sync_nodes,
-        0b111
+        0
     );
 }
 
@@ -745,7 +949,7 @@ async fn given_a_replaced_learner_when_probing_should_forget_the_old_disks_answe
     consensus
         .register_learners(
             LearnerSet::new(
-                consensus.members(),
+                &consensus.members(),
                 &[Learner {
                     node: LEARNER_NODE,
                     incarnation,
@@ -792,7 +996,6 @@ fn coordinator_of(members: &[u8], learners: &[u8]) -> (TestShard, Receiver<Shard
     owner_of(bus, consensus, None)
 }
 
-#[allow(clippy::future_not_send)]
 async fn answer_probe_of(shard: &TestShard, node: u8) {
     let (_, mut reply) = *shard
         .bus
@@ -898,7 +1101,7 @@ async fn given_only_a_learner_answering_fresh_when_crediting_should_keep_no_admi
     );
     assert_eq!(
         shard.primary_rebalance.borrow().quorum_evidence(
-            shard.plane.metadata().consensus.as_ref().unwrap().members(),
+            &shard.plane.metadata().consensus.as_ref().unwrap().members(),
             0,
             2,
             later
@@ -941,4 +1144,59 @@ async fn given_an_isolated_learner_when_voters_answer_should_open_admission_and_
         .expect("the learner is observed");
     assert_eq!(learner.reachability, PeerReachability::Unknown);
     assert!(matches!(learner.role, GroupRole::Learner { .. }));
+}
+
+#[test]
+fn given_a_new_metadata_view_when_probed_should_require_fresh_owner_confirmation() {
+    let outbox = PartitionStatusOutbox::default();
+    let at = Instant::now();
+    let reports = [own_status(1, 0, 0b11), own_status(2, 0, 0b11)];
+    outbox.record_at(&reports, at);
+    assert_eq!(outbox.next_batch_at(2, at).0, reports);
+    outbox.observe_probe_view(2, 0, at);
+    let expired = outbox.next_batch_at(1, at).0;
+    assert_eq!(expired[0].namespace, reports[0].namespace);
+    assert_eq!(expired[0].in_sync_nodes, 0);
+    let later = at + Duration::from_millis(1);
+    outbox.record_at(&reports, later);
+    outbox.observe_probe_view(2, 0, later);
+    assert_eq!(
+        outbox.next_batch_at(1, later).0,
+        [reports[0]],
+        "reconfirmed before the cursor wraps"
+    );
+    assert_eq!(outbox.next_batch_at(1, later).0, [reports[1]]);
+    outbox.observe_probe_view(3, 0, later);
+    assert_eq!(outbox.next_batch_at(1, later).0[0].in_sync_nodes, 0);
+}
+
+#[compio::test]
+async fn given_a_metadata_primary_when_retaining_should_forget_deleted_reports_without_refreshing_live_ones()
+ {
+    let (shard, _inbox) = owner();
+    let streams = shard.plane.metadata().mux_stm.streams();
+    let current = IggyNamespace::new(1, 1, 0);
+    streams.seed_namespace(current, 1, 0);
+    let status = PartitionStatusEntry {
+        created_revision: streams.created_revision_for_namespace(current).unwrap(),
+        ..own_status(current.inner(), 0, 0b11)
+    };
+    let removed = IggyNamespace::new(1, 1, 1);
+    let retracted = IggyNamespace::new(1, 1, 2);
+    let outbox = &shard.partition_status_outbox;
+    let now = shard.bus.monotonic_now();
+    outbox.record_at(
+        &[
+            status,
+            own_status(removed.inner(), 0, 0b11),
+            own_status(retracted.inner(), 0, 0),
+        ],
+        now,
+    );
+    shard.retain_partition_directories(now + PROBE_TIMEOUT, true);
+    assert_eq!(outbox.namespaces(), [current.inner()]);
+    assert_eq!(
+        outbox.next_batch_at(1, now + PROBE_TIMEOUT).0[0].in_sync_nodes,
+        0
+    );
 }

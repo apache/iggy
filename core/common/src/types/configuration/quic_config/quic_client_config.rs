@@ -25,9 +25,12 @@ use std::str::FromStr;
 /// Configuration for the QUIC client.
 #[derive(Debug, Clone)]
 pub struct QuicClientConfig {
-    /// The address to bind the QUIC client to.
+    /// The address to bind the QUIC client to. The default value `127.0.0.1:0` stands for any
+    /// address and port of the address family of the server, and any other value binds as given.
     pub client_address: String,
-    /// The address of the QUIC server to connect to.
+    /// The address of the QUIC server to connect to, or the addresses of several nodes of one cluster separated by
+    /// commas. The client signs in on the first node that answers. While another node follows, it
+    /// waits at most 5 s for a sign-in that a node accepted the connection for.
     pub server_address: String,
     /// The server name to use.
     pub server_name: String,
@@ -35,7 +38,7 @@ pub struct QuicClientConfig {
     pub auto_login: AutoLogin,
     /// Shared limits across this client's mutation lanes.
     pub pending_operations: PendingOperationsConfig,
-    // Whether to automatically reconnect when disconnected.
+    /// Whether and how to reconnect after a connection is lost.
     pub reconnection: QuicClientReconnectionConfig,
     /// The size of the response buffer.
     pub response_buffer_size: u64,
@@ -60,8 +63,9 @@ pub struct QuicClientConfig {
 }
 
 impl Default for QuicClientConfig {
-    fn default() -> QuicClientConfig {
-        QuicClientConfig {
+    #[expect(clippy::unwrap_used, reason = "\"5s\" parses to a non-zero duration")]
+    fn default() -> Self {
+        Self {
             client_address: "127.0.0.1:0".to_string(),
             server_address: "127.0.0.1:8080".to_string(),
             server_name: "localhost".to_string(),
@@ -84,7 +88,7 @@ impl Default for QuicClientConfig {
 
 impl From<ConnectionString<QuicConnectionStringOptions>> for QuicClientConfig {
     fn from(connection_string: ConnectionString<QuicConnectionStringOptions>) -> Self {
-        QuicClientConfig {
+        Self {
             client_address: "127.0.0.1:0".to_string(),
             server_address: connection_string.server_address().into(),
             server_name: "localhost".to_string(),

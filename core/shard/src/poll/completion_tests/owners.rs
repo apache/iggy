@@ -109,7 +109,6 @@ async fn given_deleted_history_when_retirement_read_names_old_incarnation_should
 }
 
 #[compio::test]
-#[allow(clippy::too_many_lines)]
 async fn given_pending_attached_poll_when_metadata_changes_should_fence_only_affected_reads() {
     const CLIENT: u128 = 41;
     const OTHER_CLIENT: u128 = 42;
@@ -171,7 +170,7 @@ async fn given_pending_attached_poll_when_metadata_changes_should_fence_only_aff
             topic.consumer_groups.insert(group_id, Box::new(group));
         }
         stream.topics.insert(topic);
-        inner.items.insert(Arc::new(stream));
+        inner.items.insert(Arc::new(stream), WITHOUT_OP);
         inner.recompute_consumer_group_metadata();
         let metadata = PollTestMetadata::new((Users::default(), (inner.into(), ())));
         let (owner, _owner_sender) = owner_with_metadata(&bus, config, namespace, metadata);
@@ -314,7 +313,7 @@ async fn given_pending_attached_poll_when_metadata_changes_should_fence_only_aff
                 Change::Delete | Change::RevokePermissions | Change::Rotation
             ) || (matches!(change, Change::Logout) && !unbound)
                 || (matches!(change, Change::Leave) && group.is_some());
-            completion.complete(result);
+            completion.complete(result).await;
             assert!(futures::poll!(pump.as_mut()).is_pending());
             let reply = replies
                 .try_recv()
@@ -323,7 +322,13 @@ async fn given_pending_attached_poll_when_metadata_changes_should_fence_only_aff
                 let expected = match change {
                     Change::RevokePermissions => IggyError::Unauthorized,
                     Change::Rotation if unbound => IggyError::Unauthenticated,
-                    _ => IggyError::TransientNotAccepted,
+                    Change::Logout
+                    | Change::Leave
+                    | Change::OtherLeave
+                    | Change::MissingLeave
+                    | Change::Rejoin
+                    | Change::Delete
+                    | Change::Rotation => IggyError::TransientNotAccepted,
                 };
                 assert!(
                     matches!(
@@ -598,7 +603,7 @@ async fn given_backup_when_polled_on_primary_should_name_the_primary_unless_tran
     let mut stream = Stream::default();
     stream.topics.insert(topic);
     let mut inner = StreamsInner::default();
-    inner.items.insert(Arc::new(stream));
+    inner.items.insert(Arc::new(stream), WITHOUT_OP);
     let metadata = PollTestMetadata::new((Users::default(), (inner.into(), ())));
     let (owner, _inbox) = owner_with_metadata(&bus, config, namespace, metadata);
     owner.shards_table.insert(
@@ -632,6 +637,7 @@ async fn given_backup_when_polled_on_primary_should_name_the_primary_unless_tran
         matches!(
             reply,
             PartitionReadReply::Primary {
+                configuration_epoch: 0,
                 view: 0,
                 primary: 0
             }
@@ -732,7 +738,7 @@ async fn given_a_pending_view_write_when_read_on_primary_should_serve_only_after
     let mut stream = Stream::default();
     stream.topics.insert(topic);
     let mut inner = StreamsInner::default();
-    inner.items.insert(Arc::new(stream));
+    inner.items.insert(Arc::new(stream), WITHOUT_OP);
     let users = Users::default();
     users.ensure_root_user("iggy", "password-hash");
     let metadata = PollTestMetadata::new((users, (inner.into(), ())));
@@ -916,7 +922,6 @@ struct BoundPoll {
     served: Option<(CompletionTestShard, TaggedSender, ClientTable)>,
 }
 
-#[allow(clippy::future_not_send)]
 impl BoundPoll {
     /// Metadata and the partition both name `BOUND_CLIENT`.
     async fn activated() -> (Self, InstallConsumerGroupOwnerRequest) {
@@ -1011,7 +1016,7 @@ impl BoundPoll {
                 .insert(BOUND_GROUP, Box::new(self.group.clone()));
             stream.topics.insert(topic);
             let mut inner = StreamsInner::default();
-            inner.items.insert(Arc::new(stream));
+            inner.items.insert(Arc::new(stream), WITHOUT_OP);
             let metadata = PollTestMetadata::new((Users::default(), (inner.into(), ())));
             let (owner, inbox) =
                 owner_with_metadata(&self.bus, self.config.clone(), self.namespace, metadata);

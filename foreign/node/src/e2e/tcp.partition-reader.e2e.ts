@@ -20,6 +20,7 @@ import assert from 'node:assert/strict';
 import { setTimeout as sleep } from 'node:timers/promises';
 import type { PartitionReader } from '../stream/partition-reader.js';
 import { ConsumerKind } from '../wire/offset/offset.utils.js';
+import { ResponseError } from '../wire/error.utils.js';
 import { CommitAfter, CommitPolicy, Consumer, Partitioning, PollingStrategy } from '../wire/index.js';
 import { generateMessages } from '../tcp.sm.utils.js';
 import { getTestClient } from './test-client.utils.js';
@@ -166,5 +167,11 @@ describe('e2e -> partition-reader', async () => {
     } finally {
       await second.close();
     }
+  });
+
+  // The server of the suite has no geo peer, so this covers only the refusal of a topic that is not a geo topic.
+  it('refuses a geo consumer of an ordinary topic', async () => {
+    await assert.rejects(client.geoConsumerGroup({ name: 'geo-group', streamId, topicId }),
+      (error: unknown) => error instanceof ResponseError && error.errorCode === 2);
   });
 });

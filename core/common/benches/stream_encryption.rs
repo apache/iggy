@@ -15,14 +15,22 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Measures the encryption and decryption time per operation of the AEAD
+//! ciphers that stream encryption can use, and of the wrappers in
+//! `iggy_common`, for several message sizes. Prints CSV.
+
 use aes_gcm::Aes256Gcm;
 use aes_gcm::aead::{Aead, AeadCore, Generate, KeyInit, Nonce};
 use aes_gcm_siv::Aes256GcmSiv;
 use iggy_common::{Aes256GcmEncryptor, Aes256GcmSivEncryptor, Encryptor};
 use std::hint::black_box;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use xaes_256_gcm::Xaes256Gcm;
 
+#[expect(
+    clippy::expect_used,
+    reason = "a 32-byte key is valid, and a cipher decrypts what it encrypted"
+)]
 fn measure<C>(name: &str, plaintext: &[u8], iterations: usize)
 where
     C: Aead + AeadCore + KeyInit,
@@ -40,49 +48,59 @@ where
         plaintext
     );
 
-    let start = Instant::now();
+    let encrypt_start = Instant::now();
     for _ in 0..iterations {
         let nonce = Nonce::<C>::generate();
-        black_box(
+        let _: Vec<u8> = black_box(
             cipher
                 .encrypt(&nonce, black_box(plaintext))
                 .expect("encrypts"),
         );
     }
-    let encrypt = start.elapsed().as_nanos() as f64 / iterations as f64;
+    let encrypt = nanos_per_op(encrypt_start.elapsed(), iterations);
 
-    let start = Instant::now();
+    let decrypt_start = Instant::now();
     for _ in 0..iterations {
-        black_box(
+        let _: Vec<u8> = black_box(
             cipher
                 .decrypt(&sample_nonce, black_box(sample.as_ref()))
                 .expect("decrypts"),
         );
     }
-    let decrypt = start.elapsed().as_nanos() as f64 / iterations as f64;
+    let decrypt = nanos_per_op(decrypt_start.elapsed(), iterations);
 
     println!("{name}, {}, {encrypt:.1}, {decrypt:.1}", plaintext.len());
 }
 
+#[expect(clippy::expect_used, reason = "a cipher decrypts what it encrypted")]
 fn measure_wrapper<E: Encryptor>(name: &str, cipher: &E, plaintext: &[u8], iterations: usize) {
     let sample = cipher.encrypt(plaintext).expect("sample encrypts");
     assert_eq!(cipher.decrypt(&sample).expect("sample decrypts"), plaintext);
 
-    let start = Instant::now();
+    let encrypt_start = Instant::now();
     for _ in 0..iterations {
-        black_box(cipher.encrypt(black_box(plaintext)).expect("encrypts"));
+        let _: Vec<u8> = black_box(cipher.encrypt(black_box(plaintext)).expect("encrypts"));
     }
-    let encrypt = start.elapsed().as_nanos() as f64 / iterations as f64;
+    let encrypt = nanos_per_op(encrypt_start.elapsed(), iterations);
 
-    let start = Instant::now();
+    let decrypt_start = Instant::now();
     for _ in 0..iterations {
-        black_box(cipher.decrypt(black_box(&sample)).expect("decrypts"));
+        let _: Vec<u8> = black_box(cipher.decrypt(black_box(&sample)).expect("decrypts"));
     }
-    let decrypt = start.elapsed().as_nanos() as f64 / iterations as f64;
+    let decrypt = nanos_per_op(decrypt_start.elapsed(), iterations);
 
     println!("{name}, {}, {encrypt:.1}, {decrypt:.1}", plaintext.len());
 }
 
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a printed mean: the elapsed nanoseconds and the iterations stay far below 2^52"
+)]
+fn nanos_per_op(elapsed: Duration, iterations: usize) -> f64 {
+    elapsed.as_nanos() as f64 / iterations as f64
+}
+
+#[expect(clippy::expect_used, reason = "a 32-byte key is valid")]
 fn main() {
     println!("cipher, bytes, encrypt_ns_per_op, decrypt_ns_per_op");
     let current = Aes256GcmEncryptor::new(&[0x5a; 32]).expect("valid key");

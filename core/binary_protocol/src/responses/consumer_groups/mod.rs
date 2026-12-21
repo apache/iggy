@@ -15,12 +15,15 @@
 // specific language governing permissions and limitations
 // under the License.
 
+/// [`ConsumerGroupResponse`], the group entry of `GetConsumerGroup` and `GetConsumerGroups`.
 pub mod consumer_group_response;
 mod create_consumer_group;
 mod delete_consumer_group;
+/// `GetConsumerGroup`, code 600: one consumer group with its members.
 pub mod get_consumer_group;
 mod join_consumer_group;
 mod leave_consumer_group;
+/// `SyncConsumerGroup`, code 606: the partition assignment of the requesting member.
 pub mod sync_consumer_group;
 
 pub use super::EmptyResponse;

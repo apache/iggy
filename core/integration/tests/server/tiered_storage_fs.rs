@@ -17,32 +17,32 @@
 
 //! A server with the `fs` tiered storage backend and a tiered topic on it.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use iggy::prelude::*;
 use iggy_object_store::{FsStore, ObjectStore, PartitionManifest, PutBody, PutOptions};
-use integration::harness::{TestBinary, TestHarness, TestServerConfig};
+use integration::harness::{TestBinary, TestHarness, TestServerConfig, disk};
 use tokio::time::{Instant, sleep};
 
 use super::http_client::HttpClient;
 
-pub(crate) const STREAM: &str = "tiered-stream";
-pub(crate) const TOPIC: &str = "tiered-topic";
-pub(crate) const PARTITION_ID: u32 = 0;
+pub const STREAM: &str = "tiered-stream";
+pub const TOPIC: &str = "tiered-topic";
+pub const PARTITION_ID: u32 = 0;
 const SEGMENT_BYTES: u64 = 1024 * 1024;
 const MESSAGE_BYTES: usize = 100 * 1024;
-pub(crate) const MESSAGES: u64 = 50;
+pub const MESSAGES: u64 = 50;
 /// How long the cluster may take to accept a tiered topic: the node claims
 /// the store first, and the metadata primary then has to see it ready.
 const READY_DEADLINE: Duration = Duration::from_secs(60);
 /// How long the uploads and the local eviction of the test's segments may
 /// take.
-pub(crate) const TIERING_DEADLINE: Duration = Duration::from_secs(60);
-pub(crate) const POLL_INTERVAL: Duration = Duration::from_millis(200);
+pub const TIERING_DEADLINE: Duration = Duration::from_secs(60);
+pub const POLL_INTERVAL: Duration = Duration::from_millis(200);
 /// How long the shards may take to report the reads of a pass on `/metrics`.
-pub(crate) const METRICS_DEADLINE: Duration = Duration::from_secs(30);
+pub const METRICS_DEADLINE: Duration = Duration::from_secs(30);
 const CHAIN_REBUILDS: &str = "partition_chain_rebuilds_total";
 const CHAIN_REBUILD_REFUSALS: &str = "partition_chain_rebuild_refusals_total";
 const VERIFY_PASSES: &str = "partition_segment_verify_passes_total";
@@ -336,8 +336,8 @@ async fn given_an_evicted_front_whose_first_object_is_gone_when_the_chain_file_i
     std::fs::remove_file(files_named(store.path(), &stored[0]).remove(0))
         .expect("delete the first segment's object");
     let partition_dir = chain.parent().expect("the partition directory").to_owned();
-    let local_logs = file_contents(&partition_dir, &["log"]);
-    let local_indexes = file_contents(&partition_dir, &["index"]);
+    let local_logs = disk::collect_comparable_files(&data_path, false);
+    let local_indexes = segment_indexes(&partition_dir);
     harness
         .server_mut()
         .start()
@@ -367,7 +367,7 @@ async fn given_an_evicted_front_whose_first_object_is_gone_when_the_chain_file_i
     let local_start = local_logs
         .keys()
         .next()
-        .and_then(|name| name.strip_suffix(".log"))
+        .and_then(|path| Path::new(path).file_stem()?.to_str())
         .and_then(|stem| stem.parse::<u64>().ok())
         .expect("a segment log named by its start");
     let polled = client
@@ -389,7 +389,7 @@ async fn given_an_evicted_front_whose_first_object_is_gone_when_the_chain_file_i
         polled.map(|polled| polled.messages.len())
     );
     assert!(!chain.exists(), "the refusal created a chain file");
-    let logs = file_contents(&partition_dir, &["log"]);
+    let logs = disk::collect_comparable_files(&data_path, false);
     assert_eq!(
         logs.keys().collect::<Vec<_>>(),
         local_logs.keys().collect::<Vec<_>>(),
@@ -398,12 +398,7 @@ async fn given_an_evicted_front_whose_first_object_is_gone_when_the_chain_file_i
     assert!(logs == local_logs, "the refusal changed a segment log");
     // Boot rewrites the index of the segment the WAL checkpoint names, so
     // only the names are compared: the indexes of the evicted segments stay.
-    assert_eq!(
-        file_contents(&partition_dir, &["index"])
-            .keys()
-            .collect::<Vec<_>>(),
-        local_indexes.keys().collect::<Vec<_>>()
-    );
+    assert_eq!(segment_indexes(&partition_dir), local_indexes);
 }
 
 /// With every segment still on disk nothing below the local log can be
@@ -630,12 +625,12 @@ async fn replace_object(store: PathBuf, path: PathBuf) {
 }
 
 fn server_with_fs_store(store: &Path) -> TestHarness {
+    // Keep evicted segments below the direct poll window so these reads
+    // exercise the object store and the read cache.
+    let mut envs = fs_store_envs(store);
+    envs.insert("IGGY_PARTITION_EVICTED_RING_CAPACITY".into(), "1".into());
     TestHarness::builder()
-        .server(
-            TestServerConfig::builder()
-                .extra_envs(fs_store_envs(store))
-                .build(),
-        )
+        .server(TestServerConfig::builder().extra_envs(envs).build())
         .build()
         .expect("the harness")
 }
@@ -656,7 +651,7 @@ fn single_node_with_fs_store(store: &Path) -> TestHarness {
 
 /// The settings of a server that tiers to the `fs` store at `store` and runs
 /// its message cleaner often enough for a test.
-pub(crate) fn fs_store_envs(store: &Path) -> HashMap<String, String> {
+pub fn fs_store_envs(store: &Path) -> HashMap<String, String> {
     HashMap::from([
         ("IGGY_TIERED_STORAGE_BACKEND".to_owned(), "fs".to_owned()),
         (
@@ -674,7 +669,7 @@ pub(crate) fn fs_store_envs(store: &Path) -> HashMap<String, String> {
     ])
 }
 
-pub(crate) fn tiered_topic_options() -> TopicCreateOptions {
+pub fn tiered_topic_options() -> TopicCreateOptions {
     TopicCreateOptions {
         partitions_count: Some(1),
         segment_size: Some(IggyByteSize::from(SEGMENT_BYTES)),
@@ -688,12 +683,12 @@ pub(crate) fn tiered_topic_options() -> TopicCreateOptions {
 }
 
 /// Creates the topic once the cluster accepts `tiered_storage`.
-pub(crate) async fn create_tiered_topic(client: &IggyClient, stream: &Identifier) {
+pub async fn create_tiered_topic(client: &IggyClient, stream: &Identifier) {
     create_tiered_topic_with(client, stream, &tiered_topic_options()).await;
 }
 
 /// [`create_tiered_topic`] with `options` in place of [`tiered_topic_options`].
-pub(crate) async fn create_tiered_topic_with(
+pub async fn create_tiered_topic_with(
     client: &IggyClient,
     stream: &Identifier,
     options: &TopicCreateOptions,
@@ -712,7 +707,7 @@ pub(crate) async fn create_tiered_topic_with(
 
 /// Waits until the store holds segments that the data directory no longer
 /// does, and returns how many the store holds.
-pub(crate) async fn wait_for_eviction(store: &Path, data_path: &Path) -> usize {
+pub async fn wait_for_eviction(store: &Path, data_path: &Path) -> usize {
     let deadline = Instant::now() + TIERING_DEADLINE;
     loop {
         let uploaded = segment_logs(store);
@@ -731,7 +726,7 @@ pub(crate) async fn wait_for_eviction(store: &Path, data_path: &Path) -> usize {
 }
 
 /// Waits until the store holds a segment.
-pub(crate) async fn wait_for_upload(store: &Path) {
+pub async fn wait_for_upload(store: &Path) {
     let deadline = Instant::now() + TIERING_DEADLINE;
     while segment_logs(store).is_empty() {
         assert!(
@@ -773,7 +768,7 @@ fn is_start_offset(name: &str) -> bool {
 
 /// What the read caches of the server's shards did, summed over the shards.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ReadCacheCounts {
+pub struct ReadCacheCounts {
     pub(crate) block_hits: u64,
     pub(crate) block_misses: u64,
     pub(crate) demand_bytes: u64,
@@ -787,7 +782,7 @@ pub(crate) struct ReadCacheCounts {
 /// The counts once two scrapes a poll interval apart agree and `ready`
 /// accepts them, within `within`. A shard copies its counts out once a
 /// tick, so one scrape can miss the last reads.
-pub(crate) async fn settled_read_cache_counts(
+pub async fn settled_read_cache_counts(
     http: &HttpClient,
     within: Duration,
     ready: impl Fn(&ReadCacheCounts) -> bool,
@@ -846,7 +841,7 @@ async fn settled_metric(http: &HttpClient, series: &str, ready: impl Fn(u64) -> 
     }
 }
 
-pub(crate) async fn metric(http: &HttpClient, series: &str) -> u64 {
+pub async fn metric(http: &HttpClient, series: &str) -> u64 {
     let exposition = http
         .get("/metrics")
         .await
@@ -873,11 +868,7 @@ fn summed(exposition: &str, series: &str) -> u64 {
         .sum()
 }
 
-pub(crate) async fn send_every_message(
-    client: &IggyClient,
-    stream: &Identifier,
-    topic: &Identifier,
-) {
+pub async fn send_every_message(client: &IggyClient, stream: &Identifier, topic: &Identifier) {
     for index in 0..MESSAGES {
         let mut messages = vec![
             IggyMessage::builder()
@@ -897,7 +888,7 @@ pub(crate) async fn send_every_message(
     }
 }
 
-pub(crate) async fn assert_reads_every_message(
+pub async fn assert_reads_every_message(
     client: &IggyClient,
     stream: &Identifier,
     topic: &Identifier,
@@ -908,7 +899,7 @@ pub(crate) async fn assert_reads_every_message(
 }
 
 /// Reads every message the test sent and compares it with what was sent.
-pub(crate) async fn read_every_message(
+pub async fn read_every_message(
     client: &IggyClient,
     stream: &Identifier,
     topic: &Identifier,
@@ -981,7 +972,7 @@ async fn read_every_message_in_polls_of(
 /// Waits for a manifest that lists a segment, then checks it against the
 /// objects in the store: a reader with the bucket alone finds every segment
 /// the manifest names, and they cover the offsets from 0 to its floor.
-pub(crate) async fn assert_manifest_lists_stored_segments(store: &Path) {
+pub async fn assert_manifest_lists_stored_segments(store: &Path) {
     let deadline = Instant::now() + TIERING_DEADLINE;
     let manifest = loop {
         match read_manifest(store.to_owned()).await {
@@ -1015,7 +1006,7 @@ pub(crate) async fn assert_manifest_lists_stored_segments(store: &Path) {
 
 /// The manifest of the one partition, read through the provider on a compio
 /// runtime, as the provider does not run on the harness's.
-pub(crate) async fn read_manifest(store: PathBuf) -> Option<PartitionManifest> {
+pub async fn read_manifest(store: PathBuf) -> Option<PartitionManifest> {
     let path = files_named(&store, "manifest.bin").pop()?;
     let key = path
         .strip_prefix(&store)
@@ -1027,8 +1018,8 @@ pub(crate) async fn read_manifest(store: PathBuf) -> Option<PartitionManifest> {
             .expect("a compio runtime")
             .block_on(async {
                 let store = FsStore::new(&store);
-                let size = store.head(&key).await.ok()?.size;
-                let object = store.get_range(&key, 0..size).await.ok()?;
+                // The primary can replace the manifest between a HEAD and a range read.
+                let object = store.get_range(&key, 0..u64::MAX).await.ok()?;
                 Some(PartitionManifest::decode(&object.bytes).expect("a manifest that decodes"))
             })
     })
@@ -1043,7 +1034,7 @@ fn payload(index: u64) -> Vec<u8> {
 }
 
 /// The file names of the segment logs under `root`, at any depth.
-pub(crate) fn segment_logs(root: &Path) -> Vec<String> {
+pub fn segment_logs(root: &Path) -> Vec<String> {
     let mut logs: Vec<String> = files(root)
         .into_iter()
         .filter(|path| path.extension().is_some_and(|extension| extension == "log"))
@@ -1053,25 +1044,12 @@ pub(crate) fn segment_logs(root: &Path) -> Vec<String> {
     logs
 }
 
-/// The bytes of every file directly in `directory` with one of
-/// `extensions`, by name.
-fn file_contents(directory: &Path, extensions: &[&str]) -> BTreeMap<String, Vec<u8>> {
+fn segment_indexes(directory: &Path) -> BTreeSet<PathBuf> {
     std::fs::read_dir(directory)
         .expect("list the directory")
         .flatten()
         .map(|entry| entry.path())
-        .filter(|path| {
-            path.extension()
-                .and_then(|extension| extension.to_str())
-                .is_some_and(|extension| extensions.contains(&extension))
-        })
-        .map(|path| {
-            let name = path
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            (name, std::fs::read(&path).expect("read the file"))
-        })
+        .filter(|path| path.extension().is_some_and(|ext| ext == "index"))
         .collect()
 }
 
@@ -1082,7 +1060,7 @@ fn the_chain_file(data_path: &Path) -> PathBuf {
     chains.remove(0)
 }
 
-fn files_named(root: &Path, name: &str) -> Vec<PathBuf> {
+pub fn files_named(root: &Path, name: &str) -> Vec<PathBuf> {
     files(root)
         .into_iter()
         .filter(|path| path.file_name().is_some_and(|file| file == name))
@@ -1090,7 +1068,7 @@ fn files_named(root: &Path, name: &str) -> Vec<PathBuf> {
 }
 
 /// Every file under `root`, at any depth.
-fn files(root: &Path) -> Vec<PathBuf> {
+pub fn files(root: &Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
     let mut pending = vec![root.to_owned()];
     while let Some(directory) = pending.pop() {

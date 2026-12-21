@@ -33,11 +33,12 @@ use crate::stm::user::{
 use consensus::{CLIENTS_TABLE_MAX, ClientTable, EXPIRED_SESSION_REQUEST_ID};
 use iggy_binary_protocol::primitives::metadata_changes::{
     WireConsumerGroupCreatedBody, WireConsumerGroupDeletedBody, WireMemberJoinedBody,
-    WireMemberLeftReason, WireMetadataChangeStatus, WireMetadataCurrentItem,
-    WireMetadataCurrentPageToken, WirePartitionHandedOverBody, WirePartitionsChangedBody,
-    WirePermissionsUpdatedReason, WireSessionBody, WireSessionClosedBody, WireSessionClosedReason,
-    WireStreamDeletedBody, WireTokenBody, WireTokenDeletedBody, WireTokenDeletedReason,
-    WireTopicDeletedBody, WireUserIdentityBody, WireUserPermissionsBody,
+    WireMemberLeftReason, WireMetadataChangeGroup, WireMetadataChangeStatus,
+    WireMetadataCurrentItem, WireMetadataCurrentPageToken, WirePartitionHandedOverBody,
+    WirePartitionsChangedBody, WirePermissionsUpdatedReason, WireSessionBody,
+    WireSessionClosedBody, WireSessionClosedReason, WireStreamDeletedBody, WireStreamKey,
+    WireTokenBody, WireTokenDeletedBody, WireTokenDeletedReason, WireTopicDeletedBody,
+    WireTopicKey, WireUserIdentityBody, WireUserPermissionsBody,
 };
 use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssignment;
 use iggy_binary_protocol::primitives::permissions::{
@@ -392,6 +393,30 @@ fn actors(changes: &[AppliedChange]) -> Vec<Option<u32>> {
     changes.iter().map(|change| change.actor_user_id).collect()
 }
 
+#[test]
+fn given_lost_kept_and_gained_partitions_when_listing_handovers_should_name_only_the_moved_ones() {
+    let topic = WireTopicKey {
+        stream: WireStreamKey {
+            stream_id: 0,
+            stream_created_op: 1,
+        },
+        topic_id: 0,
+        topic_created_op: 2,
+    };
+    let handover = |partition_id, member_id| WirePartitionHandedOverBody {
+        topic,
+        group_id: 4,
+        partition_id,
+        member_id,
+    };
+
+    assert_eq!(
+        installed_partition_changes(topic, 4, 9, &[5, 1, 2], &[3, 2]),
+        [handover(1, None), handover(3, Some(9)), handover(5, None)],
+        "partition 2 stays with member 9, 1 and 5 leave it and 3 joins it"
+    );
+}
+
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     haystack
         .windows(needle.len())
@@ -427,6 +452,7 @@ fn create_topic(topic_name: &str, partitions: u32) -> CreateTopicWithAssignments
         },
         derived_options: WireOptions::empty(),
         partitions: assignments(partitions, 1),
+        initial_segments_count: 1,
     }
 }
 

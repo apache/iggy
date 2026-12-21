@@ -19,11 +19,16 @@ use std::io;
 
 /// Positional byte io over a durable backing store.
 pub trait Storage {
+    /// The buffer that carries bytes into and out of the store.
     type Buffer;
 
+    /// Writes all of `buf` at byte `offset` and returns the number of bytes
+    /// written.
     fn write_at(&self, offset: usize, buf: Self::Buffer)
     -> impl Future<Output = io::Result<usize>>;
 
+    /// Reads from byte `offset` into `buffer` and returns the buffer that
+    /// holds the bytes read.
     fn read_at(
         &self,
         offset: usize,

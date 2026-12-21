@@ -51,6 +51,7 @@ import { deleteOffset } from './offset/delete-offset.command.js';
 import { storePosition, deletePosition } from './offset/position.command.js';
 import { openReader } from '../stream/partition-reader.js';
 import { openConsumer, openConsumerGroup } from '../stream/iggy-consumer.js';
+import { openGeoConsumerGroup } from '../stream/iggy-geo-consumer.js';
 
 import { sendMessages } from './message/send-messages.command.js';
 import { pollMessages } from './message/poll-messages.command.js';
@@ -75,6 +76,8 @@ import { snapshot } from './system/snapshot.command.js';
 import { ping } from './system/ping.command.js';
 
 import { getClusterMetadata } from './cluster/get-cluster-metadata.command.js';
+import { clusterScaling } from './cluster/cluster-scaling.command.js';
+import { getClusterIdentity } from './cluster/get-cluster-identity.command.js';
 import { retireGeoOrigin } from './cluster/retire-geo-origin.command.js';
 
 import { getTokens } from './token/get-tokens.command.js';
@@ -208,7 +211,9 @@ const systemAPI = (c: ClientProvider) => ({
 type SystemAPI = ReturnType<typeof systemAPI>;
 
 const clusterAPI = (c: ClientProvider) => ({
+  ...clusterScaling(c),
   getClusterMetadata: getClusterMetadata(c),
+  getClusterIdentity: getClusterIdentity(c),
   retireGeoOrigin: retireGeoOrigin(c)
 });
 
@@ -249,6 +254,8 @@ export abstract class CommandAPI extends AbstractAPI {
   consumer = openConsumer(this.clientProvider);
   /** A member of a consumer group, created when it is missing, one message at a time, on this client. */
   consumerGroup = openConsumerGroup(this.clientProvider);
+  /** A member of a consumer group over a geo topic and its shadow topics, one message at a time, on this client. */
+  geoConsumerGroup = openGeoConsumerGroup(this.clientProvider);
   system: SystemAPI = systemAPI(this.clientProvider);
   cluster: ClusterAPI = clusterAPI(this.clientProvider);
 

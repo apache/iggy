@@ -15,7 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
+/// The command that creates a consumer group.
 pub mod create_consumer_group;
+/// The command that deletes a consumer group.
 pub mod delete_consumer_group;
 
 use crate::MAX_NAME_LENGTH;

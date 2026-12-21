@@ -40,7 +40,7 @@ struct TestUserPermissionsCmd {
 }
 
 impl TestUserPermissionsCmd {
-    fn new(
+    const fn new(
         username: String,
         permissions: PermissionsTestArgs,
         using_identifier: TestUserId,
@@ -244,13 +244,13 @@ pub async fn should_be_successful() {
 #[tokio::test]
 #[parallel]
 pub async fn should_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::help_message();
+    let iggy_cmd_test = IggyCmdTest::help_message();
 
     iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
+        .execute_test_for_help_command(&TestHelpCmd::new(
             vec!["user", "permissions", "--help"],
             format!(
-                r#"Set permissions for user with given ID
+                r"Set permissions for user with given ID
 
 The user ID can be specified as either a username or an ID. Permissions
 are configured based on the options provided with this command. If no
@@ -326,22 +326,21 @@ Options:
 
   -h, --help
           Print help (see a summary with '-h')
-"#,
+",
             ),
         ))
-        .await;
+        ;
 }
 
 #[tokio::test]
 #[parallel]
 pub async fn should_short_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::default();
+    let iggy_cmd_test = IggyCmdTest::default();
 
-    iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
-            vec!["user", "permissions", "-h"],
-            format!(
-                r#"Set permissions for user with given ID
+    iggy_cmd_test.execute_test_for_help_command(&TestHelpCmd::new(
+        vec!["user", "permissions", "-h"],
+        format!(
+            r"Set permissions for user with given ID
 
 {USAGE_PREFIX} user permissions [OPTIONS] <USER_ID>
 
@@ -352,8 +351,7 @@ Options:
   -g, --global-permissions <GLOBAL_PERMISSIONS>  Set global permissions for the user
   -s, --stream-permissions <STREAM_PERMISSIONS>  Set stream permissions for the user
   -h, --help                                     Print help (see more with '--help')
-"#,
-            ),
-        ))
-        .await;
+",
+        ),
+    ));
 }

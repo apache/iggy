@@ -15,14 +15,21 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! A message handler for the stream builder examples.
+
 use iggy::clients::consumer::ReceivedMessage;
 use iggy::consumer_ext::MessageConsumer;
 use iggy::prelude::IggyError;
 
+/// Prints the payload, offset and partition of each message that it gets.
 #[derive(Debug)]
 pub struct PrintEventConsumer {}
 
 impl MessageConsumer for PrintEventConsumer {
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "the example shows the plain `async fn` form of the trait method"
+    )]
     async fn consume(&self, message: ReceivedMessage) -> Result<(), IggyError> {
         // Extract message payload as raw bytes
         let raw_message = message.message.payload.as_ref();

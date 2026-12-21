@@ -27,9 +27,10 @@ use ext_php_rs::{
     types::{ZendObject, Zval},
     zend::{ClassEntry, ExecutorGlobals, ce},
 };
-use iggy::prelude::{IggyError, ReadError};
+use iggy::prelude::{GeoReadError, IggyError, ReadError};
 use serde_json::Value;
 
+use crate::geo_consumer::GeoOrigin;
 use crate::receive_message::PollingStrategy;
 
 #[php_class]
@@ -85,12 +86,16 @@ impl PendingOperationException {
     }
 
     #[php(getter, change_case = "snake_case")]
-    pub fn partition_id(&self) -> Option<u32> {
+    pub const fn partition_id(&self) -> Option<u32> {
         self.partition_id
     }
 }
 
 impl PendingOperationException {
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "only these SDK errors carry the data exposed by this binding"
+    )]
     fn from_error(error: &IggyError) -> Option<Self> {
         let (operation_id, kind, partition_id) = match error {
             IggyError::OperationUncertain(operation_id) => (*operation_id, "uncertain", None),
@@ -112,11 +117,11 @@ impl PendingOperationException {
     }
 }
 
-/// A failed read of a PartitionReader or a Consumer. The reader stays usable and retries by
+/// A failed read of a `PartitionReader` or a Consumer. The reader stays usable and retries by
 /// itself.
 ///
 /// The code is the code of the error, and the previous exception is the error itself, typed as
-/// any other call would throw it, for example a PendingOperationException.
+/// any other call would throw it, for example a `PendingOperationException`.
 #[php_class]
 #[php(name = "Iggy\\Exception\\ReadException")]
 #[php(extends(IggyException))]
@@ -132,7 +137,7 @@ pub struct ReadException {
 impl ReadException {
     /// The partition of the error, or null for an error of the whole reader.
     #[php(getter, change_case = "snake_case")]
-    pub fn partition_id(&self) -> Option<u32> {
+    pub const fn partition_id(&self) -> Option<u32> {
         self.partition_id
     }
 
@@ -145,15 +150,15 @@ impl ReadException {
     }
 
     /// Whether the reader stopped the partition after six refusals in a row that a retry does
-    /// not change, such as Unauthorized (41), or after one TieredReadFailed (96). A seek of the
+    /// not change, such as Unauthorized (41), or after one `TieredReadFailed` (96). A seek of the
     /// partition reads it again.
     #[php(getter, change_case = "snake_case")]
-    pub fn is_lasting_refusal(&self) -> bool {
+    pub const fn is_lasting_refusal(&self) -> bool {
         self.lasting_refusal
     }
 
     /// For messages that a lost read committed and that the reader could not read again: their
-    /// first and last offset, as [first, last]. The code is then FetchProgressUncertain
+    /// first and last offset, as [first, last]. The code is then `FetchProgressUncertain`
     /// (14010). Null for every other error. This error stops nothing and needs no seek. A
     /// batch that the reader holds after the range comes next, and a seek before the
     /// application takes it drops it. If the reader stopped the partition, the error that
@@ -175,11 +180,78 @@ impl From<&ReadError> for ReadException {
     }
 }
 
-pub(crate) trait IntoPhpException {
+/// A failed read of one topic of a `GeoConsumer`, or of its search for shadow topics. The
+/// consumer stays usable and the other topics read on.
+///
+/// The code and the previous exception are those of a `ReadException`.
+#[php_class]
+#[php(name = "Iggy\\Exception\\GeoReadException")]
+#[php(extends(IggyException))]
+#[derive(Default)]
+pub struct GeoReadException {
+    // ext-php-rs binds the properties of a class to its own Rust type, so this class cannot
+    // extend `ReadException` and reads its properties from here.
+    read: ReadException,
+    origin: Option<GeoOrigin>,
+    stream: Option<String>,
+}
+
+#[php_impl]
+impl GeoReadException {
+    /// The origin of the topic of the error, for `GeoConsumer::seek()`. Null for an error of the
+    /// consumer itself, such as a listing of the streams that failed.
+    #[php(getter)]
+    pub fn origin(&self) -> Option<GeoOrigin> {
+        self.origin.clone()
+    }
+
+    /// The stream of that topic, which can be a shadow stream. Null when `origin` is null.
+    #[php(getter)]
+    pub fn stream(&self) -> Option<String> {
+        self.stream.clone()
+    }
+
+    /// The partition of the error in the topic of `origin`, or null for an error of the whole
+    /// topic or of the consumer.
+    #[php(getter, change_case = "snake_case")]
+    pub const fn partition_id(&self) -> Option<u32> {
+        self.read.partition_id()
+    }
+
+    /// As `skip` of a `ReadException`.
+    #[php(getter)]
+    pub fn skip(&self) -> Option<PollingStrategy> {
+        self.read.skip()
+    }
+
+    /// As `is_lasting_refusal` of a `ReadException`.
+    #[php(getter, change_case = "snake_case")]
+    pub const fn is_lasting_refusal(&self) -> bool {
+        self.read.is_lasting_refusal()
+    }
+
+    /// As `lost` of a `ReadException`.
+    #[php(getter)]
+    pub fn lost(&self) -> Option<Vec<u64>> {
+        self.read.lost()
+    }
+}
+
+impl From<GeoReadError> for GeoReadException {
+    fn from(error: GeoReadError) -> Self {
+        Self {
+            read: ReadException::from(&error.error),
+            origin: error.origin.map(|inner| GeoOrigin { inner }),
+            stream: error.stream,
+        }
+    }
+}
+
+pub trait IntoPhpException {
     fn into_php_exception(self) -> PhpException;
 }
 
-pub(crate) fn to_php_exception(error: impl IntoPhpException) -> PhpException {
+pub fn to_php_exception(error: impl IntoPhpException) -> PhpException {
     error.into_php_exception()
 }
 
@@ -189,7 +261,7 @@ impl IntoPhpException for IggyError {
             return refusal.into_php_exception();
         }
         let message = self.to_string();
-        let code = self.as_code() as i32;
+        let code = self.as_code().cast_signed();
 
         match PendingOperationException::from_error(&self) {
             Some(exception) => thrown(exception_object(exception, &message, code, None)),
@@ -201,13 +273,24 @@ impl IntoPhpException for IggyError {
 impl IntoPhpException for ReadError {
     fn into_php_exception(self) -> PhpException {
         let message = self.to_string();
-        let code = self.error.as_code() as i32;
+        let code = self.error.as_code().cast_signed();
         let exception = ReadException::from(&self);
 
         thrown(
             error_object(&self.error)
                 .and_then(|error| exception_object(exception, &message, code, Some(error))),
         )
+    }
+}
+
+impl IntoPhpException for GeoReadError {
+    fn into_php_exception(self) -> PhpException {
+        let message = self.to_string();
+        let code = self.error.error.as_code().cast_signed();
+        let previous = error_object(&self.error.error);
+        let exception = GeoReadException::from(self);
+
+        thrown(previous.and_then(|error| exception_object(exception, &message, code, Some(error))))
     }
 }
 
@@ -272,7 +355,7 @@ impl HttpOptionRefusal {
 
 impl IntoPhpException for HttpOptionRefusal {
     fn into_php_exception(self) -> PhpException {
-        let code = self.error.as_code() as i32;
+        let code = self.error.as_code().cast_signed();
         PhpException::new(self.reason, code, exception_class(&self.error))
     }
 }
@@ -286,6 +369,10 @@ fn thrown(object: Result<Zval, Error>) -> PhpException {
 
 /// An exception object that carries Rust fields or a previous exception, which the generated
 /// constructor of its class cannot set.
+#[expect(
+    unsafe_code,
+    reason = "Zend receives a live exception object and arguments for the duration of the call"
+)]
 fn exception_object(
     exception: impl IntoZval,
     message: &str,
@@ -321,17 +408,19 @@ fn exception_object(
 /// The exception object that a call failing with `error` throws.
 fn error_object(error: &IggyError) -> Result<Zval, Error> {
     let message = error.to_string();
-    let code = error.as_code() as i32;
+    let code = error.as_code().cast_signed();
 
-    match PendingOperationException::from_error(error) {
-        Some(exception) => exception_object(exception, &message, code, None),
-        None => exception_object(
-            ZendObject::new(exception_class(error)),
-            &message,
-            code,
-            None,
-        ),
-    }
+    PendingOperationException::from_error(error).map_or_else(
+        || {
+            exception_object(
+                ZendObject::new(exception_class(error)),
+                &message,
+                code,
+                None,
+            )
+        },
+        |exception| exception_object(exception, &message, code, None),
+    )
 }
 
 fn exception_class(error: &IggyError) -> &'static ClassEntry {
@@ -353,6 +442,10 @@ enum PhpExceptionKind {
 }
 
 impl From<&IggyError> for PhpExceptionKind {
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "only these SDK errors carry the data exposed by this binding"
+    )]
     fn from(error: &IggyError) -> Self {
         match error {
             IggyError::Disconnected

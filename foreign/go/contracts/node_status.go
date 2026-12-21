@@ -40,7 +40,7 @@ const (
 
 func TryFrom(b byte) (ClusterNodeStatus, error) {
 	switch ClusterNodeStatus(b) {
-	case Healthy, Starting, Stopping, Unreachable, Maintenance:
+	case Healthy, Starting, Stopping, Unreachable, Maintenance, Unknown:
 		return ClusterNodeStatus(b), nil
 	default:
 		return 0, ierror.ErrInvalidCommand
@@ -66,8 +66,8 @@ func (s *ClusterNodeStatus) UnmarshalBinary(b []byte) error {
 }
 
 // String implements fmt.Stringer with lowercase names (matches serde/strum settings).
-func (s *ClusterNodeStatus) String() string {
-	switch *s {
+func (s ClusterNodeStatus) String() string {
+	switch s {
 	case Healthy:
 		return "healthy"
 	case Starting:

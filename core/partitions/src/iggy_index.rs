@@ -25,14 +25,14 @@ pub const IGGY_INDEX_SIZE: usize = std::mem::size_of::<u64>() * 3;
 /// decode that layout by hand, so a change here must change them too.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct IggyIndex {
-    pub offset: u64,
-    pub timestamp: u64,
-    pub position: u64,
+    pub(crate) offset: u64,
+    pub(crate) timestamp: u64,
+    pub(crate) position: u64,
 }
 
 impl IggyIndex {
     #[must_use]
-    pub const fn new(offset: u64, timestamp: u64, position: u64) -> Self {
+    pub(crate) const fn new(offset: u64, timestamp: u64, position: u64) -> Self {
         Self {
             offset,
             timestamp,
@@ -63,16 +63,6 @@ impl IggyIndexCache {
         Self {
             entries: Vec::with_capacity(capacity),
         }
-    }
-
-    #[must_use]
-    pub const fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    #[must_use]
-    pub const fn is_empty(&self) -> bool {
-        self.entries.is_empty()
     }
 
     pub fn insert(&mut self, offset: u64, timestamp: u64, position: u64) {

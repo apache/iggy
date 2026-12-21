@@ -15,6 +15,10 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Sends messages with typed user headers: strings, integers, floats, booleans
+//! and raw bytes. Run `typed-headers-consumer` to read them. `--help` lists the
+//! flags.
+
 use anyhow::Result;
 use bytes::Bytes;
 use iggy::prelude::*;
@@ -23,6 +27,7 @@ use iggy_examples::shared::system;
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::sync::Arc;
+use tokio::time::Instant;
 use tracing::info;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
@@ -33,7 +38,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let args = Args::parse_with_defaults("typed-headers-producer");
     Registry::default()
         .with(tracing_subscriber::fmt::layer())
-        .with(EnvFilter::try_from_default_env().unwrap_or(EnvFilter::new("INFO")))
+        .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("INFO")))
         .init();
     info!(
         "Typed headers producer has started, selected transport: {}",
@@ -48,13 +53,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
 }
 
 async fn produce_messages(args: &Args, client: &IggyClient) -> Result<(), Box<dyn Error>> {
-    let interval = args.get_interval();
+    let interval = args.get_interval()?;
     info!(
         "Messages will be sent to stream: {}, topic: {}, partition: {} with interval {}.",
         args.stream_id,
         args.topic_id,
         args.partition_id,
-        interval.map_or("none".to_string(), |i| i.as_human_time_string())
+        interval.map_or_else(|| "none".to_string(), |i| i.as_human_time_string())
     );
     let stream_id = args.stream_id.clone().try_into()?;
     let topic_id = args.topic_id.clone().try_into()?;
@@ -70,35 +75,40 @@ async fn produce_messages(args: &Args, client: &IggyClient) -> Result<(), Box<dy
         }
 
         if let Some(interval) = &mut interval {
-            interval.tick().await;
+            let _: Instant = interval.tick().await;
         }
 
         let mut messages = Vec::new();
         for _ in 0..args.messages_per_batch {
             message_id += 1;
 
-            let mut headers = BTreeMap::new();
-            headers.insert(
-                HeaderKey::try_from("event_type")?,
-                HeaderValue::try_from("user_action")?,
-            );
-            headers.insert(1u32.into(), message_id.into());
-            headers.insert(
-                HeaderKey::try_from("important")?,
-                message_id.is_multiple_of(5).into(),
-            );
-            headers.insert(44u32.into(), (message_id as f64 * 2.0).into());
-            headers.insert(
-                HeaderKey::try_from("trace_id")?,
-                (message_id as i128 * 1_000_000_000_000).into(),
-            );
-            headers.insert(
-                HeaderKey::try_from([0xDE, 0xAD].as_slice())?,
-                HeaderValue::try_from([0xBE, 0xEF, 0xCA, 0xFE].as_slice())?,
-            );
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "message IDs stay far below 2^53, so the float header is exact"
+            )]
+            let headers = BTreeMap::from([
+                (
+                    HeaderKey::try_from("event_type")?,
+                    HeaderValue::try_from("user_action")?,
+                ),
+                (1u32.into(), message_id.into()),
+                (
+                    HeaderKey::try_from("important")?,
+                    message_id.is_multiple_of(5).into(),
+                ),
+                (44u32.into(), (message_id as f64 * 2.0).into()),
+                (
+                    HeaderKey::try_from("trace_id")?,
+                    (i128::from(message_id) * 1_000_000_000_000).into(),
+                ),
+                (
+                    HeaderKey::try_from([0xDE, 0xAD].as_slice())?,
+                    HeaderValue::try_from([0xBE, 0xEF, 0xCA, 0xFE].as_slice())?,
+                ),
+            ]);
 
             let payload =
-                format!(r#"{{"message_id":{message_id},"content":"Hello from typed headers!"}}"#,);
+                format!(r#"{{"message_id":{message_id},"content":"Hello from typed headers!"}}"#);
 
             let message = IggyMessage::builder()
                 .payload(Bytes::from(payload))
@@ -107,7 +117,7 @@ async fn produce_messages(args: &Args, client: &IggyClient) -> Result<(), Box<dy
             messages.push(message);
         }
 
-        client
+        let _: SendMessagesResponse = client
             .send_messages(&stream_id, &topic_id, &partitioning, &mut messages)
             .await?;
         sent_batches += 1;

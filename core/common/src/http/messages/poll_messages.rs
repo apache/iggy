@@ -20,7 +20,9 @@ use crate::error::IggyError;
 use crate::{Identifier, PollingStrategy, Validatable};
 use serde::{Deserialize, Serialize};
 
+/// The partition that an HTTP poll without a `partition_id` reads.
 pub const DEFAULT_PARTITION_ID: u32 = 0;
+/// The message count of an HTTP poll without a `count`.
 pub const DEFAULT_NUMBER_OF_MESSAGES_TO_POLL: u32 = 10;
 
 /// `PollMessages` command is used to poll messages from a topic in a stream.
@@ -32,7 +34,7 @@ pub const DEFAULT_NUMBER_OF_MESSAGES_TO_POLL: u32 = 10;
 /// - `strategy` - polling strategy which specifies from where to start polling messages.
 /// - `count` - number of messages to poll.
 /// - `auto_commit` - whether to commit offset on the server automatically after polling the messages.
-#[derive(Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PollMessages {
     /// Consumer which will poll messages. Either regular consumer or consumer group.
     #[serde(flatten)]
@@ -62,24 +64,29 @@ pub struct PollMessages {
 }
 
 impl PollMessages {
-    pub fn default_number_of_messages_to_poll() -> u32 {
+    /// [`DEFAULT_NUMBER_OF_MESSAGES_TO_POLL`], the serde default of `count`.
+    #[must_use]
+    pub const fn default_number_of_messages_to_poll() -> u32 {
         DEFAULT_NUMBER_OF_MESSAGES_TO_POLL
     }
 
-    pub fn default_partition_id() -> Option<u32> {
+    /// [`DEFAULT_PARTITION_ID`], the serde default of `partition_id`.
+    #[must_use]
+    pub const fn default_partition_id() -> Option<u32> {
         Some(DEFAULT_PARTITION_ID)
     }
 }
 
 impl Default for PollMessages {
+    #[expect(clippy::unwrap_used, reason = "Identifier::numeric accepts every u32")]
     fn default() -> Self {
         Self {
             consumer: Consumer::default(),
             stream_id: Identifier::numeric(1).unwrap(),
             topic_id: Identifier::numeric(1).unwrap(),
-            partition_id: PollMessages::default_partition_id(),
+            partition_id: Self::default_partition_id(),
             strategy: PollingStrategy::default(),
-            count: PollMessages::default_number_of_messages_to_poll(),
+            count: Self::default_number_of_messages_to_poll(),
             auto_commit: false,
         }
     }

@@ -35,7 +35,7 @@ pub use crate::clients::client_builder::IggyClientBuilder;
 pub use crate::clients::consumer::{IggyConsumer, IggyConsumerState, ReceivedMessage};
 pub use crate::clients::consumer_builder::IggyConsumerBuilder;
 pub use crate::clients::geo_consumer::{
-    GeoOrigin, GeoReadError, GeoReceivedMessage, GeoSources, IggyGeoConsumer,
+    GeoOrigin, GeoRead, GeoReadError, GeoReceivedMessage, GeoSources, IggyGeoConsumer,
 };
 pub use crate::clients::geo_consumer_builder::IggyGeoConsumerBuilder;
 pub use crate::clients::producer::IggyProducer;
@@ -53,38 +53,56 @@ pub use crate::stream_builder::{IggyProducerConfig, IggyStreamProducer};
 pub use crate::stream_builder::{IggyStream, IggyStreamConfig};
 pub use crate::tcp::tcp_client::TcpClient;
 pub use crate::websocket::websocket_client::WebSocketClient;
+#[expect(deprecated, reason = "retain the original request name in the prelude")]
+pub use iggy_common::CancelClusterAdmission;
+#[doc(hidden)]
+pub use iggy_common::parse_hex_u128;
 pub use iggy_common::{
-    AdmitClusterNode, CancelClusterAdmission, ClusterCommittedRole, ClusterGroupProgress,
-    ClusterMember, ClusterMemberIntent, ClusterMembers, ClusterMutation, ClusterNodeEndpoint,
-    ClusterNodeId, ClusterObservation, ClusterObserverRole, ClusterOperation,
-    ClusterOperationBlocker, ClusterOperationKind, ClusterOperationSelector, ClusterOperationState,
-    ClusterReachability, ClusterRequestId, JoinGrantSecret, JoinGrantVerifier,
-    MAX_ADMISSION_TTL_US, MemberObservation, StorageIncarnation,
+    ActivateRelease, AdmitClusterNode, AdvertisedAddress, AdvertisedAddressError,
+    CancelClusterOperation, ClusterActivationBlocker, ClusterActivationBlockerReason,
+    ClusterActivationStatus, ClusterCommittedRole, ClusterGroupActivation, ClusterGroupMovePhase,
+    ClusterGroupMovement, ClusterGroupProgress, ClusterIdentity, ClusterMember,
+    ClusterMemberIntent, ClusterMembers, ClusterMetadataQuorum, ClusterMetadataTransition,
+    ClusterMutation, ClusterNodeEndpoint, ClusterNodeId, ClusterNodeStop, ClusterObservation,
+    ClusterObserverRole, ClusterOperation, ClusterOperationBlocker, ClusterOperationChoice,
+    ClusterOperationKind, ClusterOperationSelector, ClusterOperationState, ClusterPlacementPhase,
+    ClusterPlacementStatus, ClusterReachability, ClusterRequestId, ClusterStoreBlocker,
+    EvacuateClusterNode, JoinGrantSecret, JoinGrantVerifier, MAX_ADMISSION_TTL_US,
+    MaintainClusterNode, MemberObservation, MoveClusterPartition, PartitionStoreBlocker,
+    PromoteMetadataVoters, RedistributeClusterNodes, RemoveMetadataVoter, ReplaceClusterNode,
+    ReplicaEndpoint, ReplicaEndpointError, StorageIncarnation,
 };
 pub use iggy_common::{
     Aes256GcmEncryptor, Args, ArgsOptional, AutoCommit, AutoLogin, BatchProducer, CacheMetrics,
-    CacheMetricsKey, Checkpoint, ClientError, ClientInfoDetails, ClusterMetadata, ClusterNode,
-    ClusterNodeRole, ClusterNodeStatus, CommitAfter, CommitEvery, CommitPolicy,
+    CacheMetricsKey, Checkpoint, ClientError, ClientInfo, ClientInfoDetails, ClusterMetadata,
+    ClusterNode, ClusterNodeRole, ClusterNodeStatus, CommitAfter, CommitEvery, CommitPolicy,
     CompressionAlgorithm, Consumer, ConsumerGroup, ConsumerGroupAssignment, ConsumerGroupDetails,
-    ConsumerGroupMember, ConsumerKind, Credentials, Durability, EncryptorKind, GeoMode,
-    GeoTopicDurations, GlobalPermissions, HeaderField, HeaderFieldMarker, HeaderKey, HeaderKind,
-    HeaderValue, HttpClientConfig, HttpClientConfigBuilder, HttpMethod, IdKind, Identifier,
-    IdentityInfo, IggyByteSize, IggyDuration, IggyError, IggyExpiry, IggyIndexView, IggyMessage,
-    IggyMessageHeader, IggyMessageHeaderView, IggyMessageView, IggyMessageViewIterator,
-    IggyTimestamp, MaxTopicSize, NonZeroDurationError, NonZeroIggyDuration, OptionKey, OptionSpec,
-    OptionValue, OptionsScope, Partition, PartitionContext, PartitionResizePolicy, Partitioner,
-    Partitioning, PendingOperationsConfig, Permissions, PersonalAccessTokenExpiry, PollMessages,
-    PollOptions, PolledMessages, PollingKind, PollingStrategy, QuicClientConfig,
-    QuicClientConfigBuilder, QuicClientReconnectionConfig, ResourceOptions, SendMessages,
-    SendMessagesConfirmationResponse, SendMessagesResponse, Sizeable, SnapshotCompression, Stats,
-    Stream, StreamCreateOptions, StreamDetails, StreamEncryptionKey, StreamEncryptionSource,
-    StreamPermissions, StreamUpdateOptions, SystemSnapshotType, TcpClientConfig,
-    TcpClientConfigBuilder, TcpClientReconnectionConfig, Topic, TopicCreateOptions, TopicDetails,
-    TopicPermissions, TopicReadCache, TopicResolvedOptions, TopicType, TopicUpdateOptions,
-    TransportEndpoints, TransportProtocol, UndecodedRecord, UserCreateOptions, UserId, UserInfo,
-    UserInfoDetails, UserStatus, UserUpdateOptions, Validatable, WebSocketClientConfig,
-    WebSocketClientConfigBuilder, WebSocketClientReconnectionConfig, WebSocketConfig, defaults,
-    locking, topic_option_keys,
+    ConsumerGroupInfo, ConsumerGroupMember, ConsumerKind, Credentials, Durability, EncryptorKind,
+    GeoMode, GeoTopicDurations, GlobalPermissions, HeaderField, HeaderFieldMarker, HeaderKey,
+    HeaderKind, HeaderValue, HttpClientConfig, HttpClientConfigBuilder, HttpMethod, IdKind,
+    Identifier, IdentityInfo, IggyByteSize, IggyDuration, IggyError, IggyExpiry, IggyIndexView,
+    IggyMessage, IggyMessageHeader, IggyMessageHeaderView, IggyMessageView,
+    IggyMessageViewIterator, IggyTimestamp, MaxTopicSize, NonZeroDurationError,
+    NonZeroIggyDuration, OptionKey, OptionSpec, OptionValue, OptionsScope, Partition,
+    PartitionContext, PartitionResizePolicy, Partitioner, Partitioning, PendingOperationsConfig,
+    Permissions, PersonalAccessTokenExpiry, PollMessages, PollOptions, PolledMessages, PollingKind,
+    PollingStrategy, QuicClientConfig, QuicClientConfigBuilder, QuicClientReconnectionConfig,
+    ResourceOptions, SendMessages, SendMessagesConfirmationResponse, SendMessagesResponse,
+    Sizeable, SnapshotCompression, Stats, Stream, StreamCreateOptions, StreamDetails,
+    StreamEncryptionKey, StreamEncryptionSource, StreamPermissions, StreamUpdateOptions,
+    SystemSnapshotType, TcpClientConfig, TcpClientConfigBuilder, TcpClientReconnectionConfig,
+    Topic, TopicCreateOptions, TopicDetails, TopicPermissions, TopicReadCache,
+    TopicResolvedOptions, TopicType, TopicUpdateOptions, TransportEndpoints, TransportProtocol,
+    UndecodedRecord, UserCreateOptions, UserId, UserInfo, UserInfoDetails, UserStatus,
+    UserUpdateOptions, Validatable, WebSocketClientConfig, WebSocketClientConfigBuilder,
+    WebSocketClientReconnectionConfig, WebSocketConfig, defaults, locking, topic_option_keys,
+};
+pub use iggy_common::{
+    AttestMigration, BeginImport, BeginMigration, ClusterMigrationBlocker,
+    ClusterMigrationBlockerReason, ClusterMigrationDecision, ClusterMigrationPhase,
+    ClusterMigrationStatus, ClusterUid, DecideMigration, MigrationAttestation, MigrationDecision,
+    MigrationDigest, MigrationId, MigrationOpening, MigrationSignature, OpenImport, PrepareImport,
+    SealMigration,
 };
 pub use iggy_common::{
     Client, ClusterClient, ConsumerGroupClient, ConsumerOffsetClient, MessageClient,

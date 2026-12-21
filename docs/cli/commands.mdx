@@ -284,7 +284,7 @@ iggy client get 42
 
 ## cluster
 
-Cluster operations. Subcommands: `metadata` (alias `m`), `members` (alias `mem`), `operation` (alias `op`), `admit` (alias `a`) and `cancel`. Every subcommand but `metadata` needs the `manage_servers` permission.
+Every subcommand but `metadata` needs the `manage_servers` permission. See [Scale a running cluster](/docs/clustering/deploy#scale-a-running-cluster) for the order of the steps. The placement examples below show separate choices.
 
 ```bash
 iggy cluster metadata
@@ -300,24 +300,70 @@ iggy cluster operation --operation-id 42 --limit 50
 iggy cluster operation --request-id 0123456789abcdef0123456789abcdef
 
 # Admit a node absent from the static roster as a nonvoting learner:
-# name, replica plane IP and replica port
-iggy cluster admit joiner 10.0.0.9 8091 --tcp-port 8090 --ttl 1h
+# name, replica IP or DNS hostname and replica port
+iggy cluster admit joiner joiner.example.org 8091 --tcp-port 8090 --ttl 1h
 
-# Cancel a pending admission and revoke its grant
+iggy cluster move 0 0 1 0,1,3 --primary 3
+iggy cluster evacuate 2
+iggy cluster redistribute 3 4
+iggy cluster replace 2 5
+iggy cluster maintain 1
+iggy cluster promote-voters 3 4 --primary 0
+iggy cluster remove-voter 2 --primary 0
+
+# Use the revision reported by cluster members
+iggy cluster activate-release 1 2 --expected-revision 41
+
+# Export to another cluster: begin with a target cluster uid, generation and
+# verifier, seal with a deadline, then grant with the sealed manifest and proof or abort
+iggy cluster migration begin 000000000000000000000000000000bb 1 --verifier <HEX>
+iggy cluster migration seal 42 --deadline-us 1800000000000000
+iggy cluster migration grant 42 --evidence <HEX> --final-manifest <HEX> --target-root <HEX> --proof <HEX>
+iggy cluster migration attest 42 <CHALLENGE> --node 1
+
+# Cancel an admission, stop starting placement moves, or close maintenance
 iggy cluster cancel 42
 ```
 
 `members` and `operation` take the page flags of the other lists: `--limit N` prints at most N rows and ends with a `next: <CURSOR>` line when more follow, `--after <CURSOR>` prints the rows after that cursor, and without `--limit` the command reads every row. `members` also takes `--desc`. `operation` refuses it, because the partition groups of an operation follow in ascending namespace order only.
 
-`admit` mints the join secret and prints it with the request id and the expiry before it sends the request. The joining node reads the secret from its join settings. `--ttl` sets how long the grant stays valid, 1 hour by default and at most 7 days. The CLI refuses zero or a longer value before it mints the secret. A value within a minute of the cap expires a minute early, so a client clock up to a minute ahead of the primary's still passes. The cluster refuses an expiry more than 7 days after it commits the request with `ClusterInvalidAdmissionExpiry`.
+`admit` mints the join secret and prints it with the request id and the expiry before it sends the request. The joining node reads the secret from its join settings.
+
+The host given to `admit` is the node's replica-plane address. Once the node is promoted to a metadata voter, cluster metadata and HTTP redirects hand that host to clients, and the node's `advertised_address` and `advertised_addresses` settings do not apply, so it must be reachable by clients too.
+
+`--ttl` sets how long the grant stays valid, 1 hour by default and at most 7 days. The CLI refuses zero or a longer value before it mints the secret. A value within a minute of the cap expires a minute early, so a client clock up to a minute ahead of the primary's still passes. The cluster refuses an expiry more than 7 days after it commits the request with `ClusterInvalidAdmissionExpiry`.
 
 To repeat a request whose reply was lost, repeat the original arguments with the printed `--request-id` and `--expires-at`, and the printed join secret in `--secret` or `IGGY_CLUSTER_JOIN_SECRET`. A fresh `admit` ignores `IGGY_CLUSTER_JOIN_SECRET` and mints a new secret, so a value still exported from an earlier admission does not match it. `--secret` wins over the variable. The retry returns the original operation and does not print the secret again. `--secret` and `--expires-at` require `--request-id`.
 
+Placement and voter changes print their request ID before sending, including with `--quiet`. If the reply is lost, repeat the same arguments with the printed `--request-id`. Use `cluster operation --request-id` to look up the result. Cancelling a placement lets moves already in progress finish.
+
 `cancel` prints its request id before it sends the request, and a lost cancel is repeated with `--request-id`. A repeated `cancel` that the cluster applied before ends with `cancelled before`. A repeated `admit` ends with `before, now <state>`, the state of the operation read after the reply, such as `pending`, `bound`, `cancelled` or `expired`. `iggy cluster operation --request-id` finds the operation that a request started.
+
+### Migration decisions
+
+`iggy cluster migration` controls the source export. Choose either `grant` or `abort`. Before granting, finish the import, compare the destination with the sealed source and confirm every partition fence. A grant permanently stops writes on the source.
+
+To abandon export 42 before the grant, use `iggy cluster migration abort 42`. Wait for the source to unseal. Keep the abandoned destination isolated.
+
+For `begin`, use the destination cluster UID as 32 hexadecimal digits and pass `--verifier` with the 64-hex-digit Ed25519 public key. Record the migration ID and generation. If a reply is lost, repeat the original arguments with `--request-id` and `--expected-revision`. A retry of `begin` also requires the original `--migration-id`. For `seal`, `grant`, `abort` and `attest`, use the source operation ID. Pass `--deadline-us` to `seal` with the absolute pause deadline in Unix microseconds, and repeat the exact deadline on retry.
+
+Each digest, verifier and challenge takes 64 hexadecimal digits, and `--proof` on `grant` takes a 128-hex-digit Ed25519 signature over the prepared destination. Use a fresh nonzero challenge. `attest` prints one voter's reply as JSON. A single reply cannot authorize the destination to open. See [Migration status and requests](/docs/binary-protocol/commands#migration-status-and-requests) for the signed fields.
+
+### Release activation
+
+To inspect release activation, run `iggy cluster operation --operation-id 42` with the returned operation ID. Before dispatch is authorized, `iggy cluster cancel 42 --expected-revision 42` cancels the intent if the current cluster revision is 42. To repeat a lost activation or cancellation, use the original arguments, including the printed request ID and expected revision.
 
 ## consumer-group
 
 Manage consumer groups of a topic. Subcommands: `create`, `delete`, `get`, `list`.
+
+`consumer-group get` lists each partition, its assigned member, current and stored offsets, and lag.
+Lag is the current offset minus the last consumed offset, with a minimum of zero.
+If the group has no stored offset, the stored offset column shows `-` and lag is the partition's reported message count.
+An unassigned partition shows `-` in the member column.
+
+The CLI reads assignments, partition statistics and offsets separately. Statistics can trail recent writes.
+If an offset read fails or times out, the CLI prints `error` in that row's offset and lag columns, prints the other rows and exits with a nonzero status.
 
 ```bash
 # Server assigns the group ID

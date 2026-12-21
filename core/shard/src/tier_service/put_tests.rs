@@ -18,6 +18,15 @@
 //! The puts of a tier store against a provider that a script drives, on a
 //! clock that moves only when nothing else can run, so no test sleeps.
 
+#![expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    reason = "test code discards the results that it does not assert on, reuses names for each step, \
+              and drops the values that it does not check with `let _`"
+)]
+
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
@@ -35,9 +44,10 @@ use futures::channel::oneshot;
 use futures::future::{self, LocalBoxFuture};
 use futures::{FutureExt, StreamExt};
 use iggy_object_store::{
-    DeleteOutcome, FreshObjectId, KeyLayout, ListPage, ListRequest, MemoryStore, ObjectMeta,
-    ObjectRange, ObjectStore, ObjectStoreError, PartsLimits, PartsUpload, PutBody, PutMode,
-    PutOptions, PutParts, StoredPart, SweptUploads, UserMetadata,
+    ComposeSource, DeleteOutcome, FreshObjectId, KeyLayout, ListPage, ListRequest, MemoryStore,
+    ObjectMeta, ObjectRange, ObjectStore, ObjectStoreError, PartsLimits, PartsUpload, PutBody,
+    PutMode, PutOptions, PutOutcome, PutParts, StoredPart, SweptUploads, UserMetadata,
+    compose_unsupported,
 };
 use message_bus::{
     BusMessage, ConnectionLostFn, JoinHandle, MessageBus, ReplicaForwardFn, SendError,
@@ -49,6 +59,7 @@ use super::{
     PUT_ID_METADATA, PartsPolicy, SecondAttempts, StoreCallPolicy, StoreWriter, TierStore,
 };
 
+mod compose;
 mod parts;
 
 const MIB: usize = 1024 * 1024;
@@ -322,8 +333,12 @@ struct ScriptedStore {
     part_attempts: Cell<usize>,
     parts_running: Rc<Cell<usize>>,
     most_parts_running: Rc<Cell<usize>>,
+    /// Parts that the store stored after their upload was gone.
+    orphaned_parts: Rc<Cell<usize>>,
     completions: Cell<usize>,
     aborts: Cell<usize>,
+    /// Whether an abort removes the upload but never answers.
+    abort_hangs: Cell<bool>,
     /// Reads of an object's bytes.
     gets: Cell<usize>,
     /// How long a begin of an upload in parts takes.
@@ -383,8 +398,10 @@ impl ScriptedStore {
             part_attempts: Cell::new(0),
             parts_running: Rc::default(),
             most_parts_running: Rc::default(),
+            orphaned_parts: Rc::default(),
             completions: Cell::new(0),
             aborts: Cell::new(0),
+            abort_hangs: Cell::new(false),
             gets: Cell::new(0),
             begin_delay: Cell::new(Duration::ZERO),
             releases: Cell::new(0),
@@ -437,7 +454,7 @@ impl ScriptedStore {
         bytes: Vec<u8>,
         options: &PutOptions,
         script: Script,
-    ) -> oneshot::Receiver<Result<(), ObjectStoreError>> {
+    ) -> oneshot::Receiver<Result<PutOutcome, ObjectStoreError>> {
         let (answer, answered) = oneshot::channel();
         let objects = Rc::clone(&self.objects);
         let commits = Rc::clone(&self.commits);
@@ -451,7 +468,7 @@ impl ScriptedStore {
                 .put(&key, PutBody::from_bytes(bytes), &options)
                 .await;
             match &committed {
-                Ok(()) => commits.set(commits.get() + 1),
+                Ok(_) => commits.set(commits.get() + 1),
                 Err(ObjectStoreError::PreconditionFailed { .. }) => {
                     refusals.set(refusals.get() + 1);
                 }
@@ -469,7 +486,7 @@ impl ObjectStore for ScriptedStore {
         key: &str,
         body: PutBody,
         options: &PutOptions,
-    ) -> Result<(), ObjectStoreError> {
+    ) -> Result<PutOutcome, ObjectStoreError> {
         self.puts.borrow_mut().push(options.clone());
         let script = self
             .scripts
@@ -566,63 +583,44 @@ impl ObjectStore for ScriptedStore {
         crc32c: u32,
     ) -> Result<StoredPart, ObjectStoreError> {
         let _running = Running::new(&self.parts_running, &self.most_parts_running);
-        self.part_attempts.set(self.part_attempts.get() + 1);
-        let script = self
-            .part_scripts
-            .borrow_mut()
-            .pop_front()
-            .unwrap_or(Script::of(Outcome::Commit));
-        let lost = match script.outcome {
-            Outcome::NotSent => {
-                return Err(ObjectStoreError::NotSent("connection refused".to_owned()));
-            }
-            Outcome::Hang => {
-                self.take(body, script).await?;
-                return future::pending().await;
-            }
-            Outcome::Refuse(error) => {
-                self.take(body, script).await?;
-                self.bus
-                    .sleep(script.commit_after + script.answer_after)
-                    .await;
-                return Err(error());
-            }
-            Outcome::LoseAnswer(error) => Some(error),
-            Outcome::Commit => None,
-        };
+        let script = self.next_part_script();
+        if matches!(script.outcome, Outcome::NotSent) {
+            return Err(ObjectStoreError::NotSent("connection refused".to_owned()));
+        }
         let bytes = self.take(body, script).await?;
         if PutBody::from_bytes(bytes.clone()).crc32c() != Some(crc32c) {
             return Err(ObjectStoreError::ChecksumMismatch {
                 key: upload.key.clone(),
             });
         }
-        // The store side, which commits the part whether the caller waits or
-        // not.
-        let (answer, answered) = oneshot::channel();
-        let uploads = Rc::clone(&self.uploads);
-        let bus = self.bus.clone();
-        let id = upload.id.clone();
-        let key = upload.key.clone();
-        self.bus.spawn(async move {
-            bus.sleep(script.commit_after).await;
-            let stored = match uploads.borrow_mut().get_mut(&id) {
-                Some(pending) => {
-                    pending.parts.insert(number, bytes);
-                    Ok(StoredPart {
-                        number,
-                        tag: format!("etag-{number}"),
-                        crc32c,
-                    })
-                }
-                None => Err(ObjectStoreError::NotFound { key }),
-            };
-            let _ = answer.send(stored);
-        });
-        let stored = answered
-            .await
-            .unwrap_or_else(|_| Err(ObjectStoreError::Transport("no commit".to_owned())));
-        self.bus.sleep(script.answer_after).await;
-        lost.map_or(stored, |error| Err(error()))
+        self.store_part(upload, number, bytes, script).await
+    }
+
+    /// One part for each source, as on S3.
+    fn compose_parts<'a>(
+        &self,
+        sources: &'a [ComposeSource],
+    ) -> Result<Vec<&'a [ComposeSource]>, ObjectStoreError> {
+        match self.limits.get() {
+            Some(_) => Ok(sources.chunks(1).collect()),
+            None => Err(compose_unsupported()),
+        }
+    }
+
+    async fn copy_part(
+        &self,
+        upload: &PartsUpload,
+        number: u32,
+        sources: &[ComposeSource],
+    ) -> Result<StoredPart, ObjectStoreError> {
+        let _running = Running::new(&self.parts_running, &self.most_parts_running);
+        let script = self.next_part_script();
+        let mut bytes = Vec::new();
+        for source in sources {
+            let range = self.objects.get_range(&source.key, 0..u64::MAX).await?;
+            bytes.extend_from_slice(&range.bytes);
+        }
+        self.store_part(upload, number, bytes, script).await
     }
 
     async fn complete_parts(
@@ -678,7 +676,7 @@ impl ObjectStore for ScriptedStore {
                 .put(&key, PutBody::from_bytes(bytes), &options)
                 .await;
             match &created {
-                Ok(()) => {
+                Ok(_) => {
                     commits.set(commits.get() + 1);
                     uploads.borrow_mut().remove(&id);
                 }
@@ -687,7 +685,7 @@ impl ObjectStore for ScriptedStore {
                 }
                 Err(_) => {}
             }
-            let _ = answer.send(created);
+            let _ = answer.send(created.map(drop));
         });
         let created = answered
             .await
@@ -704,14 +702,13 @@ impl ObjectStore for ScriptedStore {
         Ok(())
     }
 
-    fn abort_parts(
-        &self,
-        upload: &PartsUpload,
-        _parts: u32,
-    ) -> impl Future<Output = Result<(), ObjectStoreError>> {
+    async fn abort_parts(&self, upload: &PartsUpload, _parts: u32) -> Result<(), ObjectStoreError> {
         self.aborts.set(self.aborts.get() + 1);
         self.uploads.borrow_mut().remove(&upload.id);
-        future::ready(Ok(()))
+        if self.abort_hangs.get() {
+            future::pending::<()>().await;
+        }
+        Ok(())
     }
 
     fn sweep_uploads(
@@ -744,6 +741,64 @@ impl ScriptedStore {
             key: key.to_owned(),
             id,
         })
+    }
+
+    /// Counts an attempt at a part, and returns what it does.
+    fn next_part_script(&self) -> Script {
+        self.part_attempts.set(self.part_attempts.get() + 1);
+        self.part_scripts
+            .borrow_mut()
+            .pop_front()
+            .unwrap_or(Script::of(Outcome::Commit))
+    }
+
+    /// The store side of a part whose `bytes` arrived, which stores the part
+    /// whether the caller waits or not, and the answer it gives.
+    async fn store_part(
+        &self,
+        upload: &PartsUpload,
+        number: u32,
+        bytes: Vec<u8>,
+        script: Script,
+    ) -> Result<StoredPart, ObjectStoreError> {
+        let lost = match script.outcome {
+            Outcome::Hang => return future::pending().await,
+            Outcome::Refuse(error) => {
+                self.bus
+                    .sleep(script.commit_after + script.answer_after)
+                    .await;
+                return Err(error());
+            }
+            Outcome::LoseAnswer(error) => Some(error),
+            Outcome::Commit | Outcome::NotSent => None,
+        };
+        let (answer, answered) = oneshot::channel();
+        let uploads = Rc::clone(&self.uploads);
+        let orphaned = Rc::clone(&self.orphaned_parts);
+        let bus = self.bus.clone();
+        let id = upload.id.clone();
+        let key = upload.key.clone();
+        self.bus.spawn(async move {
+            bus.sleep(script.commit_after).await;
+            let stored = if let Some(pending) = uploads.borrow_mut().get_mut(&id) {
+                let crc32c = crc32c::crc32c(&bytes);
+                pending.parts.insert(number, bytes);
+                Ok(StoredPart {
+                    number,
+                    tag: format!("etag-{number}"),
+                    crc32c,
+                })
+            } else {
+                orphaned.set(orphaned.get() + 1);
+                Err(ObjectStoreError::NotFound { key })
+            };
+            let _ = answer.send(stored);
+        });
+        let stored = answered
+            .await
+            .unwrap_or_else(|_| Err(ObjectStoreError::Transport("no commit".to_owned())));
+        self.bus.sleep(script.answer_after).await;
+        lost.map_or(stored, |error| Err(error()))
     }
 
     /// A sweep of the uploads that began more than `older_than` ago.

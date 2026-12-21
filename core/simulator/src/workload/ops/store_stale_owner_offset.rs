@@ -27,21 +27,21 @@ use rand_xoshiro::Xoshiro256PlusPlus;
 use server_common::Message;
 
 #[derive(Debug, Clone)]
-pub struct Input {
-    pub captured: CapturedOwner,
-    pub group_id: u32,
-    pub offset: u64,
+pub(crate) struct Input {
+    pub(crate) captured: CapturedOwner,
+    pub(crate) group_id: u32,
+    pub(crate) offset: u64,
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
-pub enum Outcome {
+pub(crate) enum Outcome {
     Refused,
 }
 
-pub const OUTCOMES: &[Outcome] = &[Outcome::Refused];
+pub(crate) const OUTCOMES: &[Outcome] = &[Outcome::Refused];
 
-pub fn sample(
-    shadow: &mut Shadow,
+pub(crate) fn sample(
+    shadow: &Shadow,
     _outcome: Outcome,
     prng: &mut Xoshiro256PlusPlus,
     _options: &WorkloadOptions,
@@ -56,7 +56,7 @@ pub fn sample(
 }
 
 #[must_use]
-pub fn build_message(client: &SimClient, input: &Input) -> Message<RoutedRequestHeader> {
+pub(crate) fn build_message(client: &SimClient, input: &Input) -> Message<RoutedRequestHeader> {
     let captured = input.captured;
     client
         .store_consumer_offset(
@@ -76,11 +76,11 @@ pub fn build_message(client: &SimClient, input: &Input) -> Message<RoutedRequest
 }
 
 #[must_use]
-pub const fn classify_reply(_code: u32) -> Outcome {
+pub(crate) const fn classify_reply(_code: u32) -> Outcome {
     Outcome::Refused
 }
 
 #[must_use]
-pub const fn predicted_effect(_input: &Input, _outcome: Outcome) -> Effect {
+pub(crate) const fn predicted_effect(_input: &Input, _outcome: Outcome) -> Effect {
     Effect::None
 }

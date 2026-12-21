@@ -45,11 +45,11 @@ import org.apache.iggy.message.DeferredPollOptions;
 import org.apache.iggy.message.PollingKind;
 import org.apache.iggy.partition.PartitionContext;
 import org.apache.iggy.partition.PartitionRoute;
-import org.apache.iggy.serde.BytesDeserializer;
 import org.apache.iggy.serde.BytesSerializer;
 import org.apache.iggy.serde.CommandCode;
 
 import java.io.IOException;
+import java.math.BigInteger;
 import java.time.Duration;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
@@ -60,6 +60,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.NavigableMap;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
@@ -93,7 +94,6 @@ final class PollRouter {
     private static final int DEFERRED_MAX_BYTES_OFFSET = Long.BYTES + Integer.BYTES;
     private static final int DEFERRED_TIMEOUT_OFFSET = Long.BYTES + 2 * Integer.BYTES;
 
-    private static final int MAX_ROUTES = 4096;
     private static final int MAX_CONNECTIONS = 256;
     private static final int MAX_PENDING_POLLS = 4096;
     private static final long RETRY_INTERVAL_MILLIS = 50;
@@ -103,7 +103,7 @@ final class PollRouter {
     private final Supplier<AsyncTcpConnection> coordinator;
     private final Function<ConnectionInfo, AsyncTcpConnection> connectData;
     private final Duration pollTimeout;
-    private final Map<TargetKey, Route> routes = new LinkedHashMap<>(16, 0.75f, true);
+    private final PartitionRoutes routes = new PartitionRoutes();
     private Supplier<ConnectionInfo> coordinatorEndpoint;
     private ConnectionInfo configuredEndpoint;
     private int activeDials;
@@ -113,11 +113,12 @@ final class PollRouter {
     private final Set<Poll> deferredWaiting = new LinkedHashSet<>();
     private int activeDeferredPolls;
     private volatile int rosterSize;
+    private boolean clustered;
+    private final RosterRefresh rosterRefresh = new RosterRefresh(this::observeTopology);
     private final NavigableMap<Integer, ConnectionInfo> replicas = new TreeMap<>();
     // Read without the monitor: a slot opens its link under the slot monitor, and the client reads this there to size
     // the dial timeout.
     private volatile ConnectionInfo metadataPrimary;
-    private final Map<TargetKey, Long> partitionCounts = new HashMap<>();
 
     PollRouter(Supplier<AsyncTcpConnection> coordinator, Function<ConnectionInfo, AsyncTcpConnection> connectData) {
         this(coordinator, connectData, POLL_TIMEOUT);
@@ -169,6 +170,10 @@ final class PollRouter {
                 PartitionContext.EMPTY,
                 0,
                 false,
+                -1,
+                BigInteger.ZERO,
+                0,
+                0,
                 0,
                 false,
                 null);
@@ -396,9 +401,9 @@ final class PollRouter {
         byte[] target = takeBytes(query);
         TargetKey topicKey = TargetKey.of(target).topic();
         synchronized (this) {
-            Long count = partitionCounts.get(topicKey);
-            if (count != null) {
-                return CompletableFuture.completedFuture(count);
+            Route latest = routes.countSource(topicKey);
+            if (latest != null && routeIsCurrent(latest)) {
+                return CompletableFuture.completedFuture(latest.partitionsCount);
             }
         }
         return lookup(target, deadline, state, Route::partitionsCount);
@@ -501,7 +506,7 @@ final class PollRouter {
             TargetKey key = TargetKey.of(target(topic, partition));
             Route previous = routes.get(key);
             if (previous != null) {
-                routes.put(key, previous.markedStale(previous.view, previous.endpoint));
+                routes.markStale(key, previous, false, previous.endpoint);
             }
         }
     }
@@ -549,9 +554,7 @@ final class PollRouter {
         ByteBuf topicBytes = BytesSerializer.toBytes(topic);
         try {
             prefix.writeBytes(topicBytes);
-            TargetKey key = TargetKey.of(ByteBufUtil.getBytes(prefix));
-            partitionCounts.remove(key);
-            routes.keySet().removeIf(route -> route.startsWith(key));
+            routes.invalidateTopic(TargetKey.of(ByteBufUtil.getBytes(prefix)));
         } finally {
             topicBytes.release();
             prefix.release();
@@ -634,7 +637,10 @@ final class PollRouter {
 
     synchronized void clear() {
         routes.clear();
-        partitionCounts.clear();
+    }
+
+    synchronized boolean hasSeenCluster() {
+        return clustered;
     }
 
     void observeTopology(ClusterMetadata metadata) {
@@ -646,12 +652,13 @@ final class PollRouter {
     /** Returns the slots whose endpoints left the roster. */
     @SuppressWarnings({"checkstyle:CyclomaticComplexity", "checkstyle:NPathComplexity"})
     private synchronized List<Slot> applyTopology(ClusterMetadata metadata) {
+        rosterSize = metadata.nodes().size();
+        clustered |= LeaderAwareness.requiresReplicaAddresses(metadata, replicas.keySet());
         replicas.clear();
         ConnectionInfo leader = null;
-        rosterSize = metadata.nodes().size();
         for (var node : metadata.nodes()) {
             if (node.endpoints().tcp() != 0) {
-                ConnectionInfo endpoint = LeaderAwareness.nodeTarget(metadata, node, configuredEndpoint);
+                var endpoint = LeaderAwareness.nodeTarget(metadata, node, clustered ? null : configuredEndpoint);
                 replicas.put(node.replicaId(), endpoint);
                 if (node.role() == ClusterNodeRole.Leader) {
                     leader = endpoint;
@@ -663,14 +670,9 @@ final class PollRouter {
             return List.of();
         }
         List<Slot> obsolete = new ArrayList<>();
-        var entries = connections.entrySet().iterator();
-        while (entries.hasNext()) {
-            var entry = entries.next();
-            if (!replicas.containsValue(entry.getKey())) {
-                entries.remove();
-                obsolete.add(entry.getValue());
-            }
-        }
+        connections
+                .entrySet()
+                .removeIf(entry -> !replicas.containsValue(entry.getKey()) && obsolete.add(entry.getValue()));
         for (ConnectionInfo endpoint : replicas.values()) {
             Slot slot = connections.get(endpoint);
             if (slot == null && connections.size() < MAX_CONNECTIONS) {
@@ -929,7 +931,7 @@ final class PollRouter {
         ConnectionInfo known = replicaEndpoint(replicaId);
         CompletableFuture<ConnectionInfo> endpoint = known != null
                 ? CompletableFuture.completedFuture(known)
-                : refreshRoster(parent, deadline).thenApply(ignored -> replicaEndpoint(replicaId));
+                : rosterRefresh.read(parent, deadline).thenApply(ignored -> replicaEndpoint(replicaId));
         return endpoint.thenCompose(target -> {
             if (target == null) {
                 return CompletableFuture.failedFuture(
@@ -1091,6 +1093,7 @@ final class PollRouter {
             return;
         }
         boolean lostLink = connectionFailed(error);
+        poll.refreshAfterLoss = lostLink && connectData != null;
         invalidateRoute(poll, error, notPrimary);
         if (!poll.advancesProgress()
                 && (lostLink
@@ -1132,23 +1135,17 @@ final class PollRouter {
         IggyServerException server = AsyncTcpConnection.findServerError(error);
         boolean lostLink = connectionFailed(error);
         if (server != null && server.getRawErrorCode() == IggyErrorCode.HISTORY_UNAVAILABLE.getCode()) {
-            TargetKey topic = poll.key.topic();
-            routes.keySet().removeIf(route -> route.startsWith(topic));
-            partitionCounts.remove(topic);
+            routes.invalidateTopic(poll.key.topic());
         } else if (isNotAccepted(error) || notPrimary || lostLink) {
             Route previous = routes.get(poll.key);
             if (previous != null) {
-                routes.put(
-                        poll.key,
-                        previous.markedStale(
-                                notPrimary && poll.dataSent
-                                        ? Math.max(previous.view, Math.min(0xffff_ffffL, poll.route.view + 1))
-                                        : previous.view,
-                                poll.backupMiss
-                                        ? metadataPrimary
-                                        : notPrimary && poll.dataSent
-                                                ? previous.endpoint
-                                                : lostLink ? nextReplica(previous.endpoint) : previous.hint));
+                Route refused = poll.dataSent && poll.route != null ? poll.route : previous;
+                ConnectionInfo hint = poll.backupMiss
+                        ? metadataPrimary
+                        : notPrimary && poll.dataSent
+                                ? refused.endpoint
+                                : lostLink ? nextReplica(refused.endpoint) : previous.hint;
+                routes.markStale(poll.key, refused, notPrimary && poll.dataSent, hint);
             }
         }
     }
@@ -1203,40 +1200,48 @@ final class PollRouter {
         Route cached;
         synchronized (this) {
             cached = routes.get(poll.key);
-            if (cached != null && routeIsCurrent(cached)) {
+            if (!poll.refreshAfterLoss && cached != null && routeIsCurrent(cached)) {
                 return CompletableFuture.completedFuture(cached);
             }
         }
-        CompletableFuture<Void> roster = rosterSize == 0
-                ? refreshRoster(parent, poll.deadline).exceptionallyCompose(error -> {
-                    poll.terminalRoutingRefusal = true;
-                    return CompletableFuture.failedFuture(error);
+        long generation = parent.sessionOwner().generation();
+        CompletableFuture<Void> roster = rosterSize == 0 || poll.refreshAfterLoss
+                ? rosterRefresh.shared(parent, generation, poll.deadline).whenComplete((ignored, error) -> {
+                    poll.terminalRoutingRefusal = error != null && rosterSize == 0;
                 })
                 : CompletableFuture.completedFuture(null);
         return roster.thenCompose(ignored -> lookupConnection(poll, cached))
-                .thenCompose(source -> confirmNamespaceMiss(
+                .thenCompose(source -> lookupRoute(source, poll))
+                .thenCompose(decoded -> {
+                    poll.refreshAfterLoss = false;
+                    var known = connectData == null || replicaEndpoint(decoded.primaryReplica()) != null
+                            ? CompletableFuture.completedFuture(null)
+                            : rosterRefresh.read(parent, poll.deadline);
+                    return known.thenApply(ignored -> cacheRoute(parent, poll, decoded, generation));
+                });
+    }
+
+    private CompletableFuture<PartitionRoute> lookupRoute(AsyncTcpConnection source, Poll poll) {
+        poll.lookupSource = source;
+        poll.lookupFence = routes.lookupFence();
+        boolean byEpoch = (source.protocolVersion() & VsrRequestEncoder.ROUTES_BY_EPOCH) != 0;
+        var command =
+                byEpoch ? CommandCode.Messages.GET_PARTITION_EPOCH_ROUTE : CommandCode.Messages.GET_PARTITION_ROUTE;
+        return confirmNamespaceMiss(
                         source,
                         poll,
                         source.sendRouted(
-                                CommandCode.Messages.GET_PARTITION_ROUTE.getValue(),
+                                command.getValue(),
                                 Unpooled.wrappedBuffer(poll.routingBody),
                                 0,
                                 poll.deadline,
-                                new AsyncTcpConnection.TransientFailoverState())))
-                .thenCompose(response -> {
-                    PartitionRoute decoded;
+                                new AsyncTcpConnection.TransientFailoverState()))
+                .thenApply(response -> {
                     try {
-                        decoded = PartitionRoute.decode(response);
+                        return PartitionRoute.decode(response, byEpoch);
                     } finally {
                         response.release();
                     }
-                    CompletableFuture<Void> known;
-                    synchronized (this) {
-                        known = replicas.containsKey(decoded.primaryReplica()) || connectData == null
-                                ? CompletableFuture.completedFuture(null)
-                                : refreshRoster(parent, poll.deadline);
-                    }
-                    return known.thenApply(ignored -> cacheRoute(parent, poll, decoded));
                 });
     }
 
@@ -1295,7 +1300,8 @@ final class PollRouter {
             if (!sameNode) {
                 return CompletableFuture.completedFuture(false);
             }
-            return refreshRoster(hop, deadline)
+            return rosterRefresh
+                    .read(hop, deadline)
                     .handle((ignored, error) -> error == null ? metadataPrimary() : null)
                     .thenCompose(
                             named -> named == null ? CompletableFuture.completedFuture(false) : isNode(hop, named));
@@ -1324,26 +1330,35 @@ final class PollRouter {
         if (hop != coordinator.get() || coordinatorEndpoint == null) {
             return CompletableFuture.completedFuture(false);
         }
-        ConnectionInfo configured = coordinatorEndpoint.get();
-        if (configured.port() != endpoint.port()) {
+        ConnectionInfo reached = LeaderAwareness.reachedNode(hop, coordinatorEndpoint.get());
+        if (reached.port() != endpoint.port()) {
             return CompletableFuture.completedFuture(false);
         }
-        if (LeaderAwareness.isSameSpelling(configured, endpoint)) {
+        if (LeaderAwareness.isSameSpelling(reached, endpoint)) {
             return CompletableFuture.completedFuture(true);
         }
         // Address comparison can resolve a hostname. A slow resolver must not block socket reads or deadlines.
-        return CompletableFuture.supplyAsync(() -> LeaderAwareness.isSameAddress(configured, endpoint));
+        return CompletableFuture.supplyAsync(() -> LeaderAwareness.isSameAddress(reached, endpoint));
     }
 
     @SuppressWarnings({"checkstyle:CyclomaticComplexity", "checkstyle:NPathComplexity"})
     private CompletableFuture<AsyncTcpConnection> lookupConnection(Poll poll, Route stale) {
+        if (poll.result.isDone() || poll.deadline - System.nanoTime() <= 0) {
+            return CompletableFuture.failedFuture(notAccepted());
+        }
         AsyncTcpConnection current = coordinator.get();
         if (connectData == null || coordinatorEndpoint == null) {
             return CompletableFuture.completedFuture(current);
         }
+        // A refusal hints at the primary that can confirm it. A backup miss goes to the metadata
+        // leader. Otherwise reuse the coordinator's open channel before trying the other replicas.
         ConnectionInfo target = null;
         synchronized (this) {
-            if (stale != null && stale.hint != null && !poll.lookupVisited.contains(stale.hint)) {
+            if (stale != null
+                    && stale.hint != null
+                    && stale.generation == current.sessionOwner().generation()
+                    && replicas.containsValue(stale.hint)
+                    && !poll.lookupVisited.contains(stale.hint)) {
                 target = stale.hint;
             } else if (poll.backupMiss && metadataPrimary != null && !poll.lookupVisited.contains(metadataPrimary)) {
                 target = metadataPrimary;
@@ -1366,32 +1381,12 @@ final class PollRouter {
         if (LeaderAwareness.isSameSpelling(target, coordinatorEndpoint.get())) {
             return CompletableFuture.completedFuture(current);
         }
-        return connectionFor(target, poll.deadline).exceptionallyCompose(error -> {
-            if (poll.result.isDone() || poll.deadline - System.nanoTime() <= 0) {
-                return CompletableFuture.failedFuture(notAccepted());
-            }
-            return lookupConnection(poll, stale);
-        });
-    }
-
-    private CompletableFuture<Void> refreshRoster(AsyncTcpConnection parent, long deadline) {
-        return parent.sendRouted(
-                        CommandCode.System.GET_CLUSTER_METADATA.getValue(),
-                        Unpooled.EMPTY_BUFFER,
-                        0,
-                        deadline,
-                        new AsyncTcpConnection.TransientFailoverState())
-                .thenAccept(response -> {
-                    try {
-                        observeTopology(BytesDeserializer.readClusterMetadata(response));
-                    } finally {
-                        response.release();
-                    }
-                });
+        return connectionFor(target, poll.deadline).exceptionallyCompose(error -> lookupConnection(poll, stale));
     }
 
     @SuppressWarnings({"checkstyle:CyclomaticComplexity", "checkstyle:NPathComplexity"})
-    private synchronized Route cacheRoute(AsyncTcpConnection parent, Poll poll, PartitionRoute decoded) {
+    private synchronized Route cacheRoute(
+            AsyncTcpConnection parent, Poll poll, PartitionRoute decoded, long generation) {
         ConnectionInfo endpoint = replicas.get(decoded.primaryReplica());
         if (decoded.partitionsCount() == 0) {
             throw new IggyMalformedResponseException("Partition route contains no partitions");
@@ -1400,7 +1395,13 @@ final class PollRouter {
             poll.terminalRoutingRefusal = true;
             throw notAccepted();
         }
-        long generation = parent.sessionOwner().generation();
+        if (generation != parent.sessionOwner().generation()) {
+            poll.lookupVisited.clear();
+            throw notAccepted();
+        }
+        if (Long.compareUnsigned(decoded.metadataOp().longValue(), parent.metadataWatermark()) < 0) {
+            throw notAccepted();
+        }
         long[] identity = parent.sessionIdentity();
         Attachment attachment = new Attachment(
                 identity[0], identity[1], identity[2], decoded.metadataOp().longValue());
@@ -1413,36 +1414,33 @@ final class PollRouter {
                 secret,
                 decoded.context(),
                 decoded.partitionsCount(),
-                rosterSize <= 1 || connectData == null,
+                !clustered || connectData == null,
+                decoded.primaryReplica(),
+                decoded.configurationEpoch(),
                 decoded.view(),
+                decoded.view(),
+                0,
                 false,
                 null);
-        Route previous = routes.get(poll.key);
-        if (previous != null
-                && previous.context.incarnation().equals(decoded.incarnation())
-                && (decoded.view() < previous.view
-                        || decoded.metadataOp().compareTo(previous.context.metadataOp()) < 0)) {
-            throw notAccepted();
-        }
-        if (routes.size() >= MAX_ROUTES && !routes.containsKey(poll.key)) {
-            var oldest = routes.keySet().iterator();
-            TargetKey evicted = oldest.next();
-            oldest.remove();
-            partitionCounts.remove(evicted.topic());
-        }
         if (parent.sessionOwner() != coordinator.get().sessionOwner()
                 || parent.sessionOwner().generation() != generation) {
             throw notAccepted();
         }
+        Slot slot = connections.get(endpoint);
+        boolean direct =
+                route.local ? poll.lookupSource == parent : slot != null && slot.connection == poll.lookupSource;
+        routes.put(poll.key, route, poll.lookupFence, direct);
         poll.lookupVisited.clear();
-        routes.put(poll.key, route);
-        partitionCounts.put(poll.key.topic(), decoded.partitionsCount());
         return route;
     }
 
     private synchronized boolean routeIsCurrent(Route route) {
         AsyncTcpConnection parent = coordinator.get();
         return !route.stale
+                && (connectData == null
+                        || route.primaryReplica < 0
+                        || (clustered != route.local
+                                && Objects.equals(route.endpoint, replicas.get(route.primaryReplica))))
                 && route.parent.sessionOwner() == parent.sessionOwner()
                 && route.generation == parent.sessionOwner().generation()
                 && Long.compareUnsigned(route.attachment.watermark, parent.metadataWatermark()) >= 0;
@@ -1720,6 +1718,7 @@ final class PollRouter {
         private boolean notPrimarySeen;
         private long notPrimaryRetryMillis = RETRY_INTERVAL_MILLIS;
         private boolean terminalRoutingRefusal;
+        private boolean refreshAfterLoss;
         private boolean dataSent;
         // The lookups until a route is used start at the metadata primary, which a backup that missed the namespace
         // lags behind.
@@ -1727,6 +1726,8 @@ final class PollRouter {
         private long lifecycleRetryMillis = RETRY_INTERVAL_MILLIS;
         private IggyServerException lifecycleRefusal;
         private Route route;
+        private long lookupFence;
+        private AsyncTcpConnection lookupSource;
         private final Set<ConnectionInfo> lookupVisited = new HashSet<>();
         private AsyncTcpConnection.TransientFailoverState state;
 
@@ -1915,7 +1916,7 @@ final class PollRouter {
         }
     }
 
-    private record Route(
+    record Route(
             ConnectionInfo endpoint,
             Attachment attachment,
             AsyncTcpConnection parent,
@@ -1924,14 +1925,23 @@ final class PollRouter {
             PartitionContext context,
             long partitionsCount,
             boolean local,
+            int primaryReplica,
+            BigInteger epoch,
             long view,
+            long minimumView,
+            long refusedAt,
             boolean stale,
             ConnectionInfo hint) {
+        int comparePosition(Route other) {
+            int order = epoch.compareTo(other.epoch);
+            return order != 0 ? order : Long.compare(view, other.view);
+        }
+
         /**
          * This route, to be looked up again before its next use. The lookup asks {@code lookupHint} first, and an answer
          * of the same incarnation with a view below {@code floorView} does not replace the route.
          */
-        Route markedStale(long floorView, ConnectionInfo lookupHint) {
+        Route markedStale(long floorView, long refusal, ConnectionInfo lookupHint) {
             return new Route(
                     endpoint,
                     attachment,
@@ -1941,7 +1951,11 @@ final class PollRouter {
                     context,
                     partitionsCount,
                     local,
+                    primaryReplica,
+                    epoch,
+                    view,
                     floorView,
+                    refusal,
                     true,
                     lookupHint);
         }

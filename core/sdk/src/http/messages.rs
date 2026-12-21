@@ -30,6 +30,9 @@ use iggy_common::MessageClient;
 use iggy_common::PartitioningKind;
 use iggy_common::PollOptions;
 use iggy_common::SendMessagesConfirmations;
+use iggy_common::Sizeable;
+use iggy_common::binary_deadline_in_force;
+use tokio::time::timeout_at;
 
 #[async_trait]
 impl MessageClient for HttpClient {
@@ -145,16 +148,23 @@ impl HttpClient {
         stream_id: &Identifier,
         topic_id: &Identifier,
         partitioning: &Partitioning,
-        messages: &mut [IggyMessage],
+        messages: &[IggyMessage],
     ) -> Result<reqwest::Response, IggyError> {
         let path = get_path(&stream_id.as_cow_str(), &topic_id.as_cow_str());
         let partition_id = explicit_partition_id(partitioning)?;
+        let batch_size: u64 = messages
+            .iter()
+            .map(|message| message.get_size_bytes().as_bytes_u64())
+            .sum();
+        if batch_size > u64::from(u32::MAX) {
+            return Err(IggyError::TooBigMessagePayload);
+        }
         let mut command = SendMessages {
             metadata_length: 0, // this field is used only for TCP/QUIC
             stream_id: stream_id.clone(),
             topic_id: topic_id.clone(),
             partitioning: partitioning.clone(),
-            batch: IggyMessagesBatch::from(&*messages),
+            batch: IggyMessagesBatch::from(messages),
             context: None,
         };
         // Without a partition there is no context of this client to refresh.
@@ -178,7 +188,7 @@ impl HttpClient {
 
     /// The topic details are the only HTTP source of a send context. A client allowed to send
     /// but not to read them sends without one, and the server fences the send with the context
-    /// current when the send arrives.
+    /// current when the send arrives. The read ends with the deadline in force, if there is one.
     async fn send_context(
         &self,
         stream_id: &Identifier,
@@ -197,7 +207,15 @@ impl HttpClient {
         {
             return Ok(None);
         }
-        match self.topic_details(stream_id, topic_id).await {
+        let details = self.topic_details(stream_id, topic_id);
+        let details = match binary_deadline_in_force() {
+            // Nothing of the send left yet, so it must not end with an unknown outcome.
+            Some(deadline) => timeout_at(deadline, details)
+                .await
+                .unwrap_or(Err(IggyError::TransientNotAccepted)),
+            None => details.await,
+        };
+        match details {
             Ok(topic) => topic
                 .partitions
                 .iter()
@@ -257,6 +275,10 @@ fn get_path(stream_id: &str, topic_id: &str) -> String {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code discards the results that it does not assert on"
+)]
 mod tests {
     use super::{PolledMessages, SendMessagesConfirmations, SendMessagesResponse};
     use crate::http::http_client::HttpClient;
@@ -459,7 +481,7 @@ mod tests {
         );
         assert_eq!(requests[0].query("auto_commit").as_deref(), Some("true"));
         assert_eq!(requests[0].query("wait_us").as_deref(), Some("0"));
-        assert!(requests[0].body.is_empty());
+        assert_eq!(requests[0].body, Vec::<u8>::new());
     }
 
     /// One poll has nothing to count, so it takes no client commit.
@@ -1346,7 +1368,10 @@ mod tests {
     #[test]
     fn empty_list_converts_to_empty_confirmations() {
         let response = parse(r#"{"confirmations":[]}"#);
-        assert!(response.confirmations.is_empty());
+        assert_eq!(
+            response.confirmations,
+            Vec::<SendMessagesConfirmationResponse>::new()
+        );
     }
 
     #[test]

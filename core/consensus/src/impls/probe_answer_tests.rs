@@ -47,7 +47,10 @@ fn primary_with_suffix(head: u64, commit: u64) -> VsrConsensus<NoopBus, LocalPip
     consensus
 }
 
-#[allow(clippy::cast_possible_truncation)]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the size of a wire header fits in a `u32`"
+)]
 fn probe(view: u32) -> RequestStartViewHeader {
     RequestStartViewHeader {
         checksum: 0,
@@ -58,7 +61,8 @@ fn probe(view: u32) -> RequestStartViewHeader {
         release: 0,
         command: Command::RequestStartView,
         replica: PROBER,
-        reserved_frame: [0; 66],
+        reserved_frame: [0; 58],
+        configuration_epoch: 0,
         group: METADATA_GROUP,
         partition_incarnation: 0,
         reserved: [0; 96],
@@ -116,5 +120,18 @@ fn given_a_commit_point_above_the_head_when_answering_a_probe_should_clamp_it() 
         commit <= op,
         "announced commit {commit} exceeds head {op}, which StartViewHeader::validate \
          rejects and the dispatcher panics on"
+    );
+}
+/// A primary that relinquished leadership probes its own view, so it has no
+/// settled log to publish and answers no probe.
+#[test]
+fn given_a_primary_that_probes_its_view_when_probed_should_not_answer() {
+    let consensus = primary_with_suffix(7, 5);
+    consensus.begin_view_probe();
+
+    assert!(
+        consensus
+            .handle_request_start_view(PlaneKind::Metadata, &probe(0))
+            .is_empty()
     );
 }

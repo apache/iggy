@@ -21,7 +21,14 @@ use crate::{
 };
 use std::str::FromStr;
 
+/// The options of a TCP connection string. Each key sets the setting of the
+/// same name in `TcpClientConfig`, a key that is not set keeps its default.
 #[derive(Debug)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "a public struct of a published crate, each bool is one key of the connection \
+              string"
+)]
 pub struct TcpConnectionStringOptions {
     pending_operations: PendingOperationsConfig,
     tls_enabled: bool,
@@ -31,35 +38,58 @@ pub struct TcpConnectionStringOptions {
     reconnection: TcpClientReconnectionConfig,
     heartbeat_interval: NonZeroIggyDuration,
     nodelay: bool,
+    ipc_enabled: bool,
 }
 
 impl TcpConnectionStringOptions {
-    pub fn pending_operations(&self) -> PendingOperationsConfig {
+    /// Limits of pending replicated mutations, keys `max_pending_operations` and
+    /// `max_pending_operation_bytes`.
+    #[must_use]
+    pub const fn pending_operations(&self) -> PendingOperationsConfig {
         self.pending_operations
     }
 
-    pub fn tls_enabled(&self) -> bool {
+    /// Whether the connection uses TLS, key `tls`.
+    #[must_use]
+    pub const fn tls_enabled(&self) -> bool {
         self.tls_enabled
     }
 
+    /// TLS server name, empty to derive it from the server address.
+    #[must_use]
     pub fn tls_domain(&self) -> &str {
         &self.tls_domain
     }
 
-    pub fn tls_ca_file(&self) -> &Option<String> {
+    /// Path of a CA certificate file to trust, `None` when not set.
+    #[must_use]
+    pub const fn tls_ca_file(&self) -> &Option<String> {
         &self.tls_ca_file
     }
 
-    pub fn tls_validate_certificate(&self) -> bool {
+    /// Whether to validate the server certificate.
+    #[must_use]
+    pub const fn tls_validate_certificate(&self) -> bool {
         self.tls_validate_certificate
     }
 
-    pub fn reconnection(&self) -> &TcpClientReconnectionConfig {
+    /// Reconnection settings, keys `reconnection_max_retries`, `reconnection_interval`
+    /// and `reestablish_after`.
+    #[must_use]
+    pub const fn reconnection(&self) -> &TcpClientReconnectionConfig {
         &self.reconnection
     }
 
-    pub fn nodelay(&self) -> bool {
+    /// Whether to set `TCP_NODELAY` on the socket.
+    #[must_use]
+    pub const fn nodelay(&self) -> bool {
         self.nodelay
+    }
+
+    /// Whether the string asks for the shared memory link, with `ipc=true`.
+    #[must_use]
+    pub const fn ipc_enabled(&self) -> bool {
+        self.ipc_enabled
     }
 }
 
@@ -72,120 +102,23 @@ impl ConnectionStringOptions for TcpConnectionStringOptions {
         self.heartbeat_interval
     }
 
-    fn parse_options(options: &str) -> Result<TcpConnectionStringOptions, IggyError> {
-        let options = options.split('&').collect::<Vec<&str>>();
-        let mut pending_operations = PendingOperationsConfig::default();
-        let mut tls_enabled = false;
-        let mut tls_domain = "".to_string();
-        let mut tls_ca_file = None;
-        let mut tls_validate_certificate = true;
-        let mut reconnection_max_retries = None;
-        let mut reconnection_interval = NonZeroIggyDuration::from_str("1s").unwrap();
-        let mut reestablish_after = IggyDuration::from_str("5s").unwrap();
-        let mut heartbeat_interval = NonZeroIggyDuration::from_str("5s").unwrap();
-        let mut nodelay = false;
-
-        for option in options {
+    fn parse_options(options: &str) -> Result<Self, IggyError> {
+        let mut parsed_options = Self::default();
+        for option in options.split('&') {
             let option_parts = option.split('=').collect::<Vec<&str>>();
             if option_parts.len() != 2 {
                 return Err(IggyError::InvalidConnectionString);
             }
-            match option_parts[0] {
-                "max_pending_operations" => {
-                    pending_operations.max_operations = option_parts[1]
-                        .parse()
-                        .map_err(|_| IggyError::InvalidConnectionString)?;
-                }
-                "max_pending_operation_bytes" => {
-                    pending_operations.max_bytes = option_parts[1]
-                        .parse()
-                        .map_err(|_| IggyError::InvalidConnectionString)?;
-                }
-                "tls" => {
-                    tls_enabled = option_parts[1]
-                        .parse::<bool>()
-                        .map_err(|_| IggyError::InvalidConnectionString)?;
-                }
-                "tls_domain" => {
-                    tls_domain = option_parts[1].to_string();
-                }
-                "tls_ca_file" => {
-                    tls_ca_file = Some(option_parts[1].to_string());
-                }
-                "tls_validate_certificate" => {
-                    tls_validate_certificate = option_parts[1]
-                        .parse::<bool>()
-                        .map_err(|_| IggyError::InvalidConnectionString)?;
-                }
-                "reconnection_max_retries" => {
-                    reconnection_max_retries = match option_parts[1] {
-                        "unlimited" => None,
-                        value => Some(
-                            value
-                                .parse()
-                                .map_err(|_| IggyError::InvalidConnectionString)?,
-                        ),
-                    };
-                }
-                "reconnection_retries" => {
-                    tracing::warn!(
-                        "TCP connection string option `reconnection_retries` is deprecated; use `reconnection_max_retries` instead"
-                    );
-                    reconnection_max_retries = match option_parts[1] {
-                        "unlimited" => None,
-                        value => Some(
-                            value
-                                .parse()
-                                .map_err(|_| IggyError::InvalidConnectionString)?,
-                        ),
-                    };
-                }
-                "reconnection_interval" => {
-                    reconnection_interval = NonZeroIggyDuration::from_str(option_parts[1])
-                        .map_err(|_| IggyError::InvalidConnectionString)?;
-                }
-                "reestablish_after" => {
-                    reestablish_after = IggyDuration::from_str(option_parts[1])
-                        .map_err(|_| IggyError::InvalidConnectionString)?;
-                }
-                "heartbeat_interval" => {
-                    heartbeat_interval = NonZeroIggyDuration::from_str(option_parts[1])
-                        .map_err(|_| IggyError::InvalidConnectionString)?;
-                }
-                "nodelay" => {
-                    nodelay = option_parts[1]
-                        .parse::<bool>()
-                        .map_err(|_| IggyError::InvalidConnectionString)?;
-                }
-                _ => {
-                    return Err(IggyError::InvalidConnectionString);
-                }
-            }
+            parsed_options.apply_option(option_parts[0], option_parts[1])?;
         }
-
-        let reconnection = TcpClientReconnectionConfig {
-            enabled: true,
-            max_retries: reconnection_max_retries,
-            interval: reconnection_interval,
-            reestablish_after,
-        };
-
-        let mut connection_string_options = TcpConnectionStringOptions::new(
-            tls_enabled,
-            tls_domain,
-            tls_ca_file,
-            reconnection,
-            heartbeat_interval,
-            nodelay,
-        );
-
-        connection_string_options.pending_operations = pending_operations;
-        connection_string_options.tls_validate_certificate = tls_validate_certificate;
-        Ok(connection_string_options)
+        Ok(parsed_options)
     }
 }
 
 impl TcpConnectionStringOptions {
+    /// Options with the given settings, certificate validation on and the
+    /// default pending operation limits.
+    #[must_use]
     pub fn new(
         tls_enabled: bool,
         tls_domain: String,
@@ -203,21 +136,105 @@ impl TcpConnectionStringOptions {
             reconnection,
             heartbeat_interval,
             nodelay,
+            ipc_enabled: false,
         }
+    }
+
+    /// Sets the option `key` from its connection string text.
+    fn apply_option(&mut self, key: &str, value: &str) -> Result<(), IggyError> {
+        match key {
+            "max_pending_operations" => {
+                self.pending_operations.max_operations = value
+                    .parse()
+                    .map_err(|_| IggyError::InvalidConnectionString)?;
+            }
+            "max_pending_operation_bytes" => {
+                self.pending_operations.max_bytes = value
+                    .parse()
+                    .map_err(|_| IggyError::InvalidConnectionString)?;
+            }
+            "tls" => {
+                self.tls_enabled = value
+                    .parse::<bool>()
+                    .map_err(|_| IggyError::InvalidConnectionString)?;
+            }
+            "tls_domain" => {
+                self.tls_domain = value.to_string();
+            }
+            "tls_ca_file" => {
+                self.tls_ca_file = Some(value.to_string());
+            }
+            "tls_validate_certificate" => {
+                self.tls_validate_certificate = value
+                    .parse::<bool>()
+                    .map_err(|_| IggyError::InvalidConnectionString)?;
+            }
+            "reconnection_max_retries" => {
+                self.reconnection.max_retries = match value {
+                    "unlimited" => None,
+                    _ => Some(
+                        value
+                            .parse()
+                            .map_err(|_| IggyError::InvalidConnectionString)?,
+                    ),
+                };
+            }
+            "reconnection_retries" => {
+                tracing::warn!(
+                    "TCP connection string option `reconnection_retries` is deprecated; use `reconnection_max_retries` instead"
+                );
+                self.reconnection.max_retries = match value {
+                    "unlimited" => None,
+                    _ => Some(
+                        value
+                            .parse()
+                            .map_err(|_| IggyError::InvalidConnectionString)?,
+                    ),
+                };
+            }
+            "reconnection_interval" => {
+                self.reconnection.interval = NonZeroIggyDuration::from_str(value)
+                    .map_err(|_| IggyError::InvalidConnectionString)?;
+            }
+            "reestablish_after" => {
+                self.reconnection.reestablish_after = IggyDuration::from_str(value)
+                    .map_err(|_| IggyError::InvalidConnectionString)?;
+            }
+            "heartbeat_interval" => {
+                self.heartbeat_interval = NonZeroIggyDuration::from_str(value)
+                    .map_err(|_| IggyError::InvalidConnectionString)?;
+            }
+            "nodelay" => {
+                self.nodelay = value
+                    .parse::<bool>()
+                    .map_err(|_| IggyError::InvalidConnectionString)?;
+            }
+            "ipc" => {
+                self.ipc_enabled = value
+                    .parse::<bool>()
+                    .map_err(|_| IggyError::InvalidConnectionString)?;
+            }
+            _ => {
+                return Err(IggyError::InvalidConnectionString);
+            }
+        }
+        Ok(())
     }
 }
 
 impl Default for TcpConnectionStringOptions {
+    #[expect(clippy::unwrap_used, reason = "\"5s\" parses to a non-zero duration")]
     fn default() -> Self {
-        TcpConnectionStringOptions {
+        Self {
             pending_operations: PendingOperationsConfig::default(),
             tls_enabled: false,
-            tls_domain: "".to_string(),
+            tls_domain: String::new(),
             tls_ca_file: None,
             tls_validate_certificate: true,
-            reconnection: Default::default(),
+            reconnection: TcpClientReconnectionConfig::default(),
             heartbeat_interval: NonZeroIggyDuration::from_str("5s").unwrap(),
             nodelay: false,
+            ipc_enabled: false,
         }
     }
 }
@@ -436,7 +453,7 @@ mod tests {
             false,
             String::new(),
             None,
-            Default::default(),
+            TcpClientReconnectionConfig::default(),
             "5s".parse().unwrap(),
             false,
         );
@@ -473,5 +490,38 @@ mod tests {
                 Err(IggyError::InvalidConnectionString)
             ));
         }
+    }
+
+    #[test]
+    fn should_leave_ipc_off_by_default() {
+        assert!(!TcpConnectionStringOptions::default().ipc_enabled());
+        assert!(!TcpClientConfig::default().ipc_enabled);
+        for options in ["", "nodelay=true"] {
+            let config = client_config(options).unwrap();
+            assert!(!config.ipc_enabled, "{options}");
+        }
+    }
+
+    #[test]
+    fn should_propagate_ipc_to_tcp_client_config() {
+        assert!(client_config("ipc=true").unwrap().ipc_enabled);
+        assert!(!client_config("ipc=true&ipc=false").unwrap().ipc_enabled);
+    }
+
+    #[test]
+    fn should_reject_invalid_ipc_values() {
+        for value in ["1", "TRUE", "", "yes", " true"] {
+            for suffix in ["", "&ipc=true"] {
+                let options = format!("ipc={value}{suffix}");
+                assert!(
+                    matches!(
+                        client_config(&options),
+                        Err(IggyError::InvalidConnectionString)
+                    ),
+                    "{options}"
+                );
+            }
+        }
+        assert!(client_config("ipc_enabled=true").is_err());
     }
 }

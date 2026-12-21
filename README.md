@@ -146,9 +146,11 @@ The server, SDKs and CLI are versioned independently. For example, server 0.9.0 
 
 We also publish edge releases (versions with an `-edge.N` suffix, and `apache/iggy:edge`) for the SDKs and the Docker images. They track the latest changes, but are not guaranteed to be stable and are not recommended for production use.
 
-This checkout uses client protocol 0.12.3, replica wire revision 8, metadata snapshot format 22 and storage marker `IGGY-REVISION-CHECKSUMS-1`. Upgrade all replicas together.
+This checkout uses client protocol 0.12.7, replica wire revision 20 and storage marker `IGGY-METADATA-SEGMENTS-1`. Upgrade all replicas together. Metadata snapshots use format 25 for ordinary state, format 28 with move or membership transition records, format 29 after activation, and format 30 once the cluster stores a migration record.
 
-Moving from storage marker `IGGY-TIERED-SEGMENT-CHAIN-2` preserves existing data directories, but an older build refuses them afterwards. Upgrades from an older storage marker require fresh storage. When upgrading across the credential change introduced in revision 4, sign in again over HTTP. The server refuses access tokens issued before that change. See [Upgrade recovery](core/server/README.md#upgrade-recovery).
+Revisions 17, 18 and 19 cannot read formats 28 through 30. To roll back, restore a consistent backup taken before the upgrade or migration. Never restart the source as a writer after granting the export.
+
+Moving from storage marker `IGGY-REVISION-CHECKSUMS-1` or `IGGY-TIERED-SEGMENT-CHAIN-2` preserves existing data directories, but an older build refuses them afterwards. Upgrades from an older storage marker require fresh storage. When upgrading across the credential change introduced in revision 4, sign in again over HTTP. The server refuses access tokens issued before that change. See [Upgrade recovery](core/server/README.md#upgrade-recovery).
 
 ---
 
@@ -175,7 +177,8 @@ Iggy CLI can be installed with `cargo install iggy-cli` and then simply accessed
 
 ## Web UI
 
-There's a dedicated Web UI for the server, which allows managing the streams, topics, partitions, browsing the messages and so on. This is an ongoing effort to build a comprehensive dashboard for administrative purposes of the Iggy server. Check the Web UI in the `/web` directory. The [docker image for Web UI](https://hub.docker.com/r/apache/iggy-web-ui) is available, and can be fetched via `docker pull apache/iggy-web-ui`.
+There's a dedicated Web UI for the server, which allows managing the streams, topics, partitions, browsing the messages and so on. This is an ongoing effort to build a comprehensive dashboard for administrative purposes of the Iggy server.
+It is written in Rust with [Dioxus](https://dioxuslabs.com) and lives in `core/web_ui`. Build it with `./scripts/build-web-ui.sh` and the server serves it under `/ui` when `http.web_ui` is enabled. The [docker image for Web UI](https://hub.docker.com/r/apache/iggy-web-ui) runs it on its own, and can be fetched via `docker pull apache/iggy-web-ui`.
 
 ![Web UI](assets/web_ui.png)
 
@@ -226,7 +229,7 @@ The CLI is on the image's `PATH`:
 docker exec -it iggy iggy -u iggy -p iggy stream list
 ```
 
-The `SYS_NICE` capability, the seccomp setting and the unlimited locked memory are required. The [Docker & Helm](https://iggy.apache.org/docs/server/docker) page explains why, and has a `docker-compose.yml` example and the Helm chart.
+The `SYS_NICE` capability, the seccomp setting and the unlimited locked memory are required. The [Docker guide](https://iggy.apache.org/docs/server/docker) explains why and includes a `docker-compose.yml` example. For Kubernetes, see [Helm Charts](https://iggy.apache.org/docs/server/helm).
 
 On operating systems other than Linux, Docker runs in a VM, so the container might run slower.
 
@@ -236,13 +239,27 @@ To build the image from source instead, run `docker compose up` from the root of
 
 ## Kubernetes
 
-A Helm chart for the server and the Web UI is in [helm/charts/iggy](helm/charts/iggy):
+**Before the first stable chart release, run Helm from the root of this checkout.**
+
+**For a published release**, pull the server chart into an empty working directory. Add `--version X.Y.Z` to select a specific release.
 
 ```bash
-helm install iggy ./helm/charts/iggy --set server.image.tag=0.9.0
+helm pull iggy --repo https://downloads.apache.org/iggy/helm-chart --untar --untardir helm/charts
 ```
 
-See the chart [README](helm/charts/iggy/README.md) and the [Docker & Helm](https://iggy.apache.org/docs/server/docker) page for its settings.
+From either directory, install the server and Web UI in a disposable namespace.
+
+```bash
+helm install iggy ./helm/charts/iggy --wait
+```
+
+The defaults use temporary storage and public credentials. For persistent storage, see the [Helm guide][helm].
+
+The [Kafka gateway chart][gateway] lives in this repository. The [connectors chart][connectors] lives in Apache Iggy Connectors.
+
+[helm]: https://iggy.apache.org/docs/server/helm
+[gateway]: helm/charts/iggy-kafka-gateway
+[connectors]: https://github.com/apache/iggy-connectors
 
 ---
 

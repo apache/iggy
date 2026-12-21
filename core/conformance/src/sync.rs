@@ -19,7 +19,7 @@
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-pub(crate) trait Unpoisoned<T> {
+pub trait Unpoisoned<T> {
     /// Locks the mutex. No holder panics while it holds one of these locks,
     /// so a poisoned lock still guards valid data.
     fn locked(&self) -> MutexGuard<'_, T>;

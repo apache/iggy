@@ -24,7 +24,7 @@
 //!
 //! Committed result codes ride the reply body; [`crate::workload::Workload`]
 //! decodes them in `on_reply` and classifies the outcome via
-//! [`crate::workload::ops::classify_reply`]. This module stays oblivious to the
+//! `crate::workload::ops::classify_reply`. This module stays oblivious to the
 //! wire format.
 
 use std::collections::HashMap;
@@ -38,19 +38,21 @@ use crate::workload::ops::InFlight;
 /// Outcome of [`ServerAuditor::on_reply`]. See its docs for caller
 /// obligations per variant.
 #[derive(Debug)]
-pub enum OnReply {
+pub(crate) enum OnReply {
     /// Entry consumed; effects should be applied.
     Match(InFlight),
-    /// Entry consumed but reply landed in the wrong namespace; caller
-    /// must decrement the per-client counter and skip effects.
-    NsMismatch,
     /// No entry; caller must not decrement.
     Unknown,
 }
 
+/// Reply counters of a [`ServerAuditor`], for the coverage line and the
+/// vacuity floors of a run.
 #[derive(Debug, Clone)]
 pub struct AuditorStats {
+    /// Replies passed to `on_reply`, matched or not.
     pub replies_seen: u64,
+    /// Replies with no in-flight entry: a duplicate cached reply or a stale
+    /// re-execution.
     pub replies_unknown: u64,
     /// Per-action committed counter, indexed by `Action as usize`.
     pub commits_per_action: [u64; Action::COUNT],
@@ -93,12 +95,16 @@ impl Default for AuditorStats {
 }
 
 impl AuditorStats {
+    /// Committed successes of `action` that mutated the shadow.
     #[must_use]
     pub const fn commits(&self, action: Action) -> u64 {
         self.commits_per_action[action as usize]
     }
 }
 
+/// The in-flight expectation of every outstanding request, keyed by
+/// `(client, request)`, and the reply counters. Matches each reply to the
+/// request it answers.
 pub struct ServerAuditor {
     in_flight: HashMap<(u128, u64), InFlight>,
     /// High-water mark of `header.commit` per `(client, namespace)`. Not
@@ -114,7 +120,7 @@ pub struct ServerAuditor {
 
 impl ServerAuditor {
     #[must_use]
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             in_flight: HashMap::new(),
             last_commit_watermark_per_client_ns: HashMap::new(),
@@ -127,7 +133,7 @@ impl ServerAuditor {
     /// # Panics
     /// Panics if a request with the same key is already in flight.
     /// `SimClient` must produce strictly monotonic request ids per client.
-    pub fn record_in_flight(&mut self, key: (u128, u64), entry: InFlight) {
+    pub(crate) fn record_in_flight(&mut self, key: (u128, u64), entry: InFlight) {
         let prev = self.in_flight.insert(key, entry);
         assert!(
             prev.is_none(),
@@ -141,11 +147,6 @@ impl ServerAuditor {
     /// Outcomes:
     /// - [`OnReply::Match`]: entry found, namespace matched. Caller
     ///   classifies, applies effects, decrements the counter.
-    /// - [`OnReply::NsMismatch`]: entry consumed but reply namespace
-    ///   diverged from the request namespace. Caller decrements but
-    ///   skips effects + `note_committed`. Unreachable today (the server
-    ///   echoes the request namespace); guards future routing/dedup
-    ///   bugs from wedging a client at `CLIENT_REQUEST_QUEUE_MAX = 1`.
     /// - [`OnReply::Unknown`]: no matching entry (duplicate cached
     ///   reply or stale at-least-once re-execution). Caller must not
     ///   decrement.
@@ -157,10 +158,10 @@ impl ServerAuditor {
     /// The previous strict-monotonic assert was removed: with parallel
     /// in-flight requests across namespaces and at-least-once delivery,
     /// replies can legitimately arrive out of `commit` order. The
-    /// in-flight cross-check already rejects unknown / misrouted
-    /// replies; cross-replica commit-order invariants belong in the
+    /// in-flight cross-check already rejects unknown replies;
+    /// cross-replica commit-order invariants belong in the
     /// quiesce-time validator (v2.7-base).
-    pub fn on_reply(&mut self, key: (u128, u64), header: &ReplyHeader) -> OnReply {
+    pub(crate) fn on_reply(&mut self, key: (u128, u64), header: &ReplyHeader) -> OnReply {
         self.stats.replies_seen += 1;
 
         // Lookup first so a stray reply cannot advance the watermark.
@@ -218,6 +219,7 @@ impl ServerAuditor {
         self.stats.committed_rejections += 1;
     }
 
+    /// The reply counters so far.
     #[must_use]
     pub const fn stats(&self) -> &AuditorStats {
         &self.stats
@@ -228,7 +230,7 @@ impl ServerAuditor {
     /// Call only after a successful handshake proves the old session is fenced.
     /// Its requests may have committed before the fence, so their effects remain
     /// unknown until the workload reconciles them.
-    pub fn forget_client(&mut self, client: u128) -> Vec<InFlight> {
+    pub(crate) fn forget_client(&mut self, client: u128) -> Vec<InFlight> {
         self.in_flight
             .extract_if(|&(owner, _), _| owner == client)
             .map(|(_, entry)| entry)
@@ -241,11 +243,6 @@ impl ServerAuditor {
     #[must_use]
     pub fn in_flight_action(&self, key: (u128, u64)) -> Option<Action> {
         self.in_flight.get(&key).map(|entry| entry.action)
-    }
-
-    #[must_use]
-    pub fn in_flight_count(&self) -> usize {
-        self.in_flight.len()
     }
 }
 

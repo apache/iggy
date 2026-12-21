@@ -172,17 +172,22 @@ pub trait MessageClient {
         producer: BatchProducer,
         messages: &mut [IggyMessage],
     ) -> Result<SendMessagesResponse, IggyError> {
-        let _ = (stream_id, topic_id, partition_id, producer, messages);
+        let _: (
+            &Identifier,
+            &Identifier,
+            u32,
+            BatchProducer,
+            &mut [IggyMessage],
+        ) = (stream_id, topic_id, partition_id, producer, messages);
         Err(IggyError::FeatureUnavailable)
     }
 
-    /// A producer id that no other client of the cluster gets. It is built
-    /// from this client's session number, the op of its `Register`, so no
-    /// request goes to the server. The ids of a session stay unique after the
-    /// session ends, so a producer can store its id and use it again.
+    /// A random nonzero 63-bit producer id drawn locally without contacting the
+    /// server. An id stays valid after its session ends so a producer can store
+    /// it and use it again.
     ///
-    /// Fails with [`IggyError::ProducerIdsExhausted`] after 2^20 ids from one
-    /// session, and with [`IggyError::Unauthenticated`] before a sign-in.
+    /// Fails with [`IggyError::Unauthenticated`] before a sign-in, and with
+    /// [`IggyError::ProducerIdsExhausted`] if repeated local draws yield zero.
     /// HTTP returns [`IggyError::FeatureUnavailable`].
     async fn next_producer_id(&self) -> Result<u64, IggyError> {
         Err(IggyError::FeatureUnavailable)

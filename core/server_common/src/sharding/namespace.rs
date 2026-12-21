@@ -46,28 +46,39 @@ pub use iggy_binary_protocol::namespace::{
 pub struct IggyNamespace(u64);
 
 impl IggyNamespace {
+    /// Wraps a packed value, such as a consensus group id read back from the
+    /// wire, without a range check. [`Self::is_packable`] is that check.
     #[inline]
-    pub fn from_raw(value: u64) -> Self {
+    #[must_use]
+    pub const fn from_raw(value: u64) -> Self {
         Self(value)
     }
 
+    /// The packed value, as routed, hashed and sent on the wire.
     #[inline]
-    pub fn inner(&self) -> u64 {
+    #[must_use]
+    pub const fn inner(&self) -> u64 {
         self.0
     }
 
+    /// The stream id field of the packed value.
     #[inline]
-    pub fn stream_id(&self) -> usize {
+    #[must_use]
+    pub const fn stream_id(&self) -> usize {
         ((self.0 >> STREAM_SHIFT) & STREAM_MASK) as usize
     }
 
+    /// The topic id field of the packed value.
     #[inline]
-    pub fn topic_id(&self) -> usize {
+    #[must_use]
+    pub const fn topic_id(&self) -> usize {
         ((self.0 >> TOPIC_SHIFT) & TOPIC_MASK) as usize
     }
 
+    /// The partition id field of the packed value.
     #[inline]
-    pub fn partition_id(&self) -> usize {
+    #[must_use]
+    pub const fn partition_id(&self) -> usize {
         ((self.0 >> PARTITION_SHIFT) & PARTITION_MASK) as usize
     }
 
@@ -82,6 +93,11 @@ impl IggyNamespace {
     /// [`Self::try_new`].
     #[inline]
     #[must_use]
+    #[expect(
+        clippy::panic,
+        reason = "metadata admission refuses an out-of-range id before it commits, so one here \
+                  is a broken invariant, and masking it would alias two partitions"
+    )]
     pub fn new(stream: usize, topic: usize, partition: usize) -> Self {
         Self::try_new(stream, topic, partition).unwrap_or_else(|| {
             panic!(
@@ -97,7 +113,7 @@ impl IggyNamespace {
     /// ids the maximum forbids.
     #[inline]
     #[must_use]
-    pub fn try_new(stream: usize, topic: usize, partition: usize) -> Option<Self> {
+    pub const fn try_new(stream: usize, topic: usize, partition: usize) -> Option<Self> {
         if stream >= MAX_STREAMS || topic >= MAX_TOPICS || partition >= MAX_PARTITIONS {
             return None;
         }
@@ -122,6 +138,11 @@ impl IggyNamespace {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    reason = "test code stops at the first broken assumption"
+)]
 mod tests {
     use super::{
         IggyNamespace, MAX_PARTITIONS, MAX_STREAMS, MAX_TOPICS, METADATA_GROUP,
@@ -211,7 +232,9 @@ mod tests {
     fn given_a_partition_id_between_the_maximum_and_the_mask_when_packing_should_refuse() {
         assert!(IggyNamespace::try_new(0, 0, MAX_PARTITIONS - 1).is_some());
         assert!(IggyNamespace::try_new(0, 0, MAX_PARTITIONS).is_none());
-        assert!(IggyNamespace::try_new(0, 0, super::PARTITION_MASK as usize).is_none());
+        assert!(
+            IggyNamespace::try_new(0, 0, usize::try_from(super::PARTITION_MASK).unwrap()).is_none()
+        );
     }
 
     #[test]

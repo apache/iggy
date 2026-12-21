@@ -30,13 +30,13 @@ const ONE_MORE_NOTE: &str = "Pick one more run";
 const COMPARE_LABEL: &str = "Compare";
 const CLEAR_LABEL: &str = "Clear";
 
-#[derive(Properties, PartialEq)]
+#[derive(Properties, PartialEq, Eq)]
 pub struct CompareToggleProps<Id: PartialEq> {
     pub run: Id,
 }
 
 /// One picked run as the tray shows it.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrayRun<Id> {
     pub id: Id,
     /// Short, for example the short id and the version.
@@ -45,7 +45,7 @@ pub struct TrayRun<Id> {
     pub title: String,
 }
 
-#[derive(Properties, PartialEq)]
+#[derive(Properties, PartialEq, Eq)]
 pub struct CompareTrayProps<Id: PartialEq> {
     /// The picked runs that are in the loaded list, in the order of the compare page, which takes
     /// the first run as the baseline.

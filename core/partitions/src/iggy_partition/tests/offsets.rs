@@ -22,11 +22,20 @@ async fn committed_offset_mutations_obey_checkpoint_dependencies() {
     const CLIENT: u128 = 42;
     const CONSUMER: u32 = 7;
     let kind = ConsumerKind::Consumer;
-    for delete in [false, true] {
+    let replicated = iggy_common::Durability::Replicated;
+    let persisted = iggy_common::Durability::Persisted;
+    for (durability, offset_durability, delete) in [
+        (replicated, replicated, false),
+        (replicated, replicated, true),
+        (persisted, replicated, false),
+        (persisted, replicated, true),
+        (persisted, persisted, false),
+        (persisted, persisted, true),
+    ] {
         let root = tempfile::tempdir().unwrap();
         let (mut partition, replies, config, parent) =
-            partition_with_committed_send(root.path(), iggy_common::Durability::Replicated, 3)
-                .await;
+            partition_with_committed_send(root.path(), durability, 3).await;
+        partition.runtime_options.consumer_offset_durability = offset_durability;
         let persistence = Rc::clone(partition.persistence.as_ref().unwrap());
         let request = if delete {
             let initial = PendingConsumerOffsetCommit::upsert(kind, CONSUMER, 0);
@@ -39,47 +48,23 @@ async fn committed_offset_mutations_obey_checkpoint_dependencies() {
         } else {
             store_offset_request(CLIENT, 1, kind, CONSUMER, 0, AckLevel::Quorum)
         };
-        let store = request.transmute_header(|request, header: &mut PrepareHeader| {
-            *header = PrepareHeader {
-                command: Command::Prepare,
-                operation: request.operation,
-                cluster: TEST_CLUSTER,
-                group: request.group,
-                size: request.size,
-                client: CLIENT,
-                user_id: request.user_id,
-                session: request.session,
-                request: request.request,
-                retry_capacity: u32::try_from(consensus::PARTITION_DEDUP_CLIENTS_MAX).unwrap(),
-                op: 2,
-                parent,
-                ..PrepareHeader::default()
-            };
-            header.checksum = header.identity_checksum();
-        });
+        let store = offset_prepare(&partition, request, 2, parent);
         let header = *store.header();
+        let entry = partition.apply_replicated_operation(store).await.unwrap();
         persistence
-            .append(store.clone().into_frozen(), false)
+            .append(entry, offset_durability.is_persisted())
             .unwrap();
         partition.consensus.with_pipeline_mut(|pipeline| {
             pipeline.push(PipelineEntry::new(header));
         });
-        partition
-            .log
-            .journal()
-            .inner
-            .append(store.into_frozen())
+        Box::pin(partition.persist_retry_checkpoint(1))
             .await
             .unwrap();
-        if delete {
-            partition.stage_consumer_offset_delete(header.op, kind, CONSUMER);
-        } else {
-            partition.stage_consumer_offset_upsert(header.op, kind, CONSUMER, 0, false);
-        }
         persistence.checkpoint(1);
         partition.consensus.advance_commit_max(header.op);
         let path = partition.persisted_offset_path(kind, CONSUMER).unwrap();
 
+        let writer = hold_wal_writer(&persistence);
         partition.commit_journal(&config).await;
         assert!(partition.fatal().is_none());
         assert_eq!(
@@ -90,14 +75,41 @@ async fn committed_offset_mutations_obey_checkpoint_dependencies() {
         assert!(std::path::Path::new(&path).exists());
         assert_eq!(replies.borrow().len(), if delete { 1 } else { 2 });
 
-        partition.start_persistence();
+        writer.await;
         persistence.drain().await.unwrap();
         assert!(!partition.persistence_checkpoint_pending());
+        assert_eq!(
+            persistence.checkpoint_op(),
+            1,
+            "the WAL must keep the offset op that committed meanwhile"
+        );
         partition.commit_journal(&config).await;
         assert!(partition.fatal().is_none());
         assert_eq!(partition.consensus.commit_min(), header.op);
         assert_eq!(std::path::Path::new(&path).is_file(), !delete);
         assert_eq!(replies.borrow().len(), 2);
+
+        // Only the WAL holds the op now: a store lost its file, and a delete
+        // has the file it removed back.
+        let created_revision = partition.created_revision();
+        drop(partition);
+        drop(persistence);
+        if delete {
+            persist_offset(&path, 0, true).await.unwrap();
+        } else {
+            std::fs::remove_file(&path).unwrap();
+        }
+        let mut recovered = super::checkpoint_policy::reboot(&config, created_revision, 3).await;
+        recovered.consensus.advance_commit_max(header.op);
+        recovered.commit_journal(&config).await;
+        assert!(recovered.fatal().is_none(), "{:?}", recovered.fatal());
+        assert_eq!(recovered.consensus.commit_min(), header.op);
+        assert_eq!(
+            consumer_offset(&recovered, CONSUMER as usize),
+            (!delete).then_some(0),
+            "{durability:?} messages, {offset_durability:?} offsets"
+        );
+        assert_eq!(persisted_offset(&path), (!delete).then_some(0));
     }
 }
 
@@ -587,7 +599,7 @@ async fn recover_offsets_at(
         partition.dirty_offset.store(last_offset, Ordering::Relaxed);
     }
     crate::partition_storage::configure_consumer_offsets_with_storage(
-        &DiskStorage,
+        &DiskStorage::default(),
         &mut partition,
         config,
         IggyNamespace::new(1, 1, 0),
@@ -621,7 +633,9 @@ fn persisted_offset(path: &str) -> Option<u64> {
     };
     match decode_offset_record(&bytes) {
         OffsetRecord::Value { offset, .. } => Some(offset),
-        record => panic!("{path} holds {record:?}"),
+        record @ (OffsetRecord::Torn | OffsetRecord::Corrupt { .. }) => {
+            panic!("{path} holds {record:?}")
+        }
     }
 }
 

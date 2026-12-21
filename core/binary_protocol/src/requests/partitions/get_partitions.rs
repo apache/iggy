@@ -26,8 +26,11 @@ use bytes::BytesMut;
 /// Wire format: `[stream_id:WireIdentifier][topic_id:WireIdentifier][page]`
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GetPartitionsRequest {
+    /// Stream, by numeric id or by name.
     pub stream_id: WireIdentifier,
+    /// Topic within the stream, by numeric id or by name.
     pub topic_id: WireIdentifier,
+    /// Partition pages accept ID cursors and require an absent name filter.
     pub page: WirePageQuery,
 }
 

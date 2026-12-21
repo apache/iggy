@@ -23,6 +23,8 @@ use iggy_binary_protocol::MAX_RECORD_REPLY_SIZE;
 use std::str::FromStr;
 use tracing::warn;
 
+/// The options of a QUIC connection string. Each key sets the setting of the
+/// same name in `QuicClientConfig`, a key that is not set keeps its default.
 #[derive(Debug)]
 pub struct QuicConnectionStringOptions {
     pending_operations: PendingOperationsConfig,
@@ -40,47 +42,71 @@ pub struct QuicConnectionStringOptions {
 }
 
 impl QuicConnectionStringOptions {
-    pub fn pending_operations(&self) -> PendingOperationsConfig {
+    /// Limits of pending replicated mutations, keys `max_pending_operations` and
+    /// `max_pending_operation_bytes`.
+    #[must_use]
+    pub const fn pending_operations(&self) -> PendingOperationsConfig {
         self.pending_operations
     }
 
-    pub fn reconnection(&self) -> &QuicClientReconnectionConfig {
+    /// Reconnection settings, keys `reconnection_max_retries`, `reconnection_interval`
+    /// and `reestablish_after`.
+    #[must_use]
+    pub const fn reconnection(&self) -> &QuicClientReconnectionConfig {
         &self.reconnection
     }
 
-    pub fn response_buffer_size(&self) -> u64 {
+    /// Size of the response buffer in bytes.
+    #[must_use]
+    pub const fn response_buffer_size(&self) -> u64 {
         self.response_buffer_size
     }
 
-    pub fn max_concurrent_bidi_streams(&self) -> u64 {
+    /// Most bidirectional QUIC streams open at once.
+    #[must_use]
+    pub const fn max_concurrent_bidi_streams(&self) -> u64 {
         self.max_concurrent_bidi_streams
     }
 
-    pub fn datagram_send_buffer_size(&self) -> u64 {
+    /// Size of the datagram send buffer in bytes.
+    #[must_use]
+    pub const fn datagram_send_buffer_size(&self) -> u64 {
         self.datagram_send_buffer_size
     }
 
-    pub fn initial_mtu(&self) -> u16 {
+    /// Initial MTU in bytes.
+    #[must_use]
+    pub const fn initial_mtu(&self) -> u16 {
         self.initial_mtu
     }
 
-    pub fn send_window(&self) -> u64 {
+    /// QUIC send window in bytes.
+    #[must_use]
+    pub const fn send_window(&self) -> u64 {
         self.send_window
     }
 
-    pub fn receive_window(&self) -> u64 {
+    /// QUIC receive window in bytes.
+    #[must_use]
+    pub const fn receive_window(&self) -> u64 {
         self.receive_window
     }
 
-    pub fn keep_alive_interval(&self) -> u64 {
+    /// Keep alive interval in milliseconds, 0 to keep the QUIC library default.
+    #[must_use]
+    pub const fn keep_alive_interval(&self) -> u64 {
         self.keep_alive_interval
     }
 
-    pub fn max_idle_timeout(&self) -> u64 {
+    /// Idle timeout in milliseconds, 0 to keep the QUIC library default.
+    #[must_use]
+    pub const fn max_idle_timeout(&self) -> u64 {
         self.max_idle_timeout
     }
 
-    pub fn validate_certificate(&self) -> bool {
+    /// Whether to validate the server certificate, key `tls_validate_certificate`.
+    #[must_use]
+    pub const fn validate_certificate(&self) -> bool {
         self.validate_certificate
     }
 }
@@ -94,179 +120,27 @@ impl ConnectionStringOptions for QuicConnectionStringOptions {
         self.heartbeat_interval
     }
 
-    fn parse_options(options: &str) -> Result<QuicConnectionStringOptions, IggyError> {
-        let options = options.split('&').collect::<Vec<&str>>();
-        let mut pending_operations = PendingOperationsConfig::default();
-        let mut response_buffer_size = MAX_RECORD_REPLY_SIZE as u64;
-        let mut max_concurrent_bidi_streams = 10000;
-        let mut datagram_send_buffer_size = 100_000;
-        let mut initial_mtu = 1200;
-        let mut send_window = 100_000;
-        let mut receive_window = 100_000;
-        let mut keep_alive_interval = 5000;
-        let mut max_idle_timeout = 10000;
-        let mut validate_certificate = false;
-        let mut heartbeat_interval = NonZeroIggyDuration::from_str("5s").unwrap();
-
-        // For reconnection config
-        let mut reconnection_max_retries = None;
-        let mut reconnection_interval = NonZeroIggyDuration::from_str("1s").unwrap();
-        let mut reestablish_after = IggyDuration::from_str("5s").unwrap();
-
-        for option in options {
+    fn parse_options(options: &str) -> Result<Self, IggyError> {
+        let mut parsed_options = Self::default();
+        for option in options.split('&') {
             let option_parts = option.split('=').collect::<Vec<&str>>();
             if option_parts.len() != 2 {
                 return Err(IggyError::InvalidConnectionString);
             }
-            match option_parts[0] {
-                "max_pending_operations" => {
-                    pending_operations.max_operations = option_parts[1]
-                        .parse()
-                        .map_err(|_| IggyError::InvalidConnectionString)?;
-                }
-                "max_pending_operation_bytes" => {
-                    pending_operations.max_bytes = option_parts[1]
-                        .parse()
-                        .map_err(|_| IggyError::InvalidConnectionString)?;
-                }
-                "response_buffer_size" => match option_parts[1].parse::<u64>() {
-                    Ok(value) => {
-                        response_buffer_size = value;
-                    }
-                    Err(_) => {
-                        return Err(IggyError::InvalidConnectionString);
-                    }
-                },
-                "max_concurrent_bidi_streams" => match option_parts[1].parse::<u64>() {
-                    Ok(value) => {
-                        max_concurrent_bidi_streams = value;
-                    }
-                    Err(_) => {
-                        return Err(IggyError::InvalidConnectionString);
-                    }
-                },
-                "datagram_send_buffer_size" => match option_parts[1].parse::<u64>() {
-                    Ok(value) => {
-                        datagram_send_buffer_size = value;
-                    }
-                    Err(_) => {
-                        return Err(IggyError::InvalidConnectionString);
-                    }
-                },
-                "initial_mtu" => match option_parts[1].parse::<u16>() {
-                    Ok(value) => {
-                        initial_mtu = value;
-                    }
-                    Err(_) => {
-                        return Err(IggyError::InvalidConnectionString);
-                    }
-                },
-                "send_window" => match option_parts[1].parse::<u64>() {
-                    Ok(value) => {
-                        send_window = value;
-                    }
-                    Err(_) => {
-                        return Err(IggyError::InvalidConnectionString);
-                    }
-                },
-                "receive_window" => match option_parts[1].parse::<u64>() {
-                    Ok(value) => {
-                        receive_window = value;
-                    }
-                    Err(_) => {
-                        return Err(IggyError::InvalidConnectionString);
-                    }
-                },
-                "keep_alive_interval" => match option_parts[1].parse::<u64>() {
-                    Ok(value) => {
-                        keep_alive_interval = value;
-                    }
-                    Err(_) => {
-                        return Err(IggyError::InvalidConnectionString);
-                    }
-                },
-                "max_idle_timeout" => match option_parts[1].parse::<u64>() {
-                    Ok(value) => {
-                        max_idle_timeout = value;
-                    }
-                    Err(_) => {
-                        return Err(IggyError::InvalidConnectionString);
-                    }
-                },
-                "tls_validate_certificate" => {
-                    validate_certificate = bool::from_str(option_parts[1])
-                        .map_err(|_| IggyError::InvalidConnectionString)?;
-                }
-                "validate_certificate" => {
-                    warn!(
-                        "QUIC connection string option `validate_certificate` is deprecated; use `tls_validate_certificate` instead"
-                    );
-                    validate_certificate = bool::from_str(option_parts[1])
-                        .map_err(|_| IggyError::InvalidConnectionString)?;
-                }
-                "heartbeat_interval" => {
-                    heartbeat_interval = NonZeroIggyDuration::from_str(option_parts[1])
-                        .map_err(|_| IggyError::InvalidConnectionString)?;
-                }
-                "reconnection_max_retries" => {
-                    reconnection_max_retries = match option_parts[1] {
-                        "unlimited" => None,
-                        value => Some(
-                            value
-                                .parse()
-                                .map_err(|_| IggyError::InvalidConnectionString)?,
-                        ),
-                    };
-                }
-                "reconnection_interval" => {
-                    reconnection_interval = NonZeroIggyDuration::from_str(option_parts[1])
-                        .map_err(|_| IggyError::InvalidConnectionString)?;
-                }
-                "reestablish_after" => {
-                    reestablish_after = IggyDuration::from_str(option_parts[1])
-                        .map_err(|_| IggyError::InvalidConnectionString)?;
-                }
-                "reconnection_reestablish_after" => {
-                    warn!(
-                        "QUIC connection string option `reconnection_reestablish_after` is deprecated; use `reestablish_after` instead"
-                    );
-                    reestablish_after = IggyDuration::from_str(option_parts[1])
-                        .map_err(|_| IggyError::InvalidConnectionString)?;
-                }
-                _ => {
-                    return Err(IggyError::InvalidConnectionString);
-                }
-            }
+            parsed_options.apply_option(option_parts[0], option_parts[1])?;
         }
-
-        let reconnection = QuicClientReconnectionConfig {
-            enabled: true,
-            max_retries: reconnection_max_retries,
-            interval: reconnection_interval,
-            reestablish_after,
-        };
-
-        let mut connection_string_options = QuicConnectionStringOptions::new(
-            reconnection,
-            response_buffer_size,
-            max_concurrent_bidi_streams,
-            datagram_send_buffer_size,
-            initial_mtu,
-            send_window,
-            receive_window,
-            keep_alive_interval,
-            max_idle_timeout,
-            validate_certificate,
-            heartbeat_interval,
-        );
-
-        connection_string_options.pending_operations = pending_operations;
-        Ok(connection_string_options)
+        Ok(parsed_options)
     }
 }
 
 impl QuicConnectionStringOptions {
-    #[allow(clippy::too_many_arguments)]
+    /// Options with every transport setting given and the default pending
+    /// operation limits.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a public signature of a published crate"
+    )]
+    #[must_use]
     pub fn new(
         reconnection: QuicClientReconnectionConfig,
         response_buffer_size: u64,
@@ -295,13 +169,113 @@ impl QuicConnectionStringOptions {
             heartbeat_interval,
         }
     }
+    /// Sets the option `key` from its connection string text.
+    fn apply_option(&mut self, key: &str, value: &str) -> Result<(), IggyError> {
+        match key {
+            "max_pending_operations" => {
+                self.pending_operations.max_operations = value
+                    .parse()
+                    .map_err(|_| IggyError::InvalidConnectionString)?;
+            }
+            "max_pending_operation_bytes" => {
+                self.pending_operations.max_bytes = value
+                    .parse()
+                    .map_err(|_| IggyError::InvalidConnectionString)?;
+            }
+            "response_buffer_size" => {
+                self.response_buffer_size = value
+                    .parse()
+                    .map_err(|_| IggyError::InvalidConnectionString)?;
+            }
+            "max_concurrent_bidi_streams" => {
+                self.max_concurrent_bidi_streams = value
+                    .parse()
+                    .map_err(|_| IggyError::InvalidConnectionString)?;
+            }
+            "datagram_send_buffer_size" => {
+                self.datagram_send_buffer_size = value
+                    .parse()
+                    .map_err(|_| IggyError::InvalidConnectionString)?;
+            }
+            "initial_mtu" => {
+                self.initial_mtu = value
+                    .parse()
+                    .map_err(|_| IggyError::InvalidConnectionString)?;
+            }
+            "send_window" => {
+                self.send_window = value
+                    .parse()
+                    .map_err(|_| IggyError::InvalidConnectionString)?;
+            }
+            "receive_window" => {
+                self.receive_window = value
+                    .parse()
+                    .map_err(|_| IggyError::InvalidConnectionString)?;
+            }
+            "keep_alive_interval" => {
+                self.keep_alive_interval = value
+                    .parse()
+                    .map_err(|_| IggyError::InvalidConnectionString)?;
+            }
+            "max_idle_timeout" => {
+                self.max_idle_timeout = value
+                    .parse()
+                    .map_err(|_| IggyError::InvalidConnectionString)?;
+            }
+            "tls_validate_certificate" => {
+                self.validate_certificate =
+                    bool::from_str(value).map_err(|_| IggyError::InvalidConnectionString)?;
+            }
+            "validate_certificate" => {
+                warn!(
+                    "QUIC connection string option `validate_certificate` is deprecated; use `tls_validate_certificate` instead"
+                );
+                self.validate_certificate =
+                    bool::from_str(value).map_err(|_| IggyError::InvalidConnectionString)?;
+            }
+            "heartbeat_interval" => {
+                self.heartbeat_interval = NonZeroIggyDuration::from_str(value)
+                    .map_err(|_| IggyError::InvalidConnectionString)?;
+            }
+            "reconnection_max_retries" => {
+                self.reconnection.max_retries = match value {
+                    "unlimited" => None,
+                    _ => Some(
+                        value
+                            .parse()
+                            .map_err(|_| IggyError::InvalidConnectionString)?,
+                    ),
+                };
+            }
+            "reconnection_interval" => {
+                self.reconnection.interval = NonZeroIggyDuration::from_str(value)
+                    .map_err(|_| IggyError::InvalidConnectionString)?;
+            }
+            "reestablish_after" => {
+                self.reconnection.reestablish_after = IggyDuration::from_str(value)
+                    .map_err(|_| IggyError::InvalidConnectionString)?;
+            }
+            "reconnection_reestablish_after" => {
+                warn!(
+                    "QUIC connection string option `reconnection_reestablish_after` is deprecated; use `reestablish_after` instead"
+                );
+                self.reconnection.reestablish_after = IggyDuration::from_str(value)
+                    .map_err(|_| IggyError::InvalidConnectionString)?;
+            }
+            _ => {
+                return Err(IggyError::InvalidConnectionString);
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Default for QuicConnectionStringOptions {
+    #[expect(clippy::unwrap_used, reason = "\"5s\" parses to a non-zero duration")]
     fn default() -> Self {
-        QuicConnectionStringOptions {
+        Self {
             pending_operations: PendingOperationsConfig::default(),
-            reconnection: Default::default(),
+            reconnection: QuicClientReconnectionConfig::default(),
             response_buffer_size: MAX_RECORD_REPLY_SIZE as u64,
             max_concurrent_bidi_streams: 10000,
             datagram_send_buffer_size: 100_000,
@@ -317,6 +291,10 @@ impl Default for QuicConnectionStringOptions {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::shadow_unrelated,
+    reason = "each step of a test rebinds the value that it checks"
+)]
 mod tests {
     use super::*;
     use crate::{ConnectionString, QuicClientConfig, QuicClientConfigBuilder};

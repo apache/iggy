@@ -64,9 +64,10 @@ use iggy_binary_protocol::requests::topics::{
 use iggy_binary_protocol::{
     MAX_PARTITIONS_PER_REQUEST, PrepareHeader, WireError, WireIdentifier, WireName,
 };
+use iggy_common::wire_conversions::{resource_options_from_wire, resource_options_to_wire};
 use iggy_common::{
-    GeoMode, HeaderKey, HeaderValue, IggyError, IggyTimestamp, OptionKey, OptionValue,
-    ResourceOptions,
+    GeoMode, HeaderKey, HeaderValue, IggyByteSize, IggyDuration, IggyError, IggyExpiry,
+    IggyTimestamp, MaxTopicSize, OptionKey, OptionValue, OptionsProvenance, ResourceOptions,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -76,9 +77,10 @@ use crate::change_log::{AppliedChange, change_actor, stream_body, topic_body};
 use crate::stm::StateHandler;
 use crate::stm::result::{ApplyReply, ShadowTopicResult};
 use crate::stm::stream::{
-    FixedTopic, Stream, StreamsInner, Topic, add_partitions, admits_slab_key, create_topic,
+    FixedTopic, PartitionChangeKind, Stream, StreamsInner, Topic, add_partitions, admits_slab_key,
+    create_topic,
 };
-use iggy_binary_protocol::primitives::metadata_changes::WireMetadataChange;
+use iggy_binary_protocol::primitives::metadata_changes::{WireMetadataChange, WireTopicBody};
 use server_common::sharding::MAX_STREAMS;
 
 /// The start of every shadow stream's name. Clients cannot create or rename
@@ -122,7 +124,7 @@ pub struct ShadowStream {
 }
 
 /// The incarnation of a peer's geo topic that a shadow topic serves.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShadowTopic {
     /// The revision that the peer created the topic's partitions at, as the
     /// key of the topic's object names it.
@@ -137,9 +139,55 @@ pub struct ShadowTopic {
     pub retention: ShadowRetention,
     /// How the peer writes the topic, as its object said at adoption. A
     /// read of the shadow topic reports it, and the topic as a geo topic,
-    /// although it is stored as a normal one.
+    /// although it is stored as a normal one. It also says where the shadow
+    /// topic's messages are, see [`Self::is_linked`].
     #[serde(default)]
     pub geo_mode: GeoMode,
+    /// Whether the peer's `geo_link` topic tiers, so the peer's store holds
+    /// its object and its segments, while this cluster does not tier the
+    /// shadow topic. Read it through [`Topic::origin_tiers`].
+    #[serde(default)]
+    pub origin_tiers: bool,
+    /// This cluster read the topic's object in the peer's store. Only then
+    /// does a store without the object say that the topic is gone: a peer
+    /// can lose its disks after it turned tiering on and before it published.
+    #[serde(default)]
+    pub published: bool,
+    /// The retired cluster whose log the shadow topic holds, while the
+    /// cluster that its shadow stream names now, a successor of it, did not
+    /// prove that it restored the topic. Until then the link moves nothing
+    /// for it, and it may be the last copy.
+    #[serde(default)]
+    pub proven_from: Option<u128>,
+    /// A recovery since `proven_from` ended without the topic. No later
+    /// successor can prove it: a topic under its key is another one.
+    #[serde(default)]
+    pub not_restored: bool,
+}
+
+impl ShadowTopic {
+    /// Whether the link moves the messages and the positions of the topic:
+    /// the peer is known to hold it.
+    #[must_use]
+    pub const fn follows_link(&self) -> bool {
+        self.is_linked() && !self.is_detached() && !self.is_unproven()
+    }
+
+    /// Whether the peer's cluster did not prove yet that it holds the topic,
+    /// see [`Self::proven_from`].
+    #[must_use]
+    pub const fn is_unproven(&self) -> bool {
+        self.proven_from.is_some()
+    }
+
+    /// Whether the shadow topic holds its own copy of the peer's log, which
+    /// the link between the clusters appends to: the peer writes the topic
+    /// in the `geo_link` mode. Any other shadow topic holds no messages and
+    /// reads the log that the peer publishes in its store.
+    #[must_use]
+    pub const fn is_linked(&self) -> bool {
+        self.geo_mode.is_link()
+    }
 }
 
 /// The retention of a peer's geo topic, as the topic's object writes it.
@@ -180,6 +228,23 @@ impl ShadowRetention {
             bytes => Some(bytes),
         }
     }
+
+    /// [`Self::expiry_micros`] as a topic's `message_expiry`.
+    #[must_use]
+    pub fn message_expiry(&self) -> IggyExpiry {
+        self.expiry_micros()
+            .map_or(IggyExpiry::NeverExpire, |micros| {
+                IggyExpiry::ExpireDuration(IggyDuration::from(micros))
+            })
+    }
+
+    /// [`Self::max_bytes`] as a topic's `max_topic_size`.
+    #[must_use]
+    pub fn topic_size(&self) -> MaxTopicSize {
+        self.max_bytes().map_or(MaxTopicSize::Unlimited, |bytes| {
+            MaxTopicSize::Custom(IggyByteSize::from(bytes))
+        })
+    }
 }
 
 impl ShadowTopic {
@@ -197,7 +262,9 @@ impl ShadowTopic {
 /// apply their own settings then.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ShadowReadCache {
+    /// The `read_cache_size` of the peer's topic.
     pub size: Option<u64>,
+    /// The `read_ahead` of the peer's topic.
     pub read_ahead: Option<u64>,
 }
 
@@ -245,10 +312,11 @@ impl ShadowReadCache {
             let key = HeaderKey::from(key);
             match size {
                 Some(bytes) => {
-                    options.insert(key, OptionValue::explicit(HeaderValue::from(bytes)));
+                    let _: Option<OptionValue> =
+                        options.insert(key, OptionValue::explicit(HeaderValue::from(bytes)));
                 }
                 None => {
-                    options.remove(&key);
+                    let _: Option<OptionValue> = options.remove(&key);
                 }
             }
         }
@@ -260,9 +328,12 @@ impl ShadowReadCache {
 pub struct ShadowTopicTarget {
     /// The shadow stream in this cluster.
     pub stream_id: u32,
+    /// The peer stream that the shadow stream holds.
     pub source: ShadowStream,
     /// The same in the peer and in this cluster.
     pub topic_id: u32,
+    /// The revision that the peer created the topic's partitions at, see
+    /// [`ShadowTopic::created_revision`].
     pub created_revision: u64,
 }
 
@@ -272,60 +343,91 @@ pub struct ShadowTopicTarget {
 pub enum ShadowTopicRequest {
     /// Create the empty shadow stream `name` for `source`.
     CreateStream {
+        /// The peer stream.
         source: ShadowStream,
+        /// The name of the shadow stream.
         name: WireName,
     },
     /// Rename the shadow stream after its peer stream.
     RenameStream {
+        /// The shadow stream in this cluster.
         stream_id: u32,
+        /// The peer stream that the shadow stream holds.
         source: ShadowStream,
+        /// The new name.
         name: WireName,
     },
     /// Remove a shadow stream that holds no topic.
     RemoveStream {
+        /// The shadow stream in this cluster.
         stream_id: u32,
+        /// The peer stream that the shadow stream holds.
         source: ShadowStream,
     },
     /// Add a peer's topic to its shadow stream. `create` names the topic and
     /// carries its options and partitions, as a create of a topic does.
     AdoptTopic {
+        /// The shadow topic.
         target: ShadowTopicTarget,
+        /// The create of the topic.
         create: Box<CreateTopicWithAssignmentsRequest>,
+        /// The retention of the topic in the peer.
         retention: ShadowRetention,
+        /// How the peer writes the topic.
         geo_mode: GeoMode,
+        /// Whether the topic is a `geo_link` topic that tiers in the peer.
+        /// `create` says whether the shadow topic tiers here.
+        origin_tiers: bool,
+        /// See [`ShadowTopic::published`].
+        published: bool,
     },
     /// The peer deleted the topic at `deleted_at`.
     DetachTopic {
+        /// The shadow topic.
         target: ShadowTopicTarget,
+        /// When the peer wrote the topic's tombstone, in microseconds since
+        /// the Unix epoch.
         deleted_at: u64,
     },
     /// Remove the shadow topic and its partitions.
-    RemoveTopic { target: ShadowTopicTarget },
+    RemoveTopic {
+        /// The shadow topic.
+        target: ShadowTopicTarget,
+    },
     /// Create the stream `name` of this cluster at `source.stream_id`, the
     /// id the retired cluster `source.cluster_uid` gave it.
     RestoreStream {
+        /// The stream of the retired cluster.
         source: ShadowStream,
+        /// The name of the stream.
         name: WireName,
     },
     /// Create a geo topic of this cluster in the restored stream, at the
     /// topic id and with the partitions' revision of the retired cluster.
     /// `create` names the topic and carries its options and partitions.
     RestoreTopic {
+        /// The restored topic.
         target: ShadowTopicTarget,
+        /// The create of the topic.
         create: Box<CreateTopicWithAssignmentsRequest>,
     },
     /// Give the shadow topic the `read_cache_size` and `read_ahead` that the
     /// peer's topic sets now, and take away each one that it does not set.
     SetReadCache {
+        /// The shadow topic.
         target: ShadowTopicTarget,
+        /// The sizes that the peer's topic sets.
         read_cache: ShadowReadCache,
     },
     /// Add the partitions of `create` to the shadow topic, after its last
     /// one, when that brings it to the peer's `partition_count`. `create`
     /// carries the partitions as a create of partitions does.
     AddPartitions {
+        /// The shadow topic.
         target: ShadowTopicTarget,
+        /// The partition count of the peer's topic.
         partition_count: u32,
+        /// The create of the partitions.
         create: Box<CreatePartitionsWithAssignmentsRequest>,
     },
     /// Add the partitions of `create` to a topic that a `RestoreTopic`
@@ -333,11 +435,82 @@ pub enum ShadowTopicRequest {
     /// `partition_count`. A restore of more partitions than one create takes
     /// adds the rest with these.
     RestorePartitions {
+        /// The restored topic.
         target: ShadowTopicTarget,
+        /// The partition count of the topic in the retired cluster.
         partition_count: u32,
+        /// The create of the partitions.
         create: Box<CreatePartitionsWithAssignmentsRequest>,
     },
+    /// The peer `source.origin` took back the store of `source.cluster_uid`
+    /// in an origin recovery, as the cluster `successor`: every shadow stream
+    /// of the peer that came from `source.cluster_uid` comes from `successor`
+    /// from now on. `source.stream_id` is not read.
+    FollowSuccessor {
+        /// The peer and the retired cluster whose shadow streams move.
+        source: ShadowStream,
+        /// The cluster that took back the retired cluster's store.
+        successor: u128,
+        /// The highest revision that a topic which it restored can have. A
+        /// shadow topic above it was not restored, and any other one waits
+        /// for its proof. `None` when the successor does not say, as one
+        /// whose recovery an older build ran: its topics are told by their
+        /// keys alone then.
+        restored_revision: Option<u64>,
+    },
+    /// The peer switched its topic between `geo` and `geo_tiered`: the
+    /// shadow topic reports `geo_mode` from now on. A switch to or from
+    /// `geo_link` does not happen, as that mode is chosen at creation.
+    SetGeoMode {
+        /// The shadow topic.
+        target: ShadowTopicTarget,
+        /// The mode the peer's topic switched to.
+        geo_mode: GeoMode,
+    },
+    /// The peer's `geo_link` topic tiers.
+    StartTiering {
+        /// The shadow topic.
+        target: ShadowTopicTarget,
+        /// This cluster can tier too: the shadow topic tiers its own log
+        /// into this cluster's store from now on.
+        here: bool,
+        /// See [`ShadowTopic::published`].
+        published: bool,
+    },
+    /// The cluster `source.cluster_uid`, which succeeded the one that the
+    /// shadow topics came from, restored `topics`, so the link feeds them
+    /// again. One that is gone meanwhile is skipped. `source.stream_id` is
+    /// not read.
+    ProveTopics {
+        /// The peer and the cluster that restored the topics.
+        source: ShadowStream,
+        /// At most [`MAX_PROOFS_PER_REQUEST`].
+        topics: Vec<ProvenTopic>,
+    },
+    /// This cluster restored everything that the store of the retired
+    /// cluster `source.cluster_uid` held, which can be nothing. Peers follow
+    /// this cluster as its successor from now on. `source.stream_id` is not
+    /// read.
+    FinishRecovery {
+        /// This cluster's origin and the retired cluster.
+        source: ShadowStream,
+    },
 }
+
+/// A shadow topic that [`ShadowTopicRequest::ProveTopics`] proves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProvenTopic {
+    /// The shadow stream in this cluster.
+    pub stream_id: u32,
+    /// The topic id, the same in both clusters.
+    pub topic_id: u32,
+    /// The incarnation that the shadow topic serves.
+    pub created_revision: u64,
+}
+
+/// The most topics one [`ShadowTopicRequest::ProveTopics`] names, so the
+/// operation stays far below the smallest frame limit.
+pub const MAX_PROOFS_PER_REQUEST: usize = 256;
 
 const CREATE_STREAM: u8 = 1;
 const RENAME_STREAM: u8 = 2;
@@ -350,6 +523,22 @@ const RESTORE_TOPIC: u8 = 8;
 const SET_READ_CACHE: u8 = 9;
 const ADD_PARTITIONS: u8 = 10;
 const RESTORE_PARTITIONS: u8 = 11;
+const FOLLOW_SUCCESSOR: u8 = 12;
+const SET_GEO_MODE: u8 = 13;
+const START_TIERING: u8 = 14;
+const PROVE_TOPICS: u8 = 15;
+const FINISH_RECOVERY: u8 = 16;
+/// [`FOLLOW_SUCCESSOR`] with the revision that the recovery ended at.
+const FOLLOW_PROVEN_SUCCESSOR: u8 = 17;
+
+/// Set on the mode byte of an adoption when the topic tiers in the peer.
+const ORIGIN_TIERS: u8 = 0x80;
+/// Set on the mode byte of an adoption of a topic that the store published.
+const PUBLISHED: u8 = 0x40;
+
+/// The bits of the byte of a start of tiering.
+const TIERS_HERE: u8 = 1;
+const TIERS_PUBLISHED: u8 = 2;
 
 /// The bits of the keys byte of a read cache.
 const READ_CACHE_SIZE_KEY: u8 = 1;
@@ -365,10 +554,7 @@ impl ShadowTopicRequest {
     /// are empty until the metadata primary fills them in.
     #[must_use]
     pub fn fit_partitions_to_frame(&mut self, members: usize, frame_limit: usize) -> Option<u32> {
-        let unassigned = size_of::<PrepareHeader>() + self.encoded_size();
-        let member_size = usize::from(members > 0);
-        let per_partition = CreatedPartitionAssignment::ENCODED_SIZE + members;
-        let fitting = frame_limit.saturating_sub(unassigned + member_size) / per_partition;
+        let fitting = super::partitions_per_prepare(self, members, frame_limit).unwrap_or(0);
         let fitting = u32::try_from(fitting)
             .unwrap_or(u32::MAX)
             .min(MAX_PARTITIONS_PER_REQUEST);
@@ -392,8 +578,33 @@ impl ShadowTopicRequest {
                 *partition_count = partition_count.saturating_sub(dropped);
                 Some(create.request.partitions_count)
             }
-            _ => None,
+            Self::CreateStream { .. }
+            | Self::RenameStream { .. }
+            | Self::RemoveStream { .. }
+            | Self::DetachTopic { .. }
+            | Self::RemoveTopic { .. }
+            | Self::RestoreStream { .. }
+            | Self::SetReadCache { .. }
+            | Self::FollowSuccessor { .. }
+            | Self::SetGeoMode { .. }
+            | Self::StartTiering { .. }
+            | Self::ProveTopics { .. }
+            | Self::FinishRecovery { .. } => None,
         }
+    }
+
+    /// Drop the proofs of a [`Self::ProveTopics`] that do not fit one prepare
+    /// of `frame_limit` bytes. The next request proves them. `false` when
+    /// not even one fits.
+    #[must_use]
+    pub fn fit_proofs_to_frame(&mut self, frame_limit: usize) -> bool {
+        let size = size_of::<PrepareHeader>() + self.encoded_size();
+        let Self::ProveTopics { topics, .. } = self else {
+            return true;
+        };
+        let over = size.saturating_sub(frame_limit).div_ceil(TARGET_LEN);
+        topics.truncate(topics.len().saturating_sub(over));
+        !topics.is_empty()
     }
 
     /// Set the assignments of the partitions that this operation creates.
@@ -406,7 +617,18 @@ impl ShadowTopicRequest {
             Self::AddPartitions { create, .. } | Self::RestorePartitions { create, .. } => {
                 create.partitions = partitions;
             }
-            _ => {}
+            Self::CreateStream { .. }
+            | Self::RenameStream { .. }
+            | Self::RemoveStream { .. }
+            | Self::DetachTopic { .. }
+            | Self::RemoveTopic { .. }
+            | Self::RestoreStream { .. }
+            | Self::SetReadCache { .. }
+            | Self::FollowSuccessor { .. }
+            | Self::SetGeoMode { .. }
+            | Self::StartTiering { .. }
+            | Self::ProveTopics { .. }
+            | Self::FinishRecovery { .. } => {}
         }
     }
 
@@ -423,6 +645,15 @@ impl ShadowTopicRequest {
             Self::SetReadCache { .. } => SET_READ_CACHE,
             Self::AddPartitions { .. } => ADD_PARTITIONS,
             Self::RestorePartitions { .. } => RESTORE_PARTITIONS,
+            Self::FollowSuccessor {
+                restored_revision: None,
+                ..
+            } => FOLLOW_SUCCESSOR,
+            Self::FollowSuccessor { .. } => FOLLOW_PROVEN_SUCCESSOR,
+            Self::SetGeoMode { .. } => SET_GEO_MODE,
+            Self::StartTiering { .. } => START_TIERING,
+            Self::ProveTopics { .. } => PROVE_TOPICS,
+            Self::FinishRecovery { .. } => FINISH_RECOVERY,
         }
     }
 
@@ -431,14 +662,19 @@ impl ShadowTopicRequest {
             Self::CreateStream { source, .. }
             | Self::RenameStream { source, .. }
             | Self::RemoveStream { source, .. }
-            | Self::RestoreStream { source, .. } => source,
+            | Self::RestoreStream { source, .. }
+            | Self::FollowSuccessor { source, .. }
+            | Self::ProveTopics { source, .. }
+            | Self::FinishRecovery { source } => source,
             Self::AdoptTopic { target, .. }
             | Self::DetachTopic { target, .. }
             | Self::RemoveTopic { target }
             | Self::RestoreTopic { target, .. }
             | Self::SetReadCache { target, .. }
             | Self::AddPartitions { target, .. }
-            | Self::RestorePartitions { target, .. } => &target.source,
+            | Self::RestorePartitions { target, .. }
+            | Self::SetGeoMode { target, .. }
+            | Self::StartTiering { target, .. } => &target.source,
         }
     }
 }
@@ -463,6 +699,13 @@ impl ShadowTopicRequest {
 //   add partitions: stream_id u32 | topic_id u32 | created_revision u64
 //                  | partition_count u32 | create length u32 | create
 //   restore partitions: as add partitions
+//   follow successor: successor cluster_uid u128
+//   set geo mode:  stream_id u32 | topic_id u32 | created_revision u64
+//                  | geo_mode u8
+//   start tiering: stream_id u32 | topic_id u32 | created_revision u64
+//                  | here u8
+//   prove topic:   stream_id u32 | topic_id u32 | created_revision u64
+//   finish recovery: nothing
 //
 // A retention is message_expiry u64 | max_topic_size u64.
 //
@@ -493,13 +736,31 @@ impl WireEncode for ShadowTopicRequest {
             Self::RestoreTopic { create, .. } => TARGET_LEN + 4 + create.encoded_size(),
             Self::DetachTopic { .. } => TARGET_LEN + 8,
             Self::RemoveTopic { .. } => TARGET_LEN,
+            Self::ProveTopics { topics, .. } => 4 + topics.len() * TARGET_LEN,
+            Self::FinishRecovery { .. } => 0,
             Self::SetReadCache { .. } => TARGET_LEN + READ_CACHE_LEN,
             Self::AddPartitions { create, .. } | Self::RestorePartitions { create, .. } => {
                 TARGET_LEN + 4 + 4 + create.encoded_size()
             }
+            Self::FollowSuccessor {
+                restored_revision, ..
+            } => 16 + restored_revision.map_or(0, |_| 8),
+            Self::SetGeoMode { .. } | Self::StartTiering { .. } => TARGET_LEN + 1,
         }
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "an origin comes from the configuration, where `check_origin` admits at most \
+                  `MAX_ORIGIN_LEN` (32) bytes, or from the shadow stream of committed state, \
+                  which only `create_stream` sets, from a decoded `WireName` of at most 255 \
+                  bytes, and which a checkpoint or a state transfer carries unchanged; and a \
+                  create is either one that `fit_partitions_to_frame` fit into one prepare of \
+                  the bus frame limit, which `MessageBusConfig::validate` caps at \
+                  `MAX_MESSAGE_SIZE_UPPER_BYTES` (256 MiB), or one whose length `decode` read \
+                  as a `u32`; and the proofs of one request are at most \
+                  `MAX_PROOFS_PER_REQUEST`"
+    )]
     fn encode(&self, buf: &mut BytesMut) {
         let source = self.source();
         buf.put_u8(self.kind());
@@ -522,10 +783,14 @@ impl WireEncode for ShadowTopicRequest {
                 create,
                 retention,
                 geo_mode,
+                origin_tiers,
+                published,
             } => {
                 encode_create(target, create, buf);
                 encode_retention(retention, buf);
-                buf.put_u8(geo_mode_code(*geo_mode));
+                let tiers = if *origin_tiers { ORIGIN_TIERS } else { 0 };
+                let published = if *published { PUBLISHED } else { 0 };
+                buf.put_u8(geo_mode_code(*geo_mode) | tiers | published);
             }
             Self::RestoreTopic { target, create } => encode_create(target, create, buf),
             Self::DetachTopic { target, deleted_at } => {
@@ -533,6 +798,26 @@ impl WireEncode for ShadowTopicRequest {
                 buf.put_u64_le(*deleted_at);
             }
             Self::RemoveTopic { target } => encode_target(target, buf),
+            Self::ProveTopics { topics, .. } => {
+                let count = u32::try_from(topics.len()).expect("the proofs fit u32");
+                buf.put_u32_le(count);
+                for topic in topics {
+                    buf.put_u32_le(topic.stream_id);
+                    buf.put_u32_le(topic.topic_id);
+                    buf.put_u64_le(topic.created_revision);
+                }
+            }
+            Self::StartTiering {
+                target,
+                here,
+                published,
+            } => {
+                encode_target(target, buf);
+                let here = if *here { TIERS_HERE } else { 0 };
+                let published = if *published { TIERS_PUBLISHED } else { 0 };
+                buf.put_u8(here | published);
+            }
+            Self::FinishRecovery { .. } => {}
             Self::SetReadCache { target, read_cache } => {
                 encode_target(target, buf);
                 encode_read_cache(*read_cache, buf);
@@ -553,6 +838,20 @@ impl WireEncode for ShadowTopicRequest {
                 buf.put_u32_le(length);
                 create.encode(buf);
             }
+            Self::FollowSuccessor {
+                successor,
+                restored_revision,
+                ..
+            } => {
+                buf.put_u128_le(*successor);
+                if let Some(restored_revision) = restored_revision {
+                    buf.put_u64_le(*restored_revision);
+                }
+            }
+            Self::SetGeoMode { target, geo_mode } => {
+                encode_target(target, buf);
+                buf.put_u8(geo_mode_code(*geo_mode));
+            }
         }
     }
 }
@@ -563,6 +862,13 @@ fn encode_target(target: &ShadowTopicTarget, buf: &mut BytesMut) {
     buf.put_u64_le(target.created_revision);
 }
 
+#[expect(
+    clippy::expect_used,
+    reason = "a create is either one that `fit_partitions_to_frame` fit into one prepare of \
+              the bus frame limit, which `MessageBusConfig::validate` caps at \
+              `MAX_MESSAGE_SIZE_UPPER_BYTES` (256 MiB), or one whose length `decode` read as a \
+              `u32`"
+)]
 fn encode_create(
     target: &ShadowTopicTarget,
     create: &CreateTopicWithAssignmentsRequest,
@@ -583,13 +889,19 @@ const fn geo_mode_code(geo_mode: GeoMode) -> u8 {
     match geo_mode {
         GeoMode::Geo => 0,
         GeoMode::GeoTiered => 1,
+        GeoMode::GeoLink => 2,
     }
 }
 
 fn decode_geo_mode(buf: &[u8], position: usize) -> Result<GeoMode, WireError> {
-    match read_u8(buf, position)? {
+    geo_mode_of_code(read_u8(buf, position)?)
+}
+
+fn geo_mode_of_code(code: u8) -> Result<GeoMode, WireError> {
+    match code {
         0 => Ok(GeoMode::Geo),
         1 => Ok(GeoMode::GeoTiered),
+        2 => Ok(GeoMode::GeoLink),
         code => Err(WireError::Validation(
             format!("unknown geo mode {code} of a shadow topic").into(),
         )),
@@ -641,16 +953,16 @@ fn decode_read_cache(buf: &[u8], position: usize) -> Result<ShadowReadCache, Wir
 impl WireDecode for ShadowTopicRequest {
     fn decode(buf: &[u8]) -> Result<(Self, usize), WireError> {
         let kind = read_u8(buf, 0)?;
-        let (origin, consumed) = WireName::decode(slice_from(buf, 1)?)?;
-        let mut position = 1 + consumed;
+        let (origin, origin_len) = WireName::decode(slice_from(buf, 1)?)?;
+        let mut position = 1 + origin_len;
         let cluster_uid = read_u128_le(buf, position)?;
         position += 16;
-        let stream_id = read_u64_le(buf, position)?;
+        let peer_stream_id = read_u64_le(buf, position)?;
         position += 8;
         let source = ShadowStream {
             origin: origin.as_str().to_owned(),
             cluster_uid,
-            stream_id,
+            stream_id: peer_stream_id,
         };
         let request = match kind {
             CREATE_STREAM | RESTORE_STREAM => {
@@ -677,8 +989,29 @@ impl WireDecode for ShadowTopicRequest {
                 position += 4;
                 Self::RemoveStream { stream_id, source }
             }
+            FOLLOW_SUCCESSOR | FOLLOW_PROVEN_SUCCESSOR => {
+                let successor = read_u128_le(buf, position)?;
+                position += 16;
+                let restored_revision = if kind == FOLLOW_PROVEN_SUCCESSOR {
+                    position += 8;
+                    Some(read_u64_le(buf, position - 8)?)
+                } else {
+                    None
+                };
+                Self::FollowSuccessor {
+                    source,
+                    successor,
+                    restored_revision,
+                }
+            }
+            FINISH_RECOVERY => Self::FinishRecovery { source },
+            PROVE_TOPICS => {
+                let (topics, consumed) = decode_proofs(buf, position)?;
+                position += consumed;
+                Self::ProveTopics { source, topics }
+            }
             ADOPT_TOPIC | DETACH_TOPIC | REMOVE_TOPIC | RESTORE_TOPIC | SET_READ_CACHE
-            | ADD_PARTITIONS | RESTORE_PARTITIONS => {
+            | ADD_PARTITIONS | RESTORE_PARTITIONS | SET_GEO_MODE | START_TIERING => {
                 let target = ShadowTopicTarget {
                     stream_id: read_u32_le(buf, position)?,
                     source,
@@ -698,6 +1031,28 @@ impl WireDecode for ShadowTopicRequest {
         };
         Ok((request, position))
     }
+}
+
+/// The topics of a [`ShadowTopicRequest::ProveTopics`] at `position`, and how
+/// many bytes they take.
+fn decode_proofs(buf: &[u8], position: usize) -> Result<(Vec<ProvenTopic>, usize), WireError> {
+    let count = read_u32_le(buf, position)? as usize;
+    if count > MAX_PROOFS_PER_REQUEST {
+        return Err(WireError::Validation(
+            format!("a request proves at most {MAX_PROOFS_PER_REQUEST} topics, got {count}").into(),
+        ));
+    }
+    let mut topics = Vec::with_capacity(count);
+    let mut at = position + 4;
+    for _ in 0..count {
+        topics.push(ProvenTopic {
+            stream_id: read_u32_le(buf, at)?,
+            topic_id: read_u32_le(buf, at + 4)?,
+            created_revision: read_u64_le(buf, at + 8)?,
+        });
+        at += TARGET_LEN;
+    }
+    Ok((topics, at - position))
 }
 
 /// The request of `kind` on the shadow topic `target`, from its fields at
@@ -721,13 +1076,16 @@ fn decode_topic_request(
             }
             let at = position + 4 + length;
             let retention = decode_retention(buf, at)?;
-            let geo_mode = decode_geo_mode(buf, at + RETENTION_LEN)?;
+            let mode = read_u8(buf, at + RETENTION_LEN)?;
+            let geo_mode = geo_mode_of_code(mode & !(ORIGIN_TIERS | PUBLISHED))?;
             return Ok((
                 ShadowTopicRequest::AdoptTopic {
                     target,
                     create,
                     retention,
                     geo_mode,
+                    origin_tiers: mode & ORIGIN_TIERS != 0,
+                    published: mode & PUBLISHED != 0,
                 },
                 4 + length + RETENTION_LEN + 1,
             ));
@@ -745,6 +1103,29 @@ fn decode_topic_request(
                 read_cache: decode_read_cache(buf, position)?,
             },
             READ_CACHE_LEN,
+        ),
+        START_TIERING => {
+            let flags = read_u8(buf, position)?;
+            if flags & !(TIERS_HERE | TIERS_PUBLISHED) != 0 {
+                return Err(WireError::Validation(
+                    format!("a start of tiering has no flags {flags:#x}").into(),
+                ));
+            }
+            (
+                ShadowTopicRequest::StartTiering {
+                    target,
+                    here: flags & TIERS_HERE != 0,
+                    published: flags & TIERS_PUBLISHED != 0,
+                },
+                1,
+            )
+        }
+        SET_GEO_MODE => (
+            ShadowTopicRequest::SetGeoMode {
+                target,
+                geo_mode: decode_geo_mode(buf, position)?,
+            },
+            1,
         ),
         ADD_PARTITIONS | RESTORE_PARTITIONS => {
             let partition_count = read_u32_le(buf, position)?;
@@ -809,9 +1190,10 @@ impl StreamsInner {
         let mut recorded: BTreeMap<String, BTreeSet<u128>> = BTreeMap::new();
         for (origin, cluster_uid) in self.recorded_clusters() {
             if let Some(clusters) = recorded.get_mut(origin) {
-                clusters.insert(cluster_uid);
+                let _: bool = clusters.insert(cluster_uid);
             } else {
-                recorded.insert(origin.to_owned(), BTreeSet::from([cluster_uid]));
+                let _: Option<BTreeSet<u128>> =
+                    recorded.insert(origin.to_owned(), BTreeSet::from([cluster_uid]));
             }
         }
         recorded
@@ -850,7 +1232,7 @@ impl StateHandler for RetireGeoOriginRequest {
                 .filter(|source| source.origin == origin)
                 .map(|source| source.cluster_uid)
                 .collect();
-            state.retired_origins.insert(
+            let _: Option<RetiredOrigin> = state.retired_origins.insert(
                 origin.to_owned(),
                 RetiredOrigin {
                     cluster_uids: cluster_uids.into_iter().collect(),
@@ -882,7 +1264,21 @@ impl StateHandler for ShadowTopicRequest {
                 create,
                 retention,
                 geo_mode,
-            } => adopt_topic(state, target, create, *retention, *geo_mode, timestamp),
+                origin_tiers,
+                published,
+            } => {
+                let shadow = ShadowTopic {
+                    created_revision: target.created_revision,
+                    deleted_at: None,
+                    retention: *retention,
+                    geo_mode: *geo_mode,
+                    origin_tiers: *origin_tiers,
+                    published: *published,
+                    proven_from: None,
+                    not_restored: false,
+                };
+                adopt_topic(state, target, create, shadow, timestamp)
+            }
             Self::DetachTopic { target, deleted_at } => detach_topic(state, target, *deleted_at),
             Self::RemoveTopic { target } => remove_topic(state, target, timestamp),
             Self::RestoreStream { source, name } => restore_stream(state, source, name, timestamp),
@@ -900,10 +1296,118 @@ impl StateHandler for ShadowTopicRequest {
                 partition_count,
                 create,
             } => restore_partitions(state, target, *partition_count, create, timestamp),
+            Self::FollowSuccessor {
+                source,
+                successor,
+                restored_revision,
+            } => follow_successor(state, source, *successor, *restored_revision),
+            Self::SetGeoMode { target, geo_mode } => set_geo_mode(state, target, *geo_mode),
+            Self::StartTiering {
+                target,
+                here,
+                published,
+            } => start_tiering(state, target, *here, *published),
+            Self::ProveTopics { source, topics } => prove_topics(state, source, topics),
+            Self::FinishRecovery { source } => finish_recovery(state, source, timestamp),
         };
         state.shadow_write = false;
         reply
     }
+}
+
+/// Move every shadow stream of `source.origin` that came from
+/// `source.cluster_uid` to `successor`. A stream that came from `successor`
+/// already shadows the same peer stream as one that would move: the request
+/// changes nothing then.
+///
+/// The linked topics wait for their proof from then on. A successor gives
+/// every topic it creates a revision above `restored_revision`, so one at or
+/// below it under the key of a shadow topic is the restored topic.
+fn follow_successor(
+    state: &mut StreamsInner,
+    source: &ShadowStream,
+    successor: u128,
+    restored_revision: Option<u64>,
+) -> ApplyReply {
+    let follows = |shadow: &ShadowStream| {
+        shadow.origin == source.origin && shadow.cluster_uid == source.cluster_uid
+    };
+    let moving: Vec<(usize, u64)> = state
+        .items
+        .iter()
+        .filter_map(|(stream_id, stream)| {
+            stream
+                .shadow
+                .as_ref()
+                .filter(|shadow| follows(shadow))
+                .map(|shadow| (stream_id, shadow.stream_id))
+        })
+        .collect();
+    let taken = state.items.iter().any(|(_, stream)| {
+        stream.shadow.as_ref().is_some_and(|shadow| {
+            shadow.origin == source.origin
+                && shadow.cluster_uid == successor
+                && moving
+                    .iter()
+                    .any(|(_, peer_stream)| *peer_stream == shadow.stream_id)
+        })
+    });
+    if taken || successor == source.cluster_uid {
+        return ApplyReply::err(ShadowTopicResult::StreamNameAlreadyExists);
+    }
+    for (stream_id, _) in moving {
+        if let Some(stream) = state
+            .items
+            .make_mut(stream_id, state.apply_context.metadata_op)
+            && let Some(shadow) = stream.shadow.as_mut()
+        {
+            shadow.cluster_uid = successor;
+            let Some(restored_revision) = restored_revision else {
+                continue;
+            };
+            for (_, topic) in &mut stream.topics {
+                if let Some(topic_shadow) = topic.shadow.as_mut().filter(|held| held.is_linked()) {
+                    let _: &mut u128 = topic_shadow.proven_from.get_or_insert(source.cluster_uid);
+                    topic_shadow.not_restored |= topic_shadow.created_revision > restored_revision;
+                }
+            }
+        }
+    }
+    ApplyReply::ok(Bytes::new())
+}
+
+/// Record that this cluster succeeded the retired cluster of `source`, and
+/// raise the revision above every one that cluster gave a topic. A peer
+/// tells the incarnations of a topic apart by its revision alone, so a topic
+/// created from now on cannot pass for one that the retired cluster never
+/// stored. No cluster commits a million operations a second for its whole
+/// life, so the commit time in microseconds is above all of them while the
+/// clocks agree. Where they do not, the revision that the restores reached
+/// still tells a restored topic from one created since under the key of a
+/// topic that the recovery could not restore.
+///
+/// Refused while the cluster holds a geo topic that no recovery restored:
+/// its revision may be one of the retired cluster.
+fn finish_recovery(
+    state: &mut StreamsInner,
+    source: &ShadowStream,
+    timestamp: IggyTimestamp,
+) -> ApplyReply {
+    if state.predecessors.contains(&source.cluster_uid) {
+        return ApplyReply::ok(Bytes::new());
+    }
+    let created_here = state
+        .items
+        .iter()
+        .flat_map(|(_, stream)| stream.topics.iter())
+        .any(|(_, topic)| topic.is_geo() && topic.recovered_from.is_none());
+    if created_here {
+        return ApplyReply::err(ShadowTopicResult::StreamNotEmpty);
+    }
+    let _: bool = state.predecessors.insert(source.cluster_uid);
+    state.restored_revision = Some(state.revision);
+    state.revision = state.revision.max(timestamp.as_micros());
+    ApplyReply::ok(Bytes::new())
 }
 
 /// The shadow stream `stream_id` when it still shadows `source`.
@@ -945,14 +1449,17 @@ fn create_stream(
     if !admits_slab_key(id, MAX_STREAMS) {
         return ApplyReply::err(ShadowTopicResult::TooManyStreams);
     }
-    let mut stream = Stream::with_stats(name.clone(), timestamp, state.stats_registry.stream(id));
-    stream.id = id;
-    stream.created_op = state.apply_context.metadata_op;
-    stream.shadow = Some(source.clone());
-    let inserted = state.items.insert(Arc::new(stream));
+    let mut new_stream =
+        Stream::with_stats(name.clone(), timestamp, state.stats_registry.stream(id));
+    new_stream.id = id;
+    new_stream.created_op = state.apply_context.metadata_op;
+    new_stream.shadow = Some(source.clone());
+    let inserted = state
+        .items
+        .insert(Arc::new(new_stream), state.apply_context.metadata_op);
     debug_assert_eq!(inserted, id, "vacant_key must match the insert slot");
-    state.index.insert(name, id);
-    state.created_index.insert((timestamp.as_micros(), id));
+    let _: Option<usize> = state.index.insert(name, id);
+    let _: bool = state.created_index.insert((timestamp.as_micros(), id));
     let changes = state
         .items
         .get(id)
@@ -989,12 +1496,15 @@ fn rename_stream(
         Some(_) => return ApplyReply::err(ShadowTopicResult::StreamNameAlreadyExists),
         None => {}
     }
-    let Some(stream) = state.items.make_mut(stream_id) else {
+    let Some(stream) = state
+        .items
+        .make_mut(stream_id, state.apply_context.metadata_op)
+    else {
         return ApplyReply::err(ShadowTopicResult::StreamNotFound);
     };
-    state.index.remove(&stream.name);
+    let _: Option<usize> = state.index.remove(&stream.name);
     stream.name = name.clone();
-    state.index.insert(name, stream_id);
+    let _: Option<usize> = state.index.insert(name, stream_id);
     let changes = stream_body(&state.items[stream_id])
         .map(|body| {
             AppliedChange::new(
@@ -1048,8 +1558,7 @@ fn adopt_topic(
     state: &mut StreamsInner,
     target: &ShadowTopicTarget,
     create: &CreateTopicWithAssignmentsRequest,
-    retention: ShadowRetention,
-    geo_mode: GeoMode,
+    shadow: ShadowTopic,
     timestamp: IggyTimestamp,
 ) -> ApplyReply {
     if shadow_topic_ids(state, target).is_some() {
@@ -1058,22 +1567,30 @@ fn adopt_topic(
     let Some(stream_id) = shadow_stream_id(state, target.stream_id, &target.source) else {
         return ApplyReply::err(ShadowTopicResult::StreamNotFound);
     };
-    let shadow = ShadowTopic {
-        created_revision: target.created_revision,
-        deleted_at: None,
-        retention,
-        geo_mode,
+    let fixed = FixedTopic::Shadow {
+        topic_id: target.topic_id as usize,
+        shadow,
     };
-    create_topic(
-        state,
-        stream_id,
-        Some(FixedTopic::Shadow {
-            topic_id: target.topic_id as usize,
-            shadow,
-        }),
-        create,
-        timestamp,
-    )
+    // Every `geo_link` topic tiered before one could go without, and an
+    // adoption from then names no choice. One written since always does.
+    let tiered_storage = HeaderKey::from(OptionKey::TieredStorage);
+    if shadow.is_linked()
+        && let Ok(options) = resource_options_from_wire(&create.request.options, true)
+        && !options.contains_key(&tiered_storage)
+        && let Ok(mut derived) = resource_options_from_wire(&create.derived_options, false)
+    {
+        let _: Option<OptionValue> = derived.insert(
+            tiered_storage,
+            OptionValue::derived(HeaderValue::from(true)),
+        );
+        let Ok(derived) = resource_options_to_wire(&derived, OptionsProvenance::Derived) else {
+            return ApplyReply::err(ShadowTopicResult::TopicNotFound);
+        };
+        let mut create = create.clone();
+        create.derived_options = derived;
+        return create_topic(state, stream_id, Some(fixed), &create, timestamp);
+    }
+    create_topic(state, stream_id, Some(fixed), create, timestamp)
 }
 
 fn detach_topic(
@@ -1093,7 +1610,7 @@ fn detach_topic(
     if attached
         && let Some(shadow) = state
             .items
-            .make_mut(stream_id)
+            .make_mut(stream_id, state.apply_context.metadata_op)
             .and_then(|stream| stream.topics.get_mut(topic_id))
             .and_then(|topic| topic.shadow.as_mut())
     {
@@ -1139,25 +1656,106 @@ fn set_read_cache(
         return ApplyReply::err(ShadowTopicResult::TopicNotFound);
     };
     // Read first: `make_mut` copies a stream that a checkpoint capture shares.
-    let stream = &state.items[stream_id];
-    let Some(topic) = stream.topics.get(topic_id) else {
+    let current_stream = &state.items[stream_id];
+    let Some(current_topic) = current_stream.topics.get(topic_id) else {
         return ApplyReply::err(ShadowTopicResult::TopicNotFound);
     };
-    let before = topic_body(stream, topic);
-    let mut options = topic.options.clone();
+    let before = topic_body(current_stream, current_topic);
+    let mut options = current_topic.options.clone();
     read_cache.store_in(&mut options);
-    let Some(stream) = state.items.make_mut(stream_id) else {
+    let Some(stream) = state
+        .items
+        .make_mut(stream_id, state.apply_context.metadata_op)
+    else {
         return ApplyReply::err(ShadowTopicResult::TopicNotFound);
     };
-    let Some(topic) = stream.topics.get_mut(topic_id) else {
+    let Some(updated_topic) = stream.topics.get_mut(topic_id) else {
         return ApplyReply::err(ShadowTopicResult::TopicNotFound);
     };
-    topic.set_options(options);
-    let changes = stream
-        .topics
-        .get(topic_id)
-        .and_then(|topic| topic_body(stream, topic))
-        .filter(|after| before.as_ref() != Some(after))
+    updated_topic.set_options(options);
+    topic_updated_reply(state, (stream_id, topic_id), before.as_ref())
+}
+
+/// Record that the topic of the linked shadow topic `target` names tiers in
+/// the peer, and turn `tiered_storage` on for the shadow topic when it tiers
+/// `here` too. Its partitions start their chains once their nodes apply it,
+/// as those of a normal topic do after an update. Nothing turns it off again.
+/// `published` records that the peer's store held the topic's object.
+///
+/// A retired origin is followed no more, so a start that its retirement
+/// overtook in the log changes nothing.
+fn start_tiering(
+    state: &mut StreamsInner,
+    target: &ShadowTopicTarget,
+    here: bool,
+    published: bool,
+) -> ApplyReply {
+    if state.retired_origins.contains_key(&target.source.origin) {
+        return ApplyReply::err(ShadowTopicResult::TopicNotFound);
+    }
+    let Some((stream_id, topic_id)) = shadow_topic_ids(state, target) else {
+        return ApplyReply::err(ShadowTopicResult::TopicNotFound);
+    };
+    // Read first: `make_mut` copies a stream that a checkpoint capture shares.
+    let current_stream = &state.items[stream_id];
+    let Some(current_topic) = current_stream.topics.get(topic_id) else {
+        return ApplyReply::err(ShadowTopicResult::TopicNotFound);
+    };
+    let Some(shadow) = current_topic.shadow.filter(ShadowTopic::is_linked) else {
+        return ApplyReply::ok(Bytes::new());
+    };
+    let starts = here && !current_topic.resolved.tiered_storage;
+    if !starts && current_topic.origin_tiers() && (shadow.published || !published) {
+        return ApplyReply::ok(Bytes::new());
+    }
+    let before = topic_body(current_stream, current_topic);
+    let has_partitions = !current_topic.partitions.is_empty();
+    let mut options = current_topic.options.clone();
+    if starts {
+        let _: Option<OptionValue> = options.insert(
+            HeaderKey::from(OptionKey::TieredStorage),
+            OptionValue::explicit(HeaderValue::from(true)),
+        );
+    }
+    let Some(stream) = state
+        .items
+        .make_mut(stream_id, state.apply_context.metadata_op)
+    else {
+        return ApplyReply::err(ShadowTopicResult::TopicNotFound);
+    };
+    let Some(updated_topic) = stream.topics.get_mut(topic_id) else {
+        return ApplyReply::err(ShadowTopicResult::TopicNotFound);
+    };
+    updated_topic.shadow = Some(ShadowTopic {
+        origin_tiers: true,
+        published: shadow.published || published,
+        ..shadow
+    });
+    updated_topic.set_options(options);
+    let reply = topic_updated_reply(state, (stream_id, topic_id), before.as_ref());
+    if starts && has_partitions {
+        state.revision = state.revision.wrapping_add(1);
+        state.record_topic_partition_changes(
+            stream_id,
+            topic_id,
+            PartitionChangeKind::TieringEnabled,
+        );
+    }
+    reply
+}
+
+/// The reply of an operation that changed the topic `(stream_id, topic_id)`,
+/// with the change that the log records unless the topic looks as `before`.
+fn topic_updated_reply(
+    state: &StreamsInner,
+    (stream_id, topic_id): (usize, usize),
+    before: Option<&WireTopicBody>,
+) -> ApplyReply {
+    let changes = state
+        .items
+        .get(stream_id)
+        .and_then(|stream| topic_body(stream, stream.topics.get(topic_id)?))
+        .filter(|after| before != Some(after))
         .map(|body| {
             AppliedChange::new(
                 &WireMetadataChange::TopicUpdated(body),
@@ -1170,6 +1768,89 @@ fn set_read_cache(
         changes,
         ..ApplyReply::ok(Bytes::new())
     }
+}
+
+/// Let the link feed the shadow topics `proven` names of `source` again, see
+/// [`ShadowTopic::proven_from`].
+fn prove_topics(
+    state: &mut StreamsInner,
+    source: &ShadowStream,
+    proven: &[ProvenTopic],
+) -> ApplyReply {
+    for topic in proven {
+        let (stream_id, topic_id) = (topic.stream_id as usize, topic.topic_id as usize);
+        // Read first: `make_mut` copies a stream that a checkpoint capture
+        // shares.
+        let unproven = state
+            .items
+            .get(stream_id)
+            .filter(|stream| {
+                stream.shadow.as_ref().is_some_and(|shadow| {
+                    shadow.origin == source.origin && shadow.cluster_uid == source.cluster_uid
+                })
+            })
+            .and_then(|stream| stream.topics.get(topic_id)?.shadow)
+            .is_some_and(|shadow| {
+                shadow.is_unproven()
+                    && !shadow.not_restored
+                    && shadow.created_revision == topic.created_revision
+            });
+        if unproven
+            && let Some(shadow) = state
+                .items
+                .make_mut(stream_id, state.apply_context.metadata_op)
+                .and_then(|stream| stream.topics.get_mut(topic_id))
+                .and_then(|held| held.shadow.as_mut())
+        {
+            shadow.proven_from = None;
+        }
+    }
+    ApplyReply::ok(Bytes::new())
+}
+
+/// Make the shadow topic `target` names report `geo_mode`, the mode its
+/// peer switched to. Only a switch between `geo` and `geo_tiered` changes
+/// anything: a linked shadow topic holds its own copy of the log, and one
+/// that reads its peer's store does not, so neither can become the other.
+///
+/// A retired origin is followed no more, so a switch that its retirement
+/// overtook in the log changes nothing.
+fn set_geo_mode(
+    state: &mut StreamsInner,
+    target: &ShadowTopicTarget,
+    geo_mode: GeoMode,
+) -> ApplyReply {
+    if state.retired_origins.contains_key(&target.source.origin) {
+        return ApplyReply::err(ShadowTopicResult::TopicNotFound);
+    }
+    let Some((stream_id, topic_id)) = shadow_topic_ids(state, target) else {
+        return ApplyReply::err(ShadowTopicResult::TopicNotFound);
+    };
+    // Read first: `make_mut` copies a stream that a checkpoint capture shares.
+    let current_stream = &state.items[stream_id];
+    let Some(current_topic) = current_stream.topics.get(topic_id) else {
+        return ApplyReply::err(ShadowTopicResult::TopicNotFound);
+    };
+    let Some(shadow) = current_topic.shadow else {
+        return ApplyReply::err(ShadowTopicResult::TopicNotFound);
+    };
+    if shadow.geo_mode == geo_mode || shadow.is_linked() || geo_mode.is_link() {
+        return ApplyReply::ok(Bytes::new());
+    }
+    let before = topic_body(current_stream, current_topic);
+    let options = current_topic.options.clone();
+    let Some(stream) = state
+        .items
+        .make_mut(stream_id, state.apply_context.metadata_op)
+    else {
+        return ApplyReply::err(ShadowTopicResult::TopicNotFound);
+    };
+    let Some(updated_topic) = stream.topics.get_mut(topic_id) else {
+        return ApplyReply::err(ShadowTopicResult::TopicNotFound);
+    };
+    updated_topic.shadow = Some(ShadowTopic { geo_mode, ..shadow });
+    updated_topic.set_options(options);
+    topic_updated_reply(state, (stream_id, topic_id), before.as_ref())
 }
 
 /// Add the partitions of `create` to the shadow topic `target` names. A
@@ -1299,14 +1980,18 @@ fn restore_stream(
     if state.index.contains_key(&name) {
         return ApplyReply::err(ShadowTopicResult::StreamNameAlreadyExists);
     }
-    let mut stream = Stream::with_stats(name.clone(), timestamp, state.stats_registry.stream(id));
-    stream.id = id;
-    stream.created_op = state.apply_context.metadata_op;
-    if !state.items.insert_at(id, Arc::new(stream)) {
+    let mut new_stream =
+        Stream::with_stats(name.clone(), timestamp, state.stats_registry.stream(id));
+    new_stream.id = id;
+    new_stream.created_op = state.apply_context.metadata_op;
+    if !state
+        .items
+        .insert_at(id, Arc::new(new_stream), state.apply_context.metadata_op)
+    {
         return ApplyReply::err(ShadowTopicResult::InvalidStreamId);
     }
-    state.index.insert(name, id);
-    state.created_index.insert((timestamp.as_micros(), id));
+    let _: Option<usize> = state.index.insert(name, id);
+    let _: bool = state.created_index.insert((timestamp.as_micros(), id));
     let changes = state
         .items
         .get(id)
@@ -1364,1556 +2049,4 @@ fn restore_topic(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::stm::consumer_group::JoinConsumerGroupRequest;
-    use crate::stm::lifecycle::{CompleteLifecycleRequest, LifecycleCompletion};
-    use crate::stm::result::{
-        CreatePartitionsResult, CreateStreamResult, CreateTopicResult, DeletePartitionsResult,
-        DeleteStreamResult, DeleteTopicResult, TruncatePartitionResult, UpdateStreamResult,
-        UpdateTopicResult,
-    };
-    use crate::stm::snapshot::Snapshotable;
-    use crate::stm::stream::tests::{running_and_reported_durability, store_replicated_durability};
-    use crate::stm::stream::{Streams, TruncatePartitionRequest};
-    use iggy_binary_protocol::WireOptions;
-    use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssignment;
-    use iggy_binary_protocol::requests::consumer_groups::{
-        CreateConsumerGroupRequest, DeleteConsumerGroupRequest,
-    };
-    use iggy_binary_protocol::requests::partitions::{
-        CreatePartitionsRequest, CreatePartitionsWithAssignmentsRequest, DeletePartitionsRequest,
-    };
-    use iggy_binary_protocol::requests::streams::{
-        CreateStreamRequest, UpdateStreamResolvedRequest,
-    };
-    use iggy_binary_protocol::requests::topics::{CreateTopicRequest, UpdateTopicResolvedRequest};
-    use iggy_common::{Durability, IggyByteSize, TopicCreateOptions, TopicReadCache, TopicType};
-
-    const PEER: &str = "dc-b";
-    const PEER_CLUSTER: u128 = 0x0b0b_0b0b_0b0b_0b0b_0b0b_0b0b_0b0b_0b0b;
-    const PEER_STREAM: u64 = 7;
-    const PEER_TOPIC: u32 = 3;
-    const PEER_REVISION: u64 = 41;
-    const SHADOW_NAME: &str = "__shadow_dc-b_orders";
-
-    fn source() -> ShadowStream {
-        ShadowStream {
-            origin: PEER.to_owned(),
-            cluster_uid: PEER_CLUSTER,
-            stream_id: PEER_STREAM,
-        }
-    }
-
-    fn apply<R: StateHandler<State = StreamsInner>>(
-        inner: &mut StreamsInner,
-        op: u64,
-        request: &R,
-    ) -> ApplyReply {
-        inner.apply_context.metadata_op = op;
-        request.apply(inner, IggyTimestamp::now())
-    }
-
-    fn name(name: &str) -> WireName {
-        WireName::new(name).expect("a test name fits a wire name")
-    }
-
-    #[test]
-    fn given_a_shadow_stream_name_when_reading_the_peer_stream_should_strip_only_its_origin() {
-        assert_eq!(peer_stream_name(PEER, SHADOW_NAME), Some("orders"));
-        assert_eq!(
-            peer_stream_name(PEER, &shadow_stream_name(PEER, "a_b/c").unwrap()),
-            Some("a_b/c")
-        );
-        assert_eq!(peer_stream_name("dc", SHADOW_NAME), None);
-        assert_eq!(peer_stream_name("dc-c", SHADOW_NAME), None);
-        assert_eq!(peer_stream_name(PEER, "orders"), None);
-    }
-
-    fn assignments(count: u32) -> Vec<CreatedPartitionAssignment> {
-        (0..count)
-            .map(|partition_id| CreatedPartitionAssignment {
-                partition_id,
-                consensus_group_id: 100 + u64::from(partition_id),
-                initial_view: 0,
-                members: Vec::new(),
-            })
-            .collect()
-    }
-
-    fn target(stream_id: u32) -> ShadowTopicTarget {
-        ShadowTopicTarget {
-            stream_id,
-            source: source(),
-            topic_id: PEER_TOPIC,
-            created_revision: PEER_REVISION,
-        }
-    }
-
-    fn adoption(stream_id: u32, partitions: u32) -> ShadowTopicRequest {
-        ShadowTopicRequest::AdoptTopic {
-            target: target(stream_id),
-            create: Box::new(CreateTopicWithAssignmentsRequest {
-                request: CreateTopicRequest {
-                    stream_id: WireIdentifier::numeric(stream_id),
-                    partitions_count: partitions,
-                    name: name("payments"),
-                    options: WireOptions::empty(),
-                },
-                derived_options: WireOptions::empty(),
-                partitions: assignments(partitions),
-            }),
-            retention: RETENTION,
-            geo_mode: GeoMode::Geo,
-        }
-    }
-
-    const MIB: u64 = 1024 * 1024;
-
-    /// The operation that gives the shadow topic `PEER_TOPIC` in the stream
-    /// `stream_id` a `read_cache_size` of `size` and a `read_ahead` of
-    /// `read_ahead`.
-    fn read_cache_of(
-        stream_id: u32,
-        size: Option<u64>,
-        read_ahead: Option<u64>,
-    ) -> ShadowTopicRequest {
-        ShadowTopicRequest::SetReadCache {
-            target: target(stream_id),
-            read_cache: ShadowReadCache { size, read_ahead },
-        }
-    }
-
-    /// The operation that grows the shadow topic `PEER_TOPIC` in the stream
-    /// `stream_id` from `held` partitions to the peer's `partition_count`.
-    fn growth(stream_id: u32, partition_count: u32, held: u32) -> ShadowTopicRequest {
-        let added = partition_count - held;
-        ShadowTopicRequest::AddPartitions {
-            target: target(stream_id),
-            partition_count,
-            create: Box::new(CreatePartitionsWithAssignmentsRequest {
-                request: CreatePartitionsRequest {
-                    stream_id: WireIdentifier::numeric(stream_id),
-                    topic_id: WireIdentifier::numeric(PEER_TOPIC),
-                    partitions_count: added,
-                },
-                partitions: (0..added)
-                    .map(|partition_id| CreatedPartitionAssignment {
-                        partition_id,
-                        consensus_group_id: 200 + u64::from(held + partition_id),
-                        initial_view: 0,
-                        members: Vec::new(),
-                    })
-                    .collect(),
-            }),
-        }
-    }
-
-    fn partition_ids(inner: &StreamsInner, stream_id: u32) -> Vec<usize> {
-        inner.items[stream_id as usize].topics[PEER_TOPIC as usize]
-            .partitions
-            .iter()
-            .map(|partition| partition.id)
-            .collect()
-    }
-
-    /// The retention of the peer's topic: a day, and a gigabyte.
-    const RETENTION: ShadowRetention = ShadowRetention {
-        message_expiry: 86_400_000_000,
-        max_topic_size: 1 << 30,
-    };
-
-    /// A shadow stream holding the peer's topic `PEER_TOPIC` with two
-    /// partitions, after a plain stream of this cluster at id 0.
-    fn shadowed() -> (StreamsInner, u32) {
-        let mut inner = StreamsInner::new();
-        let local = CreateStreamRequest {
-            name: name("local"),
-            options: WireOptions::empty(),
-        };
-        assert_eq!(apply(&mut inner, 1, &local).code, 0);
-        let create = ShadowTopicRequest::CreateStream {
-            source: source(),
-            name: name(SHADOW_NAME),
-        };
-        assert_eq!(apply(&mut inner, 2, &create).code, 0);
-        let stream_id = u32::try_from(inner.index[SHADOW_NAME]).unwrap();
-        assert_eq!(apply(&mut inner, 3, &adoption(stream_id, 2)).code, 0);
-        (inner, stream_id)
-    }
-
-    const ORIGIN: &str = "dc-a";
-    const RETIRED_CLUSTER: u128 = 0x0a0a_0a0a_0a0a_0a0a_0a0a_0a0a_0a0a_0a0a;
-    const RETIRED_STREAM: u32 = 5;
-    const RETIRED_TOPIC: u32 = 2;
-    const RETIRED_REVISION: u64 = 30;
-
-    /// A stream of the retired cluster, which this cluster takes back.
-    fn retired_source() -> ShadowStream {
-        ShadowStream {
-            origin: ORIGIN.to_owned(),
-            cluster_uid: RETIRED_CLUSTER,
-            stream_id: u64::from(RETIRED_STREAM),
-        }
-    }
-
-    fn restoration(created_revision: u64, partitions: u32) -> ShadowTopicRequest {
-        ShadowTopicRequest::RestoreTopic {
-            target: ShadowTopicTarget {
-                stream_id: RETIRED_STREAM,
-                source: retired_source(),
-                topic_id: RETIRED_TOPIC,
-                created_revision,
-            },
-            create: Box::new(CreateTopicWithAssignmentsRequest {
-                request: CreateTopicRequest {
-                    stream_id: WireIdentifier::numeric(RETIRED_STREAM),
-                    partitions_count: partitions,
-                    name: name("payments"),
-                    options: WireOptions::empty(),
-                },
-                derived_options: WireOptions::empty(),
-                partitions: assignments(partitions),
-            }),
-        }
-    }
-
-    /// The stream `orders` of the retired cluster restored after a stream
-    /// of this cluster at id 0.
-    fn restored_stream() -> StreamsInner {
-        let mut inner = StreamsInner::new();
-        let local = CreateStreamRequest {
-            name: name("local"),
-            options: WireOptions::empty(),
-        };
-        assert_eq!(apply(&mut inner, 1, &local).code, 0);
-        let restore = ShadowTopicRequest::RestoreStream {
-            source: retired_source(),
-            name: name("orders"),
-        };
-        assert_eq!(apply(&mut inner, 2, &restore).code, 0);
-        inner
-    }
-
-    #[test]
-    fn given_a_stream_and_topic_of_a_retired_cluster_when_restored_should_keep_their_ids_and_revision()
-     {
-        let mut inner = restored_stream();
-
-        assert_eq!(
-            apply(&mut inner, 3, &restoration(RETIRED_REVISION, 2)).code,
-            0
-        );
-
-        let stream = &inner.items[RETIRED_STREAM as usize];
-        assert_eq!(&*stream.name, "orders");
-        assert_eq!(stream.shadow, None);
-        assert_eq!(inner.index["orders"], RETIRED_STREAM as usize);
-        let topic = stream.topics.get(RETIRED_TOPIC as usize).unwrap();
-        assert_eq!(topic.shadow, None);
-        assert_eq!(topic.recovered_from, Some(RETIRED_CLUSTER));
-        assert_eq!(&*topic.name, "payments");
-        let revisions: Vec<_> = topic
-            .partitions
-            .iter()
-            .map(|partition| (partition.id, partition.created_revision))
-            .collect();
-        assert_eq!(revisions, [(0, RETIRED_REVISION), (1, RETIRED_REVISION)]);
-        assert_eq!(inner.revision, RETIRED_REVISION);
-        // A client's create after the restore goes on above its revision.
-        let next = CreateTopicWithAssignmentsRequest {
-            request: CreateTopicRequest {
-                stream_id: wire_id(RETIRED_STREAM),
-                partitions_count: 1,
-                name: name("later"),
-                options: WireOptions::empty(),
-            },
-            derived_options: WireOptions::empty(),
-            partitions: assignments(1),
-        };
-        assert_eq!(apply(&mut inner, 4, &next).code, 0);
-        assert_eq!(inner.revision, RETIRED_REVISION + 1);
-    }
-
-    #[test]
-    fn given_a_restore_that_committed_when_proposed_again_should_change_nothing() {
-        let mut inner = restored_stream();
-        assert_eq!(
-            apply(&mut inner, 3, &restoration(RETIRED_REVISION, 2)).code,
-            0
-        );
-        let again = ShadowTopicRequest::RestoreStream {
-            source: retired_source(),
-            name: name("orders"),
-        };
-
-        assert_eq!(apply(&mut inner, 4, &again).code, 0);
-        assert_eq!(
-            apply(&mut inner, 5, &restoration(RETIRED_REVISION, 2)).code,
-            0
-        );
-
-        assert_eq!(inner.revision, RETIRED_REVISION);
-        assert_eq!(inner.items[RETIRED_STREAM as usize].topics.len(), 1);
-    }
-
-    /// The batch that brings the restored topic from `held` partitions to
-    /// `partition_count`, at the incarnation `created_revision`.
-    fn restore_batch(created_revision: u64, partition_count: u32, held: u32) -> ShadowTopicRequest {
-        let ShadowTopicRequest::AddPartitions { mut create, .. } =
-            growth(RETIRED_STREAM, partition_count, held)
-        else {
-            unreachable!()
-        };
-        create.request.topic_id = WireIdentifier::numeric(RETIRED_TOPIC);
-        ShadowTopicRequest::RestorePartitions {
-            target: ShadowTopicTarget {
-                stream_id: RETIRED_STREAM,
-                source: retired_source(),
-                topic_id: RETIRED_TOPIC,
-                created_revision,
-            },
-            partition_count,
-            create,
-        }
-    }
-
-    fn restored_ids(inner: &StreamsInner) -> Vec<(usize, u64)> {
-        inner.items[RETIRED_STREAM as usize]
-            .topics
-            .get(RETIRED_TOPIC as usize)
-            .unwrap()
-            .partitions
-            .iter()
-            .map(|partition| (partition.id, partition.created_revision))
-            .collect()
-    }
-
-    #[test]
-    fn given_a_frame_limit_when_fitting_the_partitions_of_an_operation_should_encode_a_maximal_batch_within_it()
-     {
-        let max = MAX_PARTITIONS_PER_REQUEST;
-        let encoded_with = |request: &ShadowTopicRequest, count: u32, members: usize| {
-            let mut assigned = request.clone();
-            assigned.set_assignments(
-                (0..count)
-                    .map(|partition_id| CreatedPartitionAssignment {
-                        partition_id,
-                        consensus_group_id: u64::from(partition_id),
-                        initial_view: 0,
-                        members: vec![0; members],
-                    })
-                    .collect(),
-            );
-            size_of::<PrepareHeader>() + assigned.to_bytes().len()
-        };
-        let unassigned = |mut request: ShadowTopicRequest| {
-            request.set_assignments(Vec::new());
-            request
-        };
-        for (operation, request) in [
-            ("adoption", unassigned(adoption(1, max))),
-            ("restore", unassigned(restoration(RETIRED_REVISION, max))),
-            ("growth", unassigned(growth(1, 3 + max, 3))),
-            (
-                "restore batch",
-                unassigned(restore_batch(RETIRED_REVISION, 3 + max, 3)),
-            ),
-        ] {
-            for members in [0, 3, usize::from(u8::MAX)] {
-                for frame_limit in [4 * 1024, 64 * 1024, 64 * 1024 * 1024] {
-                    let mut fitted = request.clone();
-                    let count = fitted
-                        .fit_partitions_to_frame(members, frame_limit)
-                        .unwrap();
-                    let case = format!("{operation}, {members} members, {frame_limit} bytes");
-                    assert!(count > 0, "{case}");
-                    assert!(
-                        encoded_with(&fitted, count, members) <= frame_limit,
-                        "{case}: {count} partitions"
-                    );
-                    if count < max {
-                        assert!(
-                            encoded_with(&fitted, count + 1, members) > frame_limit,
-                            "{case}: one more would fit"
-                        );
-                    }
-                    if let ShadowTopicRequest::AddPartitions {
-                        partition_count, ..
-                    }
-                    | ShadowTopicRequest::RestorePartitions {
-                        partition_count, ..
-                    } = &fitted
-                    {
-                        assert_eq!(*partition_count, 3 + count, "{case}");
-                    }
-                }
-            }
-        }
-        let mut whole = unassigned(adoption(1, max));
-        assert_eq!(
-            whole.fit_partitions_to_frame(3, 64 * 1024 * 1024),
-            Some(max),
-            "a large frame keeps the cap"
-        );
-    }
-
-    #[test]
-    fn given_a_partly_restored_topic_when_its_batches_commit_or_repeat_should_reach_its_count_once()
-    {
-        let mut inner = restored_stream();
-        // A recovery restores geo topics only.
-        let ShadowTopicRequest::RestoreTopic { target, mut create } =
-            restoration(RETIRED_REVISION, 2)
-        else {
-            unreachable!()
-        };
-        create.request.options = TopicCreateOptions {
-            topic_type: Some(TopicType::Geo),
-            ..TopicCreateOptions::default()
-        }
-        .to_wire()
-        .unwrap();
-        let restoration = ShadowTopicRequest::RestoreTopic { target, create };
-        assert_eq!(apply(&mut inner, 3, &restoration).code, 0);
-
-        assert_eq!(
-            apply(&mut inner, 4, &restore_batch(RETIRED_REVISION, 4, 2)).code,
-            0
-        );
-        // An attempt after a restart restores the topic and repeats the
-        // batch, and both change nothing.
-        assert_eq!(apply(&mut inner, 5, &restoration).code, 0);
-        let repeated = apply(&mut inner, 6, &restore_batch(RETIRED_REVISION, 4, 2));
-        assert_eq!(repeated.code, 0);
-        assert_eq!(repeated.changes, Vec::new());
-        assert_eq!(
-            apply(&mut inner, 7, &restore_batch(RETIRED_REVISION, 5, 4)).code,
-            0
-        );
-
-        assert_eq!(
-            restored_ids(&inner),
-            (0..5).map(|id| (id, RETIRED_REVISION)).collect::<Vec<_>>()
-        );
-        assert_eq!(
-            apply(&mut inner, 8, &restore_batch(RETIRED_REVISION, 7, 6)).code,
-            u32::from(ShadowTopicResult::InvalidPartitionsCount),
-            "a batch must start at the count the topic holds"
-        );
-        assert_eq!(
-            apply(&mut inner, 9, &restore_batch(RETIRED_REVISION + 1, 6, 5)).code,
-            u32::from(ShadowTopicResult::TopicNotFound),
-            "another incarnation"
-        );
-        assert_eq!(restored_ids(&inner).len(), 5);
-    }
-
-    #[test]
-    fn given_ids_or_a_revision_this_cluster_holds_when_restoring_should_refuse() {
-        let mut inner = restored_stream();
-        let taken_id = ShadowTopicRequest::RestoreStream {
-            source: ShadowStream {
-                stream_id: 0,
-                ..retired_source()
-            },
-            name: name("orders-elsewhere"),
-        };
-        let taken_name = ShadowTopicRequest::RestoreStream {
-            source: ShadowStream {
-                stream_id: 9,
-                ..retired_source()
-            },
-            name: name("local"),
-        };
-        let shadow_name = ShadowTopicRequest::RestoreStream {
-            source: ShadowStream {
-                stream_id: 9,
-                ..retired_source()
-            },
-            name: name(SHADOW_NAME),
-        };
-        assert_eq!(
-            apply(&mut inner, 3, &taken_id).code,
-            u32::from(ShadowTopicResult::InvalidStreamId)
-        );
-        assert_eq!(
-            apply(&mut inner, 4, &taken_name).code,
-            u32::from(ShadowTopicResult::StreamNameAlreadyExists)
-        );
-        assert_eq!(
-            apply(&mut inner, 5, &shadow_name).code,
-            u32::from(ShadowTopicResult::InvalidStreamName)
-        );
-        assert_eq!(
-            apply(&mut inner, 6, &restoration(RETIRED_REVISION, 1)).code,
-            0
-        );
-
-        // The topic id holds another incarnation.
-        assert_eq!(
-            apply(&mut inner, 7, &restoration(RETIRED_REVISION + 1, 1)).code,
-            u32::from(ShadowTopicResult::InvalidTopicId)
-        );
-        let ShadowTopicRequest::RestoreTopic { mut target, create } =
-            restoration(RETIRED_REVISION, 1)
-        else {
-            unreachable!()
-        };
-        // A free topic id, at a revision this cluster passed.
-        target.topic_id += 1;
-        let mut create = create;
-        create.request.name = name("payments-2");
-        assert_eq!(
-            apply(
-                &mut inner,
-                8,
-                &ShadowTopicRequest::RestoreTopic { target, create }
-            )
-            .code,
-            u32::from(ShadowTopicResult::InvalidTopicId)
-        );
-        assert_eq!(inner.revision, RETIRED_REVISION);
-    }
-
-    fn wire_id(id: u32) -> WireIdentifier {
-        WireIdentifier::numeric(id)
-    }
-
-    fn read_only() -> u32 {
-        IggyError::ShadowStreamReadOnly.as_code()
-    }
-
-    #[test]
-    fn given_each_kind_when_encoded_should_decode_to_the_same_request() {
-        let requests = [
-            ShadowTopicRequest::CreateStream {
-                source: source(),
-                name: name(SHADOW_NAME),
-            },
-            ShadowTopicRequest::RenameStream {
-                stream_id: 4,
-                source: source(),
-                name: name("__shadow_dc-b_renamed"),
-            },
-            ShadowTopicRequest::RemoveStream {
-                stream_id: 4,
-                source: source(),
-            },
-            adoption(4, 3),
-            ShadowTopicRequest::DetachTopic {
-                target: target(4),
-                deleted_at: 1_700_000_000_000_000,
-            },
-            ShadowTopicRequest::RemoveTopic { target: target(4) },
-            ShadowTopicRequest::RestoreStream {
-                source: retired_source(),
-                name: name("orders"),
-            },
-            restoration(RETIRED_REVISION, 2),
-            read_cache_of(4, None, None),
-            read_cache_of(4, Some(0), None),
-            read_cache_of(4, None, Some(MIB)),
-            read_cache_of(4, Some(64 * MIB), Some(0)),
-            growth(4, 5, 2),
-            restore_batch(RETIRED_REVISION, 5, 2),
-        ];
-        for request in requests {
-            let bytes = request.to_bytes();
-            assert_eq!(bytes.len(), request.encoded_size());
-            assert_eq!(ShadowTopicRequest::decode_from(&bytes).unwrap(), request);
-            assert!(
-                ShadowTopicRequest::decode_from(&bytes[..bytes.len() - 1]).is_err(),
-                "a cut body is refused: {request:?}"
-            );
-        }
-        assert!(ShadowTopicRequest::decode_from(&[10, 1, b'x']).is_err());
-    }
-
-    #[test]
-    fn given_an_unknown_read_cache_key_or_a_size_without_its_key_when_decoding_should_refuse_it() {
-        let bytes = read_cache_of(4, None, None).to_bytes().to_vec();
-        let keys = bytes.len() - READ_CACHE_LEN;
-        let read_ahead = keys + 1 + 8;
-
-        for (offset, value) in [(keys, 4), (keys, READ_AHEAD_KEY | 8), (read_ahead, 1)] {
-            let mut damaged = bytes.clone();
-            damaged[offset] = value;
-            assert!(
-                ShadowTopicRequest::decode_from(&damaged).is_err(),
-                "byte {offset} set to {value}"
-            );
-        }
-        let mut size_key = bytes;
-        size_key[keys] = READ_CACHE_SIZE_KEY;
-        assert_eq!(
-            ShadowTopicRequest::decode_from(&size_key).unwrap(),
-            read_cache_of(4, Some(0), None)
-        );
-    }
-
-    #[test]
-    fn given_a_peer_topic_when_adopted_should_keep_its_topic_and_partition_ids() {
-        let (inner, stream_id) = shadowed();
-
-        let stream = &inner.items[stream_id as usize];
-        assert_eq!(stream.shadow, Some(source()));
-        let topic = stream
-            .topics
-            .get(PEER_TOPIC as usize)
-            .expect("the topic sits at the peer's id");
-        assert_eq!(topic.id, PEER_TOPIC as usize);
-        assert_eq!(&*topic.name, "payments");
-        assert_eq!(
-            topic.shadow,
-            Some(ShadowTopic {
-                created_revision: PEER_REVISION,
-                deleted_at: None,
-                retention: RETENTION,
-                geo_mode: GeoMode::Geo,
-            })
-        );
-        let ids: Vec<usize> = topic
-            .partitions
-            .iter()
-            .map(|partition| partition.id)
-            .collect();
-        assert_eq!(ids, [0, 1]);
-        assert!(topic.skips_object_deletes());
-        assert_eq!(stream.topics.vacant_key(), 0, "the ids below stay free");
-    }
-
-    #[test]
-    fn given_an_adopted_topic_when_adopted_again_should_change_nothing() {
-        let (mut inner, stream_id) = shadowed();
-        let revision = inner.revision;
-
-        assert_eq!(apply(&mut inner, 4, &adoption(stream_id, 2)).code, 0);
-
-        assert_eq!(inner.revision, revision);
-        assert_eq!(inner.items[stream_id as usize].topics.len(), 1);
-    }
-
-    /// An adoption that a build proposed before the peer's mode fixed the
-    /// durability names `replicated`, as every create does unless told
-    /// otherwise, and a snapshot taken then stores it.
-    #[test]
-    fn given_a_shadow_topic_stored_with_replicated_offsets_when_replayed_or_restored_should_run_and_report_its_modes_durability()
-     {
-        for (geo_mode, durability) in [
-            (GeoMode::Geo, Durability::Persisted),
-            (GeoMode::GeoTiered, Durability::Replicated),
-        ] {
-            let expected = ([durability; 2], [durability; 2]);
-            let mut inner = StreamsInner::new();
-            let create = ShadowTopicRequest::CreateStream {
-                source: source(),
-                name: name(SHADOW_NAME),
-            };
-            assert_eq!(apply(&mut inner, 1, &create).code, 0);
-            let stream_id = u32::try_from(inner.index[SHADOW_NAME]).unwrap();
-            let adopt = ShadowTopicRequest::AdoptTopic {
-                target: target(stream_id),
-                create: Box::new(CreateTopicWithAssignmentsRequest {
-                    request: CreateTopicRequest {
-                        stream_id: WireIdentifier::numeric(stream_id),
-                        partitions_count: 1,
-                        name: name("payments"),
-                        options: TopicCreateOptions::default().to_wire().unwrap(),
-                    },
-                    derived_options: WireOptions::empty(),
-                    partitions: assignments(1),
-                }),
-                retention: RETENTION,
-                geo_mode,
-            };
-            assert_eq!(apply(&mut inner, 2, &adopt).code, 0);
-
-            let replayed = &inner.items[stream_id as usize].topics[PEER_TOPIC as usize];
-            assert_eq!(
-                running_and_reported_durability(replayed),
-                expected,
-                "replayed {geo_mode:?}"
-            );
-
-            let mut snapshot = Streams::from(inner).to_snapshot();
-            for (_, stream) in &mut snapshot.items {
-                for (_, topic) in &mut stream.topics {
-                    store_replicated_durability(&mut topic.options);
-                }
-            }
-            let restored = StreamsInner::inner_from_snapshot(snapshot, Arc::default());
-            let restored = &restored.items[stream_id as usize].topics[PEER_TOPIC as usize];
-            assert_eq!(
-                running_and_reported_durability(restored),
-                expected,
-                "restored {geo_mode:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn given_another_incarnation_when_adopted_should_wait_for_the_old_one() {
-        let (mut inner, stream_id) = shadowed();
-        let ShadowTopicRequest::AdoptTopic {
-            mut target,
-            create,
-            retention,
-            geo_mode,
-        } = adoption(stream_id, 2)
-        else {
-            unreachable!()
-        };
-        target.created_revision = PEER_REVISION + 1;
-
-        let reply = apply(
-            &mut inner,
-            4,
-            &ShadowTopicRequest::AdoptTopic {
-                target,
-                create,
-                retention,
-                geo_mode,
-            },
-        );
-
-        assert_eq!(
-            reply.code,
-            u32::from(ShadowTopicResult::TopicNameAlreadyExists)
-        );
-    }
-
-    #[test]
-    fn given_a_stream_of_another_source_when_creating_the_same_name_should_refuse_it() {
-        let (mut inner, _) = shadowed();
-        let other = ShadowTopicRequest::CreateStream {
-            source: ShadowStream {
-                cluster_uid: PEER_CLUSTER + 1,
-                ..source()
-            },
-            name: name(SHADOW_NAME),
-        };
-
-        assert_eq!(
-            apply(&mut inner, 4, &other).code,
-            u32::from(ShadowTopicResult::StreamNameAlreadyExists)
-        );
-        let again = ShadowTopicRequest::CreateStream {
-            source: source(),
-            name: name("__shadow_dc-b_second"),
-        };
-        assert_eq!(
-            apply(&mut inner, 5, &again).code,
-            u32::from(ShadowTopicResult::StreamNameAlreadyExists),
-            "one shadow stream per peer stream"
-        );
-        let plain = ShadowTopicRequest::CreateStream {
-            source: source(),
-            name: name("orders"),
-        };
-        assert_eq!(
-            apply(&mut inner, 6, &plain).code,
-            u32::from(ShadowTopicResult::InvalidStreamName)
-        );
-    }
-
-    #[test]
-    fn given_a_client_stream_name_with_the_shadow_prefix_should_refuse_create_and_rename() {
-        let mut inner = StreamsInner::new();
-        let create = CreateStreamRequest {
-            name: name("__shadow_mine"),
-            options: WireOptions::empty(),
-        };
-        assert_eq!(
-            apply(&mut inner, 1, &create).code,
-            u32::from(CreateStreamResult::InvalidStreamName)
-        );
-
-        let local = CreateStreamRequest {
-            name: name("local"),
-            options: WireOptions::empty(),
-        };
-        assert_eq!(apply(&mut inner, 2, &local).code, 0);
-        let rename = UpdateStreamResolvedRequest {
-            stream_id: wire_id(0),
-            name: Some(name("__shadow_mine")),
-            explicit_options: WireOptions::empty(),
-            derived_options: WireOptions::empty(),
-        };
-        assert_eq!(
-            apply(&mut inner, 3, &rename).code,
-            u32::from(UpdateStreamResult::InvalidStreamName)
-        );
-        assert_eq!(&*inner.items[0].name, "local");
-    }
-
-    #[test]
-    fn given_a_shadow_stream_when_a_client_creates_a_topic_should_refuse_it() {
-        let (mut inner, stream_id) = shadowed();
-        let create = CreateTopicWithAssignmentsRequest {
-            request: CreateTopicRequest {
-                stream_id: wire_id(stream_id),
-                partitions_count: 1,
-                name: name("mine"),
-                options: WireOptions::empty(),
-            },
-            derived_options: WireOptions::empty(),
-            partitions: assignments(1),
-        };
-        assert_eq!(apply(&mut inner, 4, &create).code, read_only());
-        assert_eq!(
-            u32::from(CreateTopicResult::ShadowStreamReadOnly),
-            read_only()
-        );
-    }
-
-    #[test]
-    fn given_a_shadow_stream_when_a_client_updates_a_topic_should_refuse_it() {
-        let (mut inner, stream_id) = shadowed();
-        let update = UpdateTopicResolvedRequest {
-            stream_id: wire_id(stream_id),
-            topic_id: wire_id(PEER_TOPIC),
-            name: Some(name("renamed")),
-            explicit_options: WireOptions::empty(),
-            derived_options: WireOptions::empty(),
-        };
-        assert_eq!(apply(&mut inner, 4, &update).code, read_only());
-        assert_eq!(
-            u32::from(UpdateTopicResult::ShadowStreamReadOnly),
-            read_only()
-        );
-    }
-
-    #[test]
-    fn given_a_shadow_stream_when_a_client_deletes_a_topic_should_refuse_it() {
-        let (mut inner, stream_id) = shadowed();
-        let delete = DeleteTopicRequest {
-            stream_id: wire_id(stream_id),
-            topic_id: wire_id(PEER_TOPIC),
-        };
-        assert_eq!(apply(&mut inner, 4, &delete).code, read_only());
-        assert_eq!(
-            u32::from(DeleteTopicResult::ShadowStreamReadOnly),
-            read_only()
-        );
-        assert!(inner.lifecycle_intents.is_empty());
-    }
-
-    #[test]
-    fn given_a_shadow_stream_when_a_client_adds_partitions_should_refuse_it() {
-        let (mut inner, stream_id) = shadowed();
-        let create = CreatePartitionsWithAssignmentsRequest {
-            request: CreatePartitionsRequest {
-                stream_id: wire_id(stream_id),
-                topic_id: wire_id(PEER_TOPIC),
-                partitions_count: 1,
-            },
-            partitions: assignments(1),
-        };
-        assert_eq!(apply(&mut inner, 4, &create).code, read_only());
-        assert_eq!(
-            u32::from(CreatePartitionsResult::ShadowStreamReadOnly),
-            read_only()
-        );
-    }
-
-    #[test]
-    fn given_a_shadow_stream_when_a_client_deletes_partitions_should_refuse_it() {
-        let (mut inner, stream_id) = shadowed();
-        let delete = DeletePartitionsRequest {
-            stream_id: wire_id(stream_id),
-            topic_id: wire_id(PEER_TOPIC),
-            partitions_count: 1,
-        };
-        assert_eq!(apply(&mut inner, 4, &delete).code, read_only());
-        assert_eq!(
-            u32::from(DeletePartitionsResult::ShadowStreamReadOnly),
-            read_only()
-        );
-    }
-
-    #[test]
-    fn given_a_shadow_stream_when_a_client_deletes_segments_should_refuse_it() {
-        let (mut inner, stream_id) = shadowed();
-        let truncate = TruncatePartitionRequest {
-            stream_id: wire_id(stream_id),
-            topic_id: wire_id(PEER_TOPIC),
-            partition_id: 0,
-            up_to_offset: 10,
-            expected_history: None,
-        };
-        assert_eq!(apply(&mut inner, 4, &truncate).code, read_only());
-        assert_eq!(
-            u32::from(TruncatePartitionResult::ShadowStreamReadOnly),
-            read_only()
-        );
-    }
-
-    #[test]
-    fn given_a_shadow_stream_when_a_client_updates_it_should_refuse_it() {
-        let (mut inner, stream_id) = shadowed();
-        let update = UpdateStreamResolvedRequest {
-            stream_id: wire_id(stream_id),
-            name: Some(name("renamed")),
-            explicit_options: WireOptions::empty(),
-            derived_options: WireOptions::empty(),
-        };
-        assert_eq!(apply(&mut inner, 4, &update).code, read_only());
-        assert_eq!(
-            u32::from(UpdateStreamResult::ShadowStreamReadOnly),
-            read_only()
-        );
-    }
-
-    #[test]
-    fn given_a_shadow_stream_when_a_client_deletes_it_should_refuse_it() {
-        let (mut inner, stream_id) = shadowed();
-        let delete = DeleteStreamRequest {
-            stream_id: wire_id(stream_id),
-        };
-        assert_eq!(apply(&mut inner, 4, &delete).code, read_only());
-        assert_eq!(
-            u32::from(DeleteStreamResult::ShadowStreamReadOnly),
-            read_only()
-        );
-        assert!(inner.items.contains(stream_id as usize));
-    }
-
-    fn retirement(origin: &str) -> RetireGeoOriginRequest {
-        RetireGeoOriginRequest {
-            origin: name(origin),
-        }
-    }
-
-    #[test]
-    fn given_an_origin_when_retired_should_record_its_clusters_and_keep_the_first_time() {
-        let (mut inner, _) = shadowed();
-        let first = IggyTimestamp::from(1_000_u64);
-        assert_eq!(retirement(PEER).apply(&mut inner, first).code, 0);
-        assert_eq!(
-            retirement(PEER)
-                .apply(&mut inner, IggyTimestamp::from(2_000_u64))
-                .code,
-            0
-        );
-
-        assert_eq!(
-            inner.retired_origins.get(PEER),
-            Some(&RetiredOrigin {
-                cluster_uids: vec![PEER_CLUSTER],
-                retired_at: 1_000,
-            })
-        );
-    }
-
-    #[test]
-    fn given_shadow_streams_and_a_retirement_when_asking_for_an_origins_clusters_should_give_both()
-    {
-        let (mut inner, _) = shadowed();
-        assert_eq!(
-            inner.recorded_cluster_uids(PEER),
-            BTreeSet::from([PEER_CLUSTER])
-        );
-        assert_eq!(inner.recorded_cluster_uids("dc-c"), BTreeSet::new());
-
-        assert_eq!(apply(&mut inner, 4, &retirement(PEER)).code, 0);
-        inner
-            .retired_origins
-            .get_mut(PEER)
-            .unwrap()
-            .cluster_uids
-            .push(RETIRED_CLUSTER);
-        let removed = inner.items.iter().map(|(id, _)| id).collect::<Vec<_>>();
-        for id in removed {
-            inner.items.make_mut(id).unwrap().shadow = None;
-        }
-
-        assert_eq!(
-            inner.recorded_cluster_uids(PEER),
-            BTreeSet::from([PEER_CLUSTER, RETIRED_CLUSTER]),
-            "a retired origin keeps the clusters of the shadow streams it had"
-        );
-    }
-
-    #[test]
-    fn given_shadow_streams_and_a_retirement_of_two_origins_when_asking_for_every_origins_clusters_should_give_what_each_origin_gets()
-     {
-        let (mut inner, _) = shadowed();
-        assert_eq!(apply(&mut inner, 4, &retirement("dc-c")).code, 0);
-        inner
-            .retired_origins
-            .get_mut("dc-c")
-            .unwrap()
-            .cluster_uids
-            .push(RETIRED_CLUSTER);
-
-        let recorded = inner.recorded_cluster_uids_by_origin();
-
-        assert_eq!(
-            recorded,
-            BTreeMap::from([
-                (PEER.to_owned(), inner.recorded_cluster_uids(PEER)),
-                ("dc-c".to_owned(), inner.recorded_cluster_uids("dc-c")),
-            ])
-        );
-        assert_eq!(recorded[PEER], BTreeSet::from([PEER_CLUSTER]));
-        assert_eq!(recorded["dc-c"], BTreeSet::from([RETIRED_CLUSTER]));
-    }
-
-    #[test]
-    fn given_an_origin_without_shadow_streams_when_retired_should_record_no_cluster() {
-        let mut inner = StreamsInner::new();
-        assert_eq!(apply(&mut inner, 1, &retirement("dc-c")).code, 0);
-
-        let retired = &inner.retired_origins["dc-c"];
-        assert_eq!(retired.cluster_uids, Vec::<u128>::new());
-    }
-
-    #[test]
-    fn given_a_retired_origin_when_a_client_deletes_its_shadow_topic_should_accept_it() {
-        let (mut inner, stream_id) = shadowed();
-        assert_eq!(apply(&mut inner, 4, &retirement(PEER)).code, 0);
-        let delete = DeleteTopicRequest {
-            stream_id: wire_id(stream_id),
-            topic_id: wire_id(PEER_TOPIC),
-        };
-
-        assert_eq!(apply(&mut inner, 5, &delete).code, 0);
-        assert_eq!(inner.lifecycle_intents.len(), 1);
-    }
-
-    #[test]
-    fn given_a_retired_origin_when_a_client_deletes_its_shadow_stream_should_accept_it() {
-        let (mut inner, stream_id) = shadowed();
-        assert_eq!(apply(&mut inner, 4, &retirement(PEER)).code, 0);
-        let delete = DeleteStreamRequest {
-            stream_id: wire_id(stream_id),
-        };
-
-        assert_eq!(apply(&mut inner, 5, &delete).code, 0);
-        assert_eq!(inner.lifecycle_intents.len(), 1);
-    }
-
-    #[test]
-    fn given_a_retired_origin_when_a_client_writes_to_its_shadow_stream_should_refuse_it() {
-        let (mut inner, stream_id) = shadowed();
-        assert_eq!(apply(&mut inner, 4, &retirement(PEER)).code, 0);
-        let update = UpdateStreamResolvedRequest {
-            stream_id: wire_id(stream_id),
-            name: Some(name("renamed")),
-            explicit_options: WireOptions::empty(),
-            derived_options: WireOptions::empty(),
-        };
-
-        assert_eq!(apply(&mut inner, 5, &update).code, read_only());
-    }
-
-    #[test]
-    fn given_another_origin_retired_when_a_client_deletes_a_shadow_stream_should_refuse_it() {
-        let (mut inner, stream_id) = shadowed();
-        assert_eq!(apply(&mut inner, 4, &retirement("dc-c")).code, 0);
-        let delete = DeleteStreamRequest {
-            stream_id: wire_id(stream_id),
-        };
-
-        assert_eq!(apply(&mut inner, 5, &delete).code, read_only());
-    }
-
-    #[test]
-    fn given_a_retired_origin_when_restored_from_a_snapshot_should_keep_it() {
-        let (mut inner, _) = shadowed();
-        assert_eq!(apply(&mut inner, 4, &retirement(PEER)).code, 0);
-        let retired = inner.retired_origins.clone();
-        let streams = Streams::from(inner);
-
-        let restored = Streams::from_snapshot(streams.to_snapshot()).unwrap();
-
-        assert_eq!(restored.retired_origins(), retired);
-    }
-
-    #[test]
-    fn given_a_shadow_topic_when_a_client_creates_a_group_should_accept_it() {
-        let (mut inner, stream_id) = shadowed();
-        let create = CreateConsumerGroupRequest {
-            stream_id: wire_id(stream_id),
-            topic_id: wire_id(PEER_TOPIC),
-            name: name("readers"),
-        };
-        assert_eq!(apply(&mut inner, 4, &create).code, 0);
-        let topic = &inner.items[stream_id as usize].topics[PEER_TOPIC as usize];
-        assert_eq!(topic.consumer_groups.len(), 1);
-    }
-
-    #[test]
-    fn given_a_tombstone_when_detached_should_record_when_and_keep_the_first_time() {
-        let (mut inner, stream_id) = shadowed();
-        let detach = |deleted_at| ShadowTopicRequest::DetachTopic {
-            target: target(stream_id),
-            deleted_at,
-        };
-
-        assert_eq!(apply(&mut inner, 4, &detach(500)).code, 0);
-        assert_eq!(apply(&mut inner, 5, &detach(900)).code, 0);
-
-        let shadow = inner.items[stream_id as usize].topics[PEER_TOPIC as usize]
-            .shadow
-            .unwrap();
-        assert!(shadow.is_detached());
-        assert_eq!(shadow.deleted_at, Some(500));
-    }
-
-    #[test]
-    fn given_a_stale_target_when_detaching_or_removing_should_change_nothing() {
-        let (mut inner, stream_id) = shadowed();
-        let stale = ShadowTopicTarget {
-            created_revision: PEER_REVISION + 1,
-            ..target(stream_id)
-        };
-        let detach = ShadowTopicRequest::DetachTopic {
-            target: stale.clone(),
-            deleted_at: 500,
-        };
-        let remove = ShadowTopicRequest::RemoveTopic { target: stale };
-
-        assert_eq!(
-            apply(&mut inner, 4, &detach).code,
-            u32::from(ShadowTopicResult::TopicNotFound)
-        );
-        assert_eq!(
-            apply(&mut inner, 5, &remove).code,
-            u32::from(ShadowTopicResult::TopicNotFound)
-        );
-        assert!(
-            inner.items[stream_id as usize].topics[PEER_TOPIC as usize]
-                .shadow
-                .is_some_and(|shadow| !shadow.is_detached())
-        );
-    }
-
-    #[test]
-    fn given_a_shadow_topic_when_removed_should_go_once_its_partitions_retire() {
-        let (mut inner, stream_id) = shadowed();
-        let remove = ShadowTopicRequest::RemoveTopic {
-            target: target(stream_id),
-        };
-        let remove_stream = ShadowTopicRequest::RemoveStream {
-            stream_id,
-            source: source(),
-        };
-
-        assert_eq!(apply(&mut inner, 10, &remove).code, 0);
-        assert_eq!(
-            apply(&mut inner, 11, &remove_stream).code,
-            u32::from(ShadowTopicResult::StreamNotEmpty),
-            "the topic waits for its partitions"
-        );
-        let completions = (0..2)
-            .map(|partition_id| LifecycleCompletion {
-                topic_id: PEER_TOPIC,
-                partition_id,
-                partition_op: 1,
-            })
-            .collect();
-        let complete = CompleteLifecycleRequest::new(10, stream_id, completions).unwrap();
-        assert_eq!(apply(&mut inner, 12, &complete).code, 0);
-        assert!(inner.items[stream_id as usize].topics.is_empty());
-
-        assert_eq!(apply(&mut inner, 13, &remove_stream).code, 0);
-        assert!(!inner.items.contains(stream_id as usize));
-        assert!(!inner.index.contains_key(SHADOW_NAME));
-    }
-
-    #[test]
-    fn given_a_shadow_stream_when_listing_streams_by_creation_should_list_it() {
-        let (inner, stream_id) = shadowed();
-
-        let listed: Vec<usize> = inner
-            .streams_by_created(None, false)
-            .map(|((_, id), _)| id)
-            .collect();
-
-        assert_eq!(listed, [0, stream_id as usize]);
-    }
-
-    #[test]
-    fn given_a_renamed_peer_stream_when_renaming_should_move_the_name() {
-        let (mut inner, stream_id) = shadowed();
-        let rename = |name_text: &str| ShadowTopicRequest::RenameStream {
-            stream_id,
-            source: source(),
-            name: name(name_text),
-        };
-
-        assert_eq!(
-            apply(&mut inner, 4, &rename("__shadow_dc-b_billing")).code,
-            0
-        );
-        assert_eq!(
-            &*inner.items[stream_id as usize].name,
-            "__shadow_dc-b_billing"
-        );
-        assert!(!inner.index.contains_key(SHADOW_NAME));
-        assert_eq!(
-            apply(&mut inner, 5, &rename("local")).code,
-            u32::from(ShadowTopicResult::InvalidStreamName)
-        );
-    }
-
-    #[test]
-    fn given_shadow_streams_when_restored_from_a_snapshot_should_keep_their_records() {
-        let (inner, stream_id) = shadowed();
-        let streams = Streams::from(inner);
-
-        let restored = Streams::from_snapshot(streams.to_snapshot()).unwrap();
-
-        let (shadow, revision) = restored.read(|inner| {
-            let stream = &inner.items[stream_id as usize];
-            let topic = &stream.topics[PEER_TOPIC as usize];
-            (
-                stream.shadow.clone(),
-                topic.shadow.map(|shadow| shadow.created_revision),
-            )
-        });
-        assert_eq!(shadow, Some(source()));
-        assert_eq!(revision, Some(PEER_REVISION));
-    }
-
-    /// What the shadow topic `PEER_TOPIC` stores and resolves of its read
-    /// cache settings.
-    fn read_cache_in(inner: &StreamsInner, stream_id: u32) -> (ShadowReadCache, TopicReadCache) {
-        let topic = &inner.items[stream_id as usize].topics[PEER_TOPIC as usize];
-        (
-            ShadowReadCacheKeys::default().stored(&topic.options),
-            topic.resolved.read_cache,
-        )
-    }
-
-    #[test]
-    fn given_a_shadow_topic_when_its_peer_sets_changes_and_unsets_the_read_cache_should_follow_each_step()
-     {
-        let (mut inner, stream_id) = shadowed();
-        let topic_updated = |inner: &StreamsInner| {
-            let stream = &inner.items[stream_id as usize];
-            let body = topic_body(stream, &stream.topics[PEER_TOPIC as usize]).unwrap();
-            vec![AppliedChange::new(
-                &WireMetadataChange::TopicUpdated(body),
-                None,
-            )]
-        };
-
-        let set = apply(&mut inner, 4, &read_cache_of(stream_id, Some(0), Some(MIB)));
-        assert_eq!(set.code, 0);
-        assert_eq!(set.changes, topic_updated(&inner));
-        assert_eq!(
-            read_cache_in(&inner, stream_id),
-            (
-                ShadowReadCache {
-                    size: Some(0),
-                    read_ahead: Some(MIB),
-                },
-                TopicReadCache {
-                    size: Some(IggyByteSize::from(0)),
-                    read_ahead: Some(IggyByteSize::from(MIB)),
-                }
-            )
-        );
-        let topic = &inner.items[stream_id as usize].topics[PEER_TOPIC as usize];
-        assert!(
-            topic.options[&HeaderKey::from(OptionKey::ReadCacheSize)].explicit,
-            "set as the peer's client set it"
-        );
-
-        let again = apply(&mut inner, 5, &read_cache_of(stream_id, Some(0), Some(MIB)));
-        assert_eq!((again.code, again.changes), (0, Vec::new()));
-
-        let changed = apply(
-            &mut inner,
-            6,
-            &read_cache_of(stream_id, Some(32 * MIB), None),
-        );
-        assert_eq!(changed.changes, topic_updated(&inner));
-        assert_eq!(
-            read_cache_in(&inner, stream_id).1,
-            TopicReadCache {
-                size: Some(IggyByteSize::from(32 * MIB)),
-                read_ahead: None,
-            }
-        );
-        let topic = &inner.items[stream_id as usize].topics[PEER_TOPIC as usize];
-        assert!(
-            !topic
-                .options
-                .contains_key(&HeaderKey::from(OptionKey::ReadAhead))
-        );
-
-        let unset = apply(&mut inner, 7, &read_cache_of(stream_id, None, None));
-        assert_eq!(unset.changes, topic_updated(&inner));
-        assert_eq!(
-            read_cache_in(&inner, stream_id),
-            (ShadowReadCache::default(), TopicReadCache::default())
-        );
-    }
-
-    #[test]
-    fn given_a_stale_target_when_setting_the_read_cache_should_change_nothing() {
-        let (mut inner, stream_id) = shadowed();
-        let set = read_cache_of(stream_id, Some(16 * MIB), Some(MIB));
-        assert_eq!(apply(&mut inner, 4, &set).code, 0);
-        let ShadowTopicRequest::SetReadCache { target, .. } = set else {
-            unreachable!()
-        };
-        let read_cache = ShadowReadCache::default();
-        let stale = [
-            ShadowTopicTarget {
-                created_revision: PEER_REVISION + 1,
-                ..target.clone()
-            },
-            ShadowTopicTarget {
-                source: ShadowStream {
-                    cluster_uid: PEER_CLUSTER + 1,
-                    ..source()
-                },
-                ..target.clone()
-            },
-            ShadowTopicTarget {
-                topic_id: PEER_TOPIC + 1,
-                ..target
-            },
-        ];
-
-        for (op, target) in (5..).zip(stale) {
-            let reply = apply(
-                &mut inner,
-                op,
-                &ShadowTopicRequest::SetReadCache { target, read_cache },
-            );
-            assert_eq!(reply.code, u32::from(ShadowTopicResult::TopicNotFound));
-            assert_eq!(reply.changes, Vec::new());
-        }
-
-        assert_eq!(
-            read_cache_in(&inner, stream_id).0,
-            ShadowReadCache {
-                size: Some(16 * MIB),
-                read_ahead: Some(MIB),
-            }
-        );
-    }
-
-    #[test]
-    fn given_a_retired_origin_when_a_queued_read_cache_update_applies_should_change_nothing() {
-        let (mut inner, stream_id) = shadowed();
-        let set = read_cache_of(stream_id, Some(16 * MIB), Some(MIB));
-        assert_eq!(apply(&mut inner, 4, &set).code, 0);
-        assert_eq!(apply(&mut inner, 5, &retirement(PEER)).code, 0);
-
-        let queued = apply(&mut inner, 6, &read_cache_of(stream_id, Some(0), None));
-
-        assert_eq!(queued.code, u32::from(ShadowTopicResult::TopicNotFound));
-        assert_eq!(queued.changes, Vec::new());
-        assert_eq!(
-            read_cache_in(&inner, stream_id).0,
-            ShadowReadCache {
-                size: Some(16 * MIB),
-                read_ahead: Some(MIB),
-            }
-        );
-    }
-
-    #[test]
-    fn given_a_shadow_topic_when_its_peer_grows_should_add_the_next_partitions_under_its_revision()
-    {
-        let (mut inner, stream_id) = shadowed();
-        let topic = &inner.items[stream_id as usize].topics[PEER_TOPIC as usize];
-        let incarnation = topic.partitions[0].created_revision;
-
-        let grown = apply(&mut inner, 4, &growth(stream_id, 4, 2));
-
-        assert_eq!(grown.code, 0);
-        assert_eq!(grown.changes.len(), 1, "the partitions changed");
-        assert_eq!(partition_ids(&inner, stream_id), vec![0, 1, 2, 3]);
-        let topic = &inner.items[stream_id as usize].topics[PEER_TOPIC as usize];
-        assert!(
-            topic
-                .partitions
-                .iter()
-                .all(|partition| partition.created_revision == incarnation)
-        );
-        assert_eq!(topic.partitions[3].consensus_group_id, 203);
-    }
-
-    #[test]
-    fn given_a_shadow_topic_at_or_past_the_count_when_growing_should_change_nothing() {
-        let (mut inner, stream_id) = shadowed();
-        assert_eq!(apply(&mut inner, 4, &growth(stream_id, 3, 2)).code, 0);
-        let revision = inner.revision;
-
-        for (op, request) in [(5, growth(stream_id, 3, 2)), (6, growth(stream_id, 2, 1))] {
-            let reply = apply(&mut inner, op, &request);
-            assert_eq!(reply.code, 0, "{request:?}");
-            assert_eq!(reply.changes, Vec::new());
-        }
-
-        assert_eq!(partition_ids(&inner, stream_id), vec![0, 1, 2]);
-        assert_eq!(inner.revision, revision);
-    }
-
-    #[test]
-    fn given_a_growth_from_another_count_when_applied_should_refuse_it() {
-        let (mut inner, stream_id) = shadowed();
-
-        let stale = apply(&mut inner, 4, &growth(stream_id, 4, 1));
-
-        assert_eq!(
-            stale.code,
-            u32::from(ShadowTopicResult::InvalidPartitionsCount)
-        );
-        assert_eq!(partition_ids(&inner, stream_id), vec![0, 1]);
-    }
-
-    #[test]
-    fn given_a_retired_detached_or_stale_target_when_growing_should_change_nothing() {
-        let (mut retired, stream_id) = shadowed();
-        assert_eq!(apply(&mut retired, 4, &retirement(PEER)).code, 0);
-        let (mut detached, _) = shadowed();
-        let detach = ShadowTopicRequest::DetachTopic {
-            target: target(stream_id),
-            deleted_at: 500,
-        };
-        assert_eq!(apply(&mut detached, 4, &detach).code, 0);
-        let (mut stale, _) = shadowed();
-        let mut other = growth(stream_id, 4, 2);
-        if let ShadowTopicRequest::AddPartitions { target, .. } = &mut other {
-            target.created_revision += 1;
-        }
-
-        for (inner, request) in [
-            (&mut retired, growth(stream_id, 4, 2)),
-            (&mut detached, growth(stream_id, 4, 2)),
-            (&mut stale, other),
-        ] {
-            let reply = apply(inner, 5, &request);
-            assert_eq!(reply.code, u32::from(ShadowTopicResult::TopicNotFound));
-            assert_eq!(partition_ids(inner, stream_id), vec![0, 1]);
-        }
-    }
-
-    #[test]
-    fn given_a_pending_group_deletion_when_the_peer_grows_should_defer_the_growth() {
-        let (mut inner, stream_id) = shadowed();
-        let create = CreateConsumerGroupRequest {
-            stream_id: wire_id(stream_id),
-            topic_id: wire_id(PEER_TOPIC),
-            name: name("readers"),
-        };
-        assert_eq!(apply(&mut inner, 4, &create).code, 0);
-        let delete = DeleteConsumerGroupRequest {
-            stream_id: wire_id(stream_id),
-            topic_id: wire_id(PEER_TOPIC),
-            group_id: WireIdentifier::named("readers").unwrap(),
-        };
-        assert_eq!(apply(&mut inner, 5, &delete).code, 0);
-        assert!(inner.lifecycle_blocks(stream_id as usize, Some(PEER_TOPIC as usize)));
-
-        let deferred = apply(&mut inner, 6, &growth(stream_id, 4, 2));
-
-        assert_eq!(deferred.code, IggyError::LifecycleBusy.as_code());
-        assert_eq!(deferred.changes, Vec::new());
-        assert_eq!(partition_ids(&inner, stream_id), vec![0, 1]);
-    }
-
-    #[test]
-    fn given_a_group_on_a_shadow_topic_when_its_peer_grows_should_assign_the_new_partitions() {
-        let (mut inner, stream_id) = shadowed();
-        let create = CreateConsumerGroupRequest {
-            stream_id: wire_id(stream_id),
-            topic_id: wire_id(PEER_TOPIC),
-            name: name("readers"),
-        };
-        assert_eq!(apply(&mut inner, 4, &create).code, 0);
-        let join = JoinConsumerGroupRequest {
-            stream_id: wire_id(stream_id),
-            topic_id: wire_id(PEER_TOPIC),
-            group_id: WireIdentifier::named("readers").unwrap(),
-            client_id: 7,
-            session: 1,
-        };
-        assert_eq!(apply(&mut inner, 5, &join).code, 0);
-
-        assert_eq!(apply(&mut inner, 6, &growth(stream_id, 4, 2)).code, 0);
-
-        let topic = &inner.items[stream_id as usize].topics[PEER_TOPIC as usize];
-        let (_, group) = topic.consumer_groups.iter().next().unwrap();
-        let assigned: Vec<usize> = group
-            .assignments
-            .iter()
-            .filter(|(_, assignment)| {
-                assignment
-                    .pending
-                    .as_ref()
-                    .is_some_and(|pending| pending.owner.client_id == 7)
-            })
-            .map(|(partition_id, _)| *partition_id)
-            .collect();
-        assert_eq!(
-            assigned,
-            vec![0, 1, 2, 3],
-            "the member takes every partition"
-        );
-    }
-
-    #[test]
-    fn given_a_shadow_topic_with_a_read_cache_when_restored_from_a_snapshot_should_keep_it() {
-        let (mut inner, stream_id) = shadowed();
-        let set = read_cache_of(stream_id, Some(16 * MIB), Some(0));
-        assert_eq!(apply(&mut inner, 4, &set).code, 0);
-        let streams = Streams::from(inner);
-
-        let restored = Streams::from_snapshot(streams.to_snapshot()).unwrap();
-
-        assert_eq!(
-            restored.read(|inner| read_cache_in(inner, stream_id)),
-            (
-                ShadowReadCache {
-                    size: Some(16 * MIB),
-                    read_ahead: Some(0),
-                },
-                TopicReadCache {
-                    size: Some(IggyByteSize::from(16 * MIB)),
-                    read_ahead: Some(IggyByteSize::from(0)),
-                }
-            )
-        );
-    }
-
-    #[test]
-    fn given_a_restored_topic_when_restored_from_a_snapshot_should_keep_its_recovery_marker() {
-        let mut inner = restored_stream();
-        assert_eq!(
-            apply(&mut inner, 3, &restoration(RETIRED_REVISION, 2)).code,
-            0
-        );
-        let streams = Streams::from(inner);
-
-        let restored = Streams::from_snapshot(
-            Streams::from_snapshot(streams.to_snapshot())
-                .unwrap()
-                .to_snapshot(),
-        )
-        .unwrap();
-
-        let (recovered_from, revisions) = restored.read(|inner| {
-            let topic = &inner.items[RETIRED_STREAM as usize].topics[RETIRED_TOPIC as usize];
-            (
-                topic.recovered_from,
-                topic
-                    .partitions
-                    .iter()
-                    .map(|partition| partition.created_revision)
-                    .collect::<Vec<_>>(),
-            )
-        });
-        assert_eq!(recovered_from, Some(RETIRED_CLUSTER));
-        assert_eq!(revisions, [RETIRED_REVISION, RETIRED_REVISION]);
-    }
-}
+mod tests;

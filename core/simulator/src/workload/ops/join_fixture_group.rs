@@ -33,23 +33,23 @@ use crate::workload::options::WorkloadOptions;
 use crate::workload::shadow::{FIXTURE_GROUP_NAME, GroupJoin, Shadow};
 
 #[derive(Debug, Clone)]
-pub struct Input {
-    pub join: GroupJoin,
-    pub stream: String,
-    pub topic: String,
+pub(crate) struct Input {
+    pub(crate) join: GroupJoin,
+    pub(crate) stream: String,
+    pub(crate) topic: String,
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
-pub enum Outcome {
+pub(crate) enum Outcome {
     /// The client is a member, or the group exists.
     Reached,
     Refused,
 }
 
-pub const OUTCOMES: &[Outcome] = &[Outcome::Reached];
+pub(crate) const OUTCOMES: &[Outcome] = &[Outcome::Reached];
 
-pub fn sample(
-    shadow: &mut Shadow,
+pub(crate) fn sample(
+    shadow: &Shadow,
     outcome: Outcome,
     prng: &mut Xoshiro256PlusPlus,
     _options: &WorkloadOptions,
@@ -69,7 +69,7 @@ pub fn sample(
 }
 
 #[must_use]
-pub fn build_message(client: &SimClient, input: &Input) -> Message<RoutedRequestHeader> {
+pub(crate) fn build_message(client: &SimClient, input: &Input) -> Message<RoutedRequestHeader> {
     if input.join.create {
         client.create_consumer_group(&input.stream, &input.topic, FIXTURE_GROUP_NAME)
     } else {
@@ -80,7 +80,7 @@ pub fn build_message(client: &SimClient, input: &Input) -> Message<RoutedRequest
 /// A group already there means a create reached its goal. A join is idempotent,
 /// so it answers 0 for a member too.
 #[must_use]
-pub const fn classify_reply(code: u32) -> Outcome {
+pub(crate) const fn classify_reply(code: u32) -> Outcome {
     if code == 0 || code == CreateConsumerGroupResult::NameAlreadyExists as u32 {
         Outcome::Reached
     } else {
@@ -91,6 +91,6 @@ pub const fn classify_reply(code: u32) -> Outcome {
 /// The group moves in [`Shadow::finish_group_join`] instead, which needs the
 /// client of the reply and also hears of uncommitted ends.
 #[must_use]
-pub const fn predicted_effect(_input: &Input, _outcome: Outcome) -> Effect {
+pub(crate) const fn predicted_effect(_input: &Input, _outcome: Outcome) -> Effect {
     Effect::None
 }

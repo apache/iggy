@@ -23,6 +23,7 @@ use bytes::BytesMut;
 /// `GetUser` request. Wire format: `[user_id:WireIdentifier]`
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GetUserRequest {
+    /// User, by numeric id or by name.
     pub user_id: WireIdentifier,
 }
 

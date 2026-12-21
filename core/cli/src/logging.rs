@@ -16,7 +16,7 @@
 // under the License.
 
 use iggy_cli::commands::cli_command::{DIAGNOSTIC_TARGET, PRINT_TARGET};
-use std::path::PathBuf;
+use std::path::Path;
 use tracing_appender::non_blocking::WorkerGuard;
 use tracing_subscriber::{
     filter::{self, LevelFilter},
@@ -24,20 +24,24 @@ use tracing_subscriber::{
     layer::{Layer, SubscriberExt},
 };
 
-pub(crate) struct Logging {
+pub struct Logging {
     file_guard: Option<WorkerGuard>,
     stdout_guard: Option<WorkerGuard>,
 }
 
 impl Logging {
-    pub(crate) fn new() -> Self {
-        Logging {
+    pub(crate) const fn new() -> Self {
+        Self {
             file_guard: None,
             stdout_guard: None,
         }
     }
 
-    pub(crate) fn init(&mut self, quiet: bool, debug: &Option<PathBuf>) -> &mut Self {
+    #[expect(
+        clippy::expect_used,
+        reason = "main calls init once, so no global subscriber is set before it"
+    )]
+    pub(crate) fn init(&mut self, quiet: bool, debug: Option<&Path>) -> &mut Self {
         let mut layers = vec![];
 
         let stdout_filter = filter::filter_fn(|metadata| metadata.target().contains(PRINT_TARGET));
@@ -75,7 +79,9 @@ impl Logging {
         layers.push(stderr_layer.with_filter(stderr_filter).boxed());
 
         if let Some(file_path) = debug {
-            let _ = std::fs::remove_file(file_path); // Remove file if it exists
+            // Each run starts a new log file, and a file that does not exist yet
+            // is not an error.
+            let _: Option<()> = std::fs::remove_file(file_path).ok();
             let file_appender = tracing_appender::rolling::never("", file_path);
             let (non_blocking_file, file_guard) = tracing_appender::non_blocking(file_appender);
 

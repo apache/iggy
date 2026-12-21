@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! JUnit XML for CI, and the matrix of test, SDK and outcome.
+//! `JUnit` XML for CI, and the matrix of test, SDK and outcome.
 //!
 //! A failure or a skip that the skip list names counts apart from a new one,
 //! with the issue of its entry, so a report tells a known gap from a
@@ -29,14 +29,20 @@ use std::fmt::Write as _;
 /// and `known` the failures that one names.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Totals {
+    /// Tests that passed.
     pub passed: usize,
+    /// Failures that no entry of the skip list names. Each one fails the run.
     pub failed: usize,
+    /// Failures that a divergence of the skip list names.
     pub known: usize,
+    /// Tests that skipped, listed or not.
     pub skipped: usize,
+    /// Tests that could not run: an agent failure, or a mistake in the file.
     pub errored: usize,
 }
 
 impl Totals {
+    /// Counts the verdicts of `tests`.
     #[must_use]
     pub fn of<'a>(tests: impl IntoIterator<Item = &'a TestReport>) -> Self {
         let mut totals = Self::default();
@@ -56,10 +62,18 @@ impl Totals {
 /// Why a finished run fails.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum RunFailure {
+    /// Tests failed outside the skip list, or errored.
     #[error("{failed} tests failed outside the skip list, and {errored} errored")]
-    Tests { failed: usize, errored: usize },
+    Tests {
+        /// Failures that no entry of the skip list names.
+        failed: usize,
+        /// Tests that could not run.
+        errored: usize,
+    },
+    /// This many rules of the skip list do not hold for the run.
     #[error("{0} rules of the skip list do not hold")]
     SkipList(usize),
+    /// No test passed or failed.
     #[error("no test passed or failed, so the run checked nothing")]
     NothingRan,
 }
@@ -73,7 +87,7 @@ impl Totals {
     /// # Errors
     ///
     /// Returns the first of these reasons.
-    pub fn verdict(&self, violations: usize) -> Result<(), RunFailure> {
+    pub const fn verdict(&self, violations: usize) -> Result<(), RunFailure> {
         if self.failed + self.errored > 0 {
             return Err(RunFailure::Tests {
                 failed: self.failed,
@@ -93,6 +107,10 @@ impl Totals {
 /// One `testsuite` per test file. A known divergence is a skip that names its
 /// issue, since it does not fail the run.
 #[must_use]
+#[expect(
+    clippy::let_underscore_must_use,
+    reason = "formatting into a String cannot fail"
+)]
 pub fn junit_xml(report: &RunReport) -> String {
     let mut files: BTreeMap<&str, Vec<&TestReport>> = BTreeMap::new();
     for test in &report.tests {
@@ -123,6 +141,10 @@ pub fn junit_xml(report: &RunReport) -> String {
         );
         let class = class_name(&report.sdk, file);
         for test in tests {
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "a test lasts far less than 2^53 ms, so the f64 holds the exact count"
+            )]
             let seconds = test.duration_ms as f64 / 1000.0;
             let _ = write!(
                 xml,
@@ -176,6 +198,10 @@ fn class_name(sdk: &str, file: &str) -> String {
 /// outcome that is not a pass. `known` marks a failure that a divergence of
 /// the skip list names, and its note links the issue.
 #[must_use]
+#[expect(
+    clippy::let_underscore_must_use,
+    reason = "formatting into a String cannot fail"
+)]
 pub fn matrix_markdown(reports: &[RunReport]) -> String {
     let columns: Vec<String> = reports
         .iter()
@@ -216,8 +242,16 @@ pub fn matrix_markdown(reports: &[RunReport]) -> String {
                 }
             };
             let _ = write!(notes, "- {column}, {}: {}", test.id, outcome_word(test));
-            if let Some(Listed { issue, reason }) = &test.listed {
-                let _ = write!(notes, ", [{}]({issue}): {reason}", issue_label(issue));
+            if let Some(Listed {
+                issue,
+                reason: listed_reason,
+            }) = &test.listed
+            {
+                let _ = write!(
+                    notes,
+                    ", [{}]({issue}): {listed_reason}",
+                    issue_label(issue)
+                );
             }
             let _ = writeln!(notes, " ({reason})");
         }
@@ -229,7 +263,7 @@ pub fn matrix_markdown(reports: &[RunReport]) -> String {
     markdown
 }
 
-fn outcome_word(test: &TestReport) -> &'static str {
+const fn outcome_word(test: &TestReport) -> &'static str {
     match (&test.verdict, &test.listed) {
         (Verdict::Passed, _) => "pass",
         (Verdict::Failed(_), None) => "FAIL",
@@ -288,11 +322,11 @@ mod tests {
         }
     }
 
-    fn known() -> Option<Listed> {
-        Some(Listed {
+    fn known() -> Listed {
+        Listed {
             issue: "https://github.com/apache/iggy/issues/12".to_owned(),
             reason: "returns 1009".to_owned(),
-        })
+        }
     }
 
     #[test]
@@ -349,7 +383,11 @@ mod tests {
 
     #[test]
     fn given_a_known_divergence_when_writing_junit_should_skip_it_with_its_issue() {
-        let xml = junit_xml(&report("go", Verdict::Failed("x".to_owned()), known()));
+        let xml = junit_xml(&report(
+            "go",
+            Verdict::Failed("x".to_owned()),
+            Some(known()),
+        ));
         assert!(xml.contains("failures=\"0\""), "{xml}");
         assert!(
             xml.contains("<skipped message=\"known divergence, https://github.com/apache/iggy/issues/12: returns 1009 (x)\""),
@@ -376,7 +414,7 @@ mod tests {
     #[test]
     fn given_a_known_and_a_new_failure_when_writing_the_matrix_should_tell_them_apart() {
         let markdown = matrix_markdown(&[
-            report("go", Verdict::Failed("x".to_owned()), known()),
+            report("go", Verdict::Failed("x".to_owned()), Some(known())),
             report("php", Verdict::Failed("y".to_owned()), None),
         ]);
         assert!(

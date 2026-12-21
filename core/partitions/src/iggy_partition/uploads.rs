@@ -29,6 +29,23 @@ use server_common::SegmentStorage;
 use std::time::Duration;
 use tracing::{debug, error, warn};
 
+const MICROS_PER_SEC: u64 = 1_000_000;
+
+/// The shortest time that [`IggyPartition::upload_demand`] takes a rate over.
+const SHORTEST_FILL_MICROS: u64 = MICROS_PER_SEC;
+
+/// What the uploads of a partition have to read, see
+/// [`IggyPartition::upload_demand`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UploadDemand {
+    /// The rate at which the partition fills segments, twice that while more
+    /// than one of them waits.
+    pub bytes_per_sec: u64,
+    /// The bytes of one segment, `0` while the next one is late to seal and
+    /// none waits.
+    pub segment_bytes: u64,
+}
+
 impl<B, SB> IggyPartition<B, SB>
 where
     B: MessageBus,
@@ -48,6 +65,7 @@ where
         let record = self.undisputed_segment_record(segment.start_offset)?;
         let (log_path, index_path) = storage.segment_and_index_paths();
         Some(crate::SegmentUpload {
+            disk_io: self.disk_io(),
             prefix: self.object_prefix()?,
             record,
             log_path: log_path?,
@@ -67,7 +85,7 @@ where
 
     /// [`Self::begin_segment_upload`], unless `admit` refuses the segment's
     /// size in bytes. `admit` is asked last, and only about an upload that
-    /// would start, so what it charges is charged to a started upload. A
+    /// would start, so a slot it gives away goes to a started upload. A
     /// refusal leaves the segment for a later call.
     pub fn begin_segment_upload_if(
         &mut self,
@@ -83,8 +101,8 @@ where
         }
         let upload = self.next_segment_upload()?;
         // A segment whose advance cannot be sent stays local: storing it
-        // would spend the budget on bytes no replica may evict.
-        self.floor_advance_over(&upload.record)?;
+        // would spend disk reads on bytes no replica may evict.
+        let _: crate::tiered_floor::AdvanceTieredFloor = self.floor_advance_over(&upload.record)?;
         if !admit(upload.record.size) {
             return None;
         }
@@ -198,11 +216,7 @@ where
             .max(self.slot_after_uploaded());
         self.log.segments()[from..]
             .iter()
-            .position(|segment| {
-                segment.sealed
-                    && segment.location == SegmentLocation::Local
-                    && segment.size.as_bytes_u64() > 0
-            })
+            .position(waits_for_upload)
             .map(|slot| from + slot)
     }
 
@@ -237,6 +251,59 @@ where
                 && segments[last].end_offset.checked_add(1) == Some(cursor)
         });
         if stands { slot } else { 0 }
+    }
+
+    /// What the uploads of this primary have to read at `now` to keep up with
+    /// its sends: the rate at which its newest sealed segment filled, doubled
+    /// while more than one segment waits.
+    ///
+    /// A fill shorter than `SHORTEST_FILL_MICROS` says too little, so the
+    /// segments sealed before it count until they cover that time. Once no
+    /// segment waits and the next one takes longer to seal than that fill, its
+    /// longer time counts, so the rate falls for as long as nothing seals.
+    ///
+    /// Nothing on a replica that uploads nothing, and before the first seal.
+    #[must_use]
+    pub fn upload_demand(&self, now: IggyTimestamp) -> UploadDemand {
+        if !self.is_tiered() || !self.consensus.is_primary() {
+            return UploadDemand::default();
+        }
+        let segments = self.log.segments();
+        let Some(newest) = segments.iter().rposition(|segment| segment.sealed) else {
+            return UploadDemand::default();
+        };
+        let sealed_at = segments[newest].end_timestamp;
+        let mut bytes = 0;
+        let (mut rate, mut filled_in) = (0, SHORTEST_FILL_MICROS);
+        for segment in segments[..=newest].iter().rev() {
+            bytes += u128::from(segment.size.as_bytes_u64());
+            let span = sealed_at.saturating_sub(segment.start_timestamp);
+            let counted = span.max(SHORTEST_FILL_MICROS);
+            let over_span = bytes * u128::from(MICROS_PER_SEC) / u128::from(counted);
+            if over_span > rate {
+                (rate, filled_in) = (over_span, counted);
+            }
+            // No start means that the span is not known.
+            if span >= SHORTEST_FILL_MICROS || segment.start_timestamp == 0 {
+                break;
+            }
+        }
+        let mut segment_bytes = segments[newest].size.as_bytes_u64();
+        match self.oldest_unuploaded_segment() {
+            Some(oldest) if segments[oldest + 1..].iter().any(waits_for_upload) => rate *= 2,
+            Some(_) => {}
+            None => {
+                let unsealed_for = now.as_micros().saturating_sub(sealed_at);
+                if unsealed_for > filled_in {
+                    rate = rate * u128::from(filled_in) / u128::from(unsealed_for);
+                    segment_bytes = 0;
+                }
+            }
+        }
+        UploadDemand {
+            bytes_per_sec: u64::try_from(rate).unwrap_or(u64::MAX),
+            segment_bytes,
+        }
     }
 
     /// How far this primary's uploads are behind at `now`: the age of the
@@ -343,11 +410,9 @@ where
 
     /// The last offset a segment may hold for its objects to be deleted: the
     /// lower of the committed truncation watermark and this replica's own
-    /// trim point. `None` while either is missing. A watermark of zero is
-    /// the one metadata starts with, so it proves nothing.
-    pub(super) fn object_delete_bound(&self, committed_up_to: u64) -> Option<u64> {
-        let trim_point = self.chain_trim_point()?;
-        (committed_up_to > 0).then(|| committed_up_to.min(trim_point))
+    /// trim point. `None` while either is missing.
+    pub(super) fn object_delete_bound(&self, committed_up_to: Option<u64>) -> Option<u64> {
+        Some(committed_up_to?.min(self.chain_trim_point()?))
     }
 
     pub(super) fn segment_start_offsets(&self) -> Vec<u64> {
@@ -380,9 +445,9 @@ where
     pub fn begin_object_delete(
         &mut self,
         now: IggyTimestamp,
-        committed_up_to: u64,
+        committed_up_to: Option<u64>,
     ) -> Option<(crate::ObjectDeleteJob, iggy_object_store::TierScopeToken)> {
-        if self.places_batches() {
+        if self.keeps_long_term_log() {
             return self.begin_long_term_delete(now);
         }
         if !self.deletes_objects() {
@@ -445,7 +510,7 @@ where
         outcome: crate::ObjectDeleteOutcome,
         now: IggyTimestamp,
     ) -> usize {
-        if self.places_batches() {
+        if self.keeps_long_term_log() {
             return self.finish_long_term_delete(id, outcome, now);
         }
         self.finish_segment_object_delete(id, outcome, now);
@@ -607,6 +672,10 @@ where
     /// them either: each replica expired its own segments before the topic
     /// was tiered. `None` while one of those is above the committed
     /// truncation watermark.
+    ///
+    /// Below a first segment that starts after a gap, the log held no
+    /// offset, so the last one this replica removed is the chain's trim
+    /// point, not the one before the segment.
     fn floor_advance_over(
         &self,
         record: &crate::segment_chain::SegmentRecord,
@@ -614,10 +683,15 @@ where
         let next = self
             .tiered_floor()
             .map_or(0, |floor| floor.saturating_add(1));
-        let front = self.log.segments().first()?.start_offset;
-        if let Some(last_removed) = front.checked_sub(1)
+        let front = self.log.segments().first()?;
+        let last_removed = if front.starts_after_gap {
+            self.chain_trim_point()
+        } else {
+            front.start_offset.checked_sub(1)
+        };
+        if let Some(last_removed) = last_removed
             && last_removed >= next
-            && last_removed > self.committed_truncation
+            && Some(last_removed) > self.committed_truncation
         {
             return None;
         }
@@ -639,7 +713,8 @@ where
             .front()
             .is_some_and(|advance| !chain.lacks_advance(advance))
         {
-            self.pending_advances.pop_front();
+            let _: Option<crate::tiered_floor::AdvanceTieredFloor> =
+                self.pending_advances.pop_front();
         }
     }
 
@@ -691,6 +766,7 @@ where
     /// The last offsets of the floor advances that this replica's own
     /// segments contradict. Any entry means the replica and the store
     /// disagree about committed bytes.
+    #[cfg(any(test, feature = "simulator"))]
     #[must_use]
     pub fn tiered_divergences(&self) -> Vec<u64> {
         self.segment_chain
@@ -737,7 +813,7 @@ where
     pub(super) fn next_tiering_read_len(&mut self) -> Option<usize> {
         let pending = self.maintenance.tiering.as_mut()?;
         let Some(chain) = self.segment_chain.as_ref() else {
-            self.partition_dir.as_ref()?;
+            let _: &String = self.partition_dir.as_ref()?;
             return Some(0);
         };
         let segments = self.log.segments();
@@ -780,7 +856,7 @@ where
 
     /// The next step toward a complete chain, `None` when it is complete.
     pub(super) fn next_tiering_job(&mut self) -> Option<crate::segment_chain::TieringJob> {
-        self.next_tiering_read_len()?;
+        let _: usize = self.next_tiering_read_len()?;
         let pending = self.maintenance.tiering.as_ref()?;
         let Some(chain) = self.segment_chain.as_ref() else {
             return Some(crate::segment_chain::TieringJob::Open {
@@ -810,6 +886,7 @@ where
             .binary_search_by_key(&pending.scan_from, |segment| segment.start_offset)
             .ok()?;
         Some(crate::segment_chain::TieringJob::Hash {
+            disk_io: self.disk_io(),
             log_path: self.log.storages()[index].segment_and_index_paths().0?,
             append: chain.hash_from_disk(&segments[index], self.created_revision())?,
             digest,
@@ -986,7 +1063,8 @@ where
         self.log.storages_mut()[slot].messages_reader = None;
         self.log.reset_read_state(slot);
         self.log.journal().inner.forget_segment(start_offset);
-        self.segment_checksum_cache
+        let _: Option<crate::state_transfer::SegmentChecksumMemo> = self
+            .segment_checksum_cache
             .borrow_mut()
             .remove(&start_offset);
         self.clear_state_transfer_offer_cache();
@@ -1050,9 +1128,10 @@ where
             segment_size: self.effective_segment_size(),
             persisted: self.durability().is_persisted(),
             preallocate: self.effective_preallocate_segments(config),
-            segment_bodies: self.persistence.is_some(),
+            segment_bodies: self.uses_segment_bodies(),
             old_index: None,
             chain_append: None,
+            retired: None,
         }
     }
 
@@ -1065,4 +1144,9 @@ where
             installed.index_writer,
         );
     }
+}
+
+/// Whether `segment` is sealed and nothing has stored it yet.
+fn waits_for_upload(segment: &Segment) -> bool {
+    segment.sealed && segment.location == SegmentLocation::Local && segment.size.as_bytes_u64() > 0
 }

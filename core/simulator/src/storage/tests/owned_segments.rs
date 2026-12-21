@@ -363,7 +363,7 @@ fn owned_segment_fault_sweep_preserves_acknowledged_bodies_and_checkpoint_bounds
                         for crash in [Crash::Process, Crash::PowerLoss] {
                             for writeback in [false, true] {
                                 let (storage, mut journal) = owned_segment_baseline(buffered).await;
-                                storage.fail_at(cut, mode);
+                                storage.fail_at(cut, mode.clone());
                                 let completed =
                                     mutate_owned_segments(&storage, &mut journal, mutation)
                                         .await
@@ -446,7 +446,7 @@ fn given_a_kept_tail_when_the_recovering_open_crashes_at_any_io_boundary_should_
                 for crash in [Crash::Process, Crash::PowerLoss] {
                     for writeback in [false, true] {
                         let storage = buffered_tail_after_process_crash().await;
-                        storage.fail_at(cut, mode);
+                        storage.fail_at(cut, mode.clone());
                         let completed = PartitionPrepareJournal::open_with_storage(
                             Path::new(WAL),
                             42,
@@ -527,7 +527,7 @@ fn given_a_crash_anywhere_across_an_age_roll_when_replaying_should_roll_at_the_s
                 for crash in [Crash::Process, Crash::PowerLoss] {
                     for writeback in [false, true] {
                         let (storage, mut journal) = aged_baseline(&prepares).await;
-                        storage.fail_at(cut, mode);
+                        storage.fail_at(cut, mode.clone());
                         let _ = append_aged_from(&mut journal, &prepares, 2).await;
                         drop(journal);
                         if writeback {
@@ -657,7 +657,7 @@ async fn mutate_owned_segments(
                     SegmentPosition::default(),
                     (2 * OWNED_BATCH_BYTES) as u64,
                     None,
-                    false,
+                    journal::partition_journal::SegmentBodies::Whole,
                 )
                 .await
         }
@@ -679,7 +679,12 @@ async fn assert_owned_segments(
     let checkpointed = match mutation {
         Mutation::Checkpoint if journal.checkpoint_op() == 2 => 2,
         Mutation::Reset if journal.checkpoint_op() == 2 => 0,
-        _ => 1,
+        Mutation::Append
+        | Mutation::CertifyView
+        | Mutation::Checkpoint
+        | Mutation::CheckpointBufferedTail
+        | Mutation::Truncate
+        | Mutation::Reset => 1,
     };
     assert_eq!(
         checkpoint,
@@ -694,7 +699,10 @@ async fn assert_owned_segments(
     let expected_head = match mutation {
         Mutation::Append => 3,
         Mutation::Truncate => 1,
-        _ => 2,
+        Mutation::CertifyView
+        | Mutation::Checkpoint
+        | Mutation::CheckpointBufferedTail
+        | Mutation::Reset => 2,
     };
     if completed {
         assert_eq!(journal.head(), expected_head, "{context}");

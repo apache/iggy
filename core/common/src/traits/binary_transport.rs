@@ -17,7 +17,7 @@
 
 use crate::{
     ClientState, Credentials, DiagnosticEvent, Identifier, IggyError, NonZeroIggyDuration,
-    PartitionContext,
+    PartitionContext, Partitioning,
 };
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -51,26 +51,49 @@ tokio::task_local! {
 /// The caller sign-in shared by every request of one public operation.
 /// The owner is stable across session recovery and distinguishes nested clients.
 #[doc(hidden)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BinaryOperationLineage {
     owner: u128,
     lineage: u64,
 }
 
 impl BinaryOperationLineage {
-    pub fn new(owner: u128, lineage: u64) -> Self {
+    #[must_use]
+    pub const fn new(owner: u128, lineage: u64) -> Self {
         Self { owner, lineage }
     }
 
+    #[must_use]
     pub fn capture(owner: u128, lineage: u64) -> Self {
         binary_operation_lineage()
             .filter(|current| current.owner == owner)
             .unwrap_or(Self { owner, lineage })
     }
 
-    pub fn lineage(self) -> u64 {
+    #[must_use]
+    pub const fn lineage(self) -> u64 {
         self.lineage
     }
+}
+
+/// What cached routes tell a send about the partition count of its topic. A key is never mapped
+/// with a count that can be old: its write would learn the new count only after the pick, and the
+/// next write of the key would go to another partition.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoutedCount {
+    Known(u32),
+    /// The lookup of this route tells the count.
+    Idle(IdleRoute),
+    /// Only the topic details tell the count.
+    Unknown,
+}
+
+/// The partition of a key that has no route in use. Its write needs the same lookup.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct IdleRoute {
+    pub partition_id: u32,
 }
 
 pin_project! {
@@ -111,6 +134,7 @@ impl<F: Future> Future for DeadlineScope<F> {
 }
 
 #[doc(hidden)]
+#[must_use]
 pub fn binary_operation_lineage() -> Option<BinaryOperationLineage> {
     OPERATION_LINEAGE.try_get().ok().flatten()
 }
@@ -135,6 +159,7 @@ pub fn with_binary_deadline<F: Future>(
 }
 
 #[doc(hidden)]
+#[must_use]
 pub fn binary_operation_deadline() -> Instant {
     binary_deadline_in_force().unwrap_or_else(|| Instant::now() + BINARY_OPERATION_TIMEOUT)
 }
@@ -142,10 +167,13 @@ pub fn binary_operation_deadline() -> Instant {
 /// The deadline of the [`with_binary_deadline`] scope that the caller runs in. A task that the
 /// caller spawns runs outside that scope.
 #[doc(hidden)]
+#[must_use]
 pub fn binary_deadline_in_force() -> Option<Instant> {
     OPERATION_DEADLINE.try_with(|deadline| *deadline).ok()
 }
 
+/// A connection that carries binary protocol commands, such as TCP, QUIC or
+/// WebSocket. The binary clients send every command through it.
 #[async_trait]
 pub trait BinaryTransport {
     #[doc(hidden)]
@@ -157,6 +185,7 @@ pub trait BinaryTransport {
     async fn get_state(&self) -> ClientState;
     /// Sets the state of the client.
     async fn set_state(&self, state: ClientState);
+    /// Sends `event` to the subscribers of the diagnostic events of the client.
     async fn publish_event(&self, event: DiagnosticEvent);
     /// Low-level raw API: send `code` with an encoded `payload` and return the
     /// raw reply body.
@@ -242,15 +271,30 @@ pub trait BinaryTransport {
     ) -> Result<Bytes, IggyError>
     where
         Self: Sync;
-    /// The partition count from the newest usable route for this topic.
+    /// What the cached routes of the topic tell a send with `partitioning` about the partition
+    /// count.
     #[doc(hidden)]
     fn routed_partition_count(
         &self,
         _stream_id: &Identifier,
         _topic_id: &Identifier,
-    ) -> Option<u32> {
-        None
+        _partitioning: &Partitioning,
+    ) -> RoutedCount {
+        RoutedCount::Unknown
     }
+
+    /// The partition count of the topic after a lookup of the route of `partition_id`, unless
+    /// the cached one is usable.
+    #[doc(hidden)]
+    async fn partition_count_by_route(
+        &self,
+        _stream_id: &Identifier,
+        _topic_id: &Identifier,
+        _partition_id: u32,
+    ) -> Result<u32, IggyError> {
+        Err(IggyError::FeatureUnavailable)
+    }
+
     /// Route a poll with bounded server wait and response size.
     async fn send_poll_with_response_and_options(
         &self,
@@ -311,6 +355,7 @@ pub trait BinaryTransport {
     #[doc(hidden)]
     fn observe_metadata_commit(&self, _commit: u64) {}
 
+    /// The interval between the pings that keep the connection alive.
     fn get_heartbeat_interval(&self) -> NonZeroIggyDuration;
 
     /// Per-transport consumer-group + partitioning cache used to resolve
@@ -322,6 +367,7 @@ pub trait BinaryTransport {
 /// so the SDK crate and external transport implementations can implement it;
 /// this does not restrict implementations to this crate.
 mod vsr_session_sealed {
+    /// Marks a transport that may control a VSR session.
     pub trait Sealed {}
 }
 
@@ -384,6 +430,12 @@ pub trait VsrSessionControl: vsr_session_sealed::Sealed + BinaryTransport {
     /// Internal bearer proof. Never log or expose this value to application users.
     #[doc(hidden)]
     async fn session_bind_secret(&self) -> Result<BindSecret, IggyError>;
+    /// The identity of the signed-in session, which a `BindSession` request
+    /// names.
+    ///
+    /// # Errors
+    ///
+    /// When the transport has no signed-in session.
     async fn session_identity(&self) -> Result<SessionIdentity, IggyError>;
     #[doc(hidden)]
     fn decode_session_binding(
@@ -393,6 +445,13 @@ pub trait VsrSessionControl: vsr_session_sealed::Sealed + BinaryTransport {
     ) -> Result<LoginRegisterResponse, IggyError> {
         decode_session_binding(&identity, response)
     }
+    /// Binds the signed-in session again with a `BindSession` request, for
+    /// example after a reconnect, and marks the client as authenticated.
+    ///
+    /// # Errors
+    ///
+    /// The error of reading the session identity or the bind secret, of the
+    /// `BindSession` request, or of binding its reply.
     async fn resume_vsr_session(&self) -> Result<(), IggyError>
     where
         Self: Sync,
@@ -400,7 +459,7 @@ pub trait VsrSessionControl: vsr_session_sealed::Sealed + BinaryTransport {
         let fence = self.session_fence();
         let identity = self.session_identity().await?;
         let request = BindSessionRequest {
-            version_info: crate::rust_sdk_version_info(self.sdk_version())?,
+            version_info: self.sdk_version_info()?,
             identity,
             bind_secret: self.session_bind_secret().await?,
         };
@@ -416,6 +475,12 @@ pub trait VsrSessionControl: vsr_session_sealed::Sealed + BinaryTransport {
         self.publish_event(DiagnosticEvent::SignedIn).await;
         Ok(())
     }
+    /// Binds the transport to the server session `session`, so that its later
+    /// requests carry it.
+    ///
+    /// # Errors
+    ///
+    /// When the transport cannot bind `session`.
     async fn bind_vsr_session(&self, session: u64) -> Result<(), IggyError>;
     /// The fence of the current session. A sign-in reads it before it reads
     /// the session it signs in for, and binds its reply with
@@ -431,6 +496,11 @@ pub trait VsrSessionControl: vsr_session_sealed::Sealed + BinaryTransport {
     async fn bind_vsr_session_at(&self, _fence: u64, session: u64) -> Result<(), IggyError> {
         self.bind_vsr_session(session).await
     }
+    /// Ends the bound session, so that the next sign-in starts a new one.
+    ///
+    /// # Errors
+    ///
+    /// When the transport cannot reset its session state.
     async fn reset_vsr_session(&self) -> Result<(), IggyError>;
     /// Keep the credentials a sign-in succeeded with, so a transport that
     /// loses its connection can re-establish the session -- on this node or,
@@ -446,6 +516,12 @@ pub trait VsrSessionControl: vsr_session_sealed::Sealed + BinaryTransport {
     /// Implemented by the transports so the value is the SDK crate's own
     /// `CARGO_PKG_VERSION` (`iggy` for Rust), not `iggy_common`'s.
     fn sdk_version(&self) -> &'static str;
+
+    #[doc(hidden)]
+    fn sdk_version_info(&self) -> Result<iggy_binary_protocol::ClientVersionInfo, IggyError> {
+        crate::rust_sdk_version_info(self.sdk_version())
+    }
+
     /// The next producer id of this client's session. See
     /// [`crate::MessageClient::next_producer_id`].
     #[doc(hidden)]
@@ -478,13 +554,17 @@ pub fn decode_session_binding(
 mod tests {
     use super::*;
     use crate::{
-        AutoCommit, Client, CommitPolicy, Consumer, ConsumerGroupClientState, DeferredPollOptions,
-        MIN_DEFERRED_POLL_REPLY_MARGIN_US, MessageClient, PollOptions, PollingKind,
-        PollingStrategy, fetch_binary_messages, sync_group_assignment,
+        ActivateRelease, AttestMigration, AutoCommit, BeginImport, BeginMigration, Client,
+        ClusterClient, ClusterNodeId, ClusterRequestId, CommitPolicy, Consumer,
+        ConsumerGroupClientState, DeferredPollOptions, MIN_DEFERRED_POLL_REPLY_MARGIN_US,
+        MessageClient, MigrationId, PollOptions, PollingKind, PollingStrategy,
+        fetch_binary_messages, sync_group_assignment,
     };
     use bytes::BytesMut;
-    use iggy_binary_protocol::codes::SYNC_CONSUMER_GROUP_CODE;
-    use iggy_binary_protocol::codes::{GET_PARTITION_ROUTE_CODE, PING_CODE, SEND_MESSAGES_CODE};
+    use iggy_binary_protocol::codes::{
+        ATTEST_MIGRATION_CODE, GET_PARTITION_ROUTE_CODE, MANAGE_CLUSTER_CODE, PING_CODE,
+        SEND_MESSAGES_CODE, SYNC_CONSUMER_GROUP_CODE,
+    };
     use iggy_binary_protocol::requests::consumer_offsets::{
         DeleteConsumerOffsetRequest, StoreConsumerOffsetRequest,
     };
@@ -495,6 +575,9 @@ mod tests {
     use iggy_binary_protocol::responses::messages::{
         FetchMessagesResponse, FetchMessagesSection, FetchMessagesSectionHeader,
         PollMessagesResponseHeader,
+    };
+    use iggy_binary_protocol::version::{
+        MIGRATION_PROTOCOL, PLACEMENT_STATUS_PROTOCOL, RELEASE_ACTIVATION_PROTOCOL, ROUTES_BY_EPOCH,
     };
     use iggy_binary_protocol::{
         AckLevel, STATUS_OK, WireConsumer, WireIdentifier, WirePartitioning, WirePollingStrategy,
@@ -521,6 +604,7 @@ mod tests {
     /// Keeps the provided `send_raw_with_response`, the behavior under test.
     #[derive(Debug, Default)]
     struct Recorder {
+        protocol: Option<u32>,
         calls: Mutex<Vec<Call>>,
         state: Arc<ConsumerGroupClientState>,
         sync: Mutex<Option<SyncPublication>>,
@@ -553,6 +637,10 @@ mod tests {
 
         async fn publish_event(&self, _event: DiagnosticEvent) {}
 
+        #[expect(
+            clippy::significant_drop_tightening,
+            reason = "the mock holds the scenario lock while it plays the server reply"
+        )]
         async fn send_raw_with_context(
             &self,
             code: u32,
@@ -600,6 +688,15 @@ mod tests {
             Ok(Bytes::from_static(RECEIPT))
         }
 
+        async fn send_raw_to_replica(
+            &self,
+            code: u32,
+            payload: Bytes,
+            _replica_id: u8,
+        ) -> Result<Bytes, IggyError> {
+            self.send_raw_with_response(code, payload).await
+        }
+
         async fn send_offset_write_with_response(
             &self,
             code: u32,
@@ -634,7 +731,7 @@ mod tests {
                 partition_id: request.partition_id.unwrap(),
                 current_offset: 0,
                 messages_count: 0,
-                context: Default::default(),
+                context: PartitionContext::default(),
             }
             .to_bytes())
         }
@@ -698,6 +795,14 @@ mod tests {
         fn sdk_version(&self) -> &'static str {
             "0.0.0"
         }
+
+        fn sdk_version_info(&self) -> Result<iggy_binary_protocol::ClientVersionInfo, IggyError> {
+            let mut info = crate::rust_sdk_version_info(self.sdk_version())?;
+            if let Some(version) = self.protocol {
+                info.protocol_version = version;
+            }
+            Ok(info)
+        }
     }
 
     #[async_trait]
@@ -713,6 +818,80 @@ mod tests {
         }
         async fn subscribe_events(&self) -> async_broadcast::Receiver<DiagnosticEvent> {
             async_broadcast::broadcast(1).1
+        }
+    }
+
+    #[tokio::test]
+    async fn given_an_older_protocol_when_activating_or_migrating_should_refuse_before_sending() {
+        let request_id = ClusterRequestId::try_from(1).unwrap();
+        let migration_id = MigrationId::try_from(2).unwrap();
+        let activate = ActivateRelease {
+            request_id,
+            expected_revision: 1,
+            source_level: 1,
+            target_level: 2,
+        };
+        let export = BeginMigration {
+            verifier: None,
+            request_id,
+            expected_revision: 1,
+            migration_id,
+            generation: 1,
+            target_cluster: 3u128.into(),
+        };
+        let import = BeginImport {
+            request_id,
+            expected_revision: 1,
+            migration_id,
+            generation: 1,
+            source_cluster: 4u128.into(),
+            manifest: [5; 32].into(),
+            verification_key: [6; 32].into(),
+        };
+        let node = ClusterNodeId::try_from(1).unwrap();
+        let attest = AttestMigration {
+            operation_id: 7,
+            challenge: [8; 32].into(),
+        };
+        for version in [
+            PLACEMENT_STATUS_PROTOCOL,
+            RELEASE_ACTIVATION_PROTOCOL,
+            MIGRATION_PROTOCOL,
+        ] {
+            for capability in [0, ROUTES_BY_EPOCH] {
+                let client = Recorder {
+                    protocol: Some(version | capability),
+                    ..Recorder::default()
+                };
+                let activation = client.activate_release(&activate).await;
+                if version < RELEASE_ACTIVATION_PROTOCOL {
+                    assert_eq!(activation, Err(IggyError::FeatureUnavailable));
+                    assert_eq!(client.take_calls(), Vec::new());
+                } else {
+                    assert!(matches!(
+                        client.take_calls().as_slice(),
+                        [Call::Raw(MANAGE_CLUSTER_CODE, ..)]
+                    ));
+                }
+                let begin = client.begin_migration(&export).await;
+                let install = client.begin_import(&import).await;
+                let proof = client.attest_migration(node, &attest).await;
+                if version < MIGRATION_PROTOCOL {
+                    assert_eq!(begin, Err(IggyError::FeatureUnavailable));
+                    assert_eq!(install, Err(IggyError::FeatureUnavailable));
+                    assert_eq!(proof, Err(IggyError::FeatureUnavailable));
+                    assert_eq!(client.take_calls(), Vec::new());
+                } else {
+                    assert!(matches!(
+                        client.take_calls().as_slice(),
+                        [
+                            Call::Raw(MANAGE_CLUSTER_CODE, ..),
+                            Call::Raw(MANAGE_CLUSTER_CODE, ..),
+                            Call::Raw(ATTEST_MIGRATION_CODE, ..),
+                        ]
+                    ));
+                }
+            }
         }
     }
 
@@ -961,7 +1140,7 @@ mod tests {
             ),
         ];
 
-        for (targets, count, options, error) in cases {
+        for (targets, count, case_options, error) in cases {
             let fetched = fetch_binary_messages(
                 &transport,
                 &Identifier::numeric(STREAM).unwrap(),
@@ -970,12 +1149,12 @@ mod tests {
                 &Consumer::new(Identifier::numeric(1).unwrap()),
                 count,
                 false,
-                options,
+                case_options,
             )
             .await;
             assert_eq!(fetched.unwrap_err(), error, "{targets:?}");
         }
-        assert!(transport.take_calls().is_empty());
+        assert_eq!(transport.take_calls(), Vec::<Call>::new());
     }
 
     #[tokio::test]
@@ -1090,7 +1269,7 @@ mod tests {
                 .await;
             assert_eq!(polled.unwrap_err(), error, "{strategy:?}");
         }
-        assert!(transport.take_calls().is_empty());
+        assert_eq!(transport.take_calls(), Vec::<Call>::new());
     }
 
     #[tokio::test]
@@ -1124,7 +1303,7 @@ mod tests {
             count: 1,
             auto_commit: false,
         };
-        transport
+        let _: Bytes = transport
             .send_raw_with_response(POLL_MESSAGES_CODE, request.to_bytes())
             .await
             .unwrap();
@@ -1153,7 +1332,7 @@ mod tests {
             (STORE_CONSUMER_OFFSET_CODE, store.to_bytes()),
             (DELETE_CONSUMER_OFFSET_CODE, delete.to_bytes()),
         ] {
-            transport
+            let _: Bytes = transport
                 .send_raw_with_response(code, payload.clone())
                 .await
                 .unwrap();
@@ -1169,7 +1348,7 @@ mod tests {
         let transport = Recorder::default();
         let payload = Bytes::from_static(b"opaque");
         for code in [PING_CODE, GET_PARTITION_ROUTE_CODE] {
-            transport
+            let _: Bytes = transport
                 .send_raw_with_response(code, payload.clone())
                 .await
                 .unwrap();
@@ -1193,7 +1372,7 @@ mod tests {
             .await;
 
         assert_eq!(result, Err(IggyError::InvalidCommand));
-        assert!(transport.take_calls().is_empty());
+        assert_eq!(transport.take_calls(), Vec::<Call>::new());
     }
 
     #[tokio::test]

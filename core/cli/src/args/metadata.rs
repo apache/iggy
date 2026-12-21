@@ -23,7 +23,11 @@ use iggy::prelude::{
 };
 
 #[derive(Debug, Clone, Subcommand)]
-pub(crate) enum MetadataAction {
+#[expect(
+    clippy::doc_markdown,
+    reason = "clap prints these doc comments as help text, where backticks would show"
+)]
+pub enum MetadataAction {
     /// read the metadata change log
     ///
     /// Prints every answered page as one JSON object per line: the change
@@ -40,7 +44,11 @@ pub(crate) enum MetadataAction {
 }
 
 #[derive(Debug, Clone, Args)]
-pub(crate) struct MetadataChangesArgs {
+#[expect(
+    clippy::doc_markdown,
+    reason = "clap prints these doc comments as help text, where backticks would show"
+)]
+pub struct MetadataChangesArgs {
     /// Where to start reading
     ///
     /// earliest: the oldest operation the log still holds completely,
@@ -85,7 +93,7 @@ pub(crate) struct MetadataChangesArgs {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub(crate) enum MetadataChangesFrom {
+pub enum MetadataChangesFrom {
     Earliest,
     Latest,
     Current,

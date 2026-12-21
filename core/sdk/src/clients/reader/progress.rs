@@ -22,6 +22,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use dashmap::DashMap;
+use dashmap::mapref::one::RefMut;
 use iggy_binary_protocol::primitives::partition_history::PartitionContext;
 use iggy_common::locking::{IggyRwLock, IggyRwLockFn};
 use iggy_common::{
@@ -51,7 +52,7 @@ tokio::task_local! {
 
 /// Runs the writes of a close, so the end of `budget` ends the retries of their reads for the
 /// owner.
-pub(crate) fn in_close<F: Future>(budget: Instant, writes: F) -> impl Future<Output = F::Output> {
+pub fn in_close<F: Future>(budget: Instant, writes: F) -> impl Future<Output = F::Output> {
     CLOSE_BUDGET_END.scope(budget, writes)
 }
 
@@ -65,7 +66,7 @@ enum OffsetMutation {
 
 /// What a reader delivered, counted and committed, its blocked partitions and the generations
 /// of its partitions. The fetch loop, the reader handle and `IggyConsumer` share it.
-pub(crate) struct Progress {
+pub struct Progress {
     client: IggyRwLock<ClientWrapper>,
     consumer: Arc<Consumer>,
     stream: Arc<Identifier>,
@@ -169,7 +170,7 @@ enum Held {
 }
 
 /// A seek write with an unknown outcome that the fetch loop did not take yet.
-pub(crate) struct LostWrite {
+pub struct LostWrite {
     pub(crate) partition: u32,
     /// 0 when the error names none, as over HTTP.
     pub(crate) operation: u64,
@@ -177,6 +178,10 @@ pub(crate) struct LostWrite {
     pub(crate) generation: u64,
     /// For a seek that looked it up: the stored offset from before the write, `None` inside
     /// when the server held none.
+    #[expect(
+        clippy::option_option,
+        reason = "the outer None means that the seek did not look the offset up, the inner None that the server held none"
+    )]
     pub(crate) before: Option<Option<u64>>,
 }
 
@@ -218,11 +223,11 @@ impl Progress {
     }
 
     /// The id that the stamps of this reader carry.
-    pub(crate) fn reader(&self) -> u64 {
+    pub(crate) const fn reader(&self) -> u64 {
         self.reader
     }
 
-    pub(crate) fn stamp(&self, generation: u64) -> ReaderStamp {
+    pub(crate) const fn stamp(&self, generation: u64) -> ReaderStamp {
         ReaderStamp {
             reader: self.reader,
             generation,
@@ -257,6 +262,10 @@ impl Progress {
     /// Starts a new generation for each partition of `assigned` outside `staying`, and forgets
     /// the other partitions with their pending seeks and restore points. Returns the generations
     /// of `assigned`. Both lists are sorted.
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the returned generations are read under the lock that changed them"
+    )]
     pub(crate) fn assign(&self, assigned: &[u32], staying: &[u32]) -> BTreeMap<u32, u64> {
         let mut guard = self.generations_mut();
         let generations = &mut *guard;
@@ -283,8 +292,8 @@ impl Progress {
                 || !generations.current.contains_key(partition)
             {
                 generations.last += 1;
-                generations.current.insert(*partition, generations.last);
-                generations.joined.insert(*partition, generations.last);
+                let _: Option<u64> = generations.current.insert(*partition, generations.last);
+                let _: Option<u64> = generations.joined.insert(*partition, generations.last);
             }
         }
         generations.current.clone()
@@ -315,7 +324,7 @@ impl Progress {
     /// store. So no such write goes again beside the close, and the close does not wait for one
     /// without end. Their refusal stands.
     pub(crate) fn stop_retries(&self) {
-        self.stopping.send_replace(true);
+        let _: bool = self.stopping.send_replace(true);
     }
 
     /// Resolves once the retries of the read for the owner of a write end: at the end of the
@@ -330,7 +339,8 @@ impl Progress {
             Err(_) => {
                 let mut stopping = self.stopping.subscribe();
                 // The sender lives as long as the progress.
-                let _ = stopping.wait_for(|stopping| *stopping).await;
+                let _: Option<watch::Ref<'_, bool>> =
+                    stopping.wait_for(|stopping| *stopping).await.ok();
             }
         }
     }
@@ -371,7 +381,7 @@ impl Progress {
     /// The server lost the history that the position of `partition` names, so the partition
     /// stops until a seek.
     pub(crate) fn lose_history(&self, partition: u32) {
-        self.generations().lost_histories.insert(partition);
+        let _: bool = self.generations().lost_histories.insert(partition);
     }
 
     /// Whether `partition` stopped for a lost history, and no seek started it again.
@@ -384,10 +394,10 @@ impl Progress {
         let mut generations = self.generations_mut();
         generations.last += 1;
         let generation = generations.last;
-        generations.current.insert(partition, generation);
-        generations.seeks.insert(partition, start);
-        generations.sought.insert(partition, generation);
-        generations.lost_histories.remove(&partition);
+        let _: Option<u64> = generations.current.insert(partition, generation);
+        let _: Option<PollingStrategy> = generations.seeks.insert(partition, start);
+        let _: Option<u64> = generations.sought.insert(partition, generation);
+        let _: bool = generations.lost_histories.remove(&partition);
         generation
     }
 
@@ -419,11 +429,15 @@ impl Progress {
             stored.context(),
             Some(self.stamp(generation)),
         );
-        self.committed.insert(partition, stored);
+        let _: Option<Checkpoint> = self.committed.insert(partition, stored);
         self.deliver(&stored);
     }
 
     /// The seeks that the fetch loop did not apply yet, each with its generation.
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "each seek is taken with the generation of its partition under one lock"
+    )]
     pub(crate) fn take_seeks(&self) -> Vec<(u32, PollingStrategy, u64)> {
         let mut guard = self.generations();
         let generations = &mut *guard;
@@ -470,7 +484,7 @@ impl Progress {
                 let mut generations = self.generations();
                 generations.admit()?;
                 if let Entry::Vacant(free) = generations.held.entry(partition) {
-                    free.insert(Held::Taken);
+                    let _: &mut Held = free.insert(Held::Taken);
                     break;
                 }
             }
@@ -491,16 +505,20 @@ impl Progress {
     ///
     /// [`IggyError::InvalidConfiguration`] once the close started. The seek then writes
     /// nothing, so no write starts beside the close.
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the admit check and the mark of the writes happen under one lock, so the close cannot start in between"
+    )]
     fn start_writes(&self, partition: u32) -> Result<(), IggyError> {
         let mut generations = self.generations();
         generations.admit()?;
-        generations.held.insert(partition, Held::Writing);
+        let _: Option<Held> = generations.held.insert(partition, Held::Writing);
         Ok(())
     }
 
     /// A seek that moves publishes its new position first.
     fn release(&self, partition: u32) {
-        self.generations().held.remove(&partition);
+        let _: Option<Held> = self.generations().held.remove(&partition);
         self.quiet.notify_waiters();
         self.wake.notify_one();
     }
@@ -549,6 +567,10 @@ impl Progress {
     /// message, the close puts `before` back, because a write can move the offset back or
     /// delete it. And the fetch loop takes the write as a lost read from the position, or from
     /// `before` for a position that named no offset, so its next read does not skip a message.
+    #[expect(
+        clippy::option_option,
+        reason = "the outer None means that the seek did not look the offset up, the inner None that the server held none"
+    )]
     async fn lose_write(
         self: &Arc<Self>,
         partition: u32,
@@ -559,7 +581,13 @@ impl Progress {
     ) {
         if let Some(operation) = operation {
             // An operation that the client no longer retains is already free.
-            let _ = self.client.read().await.abandon_operation(operation).await;
+            let _: Option<()> = self
+                .client
+                .read()
+                .await
+                .abandon_operation(operation)
+                .await
+                .ok();
         }
         {
             let mut generations = self.generations();
@@ -571,7 +599,7 @@ impl Progress {
             };
             // An earlier lost write can have moved the offset that a later one looked up.
             if let Some(before) = before {
-                generations.restores.entry(partition).or_insert(before);
+                let _: &mut Option<u64> = generations.restores.entry(partition).or_insert(before);
             }
             generations.lost_writes.push(LostWrite {
                 partition,
@@ -624,7 +652,8 @@ impl Progress {
     }
 
     pub(crate) fn deliver(&self, checkpoint: &Checkpoint) {
-        self.delivered
+        let _: Option<Checkpoint> = self
+            .delivered
             .insert(checkpoint.partition_id(), *checkpoint);
     }
 
@@ -647,7 +676,7 @@ impl Progress {
         let Some(auto) = self.auto else {
             return;
         };
-        let generation = |checkpoint: &Checkpoint| checkpoint.stamp().map(|stamp| stamp.generation);
+        let generation = |stamped: &Checkpoint| stamped.stamp().map(|stamp| stamp.generation);
         let since_store = {
             let mut counted = self
                 .counted
@@ -738,7 +767,7 @@ impl Progress {
                 error!(
                     "Failed to store the counted offset of a partition that a rebalance took away: {checkpoint:?}. {error}"
                 );
-                failure.get_or_insert(error);
+                let _: &mut IggyError = failure.get_or_insert(error);
             }
         }
         self.counted
@@ -754,13 +783,13 @@ impl Progress {
             }
             match self.abandon_unknown(self.store(checkpoint).await).await {
                 Ok(()) => {
-                    if let Some(mut counted) = self.counted.get_mut(&checkpoint.partition_id()) {
-                        counted.since_store = counted.since_store.saturating_sub(since_store);
+                    if let Some(mut entry) = self.counted.get_mut(&checkpoint.partition_id()) {
+                        entry.since_store = entry.since_store.saturating_sub(since_store);
                     }
                 }
                 Err(error) => {
                     error!("Failed to store the counted offset: {checkpoint:?}. {error}");
-                    failure.get_or_insert(error);
+                    let _: &mut IggyError = failure.get_or_insert(error);
                 }
             }
         }
@@ -787,7 +816,7 @@ impl Progress {
 
     /// With `OnRead`, the server stored the offset of a batch that the reader hands over.
     pub(crate) fn record_commit(&self, checkpoint: Checkpoint) {
-        self.committed.insert(checkpoint.partition_id(), checkpoint);
+        let _: Option<Checkpoint> = self.committed.insert(checkpoint.partition_id(), checkpoint);
     }
 
     /// Stores the offset of a checkpoint that this reader delivered. A checkpoint of an older
@@ -813,13 +842,19 @@ impl Progress {
     async fn abandon_unknown(&self, result: Result<(), IggyError>) -> Result<(), IggyError> {
         if let Err(IggyError::OperationUncertain(operation)) = result {
             // An operation that the client no longer retains is already free.
-            let _ = self.client.read().await.abandon_operation(operation).await;
+            let _: Option<()> = self
+                .client
+                .read()
+                .await
+                .abandon_operation(operation)
+                .await
+                .ok();
         }
         result
     }
 
     pub(crate) fn block(&self, partition: u32, operation: u64) {
-        self.blocked.insert(partition, operation);
+        let _: Option<u64> = self.blocked.insert(partition, operation);
     }
 
     pub(crate) fn blocked(&self, partition: u32) -> Option<u64> {
@@ -840,7 +875,8 @@ impl Progress {
 
     /// Lifts the block of `partition` only while `operation` still holds it.
     pub(crate) fn unblock(&self, partition: u32, operation: u64) {
-        self.blocked
+        let _: Option<(u32, u64)> = self
+            .blocked
             .remove_if(&partition, |_, blocking| *blocking == operation);
     }
 
@@ -862,7 +898,8 @@ impl Progress {
     /// Keeps the lowest first offset of the undecoded sections of one history.
     pub(crate) fn remember_undecoded(&self, start: Checkpoint) {
         self.adopt_undecoded(start.partition_id(), start.context());
-        self.undecoded
+        let _: RefMut<'_, u32, Checkpoint> = self
+            .undecoded
             .entry(start.partition_id())
             .and_modify(|previous| {
                 if !same_incarnation_and_owner(previous.context(), start.context())
@@ -880,13 +917,13 @@ impl Progress {
     }
 
     pub(crate) fn forget_undecoded(&self, partition: u32) {
-        self.undecoded.remove(&partition);
+        let _: Option<(u32, Checkpoint)> = self.undecoded.remove(&partition);
     }
 
     /// Forgets an undecoded start of `partition` in another history than `context`.
     pub(crate) fn forget_undecoded_history(&self, partition: u32, context: PartitionContext) {
         self.adopt_undecoded(partition, context);
-        self.undecoded.remove_if(&partition, |_, start| {
+        let _: Option<(u32, Checkpoint)> = self.undecoded.remove_if(&partition, |_, start| {
             !same_incarnation_and_owner(start.context(), context)
         });
     }
@@ -894,17 +931,18 @@ impl Progress {
     /// A delivered batch covers the undecoded start of its partition, or replaces its history.
     pub(crate) fn forget_undecoded_covered(&self, batch: &PolledMessages) {
         self.adopt_undecoded(batch.partition_id, batch.context());
-        self.undecoded.remove_if(&batch.partition_id, |_, start| {
-            !same_incarnation_and_owner(start.context(), batch.context())
-                || batch
-                    .messages
-                    .first()
-                    .zip(batch.messages.last())
-                    .is_some_and(|(first, last)| {
-                        first.header.offset <= start.offset()
-                            && last.header.offset >= start.offset()
-                    })
-        });
+        let _: Option<(u32, Checkpoint)> =
+            self.undecoded.remove_if(&batch.partition_id, |_, start| {
+                !same_incarnation_and_owner(start.context(), batch.context())
+                    || batch
+                        .messages
+                        .first()
+                        .zip(batch.messages.last())
+                        .is_some_and(|(first, last)| {
+                            first.header.offset <= start.offset()
+                                && last.header.offset >= start.offset()
+                        })
+            });
     }
 
     /// The first read of the current owner takes over the undecoded start of a stale owner in
@@ -958,7 +996,7 @@ impl Progress {
             if self.delivered_here(partition_id).is_some_and(|delivered| {
                 same_incarnation_and_owner(delivered.context(), polled.context())
             }) {
-                self.committed.insert(partition_id, last);
+                let _: Option<Checkpoint> = self.committed.insert(partition_id, last);
                 continue;
             }
             // The batches of one history arrive in offset order, so the first
@@ -971,12 +1009,12 @@ impl Progress {
             if !rewound.insert(history) {
                 continue;
             }
-            rewound_partitions.insert(partition_id);
+            let _: bool = rewound_partitions.insert(partition_id);
             if let Err(error) = self.abandon_unknown(self.rewind_before(first).await).await {
                 error!(
                     "Failed to rewind the offset before undelivered messages in partition: {partition_id}. {error}"
                 );
-                failure.get_or_insert(error);
+                let _: &mut IggyError = failure.get_or_insert(error);
             }
         }
         let restores = std::mem::take(&mut self.generations().restores);
@@ -1002,7 +1040,7 @@ impl Progress {
                 });
             if let Err(error) = self.abandon_unknown(self.rewind_before(start).await).await {
                 error!(partition_id, ?before, %error, "Failed to restore the offset from before a seek write");
-                failure.get_or_insert(error);
+                let _: &mut IggyError = failure.get_or_insert(error);
             }
         }
         let undecoded: Vec<_> = self.undecoded.iter().map(|entry| *entry.value()).collect();
@@ -1032,10 +1070,18 @@ impl Progress {
                 Ok(()) => self.forget_undecoded(partition_id),
                 Err(error) => {
                     error!(?start, %error, "Failed to rewind an undecoded committed fetch section");
-                    failure.get_or_insert(error);
+                    let _: &mut IggyError = failure.get_or_insert(error);
                 }
             }
         }
+        let store_failure = self.store_unstored_delivered(owned).await;
+        failure.or(store_failure).map_or(Ok(()), Err)
+    }
+
+    /// The last step of [`Self::rewind`]: stores each delivered position that no commit covers.
+    /// Every partition is tried, and the first failure is returned.
+    async fn store_unstored_delivered(&self, owned: Option<&[u32]>) -> Option<IggyError> {
+        let mut failure = None;
         for checkpoint in self.unstored_delivered(owned) {
             let partition_id = checkpoint.partition_id();
             // A message of an earlier assignment decides nothing. A rewind under a newer history
@@ -1051,10 +1097,10 @@ impl Progress {
             }
             if let Err(error) = self.abandon_unknown(self.store(checkpoint).await).await {
                 error!("Failed to store delivered position: {checkpoint:?}. {error}");
-                failure.get_or_insert(error);
+                let _: &mut IggyError = failure.get_or_insert(error);
             }
         }
-        failure.map_or(Ok(()), Err)
+        failure
     }
 
     /// Stores the offset of `checkpoint` without the generation rule, so it can move the
@@ -1062,12 +1108,13 @@ impl Progress {
     pub(crate) async fn store(&self, checkpoint: Checkpoint) -> Result<(), IggyError> {
         self.mutate_offset(OffsetMutation::StorePosition(checkpoint))
             .await?;
-        self.committed.insert(checkpoint.partition_id(), checkpoint);
-        self.undecoded
-            .remove_if(&checkpoint.partition_id(), |_, start| {
-                same_incarnation_and_owner(start.context(), checkpoint.context())
-                    && checkpoint.offset() >= start.offset()
-            });
+        let _: Option<Checkpoint> = self.committed.insert(checkpoint.partition_id(), checkpoint);
+        let _: Option<(u32, Checkpoint)> =
+            self.undecoded
+                .remove_if(&checkpoint.partition_id(), |_, start| {
+                    same_incarnation_and_owner(start.context(), checkpoint.context())
+                        && checkpoint.offset() >= start.offset()
+                });
         Ok(())
     }
 
@@ -1083,7 +1130,7 @@ impl Progress {
             offset,
         })
         .await?;
-        self.committed.insert(
+        let _: Option<Checkpoint> = self.committed.insert(
             partition_id,
             Checkpoint::new(partition_id, offset, PartitionContext::default()),
         );
@@ -1096,7 +1143,7 @@ impl Progress {
         // Cancellation can hide a committed delete, so a later store must reach the server.
         match partition_id {
             Some(partition_id) => {
-                self.committed.remove(&partition_id);
+                let _: Option<(u32, Checkpoint)> = self.committed.remove(&partition_id);
             }
             None => self.committed.clear(),
         }
@@ -1116,8 +1163,8 @@ impl Progress {
         context: Option<PartitionContext>,
     ) -> Result<(), IggyError> {
         self.delete_if_stored(partition_id, stored, context).await?;
-        self.delivered.remove(&partition_id);
-        self.generations().restores.remove(&partition_id);
+        let _: Option<(u32, Checkpoint)> = self.delivered.remove(&partition_id);
+        let _: Option<Option<u64>> = self.generations().restores.remove(&partition_id);
         Ok(())
     }
 
@@ -1133,21 +1180,20 @@ impl Progress {
         if stored.is_none() {
             return Ok(());
         }
-        let mutation = match context {
-            Some(context) => {
-                OffsetMutation::DeletePosition(Checkpoint::new(partition_id, 0, context))
-            }
-            None => OffsetMutation::Delete {
+        let mutation = context.map_or(
+            OffsetMutation::Delete {
                 partition_id: Some(partition_id),
             },
-        };
+            |context| OffsetMutation::DeletePosition(Checkpoint::new(partition_id, 0, context)),
+        );
         let result = self.mutate_offset(mutation).await;
         // A refused delete leaves the offset on the server, so its record comes back, unless a
         // newer commit wrote one.
         if let (Err(error), Some((_, record))) = (&result, removed)
             && unknown_outcome(error).is_none()
         {
-            self.committed.entry(partition_id).or_insert(record);
+            let _: RefMut<'_, u32, Checkpoint> =
+                self.committed.entry(partition_id).or_insert(record);
         }
         result
     }
@@ -1172,7 +1218,7 @@ impl Progress {
     /// that the change made stale.
     fn generations_mut(&self) -> MutexGuard<'_, Generations> {
         let generations = self.generations();
-        self.generation_changes.fetch_add(1, ORDERING);
+        let _: u64 = self.generation_changes.fetch_add(1, ORDERING);
         generations
     }
 
@@ -1200,16 +1246,13 @@ impl Progress {
 
     async fn rewind_before(&self, start: Checkpoint) -> Result<(), IggyError> {
         let partition_id = start.partition_id();
-        match start.offset().checked_sub(1) {
-            Some(offset) => {
-                self.store(Checkpoint::new(partition_id, offset, start.context()))
-                    .await
-            }
-            None => {
-                let stored = self.stored_offset(partition_id).await?;
-                self.delete_if_stored(partition_id, stored, Some(start.context()))
-                    .await
-            }
+        if let Some(offset) = start.offset().checked_sub(1) {
+            self.store(Checkpoint::new(partition_id, offset, start.context()))
+                .await
+        } else {
+            let stored = self.stored_offset(partition_id).await?;
+            self.delete_if_stored(partition_id, stored, Some(start.context()))
+                .await
         }
     }
 
@@ -1238,6 +1281,10 @@ impl Progress {
             .collect()
     }
 
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the watermark that renews the write and the send of that write use one client guard"
+    )]
     async fn mutate_offset(&self, mutation: OffsetMutation) -> Result<(), IggyError> {
         let assignment = self.assignment_of(mutation);
         let (mutation, result) = crate::clients::with_client!(self, client => {
@@ -1333,18 +1380,20 @@ impl Progress {
         }
         self.lose_owner(partition);
         self.request_refresh();
-        let strategy = match history {
-            Some(context) => PollingStrategy::continuation(
-                partition,
-                PollingKind::Offset,
-                offset,
-                PartitionContext {
-                    owner_generation: 0,
-                    ..context
-                },
-            ),
-            None => PollingStrategy::offset(offset),
-        };
+        let strategy = history.map_or_else(
+            || PollingStrategy::offset(offset),
+            |context| {
+                PollingStrategy::continuation(
+                    partition,
+                    PollingKind::Offset,
+                    offset,
+                    PartitionContext {
+                        owner_generation: 0,
+                        ..context
+                    },
+                )
+            },
+        );
         // A read answered as its retries end leads to no write either.
         let installed = tokio::select! {
             biased;
@@ -1438,7 +1487,9 @@ impl Progress {
         );
         match mutation {
             OffsetMutation::StorePosition(_) => OffsetMutation::StorePosition(renewed),
-            _ => OffsetMutation::DeletePosition(renewed),
+            OffsetMutation::Store { .. }
+            | OffsetMutation::Delete { .. }
+            | OffsetMutation::DeletePosition(_) => OffsetMutation::DeletePosition(renewed),
         }
     }
 
@@ -1492,7 +1543,7 @@ impl Generations {
     /// # Errors
     ///
     /// [`IggyError::InvalidConfiguration`] once the close started.
-    fn admit(&self) -> Result<(), IggyError> {
+    const fn admit(&self) -> Result<(), IggyError> {
         if self.closed {
             return Err(IggyError::InvalidConfiguration);
         }
@@ -1502,7 +1553,7 @@ impl Generations {
 
 /// Holds the reads of a partition while its seek writes the stored offset. Dropping it lets them
 /// start again.
-pub(crate) struct SeekHold {
+pub struct SeekHold {
     progress: Arc<Progress>,
     partition: u32,
     /// The generation of the partition when the fetch loop answered the hold, so at the write.
@@ -1510,6 +1561,10 @@ pub(crate) struct SeekHold {
     /// The session at the write. In a new session another member can have stored progress.
     session: u64,
     /// See [`LostWrite::before`].
+    #[expect(
+        clippy::option_option,
+        reason = "the outer None means that the seek did not look the offset up, the inner None that the server held none"
+    )]
     before: Option<Option<u64>>,
 }
 
@@ -1562,7 +1617,7 @@ impl SeekHold {
         // The task runs outside the deadline scope of the caller.
         let deadline = binary_deadline_in_force();
         let (sender, receiver) = oneshot::channel();
-        tokio::spawn(async move {
+        drop(tokio::spawn(async move {
             let partition = self.partition;
             let result = match deadline {
                 Some(deadline) => with_deadline(deadline, write).await,
@@ -1585,7 +1640,7 @@ impl SeekHold {
             if let Err(Err(error)) = sender.send(result) {
                 warn!(partition, %error, "A seek that its caller dropped failed to write");
             }
-        });
+        }));
         receiver.await.unwrap_or(Err(IggyError::ClientShutdown))
     }
 }
@@ -1600,13 +1655,13 @@ impl Drop for SeekHold {
 /// application. Dropping this forgets the commit record of each partition that it holds, where
 /// the record equals the delivered message, so the `OnRead` close stores that message again,
 /// which moves the server offset back to it.
-pub(crate) struct PendingCommit {
+pub struct PendingCommit {
     partitions: Vec<u32>,
     progress: Arc<Progress>,
 }
 
 impl PendingCommit {
-    pub(crate) fn new(progress: Arc<Progress>, partitions: Vec<u32>) -> Self {
+    pub(crate) const fn new(progress: Arc<Progress>, partitions: Vec<u32>) -> Self {
         Self {
             partitions,
             progress,
@@ -1623,7 +1678,8 @@ impl Drop for PendingCommit {
     fn drop(&mut self) {
         for partition in &self.partitions {
             let delivered = self.progress.last_delivered(*partition);
-            self.progress
+            let _: Option<(u32, Checkpoint)> = self
+                .progress
                 .committed
                 .remove_if(partition, |_, committed| delivered == Some(*committed));
         }
@@ -1633,7 +1689,15 @@ impl Drop for PendingCommit {
 /// Whether a write that failed with `error` may have landed, with the operation that the client
 /// retains for it. HTTP retains none and reports such a write as
 /// [`IggyError::TransientNotCommitted`].
-fn unknown_outcome(error: &IggyError) -> Option<Option<u64>> {
+#[expect(
+    clippy::option_option,
+    reason = "the outer None means that the write did not land, the inner None that no operation is retained for it"
+)]
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "IggyError has hundreds of variants, and each one not named here means that the write did not land"
+)]
+const fn unknown_outcome(error: &IggyError) -> Option<Option<u64>> {
     match error {
         IggyError::OperationUncertain(operation) => Some(Some(*operation)),
         IggyError::TransientNotCommitted => Some(None),
@@ -1644,6 +1708,6 @@ fn unknown_outcome(error: &IggyError) -> Option<Option<u64>> {
 /// Offsets are comparable only within one partition incarnation and owner. The metadata frontier
 /// is left out: another group's ownership change can advance it between two polls of the same
 /// partition.
-pub(crate) fn same_incarnation_and_owner(left: PartitionContext, right: PartitionContext) -> bool {
+pub const fn same_incarnation_and_owner(left: PartitionContext, right: PartitionContext) -> bool {
     left.incarnation == right.incarnation && left.owner_generation == right.owner_generation
 }

@@ -20,14 +20,19 @@ use super::{
     refresh_metadata_dvc_suffix, refresh_partition_dvc_suffix, respond_start_view,
     split_local_actions,
 };
+use partitions::IggyPartition;
+use partitions::state_transfer::TransferPeer;
+use server_common::sharding::METADATA_GROUP;
 
+use crate::primary_rebalance::NodeHandoffState;
 use crate::served_reads::{LandedRead, ServedReadKey};
 use crate::shards_table::ShardsTable;
 use crate::vsr_dispatch::{dispatch_partition_journal_actions, dispatch_vsr_actions};
 use crate::{MAX_PARKED_BYTES, MAX_PARKED_VOTES, ParkedVote, parked_footprint};
 use consensus::{
     BackupPrefix, CommitOutcome, Consensus, MetadataHandle, PartitionsHandle, PlaneKind,
-    ReplicaSet, ReplicationStats, Sequencer, Status, VsrConsensus, unmounted_storage_view_reply,
+    ReplicaSet, ReplicationProgress, ReplicationStats, Sequencer, Status, VsrConsensus,
+    unmounted_storage_view_reply,
 };
 use iggy_binary_protocol::{
     Command, CommitEntry, CommitHeader, CommitReplyEntry, CommitReplyHeader, ConsensusHeader,
@@ -37,6 +42,7 @@ use iggy_binary_protocol::{
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
 use message_bus::MessageBus;
+use metadata::CommitWalkStop;
 use metadata::impls::metadata::StreamsFrontend;
 use server_common::sharding::IggyNamespace;
 use server_common::{Message, MessageBag};
@@ -48,7 +54,6 @@ where
 {
     /// Handle each entry of a Commit batch alone. A bad entry does not stop
     /// the other entries.
-    #[allow(clippy::future_not_send)]
     pub(super) async fn on_commit(&self, msg: &Message<CommitHeader>)
     where
         B: MessageBus + 'static,
@@ -64,13 +69,13 @@ where
             return;
         };
         let sender = msg.header().replica;
+        let node = self.node_handoff_state();
         for entry in &entries {
-            self.on_commit_entry(entry, sender).await;
+            self.on_commit_entry(entry, sender, node).await;
         }
     }
 
-    #[allow(clippy::future_not_send)]
-    async fn on_commit_entry(&self, header: &CommitEntry, sender: u8)
+    async fn on_commit_entry(&self, header: &CommitEntry, sender: u8, node: NodeHandoffState)
     where
         B: MessageBus + 'static,
         MJ: JournalHandle,
@@ -85,7 +90,15 @@ where
         if let Some(ref consensus) = planes.0.consensus
             && consensus.group() == header.group
         {
-            if !self.batch_entry_is_bound(consensus, sender, header.replica) {
+            if !self.batch_entry_is_bound(
+                consensus,
+                sender,
+                header.replica,
+                header.configuration_epoch,
+            ) {
+                if header.configuration_epoch > consensus.configuration_epoch() {
+                    self.request_metadata_cut_history(consensus, sender).await;
+                }
                 return;
             }
             // Ahead of `handle_commit`, which drops a lower-view heartbeat from
@@ -96,7 +109,7 @@ where
                     &self.reply_outbox,
                     consensus,
                     &header,
-                    self.is_leaving(),
+                    node.metadata_reply_flags(),
                 );
             }
             match outcome {
@@ -106,7 +119,7 @@ where
                     // `commit_max` still advanced inside `handle_commit`, so
                     // the post-install repair targets the right frontier.
                     if !consensus.is_transferring() {
-                        planes.0.commit_journal().await;
+                        let _: CommitWalkStop = planes.0.commit_journal().await;
                         // A heartbeat is the only signal a behind-but-same-view
                         // replica gets that the frontier moved: it advances
                         // `commit_max`, but the walk above cannot cross a gap in
@@ -154,7 +167,12 @@ where
             return;
         };
         let consensus = partition.consensus();
-        if !self.batch_entry_is_bound(consensus, sender, header.replica) {
+        if !self.batch_entry_is_bound(
+            consensus,
+            sender,
+            header.replica,
+            header.configuration_epoch,
+        ) {
             return;
         }
         // Ahead of `handle_commit`: a replica whose view climbed through
@@ -166,7 +184,7 @@ where
                 &self.reply_outbox,
                 consensus,
                 &header,
-                self.is_leaving(),
+                node.partition_reply_flags(partition),
             );
         }
         match outcome {
@@ -174,14 +192,19 @@ where
                 if !partition.consensus().is_transferring() {
                     partition.commit_journal(config).await;
                     // Same-view late-joiner backstop: a lagging backup drops
-                    // out-of-order prepares silently and StartView adoption
-                    // is otherwise the only repair-arming site, so without
-                    // this a same-view gap wedges until a view change. If
-                    // the primary compacted past the gap, repair answers
-                    // RangeEvicted and the refusal path converts to
-                    // transfer.
-                    self.maybe_request_partition_repair(partition, header.replica)
-                        .await;
+                    // out-of-order prepares silently, and this arms its
+                    // repair before the debounce of the gap sweep runs out.
+                    // If the primary compacted past the gap, repair answers
+                    // RangeEvicted and the refusal path converts to transfer.
+                    if !self.leaves_gap_to_sweep(
+                        IggyNamespace::from_raw(header.group),
+                        partition,
+                        node.overloaded,
+                    ) {
+                        let _: bool = self
+                            .maybe_request_partition_repair(partition, header.replica)
+                            .await;
+                    }
                 }
             }
             CommitOutcome::RespondStartView => {
@@ -198,6 +221,26 @@ where
             }
             CommitOutcome::Accepted | CommitOutcome::Ignored => {}
         }
+    }
+
+    /// Whether the commit heartbeat leaves the gap of `partition` to the
+    /// debounced gap sweep. The primary paces its prepares to a backup that
+    /// falls behind but not its commits, so an overloaded node hears of each
+    /// op long before the op leaves its own inbox. While its prepares still
+    /// arrive in order, or while the primary still probes it and so replays
+    /// what it lacks, a repair would fetch the same ops a second time, and
+    /// the sweep restarts its debounce for as long as that lasts.
+    fn leaves_gap_to_sweep(
+        &self,
+        namespace: IggyNamespace,
+        partition: &IggyPartition<B, SB>,
+        node_overloaded: bool,
+    ) -> bool {
+        (node_overloaded && partition.receives_prepares_in_order())
+            || self
+                .plane
+                .partitions()
+                .primary_replays_missing_ops(namespace, partition)
     }
 
     /// Count each valid entry of a reply batch. An invalid entry does not stop
@@ -221,7 +264,12 @@ where
             if let Some(consensus) = &planes.0.consensus
                 && consensus.group() == entry.group
             {
-                if !self.batch_entry_is_bound(consensus, sender, entry.replica) {
+                if !self.batch_entry_is_bound(
+                    consensus,
+                    sender,
+                    entry.replica,
+                    entry.configuration_epoch,
+                ) {
                     continue;
                 }
                 consensus.handle_commit_reply(entry);
@@ -234,7 +282,12 @@ where
                 Command::CommitReply,
             ) {
                 let consensus = partition.consensus();
-                if !self.batch_entry_is_bound(consensus, sender, entry.replica) {
+                if !self.batch_entry_is_bound(
+                    consensus,
+                    sender,
+                    entry.replica,
+                    entry.configuration_epoch,
+                ) {
                     continue;
                 }
                 consensus.handle_commit_reply(entry);
@@ -244,12 +297,7 @@ where
                     && entry.view == consensus.view()
                     && let Some(node) = consensus.members().node(entry.replica)
                 {
-                    let namespace = IggyNamespace::from_raw(entry.group);
-                    if entry.storage_recovering() || entry.leaving() {
-                        self.forget_heartbeat_answer(namespace, node);
-                    } else {
-                        self.note_heartbeat_answer(namespace, node);
-                    }
+                    self.note_heartbeat_answer(node, entry);
                 }
             }
         }
@@ -259,7 +307,6 @@ where
     /// `[message_bus] max_message_size` allows: the receiving transport closes
     /// the replica link on a larger frame. Each group then records whether its
     /// send reached a connected link.
-    #[allow(clippy::future_not_send)]
     pub(crate) async fn flush_commit_outbox(&self)
     where
         B: MessageBus,
@@ -276,8 +323,9 @@ where
         );
         let frame_entries =
             commit_batch::entries_per_frame::<CommitEntry>(self.bus_max_message_size.get());
-        for (peer, queued) in batches.peers {
-            for frame in queued.chunks(frame_entries) {
+        for (peer, peer_queue) in batches.peers {
+            self.note_heartbeats_sent(&peer_queue);
+            for frame in peer_queue.chunks(frame_entries) {
                 let entries: Vec<CommitEntry> = frame.iter().map(|queued| queued.entry).collect();
                 let Some(message) =
                     commit_batch::encode_commit_batch(batches.cluster, batches.sender, &entries)
@@ -313,7 +361,6 @@ where
     /// Send each peer node its queued replies, in as few frames as
     /// `[message_bus] max_message_size` allows. A frame that fails to send is
     /// dropped: the next Commit from the primary brings a new reply.
-    #[allow(clippy::future_not_send)]
     pub(crate) async fn flush_reply_outbox(&self)
     where
         B: MessageBus,
@@ -348,7 +395,6 @@ where
     /// current primary answers with a `StartView`; a probe from the replica
     /// that IS the current primary-by-index makes backups elect immediately
     /// (the consensus handler decides; everyone else stays silent).
-    #[allow(clippy::future_not_send)]
     pub(super) async fn on_request_start_view(&self, msg: &Message<RequestStartViewHeader>)
     where
         B: MessageBus,
@@ -384,10 +430,10 @@ where
         ) {
             return;
         }
-        let consensus = partition.consensus();
-        let serving_primary = consensus.is_primary()
-            && consensus.is_normal()
-            && consensus.log_view() == consensus.view()
+        let probed = partition.consensus();
+        let serving_primary = probed.is_primary()
+            && probed.is_normal()
+            && probed.log_view() == probed.view()
             && !partition.read_history_is_changing();
         if partition.history_is_busy() && !serving_primary {
             partition.defer_view_transition(MessageBag::RequestStartView(msg.clone()));
@@ -408,7 +454,6 @@ where
         dispatch_partition_wire_actions::<B, _, MJ, _>(consensus, partition, wire_actions).await;
     }
 
-    #[allow(clippy::future_not_send)]
     pub(super) async fn on_prepare_progress(&self, msg: &Message<PrepareProgressHeader>)
     where
         B: MessageBus,
@@ -426,11 +471,11 @@ where
             return;
         }
         let planes = self.plane.inner();
-        let (consensus, progress) = if let Some(consensus) = &planes.0.consensus
+        let (consensus, progress, probed_partition) = if let Some(consensus) = &planes.0.consensus
             && consensus.group() == header.group
         {
             if header.kind == PrepareProgressHeader::REPLY {
-                let _ = consensus.handle_prepare_progress(&header);
+                let _: Option<ReplicationProgress> = consensus.handle_prepare_progress(&header);
                 return;
             }
             let ready = consensus.is_normal()
@@ -456,7 +501,7 @@ where
                 held_op: received,
                 received_op: received,
             };
-            (consensus, ready.then_some(prefix))
+            (consensus, ready.then_some(prefix), None)
         } else {
             let Some(partition) = planes.1.0.get_by_ns(&IggyNamespace::from_raw(header.group))
             else {
@@ -465,11 +510,15 @@ where
             let consensus = partition.consensus();
             if header.kind == PrepareProgressHeader::REPLY {
                 if let Some(progress) = consensus.handle_prepare_progress(&header) {
-                    partition.advance_transfer_tail(header.replica, progress, self.ticks());
+                    partition.advance_transfer_tail(
+                        TransferPeer::Member(header.replica),
+                        progress,
+                        self.ticks(),
+                    );
                 }
                 return;
             }
-            (consensus, partition.replication_progress())
+            (consensus, partition.replication_progress(), Some(partition))
         };
         if header.kind != PrepareProgressHeader::PROBE
             || header.nonce == 0
@@ -488,6 +537,7 @@ where
             .transmute_header(|_, reply: &mut PrepareProgressHeader| {
                 *reply = header;
                 reply.replica = consensus.replica();
+                reply.configuration_epoch = consensus.configuration_epoch();
                 reply.kind = PrepareProgressHeader::REPLY;
                 reply.ready = u8::from(progress.is_some());
                 let prefix = progress.unwrap_or_default();
@@ -495,12 +545,25 @@ where
                 reply.received_op = prefix.received_op;
                 reply.seal();
             });
-        let _ = consensus
+        // A lost reply is not sent again here: the primary keeps its
+        // checkpoint and sends the probe again with the same nonce.
+        let sent = consensus
             .send_to_member(header.replica, reply.into_generic().into_frozen())
-            .await;
+            .await
+            .is_ok();
+        // The primary replays only past a held prefix that reached it.
+        if let Some(partition) = probed_partition {
+            let held_op = progress
+                .filter(|_| sent && partition.consensus().view() == header.view)
+                .map(|prefix| prefix.held_op);
+            planes.1.0.note_primary_probe_answer(
+                IggyNamespace::from_raw(header.group),
+                partition,
+                held_op,
+            );
+        }
     }
 
-    #[allow(clippy::future_not_send)]
     async fn on_storage_view(&self, header: &PrepareProgressHeader)
     where
         B: MessageBus,
@@ -529,9 +592,12 @@ where
             }
         }
         if let Some(reply) = reply {
-            let _ = consensus
+            // A lost reply is not sent again here: the next probe of the peer
+            // draws a new one.
+            let _: Option<()> = consensus
                 .send_to_member(header.replica, reply.into_generic().into_frozen())
-                .await;
+                .await
+                .ok();
         }
         if header.kind == PrepareProgressHeader::RECOVERY_REPLY {
             self.replay_parked_vote(consensus, header.replica).await;
@@ -585,7 +651,7 @@ where
                     return;
                 }
                 self.parked_vote_bytes.set(bytes);
-                parked.insert(
+                let _: Option<ParkedVote> = parked.insert(
                     key,
                     ParkedVote {
                         parked_at: self.ticks(),
@@ -599,7 +665,6 @@ where
 
     /// Seat the vote parked for `member` once the boot it was stamped with is
     /// registered, without waiting for the sender's retransmit.
-    #[allow(clippy::future_not_send)]
     pub(super) async fn replay_parked_vote(&self, consensus: &VsrConsensus<B>, member: u8)
     where
         B: MessageBus,
@@ -617,7 +682,7 @@ where
                 return;
             };
             let group = consensus.group();
-            let vote = parked.remove(&(group, member, incarnation));
+            let confirmed_vote = parked.remove(&(group, member, incarnation));
             let freed: usize = parked
                 .extract_if((group, member, 0)..=(group, member, u128::MAX), |_, _| true)
                 .map(|(_, vote)| vote.footprint())
@@ -625,9 +690,9 @@ where
             self.parked_vote_bytes.set(
                 self.parked_vote_bytes.get()
                     - freed
-                    - vote.as_ref().map_or(0, ParkedVote::footprint),
+                    - confirmed_vote.as_ref().map_or(0, ParkedVote::footprint),
             );
-            vote
+            confirmed_vote
         };
         if let Some(vote) = vote
             && vote.installed_at == consensus.installed_at()
@@ -636,7 +701,6 @@ where
         }
     }
 
-    #[allow(clippy::future_not_send)]
     pub(super) async fn answer_storage_view_unmounted(
         &self,
         probe: &PrepareProgressHeader,
@@ -652,14 +716,20 @@ where
         ) else {
             return;
         };
-        if let Some(reply) =
-            unmounted_storage_view_reply(probe, member, view, self.bus.retired_nodes())
-        {
-            let _ = self
+        let retired = if probe.group == METADATA_GROUP {
+            0
+        } else {
+            self.bus.retired_nodes()
+        };
+        if let Some(reply) = unmounted_storage_view_reply(probe, member, view, retired) {
+            // A lost reply is not sent again here: the next probe of the peer
+            // draws a new one.
+            let _: Option<()> = self
                 .partition_consensus
                 .bus
                 .send_to_replica(prober, reply.into_generic().into_frozen())
-                .await;
+                .await
+                .ok();
         }
     }
 
@@ -693,7 +763,6 @@ where
             .flatten()
     }
 
-    #[allow(clippy::future_not_send)]
     pub(super) async fn drive_replication(&self, namespaces: &[IggyNamespace])
     where
         B: MessageBus,
@@ -736,6 +805,7 @@ where
                         if !self.served_reads.reading(ServedReadKey::Prepares {
                             group,
                             target: replica,
+                            learner: None,
                             live: true,
                         }) && replay.is_none_or(|(selected_group, selected_peer, _)| {
                             rank((group, replica)) < rank((selected_group, selected_peer))
@@ -753,6 +823,11 @@ where
             return;
         };
         self.replication_replay_cursor.set(Some((group, replica)));
+        #[expect(
+            clippy::expect_used,
+            reason = "the frame is one `RequestPreparesHeader`, which a const assert of \
+                      `iggy_binary_protocol` pins at `HEADER_SIZE` (256 bytes)"
+        )]
         let request = {
             let Some(consensus) = self.replication_consensus(group) else {
                 return;
@@ -765,6 +840,7 @@ where
                     header.replica = replica;
                     header.group = group;
                     header.partition_incarnation = consensus.partition_incarnation();
+                    header.configuration_epoch = consensus.configuration_epoch();
                     header.from_op = from_op;
                     header.to_op = consensus.sequencer().current_sequence();
                 })
@@ -788,7 +864,6 @@ where
 
     /// Serve the oldest request whose disk read landed, against the state of
     /// now, as the pump serves any request.
-    #[allow(clippy::future_not_send)]
     pub(crate) async fn serve_landed_read(&self)
     where
         B: MessageBus,
@@ -800,10 +875,11 @@ where
             Some(LandedRead::Prepares {
                 request,
                 live,
+                learner,
                 mut bodies,
             }) => {
                 let served = self
-                    .serve_prepares(&request, live, Some(&mut bodies), None)
+                    .serve_prepares(&request, live, Some(&mut bodies), learner)
                     .await;
                 if live {
                     let header = request.header();
@@ -817,10 +893,11 @@ where
             }
             Some(LandedRead::Chunk {
                 header,
+                requester,
                 artifact,
                 load,
             }) => {
-                self.serve_partition_chunk(header, Some((artifact, load)))
+                self.serve_partition_chunk(header, requester, Some((artifact, load)))
                     .await;
             }
             None => {}
@@ -829,7 +906,6 @@ where
 
     /// Serve landed reads, as the pump does, until no read runs or waits.
     #[cfg(test)]
-    #[allow(clippy::future_not_send)]
     pub(crate) async fn settle_served_reads(&self)
     where
         B: MessageBus,

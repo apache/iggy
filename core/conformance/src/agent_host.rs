@@ -40,30 +40,43 @@ use tokio::time::timeout;
 /// The agent program: `rust` for the built-in Rust agent, or a shell command.
 #[derive(Debug, Clone)]
 pub enum AgentCommand {
+    /// This binary, started again with the `agent` subcommand.
     BuiltIn,
+    /// A command line that `sh -c` runs, such as `go run .`.
     Shell(String),
 }
 
+/// Why the runner cannot start an agent, or gets no valid answer from it.
 #[derive(Debug, thiserror::Error)]
 pub enum HostError {
+    /// The agent program cannot be found or started, or has no piped stdio.
     #[error("cannot start the agent: {0}")]
     Spawn(std::io::Error),
+    /// No hello line came within the hello timeout of the run.
     #[error("the agent sent no hello within {0:?}")]
     HelloTimeout(Duration),
+    /// The agent closed its stdout, or its stdout failed, before a hello.
     #[error("the agent closed its stdout before its hello")]
     NoHello,
+    /// The first line is not a hello, with the decode error and the line.
     #[error("the agent's hello is invalid: {0}")]
     BadHello(String),
+    /// The hello names this protocol version, not the one of the runner.
     #[error("the agent speaks protocol {0}, this runner speaks {PROTOCOL_VERSION}")]
     Protocol(u32),
+    /// The write of a request and its answer took longer than this limit.
     #[error("the agent did not answer within {0:?}")]
     Timeout(Duration),
+    /// The agent closed its stdout, so no answer comes.
     #[error("the agent exited")]
     Exited,
+    /// The request cannot be encoded as JSON.
     #[error("cannot encode a request: {0}")]
     Encode(serde_json::Error),
+    /// The request cannot be written to the stdin of the agent.
     #[error("cannot write to the agent: {0}")]
     Write(std::io::Error),
+    /// The answer line breaks the protocol, with the reason.
     #[error("the agent's answer is invalid: {0}")]
     BadAnswer(String),
 }
@@ -76,7 +89,8 @@ struct Pending {
     closed: bool,
 }
 
-pub struct AgentHost {
+/// A running agent process and the requests that wait for its answers.
+pub(crate) struct AgentHost {
     child: Child,
     /// The process group of the agent, which a stop kills, so that a program
     /// that the agent command starts, such as the binary of `go run`, ends
@@ -101,17 +115,17 @@ impl AgentHost {
             AgentCommand::BuiltIn => {
                 let program = std::env::current_exe().map_err(HostError::Spawn)?;
                 let mut process = Command::new(program);
-                process.arg("agent");
+                let _: &mut Command = process.arg("agent");
                 process
             }
             AgentCommand::Shell(line) => {
                 let mut process = Command::new("sh");
-                process.arg("-c").arg(format!("exec {line}"));
+                let _: &mut Command = process.arg("-c").arg(format!("exec {line}"));
                 process
             }
         };
         #[cfg(unix)]
-        process.process_group(0);
+        let process = process.process_group(0);
         let mut child = process
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -153,7 +167,7 @@ impl AgentHost {
     }
 
     #[must_use]
-    pub fn hello(&self) -> &Hello {
+    pub const fn hello(&self) -> &Hello {
         &self.hello
     }
 
@@ -164,6 +178,10 @@ impl AgentHost {
     ///
     /// Fails when the agent does not answer in time, exits, or answers with an
     /// invalid line.
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the stdin guard drops at the end of its block, right after the flush"
+    )]
     pub async fn request(&self, request: Request, limit: Duration) -> Result<Answer, HostError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (answer, answered) = oneshot::channel();
@@ -172,7 +190,7 @@ impl AgentHost {
             if pending.closed {
                 return Err(HostError::Exited);
             }
-            pending.waiters.insert(id, answer);
+            let _previous = pending.waiters.insert(id, answer);
         }
         let mut line =
             serde_json::to_string(&RequestLine { id, request }).map_err(HostError::Encode)?;
@@ -192,14 +210,14 @@ impl AgentHost {
         };
         let outcome = timeout(limit, exchange).await;
         if !matches!(outcome, Ok(Ok(_))) {
-            self.pending.locked().waiters.remove(&id);
+            let _removed = self.pending.locked().waiters.remove(&id);
         }
         match outcome {
             Err(_) => Err(HostError::Timeout(limit)),
             Ok(Err(error)) => Err(error),
             Ok(Ok(Err(reason))) => Err(HostError::BadAnswer(reason)),
-            Ok(Ok(Ok(line))) => {
-                Answer::try_from(line).map_err(|error| HostError::BadAnswer(error.to_string()))
+            Ok(Ok(Ok(response))) => {
+                Answer::try_from(response).map_err(|error| HostError::BadAnswer(error.to_string()))
             }
         }
     }
@@ -260,7 +278,7 @@ async fn read_answers(
         match (waiter, answer) {
             // The waiter can have timed out already.
             (Some(waiter), answer) => {
-                let _ = waiter.send(answer);
+                drop(waiter.send(answer));
             }
             (None, Ok(_)) => tracing::warn!("An answer for no request: {line}"),
             (None, Err(error)) => tracing::error!("An invalid answer line: {error}"),

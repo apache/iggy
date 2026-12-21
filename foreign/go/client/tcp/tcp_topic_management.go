@@ -46,15 +46,9 @@ func (c *IggyTcpClient) GetTopic(ctx context.Context, streamId iggcon.Identifier
 		return nil, err
 	}
 	if len(buffer) == 0 {
-		return nil, ierror.ErrTopicIdNotFound
+		return nil, nil
 	}
-
-	topic, err := binaryserialization.DeserializeTopic(buffer)
-	if err != nil {
-		return nil, err
-	}
-
-	return topic, nil
+	return binaryserialization.DeserializeTopic(buffer)
 }
 
 func (c *IggyTcpClient) CreateTopic(
@@ -102,6 +96,7 @@ func (c *IggyTcpClient) UpdateTopic(
 		TombstoneGrace:               update.TombstoneGrace,
 		PositionsResumeTimeout:       update.PositionsResumeTimeout,
 		LongTermRewriteMaxInterval:   update.LongTermRewriteMaxInterval,
+		GeoMode:                      update.GeoMode,
 		ReadCacheSize:                update.ReadCacheSize,
 		ReadAhead:                    update.ReadAhead,
 		Reset:                        update.Reset,

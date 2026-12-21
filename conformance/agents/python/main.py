@@ -27,6 +27,7 @@ import os
 import sys
 import time
 from collections.abc import Coroutine
+from dataclasses import dataclass
 from importlib.metadata import version
 from typing import Any, TextIO
 
@@ -46,6 +47,8 @@ CAPABILITIES = [
     "describe_options",
     "metadata_changes",
     "connection_info",
+    "cluster_metadata",
+    "cluster_scaling",
     "wire_operation_ids",
 ]
 # A request line carries a whole batch of messages.
@@ -59,10 +62,10 @@ log = logging.getLogger("iggy-agent")
 class Agent:
     def __init__(self, output: TextIO):
         self.output = output
-        self.clients: dict[str, SdkObject] = {}
+        self.clients: dict[str, calls.Client] = {}
         self.readers: dict[str, SdkObject] = {}
         self.consumers: dict[str, SdkObject] = {}
-        self.tasks: dict[str, asyncio.Task] = {}
+        self.tasks: dict[str, Started] = {}
         self.requests: set[asyncio.Task] = set()
         # The next calls in flight of each reader and consumer.
         self.reads: dict[str, set[asyncio.Task]] = {}
@@ -104,7 +107,10 @@ class Agent:
         started = self.tasks.pop(request["task"], None)
         if started is None:
             return {"failure": f"no task {request['task']!r}"}
-        return await started
+        fields = await started.task
+        for polled in started.polls:
+            polled.keep()
+        return fields
 
     async def handle(self, request: dict[str, Any]) -> Any:
         match request["op"]:
@@ -113,26 +119,39 @@ class Agent:
                     raise Unsupported(f"creating a {request['kind']} with create")
                 await self.create_client(request["entity"], **request["args"])
             case "call":
-                return await calls.call(
+                polls: list[calls.Polled] = []
+                result = await calls.call(
                     self,
                     request["entity"],
                     request["method"],
                     request["args"],
                     request.get("save_as"),
+                    polls,
                 )
+                for polled in polls:
+                    polled.keep()
+                return result
             case "start":
+                polls = []
                 call = calls.call(
-                    self, request["entity"], request["method"], request["args"], None
+                    self,
+                    request["entity"],
+                    request["method"],
+                    request["args"],
+                    None,
+                    polls,
                 )
                 previous = self.tasks.get(request["task"])
                 if previous is not None:
-                    previous.cancel()
-                self.tasks[request["task"]] = asyncio.create_task(timed(call))
+                    previous.task.cancel()
+                self.tasks[request["task"]] = Started(
+                    asyncio.create_task(timed(call)), polls
+                )
             case "cancel":
                 started = self.tasks.pop(request["task"], None)
                 if started is None:
                     raise Failure(f"no task {request['task']!r}")
-                started.cancel()
+                started.task.cancel()
             case "close":
                 await self.close(request["entity"])
             case "reset":
@@ -144,7 +163,7 @@ class Agent:
     async def create_client(self, entity: str, *, transport, address, login) -> None:
         if transport != "tcp":
             raise Unsupported(f"the {transport} transport")
-        client = SdkObject(IggyClient(TcpConfig(server_address=address)))
+        client = calls.Client(IggyClient(TcpConfig(server_address=address)))
         try:
             await client.connect()
             if login is not None:
@@ -197,7 +216,10 @@ class Agent:
         current = asyncio.current_task()
         cancelled = [
             task
-            for task in (*self.requests, *self.tasks.values())
+            for task in (
+                *self.requests,
+                *(started.task for started in self.tasks.values()),
+            )
             if task is not current
         ]
         self.tasks.clear()
@@ -216,6 +238,15 @@ class Agent:
             await closing
         except Exception as error:
             log.warning("cannot close %s: %s", entity, error)
+
+
+@dataclass
+class Started:
+    """A started call, and the polls that it made. Its await keeps them, and a cancel
+    drops them, so a cancelled poll changes no checkpoint."""
+
+    task: asyncio.Task
+    polls: list[calls.Polled]
 
 
 async def timed(call) -> dict[str, Any]:

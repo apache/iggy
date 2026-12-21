@@ -58,12 +58,17 @@ pub enum MetadataChangeStart {
 /// `groups` empty means every group. `since` and `until` keep records whose
 /// prepare timestamp is in the inclusive range, and only apply to `Earliest`
 /// and `After`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MetadataChangesQuery {
+    /// Where the query starts.
     pub start: MetadataChangeStart,
+    /// Groups to return, empty for every group.
     pub groups: Vec<MetadataChangeGroup>,
+    /// Lowest prepare timestamp to keep, `None` for no lower bound.
     pub since: Option<IggyTimestamp>,
+    /// Highest prepare timestamp to keep, `None` for no upper bound.
     pub until: Option<IggyTimestamp>,
+    /// Most records or items in one page, 1 to [`MAX_METADATA_CHANGES_LIMIT`].
     pub limit: u32,
 }
 
@@ -181,7 +186,7 @@ impl MetadataChangesQuery {
                 FROM_KEY => from = Some(value),
                 AFTER_KEY => after = Some(MetadataChangeCursor::from_str(value)?),
                 CURRENT_AFTER_KEY => {
-                    current_after = Some(MetadataCurrentPageToken::from_str(value)?)
+                    current_after = Some(MetadataCurrentPageToken::from_str(value)?);
                 }
                 GROUPS_KEY => query.groups = parse_groups(value)?,
                 SINCE_KEY => query.since = Some(parse_micros(value)?),
@@ -216,7 +221,7 @@ fn parse_micros(value: &str) -> Result<IggyTimestamp, IggyError> {
 }
 
 /// A decimal integer without a sign, padding or leading zeros.
-pub(crate) fn parse_canonical<T: FromStr>(value: &str) -> Result<T, IggyError> {
+pub fn parse_canonical<T: FromStr>(value: &str) -> Result<T, IggyError> {
     let canonical = !value.is_empty()
         && value.bytes().all(|byte| byte.is_ascii_digit())
         && (value == "0" || !value.starts_with('0'));
@@ -423,7 +428,7 @@ mod tests {
     fn given_empty_groups_parameter_when_parsing_should_mean_every_group() {
         let parsed =
             MetadataChangesQuery::from_http_query([("from", "latest"), ("groups", "")]).unwrap();
-        assert!(parsed.groups.is_empty());
+        assert_eq!(parsed.groups, Vec::<MetadataChangeGroup>::new());
         assert_eq!(parsed.limit, DEFAULT_METADATA_CHANGES_LIMIT);
     }
 }

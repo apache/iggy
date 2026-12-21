@@ -15,6 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! The gateway server: its configuration, the listeners it binds, and the connection loop that
+//! reads Kafka requests and writes their responses.
+
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -28,7 +31,7 @@ use kafka_protocol::protocol::Decodable;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, SemaphorePermit, broadcast};
-use tokio::task::JoinSet;
+use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::{Instant, timeout, timeout_at};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -45,7 +48,11 @@ use crate::cluster_id::ClusterId;
 use crate::coordinator::{Coordination, CoordinationConfig};
 use crate::error::{KafkaProtocolError, Result};
 use crate::group::{GroupCoordinator, GroupCoordinatorConfig};
-use crate::listener::{BrokerEntry, ListenerConfig, SecurityProtocol, check_brokers, peers_of};
+use crate::listener::{
+    BROKERS_BY_CLIENT_CIDR, BrokerEntry, ClientNetworkBroker, ListenerConfig, NetworkEndpoints,
+    SecurityProtocol, check_brokers, check_brokers_by_client_cidr, endpoints_by_network, peers_of,
+    select_endpoints,
+};
 use crate::observability::{
     Census, CensusSource, CloseCause, Disconnect, FrameTimeout, ListenerCensus, Observability,
     Pool, PoolCensus,
@@ -60,8 +67,9 @@ use crate::protocol::api::{
     respond_describe_acls_error, sasl_authenticate_outcome, sasl_handshake_outcome,
 };
 use crate::protocol::auto_topic_creation::{self, AutoTopicCreationConfig};
-use crate::protocol::bounds_guard::MAX_SASL_AUTH_BYTES;
+use crate::protocol::bounds_guard::{MAX_REQUEST_ELEMENTS, MAX_SASL_AUTH_BYTES};
 use crate::protocol::handlers::api_versions::Advertisement;
+use crate::protocol::handlers::topic_config::DEFAULT_MAX_TOPICS_PER_ADMIN_REQUEST;
 use crate::protocol::header::{request_header_version, response_header_version};
 use crate::protocol::sasl::{
     RAW_TOKEN_ACCEPTED, SASL_AUTHENTICATE_MAX_VERSION, SASL_HANDSHAKE_VERSION, SaslAction,
@@ -118,6 +126,8 @@ fn sdk_quieted_filter(rust_log: Option<&str>) -> String {
     format!("{base},iggy=warn,{GATEWAY_LOG_TARGET}={default_level}")
 }
 
+/// The settings of a [`KafkaGateway`]. `main` reads them from the `IGGY_KAFKA_*` environment, and
+/// [`Default`] gives one `PLAINTEXT` listener on `127.0.0.1:9093`.
 #[derive(Debug, Clone)]
 pub struct GatewayConfig {
     /// The listeners, one per security protocol (`IGGY_KAFKA_LISTENERS`, or the single-listener
@@ -127,6 +137,8 @@ pub struct GatewayConfig {
     /// Certificate, key and client-authentication policy for every `SSL` and `SASL_SSL` listener.
     /// Required exactly when one of those exists.
     pub tls: Option<TlsConfig>,
+    /// The largest request frame a connection accepts, in bytes (`IGGY_KAFKA_MAX_FRAME_SIZE`). A
+    /// larger length prefix closes the connection.
     pub max_frame_size: usize,
     /// Maximum concurrent connections each listener accepts before rejecting new ones. Every
     /// listener has its own allowance, so clients of one cannot use up another's.
@@ -135,15 +147,22 @@ pub struct GatewayConfig {
     /// frame's length prefix. Kafka brokers default `connections.max.idle.ms` to 10 minutes;
     /// match that so well-behaved idle clients aren't dropped.
     pub idle_timeout: Duration,
+    /// How long the rest of a frame may take to arrive after its length prefix
+    /// (`IGGY_KAFKA_READ_TIMEOUT_SECS`).
     pub read_timeout: Duration,
+    /// How long one response may take to write (`IGGY_KAFKA_WRITE_TIMEOUT_SECS`).
     pub write_timeout: Duration,
     /// Cap on how long graceful shutdown waits for in-flight connections to finish. Without
     /// this, a connection idling inside `idle_timeout` (10 minutes by default) would otherwise
     /// hold shutdown open past typical orchestrator grace periods (e.g. Kubernetes' default
     /// 30s `terminationGracePeriodSeconds`).
     pub shutdown_drain_timeout: Duration,
-    /// Consumer-group timeouts and capacity caps.
+    /// Consumer-group timeouts and capacity caps. The `IGGY_KAFKA_MAX_*` group variables set the
+    /// caps.
     pub group: GroupCoordinatorConfig,
+    /// Topics one admin request can name (`IGGY_KAFKA_MAX_TOPICS_PER_ADMIN_REQUEST`), as
+    /// [`GatewayState::max_topics_per_admin_request`] describes.
+    pub max_topics_per_admin_request: usize,
     /// This gateway's number among the gateways fronting one Iggy cluster
     /// (`IGGY_KAFKA_INSTANCE_ID`). It is the high half of every producer id handed out by
     /// `InitProducerId`, which Kafka requires to be cluster-unique; two gateways left on the
@@ -175,8 +194,8 @@ pub struct GatewayConfig {
     ///
     /// Client certificate user lookups get the same number of slots again, separate from these.
     pub max_concurrent_authentications: usize,
-    /// Whether a `Metadata` lookup of a missing topic creates it, and with how many partitions
-    /// (`IGGY_KAFKA_AUTO_CREATE_TOPICS_*`). Off by default.
+    /// Whether a `Metadata` lookup of a missing topic creates it
+    /// (`IGGY_KAFKA_AUTO_CREATE_TOPICS_ENABLED`). Off by default.
     pub auto_topic_creation: AutoTopicCreationConfig,
     /// This gateway's node id among `brokers` (`IGGY_KAFKA_NODE_ID`). Metadata names it as the
     /// leader of every partition.
@@ -184,6 +203,10 @@ pub struct GatewayConfig {
     /// Every gateway in front of the Iggy cluster, this one included (`IGGY_KAFKA_BROKERS`).
     /// Empty for a gateway alone.
     pub brokers: Vec<BrokerEntry>,
+    /// The endpoints advertised to the clients of named networks instead of the listener's own
+    /// (`IGGY_KAFKA_BROKERS_BY_CLIENT_CIDR`). Empty by default, so every client gets the listener's
+    /// endpoints.
+    pub brokers_by_client_cidr: Vec<ClientNetworkBroker>,
     /// Whether the gateways share the consumer groups through the coordinator log in Iggy
     /// (`IGGY_KAFKA_COORDINATOR_LOG`). Off here by default. `load_config` in `main.rs` makes it
     /// [`CoordinatorLog::Preferred`] when the bridge is on, `IGGY_KAFKA_BROKERS` lists the
@@ -209,12 +232,14 @@ impl Default for GatewayConfig {
             write_timeout: Duration::from_secs(10),
             shutdown_drain_timeout: Duration::from_secs(25),
             group: GroupCoordinatorConfig::default(),
+            max_topics_per_admin_request: DEFAULT_MAX_TOPICS_PER_ADMIN_REQUEST,
             instance_id: 0,
             pre_auth_timeout: Duration::from_secs(15),
             max_concurrent_authentications: 4,
             auto_topic_creation: AutoTopicCreationConfig::default(),
             node_id: DEFAULT_NODE_ID,
             brokers: Vec::new(),
+            brokers_by_client_cidr: Vec::new(),
             coordinator_log: CoordinatorLog::Off,
             coordination: CoordinationConfig::default(),
         }
@@ -272,6 +297,65 @@ impl GatewayConfig {
                 .iter()
                 .any(|listener| listener.protocol.authenticates_by_certificate())
     }
+
+    /// Refuses a consumer group cap or an admin topic cap that serves no client. A cap of 0
+    /// refuses every group, member or admin request. The bounds guard refuses a request with more
+    /// than [`MAX_REQUEST_ELEMENTS`] array elements before any cap applies, so a member or topic
+    /// cap above that number promises groups and requests that the guard refuses. `main.rs` and
+    /// [`KafkaGateway::run`] both check the configuration here.
+    ///
+    /// # Errors
+    ///
+    /// [`KafkaProtocolError::InvalidConfig`] that names the variable of the first cap out of
+    /// range.
+    pub fn check_limits(&self) -> Result<()> {
+        let caps = [
+            ("IGGY_KAFKA_MAX_GROUPS", self.group.max_groups),
+            (
+                "IGGY_KAFKA_MAX_MEMBERS_PER_GROUP",
+                self.group.max_members_per_group,
+            ),
+            ("IGGY_KAFKA_MAX_TOTAL_MEMBERS", self.group.max_total_members),
+            (
+                "IGGY_KAFKA_MAX_MEMBER_BLOB_BYTES",
+                self.group.max_member_blob_bytes,
+            ),
+            (
+                "IGGY_KAFKA_MAX_GROUP_ROSTER_BYTES",
+                self.group.max_group_roster_bytes,
+            ),
+            (
+                "IGGY_KAFKA_MAX_TOPICS_PER_ADMIN_REQUEST",
+                self.max_topics_per_admin_request,
+            ),
+        ];
+        if let Some((variable, _)) = caps.iter().find(|(_, cap)| *cap == 0) {
+            return Err(KafkaProtocolError::InvalidConfig(format!(
+                "{variable} must be greater than 0"
+            )));
+        }
+        let element_bound = [
+            (
+                "IGGY_KAFKA_MAX_MEMBERS_PER_GROUP",
+                self.group.max_members_per_group,
+                "the SyncGroup request of a group leader holds one assignment per member",
+            ),
+            (
+                "IGGY_KAFKA_MAX_TOPICS_PER_ADMIN_REQUEST",
+                self.max_topics_per_admin_request,
+                "an admin request holds at least one array element per topic",
+            ),
+        ];
+        for (variable, cap, why) in element_bound {
+            if cap > MAX_REQUEST_ELEMENTS {
+                return Err(KafkaProtocolError::InvalidConfig(format!(
+                    "{variable} {cap} exceeds {MAX_REQUEST_ELEMENTS}, the most array elements \
+                     that one request can carry, and {why}"
+                )));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Binds the gateway's TCP listener with a deep accept backlog.
@@ -313,11 +397,12 @@ pub fn bind_listener(addr: &str) -> Result<TcpListener> {
 
 /// A listener bound by the caller, paired with the configuration it was bound from.
 pub struct BoundListener {
-    pub config: ListenerConfig,
-    pub socket: TcpListener,
+    pub(crate) config: ListenerConfig,
+    pub(crate) socket: TcpListener,
 }
 
 impl BoundListener {
+    /// Pairs `socket` with the `config` that it was bound from.
     #[must_use]
     pub const fn new(config: ListenerConfig, socket: TcpListener) -> Self {
         Self { config, socket }
@@ -354,6 +439,8 @@ pub fn bind_listeners(config: &GatewayConfig) -> Result<Vec<BoundListener>> {
         .collect()
 }
 
+/// The Kafka gateway. [`Self::run`] serves Kafka clients on bound listeners, and answers their
+/// requests through the Iggy bridge when [`Self::with_bridge`] set one.
 pub struct KafkaGateway {
     config: Arc<GatewayConfig>,
     authenticator: Option<Arc<dyn SaslAuthenticator>>,
@@ -397,6 +484,8 @@ struct Listener {
     broker: BrokerAdvertise,
     /// The gateways this listener lists in Metadata.
     brokers: Arc<Brokers>,
+    /// The endpoints the clients of named networks are told instead of `broker` and `brokers`.
+    networks: Vec<NetworkEndpoints>,
     /// Whether this listener names a principal, by SASL or by a verified client certificate.
     /// Decides whether `DescribeAcls` is advertised and answered.
     acls_enabled: bool,
@@ -407,13 +496,16 @@ struct Listener {
 }
 
 impl Listener {
-    fn connection_state(&self) -> ConnectionState {
-        ConnectionState::for_listener(
-            self.broker.clone(),
-            self.protocol.uses_sasl(),
-            self.acls_enabled,
-        )
-        .with_brokers(Arc::clone(&self.brokers))
+    /// The state of a connection from `peer`, with the endpoints of the longest network that
+    /// holds it, or the listener's own.
+    fn connection_state(&self, peer: SocketAddr) -> ConnectionState {
+        let (broker, brokers) = select_endpoints(&self.networks, peer.ip())
+            .map_or((&self.broker, &self.brokers), |endpoints| {
+                (&endpoints.broker, &endpoints.brokers)
+            });
+        ConnectionState::for_listener(broker.clone(), self.protocol.uses_sasl(), self.acls_enabled)
+            .with_brokers(Arc::clone(brokers))
+            .with_peer(peer)
     }
 
     const fn advertisement(&self) -> Advertisement {
@@ -425,6 +517,8 @@ impl Listener {
 }
 
 impl KafkaGateway {
+    /// A gateway with `config`, no bridge, no SASL authenticator and metrics of its own. The `with_*`
+    /// methods add the rest.
     #[must_use]
     pub fn new(config: GatewayConfig) -> Self {
         Self {
@@ -508,6 +602,7 @@ impl KafkaGateway {
         listeners: Vec<BoundListener>,
         mut shutdown: broadcast::Receiver<()>,
     ) -> Result<()> {
+        self.config.check_limits()?;
         self.check_sasl_wiring(&listeners)?;
         let tls = self.check_tls_wiring(&listeners)?;
         if listeners.is_empty() {
@@ -550,11 +645,13 @@ impl KafkaGateway {
             );
             let protocol = config.protocol;
             let brokers = self.brokers_of(protocol, &broker);
+            let networks = self.networks_of(protocol);
             bound.push((
                 Arc::new(Listener {
                     protocol,
                     broker,
                     brokers,
+                    networks,
                     acls_enabled: names_principals(protocol),
                     anonymous_without_principal: any_names_principals && !protocol.uses_sasl(),
                 }),
@@ -584,7 +681,9 @@ impl KafkaGateway {
 
         if let Some(tls) = &tls {
             // Not tracked: it ends on the cancel token, which the drain fires first.
-            tokio::spawn(Arc::clone(tls).reload_until_cancelled(cancel.child_token()));
+            drop(tokio::spawn(
+                Arc::clone(tls).reload_until_cancelled(cancel.child_token()),
+            ));
         }
 
         let mut accept_loops =
@@ -640,7 +739,7 @@ impl KafkaGateway {
         for (listener, socket) in bound {
             let conn_limiter = Arc::new(Semaphore::new(self.config.max_connections));
             connection_limits.push((listener.protocol, Arc::clone(&conn_limiter)));
-            accept_loops.spawn(accept_loop(AcceptLoop {
+            let _: AbortHandle = accept_loops.spawn(accept_loop(AcceptLoop {
                 socket,
                 listener,
                 config: Arc::clone(&self.config),
@@ -686,7 +785,8 @@ impl KafkaGateway {
         )
         .with_cluster_id(cluster_id)
         .with_node_id(self.config.node_id)
-        .with_auto_topic_creation(self.config.auto_topic_creation)?;
+        .with_max_topics_per_admin_request(self.config.max_topics_per_admin_request)
+        .with_auto_topic_creation(self.config.auto_topic_creation);
         if let Some(coordination) = self.start_coordination(&state.groups).await? {
             state = state.with_coordination(coordination);
         }
@@ -851,16 +951,21 @@ impl KafkaGateway {
         TlsState::load(tls_config).map(|state| Some(Arc::new(state)))
     }
 
-    /// Checks `IGGY_KAFKA_BROKERS` against the listeners, when it lists any gateway.
+    /// Checks `IGGY_KAFKA_BROKERS` and `IGGY_KAFKA_BROKERS_BY_CLIENT_CIDR` against the listeners.
     fn check_broker_list(&self, listeners: &[BoundListener]) -> Result<()> {
-        if self.config.brokers.is_empty() {
-            return Ok(());
-        }
         let configs: Vec<ListenerConfig> = listeners
             .iter()
             .map(|listener| listener.config.clone())
             .collect();
-        check_brokers(&self.config.brokers, &configs, self.config.node_id)
+        if !self.config.brokers.is_empty() {
+            check_brokers(&self.config.brokers, &configs, self.config.node_id)?;
+        }
+        check_brokers_by_client_cidr(
+            &self.config.brokers_by_client_cidr,
+            &self.config.brokers,
+            &configs,
+            self.config.node_id,
+        )
     }
 
     /// The gateways that the `protocol` listener lists in Metadata, this one at `advertised`.
@@ -871,6 +976,24 @@ impl KafkaGateway {
             node_id: i32::from(node_id),
             peers: peers_of(&self.config.brokers, protocol, node_id),
         })
+    }
+
+    /// The endpoint sets the `protocol` listener advertises to clients of each configured
+    /// network.
+    fn networks_of(&self, protocol: SecurityProtocol) -> Vec<NetworkEndpoints> {
+        let networks = endpoints_by_network(
+            &self.config.brokers_by_client_cidr,
+            protocol,
+            self.config.node_id,
+        );
+        for endpoints in &networks {
+            info!(
+                brokers = ?endpoints.brokers.listed(&endpoints.broker),
+                "{BROKERS_BY_CLIENT_CIDR}: {protocol} listener endpoints for clients in {}",
+                endpoints.network
+            );
+        }
+        networks
     }
 }
 
@@ -950,6 +1073,12 @@ impl CensusSource for ServingView {
                 used,
                 capacity,
             });
+            let (waits_used, wait_capacity) = bridge.record_wait_use();
+            pools.push(PoolCensus {
+                pool: Pool::RecordWait,
+                used: waits_used,
+                capacity: wait_capacity,
+            });
             let (large, memory) = self.state.produce_use();
             pools.push(large);
             memory
@@ -1028,10 +1157,10 @@ async fn accept_loop(this: AcceptLoop) {
                     tls: this.tls.clone(),
                     observability: Arc::clone(&this.observability),
                 };
-                this.tracker.spawn(async move {
+                drop(this.tracker.spawn(async move {
                     let _permit = permit;
                     serve_connection(stream, connection).await;
-                });
+                }));
             }
             Err(e) => {
                 let Some(delay) = backoff.after(&e) else {
@@ -1118,13 +1247,13 @@ async fn serve_tls(stream: TcpStream, connection: Connection) -> Disconnect {
     };
     // Bounded like everything else a connection does before proving who it is: an unfinished
     // handshake holds a `max_connections` permit.
-    let handshake = timeout(
+    let bounded_handshake = timeout(
         connection.config.pre_auth_timeout,
         tls.acceptor(connection.listener.protocol).accept(stream),
     );
     let handshake = tokio::select! {
         () = connection.cancel.cancelled() => return Disconnect::new(CloseCause::Shutdown),
-        handshake = handshake => handshake,
+        handshake = bounded_handshake => handshake,
     };
     let tls_stream = match handshake {
         Ok(Ok(tls_stream)) => tls_stream,
@@ -1173,7 +1302,7 @@ async fn drain(
     let until = Instant::now() + deadline;
     state.hand_over_groups(until).await;
     cancel.cancel();
-    tracker.close();
+    let _: bool = tracker.close();
     if timeout_at(until, tracker.wait()).await.is_err() {
         warn!(
             ?deadline,
@@ -1284,7 +1413,7 @@ async fn route_frame(
     // The mechanism name lives in the handshake body, and the state machine needs it to decide.
     // Decoding it here keeps `classify` free of wire concerns; a body that will not decode yields
     // `None`, which `classify` already treats as an unsupported mechanism.
-    let mechanism = if req.request_api_key == API_KEY_SASL_HANDSHAKE {
+    let requested_mechanism = if req.request_api_key == API_KEY_SASL_HANDSHAKE {
         decode_sasl_mechanism(req.request_api_version, body.clone()).ok()
     } else {
         None
@@ -1293,7 +1422,7 @@ async fn route_frame(
     let action = sasl_state.classify(
         req.request_api_key,
         req.request_api_version,
-        mechanism.as_deref(),
+        requested_mechanism.as_deref(),
     );
     match action {
         // Answered here rather than in the stateless dispatch, because it describes the principal
@@ -1413,10 +1542,7 @@ async fn handle_connection<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
-    let connection_state = connection
-        .listener
-        .connection_state()
-        .with_peer(connection.peer);
+    let connection_state = connection.listener.connection_state(connection.peer);
     let bridge = connection.state.bridge.clone();
     let disconnect = serve_frames(stream, connection, certificate_name, &connection_state).await;
     // A producer without a producer id has its Produce session by connection, so it ends here.
@@ -1618,7 +1744,8 @@ struct PermissionFollow<'a> {
 
 impl<'a> PermissionFollow<'a> {
     fn new(bridge: Option<&'a IggyBridge>, follows: bool) -> Self {
-        let board = bridge.map(IggyBridge::permission_board);
+        let board: Option<&PermissionBoard> =
+            bridge.map(|bridge| bridge.permission_board().as_ref());
         Self {
             board,
             seen: board.map_or(0, PermissionBoard::revision),
@@ -1628,7 +1755,9 @@ impl<'a> PermissionFollow<'a> {
 
     /// Applies to `principal` what the change log said of its Iggy user since the last call. The
     /// board's revision from before that. `Err` when the user was deleted or is no longer
-    /// active: the connection then closes, as Iggy ends the sessions of such a user.
+    /// active: the connection then closes, as Iggy ends the sessions of such a user. `Err` too
+    /// when the credential cache admitted the connection, and the board does not follow the log
+    /// or can have missed a change since that login.
     fn apply(
         &mut self,
         principal: Option<&mut AuthenticatedPrincipal>,
@@ -1640,6 +1769,19 @@ impl<'a> PermissionFollow<'a> {
         let Some(principal) = principal.filter(|_| self.follows) else {
             return Ok(revision);
         };
+        // The cache matched the password against an earlier login. A password change since then
+        // can wait unread in the log while the board does not follow it, or hide in a gap, so the
+        // client signs in again. Asked at each request and apart from `seen`, so that no read of
+        // the board can move past a gap unseen.
+        if principal
+            .cached_login
+            .is_some_and(|login| !board.follows() || board.missed_changes_since(login))
+        {
+            return Err(Disconnect::with_detail(
+                CloseCause::ReauthenticationRequired,
+                format!("user {}", principal.username),
+            ));
+        }
         match board.changed_since(principal.user, &principal.username, &mut self.seen) {
             Some(UserAccess::Active(grants)) => {
                 principal.permissions = grants.permissions;
@@ -1812,7 +1954,7 @@ impl Unchecked {
                 cause: CloseCause::Shutdown,
                 reason: None,
             },
-            _ => Closing {
+            Self::Throttled | Self::NoSlot | Self::TimedOut | Self::IggyUnreachable => Closing {
                 cause: CloseCause::AuthenticationDropped,
                 reason: Some(self.reason()),
             },
@@ -2210,9 +2352,11 @@ pub async fn read_frame<S: AsyncRead + Unpin>(
     if frame_len_i32 <= 0 {
         return Err(KafkaWireError::InvalidFrameLength(frame_len_i32).into());
     }
-    // frame_len_i32 is validated > 0 above, so it always fits usize on every
-    // platform this crate targets (32-bit and 64-bit).
-    #[allow(clippy::cast_sign_loss)]
+    #[expect(
+        clippy::cast_sign_loss,
+        reason = "the check above returns for every `frame_len_i32 <= 0`, and a positive `i32` \
+                  fits `usize` on the 32-bit and 64-bit targets of this crate"
+    )]
     let frame_len = frame_len_i32 as usize;
     if frame_len > max_frame_size {
         return Err(KafkaWireError::FrameTooLarge {
@@ -2274,11 +2418,13 @@ pub fn init_tracing() -> WorkerGuard {
         Err(error) => (EnvFilter::new(sdk_quieted_filter(None)), Some(error)),
     };
     let (non_blocking_stdout, guard) = tracing_appender::non_blocking(io::stdout());
-    let _ = tracing_subscriber::fmt()
+    if let Err(e) = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_writer(non_blocking_stdout)
         .try_init()
-        .map_err(|e| error!("failed to initialize tracing: {e}"));
+    {
+        error!("failed to initialize tracing: {e}");
+    }
     if let Some(error) = rejected {
         warn!(%error, "RUST_LOG is invalid; logging at the default level instead");
     }
@@ -2286,8 +2432,167 @@ pub fn init_tracing() -> WorkerGuard {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code discards the results that it does not assert on"
+)]
 mod tests {
-    use super::{CloseCause, Closing, Disconnect, Unchecked, sdk_quieted_filter};
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use tokio::time::advance;
+
+    use super::{
+        AuthenticatedPrincipal, CloseCause, Closing, Disconnect, PermissionBoard, PermissionFollow,
+        Unchecked, UserAccess, sdk_quieted_filter,
+    };
+    use crate::auth::{Grants, UserKey};
+    use crate::protocol::acl::PrincipalPermissions;
+
+    const ALICE: UserKey = UserKey {
+        user_id: 7,
+        created_at: 1_000,
+    };
+
+    /// Longer than any test runs.
+    const TEST_RUN: Duration = Duration::from_hours(1);
+
+    fn alice(cached_login: Option<u64>) -> AuthenticatedPrincipal {
+        AuthenticatedPrincipal {
+            username: "alice".to_owned(),
+            user: Some(ALICE),
+            permissions: PrincipalPermissions::default(),
+            topic_reads: Arc::default(),
+            permissions_known: true,
+            cached_login,
+        }
+    }
+
+    /// The place on `board` of a connection whose principal signed in, as of revision `seen`.
+    fn follow(board: &PermissionBoard, seen: u64) -> PermissionFollow<'_> {
+        PermissionFollow {
+            board: Some(board),
+            seen,
+            follows: true,
+        }
+    }
+
+    /// A board that holds `alice` and follows the change log for `period` from now.
+    fn board_following_for(period: Duration) -> PermissionBoard {
+        let board = PermissionBoard::default();
+        board.show_user(ALICE, "alice", UserAccess::Active(Grants::default()));
+        board.show_following_for(period);
+        board
+    }
+
+    /// A gap in the change log can hide a password change. A connection that the credential cache
+    /// admitted signs in again. One whose password Iggy checked stays, as before.
+    #[test]
+    fn given_a_gap_in_the_log_should_close_only_the_connections_that_the_cache_admitted() {
+        let board = board_following_for(TEST_RUN);
+        let login = board.revision();
+        let (mut cached, mut checked) = (alice(Some(login)), alice(None));
+        let (mut cached_follow, mut checked_follow) =
+            (follow(&board, login), follow(&board, login));
+        let before_the_gap = cached_follow.apply(Some(&mut cached));
+
+        board.show_current_state(HashMap::from([(
+            ALICE,
+            ("alice".to_owned(), UserAccess::Active(Grants::default())),
+        )]));
+        let after_the_gap = cached_follow.apply(Some(&mut cached));
+
+        assert!(before_the_gap.is_ok());
+        assert_eq!(
+            after_the_gap.map_err(|disconnect| disconnect.cause()).err(),
+            Some(CloseCause::ReauthenticationRequired)
+        );
+        assert!(
+            checked_follow.apply(Some(&mut checked)).is_ok(),
+            "Iggy checked its password"
+        );
+    }
+
+    /// The board can find a gap between two reads of one request. The place of the connection on
+    /// the board then moves past the gap, and the connection still signs in again at its next
+    /// request.
+    #[test]
+    fn given_a_connection_that_looked_past_a_gap_should_still_close_it() {
+        let board = board_following_for(TEST_RUN);
+        let login = board.revision();
+        let mut cached = alice(Some(login));
+        board.show_current_state(HashMap::from([(
+            ALICE,
+            ("alice".to_owned(), UserAccess::Active(Grants::default())),
+        )]));
+        let mut past_the_gap = follow(&board, board.revision());
+
+        let next_request = past_the_gap.apply(Some(&mut cached));
+
+        assert_eq!(
+            next_request.map_err(|disconnect| disconnect.cause()).err(),
+            Some(CloseCause::ReauthenticationRequired)
+        );
+    }
+
+    /// A read of the current state that fails, or a bridge that stops reading the log, leaves
+    /// the board without the changes from then on. The connections that the cache admitted do
+    /// not wait for a read that may never come.
+    #[test]
+    fn given_a_board_that_lost_the_log_should_close_the_connections_that_the_cache_admitted() {
+        let board = board_following_for(TEST_RUN);
+        let login = board.revision();
+        let (mut cached, mut checked) = (alice(Some(login)), alice(None));
+        let (mut cached_follow, mut checked_follow) =
+            (follow(&board, login), follow(&board, login));
+
+        board.show_lost_log();
+
+        assert_eq!(
+            cached_follow
+                .apply(Some(&mut cached))
+                .map_err(|disconnect| disconnect.cause())
+                .err(),
+            Some(CloseCause::ReauthenticationRequired)
+        );
+        assert!(
+            checked_follow.apply(Some(&mut checked)).is_ok(),
+            "Iggy checked its password"
+        );
+    }
+
+    /// The follower's node answers behind its position, or its reads time out. No read reaches
+    /// the end of the log, and the board stops following without a gap. A password change can
+    /// wait unread in the log meanwhile, so a connection that the cache admitted signs in again
+    /// at its next request. One whose password Iggy checked stays, as before.
+    #[tokio::test(start_paused = true)]
+    async fn given_a_board_whose_last_read_to_the_end_is_old_should_close_the_connections_that_the_cache_admitted()
+     {
+        let board = board_following_for(Duration::from_secs(2));
+        let login = board.revision();
+        let (mut cached, mut checked) = (alice(Some(login)), alice(None));
+        let (mut cached_follow, mut checked_follow) =
+            (follow(&board, login), follow(&board, login));
+        let while_following = cached_follow.apply(Some(&mut cached));
+
+        advance(Duration::from_secs(3)).await;
+        let once_old = cached_follow.apply(Some(&mut cached));
+
+        assert!(while_following.is_ok());
+        assert!(
+            !board.missed_changes_since(login),
+            "no gap, only no read to the end"
+        );
+        assert_eq!(
+            once_old.map_err(|disconnect| disconnect.cause()).err(),
+            Some(CloseCause::ReauthenticationRequired)
+        );
+        assert!(
+            checked_follow.apply(Some(&mut checked)).is_ok(),
+            "Iggy checked its password"
+        );
+    }
 
     /// The log line of an unchecked login says why. A shutdown is not a fault, so it counts and
     /// logs as one.
@@ -2388,9 +2693,13 @@ mod tests {
         );
     }
 
+    use kafka_protocol::messages::sync_group_request::SyncGroupRequestAssignment;
+    use kafka_protocol::messages::{GroupId, SyncGroupRequest};
+    use kafka_protocol::protocol::{Encodable, StrBytes};
     use serial_test::serial;
 
     use super::*;
+    use crate::protocol::bounds_guard::validate_sync_group_shape;
 
     async fn tcp_pair() -> (TcpStream, TcpStream) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2808,5 +3117,111 @@ mod tests {
     fn init_tracing_is_idempotent() {
         let _first_guard = init_tracing();
         let _second_guard = init_tracing();
+    }
+
+    #[test]
+    fn given_a_cap_of_zero_should_refuse_the_config_and_name_the_variable() {
+        type ZeroCap = fn(&mut GatewayConfig);
+        let zeroed: [(&str, ZeroCap); 6] = [
+            ("IGGY_KAFKA_MAX_GROUPS", |config| {
+                config.group.max_groups = 0;
+            }),
+            ("IGGY_KAFKA_MAX_MEMBERS_PER_GROUP", |config| {
+                config.group.max_members_per_group = 0;
+            }),
+            ("IGGY_KAFKA_MAX_TOTAL_MEMBERS", |config| {
+                config.group.max_total_members = 0;
+            }),
+            ("IGGY_KAFKA_MAX_MEMBER_BLOB_BYTES", |config| {
+                config.group.max_member_blob_bytes = 0;
+            }),
+            ("IGGY_KAFKA_MAX_GROUP_ROSTER_BYTES", |config| {
+                config.group.max_group_roster_bytes = 0;
+            }),
+            ("IGGY_KAFKA_MAX_TOPICS_PER_ADMIN_REQUEST", |config| {
+                config.max_topics_per_admin_request = 0;
+            }),
+        ];
+        GatewayConfig::default()
+            .check_limits()
+            .expect("the defaults are in range");
+        for (variable, zero) in zeroed {
+            let mut config = GatewayConfig::default();
+            zero(&mut config);
+            let error = config.check_limits().expect_err("0 is refused").to_string();
+            assert!(error.contains(variable), "{error}");
+        }
+    }
+
+    /// The largest member cap is the most assignments that the `SyncGroup` of a group leader
+    /// carries past the bounds guard, one for each member.
+    #[test]
+    fn given_the_largest_member_cap_should_pass_the_sync_group_of_a_full_group() {
+        let sync_group = |members: usize| {
+            let assignments = (0..members)
+                .map(|member| {
+                    SyncGroupRequestAssignment::default()
+                        .with_member_id(StrBytes::from(format!("member-{member}")))
+                        .with_assignment(Bytes::from_static(b"assignment"))
+                })
+                .collect();
+            let request = SyncGroupRequest::default()
+                .with_group_id(GroupId(StrBytes::from_static_str("group")))
+                .with_generation_id(1)
+                .with_member_id(StrBytes::from_static_str("member-0"))
+                .with_assignments(assignments);
+            let mut body = BytesMut::new();
+            request.encode(&mut body, 5).expect("the request encodes");
+            body.freeze()
+        };
+        let with_members = |max_members_per_group| GatewayConfig {
+            group: GroupCoordinatorConfig {
+                max_members_per_group,
+                ..GroupCoordinatorConfig::default()
+            },
+            ..GatewayConfig::default()
+        };
+        let largest = with_members(MAX_REQUEST_ELEMENTS);
+        largest.check_limits().expect("the largest cap is accepted");
+        validate_sync_group_shape(5, &sync_group(MAX_REQUEST_ELEMENTS), largest.max_frame_size)
+            .expect("the guard passes one assignment for each member of a full group");
+
+        let error = with_members(MAX_REQUEST_ELEMENTS + 1)
+            .check_limits()
+            .expect_err("one more member is refused")
+            .to_string();
+        assert!(
+            error.contains("IGGY_KAFKA_MAX_MEMBERS_PER_GROUP"),
+            "{error}"
+        );
+        assert!(
+            validate_sync_group_shape(
+                5,
+                &sync_group(MAX_REQUEST_ELEMENTS + 1),
+                largest.max_frame_size
+            )
+            .is_err(),
+            "the guard refuses one more assignment"
+        );
+    }
+
+    #[tokio::test]
+    async fn given_a_topic_cap_of_zero_the_gateway_should_refuse_to_start() {
+        let config = GatewayConfig {
+            max_topics_per_admin_request: 0,
+            ..GatewayConfig::default()
+        };
+        let (listener, _) = ephemeral_plaintext().await;
+        let (_shutdown, receiver) = broadcast::channel(1);
+        let run = KafkaGateway::new(config).run(vec![listener], receiver);
+        let error = timeout(Duration::from_secs(10), run)
+            .await
+            .expect("the gateway refuses at startup instead of serving")
+            .expect_err("the gateway refuses a cap that refuses every admin request")
+            .to_string();
+        assert!(
+            error.contains("IGGY_KAFKA_MAX_TOPICS_PER_ADMIN_REQUEST"),
+            "{error}"
+        );
     }
 }

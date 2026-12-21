@@ -308,7 +308,7 @@ An admin client sends the describe of a broker to that broker, so each gateway a
 | `log.segment.bytes` | `1073741824` | 5 |
 | `message.max.bytes` | The largest batch that Produce takes | 5 |
 | `min.insync.replicas` | The majority of `default.replication.factor`. `1` before the first read | 4 after the first read, else 5 |
-| `num.partitions` | `1`, the count that `CreateTopics` gives for `-1`. Auto topic creation uses `IGGY_KAFKA_AUTO_CREATE_TOPICS_PARTITIONS` | 5 |
+| `num.partitions` | `IGGY_KAFKA_TOPIC_PARTITIONS`, `1` by default. Auto topic creation and a `CreateTopics` that sends `-1` both create this many partitions | 4 when set, else 5 |
 | `unclean.leader.election.enable` | `false` | 5 |
 
 Every entry is read only, because the gateway changes no broker configuration. At startup, the
@@ -420,8 +420,10 @@ Kafka orders these tests differently, see "Limitations".
 | Topic does not exist | `UNKNOWN_TOPIC_OR_PARTITION` (3) | Tested before the configuration keys, so a missing topic is not `INVALID_CONFIG` |
 | Null value on `AlterConfigs` | `INVALID_REQUEST` (42) | Kafka's text. Tested before the topic lookup |
 | Duplicate configuration name, null value, or unknown operation on `IncrementalAlterConfigs` | `INVALID_REQUEST` (42) | Texts under "What `IncrementalAlterConfigs` does". Tested before the topic lookup, so a missing topic gets this code too |
-| More than 100 distinct topic names, or for `DescribeConfigs` more than 100 distinct topic names and broker resources together | `POLICY_VIOLATION` (44) | Every resource in the request, tested before the bridge-availability test. A broker resource counts each time it appears |
+| More than 100 distinct topic names, or for `DescribeConfigs` more than 100 distinct topic names and broker resources together. `IGGY_KAFKA_MAX_TOPICS_PER_ADMIN_REQUEST` sets the number | `POLICY_VIOLATION` (44) | Every resource in the request, tested before the bridge-availability test. A broker resource counts each time it appears |
 | A topic name repeated across resources | `INVALID_REQUEST` (42) | Every occurrence of the duplicate, not only the second one. CreateTopics answers a repeated topic name the same way. `IncrementalAlterConfigs` adds Kafka's message, `Each resource must appear at most once.` |
+| A `DescribeConfigs` response larger than `IGGY_KAFKA_MAX_FRAME_SIZE` | `POLICY_VIOLATION` (44) | The resources whose results do not fit. The results are kept in request order while they fit, and every later resource gets this code. The gateway warns |
+| More than 4096 array elements in one request: resources, configuration entries and keys together | `INVALID_REQUEST` (42) | One error for the whole request, before it is read. With one entry per topic, an alter request reaches 2048 topics. No variable raises the number. The gateway warns |
 
 Unknown tagged fields at the request, resource, or configuration-entry level are ignored, not
 rejected.

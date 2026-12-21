@@ -16,8 +16,52 @@
 // under the License.
 
 use super::*;
+use crate::partition_reconciler::{
+    BootLoad, allow_history_acknowledgements, committed_target, load_boot_copies,
+    partitions_awaiting_load, reconcile_namespace,
+};
+use consensus::CopyHistory;
+use partitions::WakeAt;
 
 const OTHER_CONFIG_KEY: &str = "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=";
+
+#[compio::test]
+async fn given_a_fenced_copy_when_rebuilding_should_keep_counting_it_until_mounted() {
+    let tmp = tempfile::tempdir().expect("data directory");
+    let config = test_config(&tmp);
+    let mux = TestMux::default();
+    seed_stream(&mux, 1, "stream-a");
+    seed_topic(&mux, 2, 0, "topic-a", vec![assignment(0, 1)]);
+    let shard = build_test_shard(0, &config, mux);
+    let ctx = make_ctx(Rc::clone(&shard), Rc::new(config));
+    let namespace = IggyNamespace::new(0, 0, 0);
+    let partitions = shard.plane.partitions();
+    partitions.refuse(namespace, 2);
+    assert_eq!(partitions_awaiting_load(&ctx), Some(1));
+    partitions.untombstone(&namespace);
+    assert_eq!(partitions_awaiting_load(&ctx), Some(1));
+    reconcile_pass(&ctx).await;
+    reconcile_pass(&ctx).await;
+    assert_eq!(partitions_awaiting_load(&ctx), Some(0));
+}
+
+#[compio::test]
+async fn given_a_refused_assigned_copy_when_reporting_rejoin_should_keep_the_slot_blocked() {
+    let tmp = tempfile::tempdir().expect("data directory");
+    let config = test_config(&tmp);
+    let mux = TestMux::default();
+    seed_stream(&mux, 1, "stream-a");
+    seed_topic(&mux, 2, 0, "topic-a", vec![assignment(0, 1)]);
+    let shard = build_test_shard(0, &config, mux);
+    let ctx = make_ctx(Rc::clone(&shard), Rc::new(config));
+    shard
+        .plane
+        .partitions()
+        .refuse(IggyNamespace::new(0, 0, 0), 2);
+    reconcile_pass(&ctx).await;
+    reconcile_pass(&ctx).await;
+    assert_eq!(shard.metrics().partitions_awaiting_load_value(), 1);
+}
 
 #[compio::test]
 async fn given_partitions_boot_left_unbuilt_when_passes_load_them_should_count_only_those_still_waiting()
@@ -40,8 +84,8 @@ async fn given_partitions_boot_left_unbuilt_when_passes_load_them_should_count_o
     shard.plane.partitions().refuse(refused, 1);
     ctx.mark_unbuilt(
         (0..2)
-            .map(|partition_id| IggyNamespace::new(0, 0, partition_id))
-            .chain([refused]),
+            .map(|id| (IggyNamespace::new(0, 0, id), u64::try_from(id).unwrap() + 1))
+            .chain([(refused, 1)]),
     );
 
     assert_eq!(shard.metrics().partitions_awaiting_load_value(), 2);
@@ -49,10 +93,408 @@ async fn given_partitions_boot_left_unbuilt_when_passes_load_them_should_count_o
     assert_eq!(
         shard.metrics().partitions_awaiting_load_value(),
         3,
-        "a refused copy does not wait for a load"
+        "an unassigned copy does not block rejoin"
     );
     reconcile_pass(&ctx).await;
     assert_eq!(shard.metrics().partitions_awaiting_load_value(), 0);
+}
+
+#[compio::test]
+async fn given_existing_copies_when_boot_hits_the_disk_limit_should_drain_loads_and_resume_in_order()
+ {
+    let tmp = TempDir::new().expect("data directory");
+    let config = Rc::new(test_config(&tmp));
+    let count = DISK_VISITS_PER_PASS + 1;
+    let start = || {
+        let mux = TestMux::default();
+        seed_stream(&mux, 1, "stream-a");
+        seed_topic(
+            &mux,
+            2,
+            0,
+            "topic-a",
+            (0..u32::try_from(count).unwrap())
+                .map(|index| assignment(index, u64::from(index) + 1))
+                .collect(),
+        );
+        make_ctx(build_test_shard(0, &config, mux), Rc::clone(&config))
+    };
+    {
+        let ctx = start();
+        reconcile_pass(&ctx).await;
+        reconcile_pass(&ctx).await;
+        assert_eq!(ctx.shard.plane.partitions().len(), count);
+    }
+
+    let ctx = start();
+    let partitions = ctx.shard.plane.partitions();
+    let names = (0..count)
+        .map(|id| IggyNamespace::new(0, 0, id))
+        .collect::<Vec<_>>();
+    ctx.mark_unbuilt(
+        names
+            .iter()
+            .map(|&ns| (ns, committed_target(&ctx, ns).unwrap().created_revision)),
+    );
+    assert!(reconcile_once(&ctx).await);
+    assert_eq!(partitions.len(), 0, "only the pump installs copies");
+    assert!(
+        !ctx.shard
+            .has_staged_insert_owned(names[DISK_VISITS_PER_PASS])
+    );
+    ctx.shard.apply_reconcile_ops();
+    assert_eq!(
+        partitions.namespaces().copied().collect::<Vec<_>>(),
+        names[..DISK_VISITS_PER_PASS]
+    );
+    assert_eq!(partitions.awaiting_load_count(), 1);
+    assert!(!reconcile_once(&ctx).await);
+    ctx.shard.apply_reconcile_ops();
+    assert_eq!(partitions.namespaces().copied().collect::<Vec<_>>(), names);
+    assert_eq!(partitions.awaiting_load_count(), 0);
+    assert!(ctx.failure_state.borrow().is_empty());
+}
+
+async fn recovered_copy(tmp: &TempDir) -> (Rc<ReconcilerCtx>, StorageDates, IggyNamespace) {
+    let config = test_config(tmp);
+    let mux = TestMux::default();
+    seed_stream(&mux, 1, "stream-a");
+    seed_topic(&mux, 2, 0, "topic-a", vec![assignment(0, 1)]);
+    let shard = build_test_shard(0, &config, mux);
+    let ctx = make_ctx(shard, Rc::new(config));
+    let ns = IggyNamespace::new(0, 0, 0);
+    let directory = ctx.config.get_partition_path(0, 0, 0);
+    std::fs::create_dir_all(&directory).expect("existing copy");
+    // The metadata recovery discovered this copy after the boot inventory.
+    fill_pending(&ctx, FullRoundTrigger::Boot).await;
+    let dates = StorageDates::read(&ctx.config.get_system_path())
+        .await
+        .unwrap();
+    (ctx, dates, ns)
+}
+
+async fn queue_recovered_copy(tmp: &TempDir) -> (Rc<ReconcilerCtx>, StorageDates, Vec<BootLoad>) {
+    let (ctx, dates, ns) = recovered_copy(tmp).await;
+    let mut loads = Vec::new();
+    let mut counters = PassCounters::default();
+    let target = committed_target(&ctx, ns).unwrap();
+    assert_eq!(
+        Box::pin(reconcile_target(
+            &ctx,
+            dates,
+            ns,
+            target,
+            &mut counters,
+            &mut loads
+        ))
+        .await,
+        Convergence::Pending
+    );
+    assert_eq!(loads.len(), 1);
+    (ctx, dates, loads)
+}
+
+#[compio::test]
+async fn given_an_unbuilt_copy_when_ids_return_before_the_first_visit_should_discard_unmarked_files()
+ {
+    let tmp = TempDir::new().unwrap();
+    let (ctx, dates, ns) = recovered_copy(&tmp).await;
+    let mux = &ctx.shard.plane.metadata().mux_stm;
+    seed_delete_topic(mux, 3, 0, 0);
+    seed_topic(mux, 4, 0, "replacement", vec![assignment(0, 1)]);
+    assert_unmarked_copy_discarded(&ctx, dates, ns).await;
+}
+
+async fn incremental_removal(tmp: &TempDir) -> (Rc<ReconcilerCtx>, IggyNamespace) {
+    let config = test_config(tmp);
+    let mux = TestMux::default();
+    seed_stream(&mux, 1, "stream-a");
+    let shard = build_test_shard(0, &config, mux);
+    let ctx = make_ctx(shard, Rc::new(config));
+    fold_changes(&ctx).await;
+    ctx.finish_round();
+    let mux = &ctx.shard.plane.metadata().mux_stm;
+    let ns = IggyNamespace::new(0, 0, 0);
+    seed_topic(mux, 2, 0, "topic-a", vec![assignment(0, 1)]);
+    seed_delete_topic(mux, 3, 0, 0);
+    (ctx, ns)
+}
+
+#[compio::test]
+async fn given_a_create_and_delete_in_one_batch_when_reconciling_should_remove_unmarked_files() {
+    let tmp = TempDir::new().unwrap();
+    let (ctx, ns) = incremental_removal(&tmp).await;
+    let directory = ctx.config.get_partition_path(0, 0, 0);
+    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::write(Path::new(&directory).join("log"), b"deleted messages").unwrap();
+    reconcile_pass(&ctx).await;
+    assert!(!Path::new(&directory).exists());
+    assert!(!ctx.shard.plane.partitions().is_tombstoned(&ns));
+    assert!(!ctx.unbuilt_owned.borrow().contains_key(&ns));
+}
+
+#[compio::test]
+async fn given_a_removed_copy_when_no_directory_exists_should_converge_without_a_tombstone() {
+    let tmp = TempDir::new().unwrap();
+    let (ctx, ns) = incremental_removal(&tmp).await;
+    reconcile_once(&ctx).await;
+    assert!(!ctx.pending.borrow().contains(&ns));
+    assert!(!ctx.shard.plane.partitions().is_tombstoned(&ns));
+    assert!(!ctx.unbuilt_owned.borrow().contains_key(&ns));
+}
+
+#[compio::test]
+async fn given_incremental_changes_when_ids_return_before_the_first_visit_should_discard_unmarked_files()
+ {
+    let tmp = TempDir::new().unwrap();
+    let (ctx, ns) = incremental_removal(&tmp).await;
+    std::fs::create_dir_all(ctx.config.get_partition_path(0, 0, 0)).unwrap();
+    let mux = &ctx.shard.plane.metadata().mux_stm;
+    seed_topic(mux, 4, 0, "replacement", vec![assignment(0, 1)]);
+    assert!(fold_changes(&ctx).await);
+    assert!(ctx.full_round.get().is_none());
+    let dates = StorageDates::read(&ctx.config.get_system_path())
+        .await
+        .unwrap();
+    assert_unmarked_copy_discarded(&ctx, dates, ns).await;
+}
+
+async fn assert_unmarked_copy_discarded(
+    ctx: &ReconcilerCtx,
+    dates: StorageDates,
+    ns: IggyNamespace,
+) {
+    let mut loads = Vec::new();
+    let mut counters = PassCounters::default();
+    assert_eq!(
+        Box::pin(reconcile_namespace(
+            ctx,
+            dates,
+            ns,
+            &mut counters,
+            &mut loads
+        ))
+        .await,
+        Convergence::Pending
+    );
+    assert!(loads.is_empty());
+    assert!(!Path::new(&ctx.config.get_partition_path(0, 0, 0)).exists());
+}
+
+#[compio::test]
+async fn given_a_failed_first_lookup_when_ids_return_should_not_adopt_unmarked_files() {
+    let tmp = TempDir::new().unwrap();
+    let (ctx, dates, ns) = recovered_copy(&tmp).await;
+    let directory = ctx.config.get_partition_path(0, 0, 0);
+    let parent = Path::new(&directory).parent().unwrap();
+    let saved = tmp.path().join("saved");
+    std::fs::rename(parent, &saved).unwrap();
+    std::fs::write(parent, []).unwrap();
+    let mut loads = Vec::new();
+    let mut counters = PassCounters::default();
+    let revision = committed_target(&ctx, ns).unwrap().created_revision;
+    assert_eq!(
+        Box::pin(reconcile_namespace(
+            &ctx,
+            dates,
+            ns,
+            &mut counters,
+            &mut loads
+        ))
+        .await,
+        Convergence::Pending
+    );
+    assert!(loads.is_empty());
+    assert_eq!(ctx.unbuilt_owned.borrow().get(&ns), Some(&revision));
+
+    let mux = &ctx.shard.plane.metadata().mux_stm;
+    seed_delete_topic(mux, 3, 0, 0);
+    seed_topic(mux, 4, 0, "replacement", vec![assignment(0, 1)]);
+    std::fs::remove_file(parent).unwrap();
+    std::fs::rename(saved, parent).unwrap();
+    ctx.record_success(ns, FailureCause::Add);
+    assert_eq!(
+        Box::pin(reconcile_namespace(
+            &ctx,
+            dates,
+            ns,
+            &mut counters,
+            &mut loads
+        ))
+        .await,
+        Convergence::Pending
+    );
+    assert!(loads.is_empty());
+    assert!(!Path::new(&directory).exists());
+}
+
+#[compio::test]
+async fn given_a_queued_boot_load_when_the_stream_is_deleted_should_skip_the_copy_and_remove_its_files()
+ {
+    let tmp = TempDir::new().unwrap();
+    let (ctx, dates, loads) = queue_recovered_copy(&tmp).await;
+    let ns = loads[0].ns;
+    let mut counters = PassCounters::default();
+    seed_delete_stream(&ctx.shard.plane.metadata().mux_stm, 3, 0);
+    Box::pin(load_boot_copies(&ctx, dates, loads, &mut counters)).await;
+    assert_eq!(counters.deferred, 1);
+    assert!(!ctx.shard.has_staged_insert_owned(ns));
+    assert!(ctx.pending.borrow().contains(&ns));
+    reconcile_pass(&ctx).await;
+    assert!(!Path::new(&ctx.config.get_partition_path(0, 0, 0)).exists());
+}
+
+#[compio::test]
+async fn given_a_queued_boot_load_when_ids_are_reused_should_remove_only_unmarked_files() {
+    for marked in [false, true] {
+        let tmp = TempDir::new().unwrap();
+        let (ctx, dates, loads) = queue_recovered_copy(&tmp).await;
+        let ns = loads[0].ns;
+        let mux = &ctx.shard.plane.metadata().mux_stm;
+        seed_delete_topic(mux, 3, 0, 0);
+        seed_topic(mux, 4, 0, "replacement", vec![assignment(0, 1)]);
+        let revision = committed_target(&ctx, ns).unwrap().created_revision;
+        assert_ne!(revision, loads[0].checked.metadata.created_revision);
+        let directory = ctx.config.get_partition_path(0, 0, 0);
+        if marked {
+            partitions::write_created_revision(&directory, revision)
+                .await
+                .unwrap();
+        }
+        let mut counters = PassCounters::default();
+        Box::pin(load_boot_copies(&ctx, dates, loads, &mut counters)).await;
+        assert_eq!(counters.deferred, 1);
+        assert!(!ctx.shard.has_staged_insert_owned(ns));
+        assert!(ctx.pending.borrow().contains(&ns));
+        assert_eq!(Path::new(&directory).exists(), marked);
+        assert_eq!(ctx.shard.plane.partitions().is_tombstoned(&ns), !marked);
+    }
+}
+
+#[compio::test]
+async fn given_a_removed_boot_load_when_ids_return_next_pass_should_not_adopt_unmarked_files() {
+    for marked in [false, true] {
+        let tmp = TempDir::new().unwrap();
+        let (ctx, dates, loads) = queue_recovered_copy(&tmp).await;
+        let ns = loads[0].ns;
+        let mux = &ctx.shard.plane.metadata().mux_stm;
+        seed_delete_topic(mux, 3, 0, 0);
+        let mut counters = PassCounters::default();
+        Box::pin(load_boot_copies(&ctx, dates, loads, &mut counters)).await;
+        assert_eq!(counters.deferred, 1);
+        assert!(ctx.pending.borrow().contains(&ns));
+        seed_topic(mux, 4, 0, "replacement", vec![assignment(0, 1)]);
+        let directory = ctx.config.get_partition_path(0, 0, 0);
+        if marked {
+            let revision = committed_target(&ctx, ns).unwrap().created_revision;
+            partitions::write_created_revision(&directory, revision)
+                .await
+                .unwrap();
+        }
+        let mut next = Vec::new();
+        assert_eq!(
+            Box::pin(reconcile_namespace(
+                &ctx,
+                dates,
+                ns,
+                &mut counters,
+                &mut next
+            ))
+            .await,
+            Convergence::Pending
+        );
+        assert_eq!(Path::new(&directory).exists(), marked);
+        assert_eq!(ctx.shard.plane.partitions().is_tombstoned(&ns), !marked);
+        assert_eq!(next.len(), usize::from(marked));
+    }
+}
+
+#[compio::test]
+async fn given_reused_ids_when_the_marker_read_fails_should_keep_the_queued_revision() {
+    let tmp = TempDir::new().unwrap();
+    let (ctx, dates, loads) = queue_recovered_copy(&tmp).await;
+    let ns = loads[0].ns;
+    let revision = loads[0].checked.metadata.created_revision;
+    let mux = &ctx.shard.plane.metadata().mux_stm;
+    seed_delete_topic(mux, 3, 0, 0);
+    let mut counters = PassCounters::default();
+    Box::pin(load_boot_copies(&ctx, dates, loads, &mut counters)).await;
+    seed_topic(mux, 4, 0, "replacement", vec![assignment(0, 1)]);
+    let directory = ctx.config.get_partition_path(0, 0, 0);
+    let marker = Path::new(&directory).join(partitions::CREATED_REVISION_FILE);
+    std::fs::write(&marker, []).unwrap();
+    let mut next = Vec::new();
+    assert_eq!(
+        Box::pin(reconcile_namespace(
+            &ctx,
+            dates,
+            ns,
+            &mut counters,
+            &mut next
+        ))
+        .await,
+        Convergence::Pending
+    );
+    assert!(next.is_empty());
+    assert_eq!(ctx.unbuilt_owned.borrow()[&ns], revision);
+    assert!(marker.exists());
+
+    std::fs::remove_file(marker).unwrap();
+    ctx.record_success(ns, FailureCause::Add);
+    assert_eq!(
+        Box::pin(reconcile_namespace(
+            &ctx,
+            dates,
+            ns,
+            &mut counters,
+            &mut next
+        ))
+        .await,
+        Convergence::Pending
+    );
+    assert!(next.is_empty());
+    assert!(!Path::new(&directory).exists());
+}
+
+#[compio::test]
+async fn given_a_sleeping_copy_when_checking_its_history_should_wake_only_to_record_it() {
+    let tmp = TempDir::new().expect("data directory");
+    let config = test_config(&tmp);
+    let mux = TestMux::default();
+    seed_stream(&mux, 1, "stream-a");
+    seed_topic(&mux, 2, 0, "topic-a", vec![assignment(0, 1)]);
+    let shard = build_test_shard(0, &config, mux);
+    let ctx = make_ctx(Rc::clone(&shard), Rc::new(config));
+    reconcile_pass(&ctx).await;
+
+    let partitions = shard.plane.partitions();
+    let ns = IggyNamespace::new(0, 0, 0);
+    let copy = partitions.remove(&ns).expect("mounted copy");
+    copy.consensus().set_copy_history(CopyHistory::Unbuilt);
+    let slot = partitions.insert(ns, copy);
+    let deadline = WakeAt {
+        tick: 100,
+        micros: u64::MAX,
+    };
+    partitions.settle(&ns, Some(deadline));
+
+    ctx.record_failure(ns, FailureCause::HistoryMark, Instant::now());
+    allow_history_acknowledgements(&ctx).await;
+    assert_eq!(partitions.unsettled_history(), [ns]);
+    assert!(partitions.sleeper(*slot, 0).is_some());
+
+    ctx.record_success(ns, FailureCause::HistoryMark);
+    allow_history_acknowledgements(&ctx).await;
+    assert!(partitions.sleeper(*slot, 0).is_none());
+    assert!(
+        partitions
+            .peek_by_ns(&ns)
+            .unwrap()
+            .consensus()
+            .holds_history_record()
+    );
+    allow_history_acknowledgements(&ctx).await;
+    assert_eq!(partitions.unsettled_history().len(), 0);
 }
 
 #[compio::test]
@@ -176,7 +618,13 @@ async fn given_a_live_partition_when_its_topic_enables_tiered_storage_should_ask
     let config = test_config(&tmp);
     let mux = TestMux::default();
     seed_stream(&mux, 1, "stream-a");
-    seed_topic(&mux, 2, 0, "topic-a", vec![assignment(0, 1)]);
+    seed_topic(
+        &mux,
+        2,
+        0,
+        "topic-a",
+        vec![assignment(0, 1), assignment(1, 2)],
+    );
     let shard = build_test_shard(0, &config, mux);
     let ctx = make_ctx(Rc::clone(&shard), Rc::new(config));
     let ns = IggyNamespace::new(0, 0, 0);
@@ -206,8 +654,24 @@ async fn given_a_live_partition_when_its_topic_enables_tiered_storage_should_ask
         .mux_stm
         .update(build_prepare(3, Operation::UpdateTopicResolved, &enable))
         .expect("UpdateTopic apply succeeds");
-    reconcile_pass(&ctx).await;
+    reconcile_once(&ctx).await;
+    assert_eq!(pending(), Some(None), "only the pump may start tiering");
+    let replaced = IggyNamespace::new(0, 0, 1);
+    let replacement = partitions
+        .get_mut_by_ns(&replaced)
+        .expect("second partition is live");
+    replacement.set_created_revision(replacement.created_revision() + 1);
+    shard.apply_reconcile_ops();
 
+    assert_eq!(
+        partitions.with_partition(&replaced, IggyPartition::pending_tiering),
+        Some(None),
+        "a refresh staged for the previous incarnation must be discarded"
+    );
+    assert!(
+        !shard.reconcile_needed_contains(ns),
+        "a refresh must not stage another pass"
+    );
     let created_revision = partitions
         .with_partition(&ns, IggyPartition::created_revision)
         .expect("the partition is live");
@@ -241,6 +705,7 @@ async fn given_a_tiered_topic_when_its_partition_is_built_should_ask_it_to_start
         },
         derived_options: WireOptions::empty(),
         partitions: vec![assignment(0, 1)],
+        initial_segments_count: 1,
     };
     mux.update(build_prepare(
         2,
@@ -291,6 +756,7 @@ async fn given_topic_with_unknown_critical_option_when_reconciling_should_not_bu
         derived_options: resource_options_to_wire(&unreadable, OptionsProvenance::All)
             .expect("options encode"),
         partitions: vec![assignment(0, 1)],
+        initial_segments_count: 1,
     };
     mux.update(build_prepare(
         2,
@@ -365,15 +831,15 @@ async fn given_only_backed_off_add_when_reconciling_should_skip_until_retry_is_d
             .sum::<u32>()
     };
 
-    reconcile_once(&ctx).await;
+    Box::pin(reconcile_once(&ctx)).await;
     assert_eq!(attempts(), 1, "the stream key does not open here");
-    reconcile_once(&ctx).await;
+    Box::pin(reconcile_once(&ctx)).await;
     assert_eq!(attempts(), 1, "a backed-off build must wait for its retry");
 
     for record in ctx.failure_state.borrow_mut().values_mut() {
         record.next_retry_at = Instant::now();
     }
-    reconcile_once(&ctx).await;
+    Box::pin(reconcile_once(&ctx)).await;
     assert_eq!(attempts(), 2, "a due retry must build again");
 }
 
@@ -392,7 +858,7 @@ async fn given_unbuilt_encrypted_partition_when_its_stream_is_deleted_should_rem
         let ns = IggyNamespace::new(0, 0, 0);
         std::fs::create_dir_all(&partition_dir).expect("prior partition files");
         if boot_deferred {
-            ctx.mark_unbuilt([ns]);
+            ctx.mark_unbuilt([(ns, 1)]);
         } else {
             reconcile_pass(&ctx).await;
             assert!(
@@ -536,17 +1002,19 @@ async fn mid_pass_recreate_tears_down_only_an_unmarked_directory() {
 
         let target = CommittedTarget {
             created_revision: snapshot_epoch,
-            delete_watermark: 0,
+            delete_watermark: None,
         };
-        let convergence = reconcile_target(
+        let dates = StorageDates::read(&ctx.config.get_system_path())
+            .await
+            .unwrap();
+        let convergence = Box::pin(reconcile_target(
             &ctx,
-            StorageDates::read(&ctx.config.get_system_path())
-                .await
-                .unwrap(),
+            dates,
             ns,
             target,
             &mut PassCounters::default(),
-        )
+            &mut Vec::new(),
+        ))
         .await;
 
         assert_eq!(convergence, Convergence::Pending, "marked: {marked}");
@@ -619,7 +1087,7 @@ async fn confirm_remove_rolls_back_what_the_metadata_delete_could_not_reach() {
     let ctx = make_ctx(Rc::clone(&shard), Rc::new(config));
     let ns = IggyNamespace::new(0, 0, 0);
 
-    reconcile_once(&ctx).await;
+    Box::pin(reconcile_once(&ctx)).await;
     ctx.shard.apply_reconcile_ops();
     let stats = fetch_partition_build_inputs(&ctx, ns)
         .expect("materialised namespace has stats")
@@ -633,7 +1101,7 @@ async fn confirm_remove_rolls_back_what_the_metadata_delete_could_not_reach() {
     stats.increment_size_bytes(100);
     assert_eq!(stream_size(&ctx), 100);
 
-    reconcile_once(&ctx).await;
+    Box::pin(reconcile_once(&ctx)).await;
     ctx.shard.apply_reconcile_ops();
 
     assert_eq!(
@@ -661,7 +1129,7 @@ async fn teardown_evicts_a_registry_entry_the_metadata_delete_never_named() {
     let ctx = make_ctx(Rc::clone(&shard), Rc::new(config));
     let ns = IggyNamespace::new(0, 0, 0);
 
-    reconcile_once(&ctx).await;
+    Box::pin(reconcile_once(&ctx)).await;
     ctx.shard.apply_reconcile_ops();
     let inputs = fetch_partition_build_inputs(&ctx, ns).expect("materialised namespace has stats");
     let (stats, partition) = (inputs.stats, inputs.metadata);
@@ -681,7 +1149,7 @@ async fn teardown_evicts_a_registry_entry_the_metadata_delete_never_named() {
         .increment_size_bytes(100);
     assert_eq!(stream_size(&ctx), 100);
 
-    reconcile_once(&ctx).await;
+    Box::pin(reconcile_once(&ctx)).await;
     ctx.shard.apply_reconcile_ops();
 
     assert!(
@@ -721,7 +1189,7 @@ async fn second_pass_does_not_rebuild_a_namespace_already_staged() {
     let ctx = make_ctx(Rc::clone(&shard), Rc::new(config));
     let ns = IggyNamespace::new(0, 0, 0);
 
-    reconcile_once(&ctx).await;
+    Box::pin(reconcile_once(&ctx)).await;
     assert!(
         ctx.shard.has_staged_insert_owned(ns),
         "the first pass must leave an unapplied InsertOwned to guard against"
@@ -729,7 +1197,7 @@ async fn second_pass_does_not_rebuild_a_namespace_already_staged() {
 
     // Second pass while that op is still queued: `partitions.contains(ns)`
     // is false, so only the staged-op guard can stop the rebuild.
-    reconcile_once(&ctx).await;
+    Box::pin(reconcile_once(&ctx)).await;
 
     ctx.shard.apply_reconcile_ops();
     assert_eq!(
@@ -791,14 +1259,16 @@ async fn discarded_build_leaves_live_partition_offset_intact() {
             .await
             .expect("storage dates"),
         ctx.shard.plane.partitions().config(),
-        ns,
-        Arc::clone(&stats),
-        LIVE_EPOCH,
-        0,
-        0,
-        iggy_common::TopicRuntimeOptions::default(),
-        CLUSTER_ID,
-        0,
+        FreshPartition {
+            namespace: ns,
+            stats: Arc::clone(&stats),
+            created_revision: LIVE_EPOCH,
+            created_op: 0,
+            created_at_us: 0,
+            runtime_options: iggy_common::TopicRuntimeOptions::default().into(),
+            cluster_id: CLUSTER_ID,
+            self_replica_id: 0,
+        },
         consensus::ReplicaSet::all(1),
         created_view(&ctx, ns),
         Rc::clone(&ctx.shard.bus),
@@ -827,14 +1297,16 @@ async fn discarded_build_leaves_live_partition_offset_intact() {
             .await
             .expect("storage dates"),
         ctx.shard.plane.partitions().config(),
-        ns,
-        Arc::clone(&stats),
-        LIVE_EPOCH + 1,
-        0,
-        0,
-        iggy_common::TopicRuntimeOptions::default(),
-        CLUSTER_ID,
-        0,
+        FreshPartition {
+            namespace: ns,
+            stats: Arc::clone(&stats),
+            created_revision: LIVE_EPOCH + 1,
+            created_op: 0,
+            created_at_us: 0,
+            runtime_options: iggy_common::TopicRuntimeOptions::default().into(),
+            cluster_id: CLUSTER_ID,
+            self_replica_id: 0,
+        },
         consensus::ReplicaSet::all(1),
         created_view(&ctx, ns),
         Rc::clone(&ctx.shard.bus),
@@ -1078,5 +1550,96 @@ async fn reconcile_removes_partitions_on_delete_stream() {
     assert!(
         shard.shards_table().namespaces().is_empty(),
         "shards_table must be empty after DeleteStream"
+    );
+}
+
+/// A switch between `geo` and `geo_tiered` is a topic update, so the
+/// reconciler is what tells each live partition how to write its next sends.
+#[compio::test]
+async fn given_a_live_geo_partition_when_its_topic_switches_mode_should_write_the_new_way() {
+    let tmp = TempDir::new().expect("tempdir for system path");
+    let config = test_config(&tmp);
+    let mux = TestMux::default();
+    seed_stream(&mux, 1, "stream-a");
+    let geo_options = ResourceOptions::from_iter(
+        [
+            (OptionKey::TopicType, "geo"),
+            (OptionKey::GeoMode, "geo"),
+            (OptionKey::Durability, "persisted"),
+            (OptionKey::ConsumerOffsetDurability, "persisted"),
+        ]
+        .map(|(key, value)| {
+            (
+                HeaderKey::from(key),
+                OptionValue::explicit(HeaderValue::try_from(value).expect("a short text value")),
+            )
+        }),
+    );
+    let request = CreateTopicWithAssignmentsRequest {
+        request: CreateTopicRequest {
+            stream_id: WireIdentifier::numeric(0),
+            partitions_count: 1,
+            name: WireName::new("topic-a").expect("test topic name fits WireName"),
+            options: resource_options_to_wire(&geo_options, OptionsProvenance::All)
+                .expect("options fit the wire"),
+        },
+        derived_options: WireOptions::empty(),
+        partitions: vec![assignment(0, 1)],
+        initial_segments_count: 1,
+    };
+    mux.update(build_prepare(
+        2,
+        Operation::CreateTopicWithAssignments,
+        &request,
+    ))
+    .expect("CreateTopicWithAssignments apply succeeds");
+    let shard = build_test_shard(0, &config, mux);
+    let ctx = make_ctx(Rc::clone(&shard), Rc::new(config));
+    let ns = IggyNamespace::new(0, 0, 0);
+    reconcile_pass(&ctx).await;
+    reconcile_pass(&ctx).await;
+    let partitions = shard.plane.partitions();
+    let places = || partitions.with_partition(&ns, IggyPartition::places_batches);
+    assert_eq!(places(), Some(true), "a geo partition places its batches");
+
+    let switch_mode = |op, mode: &str| {
+        let switch = UpdateTopicResolvedRequest {
+            stream_id: WireIdentifier::numeric(0),
+            topic_id: WireIdentifier::numeric(0),
+            name: None,
+            explicit_options: resource_options_to_wire(
+                &ResourceOptions::from([(
+                    HeaderKey::from(OptionKey::GeoMode),
+                    OptionValue::explicit(HeaderValue::try_from(mode).expect("a mode name")),
+                )]),
+                OptionsProvenance::All,
+            )
+            .expect("options fit the wire"),
+            derived_options: WireOptions::empty(),
+        };
+        let applied = shard
+            .plane
+            .metadata()
+            .mux_stm
+            .update(build_prepare(op, Operation::UpdateTopicResolved, &switch))
+            .expect("UpdateTopic apply succeeds");
+        assert_eq!(applied.code, 0, "{mode}");
+    };
+    for (op, mode, placed) in [(3, "geo_tiered", false), (4, "geo", true)] {
+        switch_mode(op, mode);
+        reconcile_once(&ctx).await;
+        assert_eq!(places(), Some(!placed), "only the pump may switch modes");
+        shard.apply_reconcile_ops();
+        assert_eq!(places(), Some(placed), "{mode}");
+    }
+
+    switch_mode(5, "geo_tiered");
+    reconcile_once(&ctx).await;
+    switch_mode(6, "geo");
+    shard.apply_reconcile_ops();
+    assert_eq!(
+        places(),
+        Some(true),
+        "the pump must use the latest committed mode"
     );
 }

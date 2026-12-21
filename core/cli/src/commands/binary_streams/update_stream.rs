@@ -22,13 +22,16 @@ use core::fmt;
 use iggy_common::{Client, Identifier, StreamUpdateOptions};
 use tracing::{Level, event};
 
+/// Changes the name or the options of a stream.
 pub struct UpdateStreamCmd {
     stream_id: Identifier,
     options: StreamUpdateOptions,
 }
 
 impl UpdateStreamCmd {
-    pub fn new(stream_id: Identifier, options: StreamUpdateOptions) -> Self {
+    /// Creates the command that applies `options` to the stream `stream_id`.
+    #[must_use]
+    pub const fn new(stream_id: Identifier, options: StreamUpdateOptions) -> Self {
         Self { stream_id, options }
     }
 

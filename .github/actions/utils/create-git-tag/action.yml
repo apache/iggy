@@ -121,6 +121,16 @@ runs:
           echo "${peeled:-${raw}}"
         }
 
+        tag_recovery() {
+          echo "   Verify the intended release commit."
+          if [[ "$TAG" == php-sdk-* ]]; then
+            echo "   Keep the PHP tag. The mirror refuses to move a published version."
+          else
+            echo "   To remove an incorrect tag, use git push --delete origin $TAG"
+          fi
+          echo "   To publish a correction, bump the version and rerun the publish workflow."
+        }
+
         # Idempotency: if the tag already exists on the remote, accept it
         # ONLY if it points at the same commit we're being asked to tag.
         # Before this, the early-skip path checked name existence only and
@@ -138,9 +148,7 @@ runs:
             exit 0
           fi
           echo "❌ Tag ${TAG} exists on remote at ${EXISTING_SHA}, but this run wants it at ${COMMIT}"
-          echo "   Recovery (verify the intended release commit first):"
-          echo "     - delete the wrong tag:   git push --delete origin ${TAG}"
-          echo "     - or bump the version and rerun the publish workflow"
+          tag_recovery
           exit 1
         fi
 
@@ -214,7 +222,5 @@ runs:
 
         echo "❌ Tag ${TAG} exists on remote at ${REMOTE_SHA} but this run wanted ${COMMIT}"
         echo "   This is the 'rc1 failure shape': the tag points at the wrong commit."
-        echo "   Recovery (verify the intended release commit first):"
-        echo "     - delete the wrong tag:   git push --delete origin ${TAG}"
-        echo "     - or bump the version and rerun the publish workflow"
+        tag_recovery
         exit 1

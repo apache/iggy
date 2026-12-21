@@ -16,6 +16,7 @@
 // under the License.
 
 use crate::utils::ClientFactory;
+use crate::utils::ipc_link::IpcMonitor;
 use crate::{
     actors::{
         ApiLabel, BatchMetrics, BenchmarkInit,
@@ -26,6 +27,7 @@ use crate::{
     },
     utils::batch_generator::BenchmarkBatchGenerator,
 };
+use bench_report::actor_kind::ActorKind;
 use iggy::prelude::*;
 use std::sync::Arc;
 use tokio::time::Instant;
@@ -36,8 +38,9 @@ pub struct HighLevelProducerClient {
     /// `IggyProducer` only borrows the transport, so the owning client has to
     /// outlive it: dropping the client aborts the SDK heartbeat task, and the
     /// producer stops being pinged for the rest of the run.
-    #[allow(dead_code)]
     client: Option<IggyClient>,
+    /// Set by the wait in a run with the shared memory link.
+    ipc: Option<IpcMonitor>,
     producer: Option<IggyProducer>,
 }
 
@@ -47,12 +50,21 @@ impl HighLevelProducerClient {
             client_factory,
             config,
             client: None,
+            ipc: None,
             producer: None,
         }
     }
 }
 
 impl ProducerClient for HighLevelProducerClient {
+    #[expect(
+        clippy::expect_used,
+        reason = "`setup` sets the producer before the first send"
+    )]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "a batch holds at most `messages_per_batch` messages, which is a `u32`"
+    )]
     async fn produce_batch(
         &mut self,
         batch_generator: &mut BenchmarkBatchGenerator,
@@ -74,7 +86,7 @@ impl ProducerClient for HighLevelProducerClient {
                 .send(batch.messages),
         );
         let before_send = Instant::now();
-        send.await?;
+        let _: SendMessagesResponse = send.await?;
         let latency = before_send.elapsed();
 
         Ok(Some(BatchMetrics {
@@ -87,6 +99,10 @@ impl ProducerClient for HighLevelProducerClient {
 }
 
 impl BenchmarkInit for HighLevelProducerClient {
+    #[expect(
+        clippy::panic,
+        reason = "every benchmark kind with producers has at least one partition"
+    )]
     async fn setup(&mut self) -> Result<(), IggyError> {
         let topic_id_str = "topic-1";
         let default_partition_id = 0u32;
@@ -101,21 +117,47 @@ impl BenchmarkInit for HighLevelProducerClient {
             _ => Partitioning::balanced(),
         };
 
-        self.producer = Some(
-            client
-                .producer(&stream_id_str, topic_id_str)?
-                .partitioning(partitioning)
-                .create_stream_if_not_exists()
-                .create_topic_if_not_exists(
-                    self.config.partitions,
-                    IggyExpiry::NeverExpire,
-                    MaxTopicSize::ServerDefault,
-                )
-                .build(),
-        );
-        self.producer.as_mut().unwrap().init().await?;
+        self.producer
+            .insert(
+                client
+                    .producer(&stream_id_str, topic_id_str)?
+                    .partitioning(partitioning)
+                    .create_stream_if_not_exists()
+                    .create_topic_if_not_exists(
+                        self.config.partitions,
+                        IggyExpiry::NeverExpire,
+                        MaxTopicSize::ServerDefault,
+                    )
+                    .build(),
+            )
+            .init()
+            .await?;
         self.client = Some(client);
         Ok(())
+    }
+
+    #[expect(
+        clippy::expect_used,
+        reason = "`setup` sets the client before the wait for the shared memory link"
+    )]
+    async fn wait_until_uses_ipc(
+        &mut self,
+        actor: ActorKind,
+        actor_id: u32,
+    ) -> Result<(), IggyError> {
+        let client = self.client.as_ref().expect("Client not initialized");
+        self.ipc = self
+            .client_factory
+            .wait_until_uses_ipc(client, actor, actor_id)
+            .await?;
+        Ok(())
+    }
+
+    async fn ensure_uses_ipc(&self, actor: ActorKind, actor_id: u32) -> Result<(), IggyError> {
+        match &self.ipc {
+            Some(ipc) => ipc.check(actor, actor_id).await,
+            None => Ok(()),
+        }
     }
 }
 impl ApiLabel for HighLevelProducerClient {

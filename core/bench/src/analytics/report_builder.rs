@@ -31,7 +31,8 @@ use bench_report::{
 };
 use chrono::{DateTime, Utc};
 use iggy::prelude::{
-    CacheMetrics, CacheMetricsKey, ClusterClient, ClusterMetadata, IggyClient, IggyTimestamp, Stats,
+    CacheMetrics, CacheMetricsKey, ClusterClient, ClusterMetadata, IggyClient, IggyError,
+    IggyTimestamp, Stats,
 };
 use tracing::warn;
 
@@ -42,23 +43,27 @@ const SINGLE_NODE_CLUSTER_NAME: &str = "single-node";
 pub struct BenchmarkReportBuilder;
 
 impl BenchmarkReportBuilder {
-    #[allow(clippy::cast_possible_wrap)]
+    /// # Errors
+    /// The server does not answer the stats request.
+    #[expect(
+        clippy::expect_used,
+        reason = "a metrics worker panics only on a bug, and the report has no group metrics without it"
+    )]
     pub async fn build(
         hardware: BenchmarkHardware,
         mut params: BenchmarkParams,
         mut individual_metrics: Vec<BenchmarkIndividualMetrics>,
         moving_average_window: u32,
         admin_client: &IggyClient,
-    ) -> BenchmarkReport {
+    ) -> Result<BenchmarkReport, IggyError> {
         let uuid = uuid::Uuid::new_v4();
 
-        let timestamp =
-            DateTime::<Utc>::from_timestamp_micros(IggyTimestamp::now().as_micros() as i64)
-                .map_or_else(|| String::from("unknown"), |dt| dt.to_rfc3339());
+        let timestamp = i64::try_from(IggyTimestamp::now().as_micros())
+            .ok()
+            .and_then(DateTime::<Utc>::from_timestamp_micros)
+            .map_or_else(|| String::from("unknown"), |dt| dt.to_rfc3339());
 
-        let server_stats = get_server_stats(admin_client)
-            .await
-            .expect("Failed to get server stats");
+        let server_stats = get_server_stats(admin_client).await?;
 
         if params.gitref.is_none() {
             params.gitref = Some(server_stats.iggy_server_version.clone());
@@ -150,7 +155,7 @@ impl BenchmarkReportBuilder {
             }
         }
 
-        BenchmarkReport {
+        Ok(BenchmarkReport {
             uuid,
             server_stats: stats_to_benchmark_server_stats(server_stats),
             timestamp,
@@ -159,7 +164,7 @@ impl BenchmarkReportBuilder {
             cluster,
             group_metrics,
             individual_metrics,
-        }
+        })
     }
 }
 

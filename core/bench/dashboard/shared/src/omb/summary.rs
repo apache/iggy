@@ -40,6 +40,7 @@ const DISPLAY_TIME_FORMAT: &str = "%Y-%m-%d %H:%M:%S";
 /// has one. The quantile maps and the per-window series stay out, so the list stays small.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OmbRunSummary {
+    /// From the content of the result file, so it stays when the file moves.
     pub id: OmbRunId,
     /// The name of the result file, without its directory.
     pub file_name: String,
@@ -47,10 +48,12 @@ pub struct OmbRunSummary {
     /// `<workload file>-<driver>-<yyyy-MM-dd-HH-mm-ss>.json`. `None` for another name, which OMB
     /// writes with `--output`.
     pub workload_file: Option<String>,
+    /// The start of the run from the sidecar, else its end from the file name or the file.
     pub time: OmbRunTime,
     /// The `name` from the driver file. It is the only label of the driver configuration, for
     /// example `Iggy` or `Iggy-persisted`.
     pub driver: String,
+    /// The workload values that the result records. Runs of one workload share it.
     pub workload: OmbWorkloadKey,
     /// Windows of [`OMB_WINDOW_SECONDS`] in the test phase.
     pub windows: usize,
@@ -64,6 +67,7 @@ pub struct OmbRunSummary {
     pub publish_mebibytes_per_second: f64,
     /// [`Self::consume_messages_per_second`] times the message size, in MiB/s.
     pub consume_mebibytes_per_second: f64,
+    /// From the send until the server confirmed the message, over the whole test phase.
     pub publish_latency_ms: OmbPercentiles,
     /// `None` if the run didn't measure end-to-end latency, for example without consumers.
     pub end_to_end_latency_ms: Option<OmbPercentiles>,
@@ -76,11 +80,13 @@ pub struct OmbRunSummary {
     pub backlog_last: i64,
     /// The largest backlog at the end of a window. 0 without windows.
     pub backlog_max: i64,
+    /// Empty when no warning applies to the run.
     pub badges: Vec<OmbBadge>,
     /// The Iggy build from `[server]` of the sidecar. `None` without `[server] version`.
     pub version: Option<OmbVersion>,
     /// Version order of runs, as for iggy-bench runs. Without a version, the runs sort by time.
     pub version_order: VersionOrder,
+    /// `None` without a sidecar, or when the sidecar doesn't load, for example on a TOML error.
     pub setup: Option<OmbSetup>,
 }
 
@@ -92,6 +98,7 @@ pub struct OmbRunTime {
     /// For display, for example `2026-11-06 13:22:01 UTC`. A file name time shows as written,
     /// without a zone.
     pub text: String,
+    /// Where the time comes from, which also tells if it is the start or the end of the run.
     pub source: OmbTimeSource,
 }
 
@@ -115,6 +122,8 @@ pub enum OmbTimeSource {
 pub struct OmbVersion {
     /// For display, for example `0.10.0-rc.1` or `0.10.0 at 91e020636`.
     pub text: String,
+    /// The `gitref` cut to at most 9 digits when it is a commit hash. `None` for a tag, a version
+    /// or another ref.
     pub commit: Option<String>,
     /// The `gitref` is a release tag `server-X.Y.Z`.
     pub release: bool,
@@ -134,14 +143,15 @@ pub struct OmbRunList {
     /// `false` if the server has no OMB results directory, so the list page can tell "no
     /// directory" from "no results yet".
     pub enabled: bool,
+    /// One per result file content, newest first, with the id as the tie break.
     pub runs: Vec<OmbRunSummary>,
 }
 
 /// The runs of one workload and driver on one environment. They line up across versions.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct OmbHistoryKey {
-    pub workload: OmbWorkloadKey,
-    pub driver: String,
+    pub(crate) workload: OmbWorkloadKey,
+    pub(crate) driver: String,
     /// Without the label. `None` for a run whose sidecar doesn't tell its machines.
     pub environment: Option<OmbEnvironment>,
 }
@@ -226,12 +236,15 @@ impl OmbRunSummary {
     }
 
     /// The environment from the sidecar, with its label.
+    #[must_use]
     pub fn environment(&self) -> Option<&OmbEnvironment> {
         self.setup
             .as_ref()
             .and_then(|setup| setup.environment.as_ref())
     }
 
+    /// The history line of the run: its workload, its driver and its environment without the
+    /// label. The environment is `None` when the sidecar names no machine value.
     pub fn history_key(&self) -> OmbHistoryKey {
         OmbHistoryKey {
             workload: self.workload.clone(),
@@ -282,6 +295,7 @@ impl OmbRunTime {
 
 impl OmbTimeSource {
     /// Whether the time is the start of the run. The other sources give its end.
+    #[must_use]
     pub const fn is_start(self) -> bool {
         matches!(self, Self::Sidecar)
     }
@@ -289,6 +303,7 @@ impl OmbTimeSource {
 
 impl OmbBadge {
     /// One plain sentence for a reader who doesn't know OMB.
+    #[must_use]
     pub const fn explanation(self) -> &'static str {
         match self {
             Self::PublishErrors => {
@@ -300,8 +315,7 @@ impl OmbBadge {
 
     fn of_run(result: &OmbResult) -> Vec<Self> {
         let errors = result.publish_error_rate.iter().any(|rate| *rate > 0.0);
-        [(errors, Self::PublishErrors)]
-            .into_iter()
+        std::iter::once((errors, Self::PublishErrors))
             .filter_map(|(applies, badge)| applies.then_some(badge))
             .collect()
     }
@@ -343,6 +357,10 @@ impl<'a> DefaultFileName<'a> {
     }
 }
 
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a run has far fewer than 2^53 windows, so `f64` holds the count exactly"
+)]
 fn mean(values: &[f64]) -> f64 {
     if values.is_empty() {
         0.0
@@ -351,6 +369,13 @@ fn mean(values: &[f64]) -> f64 {
     }
 }
 
+#[expect(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "the window length is 10 seconds, which `f64` holds exactly, and `as` saturates, so a \
+              negative or NaN sum from a broken file counts 0 errors"
+)]
 fn publish_errors(result: &OmbResult) -> Option<u64> {
     let rates = &result.publish_error_rate;
     (!rates.is_empty())

@@ -28,7 +28,9 @@ use bytes::{BufMut, BytesMut};
 /// Wire format: `[generation:8][partitions_count:4][partition_id:4]*`
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyncConsumerGroupResponse {
+    /// Group generation of the assignment. A rebalance advances it.
     pub generation: u64,
+    /// Partitions assigned to the requesting member.
     pub partitions: Vec<u32>,
 }
 
@@ -37,7 +39,11 @@ impl WireEncode for SyncConsumerGroupResponse {
         8 + 4 + self.partitions.len() * 4
     }
 
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "the server assigns partition ids of one topic, which are below \
+                  `MAX_PARTITIONS` (1 000 000), and a decoded list came with a u32 count"
+    )]
     fn encode(&self, buf: &mut BytesMut) {
         buf.put_u64_le(self.generation);
         buf.put_u32_le(self.partitions.len() as u32);

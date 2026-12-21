@@ -411,7 +411,7 @@ func loadFixture(t *testing.T) fixtureFile {
 }
 
 func checkConstants(t *testing.T, constants fixtureConstants) {
-	assert.Equal(t, constants.ProtocolVersion.Packed, vsr.ProtocolVersion, constants.ProtocolVersion.Text)
+	assert.Equal(t, constants.ProtocolVersion.Packed, vsr.PlacementStatusProtocol, constants.ProtocolVersion.Text)
 	assert.Equal(t, uint32(ierror.CannotModifyRootUserCode), constants.ErrorCodes["cannot_modify_root_user"])
 
 	codes := map[string]command.Code{
@@ -595,7 +595,7 @@ func checkTypedSurface(t *testing.T, catalog []catalogRow) {
 			"local_retention_age":               {create: "LocalRetentionAge", update: "LocalRetentionAge", reset: string(iggcon.TopicOptionLocalRetentionAge)},
 			"local_retention_size":              {create: "LocalRetentionSize", update: "LocalRetentionSize", reset: string(iggcon.TopicOptionLocalRetentionSize)},
 			"topic_type":                        {create: "TopicType"},
-			"geo_mode":                          {create: "GeoMode"},
+			"geo_mode":                          {create: "GeoMode", update: "GeoMode"},
 			"fresh_upload_interval":             {create: "FreshUploadInterval", update: "FreshUploadInterval"},
 			"consumer_offset_upload_interval":   {create: "ConsumerOffsetUploadInterval", update: "ConsumerOffsetUploadInterval"},
 			"positions_publish_interval":        {create: "PositionsPublishInterval", update: "PositionsPublishInterval"},

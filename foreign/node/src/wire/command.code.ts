@@ -27,9 +27,11 @@ export const COMMAND_CODE = {
   UpdateResource: 16,
   GetMetadataChanges: 17,
   RetireGeoOrigin: 18,
+  GetClusterIdentity: 19,
   GetMe: 20,
   GetClient: 21,
   GetClients: 22,
+  GetIpcKey: 23,
   GetUser: 31,
   GetUsers: 32,
   CreateUser: 33,
@@ -52,10 +54,12 @@ export const COMMAND_CODE = {
   PollMessagesDeferred: 106,
   CancelDeferredRequest: 108,
   FetchMessages: 109,
+  GetPartitionEpochRoute: 110,
   GetOffset: 120,
   StoreOffset: 121,
   DeleteConsumerOffset: 122,
   // 123 and 124 are retired and must never be reused.
+  GetGeoPositions: 125,
   GetStream: 200,
   GetStreams: 201,
   CreateStream: 202,
@@ -69,6 +73,7 @@ export const COMMAND_CODE = {
   CreatePartitions: 402,
   DeletePartitions: 403,
   GetPartitions: 404,
+  GetShadowPartition: 405,
   DeleteSegments: 503,
   GetGroup: 600,
   GetGroups: 601,
@@ -80,6 +85,8 @@ export const COMMAND_CODE = {
   GetClusterMembers: 700,
   GetClusterOperation: 701,
   ManageCluster: 702,
+  AttestMigration: 703,
+  ImportPartition: 704,
 };
 
 const reverseCommandCodeMap = reverseRecord(COMMAND_CODE);

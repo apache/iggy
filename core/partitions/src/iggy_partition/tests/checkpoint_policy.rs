@@ -20,16 +20,17 @@
 //! a partition until its checkpoint starts.
 
 use super::*;
-
+use crate::iggy_partition::{PartitionShutdownPhase, PendingCheckpoint};
+use crate::iggy_partitions::QUEUED_CHECKPOINTS_IN_FLIGHT_MAX;
+use crate::migration_seal::MigrationSealTarget;
+use crate::{
+    CheckpointDelays, CheckpointTrigger, IggyPartitions, PartitionPersistence, RepairRingBudget,
+};
+use consensus::TICK_INTERVAL;
+use server_common::disk_io::{BLOCK_SIZE, DiskIo, direct_test_supported};
+use server_common::sharding::ShardId;
 use std::path::Path;
 use std::time::Duration;
-
-use consensus::TICK_INTERVAL;
-use server_common::sharding::ShardId;
-
-use crate::iggy_partition::PartitionShutdownPhase;
-use crate::iggy_partitions::QUEUED_CHECKPOINTS_IN_FLIGHT_MAX;
-use crate::{CheckpointDelays, CheckpointTrigger, IggyPartitions, PartitionPersistence};
 
 /// The shipped delays.
 const IDLE_DELAY: Duration = Duration::from_secs(30);
@@ -119,10 +120,11 @@ async fn reopened_wal(
 ) -> (Rc<PartitionPersistence>, Vec<Message<PrepareHeader>>) {
     let directory =
         Path::new(&config.get_partition_path(1, 1, 0)).join(format!("prepares-{created_revision}"));
-    PartitionPersistence::open(
+    PartitionPersistence::open_with_storage(
         &directory,
         IggyNamespace::new(1, 1, 0).inner(),
         created_revision,
+        crate::WalStorage::new(config.disk_io),
     )
     .await
     .unwrap()
@@ -133,16 +135,39 @@ fn ops_of(prepares: &[Message<PrepareHeader>]) -> Vec<u64> {
 }
 
 /// Boots the partition under `config` again in the order of the server: the
-/// WAL, the receipts at its checkpoint, the segments that the WAL vouches
-/// for, then the replay of the WAL.
-async fn reboot(config: &PartitionsConfig, created_revision: u64) -> IggyPartition<RecordingBus> {
+/// WAL, the receipts at its checkpoint, the stored offsets, the segments that
+/// the WAL vouches for, then the replay of the WAL.
+pub(super) async fn reboot(
+    config: &PartitionsConfig,
+    created_revision: u64,
+    replicas: u8,
+) -> IggyPartition<RecordingBus> {
+    let (partition, _) = recording_partition_at(u8::from(replicas > 1), replicas);
+    Box::pin(reboot_into(config, created_revision, partition)).await
+}
+
+/// [`reboot`] into `partition`, which the caller set up as the server would.
+pub(super) async fn reboot_into(
+    config: &PartitionsConfig,
+    created_revision: u64,
+    mut partition: IggyPartition<RecordingBus>,
+) -> IggyPartition<RecordingBus> {
     let directory = config.get_partition_path(1, 1, 0);
     let wal = reopened_wal(config, created_revision).await;
-    let (mut partition, _) = recording_partition_at(1, 3);
+    partition.set_disk_io(config.disk_io);
     partition.set_partition_dir(directory.clone());
+    set_offset_dirs_under(&mut partition, Path::new(&directory));
     Box::pin(partition.restore_retry_checkpoint(wal.0.checkpoint_op()))
         .await
         .unwrap();
+    crate::partition_storage::recover_consumer_offsets_with_storage(
+        &DiskStorage::default(),
+        &mut partition,
+        config,
+        IggyNamespace::new(1, 1, 0),
+    )
+    .await
+    .unwrap();
     let segments = crate::segment_recovery::load_persisted_segments_with_checkpoint(
         config,
         IggyNamespace::new(1, 1, 0),
@@ -526,6 +551,231 @@ async fn given_a_checkpointed_message_op_when_the_wal_reopens_should_keep_its_se
     assert!(wal.segment_reference(1).is_some());
 }
 
+#[compio::test]
+async fn given_a_quiet_partition_when_activating_should_wait_for_the_checkpoint_and_recover_its_proof()
+ {
+    let root = tempfile::tempdir().unwrap();
+    let (config, partition, applied) =
+        quiet_partition_with_applied_release_barrier(root.path()).await;
+    let directory = config.get_partition_path(1, 1, 0);
+    drop(partition);
+
+    let (mut replayed, _) = recording_partition_at(0, 1);
+    replayed.register_builtin_state_machines().unwrap();
+    replayed.set_partition_dir(directory.clone());
+    replayed.open_persistence().await.unwrap();
+    assert_eq!(replayed.release_activation_applied(), None);
+    crate::state_machine::tests::commit_all(&mut replayed).await;
+    assert_eq!(replayed.release_activation_applied(), Some(applied));
+    assert_eq!(replayed.durable_release_activation_barrier(), None);
+    assert!(run_checkpoint(&mut replayed, &config).await.is_some());
+    assert_eq!(replayed.durable_release_activation_barrier(), Some(applied));
+    drop(replayed);
+
+    let (mut reopened, _) = recording_partition_at(0, 1);
+    reopened.register_builtin_state_machines().unwrap();
+    reopened.set_partition_dir(directory);
+    reopened.open_persistence().await.unwrap();
+    assert_eq!(reopened.durable_release_activation_barrier(), Some(applied));
+
+    let (stale_config, mut stale) =
+        Box::pin(reopened_source_level_partition(&root.path().join("stale"))).await;
+    assert!(stale.consensus().is_normal() && stale.consensus().is_primary());
+    assert!(!stale.requires_state_transfer());
+    stale.enforce_release_floor(crate::release_activation::PartitionReleaseFloor::Crossed(
+        applied,
+    ));
+    assert!(stale.requires_state_transfer());
+    let mut request = checksumless_send_request(stale.namespace(), 1);
+    request.as_mut_slice()[size_of::<RoutedRequestHeader>()..]
+        .copy_from_slice(&build_segment_record(stale.namespace(), 0));
+    let request = request.transmute_header(|mut header, routed: &mut RoutedRequestHeader| {
+        header.metadata_watermark = applied.barrier.authorized_op;
+        *routed = header;
+    });
+    let status = crate::state_machine::tests::refusal(&mut stale, request).await;
+    assert_eq!(status, IggyError::TransientNotAccepted.as_code());
+    assert_eq!(stale.consensus().sequencer().current_sequence(), 0);
+    assert!(stale.check_machines_snapshot(None, applied.op).is_err());
+    let authoritative = reopened.machines_snapshot_at(applied.op).unwrap();
+    stale
+        .check_machines_snapshot(authoritative.as_ref(), applied.op)
+        .unwrap();
+    let offer = reopened.state_transfer_offer(&config).await.unwrap();
+    stale
+        .install_state_transfer(&stale_config, offer.commit_op, Vec::new(), &offer.offsets.1)
+        .await
+        .unwrap();
+    assert!(!stale.requires_state_transfer());
+    assert_eq!(stale.durable_release_activation_barrier(), Some(applied));
+}
+
+#[compio::test]
+async fn given_a_partition_created_after_publication_when_checkpointing_should_keep_its_initialized_level()
+ {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut born, _) = recording_partition_at(0, 1);
+    born.register_builtin_state_machines().unwrap();
+    born.set_partition_dir(directory.path().to_string_lossy().into_owned());
+    born.set_created_revision(4);
+    born.open_persistence().await.unwrap();
+
+    let floor = crate::release_activation::PartitionReleaseFloor::Initialized(
+        crate::release_activation::InitializedReleaseFloor {
+            generation: 30,
+            published_op: 61,
+            namespace: born.consensus().group(),
+            incarnation: born.created_revision(),
+            level: 2,
+        },
+    );
+    born.enforce_release_floor(floor);
+    assert!(!born.requires_state_transfer());
+    assert_eq!(born.required_metadata_frontier, 61);
+    Box::pin(born.persist_retry_checkpoint(0)).await.unwrap();
+    drop(born);
+
+    let (mut recovered, _) = recording_partition_at(0, 1);
+    recovered.register_builtin_state_machines().unwrap();
+    recovered.set_partition_dir(directory.path().to_string_lossy().into_owned());
+    recovered.set_created_revision(4);
+    recovered.open_persistence().await.unwrap();
+    recovered.enforce_release_floor(floor);
+    assert!(!recovered.requires_state_transfer());
+    assert_eq!(recovered.required_metadata_frontier, 61);
+    assert!(recovered.check_machines_snapshot(None, 0).is_err());
+}
+
+#[cfg(target_os = "linux")]
+#[compio::test]
+async fn given_an_applied_activation_barrier_when_checkpoint_io_reports_disk_full_should_wait_for_recovery()
+ {
+    let root = tempfile::tempdir().unwrap();
+    let (config, mut partition, applied) =
+        quiet_partition_with_applied_release_barrier(root.path()).await;
+    let directory = config.get_partition_path(1, 1, 0);
+    dispatch_io(&partition);
+    assert!(partition.checkpoint_persistence(&config).await.is_some());
+    let crate::PartitionIoStep::Ready(plan) = partition.resume_io(&config).await else {
+        panic!("receipt checkpoint job is ready");
+    };
+    let captured = partition.capture_io(plan, &config).unwrap().unwrap();
+    assert!(matches!(
+        captured.job,
+        crate::PartitionIoJob::RetryCheckpoint { .. }
+    ));
+
+    let mut device = std::fs::OpenOptions::new()
+        .write(true)
+        .open(DEV_FULL)
+        .unwrap();
+    let no_space = std::io::Write::write_all(&mut device, &[1]).unwrap_err();
+    assert_eq!(no_space.kind(), std::io::ErrorKind::StorageFull);
+    assert_eq!(
+        partition.accept_io(
+            captured.identity,
+            crate::PartitionIoResult::RetryCheckpoint(Err(no_space))
+        ),
+        Err(IggyError::CannotSyncFile)
+    );
+    if let Some(gate) = captured.gate {
+        gate.release();
+    }
+    assert!(partition.fatal().is_some());
+    assert_eq!(partition.release_activation_applied(), Some(applied));
+    assert_eq!(partition.durable_release_activation_barrier(), None);
+    assert_eq!(partition.persistence.as_ref().unwrap().checkpoint_op(), 0);
+    assert!(
+        !partition
+            .retry_checkpoint_path(applied.op)
+            .unwrap()
+            .try_exists()
+            .unwrap()
+    );
+    drop(partition);
+
+    let (mut restarted, _) = recording_partition_at(0, 1);
+    restarted.register_builtin_state_machines().unwrap();
+    restarted.set_partition_dir(directory);
+    restarted.open_persistence().await.unwrap();
+    crate::state_machine::tests::commit_all(&mut restarted).await;
+    assert_eq!(restarted.release_activation_applied(), Some(applied));
+    assert_eq!(restarted.durable_release_activation_barrier(), None);
+    assert!(run_checkpoint(&mut restarted, &config).await.is_some());
+    assert_eq!(
+        restarted.durable_release_activation_barrier(),
+        Some(applied)
+    );
+}
+
+async fn reopened_source_level_partition(
+    root: &Path,
+) -> (PartitionsConfig, IggyPartition<RecordingBus>) {
+    let mut config = repair_config();
+    config.path_layout.streams_root = root.display().to_string();
+    let directory = config.get_partition_path(1, 1, 0);
+    std::fs::create_dir_all(&directory).unwrap();
+    let (mut before, _) = recording_partition_at(0, 1);
+    before.register_builtin_state_machines().unwrap();
+    before.set_partition_dir(directory.clone());
+    before.open_persistence().await.unwrap();
+    Box::pin(before.persist_retry_checkpoint(0)).await.unwrap();
+    drop(before);
+
+    let (mut reopened, _) = recording_partition_at(0, 1);
+    reopened.register_builtin_state_machines().unwrap();
+    set_offset_dirs_under(&mut reopened, Path::new(&directory));
+    reopened.set_partition_dir(directory);
+    reopened.open_persistence().await.unwrap();
+    assert_eq!(reopened.durable_release_activation_barrier(), None);
+    (config, reopened)
+}
+
+async fn quiet_partition_with_applied_release_barrier(
+    root: &Path,
+) -> (
+    PartitionsConfig,
+    IggyPartition<RecordingBus>,
+    crate::release_activation::DurableReleaseActivationBarrier,
+) {
+    let mut config = repair_config();
+    config.path_layout.streams_root = root.to_string_lossy().into_owned();
+    let directory = config.get_partition_path(1, 1, 0);
+    std::fs::create_dir_all(&directory).unwrap();
+    let (mut partition, _) = recording_partition_at(0, 1);
+    partition.register_builtin_state_machines().unwrap();
+    partition.set_partition_dir(directory.clone());
+    partition.runtime_options.durability = iggy_common::Durability::Replicated;
+    partition.open_persistence().await.unwrap();
+    partition.log.retire_front().unwrap();
+    partition.install_empty_segment(&config, 0).await.unwrap();
+
+    let barrier = crate::release_activation::ReleaseActivationBarrier {
+        generation: 30,
+        authorized_op: 41,
+        namespace: partition.consensus().group(),
+        incarnation: partition.created_revision(),
+        configuration_epoch: partition.consensus().configuration_epoch(),
+        source_level: 1,
+        target_level: 2,
+        inventory_digest: [17; 32],
+    };
+    let request = partition.release_activation_request(barrier, 1).unwrap();
+    Box::pin(partition.on_request(request, None)).await;
+    let persistence = Rc::clone(partition.persistence.as_ref().unwrap());
+    persistence
+        .drain_with_timeout(compio::runtime::time::sleep)
+        .await
+        .unwrap();
+    partition.drive_persistence().await;
+    crate::state_machine::tests::commit_all(&mut partition).await;
+    let applied = partition.release_activation_applied().unwrap();
+    assert_eq!(applied.barrier, barrier);
+    assert_ne!(applied.checksum, 0);
+    assert_eq!(partition.durable_release_activation_barrier(), None);
+    (config, partition, applied)
+}
+
 /// A table partition whose WAL holds op 1, committed above its checkpoint at
 /// 0. A checkpoint start on the I/O lane only enters its first phase.
 async fn committed_wal_partition(directory: &Path) -> IggyPartition<RecordingBus> {
@@ -775,7 +1025,15 @@ async fn step_checkpoint(
                     .unwrap();
                 partition.drive_persistence().await;
             }
-            _ => panic!("unexpected partition I/O continuation"),
+            crate::PartitionIoStep::WireActions(_)
+            | crate::PartitionIoStep::Transition(_)
+            | crate::PartitionIoStep::PrimaryTransfer(_)
+            | crate::PartitionIoStep::ViewApplied { .. }
+            | crate::PartitionIoStep::QuarantineFinished(_)
+            | crate::PartitionIoStep::TransferReady
+            | crate::PartitionIoStep::InstallFinished { .. } => {
+                panic!("unexpected partition I/O continuation")
+            }
         }
         assert!(partition.fatal().is_none(), "{:?}", partition.fatal());
     }
@@ -828,7 +1086,7 @@ async fn given_a_crash_at_any_step_of_a_queued_checkpoint_when_rebooted_should_k
             "crash at step {crash_at}"
         );
         drop(wal);
-        let rebooted = Box::pin(reboot(&config, created_revision)).await;
+        let rebooted = Box::pin(reboot(&config, created_revision, 3)).await;
         let journal = &rebooted.log.journal().inner;
         let stored: u64 = rebooted
             .log
@@ -852,6 +1110,189 @@ async fn given_a_crash_at_any_step_of_a_queued_checkpoint_when_rebooted_should_k
         }
     }
     panic!("the checkpoint did not end in {STEPS_MAX} steps");
+}
+
+#[compio::test]
+async fn direct_floor_covers_the_padded_record_that_restores_an_inline_command() {
+    let (mut partition, _) = recording_partition_at(0, 1);
+    partition.set_disk_io(DiskIo::Direct);
+    let journal = &partition.log.journal().inner;
+    let budget = Rc::new(RepairRingBudget::new(BLOCK_SIZE + BLOCK_SIZE / 2));
+    journal
+        .attach_ring_budget(budget, partition.namespace())
+        .unwrap();
+
+    let overhead = command_prepare_of(1, 0, COMMAND_KIND, &[]).as_slice().len();
+    let payload = &[0; BLOCK_SIZE][overhead..];
+    let full = command_prepare_of(1, 0, COMMAND_KIND, payload).into_frozen();
+    assert_eq!(full.len(), BLOCK_SIZE);
+    assert!(journal.append(full).await.is_err());
+    assert!(journal.repair_header(1).is_none());
+    journal
+        .append(command_prepare(1, 0, COMMAND_KIND, 1).into_frozen())
+        .await
+        .unwrap();
+}
+
+#[compio::test]
+async fn direct_floor_reserves_the_padded_record_before_a_fenced_copy_appends_an_inline_send() {
+    let root = tempfile::tempdir().unwrap();
+    if !direct_test_supported(root.path()).await {
+        return;
+    }
+    let mut config = offsets_config(&root);
+    config.disk_io = DiskIo::Direct;
+    let (mut partition, _) = recording_partition_at(0, 3);
+    partition.set_disk_io(config.disk_io);
+    let namespace = partition.namespace();
+    let directory = config.get_partition_path(1, 1, 0);
+    std::fs::create_dir_all(&directory).unwrap();
+    let (wal, prepares) = reopened_wal(&config, partition.created_revision()).await;
+    assert!(wal.segment_checkpoint().is_none());
+    let journal = &mut partition.log.journal_mut().inner;
+    journal.track_replay(&wal, &prepares);
+    journal
+        .attach_ring_budget(
+            Rc::new(RepairRingBudget::new(BLOCK_SIZE + BLOCK_SIZE / 2)),
+            namespace,
+        )
+        .unwrap();
+    let overhead = checksummed_segment_prepare(1, 0, 0, &[]).as_slice().len();
+    let full = checksummed_segment_prepare(1, 0, 0, &[0; BLOCK_SIZE][overhead..]).into_frozen();
+    assert_eq!(full.len(), BLOCK_SIZE);
+    assert!(journal.append(full).await.is_err());
+    assert!(journal.repair_header(1).is_none());
+    journal
+        .append(checksummed_segment_prepare(1, 0, 0, b"small").into_frozen())
+        .await
+        .unwrap();
+}
+
+#[compio::test]
+async fn direct_floor_keeps_the_replay_budget_until_the_replacement_checkpoint_is_durable() {
+    let root = tempfile::tempdir().unwrap();
+    if !direct_test_supported(root.path()).await {
+        return;
+    }
+    for replicas in [1, 3] {
+        for restart_before_replacement in [true, false] {
+            Box::pin(check_replay_budget(replicas, restart_before_replacement)).await;
+        }
+    }
+}
+
+async fn check_replay_budget(replicas: u8, restart_first: bool) {
+    // Two three-block prepares do not fit. One plus a single-block prepare does.
+    const LARGE: &[u8] = &[7; 2 * BLOCK_SIZE];
+    let budget = Rc::new(RepairRingBudget::new(5 * BLOCK_SIZE));
+    let root = tempfile::tempdir().unwrap();
+    let mut config = offsets_config(&root);
+    config.disk_io = DiskIo::Direct;
+    let directory = config.get_partition_path(1, 1, 0);
+    std::fs::create_dir_all(&directory).unwrap();
+    let (mut partition, _) = recording_partition_at(0, replicas);
+    partition.set_disk_io(config.disk_io);
+    partition.set_partition_dir(directory.clone());
+    set_offset_dirs_under(&mut partition, Path::new(&directory));
+    partition.log.retire_front().unwrap();
+    Box::pin(partition.install_empty_segment(&config, 0))
+        .await
+        .unwrap();
+    Box::pin(partition.open_persistence()).await.unwrap();
+    let revision = partition.created_revision();
+    let mount = |partition: &IggyPartition<RecordingBus>| {
+        let journal = &partition.log.journal().inner;
+        journal
+            .attach_ring_budget(Rc::clone(&budget), partition.namespace())
+            .unwrap();
+    };
+    mount(&partition);
+    let (other, _) = recording_partition_in(
+        IggyNamespace::new(1, 1, 1),
+        0,
+        replicas,
+        LocalPipeline::new(),
+    );
+    let other_journal = &other.log.journal().inner;
+    other_journal.set_disk_io(config.disk_io);
+    mount(&other);
+    let contender = stamped_segment_prepare_in(other.namespace(), 1, 0, 0, LARGE, 0).into_frozen();
+    let persistence = Rc::clone(partition.persistence.as_ref().unwrap());
+    let mut parent = 0;
+    for (op, payload) in [(1, LARGE), (2, &b"small"[..])] {
+        let prepare = checksummed_segment_prepare(op, parent, op - 1, payload);
+        let header = *prepare.header();
+        parent = header.checksum;
+        Box::pin(partition.append_repaired_send_messages(prepare.clone()))
+            .await
+            .unwrap();
+        persistence.append(prepare.into_frozen(), true).unwrap();
+        assert!(persistence.start());
+        Rc::clone(&persistence).run().await;
+        partition
+            .consensus
+            .with_pipeline_mut(|pipeline| pipeline.push(PipelineEntry::new(header)));
+        partition.consensus.sequencer().set_sequence(op);
+        partition.consensus.advance_commit_max(op);
+        Box::pin(partition.commit_journal(&config)).await;
+        assert_eq!(partition.consensus.commit_min(), op);
+        let journal = &partition.log.journal().inner;
+        assert!(journal.is_empty());
+        journal.release_ring_bodies(usize::MAX, None);
+        assert!(
+            other_journal.append(contender.clone()).await.is_err(),
+            "op {op}, replicas {replicas}"
+        );
+        if op == 1 {
+            persistence.request_checkpoint();
+            Box::pin(run_checkpoint(&mut partition, &config)).await;
+        }
+    }
+    assert_eq!(persistence.checkpoint_op(), 1);
+    if !restart_first {
+        if replicas > 1 {
+            dispatch_io(&partition);
+        }
+        let writer = hold_wal_writer(&persistence);
+        persistence.request_checkpoint();
+        Box::pin(partition.checkpoint_persistence(&config))
+            .await
+            .unwrap();
+        Box::pin(settle_partition_io(&mut partition, &config)).await;
+        assert_eq!(persistence.checkpoint_op(), 1);
+        assert!(other_journal.append(contender.clone()).await.is_err());
+        writer.await;
+        Box::pin(finish_checkpoint(&mut partition, &config)).await;
+        assert_eq!(persistence.checkpoint_op(), 2);
+        other_journal.append(contender.clone()).await.unwrap();
+    }
+    drop(persistence);
+    drop(partition);
+
+    let mut restored = Box::pin(reboot(&config, revision, replicas)).await;
+    mount(&restored);
+    let journal = &restored.log.journal().inner;
+    assert_eq!(journal.repair_header(2).unwrap().checksum, parent);
+    assert_eq!(journal.repair_entry(1).is_some(), restart_first);
+    if restart_first {
+        assert!(other_journal.append(contender.clone()).await.is_err());
+        if replicas == 1 {
+            Box::pin(replace_restored_checkpoint(&mut restored, &config)).await;
+            other_journal.append(contender).await.unwrap();
+        }
+    }
+}
+
+async fn replace_restored_checkpoint(
+    restored: &mut IggyPartition<RecordingBus>,
+    config: &PartitionsConfig,
+) {
+    restored.consensus.advance_commit_max(2);
+    Box::pin(restored.commit_journal(config)).await;
+    restored.persistence.as_ref().unwrap().request_checkpoint();
+    Box::pin(run_checkpoint(restored, config)).await;
+    assert_eq!(restored.persistence.as_ref().unwrap().checkpoint_op(), 2);
+    assert!(restored.log.journal().inner.repair_entry(1).is_none());
 }
 
 /// On the I/O lane, a commit that flushes ops below a started checkpoint
@@ -930,4 +1371,322 @@ async fn given_a_started_checkpoint_on_the_io_lane_when_a_commit_flushes_ops_bel
             "op {op} kept its body position"
         );
     }
+}
+
+#[compio::test]
+async fn given_a_file_backed_migration_seal_when_checkpointing_should_wait_for_receipts_flush_index_and_wal()
+ {
+    let root = tempfile::tempdir().unwrap();
+    let mut config = repair_config();
+    config.path_layout.streams_root = root.path().to_string_lossy().into_owned();
+    let directory = config.get_partition_path(1, 1, 0);
+    std::fs::create_dir_all(&directory).unwrap();
+    let (mut partition, _) = recording_partition_at(0, 1);
+    partition.register_builtin_state_machines().unwrap();
+    partition.set_partition_dir(directory.clone());
+    partition.runtime_options.durability = iggy_common::Durability::Persisted;
+    partition.open_persistence().await.unwrap();
+    partition.log.retire_front().unwrap();
+    partition.install_empty_segment(&config, 0).await.unwrap();
+    let target = MigrationSealTarget {
+        operation_id: 40,
+        namespace: partition.consensus().group(),
+        incarnation: partition.created_revision(),
+        configuration_epoch: partition.consensus().configuration_epoch(),
+    };
+    let request = partition
+        .migration_seal_request(target, 1)
+        .expect("seal request");
+    Box::pin(partition.on_request(request, None)).await;
+    let persistence = Rc::clone(partition.persistence.as_ref().unwrap());
+    persistence
+        .drain_with_timeout(compio::runtime::time::sleep)
+        .await
+        .unwrap();
+    partition.drive_persistence().await;
+    crate::state_machine::tests::commit_all(&mut partition).await;
+    let seal = partition.migration_seal().expect("applied seal");
+    assert!(partition.durable_migration_seal().is_none());
+    dispatch_io(&partition);
+    persistence.request_checkpoint();
+    assert!(partition.checkpoint_persistence(&config).await.is_some());
+    let mut phases = Vec::new();
+    for _ in 0..64 {
+        match partition.maintenance.checkpoint {
+            Some(PendingCheckpoint::Receipts(..)) => phases.push("receipts"),
+            Some(PendingCheckpoint::Flush(_)) => phases.push("flush"),
+            Some(PendingCheckpoint::Index(_)) => phases.push("index"),
+            Some(PendingCheckpoint::Enqueue(_, Some(_))) => phases.push("synced"),
+            Some(PendingCheckpoint::Wal(_)) => phases.push("wal"),
+            Some(PendingCheckpoint::Reclaim(_)) => phases.push("reclaim"),
+            Some(
+                PendingCheckpoint::ReceiptsWriting(_)
+                | PendingCheckpoint::Syncing(_)
+                | PendingCheckpoint::Reclaiming
+                | PendingCheckpoint::Enqueue(_, None),
+            )
+            | None => {}
+        }
+        let checkpoint = persistence.checkpoint_op();
+        match partition.maintenance.checkpoint {
+            Some(PendingCheckpoint::Wal(_)) | None => {}
+            Some(PendingCheckpoint::Reclaim(_) | PendingCheckpoint::Reclaiming) => {
+                assert!(
+                    checkpoint >= seal.op,
+                    "reclaim began before the seal was checkpointed"
+                );
+            }
+            Some(
+                PendingCheckpoint::Receipts(..)
+                | PendingCheckpoint::ReceiptsWriting(_)
+                | PendingCheckpoint::Flush(_)
+                | PendingCheckpoint::Index(_)
+                | PendingCheckpoint::Syncing(_)
+                | PendingCheckpoint::Enqueue(..),
+            ) => {
+                assert!(
+                    checkpoint < seal.op,
+                    "checkpoint {checkpoint} covered seal {} too early after {phases:?}",
+                    seal.op
+                );
+            }
+        }
+        if step_checkpoint(&mut partition, &config, 1).await {
+            break;
+        }
+    }
+    phases.dedup();
+    assert_eq!(
+        phases,
+        ["receipts", "flush", "index", "synced", "wal", "reclaim"]
+    );
+    assert_eq!(partition.durable_migration_seal().unwrap().record, seal);
+    drop(partition);
+    drop(persistence);
+    let (mut recovered, _) = recording_partition_at(0, 1);
+    recovered.register_builtin_state_machines().unwrap();
+    recovered.set_partition_dir(directory);
+    recovered.open_persistence().await.unwrap();
+    assert_eq!(recovered.durable_migration_seal().unwrap().record, seal);
+}
+
+#[compio::test]
+async fn given_reopened_uncommitted_roll_segment_when_truncated_and_checkpointed_across_boundary_should_load_persisted_segments_cleanly()
+ {
+    let root = tempfile::tempdir().unwrap();
+    let config = offsets_config(&root);
+    let namespace = IggyNamespace::new(1, 1, 0);
+    let partition_dir = PathBuf::from(config.get_partition_path(1, 1, 0));
+    std::fs::create_dir_all(&partition_dir).unwrap();
+    let wal_dir = partition_dir.join("prepares-0");
+    let segment_size = iggy_common::IggyByteSize::from(1024 * 1024);
+
+    let first = checksummed_segment_prepare(1, 0, 0, b"first");
+    let roll = roll_segment_prepare(2, first.header().checksum);
+    let mut wal = journal::PartitionPrepareJournal::open(&wal_dir, namespace.inner(), 0)
+        .await
+        .unwrap();
+    wal.enable_segment_storage(
+        journal::partition_journal::SegmentPosition::default(),
+        segment_size.as_bytes_u64(),
+        None,
+    )
+    .await
+    .unwrap();
+    wal.append(first.clone().into_frozen()).await.unwrap();
+    wal.append(roll.into_frozen()).await.unwrap();
+    drop(wal);
+
+    let mut wal = journal::PartitionPrepareJournal::open(&wal_dir, namespace.inner(), 0)
+        .await
+        .unwrap();
+    let empty_rolled = partition_dir.join("00000000000000000001.log");
+    assert_eq!(std::fs::metadata(&empty_rolled).unwrap().len(), 0);
+    let initial_segments = crate::segment_recovery::load_persisted_segments_with_checkpoint(
+        &config,
+        namespace,
+        segment_size,
+        false,
+        &PartitionStats::default(),
+        wal.segment_checkpoint(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(initial_segments.segments.len(), 1);
+
+    wal.truncate_from(2).await.unwrap();
+    let replacement_one = checksummed_segment_prepare(2, first.header().checksum, 1, b"second");
+    let replacement_two =
+        checksummed_segment_prepare(3, replacement_one.header().checksum, 2, b"third");
+    let mut expected_segment_bytes = Vec::new();
+    for prepare in [&first, &replacement_one, &replacement_two] {
+        expected_segment_bytes
+            .extend_from_slice(&prepare.as_slice()[std::mem::size_of::<PrepareHeader>()..]);
+    }
+    wal.append(replacement_one.into_frozen()).await.unwrap();
+    wal.append(replacement_two.clone().into_frozen())
+        .await
+        .unwrap();
+    wal.checkpoint(3).await.unwrap();
+    drop(wal);
+
+    let wal = journal::PartitionPrepareJournal::open(&wal_dir, namespace.inner(), 0)
+        .await
+        .unwrap();
+    let recovered = crate::segment_recovery::load_persisted_segments_with_checkpoint(
+        &config,
+        namespace,
+        segment_size,
+        false,
+        &PartitionStats::default(),
+        wal.segment_checkpoint(),
+    )
+    .await
+    .unwrap();
+    assert!(!empty_rolled.exists());
+    assert_eq!(recovered.segments.len(), 1);
+    assert_eq!(recovered.segments[0].segment.start_offset, 0);
+    assert_eq!(recovered.segments[0].segment.end_offset, 2);
+    assert_eq!(
+        recovered.segments[0].segment.size.as_bytes_u64(),
+        expected_segment_bytes.len() as u64
+    );
+    assert_eq!(
+        std::fs::read(config.get_messages_path(1, 1, 0, 0)).unwrap(),
+        expected_segment_bytes
+    );
+    let prepares = wal.prepares().await.unwrap();
+    assert_eq!(prepares.len(), 1);
+    assert_eq!(prepares[0].as_slice(), replacement_two.as_slice());
+}
+
+fn roll_segment_prepare(op: u64, parent: u128) -> Message<PrepareHeader> {
+    let size = std::mem::size_of::<PrepareHeader>();
+    Message::<PrepareHeader>::new(size).transmute_header(|_, header: &mut PrepareHeader| {
+        header.command = Command::Prepare;
+        header.operation = Operation::RollSegment;
+        header.cluster = TEST_CLUSTER;
+        header.group = IggyNamespace::new(1, 1, 0).inner();
+        header.op = op;
+        header.parent = parent;
+        header.client = message_bus::AUTO_COMMIT_CLIENT_ID;
+        header.request = op;
+        header.session = 1;
+        header.retry_capacity = u32::try_from(consensus::PARTITION_DEDUP_CLIENTS_MAX).unwrap();
+        header.size = u32::try_from(size).unwrap();
+        header.checksum = header.identity_checksum();
+    })
+}
+
+#[compio::test]
+async fn given_an_empty_first_segment_when_reopening_should_preserve_the_seal_range() {
+    let root = tempfile::tempdir().unwrap();
+    let mut config = repair_config();
+    config.path_layout.streams_root = root.path().to_string_lossy().into_owned();
+    let directory = config.get_partition_path(1, 1, 0);
+    std::fs::create_dir_all(&directory).unwrap();
+    let (mut partition, _) = recording_partition_at(0, 1);
+    partition.register_builtin_state_machines().unwrap();
+    partition.set_partition_dir(directory.clone());
+    partition.runtime_options.durability = iggy_common::Durability::Persisted;
+    partition.open_persistence().await.unwrap();
+    partition.log.retire_front().unwrap();
+    partition.install_empty_segment(&config, 0).await.unwrap();
+    let target = MigrationSealTarget {
+        operation_id: 40,
+        namespace: partition.consensus().group(),
+        incarnation: partition.created_revision(),
+        configuration_epoch: partition.consensus().configuration_epoch(),
+    };
+    let request = partition
+        .migration_seal_request(target, 1)
+        .expect("seal request");
+    Box::pin(partition.on_request(request, None)).await;
+    let persistence = Rc::clone(partition.persistence.as_ref().unwrap());
+    persistence
+        .drain_with_timeout(compio::runtime::time::sleep)
+        .await
+        .unwrap();
+    partition.drive_persistence().await;
+    crate::state_machine::tests::commit_all(&mut partition).await;
+    let seal = partition.migration_seal().expect("applied seal");
+    assert!(partition.durable_migration_seal().is_none());
+    dispatch_io(&partition);
+    persistence.request_checkpoint();
+    assert!(partition.checkpoint_persistence(&config).await.is_some());
+    let mut phases = Vec::new();
+    for _ in 0..64 {
+        match partition.maintenance.checkpoint {
+            Some(PendingCheckpoint::Receipts(..)) => phases.push("receipts"),
+            Some(PendingCheckpoint::Flush(_)) => phases.push("flush"),
+            Some(PendingCheckpoint::Index(_)) => phases.push("index"),
+            Some(PendingCheckpoint::Enqueue(_, Some(_))) => phases.push("synced"),
+            Some(PendingCheckpoint::Wal(_)) => phases.push("wal"),
+            Some(PendingCheckpoint::Reclaim(_)) => phases.push("reclaim"),
+            Some(
+                PendingCheckpoint::ReceiptsWriting(_)
+                | PendingCheckpoint::Syncing(_)
+                | PendingCheckpoint::Reclaiming
+                | PendingCheckpoint::Enqueue(_, None),
+            )
+            | None => {}
+        }
+        let checkpoint = persistence.checkpoint_op();
+        match partition.maintenance.checkpoint {
+            Some(PendingCheckpoint::Wal(_)) | None => {}
+            Some(PendingCheckpoint::Reclaim(_) | PendingCheckpoint::Reclaiming) => {
+                assert!(
+                    checkpoint >= seal.op,
+                    "reclaim began before the seal was checkpointed"
+                );
+            }
+            Some(
+                PendingCheckpoint::Receipts(..)
+                | PendingCheckpoint::ReceiptsWriting(_)
+                | PendingCheckpoint::Flush(_)
+                | PendingCheckpoint::Index(_)
+                | PendingCheckpoint::Syncing(_)
+                | PendingCheckpoint::Enqueue(..),
+            ) => {
+                assert!(
+                    checkpoint < seal.op,
+                    "checkpoint {checkpoint} covered seal {} too early after {phases:?}",
+                    seal.op
+                );
+            }
+        }
+        if step_checkpoint(&mut partition, &config, 1).await {
+            break;
+        }
+    }
+    phases.dedup();
+    assert_eq!(
+        phases,
+        ["receipts", "flush", "index", "synced", "wal", "reclaim"]
+    );
+    assert_eq!(partition.durable_migration_seal().unwrap().record, seal);
+    let before = partition.durable_migration_seal().unwrap();
+    assert_eq!(
+        partition
+            .log
+            .segments()
+            .first()
+            .unwrap()
+            .size
+            .as_bytes_u64(),
+        0
+    );
+    assert_eq!((before.start_offset, before.end_offset), (0, 0));
+    drop(partition);
+    drop(persistence);
+    let (mut recovered, _) = recording_partition_at(0, 1);
+    recovered.register_builtin_state_machines().unwrap();
+    recovered.set_partition_dir(directory);
+    recovered.open_persistence().await.unwrap();
+    let after = recovered.durable_migration_seal().unwrap();
+    eprintln!(
+        "empty segment before ({}, {}) after ({}, {})",
+        before.start_offset, before.end_offset, after.start_offset, after.end_offset
+    );
+    assert_eq!(before, after);
 }

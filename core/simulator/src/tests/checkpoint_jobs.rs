@@ -17,6 +17,15 @@
 
 use super::*;
 
+/// The schedule hash, the journal floors, the committed stream names and the
+/// metadata files of each replica, see [`job_checkpoint_run`].
+type JobCheckpointRun = (
+    u64,
+    Vec<Vec<u64>>,
+    Vec<BTreeSet<String>>,
+    Vec<BTreeMap<String, Vec<u8>>>,
+);
+
 /// Slots for the checkpoint job tests. Their half, where a job starts, sits
 /// far above the forced-checkpoint margin, so the margin path never runs.
 const JOB_JOURNAL_SLOTS: usize = 256;
@@ -34,6 +43,8 @@ const JOB_STEPS_PER_STREAM: usize = 40;
 ///
 /// The margin path does nothing while more than the margin is free. A floor
 /// that moves while every replica keeps more than that free was moved by a job.
+/// Each job merges segment files after its checkpoint, so one seed must also
+/// leave the same metadata files with the same bytes.
 #[test]
 fn given_half_the_wal_committed_when_checkpoints_run_should_trim_through_the_job() {
     const SEED: u64 = 0xC4E0_0007;
@@ -45,10 +56,11 @@ fn given_half_the_wal_committed_when_checkpoints_run_should_trim_through_the_job
 }
 
 /// Each replica's journal floors in order, its committed stream names and the
-/// schedule hash of one job-checkpointing run.
-fn job_checkpoint_run(seed: u64) -> (u64, Vec<Vec<u64>>, Vec<BTreeSet<String>>) {
+/// schedule hash of one job-checkpointing run, with the name and the bytes of
+/// each file in each replica's metadata directory.
+fn job_checkpoint_run(seed: u64) -> JobCheckpointRun {
     const REPLICAS: u8 = 3;
-    let (mut sim, client, _root) = checkpointing_sim(REPLICAS, seed);
+    let (mut sim, client, root) = checkpointing_sim(REPLICAS, seed);
     // Before any op nears the 80-slot margin the helper sets.
     sim.set_metadata_journal_slots(JOB_JOURNAL_SLOTS);
     let mut checker = StateChecker::new();
@@ -85,7 +97,40 @@ fn job_checkpoint_run(seed: u64) -> (u64, Vec<Vec<u64>>, Vec<BTreeSet<String>>) 
     let names = (0..usize::from(REPLICAS))
         .map(|replica| committed_stream_names(&sim, replica))
         .collect();
-    (sim.schedule_hash(), floors, names)
+    let files = floors
+        .iter()
+        .enumerate()
+        .map(|(replica, replica_floors)| {
+            let directory = root
+                .path()
+                .join(format!("replica-{replica}"))
+                .join(metadata::impls::METADATA_DIR);
+            let (checkpoint, _) = metadata::impls::metadata::IggySnapshot::load(
+                &directory.join(metadata::impls::SNAPSHOT_FILE_NAME),
+            )
+            .expect("each replica checkpointed");
+            let runs = checkpoint
+                .segments()
+                .chunk_by(|older, newer| older.run == newer.run)
+                .count();
+            assert!(
+                runs < replica_floors.len(),
+                "replica {replica} lists {runs} runs after {} checkpoints, so it adopted \
+                 no merge",
+                replica_floors.len()
+            );
+            std::fs::read_dir(&directory)
+                .expect("the metadata directory reads")
+                .map(|entry| {
+                    let entry = entry.expect("the metadata directory reads");
+                    let name = entry.file_name().into_string().expect("a UTF-8 file name");
+                    let bytes = std::fs::read(entry.path()).expect("a metadata file reads");
+                    (name, bytes)
+                })
+                .collect()
+        })
+        .collect();
+    (sim.schedule_hash(), floors, names, files)
 }
 
 /// A backup that crashes after its job made the checkpoint durable, but before
@@ -188,6 +233,117 @@ fn given_a_job_waiting_to_trim_when_the_backup_crashes_should_recover_and_rejoin
         committed_stream_names(&sim, backup),
         committed_stream_names(&sim, 0),
         "replica {BACKUP} rejoined with other committed metadata than the primary"
+    );
+}
+
+/// A backup that crashes while files that no root lists are on disk boots
+/// without them.
+///
+/// A checkpoint writes its segment files and its root in one step, so no
+/// step ends between them. Such files sit on disk between steps after the
+/// merge of a checkpoint job: its outputs wait for the next root. The crash
+/// drops the record of them, so only the boot removes them.
+#[test]
+fn given_files_that_no_root_lists_when_the_backup_restarts_should_remove_them() {
+    const SEED: u64 = 0xC4E0_0009;
+    const BACKUP: u8 = 1;
+    let (mut sim, client, root) = checkpointing_sim(3, SEED);
+    sim.set_metadata_journal_slots(JOB_JOURNAL_SLOTS);
+    let directory = root
+        .path()
+        .join(format!("replica-{BACKUP}"))
+        .join(metadata::impls::METADATA_DIR);
+    let mut checker = StateChecker::new();
+    let holds_unlisted_files = (0..JOB_STREAMS).any(|sequence| {
+        let msg = client.create_stream(&format!("wl-unlisted-{sequence}"));
+        sim.submit_request(client.client_id(), 0, msg.into_generic());
+        for _ in 0..JOB_STEPS_PER_STREAM {
+            sim.step();
+            checker.check(&sim, SEED);
+        }
+        unlisted_metadata_files(&directory) > 0
+    });
+    assert!(
+        holds_unlisted_files,
+        "replica {BACKUP} never held a file that its root does not list"
+    );
+
+    sim.replica_crash(BACKUP);
+    sim.replica_restart(BACKUP);
+
+    assert_eq!(
+        unlisted_metadata_files(&directory),
+        0,
+        "the boot of replica {BACKUP} kept files that its root does not list"
+    );
+}
+
+/// The files in the metadata `directory` other than its root and the
+/// segment files that the root lists. The load reads each listed file, so
+/// each of them is in the directory.
+fn unlisted_metadata_files(directory: &std::path::Path) -> usize {
+    let root = directory.join(metadata::impls::SNAPSHOT_FILE_NAME);
+    let known = if root.exists() {
+        let (checkpoint, _) = metadata::impls::metadata::IggySnapshot::load(&root)
+            .expect("the root and each file that it lists load");
+        checkpoint.segments().len() + 1
+    } else {
+        0
+    };
+    let files = std::fs::read_dir(directory)
+        .expect("the metadata directory reads")
+        .count();
+    files - known
+}
+
+/// A superblock that records a checkpoint while the root is gone is a lost
+/// root write. The server refuses that boot and keeps each segment file.
+/// A boot that went on would remove them all as files that no root lists,
+/// and start empty.
+#[test]
+fn given_a_recorded_checkpoint_when_the_replica_restarts_without_its_root_should_refuse_the_boot_and_keep_each_file()
+ {
+    const LOST_ROOT_REFUSAL: &str = "but the on-disk snapshot is only at op 0";
+    let (mut sim, _client_id, root) = checkpointing_cluster(1, 0xC4E0_000A, "lost-root", 40);
+    let directory = root
+        .path()
+        .join("replica-0")
+        .join(metadata::impls::METADATA_DIR);
+    let root_file = directory.join(metadata::impls::SNAPSHOT_FILE_NAME);
+    let (checkpoint, _) = metadata::impls::metadata::IggySnapshot::load(&root_file)
+        .expect("the solo replica checkpointed");
+    assert!(
+        !checkpoint.segments().is_empty(),
+        "the root lists no segment file, so a boot has none to remove"
+    );
+    sim.replica_crash(0);
+    let recorded_checkpoint = sim.replicas[0]
+        .superblock
+        .read_latest_sync()
+        .and_then(|bytes| VsrState::try_from(bytes.as_slice()).ok())
+        .map_or(0, |state| state.checkpoint_op);
+    assert!(
+        recorded_checkpoint > 0,
+        "the superblock records no checkpoint, so a boot without a root is a fresh one"
+    );
+    std::fs::remove_file(&root_file).expect("the root is removed");
+    let files = || -> std::collections::BTreeSet<std::ffi::OsString> {
+        std::fs::read_dir(&directory)
+            .expect("the metadata directory reads")
+            .map(|entry| entry.expect("the directory entry reads").file_name())
+            .collect()
+    };
+    let files_before = files();
+
+    let refusal = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sim.replica_restart(0)))
+        .err()
+        .and_then(|panic| panic.downcast_ref::<String>().cloned())
+        .unwrap_or_default();
+
+    assert_eq!(
+        (refusal.contains(LOST_ROOT_REFUSAL), files()),
+        (true, files_before),
+        "(the boot refused the lost root, the files it left), the boot said: {refusal:?}"
     );
 }
 

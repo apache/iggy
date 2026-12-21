@@ -28,8 +28,11 @@ use crate::omb::{OMB_WINDOW_SECONDS, mebibytes_per_second};
 /// when the summary says the run didn't measure it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OmbRunDetail {
+    /// The same summary as in the run list.
     pub summary: OmbRunSummary,
+    /// The values of each window of the test phase.
     pub series: OmbSeries,
+    /// The curves of the merged histograms of the whole test phase.
     pub quantiles: OmbQuantileCurves,
 }
 
@@ -37,7 +40,9 @@ pub struct OmbRunDetail {
 /// the first window of the test phase.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OmbSeries {
+    /// The `publishRate` of the result. Its length is the window count.
     pub publish_messages_per_second: Vec<f64>,
+    /// The publish rate times the message size, in MiB/s.
     pub publish_mebibytes_per_second: Vec<f64>,
     /// Over all subscriptions.
     pub consume_mebibytes_per_second: Vec<f64>,
@@ -45,8 +50,13 @@ pub struct OmbSeries {
     pub backlog: Vec<f64>,
     /// Failed sends per second. Empty for a file that doesn't record errors.
     pub publish_errors_per_second: Vec<f64>,
+    /// From the send until the server confirmed the message, in milliseconds.
     pub publish_latency_ms: OmbLatencySeries,
+    /// From the send until a consumer received the message, in milliseconds. `None` if the run
+    /// didn't measure it.
     pub end_to_end_latency_ms: Option<OmbLatencySeries>,
+    /// From the scheduled send to the real send, in microseconds. `None` for a file that doesn't
+    /// record it.
     pub publish_delay_latency_us: Option<OmbLatencySeries>,
 }
 
@@ -54,21 +64,30 @@ pub struct OmbSeries {
 /// the maximum, P75, P95 and P99.99 per window, which no chart uses.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OmbLatencySeries {
+    /// Median of each window.
     pub p50: Vec<f64>,
+    /// 99th percentile of each window.
     pub p99: Vec<f64>,
+    /// 99.9th percentile of each window.
     pub p999: Vec<f64>,
 }
 
 /// The quantile curves of the merged histograms, sorted by percentile.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OmbQuantileCurves {
+    /// From the send until the server confirmed the message, in milliseconds.
     pub publish_latency_ms: Vec<OmbQuantile>,
+    /// From the send until a consumer received the message, in milliseconds. `None` if the run
+    /// didn't measure it.
     pub end_to_end_latency_ms: Option<Vec<OmbQuantile>>,
+    /// From the scheduled send to the real send, in microseconds. `None` for a file that doesn't
+    /// record it.
     pub publish_delay_latency_us: Option<Vec<OmbQuantile>>,
 }
 
 impl OmbRunDetail {
     /// `summary` must come from `result`.
+    #[must_use]
     pub fn new(summary: OmbRunSummary, result: &OmbResult) -> Self {
         Self {
             summary,
@@ -115,6 +134,7 @@ impl From<&OmbResult> for OmbSeries {
 
 impl OmbSeries {
     /// The end of each window in seconds from the start of the test phase: 10, 20, 30 and on.
+    #[must_use]
     pub fn window_ends(&self) -> Vec<u64> {
         (1..=self.publish_messages_per_second.len() as u64)
             .map(|window| window * OMB_WINDOW_SECONDS)
@@ -136,6 +156,10 @@ impl From<&OmbResult> for OmbQuantileCurves {
     }
 }
 
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "the values are publish delays in microseconds, far below 2^53, so `f64` holds them exactly"
+)]
 fn as_f64(values: &[i64]) -> Vec<f64> {
     values.iter().map(|value| *value as f64).collect()
 }
@@ -195,8 +219,9 @@ mod tests {
         {
             assert_close(*mebibytes, rate * 1000.0 / 1_048_576.0);
         }
-        let mean = series.publish_mebibytes_per_second.iter().sum::<f64>()
-            / series.publish_mebibytes_per_second.len() as f64;
+        let windows = u32::try_from(series.publish_mebibytes_per_second.len())
+            .expect("the fixture has a few windows");
+        let mean = series.publish_mebibytes_per_second.iter().sum::<f64>() / f64::from(windows);
         assert_close(mean, detail.summary.publish_mebibytes_per_second);
     }
 

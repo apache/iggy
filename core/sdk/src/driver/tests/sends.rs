@@ -40,7 +40,7 @@ async fn given_raw_send_metadata_when_validating_should_reject_malformed_and_unr
         );
     }
     assert!(f.sends().is_empty());
-    assert_eq!(f.cluster.count(GET_PARTITION_ROUTE_CODE), 0);
+    assert_eq!(f.cluster.count(GET_PARTITION_EPOCH_ROUTE_CODE), 0);
 }
 
 #[tokio::test(start_paused = true)]
@@ -75,7 +75,7 @@ async fn given_balanced_send_when_partition_disappears_should_refresh_count_and_
 {
     for rejected_again in [false, true] {
         let f = Fixture::new().await;
-        let route = PartitionRouteResponse {
+        let route = PartitionEpochRouteResponse {
             partitions_count: 2,
             ..ROUTE
         };
@@ -89,7 +89,7 @@ async fn given_balanced_send_when_partition_disappears_should_refresh_count_and_
         // The metadata primary confirms each miss of the partition primary.
         f.cluster.script(
             &endpoint(0),
-            GET_PARTITION_ROUTE_CODE,
+            GET_PARTITION_EPOCH_ROUTE_CODE,
             [
                 route_body(route),
                 route_body(route),
@@ -157,7 +157,7 @@ async fn given_explicit_or_uncertain_send_when_partition_is_missing_should_never
         // The metadata primary confirms the miss of the partition primary.
         f.cluster.script(
             &endpoint(0),
-            GET_PARTITION_ROUTE_CODE,
+            GET_PARTITION_EPOCH_ROUTE_CODE,
             [route_body(ROUTE), Answer::Refuse(missing.clone())],
         );
         let client = TcpClient::from_links(f.driver.links);
@@ -203,7 +203,7 @@ async fn given_a_balanced_send_when_its_topic_is_gone_at_the_refresh_should_fail
     // The metadata primary confirms the miss of the partition primary.
     f.cluster.script(
         &endpoint(0),
-        GET_PARTITION_ROUTE_CODE,
+        GET_PARTITION_EPOCH_ROUTE_CODE,
         [route_body(ROUTE), Answer::Refuse(missing.clone())],
     );
     f.script_sends([Answer::Refuse(missing)]);

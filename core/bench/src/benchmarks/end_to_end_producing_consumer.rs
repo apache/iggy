@@ -24,7 +24,7 @@ use bench_report::benchmark_kind::BenchmarkKind;
 use bench_report::individual_metrics::BenchmarkIndividualMetrics;
 use iggy::prelude::*;
 use std::sync::Arc;
-use tokio::task::JoinSet;
+use tokio::task::{AbortHandle, JoinSet};
 use tracing::info;
 
 use super::benchmark::Benchmarkable;
@@ -49,14 +49,14 @@ impl Benchmarkable for EndToEndProducingConsumerBenchmark {
         &mut self,
     ) -> Result<JoinSet<Result<BenchmarkIndividualMetrics, IggyError>>, IggyError> {
         self.init_streams().await?;
-        let cf = self.client_factory.clone();
-        let args = self.args.clone();
+        let cf = &self.client_factory;
+        let args = &self.args;
         let mut tasks = JoinSet::new();
 
         let warmup = BenchmarkWarmup::start(args.warmup_time());
         let futures = build_producing_consumers_futures(cf, args, warmup);
         for fut in futures {
-            tasks.spawn(fut);
+            let _: AbortHandle = tasks.spawn(fut);
         }
 
         Ok(tasks)

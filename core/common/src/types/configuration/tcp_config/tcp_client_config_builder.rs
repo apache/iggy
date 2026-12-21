@@ -17,103 +17,144 @@
 
 use crate::{
     AutoLogin, IggyDuration, IggyError, NonZeroIggyDuration, PendingOperationsConfig,
-    TcpClientConfig, validate_server_address,
+    TcpClientConfig, validate_server_addresses,
 };
 
 /// Builder for the TCP client configuration.
 /// Allows configuring the TCP client with custom settings or using defaults:
 /// - `server_address`: Default is "127.0.0.1:8090"
-/// - `auto_login`: Default is AutoLogin::Disabled.
+/// - `auto_login`: Default is `AutoLogin::Disabled`.
 /// - `reconnection`: Default is enabled unlimited retries and 1 second interval.
 /// - `tls_enabled`: Default is false.
-/// - `tls_domain`: Default is "" (auto-detected from server_address).
+/// - `tls_domain`: Default is "" (auto-detected from `server_address`).
 /// - `tls_ca_file`: Default is None.
+/// - `ipc`: Default is false.
 #[derive(Debug, Default)]
 pub struct TcpClientConfigBuilder {
     config: TcpClientConfig,
 }
 
 impl TcpClientConfigBuilder {
+    /// A builder that starts from the defaults of `TcpClientConfig`.
+    #[must_use]
     pub fn new() -> Self {
-        TcpClientConfigBuilder::default()
+        Self::default()
     }
 
     /// Sets the server address for the TCP client.
+    #[must_use]
     pub fn with_server_address(mut self, server_address: String) -> Self {
         self.config.server_address = server_address;
         self
     }
 
     /// Sets client-wide active and retained mutation limits.
-    pub fn with_pending_operations(mut self, pending_operations: PendingOperationsConfig) -> Self {
+    #[must_use]
+    pub const fn with_pending_operations(
+        mut self,
+        pending_operations: PendingOperationsConfig,
+    ) -> Self {
         self.config.pending_operations = pending_operations;
         self
     }
 
     /// Sets the auto sign in during connection.
+    #[must_use]
     pub fn with_auto_sign_in(mut self, auto_sign_in: AutoLogin) -> Self {
         self.config.auto_login = auto_sign_in;
         self
     }
 
-    pub fn with_enabled_reconnection(mut self) -> Self {
+    /// Turns reconnection on. It is on by default.
+    #[must_use]
+    pub const fn with_enabled_reconnection(mut self) -> Self {
         self.config.reconnection.enabled = true;
         self
     }
 
     /// Sets the number of retries when connecting to the server.
-    pub fn with_reconnection_max_retries(mut self, max_retries: Option<u32>) -> Self {
+    #[must_use]
+    pub const fn with_reconnection_max_retries(mut self, max_retries: Option<u32>) -> Self {
         self.config.reconnection.max_retries = max_retries;
         self
     }
 
     /// Sets the full-jitter exponential backoff base, capped at 10 seconds.
-    pub fn with_reconnection_interval(mut self, interval: NonZeroIggyDuration) -> Self {
+    #[must_use]
+    pub const fn with_reconnection_interval(mut self, interval: NonZeroIggyDuration) -> Self {
         self.config.reconnection.interval = interval;
         self
     }
 
     /// Sets the stable connection duration that resets the retry count and backoff.
-    pub fn with_reestablish_after(mut self, reestablish_after: IggyDuration) -> Self {
+    #[must_use]
+    pub const fn with_reestablish_after(mut self, reestablish_after: IggyDuration) -> Self {
         self.config.reconnection.reestablish_after = reestablish_after;
         self
     }
 
     /// Sets whether to use TLS when connecting to the server.
-    pub fn with_tls_enabled(mut self, tls_enabled: bool) -> Self {
+    #[must_use]
+    pub const fn with_tls_enabled(mut self, tls_enabled: bool) -> Self {
         self.config.tls_enabled = tls_enabled;
         self
     }
 
     /// Sets the domain to use for TLS when connecting to the server.
-    /// If not set or empty, the hostname/IP will be automatically extracted from server_address.
+    /// If not set or empty, the hostname/IP will be automatically extracted from `server_address`.
+    #[must_use]
     pub fn with_tls_domain(mut self, tls_domain: String) -> Self {
         self.config.tls_domain = tls_domain;
         self
     }
 
     /// Sets the path to the CA file for TLS.
+    #[must_use]
     pub fn with_tls_ca_file(mut self, tls_ca_file: String) -> Self {
         self.config.tls_ca_file = Some(tls_ca_file);
         self
     }
 
     /// Sets whether to validate the TLS certificate.
-    pub fn with_tls_validate_certificate(mut self, tls_validate_certificate: bool) -> Self {
+    #[must_use]
+    pub const fn with_tls_validate_certificate(mut self, tls_validate_certificate: bool) -> Self {
         self.config.tls_validate_certificate = tls_validate_certificate;
         self
     }
 
     /// Sets the nodelay option for the TCP socket.
-    pub fn with_no_delay(mut self) -> Self {
+    #[must_use]
+    pub const fn with_no_delay(mut self) -> Self {
         self.config.nodelay = true;
         self
     }
 
-    /// Builds the TCP client configuration.
+    /// Sets whether the client tries to move each connection to a server on the same
+    /// host to the shared memory link. The client connects and signs in over TCP
+    /// first, and a connection that cannot use the link stays on TCP.
+    ///
+    /// Needs the cargo feature `ipc` of the `iggy` crate, on Linux. Otherwise the
+    /// client logs one warning and uses TCP.
+    ///
+    /// Each attempt to move a connection to the link binds one socket on a short
+    /// thread that has a umask of its own (`unshare(CLONE_FS)`), so the umask of
+    /// the process never changes. If the kernel refuses that call, for example
+    /// under the default seccomp profile of Docker, the connection stays on TCP.
+    #[must_use]
+    pub const fn with_ipc_enabled(mut self, ipc_enabled: bool) -> Self {
+        self.config.ipc_enabled = ipc_enabled;
+        self
+    }
+
+    /// Builds the TCP client configuration, with the server address trimmed.
+    ///
+    /// # Errors
+    ///
+    /// `IggyError::InvalidIpAddress` when an endpoint of the trimmed server
+    /// address is not `host:port` or `[ipv6]:port` with a valid port.
     pub fn build(mut self) -> Result<TcpClientConfig, IggyError> {
         self.config.server_address = self.config.server_address.trim().to_owned();
-        validate_server_address(&self.config.server_address)?;
+        validate_server_addresses(&self.config.server_address)?;
 
         Ok(self.config)
     }
@@ -195,5 +236,26 @@ mod tests {
     fn docker_compose_service_name_should_succeed() {
         let builder = builder_with_address("iggy-server:8090");
         assert!(builder.build().is_ok());
+    }
+
+    #[test]
+    fn untouched_ipc_setting_should_stay_off() {
+        let config = TcpClientConfigBuilder::new().build().unwrap();
+        assert!(!config.ipc_enabled);
+    }
+
+    #[test]
+    fn ipc_setting_should_keep_the_last_value() {
+        let enabled = TcpClientConfigBuilder::new()
+            .with_ipc_enabled(true)
+            .build()
+            .unwrap();
+        assert!(enabled.ipc_enabled);
+        let disabled = TcpClientConfigBuilder::new()
+            .with_ipc_enabled(true)
+            .with_ipc_enabled(false)
+            .build()
+            .unwrap();
+        assert!(!disabled.ipc_enabled);
     }
 }

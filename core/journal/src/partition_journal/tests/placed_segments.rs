@@ -164,7 +164,7 @@ async fn given_no_segment_storage_when_installing_placed_segments_should_take_pl
             SegmentPosition::default(),
             PLACED_SEGMENT_BYTES,
             None,
-            true,
+            SegmentBodies::Placed,
         )
         .await
         .unwrap();
@@ -178,7 +178,7 @@ async fn given_no_segment_storage_when_installing_placed_segments_should_take_pl
             SegmentPosition::default(),
             PLACED_SEGMENT_BYTES,
             None,
-            false,
+            SegmentBodies::Whole,
         )
         .await;
     assert!(other_layout.is_err());
@@ -243,4 +243,230 @@ async fn given_uncommitted_placed_batches_when_truncated_should_cut_them_from_th
     assert_eq!(recovered[1].as_slice(), replacement.as_slice());
     let next = placed_prepare(3, replacement.header().checksum, 3, 1);
     journal.append(next.into_frozen()).await.unwrap();
+}
+
+async fn either_journal(partition: &Path) -> PartitionPrepareJournal {
+    let mut journal = PartitionPrepareJournal::open(&partition.join("prepares-7"), 42, 7)
+        .await
+        .unwrap();
+    journal
+        .enable_segment_storage_of(
+            SegmentPosition::default(),
+            1024 * 1024,
+            None,
+            SegmentBodies::Either,
+        )
+        .await
+        .unwrap();
+    journal
+}
+
+/// A whole batch of 64 message bytes from `offset`.
+fn whole_prepare(op: u64, parent: u128, offset: u64) -> Message<PrepareHeader> {
+    segment_prepare(op, parent, offset, BATCH_HEADER_SIZE + 64)
+}
+
+/// The prepares of ops 1..=5, one message each at offsets 0..=4: placed,
+/// placed, whole, whole, placed.
+fn mixed_prepares() -> Vec<Message<PrepareHeader>> {
+    let mut parent = 0;
+    let mut prepares = Vec::new();
+    for (op, placed) in [(1, true), (2, true), (3, false), (4, false), (5, true)] {
+        let offset = op - 1;
+        let prepare = if placed {
+            placed_prepare(op, parent, offset, 1)
+        } else {
+            whole_prepare(op, parent, offset)
+        };
+        parent = prepare.header().checksum;
+        prepares.push(prepare);
+    }
+    prepares
+}
+
+#[compio::test]
+async fn given_segments_of_either_shape_when_the_shape_changes_should_start_the_next_segment() {
+    let partition = tempdir().unwrap();
+    let mut journal = either_journal(partition.path()).await;
+    let prepares = mixed_prepares();
+    for prepare in &prepares {
+        journal.append(prepare.clone().into_frozen()).await.unwrap();
+    }
+
+    assert_eq!(journal.segment_bodies(), Some(SegmentBodies::Either));
+    assert_eq!(journal.segments_placed(), Some(false));
+    assert_eq!(segment_starts(&journal), [0, 2, 4]);
+    for (recovered, appended) in journal.prepares().await.unwrap().iter().zip(&prepares) {
+        assert_eq!(recovered.as_slice(), appended.as_slice());
+    }
+}
+
+#[compio::test]
+async fn given_segments_of_either_shape_when_reopened_should_keep_the_tail_shape() {
+    let partition = tempdir().unwrap();
+    let directory = partition.path().join("prepares-7");
+    let mut journal = either_journal(partition.path()).await;
+    let prepares = mixed_prepares();
+    for prepare in &prepares {
+        journal.append(prepare.clone().into_frozen()).await.unwrap();
+    }
+    let last = prepares.last().unwrap().header().checksum;
+    journal.checkpoint_at(5, last).await.unwrap();
+    drop(journal);
+
+    let mut journal = PartitionPrepareJournal::open(&directory, 42, 7)
+        .await
+        .unwrap();
+
+    assert_eq!(journal.segment_bodies(), Some(SegmentBodies::Either));
+    // The tail is the placed segment at offset 4, so another placed batch
+    // extends it and a whole one starts the next segment.
+    let placed = placed_prepare(6, last, 5, 1);
+    journal.append(placed.clone().into_frozen()).await.unwrap();
+    let whole = whole_prepare(7, placed.header().checksum, 6);
+    journal.append(whole.clone().into_frozen()).await.unwrap();
+    let starts: Vec<_> = journal
+        .written_segment_references(6)
+        .map(|(_, reference)| reference.start_offset)
+        .collect();
+    assert_eq!(starts, [4, 6]);
+}
+
+#[compio::test]
+async fn given_segments_of_either_shape_when_truncated_across_a_shape_change_should_extend_the_kept_segment()
+ {
+    let partition = tempdir().unwrap();
+    let mut journal = either_journal(partition.path()).await;
+    let prepares = mixed_prepares();
+    for prepare in &prepares[..3] {
+        journal.append(prepare.clone().into_frozen()).await.unwrap();
+    }
+
+    journal.truncate_from(3).await.unwrap();
+
+    // The kept tail is the placed segment at offset 0, so a placed
+    // replacement at offset 2 extends it.
+    let replacement = placed_prepare(3, prepares[1].header().checksum, 2, 1);
+    journal
+        .append(replacement.clone().into_frozen())
+        .await
+        .unwrap();
+    assert_eq!(segment_starts(&journal), [0]);
+    let whole = whole_prepare(4, replacement.header().checksum, 3);
+    journal.append(whole.into_frozen()).await.unwrap();
+    assert_eq!(segment_starts(&journal), [0, 3]);
+}
+
+#[compio::test]
+async fn given_a_shape_roll_truncated_when_the_replacement_extends_the_kept_segment_should_unlink_the_dropped_name_across_a_reboot()
+ {
+    let partition = tempdir().unwrap();
+    let directory = partition.path().join("prepares-7");
+    let dropped_name = partition.path().join("00000000000000000002.log");
+    let mut journal = either_journal(partition.path()).await;
+    let prepares = mixed_prepares();
+    for prepare in &prepares[..3] {
+        journal.append(prepare.clone().into_frozen()).await.unwrap();
+    }
+    assert!(dropped_name.exists());
+
+    journal.truncate_from(3).await.unwrap();
+    let replacement = placed_prepare(3, prepares[1].header().checksum, 2, 1);
+    journal
+        .append(replacement.clone().into_frozen())
+        .await
+        .unwrap();
+    assert_eq!(segment_starts(&journal), [0]);
+    assert!(!dropped_name.exists());
+    drop(journal);
+
+    let journal = PartitionPrepareJournal::open(&directory, 42, 7)
+        .await
+        .unwrap();
+
+    assert!(!dropped_name.exists());
+    assert_eq!(segment_starts(&journal), [0]);
+    let recovered = journal.prepares().await.unwrap();
+    assert_eq!(recovered.len(), 3);
+    assert_eq!(recovered[2].as_slice(), replacement.as_slice());
+}
+
+#[compio::test]
+async fn given_a_shape_roll_truncated_when_a_crash_loses_the_unlink_before_the_frontier_should_unlink_the_dropped_name_on_reopen()
+ {
+    let partition = tempdir().unwrap();
+    let directory = partition.path().join("prepares-7");
+    let dropped_name = partition.path().join("00000000000000000002.log");
+    let mut journal = either_journal(partition.path()).await;
+    let prepares = mixed_prepares();
+    for prepare in &prepares[..3] {
+        journal.append(prepare.clone().into_frozen()).await.unwrap();
+    }
+    journal.truncate_from(3).await.unwrap();
+    // The new view's certificate, so an open keeps a record past the frontier.
+    journal
+        .certify_log_view(prepares[1].header().view, 2, prepares[1].header().checksum)
+        .await
+        .unwrap();
+    let replacement = placed_prepare(3, prepares[1].header().checksum, 2, 1);
+    journal
+        .append_buffered(replacement.clone().into_frozen())
+        .await
+        .unwrap();
+    assert!(!dropped_name.exists());
+    drop(journal);
+    // The record reached the disk, the frontier and the unlink did not.
+    std::fs::write(&dropped_name, prepares[2].as_slice()).unwrap();
+
+    let journal = PartitionPrepareJournal::open(&directory, 42, 7)
+        .await
+        .unwrap();
+
+    assert!(!dropped_name.exists());
+    assert_eq!(segment_starts(&journal), [0]);
+    let recovered = journal.prepares().await.unwrap();
+    assert_eq!(recovered.len(), 3);
+    assert_eq!(recovered[2].as_slice(), replacement.as_slice());
+}
+
+#[compio::test]
+async fn given_placed_segments_when_enabling_either_shape_should_widen_the_layout_and_take_whole_batches()
+ {
+    let partition = tempdir().unwrap();
+    let directory = partition.path().join("prepares-7");
+    let mut journal = placed_journal(partition.path()).await;
+    let first = placed_prepare(1, 0, 0, 1);
+    journal.append(first.clone().into_frozen()).await.unwrap();
+    drop(journal);
+    let mut journal = PartitionPrepareJournal::open(&directory, 42, 7)
+        .await
+        .unwrap();
+
+    journal
+        .enable_segment_storage_of(
+            SegmentPosition::default(),
+            PLACED_SEGMENT_BYTES,
+            None,
+            SegmentBodies::Either,
+        )
+        .await
+        .unwrap();
+    let whole = whole_prepare(2, first.header().checksum, 1);
+    journal.append(whole.clone().into_frozen()).await.unwrap();
+    drop(journal);
+
+    let mut journal = PartitionPrepareJournal::open(&directory, 42, 7)
+        .await
+        .unwrap();
+    assert_eq!(journal.segment_bodies(), Some(SegmentBodies::Either));
+    assert_eq!(segment_starts(&journal), [0, 1]);
+    let recovered = journal.prepares().await.unwrap();
+    assert_eq!(recovered[1].as_slice(), whole.as_slice());
+    // Narrowing back is refused.
+    assert!(
+        journal
+            .enable_placed_segment_storage(SegmentPosition::default(), PLACED_SEGMENT_BYTES, None)
+            .await
+            .is_err()
+    );
 }

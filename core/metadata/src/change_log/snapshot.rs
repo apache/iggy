@@ -28,28 +28,49 @@ use std::sync::Arc;
 /// encoded bodies and ring order, so identical logs encode identically.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChangeLogSnapshot {
+    /// Checksum of op 1, the identity of the log. `None` until the log
+    /// applied or restored op 1.
     pub log_id: Option<u128>,
+    /// Op of the newest record appended in either class, 0 before the first.
     pub last_record_op: u64,
+    /// The resource class: streams, topics, partitions, consumer groups,
+    /// users and personal access tokens.
     pub resource: RingSnapshot,
+    /// The activity class: sessions and consumer group membership.
     pub activity: RingSnapshot,
 }
 
+/// One retention class of a [`ChangeLogSnapshot`]: the retained records and
+/// the position of the newest record the class evicted.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RingSnapshot {
+    /// Op of the newest evicted record, 0 when none was.
     pub evicted_through_op: u64,
+    /// Ordinal of the newest evicted record, 0 when none was.
     pub evicted_through_ordinal: u32,
+    /// Timestamp of the newest evicted record, 0 when none was.
     pub evicted_through_timestamp: u64,
+    /// The retained records, ascending by `(op, ordinal)`.
     pub entries: Vec<ChangeEntrySnapshot>,
 }
 
+/// One retained record of a [`RingSnapshot`], with its group and kind as
+/// wire codes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChangeEntrySnapshot {
+    /// Metadata op that produced the record.
     pub op: u64,
+    /// Index of the record among the records of `op`, from 0.
     pub ordinal: u32,
+    /// Prepare checksum of `op`.
     pub checksum: u128,
+    /// Prepare timestamp of `op` in microseconds.
     pub timestamp: u64,
+    /// The requesting user, `None` for a server action.
     pub actor_user_id: Option<u32>,
+    /// Group code of the record, the group of `kind`.
     pub group: u8,
+    /// Kind code of the record, see [`WireMetadataChangeKind`].
     pub kind: u8,
     /// A msgpack blob: the default sequence form spends two bytes on every
     /// byte at or above 0x80.
@@ -302,12 +323,18 @@ mod body_bytes {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::shadow_unrelated,
+    reason = "test code reuses names for each step"
+)]
 mod tests {
     use super::*;
     use crate::change_log::AppliedChange;
     use crate::change_log::store::MetadataChangeLog;
     use iggy_binary_protocol::PrepareHeader;
     use iggy_binary_protocol::primitives::metadata_changes::WireMetadataChangeKind as Kind;
+    use serde::Deserializer;
+    use serde::de::{IntoDeserializer, Visitor};
 
     type Corruption = Box<dyn Fn(&mut ChangeLogSnapshot)>;
 
@@ -513,6 +540,94 @@ mod tests {
             snapshot.validate(1),
             Err(SnapshotError::InvalidState(_))
         ));
+    }
+
+    #[test]
+    fn given_a_ring_at_the_largest_capacity_when_validating_should_accept_it() {
+        let entries = (0..u32::try_from(MAX_CAPACITY).unwrap())
+            .map(|ordinal| ChangeEntrySnapshot {
+                op: 1,
+                ordinal,
+                checksum: 1,
+                timestamp: 1,
+                actor_user_id: None,
+                group: Kind::StreamCreated.group().as_u8(),
+                kind: Kind::StreamCreated.as_u8(),
+                body: Bytes::new(),
+            })
+            .collect();
+        let snapshot = ChangeLogSnapshot {
+            log_id: Some(1),
+            last_record_op: 1,
+            resource: RingSnapshot {
+                entries,
+                ..RingSnapshot::default()
+            },
+            activity: RingSnapshot::default(),
+        };
+
+        snapshot.validate(1).expect("a full ring is valid");
+    }
+
+    #[test]
+    fn given_only_an_eviction_floor_when_validating_should_need_a_log_id() {
+        let evicted = RingSnapshot {
+            evicted_through_op: 3,
+            ..RingSnapshot::default()
+        };
+        for (ring, resource, activity) in [
+            ("resource", evicted.clone(), RingSnapshot::default()),
+            ("activity", RingSnapshot::default(), evicted),
+        ] {
+            let mut snapshot = ChangeLogSnapshot {
+                log_id: None,
+                last_record_op: 3,
+                resource,
+                activity,
+            };
+            assert!(
+                matches!(snapshot.validate(3), Err(SnapshotError::InvalidState(_))),
+                "an evicted {ring} ring holds history"
+            );
+            snapshot.log_id = Some(1);
+            snapshot
+                .validate(3)
+                .expect("history with a log id is valid");
+        }
+    }
+
+    #[test]
+    fn given_body_bytes_from_any_deserializer_when_decoding_should_keep_them_or_name_the_type() {
+        assert_eq!(
+            body_bytes::deserialize(OwnedBytes(vec![0x80, 0xff, 1])),
+            Ok(Bytes::from_static(&[0x80, 0xff, 1]))
+        );
+        let error = body_bytes::deserialize(
+            IntoDeserializer::<serde::de::value::Error>::into_deserializer("not bytes"),
+        )
+        .expect_err("a string is no body");
+        assert_eq!(
+            error.to_string(),
+            "invalid type: string \"not bytes\", expected change record body bytes"
+        );
+    }
+
+    /// A deserializer that hands over an owned buffer, as a reader-backed
+    /// format does.
+    struct OwnedBytes(Vec<u8>);
+
+    impl<'de> Deserializer<'de> for OwnedBytes {
+        type Error = serde::de::value::Error;
+
+        fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+            visitor.visit_byte_buf(self.0)
+        }
+
+        serde::forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+            bytes byte_buf option unit unit_struct newtype_struct seq tuple
+            tuple_struct map struct enum identifier ignored_any
+        }
     }
 
     /// Resource records at ops 4 and 10, an activity record at op 4.

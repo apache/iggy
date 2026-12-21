@@ -15,6 +15,25 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! The WSS client listener: an accepted connection completes the TLS
+//! handshake and the WebSocket upgrade and round-trips a request, and a
+//! slow, failed, stalled or interrupted handshake releases its registry
+//! entry.
+
+#![expect(
+    clippy::future_not_send,
+    reason = "compio runs each test on one thread, and the buses it drives hold `Rc` and `RefCell` state"
+)]
+#![expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::shadow_unrelated,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    reason = "test code stops at the first broken assumption and ignores the results it does not assert on"
+)]
+
 mod common;
 
 use async_channel::bounded;
@@ -27,7 +46,9 @@ use iggy_binary_protocol::GenericHeader;
 use message_bus::BusMessage;
 use message_bus::client_listener::RequestHandler;
 use message_bus::client_listener::wss::{bind, run};
-use message_bus::transports::tls::{install_default_crypto_provider, self_signed_for_loopback};
+use message_bus::transports::tls::{
+    client_config_builder, install_default_crypto_provider, self_signed_for_loopback,
+};
 use message_bus::transports::wss::WssTransportConn;
 use message_bus::transports::{ActorContext, TransportConn};
 use message_bus::{FusedShutdown, IggyMessageBus, MessageBusConfig, Shutdown, framing};
@@ -70,7 +91,8 @@ async fn wss_client_listener_accepts_and_round_trips() {
         roots.add(cert).expect("trust self-signed cert");
     }
     let client_cfg: Arc<rustls::ClientConfig> = Arc::new(
-        rustls::ClientConfig::builder()
+        client_config_builder()
+            .expect("client config builder")
             .with_root_certificates(Arc::new(roots))
             .with_no_client_auth(),
     );
@@ -201,7 +223,8 @@ async fn stalled_rejected_and_interrupted_websocket_upgrades_release_delegated_c
         roots.add(cert.clone()).unwrap();
     }
     let connector = TlsConnector::from(Arc::new(
-        rustls::ClientConfig::builder()
+        client_config_builder()
+            .expect("client config builder")
             .with_root_certificates(roots)
             .with_no_client_auth(),
     ));

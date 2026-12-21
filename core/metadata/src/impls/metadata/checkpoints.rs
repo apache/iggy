@@ -16,12 +16,13 @@
 // under the License.
 
 use super::{
-    CHECKPOINT_JOB_TRIGGER_DIVISOR, CheckpointJob, CheckpointOrigin, CheckpointTimings,
-    CheckpointTrimmer, IggyMetadata, SnapshotCoordinator, StreamsFrontend,
+    CHECKPOINT_JOB_RETRY_DIVISOR, CHECKPOINT_JOB_TRIGGER_DIVISOR, CheckpointJob, CheckpointOrigin,
+    CheckpointTimings, CheckpointTrimmer, IggyMetadata, SnapshotCoordinator, StreamsFrontend,
 };
 #[cfg(test)]
 use super::{
-    COMPLETED_CHECKPOINTS, CheckpointBoundary, LAST_COMPLETED_CHECKPOINT, checkpoint_boundary,
+    COMPLETED_CHECKPOINTS, CheckpointBoundary, LAST_COMPLETED_CHECKPOINT, LAST_COMPLETED_SIZES,
+    checkpoint_boundary,
 };
 use crate::stm::StateMachine;
 use crate::stm::snapshot::MetadataCapture;
@@ -64,7 +65,6 @@ where
     /// (see the phantom-op comment at the call site). A job that failed during the
     /// wait also skips the inline attempt, so that prepare appends into the margin
     /// and the next one retries.
-    #[allow(clippy::future_not_send)]
     pub(super) async fn checkpoint_if_needed(&self, consensus: &VsrConsensus<B, P>, journal: &J) {
         let Some(coordinator) = &self.coordinator else {
             return;
@@ -121,6 +121,7 @@ where
         if checkpoint_boundary(CheckpointBoundary::SuperblockWritten).is_err() {
             return;
         }
+        coordinator.activation_retry.set(None);
         coordinator
             .untrimmed_timings
             .set(Some((checkpoint_op, timings)));
@@ -143,7 +144,44 @@ where
     /// WAL would stay over the threshold after each job. The journaled ops are the
     /// margin path's concern, so at the margin no job starts. Nor during a state
     /// transfer: its install waits for a running job's write on the shard-0 pump.
+    ///
+    /// A listed segment file that did not read starts the job at the next
+    /// commit, below that threshold. Each root lists the file until this job
+    /// writes every stream to new files, and a boot or a state transfer offer
+    /// is refused until then. Every other condition holds this job back too.
+    ///
+    /// A job that starts below the threshold sets the retry distance of a
+    /// failed job, see [`CHECKPOINT_JOB_RETRY_DIVISOR`], also when it
+    /// succeeds. A read fault that lasts sets the flag again after each such
+    /// job, and each one writes every stream. So the distance also spaces the
+    /// jobs that an unreadable listed file starts.
     pub(super) fn start_checkpoint_job_if_due(&self, consensus: &VsrConsensus<B, P>, journal: &J) {
+        self.start_checkpoint_job(consensus, journal, false);
+    }
+
+    /// Ask for a checkpoint covering a committed activation barrier and
+    /// return whether the local superblock already pairs such a checkpoint.
+    pub fn release_activation_checkpoint_ready(&self, barrier_op: u64) -> bool {
+        let (Some(consensus), Some(journal), Some(coordinator)) =
+            (&self.consensus, &self.journal, &self.coordinator)
+        else {
+            return false;
+        };
+        if coordinator.superblock_checkpoint_op.get() >= barrier_op {
+            return true;
+        }
+        if consensus.commit_min() >= barrier_op
+            && coordinator
+                .activation_retry
+                .get()
+                .is_none_or(|(deadline, _)| consensus.message_bus().monotonic_now() >= deadline)
+        {
+            self.start_checkpoint_job(consensus, journal, true);
+        }
+        false
+    }
+
+    fn start_checkpoint_job(&self, consensus: &VsrConsensus<B, P>, journal: &J, force: bool) {
         if !self.applied_frontier.storage_verified() {
             return;
         }
@@ -155,9 +193,11 @@ where
         };
         let commit_min = consensus.commit_min();
         let committed = commit_min.saturating_sub(coordinator.superblock_checkpoint_op.get());
-        if committed < slot_count as u64 / CHECKPOINT_JOB_TRIGGER_DIVISOR
-            || commit_min < coordinator.job_retry_op.get()
-            || coordinator.should_checkpoint(journal)
+        let below_threshold = committed < slot_count as u64 / CHECKPOINT_JOB_TRIGGER_DIVISOR;
+        if (!force
+            && ((below_threshold && !coordinator.listed_segment_unreadable.get())
+                || commit_min < coordinator.job_retry_op.get()
+                || coordinator.should_checkpoint(journal)))
             || consensus.is_transferring()
         {
             return;
@@ -170,10 +210,23 @@ where
             return;
         };
         let capture_started = Instant::now();
-        let Some(capture) = self.capture_checkpoint(consensus, coordinator) else {
+        let retry_pairing = force
+            && coordinator.checkpoint_unpaired()
+            && coordinator.last_checkpoint().0 == commit_min;
+        let capture = if retry_pairing {
+            None
+        } else if let Some(capture) = self.capture_checkpoint(consensus, coordinator) {
+            Some(capture)
+        } else {
+            if force {
+                coordinator.back_off_activation_checkpoint(consensus.message_bus().monotonic_now());
+            }
             lease.release();
             return;
         };
+        if below_threshold {
+            coordinator.hold_next_job_back(commit_min, slot_count as u64);
+        }
         spawner(CheckpointJob {
             lease,
             capture,
@@ -200,8 +253,29 @@ where
     /// superblock writes and releases it before it waits for `journal_gate`. A margin
     /// waiter holds that gate while it waits for the lock, so the job never waits
     /// for the gate while holding the lock.
-    #[allow(clippy::future_not_send)]
+    ///
+    /// Then the job merges segment files, see
+    /// `SnapshotCoordinator::merge_segments`, unless its checkpoint failed. A
+    /// merge after a failed checkpoint would write its outputs to the disk
+    /// that just refused a write, and again after each retry. The merge holds
+    /// neither the lock nor the gate, so it can take long. The margin path
+    /// never merges: it holds `journal_gate`.
     pub async fn run_checkpoint_job(&self, job: CheckpointJob) {
+        if !self.persist_checkpoint_job(job).await {
+            return;
+        }
+        if let (Some(consensus), Some(coordinator)) =
+            (self.consensus.as_ref(), self.coordinator.as_ref())
+        {
+            coordinator
+                .merge_segments(consensus.message_bus(), consensus.replica())
+                .await;
+        }
+    }
+
+    /// The durable part and the trim of [`Self::run_checkpoint_job`]. Returns
+    /// whether the checkpoint is durable, also when another path trims to it.
+    async fn persist_checkpoint_job(&self, job: CheckpointJob) -> bool {
         let CheckpointJob {
             lease,
             capture,
@@ -214,34 +288,47 @@ where
             self.coordinator.as_ref(),
         ) else {
             lease.release();
-            return;
+            return false;
         };
-        let checkpoint_op = capture.sequence_number;
-        let Some(timings) = self
-            .persist_checkpoint(
-                consensus,
-                coordinator,
-                capture,
-                capture_time,
-                CheckpointOrigin::Job,
-            )
-            .await
-        else {
+        let checkpoint_op = capture.as_ref().map_or_else(
+            || coordinator.last_checkpoint().0,
+            |capture| capture.sequence_number,
+        );
+        let persisted = if let Some(capture) = capture {
+            let timings = self
+                .persist_checkpoint(
+                    consensus,
+                    coordinator,
+                    capture,
+                    capture_time,
+                    CheckpointOrigin::Job,
+                )
+                .await;
+            if let Some(timings) = timings {
+                coordinator
+                    .untrimmed_timings
+                    .set(Some((checkpoint_op, timings)));
+            }
+            timings.is_some()
+        } else {
+            self.pair_checkpoint_at_commit(consensus, coordinator).await;
+            coordinator.superblock_checkpoint_op.get() >= checkpoint_op
+        };
+        if !persisted {
             let slot_count = journal.handle().slot_count().unwrap_or(0);
             coordinator.record_failed_job(consensus.commit_min(), slot_count as u64);
+            coordinator.back_off_activation_checkpoint(consensus.message_bus().monotonic_now());
             lease.release();
-            return;
-        };
-        coordinator
-            .untrimmed_timings
-            .set(Some((checkpoint_op, timings)));
+            return false;
+        }
+        coordinator.activation_retry.set(None);
         lease.release();
         #[cfg(test)]
         if checkpoint_boundary(CheckpointBoundary::SuperblockWritten).is_err() {
-            return;
+            return true;
         }
         if keeps_wal {
-            return;
+            return true;
         }
 
         let _trim = self.announce_checkpoint_trim();
@@ -251,7 +338,7 @@ where
         // can hold the lock here. It trims further itself, and a trim here would
         // mark its pending checkpoint complete.
         let Some(_checkpoint) = self.checkpoint_lock.try_acquire() else {
-            return;
+            return true;
         };
         self.trim_to_superblock_checkpoint(
             consensus,
@@ -261,6 +348,7 @@ where
             CheckpointTrimmer::Job,
         )
         .await;
+        true
     }
 
     /// Capture a checkpoint at `commit_min`, or `None` when none is due. The caller
@@ -337,7 +425,6 @@ where
     /// recovers the new one. Draining before the superblock points at the new
     /// snapshot could strand committed ops on a crash. A failure leaves the
     /// checkpoint pending, so a later attempt retries it from the top.
-    #[allow(clippy::future_not_send)]
     async fn persist_checkpoint(
         &self,
         consensus: &VsrConsensus<B, P>,
@@ -348,12 +435,19 @@ where
     ) -> Option<CheckpointTimings> {
         let checkpoint_op = capture.sequence_number;
         let write_started = Instant::now();
-        let persisted = coordinator.persist_capture(capture).await;
+        // The margin path holds `journal_gate`, so each append would wait for
+        // each removal. The next job removes the files instead. Without a
+        // spawner no job runs, and the files would stay until the next boot.
+        let leftovers_wait_for_job =
+            origin == CheckpointOrigin::Inline && self.checkpoint_spawner.borrow().is_some();
+        // Boxed, so that no caller of a commit holds the encoders of the write inline.
+        let persisted =
+            Box::pin(coordinator.persist_capture(capture, leftovers_wait_for_job)).await;
         // Also on an error, which can come after the rename.
         self.clear_state_transfer_offer_cache();
         let write = write_started.elapsed();
-        let checksum = match persisted {
-            Ok(checksum) => checksum,
+        let (checksum, sizes) = match persisted {
+            Ok(persisted) => persisted,
             Err(e) => {
                 error!(
                     target: "iggy.metadata.diag",
@@ -397,6 +491,7 @@ where
             capture: capture_time,
             write,
             superblock: superblock_started.elapsed(),
+            sizes,
         })
     }
 
@@ -405,7 +500,6 @@ where
     /// [`Self::capture_checkpoint`], so this write is its retry. A checkpoint
     /// below `commit_min` is left to the next capture. The caller holds
     /// `checkpoint_lock`.
-    #[allow(clippy::future_not_send)]
     async fn pair_checkpoint_at_commit(
         &self,
         consensus: &VsrConsensus<B, P>,
@@ -434,7 +528,6 @@ where
 
     /// Trim the WAL to the checkpoint the superblock pairs, if the floor is still
     /// below it. The caller holds `journal_gate` and `checkpoint_lock`.
-    #[allow(clippy::future_not_send)]
     async fn trim_to_superblock_checkpoint(
         &self,
         consensus: &VsrConsensus<B, P>,
@@ -473,7 +566,6 @@ where
 
     /// Drain the WAL below `checkpoint_op`, whose pairing is durable, and log the
     /// checkpoint as completed. The caller holds `journal_gate` and `checkpoint_lock`.
-    #[allow(clippy::future_not_send)]
     async fn drain_checkpointed_prefix(
         &self,
         consensus: &VsrConsensus<B, P>,
@@ -517,6 +609,7 @@ where
         {
             COMPLETED_CHECKPOINTS.set(COMPLETED_CHECKPOINTS.get() + 1);
             LAST_COMPLETED_CHECKPOINT.set(Some((timings.origin, trimmed_by)));
+            LAST_COMPLETED_SIZES.set(Some(timings.sizes));
         }
         // Info, not debug: checkpoints are rare and change what a restart can
         // recover locally, and spec tests pin checkpoint placement by grepping
@@ -534,7 +627,38 @@ where
             superblock = ?timings.superblock,
             trim = ?trim_started.elapsed(),
             gate_wait = ?gate_wait,
+            changed_streams = timings.sizes.changed_streams,
+            segment_bytes = timings.sizes.segment_bytes,
+            root_bytes = timings.sizes.root_bytes,
+            listed_segments = timings.sizes.listed_segments,
             "forced checkpoint completed"
         );
+    }
+}
+
+impl<M> SnapshotCoordinator<M> {
+    /// Back off job starts after a job failed with `commit_min` committed.
+    /// Counted from the failure, not from the capture: the commits during a
+    /// slow write would otherwise use the backoff up.
+    fn record_failed_job(&self, commit_min: u64, slot_count: u64) {
+        self.failed_jobs.set(self.failed_jobs.get() + 1);
+        self.hold_next_job_back(commit_min, slot_count);
+    }
+
+    fn back_off_activation_checkpoint(&self, now: Instant) {
+        let delay = self
+            .activation_retry
+            .get()
+            .map_or(Duration::from_millis(250), |(_, previous)| {
+                (previous * 2).min(Duration::from_secs(30))
+            });
+        self.activation_retry.set(Some((now + delay, delay)));
+    }
+
+    /// Let no job start until `slot_count / CHECKPOINT_JOB_RETRY_DIVISOR`
+    /// more ops are committed above `commit_min`.
+    fn hold_next_job_back(&self, commit_min: u64, slot_count: u64) {
+        self.job_retry_op
+            .set(commit_min.saturating_add(slot_count / CHECKPOINT_JOB_RETRY_DIVISOR));
     }
 }

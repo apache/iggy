@@ -16,8 +16,9 @@
 // under the License.
 
 //! Checkpoint-shaped edge cases for metadata + client-table state transfer,
-//! metadata-plane commands only (`CreateStream`). The 3-node cases drive the
-//! raw VSR wire; the solo case at the bottom uses the regular TCP client.
+//! metadata-plane commands only (`CreateStream`, `UpdateStream`). The 3-node
+//! cases drive the raw VSR wire; the solo cases at the bottom use the regular
+//! TCP client.
 //!
 //! `metadata_state_transfer` pins the base case: one checkpoint, a live
 //! post-checkpoint tail, one restart. This file covers the shapes around it:
@@ -34,7 +35,9 @@
 //!   and serve as the local floor for another transfer round);
 //! - a SOLO replica restarting after its own checkpoint: no transfer in the
 //!   picture, so recovery has to fold the local snapshot back in as the floor
-//!   and replay the WAL suffix on top.
+//!   and replay the WAL suffix on top;
+//! - the first checkpoint after a SOLO restart: it writes only the changed
+//!   stream and still lists the segment files of the root that boot loaded.
 //!
 //! Checkpoint placement in the 3-node cases is config-driven: with
 //! `metadata.journal_slots = 256` a checkpoint starts once half the journal,
@@ -381,4 +384,130 @@ async fn given_checkpointed_metadata_when_solo_replica_restarts_should_recover_f
             "stream {name} must survive the checkpointed restart"
         );
     }
+}
+
+/// Streams created ahead of the first checkpoint. Their creates take fewer
+/// than [`CHECKPOINT_EVERY`] ops, so its capture holds each of them.
+const CARRIED_STREAMS: u32 = 64;
+
+/// Streams that take a write after the creates.
+const RENAMED_STREAMS: u64 = 1;
+
+// The first checkpoint after a restart writes only the streams that changed
+// since the root that boot loaded, and it still lists the files of that root.
+// Boot carries the list of the root into the checkpoint reference. A boot
+// that drops it leaves a reference that lists no file, and the next checkpoint
+// writes every stream again.
+//
+// Solo, so that no state transfer replaces the list. After the creates, one
+// stream takes every write, so no checkpoint after the first one has another
+// stream to write.
+#[iggy_harness(
+    cluster_nodes = 1,
+    server(sharding.cpu_allocation = "0..1", metadata.journal_slots = "256")
+)]
+async fn given_a_checkpointed_catalog_when_one_stream_changes_after_a_restart_should_checkpoint_only_that_stream(
+    harness: &mut TestHarness,
+) {
+    let client = connect(harness).await;
+    let mut first = None;
+    for index in 0..CARRIED_STREAMS {
+        let stream = client
+            .create_stream(&stream_name(index), &StreamCreateOptions::default())
+            .await
+            .unwrap_or_else(|e| panic!("create stream {index}: {e}"));
+        first.get_or_insert(stream.id);
+    }
+    let changed = Identifier::numeric(first.expect("at least one stream")).unwrap();
+    let before = rename_until_checkpoint(harness, &client, &changed, 0).await;
+    drop(client);
+
+    harness.node_mut(0).stop().expect("stop the solo node");
+    harness.node_mut(0).start().expect("restart the solo node");
+    let client = wait_for_stream(harness, &stream_name(CARRIED_STREAMS - 1)).await;
+    let after = rename_until_checkpoint(harness, &client, &changed, before.checkpoint_op).await;
+
+    assert_eq!(
+        after.changed_streams, RENAMED_STREAMS,
+        "the first checkpoint after the restart wrote {} streams, and the first checkpoint \
+         {}: the boot dropped the list of its root",
+        after.changed_streams, before.changed_streams
+    );
+    // No merge can shorten this list: a merge result lives in memory and only
+    // waits for the checkpoints of the process that ran the merge.
+    assert!(
+        after.listed_segments > before.listed_segments,
+        "the first checkpoint after the restart lists {} segment files, and the root that \
+         boot loaded {}: the checkpoint dropped the files of that root",
+        after.listed_segments,
+        before.listed_segments
+    );
+}
+
+/// The fields of one `forced checkpoint completed` line.
+#[derive(Clone, Copy, Debug)]
+struct LoggedCheckpoint {
+    checkpoint_op: u64,
+    changed_streams: u64,
+    listed_segments: u64,
+}
+
+/// Rename `stream` until the solo node logs a checkpoint above `floor_op`,
+/// and return that checkpoint. Its op picks the line, since a verbose log
+/// spans restarts.
+async fn rename_until_checkpoint(
+    harness: &TestHarness,
+    client: &IggyClient,
+    stream: &Identifier,
+    floor_op: u64,
+) -> LoggedCheckpoint {
+    let deadline = Instant::now() + MARKER_BUDGET;
+    let mut renames = 0u64;
+    loop {
+        if let Some(checkpoint) = logged_checkpoints(harness)
+            .into_iter()
+            .find(|checkpoint| checkpoint.checkpoint_op > floor_op)
+        {
+            return checkpoint;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no checkpoint above op {floor_op} within {MARKER_BUDGET:?} and {renames} renames"
+        );
+        renames += 1;
+        client
+            .update_stream(
+                stream,
+                &StreamUpdateOptions {
+                    name: Some(format!("ckpt-renamed-{floor_op}-{renames}")),
+                    ..StreamUpdateOptions::default()
+                },
+            )
+            .await
+            .unwrap_or_else(|e| panic!("rename {renames}: {e}"));
+    }
+}
+
+/// Each checkpoint that the solo node logged, oldest first.
+fn logged_checkpoints(harness: &TestHarness) -> Vec<LoggedCheckpoint> {
+    harness
+        .node(0)
+        .stdout_plain()
+        .lines()
+        .filter(|line| line.contains(CHECKPOINT_MARKER))
+        .map(|line| LoggedCheckpoint {
+            checkpoint_op: log_field(line, "checkpoint_op"),
+            changed_streams: log_field(line, "changed_streams"),
+            listed_segments: log_field(line, "listed_segments"),
+        })
+        .collect()
+}
+
+/// The number that `line` logs for `field`.
+fn log_field(line: &str, field: &str) -> u64 {
+    line.split(&format!(" {field}="))
+        .nth(1)
+        .and_then(|rest| rest.split(|c: char| !c.is_ascii_digit()).next())
+        .and_then(|digits| digits.parse().ok())
+        .unwrap_or_else(|| panic!("{line:?} logs no number for {field}"))
 }

@@ -18,8 +18,10 @@
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 
+/// The HTTP body of a sign-in with a personal access token.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct LoginWithPersonalAccessToken {
+    /// The token value.
     #[serde(serialize_with = "crate::utils::serde_secret::serialize_secret")]
     pub token: SecretString,
 }

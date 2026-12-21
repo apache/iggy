@@ -15,7 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
+/// The command that adds partitions to a topic.
 pub mod create_partitions;
+/// The command that deletes partitions from a topic.
 pub mod delete_partitions;
 
 use crate::MAX_PARTITIONS_COUNT;

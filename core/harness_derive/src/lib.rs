@@ -68,13 +68,14 @@ use codegen::generate_tests;
 /// - `test_client_transport = [Tcp, Http, Quic, WebSocket]` - Generate variants for each transport
 /// - `server(key = value)` - Static server config
 /// - `server(key = [v1, v2])` - Generate variants for each config value
+/// - `serial` - Mark the tests `serial_test::serial` in place of `parallel`
 ///
 /// # Special Parameters
 ///
 /// The test function can request special parameters:
 /// - `client: &IggyClient` - Injected client connected to the test server
-/// - `harness: &TestHarness` - Reference to the test harness (for data_path, etc.)
-/// - `harness: &mut TestHarness` - Mutable reference (for restart_server, etc.)
+/// - `harness: &TestHarness` - Reference to the test harness (for `data_path`, etc.)
+/// - `harness: &mut TestHarness` - Mutable reference (for `restart_server`, etc.)
 ///
 /// Any other parameters are passed through from `#[test_matrix]`.
 #[proc_macro_attribute]

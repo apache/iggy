@@ -55,18 +55,20 @@ v5. The handler is `src/protocol/handlers/init_producer_id.rs`.
 InitProducerId with no `transactional_id`, with the bridge:
 
 - ask Iggy for the next producer id, and return it with epoch 0 and error code 0.
-- Iggy builds the id from the session number of the bridge's id client and an index. No other
-  client of the cluster gets that id, on any gateway and across restarts.
-- the gateway marks the id: it sets bit 46 and moves the bits from 46 up one place. Ids from older
-  gateways hold a clock in milliseconds in their low 47 bits, so bit 46 stays clear there until
-  the year 4199.
+- the Iggy SDK draws a random nonzero 63-bit producer id locally without contacting the server.
+  Because the id does not depend on the cluster-local session number, ids stay distinct across
+  gateways, restarts and cluster migrations.
+- the gateway marks the id: it sets bit 46 and moves the bits from 46 up one place. Draws at or
+  above 2^62 leave no room for the mark in a positive `i64`, so the gateway retries up to 64 times.
+  Ids from older gateways hold a clock in milliseconds in their low 47 bits, so bit 46 stays clear
+  there until the year 4199.
 - a request that names its current id and epoch (KIP-360, v3 and later) also gets a new id. Kafka
   does the same for a producer without a transactional id.
 - if Iggy cannot give an id, answer `COORDINATOR_LOAD_IN_PROGRESS` (14), which the Java producer
   retries. Not 15 or 16: those send it to look for a transaction coordinator, which this gateway
   has none of.
-- one Iggy session hands out 2^20 ids. After that, the id client signs in again and gets a new
-  range.
+- if the id client returns `ProducerIdsExhausted`, the gateway renews that client once before
+  returning an error.
 
 For a gap or a lost producer, an idempotent Java producer moves to the next epoch by itself. A new
 epoch starts its sequences at 0. The producer asks for a new id only at epoch 32767.
@@ -199,7 +201,7 @@ idempotent producer once.
 - Scope and phases: [`SCOPE.md`](SCOPE.md)
 - Version firewall: `src/protocol/api.rs`, `SUPPORTED_RANGES`
 - Producer state of a partition: `core/partitions/src/producer_state.rs`
-- Producer ids from the session number: `core/sdk/src/session_owner/producer_ids.rs`
+- Random producer ids: `core/sdk/src/session_owner/producer_ids.rs`
 - The gateway's id client: `src/bridge/iggy_bridge/producer_ids.rs`
 - Produce fatal path: `TransactionManager.maybeTransitionToErrorState`, apache/kafka trunk
 - InitProducerId fatal path: `TransactionManager.InitProducerIdHandler.handleResponse`, same file

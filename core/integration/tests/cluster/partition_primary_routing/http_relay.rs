@@ -16,13 +16,14 @@
 // under the License.
 
 use super::*;
+use crate::cluster::metadata_membership::use_dns_roster;
 
 /// The `<view>,<replica>` a hop target's `NotPrimary` names as its primary.
 const PARTITION_PRIMARY_HEADER: &str = "iggy-partition-primary";
 
 /// Partition 0 at incarnation 1, owner generation 0 and metadata op 0, with
 /// 5 s left. Every replica applied op 0, so the metadata hold ends at once.
-const ROUTE_AT_FIRST_OP: &str = "0,1,0,0,5000";
+const ROUTE_AT_FIRST_OP: &str = "0,1,0,0,0,5000";
 
 const METADATA_FLOOR_PATH: &str = "/cluster/metadata-floor";
 
@@ -225,7 +226,7 @@ async fn given_split_primaries_when_http_calls_each_node_should_relay_only_from_
 /// floor makes the answer cover the commit. The partition primary serves the
 /// poll itself and another backup relays it once. Only a cluster node reads
 /// the floor.
-#[iggy_harness(cluster_nodes = 3, server(
+#[iggy_harness(cluster_nodes = 3, manual_start, server(
     metadata.journal_slots = "256",
     http.jwt.encoding_secret = "0123456789abcdef0123456789abcdef",
     http.jwt.decoding_secret = "0123456789abcdef0123456789abcdef"
@@ -233,6 +234,8 @@ async fn given_split_primaries_when_http_calls_each_node_should_relay_only_from_
 async fn given_split_primaries_when_polling_linearizable_off_the_metadata_primary_should_serve_at_the_commit_floor(
     harness: &mut TestHarness,
 ) {
+    use_dns_roster(harness);
+    harness.start().await.expect("start DNS voters");
     let (partition_primary, metadata_primary, _) = seed_split_primaries(harness).await;
     let other_backup = (0..harness.cluster_size())
         .find(|node| ![partition_primary, metadata_primary].contains(node))
@@ -471,7 +474,7 @@ async fn given_split_primaries_when_a_relayed_request_reaches_a_backup_should_re
                 .headers()
                 .get(PARTITION_PRIMARY_HEADER)
                 .map(|value| value.to_str().expect("an ASCII primary")),
-            Some(format!("{partition_view},{partition_primary}").as_str()),
+            Some(format!("0,{partition_view},{partition_primary}").as_str()),
             "relayed {name} names the primary of the backup's view"
         );
         let body: serde_json::Value = response.json().await.expect("decode the error body");
@@ -482,7 +485,7 @@ async fn given_split_primaries_when_a_relayed_request_reaches_a_backup_should_re
         );
     }
 
-    let unreachable_frontier = format!("0,1,0,{},5000", u64::MAX);
+    let unreachable_frontier = format!("0,1,0,{},0,5000", u64::MAX);
     let expired = relay_proof(
         "POST",
         &send_path,

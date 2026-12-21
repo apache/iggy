@@ -22,17 +22,23 @@ use comfy_table::Table;
 use iggy_common::Client;
 use tracing::{Level, event};
 
+/// How `iggy pat list` prints the tokens.
 pub enum GetPersonalAccessTokensOutput {
+    /// A table with a header row.
     Table,
+    /// One line per token, its fields separated by `|`.
     List,
 }
 
+/// Lists the personal access tokens of the signed-in user.
 pub struct GetPersonalAccessTokensCmd {
     output: GetPersonalAccessTokensOutput,
 }
 
 impl GetPersonalAccessTokensCmd {
-    pub fn new(output: GetPersonalAccessTokensOutput) -> Self {
+    /// Creates the command that prints in the `output` format.
+    #[must_use]
+    pub const fn new(output: GetPersonalAccessTokensOutput) -> Self {
         Self { output }
     }
 }
@@ -57,31 +63,31 @@ impl CliCommand for GetPersonalAccessTokensCmd {
             GetPersonalAccessTokensOutput::Table => {
                 let mut table = Table::new();
 
-                table.set_header(vec!["Name", "Token Expiry Time"]);
+                let _: &mut Table = table.set_header(vec!["Name", "Token Expiry Time"]);
 
-                tokens.iter().for_each(|token| {
-                    table.add_row(vec![
+                for token in &tokens {
+                    let _: &mut Table = table.add_row(vec![
                         token.name.clone(),
-                        match token.expiry_at {
-                            None => String::from("unlimited"),
-                            Some(value) => value.to_local_string("%Y-%m-%d %H:%M:%S"),
-                        },
+                        token.expiry_at.map_or_else(
+                            || String::from("unlimited"),
+                            |value| value.to_local_string("%Y-%m-%d %H:%M:%S"),
+                        ),
                     ]);
-                });
+                }
 
                 event!(target: PRINT_TARGET, Level::INFO, "{table}");
             }
             GetPersonalAccessTokensOutput::List => {
-                tokens.iter().for_each(|token| {
+                for token in &tokens {
                     event!(target: PRINT_TARGET, Level::INFO,
                         "{}|{}",
                         token.name,
-                        match token.expiry_at {
-                            None => String::from("unlimited"),
-                            Some(value) => value.to_local_string("%Y-%m-%d %H:%M:%S"),
-                        },
+                        token.expiry_at.map_or_else(
+                            || String::from("unlimited"),
+                            |value| value.to_local_string("%Y-%m-%d %H:%M:%S"),
+                        ),
                     );
-                });
+                }
             }
         }
 

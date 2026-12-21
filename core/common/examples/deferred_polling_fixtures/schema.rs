@@ -359,6 +359,9 @@ fn constants() -> Constants {
 fn commit_outcomes() -> CommitOutcomes {
     let errors = [
         IggyError::FeatureUnavailable,
+        IggyError::ClusterOperationActive,
+        IggyError::ClusterMigrated,
+        IggyError::ClusterImportClosed,
         IggyError::InvalidIdentifier,
         IggyError::StaleClient,
         IggyError::Unauthenticated,
@@ -716,7 +719,7 @@ fn stored_batch(spec: &SectionSpec) -> FixtureResult<Vec<u8>> {
     Ok(batch)
 }
 
-fn section_header(section: &SectionFields) -> FetchMessagesSectionHeader {
+const fn section_header(section: &SectionFields) -> FetchMessagesSectionHeader {
     FetchMessagesSectionHeader {
         partition_id: section.partition_id,
         status: section.status,

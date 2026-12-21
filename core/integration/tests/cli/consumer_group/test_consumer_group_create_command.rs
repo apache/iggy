@@ -39,7 +39,7 @@ struct TestConsumerGroupCreateCmd {
 }
 
 impl TestConsumerGroupCreateCmd {
-    fn new(
+    const fn new(
         stream_id: u32,
         stream_name: String,
         topic_id: u32,
@@ -237,13 +237,12 @@ pub async fn should_be_successful() {
 #[tokio::test]
 #[parallel]
 pub async fn should_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::help_message();
+    let iggy_cmd_test = IggyCmdTest::help_message();
 
-    iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
-            vec!["consumer-group", "create", "--help"],
-            format!(
-                r#"Create consumer group with given name for given stream ID and topic ID.
+    iggy_cmd_test.execute_test_for_help_command(&TestHelpCmd::new(
+        vec!["consumer-group", "create", "--help"],
+        format!(
+            r"Create consumer group with given name for given stream ID and topic ID.
 
 Stream ID can be specified as a stream name or ID
 Topic ID can be specified as a topic name or ID
@@ -273,22 +272,20 @@ Arguments:
 Options:
   -h, --help
           Print help (see a summary with '-h')
-"#,
-            ),
-        ))
-        .await;
+",
+        ),
+    ));
 }
 
 #[tokio::test]
 #[parallel]
 pub async fn should_short_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::help_message();
+    let iggy_cmd_test = IggyCmdTest::help_message();
 
-    iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
-            vec!["consumer-group", "create", "-h"],
-            format!(
-                r#"Create consumer group with given name for given stream ID and topic ID.
+    iggy_cmd_test.execute_test_for_help_command(&TestHelpCmd::new(
+        vec!["consumer-group", "create", "-h"],
+        format!(
+            r"Create consumer group with given name for given stream ID and topic ID.
 
 {USAGE_PREFIX} consumer-group create <STREAM_ID> <TOPIC_ID> <NAME>
 
@@ -299,8 +296,7 @@ Arguments:
 
 Options:
   -h, --help  Print help (see more with '--help')
-"#,
-            ),
-        ))
-        .await;
+",
+        ),
+    ));
 }

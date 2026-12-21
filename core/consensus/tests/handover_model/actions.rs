@@ -83,7 +83,27 @@ impl fmt::Display for Action {
             Self::Deliver { node, message } => {
                 write!(formatter, "node {node} receives {message:?}")
             }
-            other => write!(formatter, "{other:?}"),
+            other @ (Self::Propose { .. }
+            | Self::Write { .. }
+            | Self::IssueWrite { .. }
+            | Self::CompleteWrite { .. }
+            | Self::StartViewChange { .. }
+            | Self::ProbeExhausted { .. }
+            | Self::UnenteredJoin { .. }
+            | Self::Placeholder { .. }
+            | Self::StartView { .. }
+            | Self::RepairBody { .. }
+            | Self::BindRecoveryView { .. }
+            | Self::StateTransfer { .. }
+            | Self::Enter { .. }
+            | Self::Stage { .. }
+            | Self::ExpireStage { .. }
+            | Self::Retire { .. }
+            | Self::Cancel
+            | Self::Crash { .. }
+            | Self::Restart { .. }
+            | Self::LoseStorage { .. }
+            | Self::LoseBody { .. }) => write!(formatter, "{other:?}"),
         }
     }
 }
@@ -166,7 +186,13 @@ impl Model<'_> {
                     && memory.cut_committed
             }
             Action::Retire { node } => self.spec.is_source(*node) && !self.spec.is_target(*node),
-            _ => true,
+            Action::UnenteredJoin { .. }
+            | Action::Placeholder { .. }
+            | Action::Stage { .. }
+            | Action::ExpireStage { .. }
+            | Action::Cancel
+            | Action::Restart { .. }
+            | Action::LoseBody { .. } => true,
         }
     }
 
@@ -265,6 +291,12 @@ impl Model<'_> {
         }
         for kind in [Kind::User, Kind::Handover, Kind::Confirm, Kind::LateUser] {
             actions.push(Action::Propose { node, kind });
+        }
+        if self.spec.cancellation {
+            actions.push(Action::Propose {
+                node,
+                kind: Kind::Abandon,
+            });
         }
         for message in &world.network {
             actions.push(Action::Deliver {
@@ -408,10 +440,12 @@ impl Model<'_> {
             .is_some_and(|entry| self.table.kind(entry.header) == Kind::Handover);
         let allowed = match (epoch, kind) {
             (SOURCE, Kind::User) => true,
-            (SOURCE, Kind::Handover) => !stopped,
-            (SOURCE, Kind::LateUser) if op == self.spec.op_cut() => reopen_requested,
+            (SOURCE, Kind::Handover) => !stopped && !reopen_requested,
+            (SOURCE, Kind::Abandon) => reopen_requested,
             (SOURCE, Kind::LateUser) => {
-                cut_holds_handover && !self.spec.guarded(Guard::SealAfterCut)
+                (cut_holds_handover && !self.spec.guarded(Guard::SealAfterCut))
+                    || (memory.commit >= self.spec.op_cut()
+                        && parent.is_some_and(|entry| self.table.kind(entry) == Kind::Abandon))
             }
             (TARGET, Kind::Confirm) => cut_holds_handover,
             (TARGET, Kind::LateUser) => !cut_holds_handover && op < self.spec.op_confirm(),
@@ -577,7 +611,7 @@ impl Model<'_> {
         match self.table.kind(header) {
             Kind::User | Kind::LateUser => self.spec.user_durability == UserDurability::Persisted,
             Kind::Handover => self.spec.guarded(Guard::HandoverDurable),
-            Kind::Confirm => true,
+            Kind::Abandon | Kind::Confirm => true,
         }
     }
 
@@ -593,8 +627,9 @@ impl Model<'_> {
         if self.needs_durable(entry.header) && !entry.durable {
             return false;
         }
-        if self.table.kind(entry.header) == Kind::Handover
-            && self.spec.guarded(Guard::HandoverDurable)
+        if self.table.kind(entry.header) == Kind::Abandon
+            || self.table.kind(entry.header) == Kind::Handover
+                && self.spec.guarded(Guard::HandoverDurable)
         {
             return (1..=op).all(|lower| memory.entry(lower).is_some_and(|e| e.durable));
         }

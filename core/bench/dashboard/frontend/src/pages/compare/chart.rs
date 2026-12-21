@@ -33,7 +33,7 @@ use crate::state::data::{Loadable, fetch_into};
 const NO_POINTS_NOTE: &str = "The reports for these runs have no time series.";
 
 /// One run's line.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChartRun {
     pub uuid: Uuid,
     /// The run's main group.
@@ -42,7 +42,7 @@ pub struct ChartRun {
     pub color: &'static str,
 }
 
-#[derive(Properties, PartialEq)]
+#[derive(Properties, PartialEq, Eq)]
 pub struct OverlayChartProps {
     /// In legend order.
     pub runs: Vec<ChartRun>,
@@ -87,7 +87,7 @@ pub fn overlay_chart(props: &OverlayChartProps) -> Html {
         ((*series).clone(), props.runs.clone()),
         |(series, runs)| match series {
             Loadable::Ready(series) => overlay_options(runs, series),
-            _ => None,
+            Loadable::Loading | Loadable::Failed(_) => None,
         },
     );
 

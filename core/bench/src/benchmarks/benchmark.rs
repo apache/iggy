@@ -118,7 +118,7 @@ pub trait Benchmarkable: Send {
             }
 
             info!("Creating the test stream '{}'", stream_name);
-            client
+            let _: StreamDetails = client
                 .create_stream(&stream_name, &StreamCreateOptions::default())
                 .await?;
             let topic_name = "topic-1".to_string();
@@ -143,7 +143,7 @@ pub trait Benchmarkable: Send {
                 tiered_storage
             );
 
-            client
+            let _: TopicDetails = client
                 .create_topic(
                     &stream_id,
                     &topic_name,
@@ -188,6 +188,10 @@ pub trait Benchmarkable: Send {
         Ok(())
     }
 
+    #[expect(
+        clippy::unwrap_used,
+        reason = "`IggyBenchArgs::validate` sets `message_batches` when `total_data` is unset"
+    )]
     fn common_params_str(&self) -> String {
         let message_size = format!("message size: {} b,", self.args().message_size());
         let messages_per_batch = format!(

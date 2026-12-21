@@ -81,7 +81,7 @@ async fn pass(
     deleter: &Deleter,
     now: IggyTimestamp,
 ) -> Option<ObjectDeleteWork> {
-    let (job, scope) = partition.begin_object_delete(now, 0)?;
+    let (job, scope) = partition.begin_object_delete(now, None)?;
     let (id, work) = (job.id, job.work.clone());
     let outcome = deleter.run(job, scope).await;
     partition.finish_object_delete(id, outcome, now);
@@ -105,10 +105,14 @@ fn delete_of(segments: &[(u64, u64)]) -> ObjectDeleteWork {
 
 /// Store the manifest of the long-term log as it is, at `now`.
 fn store_manifest(partition: &mut IggyPartition<IggyMessageBus>, now: IggyTimestamp) {
-    let (id, _, _scope) = partition
+    let (id, _, _, _scope) = partition
         .begin_manifest_publish(now)
         .expect("the manifest changed");
-    partition.finish_manifest_publish(id, &Ok(Ok(())), now);
+    partition.finish_manifest_publish(
+        id,
+        &Ok(Ok(crate::ManifestPublished::Stored { etag: None })),
+        now,
+    );
 }
 
 /// Commit a replace of `first` and `second` by the segment that holds both,
@@ -422,9 +426,9 @@ async fn given_a_job_in_flight_when_another_pass_runs_should_start_none() {
     let (_directory, mut partition, _, _deleter) = Box::pin(leader_with_stored_segments()).await;
     let now = IggyTimestamp::now();
 
-    let (job, _scope) = partition.begin_object_delete(now, 0).unwrap();
+    let (job, _scope) = partition.begin_object_delete(now, None).unwrap();
 
-    assert!(partition.begin_object_delete(now, 0).is_none());
+    assert!(partition.begin_object_delete(now, None).is_none());
     partition.finish_object_delete(
         job.id,
         Ok(ObjectDeleteDone::LongTermSwept(
@@ -432,7 +436,7 @@ async fn given_a_job_in_flight_when_another_pass_runs_should_start_none() {
         )),
         now,
     );
-    assert!(partition.begin_object_delete(now, 0).is_none());
+    assert!(partition.begin_object_delete(now, None).is_none());
 }
 
 /// The result of a listing belongs to the view that started it. A replica
@@ -444,13 +448,13 @@ async fn given_a_listing_in_flight_when_primacy_moves_should_drop_its_result() {
         Box::pin(leader_with_stored_segments()).await;
     Box::pin(replace_first_two(&mut partition, &deleter, &first, &second)).await;
     let now = IggyTimestamp::now();
-    let (job, scope) = partition.begin_object_delete(now, 0).unwrap();
+    let (job, scope) = partition.begin_object_delete(now, None).unwrap();
     let outcome = deleter.run(job.clone(), scope).await;
     lose_primacy(&mut partition);
 
     partition.finish_object_delete(job.id, outcome, now);
 
-    assert!(partition.begin_object_delete(now, 0).is_none());
+    assert!(partition.begin_object_delete(now, None).is_none());
     regain_primacy(&mut partition);
     assert_eq!(
         Box::pin(pass(&mut partition, &deleter, now)).await,
@@ -477,7 +481,7 @@ async fn counted_pass(
     deleter: &Deleter,
     now: IggyTimestamp,
 ) -> (ObjectDeleteWork, usize) {
-    let (job, scope) = partition.begin_object_delete(now, 0).unwrap();
+    let (job, scope) = partition.begin_object_delete(now, None).unwrap();
     let (id, work) = (job.id, job.work.clone());
     let outcome = deleter.run(job, scope).await;
     (work, partition.finish_object_delete(id, outcome, now))
@@ -958,7 +962,7 @@ async fn given_an_object_registered_and_stored_while_a_listing_runs_when_it_ends
     let (_directory, mut partition, deleter) =
         Box::pin(leader_with_sized_segments(&[MIB, MIB])).await;
     let now = IggyTimestamp::now();
-    let (job, scope) = partition.begin_object_delete(now, 0).unwrap();
+    let (job, scope) = partition.begin_object_delete(now, None).unwrap();
     let registration = ObjectRegistration {
         start_offset: 0,
         end_offset: 1,

@@ -229,7 +229,7 @@ fn given_a_committed_manifest_when_snapshotted_should_restore_the_same_manifest(
     machine.snapshot_into(&mut snapshot);
     assert_eq!(
         (iggy_binary_protocol::REPLICA_WIRE_REVISION, &snapshot[..8]),
-        (9, b"IGGYMAN1".as_slice())
+        (20, b"IGGYMAN2".as_slice())
     );
 
     let mut restored = PeerManifests::default();
@@ -387,6 +387,45 @@ async fn given_expired_segments_of_a_retired_origin_when_retained_should_commit_
     );
 }
 
+/// A poll reserves what its count is expected to read, so a follower has to
+/// know its mean message size at every point of its life.
+#[compio::test]
+async fn given_a_follower_when_it_applies_trims_and_restarts_should_expect_the_listed_bytes_of_a_count()
+ {
+    // Each message of a listed segment holds 100 bytes.
+    const COUNT: u32 = 7;
+    const EXPECTED: Option<u32> = Some(700);
+    let fetched = run_of(None, 0, 4);
+    let (_directory, unfed) = follower(Rc::new(MemoryStore::new()));
+    assert_eq!(unfed.expected_poll_bytes(COUNT), None);
+
+    let (_directory, mut partition) = committed_follower(&fetched);
+    assert_eq!(partition.expected_poll_bytes(COUNT), EXPECTED);
+
+    let trimmed = partition
+        .retired_peer_retention(
+            IggyTimestamp::from(2_000),
+            IggyExpiry::NeverExpire,
+            Some(1_500),
+        )
+        .unwrap();
+    commit_trim(&mut partition, 10, &trimmed);
+    assert_eq!(partition.expected_poll_bytes(COUNT), EXPECTED);
+
+    let snapshot = partition.machines_snapshot_at(10).unwrap().unwrap();
+    let (_restarted_directory, mut restarted) = unattached();
+    restarted.register_builtin_state_machines().unwrap();
+    restarted.restore_machines(Some(&snapshot), 10).unwrap();
+    restarted
+        .follow_peer_log(super::peer_log::ORIGIN_ROOT, PREFIX)
+        .unwrap();
+    assert_eq!(restarted.expected_poll_bytes(COUNT), EXPECTED);
+    assert_eq!(
+        restarted.stats.messages_count_inconsistent(),
+        partition.stats.messages_count_inconsistent()
+    );
+}
+
 #[compio::test]
 async fn given_every_segment_expired_when_retained_should_keep_the_last() {
     let fetched = run_of(None, 0, 3);
@@ -443,11 +482,11 @@ async fn given_segments_past_any_retention_when_asking_what_a_copy_holds_should_
     read.trim_point = Some(fetched.segments[0].end_offset);
 
     assert_eq!(
-        partition.peer_copy_wanted(None).as_ref(),
+        partition.peer_copy_wanted(None),
         Some(&fetched),
         "only a trim of the peer drops a segment from the copy"
     );
-    assert_eq!(partition.peer_copy_wanted(Some(&read)), Some(read));
+    assert_eq!(partition.peer_copy_wanted(Some(&read)), Some(&read));
     assert_eq!(
         partition.committed_peer_manifest(),
         Some(&fetched),

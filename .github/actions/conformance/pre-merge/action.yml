@@ -75,11 +75,11 @@ runs:
 
     - name: Setup uv
       if: inputs.task == 'conformance-python'
-      uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
 
     - name: Setup .NET
       if: inputs.task == 'conformance-csharp'
-      uses: actions/setup-dotnet@v5
+      uses: actions/setup-dotnet@v6
       with:
         dotnet-version: "10.0.x"
 
@@ -108,10 +108,14 @@ runs:
     - name: Download runtime binaries
       uses: ./.github/actions/utils/download-runtime
 
+    # The Go agent runs with the race detector. A race stops the agent, so the
+    # run fails.
     - name: Run the conformance corpus
       shell: bash
       env:
         TASK: ${{ inputs.task }}
+        CONFORMANCE_GO_BUILD_FLAGS: ${{ inputs.task == 'conformance-go' && '-race' || '' }}
+        GORACE: halt_on_error=1
       run: ./scripts/run-conformance-tests.sh "${TASK#conformance-}"
 
     # Each agent is linted here and not in the job of its SDK, so an edit of

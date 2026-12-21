@@ -82,11 +82,11 @@ impl RewriteTokens {
                 .kept
                 .iter()
                 .min_by_key(|(_, kept)| kept.stamp)
-                .map(|(key, _)| key.clone())
+                .map(|(oldest_key, _)| oldest_key.clone())
         {
-            self.kept.remove(&oldest);
+            let _: Option<KeptToken> = self.kept.remove(&oldest);
         }
-        self.kept.insert(
+        let _: Option<KeptToken> = self.kept.insert(
             key.clone(),
             KeptToken {
                 token: token.to_owned(),
@@ -96,7 +96,7 @@ impl RewriteTokens {
     }
 
     pub(super) fn remove(&mut self, key: &RewriteKey) {
-        self.kept.remove(key);
+        let _: Option<KeptToken> = self.kept.remove(key);
     }
 
     #[cfg(test)]
@@ -249,9 +249,7 @@ impl GcsStore {
         from: &str,
         to: &str,
     ) -> ObjectStoreError {
-        let not_implemented = status == StatusCode::NOT_IMPLEMENTED
-            || error.reason.eq_ignore_ascii_case("notImplemented");
-        if not_implemented {
+        if super::not_implemented(status, error) {
             return ObjectStoreError::Unsupported(format!(
                 "server-side copies: {}",
                 super::detail(status, error)

@@ -30,6 +30,7 @@ use system::SnapshotArgs;
 use crate::args::{
     client::ClientAction,
     cluster::ClusterAction,
+    connector::ConnectorAction,
     consumer_group::ConsumerGroupAction,
     consumer_offset::ConsumerOffsetAction,
     context::ContextAction,
@@ -51,33 +52,35 @@ use crate::args::session::SessionAction;
 
 use self::user::UserAction;
 
-pub(crate) mod client;
-pub(crate) mod cluster;
-pub(crate) mod common;
-pub(crate) mod consumer_group;
-pub(crate) mod consumer_offset;
-pub(crate) mod context;
-pub(crate) mod geo;
-pub(crate) mod message;
-pub(crate) mod metadata;
-pub(crate) mod partition;
-pub(crate) mod permissions;
-pub(crate) mod personal_access_token;
-pub(crate) mod segment;
-pub(crate) mod stream;
-pub(crate) mod system;
-pub(crate) mod topic;
-pub(crate) mod user;
+pub mod client;
+pub mod cluster;
+pub mod common;
+pub mod connector;
+pub mod consumer_group;
+pub mod consumer_offset;
+pub mod context;
+pub mod geo;
+pub mod message;
+pub mod metadata;
+pub mod partition;
+pub mod permissions;
+pub mod personal_access_token;
+pub mod segment;
+pub mod stream;
+pub mod system;
+pub mod topic;
+pub mod user;
 
 #[cfg(feature = "login-session")]
-pub(crate) mod session;
+pub mod session;
 
 static CARGO_BIN_NAME: &str = env!("CARGO_BIN_NAME");
 static CARGO_PKG_HOMEPAGE: &str = env!("CARGO_PKG_HOMEPAGE");
+static ENV_CONNECTORS_API_KEY: &str = "IGGY_CONNECTORS_API_KEY";
 
 #[derive(Debug, Parser)]
 #[command(author, version, about, long_about = None)]
-pub(crate) struct IggyConsoleArgs {
+pub struct IggyConsoleArgs {
     #[clap(flatten, verbatim_doc_comment)]
     pub(crate) iggy: IggyArgsOptional,
 
@@ -90,7 +93,11 @@ pub(crate) struct IggyConsoleArgs {
 
 #[derive(Debug, Parser)]
 #[command(author, version, about, long_about = None)]
-pub(crate) struct CliOptions {
+#[expect(
+    clippy::doc_markdown,
+    reason = "clap prints these doc comments as help text, where backticks would show"
+)]
+pub struct CliOptions {
     /// Suppress logging output (command-specific output may remain)
     #[clap(short, long, default_value_t = false)]
     pub(crate) quiet: bool,
@@ -150,10 +157,30 @@ pub(crate) struct CliOptions {
     #[clap(verbatim_doc_comment)]
     #[clap(long = "generate", value_enum)]
     pub(crate) generator: Option<Shell>,
+
+    /// Connectors runtime HTTP API base URL
+    ///
+    /// Used by the connector commands. Falls back to the active context,
+    /// defaulting to http://localhost:8081.
+    #[clap(long, verbatim_doc_comment)]
+    pub(crate) connectors_api_url: Option<String>,
+
+    /// Connectors runtime HTTP API key
+    ///
+    /// Sent as the api-key header. Falls back to IGGY_CONNECTORS_API_KEY,
+    /// then to the active context. When no key is set and the runtime
+    /// answers 401 on a terminal, the key is prompted for and the request
+    /// retried once.
+    #[clap(long, verbatim_doc_comment)]
+    pub(crate) connectors_api_key: Option<String>,
+
+    /// CA certificate file for a connectors runtime that uses TLS
+    #[clap(long)]
+    pub(crate) connectors_tls_ca_file: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Subcommand)]
-pub(crate) enum Command {
+pub enum Command {
     /// stream operations
     #[command(subcommand, visible_alias = "s")]
     Stream(StreamAction),
@@ -225,6 +252,9 @@ pub(crate) enum Command {
     /// context operations
     #[command(subcommand, visible_alias = "ctx")]
     Context(ContextAction),
+    /// connectors runtime operations
+    #[command(subcommand, visible_alias = "conn")]
+    Connector(ConnectorAction),
     #[cfg(feature = "login-session")]
     /// login to Iggy server
     ///
@@ -248,10 +278,10 @@ pub(crate) enum Command {
 }
 
 impl IggyConsoleArgs {
-    pub(crate) fn generate_completion<G: Generator>(&self, generator: G) {
+    pub(crate) fn generate_completion<G: Generator>(generator: G) {
         generate(
             generator,
-            &mut IggyConsoleArgs::augment_args_for_update(
+            &mut Self::augment_args_for_update(
                 ClapCommand::new(CARGO_BIN_NAME).bin_name(CARGO_BIN_NAME),
             ),
             CARGO_BIN_NAME,
@@ -259,8 +289,12 @@ impl IggyConsoleArgs {
         );
     }
 
+    #[expect(
+        clippy::unwrap_used,
+        reason = "the root help always has an Options section, and the built-in standard font parses and draws every ASCII character"
+    )]
     pub(crate) fn print_overview() {
-        let mut cli = IggyConsoleArgs::augment_args_for_update(
+        let mut cli = Self::augment_args_for_update(
             ClapCommand::new(CARGO_BIN_NAME).bin_name(CARGO_BIN_NAME),
         );
 
@@ -298,6 +332,16 @@ impl IggyMergedConsoleArgs {
             #[cfg(feature = "login-session")]
             token_name: args.cli.token_name.or(context.token_name),
             generator: args.cli.generator,
+            connectors_api_url: args.cli.connectors_api_url.or(context.connectors_api_url),
+            connectors_api_key: resolve_connectors_api_key(
+                args.cli.connectors_api_key,
+                std::env::var(ENV_CONNECTORS_API_KEY).ok(),
+                context.connectors_api_key,
+            ),
+            connectors_tls_ca_file: args
+                .cli
+                .connectors_tls_ca_file
+                .or_else(|| context.connectors_tls_ca_file.map(PathBuf::from)),
         };
 
         Self {
@@ -342,5 +386,61 @@ mod output_tests {
         ] {
             assert!(IggyConsoleArgs::try_parse_from(&args).is_err(), "{args:?}");
         }
+    }
+}
+
+/// Flag first, then the environment, then the saved context. An empty
+/// value counts as unset.
+fn resolve_connectors_api_key(
+    flag: Option<String>,
+    env: Option<String>,
+    context: Option<String>,
+) -> Option<String> {
+    [flag, env, context]
+        .into_iter()
+        .flatten()
+        .find(|key| !key.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(value: &str) -> String {
+        value.to_string()
+    }
+
+    #[test]
+    fn should_prefer_flag_over_env_over_context() {
+        assert_eq!(
+            resolve_connectors_api_key(Some(key("flag")), Some(key("env")), Some(key("context"))),
+            Some(key("flag"))
+        );
+        assert_eq!(
+            resolve_connectors_api_key(None, Some(key("env")), Some(key("context"))),
+            Some(key("env"))
+        );
+        assert_eq!(
+            resolve_connectors_api_key(None, None, Some(key("context"))),
+            Some(key("context"))
+        );
+        assert_eq!(resolve_connectors_api_key(None, None, None), None);
+    }
+
+    #[test]
+    fn should_ignore_empty_env_key() {
+        assert_eq!(
+            resolve_connectors_api_key(None, Some(key("")), Some(key("context"))),
+            Some(key("context"))
+        );
+    }
+
+    #[test]
+    fn should_ignore_empty_flag_and_context_keys() {
+        assert_eq!(
+            resolve_connectors_api_key(Some(key("")), Some(key("env")), Some(key("context"))),
+            Some(key("env"))
+        );
+        assert_eq!(resolve_connectors_api_key(None, None, Some(key(""))), None);
     }
 }

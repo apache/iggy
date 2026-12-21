@@ -31,6 +31,10 @@ use url::Url;
 /// - Bare IPv6 without brackets (e.g. `::1:8080`) — ambiguous due to colons
 /// - Missing port (e.g. `localhost`)
 /// - Invalid port (e.g. `localhost:abc`, `localhost:65536`)
+///
+/// # Errors
+///
+/// [`IggyError::InvalidIpAddress`] for a rejected format.
 pub fn validate_server_address(addr: &str) -> Result<(), IggyError> {
     if addr.starts_with('[') {
         // Bracketed IPv6: "[::1]:port"
@@ -47,7 +51,7 @@ pub fn validate_server_address(addr: &str) -> Result<(), IggyError> {
             ))?;
 
         // Validate IPv6 address
-        ipv6_str
+        let _: Ipv6Addr = ipv6_str
             .parse::<Ipv6Addr>()
             .map_err(|_| IggyError::InvalidIpAddress(ipv6_str.to_string(), port_str.to_string()))?;
 
@@ -82,6 +86,29 @@ pub fn validate_server_address(addr: &str) -> Result<(), IggyError> {
     }
 
     Ok(())
+}
+
+/// The endpoints of a server address that names several nodes of a cluster, separated by
+/// commas, in their order. A single `host:port` is its only endpoint.
+pub fn server_endpoints(addresses: &str) -> impl Iterator<Item = &str> {
+    addresses
+        .split(',')
+        .map(str::trim)
+        .filter(|endpoint| !endpoint.is_empty())
+}
+
+/// Validates every endpoint of `addresses` with [`validate_server_address`]. An address with no
+/// endpoint is validated as itself, so it fails as an empty address does.
+///
+/// # Errors
+///
+/// [`IggyError::InvalidIpAddress`] for the first rejected endpoint.
+pub fn validate_server_addresses(addresses: &str) -> Result<(), IggyError> {
+    let mut endpoints = server_endpoints(addresses).peekable();
+    if endpoints.peek().is_none() {
+        return validate_server_address(addresses);
+    }
+    endpoints.try_for_each(validate_server_address)
 }
 
 fn is_valid_hostname(host: &str) -> bool {
@@ -134,6 +161,11 @@ fn is_valid_host(host: &str) -> bool {
 /// - Missing host or missing explicit port
 /// - URLs with additional components beyond `scheme://host:port`,
 ///   such as userinfo (`user:pass@`), path, query string, or fragment.
+///
+/// # Errors
+///
+/// [`IggyError::CannotParseUrl`] for text that is not a URL, and
+/// [`IggyError::InvalidApiUrl`] for any other rejected format.
 pub fn validate_api_url(addr: &str) -> Result<(), IggyError> {
     let api_url = Url::parse(addr).map_err(|_| IggyError::CannotParseUrl)?;
     match api_url.scheme() {
@@ -326,6 +358,17 @@ mod tests {
         assert!(validate_server_address("-invalid:8090").is_err());
         assert!(validate_server_address("invalid-:8090").is_err());
         assert!(validate_server_address("example_invalid:8090").is_ok());
+    }
+
+    #[test]
+    fn given_several_nodes_when_validating_the_address_should_check_each_one() {
+        assert!(validate_server_addresses("10.0.0.1:8090, node-2:8090,[::1]:8090").is_ok());
+        assert!(validate_server_addresses("10.0.0.1:8090,node-2").is_err());
+        assert!(validate_server_addresses(",").is_err());
+        assert_eq!(
+            server_endpoints("a:1, b:2,,c:3").collect::<Vec<_>>(),
+            ["a:1", "b:2", "c:3"]
+        );
     }
 
     #[test]

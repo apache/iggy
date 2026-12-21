@@ -15,6 +15,10 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! The Iggy MCP server.
+//!
+//! It offers the Iggy API as Model Context Protocol tools, over stdio or HTTP.
+
 use ::configs::{
     ConfigEnvMappings, ConfigProvider, MCP_CONFIG_PATH_ENV, MCP_ENV_PATH_ENV, MCP_RUNTIME_ENV_VARS,
     print_env_var_names,
@@ -22,10 +26,10 @@ use ::configs::{
 use clap::Parser;
 use configs::{McpServerConfig, McpTransport};
 use dotenvy::dotenv;
-use error::McpRuntimeError;
+use error::{McpRuntimeError, ToolError};
 use figlet_rs::FIGlet;
 use iggy::prelude::{Client, Identifier};
-use rmcp::{ServiceExt, model::ErrorData, transport::stdio};
+use rmcp::{ServiceExt, transport::stdio};
 use service::IggyService;
 use std::{env, sync::Arc};
 use tokio::runtime::Builder;
@@ -82,9 +86,11 @@ fn print_config_env_vars() -> std::io::Result<()> {
 }
 
 async fn run() -> Result<(), McpRuntimeError> {
-    let standard_font = FIGlet::standard().unwrap();
-    let figure = standard_font.convert("Iggy MCP Server");
-    eprintln!("{}", figure.unwrap());
+    if let Ok(standard_font) = FIGlet::standard()
+        && let Some(figure) = standard_font.convert("Iggy MCP Server")
+    {
+        eprintln!("{figure}");
+    }
 
     if let Ok(env_path) = std::env::var(MCP_ENV_PATH_ENV) {
         if dotenvy::from_path(&env_path).is_ok() {
@@ -105,7 +111,7 @@ async fn run() -> Result<(), McpRuntimeError> {
         .await
         .map_err(McpRuntimeError::Configuration)?;
 
-    let telemetry = log::init_logging(&config.telemetry, config.transport, VERSION);
+    let telemetry = log::init_logging(&config.telemetry, config.transport, VERSION)?;
     let result = run_service(config).await;
     if let Some(telemetry) = telemetry {
         telemetry.shutdown().await;
@@ -215,7 +221,11 @@ async fn run_service(config: McpServerConfig) -> Result<(), McpRuntimeError> {
 }
 
 #[derive(Debug, Copy, Clone)]
-pub struct Permissions {
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "one flag for each permission of the configuration"
+)]
+pub(crate) struct Permissions {
     create: bool,
     read: bool,
     update: bool,
@@ -224,69 +234,44 @@ pub struct Permissions {
 }
 
 impl Permissions {
-    pub fn ensure_recovery(&self) -> Result<(), ErrorData> {
-        if self.create || self.update || self.delete {
-            Ok(())
-        } else {
-            Err(ErrorData::invalid_request(
-                "Insufficient 'write recovery' permissions",
-                None,
-            ))
+    /// Recovery only touches operations this process started, and `read` can
+    /// start offset writes and committing polls.
+    pub fn ensure_recovery(self) -> Result<(), ToolError> {
+        if self.read || self.create || self.update || self.delete {
+            return Ok(());
         }
+        Err(ToolError::permission_denied(
+            "Insufficient permissions, recovery requires 'read', 'create', 'update' or 'delete'",
+        ))
     }
 
-    pub fn ensure_read(&self) -> Result<(), ErrorData> {
-        if self.read {
-            Ok(())
-        } else {
-            Err(ErrorData::invalid_request(
-                "Insufficient 'read' permissions",
-                None,
-            ))
-        }
+    pub fn ensure_read(self) -> Result<(), ToolError> {
+        ensure(self.read, "read")
     }
 
-    pub fn ensure_create(&self) -> Result<(), ErrorData> {
-        if self.create {
-            Ok(())
-        } else {
-            Err(ErrorData::invalid_request(
-                "Insufficient 'create' permissions",
-                None,
-            ))
-        }
+    pub fn ensure_create(self) -> Result<(), ToolError> {
+        ensure(self.create, "create")
     }
 
-    pub fn ensure_update(&self) -> Result<(), ErrorData> {
-        if self.update {
-            Ok(())
-        } else {
-            Err(ErrorData::invalid_request(
-                "Insufficient 'update' permissions",
-                None,
-            ))
-        }
+    pub fn ensure_update(self) -> Result<(), ToolError> {
+        ensure(self.update, "update")
     }
 
-    pub fn ensure_delete(&self) -> Result<(), ErrorData> {
-        if self.delete {
-            Ok(())
-        } else {
-            Err(ErrorData::invalid_request(
-                "Insufficient 'delete' permissions",
-                None,
-            ))
-        }
+    pub fn ensure_delete(self) -> Result<(), ToolError> {
+        ensure(self.delete, "delete")
     }
 
-    pub fn ensure_admin(&self) -> Result<(), ErrorData> {
-        if self.admin {
-            Ok(())
-        } else {
-            Err(ErrorData::invalid_request(
-                "Insufficient 'admin' permissions",
-                None,
-            ))
-        }
+    pub fn ensure_admin(self) -> Result<(), ToolError> {
+        ensure(self.admin, "admin")
+    }
+}
+
+fn ensure(granted: bool, permission: &str) -> Result<(), ToolError> {
+    if granted {
+        Ok(())
+    } else {
+        Err(ToolError::permission_denied(format!(
+            "Insufficient '{permission}' permissions"
+        )))
     }
 }

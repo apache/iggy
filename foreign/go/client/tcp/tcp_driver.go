@@ -34,7 +34,15 @@ type completedResultError struct{ err error }
 func (e *completedResultError) Error() string { return e.err.Error() }
 func (e *completedResultError) Unwrap() error { return e.err }
 
+// drive runs the request of frame and returns the body of its reply. Each
+// attempt sends a copy of frame, so the caller can reuse its bytes once drive
+// returns. The operation keeps query as it is, also when it stays retained, so
+// the caller must not write to query afterwards.
 func (c *IggyTcpClient) drive(ctx context.Context, code command.Code, query, frame []byte, exact *iggcon.PartitionContext, replica *uint8) ([]byte, error) {
+	return c.driveWithProtocol(ctx, code, query, frame, exact, replica, nil)
+}
+
+func (c *IggyTcpClient) driveWithProtocol(ctx context.Context, code command.Code, query, frame []byte, exact *iggcon.PartitionContext, replica *uint8, replyProtocol *uint32) ([]byte, error) {
 	ctx, cancel := c.operationContext(ctx)
 	defer cancel()
 	epoch := c.callEpoch(ctx)
@@ -173,7 +181,10 @@ func (c *IggyTcpClient) drive(ctx context.Context, code command.Code, query, fra
 				return nil, err
 			}
 		}
-		frozen := append([]byte(nil), frame...)
+		// The operation owns a copy of the frame, because each attempt stamps it
+		// and a replay sends it again.
+		owned := copyFrame(frame)
+		frozen := owned.data
 		c.mtx.Lock()
 		fence := c.sessionFence
 		err := epoch.err()
@@ -189,6 +200,8 @@ func (c *IggyTcpClient) drive(ctx context.Context, code command.Code, query, fra
 		}
 		c.mtx.Unlock()
 		if err != nil {
+			// No operation took the copy.
+			owned.release()
 			if c.sessionRecovers(ctx, err) {
 				if ticket != nil {
 					ticket.releaseOperation()
@@ -202,11 +215,12 @@ func (c *IggyTcpClient) drive(ctx context.Context, code command.Code, query, fra
 		}
 		var operation *pendingOperation
 		if ticket != nil {
-			operation = ticket.freeze(code, query, frozen)
+			operation = ticket.freeze(code, query, owned)
 		} else {
-			operation = &pendingOperation{id: vsr.StampedRequestID(frozen), code: code, query: append([]byte(nil), query...), fence: fence, frame: newOperationFrame(frozen, nil), replica: replica}
+			operation = &pendingOperation{id: vsr.StampedRequestID(frozen), code: code, query: query, fence: fence, frame: owned, replica: replica}
 		}
 		operation.budget = budget
+		operation.replyProtocol = replyProtocol
 		operation.frame.uncancellable = committing
 		if committing && !c.startCommit() {
 			return nil, ierror.ErrClientShutdown
@@ -251,6 +265,7 @@ func (c *IggyTcpClient) driveRetained(ctx context.Context, ticket *laneTicket) (
 func (c *IggyTcpClient) driveOperation(ctx context.Context, operation *pendingOperation, ticket *laneTicket, uncertain, mutation bool) (response []byte, err error) {
 	retain := false
 	rosterRefreshed := false
+	var refreshedEpoch map[uint8]uint64
 	notPrimarySeen := false
 	lookupDelay := replayInterval
 	progress := isProgressPoll(operation.code, operation.frame.data[vsr.HeaderSize:])
@@ -330,15 +345,22 @@ func (c *IggyTcpClient) driveOperation(ctx context.Context, operation *pendingOp
 			route, err = c.consumerRoute(ctx, operation.query)
 			if err == nil {
 				link = c.links.replica(route.primary)
-				if link == nil && !rosterRefreshed && !c.links.contains(route.primary) {
-					rosterRefreshed = true
-					_ = c.refreshRoster(ctx, c.links.any())
-					link = c.links.replica(route.primary)
+				if link == nil {
+					epoch, refreshed := refreshedEpoch[route.primary]
+					if !refreshed || epoch != route.configurationEpoch {
+						if c.refreshRoster(ctx, c.links.any()) == nil {
+							if refreshedEpoch == nil {
+								refreshedEpoch = make(map[uint8]uint64)
+							}
+							refreshedEpoch[route.primary] = route.configurationEpoch
+						}
+						link = c.links.replica(route.primary)
+					}
 				}
 			}
 		} else if operation.replica != nil {
 			link = c.links.replica(*operation.replica)
-			if link == nil && !c.links.contains(*operation.replica) {
+			if link == nil {
 				if !rosterRefreshed {
 					rosterRefreshed = c.refreshRoster(ctx, nil) == nil
 				}
@@ -372,6 +394,9 @@ func (c *IggyTcpClient) driveOperation(ctx context.Context, operation *pendingOp
 					return nil, ierror.ErrTransientNotCommitted
 				}
 				return nil, ierror.ErrTransientNotAccepted
+			}
+			if err == nil && operation.query != nil && c.links.routeUnavailable(route.primary) {
+				c.polls.invalidate(route, false)
 			}
 			err = nil
 			continue
@@ -414,6 +439,10 @@ func (c *IggyTcpClient) driveOperation(ctx context.Context, operation *pendingOp
 				}
 				return nil, err
 			}
+		}
+		var protocol uint32
+		if operation.replyProtocol != nil {
+			protocol = link.protocolAt(operation.fence)
 		}
 		reply, sent := link.exchange(ctx, attempt)
 		possiblySent = possiblySent || sent
@@ -523,6 +552,9 @@ func (c *IggyTcpClient) driveOperation(ctx context.Context, operation *pendingOp
 			}
 			c.refreshMembership(operation.code, operation.frame.data[vsr.HeaderSize:])
 			c.refreshAssignment(operation, &reply.header, outcome.Body)
+			if operation.replyProtocol != nil {
+				*operation.replyProtocol = protocol
+			}
 			return outcome.Body, nil
 		}
 		if committing {

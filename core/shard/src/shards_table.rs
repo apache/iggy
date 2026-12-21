@@ -15,6 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Which shard of this node owns each partition: the per-shard routing table
+//! and the placement rule that picks the owner of a new partition.
+
 use hash32::{Hasher, Murmur3Hasher};
 use server_common::sharding::{IggyNamespace, PARTITION_MASK, PARTITION_SHIFT, PartitionLocation};
 use std::cell::RefCell;
@@ -39,10 +42,13 @@ pub trait ShardsTable {
     /// stale local partition after slab-key reuse.
     fn epoch_for(&self, namespace: IggyNamespace) -> Option<u64>;
 
+    /// Writes the row of `namespace`, replacing any row it had.
     fn insert(&self, namespace: IggyNamespace, location: PartitionLocation);
 
+    /// Removes the row of `namespace` and returns it, `None` when it had none.
     fn remove(&self, namespace: &IggyNamespace) -> Option<PartitionLocation>;
 
+    /// Every namespace that has a row, in no set order.
     fn namespaces(&self) -> Vec<IggyNamespace>;
 }
 
@@ -89,6 +95,7 @@ impl Default for PapayaShardsTable {
 }
 
 impl PapayaShardsTable {
+    /// An empty table.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -97,6 +104,7 @@ impl PapayaShardsTable {
         }
     }
 
+    /// An empty table with room for `capacity` rows before it grows.
     #[must_use]
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
@@ -137,7 +145,7 @@ impl ShardsTable for PapayaShardsTable {
 
     fn insert(&self, namespace: IggyNamespace, location: PartitionLocation) {
         if self.inner.pin().insert(namespace, location).is_none() {
-            self.ordered.borrow_mut().insert(namespace);
+            let _: bool = self.ordered.borrow_mut().insert(namespace);
         }
     }
 
@@ -145,7 +153,7 @@ impl ShardsTable for PapayaShardsTable {
         let guard = self.inner.guard();
         let removed = self.inner.remove(namespace, &guard).copied();
         if removed.is_some() {
-            self.ordered.borrow_mut().remove(namespace);
+            let _: bool = self.ordered.borrow_mut().remove(namespace);
         }
         removed
     }
@@ -188,6 +196,8 @@ impl PartitionShards {
         self.count
     }
 
+    /// Whether partitions avoid shard 0 on a node with more than one shard,
+    /// see [`Self::new`].
     #[must_use]
     pub const fn skip_shard_zero(self) -> bool {
         self.skip_shard_zero
@@ -229,7 +239,7 @@ impl PartitionShards {
         let base = u64::from(hasher.finish32() >> 16);
         let owners = u64::from(self.owner_count());
         let cycle = partition / owners;
-        #[allow(
+        #[expect(
             clippy::cast_possible_truncation,
             reason = "the remainder is below the u16 owner count"
         )]

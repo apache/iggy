@@ -18,17 +18,26 @@
 use serde::{Deserialize, Serialize};
 use sysinfo::System;
 
-#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Default)]
+/// The machine that ran `iggy-bench`, as `sysinfo` reports it.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, Default)]
 pub struct BenchmarkHardware {
+    /// `--identifier`, the machine label of the run, for example `aws_i4i_4xlarge`.
     pub identifier: Option<String>,
+    /// Brand string of the first CPU, or `unknown`.
     pub cpu_name: String,
+    /// Logical CPUs, 0 when `sysinfo` cannot read them.
     pub cpu_cores: usize,
+    /// Total memory in MiB, 0 when `sysinfo` cannot read it.
     pub total_memory_mb: u64,
+    /// OS name, or `unknown`.
     pub os_name: String,
+    /// Kernel version, or `unknown`.
     pub os_version: String,
 }
 
 impl BenchmarkHardware {
+    /// Reads the hardware of this machine and labels it with `identifier`.
+    #[must_use]
     pub fn get_system_info_with_identifier(identifier: Option<String>) -> Self {
         let sys = System::new().ok().map(|mut sys| {
             sys.refresh_all();

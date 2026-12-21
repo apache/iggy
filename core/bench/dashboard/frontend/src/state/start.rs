@@ -28,9 +28,11 @@ use uuid::Uuid;
 
 use crate::pages;
 
-/// API answers at the time of the render. A page gets only the parts that it reads, so an OMB page
-/// does not carry the iggy-bench runs. The browser fetches a part that is `None` when a page needs
-/// it, as it does on a page that the browser renders alone.
+/// API answers at the time of the render.
+///
+/// A page gets only the parts that it reads, so an OMB page does not carry the iggy-bench runs. The
+/// browser fetches a part that is `None` when a page needs it, as it does on a page that the
+/// browser renders alone.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct StartData {
     /// The answer of `/api/benchmarks`, on a page that reads every run.
@@ -53,7 +55,7 @@ pub struct StartData {
 /// The runs that the page of the run `id` reads: the run, the runs of its history and its related
 /// runs. A run page carries these instead of every run, so its size does not grow with the number
 /// of runs. The browser fetches every run when the reader moves to a page that needs them.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PageRuns<Id, Runs> {
     pub id: Id,
     pub runs: Runs,
@@ -61,6 +63,7 @@ pub struct PageRuns<Id, Runs> {
 
 impl StartData {
     /// The start data of the page of `run`, one of `summaries`.
+    #[must_use]
     pub fn run_page(
         run: &BenchmarkSummary,
         summaries: &[BenchmarkSummary],
@@ -79,6 +82,7 @@ impl StartData {
     }
 
     /// The start data of the page of `run`, one of the runs of `list`.
+    #[must_use]
     pub fn omb_run_page(run: &OmbRunSummary, list: &OmbRunList) -> Self {
         let runs = list
             .runs

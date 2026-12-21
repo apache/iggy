@@ -37,13 +37,13 @@ const PUBLISH_P99_LABEL: &str = "Publish P99";
 const END_TO_END_P99_LABEL: &str = "End-to-end P99";
 
 /// One number of every run, the baseline first.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MatrixRow {
     pub label: &'static str,
     pub cells: Vec<Cell>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cell {
     /// The value in its unit, or [`NOT_MEASURED`].
     pub text: String,
@@ -53,7 +53,7 @@ pub struct Cell {
     pub change: Option<CellChange>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CellChange {
     /// For example `+4.6%`.
     pub text: String,
@@ -326,7 +326,7 @@ mod tests {
             [THROUGHPUT_LABEL, PUBLISH_P99_LABEL, END_TO_END_P99_LABEL]
         );
         assert_eq!(lines[0][1].1.text, "+127.5%");
-        assert!(lines[1].is_empty());
+        assert_eq!(lines[1], Vec::new());
         assert!(shows_change(&rc1, &persisted));
         assert!(!shows_change(&rc1, &partitions));
     }

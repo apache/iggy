@@ -878,8 +878,8 @@ async fn given_offset_of_retired_group_when_reconciling_should_delete_it() {
     install_deleted_group_owner(&shard, namespace, RETIRED_GROUP, REMOVAL_OP).await;
     let catalog = commit_owner_retirement(&ctx, &inbox, namespace).await;
     assert!(catalog.retires(u64::from(RETIRED_GROUP)), "{catalog:?}");
-    reconcile_once(&ctx).await;
-    reconcile_once(&ctx).await;
+    Box::pin(reconcile_once(&ctx)).await;
+    Box::pin(reconcile_once(&ctx)).await;
     assert!(
         drain_partition_submits(&inbox).is_empty(),
         "the retired group must leave nothing to submit"
@@ -890,7 +890,7 @@ async fn given_offset_of_retired_group_when_reconciling_should_delete_it() {
     partitions.insert(namespace, recovered);
 
     // Nothing committed, so only the partition's own mark brings it back.
-    reconcile_once(&ctx).await;
+    Box::pin(reconcile_once(&ctx)).await;
     let mut submitted = drain_partition_submits(&inbox);
     assert_eq!(
         submitted
@@ -912,6 +912,10 @@ async fn given_offset_of_retired_group_when_reconciling_should_delete_it() {
 /// Metadata keeps the groups of a topic in a hash map, and a partition
 /// refuses a catalog whose live ids are out of order.
 #[compio::test]
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "a cleanup pass submits only offset deletes and owner retirements, and any other operation fails the test"
+)]
 async fn given_burst_group_deletes_when_reconciling_should_bound_actual_submissions() {
     let groups = u32::try_from(GROUP_OFFSET_DELETES_PER_PASS + 1).unwrap();
     let tmp = TempDir::new().unwrap();
@@ -947,7 +951,7 @@ async fn given_burst_group_deletes_when_reconciling_should_bound_actual_submissi
     let mut deletes = 0;
     let mut retirements = 0;
     for _ in 0..4 {
-        reconcile_once(&ctx).await;
+        Box::pin(reconcile_once(&ctx)).await;
         let submitted = drain_partition_submits(&inbox);
         let pass_deletes = submitted
             .iter()
@@ -1069,7 +1073,7 @@ async fn given_refused_catalog_submit_when_the_next_pass_runs_should_retry_it() 
         .is_ok()
     {}
 
-    reconcile_once(&ctx).await;
+    Box::pin(reconcile_once(&ctx)).await;
     assert!(
         drain_partition_submits(&inbox)
             .iter()
@@ -1077,7 +1081,7 @@ async fn given_refused_catalog_submit_when_the_next_pass_runs_should_retry_it() 
         "a full inbox refuses the catalog"
     );
 
-    reconcile_once(&ctx).await;
+    Box::pin(reconcile_once(&ctx)).await;
     assert_eq!(
         drain_partition_submits(&inbox)
             .iter()

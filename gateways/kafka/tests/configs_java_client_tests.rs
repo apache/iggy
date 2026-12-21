@@ -20,6 +20,16 @@
 //! The docker `--network host` suite cannot reach a loopback gateway from macOS.
 //! This test publishes nothing into a container: it binds `127.0.0.1` and runs
 //! `java` on the host. Jars come from Maven Central when they are not cached.
+#![expect(
+    clippy::expect_used,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    clippy::panic,
+    clippy::shadow_unrelated,
+    unused_results,
+    reason = "test code stops at the first broken assumption, discards the results that it does \
+              not assert on and reuses names from one step to the next"
+)]
 
 use std::io::Read;
 use std::net::SocketAddr;

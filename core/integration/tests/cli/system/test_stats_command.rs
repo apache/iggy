@@ -44,7 +44,7 @@ struct TestStatsCmd {
 }
 
 impl TestStatsCmd {
-    fn new(test_output: TestStatsCmdOutput) -> Self {
+    const fn new(test_output: TestStatsCmdOutput) -> Self {
         Self { test_output }
     }
     fn get_cmd(&self) -> IggyCmdCommand {
@@ -53,13 +53,13 @@ impl TestStatsCmd {
         match self.test_output {
             TestStatsCmdOutput::Set(option) => {
                 let command = command.arg("-o").arg(format!("{option}"));
-                if option != GetStatsOutput::Table {
-                    command.opt("-q")
-                } else {
+                if option == GetStatsOutput::Table {
                     command
+                } else {
+                    command.opt("-q")
                 }
             }
-            _ => command,
+            TestStatsCmdOutput::Default => command,
         }
     }
 }
@@ -205,7 +205,7 @@ impl IggyCmdTestCase for TestStructuredStats {
                 let value: toml::Value = toml::from_str(stdout).unwrap();
                 assert!(value.get("streams_count").is_some());
             }
-            _ => unreachable!(),
+            GetStatsOutput::Table | GetStatsOutput::List => unreachable!(),
         }
         let stderr = String::from_utf8_lossy(&output.get_output().stderr);
         assert_eq!(
@@ -237,7 +237,7 @@ struct TestStatsCmdWithMessages {
 }
 
 impl TestStatsCmdWithMessages {
-    fn new() -> Self {
+    const fn new() -> Self {
         Self {
             stream_id: 0,
             topic_id: 0,
@@ -379,13 +379,12 @@ pub async fn should_be_successful() {
 #[tokio::test]
 #[parallel]
 pub async fn should_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::help_message();
+    let iggy_cmd_test = IggyCmdTest::help_message();
 
-    iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
-            vec!["stats", "--help"],
-            format!(
-                r#"get iggy server statistics
+    iggy_cmd_test.execute_test_for_help_command(&TestHelpCmd::new(
+        vec!["stats", "--help"],
+        format!(
+            r"get iggy server statistics
 
 Collect basic Iggy server statistics like number of streams, topics, partitions, etc.
 Server OS name, version, etc. are also collected.
@@ -401,30 +400,29 @@ Options:
 
   -h, --help
           Print help (see a summary with '-h')
-"#,
-            ),
-        ))
-        .await;
+",
+        ),
+    ));
 }
 
 #[tokio::test]
 #[parallel]
 pub async fn should_short_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::help_message();
+    let iggy_cmd_test = IggyCmdTest::help_message();
 
     iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
+        .execute_test_for_help_command(&TestHelpCmd::new(
             vec!["stats", "-h"],
             format!(
-                r#"get iggy server statistics
+                r"get iggy server statistics
 
 {USAGE_PREFIX} stats [OPTIONS]
 
 Options:
   -o, --output <OUTPUT>  List mode (table, list, JSON, TOML) [default: table] [possible values: table, list, json, toml]
   -h, --help             Print help (see more with '--help')
-"#,
+",
             ),
         ))
-        .await;
+        ;
 }

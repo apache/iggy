@@ -654,7 +654,6 @@ async fn given_rings_past_the_shard_budget_when_the_shard_ticks_should_release_b
 /// Asks `owner` for ops `from_op..` of `prepares` as the primary of
 /// [`REPAIR_VIEW`], serves the reads that land, and returns what
 /// [`sent_answers`] finds.
-#[allow(clippy::future_not_send)]
 async fn repair_answers(
     owner: &IoTestShard,
     sent: &RefCell<Vec<Message<GenericHeader>>>,
@@ -734,6 +733,11 @@ async fn given_large_resident_repairs_when_serving_should_bound_bytes_and_allow_
 /// such bodies pulls the next window at once, so the walk reaches the hole
 /// and proves the log without a state transfer.
 #[compio::test]
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "the catch-all arm handles every answer other than `RepairPrepare` as a range \
+              reply, and asserts that no `RangeEvicted` comes"
+)]
 async fn given_released_bodies_past_the_disk_budget_when_a_backup_walks_down_should_reach_the_hole()
 {
     const HEAD: u64 = 40;
@@ -903,7 +907,6 @@ struct SegmentDonor {
 }
 
 impl SegmentDonor {
-    #[allow(clippy::future_not_send)]
     async fn new(head: u64) -> Self {
         let bus = Rc::new(IggyMessageBus::new(0));
         let sent = capture_sent_frames(&bus);
@@ -930,7 +933,6 @@ impl SegmentDonor {
     }
 
     /// See [`repair_answers`].
-    #[allow(clippy::future_not_send)]
     async fn answers(&self, from_op: u64) -> Vec<(Command, u64)> {
         repair_answers(
             &self.owner,
@@ -945,7 +947,6 @@ impl SegmentDonor {
 
 /// A backup of [`REPAIR_VIEW`] that journaled `prepares` over segment
 /// files in `directory`, with the path of its log file.
-#[allow(clippy::future_not_send)]
 async fn journaling_backup(
     bus: &Rc<IggyMessageBus>,
     namespace: IggyNamespace,
@@ -1021,7 +1022,6 @@ fn release_bodies(
 /// Adds a segment that starts at `start_offset` behind the ones of
 /// `partition`, backed by a fresh log file in `directory`, and returns the
 /// path of that file.
-#[allow(clippy::future_not_send)]
 async fn attach_next_segment_file(
     partition: &mut IggyPartition<Rc<IggyMessageBus>, HeldSuperblock>,
     directory: &Path,

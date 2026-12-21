@@ -63,18 +63,6 @@ impl BenchmarkTransportProps for BenchmarkTransportCommand {
         self.inner().server_address()
     }
 
-    fn validate_certificate(&self) -> bool {
-        self.inner().validate_certificate()
-    }
-
-    fn client_address(&self) -> &str {
-        self.inner().client_address()
-    }
-
-    fn nodelay(&self) -> bool {
-        self.inner().nodelay()
-    }
-
     fn inner(&self) -> &dyn BenchmarkTransportProps {
         match self {
             Self::Http(args) => args,
@@ -109,24 +97,16 @@ impl BenchmarkTransportProps for HttpArgs {
         &self.server_address
     }
 
-    fn validate_certificate(&self) -> bool {
-        panic!("Cannot validate certificate for HTTP transport!")
-    }
-
-    fn client_address(&self) -> &str {
-        panic!("Setting client address for HTTP transport is not supported!")
-    }
-
-    fn nodelay(&self) -> bool {
-        panic!("Setting nodelay for HTTP transport is not supported!")
-    }
-
     fn output_command(&self) -> Option<&BenchmarkOutputCommand> {
         self.output.as_ref()
     }
 }
 
 #[derive(Parser, Debug, Clone)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each bool is one command line switch"
+)]
 pub struct TcpArgs {
     /// Address of the TCP iggy-server
     #[arg(long, default_value_t = DEFAULT_TCP_SERVER_ADDRESS.to_owned())]
@@ -152,6 +132,11 @@ pub struct TcpArgs {
     #[arg(long, requires = "tls")]
     pub tls_ca_file: Option<String>,
 
+    /// Move the connection to the server on the same host to the shared memory link.
+    /// Linux only. The server has the link on by default (`ipc.enabled`)
+    #[arg(long, default_value_t = false)]
+    pub ipc: bool,
+
     /// Optional output command, used to output results (charts, raw json data) to a directory
     #[command(subcommand)]
     output: Option<BenchmarkOutputCommand>,
@@ -164,18 +149,6 @@ impl BenchmarkTransportProps for TcpArgs {
 
     fn server_address(&self) -> &str {
         &self.server_address
-    }
-
-    fn validate_certificate(&self) -> bool {
-        self.tls_validate_certificate
-    }
-
-    fn client_address(&self) -> &str {
-        panic!("Setting client address for TCP transport is not supported!")
-    }
-
-    fn nodelay(&self) -> bool {
-        self.nodelay
     }
 
     fn output_command(&self) -> Option<&BenchmarkOutputCommand> {
@@ -215,18 +188,6 @@ impl BenchmarkTransportProps for QuicArgs {
         &self.server_address
     }
 
-    fn validate_certificate(&self) -> bool {
-        self.validate_certificate
-    }
-
-    fn client_address(&self) -> &str {
-        &self.client_address
-    }
-
-    fn nodelay(&self) -> bool {
-        panic!("Setting nodelay for QUIC transport is not supported!")
-    }
-
     fn output_command(&self) -> Option<&BenchmarkOutputCommand> {
         self.output.as_ref()
     }
@@ -250,18 +211,6 @@ impl BenchmarkTransportProps for WebSocketArgs {
 
     fn server_address(&self) -> &str {
         &self.server_address
-    }
-
-    fn validate_certificate(&self) -> bool {
-        panic!("Cannot validate certificate for WebSocket transport!")
-    }
-
-    fn client_address(&self) -> &str {
-        panic!("Setting client address for WebSocket transport is not supported!")
-    }
-
-    fn nodelay(&self) -> bool {
-        panic!("Setting nodelay for WebSocket transport is not supported!")
     }
 
     fn output_command(&self) -> Option<&BenchmarkOutputCommand> {

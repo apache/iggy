@@ -255,9 +255,7 @@ func TestDeserializeFetchMessagesResponse_ReturnsAnEmptyMessagePayloadAsItIs(t *
 		{iggcon.MESSAGE_COMPRESSION_S2_BETTER, s2.EncodeBetter},
 		{iggcon.MESSAGE_COMPRESSION_S2_BEST, s2.EncodeBest},
 	}
-	// compressPayloads sends a payload under 32 bytes raw, so a shorter one
-	// would make a batch no Go sender emits.
-	following := []byte("payload after the empty one, long enough for S2")
+	following := []byte("payload after the empty one")
 	for _, tt := range tests {
 		t.Run(string(tt.compression), func(t *testing.T) {
 			payload := pollPayload(t, 1, []byte{}, tt.encode(nil, following))
@@ -269,6 +267,7 @@ func TestDeserializeFetchMessagesResponse_ReturnsAnEmptyMessagePayloadAsItIs(t *
 			assert.Empty(t, polled.Messages[0].Payload)
 			assert.Equal(t, uint32(0), polled.Messages[0].Header.PayloadLength)
 			assert.Equal(t, following, polled.Messages[1].Payload)
+			assert.Equal(t, uint32(len(following)), polled.Messages[1].Header.PayloadLength)
 		})
 	}
 }
@@ -693,12 +692,26 @@ func TestDeserializeToTopic_ReadsTheTopicTypeAndGeoMode(t *testing.T) {
 	}
 	geo := iggcon.GeoModeGeo
 	geoTiered := iggcon.GeoModeGeoTiered
+	geoLink := iggcon.GeoModeGeoLink
 	for _, tc := range []struct {
 		name              string
 		explicit, derived []iggcon.HeaderEntry
 		topicType         iggcon.TopicType
 		geoMode           *iggcon.GeoMode
+		tieredStorage     bool
 	}{
+		{
+			name:     "a geo_link topic with tiered storage",
+			explicit: []iggcon.HeaderEntry{stringEntry("topic_type", "geo"), stringEntry("geo_mode", "geo_link")},
+			derived: []iggcon.HeaderEntry{
+				iggcon.TieredStorageOption(true),
+				stringEntry("durability", "persisted"),
+				stringEntry("consumer_offset_durability", "persisted"),
+			},
+			topicType:     iggcon.TopicTypeGeo,
+			geoMode:       &geoLink,
+			tieredStorage: true,
+		},
 		{
 			name:      "a geo topic with an explicit mode",
 			explicit:  []iggcon.HeaderEntry{stringEntry("topic_type", "geo"), stringEntry("geo_mode", "geo_tiered")},
@@ -742,6 +755,7 @@ func TestDeserializeToTopic_ReadsTheTopicTypeAndGeoMode(t *testing.T) {
 			assert.Equal(t, len(payload), readBytes)
 			assert.Equal(t, tc.topicType, topic.TopicType)
 			assert.Equal(t, tc.geoMode, topic.GeoMode)
+			assert.Equal(t, tc.tieredStorage, topic.TieredStorage)
 		})
 	}
 }
@@ -902,6 +916,16 @@ func TestDeserializeTopic_RejectsABodyShortOfThePartitionsCount(t *testing.T) {
 
 	_, err := DeserializeTopic(payload)
 	assert.Error(t, err, "a declared partition the body does not carry must surface")
+}
+
+func TestDeserializeTopic_ReturnsNoTopicForATruncatedHeader(t *testing.T) {
+	payload := encodeTopicHeader(0)
+
+	for length := 1; length < len(payload); length++ {
+		details, err := DeserializeTopic(payload[:length])
+		assert.Error(t, err, "a header truncated to %d bytes must not decode", length)
+		assert.Nil(t, details, "a header truncated to %d bytes must return no topic", length)
+	}
 }
 
 func TestDeserializeTopic_RejectsEveryTruncationOfThePartitions(t *testing.T) {

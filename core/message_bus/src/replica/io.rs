@@ -59,7 +59,9 @@ use crate::{
 /// throwaway pair; production callers load real PKI material via
 /// `core/server`'s `[quic.certificate]` config section.
 pub struct QuicServerCredentials {
+    /// Certificate chain, leaf first.
     pub cert_chain: Vec<CertificateDer<'static>>,
+    /// Private key of the leaf certificate, DER encoded.
     pub key_der: PrivateKeyDer<'static>,
 }
 
@@ -70,11 +72,17 @@ pub struct QuicServerCredentials {
 /// unconfigured plane stays `None`.
 #[derive(Debug, Clone)]
 pub struct BoundPlanes {
+    /// Replica listener; the kernel port when the config asked for port 0.
     pub replica: SocketAddr,
+    /// Plain TCP client listener.
     pub client: SocketAddr,
+    /// WebSocket client listener.
     pub ws: Option<SocketAddr>,
+    /// QUIC client endpoint.
     pub quic: Option<SocketAddr>,
+    /// TCP-TLS client listener.
     pub tcp_tls: Option<SocketAddr>,
+    /// WSS client listener.
     pub wss: Option<SocketAddr>,
 }
 
@@ -95,6 +103,11 @@ pub struct BoundPlanes {
 /// validation; surfaces operator misconfiguration loudly rather than
 /// letting one listener silently lose a `EADDRINUSE` race against
 /// another.
+#[expect(
+    clippy::panic,
+    reason = "two listeners on one address are a wiring error of the deployment, and the \
+              panic stops shard 0 at boot, before any traffic"
+)]
 pub fn assert_listen_addrs_distinct(
     replica: SocketAddr,
     client: SocketAddr,
@@ -160,11 +173,15 @@ pub fn assert_listen_addrs_distinct(
 /// listen-addr / credentials / callback trios is partially populated;
 /// `IggyError::IoError` if a TLS-family server config cannot be built
 /// from the supplied credentials.
-#[allow(
-    clippy::future_not_send,
+#[expect(
     clippy::too_many_arguments,
-    clippy::too_many_lines,
-    clippy::similar_names
+    reason = "the server boot passes every listener slot and callback; `core/server` and the \
+              tests call it"
+)]
+#[expect(
+    clippy::similar_names,
+    reason = "`ws` and `wss` name two transports, and each listener slot carries the name of \
+              its transport"
 )]
 pub async fn start_on_shard_zero(
     bus: &Rc<IggyMessageBus>,
@@ -178,7 +195,7 @@ pub async fn start_on_shard_zero(
     wss_listen_addr: Option<SocketAddr>,
     wss_credentials: Option<TlsServerCredentials>,
     self_id: u8,
-    peers: Vec<(u8, SocketAddr)>,
+    peers: Vec<(u8, iggy_common::ReplicaEndpoint)>,
     on_accepted_replica: AcceptedReplicaFn,
     on_dialed_replica: DialedReplicaFn,
     on_accepted_client: AcceptedClientFn,
@@ -220,6 +237,52 @@ pub async fn start_on_shard_zero(
     });
     bus.track_background(client_handle);
 
+    let ws_bound = start_ws_listener(bus, ws_listen_addr, on_accepted_ws_client)?;
+
+    let quic_bound = start_quic_listener(
+        bus,
+        quic_listen_addr,
+        quic_credentials,
+        on_accepted_quic_client,
+    )?;
+
+    let tcp_tls_bound = start_tcp_tls_listener(
+        bus,
+        tcp_tls_listen_addr,
+        tcp_tls_credentials,
+        on_accepted_tcp_tls_client,
+    )?;
+
+    let wss_bound = start_wss_listener(
+        bus,
+        wss_listen_addr,
+        wss_credentials,
+        on_accepted_wss_client,
+    )?;
+
+    start_connector(bus, self_id, peers, on_dialed_replica, reconnect_period).await;
+
+    Ok(Some(BoundPlanes {
+        replica: replica_bound,
+        client: client_bound,
+        ws: ws_bound,
+        quic: quic_bound,
+        tcp_tls: tcp_tls_bound,
+        wss: wss_bound,
+    }))
+}
+
+/// Bind the optional WebSocket client listener and spawn its accept loop.
+///
+/// # Errors
+///
+/// Returns `IggyError::InvalidConfiguration` if only one of the address
+/// and the callback is set, or the bind error.
+fn start_ws_listener(
+    bus: &Rc<IggyMessageBus>,
+    ws_listen_addr: Option<SocketAddr>,
+    on_accepted_ws_client: Option<AcceptedWsClientFn>,
+) -> Result<Option<SocketAddr>, IggyError> {
     let ws_bound = match (ws_listen_addr, on_accepted_ws_client) {
         (Some(addr), Some(on_accepted_ws)) => {
             let (ws_listener, ws_bound) = client_listener::ws::bind(addr)?;
@@ -235,7 +298,23 @@ pub async fn start_on_shard_zero(
             return Err(IggyError::InvalidConfiguration);
         }
     };
+    Ok(ws_bound)
+}
 
+/// Bind the optional QUIC client endpoint and spawn its accept loop.
+///
+/// # Errors
+///
+/// Returns `IggyError::InvalidConfiguration` if the address, the
+/// credentials and the callback are not all set or all unset,
+/// `IggyError::IoError` if the server config cannot be built, or the bind
+/// error.
+fn start_quic_listener(
+    bus: &Rc<IggyMessageBus>,
+    quic_listen_addr: Option<SocketAddr>,
+    quic_credentials: Option<QuicServerCredentials>,
+    on_accepted_quic_client: Option<AcceptedQuicClientFn>,
+) -> Result<Option<SocketAddr>, IggyError> {
     let quic_bound = match (quic_listen_addr, quic_credentials, on_accepted_quic_client) {
         (Some(addr), Some(creds), Some(on_accepted_quic)) => {
             let server_config =
@@ -263,7 +342,22 @@ pub async fn start_on_shard_zero(
             return Err(IggyError::InvalidConfiguration);
         }
     };
+    Ok(quic_bound)
+}
 
+/// Bind the optional TCP-TLS client listener and spawn its accept loop.
+///
+/// # Errors
+///
+/// Returns `IggyError::InvalidConfiguration` if the address, the
+/// credentials and the callback are not all set or all unset, or the
+/// bind error.
+fn start_tcp_tls_listener(
+    bus: &Rc<IggyMessageBus>,
+    tcp_tls_listen_addr: Option<SocketAddr>,
+    tcp_tls_credentials: Option<TlsServerCredentials>,
+    on_accepted_tcp_tls_client: Option<AcceptedTlsClientFn>,
+) -> Result<Option<SocketAddr>, IggyError> {
     let tcp_tls_bound = match (
         tcp_tls_listen_addr,
         tcp_tls_credentials,
@@ -289,7 +383,22 @@ pub async fn start_on_shard_zero(
             return Err(IggyError::InvalidConfiguration);
         }
     };
+    Ok(tcp_tls_bound)
+}
 
+/// Bind the optional WSS client listener and spawn its accept loop.
+///
+/// # Errors
+///
+/// Returns `IggyError::InvalidConfiguration` if the address, the
+/// credentials and the callback are not all set or all unset, or the
+/// bind error.
+fn start_wss_listener(
+    bus: &Rc<IggyMessageBus>,
+    wss_listen_addr: Option<SocketAddr>,
+    wss_credentials: Option<TlsServerCredentials>,
+    on_accepted_wss_client: Option<AcceptedWssClientFn>,
+) -> Result<Option<SocketAddr>, IggyError> {
     let wss_bound = match (wss_listen_addr, wss_credentials, on_accepted_wss_client) {
         (Some(addr), Some(creds), Some(on_accepted_wss)) => {
             let (listener, server_config, wss_bound) = client_listener::wss::bind(addr, creds)?;
@@ -306,66 +415,7 @@ pub async fn start_on_shard_zero(
             return Err(IggyError::InvalidConfiguration);
         }
     };
-
-    start_connector(bus, self_id, peers, on_dialed_replica, reconnect_period).await;
-
-    Ok(Some(BoundPlanes {
-        replica: replica_bound,
-        client: client_bound,
-        ws: ws_bound,
-        quic: quic_bound,
-        tcp_tls: tcp_tls_bound,
-        wss: wss_bound,
-    }))
-}
-
-/// [`start_on_shard_zero`] defaulting `reconnect_period` to the bus's
-/// [`crate::MessageBusConfig::reconnect_period`].
-///
-/// Leaves the WS, QUIC, TCP-TLS, and WSS listener slots unconfigured
-/// (`None`). Convenience entry for TCP-only deployments and existing
-/// tests; prefer the full [`start_on_shard_zero`] in production where
-/// the optional planes come from `core/server`'s config.
-///
-/// # Errors
-///
-/// Returns `IggyError::CannotBindToSocket` if either listener bind fails.
-#[allow(clippy::future_not_send)]
-#[allow(clippy::too_many_arguments)]
-pub async fn start_on_shard_zero_default(
-    bus: &Rc<IggyMessageBus>,
-    replica_listen_addr: SocketAddr,
-    client_listen_addr: SocketAddr,
-    self_id: u8,
-    peers: Vec<(u8, SocketAddr)>,
-    on_accepted_replica: AcceptedReplicaFn,
-    on_dialed_replica: DialedReplicaFn,
-    on_accepted_client: AcceptedClientFn,
-) -> Result<Option<BoundPlanes>, IggyError> {
-    let reconnect_period = bus.config().reconnect_period;
-    start_on_shard_zero(
-        bus,
-        replica_listen_addr,
-        client_listen_addr,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        self_id,
-        peers,
-        on_accepted_replica,
-        on_dialed_replica,
-        on_accepted_client,
-        None,
-        None,
-        None,
-        None,
-        reconnect_period,
-    )
-    .await
+    Ok(wss_bound)
 }
 
 #[cfg(test)]

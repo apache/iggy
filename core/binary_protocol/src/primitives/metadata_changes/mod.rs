@@ -97,13 +97,21 @@ wire_code_enum! {
     /// A page token holds the groups in an 8 bit mask, so a ninth group needs
     /// a new token format.
     WireMetadataChangeGroup {
+        /// Code 1: stream records, kinds 1 to 3, and stream items.
         Streams = 1,
+        /// Code 2: topic records, kinds 10 to 12, and topic items.
         Topics = 2,
+        /// Code 3: partition count records, kind 20, and partition items.
         Partitions = 3,
+        /// Code 4: consumer group records, kinds 30 and 31, and consumer group items.
         ConsumerGroups = 4,
+        /// Code 5: consumer group membership records, kinds 40 to 42, and member items.
         ConsumerGroupMembers = 5,
+        /// Code 6: user records, kinds 50 to 54, and user items.
         Users = 6,
+        /// Code 7: personal access token records, kinds 60 and 61, and token items.
         PersonalAccessTokens = 7,
+        /// Code 8: session records, kinds 70 and 71, and session items.
         Sessions = 8,
     }
 }
@@ -120,26 +128,48 @@ wire_code_enum! {
     /// Kind of a change record. Existing kind bodies never change in place, a
     /// new layout is a new kind.
     WireMetadataChangeKind {
+        /// A stream was created. Body: [`WireStreamBody`].
         StreamCreated = 1,
+        /// A stream's name or options changed. Body: [`WireStreamBody`].
         StreamUpdated = 2,
+        /// A stream was deleted. Body: [`WireStreamDeletedBody`].
         StreamDeleted = 3,
+        /// A topic was created. Body: [`WireTopicBody`].
         TopicCreated = 10,
+        /// A topic's name or options changed. Body: [`WireTopicBody`].
         TopicUpdated = 11,
+        /// A topic was deleted. Body: [`WireTopicDeletedBody`].
         TopicDeleted = 12,
+        /// Partitions were added to or removed from a topic. Body: [`WirePartitionsChangedBody`].
         PartitionsChanged = 20,
+        /// A consumer group was created. Body: [`WireConsumerGroupCreatedBody`].
         ConsumerGroupCreated = 30,
+        /// A consumer group was deleted. Body: [`WireConsumerGroupDeletedBody`].
         ConsumerGroupDeleted = 31,
+        /// A client joined a consumer group. Body: [`WireMemberJoinedBody`].
         ConsumerGroupMemberJoined = 40,
+        /// A member left a consumer group. Body: [`WireMemberLeftBody`].
         ConsumerGroupMemberLeft = 41,
+        /// A consumer group partition moved to another member or to none. Body:
+        /// [`WirePartitionHandedOverBody`].
         ConsumerGroupPartitionHandedOver = 42,
+        /// A user was created. Body: [`WireUserBody`].
         UserCreated = 50,
+        /// A user's name, status, permissions or options changed. Body: [`WireUserBody`].
         UserUpdated = 51,
+        /// A user was deleted. Body: [`WireUserIdentityBody`].
         UserDeleted = 52,
+        /// A user's password changed. The body holds no password: [`WireUserIdentityBody`].
         UserPasswordChanged = 53,
+        /// A user's permission set changed. Body: [`WireUserPermissionsBody`].
         UserPermissionsUpdated = 54,
+        /// A personal access token was created. Body: [`WireTokenBody`].
         PersonalAccessTokenCreated = 60,
+        /// A personal access token was removed. Body: [`WireTokenDeletedBody`].
         PersonalAccessTokenDeleted = 61,
+        /// A login registered a client session. Body: [`WireSessionBody`].
         SessionRegistered = 70,
+        /// A client session was closed. Body: [`WireSessionClosedBody`].
         SessionClosed = 71,
     }
 }
@@ -180,7 +210,9 @@ impl WireMetadataChangeKind {
 wire_code_enum! {
     /// Why a consumer group member was removed.
     WireMemberLeftReason {
+        /// Code 0: the member left with a `LeaveConsumerGroup` request.
         Left = 0,
+        /// Code 1: the session of the member ended.
         SessionEnded = 1,
     }
 }
@@ -188,7 +220,9 @@ wire_code_enum! {
 wire_code_enum! {
     /// Why a personal access token was removed.
     WireTokenDeletedReason {
+        /// Code 0: deleted by a request.
         Deleted = 0,
+        /// Code 1: the token expired.
         Expired = 1,
     }
 }
@@ -196,7 +230,9 @@ wire_code_enum! {
 wire_code_enum! {
     /// Why a session was closed.
     WireSessionClosedReason {
+        /// Code 0: the client logged out.
         Logout = 0,
+        /// Code 1: the session expired.
         Expired = 1,
         /// A user delete, deactivation, password change, or delete of the session's token.
         Revoked = 2,
@@ -206,7 +242,9 @@ wire_code_enum! {
 wire_code_enum! {
     /// Why a user's public permission set changed.
     WirePermissionsUpdatedReason {
+        /// Code 0: an `UpdatePermissions` request replaced the set.
         Updated = 0,
+        /// Code 1: a deleted stream or topic was removed from the set.
         ResourceDeleted = 1,
     }
 }
@@ -214,9 +252,13 @@ wire_code_enum! {
 wire_code_enum! {
     /// Outcome of a change log query.
     WireMetadataChangeStatus {
+        /// Code 0: records or items follow. Save the returned position after applying them.
         Ok = 0,
+        /// Code 1: this node has not applied the requested position yet. Retry without advancing.
         Behind = 1,
+        /// Code 2: the requested history is no longer retained. Rebuild from current state.
         Expired = 2,
+        /// Code 3: the cursor belongs to another history. Rebuild from current state.
         Reset = 3,
     }
 }
@@ -224,7 +266,9 @@ wire_code_enum! {
 wire_code_enum! {
     /// Whether an answer holds change records or current state items.
     WireMetadataChangePhase {
+        /// Code 0: the answer holds change records.
         Changes = 0,
+        /// Code 1: the answer holds current state items.
         Current = 1,
     }
 }
@@ -232,9 +276,13 @@ wire_code_enum! {
 wire_code_enum! {
     /// Where a change log query starts.
     WireMetadataChangeStartMode {
+        /// Code 0: start at the oldest retained record.
         Earliest = 0,
+        /// Code 1: start at the current end of the log.
         Latest = 1,
+        /// Code 2: start after a cursor from an earlier answer.
         After = 2,
+        /// Code 3: read pages of current state before following changes.
         Current = 3,
     }
 }
@@ -315,8 +363,10 @@ pub(crate) const fn partition_ids_size(ids: &[u32]) -> usize {
 
 /// Encode `[count:u32][id:u32]*`. Callers hold ascending distinct ids.
 pub(crate) fn put_partition_ids(buf: &mut BytesMut, ids: &[u32]) {
-    // A topic holds at most `u32::MAX` partitions, so the count fits.
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "callers pass partition ids of one topic, whose partition count is a `u32`"
+    )]
     buf.put_u32_le(ids.len() as u32);
     for &id in ids {
         buf.put_u32_le(id);

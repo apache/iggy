@@ -15,16 +15,29 @@
 // specific language governing permissions and limitations
 // under the License.
 
+/// `ChangePassword`, code 37.
 pub mod change_password;
+/// `CreateUser`, code 33.
 pub mod create_user;
+/// `DeleteUser`, code 34.
 pub mod delete_user;
+/// `GetUser`, code 31.
 pub mod get_user;
+/// `GetUsers`, code 32: one page of the users.
 pub mod get_users;
+/// `LoginRegister`, code 40: a password login that registers a session, and the `Register`
+/// operation body.
 pub mod login_register;
+/// `LoginRegisterWithPat`, code 45: a personal access token login that registers a session.
 pub mod login_register_with_pat;
+/// `LoginUser`, code 38, the legacy password login.
 pub mod login_user;
+/// `LogoutUser`, code 39 and operation 3.
 pub mod logout_user;
+/// `UpdatePermissions`, code 36.
 pub mod update_permissions;
+/// `UpdateUserResolved`, operation 74: an `UpdateResource` on a user after prepare. No client
+/// sends it.
 pub mod update_user_resolved;
 
 pub use change_password::ChangePasswordRequest;

@@ -48,6 +48,7 @@ internal static partial class BinaryMapper
     private const int MIN_OPTION_SPEC_SIZE = 1 + 1 + 1 + 4 + 4;
     private const int CLUSTER_NODE_TAIL_SIZE = 4 * 2 + 1 + 1;
     private const int MIN_CLUSTER_NODE_SIZE = 1 + 4 + 4 + CLUSTER_NODE_TAIL_SIZE;
+    private const int CLUSTER_UID_TAIL_SIZE = 1 + 16;
 
     internal static RawPersonalAccessToken MapRawPersonalAccessToken(ReadOnlySpan<byte> payload)
     {
@@ -220,6 +221,7 @@ internal static partial class BinaryMapper
             2 => ClientTransport.Quic,
             3 => ClientTransport.Http,
             4 => ClientTransport.WebSocket,
+            5 => ClientTransport.Ipc,
             _ => ClientTransport.Unknown
         };
         position += 9;
@@ -1411,6 +1413,36 @@ internal static partial class BinaryMapper
     }
 
     /// <summary>
+    ///     Maps a GetClusterIdentity reply (code 19): the cluster name and the geo origin, each behind a u32 length,
+    ///     then a marker byte and the cluster uid. The uid is on the wire whatever the marker says.
+    /// </summary>
+    internal static ClusterIdentity MapClusterIdentity(ReadOnlySpan<byte> payload)
+    {
+        var position = 0;
+        var name = ReadString(payload, ref position, "Cluster name");
+        var geoOrigin = ReadString(payload, ref position, "Cluster geo origin");
+        if (payload.Length - position < CLUSTER_UID_TAIL_SIZE)
+        {
+            throw new MalformedResponseException($"Cluster uid at byte {position} is truncated.");
+        }
+
+        var hasClusterUid = payload[position] switch
+        {
+            0 => false,
+            1 => true,
+            var marker => throw new MalformedResponseException(
+                $"Cluster uid marker at byte {position} must be 0 or 1, got {marker}.")
+        };
+
+        return new ClusterIdentity
+        {
+            Name = name,
+            GeoOrigin = geoOrigin.Length == 0 ? null : geoOrigin,
+            ClusterUid = hasClusterUid ? BinaryPrimitives.ReadUInt128LittleEndian(payload[(position + 1)..]) : null
+        };
+    }
+
+    /// <summary>
     ///     Maps a FetchMessages reply (code 109): the section count, the section headers, then the records of each
     ///     section in table order. The sections take the reply buffer, and decode with <paramref name="encryptor" />.
     /// </summary>
@@ -1500,17 +1532,20 @@ internal static partial class BinaryMapper
         return sections;
     }
 
-    internal static PartitionRoute MapPartitionRoute(ReadOnlySpan<byte> payload)
+    internal static PartitionRoute MapPartitionRoute(ReadOnlySpan<byte> payload, bool byEpoch = false)
     {
-        if (payload.Length != PartitionRoute.ENCODED_SIZE)
+        var length = byEpoch ? PartitionRoute.EPOCH_ENCODED_SIZE : PartitionRoute.ENCODED_SIZE;
+        if (payload.Length != length)
         {
-            throw new MalformedResponseException($"Partition route requires exactly {PartitionRoute.ENCODED_SIZE} bytes.");
+            throw new MalformedResponseException($"Partition route requires exactly {length} bytes.");
         }
 
+        var tail = payload[^17..];
         return new PartitionRoute(BinaryPrimitives.ReadUInt64LittleEndian(payload),
-            BinaryPrimitives.ReadUInt64LittleEndian(payload[8..]),
-            BinaryPrimitives.ReadUInt32LittleEndian(payload[16..]),
-            BinaryPrimitives.ReadUInt32LittleEndian(payload[20..]), payload[24]);
+            BinaryPrimitives.ReadUInt64LittleEndian(tail),
+            BinaryPrimitives.ReadUInt32LittleEndian(tail[8..]),
+            BinaryPrimitives.ReadUInt32LittleEndian(tail[12..]), tail[16],
+            byEpoch ? BinaryPrimitives.ReadUInt64LittleEndian(payload[8..]) : 0);
     }
 
     internal static ClusterNode MapClusterNode(ReadOnlySpan<byte> payload, ref int position)

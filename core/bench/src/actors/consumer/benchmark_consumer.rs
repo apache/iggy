@@ -66,10 +66,11 @@ impl<C: BenchmarkConsumerClient> BenchmarkConsumer<C> {
         }
     }
 
-    #[allow(clippy::too_many_lines)]
-    #[allow(clippy::cognitive_complexity)]
     pub async fn run(mut self) -> Result<BenchmarkIndividualMetrics, IggyError> {
         self.client.setup().await?;
+        self.client
+            .wait_until_uses_ipc(ActorKind::Consumer, self.config.consumer_id)
+            .await?;
         let mut late_batch = self.warm_up().await?;
 
         let mut rate_limiter = self.limit_bytes_per_second.map(BenchmarkRateLimiter::new);
@@ -96,6 +97,9 @@ impl<C: BenchmarkConsumerClient> BenchmarkConsumer<C> {
             let Some(batch) = batch_opt else {
                 continue;
             };
+            self.client
+                .ensure_uses_ipc(ActorKind::Consumer, self.config.consumer_id)
+                .await?;
 
             messages_processed += u64::from(batch.messages);
             batches_processed += 1;
@@ -287,51 +291,49 @@ impl<C: BenchmarkConsumerClient> BenchmarkConsumer<C> {
         metrics: &BenchmarkIndividualMetrics,
     ) {
         let mut summary_table = Table::new();
-        summary_table
+        let _: &mut Table = summary_table
             .load_style(UTF8_FULL)
-            .set_content_arrangement(ContentArrangement::Dynamic);
-
-        summary_table.add_row(vec![
-            format!("Consumer #{}", consumer_id),
-            format!("{} msgs", total_messages.human_count_bare()),
-            format!(
-                "{} x {}",
-                message_batches.human_count_bare(),
-                messages_per_batch
-            ),
-            IggyByteSize::from(metrics.summary.total_user_data_bytes).to_string(),
-            format!("{:.2} s", metrics.summary.total_time_secs),
-            format!(
-                "{:.2} MB/s",
-                metrics.summary.throughput_megabytes_per_second
-            ),
-        ]);
+            .set_content_arrangement(ContentArrangement::Dynamic)
+            .add_row(vec![
+                format!("Consumer #{}", consumer_id),
+                format!("{} msgs", total_messages.human_count_bare()),
+                format!(
+                    "{} x {}",
+                    message_batches.human_count_bare(),
+                    messages_per_batch
+                ),
+                IggyByteSize::from(metrics.summary.total_user_data_bytes).to_string(),
+                format!("{:.2} s", metrics.summary.total_time_secs),
+                format!(
+                    "{:.2} MB/s",
+                    metrics.summary.throughput_megabytes_per_second
+                ),
+            ]);
 
         println!("\n{summary_table}");
 
         let mut latency_table = Table::new();
-        latency_table
+        let _: &mut Table = latency_table
             .load_style(UTF8_FULL)
-            .set_content_arrangement(ContentArrangement::Dynamic);
-
-        latency_table.add_row(vec![
-            "Latency", "p50", "p90", "p95", "p99", "p999", "p9999", "avg", "median", "min", "max",
-            "std dev",
-        ]);
-        latency_table.add_row(vec![
-            "(ms)".to_string(),
-            format!("{:.2}", metrics.summary.p50_latency_ms),
-            format!("{:.2}", metrics.summary.p90_latency_ms),
-            format!("{:.2}", metrics.summary.p95_latency_ms),
-            format!("{:.2}", metrics.summary.p99_latency_ms),
-            format!("{:.2}", metrics.summary.p999_latency_ms),
-            format!("{:.2}", metrics.summary.p9999_latency_ms),
-            format!("{:.2}", metrics.summary.avg_latency_ms),
-            format!("{:.2}", metrics.summary.median_latency_ms),
-            format!("{:.2}", metrics.summary.min_latency_ms),
-            format!("{:.2}", metrics.summary.max_latency_ms),
-            format!("{:.2}", metrics.summary.std_dev_latency_ms),
-        ]);
+            .set_content_arrangement(ContentArrangement::Dynamic)
+            .add_row(vec![
+                "Latency", "p50", "p90", "p95", "p99", "p999", "p9999", "avg", "median", "min",
+                "max", "std dev",
+            ])
+            .add_row(vec![
+                "(ms)".to_string(),
+                format!("{:.2}", metrics.summary.p50_latency_ms),
+                format!("{:.2}", metrics.summary.p90_latency_ms),
+                format!("{:.2}", metrics.summary.p95_latency_ms),
+                format!("{:.2}", metrics.summary.p99_latency_ms),
+                format!("{:.2}", metrics.summary.p999_latency_ms),
+                format!("{:.2}", metrics.summary.p9999_latency_ms),
+                format!("{:.2}", metrics.summary.avg_latency_ms),
+                format!("{:.2}", metrics.summary.median_latency_ms),
+                format!("{:.2}", metrics.summary.min_latency_ms),
+                format!("{:.2}", metrics.summary.max_latency_ms),
+                format!("{:.2}", metrics.summary.std_dev_latency_ms),
+            ]);
 
         println!("{latency_table}");
     }
@@ -344,92 +346,92 @@ impl<C: BenchmarkConsumerClient> BenchmarkConsumer<C> {
         metrics: &BenchmarkIndividualMetrics,
     ) {
         let mut table = Table::new();
-        table
+        let _: &mut Table = table
             .load_style(UTF8_FULL)
             .set_content_arrangement(ContentArrangement::Dynamic)
-            .set_width(60);
-
-        table.add_row(vec![format!("Consumer #{}", consumer_id), String::new()]);
-
-        table.add_row(vec!["Summary", ""]);
-        table.add_row(vec![
-            "Messages (polled)".to_string(),
-            total_messages.human_count_bare().to_string(),
-        ]);
-        table.add_row(vec![
-            "Batches".to_string(),
-            format!(
-                "{} x {}",
-                message_batches.human_count_bare(),
-                messages_per_batch
-            ),
-        ]);
-        table.add_row(vec![
-            "Total Size".to_string(),
-            IggyByteSize::from(metrics.summary.total_user_data_bytes).to_string(),
-        ]);
-        table.add_row(vec![
-            "Duration".to_string(),
-            format!("{:.2} s", metrics.summary.total_time_secs),
-        ]);
-
-        table.add_row(vec!["Throughput", ""]);
-        table.add_row(vec![
-            "MB/s".to_string(),
-            format!("{:.2}", metrics.summary.throughput_megabytes_per_second),
-        ]);
-
-        table.add_row(vec!["Latency", ""]);
-        table.add_row(vec![
-            "p50".to_string(),
-            format!("{:.2} ms", metrics.summary.p50_latency_ms),
-        ]);
-        table.add_row(vec![
-            "p90".to_string(),
-            format!("{:.2} ms", metrics.summary.p90_latency_ms),
-        ]);
-        table.add_row(vec![
-            "p95".to_string(),
-            format!("{:.2} ms", metrics.summary.p95_latency_ms),
-        ]);
-        table.add_row(vec![
-            "p99".to_string(),
-            format!("{:.2} ms", metrics.summary.p99_latency_ms),
-        ]);
-        table.add_row(vec![
-            "p999".to_string(),
-            format!("{:.2} ms", metrics.summary.p999_latency_ms),
-        ]);
-        table.add_row(vec![
-            "p9999".to_string(),
-            format!("{:.2} ms", metrics.summary.p9999_latency_ms),
-        ]);
-        table.add_row(vec![
-            "avg".to_string(),
-            format!("{:.2} ms", metrics.summary.avg_latency_ms),
-        ]);
-        table.add_row(vec![
-            "median".to_string(),
-            format!("{:.2} ms", metrics.summary.median_latency_ms),
-        ]);
-        table.add_row(vec![
-            "min".to_string(),
-            format!("{:.2} ms", metrics.summary.min_latency_ms),
-        ]);
-        table.add_row(vec![
-            "max".to_string(),
-            format!("{:.2} ms", metrics.summary.max_latency_ms),
-        ]);
-        table.add_row(vec![
-            "std dev".to_string(),
-            format!("{:.2} ms", metrics.summary.std_dev_latency_ms),
-        ]);
+            .set_width(60)
+            .add_row(vec![format!("Consumer #{}", consumer_id), String::new()])
+            .add_row(vec!["Summary", ""])
+            .add_row(vec![
+                "Messages (polled)".to_string(),
+                total_messages.human_count_bare().to_string(),
+            ])
+            .add_row(vec![
+                "Batches".to_string(),
+                format!(
+                    "{} x {}",
+                    message_batches.human_count_bare(),
+                    messages_per_batch
+                ),
+            ])
+            .add_row(vec![
+                "Total Size".to_string(),
+                IggyByteSize::from(metrics.summary.total_user_data_bytes).to_string(),
+            ])
+            .add_row(vec![
+                "Duration".to_string(),
+                format!("{:.2} s", metrics.summary.total_time_secs),
+            ])
+            .add_row(vec!["Throughput", ""])
+            .add_row(vec![
+                "MB/s".to_string(),
+                format!("{:.2}", metrics.summary.throughput_megabytes_per_second),
+            ])
+            .add_row(vec!["Latency", ""])
+            .add_row(vec![
+                "p50".to_string(),
+                format!("{:.2} ms", metrics.summary.p50_latency_ms),
+            ])
+            .add_row(vec![
+                "p90".to_string(),
+                format!("{:.2} ms", metrics.summary.p90_latency_ms),
+            ])
+            .add_row(vec![
+                "p95".to_string(),
+                format!("{:.2} ms", metrics.summary.p95_latency_ms),
+            ])
+            .add_row(vec![
+                "p99".to_string(),
+                format!("{:.2} ms", metrics.summary.p99_latency_ms),
+            ])
+            .add_row(vec![
+                "p999".to_string(),
+                format!("{:.2} ms", metrics.summary.p999_latency_ms),
+            ])
+            .add_row(vec![
+                "p9999".to_string(),
+                format!("{:.2} ms", metrics.summary.p9999_latency_ms),
+            ])
+            .add_row(vec![
+                "avg".to_string(),
+                format!("{:.2} ms", metrics.summary.avg_latency_ms),
+            ])
+            .add_row(vec![
+                "median".to_string(),
+                format!("{:.2} ms", metrics.summary.median_latency_ms),
+            ])
+            .add_row(vec![
+                "min".to_string(),
+                format!("{:.2} ms", metrics.summary.min_latency_ms),
+            ])
+            .add_row(vec![
+                "max".to_string(),
+                format!("{:.2} ms", metrics.summary.max_latency_ms),
+            ])
+            .add_row(vec![
+                "std dev".to_string(),
+                format!("{:.2} ms", metrics.summary.std_dev_latency_ms),
+            ]);
 
         println!("\n{table}");
     }
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code discards the results that it does not assert on"
+)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
@@ -438,7 +440,9 @@ mod tests {
     use tokio::time::{sleep, timeout};
 
     use super::*;
-    use crate::actors::fakes::{FakeConsumer, FakeLateConsumer};
+    use crate::actors::fakes::{
+        FALLBACK_BATCH, FakeConsumer, FakeFallbackClient, FakeLateConsumer, FakeTcpClient,
+    };
     use crate::args::common::IggyBenchArgs;
     use crate::utils::finish_condition::BenchmarkFinishConditionMode;
     use crate::utils::warmup::BenchmarkWarmup;
@@ -525,6 +529,37 @@ mod tests {
             .await
             .expect("the actor must end when another actor reaches the shared total");
         assert!(run.unwrap().is_ok());
+    }
+
+    #[tokio::test]
+    async fn given_a_client_on_tcp_when_running_should_fail_before_the_first_poll() {
+        let args = bench_args(NO_WARMUP, EIGHT_BATCHES);
+        let warmup = BenchmarkWarmup::start(args.warmup_time());
+
+        let run = consumer(&args, FakeTcpClient, false, warmup).run().await;
+
+        assert!(
+            matches!(run, Err(IggyError::CannotEstablishConnection)),
+            "{run:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn given_a_client_that_leaves_the_link_when_running_should_stop_after_that_batch() {
+        let args = bench_args(NO_WARMUP, EIGHT_BATCHES);
+        let warmup = BenchmarkWarmup::start(args.warmup_time());
+        let batches = Arc::new(AtomicUsize::new(0));
+        let client = FakeFallbackClient {
+            batches: Arc::clone(&batches),
+        };
+
+        let run = consumer(&args, client, false, warmup).run().await;
+
+        assert!(
+            matches!(run, Err(IggyError::CannotEstablishConnection)),
+            "{run:?}"
+        );
+        assert_eq!(batches.load(Ordering::Relaxed), FALLBACK_BATCH);
     }
 
     async fn resets_after_run(

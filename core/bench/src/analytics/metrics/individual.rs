@@ -15,10 +15,6 @@
 // specific language governing permissions and limitations
 // under the License.
 
-#![allow(clippy::cast_precision_loss)]
-#![allow(clippy::cast_possible_truncation)]
-#![allow(clippy::cast_sign_loss)]
-
 use crate::analytics::record::BenchmarkRecord;
 use crate::analytics::time_series::calculator::TimeSeriesCalculator;
 use crate::analytics::time_series::processors::TimeSeriesProcessor;
@@ -31,6 +27,10 @@ use bench_report::time_series::TimeSeries;
 use bench_report::utils::std_dev_values;
 use iggy::prelude::IggyDuration;
 
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "`f64` holds integers up to 2^53 exactly, far above the counts, bytes and microseconds of one run"
+)]
 pub fn from_records(
     records: &[BenchmarkRecord],
     benchmark_kind: BenchmarkKind,
@@ -39,9 +39,9 @@ pub fn from_records(
     sampling_time: IggyDuration,
     moving_average_window: u32,
 ) -> BenchmarkIndividualMetrics {
-    if records.is_empty() {
+    let Some(last_record) = records.last() else {
         return create_empty_metrics(benchmark_kind, actor_kind, actor_id);
-    }
+    };
 
     let (
         total_time_secs,
@@ -49,7 +49,7 @@ pub fn from_records(
         total_bytes,
         total_messages,
         total_message_batches,
-    ) = extract_totals(records);
+    ) = extract_totals(last_record);
 
     let (throughput_mb_ts, throughput_msg_ts, latency_ts) =
         calculate_time_series(records, sampling_time, moving_average_window);
@@ -66,7 +66,7 @@ pub fn from_records(
         .iter()
         .map(|r| r.latency_us as f64 / 1_000.0)
         .collect();
-    raw_latencies_ms.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap());
+    raw_latencies_ms.sort_unstable_by(f64::total_cmp);
 
     let latency_metrics = calculate_latency_metrics(&raw_latencies_ms);
 
@@ -137,8 +137,11 @@ fn create_empty_metrics(
     }
 }
 
-fn extract_totals(records: &[BenchmarkRecord]) -> (f64, u64, u64, u64, u64) {
-    let last_record = records.last().unwrap();
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "`f64` holds integers up to 2^53 exactly, far above the counts, bytes and microseconds of one run"
+)]
+fn extract_totals(last_record: &BenchmarkRecord) -> (f64, u64, u64, u64, u64) {
     let total_time_secs = last_record.elapsed_time_us as f64 / 1_000_000.0;
     (
         total_time_secs,
@@ -166,6 +169,10 @@ fn calculate_time_series(
     (throughput_mb_ts, throughput_msg_ts, latency_ts)
 }
 
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "`f64` holds integers up to 2^53 exactly, far above the counts, bytes and microseconds of one run"
+)]
 fn calculate_throughput(
     throughput_mb_ts: &TimeSeries,
     throughput_msg_ts: &TimeSeries,
@@ -219,6 +226,10 @@ struct LatencyMetrics {
     std_dev: f64,
 }
 
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "`f64` holds integers up to 2^53 exactly, far above the counts, bytes and microseconds of one run"
+)]
 fn calculate_latency_metrics(sorted_latencies_ms: &[f64]) -> LatencyMetrics {
     let p50 = calculate_percentile(sorted_latencies_ms, 50.0);
     let p90 = calculate_percentile(sorted_latencies_ms, 90.0);
@@ -256,6 +267,12 @@ fn calculate_latency_metrics(sorted_latencies_ms: &[f64]) -> LatencyMetrics {
     }
 }
 
+#[expect(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "the rank is clamped to `0..=len - 1`, so it fits `usize`, and a sample count stays far below 2^53"
+)]
 pub fn calculate_percentile(sorted_data: &[f64], percentile: f64) -> f64 {
     if sorted_data.is_empty() {
         return 0.0;

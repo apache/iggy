@@ -110,7 +110,7 @@ impl ChaosConfig {
         self.scenario.plan(self)
     }
 
-    pub(super) fn durability_name(&self) -> &'static str {
+    pub(super) const fn durability_name(&self) -> &'static str {
         match self.durability {
             Durability::Replicated => "replicated",
             Durability::Persisted => "persisted",
@@ -176,10 +176,11 @@ pub(super) enum Scenario {
     FullOutage,
     RollingCrash,
     SplitPrimaries,
+    MembershipMove,
 }
 
 impl Scenario {
-    const ALL: [Self; 12] = [
+    const ALL: [Self; 13] = [
         Self::RandomKill,
         Self::Baseline,
         Self::Control,
@@ -192,9 +193,10 @@ impl Scenario {
         Self::FullOutage,
         Self::RollingCrash,
         Self::SplitPrimaries,
+        Self::MembershipMove,
     ];
 
-    pub(super) fn name(self) -> &'static str {
+    pub(super) const fn name(self) -> &'static str {
         match self {
             Self::RandomKill => "random-kill",
             Self::Baseline => "baseline",
@@ -208,13 +210,14 @@ impl Scenario {
             Self::FullOutage => "full-outage",
             Self::RollingCrash => "rolling-crash",
             Self::SplitPrimaries => "split-primaries",
+            Self::MembershipMove => "membership-move",
         }
     }
 
     /// The settings each scenario starts from. They follow the schedules the
     /// faults were first reproduced with, so the documented runs need only the
     /// scenario name.
-    fn defaults(self) -> ScenarioDefaults {
+    const fn defaults(self) -> ScenarioDefaults {
         let base = ScenarioDefaults {
             nodes: 3,
             durability: Durability::Replicated,
@@ -277,6 +280,10 @@ impl Scenario {
                 measure: Duration::from_secs(60),
                 ..base
             },
+            Self::MembershipMove => ScenarioDefaults {
+                duration: Duration::from_secs(150),
+                ..base
+            },
         }
     }
 
@@ -321,6 +328,18 @@ impl Scenario {
             Self::FullOutage => {
                 plan.after(config.kill_interval, Action::KillAll);
                 plan.after(config.downtime, Action::RestartAll);
+            }
+            Self::MembershipMove => {
+                plan.after(config.kill_interval, Action::Admit);
+                plan.push(Action::Promote);
+                plan.after(config.kill_interval, Action::MoveIn);
+                plan.push(Action::Kill(1));
+                plan.after(config.downtime, Action::Restart(1));
+                plan.push(Action::AwaitPlacement);
+                plan.after(config.kill_interval, Action::Evacuate);
+                plan.push(Action::Kill(0));
+                plan.after(config.downtime, Action::Restart(0));
+                plan.push(Action::AwaitPlacement);
             }
         }
         plan.steps
@@ -375,10 +394,21 @@ pub(super) enum Action {
     Heal(usize),
     KillAll,
     RestartAll,
+    /// Admit a new node into the next free slot and bind it as a learner.
+    Admit,
+    /// Promote the admitted learner to a metadata voter.
+    Promote,
+    /// Move partition 0 of both topics off the highest static node onto the
+    /// promoted node, which becomes its primary.
+    MoveIn,
+    /// Evacuate the promoted node, which moves its copies back and removes it.
+    Evacuate,
+    /// Wait for every started membership or placement operation to complete.
+    AwaitPlacement,
 }
 
 impl Action {
-    pub(super) fn name(self) -> &'static str {
+    pub(super) const fn name(self) -> &'static str {
         match self {
             Self::Kill(_) => "kill",
             Self::Restart(_) => "restart",
@@ -390,10 +420,15 @@ impl Action {
             Self::Heal(_) => "heal",
             Self::KillAll => "kill_all",
             Self::RestartAll => "restart_all",
+            Self::Admit => "admit",
+            Self::Promote => "promote",
+            Self::MoveIn => "move_in",
+            Self::Evacuate => "evacuate",
+            Self::AwaitPlacement => "await_placement",
         }
     }
 
-    pub(super) fn node(self) -> Option<usize> {
+    pub(super) const fn node(self) -> Option<usize> {
         match self {
             Self::Kill(node)
             | Self::Restart(node)
@@ -403,7 +438,13 @@ impl Action {
             | Self::Resume(node)
             | Self::Isolate(node)
             | Self::Heal(node) => Some(node),
-            Self::KillAll | Self::RestartAll => None,
+            Self::KillAll
+            | Self::RestartAll
+            | Self::Admit
+            | Self::Promote
+            | Self::MoveIn
+            | Self::Evacuate
+            | Self::AwaitPlacement => None,
         }
     }
 }

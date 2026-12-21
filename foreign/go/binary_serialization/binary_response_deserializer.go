@@ -357,7 +357,7 @@ func decodeRecords(reply string, records []byte, messagesCount uint32, compressi
 					Timestamp:        record.BaseTimestamp,
 					OriginTimestamp:  record.OriginTimestamp + uint64(frame.TimestampDelta),
 					UserHeaderLength: frame.UserHeadersLength,
-					PayloadLength:    frame.PayloadLength,
+					PayloadLength:    uint32(len(payloadSlice)),
 				},
 				Payload:     payloadSlice,
 				UserHeaders: userHeaders,
@@ -462,7 +462,7 @@ func readLengthPrefixed(payload []byte, position int, field string) ([]byte, int
 func DeserializeTopic(payload []byte) (*iggcon.TopicDetails, error) {
 	topic, position, err := DeserializeToTopic(payload, 0)
 	if err != nil {
-		return &iggcon.TopicDetails{}, err
+		return nil, err
 	}
 
 	// The header's count delimits the entries, so a body short of it is
@@ -571,8 +571,9 @@ func DeserializeToTopic(payload []byte, position int) (iggcon.Topic, int, error)
 	// ones are ignored rather than trusted.
 	if topic.TopicType == iggcon.TopicTypeGeo {
 		mode := iggcon.GeoModeGeo
-		if topicStringOption(topic, iggcon.TopicOptionGeoMode) == string(iggcon.GeoModeGeoTiered) {
-			mode = iggcon.GeoModeGeoTiered
+		switch stored := iggcon.GeoMode(topicStringOption(topic, iggcon.TopicOptionGeoMode)); stored {
+		case iggcon.GeoModeGeoTiered, iggcon.GeoModeGeoLink:
+			mode = stored
 		}
 		topic.GeoMode = &mode
 		topic.FreshUploadInterval = topicDurationOption(topic, iggcon.TopicOptionFreshUploadInterval)
@@ -962,6 +963,10 @@ func MapClientInfo(payload []byte, position int) (iggcon.ClientInfo, int) {
 		transport = string(iggcon.Tcp)
 	case 2:
 		transport = string(iggcon.Quic)
+	case 4:
+		transport = string(iggcon.WebSocket)
+	case 5:
+		transport = iggcon.TransportIpc
 	}
 
 	addressLength := int(binary.LittleEndian.Uint32(payload[position+9 : position+13]))

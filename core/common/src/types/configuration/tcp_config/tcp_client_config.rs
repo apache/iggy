@@ -23,13 +23,20 @@ use std::str::FromStr;
 
 /// Configuration for the TCP client.
 #[derive(Debug, Clone)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "a public struct of a published crate, each bool is one independent option of \
+              the TCP client"
+)]
 pub struct TcpClientConfig {
-    /// The address of the Iggy server.
+    /// The address of the Iggy server, or the addresses of several nodes of one cluster separated by
+    /// commas. The client signs in on the first node that answers. While another node follows, it
+    /// waits at most 5 s for a sign-in that a node accepted the connection for.
     pub server_address: String,
     /// Whether to use TLS when connecting to the server.
     pub tls_enabled: bool,
     /// The domain to use for TLS when connecting to the server.
-    /// If empty, automatically extracts the hostname/IP from server_address.
+    /// If empty, automatically extracts the hostname/IP from `server_address`.
     pub tls_domain: String,
     /// The path to the CA file for TLS.
     pub tls_ca_file: Option<String>,
@@ -45,14 +52,19 @@ pub struct TcpClientConfig {
     pub heartbeat_interval: NonZeroIggyDuration,
     /// Disable Nagle algorithm for the TCP socket.
     pub nodelay: bool,
+    /// Whether the client tries to move each connection to a server on the same
+    /// host to the shared memory link. For the requirements, see
+    /// [`crate::TcpClientConfigBuilder::with_ipc_enabled`].
+    pub ipc_enabled: bool,
 }
 
 impl Default for TcpClientConfig {
-    fn default() -> TcpClientConfig {
-        TcpClientConfig {
+    #[expect(clippy::unwrap_used, reason = "\"5s\" parses to a non-zero duration")]
+    fn default() -> Self {
+        Self {
             server_address: "127.0.0.1:8090".to_string(),
             tls_enabled: false,
-            tls_domain: "".to_string(),
+            tls_domain: String::new(),
             tls_ca_file: None,
             tls_validate_certificate: true,
             heartbeat_interval: NonZeroIggyDuration::from_str("5s").unwrap(),
@@ -60,13 +72,14 @@ impl Default for TcpClientConfig {
             pending_operations: PendingOperationsConfig::default(),
             reconnection: TcpClientReconnectionConfig::default(),
             nodelay: false,
+            ipc_enabled: false,
         }
     }
 }
 
 impl From<ConnectionString<TcpConnectionStringOptions>> for TcpClientConfig {
     fn from(connection_string: ConnectionString<TcpConnectionStringOptions>) -> Self {
-        TcpClientConfig {
+        Self {
             server_address: connection_string.server_address().into(),
             auto_login: connection_string.auto_login().to_owned(),
             pending_operations: connection_string.options().pending_operations(),
@@ -77,6 +90,7 @@ impl From<ConnectionString<TcpConnectionStringOptions>> for TcpClientConfig {
             reconnection: connection_string.options().reconnection().to_owned(),
             heartbeat_interval: connection_string.options().heartbeat_interval(),
             nodelay: connection_string.options().nodelay(),
+            ipc_enabled: connection_string.options().ipc_enabled(),
         }
     }
 }

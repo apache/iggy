@@ -15,10 +15,17 @@
 // specific language governing permissions and limitations
 // under the License.
 
+/// `iggy user password`.
 pub mod change_password;
+/// `iggy user create`.
 pub mod create_user;
+/// `iggy user delete`.
 pub mod delete_user;
+/// `iggy user get`.
 pub mod get_user;
+/// `iggy user list`.
 pub mod get_users;
+/// `iggy user permissions`.
 pub mod update_permissions;
+/// `iggy user name` and `iggy user status`.
 pub mod update_user;

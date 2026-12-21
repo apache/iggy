@@ -56,7 +56,17 @@ impl Network {
     /// - Dropped (based on `packet_loss_probability`)
     /// - Replayed/duplicated (based on `replay_probability`)
     pub fn submit(&mut self, from: ProcessId, to: ProcessId, message: Message<GenericHeader>) {
-        self.simulator.submit(from, to, message);
+        self.submit_link(from, to, message, None);
+    }
+
+    pub(crate) fn submit_link(
+        &mut self,
+        from: ProcessId,
+        to: ProcessId,
+        message: Message<GenericHeader>,
+        link: Option<message_bus::ReplicaLinkId>,
+    ) {
+        self.simulator.submit_link(from, to, message, link);
     }
 
     /// Deliver all ready packets.
@@ -140,7 +150,8 @@ impl Network {
         self.simulator.heal();
     }
 
-    pub fn clear_partition(&mut self) {
+    #[cfg(test)]
+    pub(crate) fn clear_partition(&mut self) {
         self.simulator.clear_partition();
     }
 

@@ -59,6 +59,7 @@ macro_rules! gcs_parts_store {
 
 iggy_object_store::contract_cases!(gcs_store);
 iggy_object_store::if_absent_contract_cases!(gcs_store);
+gcs_store!(given_racing_puts_when_matching_one_etag_should_replace_it_once);
 // fake-gcs-server composes over an object whatever `ifGenerationMatch` says,
 // and answers a compose of a missing source with 500, not 404, so the cases
 // of a refused or a lost upload in parts run against S3 and a real bucket

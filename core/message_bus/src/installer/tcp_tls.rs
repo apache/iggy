@@ -46,7 +46,6 @@ use tracing::warn;
 /// Called on the destination shard after raw-fd delegation. The shared
 /// configuration crosses shards; per-connection TLS state stays on this
 /// runtime for the lifetime of the connection.
-#[allow(clippy::future_not_send)]
 pub fn install_client_tcp_tls(
     bus: &Rc<IggyMessageBus>,
     meta: ClientConnMeta,

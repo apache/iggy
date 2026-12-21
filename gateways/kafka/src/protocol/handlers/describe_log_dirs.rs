@@ -65,7 +65,7 @@ use crate::protocol::api::{
 };
 use crate::protocol::handlers::{decode_request, respond_or_close};
 
-pub const RANGE: ApiVersionRange = ApiVersionRange {
+pub(crate) const RANGE: ApiVersionRange = ApiVersionRange {
     api_key: API_KEY_DESCRIBE_LOG_DIRS,
     min_version: 1,
     max_version: 5,
@@ -82,6 +82,10 @@ const RESPONSE_BYTES_OVERHEAD: usize = 64;
 const RESPONSE_BYTES_PER_TOPIC: usize = 16;
 const RESPONSE_BYTES_PER_PARTITION: usize = 22;
 
+/// Answers one `DescribeLogDirs` request: the bytes that Iggy stores for each partition.
+///
+/// A `principal` needs Iggy's `read_servers`. An anonymous one, or `None` on a listener that
+/// authenticates no one, is not checked.
 pub async fn handle(
     state: &GatewayState,
     principal: Option<&AuthenticatedPrincipal>,

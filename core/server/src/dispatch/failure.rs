@@ -56,8 +56,8 @@ use consensus::{
     build_incompatible_protocol_eviction_message, build_result_rejection_reply,
 };
 use iggy_binary_protocol::{
-    EvictionReason, HEADER_SIZE, Operation, PrepareHeader, ReplyHeader, RequestHeader,
-    RoutedRequestHeader,
+    EvictionReason, HEADER_SIZE, IGGY_PROTOCOL_VERSION, Operation, PrepareHeader, ReplyHeader,
+    RequestHeader, RoutedRequestHeader,
 };
 use iggy_common::IggyError;
 use journal::superblock::SuperblockStore;
@@ -113,6 +113,12 @@ pub struct ClientOrigin {
     queued: bool,
     /// The monotonic time the frame arrived, where its client's timeout runs from.
     arrived_us: u64,
+    /// The connection's client routes partitions by view alone, see
+    /// [`Self::routing_by_view`].
+    routes_by_view: bool,
+    /// Negotiated binary protocol version, or [`IGGY_PROTOCOL_VERSION`] for
+    /// HTTP and internal origins.
+    protocol_version: u32,
 }
 
 impl ClientOrigin {
@@ -124,6 +130,8 @@ impl ClientOrigin {
             instance: bus.client_instance(id),
             queued: false,
             arrived_us: bus.monotonic_micros(),
+            routes_by_view: false,
+            protocol_version: IGGY_PROTOCOL_VERSION,
         }
     }
 
@@ -140,6 +148,31 @@ impl ClientOrigin {
             ..self
         }
     }
+
+    /// This origin for a connection whose client did not declare
+    /// `ROUTES_BY_EPOCH`. Its cached primary can name a sealed source, so a
+    /// partition whose voter set moved or is moving refuses its requests.
+    pub(in crate::dispatch) const fn routing_by_view(self) -> Self {
+        Self {
+            routes_by_view: true,
+            ..self
+        }
+    }
+
+    pub(in crate::dispatch) const fn routes_by_view(self) -> bool {
+        self.routes_by_view
+    }
+
+    pub(in crate::dispatch) const fn with_protocol_version(self, protocol_version: u32) -> Self {
+        Self {
+            protocol_version,
+            ..self
+        }
+    }
+
+    pub(in crate::dispatch) const fn protocol_version(self) -> u32 {
+        self.protocol_version
+    }
 }
 
 /// The one send exit for client frames. Best-effort: a failed send means the
@@ -152,7 +185,6 @@ impl ClientOrigin {
 /// for `message_bus.client_write_stall_timeout` closes it. Any other frame, the
 /// overflow deny and the heartbeat eviction included, closes the connection
 /// on a full queue: nothing bounds how many of them could wait.
-#[allow(clippy::future_not_send)]
 pub(in crate::dispatch) async fn send_host_frame<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     origin: ClientOrigin,
@@ -218,7 +250,6 @@ pub(in crate::dispatch) async fn send_host_frame<B, MJ, S, SB>(
 /// frame reads as a committed ack for work that never happened. Silence is no
 /// better, the connection decodes replies in lockstep and would wedge on every
 /// later request.
-#[allow(clippy::future_not_send)]
 pub(in crate::dispatch) async fn send_deny_reply<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     origin: ClientOrigin,
@@ -246,7 +277,6 @@ pub(in crate::dispatch) async fn send_deny_reply<B, MJ, S, SB>(
 /// Deny a request from an unbound transport without disclosing the metadata
 /// commit frontier. The status is the only field a pre-authenticated caller
 /// needs, while the live commit would expose cluster write activity.
-#[allow(clippy::future_not_send)]
 pub(in crate::dispatch) async fn send_unbound_deny_reply<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     origin: ClientOrigin,
@@ -280,7 +310,6 @@ pub(in crate::dispatch) async fn send_unbound_deny_reply<B, MJ, S, SB>(
 /// is not frame-sealed. `validate` is skipped: it refuses `Reserved` and a
 /// zero `client`, and the reply echoes neither. Session and commit stay 0 as
 /// in [`send_unbound_deny_reply`], because the transport may be unbound.
-#[allow(clippy::future_not_send)]
 pub(in crate::dispatch) async fn send_undeclared_operation_deny<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     origin: ClientOrigin,
@@ -336,7 +365,6 @@ pub(in crate::dispatch) async fn send_undeclared_operation_deny<B, MJ, S, SB>(
 /// body + nonzero `status`. The SDK peeks the status before body decode and
 /// surfaces the typed error, so a poll denial never reaches the empty-poll
 /// "0 messages" body path.
-#[allow(clippy::future_not_send)]
 pub(in crate::dispatch) async fn send_non_replicated_deny<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     request: &Message<RoutedRequestHeader>,
@@ -349,18 +377,11 @@ pub(in crate::dispatch) async fn send_non_replicated_deny<B, MJ, S, SB>(
     S: 'static,
     SB: SuperblockStore + 'static,
 {
-    let commit = current_metadata_commit(shard);
-    let reply = build_deny_reply(
-        request.header(),
-        request.header().client,
-        request.header().session,
-        commit,
-        status,
-    );
-    send_host_frame(
+    send_non_replicated_result(
         shard,
+        request.header(),
         origin,
-        reply.into_generic().into_frozen(),
+        Err(status),
         FrameChannel::TypedDeny,
         "non_replicated_denial",
     )
@@ -371,7 +392,6 @@ pub(in crate::dispatch) async fn send_non_replicated_deny<B, MJ, S, SB>(
 /// deny reply. A silent drop would wedge every later request on the
 /// connection until the socket read timeout. `stage` names the chain step
 /// for both log lines, so the set stays enumerable.
-#[allow(clippy::future_not_send)]
 pub(in crate::dispatch) async fn send_pre_consensus_deny<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     origin: ClientOrigin,
@@ -410,7 +430,6 @@ pub(in crate::dispatch) async fn send_pre_consensus_deny<B, MJ, S, SB>(
 /// replay the same request at once instead of waiting out its read timeout.
 /// Replying empty instead would surface as a hard `InvalidFormat` decode
 /// failure and break the replay.
-#[allow(clippy::future_not_send)]
 pub(in crate::dispatch) async fn send_result_rejection<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     origin: ClientOrigin,
@@ -444,7 +463,6 @@ pub(in crate::dispatch) async fn send_result_rejection<B, MJ, S, SB>(
 /// context (cluster/view/replica) is stamped on the metadata shard and
 /// zeroed elsewhere; the SDK only reads the reason, plus the protocol
 /// window on `IncompatibleProtocol`.
-#[allow(clippy::future_not_send)]
 pub(in crate::dispatch) async fn send_eviction<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     origin: ClientOrigin,
@@ -470,7 +488,21 @@ pub(in crate::dispatch) async fn send_eviction<B, MJ, S, SB>(
         EvictionReason::IncompatibleProtocol => {
             build_incompatible_protocol_eviction_message(ctx, vsr_client_id)
         }
-        _ => build_eviction_message(ctx, vsr_client_id, reason),
+        EvictionReason::Reserved
+        | EvictionReason::NoSession
+        | EvictionReason::ClientReleaseTooLow
+        | EvictionReason::ClientReleaseTooHigh
+        | EvictionReason::InvalidRequestOperation
+        | EvictionReason::InvalidRequestBody
+        | EvictionReason::InvalidRequestBodySize
+        | EvictionReason::SessionTooLow
+        | EvictionReason::SessionReleaseMismatch
+        | EvictionReason::InvalidCredentials
+        | EvictionReason::InvalidToken
+        | EvictionReason::UserInactive
+        | EvictionReason::SessionError
+        | EvictionReason::StaleClient
+        | EvictionReason::MalformedLogin => build_eviction_message(ctx, vsr_client_id, reason),
     };
     send_host_frame(
         shard,
@@ -486,7 +518,6 @@ pub(in crate::dispatch) async fn send_eviction<B, MJ, S, SB>(
 /// metadata commit. Shared by the non-replicated read arms; `channel`
 /// labels the body shape (a real answer, a fail-fast empty poll, or the
 /// re-sync sentinel) for the send-failure log.
-#[allow(clippy::future_not_send)]
 pub(in crate::dispatch) async fn send_non_replicated_bytes<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     request: &Message<RoutedRequestHeader>,
@@ -501,13 +532,39 @@ pub(in crate::dispatch) async fn send_non_replicated_bytes<B, MJ, S, SB>(
     S: 'static,
     SB: SuperblockStore + 'static,
 {
+    send_non_replicated_result(shard, request.header(), origin, Ok(bytes), channel, context).await;
+}
+
+pub(in crate::dispatch) async fn send_non_replicated_result<B, MJ, S, SB>(
+    shard: &Rc<ShellShard<B, MJ, S, SB>>,
+    header: &RoutedRequestHeader,
+    origin: ClientOrigin,
+    result: Result<Bytes, u32>,
+    channel: FrameChannel,
+    context: &'static str,
+) where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
     let commit = current_metadata_commit(shard);
-    let reply = NonReplicatedResponse::Bytes(bytes).into_reply(
-        request.header(),
-        request.header().client,
-        request.header().session,
-        commit,
-    );
+    let (reply, channel) = match result {
+        Ok(bytes) => (
+            NonReplicatedResponse::Bytes(bytes).into_reply(
+                header,
+                header.client,
+                header.session,
+                commit,
+            ),
+            channel,
+        ),
+        Err(status) => (
+            build_deny_reply(header, header.client, header.session, commit, status),
+            FrameChannel::TypedDeny,
+        ),
+    };
     send_host_frame(
         shard,
         origin,
@@ -521,13 +578,19 @@ pub(in crate::dispatch) async fn send_non_replicated_bytes<B, MJ, S, SB>(
 // Shape tests for the host frame exits: each pins the contract a client
 // decodes (status, body shape, identity, commit stamp), never the raw bytes.
 #[cfg(test)]
+#[expect(
+    clippy::shadow_unrelated,
+    reason = "test code reuses names for each step"
+)]
 mod tests {
     use super::*;
     use crate::dispatch::partition::empty_poll_fallback;
     use crate::dispatch::test_support::{
         FIRST_BOOT, SpyBus, TestShard, UNDECLARED_OPERATION, request_message, test_shard,
     };
-    use crate::dispatch::{ClientDrain, ClientRequestQueues, handle_client_request};
+    use crate::dispatch::{
+        ClientDispatch, ClientDrain, ClientRequestQueues, handle_client_request,
+    };
     use crate::session_manager::SessionManager;
     use configs::server::ServerConfig;
     use consensus::{LocalPipeline, VsrConsensus};
@@ -742,9 +805,11 @@ mod tests {
 
         handle_client_request(
             &shard,
-            &sessions,
-            &server_config,
-            &ClientRequestQueues::default(),
+            ClientDispatch {
+                sessions: &sessions,
+                server_config: &server_config,
+                queues: &ClientRequestQueues::default(),
+            },
             &Rc::new(ClientDrain::new(&server_config)),
             ClientOrigin::capture(&shard.bus, TRANSPORT),
             frame,
@@ -1010,9 +1075,11 @@ mod tests {
 
         handle_client_request(
             &shard,
-            &sessions,
-            &server_config,
-            &ClientRequestQueues::default(),
+            ClientDispatch {
+                sessions: &sessions,
+                server_config: &server_config,
+                queues: &ClientRequestQueues::default(),
+            },
             &Rc::new(ClientDrain::new(&server_config)),
             ClientOrigin::capture(&shard.bus, TRANSPORT),
             request.into_generic(),

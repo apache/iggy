@@ -17,13 +17,15 @@
 
 import Foundation
 
-/// A JSON value of the protocol. Every number that a request or a result
-/// carries is an unsigned integer, so a number is a `UInt64` and reads
-/// exactly at its full width.
+/// A JSON value of the protocol. Every number that a request carries is an
+/// unsigned integer, so a number is a `UInt64` and reads exactly at its full
+/// width. Only a result carries a floating-point number, such as the CPU
+/// usage of the stats.
 enum JSON: Sendable, Equatable {
     case null
     case bool(Bool)
     case number(UInt64)
+    case float(Double)
     case string(String)
     case array([JSON])
     case object([String: JSON])
@@ -77,6 +79,7 @@ extension JSON: Codable {
         case .null: try container.encodeNil()
         case .bool(let value): try container.encode(value)
         case .number(let value): try container.encode(value)
+        case .float(let value): try container.encode(value)
         case .string(let value): try container.encode(value)
         case .array(let values): try container.encode(values)
         case .object(let members): try container.encode(members)

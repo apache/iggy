@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 /// - `name` - unique stream name (string), max length is 255 characters.
 /// - `options` - stream options, such as the stream's own `encryption_key` as
 ///   canonical standard base64.
-#[derive(Debug, Serialize, Deserialize, PartialEq, Clone)]
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq, Clone)]
 pub struct CreateStream {
     /// Unique stream name (string), max length is 255 characters.
     pub name: String,
@@ -37,7 +37,7 @@ pub struct CreateStream {
 
 impl Default for CreateStream {
     fn default() -> Self {
-        CreateStream {
+        Self {
             name: "stream".to_string(),
             options: OptionInputMap::default(),
         }

@@ -19,6 +19,7 @@
 
 use serde::{Deserialize, Serialize};
 
+/// The star count that the server sends to the frontend.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GithubStars {
     /// `None` until the server gets its first answer from GitHub.

@@ -202,6 +202,7 @@ async fn given_a_committed_advance_the_commit_path_has_not_applied_when_reading_
         0,
         HeartbeatState::Busy,
         0,
+        0,
     );
     assert!(matches!(
         backup.consensus().handle_commit(&heartbeat),

@@ -356,11 +356,20 @@ mod tests {
             "{subtext}"
         );
         assert!(lines[1].contains(" ms  •  Max "), "{subtext}");
-        let (_, subtext) = title_and_subtext(&throughput.chart);
-        assert!(subtext.contains("Mean publish "), "{subtext}");
-        assert!(subtext.contains(" MiB/s, "), "{subtext}");
-        assert!(subtext.contains("Mean consume "), "{subtext}");
-        assert!(!subtext.contains("MB/s"), "{subtext}");
+        let (_, throughput_subtext) = title_and_subtext(&throughput.chart);
+        assert!(
+            throughput_subtext.contains("Mean publish "),
+            "{throughput_subtext}"
+        );
+        assert!(
+            throughput_subtext.contains(" MiB/s, "),
+            "{throughput_subtext}"
+        );
+        assert!(
+            throughput_subtext.contains("Mean consume "),
+            "{throughput_subtext}"
+        );
+        assert!(!throughput_subtext.contains("MB/s"), "{throughput_subtext}");
     }
 
     #[test]

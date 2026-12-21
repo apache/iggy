@@ -21,10 +21,12 @@
 //! allowed. Lists match in order and in length. A one-key object whose key
 //! starts with `$$` is an operator.
 
-use serde_json::{Number, Value};
+use serde_json::{Map, Number, Value};
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::fmt;
+use std::io::{Cursor, Read};
+use zip::ZipArchive;
 
 const TYPE_NAMES: [&str; 7] = [
     "null", "boolean", "number", "integer", "string", "array", "object",
@@ -32,12 +34,13 @@ const TYPE_NAMES: [&str; 7] = [
 
 /// The captures that the run makes before each test. A test reads them and
 /// never captures them.
-pub const RUN_CAPTURES: [&str; 5] = [
+pub const RUN_CAPTURES: [&str; 6] = [
     "root_username",
     "root_password",
     "server_address",
     "leader_address",
     "follower_address",
+    "transport",
 ];
 
 /// Values that `$$capture` stored for the rest of a test.
@@ -51,7 +54,7 @@ impl Captures {
     }
 
     pub fn insert(&mut self, name: &str, value: Value) {
-        self.0.insert(name.to_owned(), value);
+        let _previous = self.0.insert(name.to_owned(), value);
     }
 }
 
@@ -179,7 +182,9 @@ pub fn resolve_refs(arguments: &Value, captures: &Captures) -> Result<Value, Ref
             .map(|item| resolve_refs(item, captures))
             .collect::<Result<_, RefError>>()
             .map(Value::Array),
-        other => Ok(other.clone()),
+        other @ (Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_)) => {
+            Ok(other.clone())
+        }
     }
 }
 
@@ -199,7 +204,7 @@ pub fn validate_arguments(arguments: &Value) -> Result<(), RefError> {
     match arguments {
         Value::Object(fields) => fields.values().try_for_each(validate_arguments),
         Value::Array(items) => items.iter().try_for_each(validate_arguments),
-        _ => Ok(()),
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => Ok(()),
     }
 }
 
@@ -243,7 +248,7 @@ fn collect_names<'a>(expected: &'a Value, lasting: bool, uses: &mut Vec<NameUse<
         Value::Array(items) => items
             .iter()
             .for_each(|item| collect_names(item, lasting, uses)),
-        _ => {}
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
     }
 }
 
@@ -264,7 +269,7 @@ fn validate_at(expected: &Value, in_field: bool) -> Result<(), ExpectationError>
             .values()
             .try_for_each(|field| validate_at(field, true)),
         Value::Array(items) => items.iter().try_for_each(|item| validate_at(item, false)),
-        _ => Ok(()),
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => Ok(()),
     }
 }
 
@@ -302,9 +307,12 @@ fn validate_operator(
             items.iter().try_for_each(|item| validate_at(item, false))
         }
         ("$$not" | "$$len", inner) => validate_at(inner, false),
+        ("$$zip", Value::Object(members)) => members
+            .values()
+            .try_for_each(|member| validate_at(member, true)),
         (
             "$$exists" | "$$capture" | "$$ref" | "$$gte" | "$$lte" | "$$type" | "$$any"
-            | "$$unordered" | "$$contains",
+            | "$$unordered" | "$$contains" | "$$zip",
             _,
         ) => Err(invalid()),
         _ => Err(ExpectationError::UnknownOperator(operator.to_owned())),
@@ -382,7 +390,9 @@ fn match_at(
             Ok(())
         }
         _ if values_equal(expected, actual) => Ok(()),
-        _ => Err(mismatch(path, expected, actual)),
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {
+            Err(mismatch(path, expected, actual))
+        }
     }
 }
 
@@ -399,7 +409,7 @@ fn match_operator(
             let names: Vec<&str> = match names {
                 Value::String(name) => vec![name.as_str()],
                 Value::Array(names) => names.iter().filter_map(Value::as_str).collect(),
-                _ => Vec::new(),
+                Value::Null | Value::Bool(_) | Value::Number(_) | Value::Object(_) => Vec::new(),
             };
             if names.iter().any(|name| has_type(actual, name)) {
                 Ok(())
@@ -438,7 +448,9 @@ fn match_operator(
                 Value::Array(items) => items.len(),
                 Value::Object(fields) => fields.len(),
                 Value::String(text) => text.chars().count(),
-                _ => return fail(format!("$$len needs a list, got {}", compact(actual))),
+                Value::Null | Value::Bool(_) | Value::Number(_) => {
+                    return fail(format!("$$len needs a list, got {}", compact(actual)));
+                }
             };
             match_at(
                 inner,
@@ -447,64 +459,13 @@ fn match_operator(
                 &format!("{path}.$$len"),
             )
         }
-        ("$$gte" | "$$lte", bound) => {
-            let bound = match self::operator(bound) {
-                Some(("$$ref", Value::String(name))) => match captures.get(name) {
-                    Some(Value::Number(captured)) => captured.clone(),
-                    Some(other) => {
-                        return Err(MatchError::NotANumber {
-                            name: name.clone(),
-                            value: compact(other),
-                        });
-                    }
-                    None => return Err(MatchError::Uncaptured(name.clone())),
-                },
-                _ => match bound {
-                    Value::Number(number) => number.clone(),
-                    other => return fail(format!("invalid bound {}", compact(other))),
-                },
-            };
-            let Value::Number(number) = actual else {
-                return fail(format!(
-                    "{operator} needs a number, got {}",
-                    compact(actual)
-                ));
-            };
-            let ordering = compare_numbers(number, &bound);
-            let holds = if operator == "$$gte" {
-                ordering != Ordering::Less
-            } else {
-                ordering != Ordering::Greater
-            };
-            if holds {
-                Ok(())
-            } else {
-                fail(format!("{number} is not {operator} {bound}"))
-            }
-        }
+        ("$$gte" | "$$lte", bound) => match_bound(operator, bound, actual, captures, path),
+        ("$$zip", members @ Value::Object(_)) => match zip_members(actual) {
+            Ok(archive) => match_at(members, &archive, captures, &format!("{path}.$$zip")),
+            Err(message) => fail(message),
+        },
         ("$$unordered" | "$$contains", Value::Array(items)) => {
-            let Value::Array(actual_items) = actual else {
-                return fail(format!("{operator} needs a list, got {}", compact(actual)));
-            };
-            let exact = operator == "$$unordered";
-            if exact && items.len() != actual_items.len() {
-                return fail(format!(
-                    "expected {} items in any order, got {}: {}",
-                    items.len(),
-                    actual_items.len(),
-                    compact(actual)
-                ));
-            }
-            let mut used = vec![false; actual_items.len()];
-            if assign(items, actual_items, &mut used, captures, path)? {
-                Ok(())
-            } else {
-                fail(format!(
-                    "no assignment of {} to {}",
-                    compact(operand),
-                    compact(actual)
-                ))
-            }
+            match_items(operator, operand, items, actual, captures, path)
         }
         // A null capture would pass any later `$$ref` to a field that is
         // also absent, so a capture needs a value.
@@ -525,6 +486,116 @@ fn match_operator(
             None => Err(MatchError::Uncaptured(name.clone())),
         },
         _ => fail(format!("invalid operator {operator}")),
+    }
+}
+
+/// The members of the ZIP archive in the hex text `actual`, as an object of
+/// each member name and the text of the member.
+fn zip_members(actual: &Value) -> Result<Value, String> {
+    let Value::String(text) = actual else {
+        return Err(format!("$$zip needs hex text, got {}", compact(actual)));
+    };
+    let bytes = hex::decode(text).map_err(|error| format!("$$zip needs hex text: {error}"))?;
+    let mut archive = ZipArchive::new(Cursor::new(bytes))
+        .map_err(|error| format!("not a ZIP archive: {error}"))?;
+    let mut members = Map::new();
+    for index in 0..archive.len() {
+        let failed = |error: &dyn fmt::Display| format!("member {index} of the archive: {error}");
+        let mut member = archive.by_index(index).map_err(|error| failed(&error))?;
+        let name = member.name().map_err(|error| failed(&error))?.into_owned();
+        let mut content = Vec::new();
+        let _length = member
+            .read_to_end(&mut content)
+            .map_err(|error| failed(&error))?;
+        let content = String::from_utf8_lossy(&content).into_owned();
+        let _previous = members.insert(name, Value::String(content));
+    }
+    Ok(Value::Object(members))
+}
+
+/// `$$gte` and `$$lte`: the bound is a number, or a `$$ref` to a captured
+/// number.
+fn match_bound(
+    operator: &str,
+    bound: &Value,
+    actual: &Value,
+    captures: &Captures,
+    path: &str,
+) -> Result<(), MatchError> {
+    let fail = |message: String| Err(failure(path, message));
+    let bound = match self::operator(bound) {
+        Some(("$$ref", Value::String(name))) => match captures.get(name) {
+            Some(Value::Number(stored)) => stored.clone(),
+            Some(other) => {
+                return Err(MatchError::NotANumber {
+                    name: name.clone(),
+                    value: compact(other),
+                });
+            }
+            None => return Err(MatchError::Uncaptured(name.clone())),
+        },
+        _ => match bound {
+            Value::Number(number) => number.clone(),
+            other @ (Value::Null
+            | Value::Bool(_)
+            | Value::String(_)
+            | Value::Array(_)
+            | Value::Object(_)) => {
+                return fail(format!("invalid bound {}", compact(other)));
+            }
+        },
+    };
+    let Value::Number(number) = actual else {
+        return fail(format!(
+            "{operator} needs a number, got {}",
+            compact(actual)
+        ));
+    };
+    let ordering = compare_numbers(number, &bound);
+    let holds = if operator == "$$gte" {
+        ordering != Ordering::Less
+    } else {
+        ordering != Ordering::Greater
+    };
+    if holds {
+        Ok(())
+    } else {
+        fail(format!("{number} is not {operator} {bound}"))
+    }
+}
+
+/// `$$unordered` and `$$contains`: each of `items` matches its own item of
+/// the actual list, in any order.
+fn match_items(
+    operator: &str,
+    operand: &Value,
+    items: &[Value],
+    actual: &Value,
+    captures: &mut Captures,
+    path: &str,
+) -> Result<(), MatchError> {
+    let fail = |message: String| Err(failure(path, message));
+    let Value::Array(actual_items) = actual else {
+        return fail(format!("{operator} needs a list, got {}", compact(actual)));
+    };
+    let exact = operator == "$$unordered";
+    if exact && items.len() != actual_items.len() {
+        return fail(format!(
+            "expected {} items in any order, got {}: {}",
+            items.len(),
+            actual_items.len(),
+            compact(actual)
+        ));
+    }
+    let mut used = vec![false; actual_items.len()];
+    if assign(items, actual_items, &mut used, captures, path)? {
+        Ok(())
+    } else {
+        fail(format!(
+            "no assignment of {} to {}",
+            compact(operand),
+            compact(actual)
+        ))
     }
 }
 
@@ -601,13 +672,12 @@ pub fn values_equal(left: &Value, right: &Value) -> bool {
 }
 
 fn compare_numbers(left: &Number, right: &Number) -> Ordering {
-    match (integer(left), integer(right)) {
-        (Some(left), Some(right)) => left.cmp(&right),
-        _ => {
-            let left = left.as_f64().unwrap_or(f64::NAN);
-            let right = right.as_f64().unwrap_or(f64::NAN);
-            left.partial_cmp(&right).unwrap_or(Ordering::Less)
-        }
+    if let (Some(left), Some(right)) = (integer(left), integer(right)) {
+        left.cmp(&right)
+    } else {
+        let left = left.as_f64().unwrap_or(f64::NAN);
+        let right = right.as_f64().unwrap_or(f64::NAN);
+        left.partial_cmp(&right).unwrap_or(Ordering::Less)
     }
 }
 
@@ -673,23 +743,23 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn check(expected: Value, actual: Value) -> Result<Captures, MatchError> {
+    fn check(expected: &Value, actual: &Value) -> Result<Captures, MatchError> {
         let mut captures = Captures::default();
-        matches(&expected, &actual, &mut captures).map(|()| captures)
+        matches(expected, actual, &mut captures).map(|()| captures)
     }
 
-    fn mismatched(result: Result<Captures, MatchError>) -> bool {
+    fn mismatched(result: &Result<Captures, MatchError>) -> bool {
         matches!(result, Err(MatchError::Mismatch(_)))
     }
 
     #[test]
     fn given_extra_actual_fields_when_matching_should_pass() {
-        assert!(check(json!({"name": "a"}), json!({"name": "a", "id": 1})).is_ok());
+        assert!(check(&json!({"name": "a"}), &json!({"name": "a", "id": 1})).is_ok());
     }
 
     #[test]
     fn given_a_missing_field_when_matching_should_name_its_path() {
-        let error = check(json!({"topic": {"name": "a"}}), json!({"topic": {}})).unwrap_err();
+        let error = check(&json!({"topic": {"name": "a"}}), &json!({"topic": {}})).unwrap_err();
         let MatchError::Mismatch(mismatch) = error else {
             panic!("{error:?}");
         };
@@ -698,35 +768,67 @@ mod tests {
 
     #[test]
     fn given_lists_of_other_lengths_when_matching_should_fail() {
-        assert!(mismatched(check(json!([1, 2]), json!([1, 2, 3]))));
+        assert!(mismatched(&check(&json!([1, 2]), &json!([1, 2, 3]))));
+    }
+
+    /// The hex text of a stored ZIP archive with `members`.
+    fn zip_hex(members: &[(&str, &str)]) -> Value {
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        for (name, content) in members {
+            writer.start_file(*name, options).unwrap();
+            std::io::Write::write_all(&mut writer, content.as_bytes()).unwrap();
+        }
+        Value::from(hex::encode(writer.finish().unwrap().into_inner()))
+    }
+
+    #[test]
+    fn given_a_zip_archive_when_matching_its_members_should_compare_their_text() {
+        let expected = json!({"$$zip": {"test.txt": "test\n"}});
+        assert!(check(&expected, &zip_hex(&[("test.txt", "test\n")])).is_ok());
+        assert!(mismatched(&check(
+            &expected,
+            &zip_hex(&[("test.txt", "other\n")])
+        )));
+        assert!(mismatched(&check(&expected, &zip_hex(&[]))));
+        assert!(mismatched(&check(&expected, &json!("not hex"))));
+        assert!(mismatched(&check(&expected, &json!("504b0304"))));
+    }
+
+    #[test]
+    fn given_a_zip_operator_without_members_when_validating_should_refuse_it() {
+        let members = json!({"payload_hex": {"$$zip": {"test.txt": {"$$type": "string"}}}});
+        assert!(validate_expectation(&members).is_ok());
+        assert!(validate_expectation(&json!({"payload_hex": {"$$zip": "test.txt"}})).is_err());
     }
 
     #[test]
     fn given_integer_and_float_forms_when_matching_should_compare_numbers() {
-        assert!(check(json!(10), json!(10.0)).is_ok());
+        assert!(check(&json!(10), &json!(10.0)).is_ok());
     }
 
     #[test]
     fn given_exists_false_when_the_field_is_present_should_fail() {
-        assert!(mismatched(check(
-            json!({"key": {"$$exists": false}}),
-            json!({"key": "x"})
+        assert!(mismatched(&check(
+            &json!({"key": {"$$exists": false}}),
+            &json!({"key": "x"})
         )));
-        assert!(check(json!({"key": {"$$exists": false}}), json!({})).is_ok());
+        assert!(check(&json!({"key": {"$$exists": false}}), &json!({})).is_ok());
     }
 
     #[test]
     fn given_a_capture_when_a_later_ref_differs_should_fail() {
-        let mut captures = check(json!({"op": {"$$capture": "lost"}}), json!({"op": 7})).unwrap();
+        let mut captures = check(&json!({"op": {"$$capture": "lost"}}), &json!({"op": 7})).unwrap();
         assert!(matches(&json!({"$$ref": "lost"}), &json!(7), &mut captures).is_ok());
         assert!(matches(&json!({"$$ref": "lost"}), &json!(8), &mut captures).is_err());
     }
 
     #[test]
     fn given_a_null_when_capturing_should_fail() {
-        assert!(mismatched(check(
-            json!({"op": {"$$capture": "lost"}}),
-            json!({"op": null})
+        assert!(mismatched(&check(
+            &json!({"op": {"$$capture": "lost"}}),
+            &json!({"op": null})
         )));
     }
 
@@ -744,10 +846,10 @@ mod tests {
 
     #[test]
     fn given_unordered_items_when_matching_should_assign_each_once() {
-        assert!(check(json!({"$$unordered": [1, 2]}), json!([2, 1])).is_ok());
-        assert!(mismatched(check(
-            json!({"$$unordered": [1, 1]}),
-            json!([1, 2])
+        assert!(check(&json!({"$$unordered": [1, 2]}), &json!([2, 1])).is_ok());
+        assert!(mismatched(&check(
+            &json!({"$$unordered": [1, 1]}),
+            &json!([1, 2])
         )));
     }
 
@@ -755,14 +857,14 @@ mod tests {
     fn given_contains_when_the_list_has_more_items_should_pass() {
         assert!(
             check(
-                json!({"$$contains": [{"name": "b"}]}),
-                json!([{"name": "a"}, {"name": "b"}])
+                &json!({"$$contains": [{"name": "b"}]}),
+                &json!([{"name": "a"}, {"name": "b"}])
             )
             .is_ok()
         );
-        assert!(mismatched(check(
-            json!({"$$contains": [{"name": "c"}]}),
-            json!([{"name": "a"}])
+        assert!(mismatched(&check(
+            &json!({"$$contains": [{"name": "c"}]}),
+            &json!([{"name": "a"}])
         )));
     }
 
@@ -778,17 +880,43 @@ mod tests {
 
     #[test]
     fn given_bounds_and_lengths_when_matching_should_compare() {
-        assert!(check(json!({"$$gte": 1}), json!(3)).is_ok());
-        assert!(mismatched(check(json!({"$$lte": 1}), json!(3))));
-        assert!(check(json!({"$$len": 2}), json!(["a", "b"])).is_ok());
-        assert!(mismatched(check(json!({"$$len": {"$$gte": 1}}), json!([]))));
+        assert!(check(&json!({"$$gte": 1}), &json!(3)).is_ok());
+        assert!(mismatched(&check(&json!({"$$lte": 1}), &json!(3))));
+        assert!(check(&json!({"$$len": 2}), &json!(["a", "b"])).is_ok());
+        assert!(mismatched(&check(
+            &json!({"$$len": {"$$gte": 1}}),
+            &json!([])
+        )));
     }
 
     #[test]
     fn given_any_and_not_when_matching_should_combine() {
-        assert!(check(json!({"$$any": [1, "x"]}), json!("x")).is_ok());
-        assert!(mismatched(check(json!({"$$not": 1}), json!(1))));
-        assert!(check(json!({"$$not": 2}), json!(1)).is_ok());
+        assert!(check(&json!({"$$any": [1, "x"]}), &json!("x")).is_ok());
+        assert!(mismatched(&check(&json!({"$$not": 1}), &json!(1))));
+        assert!(check(&json!({"$$not": 2}), &json!(1)).is_ok());
+    }
+
+    #[test]
+    fn given_an_integer_below_a_captured_bound_when_the_value_is_malformed_should_fail() {
+        let mut captures = Captures::default();
+        captures.insert("deleted_op", json!(10));
+        let below = json!({"$$not": {"$$any": [
+            {"$$not": {"$$type": "integer"}},
+            {"$$gte": {"$$ref": "deleted_op"}},
+        ]}});
+        assert!(validate_expectation(&below).is_ok());
+        assert!(matches(&below, &json!(9), &mut captures).is_ok());
+        for actual in [
+            json!(10),
+            json!(11),
+            json!(9.5),
+            json!(null),
+            json!(false),
+            json!("invalid"),
+        ] {
+            let result = matches(&below, &actual, &mut captures);
+            assert!(matches!(result, Err(MatchError::Mismatch(_))), "{actual}");
+        }
     }
 
     #[test]
@@ -800,7 +928,7 @@ mod tests {
             json!({"$$lte": {"$$ref": "typo"}}),
         ] {
             assert_eq!(
-                check(expected.clone(), json!([1])).unwrap_err(),
+                check(&expected, &json!([1])).unwrap_err(),
                 MatchError::Uncaptured("typo".to_owned()),
                 "{expected}"
             );

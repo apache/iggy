@@ -19,7 +19,7 @@
 //! tick has work for it, and its deadline is the first tick that has some.
 
 use super::*;
-use consensus::PlaneKind;
+use consensus::{PlaneKind, StateTransferStage};
 
 type Disturb = fn(&mut IggyPartition<IggyMessageBus>);
 
@@ -78,6 +78,36 @@ async fn given_a_caught_up_backup_when_ticks_pass_should_have_work_first_at_its_
 }
 
 #[compio::test]
+async fn given_an_unproven_log_when_waiting_for_missing_data_should_keep_timer_and_io_deadlines() {
+    let mut partition = Box::pin(quiet_backup()).await;
+    let heartbeat = partition.quiet_until().unwrap();
+    partition.consensus.fence_view_log(1, 1);
+    assert_eq!(partition.quiet_until(), None, "a local log needs proof");
+
+    partition.materialization_missing = true;
+    partition.schedule_transfer_rearm(1, 1);
+    let retry = partition.transfer_rearm.unwrap().retry_at;
+    assert!(retry < heartbeat);
+    assert_eq!(partition.quiet_until(), Some(retry));
+    partition.schedule_transfer_rearm(1, u32::MAX);
+    assert_eq!(partition.quiet_until(), Some(heartbeat));
+
+    partition.consensus.set_view(2);
+    assert!(partition.consensus.needs_superblock_persist());
+    assert_eq!(partition.quiet_until(), None, "pending superblock");
+    assert!(partition.persist_superblock_if_needed().await);
+    assert_eq!(partition.quiet_until(), Some(heartbeat));
+    assert!(partition.consensus.view_log_unproven());
+
+    partition.transfer_rearm = None;
+    assert_eq!(partition.quiet_until(), None, "no queued transfer");
+    for stage in [StateTransferStage::Fetching, StateTransferStage::Installing] {
+        partition.consensus.set_state_transfer_stage(stage);
+        assert_eq!(partition.quiet_until(), None, "{stage:?}");
+    }
+}
+
+#[compio::test]
 async fn given_a_new_primary_when_its_heartbeat_waits_for_the_grid_should_stay_awake() {
     let partition = test_partition_with_replicas(3);
     assert!(partition.persist_superblock_if_needed().await);
@@ -114,7 +144,9 @@ async fn given_a_quiet_backup_when_one_state_gives_a_tick_work_should_stay_awake
         ("transfer re-arm", |partition| {
             partition.transfer_rearm = Some(PendingTransferRearm {
                 peer: 1,
-                after_ticks: 3,
+                retry_at: 4,
+                priority: false,
+                slot_deferred: false,
             });
         }),
         ("gap debounce", |partition| partition.gap_ticks.set(1)),
@@ -140,7 +172,8 @@ async fn given_a_quiet_backup_when_one_state_gives_a_tick_work_should_stay_awake
         }),
         ("primary transfer", |partition| {
             partition.transition = Some(PendingPartitionTransition::PrimaryTransfer {
-                request: primary_transfer_grant(partition),
+                request: Box::new(primary_transfer_grant(partition)),
+                pipeline_until: std::time::Instant::now(),
                 drain: None,
             });
         }),

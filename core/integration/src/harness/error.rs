@@ -18,58 +18,102 @@
 use std::io;
 use std::path::PathBuf;
 
+/// The error of every fallible step of the harness: process start and stop,
+/// client setup, fixtures and file access.
 #[derive(Debug)]
 pub enum TestBinaryError {
+    /// An I/O error without a more specific variant.
     Io(io::Error),
+    /// A binary was not found or did not start.
     ProcessSpawn {
+        /// The binary name, such as `iggy-server`.
         binary: String,
+        /// The error of the lookup or the start.
         source: io::Error,
     },
+    /// A started process exited while the harness waited for it to be ready.
     ProcessCrashed {
+        /// The binary name, such as `iggy-server`.
         binary: String,
+        /// The exit code, `None` when a signal ended the process or the code
+        /// is unknown.
         exit_code: Option<i32>,
+        /// The captured stdout of the process.
         stdout: String,
+        /// The captured stderr of the process.
         stderr: String,
     },
+    /// A server did not write its config dump with the bound ports in time.
     StartupTimeout {
+        /// The binary name, such as `iggy-server`.
         binary: String,
+        /// The wait, in seconds.
         timeout_secs: u64,
     },
+    /// A dependent service did not answer its health probe in time.
     HealthCheckFailed {
+        /// The binary name, such as `iggy-mcp`.
         binary: String,
+        /// The probed URL.
         address: String,
+        /// The probes sent before the harness gave up.
         retries: u32,
     },
+    /// A config file could not be loaded. The harness of this crate does not
+    /// return it.
     ConfigLoad {
+        /// The config file.
         path: PathBuf,
+        /// What went wrong.
         message: String,
     },
+    /// A step that has no variant of its own failed, or the harness is not in
+    /// the state that a call needs.
     InvalidState {
+        /// What went wrong.
         message: String,
     },
+    /// An SDK client could not be built from its config.
     ClientCreation {
+        /// The transport, such as `TCP`.
         transport: String,
+        /// The server address.
         address: String,
+        /// The error text of the SDK.
         source: String,
     },
+    /// An SDK client could not connect, or its login after connect failed.
     ClientConnection {
+        /// The transport, such as `TCP`.
         transport: String,
+        /// The server address.
         address: String,
+        /// The error text of the SDK.
         source: String,
     },
+    /// A file or directory could not be created, read or written.
     FileSystemError {
+        /// The file or directory.
         path: PathBuf,
+        /// The I/O error.
         source: io::Error,
     },
+    /// The harness has no server, or none at the requested index.
     MissingServer,
+    /// The harness has no MCP server.
     MissingMcp,
+    /// The process that a call needs was not started.
     NotStarted,
+    /// [`crate::harness::TestHarness`] was started twice.
     AlreadyStarted,
+    /// The seed function returned this error text.
     SeedFailed(String),
     /// A fixture that did not start, such as Floci or a fixture of
     /// apache/iggy-connectors.
     FixtureSetup {
+        /// The fixture, such as `Floci`.
         fixture_type: String,
+        /// What went wrong.
         message: String,
     },
 }
@@ -77,11 +121,11 @@ pub enum TestBinaryError {
 impl std::fmt::Display for TestBinaryError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            TestBinaryError::Io(e) => write!(f, "IO error: {}", e),
-            TestBinaryError::ProcessSpawn { binary, source } => {
-                write!(f, "Failed to spawn {}: {}", binary, source)
+            Self::Io(e) => write!(f, "IO error: {e}"),
+            Self::ProcessSpawn { binary, source } => {
+                write!(f, "Failed to spawn {binary}: {source}")
             }
-            TestBinaryError::ProcessCrashed {
+            Self::ProcessCrashed {
                 binary,
                 exit_code,
                 stdout,
@@ -89,82 +133,78 @@ impl std::fmt::Display for TestBinaryError {
             } => {
                 write!(
                     f,
-                    "{} crashed with exit code {:?}\n=== STDOUT ===\n{}\n=== STDERR ===\n{}",
-                    binary, exit_code, stdout, stderr
+                    "{binary} crashed with exit code {exit_code:?}\n=== STDOUT ===\n{stdout}\n=== STDERR ===\n{stderr}"
                 )
             }
-            TestBinaryError::StartupTimeout {
+            Self::StartupTimeout {
                 binary,
                 timeout_secs,
             } => {
-                write!(
-                    f,
-                    "{} failed to start within {} seconds",
-                    binary, timeout_secs
-                )
+                write!(f, "{binary} failed to start within {timeout_secs} seconds")
             }
-            TestBinaryError::HealthCheckFailed {
+            Self::HealthCheckFailed {
                 binary,
                 address,
                 retries,
             } => {
                 write!(
                     f,
-                    "Health check failed for {} at {} after {} retries",
-                    binary, address, retries
+                    "Health check failed for {binary} at {address} after {retries} retries"
                 )
             }
-            TestBinaryError::ConfigLoad { path, message } => {
-                write!(f, "Failed to load config from {:?}: {}", path, message)
+            Self::ConfigLoad { path, message } => {
+                write!(
+                    f,
+                    "Failed to load config from \"{}\": {message}",
+                    path.display()
+                )
             }
-            TestBinaryError::InvalidState { message } => {
-                write!(f, "Invalid state: {}", message)
+            Self::InvalidState { message } => {
+                write!(f, "Invalid state: {message}")
             }
-            TestBinaryError::ClientCreation {
+            Self::ClientCreation {
                 transport,
                 address,
                 source,
             } => {
                 write!(
                     f,
-                    "Failed to create {} client for {}: {}",
-                    transport, address, source
+                    "Failed to create {transport} client for {address}: {source}"
                 )
             }
-            TestBinaryError::ClientConnection {
+            Self::ClientConnection {
                 transport,
                 address,
                 source,
             } => {
                 write!(
                     f,
-                    "Failed to connect {} client to {}: {}",
-                    transport, address, source
+                    "Failed to connect {transport} client to {address}: {source}"
                 )
             }
-            TestBinaryError::FileSystemError { path, source } => {
-                write!(f, "Filesystem error for {:?}: {}", path, source)
+            Self::FileSystemError { path, source } => {
+                write!(f, "Filesystem error for \"{}\": {source}", path.display())
             }
-            TestBinaryError::MissingServer => {
+            Self::MissingServer => {
                 write!(f, "Server not configured in harness")
             }
-            TestBinaryError::MissingMcp => {
+            Self::MissingMcp => {
                 write!(f, "MCP server not configured in harness")
             }
-            TestBinaryError::NotStarted => {
+            Self::NotStarted => {
                 write!(f, "Harness not started")
             }
-            TestBinaryError::AlreadyStarted => {
+            Self::AlreadyStarted => {
                 write!(f, "Harness already started")
             }
-            TestBinaryError::SeedFailed(msg) => {
-                write!(f, "Seed function failed: {}", msg)
+            Self::SeedFailed(msg) => {
+                write!(f, "Seed function failed: {msg}")
             }
-            TestBinaryError::FixtureSetup {
+            Self::FixtureSetup {
                 fixture_type,
                 message,
             } => {
-                write!(f, "Fixture setup failed for {}: {}", fixture_type, message)
+                write!(f, "Fixture setup failed for {fixture_type}: {message}")
             }
         }
     }
@@ -173,16 +213,28 @@ impl std::fmt::Display for TestBinaryError {
 impl std::error::Error for TestBinaryError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            TestBinaryError::Io(e) => Some(e),
-            TestBinaryError::ProcessSpawn { source, .. } => Some(source),
-            TestBinaryError::FileSystemError { source, .. } => Some(source),
-            _ => None,
+            Self::Io(source)
+            | Self::ProcessSpawn { source, .. }
+            | Self::FileSystemError { source, .. } => Some(source),
+            Self::ProcessCrashed { .. }
+            | Self::StartupTimeout { .. }
+            | Self::HealthCheckFailed { .. }
+            | Self::ConfigLoad { .. }
+            | Self::InvalidState { .. }
+            | Self::ClientCreation { .. }
+            | Self::ClientConnection { .. }
+            | Self::MissingServer
+            | Self::MissingMcp
+            | Self::NotStarted
+            | Self::AlreadyStarted
+            | Self::SeedFailed(_)
+            | Self::FixtureSetup { .. } => None,
         }
     }
 }
 
 impl From<io::Error> for TestBinaryError {
     fn from(e: io::Error) -> Self {
-        TestBinaryError::Io(e)
+        Self::Io(e)
     }
 }

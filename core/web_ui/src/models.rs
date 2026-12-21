@@ -24,6 +24,7 @@
 //! into each mirror, so a renamed field fails on the host.
 
 use std::collections::BTreeMap;
+use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
@@ -45,9 +46,117 @@ pub struct TokenInfo {
     pub expiry: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-pub struct UserInfoDetails {
+/// The server's built-in root user always has this ID, and the server refuses
+/// to change its status.
+pub const ROOT_USER_ID: u32 = 0;
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct UserInfo {
+    pub id: u32,
+    pub created_at: u64,
+    pub status: UserStatus,
     pub username: String,
+}
+
+/// One page of a list route. `next` is an opaque cursor for the page after
+/// it, absent on the last page.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Page<T> {
+    pub items: Vec<T>,
+    #[serde(default)]
+    pub next: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UserStatus {
+    Active,
+    Inactive,
+}
+
+impl UserStatus {
+    pub const ALL: [Self; 2] = [Self::Active, Self::Inactive];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Inactive => "inactive",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Active => "Active",
+            Self::Inactive => "Inactive",
+        }
+    }
+}
+
+impl FromStr for UserStatus {
+    type Err = UnknownUserStatus;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        Self::ALL
+            .into_iter()
+            .find(|status| status.as_str() == text)
+            .ok_or_else(|| UnknownUserStatus(text.to_owned()))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("unknown user status {0}")]
+pub struct UnknownUserStatus(String);
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CreateUser {
+    pub username: String,
+    pub password: String,
+    pub status: UserStatus,
+    /// Built by [`crate::permissions::PermissionsDraft::to_json`].
+    pub permissions: serde_json::Value,
+}
+
+/// A sparse `PUT /users/{id}` body, which the server reads as
+/// `iggy_common::OptionsUpdate`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct UserUpdate {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<UserStatus>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct UserInfoDetails {
+    pub id: u32,
+    pub created_at: u64,
+    pub username: String,
+    #[serde(default)]
+    pub permissions: Option<Permissions>,
+}
+
+impl UserInfoDetails {
+    /// Root and holders of the global `manage_servers` permission may read
+    /// the metadata change log.
+    pub fn can_read_metadata_changes(&self) -> bool {
+        self.id == ROOT_USER_ID
+            || self
+                .permissions
+                .as_ref()
+                .is_some_and(|permissions| permissions.global.manage_servers)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Permissions {
+    pub global: GlobalPermissions,
+}
+
+/// Only the flags the UI checks.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct GlobalPermissions {
+    #[serde(default)]
+    pub manage_servers: bool,
 }
 
 /// `GET /stats`. Byte sizes arrive as exact-unit strings such as
@@ -89,7 +198,7 @@ pub struct Stats {
 
 /// One entry of a resource's `options` map, as written by
 /// `iggy_common::resource_options_json`.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct OptionValue {
     pub value: String,
     /// Set by the client, as opposed to filled in from a server default.
@@ -99,7 +208,7 @@ pub struct OptionValue {
 
 pub type ResourceOptions = BTreeMap<String, OptionValue>;
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Stream {
     pub id: u32,
     pub created_at: u64,
@@ -109,7 +218,7 @@ pub struct Stream {
     pub topics_count: u32,
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct StreamDetails {
     pub id: u32,
     pub created_at: u64,
@@ -122,7 +231,7 @@ pub struct StreamDetails {
     pub options: ResourceOptions,
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Topic {
     pub id: u32,
     pub created_at: u64,
@@ -134,7 +243,7 @@ pub struct Topic {
     pub options: ResourceOptions,
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct TopicDetails {
     pub id: u32,
     pub created_at: u64,
@@ -175,7 +284,7 @@ pub struct CreateTopic {
 /// A sparse `PUT` body, which the server reads as `iggy_common::OptionsUpdate`:
 /// absent fields stay as they are, and `reset` returns options to the server
 /// default.
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct TopicUpdate {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -207,12 +316,12 @@ pub struct DeletePartitions {
 }
 
 impl DeletePartitions {
-    pub fn query(&self) -> [(&'static str, String); 1] {
+    pub fn query(self) -> [(&'static str, String); 1] {
         [("partitions_count", self.partitions_count.to_string())]
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Partition {
     pub id: u32,
     pub created_at: u64,
@@ -222,7 +331,7 @@ pub struct Partition {
     pub messages_count: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct PolledMessages {
     /// Offset of the newest message in the partition when the poll ran.
     pub current_offset: u64,
@@ -236,26 +345,68 @@ pub struct IggyMessage {
     pub header: IggyMessageHeader,
     /// Standard padded base64.
     pub payload: String,
+    #[serde(default)]
+    pub user_headers: UserHeaders,
+}
+
+/// The server sends parsed header entries, or the raw header bytes as base64
+/// when they do not parse.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(untagged)]
+pub enum UserHeaders {
+    Entries(Vec<HeaderEntry>),
+    Raw(String),
+}
+
+impl Default for UserHeaders {
+    fn default() -> Self {
+        Self::Entries(Vec::new())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct HeaderEntry {
+    pub key: HeaderField,
+    pub value: HeaderField,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct HeaderField {
+    /// A `HeaderKind` in snake case, such as `uint32`.
+    pub kind: String,
+    /// Standard padded base64.
+    pub value: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct IggyMessageHeader {
+    pub checksum: u64,
     pub id: u128,
     pub offset: u64,
     pub timestamp: u64,
+    pub origin_timestamp: u64,
     pub payload_length: u32,
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
+#[expect(
+    clippy::expect_used,
+    unused_results,
+    reason = "test code stops at the first broken assumption"
+)]
 mod tests {
+    use std::str::FromStr;
+
     use base64::Engine;
-    use base64::engine::general_purpose::STANDARD;
+    use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
     use iggy_common::{
         HeaderKey, HeaderValue, IggyByteSize, IggyDuration, IggyTimestamp, OptionAdmissionContext,
-        OptionKey, OptionOperation, OptionsScope, PartitionContext, TopicCreateOptions, UserStatus,
-        admit,
+        OptionKey, OptionOperation, OptionsScope, PartitionContext, TopicCreateOptions, admit,
     };
     use serde::de::DeserializeOwned;
+
+    use crate::changes::{MetadataChangeStatus, MetadataChanges, Position};
+    use crate::permissions::{PermissionsDraft, Picked, STREAM_FLAGS, TOPIC_FLAGS};
 
     use super::*;
 
@@ -292,13 +443,23 @@ mod tests {
         let server = iggy_common::UserInfoDetails {
             id: 1,
             created_at: IggyTimestamp::from(CREATED_AT),
-            status: UserStatus::Active,
+            status: iggy_common::UserStatus::Active,
             username: "iggy".to_owned(),
-            permissions: None,
-            options: Default::default(),
+            permissions: Some(iggy_common::Permissions {
+                global: iggy_common::GlobalPermissions {
+                    manage_servers: true,
+                    ..Default::default()
+                },
+                streams: None,
+            }),
+            options: iggy_common::ResourceOptions::default(),
         };
         let mirror: UserInfoDetails = decode(&server);
-        assert_eq!(mirror.username, "iggy");
+        assert_eq!(
+            (mirror.id, mirror.created_at, mirror.username.as_str()),
+            (1, CREATED_AT, "iggy")
+        );
+        assert!(mirror.can_read_metadata_changes());
     }
 
     #[test]
@@ -310,7 +471,7 @@ mod tests {
             size: IggyByteSize::from(2_048),
             messages_count: 10,
             topics_count: 2,
-            options: Default::default(),
+            options: iggy_common::ResourceOptions::default(),
         }];
         let mirror: Vec<Stream> = decode(&server);
         assert_eq!(
@@ -336,7 +497,7 @@ mod tests {
             messages_count: 10,
             topics_count: 1,
             topics: vec![server_topic()],
-            options: Default::default(),
+            options: iggy_common::ResourceOptions::default(),
         };
         let mirror: StreamDetails = decode(&server);
         assert_eq!(mirror.name, "orders");
@@ -392,13 +553,20 @@ mod tests {
 
     #[test]
     fn given_server_polled_messages_should_decode_payload_and_header() {
+        let user_headers = BTreeMap::from([(
+            HeaderKey::from_str("codec").expect("valid key"),
+            HeaderValue::from_str("json").expect("valid value"),
+        )]);
         let mut message = iggy_common::IggyMessage::builder()
             .id(42)
             .payload("hello".into())
+            .user_headers(user_headers)
             .build()
             .expect("valid message");
+        message.header.checksum = 7;
         message.header.offset = 5;
         message.header.timestamp = CREATED_AT;
+        message.header.origin_timestamp = CREATED_AT - 1;
         let mut server = iggy_common::PolledMessages::empty();
         server.current_offset = 9;
         server.count = 1;
@@ -410,12 +578,24 @@ mod tests {
             mirror.messages,
             [IggyMessage {
                 header: IggyMessageHeader {
+                    checksum: 7,
                     id: 42,
                     offset: 5,
                     timestamp: CREATED_AT,
+                    origin_timestamp: CREATED_AT - 1,
                     payload_length: 5,
                 },
                 payload: STANDARD.encode("hello"),
+                user_headers: UserHeaders::Entries(vec![HeaderEntry {
+                    key: HeaderField {
+                        kind: "string".to_owned(),
+                        value: STANDARD.encode("codec"),
+                    },
+                    value: HeaderField {
+                        kind: "string".to_owned(),
+                        value: STANDARD.encode("json"),
+                    },
+                }]),
             }]
         );
     }
@@ -548,6 +728,186 @@ mod tests {
         assert_eq!(server.partitions_count, 2);
     }
 
+    #[test]
+    fn given_server_users_should_decode_user_list() {
+        let server = vec![iggy_common::UserInfo {
+            id: 2,
+            created_at: IggyTimestamp::from(CREATED_AT),
+            status: iggy_common::UserStatus::Inactive,
+            username: "reader".to_owned(),
+            options: iggy_common::ResourceOptions::default(),
+        }];
+        let mirror: Vec<UserInfo> = decode(&server);
+        assert_eq!(
+            mirror,
+            [UserInfo {
+                id: 2,
+                created_at: CREATED_AT,
+                status: UserStatus::Inactive,
+                username: "reader".to_owned(),
+            }]
+        );
+    }
+
+    #[test]
+    fn given_server_users_page_should_decode_items_and_cursor() {
+        // An ID cursor on the wire: kind 1, then the ID as a little-endian u64.
+        let mut cursor_bytes = vec![1];
+        cursor_bytes.extend(2_u64.to_le_bytes());
+        let cursor = format!(
+            "{}{}",
+            iggy_common::PAGE_CURSOR_PREFIX,
+            URL_SAFE_NO_PAD.encode(cursor_bytes)
+        );
+        let next: iggy_common::PageCursor = cursor.parse().expect("a valid cursor");
+        let server = iggy_common::Page {
+            items: vec![iggy_common::UserInfo {
+                id: 2,
+                created_at: IggyTimestamp::from(CREATED_AT),
+                status: iggy_common::UserStatus::Active,
+                username: "reader".to_owned(),
+                options: iggy_common::ResourceOptions::default(),
+            }],
+            next: Some(next),
+        };
+        let mirror: Page<UserInfo> = decode(&server);
+        assert_eq!(mirror.items.len(), 1);
+        assert_eq!(mirror.next.as_deref(), Some(cursor.as_str()));
+
+        let last = iggy_common::Page::<iggy_common::UserInfo> {
+            items: Vec::new(),
+            next: None,
+        };
+        let last_mirror: Page<UserInfo> = decode(&last);
+        assert_eq!(last_mirror.next, None);
+    }
+
+    #[test]
+    fn given_server_topic_list_should_decode_topics() {
+        let mirror: Vec<Topic> = decode(&vec![server_topic()]);
+        assert_eq!(
+            (mirror[0].id, mirror[0].created_at, mirror[0].name.as_str()),
+            (3, CREATED_AT, "events")
+        );
+    }
+
+    #[test]
+    fn given_ui_create_user_should_decode_as_server_create_user() {
+        let mut draft = PermissionsDraft::default();
+        draft.set_global("manage_servers", true);
+        let stream = Picked {
+            id: 1,
+            created_at: CREATED_AT,
+        };
+        let topic = Picked {
+            id: 2,
+            created_at: CREATED_AT,
+        };
+        draft.set_stream(stream, STREAM_FLAGS[0].key, true);
+        draft.set_topic(1, topic, TOPIC_FLAGS[0].key, true);
+        let mirror = CreateUser {
+            username: "reader".to_owned(),
+            password: "secret123".to_owned(),
+            status: UserStatus::Active,
+            permissions: draft.to_json(),
+        };
+        let server: iggy_common::create_user::CreateUser = decode(&mirror);
+        assert_eq!(server.username, "reader");
+        assert_eq!(server.status, iggy_common::UserStatus::Active);
+        assert_eq!(
+            serde_json::to_value(&server.permissions).expect("serializable"),
+            draft.to_json(),
+            "the server reads every permission flag the form sends"
+        );
+    }
+
+    #[test]
+    fn given_ui_user_update_should_decode_as_server_options_update() {
+        let mirror = UserUpdate {
+            username: Some("renamed".to_owned()),
+            status: Some(UserStatus::Inactive),
+        };
+        let server: iggy_common::OptionsUpdate = decode(&mirror);
+        assert_eq!(
+            server.set.keys().collect::<Vec<_>>(),
+            ["status", "username"]
+        );
+        server
+            .to_patch()
+            .expect("the server accepts the user update the form sends");
+    }
+
+    #[test]
+    fn given_status_name_should_round_trip() {
+        for status in UserStatus::ALL {
+            assert_eq!(status.as_str().parse(), Ok(status));
+        }
+        assert_eq!(
+            "banned".parse::<UserStatus>(),
+            Err(UnknownUserStatus("banned".to_owned()))
+        );
+    }
+
+    #[test]
+    fn given_server_change_page_should_decode_metadata_changes() {
+        let log_id = 0x0d4b_8f2a_6e1c_93d7;
+        let cursor = iggy_common::MetadataChangeCursor {
+            log_id,
+            op: 42,
+            checksum: 0xf2a4,
+            ordinal: 1,
+        };
+        let server = iggy_common::MetadataChanges {
+            status: iggy_common::MetadataChangeStatus::Ok,
+            phase: iggy_common::MetadataChangePhase::Changes,
+            log_id: Some(log_id),
+            oldest_op: 1,
+            retained_since: 0,
+            head_op: 42,
+            next: Some(cursor),
+            has_more: true,
+            records: vec![iggy_common::MetadataChangeRecord {
+                op: 42,
+                ordinal: 1,
+                checksum: 0xf2a4,
+                timestamp: CREATED_AT,
+                actor_user_id: Some(0),
+                change: iggy_common::MetadataChange::UserDeleted(
+                    iggy_common::MetadataUserIdentity {
+                        user_id: 2,
+                        user_created_at: CREATED_AT,
+                        username: "reader".to_owned(),
+                    },
+                ),
+            }],
+            items: vec![],
+            current_page_token: None,
+        };
+        let mirror: MetadataChanges = decode(&server);
+        assert_eq!(mirror.status, MetadataChangeStatus::Ok);
+        assert_eq!(mirror.log_id, Some(format!("{log_id:032x}")));
+        assert_eq!((mirror.head_op, mirror.has_more), (42, true));
+        let next: Position = mirror
+            .next
+            .expect("a cursor")
+            .parse()
+            .expect("the UI reads the cursor");
+        assert_eq!((next.op, next.ordinal), (42, 1));
+        let [record] = mirror.records.as_slice() else {
+            panic!("one record, got {}", mirror.records.len());
+        };
+        assert_eq!((record.op, record.ordinal), (42, 1));
+        assert_eq!(
+            (record.timestamp, record.actor_user_id),
+            (CREATED_AT, Some(0))
+        );
+        assert_eq!(
+            (record.group.as_str(), record.kind.as_str()),
+            ("users", "user_deleted")
+        );
+        assert_eq!(record.summary(), "user \"reader\" (2)");
+    }
+
     fn server_topic() -> iggy_common::Topic {
         let options = iggy_common::ResourceOptions::from([(
             HeaderKey::from(OptionKey::MessageExpiry),
@@ -562,6 +922,11 @@ mod tests {
             partitions_count: 1,
             options,
         }
+    }
+
+    #[test]
+    fn given_root_user_id_should_match_the_server_default() {
+        assert_eq!(ROOT_USER_ID, iggy_common::defaults::DEFAULT_ROOT_USER_ID);
     }
 
     fn decode<T: DeserializeOwned>(value: &impl Serialize) -> T {

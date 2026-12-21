@@ -26,8 +26,11 @@ use bytes::BytesMut;
 /// Wire format: `[stream_id:WireIdentifier][topic_id:WireIdentifier][page]`
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GetConsumerGroupsRequest {
+    /// Stream, by numeric id or by name.
     pub stream_id: WireIdentifier,
+    /// Topic within the stream, by numeric id or by name.
     pub topic_id: WireIdentifier,
+    /// Page block: order, direction, limit, cursor and name filter.
     pub page: WirePageQuery,
 }
 

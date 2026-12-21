@@ -114,3 +114,52 @@ fn given_this_replica_in_the_quorum_when_selecting_should_never_return_self() {
         "a replica cannot repair from itself"
     );
 }
+/// With a merge parked, a sender is a source for an op only when it offers
+/// the body and its header there is the merged one.
+#[test]
+fn given_a_parked_merge_when_selecting_body_sources_should_need_the_merged_header_and_the_body() {
+    const OP: u64 = 11;
+    const EVERY_BODY: u128 = 0b111;
+    const OTHER_PREPARES: u128 = 1 << 64;
+    // Each op gets its own checksum, so no header matches another op's.
+    let sealed = |dvc: StoredDvc, salt: u128, present: u128| StoredDvc {
+        suffix: DvcSuffix::new(
+            dvc.suffix
+                .headers()
+                .iter()
+                .map(|header| PrepareHeader {
+                    checksum: u128::from(header.op) + salt,
+                    ..*header
+                })
+                .collect(),
+            0,
+            present,
+        ),
+        ..dvc
+    };
+    for (peer, sources) in [
+        (sealed(sender(2, 4, 12, 10), 0, EVERY_BODY), vec![1, 2]),
+        (sealed(sender(2, 4, 12, 10), 0, 0), vec![1]),
+        (
+            sealed(sender(2, 4, 12, 10), OTHER_PREPARES, EVERY_BODY),
+            vec![1],
+        ),
+    ] {
+        let consensus = consensus();
+        *consensus.pending_view_log.borrow_mut() = Some(MergedLog {
+            op_head: 12,
+            commit_max: 10,
+            headers: sealed(sender(0, 5, 12, 10), 0, EVERY_BODY)
+                .suffix
+                .headers()
+                .to_vec(),
+            committed_elsewhere: Vec::new(),
+        });
+        record(
+            &consensus,
+            [sealed(sender(1, 5, 12, 10), 0, EVERY_BODY), peer],
+        );
+
+        assert_eq!(consensus.pending_view_body_sources(OP), sources);
+    }
+}

@@ -19,6 +19,17 @@
 //!
 //! Records go in as Kafka wire bytes and come back out through the Iggy SDK, so a mapping broken
 //! the same way in both directions cannot pass.
+#![expect(
+    clippy::expect_used,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    clippy::panic,
+    clippy::shadow_unrelated,
+    clippy::unwrap_used,
+    unused_results,
+    reason = "test code stops at the first broken assumption, discards the results that it does \
+              not assert on and reuses names from one step to the next"
+)]
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -695,6 +706,8 @@ async fn given_iggy_out_of_reach_past_the_deadline_when_the_client_retries_shoul
     let relay = OutageRelay::start(&server).await;
     let mut config = server.test_config();
     config.address.clone_from(&relay.address);
+    // The shared memory link would take the bridge past the relay.
+    config.ipc_enabled = false;
     let state = gateway_on(config, 1).await;
     // Each request here comes on a new connection, so only a producer id keeps one Iggy session.
     let id = issued_producer_id(&state).await;

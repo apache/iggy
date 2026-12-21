@@ -321,6 +321,41 @@ func TestE2E_CancelledDeferredPollsFreeTheirServerSlots(t *testing.T) {
 	require.Len(t, polled.Messages, 1)
 }
 
+// A cancel that finds a committing poll parked, before any read, stores
+// nothing. The server answers that poll once with a refusal, which the call
+// returns.
+func TestE2E_CancelledCommittingPollIsRefusedAndStoresNothing(t *testing.T) {
+	connected := connect(t)
+	ctx := context.Background()
+	streamId, topicId := scratchTopic(t, connected, 1)
+	consumer := singleConsumer(t)
+	partition := uint32(0)
+	_, err := connected.SendMessages(ctx, streamId, topicId, iggcon.PartitionId(partition), testMessages(t, 1))
+	require.NoError(t, err)
+	// The first poll learns the route, so the committing poll parks before the cancel.
+	_, err = connected.PollMessages(ctx, streamId, topicId, partition, consumer,
+		iggcon.OffsetPollingStrategy(0), iggcon.DefaultPollOptions())
+	require.NoError(t, err)
+	// The poll waits for a second message, so the cancel finds it parked.
+	committing := longWaitOptions(10)
+	committing.MinCount = 2
+	committing.Commit = iggcon.OnReadCommit()
+	cancelled, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := time.AfterFunc(200*time.Millisecond, cancel)
+	defer stop.Stop()
+
+	polled, err := connected.PollMessages(cancelled, streamId, topicId, partition, consumer,
+		iggcon.NextPollingStrategy(), committing)
+
+	require.ErrorIs(t, err, ierror.ErrTransientNotAccepted)
+	assert.Nil(t, polled)
+	polled, err = connected.PollMessages(ctx, streamId, topicId, partition, consumer,
+		iggcon.NextPollingStrategy(), countOptions(10, false))
+	require.NoError(t, err)
+	assert.Len(t, polled.Messages, 1, "the cancelled poll stored nothing")
+}
+
 // A disconnect while a committing poll waits on the server leaves its outcome
 // unknown, so the partition takes no committing poll and no offset store until
 // the caller abandons that poll, also after a reconnect and a new sign-in.

@@ -408,3 +408,36 @@ async fn given_an_installed_aged_segment_when_replicating_on_should_roll_where_t
         3
     );
 }
+
+#[compio::test]
+async fn given_an_in_memory_log_when_rolling_should_not_sync_nonexistent_segments() {
+    let root = tempfile::tempdir().unwrap();
+    let config = repair_config();
+    let (mut partition, _) = recording_partition_at(1, 3);
+    let (persistence, _) = crate::PartitionPersistence::open(
+        root.path(),
+        partition.namespace().inner(),
+        partition.created_revision(),
+    )
+    .await
+    .unwrap();
+    partition.persistence = Some(Rc::clone(&persistence));
+    let first = stamped_segment_prepare(1, 0, 0, b"before", 1_000);
+    let roll = roll_segment_prepare(2, first.header().checksum);
+    let second = stamped_segment_prepare(3, roll.header().checksum, 1, b"after", 1_001);
+    for prepare in [first, roll, second] {
+        partition.on_replicate(prepare).await;
+    }
+    persistence
+        .drain_with_timeout(compio::runtime::time::sleep)
+        .await
+        .unwrap();
+    commit_on_heartbeat(&mut partition, &config, 3).await;
+    settle_partition_io(&mut partition, &config).await;
+    partition.flush_committed_messages(&config).await.unwrap();
+    settle_partition_io(&mut partition, &config).await;
+    assert_eq!(layout(&partition), vec![(0, 0, true), (1, 1, false)]);
+    let (files, directories) = partition.persistence_checkpoint_files(&config);
+    assert!(files.is_empty(), "{files:?}");
+    assert!(directories.is_empty(), "{directories:?}");
+}

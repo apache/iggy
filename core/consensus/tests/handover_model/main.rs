@@ -15,10 +15,25 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! A bounded model of a group handover: moving a consensus group from one
+//! replica set to another. The search tries every order of the steps within
+//! the bounds and checks that committed history survives, and each guard is
+//! disabled alone to show that the search finds the error it prevents.
+
 // Safe Rust searches far too slow to interpret, so Miri skips the model.
 #![cfg(not(miri))]
+#![expect(
+    unused_results,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::shadow_unrelated,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    reason = "test code stops at the first broken assumption, discards the results that it does not assert on and reuses names for each step"
+)]
 
 mod actions;
+mod claims;
 mod coordinator;
 mod explore;
 mod headers;
@@ -96,7 +111,27 @@ fn given_static_voters_when_the_primary_crashes_should_recover_the_acknowledged_
                 kind: Kind::User, ..
             } => Some(0),
             Action::Propose { .. } => None,
-            other => progress_rank(other, &[]),
+            other @ (Action::Deliver { .. }
+            | Action::Write { .. }
+            | Action::IssueWrite { .. }
+            | Action::CompleteWrite { .. }
+            | Action::StartViewChange { .. }
+            | Action::ProbeExhausted { .. }
+            | Action::UnenteredJoin { .. }
+            | Action::Placeholder { .. }
+            | Action::StartView { .. }
+            | Action::RepairBody { .. }
+            | Action::BindRecoveryView { .. }
+            | Action::StateTransfer { .. }
+            | Action::Enter { .. }
+            | Action::Stage { .. }
+            | Action::ExpireStage { .. }
+            | Action::Retire { .. }
+            | Action::Cancel
+            | Action::Crash { .. }
+            | Action::Restart { .. }
+            | Action::LoseStorage { .. }
+            | Action::LoseBody { .. }) => progress_rank(other, &[]),
         },
         100,
     )
@@ -113,7 +148,27 @@ fn given_static_voters_when_the_primary_crashes_should_recover_the_acknowledged_
         },
         |action| match action {
             Action::Propose { .. } => None,
-            other => progress_rank(other, &[]),
+            other @ (Action::Deliver { .. }
+            | Action::Write { .. }
+            | Action::IssueWrite { .. }
+            | Action::CompleteWrite { .. }
+            | Action::StartViewChange { .. }
+            | Action::ProbeExhausted { .. }
+            | Action::UnenteredJoin { .. }
+            | Action::Placeholder { .. }
+            | Action::StartView { .. }
+            | Action::RepairBody { .. }
+            | Action::BindRecoveryView { .. }
+            | Action::StateTransfer { .. }
+            | Action::Enter { .. }
+            | Action::Stage { .. }
+            | Action::ExpireStage { .. }
+            | Action::Retire { .. }
+            | Action::Cancel
+            | Action::Crash { .. }
+            | Action::Restart { .. }
+            | Action::LoseStorage { .. }
+            | Action::LoseBody { .. }) => progress_rank(other, &[]),
         },
         200,
     )
@@ -287,7 +342,27 @@ fn given_source_and_target_sizes_one_through_five_when_moving_should_serve_every
                     |world| model.succeeded(world) && model.confirmation_witnessed(world),
                     |action| match action {
                         Action::Retire { .. } => Some(7),
-                        other => progress_rank(other, &target),
+                        other @ (Action::Propose { .. }
+                        | Action::Deliver { .. }
+                        | Action::Write { .. }
+                        | Action::IssueWrite { .. }
+                        | Action::CompleteWrite { .. }
+                        | Action::StartViewChange { .. }
+                        | Action::ProbeExhausted { .. }
+                        | Action::UnenteredJoin { .. }
+                        | Action::Placeholder { .. }
+                        | Action::StartView { .. }
+                        | Action::RepairBody { .. }
+                        | Action::BindRecoveryView { .. }
+                        | Action::StateTransfer { .. }
+                        | Action::Enter { .. }
+                        | Action::Stage { .. }
+                        | Action::ExpireStage { .. }
+                        | Action::Cancel
+                        | Action::Crash { .. }
+                        | Action::Restart { .. }
+                        | Action::LoseStorage { .. }
+                        | Action::LoseBody { .. }) => progress_rank(other, &target),
                     },
                     1_000,
                 );
@@ -321,6 +396,8 @@ fn given_cancellation_when_exploring_should_stay_safe_and_finish_either_way() {
     let report = explore(&spec, Stop::Never);
 
     assert_finishes(&report);
+    assert!(report.reached(Situation::SourceReopened));
+    assert!(report.reached(Situation::CutWonCancellation));
 }
 
 #[test]
@@ -468,8 +545,15 @@ fn given_install_of_an_uncommitted_cut_when_exploring_should_commit_conflicting_
 
     let report = explore(&spec, Stop::AtHistoryViolation);
 
-    assert_history(&report, 23, |violation| {
-        matches!(violation, Violation::Conflict { .. })
+    assert_history(&report, 21, |violation| {
+        matches!(
+            violation,
+            Violation::Conflict {
+                op: 1,
+                first: Kind::Abandon,
+                second: Kind::Handover
+            }
+        )
     });
 }
 
@@ -504,12 +588,13 @@ fn given_state_transfer_of_the_committed_prefix_only_when_lost_storage_votes_as_
     let mut spec = happy_minimal();
     spec.split_writes = true;
     spec.bounds.storage_losses = 1;
+    spec.bounds.states_max = 20_000_000;
     spec.disabled = Some(Guard::LostStorageUntrusted);
 
     let report = explore(&spec, Stop::Never);
 
     // The incarnation fence covers this spec, the guard's own regression shows where it still matters.
-    assert_complete_and_safe(&report);
+    assert_exhaustive_safety(&report);
 }
 
 #[test]
@@ -901,7 +986,27 @@ fn given_barred_copies_that_answered_a_withdrawn_view_change_when_they_refuse_ac
             |world| model.succeeded(world),
             |action| match action {
                 Action::Retire { .. } => Some(7),
-                other => progress_rank(other, &[0]),
+                other @ (Action::Propose { .. }
+                | Action::Deliver { .. }
+                | Action::Write { .. }
+                | Action::IssueWrite { .. }
+                | Action::CompleteWrite { .. }
+                | Action::StartViewChange { .. }
+                | Action::ProbeExhausted { .. }
+                | Action::UnenteredJoin { .. }
+                | Action::Placeholder { .. }
+                | Action::StartView { .. }
+                | Action::RepairBody { .. }
+                | Action::BindRecoveryView { .. }
+                | Action::StateTransfer { .. }
+                | Action::Enter { .. }
+                | Action::Stage { .. }
+                | Action::ExpireStage { .. }
+                | Action::Cancel
+                | Action::Crash { .. }
+                | Action::Restart { .. }
+                | Action::LoseStorage { .. }
+                | Action::LoseBody { .. }) => progress_rank(other, &[0]),
             },
             400,
         )
@@ -964,7 +1069,27 @@ fn given_source_primary_lost_before_notice_when_exploring_from_there_should_reco
                 message: state::Message::Prepare { .. },
             } => Some(1),
             Action::Write { node: 0 | 1 } => Some(2),
-            _ => None,
+            Action::Deliver { .. }
+            | Action::Write { .. }
+            | Action::IssueWrite { .. }
+            | Action::CompleteWrite { .. }
+            | Action::StartViewChange { .. }
+            | Action::ProbeExhausted { .. }
+            | Action::UnenteredJoin { .. }
+            | Action::Placeholder { .. }
+            | Action::StartView { .. }
+            | Action::RepairBody { .. }
+            | Action::BindRecoveryView { .. }
+            | Action::StateTransfer { .. }
+            | Action::Enter { .. }
+            | Action::Stage { .. }
+            | Action::ExpireStage { .. }
+            | Action::Retire { .. }
+            | Action::Cancel
+            | Action::Crash { .. }
+            | Action::Restart { .. }
+            | Action::LoseStorage { .. }
+            | Action::LoseBody { .. } => None,
         },
         20,
     )
@@ -980,7 +1105,26 @@ fn given_source_primary_lost_before_notice_when_exploring_from_there_should_reco
         |action| match action {
             Action::Restart { .. } => None,
             Action::Retire { .. } => Some(7),
-            other => progress_rank(other, &[1, 3]),
+            other @ (Action::Propose { .. }
+            | Action::Deliver { .. }
+            | Action::Write { .. }
+            | Action::IssueWrite { .. }
+            | Action::CompleteWrite { .. }
+            | Action::StartViewChange { .. }
+            | Action::ProbeExhausted { .. }
+            | Action::UnenteredJoin { .. }
+            | Action::Placeholder { .. }
+            | Action::StartView { .. }
+            | Action::RepairBody { .. }
+            | Action::BindRecoveryView { .. }
+            | Action::StateTransfer { .. }
+            | Action::Enter { .. }
+            | Action::Stage { .. }
+            | Action::ExpireStage { .. }
+            | Action::Cancel
+            | Action::Crash { .. }
+            | Action::LoseStorage { .. }
+            | Action::LoseBody { .. }) => progress_rank(other, &[1, 3]),
         },
         200,
     )
@@ -1013,7 +1157,28 @@ fn given_designated_target_primary_lost_before_confirm_when_exploring_should_ele
                 kind: Kind::Confirm,
                 ..
             } => None,
-            other => progress_rank(other, &[0, 1, 3]),
+            other @ (Action::Propose { .. }
+            | Action::Deliver { .. }
+            | Action::Write { .. }
+            | Action::IssueWrite { .. }
+            | Action::CompleteWrite { .. }
+            | Action::StartViewChange { .. }
+            | Action::ProbeExhausted { .. }
+            | Action::UnenteredJoin { .. }
+            | Action::Placeholder { .. }
+            | Action::StartView { .. }
+            | Action::RepairBody { .. }
+            | Action::BindRecoveryView { .. }
+            | Action::StateTransfer { .. }
+            | Action::Enter { .. }
+            | Action::Stage { .. }
+            | Action::ExpireStage { .. }
+            | Action::Retire { .. }
+            | Action::Cancel
+            | Action::Crash { .. }
+            | Action::Restart { .. }
+            | Action::LoseStorage { .. }
+            | Action::LoseBody { .. }) => progress_rank(other, &[0, 1, 3]),
         },
         200,
     )
@@ -1062,7 +1227,28 @@ fn given_target_missing_one_body_when_its_holder_is_lost_should_repair_from_a_re
                 node: 3,
                 message: state::Message::Body { .. },
             } => None,
-            other => progress_rank(other, &[]),
+            other @ (Action::Propose { .. }
+            | Action::Deliver { .. }
+            | Action::Write { .. }
+            | Action::IssueWrite { .. }
+            | Action::CompleteWrite { .. }
+            | Action::StartViewChange { .. }
+            | Action::ProbeExhausted { .. }
+            | Action::UnenteredJoin { .. }
+            | Action::Placeholder { .. }
+            | Action::StartView { .. }
+            | Action::RepairBody { .. }
+            | Action::BindRecoveryView { .. }
+            | Action::StateTransfer { .. }
+            | Action::Enter { .. }
+            | Action::Stage { .. }
+            | Action::ExpireStage { .. }
+            | Action::Retire { .. }
+            | Action::Cancel
+            | Action::Crash { .. }
+            | Action::Restart { .. }
+            | Action::LoseStorage { .. }
+            | Action::LoseBody { .. }) => progress_rank(other, &[]),
         },
         200,
     )
@@ -1198,6 +1384,43 @@ fn given_seven_witnesses_when_a_rack_and_an_extra_node_fail_should_elect_from_th
             can_elect,
             "failed rack {failed_rack:?} plus node {additional_failure}"
         );
+    }
+}
+
+#[test]
+fn given_five_targets_on_three_racks_when_the_primary_rack_fails_should_need_three_survivors() {
+    let source = [0, 1, 2, 3, 4];
+    let target = [0, 2, 1, 4, 5];
+    let mut spec = Spec::reference("five on three racks", &source, &target, 0);
+    spec.bounds.crashes = 3;
+    spec.retirement_margin = 2;
+    let table = HeaderTable::new(&spec);
+    let model = Model {
+        spec: &spec,
+        table: &table,
+    };
+    let (confirmation, _) = confirm_with(&model, &target);
+    let (witnessed, _) = drive_greedy(
+        &model,
+        &confirmation,
+        |world| model.confirmation_witnessed(world),
+        |action| progress_rank(action, &target),
+        900,
+    )
+    .expect("all five targets witness");
+    let retired = apply(&model, &witnessed, &Action::Retire { node: 3 });
+    for (failed, can_elect) in [(&[0, 1][..], true), (&[0, 1, 5][..], false)] {
+        let world = failed.iter().fold(retired.clone(), |world, node| {
+            apply(&model, &world, &Action::Crash { node: *node })
+        });
+        let view = drive_greedy(
+            &model,
+            &world,
+            |world| target_view_started(&spec, world),
+            |action| progress_rank(action, &target),
+            900,
+        );
+        assert_eq!(view.is_some(), can_elect, "failed rack {failed:?}");
     }
 }
 
@@ -1458,10 +1681,11 @@ fn given_barred_copies_after_a_withdrawn_view_change_when_exploring_with_the_esc
 fn given_minimal_overlapping_move_with_one_crash_when_exploring_should_stay_safe_and_finish() {
     let mut spec = Spec::reference("minimal 012 to 013", &[0, 1, 2], &[0, 1, 3], 3);
     spec.user_appends = 0;
+    spec.bounds.states_max = 6_000_000;
 
     let report = explore(&spec, Stop::Never);
 
-    assert_complete_and_safe(&report);
+    assert_exhaustive_safety(&report);
     for situation in [
         Situation::SourcePrimaryLostBeforeNotice,
         Situation::SourceRecoveredCut,
@@ -1487,7 +1711,7 @@ fn given_happy_overlapping_move_with_user_append_when_exploring_should_finish_wi
 
     let report = explore(&spec, Stop::Never);
 
-    assert_complete_and_safe(&report);
+    assert_exhaustive_safety(&report);
     assert!(report.reached(Situation::Finished));
 }
 
@@ -1502,16 +1726,11 @@ fn given_split_writes_and_one_storage_loss_when_exploring_a_bounded_prefix_shoul
 
     let report = explore(&spec, Stop::Never);
 
-    assert_safe(&report);
-    assert!(
-        report.depth >= 11,
-        "the guard counterexamples of this spec need depth 10\n{}",
-        report.render()
-    );
+    assert_bounded_prefix_safety(&report, 11);
 }
 
 #[test]
-#[ignore = "deep search, run with --release --ignored and record the bounds"]
+#[ignore = "deep wide-prefix search, run with --release --ignored and record the bounds"]
 fn given_split_writes_and_one_storage_loss_when_exploring_should_stay_safe_and_finish() {
     let mut spec = happy_minimal();
     spec.split_writes = true;
@@ -1519,32 +1738,32 @@ fn given_split_writes_and_one_storage_loss_when_exploring_should_stay_safe_and_f
 
     let report = explore(&spec, Stop::Never);
 
-    assert_safe(&report);
+    assert_bounded_prefix_safety(&report, 24);
 }
 
 #[test]
-#[ignore = "deep search, run with --release --ignored and record the bounds"]
+#[ignore = "deep wide-prefix search, run with --release --ignored and record the bounds"]
 fn given_overlapping_move_with_user_append_when_exploring_should_stay_safe_and_finish() {
     let spec = Spec::reference("overlap 012 to 013", &[0, 1, 2], &[0, 1, 3], 3);
 
     let report = explore(&spec, Stop::Never);
 
-    assert_safe(&report);
+    assert_bounded_prefix_safety(&report, 20);
 }
 
 #[test]
-#[ignore = "deep search, run with --release --ignored and record the bounds"]
+#[ignore = "deep wide-prefix search, run with --release --ignored and record the bounds"]
 fn given_replicated_ordinary_writes_when_exploring_should_protect_the_cut_predecessors() {
     let mut spec = Spec::reference("replicated 012 to 013", &[0, 1, 2], &[0, 1, 3], 3);
     spec.user_durability = UserDurability::Replicated;
 
     let report = explore(&spec, Stop::Never);
 
-    assert_safe(&report);
+    assert_bounded_prefix_safety(&report, 19);
 }
 
 #[test]
-#[ignore = "deep search, run with --release --ignored and record the bounds"]
+#[ignore = "deep wide-prefix search, run with --release --ignored and record the bounds"]
 fn given_spontaneous_suspicion_when_exploring_should_stay_safe() {
     let mut spec = Spec::reference("suspicion 012 to 013", &[0, 1, 2], &[0, 1, 3], 3);
     spec.user_appends = 0;
@@ -1552,24 +1771,26 @@ fn given_spontaneous_suspicion_when_exploring_should_stay_safe() {
 
     let report = explore(&spec, Stop::Never);
 
-    assert_safe(&report);
+    assert_bounded_prefix_safety(&report, 20);
 }
 
 #[test]
-#[ignore = "deep search, run with --release --ignored and record the bounds"]
+#[ignore = "deep wide-prefix search, run with --release --ignored and record the bounds"]
 fn given_groups_of_four_and_five_when_exploring_should_stay_safe() {
-    for (name, source, target, primary) in [
+    for (name, source, target, primary, min_depth) in [
         (
             "factor four 0123 to 0124",
             &[0u8, 1, 2, 3][..],
             &[0u8, 1, 2, 4][..],
             4u8,
+            16usize,
         ),
         (
             "factor five 01234 to 01235",
             &[0, 1, 2, 3, 4][..],
             &[0, 1, 2, 3, 5][..],
             5,
+            17usize,
         ),
     ] {
         let mut spec = Spec::reference(name, source, target, primary);
@@ -1577,7 +1798,7 @@ fn given_groups_of_four_and_five_when_exploring_should_stay_safe() {
 
         let report = explore(&spec, Stop::Never);
 
-        assert_safe(&report);
+        assert_bounded_prefix_safety(&report, min_depth);
     }
 }
 
@@ -1716,7 +1937,27 @@ fn acknowledged_confirmation_root(spec: &Spec, table: &HeaderTable) -> World {
                     | state::Message::PrepareOk { epoch: TARGET, .. },
             }
             | Action::StartViewChange { .. } => None,
-            other => progress_rank(other, &[0, 1, 3]),
+            other @ (Action::Propose { .. }
+            | Action::Deliver { .. }
+            | Action::Write { .. }
+            | Action::IssueWrite { .. }
+            | Action::CompleteWrite { .. }
+            | Action::ProbeExhausted { .. }
+            | Action::UnenteredJoin { .. }
+            | Action::Placeholder { .. }
+            | Action::StartView { .. }
+            | Action::RepairBody { .. }
+            | Action::BindRecoveryView { .. }
+            | Action::StateTransfer { .. }
+            | Action::Enter { .. }
+            | Action::Stage { .. }
+            | Action::ExpireStage { .. }
+            | Action::Retire { .. }
+            | Action::Cancel
+            | Action::Crash { .. }
+            | Action::Restart { .. }
+            | Action::LoseStorage { .. }
+            | Action::LoseBody { .. }) => progress_rank(other, &[0, 1, 3]),
         },
         200,
     )
@@ -2145,8 +2386,8 @@ fn assert_safe(report: &Report) {
 }
 
 /// Progress the plan requires: every state can still finish inside the bounds.
-fn assert_finishes(report: &Report) {
-    assert_complete_and_safe(report);
+fn assert_bounded_progress(report: &Report) {
+    assert_exhaustive_safety(report);
     assert!(report.liveness, "liveness not checked\n{}", report.render());
     assert_eq!(
         report.bound_only,
@@ -2157,13 +2398,38 @@ fn assert_finishes(report: &Report) {
     assert!(report.reached(Situation::Finished));
 }
 
-fn assert_complete_and_safe(report: &Report) {
+fn assert_finishes(report: &Report) {
+    assert_bounded_progress(report);
+}
+
+fn assert_exhaustive_safety(report: &Report) {
     assert!(
         !report.incomplete,
-        "search hit the state limit\n{}",
+        "exhaustive safety search hit the expansion cap\n{}",
         report.render()
     );
     assert_safe(report);
+}
+
+fn assert_complete_and_safe(report: &Report) {
+    assert_exhaustive_safety(report);
+}
+
+/// Explicit wide-prefix safety check: confirms no violation or dead end through
+/// `min_depth`, while recording that the search stopped at its expansion cap.
+fn assert_bounded_prefix_safety(report: &Report, min_depth: usize) {
+    assert_safe(report);
+    assert!(
+        report.depth >= min_depth,
+        "prefix search reached depth {}, expected at least {min_depth}\n{}",
+        report.depth,
+        report.render()
+    );
+    assert!(
+        report.incomplete,
+        "prefix search unexpectedly completed; promote to an exhaustive safety claim\n{}",
+        report.render()
+    );
 }
 
 /// The shortest counterexample is pinned by length, so a model change that
@@ -2232,7 +2498,22 @@ fn progress_rank(action: &Action, entering: &[u8]) -> Option<u8> {
         Action::Enter { node } if entering.contains(node) => Some(4),
         Action::StartView { .. } => Some(5),
         Action::StartViewChange { .. } => Some(6),
-        _ => None,
+        Action::IssueWrite { .. }
+        | Action::CompleteWrite { .. }
+        | Action::ProbeExhausted { .. }
+        | Action::UnenteredJoin { .. }
+        | Action::Placeholder { .. }
+        | Action::BindRecoveryView { .. }
+        | Action::StateTransfer { .. }
+        | Action::Enter { .. }
+        | Action::Stage { .. }
+        | Action::ExpireStage { .. }
+        | Action::Retire { .. }
+        | Action::Cancel
+        | Action::Crash { .. }
+        | Action::Restart { .. }
+        | Action::LoseStorage { .. }
+        | Action::LoseBody { .. } => None,
     }
 }
 

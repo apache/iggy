@@ -1,0 +1,793 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+#![expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code discards the results that it does not assert on and reuses names for \
+              each step"
+)]
+
+use super::{
+    ABANDON_MOVE, AppliedAbandon, AppliedCut, CONFIRM_GROUP, CUT_GROUP, GroupAbandon, GroupConfirm,
+    GroupCut, HANDOVER_MACHINE, Handover,
+};
+use crate::IggyPartition;
+use crate::iggy_partition::tests::{test_partition_on_shared_bus, test_partition_with_replicas};
+use crate::state_machine::tests::{commit_all, head, partition_path, refusal};
+use crate::state_machine::{Applied, MachineCommand, PartitionStateMachine};
+use crate::state_transfer::{
+    CONSUMER_OFFSETS_HANDOVER_VERSION, CONSUMER_OFFSETS_MAGIC, ConsumerOffsetsWire,
+    ConsumerOffsetsWireError,
+};
+use crate::tiered_floor::AdvanceTieredFloor;
+use consensus::{ConfigurationEpoch, GroupConfiguration, ReplicaSet, Sequencer, target_view_after};
+use iggy_binary_protocol::{Operation, PrepareHeader};
+use iggy_common::{IggyError, StorageIncarnation};
+use journal::Journal;
+use message_bus::MessageBus;
+use server_common::iobuf::Frozen;
+use std::time::{Duration, Instant};
+
+const AUTHORIZED_OP: u64 = 41;
+/// Magic, group, incarnation and op ahead of the offsets artifact in a receipt checkpoint.
+const RETRY_CHECKPOINT_IDENTITY_LEN: usize = 4 + 3 * size_of::<u64>();
+
+#[test]
+fn given_a_cut_and_its_confirmation_when_encoded_and_decoded_should_round_trip() {
+    let cut = cut(0, 1, &[0, 1, 3], 2);
+
+    assert_eq!(GroupCut::try_from(cut.encode().as_slice()), Ok(cut));
+    assert_eq!(
+        GroupConfirm::try_from(cut.confirm().encode().as_slice()),
+        Ok(cut.confirm())
+    );
+    assert_eq!(cut.designated_node(), 3);
+}
+
+#[test]
+fn given_malformed_cut_payloads_when_decoded_should_refuse_them() {
+    let valid = cut(0, 1, &[0, 1, 3], 0).encode();
+    let mut designated_outside = valid.clone();
+    designated_outside[24] = 3;
+    let mut epoch_not_ahead = valid.clone();
+    epoch_not_ahead[16..24].copy_from_slice(&0u64.to_le_bytes());
+    let mut duplicate_node = valid.clone();
+    duplicate_node[26 + 17] = 0;
+    let mut trailing = valid.clone();
+    trailing.push(0);
+
+    for payload in [
+        &[][..],
+        &valid[..valid.len() - 1],
+        &designated_outside,
+        &epoch_not_ahead,
+        &duplicate_node,
+        &trailing,
+    ] {
+        assert!(GroupCut::try_from(payload).is_err(), "{payload:?}");
+    }
+    assert!(GroupConfirm::try_from(&[0; 15][..]).is_err());
+}
+
+#[test]
+fn given_a_static_group_when_its_cut_and_confirmation_apply_should_move_its_epoch_once() {
+    let mut handover = Handover::default();
+    let first = cut(0, 1, &[0, 1, 3], 0);
+
+    assert_eq!(apply_cut(&mut handover, 7, &first), Applied::Changed);
+    assert_eq!(handover.open_cut(), Some(AppliedCut { op: 7, cut: first }));
+    // One cut seals the source. A second one, even identical, is history
+    // the source cannot have appended.
+    assert_eq!(apply_cut(&mut handover, 8, &first), Applied::Refused);
+    let foreign = GroupConfirm {
+        authorized_op: AUTHORIZED_OP + 1,
+        ..first.confirm()
+    };
+    assert_eq!(apply_confirm(&mut handover, 8, foreign), Applied::Refused);
+    assert_eq!(handover.epoch(), ConfigurationEpoch::STATIC);
+
+    assert_eq!(
+        apply_confirm(&mut handover, 8, first.confirm()),
+        Applied::Changed
+    );
+    assert_eq!(handover.epoch(), ConfigurationEpoch::from(1));
+    assert_eq!(handover.open_cut(), None);
+    assert_eq!(
+        apply_confirm(&mut handover, 9, first.confirm()),
+        Applied::Refused
+    );
+    // The next move starts from the confirmed epoch, never the old one.
+    assert_eq!(
+        apply_cut(&mut handover, 9, &cut(0, 2, &[0, 1, 2], 0)),
+        Applied::Refused
+    );
+    assert_eq!(
+        apply_cut(&mut handover, 9, &cut(1, 2, &[1, 3, 4], 1)),
+        Applied::Refused
+    );
+    let next = GroupCut {
+        authorized_op: AUTHORIZED_OP + 1,
+        ..cut(1, 2, &[1, 3, 4], 1)
+    };
+    assert_eq!(apply_cut(&mut handover, 9, &next), Applied::Changed);
+}
+
+#[test]
+fn given_a_handover_when_snapshotted_and_restored_should_bring_it_back() {
+    let mut empty = Vec::new();
+    Handover::default().snapshot_into(&mut empty);
+    assert_eq!(empty, Vec::<u8>::new());
+
+    let mut handover = Handover::default();
+    let first = cut(0, 1, &[2, 0, 1], 1);
+    apply_cut(&mut handover, 3, &first);
+    for state in [handover.clone(), confirmed(handover, &first)] {
+        let mut snapshot = Vec::new();
+        state.snapshot_into(&mut snapshot);
+        let mut restored = Handover::default();
+        restored.restore(&snapshot).expect("restores");
+        assert_eq!(restored, state);
+    }
+
+    let mut restored = Handover::default();
+    assert!(restored.restore(&[0; 7]).is_err());
+    assert!(restored.restore(&[0; 9][..]).is_ok());
+    let mut confirmed_without_cut = vec![0; 8];
+    confirmed_without_cut.push(1);
+    assert!(restored.restore(&confirmed_without_cut).is_err());
+    restored.reset();
+    assert_eq!(restored, Handover::default());
+}
+
+#[test]
+fn given_cut_and_abandon_for_same_move_when_applying_in_either_order_should_fence_the_loser_across_snapshot()
+ {
+    let first = cut(0, 1, &[2, 0, 1], 1);
+    let abandon = GroupAbandon {
+        authorized_op: first.authorized_op,
+        source_epoch: first.source_epoch,
+        namespace: 0,
+        incarnation: 1,
+        target_digest: 77,
+    };
+    let apply_abandon = |handover: &mut Handover, op: u64, cmd: &GroupAbandon| -> Applied {
+        let payload = cmd.encode();
+        handover.apply_prepared(
+            &PrepareHeader {
+                operation: Operation::StateMachineCommand,
+                op,
+                group: 0,
+                partition_incarnation: 1,
+                checksum: 123,
+                ..PrepareHeader::default()
+            },
+            MachineCommand {
+                kind: ABANDON_MOVE,
+                payload: &payload,
+            },
+        )
+    };
+
+    let mut abandoned_first = Handover::default();
+    assert_eq!(
+        apply_abandon(&mut abandoned_first, 2, &abandon),
+        Applied::Changed
+    );
+    assert_eq!(
+        apply_abandon(&mut abandoned_first, 3, &abandon),
+        Applied::Refused
+    );
+    assert_eq!(apply_cut(&mut abandoned_first, 4, &first), Applied::Refused);
+    assert!(abandoned_first.open_cut().is_none());
+    assert_eq!(
+        abandoned_first.abandoned_move(first.authorized_op),
+        Some(AppliedAbandon {
+            op: 2,
+            abandon,
+            checksum: 123
+        })
+    );
+
+    let mut snapshot = Vec::new();
+    abandoned_first.snapshot_into(&mut snapshot);
+    assert_eq!(snapshot.len(), abandoned_first.snapshot_size());
+    let mut restored = Handover::default();
+    restored
+        .restore(&snapshot)
+        .expect("restore extended handover");
+    assert_eq!(restored, abandoned_first);
+    assert_eq!(apply_cut(&mut restored, 5, &first), Applied::Refused);
+
+    let mut next_move = first;
+    next_move.authorized_op = first.authorized_op + 1;
+    assert_eq!(apply_cut(&mut restored, 6, &next_move), Applied::Changed);
+    assert_eq!(
+        apply_confirm(&mut restored, 7, next_move.confirm()),
+        Applied::Changed
+    );
+    let mut combined_snapshot = Vec::new();
+    restored.snapshot_into(&mut combined_snapshot);
+    assert_eq!(combined_snapshot.len(), restored.snapshot_size());
+    let mut restored_combined = Handover::default();
+    restored_combined
+        .restore(&combined_snapshot)
+        .expect("restore cut plus abandonment");
+    assert_eq!(restored_combined, restored);
+
+    let mut cut_first = Handover::default();
+    assert_eq!(apply_cut(&mut cut_first, 2, &first), Applied::Changed);
+    assert_eq!(apply_abandon(&mut cut_first, 3, &abandon), Applied::Refused);
+    assert!(cut_first.abandoned_move(first.authorized_op).is_none());
+    assert_eq!(
+        apply_confirm(&mut cut_first, 4, first.confirm()),
+        Applied::Changed
+    );
+    assert_eq!(apply_abandon(&mut cut_first, 5, &abandon), Applied::Refused);
+}
+
+#[compio::test]
+async fn given_a_source_when_its_cut_commits_should_take_it_only_after_a_drain_and_seal_the_group()
+{
+    let mut partition = with_handover(test_partition_with_replicas(1));
+    let first = cut(0, 1, &[0, 1, 3], 0);
+    let request = partition.cut_request(&first, 1).expect("cut request");
+    assert_eq!(
+        refusal(&mut partition, request).await,
+        IggyError::TransientNotAccepted.as_code()
+    );
+    assert_eq!(head(&partition), 0);
+
+    partition.begin_handover_drain(Instant::now());
+    let late = partition.cut_request(&first, 2).expect("cut request");
+    Box::pin(partition.on_request(late, None)).await;
+    assert_eq!(head(&partition), 0, "an expired drain cannot propose a cut");
+    partition.begin_handover_drain(Instant::now() + Duration::from_secs(60));
+    assert!(partition.handover_drained());
+    let advance = AdvanceTieredFloor {
+        start: 0,
+        up_to: 9,
+        hash: [7; 32],
+    };
+    let write = partition
+        .advance_tiered_floor_request(&advance, 2)
+        .expect("advance request");
+    assert_eq!(
+        refusal(&mut partition, write).await,
+        IggyError::TransientNotAccepted.as_code()
+    );
+    let request = partition.cut_request(&first, 3).expect("cut request");
+    Box::pin(partition.on_request(request, None)).await;
+    assert_eq!(head(&partition), 1);
+    assert_eq!(partition.open_cut(), Some(first));
+
+    commit_all(&mut partition).await;
+    partition.end_handover_drain();
+    assert_eq!(
+        partition.handover().and_then(Handover::open_cut),
+        Some(AppliedCut { op: 1, cut: first })
+    );
+    for request in [
+        partition
+            .advance_tiered_floor_request(&advance, 4)
+            .expect("advance request"),
+        partition.confirm_request(&first, 5).expect("confirm"),
+        partition.cut_request(&first, 6).expect("cut request"),
+    ] {
+        assert_eq!(
+            refusal(&mut partition, request).await,
+            IggyError::TransientNotAccepted.as_code()
+        );
+    }
+    assert_eq!(head(&partition), 1);
+    assert!(
+        partition
+            .state_machine::<Handover>(HANDOVER_MACHINE)
+            .is_some()
+    );
+}
+
+/// An unactivated source checkpoints a committed abandonment as version 11,
+/// which no release floor may accompany. The restored copy keeps the fence,
+/// refuses the stale cut and drains and cuts for the next move.
+#[compio::test]
+async fn given_a_committed_abandonment_when_checkpointed_should_write_version_11_and_restore_the_fence()
+ {
+    let directory = tempfile::tempdir().expect("directory");
+    let path = partition_path(&directory);
+    let mut source = with_handover(test_partition_with_replicas(1));
+    source.set_partition_dir(path.clone());
+    let abandon = abandon_of(&source);
+    let request = source
+        .abandon_request(&abandon, 1)
+        .expect("abandon request");
+    Box::pin(source.on_request(request, None)).await;
+    commit_all(&mut source).await;
+    let checkpoint = source.consensus().commit_min();
+    let fence = source
+        .handover()
+        .and_then(|state| state.abandoned_move(AUTHORIZED_OP))
+        .expect("committed fence");
+    assert_eq!(fence.op, checkpoint);
+
+    let bytes = source
+        .encode_retry_checkpoint(checkpoint)
+        .expect("checkpoint");
+    let wire = &bytes[RETRY_CHECKPOINT_IDENTITY_LEN..bytes.len() - size_of::<u64>()];
+    assert_eq!(
+        (
+            &wire[..CONSUMER_OFFSETS_MAGIC.len()],
+            wire[CONSUMER_OFFSETS_MAGIC.len()]
+        ),
+        (
+            &CONSUMER_OFFSETS_MAGIC[..],
+            CONSUMER_OFFSETS_HANDOVER_VERSION
+        )
+    );
+    assert_eq!(CONSUMER_OFFSETS_HANDOVER_VERSION, 11);
+    let decoded = ConsumerOffsetsWire::decode(wire).expect("version 11 decodes");
+    assert_eq!(
+        decoded.encode(),
+        wire,
+        "version 11 re-encodes byte for byte"
+    );
+    assert!(
+        decoded
+            .machines
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.machines().any(|(id, _)| id == HANDOVER_MACHINE))
+    );
+    for version in [10, 12] {
+        let mut stamped = wire.to_vec();
+        stamped[CONSUMER_OFFSETS_MAGIC.len()] = version;
+        let trailer = stamped.len() - size_of::<u64>();
+        let checksum = consensus::state_artifact_checksum(&stamped[..trailer]);
+        stamped[trailer..].copy_from_slice(&checksum.to_le_bytes());
+        assert_eq!(
+            ConsumerOffsetsWire::decode(&stamped),
+            Err(ConsumerOffsetsWireError::InvalidActivationFloor),
+            "version {version} requires a release floor"
+        );
+    }
+
+    Box::pin(source.persist_retry_checkpoint(checkpoint))
+        .await
+        .expect("persists");
+    drop(source);
+    let mut recovered = with_handover(test_partition_with_replicas(1));
+    recovered.set_partition_dir(path);
+    Box::pin(recovered.restore_retry_checkpoint(checkpoint))
+        .await
+        .expect("restores version 11");
+    recovered
+        .consensus()
+        .restore_commit_state(checkpoint, checkpoint);
+    recovered.consensus().sequencer().set_sequence(checkpoint);
+    assert_eq!(
+        recovered
+            .handover()
+            .and_then(|state| state.abandoned_move(AUTHORIZED_OP)),
+        Some(fence)
+    );
+
+    recovered.begin_handover_drain(Instant::now() + Duration::from_secs(60));
+    let stale = cut(0, 1, &[0, 1, 3], 0);
+    let request = recovered.cut_request(&stale, 2).expect("cut request");
+    assert_eq!(
+        refusal(&mut recovered, request).await,
+        IggyError::TransientNotAccepted.as_code()
+    );
+    assert_eq!(
+        head(&recovered),
+        checkpoint,
+        "the abandoned move cannot cut"
+    );
+    let next = GroupCut {
+        authorized_op: AUTHORIZED_OP + 1,
+        ..stale
+    };
+    let request = recovered.cut_request(&next, 3).expect("cut request");
+    Box::pin(recovered.on_request(request, None)).await;
+    commit_all(&mut recovered).await;
+    assert_eq!(
+        recovered.handover().and_then(Handover::open_cut),
+        Some(AppliedCut {
+            op: checkpoint + 1,
+            cut: next
+        })
+    );
+}
+
+/// The abandonment of [`AUTHORIZED_OP`] in the static source of `partition`.
+fn abandon_of<B: MessageBus>(partition: &IggyPartition<B>) -> GroupAbandon {
+    GroupAbandon {
+        authorized_op: AUTHORIZED_OP,
+        source_epoch: ConfigurationEpoch::STATIC,
+        namespace: partition.consensus().group(),
+        incarnation: partition.created_revision(),
+        target_digest: 77,
+    }
+}
+
+fn cut(source: u64, target: u64, nodes: &[u8], designated: u8) -> GroupCut {
+    let incarnations: Vec<_> = nodes
+        .iter()
+        .map(|node| StorageIncarnation::from(u128::from(*node) + 100))
+        .collect();
+    GroupCut {
+        authorized_op: AUTHORIZED_OP,
+        source_epoch: ConfigurationEpoch::from(source),
+        target: GroupConfiguration::new(
+            ConfigurationEpoch::from(target),
+            ReplicaSet::new(nodes).expect("members"),
+            &incarnations,
+        )
+        .expect("target"),
+        designated,
+    }
+}
+
+fn apply_cut(handover: &mut Handover, op: u64, cut: &GroupCut) -> Applied {
+    let payload = cut.encode();
+    handover.apply(
+        op,
+        MachineCommand {
+            kind: CUT_GROUP,
+            payload: &payload,
+        },
+    )
+}
+
+fn apply_confirm(handover: &mut Handover, op: u64, confirm: GroupConfirm) -> Applied {
+    let payload = confirm.encode();
+    handover.apply(
+        op,
+        MachineCommand {
+            kind: CONFIRM_GROUP,
+            payload: &payload,
+        },
+    )
+}
+
+fn confirmed(mut handover: Handover, cut: &GroupCut) -> Handover {
+    apply_confirm(&mut handover, 4, cut.confirm());
+    handover
+}
+
+/// The checksum and entry of each op a primary journals for a floor advance
+/// by `hash` at op 1 and the cut `first` at op 2.
+async fn journal_floor_then_cut(hash: [u8; 32], first: &GroupCut) -> [(u128, Frozen<4096>); 2] {
+    let mut source = with_handover(test_partition_on_shared_bus(3));
+    let advance = AdvanceTieredFloor {
+        start: 0,
+        up_to: 9,
+        hash,
+    };
+    let write = source
+        .advance_tiered_floor_request(&advance, 1)
+        .expect("advance request");
+    Box::pin(source.on_request(write, None)).await;
+    commit_all(&mut source).await;
+    source.begin_handover_drain(Instant::now() + Duration::from_secs(60));
+    let request = source.cut_request(first, 2).expect("cut request");
+    Box::pin(source.on_request(request, None)).await;
+    let journal = &source.log.journal().inner;
+    [1, 2].map(|op| {
+        (
+            journal.header_by_op(op).expect("journaled").checksum,
+            journal.repair_entry(op).expect("journaled"),
+        )
+    })
+}
+
+#[compio::test]
+async fn given_a_committed_cut_when_the_copy_stays_in_the_source_should_seal_it_for_reads() {
+    let mut partition = with_handover(test_partition_with_replicas(1));
+    let first = cut(0, 1, &[0, 1, 3], 0);
+    assert!(!partition.sealed_source(), "no cut, no seal");
+
+    partition.begin_handover_drain(Instant::now() + Duration::from_secs(60));
+    let request = partition.cut_request(&first, 1).expect("cut request");
+    Box::pin(partition.on_request(request, None)).await;
+    commit_all(&mut partition).await;
+    partition.end_handover_drain();
+    assert!(partition.sealed_source());
+}
+
+#[compio::test]
+async fn given_a_draining_source_when_it_enters_the_target_should_end_the_drain_and_stay_sealed() {
+    let mut partition = with_handover(test_partition_on_shared_bus(1));
+    let first = cut(0, 1, &[0, 1, 3], 0);
+    partition.begin_handover_drain(Instant::now() + Duration::from_secs(60));
+    let request = partition.cut_request(&first, 1).expect("cut request");
+    Box::pin(partition.on_request(request, None)).await;
+    commit_all(&mut partition).await;
+    let target_view = target_view_after(
+        partition.consensus().view(),
+        first.target.members().nodes(),
+        first.designated_node(),
+    )
+    .expect("target view");
+
+    partition
+        .enter_cut_target(target_view)
+        .expect("enters the target");
+
+    assert_eq!(partition.handover_drain_deadline(), None);
+    let advance = AdvanceTieredFloor {
+        start: 0,
+        up_to: 9,
+        hash: [7; 32],
+    };
+    let write = partition
+        .advance_tiered_floor_request(&advance, 2)
+        .expect("advance request");
+    assert_eq!(
+        refusal(&mut partition, write).await,
+        IggyError::TransientNotAccepted.as_code()
+    );
+}
+
+#[compio::test]
+async fn given_a_cut_journaled_in_an_earlier_view_when_entering_at_the_recorded_target_view_should_enter_it()
+ {
+    let mut partition = with_handover(test_partition_on_shared_bus(3));
+    let first = cut(0, 1, &[0, 1, 3], 0);
+    partition.begin_handover_drain(Instant::now() + Duration::from_secs(60));
+    let request = partition.cut_request(&first, 1).expect("cut request");
+    Box::pin(partition.on_request(request, None)).await;
+    commit_all(&mut partition).await;
+    let members = first.target.members();
+    let (nodes, designated) = (members.nodes(), first.designated_node());
+    let journaled = target_view_after(partition.consensus().view(), nodes, designated);
+    // Another replica journaled the cut restamped in view 3 and reported first.
+    let recorded = target_view_after(3, nodes, designated).expect("target view");
+    assert_ne!(journaled, Some(recorded));
+
+    partition
+        .enter_cut_target(recorded)
+        .expect("enters the target");
+
+    assert_eq!(partition.consensus().view(), recorded);
+    assert_eq!(partition.consensus().configuration_epoch(), 1);
+}
+
+#[compio::test]
+async fn given_a_learner_journal_when_metadata_names_the_cut_should_advance_the_commit_only_over_a_suffix_chained_to_it()
+ {
+    let first = cut(0, 1, &[0, 1, 3], 0);
+    let canonical = journal_floor_then_cut([7; 32], &first).await;
+    let divergent = journal_floor_then_cut([8; 32], &first).await;
+    let cut_checksum = canonical[1].0;
+    assert_ne!(canonical[0].0, divergent[0].0);
+
+    let holes = test_partition_on_shared_bus(3);
+    assert!(
+        holes.commit_through_cut(2, cut_checksum),
+        "repair fills the holes from the source"
+    );
+    assert_eq!(holes.consensus().commit_max(), 2);
+
+    let chained = test_partition_on_shared_bus(3);
+    for (_, entry) in &canonical {
+        chained
+            .log
+            .journal()
+            .inner
+            .append(entry.clone())
+            .await
+            .expect("appends");
+    }
+    assert!(!chained.commit_through_cut(2, cut_checksum ^ 1));
+    assert!(
+        !chained.commit_through_cut(3, cut_checksum),
+        "an op journaled below a hole is unproven"
+    );
+    assert_eq!(chained.consensus().commit_max(), 0);
+    assert!(chained.commit_through_cut(2, cut_checksum));
+    assert_eq!(chained.consensus().commit_max(), 2);
+
+    let forked = test_partition_on_shared_bus(3);
+    for (_, entry) in [&divergent[0], &canonical[1]] {
+        forked
+            .log
+            .journal()
+            .inner
+            .append(entry.clone())
+            .await
+            .expect("appends");
+    }
+    assert!(
+        !forked.commit_through_cut(2, cut_checksum),
+        "the suffix forks below the cut"
+    );
+    assert_eq!(forked.consensus().commit_max(), 0);
+}
+
+#[test]
+fn given_a_confirmed_copy_when_its_history_is_quarantined_should_witness_nothing() {
+    let first = cut(0, 1, &[0, 1, 3], 0);
+    let mut handover = Handover::default();
+    apply_cut(&mut handover, 3, &first);
+    let mut partition = test_partition_with_replicas(1);
+    partition
+        .register_state_machine(Box::new(confirmed(handover, &first)))
+        .expect("registers");
+    assert_eq!(
+        partition.witnessed_cut(),
+        Some(AppliedCut { op: 3, cut: first })
+    );
+
+    partition.begin_quarantine(partition.consensus().commit_min());
+    assert_eq!(partition.witnessed_cut(), None);
+}
+
+#[compio::test]
+async fn given_a_staged_learner_when_the_primary_commits_past_it_should_report_it_staged_only_within_the_lag()
+ {
+    let mut partition = with_handover(test_partition_with_replicas(1));
+    assert!(
+        !partition.learner_staged(3, 0),
+        "no progress is no evidence"
+    );
+
+    let advance = AdvanceTieredFloor {
+        start: 0,
+        up_to: 9,
+        hash: [7; 32],
+    };
+    for request in 1..=3 {
+        let write = partition
+            .advance_tiered_floor_request(&advance, request)
+            .expect("advance request");
+        Box::pin(partition.on_request(write, None)).await;
+    }
+    commit_all(&mut partition).await;
+    assert_eq!(partition.consensus().commit_min(), 3);
+
+    partition.note_staged(3, 2);
+    partition.note_staged(3, 1);
+    assert!(!partition.learner_staged(3, 0));
+    assert!(partition.learner_staged(3, 1));
+    partition.note_staged(3, 3);
+    assert!(partition.learner_staged(3, 0));
+
+    partition.retain_staged(|node| node != 3);
+    assert!(
+        !partition.learner_staged(3, 0),
+        "a learner no longer staged is forgotten"
+    );
+}
+
+#[compio::test]
+async fn given_an_empty_group_when_a_learner_takes_its_view_should_count_it_staged_until_an_op_commits()
+ {
+    let mut partition = with_handover(test_partition_with_replicas(1));
+    partition.note_view_served(3);
+    assert!(
+        partition.learner_staged(3, 0),
+        "nothing committed is all the history"
+    );
+
+    let advance = AdvanceTieredFloor {
+        start: 0,
+        up_to: 9,
+        hash: [7; 32],
+    };
+    let write = partition
+        .advance_tiered_floor_request(&advance, 1)
+        .expect("advance request");
+    Box::pin(partition.on_request(write, None)).await;
+    commit_all(&mut partition).await;
+    assert!(!partition.learner_staged(3, 0), "the view holds no op");
+    partition.note_view_served(4);
+    assert!(!partition.learner_staged(4, 0), "the view holds no op");
+}
+
+/// Registered the way every builder does it. Boxed: a partition is large.
+fn with_handover<B: MessageBus>(partition: IggyPartition<B>) -> Box<IggyPartition<B>> {
+    let mut partition = Box::new(partition);
+    partition
+        .register_builtin_state_machines()
+        .expect("registers");
+    partition
+}
+
+#[test]
+fn given_a_new_cut_when_the_journal_is_lost_should_preserve_the_prepare_view_and_checksum() {
+    let cut = cut(0, 1, &[0, 1, 2], 0);
+    let mut machine = Handover::default();
+    let header = PrepareHeader {
+        operation: Operation::StateMachineCommand,
+        op: 7,
+        checksum: 123,
+        view: 19,
+        ..PrepareHeader::default()
+    };
+    assert_eq!(
+        machine.apply_prepared(
+            &header,
+            MachineCommand {
+                kind: CUT_GROUP,
+                payload: &cut.encode()
+            }
+        ),
+        Applied::Changed
+    );
+    let mut bytes = Vec::new();
+    machine.snapshot_into(&mut bytes);
+    assert_eq!(bytes.len(), machine.snapshot_size());
+    for end in 1..bytes.len() {
+        assert!(
+            Handover::default().restore(&bytes[..end]).is_err(),
+            "truncated cut accepted at {end}"
+        );
+    }
+    let mut restored = Handover::default();
+    restored
+        .restore(&bytes)
+        .expect("checkpoint from committed cut");
+    let mut partition = test_partition_with_replicas(1);
+    partition
+        .register_state_machine(Box::new(restored))
+        .expect("recovered machine");
+    assert_eq!(
+        partition.committed_cut(),
+        Some((AppliedCut { op: 7, cut }, 123, 19))
+    );
+}
+
+#[test]
+fn given_repeated_abandonments_when_replaying_should_keep_the_latest_fence_in_constant_space() {
+    let mut machine = Handover::default();
+    let mut size = None;
+    for op in 1..=1025 {
+        let abandon = GroupAbandon {
+            authorized_op: op,
+            source_epoch: ConfigurationEpoch::STATIC,
+            namespace: 0,
+            incarnation: 1,
+            target_digest: 77,
+        };
+        let header = PrepareHeader {
+            operation: Operation::StateMachineCommand,
+            op,
+            group: 0,
+            partition_incarnation: 1,
+            checksum: u128::from(op),
+            ..PrepareHeader::default()
+        };
+        let command = MachineCommand {
+            kind: ABANDON_MOVE,
+            payload: &abandon.encode(),
+        };
+        assert_eq!(machine.apply_prepared(&header, command), Applied::Changed);
+        assert_eq!(
+            *size.get_or_insert_with(|| machine.snapshot_size()),
+            machine.snapshot_size()
+        );
+    }
+    let mut bytes = Vec::new();
+    machine.snapshot_into(&mut bytes);
+    let mut restored = Handover::default();
+    restored.restore(&bytes).expect("latest abandonment");
+    assert!(restored.abandoned_move(1025).is_some());
+    assert_eq!(
+        apply_cut(&mut restored, 1026, &cut(0, 1, &[0, 1, 2], 0)),
+        Applied::Refused
+    );
+}

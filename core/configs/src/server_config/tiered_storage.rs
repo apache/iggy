@@ -32,6 +32,7 @@ use configs::{ConfigEnv, DisplayFromStrOrNumber};
 use iggy_common::{FRESH_UPLOAD_INTERVAL_MAX, IggyByteSize, IggyDuration, Validatable};
 use serde::{Deserialize, Serialize};
 use serde_with::serde_as;
+use server_common::disk_io::BLOCK_SIZE;
 use std::fmt::{self, Debug, Display, Formatter};
 use std::ops::RangeInclusive;
 use std::time::Duration;
@@ -63,9 +64,10 @@ pub const PART_SIZE_MIN: u64 = 5 * 1024 * 1024;
 /// The most bytes of a part: S3's maximum.
 pub const PART_SIZE_MAX: u64 = 5 * 1024 * 1024 * 1024;
 
-/// The shortest grace of the sweep of abandoned uploads in parts. An upload
-/// in parts gives up at half the grace, and the other half covers the skew
-/// between the clocks of the node and of the store, up to the 15 minutes
+/// The shortest grace of the sweep of abandoned uploads in parts.
+///
+/// An upload in parts gives up at half the grace, and the other half covers the
+/// skew between the clocks of the node and of the store, up to the 15 minutes
 /// that S3 accepts in a signature.
 pub const ABANDONED_UPLOAD_GRACE_MIN: Duration = Duration::from_mins(30);
 
@@ -73,16 +75,18 @@ pub const ABANDONED_UPLOAD_GRACE_MIN: Duration = Duration::from_mins(30);
 /// names.
 pub const GCS_ENDPOINT: &str = "https://storage.googleapis.com";
 
-/// The smallest `long_term_backlog_limit` other than zero: what one
-/// long-term segment holds at most. A rewrite stores one segment at a time,
-/// so a lower limit would slow the sends to a partition whose rewrites keep
-/// up.
+/// The smallest `long_term_backlog_limit` other than zero: what one long-term
+/// segment holds at most.
+///
+/// A rewrite stores one segment at a time, so a lower limit would slow the
+/// sends to a partition whose rewrites keep up.
 pub const LONG_TERM_BACKLOG_LIMIT_MIN: u64 = 64 * 1024 * 1024;
 
-/// The smallest `fresh_pending_bytes` and `fresh_partition_pending_bytes`:
-/// the bytes of messages at which a fresh object closes. Below it, the
-/// sends of one shard, or of one partition, could not fill an object, so
-/// each object would wait for the upload interval.
+/// The smallest `fresh_pending_bytes` and `fresh_partition_pending_bytes`: the
+/// bytes of messages at which a fresh object closes.
+///
+/// Below it, the sends of one shard, or of one partition, could not fill an
+/// object, so each object would wait for the upload interval.
 pub const FRESH_PENDING_BYTES_MIN: u64 = 4 * 1024 * 1024;
 
 /// The shortest `orphan_grace` other than zero. A store gives the moment of
@@ -103,7 +107,7 @@ pub enum TieredStorageBackend {
     None,
     /// A directory on a filesystem.
     Fs,
-    /// S3, or a store with the same API, such as MinIO, Ceph RGW or R2.
+    /// S3, or a store with the same API, such as `MinIO`, Ceph RGW or R2.
     S3,
     /// Google Cloud Storage, over its JSON API, set up in `[tiered_storage.gcs]`.
     Gcs,
@@ -177,12 +181,15 @@ impl Display for GcsAuth {
 #[derive(Debug, Default, Deserialize, Serialize, Clone, PartialEq, Eq, ConfigEnv)]
 #[serde(deny_unknown_fields)]
 pub struct GcsConfig {
+    /// The bucket that holds the objects.
     #[serde(default)]
     pub bucket: String,
     /// The URL of the JSON API, empty for Google Cloud Storage. An emulator
     /// takes its own URL, such as `http://localhost:4443`.
     #[serde(default)]
     pub endpoint: String,
+    /// Where the access tokens come from: `auto` takes the first source of
+    /// Google's application default credentials, and `none` sends none.
     #[serde(default)]
     #[config_env(leaf)]
     pub auth: GcsAuth,
@@ -229,10 +236,13 @@ impl Display for GcsConfig {
     }
 }
 
+/// The `[tiered_storage]` section: the object store that holds segments
+/// past the local disk, and the tier service that moves them.
 #[serde_as]
 #[derive(Deserialize, Serialize, Clone, ConfigEnv)]
 #[serde(deny_unknown_fields)]
 pub struct TieredStorageConfig {
+    /// The kind of store: `none`, `fs`, `s3`, `gcs` or `mock_s3`.
     #[serde(default)]
     #[config_env(leaf)]
     pub backend: TieredStorageBackend,
@@ -273,6 +283,8 @@ pub struct TieredStorageConfig {
     /// The bucket and the access tokens of the `gcs` backend.
     #[serde(default)]
     pub gcs: GcsConfig,
+    /// How many jobs of each class run at once on a shard, and the bytes
+    /// they hold.
     #[serde(default)]
     pub jobs: TierJobsConfig,
     /// The latency of the `mock_s3` backend.
@@ -434,7 +446,7 @@ pub struct TieredStorageConfig {
 ///
 /// Segment uploads, fresh uploads, object deletes, cold reads that a poll
 /// waits for, readahead and housekeeping go through the tier service.
-#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, ConfigEnv)]
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq, ConfigEnv)]
 #[serde(deny_unknown_fields)]
 pub struct TierJobsConfig {
     /// Fetches that a waiting poll needs.
@@ -444,6 +456,8 @@ pub struct TierJobsConfig {
     #[serde(default = "default_demand_fetch_bytes")]
     #[config_env(leaf)]
     pub demand_fetch_bytes: IggyByteSize,
+    /// Uploads of sealed segments and the other puts of their job class, such
+    /// as manifests. Sealed segments leave one slot to the others.
     #[serde(default = "default_uploads")]
     pub uploads: u32,
     /// The bytes of the segments that uploads send. A segment larger than
@@ -458,9 +472,11 @@ pub struct TierJobsConfig {
     /// Readahead that no poll waits for yet.
     #[serde(default = "default_speculative_fetches")]
     pub speculative_fetches: u32,
+    /// The bytes that readahead holds in memory.
     #[serde(default = "default_speculative_fetch_bytes")]
     #[config_env(leaf)]
     pub speculative_fetch_bytes: IggyByteSize,
+    /// Object deletes.
     #[serde(default = "default_deletes")]
     pub deletes: u32,
     /// Sweeps and verify passes, which start only while no fetch or upload
@@ -474,17 +490,28 @@ pub struct TierJobsConfig {
     #[serde(default = "default_second_attempts")]
     pub second_attempts: u32,
     /// Parts of uploads in parts in flight at once, over all the uploads in
-    /// parts of the shard. An upload with no part in flight sends one even
-    /// when they are all taken.
+    /// parts of the shard, and the part copies of the merged segments that
+    /// the node builds from its copy of a geo peer. An upload or a build with
+    /// no part in flight sends one even when they are all taken.
     #[serde(default = "default_parts_in_flight")]
     pub parts_in_flight: u32,
+    /// Jobs of the copies of the segments of the geo peers that keep a copy,
+    /// in each tier service of a shard: the copies inside this cluster's
+    /// store, the builds of merged segments from them, and the objects of each
+    /// peer that stream through the node. A copy inside the store holds no
+    /// byte of the node, so these have slots of their own and never wait
+    /// behind a segment upload. The small reads and the manifest writes of
+    /// the copies have slots apart from them.
+    #[serde(default = "default_peer_copies")]
+    pub peer_copies: u32,
 }
 
-/// What the `mock_s3` backend adds to the time of each store call. Its
-/// objects stay in the memory of the server, so the shards share them and a
+/// What the `mock_s3` backend adds to the time of each store call.
+///
+/// Its objects stay in the memory of the server, so the shards share them and a
 /// stop loses them. Each latency is shorter than the timeout of its call.
 #[serde_as]
-#[derive(Debug, Default, Deserialize, Serialize, Clone, PartialEq, ConfigEnv)]
+#[derive(Debug, Default, Deserialize, Serialize, Clone, PartialEq, Eq, ConfigEnv)]
 #[serde(deny_unknown_fields)]
 pub struct MockS3Config {
     /// Each put, from the end of its body to its answer.
@@ -561,6 +588,7 @@ impl Default for TierJobsConfig {
             housekeeping: default_housekeeping(),
             second_attempts: default_second_attempts(),
             parts_in_flight: default_parts_in_flight(),
+            peer_copies: default_peer_copies(),
         }
     }
 }
@@ -574,7 +602,7 @@ impl Debug for TieredStorageConfig {
 
 impl TieredStorageConfig {
     /// What the printed configuration shows for the credentials.
-    fn credentials(&self) -> &'static str {
+    const fn credentials(&self) -> &'static str {
         if self.access_key_id.is_empty() && self.secret_access_key.is_empty() {
             "none"
         } else {
@@ -637,7 +665,8 @@ impl Display for TierJobsConfig {
             f,
             "{{ demand_fetches: {}, demand_fetch_bytes: {}, uploads: {}, upload_bytes: {}, \
              fresh_uploads: {}, speculative_fetches: {}, speculative_fetch_bytes: {}, \
-             deletes: {}, housekeeping: {}, second_attempts: {}, parts_in_flight: {} }}",
+             deletes: {}, housekeeping: {}, second_attempts: {}, parts_in_flight: {}, \
+             peer_copies: {} }}",
             self.demand_fetches,
             self.demand_fetch_bytes,
             self.uploads,
@@ -649,6 +678,7 @@ impl Display for TierJobsConfig {
             self.housekeeping,
             self.second_attempts,
             self.parts_in_flight,
+            self.peer_copies,
         )
     }
 }
@@ -725,22 +755,17 @@ impl TieredStorageConfig {
             ("demand_fetches", jobs.demand_fetches),
             ("uploads", jobs.uploads),
             ("fresh_uploads", jobs.fresh_uploads),
-            ("speculative_fetches", jobs.speculative_fetches),
             ("deletes", jobs.deletes),
             ("housekeeping", jobs.housekeeping),
             ("second_attempts", jobs.second_attempts),
             ("parts_in_flight", jobs.parts_in_flight),
+            ("peer_copies", jobs.peer_copies),
         ];
         if let Some((name, _)) = counts.iter().find(|(_, count)| *count == 0) {
             return refuse(&format!("jobs.{name} must be greater than zero"));
         }
-        let bytes = [
-            ("demand_fetch_bytes", jobs.demand_fetch_bytes),
-            ("upload_bytes", jobs.upload_bytes),
-            ("speculative_fetch_bytes", jobs.speculative_fetch_bytes),
-        ];
-        if let Some((name, _)) = bytes.iter().find(|(_, size)| size.as_bytes_u64() == 0) {
-            return refuse(&format!("jobs.{name} must be greater than zero"));
+        if jobs.upload_bytes.as_bytes_u64() == 0 {
+            return refuse("jobs.upload_bytes must be greater than zero");
         }
         let durations = [
             ("request_timeout", self.request_timeout, TIMEOUT_BOUNDS),
@@ -832,11 +857,32 @@ impl TieredStorageConfig {
         Ok(())
     }
 
-    /// The block size, size and readahead of a cache that is on. A cache
-    /// that is off keeps nothing that reads fetch, and none of them take
-    /// effect. The messages give exact bytes: rounded, a value one byte past
-    /// a bound prints as the bound.
+    /// Direct reads use aligned blocks and demand permits even when the
+    /// object store or read cache is disabled.
+    pub(super) fn validate_direct_cache(&self) -> Result<(), ConfigurationError> {
+        let block = self.read_cache_block_size.as_bytes_u64();
+        if !(READ_CACHE_BLOCK_SIZE_MIN..=READ_CACHE_BLOCK_SIZE_MAX).contains(&block)
+            || !block.is_multiple_of(BLOCK_SIZE as u64)
+        {
+            return refuse(&format!(
+                "read_cache_block_size must be between {READ_CACHE_BLOCK_SIZE_MIN} and {READ_CACHE_BLOCK_SIZE_MAX} bytes in multiples of {BLOCK_SIZE} for partition.disk_io = direct"
+            ));
+        }
+        self.validate_read_cache()
+    }
+
+    /// Local and remote reads share these limits. Report exact bytes so a
+    /// value one byte past a bound does not round to the bound.
     fn validate_read_cache(&self) -> Result<(), ConfigurationError> {
+        if self.jobs.demand_fetch_bytes.as_bytes_u64() == 0 {
+            return refuse("jobs.demand_fetch_bytes must be greater than zero");
+        }
+        if self.jobs.speculative_fetch_bytes.as_bytes_u64() == 0 {
+            return refuse("jobs.speculative_fetch_bytes must be greater than zero");
+        }
+        if self.jobs.speculative_fetches == 0 {
+            return refuse("jobs.speculative_fetches must be greater than zero");
+        }
         let cache_size = self.read_cache_size.as_bytes_u64();
         if cache_size == 0 {
             return Ok(());
@@ -946,11 +992,11 @@ fn default_prefix() -> String {
     "iggy".to_owned()
 }
 
-fn default_request_timeout() -> IggyDuration {
+const fn default_request_timeout() -> IggyDuration {
     IggyDuration::new_from_secs(30)
 }
 
-fn default_progress_timeout() -> IggyDuration {
+const fn default_progress_timeout() -> IggyDuration {
     IggyDuration::new_from_secs(30)
 }
 
@@ -958,30 +1004,30 @@ const fn default_max_attempts() -> u32 {
     3
 }
 
-fn default_retry_delay() -> IggyDuration {
+const fn default_retry_delay() -> IggyDuration {
     IggyDuration::new(std::time::Duration::from_millis(200))
 }
 
-fn default_max_retry_delay() -> IggyDuration {
+const fn default_max_retry_delay() -> IggyDuration {
     IggyDuration::new_from_secs(5)
 }
 
-fn default_put_attempt_stall_timeout() -> IggyDuration {
+const fn default_put_attempt_stall_timeout() -> IggyDuration {
     IggyDuration::new_from_secs(1)
 }
 
-fn default_put_attempt_answer_timeout() -> IggyDuration {
+const fn default_put_attempt_answer_timeout() -> IggyDuration {
     IggyDuration::new_from_secs(5)
 }
 
 /// With `default_second_attempt_after_per_mib`, about the 99th percentile of
 /// a put of each size measured on GCS, so about one put in a hundred gets a
 /// second attempt.
-fn default_second_attempt_after() -> IggyDuration {
+const fn default_second_attempt_after() -> IggyDuration {
     IggyDuration::new(Duration::from_millis(300))
 }
 
-fn default_second_attempt_after_per_mib() -> IggyDuration {
+const fn default_second_attempt_after_per_mib() -> IggyDuration {
     IggyDuration::new(Duration::from_millis(60))
 }
 
@@ -989,7 +1035,7 @@ fn default_part_size() -> IggyByteSize {
     IggyByteSize::from(8 * 1024 * 1024)
 }
 
-fn default_abandoned_upload_grace() -> IggyDuration {
+const fn default_abandoned_upload_grace() -> IggyDuration {
     IggyDuration::new_from_secs(60 * 60)
 }
 
@@ -1005,7 +1051,7 @@ fn default_read_ahead() -> IggyByteSize {
     IggyByteSize::from(2 * 1024 * 1024)
 }
 
-fn default_fresh_upload_interval() -> IggyDuration {
+const fn default_fresh_upload_interval() -> IggyDuration {
     IggyDuration::new(Duration::from_millis(10))
 }
 
@@ -1021,7 +1067,7 @@ fn default_fresh_partition_pending_bytes() -> IggyByteSize {
     IggyByteSize::from(8 * 1024 * 1024)
 }
 
-fn default_orphan_grace() -> IggyDuration {
+const fn default_orphan_grace() -> IggyDuration {
     IggyDuration::new(Duration::from_hours(6))
 }
 
@@ -1066,6 +1112,10 @@ const fn default_second_attempts() -> u32 {
 }
 
 const fn default_parts_in_flight() -> u32 {
+    8
+}
+
+const fn default_peer_copies() -> u32 {
     8
 }
 
@@ -1331,6 +1381,24 @@ mod tests {
             config.read_cache_size, config.read_cache_block_size, config.read_ahead
         );
         assert!(config.to_string().contains(&printed), "{config}");
+    }
+
+    #[test]
+    fn given_direct_io_without_a_backend_when_cache_is_off_should_still_validate_block_size_and_budgets()
+     {
+        let mut config = read_cache("0", "64 KiB", "0");
+        config.backend = TieredStorageBackend::None;
+        config.jobs.demand_fetches = 0;
+        assert!(config.validate_direct_cache().is_ok());
+        assert!(config.validate_tuning().is_err());
+        config.read_cache_block_size = IggyByteSize::from(READ_CACHE_BLOCK_SIZE_MIN + 1);
+        assert!(config.validate_direct_cache().is_err());
+        config.read_cache_block_size = IggyByteSize::from(READ_CACHE_BLOCK_SIZE_MIN);
+        config.jobs.demand_fetch_bytes = IggyByteSize::from(0);
+        assert!(matches!(
+            config.validate_direct_cache(),
+            Err(ConfigurationError::InvalidConfigurationValue)
+        ));
     }
 
     fn read_cache(size: &str, block_size: &str, read_ahead: &str) -> TieredStorageConfig {
@@ -1837,6 +1905,26 @@ mod tests {
         ] {
             assert!(printed.contains(shown), "{shown} in {printed}");
         }
+    }
+
+    #[test]
+    fn given_the_peer_copies_key_when_reading_the_section_should_default_take_and_refuse_zero() {
+        let default: TieredStorageConfig =
+            serde_json::from_str(r#"{"backend": "s3", "bucket": "b", "region": "r"}"#).unwrap();
+        let set: TieredStorageConfig = serde_json::from_str(
+            r#"{"backend": "s3", "bucket": "b", "region": "r", "jobs": {"peer_copies": 32}}"#,
+        )
+        .unwrap();
+        let zero: TieredStorageConfig = serde_json::from_str(
+            r#"{"backend": "s3", "bucket": "b", "region": "r", "jobs": {"peer_copies": 0}}"#,
+        )
+        .unwrap();
+
+        assert_eq!(default.jobs.peer_copies, 8);
+        assert!(default.to_string().contains("peer_copies: 8"), "{default}");
+        assert_eq!(set.jobs.peer_copies, 32);
+        assert!(set.validate().is_ok(), "{set}");
+        assert!(zero.validate().is_err(), "{zero}");
     }
 
     #[test]

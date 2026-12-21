@@ -20,20 +20,42 @@ use super::{
     SEGMENT_SIZE_OVERSHOOT_BYTES, ServedOffer, ServedStateTransfer, TransferDescriptor,
     serving_progress,
 };
-
+use crate::metadata_transfer::TransferTargetReply;
 use crate::served_reads::{LandedRead, ServedReadKey};
 use crate::shards_table::ShardsTable;
-use consensus::PartitionsHandle;
+use bytes::Bytes;
+use consensus::VsrConsensus;
+use consensus::{PartitionsHandle, ReplicaSet};
 use iggy_binary_protocol::{
     Command, ConsensusHeader, RequestStateChunkHeader, RequestStateTransferHeader, StateChunkHeader,
 };
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
-use partitions::IggyPartition;
-use partitions::state_transfer::TransferPeer;
-use server_common::sharding::IggyNamespace;
+use partitions::state_transfer::{PartitionStateTransferOffer, TransferPeer};
+use partitions::{IggyPartition, PartitionsConfig};
+use server_common::disk_io::DiskIo;
+use server_common::sharding::{IggyNamespace, PartitionLocation};
 use server_common::{Message, MessageBag};
 use std::rc::Rc;
+
+/// What one pass of `serve_partition_chunk` decided inside the offers borrow.
+enum ChunkAttempt {
+    Reply(Option<ChunkReply>),
+    Load {
+        log_path: String,
+        entry: consensus::StateArtifact,
+    },
+}
+
+/// The identity and progress of the serving replica, read once per chunk
+/// request, before the first pass.
+struct ChunkServing {
+    cluster: u128,
+    self_id: u8,
+    members: ReplicaSet,
+    view: u32,
+    commit_max: u64,
+}
 
 impl<B, MJ, S, M, T, SB> IggyShard<B, MJ, S, M, T, SB>
 where
@@ -94,8 +116,8 @@ where
     /// holds a slot, and its requesters share it. A fully served offer holds
     /// none: nothing pulls its payload any more, so the cache evicts it ahead
     /// of the payloads that live pulls keep using. Free slots go to refused
-    /// groups in the order of their first refusal, so a group whose transfer
-    /// just finished queues behind the groups that waited while it was served.
+    /// groups in the order of their first refusal. If none claims a free slot
+    /// for a full offer lifetime, the next queued group to retry can take it.
     pub(super) fn admit_partition_transfer(&self, namespace: u64) -> bool {
         let builds = self.partition_offer_builds.borrow();
         let offers = self.state_transfer_offers.borrow();
@@ -122,11 +144,22 @@ where
             .saturating_sub(holders.len());
         let mut waiters = self.partition_transfer_waiters.borrow_mut();
         let queued = waiters.iter().position(|(waiter, _)| *waiter == namespace);
-        if queued.unwrap_or(waiters.len()) < free {
+        // A faster receiver can rotate through groups just as each reaches
+        // the front. Bound the idle time on the donor's own clock.
+        let deadline = &self.partition_transfer_claim_deadline;
+        if free == 0 {
+            deadline.set(None);
+        } else if queued.unwrap_or(waiters.len()) < free
+            || (queued.is_some() && deadline.get().is_some_and(|tick| self.ticks() >= tick))
+        {
+            deadline.set(None);
             if let Some(position) = queued {
-                waiters.remove(position);
+                let _: (u64, u32) = waiters.remove(position);
             }
             return true;
+        } else if deadline.get().is_none() {
+            let window = u64::from(self.transfer_offer_expiry_ticks());
+            deadline.set(Some(self.ticks().saturating_add(window)));
         }
         match queued {
             Some(position) => waiters[position].1 = 0,
@@ -137,14 +170,14 @@ where
 
     /// Serve one partition `RequestStateTransfer`: build (or re-serve) this
     /// group's offer and answer with the descriptor.
-    #[allow(clippy::future_not_send)]
     pub(super) async fn on_partition_request_state_transfer(
         &self,
         msg: &Message<RequestStateTransferHeader>,
+        requester: TransferPeer,
     ) where
         B: MessageBus,
     {
-        self.serve_partition_transfer_request(*msg.header(), None)
+        self.serve_partition_transfer_request(*msg.header(), requester, None)
             .await;
     }
 
@@ -164,7 +197,6 @@ where
     /// retry interval that the bound leaves before the requester re-sends.
     /// With a larger cap, a request can miss that window, and its re-send then
     /// builds the offer in its own frame.
-    #[allow(clippy::future_not_send)]
     pub(super) async fn serve_parked_partition_transfer_requests(&self)
     where
         B: MessageBus,
@@ -179,23 +211,28 @@ where
                 .get_by_ns(&IggyNamespace::from_raw(key.0))
                 .is_some_and(IggyPartition::transfer_plan_pinned);
             if builds && build_started {
-                self.parked_partition_transfer_requests
+                let _: Option<ParkedTransferRequest> = self
+                    .parked_partition_transfer_requests
                     .borrow_mut()
                     .insert(key, request);
                 continue;
             }
             build_started |= builds;
-            self.serve_partition_transfer_request(request.header, Some(request.waited_ticks))
-                .await;
+            self.serve_partition_transfer_request(
+                request.header,
+                request.requester,
+                Some(request.waited_ticks),
+            )
+            .await;
         }
     }
 
     /// `parked_wait` holds the ticks that a parked request waited when the
     /// tick answers it, and `None` for a request from the wire.
-    #[allow(clippy::future_not_send, clippy::too_many_lines)]
     pub(super) async fn serve_partition_transfer_request(
         &self,
         header: RequestStateTransferHeader,
+        requester: TransferPeer,
         parked_wait: Option<u32>,
     ) where
         B: MessageBus,
@@ -219,21 +256,20 @@ where
         // Before anything keyed by the requester: an unvalidated id makes the
         // offer map 256 entries per served group, each pinning an offer for its
         // full expiry.
-        if !self.member_is_known(
-            partition.consensus().replica_count(),
-            header.replica,
+        if !self.transfer_requester_is_known(
+            partition.consensus(),
+            requester,
             "RequestStateTransfer",
         ) {
             return;
         }
-        let requester = TransferPeer::Member(header.replica);
         // Only a request that passed the gates replaces a parked one. A re-send
         // keeps the wait that its nonce already spent parked, so re-sends
         // cannot hold the build slot past the bound.
         let waited_ticks = parked_wait.unwrap_or_else(|| {
             self.parked_partition_transfer_requests
                 .borrow_mut()
-                .remove(&(header.group, header.replica))
+                .remove(&(header.group, requester))
                 .filter(|parked| parked.header.nonce == header.nonce)
                 .map_or(0, |parked| parked.waited_ticks)
         });
@@ -260,8 +296,7 @@ where
         let admitted =
             cached.is_some() || !serves_transfer || self.admit_partition_transfer(header.group);
         let tail_available = !serves_transfer
-            || (admitted
-                && partition.retain_transfer_tail(header.replica, header.nonce, self.ticks()));
+            || (admitted && partition.retain_transfer_tail(requester, header.nonce, self.ticks()));
 
         // One resolve, one send: the three outcomes differ only in the
         // descriptor they produce, and duplicating the send made it possible for
@@ -278,16 +313,8 @@ where
                          budget holds; refusing until a free slot reaches this group"
                     );
                 }
-                let (view, commit_max) = serving_progress(partition);
-                self.send_state_transfer_target(
-                    cluster,
-                    self_id,
-                    *partition.consensus().members(),
-                    requester,
-                    header.nonce,
-                    header.group,
-                    partition.created_revision(),
-                    TransferDescriptor::unavailable(true, view, commit_max),
+                self.refuse_partition_transfer_request(
+                    partition, &header, requester, cluster, self_id, true,
                 )
                 .await;
                 return;
@@ -304,111 +331,195 @@ where
                 Some(offer)
             }
             None => {
-                // Claim the admission slot for the whole build, not just for a
-                // completed offer: the checksum pass runs over several rounds
-                // and holds nothing in the offers map meanwhile.
-                self.partition_offer_builds
-                    .borrow_mut()
-                    .insert(header.group, 0);
-                let built = partition.state_transfer_offer(&config).await.and_then(|offer| {
-                    if partition.transfer_tail_available(header.replica, header.nonce, offer.commit_op) {
-                        Ok(offer)
-                    } else {
-                        partition.clear_state_transfer_offer_cache();
-                        Err(partitions::state_transfer::PartitionTransferUnavailable::RepairTailExpired)
-                    }
-                });
-                match built {
-                    Ok(offer) => {
-                        self.partition_offer_builds
-                            .borrow_mut()
-                            .remove(&header.group);
-                        tracing::info!(
-                            target: "shard",
-                            shard = self.id,
-                            namespace_raw = header.group,
-                            requester = header.replica,
-                            commit_op = offer.commit_op,
-                            artifacts = offer.artifact_count(),
-                            total_len = offer.total_len(),
-                            "serving partition state transfer"
-                        );
-                        self.state_transfer_offers.borrow_mut().insert(
-                            (header.group, requester),
-                            ServedStateTransfer {
-                                nonce: header.nonce,
-                                offer: ServedOffer::Partition(Rc::clone(&offer)),
-                                idle_ticks: 0,
-                                fully_served: false,
-                            },
-                        );
-                        Some(offer)
-                    }
-                    // Only the plan pin or the store's answer is missing, and
-                    // each comes soon. The build slot stays claimed, as for any
-                    // resumable refusal, and the tick answers the request.
-                    Err(
-                        partitions::state_transfer::PartitionTransferUnavailable::FlushPending
-                        | partitions::state_transfer::PartitionTransferUnavailable::StoreCheckPending,
-                    ) if waited_ticks
-                        < self.repair_retry_ticks.get() / PARKED_TRANSFER_REQUEST_WAIT_DIVISOR =>
-                    {
-                        self.parked_partition_transfer_requests.borrow_mut().insert(
-                            (header.group, header.replica),
-                            ParkedTransferRequest {
-                                header,
-                                waited_ticks,
-                            },
-                        );
-                        return;
-                    }
-                    Err(reason) => {
-                        // The ACTUAL reason: "not the caught-up primary" is routine
-                        // (the requester re-targets), an unreadable segment is an
-                        // operator-visible fault on THIS node. The requester cannot
-                        // see the reason, only whether it was transient, which is
-                        // what keeps a routine refusal from charging its failure
-                        // count.
-                        //
-                        // The slot survives ONLY a round the build resumes from (a
-                        // pending flush or a spent hash budget); every other
-                        // refusal abandons the build and must not keep the group
-                        // admitted.
-                        if !reason.resumable() {
-                            self.partition_offer_builds
-                                .borrow_mut()
-                                .remove(&header.group);
-                        }
-                        let transient = reason.transient();
-                        tracing::info!(
-                            target: "shard",
-                            shard = self.id,
-                            namespace_raw = header.group,
-                            requester = header.replica,
-                            transient,
-                            %reason,
-                            "cannot serve partition state transfer; requester falls back"
-                        );
-                        let (view, commit_max) = serving_progress(partition);
-                        self.send_state_transfer_target(
-                            cluster,
-                            self_id,
-                            *partition.consensus().members(),
-                            requester,
-                            header.nonce,
-                            header.group,
-                            partition.created_revision(),
-                            TransferDescriptor::unavailable(transient, view, commit_max),
-                        )
-                        .await;
-                        return;
-                    }
-                }
+                self.build_partition_offer(
+                    partition,
+                    &config,
+                    header,
+                    requester,
+                    waited_ticks,
+                    self_id,
+                )
+                .await
             }
         };
         let Some(offer) = offer else {
             return;
         };
+        self.answer_partition_transfer_request(
+            partition, &header, requester, cluster, self_id, &offer,
+        )
+        .await;
+    }
+
+    /// Build a fresh offer of the partition and cache it for the chunk pulls
+    /// of `requester`. Returns `None` when the request was parked for the tick,
+    /// or refused.
+    async fn build_partition_offer(
+        &self,
+        partition: &mut IggyPartition<B, SB>,
+        config: &PartitionsConfig,
+        header: RequestStateTransferHeader,
+        requester: TransferPeer,
+        waited_ticks: u32,
+        self_id: u8,
+    ) -> Option<Rc<PartitionStateTransferOffer>>
+    where
+        B: MessageBus,
+    {
+        // Claim the admission slot for the whole build, not just for a
+        // completed offer: the checksum pass runs over several rounds
+        // and holds nothing in the offers map meanwhile.
+        let _: Option<u32> = self
+            .partition_offer_builds
+            .borrow_mut()
+            .insert(header.group, 0);
+        let built = partition
+            .state_transfer_offer(config)
+            .await
+            .and_then(|offer| {
+                if partition.transfer_tail_available(requester, header.nonce, offer.commit_op) {
+                    Ok(offer)
+                } else {
+                    partition.clear_state_transfer_offer_cache();
+                    Err(partitions::state_transfer::PartitionTransferUnavailable::RepairTailExpired)
+                }
+            });
+        match built {
+            Ok(offer) => {
+                let _: Option<u32> = self
+                    .partition_offer_builds
+                    .borrow_mut()
+                    .remove(&header.group);
+                tracing::info!(
+                    target: "shard",
+                    shard = self.id,
+                    namespace_raw = header.group,
+                    requester = header.replica,
+                    commit_op = offer.commit_op,
+                    artifacts = offer.artifact_count(),
+                    total_len = offer.total_len(),
+                    "serving partition state transfer"
+                );
+                let _: Option<ServedStateTransfer> =
+                    self.state_transfer_offers.borrow_mut().insert(
+                        (header.group, requester),
+                        ServedStateTransfer {
+                            nonce: header.nonce,
+                            offer: ServedOffer::Partition(Rc::clone(&offer)),
+                            idle_ticks: 0,
+                            fully_served: false,
+                        },
+                    );
+                Some(offer)
+            }
+            // Only the plan pin or the store's answer is missing, and
+            // each comes soon. The build slot stays claimed, as for any
+            // resumable refusal, and the tick answers the request.
+            Err(
+                partitions::state_transfer::PartitionTransferUnavailable::FlushPending
+                | partitions::state_transfer::PartitionTransferUnavailable::StoreCheckPending,
+            ) if waited_ticks
+                < self.repair_retry_ticks.get() / PARKED_TRANSFER_REQUEST_WAIT_DIVISOR =>
+            {
+                let _: Option<ParkedTransferRequest> =
+                    self.parked_partition_transfer_requests.borrow_mut().insert(
+                        (header.group, requester),
+                        ParkedTransferRequest {
+                            header,
+                            requester,
+                            waited_ticks,
+                        },
+                    );
+                None
+            }
+            Err(reason) => {
+                // The ACTUAL reason: "not the caught-up primary" is routine
+                // (the requester re-targets), an unreadable segment is an
+                // operator-visible fault on THIS node. The requester cannot
+                // see the reason, only whether it was transient, which is
+                // what keeps a routine refusal from charging its failure
+                // count.
+                //
+                // The slot survives ONLY a round the build resumes from (a
+                // pending flush or a spent hash budget); every other
+                // refusal abandons the build and must not keep the group
+                // admitted.
+                if !reason.resumable() {
+                    let _: Option<u32> = self
+                        .partition_offer_builds
+                        .borrow_mut()
+                        .remove(&header.group);
+                }
+                let transient = reason.transient();
+                tracing::info!(
+                    target: "shard",
+                    shard = self.id,
+                    namespace_raw = header.group,
+                    requester = header.replica,
+                    transient,
+                    %reason,
+                    "cannot serve partition state transfer; requester falls back"
+                );
+                self.refuse_partition_transfer_request(
+                    partition,
+                    &header,
+                    requester,
+                    partition.consensus().cluster(),
+                    self_id,
+                    transient,
+                )
+                .await;
+                None
+            }
+        }
+    }
+
+    /// Answer `requester` with a descriptor that carries no offer, only the
+    /// progress of this replica. A `transient` refusal does not charge the
+    /// failure count of the requester.
+    async fn refuse_partition_transfer_request(
+        &self,
+        partition: &IggyPartition<B, SB>,
+        header: &RequestStateTransferHeader,
+        requester: TransferPeer,
+        cluster: u128,
+        self_id: u8,
+        transient: bool,
+    ) where
+        B: MessageBus,
+    {
+        let (view, commit_max) = serving_progress(partition);
+        let _: bool = self
+            .send_state_transfer_target(
+                TransferTargetReply {
+                    cluster,
+                    self_id,
+                    members: partition.consensus().members(),
+                    target: requester,
+                    nonce: header.nonce,
+                    namespace: header.group,
+                    partition_incarnation: partition.created_revision(),
+                    configuration_epoch: partition.consensus().configuration_epoch(),
+                },
+                TransferDescriptor::unavailable(transient, view, commit_max),
+            )
+            .await;
+    }
+
+    /// Answer `requester` with the descriptor of `offer`. When it does not go
+    /// out as an offer, drop the served entry, the kept tail and the offer
+    /// cache, since nothing will pull it.
+    async fn answer_partition_transfer_request(
+        &self,
+        partition: &IggyPartition<B, SB>,
+        header: &RequestStateTransferHeader,
+        requester: TransferPeer,
+        cluster: u128,
+        self_id: u8,
+        offer: &PartitionStateTransferOffer,
+    ) where
+        B: MessageBus,
+    {
         // Sampled AFTER any build: that build force-flushes and hashes a
         // budgeted slice of the un-memoized segments (a first multi-GiB serve
         // spans several rounds before an offer exists) while reading
@@ -416,27 +527,49 @@ where
         // `commit_max` below the descriptor's own `commit_op` -- which only
         // makes the receiver's gate refuse, and refusals feed a backoff.
         let (view, commit_max) = serving_progress(partition);
-        self.send_state_transfer_target(
-            cluster,
-            self_id,
-            *partition.consensus().members(),
-            requester,
-            header.nonce,
-            header.group,
-            partition.created_revision(),
-            TransferDescriptor::available(&offer.manifest(), offer.commit_op, view, commit_max),
-        )
-        .await;
+        let offered = self
+            .send_state_transfer_target(
+                TransferTargetReply {
+                    cluster,
+                    self_id,
+                    members: partition.consensus().members(),
+                    target: requester,
+                    nonce: header.nonce,
+                    namespace: header.group,
+                    partition_incarnation: partition.created_revision(),
+                    configuration_epoch: partition.consensus().configuration_epoch(),
+                },
+                TransferDescriptor::available(&offer.manifest(), offer.commit_op, view, commit_max),
+            )
+            .await;
+        if offered {
+            if let TransferPeer::Learner(node) = requester {
+                partition.note_staged(node, offer.commit_op);
+            }
+        } else {
+            // Nothing pulls an offer that went out as a refusal. Its entry
+            // would hold an admission slot for as long as the requester asks,
+            // its lease would keep later writes in repair memory until it
+            // expires, and the sweep releases the offer cache of a partition
+            // only for an entry that aged out.
+            let _: Option<ServedStateTransfer> = self
+                .state_transfer_offers
+                .borrow_mut()
+                .remove(&(header.group, requester));
+            partition.release_transfer_tail(requester, header.nonce);
+            partition.clear_state_transfer_offer_cache();
+        }
     }
 
-    #[allow(clippy::future_not_send)]
     pub(super) async fn on_partition_request_state_chunk(
         &self,
         msg: &Message<RequestStateChunkHeader>,
+        requester: TransferPeer,
     ) where
         B: MessageBus,
     {
-        self.serve_partition_chunk(*msg.header(), None).await;
+        self.serve_partition_chunk(*msg.header(), requester, None)
+            .await;
     }
 
     /// Serve one partition chunk. Segment payloads are loaded from disk on
@@ -448,14 +581,14 @@ where
     ///
     /// A detached read loads the segment bytes, and the pump serves the
     /// request again with them in `loaded`, beside the artifact they came from.
-    #[allow(
-        clippy::future_not_send,
+    #[expect(
         clippy::cast_possible_truncation,
-        clippy::too_many_lines
+        reason = "a load is at most `chunk_len_max` bytes, and `chunk_len_max` is a `usize`"
     )]
     pub(super) async fn serve_partition_chunk(
         &self,
         header: RequestStateChunkHeader,
+        requester: TransferPeer,
         mut loaded: Option<(
             consensus::StateArtifact,
             Result<Vec<u8>, partitions::state_transfer::SegmentLoadError>,
@@ -469,17 +602,9 @@ where
         // resident exits with its path and a detached read loads it (a
         // RefCell borrow must not be held across an await), then pass 2 of
         // the serve that gets the bytes stores and serves them.
-        enum ChunkAttempt {
-            Reply(Option<ChunkReply>),
-            Load {
-                log_path: String,
-                entry: consensus::StateArtifact,
-            },
-        }
-
         let read_key = ServedReadKey::Chunk {
             group: header.group,
-            requester: header.replica,
+            requester,
         };
         if loaded.is_none() && self.served_reads.reading(read_key) {
             return;
@@ -495,127 +620,28 @@ where
         ) {
             return;
         }
-        // The requester id keys the offer map, whose bound is the group size.
-        if !self.member_is_known(
-            partition.consensus().replica_count(),
-            header.replica,
-            "RequestStateChunk",
-        ) {
+        if !self.transfer_requester_is_known(partition.consensus(), requester, "RequestStateChunk")
+        {
             return;
         }
-        let requester = TransferPeer::Member(header.replica);
-        let cluster = partition.consensus().cluster();
-        let self_id = partition.consensus().replica();
-        let members = *partition.consensus().members();
-        let serving_view = partition.consensus().view();
-        let serving_commit_max = partition.consensus().commit_max();
+        let serving = ChunkServing {
+            cluster: partition.consensus().cluster(),
+            self_id: partition.consensus().replica(),
+            members: partition.consensus().members(),
+            view: partition.consensus().view(),
+            commit_max: partition.consensus().commit_max(),
+        };
         let chunk_len_max = self.state_chunk_len_max();
         let mut loaded_chunk = None;
         let reply = loop {
-            let attempt = 'attempt: {
-                let mut offers = self.state_transfer_offers.borrow_mut();
-                let served = offers
-                    .get_mut(&(header.group, requester))
-                    .filter(|served| served.nonce == header.nonce);
-                let Some(served) = served else {
-                    break 'attempt ChunkAttempt::Reply(Some(ChunkReply::Unavailable {
-                        transient: true,
-                    }));
-                };
-                if !partition.touch_transfer_tail(header.replica, header.nonce, self.ticks()) {
-                    break 'attempt ChunkAttempt::Reply(Some(ChunkReply::Unavailable {
-                        transient: true,
-                    }));
-                }
-                let ServedOffer::Partition(offer) = &served.offer else {
-                    break 'attempt ChunkAttempt::Reply(Some(ChunkReply::Unavailable {
-                        transient: true,
-                    }));
-                };
-                let last_artifact = offer.artifact_count().saturating_sub(1);
-                let artifact = header.artifact as usize;
-                // Keeps a segment payload alive past the cache borrow below.
-                let segment_payload: Rc<Vec<u8>>;
-                let (artifact_bytes, start): (&[u8], usize) = match offer.artifact_at(artifact) {
-                    Some(
-                        partitions::state_transfer::PartitionArtifactSource::Offsets(bytes)
-                        | partitions::state_transfer::PartitionArtifactSource::Chain(bytes),
-                    ) => (bytes, header.offset as usize),
-                    Some(partitions::state_transfer::PartitionArtifactSource::Segment(source)) => {
-                        if header.offset >= source.entry.len || header.len == 0 {
-                            break 'attempt ChunkAttempt::Reply(None);
-                        }
-                        match self
-                            .served_segment_cache
-                            .borrow_mut()
-                            .get(header.group, source.entry.checksum)
-                        {
-                            Some(payload) => {
-                                segment_payload = payload;
-                                (&segment_payload, header.offset as usize)
-                            }
-                            None => {
-                                if let Some(bytes) = loaded_chunk.as_deref() {
-                                    (bytes, 0)
-                                } else {
-                                    break 'attempt ChunkAttempt::Load {
-                                        log_path: source.log_path.clone(),
-                                        entry: source.entry,
-                                    };
-                                }
-                            }
-                        }
-                    }
-                    // Index past the manifest: requester bug or stale frame.
-                    None => break 'attempt ChunkAttempt::Reply(None),
-                };
-                // `start >= len` is the empty-chunk livelock refusal; see the
-                // metadata arm for the full story.
-                if start >= artifact_bytes.len() {
-                    break 'attempt ChunkAttempt::Reply(None);
-                }
-                let end = start
-                    .saturating_add((header.len as usize).min(chunk_len_max))
-                    .min(artifact_bytes.len());
-                let Some(payload) = artifact_bytes.get(start..end) else {
-                    break 'attempt ChunkAttempt::Reply(None);
-                };
-                if artifact == last_artifact && end >= artifact_bytes.len() && !served.fully_served
-                {
-                    served.fully_served = true;
-                    // Once per transfer, at the last byte of the last artifact.
-                    // The descriptor log only proves a REQUEST arrived; this is
-                    // the serving side's proof that the pull ran to completion.
-                    tracing::info!(
-                        target: "shard",
-                        shard = self.id,
-                        namespace_raw = header.group,
-                        requester = header.replica,
-                        "partition state transfer fully served"
-                    );
-                }
-                served.idle_ticks = 0;
-                let total_size = size_of::<StateChunkHeader>() + payload.len();
-                let mut chunk = Message::<StateChunkHeader>::new(total_size);
-                chunk.as_mut_slice()[size_of::<StateChunkHeader>()..].copy_from_slice(payload);
-                ChunkAttempt::Reply(Some(ChunkReply::Chunk(chunk.transmute_header(
-                    |_, h: &mut StateChunkHeader| {
-                        h.command = Command::StateChunk;
-                        h.cluster = cluster;
-                        h.replica = self_id;
-                        h.nonce = header.nonce;
-                        h.group = header.group;
-                        h.partition_incarnation = partition.created_revision();
-                        h.artifact = header.artifact;
-                        h.offset = header.offset;
-                        h.size = total_size as u32;
-                        // `StateChunk` is `FRAME_SEALED`: the receiver's router
-                        // drops an unsealed frame before any handler sees it, so
-                        // a missing seal starves the pull silently.
-                        h.seal();
-                    },
-                ))))
-            };
+            let attempt = self.partition_chunk_attempt(
+                partition,
+                &header,
+                requester,
+                &serving,
+                chunk_len_max,
+                loaded_chunk.as_deref(),
+            );
             match attempt {
                 ChunkAttempt::Reply(reply) => break reply,
                 ChunkAttempt::Load { log_path, entry } => {
@@ -633,26 +659,19 @@ where
                             .min(chunk_len_max as u64)
                             .min(entry.len - header.offset)
                             as usize;
-                        self.served_reads.start(&self.bus, read_key, async move {
-                            let load = if cache_whole {
-                                partitions::state_transfer::load_verified_segment_artifact(
-                                    &log_path, &entry,
-                                )
-                                .await
-                            } else {
-                                partitions::state_transfer::load_segment_chunk(
-                                    &log_path,
-                                    header.offset,
-                                    len,
-                                )
-                                .await
-                            };
-                            LandedRead::Chunk {
+                        self.served_reads.start(
+                            &self.bus,
+                            read_key,
+                            read_partition_chunk(
                                 header,
-                                artifact: entry,
-                                load,
-                            }
-                        });
+                                requester,
+                                log_path,
+                                entry,
+                                cache_whole,
+                                len,
+                                partition.disk_io(),
+                            ),
+                        );
                         return;
                     };
                     let reason = match load {
@@ -661,7 +680,7 @@ where
                                 self.served_segment_cache.borrow_mut().insert(
                                     header.group,
                                     entry.checksum,
-                                    Rc::new(bytes),
+                                    Bytes::from(bytes),
                                     self.served_segment_cache_bytes_max.get(),
                                 );
                             } else {
@@ -671,40 +690,192 @@ where
                         }
                         Err(reason) => reason,
                     };
-                    // The CAUSE decides what the requester is told: a racing GC
-                    // or a stale offer is transient and costs it nothing, while
-                    // an unreadable device is this node's fault and must charge,
-                    // or a dying disk reads as a momentary blip forever.
-                    let transient = reason.transient();
-                    tracing::warn!(
-                        target: "shard",
-                        shard = self.id,
-                        namespace_raw = header.group,
-                        artifact = header.artifact,
-                        path = %log_path,
-                        transient,
-                        %reason,
-                        "cannot serve the requested segment; evicting the offer"
+                    let transient = self.evict_partition_chunk_offer(
+                        partition, &header, requester, &log_path, &reason,
                     );
-                    self.state_transfer_offers
-                        .borrow_mut()
-                        .remove(&(header.group, requester));
-                    // The builder cache too: it is keyed by commit_op alone,
-                    // and GC unlinks files WITHOUT a commit, so the restarted
-                    // requester would otherwise be handed the same offer with
-                    // the same dead path, forever.
-                    partition.clear_state_transfer_offer_cache();
                     break Some(ChunkReply::Unavailable { transient });
                 }
             }
         };
+        self.send_partition_chunk_reply(partition, &header, requester, &serving, reply)
+            .await;
+    }
+
+    /// One pass of `serve_partition_chunk` inside the offers borrow: build the
+    /// chunk frame, or name the segment that must be loaded first. `loaded_chunk`
+    /// holds the bytes a detached read loaded at the requested offset.
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "a 64-bit `usize` holds every `u64` offset on the 64-bit targets the server builds \
+                  for, and a chunk frame is one header and at most `STATE_CHUNK_LEN` (256 KiB) of \
+                  payload"
+    )]
+    fn partition_chunk_attempt(
+        &self,
+        partition: &IggyPartition<B, SB>,
+        header: &RequestStateChunkHeader,
+        requester: TransferPeer,
+        serving: &ChunkServing,
+        chunk_len_max: usize,
+        loaded_chunk: Option<&[u8]>,
+    ) -> ChunkAttempt {
+        let mut offers = self.state_transfer_offers.borrow_mut();
+        let served = offers
+            .get_mut(&(header.group, requester))
+            .filter(|served| served.nonce == header.nonce);
+        let Some(served) = served else {
+            return ChunkAttempt::Reply(Some(ChunkReply::Unavailable { transient: true }));
+        };
+        if !partition.touch_transfer_tail(requester, header.nonce, self.ticks()) {
+            return ChunkAttempt::Reply(Some(ChunkReply::Unavailable { transient: true }));
+        }
+        let ServedOffer::Partition(offer) = &served.offer else {
+            return ChunkAttempt::Reply(Some(ChunkReply::Unavailable { transient: true }));
+        };
+        let last_artifact = offer.artifact_count().saturating_sub(1);
+        let artifact = header.artifact as usize;
+        // Keeps a segment payload alive past the cache borrow below.
+        let segment_payload: Bytes;
+        let (artifact_bytes, start): (&[u8], usize) = match offer.artifact_at(artifact) {
+            Some(
+                partitions::state_transfer::PartitionArtifactSource::Offsets(bytes)
+                | partitions::state_transfer::PartitionArtifactSource::Chain(bytes),
+            ) => (bytes, header.offset as usize),
+            Some(partitions::state_transfer::PartitionArtifactSource::Segment(source)) => {
+                if header.offset >= source.entry.len || header.len == 0 {
+                    return ChunkAttempt::Reply(None);
+                }
+                match self
+                    .served_segment_cache
+                    .borrow_mut()
+                    .get(header.group, source.entry.checksum)
+                {
+                    Some(payload) => {
+                        segment_payload = payload;
+                        (&segment_payload, header.offset as usize)
+                    }
+                    None => {
+                        if let Some(bytes) = loaded_chunk {
+                            (bytes, 0)
+                        } else {
+                            return ChunkAttempt::Load {
+                                log_path: source.log_path.clone(),
+                                entry: source.entry,
+                            };
+                        }
+                    }
+                }
+            }
+            // Index past the manifest: requester bug or stale frame.
+            None => return ChunkAttempt::Reply(None),
+        };
+        // `start >= len` is the empty-chunk livelock refusal; see the
+        // metadata arm for the full story.
+        if start >= artifact_bytes.len() {
+            return ChunkAttempt::Reply(None);
+        }
+        let end = start
+            .saturating_add((header.len as usize).min(chunk_len_max))
+            .min(artifact_bytes.len());
+        let Some(payload) = artifact_bytes.get(start..end) else {
+            return ChunkAttempt::Reply(None);
+        };
+        if artifact == last_artifact && end >= artifact_bytes.len() && !served.fully_served {
+            served.fully_served = true;
+            // Once per transfer, at the last byte of the last artifact.
+            // The descriptor log only proves a REQUEST arrived; this is
+            // the serving side's proof that the pull ran to completion.
+            tracing::info!(
+                target: "shard",
+                shard = self.id,
+                namespace_raw = header.group,
+                requester = header.replica,
+                "partition state transfer fully served"
+            );
+        }
+        served.idle_ticks = 0;
+        let total_size = size_of::<StateChunkHeader>() + payload.len();
+        let mut chunk = Message::<StateChunkHeader>::new(total_size);
+        chunk.as_mut_slice()[size_of::<StateChunkHeader>()..].copy_from_slice(payload);
+        ChunkAttempt::Reply(Some(ChunkReply::Chunk(chunk.transmute_header(
+            |_, h: &mut StateChunkHeader| {
+                h.command = Command::StateChunk;
+                h.cluster = serving.cluster;
+                h.replica = serving.self_id;
+                h.nonce = header.nonce;
+                h.group = header.group;
+                h.partition_incarnation = partition.created_revision();
+                h.configuration_epoch = partition.consensus().configuration_epoch();
+                h.artifact = header.artifact;
+                h.offset = header.offset;
+                h.size = total_size as u32;
+                // `StateChunk` is `FRAME_SEALED`: the receiver's router
+                // drops an unsealed frame before any handler sees it, so
+                // a missing seal starves the pull silently.
+                h.seal();
+            },
+        ))))
+    }
+
+    /// Evict the offer whose segment could not be loaded, and its builder
+    /// cache. Returns whether the cause was transient.
+    fn evict_partition_chunk_offer(
+        &self,
+        partition: &IggyPartition<B, SB>,
+        header: &RequestStateChunkHeader,
+        requester: TransferPeer,
+        log_path: &str,
+        reason: &partitions::state_transfer::SegmentLoadError,
+    ) -> bool {
+        // The CAUSE decides what the requester is told: a racing GC
+        // or a stale offer is transient and costs it nothing, while
+        // an unreadable device is this node's fault and must charge,
+        // or a dying disk reads as a momentary blip forever.
+        let transient = reason.transient();
+        tracing::warn!(
+            target: "shard",
+            shard = self.id,
+            namespace_raw = header.group,
+            artifact = header.artifact,
+            path = %log_path,
+            transient,
+            %reason,
+            "cannot serve the requested segment; evicting the offer"
+        );
+        let _: Option<ServedStateTransfer> = self
+            .state_transfer_offers
+            .borrow_mut()
+            .remove(&(header.group, requester));
+        // The builder cache too: it is keyed by commit_op alone,
+        // and GC unlinks files WITHOUT a commit, so the restarted
+        // requester would otherwise be handed the same offer with
+        // the same dead path, forever.
+        partition.clear_state_transfer_offer_cache();
+        transient
+    }
+
+    /// Send what a chunk request decided: the chunk, a refusal that tells the
+    /// requester to restart, or nothing for a request out of artifact bounds.
+    async fn send_partition_chunk_reply(
+        &self,
+        partition: &IggyPartition<B, SB>,
+        header: &RequestStateChunkHeader,
+        requester: TransferPeer,
+        serving: &ChunkServing,
+        reply: Option<ChunkReply>,
+    ) where
+        B: MessageBus,
+    {
         match reply {
             Some(ChunkReply::Chunk(chunk)) => {
-                if let Some(node) = members.node(header.replica) {
-                    let _ = self
+                if let Some(node) = requester.node(&serving.members) {
+                    // A lost chunk is not sent again here: the stall retry of
+                    // the requester asks for the same chunk again.
+                    let _: Option<()> = self
                         .bus
                         .send_to_replica(node, chunk.into_generic().into_frozen())
-                        .await;
+                        .await
+                        .ok();
                 }
             }
             Some(ChunkReply::Unavailable { transient }) => {
@@ -716,22 +887,30 @@ where
                     transient,
                     "partition chunk request for an unknown offer; telling requester to restart"
                 );
-                self.send_state_transfer_target(
-                    cluster,
-                    self_id,
-                    *partition.consensus().members(),
-                    requester,
-                    header.nonce,
-                    header.group,
-                    partition.created_revision(),
-                    // Usually TRANSIENT -- retention GC'd a served segment, or
-                    // the offer aged out between two chunks, and the restarted
-                    // session converges -- but a load that failed on a local
-                    // fault says so, or a dying disk would read as a momentary
-                    // blip forever.
-                    TransferDescriptor::unavailable(transient, serving_view, serving_commit_max),
-                )
-                .await;
+                let _: bool = self
+                    .send_state_transfer_target(
+                        TransferTargetReply {
+                            cluster: serving.cluster,
+                            self_id: serving.self_id,
+                            members: partition.consensus().members(),
+                            target: requester,
+                            nonce: header.nonce,
+                            namespace: header.group,
+                            partition_incarnation: partition.created_revision(),
+                            configuration_epoch: partition.consensus().configuration_epoch(),
+                        },
+                        // Usually TRANSIENT -- retention GC'd a served segment, or
+                        // the offer aged out between two chunks, and the restarted
+                        // session converges -- but a load that failed on a local
+                        // fault says so, or a dying disk would read as a momentary
+                        // blip forever.
+                        TransferDescriptor::unavailable(
+                            transient,
+                            serving.view,
+                            serving.commit_max,
+                        ),
+                    )
+                    .await;
             }
             None => {
                 tracing::warn!(
@@ -786,7 +965,7 @@ where
         // Including the build slot: the bytes a partial checksum pass covered are
         // gone with the chain, so the slot behind it is no longer resumable
         // work and must stop counting against other namespaces' admission.
-        self.partition_offer_builds.borrow_mut().remove(&namespace);
+        let _: Option<u32> = self.partition_offer_builds.borrow_mut().remove(&namespace);
         self.state_transfer_offers
             .borrow_mut()
             .retain(|(served_namespace, _), _| *served_namespace != namespace);
@@ -833,6 +1012,22 @@ where
             "dropping a partition frame whose source replica is outside its group"
         );
         false
+    }
+
+    /// Whether `requester` is a voter index of `consensus` or one of its
+    /// registered learners, the only peers an offer may be keyed by.
+    fn transfer_requester_is_known(
+        &self,
+        consensus: &VsrConsensus<B>,
+        requester: TransferPeer,
+        frame: &'static str,
+    ) -> bool {
+        match requester {
+            TransferPeer::Member(replica) => {
+                self.member_is_known(consensus.replica_count(), replica, frame)
+            }
+            TransferPeer::Learner(node) => consensus.learners().learner(node).is_some(),
+        }
     }
 
     /// Replace a partition whose applied history the view contradicts with a
@@ -924,6 +1119,31 @@ where
         );
         partition.begin_quarantine(intended_frontier);
         self.plane.partitions().tombstone(namespace);
-        self.shards_table.remove(&namespace);
+        let _: Option<PartitionLocation> = self.shards_table.remove(&namespace);
+        self.note_partition_departed(namespace);
+    }
+}
+
+/// Load what a chunk request needs from `log_path`: the whole verified segment
+/// when it is cached whole, else `len` bytes at the requested offset.
+async fn read_partition_chunk(
+    header: RequestStateChunkHeader,
+    requester: TransferPeer,
+    log_path: String,
+    entry: consensus::StateArtifact,
+    cache_whole: bool,
+    len: usize,
+    disk_io: DiskIo,
+) -> LandedRead {
+    let load = if cache_whole {
+        partitions::state_transfer::load_verified_segment_artifact(&log_path, &entry, disk_io).await
+    } else {
+        partitions::state_transfer::load_segment_chunk(&log_path, header.offset, len, disk_io).await
+    };
+    LandedRead::Chunk {
+        header,
+        requester,
+        artifact: entry,
+        load,
     }
 }

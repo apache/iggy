@@ -16,7 +16,7 @@
 // under the License.
 
 mod consumer_groups;
-pub mod consumer_offsets;
+mod consumer_offsets;
 mod messages;
 mod partitions;
 mod segments;

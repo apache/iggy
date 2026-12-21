@@ -36,10 +36,11 @@ func registerReplyBody(userID uint32, session uint64, protocol uint32, version s
 }
 
 func TestProtocolVersion_PacksTheWireContractSemver(t *testing.T) {
-	assert.Equal(t, uint32(12291), ProtocolVersion)
+	assert.Equal(t, uint32(12293), ProtocolVersion)
+	assert.Equal(t, packProtocolVersion(0, 12, 5), ReleaseActivationProtocol)
 	assert.Equal(t, uint32(0), ProtocolVersion>>20)
 	assert.Equal(t, uint32(12), (ProtocolVersion>>10)&0x3FF)
-	assert.Equal(t, uint32(3), ProtocolVersion&0x3FF)
+	assert.Equal(t, uint32(5), ProtocolVersion&0x3FF)
 }
 
 func TestSerializeLoginRegister_EncodesTheDeclaredLayout(t *testing.T) {
@@ -47,7 +48,7 @@ func TestSerializeLoginRegister_EncodesTheDeclaredLayout(t *testing.T) {
 	require.NoError(t, err)
 
 	offset := 0
-	assert.Equal(t, ProtocolVersion, binary.LittleEndian.Uint32(body[offset:]))
+	assert.Equal(t, ProtocolVersionMin, binary.LittleEndian.Uint32(body[offset:]))
 	offset += 4
 
 	assert.Equal(t, byte(len(SDKName)), body[offset])
@@ -171,7 +172,7 @@ func TestBindSession_CarriesTheRegisteredProofAfterVersionAndIdentity(t *testing
 	identity := make([]byte, SessionIdentityBytes)
 	binary.LittleEndian.PutUint64(identity, 7)
 	binary.LittleEndian.PutUint64(identity[16:], 11)
-	bound, err := SerializeBindSession(identity, "1", secret)
+	bound, err := SerializeBindSessionAt(identity, "1", secret, ProtocolVersionMin)
 	require.NoError(t, err)
 	offset := 4 + 1 + len(SDKName) + 1 + 1
 	assert.Equal(t, identity, bound[offset:offset+SessionIdentityBytes])

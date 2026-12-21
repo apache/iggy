@@ -30,7 +30,7 @@ struct TestPatDeleteCmd {
 }
 
 impl TestPatDeleteCmd {
-    fn new(name: String) -> Self {
+    const fn new(name: String) -> Self {
         Self { name }
     }
 
@@ -164,13 +164,12 @@ pub async fn should_be_successful_using_transport_ws() {
 #[tokio::test]
 #[parallel]
 pub async fn should_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::help_message();
+    let iggy_cmd_test = IggyCmdTest::help_message();
 
-    iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
-            vec!["pat", "delete", "--help"],
-            format!(
-                r#"Delete personal access token
+    iggy_cmd_test.execute_test_for_help_command(&TestHelpCmd::new(
+        vec!["pat", "delete", "--help"],
+        format!(
+            r"Delete personal access token
 
 Examples
  iggy pat delete name
@@ -185,22 +184,20 @@ Arguments:
 Options:
   -h, --help
           Print help (see a summary with '-h')
-"#,
-            ),
-        ))
-        .await;
+",
+        ),
+    ));
 }
 
 #[tokio::test]
 #[parallel]
 pub async fn should_short_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::default();
+    let iggy_cmd_test = IggyCmdTest::default();
 
-    iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
-            vec!["pat", "delete", "-h"],
-            format!(
-                r#"Delete personal access token
+    iggy_cmd_test.execute_test_for_help_command(&TestHelpCmd::new(
+        vec!["pat", "delete", "-h"],
+        format!(
+            r"Delete personal access token
 
 {USAGE_PREFIX} pat delete <NAME>
 
@@ -209,8 +206,7 @@ Arguments:
 
 Options:
   -h, --help  Print help (see more with '--help')
-"#,
-            ),
-        ))
-        .await;
+",
+        ),
+    ));
 }

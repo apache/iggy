@@ -41,6 +41,11 @@ impl WireEncode for GetSnapshotRequest {
 
     fn encode(&self, buf: &mut BytesMut) {
         buf.put_u8(self.compression);
+        #[expect(
+            clippy::expect_used,
+            reason = "snapshot type codes come from a set of seven, so a longer list than \
+                      `u8::MAX` is a caller bug, and `encode` has no error path"
+        )]
         let count =
             u8::try_from(self.snapshot_types.len()).expect("snapshot_types count exceeds u8::MAX");
         buf.put_u8(count);

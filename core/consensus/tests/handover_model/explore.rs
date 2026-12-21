@@ -18,12 +18,13 @@
 use crate::actions::{Action, MergeTally, Model};
 use crate::headers::{HeaderTable, Kind};
 use crate::invariants::Violation;
-use crate::spec::{Bounds, SOURCE, Spec, TARGET};
+use crate::spec::{Bounds, Guard, SOURCE, Spec, StorageFault, TARGET, UserDurability};
 use crate::state::{Budget, Coordinator, History, Message, Node, Status, World};
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::hash::Hash;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 use strum::{Display, EnumIter, IntoEnumIterator};
 
 const ROOT: u32 = u32::MAX;
@@ -49,6 +50,10 @@ pub enum Situation {
     TargetPrimaryLostAfterConfirm,
     /// A later target view started without the designated primary.
     TargetElectedAgain,
+    /// The source committed abandonment and a subsequent user write.
+    SourceReopened,
+    /// The source committed a cut despite a cancellation request.
+    CutWonCancellation,
     /// The confirmation committed.
     Confirmed,
     /// A source-only copy retired.
@@ -61,14 +66,24 @@ pub enum Situation {
 pub struct Report {
     pub name: String,
     pub initial: String,
+    pub source_order: Vec<u8>,
+    pub target_order: Vec<u8>,
+    pub target_primary: u8,
+    pub user_durability: UserDurability,
+    pub storage_fault: StorageFault,
+    pub split_writes: bool,
+    pub disabled_guard: Option<Guard>,
     pub bounds: Bounds,
     pub log_depth: u64,
     pub identities: usize,
+    pub expansions: usize,
     pub states: usize,
     pub transitions: usize,
     pub depth: usize,
     pub frontier: usize,
     pub incomplete: bool,
+    pub wall_time: Duration,
+    pub peak_memory_kib: Option<u64>,
     pub merges: MergeTally,
     pub reached: Vec<(Situation, usize)>,
     pub history_violation: Option<(Violation, Vec<Action>)>,
@@ -108,6 +123,12 @@ struct Graph {
     offsets: Vec<usize>,
 }
 
+#[derive(Default)]
+struct Violations {
+    history: Option<(Violation, u32)>,
+    promise: Option<(Violation, u32)>,
+}
+
 impl<'a> Explorer<'a> {
     #[must_use]
     pub fn new(spec: &'a Spec, table: &'a HeaderTable, stop: Stop) -> Self {
@@ -131,11 +152,8 @@ impl<'a> Explorer<'a> {
 
     /// Breadth first, so the first violation found has a shortest trace.
     #[must_use]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "the search loop keeps its stopping conditions together"
-    )]
     pub fn run(&self) -> Report {
+        let started = Instant::now();
         let spec = self.model.spec;
         let mut components = StateComponents::new();
         let root = Rc::new(components.key(&self.root));
@@ -150,8 +168,7 @@ impl<'a> Explorer<'a> {
         let mut queue = VecDeque::from([(0u32, root)]);
         let mut merges = MergeTally::default();
         let mut reached: HashMap<Situation, usize> = HashMap::new();
-        let mut history_violation: Option<(Violation, u32)> = None;
-        let mut promise_violation: Option<(Violation, u32)> = None;
+        let mut violations = Violations::default();
         let mut incomplete = false;
         let mut expanded = 0usize;
         while let Some((current, key)) = queue.pop_front() {
@@ -190,21 +207,7 @@ impl<'a> Explorer<'a> {
                     let id = u32::try_from(graph.parents.len()).expect("state index fits");
                     let key = Rc::new(key);
                     seen.insert(Rc::clone(&key), id);
-                    let found = self.model.violations(&next);
-                    let mut flags = 0;
-                    if self.model.succeeded(&next) {
-                        flags |= FINISHED;
-                    }
-                    if found.iter().any(|violation| self.halts_at(violation)) {
-                        flags |= VIOLATING;
-                    }
-                    for violation in found {
-                        if violation.is_history() {
-                            history_violation.get_or_insert((violation, id));
-                        } else {
-                            promise_violation.get_or_insert((violation, id));
-                        }
-                    }
+                    let flags = self.observe(&next, id, &mut violations);
                     graph
                         .parents
                         .push((current, u32::try_from(position).expect("fits")));
@@ -216,7 +219,7 @@ impl<'a> Explorer<'a> {
                 graph.edges.push(target);
             }
             graph.offsets.push(graph.edges.len());
-            if self.stopped(history_violation.is_some(), promise_violation.is_some()) {
+            if self.stopped(violations.history.is_some(), violations.promise.is_some()) {
                 incomplete = true;
                 break;
             }
@@ -227,9 +230,45 @@ impl<'a> Explorer<'a> {
         while graph.offsets.len() < graph.parents.len() + 1 {
             graph.offsets.push(graph.edges.len());
         }
+        let mut report = self.report(&graph, expanded, merges, reached, violations, incomplete);
+        report.wall_time = started.elapsed();
+        report.peak_memory_kib = peak_memory_kib();
+        report
+    }
+
+    fn observe(&self, next: &World, id: u32, violations: &mut Violations) -> u8 {
+        let mut flags = if self.model.succeeded(next) {
+            FINISHED
+        } else {
+            0
+        };
+        for violation in self.model.violations(next) {
+            if self.halts_at(&violation) {
+                flags |= VIOLATING;
+            }
+            if violation.is_history() {
+                violations.history.get_or_insert((violation, id));
+            } else {
+                violations.promise.get_or_insert((violation, id));
+            }
+        }
+        flags
+    }
+
+    fn report(
+        &self,
+        graph: &Graph,
+        expansions: usize,
+        merges: MergeTally,
+        reached: HashMap<Situation, usize>,
+        violations: Violations,
+        incomplete: bool,
+    ) -> Report {
+        let spec = self.model.spec;
         let mut situations: Vec<(Situation, usize)> = reached.into_iter().collect();
         situations.sort_by_key(|(situation, _)| *situation as u8);
-        let stopped_early = self.stopped(history_violation.is_some(), promise_violation.is_some());
+        let stopped_early =
+            self.stopped(violations.history.is_some(), violations.promise.is_some());
         let mut report = Report {
             name: spec.name.to_string(),
             initial: if self.root == World::initial(spec) {
@@ -248,9 +287,17 @@ impl<'a> Explorer<'a> {
                     self.root
                 )
             },
+            source_order: spec.source.nodes().to_vec(),
+            target_order: spec.target.nodes().to_vec(),
+            target_primary: spec.target_primary,
+            user_durability: spec.user_durability,
+            storage_fault: spec.storage_fault,
+            split_writes: spec.split_writes,
+            disabled_guard: spec.disabled,
             bounds: spec.bounds,
             log_depth: spec.op_max(),
             identities: spec.union_size(),
+            expansions,
             states: graph.parents.len(),
             transitions: graph.edges.len(),
             depth: graph.depth.iter().copied().max().unwrap_or(0) as usize,
@@ -260,12 +307,16 @@ impl<'a> Explorer<'a> {
                 .filter(|flags| **flags & BOUNDED != 0)
                 .count(),
             incomplete,
+            wall_time: Duration::ZERO,
+            peak_memory_kib: None,
             merges,
             reached: situations,
-            history_violation: history_violation
-                .map(|(violation, id)| (violation, self.replay(&graph, id))),
-            promise_violation: promise_violation
-                .map(|(violation, id)| (violation, self.replay(&graph, id))),
+            history_violation: violations
+                .history
+                .map(|(violation, id)| (violation, self.replay(graph, id))),
+            promise_violation: violations
+                .promise
+                .map(|(violation, id)| (violation, self.replay(graph, id))),
             liveness: !stopped_early,
             finished: 0,
             dead_ends: 0,
@@ -276,7 +327,7 @@ impl<'a> Explorer<'a> {
             finish_trace: None,
         };
         if report.liveness {
-            self.liveness(&graph, &mut report);
+            self.liveness(graph, &mut report);
         }
         report
     }
@@ -393,6 +444,12 @@ impl<'a> Explorer<'a> {
                     && node.memory.status == Status::Normal
                     && node.memory.view > spec.start_view(TARGET)
             }),
+            Situation::SourceReopened => {
+                world.coordinator.cancelled
+                    && self.committed_kind(world, spec.op_cut()) == Some(Kind::Abandon)
+                    && self.model.succeeded(world)
+            }
+            Situation::CutWonCancellation => world.coordinator.cancelled && confirmed,
             Situation::Confirmed => confirmed,
             Situation::SourceRetired => world.nodes.iter().any(|node| node.retired),
             Situation::Finished => self.model.succeeded(world),
@@ -615,6 +672,22 @@ impl Report {
         let _ = writeln!(out, "  initial {}", self.initial);
         let _ = writeln!(
             out,
+            "  members source {:?} target {:?} target_primary {}",
+            self.source_order, self.target_order, self.target_primary
+        );
+        let _ = writeln!(
+            out,
+            "  storage durability {} fault {:?} split_writes {} guards {}",
+            self.user_durability,
+            self.storage_fault,
+            self.split_writes,
+            self.disabled_guard.map_or_else(
+                || "all_enabled".to_owned(),
+                |disabled| format!("all_except_{disabled}")
+            )
+        );
+        let _ = writeln!(
+            out,
             "  network is a set, queue length, duplicate deliveries and retries are unbounded"
         );
         let _ = writeln!(
@@ -628,8 +701,16 @@ impl Report {
         );
         let _ = writeln!(
             out,
-            "  states {} transitions {} depth {} frontier {} incomplete {}",
-            self.states, self.transitions, self.depth, self.frontier, self.incomplete
+            "  expansions {} states {} transitions {} depth {} frontier {} incomplete {} wall_ms {} peak_memory_kib {}",
+            self.expansions,
+            self.states,
+            self.transitions,
+            self.depth,
+            self.frontier,
+            self.incomplete,
+            self.wall_time.as_millis(),
+            self.peak_memory_kib
+                .map_or_else(|| "unknown".to_owned(), |kib| kib.to_string())
         );
         let _ = writeln!(
             out,
@@ -651,13 +732,18 @@ impl Report {
         for (situation, state) in &self.reached {
             let _ = writeln!(out, "  reached {situation} first at state {state}");
         }
+        self.write_traces(&mut out);
+        out
+    }
+
+    fn write_traces(&self, out: &mut String) {
         if let Some((violation, trace)) = &self.history_violation {
             let _ = writeln!(
                 out,
                 "  history violation: {violation} after {} steps",
                 trace.len()
             );
-            render_trace(&mut out, trace);
+            render_trace(out, trace);
         }
         if let Some((violation, trace)) = &self.promise_violation {
             let _ = writeln!(
@@ -665,11 +751,11 @@ impl Report {
                 "  promise violation: {violation} after {} steps",
                 trace.len()
             );
-            render_trace(&mut out, trace);
+            render_trace(out, trace);
         }
         if let Some(trace) = &self.dead_end_trace {
             let _ = writeln!(out, "  dead end after {} steps", trace.len());
-            render_trace(&mut out, trace);
+            render_trace(out, trace);
         }
         if let Some(trace) = &self.bound_only_trace {
             let _ = writeln!(
@@ -677,11 +763,11 @@ impl Report {
                 "  progress only past a bound after {} steps",
                 trace.len()
             );
-            render_trace(&mut out, trace);
+            render_trace(out, trace);
         }
         if let Some(trace) = &self.finish_trace {
             let _ = writeln!(out, "  shortest finish, {} steps", trace.len());
-            render_trace(&mut out, trace);
+            render_trace(out, trace);
         }
         if let Some(trace) = &self.recovery_trace {
             let _ = writeln!(
@@ -689,9 +775,8 @@ impl Report {
                 "  recovery after source primary loss, {} steps",
                 trace.len()
             );
-            render_trace(&mut out, trace);
+            render_trace(out, trace);
         }
-        out
     }
 
     #[must_use]
@@ -740,4 +825,16 @@ pub fn drive_greedy(
         world = next;
     }
     Some((world, path))
+}
+
+#[cfg(target_os = "linux")]
+fn peak_memory_kib() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let line = status.lines().find(|line| line.starts_with("VmHWM:"))?;
+    line.split_whitespace().nth(1)?.parse().ok()
+}
+
+#[cfg(not(target_os = "linux"))]
+const fn peak_memory_kib() -> Option<u64> {
+    None
 }

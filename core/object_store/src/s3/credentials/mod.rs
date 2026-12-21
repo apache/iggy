@@ -71,6 +71,7 @@ pub struct SharedCredentials {
 /// Credentials that a source handed out, and when they expire.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FetchedCredentials {
+    /// The keys that sign the requests of the store.
     pub credentials: Credentials,
     /// `None` for credentials that never expire.
     pub expires_at: Option<SystemTime>,

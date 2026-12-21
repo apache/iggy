@@ -90,6 +90,7 @@ impl Fixture {
             hash: *blake3::hash(&self.logs[slot]).as_bytes(),
             crc32c: crc32c::crc32c(&self.logs[slot]),
             source: HashSource::CommitPath,
+            starts_after_gap: false,
         }
     }
 
@@ -446,6 +447,71 @@ async fn given_an_anchored_gap_between_tiered_segments_when_recovering_should_ad
         ]
     );
     assert!(Path::new(&anchor_path(&fixture.directory, 10)).exists());
+}
+
+/// A segment whose `.log` left the disk has no first batch to read, so its
+/// record says that it starts after a gap.
+#[compio::test]
+async fn given_a_gap_before_a_tiered_segment_whose_record_starts_after_it_when_recovering_should_admit_it()
+ {
+    let fixture = fixture_at(&[0, 10, 13]);
+    fixture
+        .write_chain(&[
+            ChainRecord::Remote(fixture.record(0)),
+            ChainRecord::Remote(SegmentRecord {
+                starts_after_gap: true,
+                ..fixture.record(1)
+            }),
+        ])
+        .await;
+    fixture.unlink_log(0);
+    fixture.unlink_log(10);
+
+    let recovered = fixture
+        .recover(None, &PartitionStats::default())
+        .await
+        .unwrap();
+
+    assert_eq!(
+        layout(&recovered),
+        [
+            (0, 2, SegmentLocation::Remote),
+            (10, 12, SegmentLocation::Remote),
+            (13, 15, SegmentLocation::Local),
+        ]
+    );
+    assert_eq!(
+        recovered
+            .segments
+            .iter()
+            .map(|recovered| recovered.segment.starts_after_gap)
+            .collect::<Vec<_>>(),
+        [false, true, false]
+    );
+}
+
+#[compio::test]
+async fn given_a_gap_before_a_tiered_segment_whose_record_does_not_start_after_it_when_recovering_should_refuse()
+ {
+    let fixture = fixture_at(&[0, 10, 13]);
+    fixture
+        .write_chain(&[
+            ChainRecord::Remote(fixture.record(0)),
+            ChainRecord::Remote(fixture.record(1)),
+        ])
+        .await;
+    fixture.unlink_log(0);
+    fixture.unlink_log(10);
+
+    assert!(matches!(
+        fixture.refusal(None).await,
+        PartitionRecoveryRefusal::Hole {
+            previous_start: 0,
+            previous_end: 2,
+            next_start: 10,
+            ..
+        }
+    ));
 }
 
 #[compio::test]

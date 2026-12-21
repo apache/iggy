@@ -16,7 +16,8 @@
 // under the License.
 
 use super::{
-    IggyPartition, RepairAnchor, SuperblockIntent, nth_oldest_sealed_end, prepare_body_length,
+    CheckpointTrigger, IggyPartition, RepairAnchor, SuperblockIntent, checked_batch_last_offset,
+    nth_oldest_sealed_end, prepare_body_length,
 };
 use crate::PartitionsConfig;
 use crate::types::{RepairConclusion, RepairIngest, RepairSession};
@@ -24,8 +25,10 @@ use consensus::{
     Consensus, DvcHeaderKind, RepairEvidence, dvc_header_kind, repair_session_live,
     repaired_prepare_evidence, send_prepare_ok as send_prepare_ok_common,
 };
+use iggy_binary_protocol::placement;
 use iggy_binary_protocol::{Operation, PrepareHeader, RoutedRequestHeader};
 use iggy_common::{ConsumerKind, IggyByteSize, IggyError};
+use journal::Journal;
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
 use server_common::Message;
@@ -33,10 +36,42 @@ use server_common::iobuf::Frozen;
 use server_common::send_messages::{
     BatchHeader, decode_prepare_batch, decode_prepare_slice_trusted,
 };
+use server_common::sharding::IggyNamespace;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use tracing::{error, warn};
+
+/// The ops that a repair request asks for.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct RequestedOps {
+    from_op: u64,
+    to_op: u64,
+    /// The proof walk waits on `to_op`, and the window is the ops below it.
+    proof_walk: bool,
+}
+
+impl RequestedOps {
+    const fn run(from_op: u64, to_op: u64) -> Self {
+        Self {
+            from_op,
+            to_op,
+            proof_walk: false,
+        }
+    }
+
+    fn below_hole(hole: u64, held_below: Option<u64>) -> Self {
+        Self {
+            from_op: held_below.map_or(0, |held| held + 1),
+            to_op: hole,
+            proof_walk: true,
+        }
+    }
+
+    const fn contains(self, op: u64) -> bool {
+        self.from_op <= op && op <= self.to_op
+    }
+}
 
 impl<B, SB> IggyPartition<B, SB>
 where
@@ -65,7 +100,6 @@ where
     /// # Errors
     /// [`IggyError`] when the fresh segment cannot be created, leaving the
     /// partition without a serviceable chain.
-    #[allow(clippy::future_not_send, clippy::too_many_lines)]
     pub async fn reanchor_to_offset_frontier(
         &mut self,
         config: &PartitionsConfig,
@@ -84,7 +118,7 @@ where
                 return Err(IggyError::CannotSyncFile);
             }
             persistence.request_checkpoint();
-            self.checkpoint_persistence(config).await;
+            let _: Option<CheckpointTrigger> = self.checkpoint_persistence(config).await;
             persistence
                 .drain_with_timeout(|timeout| self.consensus.message_bus().sleep(timeout))
                 .await
@@ -101,9 +135,61 @@ where
             return Ok(());
         }
         let namespace = self.namespace();
+        let retired = self.unlink_empty_tail_segments(frontier, namespace).await?;
+        // Durable before anything is planted beside them: a crash in between
+        // would boot the stale name back into the chain. Refused, not logged:
+        // the emptied-chain arm plants through `install_empty_segment`, which
+        // fsyncs no directory of its own, so a swallowed error here is the whole
+        // promise gone.
+        if retired > 0
+            && let Some(partition_dir) = self.partition_dir.clone()
+            && let Err(error) = crate::state_transfer::fsync_dir(&partition_dir).await
+        {
+            error!(
+                target: "iggy.partitions.diag",
+                plane = "partitions",
+                namespace_raw = namespace.inner(),
+                partition_dir,
+                %error,
+                "boot re-anchor could not fsync the partition dir after unlinking; \
+                 refusing to plant beside a name that may come back"
+            );
+            return Err(IggyError::CannotSyncFile);
+        }
+        self.plant_at_offset_frontier(config, frontier, namespace)
+            .await?;
+        if let Some(persistence) = self.persistence.as_ref().map(Rc::clone)
+            && persistence.segment_checkpoint().is_some_and(|checkpoint| {
+                checkpoint.next_offset < self.log.active_segment().start_offset
+            })
+        {
+            persistence.reanchor_segments(self.log.active_segment().start_offset);
+            self.start_persistence();
+            persistence
+                .drain_with_timeout(|timeout| self.consensus.message_bus().sleep(timeout))
+                .await
+                .map_err(|error| {
+                    warn!(target: "partitions::iggy_partition", %error, "cannot reanchor the partition WAL at its reserved offset");
+                    IggyError::CannotSyncFile
+                })?;
+        }
+        Ok(())
+    }
+
+    /// Unlink the empty tail segments named below `frontier`, newest first,
+    /// and return how many went.
+    ///
+    /// # Errors
+    /// [`IggyError::CannotDeleteFile`] when a file of such a segment cannot be
+    /// unlinked.
+    async fn unlink_empty_tail_segments(
+        &mut self,
+        frontier: u64,
+        namespace: IggyNamespace,
+    ) -> Result<usize, IggyError> {
         let mut retired = 0usize;
-        while let Some(segment) = self.log.segments().last() {
-            if segment.size.as_bytes_u64() > 0 || segment.start_offset >= frontier {
+        while let Some(tail) = self.log.segments().last() {
+            if tail.size.as_bytes_u64() > 0 || tail.start_offset >= frontier {
                 break;
             }
             let Some((segment, storage)) = self.log.retire_back() else {
@@ -151,29 +237,23 @@ where
             // are in the total -- and retention pairs its own retire with a
             // decrement. Without this the count stays one high on the wire for
             // the life of the process.
-            self.stats.decrement_segments_count(1);
+            let _: u32 = self.stats.decrement_segments_count(1);
             retired += 1;
         }
-        // Durable before anything is planted beside them: a crash in between
-        // would boot the stale name back into the chain. Refused, not logged:
-        // the emptied-chain arm plants through `install_empty_segment`, which
-        // fsyncs no directory of its own, so a swallowed error here is the whole
-        // promise gone.
-        if retired > 0
-            && let Some(partition_dir) = self.partition_dir.clone()
-            && let Err(error) = crate::state_transfer::fsync_dir(&partition_dir).await
-        {
-            error!(
-                target: "iggy.partitions.diag",
-                plane = "partitions",
-                namespace_raw = namespace.inner(),
-                partition_dir,
-                %error,
-                "boot re-anchor could not fsync the partition dir after unlinking; \
-                 refusing to plant beside a name that may come back"
-            );
-            return Err(IggyError::CannotSyncFile);
-        }
+        Ok(retired)
+    }
+
+    /// Plant a fresh segment at `frontier` over an emptied chain, or seal a
+    /// sized tail that ends short of it and plant one beside it.
+    ///
+    /// # Errors
+    /// [`IggyError`] when the gap anchor, the seal or the plant fails.
+    async fn plant_at_offset_frontier(
+        &mut self,
+        config: &PartitionsConfig,
+        frontier: u64,
+        namespace: IggyNamespace,
+    ) -> Result<(), IggyError> {
         // Bounds copied out: the plant below takes `&mut self`, so the borrow on
         // the chain cannot still be live.
         let tail = self
@@ -226,21 +306,6 @@ where
             }
             Some(_) => {}
         }
-        if let Some(persistence) = self.persistence.as_ref().map(Rc::clone)
-            && persistence.segment_checkpoint().is_some_and(|checkpoint| {
-                checkpoint.next_offset < self.log.active_segment().start_offset
-            })
-        {
-            persistence.reanchor_segments(self.log.active_segment().start_offset);
-            self.start_persistence();
-            persistence
-                .drain_with_timeout(|timeout| self.consensus.message_bus().sleep(timeout))
-                .await
-                .map_err(|error| {
-                    warn!(target: "partitions::iggy_partition", %error, "cannot reanchor the partition WAL at its reserved offset");
-                    IggyError::CannotSyncFile
-                })?;
-        }
         Ok(())
     }
 
@@ -256,7 +321,6 @@ where
     /// # Errors
     /// [`IggyError::CannotCreateSegmentLogFile`] naming the anchor path. The
     /// caller must not plant.
-    #[allow(clippy::future_not_send)]
     async fn record_reanchor_gap(
         &self,
         frontier: u64,
@@ -414,7 +478,6 @@ where
     /// replicated op, minus the view-number check, the gap check, and the ack (the
     /// op is already committed cluster-wide; there is nobody to ack to). The
     /// commit walk runs at `RepairDone`, after the floor is known.
-    #[allow(clippy::too_many_lines)]
     pub async fn apply_repaired_prepare(
         &mut self,
         message: Message<PrepareHeader>,
@@ -432,15 +495,15 @@ where
         let Some(session) = self.repair().copied() else {
             return RepairIngest::Handled;
         };
-        let consensus = self.consensus();
         // NOT `is_normal` alone: a primary-elect repairing toward its parked
         // merged log runs this in `ViewChange`, and dropping the session on its
         // first inbound frame leaves the coverage scan re-arming every tick over
         // a stream it can never keep.
-        if !repair_session_live(consensus) || consensus.view() != session.view {
+        if !repair_session_live(self.consensus()) || self.consensus().view() != session.view {
             self.set_repair(None);
             return RepairIngest::Handled;
         }
+        let consensus = self.consensus();
         if header.op <= consensus.commit_min() || header.op > session.fetch_to_op {
             return RepairIngest::Handled;
         }
@@ -478,18 +541,38 @@ where
         {
             return RepairIngest::Unvouched;
         }
+        let held = journal.header_by_op(header.op).is_some();
+        // A frame of an earlier request arrives late too, and would end the
+        // wait of this one before its answer.
+        if self.requested_ops.get().contains(header.op) {
+            self.note_repair_answer();
+        }
         // A held frame is no progress: a peer that re-serves the same chunk
         // every round must still spend the budget, or it cannot be rotated
         // away from.
-        if journal.header_by_op(header.op).is_some() {
+        if held {
             self.consensus.note_repaired_view_header(header, evidence);
             return RepairIngest::Handled;
         }
+        self.journal_repaired_prepare(message, header, evidence)
+            .await
+    }
+
+    /// Journal a repaired prepare that its evidence vouches for, unless repair
+    /// is paused or past its memory budget, and advance the head over it.
+    async fn journal_repaired_prepare(
+        &mut self,
+        message: Message<PrepareHeader>,
+        header: PrepareHeader,
+        evidence: RepairEvidence,
+    ) -> RepairIngest {
         // Any other in-window frame proves the stream is alive; only silence
         // should age the stall counter.
         if let Some(session) = self.repair_mut() {
             session.idle_ticks = 0;
         }
+        self.repair_silent_retries = 0;
+        self.repair_peer_served = true;
         if self.materialization_missing
             || self.transition.is_some()
             || self.io_active.is_retiring()
@@ -558,7 +641,6 @@ where
     /// peer's eviction point (everything below it is represented by this
     /// replica's recovered segments + offset files) and walk the repaired
     /// window through the normal commit path.
-    #[allow(clippy::too_many_lines)]
     pub async fn complete_repair(&mut self, config: &PartitionsConfig) -> RepairConclusion {
         if self.history_is_busy() {
             return RepairConclusion::InProgress;
@@ -626,66 +708,9 @@ where
         if let Some(floor) = session
             .floor
             .filter(|&floor| floor > self.consensus().commit_min())
+            && let Some(conclusion) = self.settle_repair_floor(config, session, floor).await
         {
-            // Offset continuity cannot certify that recovered bytes belong to
-            // the adopted history. An evicted proof gap needs state transfer.
-            // So does any jump past commands, which no machine would apply,
-            // while a transfer carries the machines' snapshot.
-            if self.consensus().view_log_unproven() || !self.state_machines.is_empty() {
-                self.set_repair(None);
-                return RepairConclusion::FloorRefused {
-                    floor,
-                    to_op: session.commit_to_op,
-                };
-            }
-            // A peer may have evicted past this replica's commit frontier;
-            // an unclamped floor would drive commit_min above commit_max and
-            // panic the next advance.
-            let floor = floor.min(self.consensus().commit_max());
-            // The floor claims "recovered durable state stands in below me".
-            // Verify it: the served window must connect to the recovered
-            // segments. A window starting above the durable end means ops
-            // below the floor are neither locally durable nor repaired --
-            // that gap is state-transfer territory, and accepting the floor
-            // would silently serve a holed log. Refuse and stay gap-stopped:
-            // a visible stall beats invisible loss.
-            let durable_end = self.recovered_durable_offset;
-            // Recovered bytes and an installed frontier both "stand in"
-            // below the floor; a window connecting to either is whole. `None`
-            // orders below every `Some`, so the join covers all four
-            // combinations.
-            let stand_in = durable_end
-                .map(|durable| durable.saturating_add(1))
-                .max(self.installed_frontier);
-            let committed_shape = journal.repaired_window_shape(floor, session.commit_to_op);
-            let anchor = self.repair_window_anchor(floor, session.commit_to_op);
-            let connected = match (anchor, stand_in) {
-                (Some(anchor), Some(bound)) => anchor.base_offset <= bound,
-                (Some(anchor), None) => anchor.base_offset == 0,
-                // No batch above the floor, so nothing ties the floor to this
-                // replica's offsets. The floor stands only while this journal
-                // lacks an op up to the reported floor, and no shape of the
-                // window above it shows that the ops the jump skips carried no
-                // messages. Refused, the window goes to state transfer.
-                (None, _) => false,
-            };
-            if connected {
-                if floor > self.consensus().commit_min() {
-                    self.consensus().set_commit_floor(floor);
-                }
-            } else if let Some(conclusion) = self
-                .refuse_disconnected_floor(
-                    config,
-                    session,
-                    floor,
-                    durable_end,
-                    anchor,
-                    committed_shape.complete,
-                )
-                .await
-            {
-                return conclusion;
-            }
+            return conclusion;
         }
         // Apply verified prefixes before the whole window is durable so a
         // checkpoint can reclaim WAL capacity for the remaining repair.
@@ -743,6 +768,81 @@ where
         } else {
             RepairConclusion::InProgress
         }
+    }
+
+    /// Verify a repair floor above the live commit point and set it as the
+    /// commit floor when the repaired window connects to what stands in below
+    /// it. `Some` ends the repair with that conclusion.
+    async fn settle_repair_floor(
+        &mut self,
+        config: &PartitionsConfig,
+        session: RepairSession,
+        floor: u64,
+    ) -> Option<RepairConclusion> {
+        // Offset continuity cannot certify that recovered bytes belong to
+        // the adopted history. An evicted proof gap needs state transfer.
+        // So does any jump past commands, which no machine would apply,
+        // while a transfer carries the machines' snapshot.
+        if self.consensus().view_log_unproven() || !self.state_machines.is_empty() {
+            self.set_repair(None);
+            return Some(RepairConclusion::FloorRefused {
+                floor,
+                to_op: session.commit_to_op,
+            });
+        }
+        // A peer may have evicted past this replica's commit frontier;
+        // an unclamped floor would drive commit_min above commit_max and
+        // panic the next advance.
+        let floor = floor.min(self.consensus().commit_max());
+        // The floor claims "recovered durable state stands in below me".
+        // Verify it: the served window must connect to the recovered
+        // segments. A window starting above the durable end means ops
+        // below the floor are neither locally durable nor repaired --
+        // that gap is state-transfer territory, and accepting the floor
+        // would silently serve a holed log. Refuse and stay gap-stopped:
+        // a visible stall beats invisible loss.
+        let durable_end = self.recovered_durable_offset;
+        // Recovered bytes and an installed frontier both "stand in"
+        // below the floor; a window connecting to either is whole. `None`
+        // orders below every `Some`, so the join covers all four
+        // combinations.
+        let stand_in = durable_end
+            .map(|durable| durable.saturating_add(1))
+            .max(self.installed_frontier);
+        let committed_shape = self
+            .log
+            .journal()
+            .inner
+            .repaired_window_shape(floor, session.commit_to_op);
+        let anchor = self.repair_window_anchor(floor, session.commit_to_op);
+        let connected = match (anchor, stand_in) {
+            (Some(anchor), Some(bound)) => anchor.base_offset <= bound,
+            (Some(anchor), None) => anchor.base_offset == 0,
+            // No batch above the floor, so nothing ties the floor to this
+            // replica's offsets. The floor stands only while this journal
+            // lacks an op up to the reported floor, and no shape of the
+            // window above it shows that the ops the jump skips carried no
+            // messages. Refused, the window goes to state transfer.
+            (None, _) => false,
+        };
+        if connected {
+            if floor > self.consensus().commit_min() {
+                self.consensus().set_commit_floor(floor);
+            }
+        } else if let Some(conclusion) = self
+            .refuse_disconnected_floor(
+                config,
+                session,
+                floor,
+                durable_end,
+                anchor,
+                committed_shape.complete,
+            )
+            .await
+        {
+            return Some(conclusion);
+        }
+        None
     }
 
     /// Judge a floor whose window may not connect to recovered durable state.
@@ -858,6 +958,71 @@ where
         Some(op)
     }
 
+    /// Whether a repair request may leave out the ops that this replica holds.
+    /// A donor serves a window from its bottom up, and a normal replica with a
+    /// proven view log drops a repaired frame that it holds. A parked view log
+    /// with a blank head takes the header of such a frame, so it keeps them.
+    #[must_use]
+    pub fn repair_skips_held_ops(&self) -> bool {
+        let consensus = self.consensus();
+        consensus.is_normal()
+            && !consensus.view_log_unproven()
+            && consensus
+                .with_pending_view_log(|pending| {
+                    pending
+                        .headers
+                        .first()
+                        .is_some_and(|head| dvc_header_kind(head) == DvcHeaderKind::Valid)
+                })
+                .unwrap_or(true)
+    }
+
+    /// The last op of a repair request that starts at `from_op` and may reach
+    /// `to_op`: the end of the run of missing ops there, when
+    /// [`Self::repair_skips_held_ops`].
+    #[must_use]
+    pub fn repair_request_to_op(&self, from_op: u64, to_op: u64) -> u64 {
+        let journal = &self.log.journal().inner;
+        if from_op >= to_op || !self.repair_skips_held_ops() || journal.holds_op(from_op) {
+            return to_op;
+        }
+        journal
+            .held_from(from_op + 1)
+            .filter(|&held| held <= to_op)
+            .map_or(to_op, |held| held - 1)
+    }
+
+    /// Whether the prepares of this backup still arrive in order: no op
+    /// arrived past a missing one, neither held in the journal nor dropped by
+    /// the gap check, so the missing op may still be on its way.
+    #[must_use]
+    pub fn receives_prepares_in_order(&self) -> bool {
+        let journal = &self.log.journal().inner;
+        let commit_min = self.consensus().commit_min();
+        self.prepare_gap_skipped_op.get() <= commit_min
+            && journal
+                .last_op()
+                .is_none_or(|last| last <= journal.held_through(commit_min))
+    }
+
+    /// Whether this backup may leave the ops it lacks to the replication flow
+    /// of its primary, see [`crate::IggyPartitions::primary_replays_missing_ops`].
+    /// Only a stream that still arrives in order qualifies: an op that it
+    /// skipped was lost on the way, and repair finds it at any peer. A pending
+    /// view proof, a fence or a floor that holds the walk keeps its repair
+    /// too, since the flow replays only the ops past the held prefix.
+    #[must_use]
+    pub fn may_leave_repair_to_primary(&self) -> bool {
+        let commit_min = self.consensus.commit_min();
+        self.consensus.is_normal()
+            && !self.view_fenced()
+            && self.consensus.view_log_repair_op().is_none()
+            && self
+                .repair()
+                .is_none_or(|session| session.floor.is_none_or(|floor| floor <= commit_min))
+            && self.receives_prepares_in_order()
+    }
+
     /// The next chunk to pull right after a `RepairDone` while a floor holds
     /// the walk, or `None` when the resident prefix has not grown since the
     /// last such pull or reaches past `fetch_to_op`. A returned chunk is
@@ -876,16 +1041,24 @@ where
         Some(from_op)
     }
 
-    /// Highest op held below the hole that the proof walk waits on, for the
-    /// repair request about to go out, whose window starts above it. A donor
-    /// serves a window from its bottom up to a disk byte budget, so a window
-    /// that starts at held ops gets them again on every round and never
-    /// reaches the hole. Records the hole with it for
-    /// [`Self::next_proof_walk_pull`].
-    pub fn note_proof_walk_request(&self) -> Option<u64> {
-        let hole = self.consensus().view_log_repair_op()?;
+    /// Record what the repair request about to go out for `from_op` to `to_op`
+    /// asks for: those ops, or the window below the hole that the proof walk
+    /// waits on. Returns the highest op held below that hole, where the window
+    /// starts. A donor serves a window from its bottom up to a disk byte
+    /// budget, so a window that starts at held ops gets them again on every
+    /// round and never reaches the hole.
+    pub fn note_requested_ops(&self, from_op: u64, to_op: u64) -> Option<u64> {
+        let Some(hole) = self.consensus().view_log_repair_op() else {
+            self.requested_ops.set(RequestedOps::run(from_op, to_op));
+            return None;
+        };
         let held_below = self.log.journal().inner.held_below(hole);
-        self.proof_walk_requested.set((hole, held_below));
+        self.requested_ops
+            .set(if self.consensus().view_log_entry_proven(hole) {
+                RequestedOps::run(hole, to_op.max(hole))
+            } else {
+                RequestedOps::below_hole(hole, held_below)
+            });
         held_below
     }
 
@@ -899,8 +1072,8 @@ where
             .consensus()
             .view_log_repair_op()
             .filter(|&hole| !self.consensus().view_log_entry_proven(hole))?;
-        let walked = (hole, self.log.journal().inner.held_below(hole));
-        (walked != self.proof_walk_requested.get()).then_some(hole)
+        let window = RequestedOps::below_hole(hole, self.log.journal().inner.held_below(hole));
+        (window != self.requested_ops.get()).then_some(hole)
     }
 
     /// The lowest resident `SendMessages` batch in `(floor, commit_to_op]`:
@@ -921,7 +1094,11 @@ where
             .journal()
             .inner
             .lowest_resident_send_in(from..=commit_to_op)?;
-        if self.places_batches() {
+        let placed = entry
+            .as_slice()
+            .get(size_of::<PrepareHeader>()..)
+            .is_some_and(placement::is_placed);
+        if placed && self.keeps_long_term_log() {
             // A placed batch's own checksum covers its header, so its check
             // does here what the batch checksum does for a whole batch.
             let batch = decode_prepare_batch(entry.as_slice())
@@ -1005,8 +1182,8 @@ where
         if !self.prepare_history_available(message.header()) {
             return Err(IggyError::HistoryUnavailable);
         }
-        let batch = self.decode_received_batch(&message)?;
-        self.append_canonical_send_messages(message, batch).await?;
+        let batch = self.decode_received_batch(&message)?.header;
+        let _: Frozen<4096> = self.append_canonical_send_messages(message, batch).await?;
         Ok(())
     }
 
@@ -1019,19 +1196,12 @@ where
         message: Message<PrepareHeader>,
         batch: BatchHeader,
     ) -> Result<Frozen<4096>, IggyError> {
-        let (base_offset, base_timestamp, total_size, message_count) = (
-            batch.base_offset,
+        let (base_timestamp, total_size, message_count) = (
             batch.base_timestamp,
             prepare_body_length(&message),
             batch.message_count,
         );
-        if message_count == 0 {
-            return Err(IggyError::InvalidCommand);
-        }
-
-        let last_offset = base_offset
-            .checked_add(u64::from(message_count) - 1)
-            .ok_or(IggyError::CannotAppendMessage)?;
+        let last_offset = checked_batch_last_offset(&batch)?;
         let dirty = self.dirty_offset.load(Ordering::Relaxed);
 
         let segment_index = self.log.segments().len() - 1;
@@ -1103,12 +1273,13 @@ where
         if (self.consensus.replica_count() > 1 || self.persistence.is_some())
             && !self.register_rebuilt_ack(header)
         {
-            self.ensure_wal_view();
+            let _: bool = self.ensure_wal_view();
             return false;
         }
         if !self.persist_superblock_if_needed().await {
             if self.persistence.is_some() || self.io_notifier.borrow().is_some() {
-                self.pending_persisted_acks
+                let _: Option<PrepareHeader> = self
+                    .pending_persisted_acks
                     .borrow_mut()
                     .insert(header.op, *header);
             }

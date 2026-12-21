@@ -23,7 +23,9 @@ use bytes::BytesMut;
 /// `DeleteTopic` request. Wire format: `[stream_id:WireIdentifier][topic_id:WireIdentifier]`
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeleteTopicRequest {
+    /// Stream, by numeric id or by name.
     pub stream_id: WireIdentifier,
+    /// Topic within the stream, by numeric id or by name.
     pub topic_id: WireIdentifier,
 }
 

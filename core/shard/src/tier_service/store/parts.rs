@@ -18,7 +18,7 @@
 //! Uploads in parts: the parts of a long-term segment go up side by side,
 //! and one request then creates the object from them.
 
-use std::collections::VecDeque;
+use std::future::Future;
 use std::ops::Range;
 use std::pin::pin;
 use std::time::Duration;
@@ -63,8 +63,9 @@ pub struct PartsPolicy {
     /// provider's limits can make a part longer.
     pub part_len: u64,
     /// The most parts in flight at once on one store, over all its uploads
-    /// in parts. An upload with no part in flight sends one even when every
-    /// slot is taken, so no upload waits for the others to end.
+    /// in parts, those of the composes included. An upload with no part in
+    /// flight sends one even when every slot is taken, so no upload waits for
+    /// the others to end.
     pub in_flight: usize,
     /// The longest an upload in parts runs from the request that begins it,
     /// as the sweep of abandoned uploads counts its age. Past it, the put
@@ -267,7 +268,7 @@ where
     /// Removes what a completed `upload` kept apart from its object, within
     /// the request timeout, so a stalled delete never holds the put. What
     /// stays goes with the sweep of abandoned uploads.
-    async fn release(&self, upload: &PartsUpload) {
+    pub(super) async fn release(&self, upload: &PartsUpload) {
         if let Err(error) = self
             .bounded("RELEASE", self.provider.release_parts(upload))
             .await
@@ -283,7 +284,7 @@ where
 
     /// Removes what `upload` kept, as far as the store lets it. What it
     /// keeps goes with the sweep of abandoned uploads.
-    async fn abort(&self, upload: &PartsUpload, parts: u32) {
+    pub(super) async fn abort(&self, upload: &PartsUpload, parts: u32) {
         if let Err(error) = self
             .bounded("ABORT", self.provider.abort_parts(upload, parts))
             .await
@@ -297,64 +298,79 @@ where
     }
 
     /// Sends the parts of `body`, side by side within the budget of the
-    /// store, and returns them in order. A part that waits for a slot takes
-    /// the first one that comes free, from this upload or another. The first
-    /// part that fails for good ends the upload, and the parts in flight are
-    /// dropped.
+    /// store, and returns them in order. The first part that fails for good
+    /// ends the upload, and the parts in flight are dropped.
     async fn send_parts(
         &self,
         upload: &PartsUpload,
         body: &PutBody,
         ranges: &[Range<u64>],
     ) -> Result<Vec<StoredPart>, UploadEnd> {
-        let mut pending: VecDeque<(u32, Range<u64>)> = (1..).zip(ranges.iter().cloned()).collect();
-        let mut stored = Vec::with_capacity(ranges.len());
+        let parts = (1..).zip(ranges).map(|(number, range)| async move {
+            let part = body
+                .try_slice(range.clone())
+                .ok_or_else(|| not_in_body(upload, number))?;
+            // Summed in the part's own future, so the parts in flight move
+            // between the strides of the others.
+            let crc32c = crc32c_in_strides(&part)
+                .await
+                .ok_or_else(|| not_in_body(upload, number))?;
+            self.send_part(upload, number, &part, crc32c).await
+        });
+        self.side_by_side(parts).await.map_err(|error| {
+            if matches!(error, ObjectStoreError::NotFound { .. }) {
+                UploadEnd::Gone(error)
+            } else {
+                UploadEnd::Failed(error)
+            }
+        })
+    }
+
+    /// Runs `parts`, the requests of one upload, side by side within the
+    /// budget of the store, and returns what they stored in order. A part
+    /// that waits for a slot takes the first one that comes free, from this
+    /// upload or another. The first error ends the run and drops the parts
+    /// in flight.
+    pub(super) async fn side_by_side<T>(
+        &self,
+        parts: impl Iterator<Item: Future<Output = Result<T, ObjectStoreError>>>,
+    ) -> Result<Vec<T>, ObjectStoreError> {
+        let mut pending = parts.enumerate().peekable();
+        let mut stored = Vec::with_capacity(pending.size_hint().0);
         let mut running = FuturesUnordered::new();
         loop {
-            while let Some((number, range)) = pending.pop_front() {
+            while pending.peek().is_some() {
                 let slot = self.parts_in_flight.take(self.policy.parts.in_flight);
                 if slot.is_none() && !running.is_empty() {
-                    pending.push_front((number, range));
                     break;
                 }
-                let Some(part) = body.try_slice(range) else {
-                    return Err(UploadEnd::Failed(not_in_body(upload, number)));
+                let Some((index, part)) = pending.next() else {
+                    break;
                 };
-                // Summed in the part's own future, so the parts in flight
-                // move between the strides of the others.
                 running.push(
                     async move {
                         let _slot = slot;
-                        match crc32c_in_strides(&part).await {
-                            Some(crc32c) => self.send_part(upload, number, &part, crc32c).await,
-                            None => Err(not_in_body(upload, number)),
-                        }
+                        part.await.map(|part| (index, part))
                     }
                     .boxed_local(),
                 );
             }
-            let sent = if pending.is_empty() {
+            let ended = if pending.peek().is_none() {
                 match running.next().await {
-                    Some(sent) => sent,
+                    Some(ended) => ended,
                     None => break,
                 }
             } else {
                 let freed = pin!(self.parts_in_flight.freed());
                 match future::select(running.next(), freed).await {
-                    Either::Left((Some(sent), _)) => sent,
+                    Either::Left((Some(ended), _)) => ended,
                     Either::Left((None, _)) | Either::Right(((), _)) => continue,
                 }
             };
-            match sent {
-                Ok(part) => stored.push(part),
-                Err(error @ ObjectStoreError::NotFound { .. }) => {
-                    return Err(UploadEnd::Gone(error));
-                }
-                Err(error) => return Err(UploadEnd::Failed(error)),
-            }
+            stored.push(ended?);
         }
-        stored.sort_by_key(|part| part.number);
-        Ok(stored)
+        stored.sort_by_key(|(index, _)| *index);
+        Ok(stored.into_iter().map(|(_, part)| part).collect())
     }
 
     /// One part, sent again under the rules of a create-only put whose body
@@ -440,7 +456,7 @@ where
         loop {
             if reached {
                 match self.holder(key, len, options, options.crc32c).await {
-                    Ok(Holder::Ours) => {
+                    Ok(Holder::Ours { .. }) => {
                         debug!(key, "an upload in parts found the object it created");
                         self.counters.record_own_object_found();
                         return Ok(Completed::Found);
@@ -464,7 +480,7 @@ where
                 });
             }
             sent += 1;
-            let error = match self
+            let completion_error = match self
                 .bounded(
                     "COMPLETE",
                     self.provider.complete_parts(upload, parts, options, len),
@@ -474,46 +490,28 @@ where
                 Ok(()) => return Ok(Completed::Clean),
                 Err(error) => error,
             };
-            match error {
+            match completion_error {
                 // Nothing of this upload can have created the object, so
                 // another writer did: a conflict that the caller settles.
                 ObjectStoreError::PreconditionFailed { .. } if !reached => {
-                    return Err(UploadEnd::Failed(error));
+                    return Err(UploadEnd::Failed(completion_error));
                 }
                 ObjectStoreError::NotFound { .. } if !reached => {
-                    return Err(UploadEnd::Gone(error));
+                    return Err(UploadEnd::Gone(completion_error));
                 }
                 // The upload can create nothing any more: S3 asks for a new
                 // upload after a conditional conflict, and a store that does
                 // not complete uploads in parts takes the object whole. An
                 // earlier attempt may have created it first.
                 ObjectStoreError::UploadConflict { .. } | ObjectStoreError::Unsupported(_) => {
-                    if reached {
-                        match self.holder(key, len, options, options.crc32c).await {
-                            Ok(Holder::Ours) => {
-                                self.counters.record_own_object_found();
-                                return Ok(Completed::Found);
-                            }
-                            Ok(Holder::Another) => {
-                                return Err(UploadEnd::Failed(
-                                    ObjectStoreError::PreconditionFailed {
-                                        key: key.to_owned(),
-                                    },
-                                ));
-                            }
-                            Ok(Holder::Nothing) => {}
-                            Err(error) => return Err(UploadEnd::Failed(error)),
-                        }
-                    }
-                    return Err(match error {
-                        ObjectStoreError::Unsupported(_) => UploadEnd::Refused,
-                        error => UploadEnd::Gone(error),
-                    });
+                    return self
+                        .end_dead_upload(key, len, options, reached, completion_error)
+                        .await;
                 }
                 // An earlier attempt may have created the object, and the
                 // object decides at the top of the loop.
                 ObjectStoreError::PreconditionFailed { .. } | ObjectStoreError::NotFound { .. } => {
-                    last = Some(error);
+                    last = Some(completion_error);
                 }
                 error if worth_another_attempt(&error, options) => {
                     reached |= error.put_may_have_stored();
@@ -530,8 +528,57 @@ where
                     delay = delay.saturating_mul(2).min(self.policy.max_retry_delay);
                     last = Some(error);
                 }
-                error => return Err(UploadEnd::Failed(error)),
+                ObjectStoreError::Throttled(_)
+                | ObjectStoreError::Unavailable(_)
+                | ObjectStoreError::Transport(_)
+                | ObjectStoreError::NotSent(_)
+                | ObjectStoreError::ChecksumMismatch { .. }
+                | ObjectStoreError::Contended { .. }
+                | ObjectStoreError::Auth(_)
+                | ObjectStoreError::BucketNotFound(_)
+                | ObjectStoreError::Archived { .. }
+                | ObjectStoreError::Malformed(_)
+                | ObjectStoreError::InvalidRange { .. }
+                | ObjectStoreError::InvalidKey { .. }
+                | ObjectStoreError::InvalidRequest(_)
+                | ObjectStoreError::ReadOnly { .. }
+                | ObjectStoreError::Body(_)
+                | _ => return Err(UploadEnd::Failed(completion_error)),
             }
+        }
+    }
+
+    /// The end of an upload in parts whose completion failed with
+    /// `completion_error`, a refusal after which the upload can create
+    /// nothing any more. When an attempt may have created the object first,
+    /// as `reached` says, the object under `key` decides.
+    async fn end_dead_upload(
+        &self,
+        key: &str,
+        len: u64,
+        options: &PutOptions,
+        reached: bool,
+        completion_error: ObjectStoreError,
+    ) -> Result<Completed, UploadEnd> {
+        if reached {
+            match self.holder(key, len, options, options.crc32c).await {
+                Ok(Holder::Ours { .. }) => {
+                    self.counters.record_own_object_found();
+                    return Ok(Completed::Found);
+                }
+                Ok(Holder::Another) => {
+                    return Err(UploadEnd::Failed(ObjectStoreError::PreconditionFailed {
+                        key: key.to_owned(),
+                    }));
+                }
+                Ok(Holder::Nothing) => {}
+                Err(error) => return Err(UploadEnd::Failed(error)),
+            }
+        }
+        if matches!(completion_error, ObjectStoreError::Unsupported(_)) {
+            Err(UploadEnd::Refused)
+        } else {
+            Err(UploadEnd::Gone(completion_error))
         }
     }
 }
@@ -563,6 +610,11 @@ fn not_in_body(upload: &PartsUpload, number: u32) -> ObjectStoreError {
 /// On the compio runtime, whose timer [`yield_to_reactor`] needs.
 #[cfg(test)]
 mod tests {
+    #![expect(
+        unused_results,
+        reason = "tests check the resulting state at each step"
+    )]
+
     use std::cell::RefCell;
     use std::future::Future;
     use std::pin::pin;
@@ -572,6 +624,7 @@ mod tests {
     use bytes::Bytes;
     use iggy_object_store::{
         DeleteOutcome, KeyLayout, ListPage, ListRequest, ObjectMeta, ObjectRange, PartsLimits,
+        PutOutcome,
     };
     use message_bus::IggyMessageBus;
 
@@ -597,7 +650,7 @@ mod tests {
             _key: &str,
             _body: PutBody,
             _options: &PutOptions,
-        ) -> impl Future<Output = Result<(), ObjectStoreError>> {
+        ) -> impl Future<Output = Result<PutOutcome, ObjectStoreError>> {
             whole_call()
         }
 

@@ -15,4 +15,5 @@
 // specific language governing permissions and limitations
 // under the License.
 
+/// `iggy segment delete`.
 pub mod delete_segments;

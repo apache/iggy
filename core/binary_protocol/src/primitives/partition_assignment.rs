@@ -19,9 +19,16 @@ use crate::WireError;
 use crate::codec::{WireDecode, WireEncode, read_u8, read_u32_le, read_u64_le};
 use bytes::{BufMut, BytesMut};
 
+/// One partition that a create assigns, with its consensus group and the nodes that store it.
+///
+/// Wire format: `[partition_id:u32][consensus_group_id:u64][initial_view:u32]`, all
+/// little-endian. The member lists follow all records, see [`encode_members`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreatedPartitionAssignment {
+    /// Partition id within the topic.
     pub partition_id: u32,
+    /// Consensus group of the partition: the packed stream, topic and partition key of
+    /// [`crate::namespace`].
     pub consensus_group_id: u64,
     /// Committed placement seed, sealed by the request body checksum and never
     /// restamped when a later metadata view retransmits the create.
@@ -60,6 +67,11 @@ pub fn encode_members(partitions: &[CreatedPartitionAssignment], buf: &mut Bytes
     let Some(first) = partitions.first().filter(|first| !first.members.is_empty()) else {
         return;
     };
+    #[expect(
+        clippy::expect_used,
+        reason = "a member list holds one node id per replica, and node ids are below \
+                  `CLUSTER_NODE_SLOTS` (32). A longer list breaks the contract in `# Panics`"
+    )]
     let size = u8::try_from(first.members.len()).expect("member count exceeds u8");
     buf.put_u8(size);
     for partition in partitions {

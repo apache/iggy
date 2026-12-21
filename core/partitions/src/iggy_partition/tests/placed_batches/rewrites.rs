@@ -30,7 +30,7 @@ impl iggy_object_store::ObjectStore for KeepsPutOptions {
         key: &str,
         body: iggy_object_store::PutBody,
         options: &iggy_object_store::PutOptions,
-    ) -> Result<(), iggy_object_store::ObjectStoreError> {
+    ) -> Result<iggy_object_store::PutOutcome, iggy_object_store::ObjectStoreError> {
         self.puts
             .borrow_mut()
             .push((key.to_owned(), options.clone()));

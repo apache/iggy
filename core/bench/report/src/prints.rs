@@ -29,7 +29,12 @@ use crate::{
     utils::{WIDE_LAYOUT_THRESHOLD, get_terminal_width},
 };
 
+/// Width of the narrow layout table in columns.
+const NARROW_TABLE_WIDTH: u16 = 60;
+
 impl BenchmarkReport {
+    /// Logs the run parameters and prints the summary of each group to stdout. `pretty` prints
+    /// tables that fit the terminal width in place of one colored line per group.
     pub fn print_summary(&self, pretty: bool) {
         let kind = self.params.benchmark_kind;
         let total_messages = format!("{} messages, ", self.total_messages());
@@ -45,7 +50,7 @@ impl BenchmarkReport {
         let message_batches = format!("{} message batches, ", self.params.message_batches);
         let message_size = format!("{} bytes per message, ", self.params.message_size);
         let producers = if self.params.producers == 0 {
-            "".to_owned()
+            String::new()
         } else if self.params.benchmark_kind == BenchmarkKind::EndToEndProducingConsumerGroup
             || self.params.benchmark_kind == BenchmarkKind::EndToEndProducingConsumer
         {
@@ -54,22 +59,22 @@ impl BenchmarkReport {
             format!("{} producers, ", self.params.producers)
         };
         let consumers = if self.params.consumers == 0 {
-            "".to_owned()
+            String::new()
         } else {
             format!("{} consumers, ", self.params.consumers)
         };
         let partitions = if self.params.partitions == 0 {
-            "".to_owned()
+            String::new()
         } else {
             format!("{} partitions per topic, ", self.params.partitions)
         };
         let consumer_groups = if self.params.consumer_groups == 0 {
-            "".to_owned()
+            String::new()
         } else {
             format!("{} consumer groups, ", self.params.consumer_groups)
         };
         println!();
-        let params_print = format!("Benchmark: {kind}, {producers}{consumers}{streams}{topics}{partitions}{consumer_groups}{total_messages}{messages_per_batch}{message_batches}{message_size}{total_size}\n",).blue();
+        let params_print = format!("Benchmark: {kind}, {producers}{consumers}{streams}{topics}{partitions}{consumer_groups}{total_messages}{messages_per_batch}{message_batches}{message_size}{total_size}\n").blue();
 
         info!("{}", params_print);
 
@@ -78,14 +83,15 @@ impl BenchmarkReport {
             .for_each(|s| println!("\n{}", s.formatted_string(pretty)));
     }
 
-    pub fn total_messages(&self) -> u64 {
+    fn total_messages(&self) -> u64 {
         self.individual_metrics
             .iter()
             .map(|s| s.summary.total_messages)
             .sum()
     }
 
-    pub fn total_messages_sent(&self) -> u64 {
+    /// Messages that the producers and the producing consumers sent.
+    pub(crate) fn total_messages_sent(&self) -> u64 {
         self.individual_metrics
             .iter()
             .filter(|s| s.summary.actor_kind != ActorKind::Consumer)
@@ -93,7 +99,8 @@ impl BenchmarkReport {
             .sum()
     }
 
-    pub fn total_messages_received(&self) -> u64 {
+    /// Messages that the consumers and the producing consumers polled.
+    pub(crate) fn total_messages_received(&self) -> u64 {
         self.individual_metrics
             .iter()
             .filter(|s| s.summary.actor_kind != ActorKind::Producer)
@@ -101,46 +108,17 @@ impl BenchmarkReport {
             .sum()
     }
 
-    pub fn total_bytes_sent(&self) -> u64 {
-        self.individual_metrics
-            .iter()
-            .filter(|s| s.summary.actor_kind != ActorKind::Consumer)
-            .map(|s| s.summary.total_user_data_bytes)
-            .sum()
-    }
-
-    pub fn total_bytes_received(&self) -> u64 {
-        self.individual_metrics
-            .iter()
-            .filter(|s| s.summary.actor_kind != ActorKind::Producer)
-            .map(|s| s.summary.total_user_data_bytes)
-            .sum()
-    }
-
-    pub fn total_bytes(&self) -> u64 {
+    /// Payload bytes of all actors, sent and polled.
+    pub(crate) fn total_bytes(&self) -> u64 {
         self.individual_metrics
             .iter()
             .map(|s| s.summary.total_user_data_bytes)
             .sum()
-    }
-
-    pub fn total_message_batches(&self) -> u64 {
-        let batches = self
-            .individual_metrics
-            .iter()
-            .map(|s| s.summary.total_message_batches)
-            .sum();
-
-        if batches == 0 {
-            self.params.message_batches
-        } else {
-            batches
-        }
     }
 }
 
 impl BenchmarkGroupMetrics {
-    pub fn formatted_string(&self, pretty: bool) -> String {
+    fn formatted_string(&self, pretty: bool) -> String {
         if pretty {
             let width = get_terminal_width();
             if width >= WIDE_LAYOUT_THRESHOLD {
@@ -178,10 +156,7 @@ impl BenchmarkGroupMetrics {
         let min = format!("{:.2}", self.summary.min_latency_ms);
         let max = format!("{:.2}", self.summary.max_latency_ms);
         let std_dev = format!("{:.2}", self.summary.std_dev_latency_ms);
-        let total_test_time = format!(
-            "{:.2}",
-            self.avg_throughput_mb_ts.points.last().unwrap().time_s
-        );
+        let total_test_time = format!("{:.2}", self.total_time_secs());
 
         format!(
         "{prefix}: Total throughput: {total_mb} MB/s, {total_msg} messages/s, average throughput per {actor}: {avg_mb} MB/s, \
@@ -203,55 +178,50 @@ impl BenchmarkGroupMetrics {
         let actor = self.summary.kind.actor();
 
         let mut summary_table = Table::new();
-        summary_table
+        let _: &mut Table = summary_table
             .load_style(UTF8_FULL)
-            .set_content_arrangement(ContentArrangement::Dynamic);
-
-        summary_table.add_row(vec![
-            prefix.to_string(),
-            format!(
-                "{:.2} s",
-                self.avg_throughput_mb_ts.points.last().unwrap().time_s
-            ),
-            format!(
-                "{:.2} MB/s",
-                self.summary.total_throughput_megabytes_per_second
-            ),
-            format!(
-                "{:.0} msg/s",
-                self.summary.total_throughput_messages_per_second
-            ),
-            format!(
-                "{:.2} MB/s per {}",
-                self.summary.average_throughput_megabytes_per_second, actor
-            ),
-        ]);
+            .set_content_arrangement(ContentArrangement::Dynamic)
+            .add_row(vec![
+                prefix.to_string(),
+                format!("{:.2} s", self.total_time_secs()),
+                format!(
+                    "{:.2} MB/s",
+                    self.summary.total_throughput_megabytes_per_second
+                ),
+                format!(
+                    "{:.0} msg/s",
+                    self.summary.total_throughput_messages_per_second
+                ),
+                format!(
+                    "{:.2} MB/s per {}",
+                    self.summary.average_throughput_megabytes_per_second, actor
+                ),
+            ]);
 
         let mut latency_table = Table::new();
-        latency_table
+        let _: &mut Table = latency_table
             .load_style(UTF8_FULL)
-            .set_content_arrangement(ContentArrangement::Dynamic);
+            .set_content_arrangement(ContentArrangement::Dynamic)
+            .add_row(vec![
+                "Latency", "p50", "p90", "p95", "p99", "p999", "p9999", "avg", "median", "min",
+                "max", "std dev",
+            ])
+            .add_row(vec![
+                "(ms)".to_string(),
+                format!("{:.2}", self.summary.average_p50_latency_ms),
+                format!("{:.2}", self.summary.average_p90_latency_ms),
+                format!("{:.2}", self.summary.average_p95_latency_ms),
+                format!("{:.2}", self.summary.average_p99_latency_ms),
+                format!("{:.2}", self.summary.average_p999_latency_ms),
+                format!("{:.2}", self.summary.average_p9999_latency_ms),
+                format!("{:.2}", self.summary.average_latency_ms),
+                format!("{:.2}", self.summary.average_median_latency_ms),
+                format!("{:.2}", self.summary.min_latency_ms),
+                format!("{:.2}", self.summary.max_latency_ms),
+                format!("{:.2}", self.summary.std_dev_latency_ms),
+            ]);
 
-        latency_table.add_row(vec![
-            "Latency", "p50", "p90", "p95", "p99", "p999", "p9999", "avg", "median", "min", "max",
-            "std dev",
-        ]);
-        latency_table.add_row(vec![
-            "(ms)".to_string(),
-            format!("{:.2}", self.summary.average_p50_latency_ms),
-            format!("{:.2}", self.summary.average_p90_latency_ms),
-            format!("{:.2}", self.summary.average_p95_latency_ms),
-            format!("{:.2}", self.summary.average_p99_latency_ms),
-            format!("{:.2}", self.summary.average_p999_latency_ms),
-            format!("{:.2}", self.summary.average_p9999_latency_ms),
-            format!("{:.2}", self.summary.average_latency_ms),
-            format!("{:.2}", self.summary.average_median_latency_ms),
-            format!("{:.2}", self.summary.min_latency_ms),
-            format!("{:.2}", self.summary.max_latency_ms),
-            format!("{:.2}", self.summary.std_dev_latency_ms),
-        ]);
-
-        format!("\n{}\n{}", summary_table, latency_table)
+        format!("\n{summary_table}\n{latency_table}")
     }
 
     fn format_narrow_layout(&self) -> String {
@@ -264,85 +234,87 @@ impl BenchmarkGroupMetrics {
         let actor = self.summary.kind.actor();
 
         let mut table = Table::new();
-        table
+        let _: &mut Table = table
             .load_style(UTF8_FULL)
             .set_content_arrangement(ContentArrangement::Dynamic)
-            .set_width(60);
+            .set_width(NARROW_TABLE_WIDTH)
+            .add_row(vec![prefix.to_string(), String::new()])
+            .add_row(vec!["Summary", ""])
+            .add_row(vec![
+                "Total Time".to_string(),
+                format!("{:.2} s", self.total_time_secs()),
+            ])
+            .add_row(vec!["Throughput", ""])
+            .add_row(vec![
+                "Total (MB/s)".to_string(),
+                format!("{:.2}", self.summary.total_throughput_megabytes_per_second),
+            ])
+            .add_row(vec![
+                "Total (msg/s)".to_string(),
+                format!("{:.0}", self.summary.total_throughput_messages_per_second),
+            ])
+            .add_row(vec![
+                format!("Avg per {actor} (MB/s)"),
+                format!(
+                    "{:.2}",
+                    self.summary.average_throughput_megabytes_per_second
+                ),
+            ])
+            .add_row(vec!["Latency", ""])
+            .add_row(vec![
+                "p50".to_string(),
+                format!("{:.2} ms", self.summary.average_p50_latency_ms),
+            ])
+            .add_row(vec![
+                "p90".to_string(),
+                format!("{:.2} ms", self.summary.average_p90_latency_ms),
+            ])
+            .add_row(vec![
+                "p95".to_string(),
+                format!("{:.2} ms", self.summary.average_p95_latency_ms),
+            ])
+            .add_row(vec![
+                "p99".to_string(),
+                format!("{:.2} ms", self.summary.average_p99_latency_ms),
+            ])
+            .add_row(vec![
+                "p999".to_string(),
+                format!("{:.2} ms", self.summary.average_p999_latency_ms),
+            ])
+            .add_row(vec![
+                "p9999".to_string(),
+                format!("{:.2} ms", self.summary.average_p9999_latency_ms),
+            ])
+            .add_row(vec![
+                "avg".to_string(),
+                format!("{:.2} ms", self.summary.average_latency_ms),
+            ])
+            .add_row(vec![
+                "median".to_string(),
+                format!("{:.2} ms", self.summary.average_median_latency_ms),
+            ])
+            .add_row(vec![
+                "min".to_string(),
+                format!("{:.2} ms", self.summary.min_latency_ms),
+            ])
+            .add_row(vec![
+                "max".to_string(),
+                format!("{:.2} ms", self.summary.max_latency_ms),
+            ])
+            .add_row(vec![
+                "std dev".to_string(),
+                format!("{:.2} ms", self.summary.std_dev_latency_ms),
+            ]);
 
-        table.add_row(vec![prefix.to_string(), String::new()]);
+        format!("\n{table}")
+    }
 
-        table.add_row(vec!["Summary", ""]);
-        table.add_row(vec![
-            "Total Time".to_string(),
-            format!(
-                "{:.2} s",
-                self.avg_throughput_mb_ts.points.last().unwrap().time_s
-            ),
-        ]);
-
-        table.add_row(vec!["Throughput", ""]);
-        table.add_row(vec![
-            "Total (MB/s)".to_string(),
-            format!("{:.2}", self.summary.total_throughput_megabytes_per_second),
-        ]);
-        table.add_row(vec![
-            "Total (msg/s)".to_string(),
-            format!("{:.0}", self.summary.total_throughput_messages_per_second),
-        ]);
-        table.add_row(vec![
-            format!("Avg per {} (MB/s)", actor),
-            format!(
-                "{:.2}",
-                self.summary.average_throughput_megabytes_per_second
-            ),
-        ]);
-
-        table.add_row(vec!["Latency", ""]);
-        table.add_row(vec![
-            "p50".to_string(),
-            format!("{:.2} ms", self.summary.average_p50_latency_ms),
-        ]);
-        table.add_row(vec![
-            "p90".to_string(),
-            format!("{:.2} ms", self.summary.average_p90_latency_ms),
-        ]);
-        table.add_row(vec![
-            "p95".to_string(),
-            format!("{:.2} ms", self.summary.average_p95_latency_ms),
-        ]);
-        table.add_row(vec![
-            "p99".to_string(),
-            format!("{:.2} ms", self.summary.average_p99_latency_ms),
-        ]);
-        table.add_row(vec![
-            "p999".to_string(),
-            format!("{:.2} ms", self.summary.average_p999_latency_ms),
-        ]);
-        table.add_row(vec![
-            "p9999".to_string(),
-            format!("{:.2} ms", self.summary.average_p9999_latency_ms),
-        ]);
-        table.add_row(vec![
-            "avg".to_string(),
-            format!("{:.2} ms", self.summary.average_latency_ms),
-        ]);
-        table.add_row(vec![
-            "median".to_string(),
-            format!("{:.2} ms", self.summary.average_median_latency_ms),
-        ]);
-        table.add_row(vec![
-            "min".to_string(),
-            format!("{:.2} ms", self.summary.min_latency_ms),
-        ]);
-        table.add_row(vec![
-            "max".to_string(),
-            format!("{:.2} ms", self.summary.max_latency_ms),
-        ]);
-        table.add_row(vec![
-            "std dev".to_string(),
-            format!("{:.2} ms", self.summary.std_dev_latency_ms),
-        ]);
-
-        format!("\n{}", table)
+    /// Run time of the group: the time of its last throughput sample.
+    #[expect(
+        clippy::unwrap_used,
+        reason = "a group has a throughput sample unless each of its actors has fewer than two records"
+    )]
+    fn total_time_secs(&self) -> f64 {
+        self.avg_throughput_mb_ts.points.last().unwrap().time_s
     }
 }

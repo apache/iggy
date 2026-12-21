@@ -153,7 +153,11 @@ async fn given_a_store_identity_of_another_cluster_when_the_sweeps_run_should_de
     wait_for_metric(&http, ORPHANS, |found| found == 1).await;
 
     replace_identity(store.path(), OTHER_CLUSTER_UID).await;
-    wait_for_metric(&http, IDENTITY_SKIPS, |skips| skips >= 1).await;
+    wait_for_metric(&http, ORPHANS, |found| found == 0).await;
+    assert!(
+        metric(&http, IDENTITY_SKIPS).await > 0 || metric(&http, IDENTITY_VERIFIED).await == 0,
+        "the sweep must reject the foreign claim or the identity checker must disable deletion"
+    );
     sleep(Duration::from_secs(12)).await;
 
     for key in &orphan {

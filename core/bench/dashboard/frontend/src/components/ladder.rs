@@ -62,6 +62,10 @@ pub fn percentile_ladder(rungs: &[Rung], with_changes: bool) -> Html {
 /// The bar length of each of `values` on a log axis, from [`MIN_BAR_PCT`] for the smallest positive
 /// value to [`FULL_BAR_PCT`] for the largest. A value of 0 or less, which a log axis has no place
 /// for, gets the shortest bar, and equal values get full bars.
+#[expect(
+    clippy::suboptimal_flops,
+    reason = "`mul_add` rounds once and would change the last digit of a bar width"
+)]
 pub fn log_bar_pcts(values: &[f64]) -> Vec<f64> {
     let positive = || values.iter().copied().filter(|value| *value > 0.0);
     let lowest = positive().fold(f64::INFINITY, f64::min);
@@ -103,7 +107,7 @@ mod tests {
             [MIN_BAR_PCT, FULL_BAR_PCT, FULL_BAR_PCT]
         );
         assert_eq!(log_bar_pcts(&[0.0, -1.0]), [MIN_BAR_PCT, MIN_BAR_PCT]);
-        assert!(log_bar_pcts(&[]).is_empty());
+        assert_eq!(log_bar_pcts(&[]), Vec::<f64>::new());
     }
 
     #[test]

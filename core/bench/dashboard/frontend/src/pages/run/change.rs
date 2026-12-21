@@ -51,10 +51,10 @@ pub struct Change {
 impl Change {
     /// For example `+4.6% vs 0.9.0`.
     pub fn text(&self) -> String {
-        match self.percent {
-            Some(percent) => format!("{} vs {}", percent_text(percent), self.versus),
-            None => format!("vs {}", self.versus),
-        }
+        self.percent.map_or_else(
+            || format!("vs {}", self.versus),
+            |percent| format!("{} vs {}", percent_text(percent), self.versus),
+        )
     }
 }
 
@@ -119,9 +119,11 @@ pub fn regression_text(headlines: &[Headline]) -> Option<String> {
     let (_, first) = worse.first()?;
     let metrics: Vec<_> = worse
         .iter()
-        .map(|(metric, change)| match change.percent {
-            Some(percent) => format!("{} {}", metric_name(*metric), percent_text(percent)),
-            None => metric_name(*metric).to_owned(),
+        .map(|(metric, change)| {
+            change.percent.map_or_else(
+                || metric_name(*metric).to_owned(),
+                |percent| format!("{} {}", metric_name(*metric), percent_text(percent)),
+            )
         })
         .collect();
     Some(format!(
@@ -349,10 +351,10 @@ mod tests {
             versus: "0.9.0".to_owned(),
             ranges: String::new(),
         };
-        let headline = |metric, change| Headline {
+        let headline = |metric, metric_change| Headline {
             metric,
             value: Some(1.0),
-            change,
+            change: metric_change,
         };
         let worse = [
             headline(

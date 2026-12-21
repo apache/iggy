@@ -38,9 +38,13 @@ pub const POLL_RESPONSE_HEADER_SIZE: usize = 16 + PartitionContext::ENCODED_SIZE
 /// Layout: `partition_id(4) + current_offset(8) + messages_count(4) + context(24)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PollMessagesResponseHeader {
+    /// Partition id within the topic.
     pub partition_id: u32,
+    /// Offset of the newest message of the partition.
     pub current_offset: u64,
+    /// Number of messages in the reply.
     pub messages_count: u32,
+    /// Context of the partition incarnation that served the poll.
     pub context: PartitionContext,
 }
 
@@ -91,13 +95,19 @@ impl WireDecode for PollMessagesResponseHeader {
 pub struct PolledMessageView<'a> {
     /// Stored per-message checksum, passed through as served.
     pub checksum: u64,
+    /// Message id, for example a UUID.
     pub id: u128,
+    /// Offset of the message: `base_offset` of its batch plus its `offset_delta`.
     pub offset: u64,
     /// Broker append time: the flat batch `base_timestamp` (the per-message
     /// delta applies to `origin_timestamp` only).
     pub timestamp: u64,
+    /// Producer time in microseconds: `origin_timestamp` of the batch plus the
+    /// `timestamp_delta` of the message.
     pub origin_timestamp: u64,
+    /// The payload.
     pub payload: &'a [u8],
+    /// The user headers block, see [`WireUserHeaders`](crate::WireUserHeaders).
     pub user_headers: &'a [u8],
 }
 
@@ -117,6 +127,7 @@ pub struct PolledBatchesIterator<'a> {
 }
 
 impl<'a> PolledBatchesIterator<'a> {
+    /// Walks the batch records of `batches`, the bytes after the response header.
     #[must_use]
     pub const fn new(batches: &'a [u8]) -> Self {
         Self {
@@ -156,6 +167,10 @@ impl<'a> Iterator for PolledBatchesIterator<'a> {
             if let Some(frames) = &mut self.frames
                 && let Some(view) = frames.next()
             {
+                #[expect(
+                    clippy::expect_used,
+                    reason = "`advance_batch` sets `current_header` together with `frames`"
+                )]
                 let header = self.current_header.expect("frames imply a current header");
                 return Some(Ok(PolledMessageView {
                     checksum: view.header.checksum,
@@ -185,7 +200,9 @@ impl<'a> Iterator for PolledBatchesIterator<'a> {
 /// Does NOT implement `WireDecode` (trait returns owned data, we borrow).
 /// Use [`PollMessagesResponse::decode`] instead.
 pub struct PollMessagesResponse<'a> {
+    /// The 40-byte metadata prefix.
     pub header: PollMessagesResponseHeader,
+    /// The messages of the reply. Each record is checked when the iteration reaches it.
     pub messages: PolledBatchesIterator<'a>,
 }
 
@@ -210,20 +227,18 @@ mod tests {
     use crate::batch::{BATCH_HEADER_SIZE, BATCH_MESSAGE_HEADER_SIZE, calculate_batch_checksum};
     use twox_hash::XxHash3_64;
 
-    #[allow(clippy::cast_possible_truncation)]
     fn frame(id: u128, offset_delta: u32, timestamp_delta: u32, payload: &[u8]) -> Vec<u8> {
         let mut bytes = vec![0u8; BATCH_MESSAGE_HEADER_SIZE];
         bytes[8..24].copy_from_slice(&id.to_le_bytes());
         bytes[24..28].copy_from_slice(&offset_delta.to_le_bytes());
         bytes[28..32].copy_from_slice(&timestamp_delta.to_le_bytes());
-        bytes[36..40].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+        bytes[36..40].copy_from_slice(&u32::try_from(payload.len()).unwrap().to_le_bytes());
         bytes.extend_from_slice(payload);
         let checksum = XxHash3_64::oneshot(&bytes[8..]);
         bytes[0..8].copy_from_slice(&checksum.to_le_bytes());
         bytes
     }
 
-    #[allow(clippy::cast_possible_truncation)]
     fn batch_record(
         base_offset: u64,
         base_timestamp: u64,
@@ -234,8 +249,8 @@ mod tests {
         let mut header = BatchHeader::new(
             1,
             origin_timestamp,
-            (BATCH_HEADER_SIZE + blob.len()) as u64,
-            frames.len() as u32,
+            u64::try_from(BATCH_HEADER_SIZE + blob.len()).unwrap(),
+            u32::try_from(frames.len()).unwrap(),
         );
         header.base_offset = base_offset;
         header.base_timestamp = base_timestamp;

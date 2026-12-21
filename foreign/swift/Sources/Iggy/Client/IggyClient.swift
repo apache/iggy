@@ -432,6 +432,16 @@ extension IggyClient {
         try Responses.clusterMetadata(try await send(.getClusterMetadata)[...])
     }
 
+    /// What tells this cluster apart from every other one: its name, its geo
+    /// origin and its ``ClusterIdentity/clusterUID``. Any node answers, from
+    /// its configuration and the id of the metadata change log, so the answer
+    /// of one cluster never differs between its nodes. Requires a signed-in
+    /// session, and no permission.
+    public func getClusterIdentity() async throws -> ClusterIdentity {
+        let lineage = try await requireAuthenticated()
+        return try Responses.clusterIdentity(try await send(.getClusterIdentity, lineage: lineage)[...])
+    }
+
     /// Retires the geo peer `origin`, a datacenter that never returns. The
     /// cluster then follows nothing of it again: its shadow topics serve
     /// what they hold until their retention removes it, and a client may

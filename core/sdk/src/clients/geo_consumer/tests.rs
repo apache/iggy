@@ -15,6 +15,12 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    unused_results,
+    clippy::significant_drop_tightening,
+    reason = "test code discards the results that it does not assert on and holds guards until its last check"
+)]
+
 use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
 use std::pin::Pin;
@@ -38,7 +44,8 @@ use tokio::time::{sleep, timeout};
 
 use super::{
     Committer, GeoOrigin, GeoReadError, GeoReceivedMessage, GeoSources, IggyGeoConsumer,
-    ListingCache, LocalTopic, LogCatalog, LogConsumer, ShadowStream, TopicNames,
+    ListingCache, LocalTopic, LogCatalog, LogConsumer, ShadowStream, ShadowTopic, TopicNames,
+    shadow_stream_name,
 };
 use crate::client_wrappers::client_wrapper::ClientWrapper;
 use crate::clients::consumer::ReceivedMessage;
@@ -118,18 +125,18 @@ async fn given_idle_logs_when_polled_should_stay_pending_until_a_log_has_a_messa
     let catalog = FakeCatalog::default();
     let shadow = catalog.add_shadow(DC_B);
     let mut consumer = catalog.initialized(GeoSources::Both).await;
-    let wakes = Arc::new(WakeCounter::default());
-    let waker = waker(Arc::clone(&wakes));
+    let wake_counter = Arc::new(WakeCounter::default());
+    let waker = waker(Arc::clone(&wake_counter));
     let mut cx = Context::from_waker(&waker);
 
     assert!(Pin::new(&mut consumer).poll_next(&mut cx).is_pending());
     sleep(INTERVAL / 2).await;
 
-    assert_eq!(wakes.count(), 0, "an idle consumer woke itself");
+    assert_eq!(wake_counter.count(), 0, "an idle consumer woke itself");
     assert_eq!(catalog.log(STREAM).polls(), 1);
     assert_eq!(catalog.log(&shadow).polls(), 1);
     catalog.log(&shadow).send(0, 0..1);
-    assert_eq!(wakes.count(), 1, "a message wakes the consumer");
+    assert_eq!(wake_counter.count(), 1, "a message wakes the consumer");
     assert!(matches!(
         Pin::new(&mut consumer).poll_next(&mut cx),
         Poll::Ready(Some(Ok(_)))
@@ -226,15 +233,18 @@ async fn given_a_shadow_that_reports_itself_missing_without_waiting_when_polled_
             IggyError::StreamNameNotFound(shadow.clone()),
         ));
     }
-    let wakes = Arc::new(WakeCounter::default());
-    let waker = waker(Arc::clone(&wakes));
+    let wake_counter = Arc::new(WakeCounter::default());
+    let waker = waker(Arc::clone(&wake_counter));
     let mut cx = Context::from_waker(&waker);
-    let wakes_before = wakes.count();
+    let wakes_before = wake_counter.count();
 
     assert!(Pin::new(&mut consumer).poll_next(&mut cx).is_pending());
 
     assert_eq!(log.polls() - polls_before, 2, "one poll, and one more");
-    assert!(wakes.count() > wakes_before, "it asks to be polled again");
+    assert!(
+        wake_counter.count() > wakes_before,
+        "it asks to be polled again"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -259,6 +269,111 @@ async fn given_a_shadow_that_still_holds_the_topic_when_its_consumer_reports_it_
     assert_eq!(error.stream.as_deref(), Some(shadow.as_str()));
     assert_eq!(error.error.error, missing);
     assert!(!catalog.log(&shadow).is_shut_down());
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_shadow_stream_replaced_under_its_name_when_the_next_search_runs_should_read_the_new_one()
+ {
+    let catalog = FakeCatalog::default();
+    let shadow = catalog.add_shadow(DC_B);
+    let mut consumer = catalog.initialized(GeoSources::Both).await;
+    let old = catalog.log(&shadow);
+
+    catalog.world().shadows[0].id = 7;
+    catalog.queue(&shadow, 0, 0..1);
+    let message = next_message(&mut consumer).await;
+
+    assert_eq!(message.origin.name(), Some(DC_B));
+    assert!(old.is_shut_down(), "it reads the renamed stream on");
+    assert_eq!(catalog.opens_of(&shadow), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_shadow_topic_replaced_under_its_name_when_the_next_search_runs_should_read_the_new_one()
+ {
+    let catalog = FakeCatalog::default();
+    let shadow = catalog.add_shadow(DC_B);
+    let mut consumer = catalog.initialized(GeoSources::Both).await;
+    let old = catalog.log(&shadow);
+
+    catalog.world().replaced.insert(shadow.clone(), 1);
+    catalog.queue(&shadow, 0, 0..1);
+    let message = next_message(&mut consumer).await;
+
+    assert_eq!(message.origin.name(), Some(DC_B));
+    assert!(old.is_shut_down(), "it reads the replaced topic on");
+    assert_eq!(catalog.opens_of(&shadow), 2);
+}
+
+#[tokio::test]
+async fn given_reads_that_commit_when_the_wait_ends_should_ask_no_log_for_messages_until_the_next_poll()
+ {
+    let catalog = FakeCatalog::default();
+    let shadow = catalog.add_shadow(DC_B);
+    let mut consumer = catalog.initialized(GeoSources::Both).await;
+    let (local, shadowed) = (catalog.log(STREAM), catalog.log(&shadow));
+    local.on_read.store(true, Ordering::SeqCst);
+    shadowed.on_read.store(true, Ordering::SeqCst);
+
+    assert!(consumer.next().now_or_never().is_none());
+    assert!(local.is_waiting() && shadowed.is_waiting());
+    local.send(0, 0..1);
+    ready_message(&mut consumer);
+    assert!(!local.is_waiting() && !shadowed.is_waiting());
+
+    assert!(consumer.next().now_or_never().is_none());
+    assert!(local.is_waiting() && shadowed.is_waiting());
+    consumer.end_wait();
+    assert!(!local.is_waiting() && !shadowed.is_waiting());
+}
+
+#[tokio::test]
+async fn given_reads_that_commit_when_only_one_log_has_messages_should_ask_the_idle_log_again_only_once_none_is_ready()
+ {
+    let catalog = FakeCatalog::default();
+    let shadow = catalog.add_shadow(DC_B);
+    let mut consumer = catalog.initialized(GeoSources::Both).await;
+    let (local, shadowed) = (catalog.log(STREAM), catalog.log(&shadow));
+    local.on_read.store(true, Ordering::SeqCst);
+    shadowed.on_read.store(true, Ordering::SeqCst);
+    assert!(consumer.next().now_or_never().is_none());
+    local.send(0, 0..3);
+    ready_message(&mut consumer);
+    let idle_polls = shadowed.polls();
+
+    ready_message(&mut consumer);
+    ready_message(&mut consumer);
+
+    assert_eq!(
+        shadowed.polls(),
+        idle_polls,
+        "the busy log serves the next polls"
+    );
+    assert!(consumer.next().now_or_never().is_none());
+    assert_eq!(
+        shadowed.polls(),
+        idle_polls + 1,
+        "asked once no log is ready"
+    );
+    assert!(shadowed.is_waiting());
+}
+
+#[tokio::test]
+async fn given_reads_that_commit_when_a_read_is_dropped_before_it_yields_should_ask_no_log_for_messages()
+ {
+    let catalog = FakeCatalog::default();
+    let shadow = catalog.add_shadow(DC_B);
+    let mut consumer = catalog.initialized(GeoSources::Both).await;
+    let (local, shadowed) = (catalog.log(STREAM), catalog.log(&shadow));
+    local.on_read.store(true, Ordering::SeqCst);
+    shadowed.on_read.store(true, Ordering::SeqCst);
+
+    assert!(consumer.read().now_or_never().is_none());
+
+    assert!(!local.is_waiting() && !shadowed.is_waiting());
+    local.send(0, 0..1);
+    let read = consumer.read().now_or_never();
+    assert!(matches!(read, Some(Some(Ok(_)))), "{read:?}");
 }
 
 #[tokio::test(start_paused = true)]
@@ -551,7 +666,8 @@ async fn given_a_message_of_a_later_log_when_a_search_drops_an_earlier_log_befor
     let message = next_message(&mut consumer).await;
     assert_eq!(message.origin.name(), Some(DC_C));
 
-    consumer.drop_shadow(&earlier);
+    let index = consumer.logs.iter().position(|log| log.stream == earlier);
+    consumer.drop_shadow(index.expect("the earlier log"));
     assert!(consumer.next().now_or_never().is_none());
 
     assert_eq!(catalog.log(&later).counted(), 1);
@@ -642,6 +758,23 @@ async fn given_a_gone_shadow_whose_consumer_fails_to_shut_down_when_it_is_droppe
 }
 
 #[tokio::test(start_paused = true)]
+async fn given_a_shadow_replaced_while_its_consumer_opens_when_it_opened_should_leave_it_and_read_nothing()
+ {
+    let catalog = FakeCatalog::default();
+    let replaced = catalog.add_shadow(DC_B);
+    let opening = catalog.hold_opens(&replaced);
+    catalog.queue(&replaced, 0, 0..1);
+    let mut consumer = catalog.initialized(GeoSources::Both).await;
+    catalog.remove_shadow(&replaced);
+    opening.open();
+
+    let read = timeout(INTERVAL * 3, consumer.next()).await;
+
+    assert!(read.is_err(), "the consumer yielded {read:?}");
+    assert!(catalog.log(&replaced).is_shut_down());
+}
+
+#[tokio::test(start_paused = true)]
 async fn given_a_gone_shadow_still_shutting_down_when_the_consumer_shuts_down_should_return_its_failure()
  {
     let catalog = FakeCatalog::default();
@@ -712,6 +845,133 @@ async fn given_a_stream_renamed_after_init_when_the_next_search_runs_should_read
 
     assert_eq!(message.origin.name(), Some(DC_C));
     assert!(catalog.log(&old).is_shut_down());
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_both_streams_renamed_when_the_next_search_runs_should_join_again_only_after_the_old_consumer_left()
+ {
+    let catalog = FakeCatalog::default();
+    let shadow = catalog.add_shadow(DC_B);
+    let mut consumer = catalog.initialized(GeoSources::Both).await;
+    let old = catalog.log(&shadow);
+    let gate = old.hold_shutdown();
+    catalog.rename_streams("invoices");
+    let renamed = shadow_stream_name(DC_B, "invoices");
+    catalog.queue(&renamed, 0, 0..1);
+
+    assert!(timeout(INTERVAL * 3, consumer.next()).await.is_err());
+    assert_eq!(
+        catalog.attempts_of(&renamed),
+        0,
+        "joined before the old one left"
+    );
+    gate.open();
+    let message = next_message(&mut consumer).await;
+
+    assert!(old.is_shut_down());
+    assert_eq!(message.origin.name(), Some(DC_B));
+    assert_eq!(catalog.opens_of(&renamed), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_topic_renamed_in_both_clusters_when_the_next_search_runs_should_open_it_again() {
+    let catalog = FakeCatalog::default();
+    let shadow = catalog.add_shadow(DC_B);
+    let mut consumer = catalog.initialized(GeoSources::Both).await;
+    let old = catalog.log(&shadow);
+
+    catalog.world().topic_name = Some("refunds".to_owned());
+    catalog.queue(&shadow, 0, 0..1);
+    let message = next_message(&mut consumer).await;
+
+    assert_eq!(message.origin.name(), Some(DC_B));
+    assert!(old.is_shut_down());
+    assert_eq!(catalog.opens_of(&shadow), 2);
+}
+
+/// The search took its list of the open shadows before the shadow joined, so only the new name
+/// tells it that the shadow is gone.
+#[tokio::test(start_paused = true)]
+async fn given_a_shadow_that_joined_during_a_search_when_it_finds_the_stream_renamed_should_close_the_shadow()
+ {
+    let catalog = FakeCatalog::default();
+    let old = catalog.add_shadow(DC_B);
+    let opening = catalog.hold_opens(&old);
+    let mut consumer = catalog.initialized(GeoSources::Both).await;
+    let listing = catalog.hold_listings();
+    catalog.rename_stream("invoices");
+    let listings = catalog.world().listings;
+    assert!(timeout(INTERVAL * 2, consumer.next()).await.is_err());
+    assert_eq!(catalog.world().listings, listings + 1, "a search waits");
+    opening.open();
+    assert!(timeout(INTERVAL / 2, consumer.next()).await.is_err());
+    assert_eq!(catalog.opens_of(&old), 1);
+
+    listing.open();
+    assert!(timeout(INTERVAL / 2, consumer.next()).await.is_err());
+
+    assert!(catalog.log(&old).is_shut_down());
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_stream_renamed_while_a_shadow_joins_when_the_join_ends_should_close_its_consumer_and_read_nothing()
+ {
+    let catalog = FakeCatalog::default();
+    let old = catalog.add_shadow(DC_B);
+    let gate = catalog.hold_opens(&old);
+    catalog.queue(&old, 0, 0..1);
+    let mut consumer = catalog.initialized(GeoSources::Both).await;
+    catalog.rename_stream("invoices");
+    assert!(timeout(INTERVAL * 2, consumer.next()).await.is_err());
+
+    gate.open();
+    let read = timeout(INTERVAL * 2, consumer.next()).await;
+
+    assert!(read.is_err(), "the consumer yielded {read:?}");
+    assert!(catalog.log(&old).is_shut_down());
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_shadow_stream_that_only_the_peer_renames_while_it_joins_when_the_join_ends_should_close_its_consumer_and_read_nothing()
+ {
+    let catalog = FakeCatalog::default();
+    let old = catalog.add_shadow(DC_B);
+    let gate = catalog.hold_opens(&old);
+    catalog.queue(&old, 0, 0..1);
+    let mut consumer = catalog.initialized(GeoSources::Both).await;
+    // The id still holds the topic, under the peer's new stream name.
+    catalog.world().shadows[0].name = shadow_stream_name(DC_B, "invoices");
+    assert!(timeout(INTERVAL * 2, consumer.next()).await.is_err());
+
+    gate.open();
+    let read = timeout(INTERVAL * 2, consumer.next()).await;
+
+    assert!(read.is_err(), "the consumer yielded {read:?}");
+    assert!(catalog.log(&old).is_shut_down());
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_refused_shadow_whose_id_another_origin_takes_when_it_refuses_too_should_report_its_first_refusal()
+ {
+    let catalog = FakeCatalog::default();
+    let refusing = catalog.add_shadow(DC_B);
+    catalog
+        .world()
+        .refusals
+        .insert(refusing.clone(), IggyError::Unauthorized);
+    let mut consumer = catalog.initialized(GeoSources::Both).await;
+    let first = next_error(&mut consumer).await;
+    catalog.remove_shadow(&refusing);
+    let taking = catalog.add_shadow(DC_C);
+    catalog
+        .world()
+        .refusals
+        .insert(taking, IggyError::Unauthorized);
+
+    let second = next_error(&mut consumer).await;
+
+    assert_eq!(first.origin.as_ref().and_then(GeoOrigin::name), Some(DC_B));
+    assert_eq!(second.origin.as_ref().and_then(GeoOrigin::name), Some(DC_C));
 }
 
 #[tokio::test]
@@ -966,6 +1226,7 @@ impl ListingCounter {
         move || {
             count.fetch_add(1, Ordering::SeqCst);
             let shadow = ShadowStream {
+                id: 0,
                 name: format!("__shadow_{DC_B}_{STREAM}"),
                 origin: DC_B.to_owned(),
             };
@@ -999,6 +1260,8 @@ struct World {
     shadows: Vec<ShadowStream>,
     /// The shadow streams that hold the topic.
     holding: BTreeSet<String>,
+    /// How often the topic of each shadow stream was replaced by one of the same name.
+    replaced: HashMap<String, u64>,
     /// The error that opening each stream returns.
     refusals: HashMap<String, IggyError>,
     listing_error: Option<IggyError>,
@@ -1016,6 +1279,8 @@ struct World {
     holds_gates: HashMap<String, Arc<Gate>>,
     /// The name of the stream of the consumer, `STREAM` when `None`.
     stream_name: Option<String>,
+    /// The name of the topic in every stream, `TOPIC` when `None`.
+    topic_name: Option<String>,
     /// Set when the stream of the consumer is a shadow stream of this origin.
     local_shadow_origin: Option<String>,
     /// Set when the topic of the consumer is a normal topic.
@@ -1062,6 +1327,7 @@ impl FakeCatalog {
             Identifier::named(TOPIC).unwrap(),
             sources,
             interval,
+            true,
             Arc::new(self.clone()),
         )
     }
@@ -1105,13 +1371,23 @@ impl FakeCatalog {
     }
 
     fn names(&self) -> TopicNames {
+        let world = self.world();
         TopicNames {
-            stream: self
-                .world()
-                .stream_name
-                .clone()
-                .unwrap_or_else(|| STREAM.to_owned()),
-            topic: TOPIC.to_owned(),
+            stream: world.stream_name.as_deref().unwrap_or(STREAM).to_owned(),
+            topic: world.topic_name.as_deref().unwrap_or(TOPIC).to_owned(),
+        }
+    }
+
+    /// Renames the stream of the consumer and each of its shadow streams, which keep their ids.
+    fn rename_streams(&self, name: &str) {
+        let mut world = self.world();
+        world.stream_name = Some(name.to_owned());
+        for index in 0..world.shadows.len() {
+            let renamed = shadow_stream_name(&world.shadows[index].origin, name);
+            let old = std::mem::replace(&mut world.shadows[index].name, renamed.clone());
+            if world.holding.remove(&old) {
+                world.holding.insert(renamed);
+            }
         }
     }
 
@@ -1125,7 +1401,11 @@ impl FakeCatalog {
     fn add_shadow_of(&self, origin: &str, stream: &str) -> String {
         let name = format!("__shadow_{origin}_{stream}");
         let mut world = self.world();
+        let id = (0..u32::MAX)
+            .find(|id| world.shadows.iter().all(|shadow| shadow.id != *id))
+            .expect("a free stream id");
         world.shadows.push(ShadowStream {
+            id,
             name: name.clone(),
             origin: origin.to_owned(),
         });
@@ -1154,8 +1434,10 @@ impl FakeCatalog {
             .iter()
             .rev()
             .find(|(opened, _)| opened == stream)
-            .map(|(_, handle)| Arc::clone(handle))
-            .unwrap_or_else(|| panic!("no consumer of {stream} opened"))
+            .map_or_else(
+                || panic!("no consumer of {stream} opened"),
+                |(_, handle)| Arc::clone(handle),
+            )
     }
 
     fn opens_of(&self, stream: &str) -> usize {
@@ -1180,9 +1462,9 @@ impl FakeCatalog {
             *world.attempts.entry(stream.to_owned()).or_default() += 1;
             world.open_gates.get(stream).cloned()
         };
-        match gate {
-            None => ready(self.opened(stream)).boxed(),
-            Some(gate) => {
+        gate.map_or_else(
+            || ready(self.opened(stream)).boxed(),
+            |gate| {
                 let catalog = self.clone();
                 let stream = stream.to_owned();
                 async move {
@@ -1190,8 +1472,8 @@ impl FakeCatalog {
                     catalog.opened(&stream)
                 }
                 .boxed()
-            }
-        }
+            },
+        )
     }
 
     fn opened(&self, stream: &str) -> Result<Box<dyn LogConsumer>, IggyError> {
@@ -1210,6 +1492,8 @@ impl FakeCatalog {
             seeks: Mutex::default(),
             polls: AtomicUsize::new(0),
             counted: AtomicUsize::new(0),
+            waiting: AtomicBool::new(false),
+            on_read: AtomicBool::new(false),
             shut_down: AtomicBool::new(false),
         });
         for (partition, offsets) in world.queued.remove(stream).unwrap_or_default() {
@@ -1221,14 +1505,24 @@ impl FakeCatalog {
 
     fn listing(&self) -> Result<Arc<[ShadowStream]>, IggyError> {
         let world = self.world();
-        match &world.listing_error {
-            Some(error) => Err(error.clone()),
-            None => Ok(Arc::from(world.shadows.clone())),
-        }
+        world.listing_error.as_ref().map_or_else(
+            || Ok(Arc::from(world.shadows.clone())),
+            |error| Err(error.clone()),
+        )
     }
 
-    fn holds(&self, stream: &str, topic: &str) -> Result<bool, IggyError> {
-        Ok(topic == TOPIC && self.world().holding.contains(stream))
+    fn topic_of(&self, stream: &str, topic: &str) -> Option<ShadowTopic> {
+        let world = self.world();
+        let name = world.topic_name.as_deref().unwrap_or(TOPIC);
+        (topic == name && world.holding.contains(stream)).then(|| ShadowTopic {
+            id: 0,
+            created_at: world
+                .replaced
+                .get(stream)
+                .copied()
+                .unwrap_or_default()
+                .into(),
+        })
     }
 }
 
@@ -1257,7 +1551,7 @@ impl LogCatalog for FakeCatalog {
     }
 
     fn names(&self) -> BoxFuture<'static, Result<TopicNames, IggyError>> {
-        ready(Ok(FakeCatalog::names(self))).boxed()
+        ready(Ok(Self::names(self))).boxed()
     }
 
     fn shadow_streams(&self) -> BoxFuture<'static, Result<Arc<[ShadowStream]>, IggyError>> {
@@ -1266,45 +1560,46 @@ impl LogCatalog for FakeCatalog {
             world.listings += 1;
             world.listing_gate.clone()
         };
-        match gate {
-            None => ready(self.listing()).boxed(),
-            Some(gate) => {
+        gate.map_or_else(
+            || ready(self.listing()).boxed(),
+            |gate| {
                 let catalog = self.clone();
                 async move {
                     gate.pass().await;
                     catalog.listing()
                 }
                 .boxed()
-            }
-        }
+            },
+        )
     }
 
-    fn holds_topic(
+    fn find_topic(
         &self,
-        stream: &str,
+        shadow: &ShadowStream,
         topic: &str,
-    ) -> BoxFuture<'static, Result<bool, IggyError>> {
-        let gate = self.world().holds_gates.get(stream).cloned();
-        match gate {
-            None => ready(self.holds(stream, topic)).boxed(),
-            Some(gate) => {
+    ) -> BoxFuture<'static, Result<Option<ShadowTopic>, IggyError>> {
+        let gate = self.world().holds_gates.get(&shadow.name).cloned();
+        gate.map_or_else(
+            || ready(Ok(self.topic_of(&shadow.name, topic))).boxed(),
+            |gate| {
                 let catalog = self.clone();
-                let (stream, topic) = (stream.to_owned(), topic.to_owned());
+                let (stream, topic) = (shadow.name.clone(), topic.to_owned());
                 async move {
                     gate.pass().await;
-                    catalog.holds(&stream, &topic)
+                    Ok(catalog.topic_of(&stream, &topic))
                 }
                 .boxed()
-            }
-        }
+            },
+        )
     }
 
     fn open_shadow(
         &self,
-        stream: &str,
+        shadow: &ShadowStream,
         _topic: &str,
+        _found: ShadowTopic,
     ) -> BoxFuture<'static, Result<Box<dyn LogConsumer>, IggyError>> {
-        self.open(stream)
+        self.open(&shadow.name)
     }
 }
 
@@ -1322,6 +1617,10 @@ struct LogHandle {
     polls: AtomicUsize,
     /// The calls of `count_uncounted`.
     counted: AtomicUsize,
+    /// Whether a poll that found nothing still asks for messages.
+    waiting: AtomicBool,
+    /// Whether its reads commit, so it reads only for a poll.
+    on_read: AtomicBool,
     shut_down: AtomicBool,
 }
 
@@ -1380,6 +1679,10 @@ impl LogHandle {
         self.counted.load(Ordering::SeqCst)
     }
 
+    fn is_waiting(&self) -> bool {
+        self.waiting.load(Ordering::SeqCst)
+    }
+
     fn is_shut_down(&self) -> bool {
         self.shut_down.load(Ordering::SeqCst)
     }
@@ -1395,7 +1698,11 @@ impl Stream for FakeLog {
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         self.handle.polls.fetch_add(1, Ordering::SeqCst);
-        self.receiver.poll_next_unpin(cx)
+        let polled = self.receiver.poll_next_unpin(cx);
+        self.handle
+            .waiting
+            .store(polled.is_pending(), Ordering::SeqCst);
+        polled
     }
 }
 
@@ -1428,6 +1735,11 @@ impl LogConsumer for FakeLog {
 
     fn count_uncounted(&mut self) {
         self.handle.counted.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn end_wait(&self) -> bool {
+        self.handle.on_read.load(Ordering::SeqCst)
+            && self.handle.waiting.swap(false, Ordering::SeqCst)
     }
 
     fn shutdown(&mut self) -> BoxFuture<'_, Result<(), IggyError>> {

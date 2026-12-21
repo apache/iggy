@@ -128,6 +128,7 @@ public sealed class TopicResponse
             {
                 "geo" => Enums.GeoMode.Geo,
                 "geo_tiered" => Enums.GeoMode.GeoTiered,
+                "geo_link" => Enums.GeoMode.GeoLink,
                 _ => null
             }
             : null;

@@ -17,7 +17,7 @@
 
 //! Error names in test files, mapped to the codes that agents return.
 //!
-//! The names are the snake_case `IggyError` names, the same names that the
+//! The names are the `snake_case` `IggyError` names, the same names that the
 //! shared codec fixtures use.
 
 use iggy_common::IggyErrorDiscriminants;

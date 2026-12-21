@@ -19,6 +19,7 @@
 
 package org.apache.iggy.consumergroup;
 
+import org.apache.iggy.exception.IggyOperationNotSupportedException;
 import org.apache.iggy.identifier.ConsumerId;
 
 public record Consumer(Kind kind, ConsumerId id) {
@@ -39,9 +40,37 @@ public record Consumer(Kind kind, ConsumerId id) {
         return new Consumer(Kind.ConsumerGroup, id);
     }
 
+    /**
+     * The external offsets of the Iggy consumer group {@code id}, which hold the positions of a group that is managed
+     * outside Iggy, such as a Kafka group or a stream processor that assigns partitions itself.
+     *
+     * <p>It is for offset calls only. The server checks no membership and no range, the offsets hold no messages back
+     * from retention, and deleting the group deletes them. The group must exist to store one. Nothing polls with it:
+     * the clients refuse such a poll before sending it.
+     *
+     * @param id the consumer group
+     * @return the external group consumer
+     */
+    public static Consumer externalGroup(ConsumerId id) {
+        return new Consumer(Kind.ExternalGroup, id);
+    }
+
+    /**
+     * Refuses a consumer that cannot poll: the server answers a poll of an external group with FeatureUnavailable.
+     *
+     * @throws IggyOperationNotSupportedException for an external group
+     */
+    public void requirePollable() {
+        if (kind == Kind.ExternalGroup) {
+            throw new IggyOperationNotSupportedException(
+                    "An external group only holds offsets and cannot poll. Poll as a consumer instead");
+        }
+    }
+
     public enum Kind {
         Consumer(1),
-        ConsumerGroup(2);
+        ConsumerGroup(2),
+        ExternalGroup(3);
 
         private final int code;
 

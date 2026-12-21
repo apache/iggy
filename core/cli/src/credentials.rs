@@ -19,7 +19,7 @@ use crate::args::CliOptions;
 use crate::error::{CmdToolError, IggyCmdError};
 use anyhow::{Context, bail};
 use iggy::clients::client::IggyClient;
-use iggy::prelude::{IggyError, PersonalAccessTokenClient, UserClient};
+use iggy::prelude::{IdentityInfo, IggyError, PersonalAccessTokenClient, UserClient};
 use iggy_cli::commands::binary_system::session::{ServerSession, ensure_default_store};
 use passterm::{Stream, isatty, prompt_password_tty};
 use secrecy::{ExposeSecret, SecretString};
@@ -27,13 +27,13 @@ use std::env::var;
 
 #[cfg(feature = "login-session")]
 mod credentials_login_session {
-    pub(crate) use iggy_cli::commands::cli_command::PRINT_TARGET;
-    pub(crate) use keyring_core::Entry;
+    pub use iggy_cli::commands::cli_command::PRINT_TARGET;
+    pub use keyring_core::Entry;
     pub(crate) use tracing::{Level, event};
 }
 
 #[cfg(feature = "login-session")]
-use credentials_login_session::*;
+use credentials_login_session::{Entry, Level, PRINT_TARGET, event};
 
 static ENV_IGGY_USERNAME: &str = "IGGY_USERNAME";
 static ENV_IGGY_PASSWORD: &str = "IGGY_PASSWORD";
@@ -51,7 +51,7 @@ enum Credentials {
     SessionWithToken(SecretString, String),
 }
 
-pub(crate) struct IggyCredentials<'a> {
+pub struct IggyCredentials<'a> {
     credentials: Option<Credentials>,
     iggy_client: Option<&'a IggyClient>,
     login_required: bool,
@@ -121,18 +121,17 @@ impl<'a> IggyCredentials<'a> {
                 login_required,
             })
         } else if let Some(username) = &cli_options.username {
-            let password = match &cli_options.password {
-                Some(password) => SecretString::from(password.clone()),
-                None => {
-                    let pwd = if isatty(Stream::Stdin) {
-                        prompt_password_tty(Some("Password: "))?
-                    } else {
-                        let mut pwd = String::new();
-                        std::io::stdin().read_line(&mut pwd)?;
-                        pwd.trim_end_matches(['\n', '\r']).to_string()
-                    };
-                    SecretString::from(pwd)
-                }
+            let password = if let Some(password) = &cli_options.password {
+                SecretString::from(password.clone())
+            } else {
+                let pwd = if isatty(Stream::Stdin) {
+                    prompt_password_tty(Some("Password: "))?
+                } else {
+                    let mut pwd = String::new();
+                    let _: usize = std::io::stdin().read_line(&mut pwd)?;
+                    pwd.trim_end_matches(['\n', '\r']).to_string()
+                };
+                SecretString::from(pwd)
             };
 
             Ok(Self {
@@ -181,7 +180,7 @@ impl<'a> IggyCredentials<'a> {
         }
     }
 
-    pub(crate) fn set_iggy_client(&mut self, iggy_client: &'a IggyClient) {
+    pub(crate) const fn set_iggy_client(&mut self, iggy_client: &'a IggyClient) {
         self.iggy_client = Some(iggy_client);
     }
 
@@ -189,10 +188,14 @@ impl<'a> IggyCredentials<'a> {
         if let Some(client) = self.iggy_client
             && self.login_required
         {
+            #[expect(
+                clippy::unwrap_used,
+                reason = "new sets the credentials whenever login_required is true"
+            )]
             let credentials = self.credentials.as_ref().unwrap();
             match credentials {
                 Credentials::UserNameAndPassword(username_and_password) => {
-                    let _ = client
+                    let _: IdentityInfo = client
                         .login_user(
                             &username_and_password.username,
                             username_and_password.password.expose_secret(),
@@ -206,7 +209,7 @@ impl<'a> IggyCredentials<'a> {
                         })?;
                 }
                 Credentials::PersonalAccessToken(token_value, _) => {
-                    let _ = client
+                    let _: IdentityInfo = client
                         .login_with_personal_access_token(token_value.expose_secret())
                         .await
                         .with_context(|| "Problem with server login with token".to_string())?;
@@ -228,9 +231,8 @@ impl<'a> IggyCredentials<'a> {
                             bail!(
                                 "Login session expired for Iggy server: {server_address}, please login again or use other authentication method"
                             );
-                        } else {
-                            bail!("Problem with server login with token");
                         }
+                        bail!("Problem with server login with token");
                     }
                 }
             }

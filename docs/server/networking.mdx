@@ -22,7 +22,7 @@ Every request and reply on the stateful transports starts with a fixed 256-byte 
 
 ## Connection handling across shards
 
-The server runs one thread and runtime per selected shard (thread-per-core, shared-nothing), with CPU selection and optional pinning controlled by `[sharding]`. All listeners (every client transport) bind on shard 0 only. Shard 0's coordinator hands accepted plaintext TCP and WebSocket connections to peer shards round-robin by transferring the file descriptor at accept time. From then on the connection lives entirely on its shard. QUIC, TCP with TLS, WebSocket with TLS, and HTTP terminate on shard 0, because their per-connection state cannot move between threads. Sockets **never migrate** after accept: an operation that touches a partition owned by another shard rides the internal message bus instead.
+The server runs one thread and runtime per selected shard (thread-per-core, shared-nothing), with CPU selection and optional pinning controlled by `[sharding]`. All listeners (every client transport) bind on shard 0 only. For TCP and WebSocket, shard 0 transfers each accepted socket to an eligible shard using the [coordinator placement policy](/docs/clustering/configuration#coordinator-placement). The receiving shard runs any TLS or WebSocket handshake and serves the socket until it closes. QUIC and HTTP terminate on shard 0. Operations on partitions owned by other shards travel over the internal message bus.
 
 ## TCP
 
@@ -77,7 +77,8 @@ HTTP is the most accessible protocol but has the highest overhead due to JSON se
 
 The HTTP server also hosts:
 
-- **Prometheus metrics** at `/metrics` (endpoint configurable via `[http.metrics]`). The route authenticates like every other read: scrapers must present a bearer credential (JWT or personal access token). The `/ping` API route, CORS preflight responses, and enabled `/ui` static assets are public. Login and refresh routes prove credentials in the request body.
+- **Prometheus metrics** at `/metrics` (endpoint configurable via `[http.metrics]`). The route authenticates like every other read: scrapers must present a bearer credential (JWT or personal access token). CORS preflight responses and enabled `/ui` static assets are public. Login and refresh routes prove credentials in the request body.
+- **Public health probes** use `GET /ping` for liveness and `GET /ready` for local metadata readiness. The latter returns an empty 200 when the node has verified its storage, settled its metadata view and applied the recovery barrier. It returns an empty 503 during recovery or the primary handoff of a stopping node. A node that hands off its partition primaries because it is overloaded stays ready. Neither probe checks quorum or individual partitions.
 - **Embedded Web UI** at `/ui`, which requires `web_ui = true` in `[http]` (**off by default**) on a server built with the `iggy-web` feature (part of the default build) and the Web UI static assets. Build the assets before compiling the server. See [Configuration](/docs/server/configuration).
 
 ## WebSocket
@@ -90,6 +91,10 @@ The `[websocket]` section exposes the frame-tuning knobs (`read_buffer_size`, `w
 
 - Producer avg latency: TCP 2.61ms vs WebSocket 3.43ms (+31%)
 - Consumer avg latency: TCP 0.70ms vs WebSocket 1.44ms (+106%)
+
+## Shared memory link
+
+The server can also serve clients on its own host over shared memory. The link is on by default on Linux. See [Shared memory link](/docs/server/shared-memory-link).
 
 ## TLS
 

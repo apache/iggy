@@ -15,6 +15,11 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    clippy::shadow_unrelated,
+    reason = "test code reuses names for each step"
+)]
+
 use super::*;
 use crate::test_bus::NoopBus;
 use crate::{HistoryRecovery, LocalPipeline, VsrState};
@@ -117,4 +122,19 @@ fn given_a_partition_group_when_recording_should_keep_its_offset_words() {
     assert!(consensus.history_certified());
     let state = consensus.vsr_state(0, 0);
     assert_eq!((state.offset_frontier, state.offset_reserved), (0, 0));
+}
+/// The binding moves only forward: the head it already binds keeps its
+/// checksum, which only a rewrite may lower.
+#[test]
+fn given_a_certificate_at_the_head_when_extended_to_the_same_op_should_keep_its_checksum() {
+    let consensus = VsrConsensus::new(1, 0, 3, METADATA_GROUP, NoopBus, LocalPipeline::new());
+    consensus.init();
+    consensus.extend_history_certificate(5, 55);
+
+    consensus.extend_history_certificate(5, 66);
+
+    assert_eq!(
+        consensus.history_certificate(),
+        Some(HistoryCertificate::new(0, 5, 55))
+    );
 }

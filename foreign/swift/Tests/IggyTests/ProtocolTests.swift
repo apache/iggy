@@ -138,11 +138,16 @@ struct CommandCodeTests {
         #expect(CommandCode.bindSession.name == "session.bind")
         #expect(CommandCode.getPartitionRoute.name == "partition.route")
         #expect(CommandCode(rawValue: 105) == .getPartitionRoute)
+        #expect(CommandCode.getClusterIdentity.name == "cluster.identity")
+        #expect(CommandCode(rawValue: 19) == .getClusterIdentity)
         #expect(Set(CommandCode.allCases.map(\.name)).count == CommandCode.allCases.count)
     }
 
     @Test func nonReplicatedCodesCarryNoOperation() {
-        for code in [CommandCode.bindSession, .getPartitionRoute, .pollMessages] {
+        for code in [
+            CommandCode.bindSession, .getPartitionRoute, .getPartitionEpochRoute, .pollMessages, .getClusterMetadata,
+            .getClusterIdentity, .getClusterMembers, .getClusterOperation,
+        ] {
             #expect(ConsensusOperation.forCode(code.rawValue) == .nonReplicated)
         }
     }

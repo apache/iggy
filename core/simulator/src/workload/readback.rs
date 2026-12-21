@@ -75,6 +75,7 @@ struct PendingPoll {
 pub struct PollStats {
     /// Polls that served at least one message.
     pub polls_served: u64,
+    /// Messages that all served polls returned.
     pub messages_served: u64,
     /// Served polls whose messages a live committed prefix covered on arrival.
     pub polls_compared: u64,
@@ -86,6 +87,8 @@ pub struct PollStats {
     /// Served messages without retained bytes on at least one live host, including
     /// incarnations no live replica hosts anymore. These are not full comparisons.
     pub messages_unverifiable_at_quiesce: u64,
+    /// Polls as the consumer group that a partition answered with messages
+    /// or with none, but not with the re-sync sentinel.
     pub group_polls_served: u64,
     /// Group polls answered with the re-sync sentinel by a partition that installed
     /// another owner.
@@ -114,6 +117,7 @@ pub struct PollReadback {
 }
 
 impl PollReadback {
+    /// The poll counters so far.
     #[must_use]
     pub const fn stats(&self) -> PollStats {
         self.stats

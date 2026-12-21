@@ -15,6 +15,10 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! The newest status report of each partition, as this node heard it. The
+//! metadata primary collects the reports and hands them out again, so every
+//! node can answer for partitions it does not store.
+
 use iggy_binary_protocol::primitives::partition_status::PartitionStatusEntry;
 use server_common::sharding::IggyNamespace;
 use std::collections::{BTreeMap, HashMap};
@@ -54,7 +58,10 @@ struct Recorded {
 pub struct ReportProgress {
     /// With its in-sync nodes narrowed like every other read.
     pub report: PartitionStatusEntry,
+    /// When this node received the report.
     pub received_at: Instant,
+    /// Marked stale by [`PartitionDirectory::expire_and_get`], so `report`
+    /// lists no member in sync until a newer report arrives.
     pub stale: bool,
 }
 
@@ -64,22 +71,26 @@ pub struct ReportProgress {
 #[derive(Debug, Default)]
 struct Changes {
     last: u64,
+    removals: u64,
     by_seq: BTreeMap<u64, u64>,
     by_namespace: HashMap<u64, u64>,
+    awaiting_view: BTreeMap<u64, (u64, u64, u32)>,
+    awaiting_after: Option<u64>,
 }
 
 impl Changes {
     fn mark(&mut self, namespace: u64) {
         self.last += 1;
         if let Some(previous) = self.by_namespace.insert(namespace, self.last) {
-            self.by_seq.remove(&previous);
+            let _: Option<u64> = self.by_seq.remove(&previous);
         }
-        self.by_seq.insert(self.last, namespace);
+        let _: Option<u64> = self.by_seq.insert(self.last, namespace);
     }
 
     fn forget(&mut self, namespace: u64) {
+        self.removals += 1;
         if let Some(seq) = self.by_namespace.remove(&namespace) {
-            self.by_seq.remove(&seq);
+            let _: Option<u64> = self.by_seq.remove(&seq);
         }
     }
 }
@@ -101,6 +112,12 @@ impl PartitionDirectory {
         self.ready_nodes.store(ready_nodes, Ordering::Relaxed);
     }
 
+    /// The nodes the reads narrow in-sync nodes to.
+    #[must_use]
+    pub fn ready_nodes(&self) -> u32 {
+        self.ready_nodes.load(Ordering::Relaxed)
+    }
+
     fn narrowed(&self, recorded: &Recorded) -> PartitionStatusEntry {
         let in_sync_nodes = if recorded.stale {
             0
@@ -114,36 +131,80 @@ impl PartitionDirectory {
     }
 
     /// Keep the newest report of each partition, ordered by incarnation, then
-    /// view, then the primary's commit, received at `now`. Returns the reports
-    /// it kept.
+    /// configuration epoch, then view, then the primary's commit, received at
+    /// `now`. Returns the reports it kept.
     pub fn record(
         &self,
         reports: impl IntoIterator<Item = PartitionStatusEntry>,
         now: Instant,
     ) -> Vec<PartitionStatusEntry> {
+        let mut accepted = Vec::new();
+        self.update(reports, now, |report| accepted.push(report));
+        accepted
+    }
+
+    pub(crate) fn record_local(&self, reports: &[PartitionStatusEntry], now: Instant) {
+        self.update(reports.iter().copied(), now, |_| {});
+    }
+
+    fn update(
+        &self,
+        reports: impl IntoIterator<Item = PartitionStatusEntry>,
+        now: Instant,
+        mut accept: impl FnMut(PartitionStatusEntry),
+    ) {
         let mut entries = self.lock();
         let mut changes = self.changes();
-        let mut accepted = Vec::new();
         for report in reports {
-            let known = entries.get(&report.namespace);
-            let replace = known.is_none_or(|known| {
-                (report.created_revision, report.view, report.commit)
-                    >= (
-                        known.report.created_revision,
-                        known.report.view,
-                        known.report.commit,
-                    )
+            if let Some(required) = changes.awaiting_view.get(&report.namespace) {
+                if (
+                    report.created_revision,
+                    report.configuration_epoch,
+                    report.view,
+                ) < *required
+                {
+                    continue;
+                }
+                let _removed = changes.awaiting_view.remove(&report.namespace);
+            }
+            let mut known = entries.get_mut(&report.namespace);
+            if let Some(known) = known.as_deref_mut()
+                && known.report == report
+                && !known.stale
+            {
+                known.received_at = now;
+                accept(report);
+                continue;
+            }
+            let replace = known.as_deref().is_none_or(|known| {
+                (
+                    report.created_revision,
+                    report.configuration_epoch,
+                    report.view,
+                    report.commit,
+                ) >= (
+                    known.report.created_revision,
+                    known.report.configuration_epoch,
+                    known.report.view,
+                    known.report.commit,
+                )
             });
             if replace {
                 let moved = known.is_none_or(|known| {
                     known.stale
                         || (
                             known.report.created_revision,
+                            known.report.configuration_epoch,
                             known.report.view,
                             known.report.in_sync_nodes,
-                        ) != (report.created_revision, report.view, report.in_sync_nodes)
+                        ) != (
+                            report.created_revision,
+                            report.configuration_epoch,
+                            report.view,
+                            report.in_sync_nodes,
+                        )
                 });
-                entries.insert(
+                let _: Option<Recorded> = entries.insert(
                     report.namespace,
                     Recorded {
                         report,
@@ -154,18 +215,57 @@ impl PartitionDirectory {
                 if moved {
                     changes.mark(report.namespace);
                 }
-                accepted.push(report);
+                accept(report);
             }
         }
         drop(changes);
         drop(entries);
-        accepted
+    }
+
+    pub(crate) fn require_view(
+        &self,
+        namespace: u64,
+        created_revision: u64,
+        epoch: u64,
+        view: u32,
+    ) {
+        let mut entries = self.lock();
+        let required = (created_revision, epoch, view);
+        let mut changes = self.changes();
+        if let Some(known) = entries.get_mut(&namespace) {
+            let held = &known.report;
+            if (held.created_revision, held.configuration_epoch, held.view) >= required {
+                return;
+            }
+            known.stale = true;
+            changes.mark(namespace);
+        }
+        let minimum = changes.awaiting_view.entry(namespace).or_insert(required);
+        *minimum = (*minimum).max(required);
+        drop(changes);
+        drop(entries);
+    }
+
+    pub(crate) fn stop_changes_after(&self, after: u64, limit: usize) -> Vec<(u64, u64)> {
+        self.changes()
+            .by_seq
+            .range((Bound::Excluded(after), Bound::Unbounded))
+            .take(limit)
+            .map(|(&seq, &namespace)| (seq, namespace))
+            .collect()
     }
 
     /// The newest change, 0 before the first.
     #[must_use]
     pub fn last_change(&self) -> u64 {
         self.changes().last
+    }
+
+    /// Removed reports are absent from `changed_after`. Their counter invalidates
+    /// stop scans that would otherwise keep counting a disappeared copy.
+    pub(crate) fn stop_version(&self) -> (u64, u64, u32) {
+        let changes = self.changes();
+        (changes.last, changes.removals, self.ready_nodes())
     }
 
     /// Count the held reports of `namespaces` as the newest changes.
@@ -187,8 +287,8 @@ impl PartitionDirectory {
         self.lock().len()
     }
 
-    /// Up to `limit` reports whose incarnation, view or in-sync nodes changed
-    /// after change `after`, oldest change first, with the last change they
+    /// Up to `limit` reports whose incarnation, epoch, view or in-sync nodes
+    /// changed after change `after`, oldest change first, with the last change they
     /// reach, the next call's `after`.
     #[must_use]
     pub fn changed_after(
@@ -231,6 +331,14 @@ impl PartitionDirectory {
             .map(|recorded| self.narrowed(recorded))
     }
 
+    pub(crate) fn stop_report(&self, namespace: u64) -> Option<ReportProgress> {
+        self.lock().get(&namespace).map(|recorded| ReportProgress {
+            report: self.narrowed(recorded),
+            received_at: recorded.received_at,
+            stale: recorded.stale,
+        })
+    }
+
     /// Like [`Self::get`], after marking the report stale when it was received
     /// before `stale_before`. Only a newer report clears the mark. A report
     /// turning stale counts as a change, so the other nodes hear of it first.
@@ -251,13 +359,6 @@ impl PartitionDirectory {
         let status = self.narrowed(recorded);
         drop(entries);
         Some(status)
-    }
-
-    /// Up to `limit` reports in namespace order after `after`, wrapping to the
-    /// start, so repeated calls cycle through every partition.
-    #[must_use]
-    pub fn batch(&self, after: Option<u64>, limit: usize) -> Vec<PartitionStatusEntry> {
-        self.scan(after, limit, usize::MAX, |_| true).0
     }
 
     /// Up to `limit` reports `include` accepts, visiting at most `scan_max`
@@ -325,7 +426,7 @@ impl PartitionDirectory {
         &self,
         after: Option<u64>,
         limit: usize,
-        mut keep: impl FnMut(&PartitionStatusEntry) -> bool,
+        mut keep: impl FnMut(u64, u64) -> bool,
     ) -> Option<u64> {
         let mut entries = self.lock();
         let start = after.map_or(Bound::Unbounded, Bound::Excluded);
@@ -335,13 +436,28 @@ impl PartitionDirectory {
         for (namespace, recorded) in entries.range((start, Bound::Unbounded)).take(limit) {
             visited += 1;
             last = Some(*namespace);
-            if !keep(&recorded.report) {
+            if !keep(*namespace, recorded.report.created_revision) {
                 rejected.push(*namespace);
             }
         }
         let mut changes = self.changes();
+        let pending_start = changes
+            .awaiting_after
+            .map_or(Bound::Unbounded, Bound::Excluded);
+        let pending: Vec<_> = changes
+            .awaiting_view
+            .range((pending_start, Bound::Unbounded))
+            .take(limit)
+            .map(|(&namespace, &(revision, _, _))| (namespace, revision))
+            .collect();
+        changes.awaiting_after = pending.last().map(|&(namespace, _)| namespace);
+        for (namespace, revision) in pending {
+            if !keep(namespace, revision) {
+                let _removed = changes.awaiting_view.remove(&namespace);
+            }
+        }
         for namespace in rejected {
-            entries.remove(&namespace);
+            let _: Option<Recorded> = entries.remove(&namespace);
             changes.forget(namespace);
         }
         drop(changes);
@@ -363,6 +479,12 @@ impl PartitionDirectory {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code discards the results that it does not assert on and reuses names for \
+              each step"
+)]
 mod tests {
     use super::*;
     use std::time::Duration;
@@ -371,6 +493,7 @@ mod tests {
         PartitionStatusEntry {
             namespace,
             created_revision,
+            configuration_epoch: 0,
             view,
             commit: 0,
             current_offset: u64::from(view),
@@ -422,7 +545,7 @@ mod tests {
         );
         assert_eq!(directory.last_change(), last + 1);
 
-        directory.retain_chunk(None, 8, |entry| entry.namespace != 3);
+        directory.retain_chunk(None, 8, |namespace, _| namespace != 3);
         assert_eq!(
             directory
                 .changed_after(0, 8, |_| true)
@@ -433,6 +556,20 @@ mod tests {
             [2, 1],
             "a retired report leaves the change log"
         );
+    }
+
+    #[test]
+    fn given_an_unchanged_local_report_when_confirmed_should_refresh_age_without_a_change() {
+        let directory = PartitionDirectory::default();
+        let at = Instant::now();
+        let later = at + Duration::from_secs(1);
+        let status = report(7, 1, 4);
+        directory.record_local(&[status], at);
+        let seen = directory.last_change();
+        directory.record_local(&[status], later);
+        assert_eq!(directory.last_change(), seen);
+        assert_eq!(directory.stop_report(7).unwrap().received_at, later);
+        assert_eq!(directory.record([status], later), [status]);
     }
 
     #[test]
@@ -464,6 +601,52 @@ mod tests {
         );
         directory.record([report(7, 1, 9)], Instant::now());
         assert_eq!(directory.get(namespace, 2).unwrap().view, 0);
+    }
+
+    #[test]
+    fn given_a_target_report_when_its_sealed_source_reports_a_higher_view_should_keep_the_target() {
+        let directory = PartitionDirectory::default();
+        let namespace = IggyNamespace::from_raw(7);
+        let source = report(7, 1, 5);
+        let target = PartitionStatusEntry {
+            configuration_epoch: 1,
+            ..report(7, 1, 2)
+        };
+        assert_eq!(
+            directory.record([source, target], Instant::now()),
+            [source, target],
+            "a new epoch wins over a higher view of the old one"
+        );
+        let seen = directory.last_change();
+        assert_eq!(seen, 2, "a new epoch is a change");
+
+        let delayed = report(7, 1, 9);
+        assert_eq!(
+            directory.record([delayed], Instant::now()),
+            [],
+            "a delayed view of the sealed source stays discarded"
+        );
+        assert_eq!(directory.get(namespace, 1), Some(target));
+        assert_eq!(directory.changed_after(seen, 8, |_| true).0, []);
+
+        let same_view = PartitionStatusEntry {
+            configuration_epoch: 2,
+            ..target
+        };
+        assert_eq!(directory.record([same_view], Instant::now()), [same_view]);
+        assert_eq!(
+            directory.changed_after(seen, 8, |_| true).0,
+            [same_view],
+            "the same view of a new epoch is a change"
+        );
+        directory.record([report(7, 2, 0)], Instant::now());
+        assert_eq!(
+            directory
+                .get(namespace, 2)
+                .map(|status| status.configuration_epoch),
+            Some(0),
+            "a new incarnation starts over at epoch 0"
+        );
     }
 
     #[test]
@@ -499,10 +682,49 @@ mod tests {
                 .map(|entry| entry.namespace)
                 .collect::<Vec<_>>()
         };
-        assert_eq!(namespaces(directory.batch(None, 2)), [1, 2]);
-        assert_eq!(namespaces(directory.batch(Some(2), 2)), [3, 4]);
-        assert_eq!(namespaces(directory.batch(Some(4), 2)), [5, 1]);
-        assert_eq!(namespaces(directory.batch(Some(5), 10)), [1, 2, 3, 4, 5]);
+        let batch = |after, limit| directory.scan(after, limit, usize::MAX, |_| true).0;
+        assert_eq!(namespaces(batch(None, 2)), [1, 2]);
+        assert_eq!(namespaces(batch(Some(2), 2)), [3, 4]);
+        assert_eq!(namespaces(batch(Some(4), 2)), [5, 1]);
+        assert_eq!(namespaces(batch(Some(5), 10)), [1, 2, 3, 4, 5]);
+    }
+
+    /// A retired report must take its change along, or the change log grows
+    /// with every partition ever deleted and a cursor moves past changes that
+    /// no held report backs.
+    #[test]
+    fn given_the_newest_change_retired_when_reading_changes_should_stop_at_the_last_held_report() {
+        let directory = PartitionDirectory::default();
+        directory.record([report(1, 1, 0), report(2, 1, 0)], Instant::now());
+        directory.retain_chunk(None, 8, |namespace, _| namespace != 2);
+        assert_eq!(directory.report_count(), 1);
+        assert_eq!(
+            directory.changed_after(0, 8, |_| true),
+            (vec![report(1, 1, 0)], 1)
+        );
+    }
+
+    #[test]
+    fn given_a_view_without_a_report_when_the_partition_disappears_should_retire_the_view() {
+        let directory = PartitionDirectory::default();
+        directory.require_view(1, 8, 2, 3);
+        directory.require_view(2, 9, 2, 3);
+        for _ in 0..2 {
+            assert_eq!(
+                directory.retain_chunk(None, 1, |namespace, revision| (namespace, revision)
+                    == (1, 8)),
+                None
+            );
+        }
+        assert_eq!(
+            directory
+                .changes()
+                .awaiting_view
+                .keys()
+                .copied()
+                .collect::<Vec<_>>(),
+            [1]
+        );
     }
 
     #[test]
@@ -512,7 +734,7 @@ mod tests {
             (1..=5).map(|namespace| report(namespace, 1, 0)),
             Instant::now(),
         );
-        let odd = |entry: &PartitionStatusEntry| entry.namespace % 2 == 1;
+        let odd = |namespace, _| namespace % 2 == 1;
         assert_eq!(directory.retain_chunk(None, 2, odd), Some(2));
         assert_eq!(directory.retain_chunk(Some(2), 2, odd), Some(4));
         assert_eq!(directory.retain_chunk(Some(4), 2, odd), None);
@@ -522,7 +744,10 @@ mod tests {
                 .map(|entry| entry.namespace)
                 .collect::<Vec<_>>()
         };
-        assert_eq!(namespaces(directory.batch(None, 10)), [1, 3, 5]);
+        assert_eq!(
+            namespaces(directory.scan(None, 10, usize::MAX, |_| true).0),
+            [1, 3, 5]
+        );
         assert_eq!(
             directory.scan(Some(1), 1, 10, |entry| entry.namespace != 3),
             (vec![report(5, 1, 0)], Some(5)),

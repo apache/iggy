@@ -18,6 +18,17 @@
 //! The cluster id stored in a real, spawned `iggy-server`: loaded by the bridge, reported by the
 //! compiled gateway binary in Metadata and `DescribeCluster` across a restart, and compared with
 //! the cluster that an `ApiVersions` v5 request names (KIP-1242).
+#![expect(
+    clippy::expect_used,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    clippy::panic,
+    clippy::shadow_unrelated,
+    clippy::unwrap_used,
+    unused_results,
+    reason = "test code stops at the first broken assumption, discards the results that it does \
+              not assert on and reuses names from one step to the next"
+)]
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;

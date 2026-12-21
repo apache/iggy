@@ -23,6 +23,7 @@ use bytes::BytesMut;
 /// `DeletePersonalAccessToken` request. Wire format: `[name_len:u8][name:N]`
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeletePersonalAccessTokenRequest {
+    /// Token name, 1 to 255 bytes.
     pub name: WireName,
 }
 

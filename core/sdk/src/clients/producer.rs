@@ -23,29 +23,51 @@ use crate::clients::producer_config::DirectConfig;
 use crate::clients::producer_dispatcher::ProducerDispatcher;
 use crate::clients::producer_idempotence::{Idempotence, PendingChunk, RESENDS, TopicProducer};
 use crate::driver::operation_deadline;
+use crate::links::{RETRY_BACKOFF_BASE, RETRY_BACKOFF_MAX, backoff};
 use bytes::Bytes;
 use iggy_common::locking::{IggyRwLock, IggyRwLockFn};
 use iggy_common::{
-    BatchProducer, BinarySendPartitioning, Client, MessageClient, StreamClient,
+    BinarySendPartitioning, Client, MessageClient, SendTransforms, StreamClient,
     StreamCreateOptions, TopicClient, TopicCreateOptions,
 };
 use iggy_common::{
     Durability, EncryptorKind, IdKind, Identifier, IggyError, IggyExpiry, IggyMessage,
     IggyTimestamp, MaxTopicSize, Partitioner, Partitioning, PartitioningKind,
-    SendMessagesConfirmationResponse, SendMessagesResponse, with_binary_lineage,
+    SendMessagesConfirmationResponse, SendMessagesResponse, StreamDetails, TopicDetails,
+    with_binary_lineage,
 };
+use last_refusals::LastRefusals;
+use send_targets::CountLookups;
+pub(crate) use send_targets::error_with_messages;
+pub use send_targets::{PartitionBatch, PartitionSendError};
 use std::collections::HashSet;
 use std::num::NonZeroU32;
 use std::sync::atomic::Ordering;
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
-use tokio::time::{sleep, timeout_at};
+use tokio::sync::watch;
+use tokio::time::{sleep, sleep_until, timeout, timeout_at};
+use topic_orders::TopicOrders;
 use tracing::{error, info, trace};
 
 #[cfg(test)]
 use mockall::automock;
 
+mod last_refusals;
+mod send_targets;
+mod topic_orders;
+
+/// The write path of a producer. The worker [`Shard`]s of a [`ProducerDispatcher`] send each
+/// batch through it, and [`ProducerCore`] implements it.
+///
+/// A worker asks [`target_partition`](Self::target_partition) where a batch goes before it
+/// writes it. It writes the batches of one partition of a topic one at a time, in order, and the
+/// batches of different partitions independently, so a slow partition does not hold up the others. The
+/// provided methods name no partition, and a backend that keeps them writes one batch of a topic at a
+/// time.
+///
+/// [`Shard`]: crate::clients::producer_sharding::Shard
 #[cfg_attr(test, automock)]
 pub trait ProducerCoreBackend: Send + Sync + 'static {
     /// Sends `msgs`, returning the confirmations of every chunk the send was
@@ -57,16 +79,161 @@ pub trait ProducerCoreBackend: Send + Sync + 'static {
         msgs: Vec<IggyMessage>,
         partitioning: Option<Arc<Partitioning>>,
     ) -> impl Future<Output = Result<SendMessagesResponse, IggyError>> + Send;
+
+    /// The partition that a send of `msgs` with `partitioning` goes to, if the backend can tell
+    /// before the send. The default is [`SendTarget::Unknown`].
+    ///
+    /// # Errors
+    ///
+    /// An error fails the batch without a send. The worker reports what
+    /// [`fail_unsent`](Self::fail_unsent) makes of it to the error callback.
+    #[expect(
+        unused_variables,
+        reason = "the default names no partition, whatever the send"
+    )]
+    fn target_partition(
+        &self,
+        stream: &Identifier,
+        topic: &Identifier,
+        msgs: &[IggyMessage],
+        partitioning: Option<Arc<Partitioning>>,
+    ) -> impl Future<Output = Result<SendTarget, IggyError>> + Send {
+        async { Ok(SendTarget::Unknown) }
+    }
+
+    /// [`target_partition`](Self::target_partition) for a batch whose partition was picked with a
+    /// partition count that is out of date, after
+    /// [`send_to_partition`](Self::send_to_partition) found a partition of the topic missing. A
+    /// backend that caches the count must read it again. The default asks
+    /// [`target_partition`](Self::target_partition).
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`target_partition`](Self::target_partition).
+    fn retarget_partition(
+        &self,
+        stream: &Identifier,
+        topic: &Identifier,
+        msgs: &[IggyMessage],
+        partitioning: Option<Arc<Partitioning>>,
+    ) -> impl Future<Output = Result<SendTarget, IggyError>> + Send {
+        self.target_partition(stream, topic, msgs, partitioning)
+    }
+
+    /// Sends `batch` to `partition_id`, which [`target_partition`](Self::target_partition) named
+    /// for it. The default sends its messages with [`Partitioning::partition_id`].
+    ///
+    /// # Errors
+    ///
+    /// [`PartitionSendError::Missing`] hands the batch back for another partition.
+    /// [`PartitionSendError::Failed`] ends it.
+    #[expect(
+        unused_variables,
+        reason = "the default sends to the named partition, whatever the partitioning"
+    )]
+    fn send_to_partition(
+        &self,
+        stream: &Identifier,
+        topic: &Identifier,
+        batch: PartitionBatch,
+        partitioning: Option<Arc<Partitioning>>,
+        partition_id: u32,
+    ) -> impl Future<Output = Result<SendMessagesResponse, PartitionSendError>> + Send {
+        let sent = self.send_internal(
+            stream,
+            topic,
+            batch.into_messages(),
+            Some(Arc::new(Partitioning::partition_id(partition_id))),
+        );
+        async { sent.await.map_err(PartitionSendError::Failed) }
+    }
+
+    /// The error of a `batch` that a worker never writes, with its messages as a failed send hands
+    /// them back. The default puts them in place of the `failed` ones of an
+    /// [`IggyError::ProducerSendFailed`]. A backend that transforms the messages of a send does the
+    /// same to these.
+    fn fail_unsent(
+        &self,
+        batch: PartitionBatch,
+        error: IggyError,
+    ) -> impl Future<Output = IggyError> + Send {
+        async { error_with_messages(error, batch.into_messages()) }
+    }
+
+    /// Ends the retries of background writes: a write that fails from now on reports its error
+    /// at once. A background worker calls it when it stops, so its last writes end within one
+    /// operation deadline. The default does nothing.
+    fn end_write_retries(&self) {}
+
+    /// Whether the retries of background writes ended. A worker then writes none of the batches
+    /// that wait behind a refused or uncertain write in its partition and reports them, so they
+    /// do not take one operation deadline each. It still sends each batch of
+    /// [`SendTarget::Unknown`], which can go to another partition. The default says no, and a
+    /// worker that stops does the same without asking.
+    fn write_retries_ended(&self) -> bool {
+        false
+    }
+}
+
+/// Where a batch goes, as [`ProducerCoreBackend::target_partition`] tells a background worker
+/// before the write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SendTarget {
+    /// The partition is not known before the send. The worker writes such a batch alone in its
+    /// topic: it waits for the writes of the topic in flight, and later batches of the topic wait
+    /// for it.
+    Unknown,
+    /// Every batch with this destination goes to this partition, so the worker keeps their order.
+    Partition(u32),
+    /// A messages key picked this partition out of `partitions_count`. A key can pick another
+    /// partition once the count changes, so a batch also waits for the keyed batches of its
+    /// stream and topic before it that saw another count.
+    Keyed {
+        /// The partition of the key.
+        partition_id: u32,
+        /// The partition count of the topic that the key was mapped with.
+        partitions_count: u32,
+    },
+    /// The backend picked this partition out of `partitions_count` for one batch of a destination
+    /// without an order, such as [`Partitioning::balanced()`]. The worker writes the batch to the
+    /// first partition from this one on that has no write in flight.
+    Picked {
+        /// The partition that the backend picked.
+        partition_id: u32,
+        /// The partition count of the topic, from which the worker takes another partition.
+        partitions_count: u32,
+    },
 }
 
 /// Reply for a send that produced no confirmation: nothing was sent, or the
 /// send is still queued on a background dispatcher.
-pub(crate) fn no_confirmations() -> SendMessagesResponse {
+pub(crate) const fn no_confirmations() -> SendMessagesResponse {
     SendMessagesResponse {
         confirmations: Vec::new(),
     }
 }
 
+#[cfg(test)]
+impl MockProducerCoreBackend {
+    /// A mock that names no partition, so a worker writes its batches one at a time.
+    #[expect(
+        unused_results,
+        reason = "an expectation builder returns itself for chaining"
+    )]
+    pub(crate) fn sequential() -> Self {
+        let mut mock = Self::new();
+        mock.expect_target_partition()
+            .returning(|_, _, _, _| Box::pin(async { Ok(SendTarget::Unknown) }));
+        mock.expect_end_write_retries().returning(|| ());
+        mock.expect_write_retries_ended().returning(|| false);
+        mock
+    }
+}
+
+/// The state that the sends of an [`IggyProducer`] share: the client, the stream and the topic,
+/// the send options and the idempotent mode. A background producer hands it to its
+/// [`ProducerDispatcher`].
 pub struct ProducerCore {
     initialized: AtomicBool,
     client: IggyRwLock<ClientWrapper>,
@@ -86,11 +253,26 @@ pub struct ProducerCore {
     default_partitioning: Arc<Partitioning>,
     last_sent_at: Arc<AtomicU64>,
     uncertain_operations: Mutex<HashSet<u64>>,
+    write_retries_ended: watch::Sender<bool>,
+    last_refusals: LastRefusals,
+    count_lookups: CountLookups,
+    topic_orders: TopicOrders,
     direct_config: Option<DirectConfig>,
     idempotence: Option<Idempotence>,
 }
 
 impl ProducerCore {
+    /// Makes sure that the stream and the topic exist, creating them when the builder allows it,
+    /// and takes a producer id for an idempotent producer. See [`IggyProducer::init`].
+    ///
+    /// # Errors
+    ///
+    /// - [`IggyError::StreamIdNotFound`] or [`IggyError::TopicIdNotFound`] when the stream or the
+    ///   topic does not exist and is named by a numeric id, which cannot create it.
+    /// - [`IggyError::StreamNameNotFound`] or [`IggyError::TopicNameNotFound`] when the stream or
+    ///   the topic does not exist and its creation is off.
+    /// - Any error of the server while it looks up or creates the stream or the topic, or while
+    ///   it gives an idempotent producer its id.
     pub async fn init(&self) -> Result<(), IggyError> {
         if self.initialized.load(Ordering::SeqCst) {
             return Ok(());
@@ -120,7 +302,7 @@ impl ProducerCore {
                 }
 
                 info!("Creating stream: {name}");
-                client
+                let _: StreamDetails = client
                     .create_stream(&name, &StreamCreateOptions::default())
                     .await?;
             }
@@ -145,7 +327,7 @@ impl ProducerCore {
                 }
 
                 info!("Creating topic: {name} for stream: {stream_id}");
-                client
+                let _: TopicDetails = client
                     .create_topic(
                         &stream_id,
                         &name,
@@ -167,39 +349,68 @@ impl ProducerCore {
                     .await?;
             }
 
-            let _ = self
+            // A concurrent init that set the flag first leaves the same state.
+            let _: Option<bool> = self
                 .initialized
-                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst);
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .ok();
             info!("Producer has been initialized for stream: {stream_id} and topic: {topic_id}.");
             Ok(())
         })
         .await
     }
 
-    /// Sends one chunk, in the idempotent mode when the producer has it.
+    /// Sends one chunk, in the idempotent mode when the producer has it, to the partition that
+    /// `chunk` names when a background worker picked one.
     async fn send_chunk(
         &self,
         stream: &Identifier,
         topic: &Identifier,
         partitioning: &Arc<Partitioning>,
+        chunk: &mut ChunkAttempts,
         messages: &mut [IggyMessage],
     ) -> Result<SendMessagesResponse, IggyError> {
-        match &self.idempotence {
+        if let Some(idempotence) = &self.idempotence {
             // Boxed, so the idempotent path does not grow the future of every send.
-            Some(idempotence) => {
-                Box::pin(self.try_send_idempotent(
-                    idempotence,
-                    stream,
-                    topic,
-                    partitioning,
-                    messages,
-                ))
+            return Box::pin(self.try_send_idempotent(
+                idempotence,
+                stream,
+                topic,
+                partitioning,
+                chunk,
+                messages,
+            ))
+            .await;
+        }
+        let mut partitioning =
+            BinarySendPartitioning::new(partitioning).with_transforms(chunk.transforms);
+        if let Some(partition_id) = chunk.selected {
+            partitioning = partitioning.with_selected(partition_id);
+        }
+        let result = if self.direct_config.is_none() && self.over_http().await? {
+            // Boxed, so a path that only HTTP takes does not grow the future of every send.
+            Box::pin(self.send_over_http(stream, topic, &mut partitioning, messages)).await
+        } else {
+            self.try_send_messages(stream, topic, &mut partitioning, messages)
                 .await
-            }
-            None => {
-                self.try_send_messages(stream, topic, partitioning, None, messages)
-                    .await
-            }
+        };
+        chunk.transforms = partitioning.transforms();
+        result
+    }
+
+    /// Sends one chunk of a background write over HTTP, where a request without an answer has no
+    /// deadline of its own. The outcome of one that still waits at the last deadline is unknown.
+    async fn send_over_http(
+        &self,
+        stream: &Identifier,
+        topic: &Identifier,
+        partitioning: &mut BinarySendPartitioning<'_>,
+        messages: &mut [IggyMessage],
+    ) -> Result<SendMessagesResponse, IggyError> {
+        tokio::select! {
+            biased;
+            sent = self.try_send_messages(stream, topic, partitioning, messages) => sent,
+            () = self.last_deadline() => Err(IggyError::TransientNotCommitted),
         }
     }
 
@@ -211,21 +422,34 @@ impl ProducerCore {
         stream: &Identifier,
         topic: &Identifier,
         partitioning: &Partitioning,
+        chunk: &mut ChunkAttempts,
         messages: &mut [IggyMessage],
     ) -> Result<SendMessagesResponse, IggyError> {
-        let count = u32::try_from(messages.len()).map_err(|_| IggyError::InvalidMessagesCount)?;
-        let mut partition_id = self
-            .select_partition(stream, topic, partitioning, false)
-            .await?;
-        let mut refreshed = partitioning.kind == PartitioningKind::PartitionId;
+        let mut partition_id = match chunk.selected {
+            Some(partition_id) => partition_id,
+            None => {
+                self.select_partition(stream, topic, partitioning, false)
+                    .await?
+            }
+        };
+        // Only the worker that picked the partition can order the chunk in another one.
+        let mut refreshed =
+            chunk.selected.is_some() || partitioning.kind == PartitioningKind::PartitionId;
         loop {
             match self
-                .send_idempotent_to(idempotence, stream, topic, partition_id, count, messages)
+                .send_idempotent_to(
+                    idempotence,
+                    stream,
+                    topic,
+                    partition_id,
+                    &mut chunk.transforms,
+                    messages,
+                )
                 .await
             {
                 // As for a plain send, only a missing partition permits one
                 // fresh selection.
-                Err(IggyError::PartitionNotFound(..)) if !refreshed => {
+                Err(IggyError::PartitionNotFound(..)) if !refreshed && !self.retries_ended() => {
                     refreshed = true;
                     partition_id = self
                         .select_partition(stream, topic, partitioning, true)
@@ -236,32 +460,49 @@ impl ProducerCore {
         }
     }
 
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the sequence guard of the partition moves into the chunk, which holds it over \
+                  every resend, so the chunks of one partition go one at a time and an unwritten \
+                  chunk ends its epoch when it drops"
+    )]
     async fn send_idempotent_to(
         &self,
         idempotence: &Idempotence,
         stream: &Identifier,
         topic: &Identifier,
         partition_id: u32,
-        count: u32,
+        transforms: &mut SendTransforms,
         messages: &mut [IggyMessage],
     ) -> Result<SendMessagesResponse, IggyError> {
+        let count = u32::try_from(messages.len()).map_err(|_| IggyError::InvalidMessagesCount)?;
         let explicit = Partitioning::partition_id(partition_id);
         let topic_producer = idempotence.topic_producer(stream, topic);
         let lock = topic_producer.sequence(partition_id);
-        let mut sequence = lock.lock().await;
+        // The chunk before this one can come from another worker, and at the shutdown each
+        // would add its own deadline to the wait of the next.
+        let mut sequence = tokio::select! {
+            biased;
+            sequence = lock.lock() => sequence,
+            () = self.last_deadline() => return Err(IggyError::TransientNotAccepted),
+        };
         self.ensure_producer_id(&topic_producer).await?;
         // Every resend carries this section, also after a chunk of another
         // partition moved the producer to a new epoch.
         let producer = idempotence.next_producer(&topic_producer, &mut sequence)?;
         let mut chunk = PendingChunk::new(&topic_producer, sequence, producer);
         let mut uncertain = None;
-        let mut attempts = 0;
+        let mut resends = 0;
+        let mut retry = 0;
         loop {
-            attempts += 1;
-            match self
-                .try_send_messages(stream, topic, &explicit, Some(chunk.producer()), messages)
-                .await
-            {
+            let mut partitioning = BinarySendPartitioning::new(&explicit)
+                .with_producer(chunk.producer())
+                .with_transforms(*transforms);
+            let sent = self
+                .try_send_messages(stream, topic, &mut partitioning, messages)
+                .await;
+            *transforms = partitioning.transforms();
+            match sent {
                 Ok(response) => {
                     chunk.written(count);
                     return Ok(response);
@@ -270,16 +511,51 @@ impl ProducerCore {
                 // starts the next epoch at sequence 0. Not after an uncertain
                 // send: it can have landed before the partition dropped the
                 // producer, and the new epoch would write it twice.
-                Err(IggyError::ProducerUnknown) if attempts <= RESENDS && uncertain.is_none() => {
+                Err(IggyError::ProducerUnknown)
+                    if resends < RESENDS && uncertain.is_none() && !self.retries_ended() =>
+                {
+                    resends += 1;
                     topic_producer.next_epoch(chunk.producer());
                     self.ensure_producer_id(&topic_producer).await?;
+                    if self.retries_ended() {
+                        return Err(IggyError::ProducerUnknown);
+                    }
                     chunk.renumber(idempotence)?;
                 }
                 // The same producer section makes a resend safe, whether or
                 // not the first send landed.
-                Err(IggyError::OperationUncertain(op)) if attempts <= RESENDS => {
+                Err(IggyError::OperationUncertain(op))
+                    if resends < RESENDS && self.direct_config.is_some() =>
+                {
+                    resends += 1;
                     self.abandon_operation(op).await;
                     uncertain = Some(op);
+                }
+                // A background chunk keeps its operation and its place in the
+                // sequence until a replay proves the commit. Only a replaced
+                // session drops the operation, and then the chunk goes out
+                // again with the same producer section.
+                Err(IggyError::OperationUncertain(op))
+                    if self.direct_config.is_none() && !self.retries_ended() =>
+                {
+                    if self.resolve_uncertain(op).await.is_ok() {
+                        chunk.written(count);
+                        return Ok(no_confirmations());
+                    }
+                    if self.client.read().await.retains_operation(op).await
+                        || !self.pause_before_rewrite(retry).await
+                    {
+                        return Err(IggyError::OperationUncertain(op));
+                    }
+                    uncertain = Some(op);
+                    retry = retry.saturating_add(1);
+                }
+                Err(error)
+                    if self.direct_config.is_none()
+                        && self.wrote_nothing(&error)
+                        && self.pause_before_rewrite(retry).await =>
+                {
+                    retry = retry.saturating_add(1);
                 }
                 Err(error) => {
                     if error == IggyError::ProducerEpochFenced {
@@ -320,20 +596,29 @@ impl ProducerCore {
         super::with_client!(self, client => client.select_send_partition(stream, topic, partitioning, fresh).await)
     }
 
+    async fn over_http(&self) -> Result<bool, IggyError> {
+        super::with_client!(self, client => Ok(client.is_http().await))
+    }
+
     /// Frees the lane of an uncertain chunk that this producer sends again.
     async fn abandon_operation(&self, op: u64) {
-        self.uncertain_operations().remove(&op);
+        let _: bool = self.uncertain_operations().remove(&op);
         if let Err(error) = self.client.read().await.abandon_operation(op).await {
             trace!("Uncertain operation {op} was already released: {error}");
         }
     }
 
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the send, the resolve of a blocking operation and the resend go through one \
+                  client read guard, which blocks only a caller that takes the write side of \
+                  the shared client lock"
+    )]
     async fn try_send_messages(
         &self,
         stream: &Identifier,
         topic: &Identifier,
-        partitioning: &Partitioning,
-        producer: Option<BatchProducer>,
+        partitioning: &mut BinarySendPartitioning<'_>,
         messages: &mut [IggyMessage],
     ) -> Result<SendMessagesResponse, IggyError> {
         super::with_client!(self, client => {
@@ -341,12 +626,8 @@ impl ProducerCore {
             timeout_at(deadline, self.prune_uncertain_operations(&client))
                 .await
                 .map_err(|_| IggyError::TransientNotAccepted)?;
-            let mut partitioning = BinarySendPartitioning::new(partitioning);
-            if let Some(producer) = producer {
-                partitioning = partitioning.with_producer(producer);
-            }
             let mut result = client
-                .send_messages_with_partitioning(stream, topic, &mut partitioning, messages)
+                .send_messages_with_partitioning(stream, topic, partitioning, messages)
                 .await;
             let blocker = match &result {
                 Err(IggyError::LaneBlocked(op)) if self.uncertain_operations().contains(op) => {
@@ -355,20 +636,24 @@ impl ProducerCore {
                 _ => None,
             };
             if let Some(op) = blocker {
-                if matches!(
-                    client.resolve_operation(op, deadline.into_std()).await,
-                    Err(IggyError::OperationUncertain(_))
-                ) {
+                // Once the retries end, every batch queued behind the blocker would wait
+                // out a replay of its own.
+                if self.retries_ended()
+                    || matches!(
+                        client.resolve_operation(op, deadline.into_std()).await,
+                        Err(IggyError::OperationUncertain(_))
+                    )
+                {
                     return Err(IggyError::LaneBlocked(op));
                 }
                 // This call's chunk has not been sent. The earlier chunk is
                 // resolved separately and is never submitted as a fresh request.
                 result = client
-                    .send_messages_with_partitioning(stream, topic, &mut partitioning, messages)
+                    .send_messages_with_partitioning(stream, topic, partitioning, messages)
                     .await;
             }
             if let Err(IggyError::OperationUncertain(op)) = &result {
-                self.uncertain_operations().insert(*op);
+                let _: bool = self.uncertain_operations().insert(*op);
             }
             result
         })
@@ -377,14 +662,14 @@ impl ProducerCore {
     fn uncertain_operations(&self) -> MutexGuard<'_, HashSet<u64>> {
         self.uncertain_operations
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     async fn prune_uncertain_operations(&self, client: &ClientWrapper) {
         let operations: Vec<_> = self.uncertain_operations().iter().copied().collect();
         for op in operations {
             if !client.retains_operation(op).await {
-                self.uncertain_operations().remove(&op);
+                let _: bool = self.uncertain_operations().remove(&op);
             }
         }
     }
@@ -393,16 +678,31 @@ impl ProducerCore {
         if let Some(encryptor) = &self.encryptor {
             for message in messages {
                 message.payload = Bytes::from(encryptor.encrypt(&message.payload)?);
-                message.header.payload_length = message.payload.len() as u32;
+                message.header.payload_length = u32::try_from(message.payload.len())
+                    .map_err(|_| IggyError::TooBigMessagePayload)?;
 
                 if let Some(ref user_headers) = message.user_headers {
                     let encrypted_headers = encryptor.encrypt(user_headers)?;
-                    message.header.user_headers_length = encrypted_headers.len() as u32;
+                    message.header.user_headers_length = u32::try_from(encrypted_headers.len())
+                        .map_err(|_| IggyError::TooBigUserHeaders)?;
                     message.user_headers = Some(Bytes::from(encrypted_headers));
                 }
             }
         }
         Ok(())
+    }
+
+    /// Does to the messages what the client layers after `transforms` would do in a send.
+    async fn transform_unsent(
+        &self,
+        transforms: SendTransforms,
+        messages: &mut [IggyMessage],
+    ) -> Result<(), IggyError> {
+        super::with_client!(self, client => {
+            let mut partitioning =
+                BinarySendPartitioning::new(&self.default_partitioning).with_transforms(transforms);
+            client.transform_messages(&mut partitioning, messages).await
+        })
     }
 
     fn get_partitioning(
@@ -418,12 +718,20 @@ impl ProducerCore {
             Ok(Arc::new(Partitioning::partition_id(partition_id)))
         } else {
             trace!("Using the provided partitioning.");
-            Ok(partitioning.unwrap_or_else(|| {
-                self.partitioning
-                    .clone()
-                    .unwrap_or_else(|| self.default_partitioning.clone())
-            }))
+            Ok(self.configured_partitioning(partitioning))
         }
+    }
+
+    /// The partitioning of one send, else of the producer, else the default.
+    fn configured_partitioning(
+        &self,
+        partitioning: Option<Arc<Partitioning>>,
+    ) -> Arc<Partitioning> {
+        partitioning.unwrap_or_else(|| {
+            self.partitioning
+                .clone()
+                .unwrap_or_else(|| self.default_partitioning.clone())
+        })
     }
 
     async fn wait_before_sending(interval: u64, last_sent_at: u64) {
@@ -453,14 +761,7 @@ impl ProducerCore {
         sent: usize,
         committed: Vec<SendMessagesConfirmationResponse>,
     ) -> IggyError {
-        let uncertain = if matches!(
-            cause,
-            IggyError::OperationUncertain(_) | IggyError::TransientNotCommitted
-        ) {
-            sent
-        } else {
-            0
-        };
+        let uncertain = if leaves_unknown(&cause) { sent } else { 0 };
         IggyError::ProducerSendFailed {
             cause: Box::new(cause),
             failed: Arc::new(failed),
@@ -477,85 +778,317 @@ impl ProducerCoreBackend for ProducerCore {
         &self,
         stream: &Identifier,
         topic: &Identifier,
-        mut msgs: Vec<IggyMessage>,
+        msgs: Vec<IggyMessage>,
         partitioning: Option<Arc<Partitioning>>,
     ) -> Result<SendMessagesResponse, IggyError> {
+        self.send_selected(stream, topic, PartitionBatch::new(msgs), partitioning, None)
+            .await
+            .map_err(PartitionSendError::into_error)
+    }
+
+    async fn target_partition(
+        &self,
+        stream: &Identifier,
+        topic: &Identifier,
+        msgs: &[IggyMessage],
+        partitioning: Option<Arc<Partitioning>>,
+    ) -> Result<SendTarget, IggyError> {
+        self.target(stream, topic, msgs, partitioning).await
+    }
+
+    async fn retarget_partition(
+        &self,
+        stream: &Identifier,
+        topic: &Identifier,
+        msgs: &[IggyMessage],
+        partitioning: Option<Arc<Partitioning>>,
+    ) -> Result<SendTarget, IggyError> {
+        self.retarget(stream, topic, msgs, partitioning).await
+    }
+
+    async fn send_to_partition(
+        &self,
+        stream: &Identifier,
+        topic: &Identifier,
+        batch: PartitionBatch,
+        partitioning: Option<Arc<Partitioning>>,
+        partition_id: u32,
+    ) -> Result<SendMessagesResponse, PartitionSendError> {
+        self.send_selected(stream, topic, batch, partitioning, Some(partition_id))
+            .await
+    }
+
+    async fn fail_unsent(&self, batch: PartitionBatch, error: IggyError) -> IggyError {
+        let (mut messages, transforms) = batch.into_parts();
+        if transforms.is_none()
+            && let Err(failure) = self.encrypt_messages(&mut messages)
+        {
+            return self.make_failed_error(failure, messages, 0, Vec::new());
+        }
+        let transforms = transforms.unwrap_or_default();
+        match self.transform_unsent(transforms, &mut messages).await {
+            Ok(()) => error_with_messages(error, messages),
+            Err(failure) => self.make_failed_error(failure, messages, 0, Vec::new()),
+        }
+    }
+
+    fn end_write_retries(&self) {
+        let _: bool = self.write_retries_ended.send_replace(true);
+    }
+
+    fn write_retries_ended(&self) -> bool {
+        self.retries_ended()
+    }
+}
+
+impl ProducerCore {
+    /// Sends `batch` as [`ProducerCoreBackend::send_internal`] does, to the `selected` partition
+    /// when [`ProducerCoreBackend::target_partition`] named one.
+    async fn send_selected(
+        &self,
+        stream: &Identifier,
+        topic: &Identifier,
+        batch: PartitionBatch,
+        partitioning: Option<Arc<Partitioning>>,
+        selected: Option<u32>,
+    ) -> Result<SendMessagesResponse, PartitionSendError> {
+        let (mut msgs, transforms) = batch.into_parts();
         let lineage = self.client.read().await.operation_lineage().await;
         with_binary_lineage(lineage, async {
             if msgs.is_empty() {
                 return Ok(no_confirmations());
             }
 
-            if let Err(err) = self.encrypt_messages(&mut msgs) {
-                return Err(self.make_failed_error(err, msgs, 0, Vec::new()));
+            if transforms.is_none()
+                && let Err(err) = self.encrypt_messages(&mut msgs)
+            {
+                return Err(self.make_failed_error(err, msgs, 0, Vec::new()).into());
             }
 
-            let part = match self.get_partitioning(stream, topic, &msgs, partitioning.clone()) {
+            // The partitioner already picked `selected`, and a second call could pick another.
+            let part = match selected {
+                Some(partition_id) if self.partitioner.is_some() => {
+                    Ok(Arc::new(Partitioning::partition_id(partition_id)))
+                }
+                _ => self.get_partitioning(stream, topic, &msgs, partitioning.clone()),
+            };
+            let part = match part {
                 Ok(p) => p,
                 Err(err) => {
-                    return Err(self.make_failed_error(err, msgs, 0, Vec::new()));
+                    return Err(self.make_failed_error(err, msgs, 0, Vec::new()).into());
                 }
             };
 
-            match &self.direct_config {
-                Some(cfg) => {
-                    let linger_time_micros = cfg.linger_time.as_micros();
-                    if linger_time_micros > 0 {
-                        Self::wait_before_sending(
-                            linger_time_micros,
-                            self.last_sent_at.load(ORDERING),
-                        )
+            if let Some(cfg) = &self.direct_config {
+                let linger_time_micros = cfg.linger_time.as_micros();
+                if linger_time_micros > 0 {
+                    Self::wait_before_sending(linger_time_micros, self.last_sent_at.load(ORDERING))
                         .await;
-                    }
-
-                    let max = NonZeroU32::new(cfg.batch_length)
-                        .unwrap_or(MAX_BATCH_LENGTH)
-                        .get() as usize;
-                    let mut index = 0;
-                    let mut confirmations = Vec::with_capacity(msgs.len().div_ceil(max));
-                    while index < msgs.len() {
-                        let end = (index + max).min(msgs.len());
-                        let chunk = &mut msgs[index..end];
-
-                        match self.send_chunk(stream, topic, &part, chunk).await {
-                            Ok(response) => confirmations.extend(response.confirmations),
-                            Err(err) => {
-                                let failed_tail = msgs.split_off(index);
-                                return Err(self.make_failed_error(
-                                    err,
-                                    failed_tail,
-                                    end - index,
-                                    confirmations,
-                                ));
-                            }
-                        }
-                        self.last_sent_at
-                            .store(IggyTimestamp::now().into(), ORDERING);
-                        index = end;
-                    }
-                    Ok(SendMessagesResponse { confirmations })
                 }
-                // background send on
-                _ => {
-                    let response = self
-                        .send_chunk(stream, topic, &part, &mut msgs)
+
+                let max = NonZeroU32::new(cfg.batch_length)
+                    .unwrap_or(MAX_BATCH_LENGTH)
+                    .get() as usize;
+                let mut index = 0;
+                let mut confirmations = Vec::with_capacity(msgs.len().div_ceil(max));
+                while index < msgs.len() {
+                    let end = (index + max).min(msgs.len());
+                    let chunk = &mut msgs[index..end];
+
+                    let mut attempts = ChunkAttempts {
+                        selected,
+                        ..ChunkAttempts::default()
+                    };
+                    match self
+                        .send_chunk(stream, topic, &part, &mut attempts, chunk)
                         .await
-                        .map_err(|err| {
-                            let sent = msgs.len();
-                            self.make_failed_error(err, msgs, sent, Vec::new())
-                        })?;
+                    {
+                        Ok(response) => confirmations.extend(response.confirmations),
+                        Err(err) => {
+                            let failed_tail = msgs.split_off(index);
+                            return Err(self
+                                .make_failed_error(err, failed_tail, end - index, confirmations)
+                                .into());
+                        }
+                    }
                     self.last_sent_at
                         .store(IggyTimestamp::now().into(), ORDERING);
-                    Ok(response)
+                    index = end;
+                }
+                Ok(SendMessagesResponse { confirmations })
+            } else {
+                let mut attempts = ChunkAttempts {
+                    selected,
+                    transforms: transforms.unwrap_or_default(),
+                };
+                let result = if selected.is_some() {
+                    self.send_until_settled(stream, topic, &part, &mut attempts, &mut msgs)
+                        .await
+                } else {
+                    self.send_unrouted(stream, topic, &part, &mut attempts, &mut msgs)
+                        .await
+                };
+                match result {
+                    Ok(response) => {
+                        self.last_sent_at
+                            .store(IggyTimestamp::now().into(), ORDERING);
+                        Ok(response)
+                    }
+                    // The worker orders the batch in the partition that replaces this one.
+                    Err(error @ IggyError::PartitionNotFound(..))
+                        if selected.is_some()
+                            && part.kind != PartitioningKind::PartitionId
+                            && !self.retries_ended() =>
+                    {
+                        Err(PartitionSendError::Missing {
+                            batch: PartitionBatch::resumed(msgs, Some(attempts.transforms)),
+                            error: self.make_failed_error(error, Vec::new(), 0, Vec::new()),
+                        })
+                    }
+                    Err(mut error) => {
+                        // A batch that failed before the client took it still owes the transforms.
+                        if !leaves_unknown(&error) {
+                            let owed = self.transform_unsent(attempts.transforms, &mut msgs);
+                            error = owed.await.err().unwrap_or(error);
+                        }
+                        let sent = msgs.len();
+                        Err(self.make_failed_error(error, msgs, sent, Vec::new()).into())
+                    }
                 }
             }
         })
         .await
     }
+
+    /// Sends one chunk of a background write until it commits. Nothing of a refused chunk
+    /// reached a partition, so it goes out again after a pause. A chunk with an unknown outcome
+    /// is replayed until its commit is proved. Only an idempotent chunk goes out as a new
+    /// request after that, once its session and the retained request are gone. All of it stops
+    /// once [`ProducerCoreBackend::end_write_retries`] is called.
+    async fn send_until_settled(
+        &self,
+        stream: &Identifier,
+        topic: &Identifier,
+        partitioning: &Arc<Partitioning>,
+        chunk: &mut ChunkAttempts,
+        messages: &mut [IggyMessage],
+    ) -> Result<SendMessagesResponse, IggyError> {
+        let mut retry = 0_u32;
+        loop {
+            match self
+                .send_chunk(stream, topic, partitioning, chunk, messages)
+                .await
+            {
+                // An idempotent chunk replayed its operation already.
+                Err(IggyError::OperationUncertain(op)) if self.idempotence.is_none() => {
+                    return self
+                        .resolve_uncertain(op)
+                        .await
+                        .map(|()| no_confirmations());
+                }
+                Err(error)
+                    if self.wrote_nothing(&error) && self.pause_before_rewrite(retry).await =>
+                {
+                    retry = retry.saturating_add(1);
+                }
+                result => return result,
+            }
+        }
+    }
+
+    /// Whether `error` proves that a write reached no partition and can go out again: the
+    /// partition refused it, or an earlier write of this producer still blocks it.
+    fn wrote_nothing(&self, error: &IggyError) -> bool {
+        if let IggyError::LaneBlocked(op) = error {
+            self.uncertain_operations().contains(op)
+        } else {
+            *error == IggyError::TransientNotAccepted
+        }
+    }
+
+    /// Whether [`ProducerCoreBackend::end_write_retries`] was called, after which a write sends
+    /// nothing again.
+    fn retries_ended(&self) -> bool {
+        *self.write_retries_ended.borrow()
+    }
+
+    /// Returns one operation deadline after the retries end, or at the deadline in force when they
+    /// ended before the call.
+    async fn last_deadline(&self) {
+        let mut ended = self.write_retries_ended.subscribe();
+        if ended.wait_for(|ended| *ended).await.is_ok() {
+            sleep_until(operation_deadline()).await;
+        }
+    }
+
+    /// Waits before retry `retry` of a background write. Returns false as soon as the retries
+    /// end, and then the write must not go out again.
+    async fn pause_before_rewrite(&self, retry: u32) -> bool {
+        let mut ended = self.write_retries_ended.subscribe();
+        timeout(write_retry_pause(retry), ended.wait_for(|ended| *ended))
+            .await
+            .is_err()
+            && !self.retries_ended()
+    }
+
+    /// Replays the uncertain chunk `op` until a replay proves its commit. A commit is the only
+    /// outcome a replay of a send proves, so the outcome stays unknown once the retries end, the
+    /// client no longer holds `op`, or the server refuses it for good. A chunk refused for good
+    /// keeps its partition blocked until the application resolves or abandons `op`.
+    async fn resolve_uncertain(&self, op: u64) -> Result<(), IggyError> {
+        let mut retry = 0_u32;
+        let mut retrying = !self.retries_ended();
+        while retrying {
+            let resolved = super::with_client!(self, client => {
+                // Boxed, so the replay does not grow the future of every send.
+                Box::pin(client.replay_operation(op, operation_deadline().into_std())).await
+            });
+            match resolved {
+                Ok(()) => {
+                    let _: bool = self.uncertain_operations().remove(&op);
+                    return Ok(());
+                }
+                Err(ref failure) if let Some(refusal) = failure.refusal() => {
+                    if *refusal == IggyError::ProducerEpochFenced
+                        && let Some(idempotence) = &self.idempotence
+                    {
+                        idempotence.fence();
+                    }
+                    let _: bool = self.uncertain_operations().remove(&op);
+                    break;
+                }
+                Err(ref failure) if failure.error == IggyError::OperationNotRetained(op) => break,
+                Err(_) => {}
+            }
+            retrying = self.pause_before_rewrite(retry).await;
+            retry = retry.saturating_add(1);
+        }
+        Err(IggyError::OperationUncertain(op))
+    }
 }
 
-unsafe impl Send for IggyProducer {}
-unsafe impl Sync for IggyProducer {}
+/// What the attempts to send one chunk carry from one to the next.
+#[derive(Debug, Default)]
+struct ChunkAttempts {
+    /// The partition that a background worker picked for the chunk.
+    selected: Option<u32>,
+    /// What the client layers did to the messages in an earlier attempt.
+    transforms: SendTransforms,
+}
+
+/// Whether a request that failed with `cause` may have been written.
+const fn leaves_unknown(cause: &IggyError) -> bool {
+    matches!(
+        cause,
+        IggyError::OperationUncertain(_) | IggyError::TransientNotCommitted
+    )
+}
+
+/// The pause before retry `retry` of a background write, as a request pauses between its
+/// attempts.
+fn write_retry_pause(retry: u32) -> Duration {
+    backoff(retry, RETRY_BACKOFF_BASE, RETRY_BACKOFF_MAX, rand::random())
+}
 
 /// Appends messages to one topic of one stream.
 ///
@@ -680,17 +1213,24 @@ unsafe impl Sync for IggyProducer {}
 /// and flushing them when one of three limits is hit: [`BackgroundConfig::batch_length`] queued
 /// sends, [`BackgroundConfig::batch_size`] bytes, or [`BackgroundConfig::linger_time`] since the
 /// first of them was buffered. Adjacent buffered sends that share a stream, topic, and partitioning
-/// are merged into one request.
+/// are merged into one request. A worker writes the requests of one partition one at a time and
+/// those of different partitions independently, so a partition that answers late, for example
+/// because its primary runs on an overloaded node, holds up only the batches that go to it. A
+/// batch with [`Partitioning::balanced()`] goes to the next partition without a write in flight.
+/// When the partition of a balanced or keyed batch is removed, the batch moves to another one,
+/// ahead of the later batches that wait there.
 ///
 /// The sharding strategy decides how background dispatch affects message order:
 /// - [`BackgroundConfig::sharding`] routes a batch to a worker. The default [`OrderedSharding`] picks
 ///   it from the stream and the topic, so everything going to one topic stays on one worker and keeps
-///   its order. [`BalancedSharding`] spreads batches round-robin and gives up ordering, which can
-///   improve throughput when multiple shards are allowed to write concurrently.
-/// - [`BackgroundConfig::max_in_flight`] bounds concurrent writes across workers. A worker itself
-///   remains sequential for every value and awaits retries before starting its next request. Raising
-///   this setting does not break the per-topic order provided by [`OrderedSharding`], but it allows
-///   strategies that spread one topic across workers to write those shards concurrently.
+///   its order per partition. [`BalancedSharding`] spreads batches round-robin and gives up
+///   ordering, which can improve throughput when multiple shards are allowed to write
+///   concurrently.
+/// - [`BackgroundConfig::max_in_flight`] bounds concurrent writes across workers, with no bound by
+///   default. A worker writes one request at a time per partition and awaits its retries before it
+///   starts the next request to that partition, so the per-partition order of [`OrderedSharding`]
+///   holds for every value. Strategies that spread one topic across workers can write to one
+///   partition from several workers at once.
 ///
 /// Since a background send is queued rather than written, the dispatcher charges queued and
 /// in-flight sends against [`BackgroundConfig::max_buffer_size`] over all workers. The default is
@@ -729,9 +1269,9 @@ unsafe impl Sync for IggyProducer {}
 /// | one task, awaiting each [`send()`](Self::send) before the next | sequential | requests reach a partition in call order |
 /// | several tasks sharing the producer, or overlapping sends | not guaranteed | requests race, so call order does not determine append order |
 /// | `direct` producer | sequential within one call | the calling task writes that call's chunks one after another |
-/// | `background` producer with [`OrderedSharding`], the default | sequential per stream/topic pair | one pair is bound to one worker, which writes its queue in order |
+/// | `background` producer with [`OrderedSharding`], the default | sequential per partition | one stream/topic pair is bound to one worker, which writes the batches of each partition in order and different partitions independently |
 /// | `background` producer with [`BalancedSharding`] and multiple shards | not guaranteed | consecutive batches can reach different workers, so a later batch may be written first |
-/// | [`BackgroundConfig::max_in_flight`] | depends on sharding | it controls concurrency between workers, while each worker remains sequential |
+/// | [`BackgroundConfig::max_in_flight`] | depends on sharding | it bounds concurrent writes, while each worker writes one request at a time per partition |
 ///
 /// In short, per-partition order survives if you name the partition and let one sequential writer
 /// write to it, for example keyed or fixed partitioning from one task, or a background producer with
@@ -804,16 +1344,24 @@ unsafe impl Sync for IggyProducer {}
 ///   [`BackgroundConfig::error_callback`] as an
 ///   [`ErrorCtx`](crate::clients::producer_error_callback::ErrorCtx) instead, once no further
 ///   automatic retry will be attempted. The default callback logs the failure and drops the context.
-///   Implement [`ErrorCallback`] when failed sends must be retained.
+///   Implement [`ErrorCallback`] when failed sends must be retained. Until
+///   [`shutdown()`](Self::shutdown) starts, a worker sends a refused write again, which nothing
+///   stored, and replays a write with an unknown outcome until a replay proves its commit or the
+///   server refuses the replay for good. Its partition stays busy meanwhile, so the later sends
+///   of that partition keep their order. Once the retries end, the sends that wait in a partition
+///   whose write was refused fail with the same cause, and the ones behind a write that is still
+///   uncertain fail with `LaneBlocked(op)`. None of them was sent.
 ///
 /// # Idempotent sends
 ///
 /// [`idempotent()`] turns on the idempotent mode. Each chunk then carries this producer's id, an
 /// epoch and the sequence of its first message, and the partition writes a chunk once. After
-/// [`IggyError::OperationUncertain`], the producer sends the chunk again with the same producer
-/// section, up to three times. So a resend after a lost reply or a lost session writes nothing
-/// new, and the confirmation names the offset of the first write. If a resend fails, the cause
-/// stays `OperationUncertain`, because the first send can still land.
+/// [`IggyError::OperationUncertain`], a direct producer sends the chunk again with the same
+/// producer section, up to three times. So a resend after a lost reply or a lost session writes
+/// nothing new, and the confirmation names the offset of the first write. If a resend fails, the
+/// cause stays `OperationUncertain`, because the first send can still land. A background producer
+/// replays the request as [above](#retrying-and-what-a-failure-means), and sends the chunk again
+/// with the same producer section only when a lost session took the request with it.
 ///
 /// The sequence counts per partition, so the producer picks the partition of every chunk itself,
 /// as a plain send picks it: round-robin for [`Partitioning::balanced()`], and by the hash of the
@@ -870,7 +1418,8 @@ unsafe impl Sync for IggyProducer {}
 ///
 /// `IggyProducer` is `Send` and `Sync` but not `Clone`, and every send method takes `&self`. An
 /// `Arc<IggyProducer>` can therefore be shared across tasks without further wrapping. A background
-/// dispatcher routes those calls into worker queues and preserves order only within each worker.
+/// dispatcher routes those calls into worker queues and preserves order only per partition within
+/// each worker.
 ///
 /// Concurrent direct sends are independent requests, so nothing orders them against each other. The
 /// chunk order described above holds within one call to [`send()`](Self::send) only.
@@ -920,8 +1469,18 @@ pub struct IggyProducer {
     dispatcher: Option<ProducerDispatcher>,
 }
 
+// Callers move a producer into spawned tasks, so a new field must not take Send or Sync away.
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<IggyProducer>();
+};
+
 impl IggyProducer {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the only caller is IggyProducerBuilder::build, which passes each of its \
+                  options once, so a params struct would repeat the builder"
+    )]
     pub(crate) fn new(
         client: IggyRwLock<ClientWrapper>,
         stream: Identifier,
@@ -959,15 +1518,19 @@ impl IggyProducer {
             default_partitioning: Arc::new(Partitioning::balanced()),
             last_sent_at: Arc::new(AtomicU64::new(0)),
             uncertain_operations: Mutex::default(),
+            write_retries_ended: watch::Sender::new(false),
+            last_refusals: LastRefusals::default(),
+            count_lookups: CountLookups::default(),
+            topic_orders: TopicOrders::default(),
             direct_config: match mode {
                 SendMode::Direct(ref cfg) => Some(cfg.clone()),
-                _ => None,
+                SendMode::Background(_) => None,
             },
             idempotence: idempotent.then(Idempotence::default),
         });
         let dispatcher = match mode {
             SendMode::Background(cfg) => Some(ProducerDispatcher::new(core.clone(), cfg)),
-            _ => None,
+            SendMode::Direct(_) => None,
         };
 
         Self { core, dispatcher }
@@ -1081,6 +1644,10 @@ impl IggyProducer {
     ///
     /// This has the same mode-dependent confirmation, backpressure, retry, and error semantics as
     /// [`IggyProducer::send`].
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::send`].
     pub async fn send_one(&self, message: IggyMessage) -> Result<SendMessagesResponse, IggyError> {
         self.send(vec![message]).await
     }
@@ -1091,6 +1658,10 @@ impl IggyProducer {
     ///
     /// A [`partitioner()`](crate::clients::producer_builder::IggyProducerBuilder::partitioner) still
     /// wins over the argument, since it computes the partition from the messages themselves.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::send`].
     pub async fn send_with_partitioning(
         &self,
         messages: Vec<IggyMessage>,
@@ -1111,6 +1682,17 @@ impl IggyProducer {
     /// and topic. Everything else stays in force: encryption, partitioning, retries, and for a
     /// `background` producer the routing to a worker [`Shard`].
     ///
+    /// A `background` producer keeps the order of the sends of one topic also when some of them
+    /// name the stream or the topic by number and others by name. A send that names it in another
+    /// way than the sends still waiting asks the server whether they mean the same topic. When it
+    /// gets no answer, it waits until those sends are written.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::send`]. A target that does not exist fails the write like any other
+    /// refusal of the server. A `background` producer returns the error of the question above when
+    /// it has no answer within one operation deadline, and the messages are then not queued.
+    ///
     /// [`Shard`]: crate::clients::producer_sharding::Shard
     pub async fn send_to(
         &self,
@@ -1127,10 +1709,12 @@ impl IggyProducer {
         let lineage = self.core.client.read().await.operation_lineage().await;
         with_binary_lineage(lineage, async {
             match &self.dispatcher {
-                Some(disp) => disp
-                    .dispatch(messages, stream, topic, partitioning)
-                    .await
-                    .map(|()| no_confirmations()),
+                Some(disp) => {
+                    let topic_order = self.core.topic_order(&stream, &topic).await?;
+                    disp.dispatch_in_order_of(topic_order, messages, stream, topic, partitioning)
+                        .await
+                        .map(|()| no_confirmations())
+                }
                 None => {
                     self.core
                         .send_internal(&stream, &topic, messages, partitioning)
@@ -1139,6 +1723,19 @@ impl IggyProducer {
             }
         })
         .await
+    }
+
+    /// Ends the retries of background writes, as [`shutdown()`](Self::shutdown) does first: a
+    /// write that fails from then on goes to the error callback at once, with the sends that wait
+    /// behind it in its partition. A refused write keeps
+    /// its buffer space while it retries, so a send that waits for that space can wait until the
+    /// partition accepts. A caller that shares the producer calls this before it waits for its
+    /// other senders to finish. A direct producer has no background writes, so this does
+    /// nothing for it.
+    pub fn end_write_retries(&self) {
+        if self.dispatcher.is_some() {
+            self.core.end_write_retries();
+        }
     }
 
     /// Shuts the producer down.
@@ -1158,12 +1755,22 @@ impl IggyProducer {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    clippy::significant_drop_tightening,
+    reason = "test code discards the results that it does not assert on, reuses names for each step and holds guards until its last check"
+)]
 mod tests {
-    use super::IggyProducer;
+    use super::{
+        IggyProducer, PartitionBatch, PartitionSendError, ProducerCoreBackend, SendTarget,
+    };
     use crate::client_wrappers::client_wrapper::ClientWrapper;
+    use crate::clients::client::IggyClient;
     use crate::clients::producer_builder::IggyProducerBuilder;
     use crate::clients::producer_config::{BackgroundConfig, DirectConfig};
     use crate::clients::producer_error_callback::{ErrorCallback, ErrorCtx};
+    use crate::clients::producer_idempotence::RESENDS;
     use crate::clients::producer_sharding::ShardMessage;
     use crate::driver::with_deadline;
     use crate::http::http_client::HttpClient;
@@ -1175,22 +1782,24 @@ mod tests {
     use bytes::Bytes;
     use iggy_binary_protocol::batch::BatchHeader;
     use iggy_binary_protocol::codes::{
-        CREATE_STREAM_CODE, GET_STREAM_CODE, GET_TOPIC_CODE, LOGIN_REGISTER_CODE,
-        SEND_MESSAGES_CODE,
+        CREATE_STREAM_CODE, GET_PARTITION_EPOCH_ROUTE_CODE, GET_STREAM_CODE, GET_TOPIC_CODE,
+        LOGIN_REGISTER_CODE, SEND_MESSAGES_CODE,
     };
     use iggy_binary_protocol::requests::messages::SendMessagesHeader;
     use iggy_binary_protocol::responses::messages::{
-        PartitionRouteResponse, SendMessagesConfirmationResponse,
+        PartitionEpochRouteResponse, SendMessagesConfirmationResponse,
         SendMessagesResponse as WireSendMessagesResponse,
     };
     use iggy_binary_protocol::responses::streams::StreamResponse;
     use iggy_binary_protocol::{WireDecode, WireEncode, WireName, WireOptions, WirePartitioning};
     use iggy_common::locking::{IggyRwLock, IggyRwLockFn};
     use iggy_common::{
-        BatchProducer, Client, HttpClientConfig, Identifier, IggyDuration, IggyError, IggyMessage,
-        Partitioning, Sizeable, UserClient,
+        Aes256GcmEncryptor, BatchProducer, Client, EncryptorKind, HttpClientConfig, Identifier,
+        IggyDuration, IggyError, IggyMessage, PartitionContext, Partitioner, Partitioning,
+        PartitioningKind, Sizeable, UserClient,
     };
     use std::pin::Pin;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1199,8 +1808,9 @@ mod tests {
 
     async fn connected_producer() -> (Arc<FakeCluster>, IggyProducer) {
         let cluster = FakeCluster::new(1);
-        *cluster.route.lock().unwrap() = Some(PartitionRouteResponse {
+        *cluster.route.lock().unwrap() = Some(PartitionEpochRouteResponse {
             incarnation: 7,
+            configuration_epoch: 0,
             metadata_op: 11,
             view: 0,
             partitions_count: 1,
@@ -1678,7 +2288,6 @@ mod tests {
 
         let sent = sent_producers(&cluster);
         let id = sent[0].producer_id();
-        assert!(id >> 20 > 0, "the id holds the session number");
         assert_eq!(
             sent,
             [producer(id, 0, 0), producer(id, 0, 1), producer(id, 0, 2)]
@@ -1719,6 +2328,37 @@ mod tests {
                 producer(sent[0].producer_id(), 0, 0),
                 producer(sent[1].producer_id(), 0, 0)
             ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_an_idempotent_producer_when_its_session_is_replaced_should_keep_its_producer_id()
+    {
+        let (cluster, plain) = connected_producer().await;
+        let producer_under_test =
+            idempotent_producer(plain.core.client.clone(), Partitioning::partition_id(0));
+        cluster.script(
+            &endpoint(0),
+            SEND_MESSAGES_CODE,
+            [
+                confirmation(0),
+                Answer::Refuse(IggyError::StaleClient),
+                confirmation(1),
+            ],
+        );
+
+        producer_under_test.send(vec![message(b"1")]).await.unwrap();
+        let first_session = *cluster.session.lock().unwrap();
+        assert!(producer_under_test.send(vec![message(b"2")]).await.is_err());
+        producer_under_test.send(vec![message(b"3")]).await.unwrap();
+
+        assert_ne!(*cluster.session.lock().unwrap(), first_session);
+        let sent = sent_producers(&cluster);
+        assert_eq!(sent.len(), 3);
+        assert!(
+            sent.iter()
+                .all(|section| section.producer_id() == sent[0].producer_id()),
+            "{sent:?}"
         );
     }
 
@@ -1809,6 +2449,53 @@ mod tests {
             "{sent:?}"
         );
         assert_eq!(rest, [producer(id, 0, 1)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_a_chunk_that_no_resend_answers_when_sending_idempotently_should_return_the_unknown_outcome()
+     {
+        let (cluster, plain) = connected_producer().await;
+        let producer_under_test =
+            idempotent_producer(plain.core.client.clone(), Partitioning::partition_id(0));
+        cluster.script(
+            &endpoint(0),
+            SEND_MESSAGES_CODE,
+            std::iter::repeat_with(|| Answer::Silence).take(1000),
+        );
+
+        let sent = tokio::time::timeout(
+            (u32::try_from(RESENDS).unwrap() + 2) * OPERATION_TIMEOUT,
+            producer_under_test.send(vec![message(b"1")]),
+        )
+        .await
+        .expect("a direct send ends with its last resend");
+
+        let Err(IggyError::ProducerSendFailed {
+            cause, uncertain, ..
+        }) = sent
+        else {
+            panic!("no answer proves the commit: {sent:?}");
+        };
+        let IggyError::OperationUncertain(op) = *cause else {
+            panic!("{cause:?}");
+        };
+        assert_eq!(uncertain, 1);
+        assert!(
+            producer_under_test
+                .core
+                .client
+                .read()
+                .await
+                .retains_operation(op)
+                .await,
+            "the caller can still resolve the last resend"
+        );
+        let sent = sent_producers(&cluster);
+        let id = sent[0].producer_id();
+        assert!(
+            sent.iter().all(|sent| *sent == producer(id, 0, 0)),
+            "{sent:?}"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -2531,4 +3218,6 @@ mod tests {
             }
         }
     }
+
+    mod background;
 }

@@ -48,7 +48,7 @@ iggy -t "$IGGY_TOKEN" stream list
 
 An automatic cleaner removes expired tokens at a configurable interval. A token stops working at its expiry, before the cleaner removes it. Deleting a token, or the cleaner removing it, ends the sessions opened with it and refuses the access tokens exchanged from it. Other tokens and sessions of the same user keep working. An access token exchanged from a personal access token never outlives it, and a refresh keeps that limit. A token created later under the same name is a new token.
 
-Broker API commands require an authenticated session or bearer credential, except for ping and the login/refresh flows that establish or prove a credential. The Prometheus `/metrics` scrape requires a JWT or personal access token. HTTP CORS preflight responses and embedded `/ui` static assets are public. The UI's broker API calls still require authentication.
+Broker API commands require an authenticated session or bearer credential, except for ping, HTTP `/ready` and the login/refresh flows that establish or prove a credential. The Prometheus `/metrics` scrape requires a JWT or personal access token. HTTP CORS preflight responses and embedded `/ui` static assets are public. The UI's broker API calls still require authentication.
 
 ## Authorization
 
@@ -79,6 +79,8 @@ The global permissions and the operations they unlock:
 | Consumer groups: create, delete, join, leave, get | `read_topics` |
 | Poll messages | `poll_messages` |
 | Send messages | `send_messages` |
+
+On a `geo_link` topic, the consumer groups whose names start with `__link_` hold the topic's retention for the peers that pull it. Creating or deleting such a group, and storing or deleting its offsets, also needs `manage_topics`, the permission that deletes the topic's segments.
 
 Two kinds of implication apply on top of the table:
 

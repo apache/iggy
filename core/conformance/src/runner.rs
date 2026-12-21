@@ -20,7 +20,7 @@
 use crate::agent::RustAgent;
 use crate::agent_host::{AgentCommand, AgentHost, HostError};
 use crate::api::Method;
-use crate::canonical::ClusterMetadataResult;
+use crate::canonical::{ClusterMetadataResult, ClusterNodeResult};
 use crate::format::{
     self, AdminCall, ClientSpec, Credentials, EntityArgs, EntitySpec, ErrorExpectation,
     FrameExpectation, LoadedFile, Login, LoginKeyword, Node, ORCHESTRATOR, Operation,
@@ -38,6 +38,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::fmt;
+use std::future::Future;
 use std::net::SocketAddr;
 use std::str::FromStr;
 use std::time::{Duration, Instant};
@@ -86,6 +87,7 @@ const RETAINED_CODES: [u32; 5] = [
 /// The error that also names its partition.
 const PARTITION_LANE_BLOCKED: u32 = IggyErrorDiscriminants::PartitionLaneBlocked as u32;
 
+/// What a run tests, against which servers, and with which agent.
 #[derive(Debug, Clone)]
 pub struct RunConfig {
     /// The TCP address of the single node.
@@ -94,11 +96,16 @@ pub struct RunConfig {
     pub no_quorum: Option<String>,
     /// The TCP addresses of the primary and of a backup of a cluster, if one runs.
     pub cluster: Option<ClusterAddresses>,
+    /// The root user of every server, for the admin clients and for the
+    /// clients that a test logs in as `root`.
     pub root: Credentials,
+    /// The transport of the SDK clients. The admin clients always use TCP.
     pub transport: Transport,
+    /// The agent program to start.
     pub agent: AgentCommand,
     /// The longest wait for one answer without a time bound.
     pub call_timeout: Duration,
+    /// The longest wait for the hello of the agent, which covers its start.
     pub hello_timeout: Duration,
     /// Runs only the tests whose id contains this text.
     pub filter: Option<String>,
@@ -112,9 +119,12 @@ pub struct RunConfig {
     pub skips: Option<SkipList>,
 }
 
+/// The two nodes of the cluster of a run.
 #[derive(Debug, Clone)]
 pub struct ClusterAddresses {
+    /// The TCP address of the node that must lead the cluster at the start.
     pub leader: String,
+    /// The TCP address of the other node.
     pub follower: String,
     /// The host that the nodes advertise to clients from that host. The
     /// orchestrator listens there on the port of each node and dials the
@@ -125,12 +135,12 @@ pub struct ClusterAddresses {
 
 /// The proxy listener of a cluster node, as `fail_frames` and `expect_frames`
 /// name it in place of a client.
-pub const LEADER_LISTENER: &str = "@leader";
-pub const FOLLOWER_LISTENER: &str = "@follower";
+pub(crate) const LEADER_LISTENER: &str = "@leader";
+pub(crate) const FOLLOWER_LISTENER: &str = "@follower";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "verdict", content = "reason", rename_all = "snake_case")]
-pub enum Verdict {
+pub(crate) enum Verdict {
     Passed,
     Failed(String),
     Skipped(String),
@@ -143,18 +153,26 @@ pub enum Verdict {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Stage {
+    /// The operation at this index of the test.
     Operation(usize),
+    /// A phase before or after the operations.
     Phase(Phase),
 }
 
+/// A stage of a test outside its operations, in the order in which they run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, IntoStaticStr)]
 #[serde(rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]
 pub enum Phase {
+    /// The check of `run_on` against the run, before any call.
     Requirements,
+    /// The admin calls of `initial_data`.
     InitialData,
+    /// The creates of `create_entities`.
     CreateEntities,
+    /// The check of `expect_frames` after the operations.
     ExpectFrames,
+    /// The admin calls of `outcome` after the operations.
     Outcome,
 }
 
@@ -177,7 +195,7 @@ impl fmt::Display for Stage {
 /// and the other causes are gaps of the SDK that the skip list must name.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum SkipCause {
+pub(crate) enum SkipCause {
     /// The capabilities that the hello leaves out.
     Capability(Vec<String>),
     /// The agent answered `unsupported` at the stage of the test.
@@ -189,53 +207,66 @@ pub enum SkipCause {
 /// The entry of the skip list that names a failure or a skip.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Listed {
+    /// The link to the issue that tracks the gap.
     pub issue: String,
+    /// Why the SDK fails or skips the test.
     pub reason: String,
 }
 
+/// The outcome of one test, as the JSON report holds it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TestReport {
+    /// The stable id of the test, `<file>#<description>`.
     pub id: String,
-    pub file: String,
-    pub description: String,
+    pub(crate) file: String,
+    pub(crate) description: String,
     #[serde(flatten)]
-    pub verdict: Verdict,
+    pub(crate) verdict: Verdict,
     /// Where a failed or skipped test stopped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub operation: Option<Stage>,
+    pub(crate) operation: Option<Stage>,
     /// The answer at that stage of a failed test, with u64 values as numbers:
     /// `{result}`, `{error}` or `{timeout}` at an operation or in the outcome,
     /// and `{client, index, frame}` for the first frame that does not match.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub answer: Option<Value>,
+    pub(crate) answer: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cause: Option<SkipCause>,
+    pub(crate) cause: Option<SkipCause>,
     /// The entry of the skip list that names this failure or skip.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub listed: Option<Listed>,
     /// What a run on a shared server can leave behind: the creates of the
     /// test with an unknown outcome, and the deletes that failed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub leftovers: Vec<String>,
-    pub duration_ms: u64,
+    pub(crate) leftovers: Vec<String>,
+    pub(crate) duration_ms: u64,
 }
 
+/// The JSON report of a run, which `iggy-conformance matrix` reads back.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunReport {
+    /// The SDK name from the hello of the agent, such as `rust`.
     pub sdk: String,
-    pub sdk_version: String,
-    pub transport: Transport,
+    pub(crate) sdk_version: String,
+    pub(crate) transport: Transport,
+    /// The tests in the order in which they ran.
     pub tests: Vec<TestReport>,
 }
 
+/// Why a run cannot start.
 #[derive(Debug, thiserror::Error)]
 pub enum RunError {
+    /// An admin client cannot connect, log in or list the data of its server,
+    /// or a `--disposable` server holds data.
     #[error("the admin client cannot start: {0}")]
     Admin(String),
+    /// The agent does not start or sends no valid hello.
     #[error(transparent)]
     Agent(#[from] HostError),
+    /// The hello of the agent does not list the transport of the run.
     #[error("the agent does not support the {0:?} transport of this run")]
     Transport(Transport),
+    /// The cluster of the run cannot be used.
     #[error(transparent)]
     Cluster(#[from] ClusterError),
 }
@@ -243,23 +274,42 @@ pub enum RunError {
 /// A cluster that the run cannot use as it was given.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ClusterError {
+    /// The run has no cluster, and a test needs a node of one.
     #[error("no cluster in this run")]
     Absent,
+    /// This node address has no port.
     #[error("{0} has no port")]
     NoPort(String),
+    /// This proxy host is not an IP address.
     #[error("the cluster proxy host {0} is not an IP")]
     ProxyHost(String),
+    /// The proxy listener of a node cannot bind its address.
     #[error("cannot listen at {address}: {reason}")]
-    Listen { address: String, reason: String },
+    Listen {
+        /// The address that the listener binds.
+        address: String,
+        /// The bind error.
+        reason: String,
+    },
+    /// Another node than the one given as the leader leads the cluster.
     #[error("{leader} leads the cluster, not the node of --leader, {expected}")]
-    OtherLeader { leader: String, expected: String },
+    OtherLeader {
+        /// The node that leads.
+        leader: String,
+        /// The node given as the leader.
+        expected: String,
+    },
+    /// No node led the cluster within this time, with the last reason.
     #[error("no node led the cluster within {0:?}: {1}")]
     NoLeader(Duration, String),
 }
 
+/// Runs the tests of a corpus against one agent, with the admin clients and
+/// the fault proxies of the run.
 pub struct Runner {
     config: RunConfig,
     admin: RustAgent,
+    sdk_addresses: HashMap<String, String>,
     proxy: ProxyHub,
     /// The listeners of the cluster nodes, open for the whole run.
     node_proxy: ProxyHub,
@@ -326,7 +376,9 @@ impl Runner {
         let mut node_proxy = ProxyHub::default();
         if let Some(cluster) = &config.cluster {
             await_leader(&admin, cluster).await?;
-            if let Some(proxy_host) = &cluster.proxy_host {
+            if config.transport == Transport::Tcp
+                && let Some(proxy_host) = &cluster.proxy_host
+            {
                 for (key, upstream) in [
                     (LEADER_LISTENER, &cluster.leader),
                     (FOLLOWER_LISTENER, &cluster.follower),
@@ -335,13 +387,27 @@ impl Runner {
                     let source = proxy_host
                         .parse()
                         .map_err(|_| ClusterError::ProxyHost(proxy_host.clone()))?;
-                    node_proxy
+                    let _address = node_proxy
                         .listen_at(key, &bind, upstream, Some(source))
                         .await
                         .map_err(|error| ClusterError::Listen {
                             address: bind.clone(),
                             reason: error.to_string(),
                         })?;
+                }
+            }
+        }
+        let mut sdk_addresses = HashMap::new();
+        if config.transport != Transport::Tcp {
+            let single = read_roster(&admin, ADMIN).await?;
+            let single_address =
+                transport_address(&single.nodes, &config.server, config.transport)?;
+            let _: Option<String> = sdk_addresses.insert(config.server.clone(), single_address);
+            if let Some(cluster) = &config.cluster {
+                let roster = read_roster(&admin, CLUSTER_ADMIN).await?;
+                for tcp in [&cluster.leader, &cluster.follower] {
+                    let address = transport_address(&roster.nodes, tcp, config.transport)?;
+                    let _: Option<String> = sdk_addresses.insert(tcp.clone(), address);
                 }
             }
         }
@@ -354,6 +420,7 @@ impl Runner {
         Ok(Self {
             config,
             admin,
+            sdk_addresses,
             host: Some(host),
             proxy: ProxyHub::default(),
             node_proxy,
@@ -361,8 +428,9 @@ impl Runner {
         })
     }
 
+    /// The hello that the agent sent at its start.
     #[must_use]
-    pub fn hello(&self) -> &Hello {
+    pub const fn hello(&self) -> &Hello {
         &self.hello
     }
 
@@ -509,7 +577,7 @@ impl Runner {
                         }
                     }
                 }
-                other => {
+                other @ (Reply::Error(_) | Reply::Unsupported(_) | Reply::Failure(_)) => {
                     failed.push(format!("{created}: cannot read it: {other}"));
                     continue;
                 }
@@ -523,7 +591,9 @@ impl Runner {
                 .await
             {
                 Reply::Result(_) => {}
-                other => failed.push(format!("{created}: the delete failed: {other}")),
+                other @ (Reply::Error(_) | Reply::Unsupported(_) | Reply::Failure(_)) => {
+                    failed.push(format!("{created}: the delete failed: {other}"));
+                }
             }
         }
         failed
@@ -532,11 +602,89 @@ impl Runner {
     /// Records what a create call left on the server: the identity of a
     /// created stream or user, or the name of one whose create has an unknown
     /// outcome.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one arm per method, so that a new method needs a decision here"
+    )]
     fn note_creation(state: &mut TestState, method: Method, args: &Value, reply: &Reply) {
         let kind = match method {
             Method::CreateStream => CreatedKind::Stream,
             Method::CreateUser => CreatedKind::User,
-            _ => return,
+            Method::Connect
+            | Method::Disconnect
+            | Method::Ping
+            | Method::LoginUser
+            | Method::LogoutUser
+            | Method::GetStream
+            | Method::GetStreams
+            | Method::UpdateStream
+            | Method::DeleteStream
+            | Method::GetTopic
+            | Method::GetTopics
+            | Method::CreateTopic
+            | Method::UpdateTopic
+            | Method::DeleteTopic
+            | Method::SendMessages
+            | Method::PollMessages
+            | Method::CreateConsumerGroup
+            | Method::GetConsumerGroup
+            | Method::DeleteConsumerGroup
+            | Method::StoreConsumerOffset
+            | Method::GetConsumerOffset
+            | Method::DeleteConsumerOffset
+            | Method::StoreConsumerPosition
+            | Method::DeleteConsumerPosition
+            | Method::GetStreamsPage
+            | Method::GetTopicsPage
+            | Method::GetConsumerGroupsPage
+            | Method::GetUsersPage
+            | Method::GetPartitionsPage
+            | Method::CreatePartitions
+            | Method::DeletePartitions
+            | Method::DeleteSegments
+            | Method::GetConsumerGroups
+            | Method::JoinConsumerGroup
+            | Method::LeaveConsumerGroup
+            | Method::BuildReader
+            | Method::BuildConsumer
+            | Method::ResolveOperation
+            | Method::AbandonOperation
+            | Method::SendBinaryRequest
+            | Method::SendBinaryRequestToReplica
+            | Method::DescribeOptions
+            | Method::GetMe
+            | Method::GetClient
+            | Method::GetClients
+            | Method::GetStats
+            | Method::Snapshot
+            | Method::RetireGeoOrigin
+            | Method::GetUser
+            | Method::GetUsers
+            | Method::UpdatePermissions
+            | Method::ChangePassword
+            | Method::GetPersonalAccessTokens
+            | Method::CreatePersonalAccessToken
+            | Method::DeletePersonalAccessToken
+            | Method::LoginWithPersonalAccessToken
+            | Method::UpdateUser
+            | Method::DeleteUser
+            | Method::GetMetadataChanges
+            | Method::GetConnectionInfo
+            | Method::GetClusterMetadata
+            | Method::GetClusterIdentity
+            | Method::GetClusterMembersPage
+            | Method::GetClusterOperation
+            | Method::AdmitClusterNode
+            | Method::CancelClusterOperation
+            | Method::MoveClusterPartition
+            | Method::EvacuateClusterNode
+            | Method::RedistributeClusterNodes
+            | Method::ReplaceClusterNode
+            | Method::MaintainClusterNode
+            | Method::PromoteMetadataVoters
+            | Method::RemoveMetadataVoter
+            | Method::ActivateRelease
+            | Method::Next => return,
         };
         match reply {
             Reply::Result(value) => {
@@ -553,7 +701,7 @@ impl Runner {
                             .get(kind.name_field())
                             .and_then(Value::as_str)
                             .map(str::to_owned),
-                        created_at: value
+                        creation_micros: value
                             .get("created_at")
                             .and_then(Value::as_str)
                             .and_then(|text| WireU64::from_str(text).ok())
@@ -578,7 +726,81 @@ impl Runner {
         let kind = match method {
             Method::DeleteStream => CreatedKind::Stream,
             Method::DeleteUser => CreatedKind::User,
-            _ => return,
+            Method::Connect
+            | Method::Disconnect
+            | Method::Ping
+            | Method::LoginUser
+            | Method::LogoutUser
+            | Method::GetStream
+            | Method::GetStreams
+            | Method::CreateStream
+            | Method::UpdateStream
+            | Method::GetTopic
+            | Method::GetTopics
+            | Method::CreateTopic
+            | Method::UpdateTopic
+            | Method::DeleteTopic
+            | Method::SendMessages
+            | Method::PollMessages
+            | Method::CreateConsumerGroup
+            | Method::GetConsumerGroup
+            | Method::DeleteConsumerGroup
+            | Method::StoreConsumerOffset
+            | Method::GetConsumerOffset
+            | Method::DeleteConsumerOffset
+            | Method::StoreConsumerPosition
+            | Method::DeleteConsumerPosition
+            | Method::GetStreamsPage
+            | Method::GetTopicsPage
+            | Method::GetConsumerGroupsPage
+            | Method::GetUsersPage
+            | Method::GetPartitionsPage
+            | Method::CreatePartitions
+            | Method::DeletePartitions
+            | Method::DeleteSegments
+            | Method::GetConsumerGroups
+            | Method::JoinConsumerGroup
+            | Method::LeaveConsumerGroup
+            | Method::BuildReader
+            | Method::BuildConsumer
+            | Method::ResolveOperation
+            | Method::AbandonOperation
+            | Method::SendBinaryRequest
+            | Method::SendBinaryRequestToReplica
+            | Method::DescribeOptions
+            | Method::GetMe
+            | Method::GetClient
+            | Method::GetClients
+            | Method::GetStats
+            | Method::Snapshot
+            | Method::RetireGeoOrigin
+            | Method::CreateUser
+            | Method::GetUser
+            | Method::GetUsers
+            | Method::UpdatePermissions
+            | Method::ChangePassword
+            | Method::GetPersonalAccessTokens
+            | Method::CreatePersonalAccessToken
+            | Method::DeletePersonalAccessToken
+            | Method::LoginWithPersonalAccessToken
+            | Method::UpdateUser
+            | Method::GetMetadataChanges
+            | Method::GetConnectionInfo
+            | Method::GetClusterMetadata
+            | Method::GetClusterIdentity
+            | Method::GetClusterMembersPage
+            | Method::GetClusterOperation
+            | Method::AdmitClusterNode
+            | Method::CancelClusterOperation
+            | Method::MoveClusterPartition
+            | Method::EvacuateClusterNode
+            | Method::RedistributeClusterNodes
+            | Method::ReplaceClusterNode
+            | Method::MaintainClusterNode
+            | Method::PromoteMetadataVoters
+            | Method::RemoveMetadataVoter
+            | Method::ActivateRelease
+            | Method::Next => return,
         };
         if !matches!(reply, Reply::Result(_)) {
             return;
@@ -632,7 +854,7 @@ impl Runner {
                 "strategy": "first",
                 "count": 1,
             });
-            let reply = self.admin_call(created.admin, "poll_messages", args).await;
+            let reply = self.admin_probe(created.admin, "poll_messages", args).await;
             if matches!(reply, Reply::Result(_)) {
                 return Ok(());
             }
@@ -647,12 +869,11 @@ impl Runner {
         }
     }
 
-    async fn execute(
-        &mut self,
+    async fn check_deployment(
+        &self,
         file: &LoadedFile,
         test: &TestCase,
-        state: &mut TestState,
-    ) -> Result<(), Step> {
+    ) -> Result<&'static str, Step> {
         let offer = self.offer();
         offer.check(&file.file.run_on)?;
         offer.check(&test.run_on)?;
@@ -672,13 +893,53 @@ impl Runner {
             ));
         }
         let admin = Self::admin_of(test);
+        let calls = || {
+            file.file
+                .initial_data
+                .iter()
+                .chain(&test.outcome)
+                .map(|call| call.name.as_str())
+                .chain(
+                    test.operations
+                        .iter()
+                        .map(|operation| operation.name.as_str()),
+                )
+        };
+        let mutates_cluster = calls().any(cluster_mutation);
+        if mutates_cluster && (!self.config.disposable || admin != CLUSTER_ADMIN) {
+            return Err(Step::Skipped(
+                SkipCause::Topology,
+                "cluster changes require a disposable two-voter cluster".to_owned(),
+            ));
+        }
+        // The server keeps a retired origin for good, also one that it never
+        // followed.
+        if !self.config.disposable && calls().any(|name| name == Method::RetireGeoOrigin.name()) {
+            return Err(Step::Skipped(
+                SkipCause::Topology,
+                "a retire of a geo origin is permanent, so it needs a disposable server".to_owned(),
+            ));
+        }
         if admin == CLUSTER_ADMIN
             && let Some(cluster) = &self.config.cluster
         {
-            check_leader(&self.admin, cluster)
+            let roster = check_leader(&self.admin, cluster)
                 .await
                 .map_err(|error| Step::Errored(format!("the cluster: {error}")))?;
+            if mutates_cluster && !expected_voters(&roster.nodes, cluster) {
+                return Err(Step::Errored("cluster changes require voters 0 and 1 at the configured leader and follower addresses".to_owned()));
+            }
         }
+        Ok(admin)
+    }
+
+    async fn execute(
+        &mut self,
+        file: &LoadedFile,
+        test: &TestCase,
+        state: &mut TestState,
+    ) -> Result<(), Step> {
+        let admin = self.check_deployment(file, test).await?;
         if self.config.disposable {
             for entity in self.admin_entities() {
                 tokio::time::timeout(
@@ -693,6 +954,10 @@ impl Runner {
             }
         }
         state.admin = admin;
+        // The checkpoints of a test come only from its own polls.
+        for entity in self.admin_entities() {
+            self.admin.forget_poll(entity);
+        }
         // Tests refer to the root credentials of the run with `$$ref`.
         state.captures.insert(
             "root_username",
@@ -705,7 +970,12 @@ impl Runner {
         // And to the addresses of the nodes, to check where a client went.
         state
             .captures
-            .insert("server_address", Value::from(self.config.server.clone()));
+            .insert("server_address", Value::from(self.server_address()));
+        // And to the transport of the run, which a client info names.
+        state.captures.insert(
+            "transport",
+            Value::from(self.config.transport.server_name()),
+        );
         if self.config.cluster.is_some() {
             for (name, node) in [
                 ("leader_address", Node::Leader),
@@ -832,7 +1102,15 @@ impl Runner {
             topologies,
             transport: self.config.transport,
             capabilities: &self.hello.capabilities,
+            disposable: self.config.disposable,
         }
+    }
+
+    fn server_address(&self) -> String {
+        self.sdk_addresses
+            .get(&self.config.server)
+            .unwrap_or(&self.config.server)
+            .clone()
     }
 
     async fn create_client(
@@ -841,7 +1119,7 @@ impl Runner {
         state: &mut TestState,
     ) -> Result<(), Step> {
         let upstream = match spec.node {
-            Node::Default => self.config.server.clone(),
+            Node::Default => self.server_address(),
             Node::NoQuorum => self.config.no_quorum.clone().ok_or_else(|| {
                 Step::Skipped(
                     SkipCause::Topology,
@@ -887,16 +1165,18 @@ impl Runner {
         };
         match self.request(request, self.config.call_timeout).await? {
             Reply::Result(_) => {
-                state.entities.insert(spec.id.clone(), EntityKind::Client);
+                let _previous = state.entities.insert(spec.id.clone(), EntityKind::Client);
                 Ok(())
             }
             Reply::Unsupported(reason) => Err(Step::Skipped(SkipCause::Unsupported, reason)),
-            other => Err(Step::Errored(format!("cannot create {}: {other}", spec.id))),
+            other @ (Reply::Error(_) | Reply::Failure(_)) => {
+                Err(Step::Errored(format!("cannot create {}: {other}", spec.id)))
+            }
         }
     }
 
     async fn run_operation(
-        &mut self,
+        &self,
         operation: &Operation,
         state: &mut TestState,
     ) -> Result<(), Step> {
@@ -911,13 +1191,14 @@ impl Runner {
         }
     }
 
-    async fn entity_call(
-        &mut self,
+    /// The method of `operation` and the kind of `entity`, when the entity
+    /// has the method and the agent has the capability that the call needs.
+    fn callable(
+        &self,
         entity: &str,
         operation: &Operation,
-        args: Value,
-        state: &mut TestState,
-    ) -> Result<(), Step> {
+        state: &TestState,
+    ) -> Result<(Method, EntityKind), Step> {
         let kind = *state
             .entities
             .get(entity)
@@ -943,6 +1224,17 @@ impl Runner {
                 format!("the agent lacks {capability}"),
             ));
         }
+        Ok((method, kind))
+    }
+
+    async fn entity_call(
+        &self,
+        entity: &str,
+        operation: &Operation,
+        args: Value,
+        state: &mut TestState,
+    ) -> Result<(), Step> {
+        let (method, kind) = self.callable(entity, operation, state)?;
         method
             .check_args(&args)
             .map_err(|error| Step::Errored(format!("arguments: {error}")))?;
@@ -958,7 +1250,7 @@ impl Runner {
             };
             return match self.request(request, self.config.call_timeout).await? {
                 Reply::Result(Value::Null) => {
-                    state.tasks.insert(
+                    let _previous = state.tasks.insert(
                         task.clone(),
                         Task {
                             method,
@@ -969,25 +1261,12 @@ impl Runner {
                     Ok(())
                 }
                 Reply::Unsupported(reason) => Err(Step::Skipped(SkipCause::Unsupported, reason)),
-                other => Err(Step::Errored(format!("start: {other}"))),
+                other @ (Reply::Result(_) | Reply::Error(_) | Reply::Failure(_)) => {
+                    Err(Step::Errored(format!("start: {other}")))
+                }
             };
         }
-        let save_as = match (method.creates(), &operation.save_result_as) {
-            (Some(_), Some(id)) => Some(id.clone()),
-            (Some(_), None) => {
-                return Err(Step::Errored(format!(
-                    "{} creates an entity and needs save_result_as",
-                    operation.name
-                )));
-            }
-            (None, Some(_)) => {
-                return Err(Step::Errored(format!(
-                    "{} creates no entity to save",
-                    operation.name
-                )));
-            }
-            (None, None) => None,
-        };
+        let save_as = save_target(method, operation)?;
         if operation.eventually.is_some() {
             return self
                 .eventually(entity, operation, (method, kind), &args, state)
@@ -1021,7 +1300,7 @@ impl Runner {
         self.judge_recorded(state, method, kind, operation, reply, elapsed)?;
         self.bounds_recorded(state, elapsed, operation)?;
         if let (Some(created), Some(id), true) = (method.creates(), save_as, produced) {
-            state.entities.insert(id, created);
+            let _previous = state.entities.insert(id, created);
         }
         Ok(())
     }
@@ -1030,7 +1309,7 @@ impl Runner {
     /// `eventually` from the first read. Each read gets only the time that
     /// remains, so a late answer fails even when it matches.
     async fn eventually(
-        &mut self,
+        &self,
         entity: &str,
         operation: &Operation,
         (method, kind): (Method, EntityKind),
@@ -1054,9 +1333,9 @@ impl Runner {
                     state.answer = Some(json!({ "timeout": millis(limit) }));
                     return Err(Step::Failed(format!(
                         "no answer within eventually {limit:?}{}",
-                        last_mismatch
-                            .map(|reason| format!(", and the last one failed: {reason}"))
-                            .unwrap_or_default()
+                        last_mismatch.map_or_default(|reason| format!(
+                            ", and the last one failed: {reason}"
+                        ))
                     )));
                 }
                 Err(step) => return Err(step),
@@ -1091,7 +1370,7 @@ impl Runner {
     }
 
     async fn orchestrator_call(
-        &mut self,
+        &self,
         operation: &Operation,
         args: Value,
         state: &mut TestState,
@@ -1146,7 +1425,7 @@ impl Runner {
             }
             OrchestratorCall::Cancel => {
                 let args: TaskArgs = decode(args)?;
-                state
+                let _cancelled = state
                     .tasks
                     .remove(&args.task)
                     .ok_or_else(|| Step::Errored(format!("no task {:?}", args.task)))?;
@@ -1160,7 +1439,7 @@ impl Runner {
             }
             OrchestratorCall::Close => {
                 let args: EntityArgs = decode(args)?;
-                state
+                let _closed = state
                     .entities
                     .remove(&args.entity)
                     .ok_or_else(|| Step::Errored(format!("no entity {:?}", args.entity)))?;
@@ -1215,10 +1494,13 @@ impl Runner {
         } else {
             &cluster.follower
         };
-        match &cluster.proxy_host {
-            Some(proxy_host) => advertised(proxy_host, address),
-            None => Ok(address.clone()),
+        if let Some(endpoint) = self.sdk_addresses.get(address) {
+            return Ok(endpoint.clone());
         }
+        cluster.proxy_host.as_ref().map_or_else(
+            || Ok(address.clone()),
+            |proxy_host| advertised(proxy_host, address),
+        )
     }
 
     /// A setup call with the orchestrator's own client, so that a step that a
@@ -1271,13 +1553,24 @@ impl Runner {
     /// A call of the admin client, which fails instead of waiting without
     /// end for a server that hangs.
     async fn admin_call(&self, admin: &str, method: &str, args: Value) -> Reply {
-        match tokio::time::timeout(ADMIN_TIMEOUT, self.admin.call(admin, method, args, None)).await
-        {
-            Ok(reply) => reply,
-            Err(_) => Reply::Failure(format!(
-                "the admin call {method} did not answer within {ADMIN_TIMEOUT:?}"
-            )),
-        }
+        Self::in_time(method, self.admin.call(admin, method, args, None)).await
+    }
+
+    /// A call of the admin client as `admin_call` makes it, but one that
+    /// keeps no poll, so that a readiness poll changes no checkpoint of the
+    /// test.
+    async fn admin_probe(&self, admin: &str, method: &str, args: Value) -> Reply {
+        Self::in_time(method, self.admin.probe(admin, method, args)).await
+    }
+
+    async fn in_time(method: &str, call: impl Future<Output = Reply>) -> Reply {
+        tokio::time::timeout(ADMIN_TIMEOUT, call)
+            .await
+            .unwrap_or_else(|_| {
+                Reply::Failure(format!(
+                    "the admin call {method} did not answer within {ADMIN_TIMEOUT:?}"
+                ))
+            })
     }
 
     async fn run_admin_call(
@@ -1365,7 +1658,7 @@ impl Runner {
 
     /// A request whose timeout is a failure of a time bound, not of the agent.
     async fn timed_request(
-        &mut self,
+        &self,
         request: Request,
         limit: Duration,
         within: Option<Duration>,
@@ -1380,13 +1673,13 @@ impl Runner {
         }
     }
 
-    async fn request(&mut self, request: Request, limit: Duration) -> Result<Reply, Step> {
+    async fn request(&self, request: Request, limit: Duration) -> Result<Reply, Step> {
         self.request_answer(request, limit)
             .await
             .map(|answer| answer.reply)
     }
 
-    async fn request_answer(&mut self, request: Request, limit: Duration) -> Result<Answer, Step> {
+    async fn request_answer(&self, request: Request, limit: Duration) -> Result<Answer, Step> {
         let host = self
             .host
             .as_ref()
@@ -1406,11 +1699,28 @@ impl Runner {
             }) => {}
             outcome => {
                 tracing::warn!("The agent did not reset ({outcome:?}), so it restarts");
-                if let Some(host) = self.host.take() {
-                    host.stop().await;
+                if let Some(stopped_host) = self.host.take() {
+                    stopped_host.stop().await;
                 }
             }
         }
+    }
+}
+
+/// The entity id under which the entity that `method` creates is kept. A
+/// call that creates an entity must name one, and no other call may.
+fn save_target(method: Method, operation: &Operation) -> Result<Option<String>, Step> {
+    match (method.creates(), &operation.save_result_as) {
+        (Some(_), Some(id)) => Ok(Some(id.clone())),
+        (Some(_), None) => Err(Step::Errored(format!(
+            "{} creates an entity and needs save_result_as",
+            operation.name
+        ))),
+        (None, Some(_)) => Err(Step::Errored(format!(
+            "{} creates no entity to save",
+            operation.name
+        ))),
+        (None, None) => Ok(None),
     }
 }
 
@@ -1421,7 +1731,7 @@ async fn await_leader(admin: &RustAgent, cluster: &ClusterAddresses) -> Result<(
     let started = Instant::now();
     loop {
         match check_leader(admin, cluster).await {
-            Ok(()) => return Ok(()),
+            Ok(_) => return Ok(()),
             Err(ClusterError::NoLeader(_, reason)) if started.elapsed() < LEADER_TIMEOUT => {
                 tracing::debug!("The cluster has no leader yet: {reason}");
                 tokio::time::sleep(EVENTUALLY_INTERVAL).await;
@@ -1434,26 +1744,88 @@ async fn await_leader(admin: &RustAgent, cluster: &ClusterAddresses) -> Result<(
     }
 }
 
-/// Checks that the node given as `--leader` leads the cluster now.
-async fn check_leader(admin: &RustAgent, cluster: &ClusterAddresses) -> Result<(), ClusterError> {
+fn cluster_mutation(name: &str) -> bool {
+    Method::from_str(name).is_ok_and(|method| {
+        method.capability(EntityKind::Client) == Some("cluster_scaling") && !method.is_read()
+    })
+}
+
+fn expected_voters(nodes: &[ClusterNodeResult], cluster: &ClusterAddresses) -> bool {
+    nodes.len() == 2
+        && [
+            (0, "leader", &cluster.leader),
+            (1, "follower", &cluster.follower),
+        ]
+        .iter()
+        .all(|(id, role, address)| {
+            nodes.iter().any(|node| {
+                node.replica_id == *id
+                    && node.role == *role
+                    && same_address(&format!("{}:{}", node.ip, node.endpoints.tcp), address)
+            })
+        })
+}
+
+fn transport_address(
+    nodes: &[ClusterNodeResult],
+    tcp: &str,
+    transport: Transport,
+) -> Result<String, RunError> {
+    let node = match nodes {
+        [single] => single,
+        _ => nodes
+            .iter()
+            .find(|node| same_address(&format!("{}:{}", node.ip, node.endpoints.tcp), tcp))
+            .ok_or_else(|| RunError::Admin(format!("no advertised node for {tcp}")))?,
+    };
+    let port = match transport {
+        Transport::Tcp => node.endpoints.tcp,
+        Transport::Quic => node.endpoints.quic,
+        Transport::Http => node.endpoints.http,
+        Transport::Websocket => node.endpoints.websocket,
+    };
+    if port == 0 {
+        return Err(RunError::Admin(format!(
+            "{tcp} has no {transport:?} listener"
+        )));
+    }
+    let (host, _) = tcp
+        .rsplit_once(':')
+        .ok_or_else(|| ClusterError::NoPort(tcp.to_owned()))?;
+    Ok(format!("{host}:{port}"))
+}
+
+async fn read_roster(
+    admin: &RustAgent,
+    entity: &str,
+) -> Result<ClusterMetadataResult, ClusterError> {
     let no_leader = |reason: String| ClusterError::NoLeader(Duration::ZERO, reason);
-    let call = admin.call(CLUSTER_ADMIN, "get_cluster_metadata", json!({}), None);
+    let call = admin.call(entity, "get_cluster_metadata", json!({}), None);
     let reply = tokio::time::timeout(ADMIN_TIMEOUT, call)
         .await
         .map_err(|_| no_leader(format!("no roster within {ADMIN_TIMEOUT:?}")))?;
     let Reply::Result(roster) = reply else {
         return Err(no_leader(reply.to_string()));
     };
-    let roster: ClusterMetadataResult =
-        serde_json::from_value(roster).map_err(|error| no_leader(error.to_string()))?;
+    serde_json::from_value(roster).map_err(|error| no_leader(error.to_string()))
+}
+
+/// Checks that the node given as `--leader` leads the cluster now.
+async fn check_leader(
+    admin: &RustAgent,
+    cluster: &ClusterAddresses,
+) -> Result<ClusterMetadataResult, ClusterError> {
+    let roster = read_roster(admin, CLUSTER_ADMIN).await?;
     let leader = roster
         .nodes
         .iter()
         .find(|node| node.role == "leader")
         .map(|node| format!("{}:{}", node.ip, node.endpoints.tcp))
-        .ok_or_else(|| no_leader(format!("no node of {} leads", roster.name)))?;
+        .ok_or_else(|| {
+            ClusterError::NoLeader(Duration::ZERO, format!("no node of {} leads", roster.name))
+        })?;
     if same_address(&leader, &cluster.leader) {
-        Ok(())
+        Ok(roster)
     } else {
         Err(ClusterError::OtherLeader {
             leader,
@@ -1469,12 +1841,13 @@ fn same_address(left: &str, right: &str) -> bool {
     }
 }
 
-/// What a run offers a test: its deployments, its transport and the
-/// capabilities of its agent.
+/// What a run offers a test: its deployments, its transport, the
+/// capabilities of its agent, and whether its servers belong to it.
 struct Offer<'a> {
     topologies: Vec<Topology>,
     transport: Transport,
     capabilities: &'a [String],
+    disposable: bool,
 }
 
 impl Offer<'_> {
@@ -1491,13 +1864,17 @@ impl Offer<'_> {
         let mut deployment = SkipCause::Topology;
         for set in sets {
             let mut unmet = Vec::new();
-            let mut deployable = true;
-            if let Some(topology) = set.topology
-                && !self.topologies.contains(&topology)
-            {
+            let topology = set
+                .topology
+                .filter(|topology| !self.topologies.contains(topology));
+            if let Some(topology) = topology {
                 unmet.push(format!("no {topology:?} deployment"));
-                deployable = false;
             }
+            let owned = self.disposable || !set.disposable;
+            if !owned {
+                unmet.push("no disposable server".to_owned());
+            }
+            let mut deployable = topology.is_none() && owned;
             if !set.transports.is_empty() && !set.transports.contains(&self.transport) {
                 unmet.push(format!(
                     "needs {:?}, the run uses {:?}",
@@ -1583,7 +1960,7 @@ struct Created {
     kind: CreatedKind,
     id: u32,
     name: Option<String>,
-    created_at: Option<u64>,
+    creation_micros: Option<u64>,
 }
 
 impl Created {
@@ -1593,9 +1970,9 @@ impl Created {
         let name = current.get(self.kind.name_field()).and_then(Value::as_str);
         let created_at = current.get("created_at").and_then(Value::as_u64);
         self.name.is_some()
-            && self.created_at.is_some()
+            && self.creation_micros.is_some()
             && name == self.name.as_deref()
-            && created_at == self.created_at
+            && created_at == self.creation_micros
     }
 
     /// Whether an identifier argument, a number or a name, names it.
@@ -1627,35 +2004,35 @@ enum CreatedKind {
 }
 
 impl CreatedKind {
-    fn noun(self) -> &'static str {
+    const fn noun(self) -> &'static str {
         match self {
             Self::Stream => "stream",
             Self::User => "user",
         }
     }
 
-    fn id_field(self) -> &'static str {
+    const fn id_field(self) -> &'static str {
         match self {
             Self::Stream => "stream_id",
             Self::User => "user_id",
         }
     }
 
-    fn name_field(self) -> &'static str {
+    const fn name_field(self) -> &'static str {
         match self {
             Self::Stream => "name",
             Self::User => "username",
         }
     }
 
-    fn get(self) -> &'static str {
+    const fn get(self) -> &'static str {
         match self {
             Self::Stream => "get_stream",
             Self::User => "get_user",
         }
     }
 
-    fn delete(self) -> &'static str {
+    const fn delete(self) -> &'static str {
         match self {
             Self::Stream => "delete_stream",
             Self::User => "delete_user",
@@ -1688,7 +2065,7 @@ impl Step {
             Self::Failed(reason) | Self::Errored(reason) => {
                 Self::Errored(format!("{place}: {reason}"))
             }
-            other => other.context(place),
+            other @ (Self::Skipped(..) | Self::Agent(_)) => other.context(place),
         }
     }
 }
@@ -1795,17 +2172,16 @@ fn answer_of(method: Method, reply: &Reply) -> Value {
             let mut value = value.clone();
             // A result that breaks the form keeps its text, and the judge
             // reports the break.
-            let _ = wire::to_numbers(&mut value, method.result_fields());
+            drop(wire::to_numbers(&mut value, method.result_fields()));
             json!({ "result": value })
         }
         Reply::Error(error) => {
-            let mut fields = serde_json::Map::new();
-            fields.insert("code".to_owned(), Value::from(error.code));
+            let mut fields = json!({ "code": error.code });
             if let Some(operation_id) = error.operation_id {
-                fields.insert("operation_id".to_owned(), Value::from(operation_id));
+                fields["operation_id"] = Value::from(operation_id);
             }
             if let Some(partition_id) = error.partition_id {
-                fields.insert("partition_id".to_owned(), Value::from(partition_id));
+                fields["partition_id"] = Value::from(partition_id);
             }
             json!({ "error": fields })
         }
@@ -1847,7 +2223,10 @@ fn advertised(proxy_host: &str, address: &str) -> Result<String, ClusterError> {
 fn expect_null(reply: &Reply, what: &str) -> Result<(), Step> {
     match reply {
         Reply::Result(Value::Null) => Ok(()),
-        other => Err(Step::Errored(format!("{what}: {other}"))),
+        other
+        @ (Reply::Result(_) | Reply::Error(_) | Reply::Unsupported(_) | Reply::Failure(_)) => {
+            Err(Step::Errored(format!("{what}: {other}")))
+        }
     }
 }
 
@@ -1873,11 +2252,53 @@ mod tests {
     use super::*;
     use crate::protocol::AgentError;
 
+    #[test]
+    fn given_a_cluster_change_when_selecting_a_fixture_should_require_exactly_the_expected_voters()
+    {
+        assert!(cluster_mutation("remove_metadata_voter"));
+        assert!(cluster_mutation("activate_release"));
+        assert!(!cluster_mutation("get_cluster_members_page"));
+        let cluster = ClusterAddresses {
+            leader: "127.0.0.1:8090".into(),
+            follower: "127.0.0.1:8091".into(),
+            proxy_host: None,
+        };
+        let node = |replica_id, role: &str| ClusterNodeResult {
+            replica_id,
+            ip: "127.0.0.1".into(),
+            name: format!("node{replica_id}"),
+            role: role.into(),
+            status: "healthy".into(),
+            endpoints: crate::canonical::EndpointsResult {
+                tcp: 8090 + u16::from(replica_id),
+                http: 3000 + u16::from(replica_id),
+                quic: 8080 + u16::from(replica_id),
+                websocket: 8070 + u16::from(replica_id),
+            },
+        };
+        let mut nodes = vec![node(1, "follower"), node(0, "leader")];
+        assert!(expected_voters(&nodes, &cluster));
+        for (transport, port) in [
+            (Transport::Http, 3001),
+            (Transport::Quic, 8081),
+            (Transport::Websocket, 8071),
+        ] {
+            assert_eq!(
+                transport_address(&nodes, &cluster.follower, transport).unwrap(),
+                format!("127.0.0.1:{port}")
+            );
+        }
+        nodes.push(node(9, "follower"));
+        assert!(!expected_voters(&nodes, &cluster));
+        assert!(!expected_voters(&nodes[1..], &cluster));
+    }
+
     fn offer(capabilities: &[String]) -> Offer<'_> {
         Offer {
             topologies: vec![Topology::Single, Topology::NoQuorum],
             transport: Transport::Tcp,
             capabilities,
+            disposable: false,
         }
     }
 
@@ -1890,6 +2311,7 @@ mod tests {
             topology,
             transports: transports.to_vec(),
             capabilities: capabilities.iter().map(|name| (*name).to_owned()).collect(),
+            disposable: false,
         }
     }
 
@@ -1918,6 +2340,21 @@ mod tests {
             cause(offer.check(&[set(None, &[Transport::Quic], &[])])),
             SkipCause::Transport
         );
+        let disposable = Requirements {
+            disposable: true,
+            ..set(None, &[], &[])
+        };
+        assert_eq!(
+            cause(offer.check(std::slice::from_ref(&disposable))),
+            SkipCause::Topology
+        );
+        let owned = Offer {
+            topologies: vec![Topology::Single],
+            transport: Transport::Tcp,
+            capabilities: &capabilities,
+            disposable: true,
+        };
+        assert!(owned.check(&[disposable]).is_ok());
         // A set that the run could not serve anyway does not make its
         // missing capability the cause, so the skip stays free.
         assert_eq!(
@@ -1981,7 +2418,7 @@ mod tests {
                 kind: CreatedKind::Stream,
                 id: 3,
                 name: Some("orders".to_owned()),
-                created_at: Some(17),
+                creation_micros: Some(17),
             }]
         );
         Runner::note_creation(
@@ -2044,7 +2481,7 @@ mod tests {
             &json!({"stream_id": "b"}),
             &deleted,
         );
-        assert!(state.created.is_empty());
+        assert_eq!(state.created, Vec::new());
     }
 
     #[test]
@@ -2054,13 +2491,13 @@ mod tests {
             kind: CreatedKind::Stream,
             id: 3,
             name: Some("orders".to_owned()),
-            created_at: Some(17),
+            creation_micros: Some(17),
         };
         assert!(created.is(&json!({"id": 3, "name": "orders", "created_at": 17})));
         assert!(!created.is(&json!({"id": 3, "name": "orders", "created_at": 18})));
         assert!(!created.is(&json!({"id": 3, "name": "other", "created_at": 17})));
         let unknown = Created {
-            created_at: None,
+            creation_micros: None,
             ..created
         };
         assert!(!unknown.is(&json!({"id": 3, "name": "orders", "created_at": 17})));

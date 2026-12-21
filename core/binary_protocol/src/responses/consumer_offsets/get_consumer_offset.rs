@@ -27,8 +27,11 @@ use bytes::{BufMut, BytesMut};
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConsumerOffsetResponse {
+    /// Partition id within the topic.
     pub partition_id: u32,
+    /// Offset of the newest message of the partition.
     pub current_offset: u64,
+    /// Offset that the consumer or group stored.
     pub stored_offset: u64,
 }
 

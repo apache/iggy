@@ -22,24 +22,30 @@ use comfy_table::Table;
 use iggy_common::Client;
 use tracing::{Level, event};
 
+/// How `iggy client list` prints the clients.
 pub enum GetClientsOutput {
+    /// A table with a header row.
     Table,
+    /// One line per client, its fields separated by `|`.
     List,
 }
 
+/// Lists the clients connected to the server.
 pub struct GetClientsCmd {
     output: GetClientsOutput,
 }
 
 impl GetClientsCmd {
-    pub fn new(output: GetClientsOutput) -> Self {
-        GetClientsCmd { output }
+    /// Creates the command that prints in the `output` format.
+    #[must_use]
+    pub const fn new(output: GetClientsOutput) -> Self {
+        Self { output }
     }
 }
 
 impl Default for GetClientsCmd {
     fn default() -> Self {
-        GetClientsCmd {
+        Self {
             output: GetClientsOutput::Table,
         }
     }
@@ -70,7 +76,7 @@ impl CliCommand for GetClientsCmd {
             GetClientsOutput::Table => {
                 let mut table = Table::new();
 
-                table.set_header(vec![
+                let _: &mut Table = table.set_header(vec![
                     "Client ID",
                     "User ID",
                     "Address",
@@ -78,35 +84,33 @@ impl CliCommand for GetClientsCmd {
                     "Consumer Groups",
                 ]);
 
-                clients.iter().for_each(|client_info| {
-                    table.add_row(vec![
+                for client_info in &clients {
+                    let _: &mut Table = table.add_row(vec![
                         format!("{}", client_info.client_id),
-                        match client_info.user_id {
-                            Some(user_id) => format!("{user_id}"),
-                            None => String::from(""),
-                        },
+                        client_info
+                            .user_id
+                            .map_or_else(String::new, |user_id| format!("{user_id}")),
                         client_info.address.clone(),
                         client_info.transport.clone(),
                         format!("{}", client_info.consumer_groups_count),
                     ]);
-                });
+                }
 
                 event!(target: PRINT_TARGET, Level::INFO, "{table}");
             }
             GetClientsOutput::List => {
-                clients.iter().for_each(|client_info| {
+                for client_info in &clients {
                     event!(target: PRINT_TARGET, Level::INFO,
                         "{}|{}|{}|{}|{}",
                         client_info.client_id,
-                        match client_info.user_id {
-                            Some(user_id) => format!("{user_id}"),
-                            None => String::from(""),
-                        },
+                        client_info
+                            .user_id
+                            .map_or_else(String::new, |user_id| format!("{user_id}")),
                         client_info.address,
                         client_info.transport,
                         client_info.consumer_groups_count
                     );
-                });
+                }
             }
         }
 

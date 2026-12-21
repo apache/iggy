@@ -20,7 +20,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use iggy_common::{BinaryOperationLineage, binary_operation_lineage, with_binary_lineage};
+use iggy_common::{BinaryOperationLineage, SendTransforms, binary_operation_lineage};
 use iggy_common::{Identifier, IggyByteSize, IggyError, IggyMessage, Partitioning, Sizeable};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast};
 use tokio::task::JoinHandle;
@@ -29,12 +29,23 @@ use tracing::{debug, error};
 use crate::clients::producer::ProducerCoreBackend;
 use crate::clients::producer_config::BackgroundConfig;
 use crate::clients::producer_error_callback::ErrorCtx;
+use lanes::PartitionLanes;
+
+mod lanes;
+
+/// How many sends a worker queues, and how many routed batches wait for their write before it
+/// takes more.
+const QUEUE_CAPACITY: usize = 256;
 
 /// A strategy for distributing messages across shards.
 ///
 /// Implementors of this trait define how to choose a shard for a given batch of messages.
 /// This allows customizing message routing based on message content, stream/topic identifiers,
 /// or round-robin load balancing.
+///
+/// A topic can be named by number and by name. While batches of it wait under one of these,
+/// [`pick_shard`](Self::pick_shard) gets the identifiers of those batches for the later ones too,
+/// so a strategy that maps a topic to one shard keeps its order.
 ///
 /// [`pick_shard`](Self::pick_shard) must return an index smaller than `num_shards`. The dispatcher
 /// normalizes a configured shard count of zero to one, so `num_shards` passed here is never zero.
@@ -82,6 +93,11 @@ impl Sharding for BalancedSharding {
 pub struct OrderedSharding;
 
 impl Sharding for OrderedSharding {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "the hash only picks a shard, and the low bits that a 32-bit target keeps spread \
+                  the destinations as well"
+    )]
     fn pick_shard(
         &self,
         num_shards: usize,
@@ -127,6 +143,35 @@ impl Sizeable for ShardMessage {
     }
 }
 
+/// A stream and a topic, as a caller names them.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct Destination {
+    pub(crate) stream: Arc<Identifier>,
+    pub(crate) topic: Arc<Identifier>,
+}
+
+impl Destination {
+    /// An identifier read by serde lost its `length`, which makes it unequal to the one that was
+    /// written, so both get the length of their value.
+    pub(crate) fn new(stream: Arc<Identifier>, topic: Arc<Identifier>) -> Self {
+        Self {
+            stream: with_length(stream),
+            topic: with_length(topic),
+        }
+    }
+}
+
+fn with_length(identifier: Arc<Identifier>) -> Arc<Identifier> {
+    match u8::try_from(identifier.value.len()) {
+        Ok(length) if length != identifier.length => Arc::new(Identifier {
+            kind: identifier.kind,
+            length,
+            value: identifier.value.clone(),
+        }),
+        _ => identifier,
+    }
+}
+
 /// A [`ShardMessage`] together with its charge against the dispatcher's byte budget.
 ///
 /// The optional permit is acquired before the message enters a shard queue and remains owned by
@@ -135,6 +180,15 @@ impl Sizeable for ShardMessage {
 pub struct ShardMessageWithPermit {
     /// Routed send and destination metadata.
     pub inner: ShardMessage,
+    /// The topic whose batches this one keeps its order with. Batches that name one topic by
+    /// number and by name share it.
+    topic_order: Arc<Destination>,
+    /// What an earlier write did to the messages, `None` before the first.
+    transforms: Option<SendTransforms>,
+    /// How many writes of the batch found their partition gone.
+    reroutes: usize,
+    /// The error of the last such write.
+    missing: Option<IggyError>,
     size_bytes: u64,
     lineage: Option<BinaryOperationLineage>,
     bytes_permit: Option<OwnedSemaphorePermit>,
@@ -145,15 +199,52 @@ impl ShardMessageWithPermit {
     /// Wraps `msg` with its previously acquired byte-budget permit.
     ///
     /// `bytes_permit` is `None` when the dispatcher's byte budget is unbounded.
+    ///
+    /// The batch keeps its order with the batches that name the stream and the topic as `msg`
+    /// does.
+    #[must_use]
     pub fn new(msg: ShardMessage, bytes_permit: Option<OwnedSemaphorePermit>) -> Self {
+        let topic_order = Arc::new(Destination::new(
+            Arc::clone(&msg.stream),
+            Arc::clone(&msg.topic),
+        ));
+        Self::in_order_of(topic_order, msg, bytes_permit)
+    }
+
+    /// [`Self::new`] for a batch that keeps its order with the batches of `topic_order`.
+    pub(crate) fn in_order_of(
+        topic_order: Arc<Destination>,
+        msg: ShardMessage,
+        bytes_permit: Option<OwnedSemaphorePermit>,
+    ) -> Self {
         let size_bytes = msg.get_size_bytes().as_bytes_u64();
         Self {
             inner: msg,
+            topic_order,
+            transforms: None,
+            reroutes: 0,
+            missing: None,
             size_bytes,
             lineage: binary_operation_lineage(),
             bytes_permit,
             merged_bytes_permits: Vec::new(),
         }
+    }
+
+    /// Whether one request can carry both batches, whatever their size.
+    fn shares_request_with(&self, next: &Self) -> bool {
+        self.lineage == next.lineage
+            && self.transforms == next.transforms
+            && Shard::same_destination(&self.inner, &next.inner)
+    }
+
+    /// Whether `next` can join this batch, which one permit count has to cover.
+    fn merges_with(&self, next: &Self) -> bool {
+        self.shares_request_with(next)
+            && self
+                .size_bytes
+                .checked_add(next.size_bytes)
+                .is_some_and(|size_bytes| u32::try_from(size_bytes).is_ok())
     }
 
     fn merge(&mut self, other: Self) {
@@ -173,25 +264,46 @@ impl ShardMessageWithPermit {
 /// Each shard owns a task that buffers sends routed to it, merges adjacent sends that share a
 /// destination, and writes them through [`ProducerCoreBackend::send_internal`].
 ///
+/// The task asks [`ProducerCoreBackend::target_partition`] for the partition of each merged
+/// batch, and goes on with its other sources while the backend looks it up. The batches of a
+/// topic keep their order meanwhile, and the other topics do not wait for them. The task writes
+/// one batch at a time per partition of a topic and different partitions concurrently, so a
+/// partition that answers late holds up only its own batches. The batches that wait for a
+/// partition are merged into one write of up to [`batch_size`](BackgroundConfig::batch_size)
+/// bytes when they share a destination. A batch without a known partition is written alone in its
+/// topic, and a batch whose lookup fails is reported to the error callback without a write.
+///
+/// When the partition of a write is gone, the task asks
+/// [`ProducerCoreBackend::retarget_partition`] for another one. The batches of the topic that did
+/// not start yet wait for the answer, so a later batch for the new partition does not pass the
+/// batch that moves there. A write that is already in flight goes on.
+///
+/// Once the retries ended, a partition that refuses a write or leaves its outcome unknown gets no
+/// other one from the task. The batches that wait for it go to the error callback, and the ones
+/// that can go to any partition go to the others. A batch without a known partition is still
+/// written.
+///
 /// The dispatcher enqueues a batch by sending it on that channel, which returns once the batch is
 /// queued. Shards are created and owned by the dispatcher, so they are rarely handled directly.
 ///
 /// # Worker loop
 ///
-/// The task selects over three sources:
+/// The task selects over four sources:
 ///
-/// - **An enqueued send.** [`ShardMessageWithPermit`]s are appended to the buffer, which is flushed
-///   once it reaches [`batch_length`](BackgroundConfig::batch_length) queued sends or
+/// - **An enqueued send**, while fewer than 256 batches wait for their write.
+///   [`ShardMessageWithPermit`]s are appended to the buffer, which is flushed once it reaches [`batch_length`](BackgroundConfig::batch_length) queued sends or
 ///   [`batch_size`](BackgroundConfig::batch_size) reported bytes. Either threshold is disabled when
 ///   configured as `0`.
 /// - **The linger deadline.** Armed when a send enters an empty buffer and due
 ///   [`linger_time`](BackgroundConfig::linger_time) later, it flushes the buffer whether or not
 ///   either batching threshold was reached. An empty buffer arms nothing, so an idle shard does not
 ///   wake up.
+/// - **A finished target lookup or write.** Queues the batch whose partition is now known, or
+///   starts the batches that waited for the partition of the write.
 /// - **The stop broadcast** sent by the dispatcher on shutdown. Marks the shard closed
 ///   so later sends fail with [`IggyError::ProducerClosed`], drains what is still
-///   queued, flushes once, then ends the loop. A send that races the stop signal can be queued
-///   after that drain and is lost without an error.
+///   queued, flushes once, waits for every write, then ends the loop. A send that races the
+///   stop signal can be queued after that drain and is lost without an error.
 ///   Dropping the [`ProducerDispatcher`] instead of shutting it down provides no completion
 ///   guarantee and can lose buffered messages.
 ///
@@ -204,6 +316,15 @@ pub struct Shard {
 
 impl Shard {
     /// Spawns the worker task described in the [`Shard`] type documentation.
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the buffer collects sends across the turns of the worker loop, so it lives \
+                  until the loop ends"
+    )]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "dispatch refuses a batch whose size does not fit a u32 before it queues the batch"
+    )]
     pub fn new(
         core: Arc<impl ProducerCoreBackend>,
         config: Arc<BackgroundConfig>,
@@ -211,11 +332,17 @@ impl Shard {
         err_sender: flume::Sender<ErrorCtx>,
         mut stop_rx: broadcast::Receiver<()>,
     ) -> Self {
-        let (tx, rx) = flume::bounded::<ShardMessageWithPermit>(256);
+        let (tx, rx) = flume::bounded::<ShardMessageWithPermit>(QUEUE_CAPACITY);
         let closed = Arc::new(AtomicBool::new(false));
 
         let closed_clone = closed.clone();
         let handle = tokio::spawn(async move {
+            let mut lanes = PartitionLanes::new(
+                core,
+                slots_permit,
+                err_sender,
+                u64::try_from(config.batch_size).unwrap_or(u64::MAX),
+            );
             let mut buffer = Vec::new();
             let mut buffer_bytes = 0;
             // Armed by the first send buffered after a flush and polled only while the buffer is
@@ -224,55 +351,53 @@ impl Shard {
 
             loop {
                 tokio::select! {
-                    maybe_msg = rx.recv_async() => {
-                        match maybe_msg {
-                            Ok(msg) => {
-                                if buffer.is_empty() {
-                                    linger_deadline = tokio::time::Instant::now() + config.linger_time.get_duration();
-                                }
-                                buffer_bytes += msg.size_bytes as usize;
-                                buffer.push(msg);
+                    maybe_msg = rx.recv_async(), if lanes.queued() < QUEUE_CAPACITY => {
+                        if let Ok(msg) = maybe_msg {
+                            if buffer.is_empty() {
+                                linger_deadline = tokio::time::Instant::now() + config.linger_time.get_duration();
+                            }
+                            buffer_bytes += msg.size_bytes as usize;
+                            buffer.push(msg);
+                            debug!(
+                                buffer_len = buffer.len(),
+                                buffer_bytes,
+                                "Added message to buffer"
+                            );
+
+                            let exceed_batch_len = config.batch_length != 0 && buffer.len() >= config.batch_length;
+                            let exceed_batch_size = config.batch_size != 0 && buffer_bytes >= config.batch_size;
+
+                            if exceed_batch_len || exceed_batch_size {
                                 debug!(
-                                    buffer_len = buffer.len(),
-                                    buffer_bytes,
-                                    "Added message to buffer"
+                                    exceed_batch_len,
+                                    exceed_batch_size,
+                                    "Flushing buffer (trigger: batch_len={}, batch_size={})",
+                                    exceed_batch_len,
+                                    exceed_batch_size,
                                 );
 
-                                let exceed_batch_len = config.batch_length != 0 && buffer.len() >= config.batch_length;
-                                let exceed_batch_size = config.batch_size != 0 && buffer_bytes >= config.batch_size;
-
-                                if exceed_batch_len || exceed_batch_size {
-                                    debug!(
-                                        exceed_batch_len,
-                                        exceed_batch_size,
-                                        "Flushing buffer (trigger: batch_len={}, batch_size={})",
-                                        exceed_batch_len,
-                                        exceed_batch_size,
-                                    );
-
-                                    Self::flush_buffer(&core, &slots_permit, &mut buffer, &mut buffer_bytes, &err_sender).await;
-                                    debug!(
-                                        new_buffer_len = buffer.len(),
-                                        new_buffer_bytes = buffer_bytes,
-                                        "Buffer flushed"
-                                    );
-                                }
+                                lanes.route(Self::merge_batches(&mut buffer));
+                                buffer_bytes = 0;
                             }
-                            Err(_) => break,
+                        } else {
+                            lanes.finish().await;
+                            break;
                         }
                     }
-                    _ = tokio::time::sleep_until(linger_deadline), if !buffer.is_empty() => {
-                        Self::flush_buffer(&core, &slots_permit, &mut buffer, &mut buffer_bytes, &err_sender).await;
+                    () = tokio::time::sleep_until(linger_deadline), if !buffer.is_empty() => {
+                        lanes.route(Self::merge_batches(&mut buffer));
+                        buffer_bytes = 0;
+                    }
+                    Some(event) = lanes.next_event(), if lanes.pending() => {
+                        lanes.handle(event).await;
                     }
                     _ = stop_rx.recv() => {
                         closed_clone.store(true, Ordering::Release);
                         while let Ok(msg) = rx.try_recv() {
-                            buffer_bytes += msg.size_bytes as usize;
                             buffer.push(msg);
                         }
-                        if !buffer.is_empty() {
-                            Self::flush_buffer(&core, &slots_permit, &mut buffer, &mut buffer_bytes, &err_sender).await;
-                        }
+                        lanes.route(Self::merge_batches(&mut buffer));
+                        lanes.finish().await;
                         break;
                     }
                 }
@@ -287,12 +412,7 @@ impl Shard {
         let mut merged_batches: Vec<ShardMessageWithPermit> = Vec::with_capacity(buffer.len());
         for message in buffer.drain(..) {
             if let Some(last) = merged_batches.last_mut()
-                && last.lineage == message.lineage
-                && Self::same_destination(&last.inner, &message.inner)
-                && last
-                    .size_bytes
-                    .checked_add(message.size_bytes)
-                    .is_some_and(|size_bytes| size_bytes <= u32::MAX as u64)
+                && last.merges_with(&message)
             {
                 last.merge(message);
                 continue;
@@ -300,60 +420,6 @@ impl Shard {
             merged_batches.push(message);
         }
         merged_batches
-    }
-
-    async fn flush_buffer(
-        core: &Arc<impl ProducerCoreBackend>,
-        slots_permit: &Arc<Semaphore>,
-        buffer: &mut Vec<ShardMessageWithPermit>,
-        buffer_bytes: &mut usize,
-        err_sender: &flume::Sender<ErrorCtx>,
-    ) {
-        if buffer.is_empty() {
-            return;
-        }
-
-        for msg in Self::merge_batches(buffer) {
-            let _slot_permit = slots_permit.acquire().await;
-
-            let result = with_binary_lineage(
-                msg.lineage,
-                core.send_internal(
-                    &msg.inner.stream,
-                    &msg.inner.topic,
-                    msg.inner.messages,
-                    msg.inner.partitioning.clone(),
-                ),
-            )
-            .await;
-
-            if let Err(error) = result {
-                if let IggyError::ProducerSendFailed {
-                    failed,
-                    committed,
-                    cause,
-                    stream_name,
-                    topic_name,
-                    ..
-                } = &error
-                {
-                    let ctx = ErrorCtx {
-                        cause: cause.to_owned(),
-                        stream: msg.inner.stream,
-                        stream_name: stream_name.to_string(),
-                        topic: msg.inner.topic,
-                        topic_name: topic_name.to_string(),
-                        partitioning: msg.inner.partitioning,
-                        messages: failed.clone(),
-                        committed: committed.clone(),
-                    };
-                    let _ = err_sender.send_async(ctx).await;
-                } else {
-                    error!("Background send failed. {error}");
-                }
-            }
-        }
-        *buffer_bytes = 0;
     }
 
     /// Queues one [`ShardMessageWithPermit`] on this worker.
@@ -379,6 +445,11 @@ impl Shard {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::significant_drop_tightening,
+    reason = "test code discards the results that it does not assert on and holds guards until its last check"
+)]
 mod tests {
     use super::*;
     use crate::clients::producer::{MockProducerCoreBackend, no_confirmations};
@@ -491,7 +562,7 @@ mod tests {
             },
             None,
         );
-        first.size_bytes = u32::MAX as u64;
+        first.size_bytes = u64::from(u32::MAX);
         let mut second = ShardMessageWithPermit::new(
             ShardMessage {
                 stream,
@@ -516,7 +587,7 @@ mod tests {
         let (write_started_tx, write_started_rx) = flume::unbounded::<()>();
         let (release_write_tx, release_write_rx) = flume::unbounded::<()>();
 
-        let mut mock = MockProducerCoreBackend::new();
+        let mut mock = MockProducerCoreBackend::sequential();
         mock.expect_send_internal()
             .times(1)
             .returning(move |_, _, _, _| {
@@ -581,7 +652,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_shard_flushes_by_batch_length() {
-        let mut mock = MockProducerCoreBackend::new();
+        let mut mock = MockProducerCoreBackend::sequential();
         mock.expect_send_internal()
             .times(10)
             .returning(|_, _, _, _| Box::pin(async { Ok(no_confirmations()) }));
@@ -623,7 +694,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_shard_flushes_by_batch_size() {
-        let mut mock = MockProducerCoreBackend::new();
+        let mut mock = MockProducerCoreBackend::sequential();
         mock.expect_send_internal()
             .times(1)
             .returning(|_, _, _, _| Box::pin(async { Ok(no_confirmations()) }));
@@ -669,7 +740,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_shard_flushes_by_timeout() {
-        let mut mock = MockProducerCoreBackend::new();
+        let mut mock = MockProducerCoreBackend::sequential();
         mock.expect_send_internal()
             .times(1)
             .returning(|_, _, _, _| Box::pin(async { Ok(no_confirmations()) }));
@@ -711,7 +782,7 @@ mod tests {
     async fn test_shard_flushes_at_once_with_zero_linger() {
         let sends = Arc::new(AtomicUsize::new(0));
         let sends_seen_by_mock = sends.clone();
-        let mut mock = MockProducerCoreBackend::new();
+        let mut mock = MockProducerCoreBackend::sequential();
         mock.expect_send_internal().returning(move |_, _, _, _| {
             sends_seen_by_mock.fetch_add(1, Ordering::SeqCst);
             Box::pin(async { Ok(no_confirmations()) })
@@ -766,7 +837,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_shard_forwards_error() {
-        let mut mock = MockProducerCoreBackend::new();
+        let mut mock = MockProducerCoreBackend::sequential();
         let error = IggyError::ProducerSendFailed {
             failed: Arc::new(vec![dummy_message(1)]),
             uncertain: 0,

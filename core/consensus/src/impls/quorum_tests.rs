@@ -61,7 +61,10 @@ fn given_any_replica_count_when_sizing_quorums_should_intersect() {
 /// `REPLICAS_MAX` as a `u8` for loop bounds.
 const REPLICAS_MAX_U8: u8 = {
     assert!(REPLICAS_MAX <= u8::MAX as usize);
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "the assert above bounds `REPLICAS_MAX` by `u8::MAX`"
+    )]
     {
         REPLICAS_MAX as u8
     }

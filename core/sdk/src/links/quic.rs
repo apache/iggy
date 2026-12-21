@@ -27,7 +27,10 @@ use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use iggy_binary_protocol::consensus::{Command, EvictionReason, HEADER_SIZE, RequestHeader};
 use iggy_common::IggyError;
-use quinn::{Connection, ReadToEndError, VarInt, WriteError};
+use quinn::{
+    Connection, ConnectionError, ReadToEndError, RecvStream, SendStream, VarInt, WriteError,
+};
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::time::{Instant, timeout_at};
 use tracing::{debug, error};
@@ -37,7 +40,7 @@ const CLIENT_CLOSE_CODE: VarInt = VarInt::from_u32(0);
 
 /// A QUIC connection. Dropping the link closes the connection.
 #[derive(Debug)]
-pub(crate) struct QuicLink {
+pub struct QuicLink {
     connection: Connection,
     no_session_eviction: AtomicBool,
     /// A longer reply fails its request.
@@ -49,7 +52,11 @@ impl QuicLink {
         self.no_session_eviction.load(Ordering::Acquire)
     }
 
-    pub(crate) fn new(connection: Connection, response_buffer_size: usize) -> Self {
+    pub(crate) fn peer(&self) -> SocketAddr {
+        self.connection.remote_address()
+    }
+
+    pub(crate) const fn new(connection: Connection, response_buffer_size: usize) -> Self {
         Self {
             connection,
             no_session_eviction: AtomicBool::new(false),
@@ -73,48 +80,11 @@ impl QuicLink {
     ) -> Result<Reply, IggyError> {
         let request = frame.header.request;
         let cancellation = frame.header.deferred_cancellation();
-        let (mut send, mut recv) = match timeout_at(deadline, self.connection.open_bi()).await {
-            Ok(Ok(streams)) => streams,
-            Ok(Err(error)) => {
-                error!(
-                    "Failed to open a stream to {} for request {request}: {error}",
-                    self.connection.remote_address()
-                );
-                return Err(IggyError::NotConnected);
-            }
-            Err(_) => {
-                error!(
-                    "No stream to {} opened for request {request} before its deadline.",
-                    self.connection.remote_address()
-                );
-                return Err(IggyError::NotConnected);
-            }
-        };
+        // The send stream lives until the reply is read, as one stream carries both.
+        let (mut send_stream, mut recv_stream) = self.open_streams(request, deadline).await?;
         *sent = true;
-        let written = timeout_at(deadline, async {
-            send.write_all(bytemuck::bytes_of(&frame.header)).await?;
-            send.write_all(&frame.body).await?;
-            send.finish()?;
-            Ok::<_, WriteError>(())
-        })
-        .await;
-        match written {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => {
-                error!(
-                    "Failed to send request {request} to {}: {error}",
-                    self.connection.remote_address()
-                );
-                return Err(IggyError::Disconnected);
-            }
-            Err(_) => {
-                error!(
-                    "Request {request} did not reach {} before its deadline.",
-                    self.connection.remote_address()
-                );
-                return Err(IggyError::Disconnected);
-            }
-        }
+        self.write_request(&mut send_stream, &frame, deadline)
+            .await?;
         let response_limit =
             frame
                 .response_body_limit()
@@ -129,9 +99,9 @@ impl QuicLink {
         let mut reading = ReplyStream {
             connection: self.connection.clone(),
             request,
-            reply: Some(Box::pin(
-                async move { recv.read_to_end(response_limit).await },
-            )),
+            reply: Some(Box::pin(async move {
+                recv_stream.read_to_end(response_limit).await
+            })),
             cancel,
             late,
         };
@@ -139,7 +109,7 @@ impl QuicLink {
         let ReplyStream {
             connection,
             reply,
-            cancel,
+            cancel: pending_cancel,
             ..
         } = &mut reading;
         let Some(reply) = reply.as_mut() else {
@@ -153,8 +123,8 @@ impl QuicLink {
                     () = committing_cancelled() => {}
                 }
                 // The server answers the request once more on its own stream, which settles it.
-                if let Some(cancel) = cancel.take()
-                    && let Err(error) = send_cancel(connection, &cancel).await
+                if let Some(cancel_header) = pending_cancel.take()
+                    && let Err(error) = send_cancel(connection, &cancel_header).await
                 {
                     debug!(
                         "Failed to cancel request {request} on {}: {error}",
@@ -166,8 +136,8 @@ impl QuicLink {
         })
         .await;
         reading.late = None;
-        let reply = match read {
-            Ok(Ok(reply)) => reply,
+        let received = match read {
+            Ok(Ok(received)) => received,
             Ok(Err(error)) => {
                 error!(
                     "Failed to read the reply to request {request} from {}: {error}",
@@ -183,7 +153,7 @@ impl QuicLink {
                 return Err(IggyError::Disconnected);
             }
         };
-        let Some(&header) = reply.first_chunk::<HEADER_SIZE>() else {
+        let Some(&header) = received.first_chunk::<HEADER_SIZE>() else {
             return Err(IggyError::EmptyResponse);
         };
         // An eviction detaches the connection, including its other streams.
@@ -201,8 +171,70 @@ impl QuicLink {
         }
         Ok(Reply {
             header,
-            body: Bytes::from(reply).slice(HEADER_SIZE..),
+            body: Bytes::from(received).slice(HEADER_SIZE..),
         })
+    }
+
+    /// Opens the stream pair of request `request` within `deadline`. An error means that no
+    /// stream opened.
+    async fn open_streams(
+        &self,
+        request: u64,
+        deadline: Instant,
+    ) -> Result<(SendStream, RecvStream), IggyError> {
+        match timeout_at(deadline, self.connection.open_bi()).await {
+            Ok(Ok(streams)) => Ok(streams),
+            Ok(Err(error)) => {
+                error!(
+                    "Failed to open a stream to {} for request {request}: {error}",
+                    self.connection.remote_address()
+                );
+                Err(IggyError::NotConnected)
+            }
+            Err(_) => {
+                error!(
+                    "No stream to {} opened for request {request} before its deadline.",
+                    self.connection.remote_address()
+                );
+                Err(IggyError::NotConnected)
+            }
+        }
+    }
+
+    /// Writes `frame` to `send_stream` and finishes the stream within `deadline`.
+    async fn write_request(
+        &self,
+        send_stream: &mut SendStream,
+        frame: &Frame,
+        deadline: Instant,
+    ) -> Result<(), IggyError> {
+        let request = frame.header.request;
+        let written = timeout_at(deadline, async {
+            send_stream
+                .write_all(bytemuck::bytes_of(&frame.header))
+                .await?;
+            send_stream.write_all(&frame.body).await?;
+            send_stream.finish()?;
+            Ok::<_, WriteError>(())
+        })
+        .await;
+        match written {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => {
+                error!(
+                    "Failed to send request {request} to {}: {error}",
+                    self.connection.remote_address()
+                );
+                Err(IggyError::Disconnected)
+            }
+            Err(_) => {
+                error!(
+                    "Request {request} did not reach {} before its deadline.",
+                    self.connection.remote_address()
+                );
+                Err(IggyError::Disconnected)
+            }
+        }
     }
 
     /// Fails every request on the connection, and the peer learns at once
@@ -213,7 +245,7 @@ impl QuicLink {
 
     /// Returns when the connection closes, for any reason.
     pub(crate) async fn closed(&self) {
-        self.connection.closed().await;
+        let _: ConnectionError = self.connection.closed().await;
     }
 }
 
@@ -236,7 +268,7 @@ impl Drop for ReplyStream {
         let connection = self.connection.clone();
         let request = self.request;
         let cancel = self.cancel.take();
-        tokio::spawn(async move {
+        drop(tokio::spawn(async move {
             if let Some(cancel) = cancel
                 && let Err(error) = send_cancel(&connection, &cancel).await
             {
@@ -245,12 +277,12 @@ impl Drop for ReplyStream {
                     connection.remote_address()
                 );
             }
-            let reply = match reply.await {
-                Ok(reply) => late_reply(request, reply),
-                Err(_) => Err(IggyError::Disconnected),
-            };
+            let reply = reply.await.map_or_else(
+                |_| Err(IggyError::Disconnected),
+                |bytes| late_reply(request, bytes),
+            );
             late(reply);
-        });
+        }));
     }
 }
 
@@ -283,6 +315,13 @@ fn late_reply(request: u64, bytes: Vec<u8>) -> Result<Reply, IggyError> {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    clippy::shadow_unrelated,
+    reason = "test code discards the results that it does not assert on and reuses names for each step"
+)]
 mod tests {
     use super::*;
     use crate::links::test_support::{

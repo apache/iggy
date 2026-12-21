@@ -47,6 +47,8 @@ import org.apache.iggy.system.NamedPageQuery;
 import org.apache.iggy.system.OptionsScope;
 import org.apache.iggy.system.PageCursor;
 import org.apache.iggy.system.PageQuery;
+import org.apache.iggy.system.SnapshotCompression;
+import org.apache.iggy.system.SystemSnapshotType;
 import org.apache.iggy.topic.TopicUpdate;
 import org.apache.iggy.user.GlobalPermissions;
 import org.apache.iggy.user.Permissions;
@@ -98,6 +100,8 @@ public final class BytesSerializer {
     /** The timestamp delta is a u32 microsecond offset from the batch origin timestamp. */
     private static final BigInteger MAX_TIMESTAMP_DELTA_MICROS = BigInteger.valueOf(0xFFFF_FFFFL);
 
+    private static final long MAX_UNSIGNED_INT = 0xFFFF_FFFFL;
+
     /** Encoded user headers of a message that carries none. */
     private static final byte[] EMPTY_USER_HEADERS = new byte[0];
 
@@ -133,6 +137,11 @@ public final class BytesSerializer {
     }
 
     public static ByteBuf toBytes(Optional<Long> optionalLong) {
+        long value = optionalLong.orElse(0L);
+        if (value < 0 || value > MAX_UNSIGNED_INT) {
+            throw new IggyInvalidArgumentException(
+                    "Value must be between 0 and " + MAX_UNSIGNED_INT + ", got " + value);
+        }
         var buffer = Unpooled.buffer(5);
         if (optionalLong.isPresent()) {
             buffer.writeByte(1);
@@ -282,6 +291,23 @@ public final class BytesSerializer {
     public static ByteBuf toCreateStream(String name, Map<String, HeaderValue> options) {
         var payload = toBytes(name, "name");
         writeAndRelease(payload, toOptionsBlock(options));
+        return payload;
+    }
+
+    /**
+     * Encodes a get snapshot request: the compression code, the count of types, then one code per type.
+     *
+     * @throws IggyInvalidArgumentException if the list has more types than its one byte count holds
+     */
+    public static ByteBuf toGetSnapshot(SnapshotCompression compression, List<SystemSnapshotType> snapshotTypes) {
+        var compressionCode = compression.asCode();
+        var validatedTypes = SystemSnapshotType.validatedCopyOf(snapshotTypes);
+        var payload = Unpooled.buffer(2 + validatedTypes.size());
+        payload.writeByte(compressionCode);
+        payload.writeByte(validatedTypes.size());
+        for (var type : validatedTypes) {
+            payload.writeByte(type.asCode());
+        }
         return payload;
     }
 
@@ -526,6 +552,9 @@ public final class BytesSerializer {
         var batchStart = out.writerIndex();
         var extent = measureBatch(messages, (long) out.maxCapacity() - batchStart);
         var batchOriginTimestamp = extent.originTimestamp();
+        // measureBatch bounds every delta to 32 bits, so the difference of the low 32 bits of two timestamps is
+        // their delta, without a BigInteger per message.
+        var originLowBits = batchOriginTimestamp.intValue();
         var batchLength = extent.length();
         // Size to the exact total before the first batch byte. Letting the
         // writes grow the buffer instead rounds up to the next power of two,
@@ -538,12 +567,11 @@ public final class BytesSerializer {
             out.writeZero(BATCH_HEADER_SIZE);
             for (int index = 0; index < messages.size(); index++) {
                 RawMessage message = messages.get(index);
-                var timestampDelta = message.originTimestamp().subtract(batchOriginTimestamp);
                 var frameStart = out.writerIndex();
                 out.writeLongLE(0);
                 out.writeBytes(message.id());
                 out.writeIntLE(index);
-                out.writeIntLE(timestampDelta.intValue());
+                out.writeIntLE(message.originTimestamp().intValue() - originLowBits);
                 out.writeIntLE(message.userHeaders().length);
                 out.writeIntLE(message.payload().length);
                 out.writeLongLE(0);

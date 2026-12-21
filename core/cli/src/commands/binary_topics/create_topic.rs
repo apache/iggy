@@ -26,6 +26,7 @@ use iggy_common::{
 use std::collections::BTreeMap;
 use tracing::{Level, event};
 
+/// Creates a topic in a stream.
 pub struct CreateTopicCmd {
     stream_id: Identifier,
     name: String,
@@ -37,7 +38,15 @@ pub struct CreateTopicCmd {
 }
 
 impl CreateTopicCmd {
-    #[allow(clippy::too_many_arguments)]
+    /// Creates the command for the topic `name` in stream `stream_id`.
+    ///
+    /// Default compression, server-default expiry and server-default size are omitted.
+    /// The command sends both durability values and the options from `--set`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "public constructor of the published library, and a params struct would change its signature"
+    )]
+    #[must_use]
     pub fn new(
         stream_id: Identifier,
         partitions_count: u32,

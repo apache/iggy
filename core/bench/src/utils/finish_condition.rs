@@ -143,13 +143,13 @@ impl BenchmarkFinishCondition {
     pub fn account_and_check(&self, size_to_subtract: u64) -> bool {
         match self.kind {
             BenchmarkFinishConditionType::ByTotalData => {
-                self.left_total.fetch_sub(
+                let _: i64 = self.left_total.fetch_sub(
                     i64::try_from(size_to_subtract).unwrap_or(i64::MAX),
                     Ordering::AcqRel,
                 );
             }
             BenchmarkFinishConditionType::ByMessageBatchesCount => {
-                self.left_total.fetch_sub(1, Ordering::AcqRel);
+                let _: i64 = self.left_total.fetch_sub(1, Ordering::AcqRel);
             }
         }
         let done = self.left_total.load(Ordering::Acquire) <= 0;

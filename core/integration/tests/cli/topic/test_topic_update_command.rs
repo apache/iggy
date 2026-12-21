@@ -190,7 +190,9 @@ impl IggyCmdTestCase for TestTopicUpdateCmd {
         assert_eq!(resolved.message_expiry, expected_expiry);
         let expected_max_topic_size = self
             .new_max_topic_size
-            .or((self.max_topic_size != MaxTopicSize::ServerDefault).then_some(self.max_topic_size))
+            .or_else(|| {
+                (self.max_topic_size != MaxTopicSize::ServerDefault).then_some(self.max_topic_size)
+            })
             .filter(|_| !self.reset.contains(&OptionKey::MaxTopicSize))
             .unwrap_or(MaxTopicSize::Unlimited);
         assert_eq!(resolved.max_topic_size, expected_max_topic_size);
@@ -258,10 +260,10 @@ pub async fn given_topic_reset_when_using_cli_should_send_only_requested_keys() 
 #[tokio::test]
 #[parallel]
 pub async fn should_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::help_message();
+    let iggy_cmd_test = IggyCmdTest::help_message();
 
     iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
+        .execute_test_for_help_command(&TestHelpCmd::new(
             vec!["topic", "update", "--help"],
             format!(
                 r#"Update topic name, message expiry or max topic size for given topic ID in given stream ID
@@ -320,16 +322,16 @@ Options:
 "#,
             ),
         ))
-        .await;
+        ;
 }
 
 #[tokio::test]
 #[parallel]
 pub async fn should_short_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::default();
+    let iggy_cmd_test = IggyCmdTest::default();
 
     iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
+        .execute_test_for_help_command(&TestHelpCmd::new(
             vec!["topic", "update", "-h"],
             format!(
                 r#"Update topic name, message expiry or max topic size for given topic ID in given stream ID
@@ -350,5 +352,5 @@ Options:
 "#,
             ),
         ))
-        .await;
+        ;
 }

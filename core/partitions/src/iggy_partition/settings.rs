@@ -17,14 +17,18 @@
 
 use super::IggyPartition;
 use crate::PartitionsConfig;
-use crate::state_transfer::PartitionTransferSession;
+use crate::state_transfer::{PartitionTransferSession, PendingTransferRearm};
 use crate::types::RepairSession;
+use consensus::StateTransferStage;
 use iggy_binary_protocol::PrepareHeader;
+use iggy_binary_protocol::linked::LinkedStart;
 use iggy_common::{EncryptorKind, IggyByteSize, IggyError, TopicRuntimeOptions};
+use journal::partition_journal::SegmentBodies;
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
 use server_common::Message;
-use server_common::send_messages::{BatchHeader, decode_prepare_batch};
+use server_common::disk_io::DiskIo;
+use server_common::send_messages::{PrepareBatch, decode_prepare_batch};
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
@@ -33,6 +37,23 @@ where
     B: MessageBus,
     SB: SuperblockStore,
 {
+    /// Set before replaying a checkpoint or admitting a prepare.
+    pub fn set_disk_io(&mut self, mode: DiskIo) {
+        self.log.journal().inner.set_disk_io(mode);
+    }
+
+    /// The local mode for the segment bodies and partition WAL.
+    #[must_use]
+    pub const fn disk_io(&self) -> DiskIo {
+        self.log.journal().inner.disk_io()
+    }
+
+    /// Direct partitions must never open a buffered segment writer, even
+    /// before the WAL attaches during recovery.
+    pub(crate) fn uses_segment_bodies(&self) -> bool {
+        self.persistence.is_some() || self.disk_io() == DiskIo::Direct
+    }
+
     /// In-flight journal repair:
     /// set when the recovery handshake finds this replica behind the group's
     /// commit frontier, cleared when `RepairDone` completes the walk.
@@ -41,6 +62,7 @@ where
         self.repair.as_deref()
     }
 
+    /// The open repair session, mutable. `None` while no repair runs.
     // A match, because the const `note_repair_floor` calls this and
     // `Option::as_deref_mut` is not a const fn yet.
     pub const fn repair_mut(&mut self) -> Option<&mut RepairSession> {
@@ -52,7 +74,66 @@ where
 
     /// Open a repair session, or close the open one with `None`.
     pub fn set_repair(&mut self, session: Option<RepairSession>) {
+        self.repair_unanswered_ticks = session.is_some().then_some(0);
         self.repair = session.map(Box::new);
+        self.repair_silent_retries = 0;
+        self.repair_peer_served = false;
+    }
+
+    /// Count one tick that the oldest unanswered request of the open repair
+    /// session waited.
+    pub const fn age_repair_request(&mut self) {
+        if let Some(ticks) = &mut self.repair_unanswered_ticks {
+            *ticks = ticks.saturating_add(1);
+        }
+    }
+
+    /// Note a request of the open repair session sent again. The wait still
+    /// counts from the oldest request that no frame answered.
+    pub const fn note_repair_request(&mut self) {
+        if self.repair_unanswered_ticks.is_none() {
+            self.repair_unanswered_ticks = Some(0);
+        }
+    }
+
+    /// Record how long the oldest unanswered request of the open repair
+    /// session waited for a repaired frame to arrive.
+    pub const fn note_repair_answer(&mut self) {
+        if let Some(ticks) = self.repair_unanswered_ticks.take() {
+            self.repair_answer_ticks = ticks;
+        }
+    }
+
+    /// The ticks that a stall retry waits at least: twice the wait of the
+    /// last answered request, up to [`crate::types::REPAIR_RETRY_BACKOFF_SHIFT_MAX`]
+    /// doublings of `retry_ticks`. A replica starved of CPU takes the answer
+    /// out of its inbox seconds after the peer sent it, and a request sent
+    /// again meanwhile has the peer send the same window once more.
+    #[must_use]
+    pub const fn repair_answer_wait_ticks(&self, retry_ticks: u32) -> u32 {
+        let wait = self.repair_answer_ticks.saturating_mul(2);
+        let cap = retry_ticks.saturating_mul(1 << crate::types::REPAIR_RETRY_BACKOFF_SHIFT_MAX);
+        if wait < cap { wait } else { cap }
+    }
+
+    /// How many times the stall retry interval doubles before the next retry
+    /// of the open session: once per silent retry in a row, up to
+    /// [`crate::types::REPAIR_RETRY_BACKOFF_SHIFT_MAX`].
+    #[must_use]
+    pub const fn repair_retry_backoff_shift(&self) -> u32 {
+        if self.repair_silent_retries < crate::types::REPAIR_RETRY_BACKOFF_SHIFT_MAX {
+            self.repair_silent_retries
+        } else {
+            crate::types::REPAIR_RETRY_BACKOFF_SHIFT_MAX
+        }
+    }
+
+    /// Count a stall retry that the open session sent, once its peer served a
+    /// frame. A repaired frame clears the count.
+    pub const fn note_silent_repair_retry(&mut self) {
+        if self.repair_peer_served {
+            self.repair_silent_retries = self.repair_silent_retries.saturating_add(1);
+        }
     }
 
     /// Burn one repair stall round; `true` once the session spent the budget.
@@ -116,6 +197,7 @@ where
         self.transfer.as_deref()
     }
 
+    /// The open transfer session, mutable. See [`Self::transfer`].
     pub fn transfer_mut(&mut self) -> Option<&mut PartitionTransferSession> {
         self.transfer.as_deref_mut()
     }
@@ -165,12 +247,10 @@ where
         self.transfer_refusals = 0;
     }
 
-    /// Charge one TRANSIENT refusal and return the consecutive count.
+    /// Count a transient peer refusal or a local rejection of a stale offer.
     ///
     /// Separate from [`Self::record_transfer_failure`] on purpose: a transient
-    /// refusal must not touch the exponential backoff (the flat retry interval
-    /// is the point), but a partition refused for hours still has to be
-    /// visible, so the count exists only to escalate logging and feed a metric.
+    /// refusal keeps a flat retry interval, even as the donor turn grows.
     /// Reset by [`Self::note_transfer_installed`] alongside the failure count.
     pub const fn record_transfer_refusal(&mut self) -> u32 {
         self.transfer_refusals = self.transfer_refusals.saturating_add(1);
@@ -203,8 +283,37 @@ where
     /// ordinary rather than a stall. The budget bounds consecutive stalls within
     /// one attempt; `transfer_failures` and its backoff are what bound livelock
     /// across attempts.
-    pub const fn note_transfer_rearm_scheduled(&mut self) {
+    pub fn schedule_transfer_rearm(&mut self, peer: u8, after_ticks: u32) {
+        self.set_transfer(None);
+        // A missing materialization cannot heal from the live journal. Keep
+        // it fenced and retain the source instead of probing for a new view
+        // every time the local transfer slots fill up.
+        let stage = self.consensus.state_transfer_stage();
+        if self.requires_state_transfer() {
+            self.set_repair(None);
+            if stage == StateTransferStage::Installing {
+                self.consensus
+                    .set_state_transfer_stage(StateTransferStage::Idle);
+            }
+            if stage != StateTransferStage::AwaitingTarget {
+                self.consensus.begin_state_transfer_await();
+            }
+        } else if stage != StateTransferStage::Idle {
+            self.consensus
+                .set_state_transfer_stage(StateTransferStage::Idle);
+        }
         self.transfer_attempts = 0;
+        let retry_at = self
+            .consensus
+            .tick_clock()
+            .now()
+            .saturating_add(u64::from(after_ticks) + 1);
+        self.transfer_rearm = Some(PendingTransferRearm {
+            peer,
+            retry_at,
+            priority: false,
+            slot_deferred: false,
+        });
     }
 
     /// Read-only view of the stall budget, for diagnostics. The counters
@@ -218,39 +327,113 @@ where
 
     /// Install this topic's runtime knobs, as resolved at topic admission.
     /// Unset fields keep the shard-wide configured values.
-    pub fn set_runtime_options(&mut self, runtime_options: TopicRuntimeOptions) {
+    ///
+    /// The partition of a linked shadow topic takes its log from the link,
+    /// see [`Self::set_linked`], so every build of it calls this before the
+    /// partition opens its WAL and restores its offsets.
+    pub fn set_runtime_options(
+        &mut self,
+        runtime: impl Into<server_common::PartitionRuntimeOptions>,
+    ) {
+        let partition = runtime.into();
+        let runtime_options = partition.topic;
+        self.migration_import = partition.migration_import;
         self.runtime_options = runtime_options;
+        self.linked = runtime_options.geo_link_shadow;
         self.refresh_recovered_log_complete();
     }
 
-    /// Make this a partition that places its batches, as the topic's runtime
-    /// options do. Call it before the partition opens its WAL and takes its
-    /// first prepare: its segments hold one kind of batch for good.
+    /// Set whether this partition's next send places its batch. A live
+    /// partition takes the change: every batch it already holds keeps its
+    /// shape, and the first batch of the other shape starts the next
+    /// segment. A partition that places its batches keeps the long-term
+    /// log, so `true` makes it one for good.
     pub const fn set_places_batches(&mut self, places_batches: bool) {
         self.runtime_options.places_batches = places_batches;
+        if places_batches {
+            self.runtime_options.long_term_log = true;
+        }
     }
 
-    /// Whether this partition places its batches: a message prepare carries
-    /// the batch header and where the messages sit in the object store, not
-    /// the messages. A partition that follows another cluster's log takes no
-    /// batch at all, whatever its topic's options say.
+    /// Whether this partition's next send places its batch: a message
+    /// prepare carries the batch header and where the messages sit in the
+    /// object store, not the messages. A partition that follows another
+    /// cluster's log takes no batch at all, whatever its topic's options say.
+    ///
+    /// Only what the next send is depends on it. What the partition may hold
+    /// is [`Self::keeps_long_term_log`].
     #[must_use]
     pub const fn places_batches(&self) -> bool {
         self.runtime_options.places_batches && self.peer_log.is_none()
     }
 
-    /// The batch header of a message prepare this replica did not stamp,
-    /// checked in full. The prepare must carry what this partition's segments
-    /// hold: the whole batch, or a placed one.
+    /// Whether this partition keeps the long-term log: it holds batches of
+    /// either shape, rewrites its sealed segments into long-term segments
+    /// and publishes the manifest. A partition of this cluster's geo topic
+    /// in the `geo` or the `geo_tiered` mode does, whatever its current
+    /// mode. One that follows another cluster's log does not.
+    #[must_use]
+    pub const fn keeps_long_term_log(&self) -> bool {
+        self.runtime_options.keeps_long_term_log() && self.peer_log.is_none()
+    }
+
+    /// What the WAL segments of this partition hold. Fixed by what the
+    /// partition is, never by its current mode, since the layout is chosen
+    /// when the WAL opens.
+    #[must_use]
+    pub const fn segment_bodies(&self) -> SegmentBodies {
+        if self.keeps_long_term_log() {
+            SegmentBodies::Either
+        } else {
+            SegmentBodies::Whole
+        }
+    }
+
+    /// Whether this partition may hold a batch of the shape `placed`. A
+    /// partition that keeps the long-term log holds both, any other one
+    /// only whole batches.
+    #[must_use]
+    pub const fn holds_batches_of(&self, placed: bool) -> bool {
+        !placed || self.keeps_long_term_log()
+    }
+
+    /// The batch of a message prepare this replica did not stamp, checked in
+    /// full. The prepare must carry what this partition's segments may hold:
+    /// the whole batch, or a placed one. It must come from where this partition's
+    /// log does: a link, the clients of this cluster, or both after an import.
     pub(super) fn decode_received_batch(
         &self,
         message: &Message<PrepareHeader>,
-    ) -> Result<BatchHeader, IggyError> {
+    ) -> Result<PrepareBatch, IggyError> {
         let batch = decode_prepare_batch(message.as_slice())?;
-        if batch.placement.is_some() != self.places_batches() || self.peer_log.is_some() {
+        let accepted_origin = if let Some(start) = batch.linked
+            && let Some(fence) = self.import_fence()
+        {
+            message.header().op < fence.op
+                || (message.header().op > fence.op
+                    && matches!(start, LinkedStart::AfterGap { gap_start: 0 })
+                    && batch.header.base_offset == fence.target.next_offset)
+        } else {
+            self.holds_batches_from(batch.linked.is_some())
+        };
+        if !self.holds_batches_of(batch.placement.is_some())
+            || self.peer_log.is_some()
+            || !accepted_origin
+        {
             return Err(IggyError::CannotAppendMessage);
         }
-        Ok(batch.header)
+        Ok(batch)
+    }
+
+    /// Whether this partition's log takes a batch of a link (`linked`) or of
+    /// a client. A log a link feeds takes only the link's, an imported one
+    /// takes both, and any other only the clients'.
+    pub(super) const fn holds_batches_from(&self, linked: bool) -> bool {
+        if linked {
+            self.linked || self.migration_import
+        } else {
+            !self.linked
+        }
     }
 
     /// A replica whose materialization is missing lost the prepares it
@@ -269,15 +452,18 @@ where
         self.durability().is_persisted() && self.consumer_offset_durability().is_persisted()
     }
 
+    /// The topic options this partition runs with.
     #[must_use]
     pub const fn runtime_options(&self) -> TopicRuntimeOptions {
         self.runtime_options
     }
 
+    /// Set the at-rest encryptor of the stream, `None` for a plaintext one.
     pub fn set_encryptor(&mut self, encryptor: Option<Arc<EncryptorKind>>) {
         self.encryptor = encryptor;
     }
 
+    /// The at-rest encryptor of the stream, `None` for a plaintext one.
     #[must_use]
     pub const fn encryptor(&self) -> Option<&Arc<EncryptorKind>> {
         self.encryptor.as_ref()
@@ -292,7 +478,7 @@ where
     /// Microseconds past a segment's first batch at which a batch starts the
     /// next one, shared by materialization and the WAL. `None` rolls by size.
     #[must_use]
-    pub fn effective_segment_max_age(&self) -> Option<u64> {
+    pub const fn effective_segment_max_age(&self) -> Option<u64> {
         self.runtime_options.effective_segment_max_age()
     }
 
@@ -302,6 +488,8 @@ where
         self.runtime_options.durability
     }
 
+    /// The stable-storage requirement for an explicit consumer offset store
+    /// or delete.
     #[must_use]
     pub const fn consumer_offset_durability(&self) -> iggy_common::Durability {
         self.runtime_options.consumer_offset_durability

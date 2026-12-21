@@ -30,11 +30,15 @@ impl CommitErrorScope {
     /// Whether `error`, reported in this scope, proves that the server stored no offset. Any
     /// other error, a lost reply and a transport failure after the send leave the outcome
     /// unknown.
-    pub fn proves_nothing_stored(self, error: &IggyError) -> bool {
+    #[must_use]
+    pub const fn proves_nothing_stored(self, error: &IggyError) -> bool {
         match self {
             Self::Request => matches!(
                 error,
                 IggyError::FeatureUnavailable
+                    | IggyError::ClusterOperationActive
+                    | IggyError::ClusterMigrated
+                    | IggyError::ClusterImportClosed
                     | IggyError::InvalidIdentifier
                     | IggyError::TransientNotAccepted
                     | IggyError::HistoryUnavailable
@@ -116,6 +120,9 @@ mod tests {
     fn given_caller_condition_in_a_section_when_classifying_then_should_leave_outcome_unknown() {
         for error in [
             IggyError::FeatureUnavailable,
+            IggyError::ClusterOperationActive,
+            IggyError::ClusterMigrated,
+            IggyError::ClusterImportClosed,
             IggyError::DeferredPollCapacityExceeded,
             IggyError::InvalidOffset(0),
         ] {

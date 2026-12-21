@@ -15,10 +15,19 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    reason = "test code discards the results that it does not assert on, reuses names for each \
+              step and drops the values that it does not check with `let _`"
+)]
+
 use super::{
     CREATE_REPLY_BUDGET, CompletionKey, CompletionRelays, commit_retention_truncate,
     committed_reply_commit, decode_relayed_truncation, forward_completion_message,
-    handle_metadata_submit, relay_message, retention_truncate_request,
+    handle_metadata_submit, relay_message, reports_for_itself, retention_truncate_request,
     submit_client_request_on_owner,
 };
 use crate::dispatch::host::ServerHost;
@@ -36,6 +45,10 @@ use consensus::{
 use futures::FutureExt as _;
 use futures::channel::oneshot;
 use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssignment;
+
+use iggy_binary_protocol::requests::cluster::{
+    ReportClusterTransitionRequest, WirePlacementStep, WireStoreDuty,
+};
 use iggy_binary_protocol::requests::consumer_groups::CreateConsumerGroupRequest;
 use iggy_binary_protocol::requests::streams::CreateStreamRequest;
 use iggy_binary_protocol::requests::topics::{
@@ -104,6 +117,30 @@ fn result_body(code: u32, payload: &[u8]) -> Bytes {
     }
     body.extend_from_slice(payload);
     Bytes::from(body)
+}
+
+#[test]
+fn given_a_metadata_transition_report_when_relayed_should_stage_only_the_reporters_own_vote() {
+    let staged = ReportClusterTransitionRequest::MetadataStaged {
+        operation_id: 20,
+        node: 7,
+        incarnation: 0x17,
+    };
+    assert!(reports_for_itself(&staged, 7));
+    assert!(!reports_for_itself(&staged, 31));
+    let cut = ReportClusterTransitionRequest::MetadataCut {
+        operation_id: 20,
+        source_epoch: 1,
+        target_digest: 9,
+        cut_view: 4,
+    };
+    let confirmed = ReportClusterTransitionRequest::MetadataConfirmed {
+        operation_id: 20,
+        target_epoch: 2,
+        cut_op: 30,
+    };
+    assert!(reports_for_itself(&cut, 0));
+    assert!(reports_for_itself(&confirmed, 31));
 }
 
 /// The whole classification in one table: only a successful commit hands
@@ -239,6 +276,7 @@ impl CreateFixture {
             },
             derived_options: WireOptions::empty(),
             partitions,
+            initial_segments_count: 1,
         };
         Self {
             shard: Rc::new(shard),
@@ -299,7 +337,10 @@ impl CreateFixture {
                 reply,
                 ..
             }) => Some((namespace, reply)),
-            _ => panic!("only primary reads go to the owner"),
+            ShardFrame::Consensus { .. }
+            | ShardFrame::Replica { .. }
+            | ShardFrame::Lifecycle(_)
+            | _ => panic!("only primary reads go to the owner"),
         }
     }
 }
@@ -383,6 +424,7 @@ async fn assert_reply_waits_for_owner(answer: PartitionReadReply) {
 #[compio::test]
 async fn given_committed_create_when_partition_is_unbuilt_should_hold_reply_until_insert() {
     assert_reply_waits_for_owner(PartitionReadReply::Primary {
+        configuration_epoch: 0,
         view: 0,
         primary: PRIMARY,
     })
@@ -450,6 +492,7 @@ async fn given_committed_create_when_owner_inbox_refuses_a_read_should_wait_for_
     assert_eq!(namespace, IggyNamespace::new(0, 0, 0));
     answer_to
         .try_send(PartitionReadReply::Primary {
+            configuration_epoch: 0,
             view: 0,
             primary: PRIMARY,
         })
@@ -502,6 +545,7 @@ async fn given_committed_create_when_one_owner_inbox_refuses_should_wait_for_the
         .expect("the full owner took one read");
     assert_eq!(taken, IggyNamespace::new(0, 0, 0));
     let primary = || PartitionReadReply::Primary {
+        configuration_epoch: 0,
         view: 0,
         primary: PRIMARY,
     };
@@ -1686,6 +1730,85 @@ fn given_largest_lifecycle_batch_when_relayed_should_parse_as_forward_completion
     assert_eq!(relay.body(), &request.to_bytes()[..]);
 }
 
+#[test]
+fn given_a_relayed_transition_report_when_it_speaks_for_another_node_should_refuse_it() {
+    let witness = |acked_nodes| ReportClusterTransitionRequest::Confirmed {
+        operation_id: 9,
+        namespace: 1,
+        partition_incarnation: 1,
+        target_epoch: 1,
+        confirm_op: 4,
+        acked_nodes,
+    };
+    assert!(reports_for_itself(&witness(0b0010), BACKUP));
+    assert!(!reports_for_itself(&witness(0b0110), BACKUP));
+    assert!(!reports_for_itself(&witness(0), BACKUP));
+    assert!(!reports_for_itself(&witness(0), 32));
+
+    let bind = |slot| ReportClusterTransitionRequest::BindStaticDisk {
+        slot,
+        incarnation: 7,
+    };
+    assert!(reports_for_itself(&bind(BACKUP), BACKUP));
+    assert!(!reports_for_itself(&bind(0), BACKUP));
+
+    let release = |node| ReportClusterTransitionRequest::Released {
+        operation_id: 9,
+        node,
+        incarnation: 7,
+    };
+    assert!(reports_for_itself(&release(BACKUP), BACKUP));
+    assert!(!reports_for_itself(&release(2), BACKUP));
+    let bound_release = |node| ReportClusterTransitionRequest::BoundSourceReleased {
+        operation_id: 9,
+        node,
+        incarnation: 7,
+    };
+    assert!(reports_for_itself(&bound_release(BACKUP), BACKUP));
+    assert!(!reports_for_itself(&bound_release(2), BACKUP));
+
+    let placement = ReportClusterTransitionRequest::AdvancePlacement {
+        operation_id: 9,
+        expected_revision: 3,
+        step: WirePlacementStep::Settle,
+    };
+    assert!(!reports_for_itself(&placement, BACKUP));
+
+    let staged = |staged_nodes| ReportClusterTransitionRequest::Staged {
+        operation_id: 9,
+        namespace: 1,
+        partition_incarnation: 1,
+        source_epoch: 0,
+        staged_nodes,
+    };
+    assert!(reports_for_itself(&staged(0b1000), BACKUP));
+    assert!(!reports_for_itself(&staged(0b1010), BACKUP));
+    assert!(!reports_for_itself(&staged(0), 32));
+
+    let checked = |node| ReportClusterTransitionRequest::PartitionStoreChecked {
+        operation_id: 9,
+        expected_revision: 10,
+        node,
+        blocker: None,
+    };
+    assert!(reports_for_itself(&checked(BACKUP), BACKUP));
+    assert!(!reports_for_itself(&checked(2), BACKUP));
+
+    let store = |node, duty| ReportClusterTransitionRequest::StoreDuty { node, duty };
+    assert!(reports_for_itself(
+        &store(BACKUP, WireStoreDuty::ClaimReleased),
+        BACKUP
+    ));
+    assert!(!reports_for_itself(
+        &store(0, WireStoreDuty::Claimed),
+        BACKUP
+    ));
+    assert!(!reports_for_itself(
+        &store(BACKUP, WireStoreDuty::TransferClaim),
+        BACKUP
+    ));
+}
+
 /// Reconcile passes can be as far apart as the longest periodic interval,
 /// so only a resolved completion may lose its record.
 #[compio::test]
@@ -1998,4 +2121,18 @@ async fn given_relayed_revocation_when_primary_resolved_it_should_propose_nothin
             "the relay of {case}"
         );
     }
+}
+
+#[test]
+fn given_a_migration_producer_blocker_when_forwarded_should_require_its_own_node() {
+    let report = ReportClusterTransitionRequest::MigrationProducerState {
+        operation_id: 7,
+        namespace: 1,
+        incarnation: 2,
+        configuration_epoch: 3,
+        node: 4,
+        disk: 5,
+    };
+    assert!(reports_for_itself(&report, 4));
+    assert!(!reports_for_itself(&report, 2));
 }

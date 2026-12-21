@@ -170,7 +170,26 @@ pub struct MemberResult {
     pub partitions: Vec<u32>,
 }
 
-/// The reply of a raw request.
+/// The offset that a consumer or a consumer group stored in one partition.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConsumerOffsetResult {
+    pub partition_id: u32,
+    pub current_offset: u64,
+    pub stored_offset: u64,
+}
+
+/// A consumer group in the list of the groups of a topic.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConsumerGroupSummaryResult {
+    pub id: u32,
+    pub name: String,
+    pub partitions_count: u32,
+    pub members_count: u32,
+}
+
+/// The bytes of the reply of a raw request, or of a snapshot archive, as hex.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RawResult {
@@ -179,6 +198,10 @@ pub struct RawResult {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "one flag per property of an option, as the canonical result form has it"
+)]
 pub struct OptionSpecResult {
     pub key: String,
     pub kind: String,
@@ -204,6 +227,37 @@ pub struct UserDetailsResult {
     pub options: Options,
 }
 
+/// A user in the list of users.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UserResult {
+    pub id: u32,
+    pub username: String,
+    /// `active` or `inactive`.
+    pub status: String,
+    pub created_at: u64,
+    pub options: Options,
+}
+
+/// A personal access token in the list of the tokens of a user. The list
+/// never holds the secret.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PersonalAccessTokenResult {
+    pub name: String,
+    /// Microseconds, or null for a token that never expires. The field is
+    /// never absent.
+    #[serde(deserialize_with = "nullable")]
+    pub expiry_at: Option<u64>,
+}
+
+/// The secret of a new personal access token, which only its create returns.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawPersonalAccessTokenResult {
+    pub token: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PermissionsResult {
@@ -212,6 +266,10 @@ pub struct PermissionsResult {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "one flag per global permission, as the canonical result form has it"
+)]
 pub struct GlobalPermissionsResult {
     pub manage_servers: bool,
     pub read_servers: bool,
@@ -231,6 +289,106 @@ pub struct GlobalPermissionsResult {
 pub struct ReceivedMessageResult {
     pub partition_id: u32,
     pub message: MessageResult,
+}
+
+/// A connected client in the list of clients.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClientInfoResult {
+    pub client_id: u32,
+    /// Null for a client that has not signed in. The field is never absent.
+    #[serde(deserialize_with = "nullable")]
+    pub user_id: Option<u32>,
+    pub address: String,
+    pub transport: String,
+    pub consumer_groups_count: u32,
+}
+
+/// A connected client with the consumer groups that it joined.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClientInfoDetailsResult {
+    pub client_id: u32,
+    #[serde(deserialize_with = "nullable")]
+    pub user_id: Option<u32>,
+    pub address: String,
+    pub transport: String,
+    pub consumer_groups_count: u32,
+    pub consumer_groups: Vec<ClientConsumerGroupResult>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[expect(
+    clippy::struct_field_names,
+    reason = "the field names are the result keys of the canonical form"
+)]
+pub struct ClientConsumerGroupResult {
+    pub stream_id: u32,
+    pub topic_id: u32,
+    pub group_id: u32,
+}
+
+/// The stats of a server. Sizes are byte counts, `run_time` is a duration and
+/// `start_time` a timestamp, both in microseconds.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StatsResult {
+    pub process_id: u32,
+    pub cpu_usage: f64,
+    pub total_cpu_usage: f64,
+    pub memory_usage: u64,
+    pub total_memory: u64,
+    pub available_memory: u64,
+    pub run_time: u64,
+    pub start_time: u64,
+    pub read_bytes: u64,
+    pub written_bytes: u64,
+    pub messages_size_bytes: u64,
+    pub streams_count: u32,
+    pub topics_count: u32,
+    pub partitions_count: u32,
+    pub segments_count: u32,
+    pub messages_count: u64,
+    pub clients_count: u32,
+    pub consumer_groups_count: u32,
+    pub hostname: String,
+    pub os_name: String,
+    pub os_version: String,
+    pub kernel_version: String,
+    pub iggy_server_version: String,
+    /// Null when the version is not a semantic version. The field is never
+    /// absent.
+    #[serde(deserialize_with = "nullable")]
+    pub iggy_server_semver: Option<u32>,
+    /// The cache metrics of each partition, in any order.
+    pub cache_metrics: Vec<CacheMetricsResult>,
+    pub threads_count: u32,
+    pub free_disk_space: u64,
+    pub total_disk_space: u64,
+    pub open_files_count: u64,
+    pub open_files_limit: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CacheMetricsResult {
+    pub stream_id: u32,
+    pub topic_id: u32,
+    pub partition_id: u32,
+    pub hits: u64,
+    pub misses: u64,
+    pub hit_ratio: f64,
+}
+
+/// One page of a list. `next` is the cursor of the next page as its text,
+/// or null on the last page. The field is never absent.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PageResult<T> {
+    pub items: Vec<T>,
+    #[serde(deserialize_with = "nullable")]
+    pub next: Option<String>,
 }
 
 /// The cluster roster that a node gives a client, with the addresses that
@@ -281,6 +439,10 @@ fn nullable<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "tests check side effects and validation errors"
+)]
 mod tests {
     use super::*;
     use crate::wire::RESULT_FIELDS;
@@ -329,12 +491,22 @@ mod tests {
         trace::<TopicDetailsResult>(&numbers);
         trace::<PolledMessagesResult>(&numbers);
         trace::<ConsumerGroupResult>(&numbers);
+        trace::<ConsumerOffsetResult>(&numbers);
+        trace::<ConsumerGroupSummaryResult>(&numbers);
         trace::<RawResult>(&numbers);
         trace::<OptionSpecResult>(&numbers);
         trace::<UserDetailsResult>(&numbers);
+        trace::<UserResult>(&numbers);
+        trace::<PersonalAccessTokenResult>(&numbers);
+        trace::<RawPersonalAccessTokenResult>(&numbers);
         trace::<ReceivedMessageResult>(&numbers);
         trace::<ClusterMetadataResult>(&numbers);
         trace::<ConnectionInfoResult>(&numbers);
+        trace::<ClientInfoResult>(&numbers);
+        trace::<ClientInfoDetailsResult>(&numbers);
+        trace::<StatsResult>(&numbers);
+        trace::<PageResult<StreamResult>>(&numbers);
+        trace::<PageResult<PartitionResult>>(&numbers);
         let numbers = numbers.into_inner();
         let listed: BTreeSet<&str> = RESULT_FIELDS.into_iter().collect();
         assert_eq!(numbers.u64, listed);
@@ -412,6 +584,11 @@ mod tests {
             visitor.visit_u8(0)
         }
 
+        fn deserialize_f64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, TraceError> {
+            self.other();
+            visitor.visit_f64(0.0)
+        }
+
         fn deserialize_bool<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, TraceError> {
             visitor.visit_bool(false)
         }
@@ -446,14 +623,14 @@ mod tests {
             visitor: V,
         ) -> Result<V::Value, TraceError> {
             visitor.visit_map(Fields {
-                fields,
+                names: fields,
                 next: 0,
                 numbers: self.numbers,
             })
         }
 
         serde::forward_to_deserialize_any! {
-            i8 i16 i32 i64 i128 u128 f32 f64 char bytes byte_buf unit unit_struct
+            i8 i16 i32 i64 i128 u128 f32 char bytes byte_buf unit unit_struct
             newtype_struct tuple tuple_struct enum identifier ignored_any
         }
     }
@@ -506,7 +683,7 @@ mod tests {
     }
 
     struct Fields<'a> {
-        fields: &'static [&'static str],
+        names: &'static [&'static str],
         next: usize,
         numbers: &'a RefCell<Numbers>,
     }
@@ -518,7 +695,7 @@ mod tests {
             &mut self,
             seed: S,
         ) -> Result<Option<S::Value>, TraceError> {
-            let Some(&field) = self.fields.get(self.next) else {
+            let Some(&field) = self.names.get(self.next) else {
                 return Ok(None);
             };
             let key: StrDeserializer<'_, TraceError> = field.into_deserializer();
@@ -529,7 +706,7 @@ mod tests {
             &mut self,
             seed: S,
         ) -> Result<S::Value, TraceError> {
-            let field = self.fields[self.next];
+            let field = self.names[self.next];
             self.next += 1;
             seed.deserialize(Tracer {
                 field,

@@ -21,7 +21,7 @@ use strum::{AsRefStr, Display as StrumDisplay, EnumString};
 
 /// Node role within the cluster
 #[derive(
-    Debug, Serialize, Deserialize, PartialEq, Clone, Copy, AsRefStr, StrumDisplay, EnumString,
+    Debug, Serialize, Deserialize, PartialEq, Eq, Clone, Copy, AsRefStr, StrumDisplay, EnumString,
 )]
 #[serde(rename_all = "lowercase")]
 #[strum(serialize_all = "lowercase")]
@@ -38,8 +38,8 @@ impl TryFrom<u8> for ClusterNodeRole {
 
     fn try_from(value: u8) -> Result<Self, Self::Error> {
         match value {
-            v if v == ClusterNodeRole::Leader as u8 => Ok(ClusterNodeRole::Leader),
-            v if v == ClusterNodeRole::Follower as u8 => Ok(ClusterNodeRole::Follower),
+            v if v == Self::Leader as u8 => Ok(Self::Leader),
+            v if v == Self::Follower as u8 => Ok(Self::Follower),
             _ => Err(IggyError::InvalidCommand),
         }
     }

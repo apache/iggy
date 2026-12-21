@@ -18,16 +18,20 @@
 package tcp
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"fmt"
 	"net"
+	"runtime"
+	"runtime/debug"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	iggcon "github.com/apache/iggy/foreign/go/contracts"
 	ierror "github.com/apache/iggy/foreign/go/errors"
+	"github.com/apache/iggy/foreign/go/internal/batch"
 	"github.com/apache/iggy/foreign/go/internal/command"
 	"github.com/apache/iggy/foreign/go/internal/vsr"
 	"github.com/stretchr/testify/assert"
@@ -463,6 +467,122 @@ func TestExchange_SessionEvictionLeavesASentWriteUncertainUntilTheResetDropsIt(t
 	}
 }
 
+// overwriteRequestBuffers writes over the buffers that the request pool hands
+// out next, as the requests after a call do.
+func overwriteRequestBuffers() {
+	taken := make([]*[]byte, 8)
+	for index := range taken {
+		taken[index] = acquireRequestBuf()
+		buffer := (*taken[index])[:cap(*taken[index])]
+		for offset := range buffer {
+			buffer[offset] = 0xFF
+		}
+	}
+	for _, buffer := range taken {
+		releaseRequestBuf(buffer)
+	}
+}
+
+// A retained send owns its frame and its route query. The request buffer of
+// the call goes back to its pool, and the replay must not read it.
+func TestSendMessages_RetainedReplayOutlivesItsRequestBuffer(t *testing.T) {
+	client, serverConn := newOfflinePipeClient(t)
+	var resolving atomic.Bool
+	server := servePartitionOperations(t, serverConn, func(_ int, read request) []byte {
+		switch {
+		case read.operation() != vsr.OperationSendMessages:
+			return nil
+		case resolving.Load():
+			return committedReply(read, 0)
+		default:
+			// 57 leaves the send uncertain, until its caller stops waiting.
+			return statusReplyFrame(read.operation(), uint32(ierror.TransientNotCommittedCode), nil)
+		}
+	})
+	stream, topic := numericIdentifier(t, 1), numericIdentifier(t, 2)
+	message, err := iggcon.NewIggyMessage([]byte("payload"))
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+
+	_, err = client.SendMessages(ctx, stream, topic, iggcon.PartitionId(0), []iggcon.IggyMessage{message})
+
+	var uncertain ierror.OperationUncertain
+	require.ErrorAs(t, err, &uncertain)
+	overwriteRequestBuffers()
+	client.operations.mu.Lock()
+	retained := client.operations.retained[uncertain.OperationID]
+	client.operations.mu.Unlock()
+	require.NotNil(t, retained)
+	key := newTopicKey(stream, topic)
+	require.Equal(t, binary.LittleEndian.AppendUint32([]byte(key.stream+key.topic), 0), retained.query,
+		"the retained operation names the partition that the send went to")
+
+	resolving.Store(true)
+	resolveCtx, cancelResolve := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancelResolve()
+	require.NoError(t, client.ResolveOperation(resolveCtx, uncertain.OperationID))
+
+	sends := requestsFor(server.recorded(), vsr.OperationSendMessages)
+	require.Greater(t, len(sends), 1)
+	require.Equal(t, sends[0], sends[len(sends)-1], "the replay is the frame that the server first read")
+}
+
+// largestPooledRequestBuf is the most capacity among the buffers that the
+// request pool hands out next.
+func largestPooledRequestBuf() int {
+	taken := make([]*[]byte, 8)
+	largest := 0
+	for index := range taken {
+		taken[index] = acquireRequestBuf()
+		largest = max(largest, cap(*taken[index]))
+	}
+	for _, buffer := range taken {
+		releaseRequestBuf(buffer)
+	}
+	return largest
+}
+
+// TestSendMessages_ALongerBatchKeepsTheRequestBufferPooled pins the growth of
+// the request buffer. A batch that fits the ceiling of the pool grows the
+// buffer that a shorter batch left, and the pool takes the grown buffer back.
+func TestSendMessages_ALongerBatchKeepsTheRequestBufferPooled(t *testing.T) {
+	if raceEnabled {
+		t.Skip("the race detector makes sync.Pool drop entries at random")
+	}
+	// One P and no collection, so an acquire takes the buffer that the
+	// release before it put back. The two collections empty the pool first.
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+	runtime.GC()
+	runtime.GC()
+	defer debug.SetGCPercent(debug.SetGCPercent(-1))
+	client, serverConn := newOfflinePipeClient(t)
+	servePartitionOperations(t, serverConn, func(_ int, read request) []byte {
+		if read.operation() != vsr.OperationSendMessages {
+			return nil
+		}
+		return committedReply(read, 0)
+	})
+	stream, topic := numericIdentifier(t, 1), numericIdentifier(t, 2)
+	payload := make([]byte, 204)
+	send := func(count int) {
+		messages := make([]iggcon.IggyMessage, count)
+		for index := range messages {
+			messages[index].Payload = payload
+		}
+		_, err := client.SendMessages(context.Background(), stream, topic, iggcon.PartitionId(0), messages)
+		require.NoError(t, err)
+	}
+
+	send(13500)
+	left := largestPooledRequestBuf()
+	require.Greater(t, left+left/4, maxPooledBufSize, "a quarter over the buffer of the shorter batch passes the ceiling")
+
+	send(16384)
+
+	assert.Greater(t, largestPooledRequestBuf(), left, "the pool holds the buffer that the longer batch grew")
+}
+
 func TestExchange_LostLinkKeepsTheSessionAndTheSentWrite(t *testing.T) {
 	for _, event := range []struct {
 		name   string
@@ -820,8 +940,8 @@ func TestSendMessages_CachesTheContextAndRefreshesItOnceAfterARefusal(t *testing
 			return replyFrame(vsr.OperationSendMessages, zeroConfirmations())
 		}
 	})
-	// The encoder compresses payloads of 32 bytes or more in place, so a second
-	// encode of this batch changes the frame.
+	// The encoder compresses payloads in place, so a second encode of this
+	// batch changes the frame.
 	message, err := iggcon.NewIggyMessage([]byte("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ+/"))
 	require.NoError(t, err)
 	send := func(servedIncarnation, acceptedIncarnation uint64) error {
@@ -884,4 +1004,203 @@ func partitionDetailsBody(id uint32, members, inSyncMembers []uint8) []byte {
 	body = append(body, members...)
 	body = append(body, uint8(len(inSyncMembers)))
 	return append(body, inSyncMembers...)
+}
+
+// A sign-in between OperationContext and the send ends the call, so the send
+// does not go out under the new session.
+func TestSendMessages_StartedBeforeASignInEndsWithoutAWrite(t *testing.T) {
+	client, serverConn := newPipeClient(t)
+	server := servePartitionOperations(t, serverConn, func(_ int, _ request) []byte {
+		return replyFrame(vsr.OperationSendMessages, nil)
+	})
+	ctx, cancel := client.OperationContext(context.Background())
+	defer cancel()
+
+	client.mtx.Lock()
+	client.endSignInEpochLocked(nil)
+	client.mtx.Unlock()
+
+	message, err := iggcon.NewIggyMessage([]byte("payload"))
+	require.NoError(t, err)
+	_, err = client.SendMessages(ctx, numericIdentifier(t, 3), numericIdentifier(t, 2),
+		iggcon.PartitionId(1), []iggcon.IggyMessage{message})
+	require.ErrorIs(t, err, ierror.ErrUnauthenticated)
+	for _, read := range server.recorded() {
+		assert.NotEqual(t, vsr.OperationSendMessages, read.operation(), "the send was written")
+	}
+}
+
+// A send whose context ended before it starts is not written.
+func TestSendMessages_WithAnEndedContextIsNotAccepted(t *testing.T) {
+	client, serverConn := newPipeClient(t)
+	server := servePartitionOperations(t, serverConn, func(_ int, _ request) []byte {
+		return replyFrame(vsr.OperationSendMessages, nil)
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	message, err := iggcon.NewIggyMessage([]byte("payload"))
+	require.NoError(t, err)
+	_, err = client.SendMessages(ctx, numericIdentifier(t, 3), numericIdentifier(t, 2),
+		iggcon.PartitionId(1), []iggcon.IggyMessage{message})
+	require.ErrorIs(t, err, ierror.ErrTransientNotAccepted)
+	assert.Empty(t, server.recorded())
+}
+
+// A wrapper that works on polled messages sees the end of the sign-in that the
+// poll started in, and a later call does not.
+func TestSessionErr_FollowsTheSignInOfTheCall(t *testing.T) {
+	client, _ := newPipeClient(t)
+	ctx, cancel := client.DeferredContext(context.Background(), time.Minute)
+	defer cancel()
+	require.NoError(t, client.SessionErr(ctx))
+
+	client.mtx.Lock()
+	client.endSignInEpochLocked(nil)
+	client.mtx.Unlock()
+
+	require.ErrorIs(t, client.SessionErr(ctx), ierror.ErrUnauthenticated)
+	require.NoError(t, ctx.Err())
+	later, cancelLater := client.DeferredContext(context.Background(), time.Minute)
+	defer cancelLater()
+	require.NoError(t, client.SessionErr(later))
+}
+
+// A call of one client with the context of another keeps its own sign-in.
+func TestSessionErr_KeepsTheSignInsOfNestedClientsApart(t *testing.T) {
+	endSignIn := func(client *IggyTcpClient) {
+		client.mtx.Lock()
+		defer client.mtx.Unlock()
+		client.endSignInEpochLocked(nil)
+	}
+	for name, start := range map[string]func(*IggyTcpClient, context.Context) (context.Context, context.CancelFunc){
+		"operation": (*IggyTcpClient).OperationContext,
+		"deferred": func(client *IggyTcpClient, ctx context.Context) (context.Context, context.CancelFunc) {
+			return client.DeferredContext(ctx, time.Minute)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			outer, _ := newPipeClient(t)
+			inner, serverConn := newPipeClient(t)
+			server := servePartitionOperations(t, serverConn, func(_ int, _ request) []byte {
+				return replyFrame(vsr.OperationSendMessages, zeroConfirmations())
+			})
+			outerCtx, cancelOuter := start(outer, context.Background())
+			defer cancelOuter()
+			innerCtx, cancelInner := start(inner, outerCtx)
+			defer cancelInner()
+
+			endSignIn(outer)
+			require.ErrorIs(t, outer.SessionErr(innerCtx), ierror.ErrUnauthenticated)
+			require.NoError(t, inner.SessionErr(innerCtx))
+			send := func(ctx context.Context) error {
+				_, err := inner.SendMessages(ctx, numericIdentifier(t, 3), numericIdentifier(t, 2),
+					iggcon.PartitionId(1), []iggcon.IggyMessage{{Payload: []byte("payload")}})
+				return err
+			}
+			require.NoError(t, send(outerCtx))
+			require.NoError(t, send(innerCtx))
+
+			endSignIn(inner)
+			require.ErrorIs(t, inner.SessionErr(innerCtx), ierror.ErrUnauthenticated)
+			written := len(server.recorded())
+			require.ErrorIs(t, send(innerCtx), ierror.ErrUnauthenticated)
+			assert.Len(t, server.recorded(), written, "the send was written")
+		})
+	}
+}
+
+// CheckSendSize accepts the longest request that can be sent and refuses one
+// more byte with the error that sending it returns.
+func TestCheckSendSize_FailsAsTheSendDoes(t *testing.T) {
+	// The request header, 26 bytes of metadata with numeric ids and a partition
+	// id, the batch header and the headers of two messages.
+	const fixed = vsr.HeaderSize + 26 + batch.HeaderSize + 2*batch.MessageHeaderSize
+	const userHeaders = 1000
+	streamId, topicId, partitioning := numericIdentifier(t, 3), numericIdentifier(t, 2), iggcon.PartitionId(1)
+	for _, test := range []struct {
+		name            string
+		maxPendingBytes int
+		extra           int
+		want            error
+	}{
+		{"longest", DefaultMaxPendingOperationBytes, 0, nil},
+		{"above the pending limit", DefaultMaxPendingOperationBytes, 1, ierror.ErrInvalidSizeBytes},
+		{"longest frame", 2 * vsr.MaxFrameSize, 0, nil},
+		{"above the frame limit", 2 * vsr.MaxFrameSize, 1, ierror.ErrInvalidConfiguration},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			client, serverConn := newPipeClient(t)
+			servePartitionOperations(t, serverConn, func(_ int, _ request) []byte {
+				return replyFrame(vsr.OperationSendMessages, zeroConfirmations())
+			})
+			client.config.maxPendingBytes = test.maxPendingBytes
+			client.operations = newOperationRegistry(DefaultMaxPendingOperations, test.maxPendingBytes)
+			payloads := vsr.MaxFrameSize - fixed - userHeaders + test.extra
+			payload := make([]byte, payloads-payloads/2)
+			messages := []iggcon.IggyMessage{
+				{Payload: payload, UserHeaders: make([]byte, userHeaders)},
+				{Payload: payload[:payloads/2]},
+			}
+
+			_, err := client.SendMessages(context.Background(), streamId, topicId, partitioning, messages)
+			require.ErrorIs(t, err, test.want)
+			require.ErrorIs(t, client.CheckSendSize(streamId, topicId, partitioning, len(messages),
+				uint64(payloads), userHeaders), test.want)
+		})
+	}
+}
+
+// Each kind of partitioning is sent as a partition id, so its own value does
+// not count.
+func TestCheckSendSize_CountsThePartitionIdOfEachKind(t *testing.T) {
+	client, _ := newPipeClient(t)
+	const longest = vsr.MaxFrameSize - vsr.HeaderSize - 26 - batch.HeaderSize - batch.MessageHeaderSize
+	key, err := iggcon.EntityIdString("a key longer than a partition id")
+	require.NoError(t, err)
+	for _, partitioning := range []iggcon.Partitioning{iggcon.PartitionId(1), iggcon.None(), key} {
+		check := func(payloads uint64) error {
+			return client.CheckSendSize(numericIdentifier(t, 3), numericIdentifier(t, 2), partitioning, 1, payloads, 0)
+		}
+		require.NoError(t, check(longest))
+		require.ErrorIs(t, check(longest+1), ierror.ErrInvalidSizeBytes)
+	}
+}
+
+// The caller passes the compressed length, so compression changes no size.
+func TestCheckSendSize_CountsCompressedPayloads(t *testing.T) {
+	const longest = vsr.MaxFrameSize - vsr.HeaderSize - 26 - batch.HeaderSize - batch.MessageHeaderSize
+	for _, compression := range []iggcon.IggyMessageCompression{
+		iggcon.MESSAGE_COMPRESSION_S2, iggcon.MESSAGE_COMPRESSION_S2_BETTER, iggcon.MESSAGE_COMPRESSION_S2_BEST,
+	} {
+		client, _ := newPipeClient(t)
+		client.MessageCompression = compression
+		require.Equal(t, compression, client.PayloadCompression())
+		check := func(messagesCount int, payloads, userHeaders uint64) error {
+			return client.CheckSendSize(numericIdentifier(t, 3), numericIdentifier(t, 2), iggcon.PartitionId(1),
+				messagesCount, payloads, userHeaders)
+		}
+		require.NoError(t, check(1, longest, 0))
+		require.ErrorIs(t, check(1, longest+1, 0), ierror.ErrInvalidSizeBytes)
+		require.NoError(t, check(1, 0, longest))
+		require.ErrorIs(t, check(1, 0, longest+1), ierror.ErrInvalidSizeBytes)
+		require.ErrorIs(t, check(1, longest, 1), ierror.ErrInvalidSizeBytes)
+		require.ErrorIs(t, check(vsr.MaxFrameSize/batch.MessageHeaderSize, 0, 0), ierror.ErrInvalidSizeBytes)
+	}
+}
+
+func TestSendCompressedMessages_SendsThePayloadAsItIs(t *testing.T) {
+	client, serverConn := newPipeClient(t)
+	client.MessageCompression = iggcon.MESSAGE_COMPRESSION_S2
+	var sent []byte
+	servePartitionOperations(t, serverConn, func(_ int, read request) []byte {
+		sent = read.payload
+		return replyFrame(vsr.OperationSendMessages, zeroConfirmations())
+	})
+	payload := bytes.Repeat([]byte("compressed"), 10)
+
+	_, err := client.SendCompressedMessages(context.Background(), numericIdentifier(t, 3), numericIdentifier(t, 2),
+		iggcon.PartitionId(1), []iggcon.IggyMessage{{Payload: payload}})
+	require.NoError(t, err)
+	require.True(t, bytes.HasSuffix(sent, payload), "the payload was compressed again")
 }

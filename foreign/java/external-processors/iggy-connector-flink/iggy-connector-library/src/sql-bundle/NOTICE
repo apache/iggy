@@ -1,0 +1,27 @@
+================================================================
+
+The flink-sql-connector jar bundles components licensed under the Apache
+License, Version 2.0, which carry the following notices.
+
+Apache Commons Lang
+Copyright 2001-2026 The Apache Software Foundation
+
+Apache HttpClient
+Copyright 1999-2021 The Apache Software Foundation
+
+Apache HttpComponents Core HTTP/1.1
+Copyright 2005-2021 The Apache Software Foundation
+
+Apache HttpComponents Core HTTP/2
+Copyright 2005-2021 The Apache Software Foundation
+
+Jackson JSON processor
+Copyright 2007-, Tatu Saloranta (tatu.saloranta@iki.fi)
+
+The Netty Project
+Copyright 2014 The Netty Project
+
+Netty contains a modified portion of Apache Harmony:
+
+Apache Harmony
+Copyright 2006, 2010 The Apache Software Foundation.

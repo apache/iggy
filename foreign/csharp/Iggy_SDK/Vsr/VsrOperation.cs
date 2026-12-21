@@ -45,6 +45,7 @@ internal enum VsrOperation : byte
     ShadowTopic = 76,
     ManageClusterResolved = 77,
     BindClusterNode = 78,
+    ReportClusterTransition = 79,
 
     CreateStream = 128,
     // 129 was UpdateStream. Never reuse it.
@@ -96,6 +97,7 @@ internal static class VsrOperations
         CommandCodes.GET_STATS_CODE,
         CommandCodes.GET_SNAPSHOT_CODE,
         CommandCodes.GET_CLUSTER_METADATA_CODE,
+        CommandCodes.GET_CLUSTER_IDENTITY_CODE,
         CommandCodes.GET_METADATA_CHANGES_CODE,
         CommandCodes.GET_ME_CODE,
         CommandCodes.GET_CLIENT_CODE,
@@ -113,6 +115,9 @@ internal static class VsrOperations
         CommandCodes.GET_CONSUMER_GROUPS_CODE,
         CommandCodes.SYNC_CONSUMER_GROUP_CODE,
         CommandCodes.GET_PARTITION_ROUTE_CODE,
+        CommandCodes.GET_PARTITION_EPOCH_ROUTE_CODE,
+        CommandCodes.GET_CLUSTER_MEMBERS_CODE,
+        CommandCodes.GET_CLUSTER_OPERATION_CODE,
     ];
 
     /// <summary>

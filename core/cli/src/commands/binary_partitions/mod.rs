@@ -15,6 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
+/// `iggy partition create`.
 pub mod create_partitions;
+/// `iggy partition delete`.
 pub mod delete_partitions;
+/// `iggy partition list`.
 pub mod get_partitions;

@@ -46,14 +46,22 @@ thread_local! {
     // `Result`, so it cannot be a global `OnceLock`. compio is thread-per-core;
     // keep one client per thread. The `Rc` inner makes cloning cheap, so callers
     // take an owned handle. The issuer's host is looked up off the shard thread.
-    static HTTP_CLIENT: cyper::Client = cyper::Client::builder()
+    // The build loads the TLS backend, which can fail on the host, so the
+    // failure is kept and every fetch on this thread reports it.
+    static HTTP_CLIENT: Result<cyper::Client, String> = cyper::Client::builder()
         .custom_resolver(iggy_object_store::ShardResolver::default())
         .build()
-        .expect("failed to build cyper HTTP client for JWKS");
+        .map_err(|error| error.to_string());
 }
 
-fn get_http_client() -> cyper::Client {
-    HTTP_CLIENT.with(cyper::Client::clone)
+fn get_http_client() -> Result<cyper::Client, IggyError> {
+    HTTP_CLIENT.with(|client| {
+        client.clone().map_err(|reason| {
+            IggyError::CannotFetchJwks(format!(
+                "failed to build cyper HTTP client for JWKS: {reason}"
+            ))
+        })
+    })
 }
 
 /// JWK key type enumeration
@@ -125,10 +133,12 @@ impl JwksClient {
     /// treated as a known-absent `kid` and rejected without an outbound request.
     /// This keeps an unauthenticated caller replaying unknown `kid`s from
     /// amplifying into unbounded fetches against the issuer's JWKS endpoint.
-    // The per-issuer guard is deliberately held across the JWKS fetch: that hold
-    // is what serialises concurrent misses onto a single outbound request. Drop-
-    // tightening would release it before the await and defeat the single-flight.
-    #[allow(clippy::significant_drop_tightening)]
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the per-issuer guard is held across the JWKS fetch on purpose: that hold \
+                  serialises concurrent misses onto one outbound request, and releasing it \
+                  before the await would defeat the single flight"
+    )]
     pub async fn get_key(
         &self,
         issuer: &str,
@@ -148,9 +158,9 @@ impl JwksClient {
         // Take the per-issuer guard so concurrent misses serialise onto one
         // fetch. Clone the Arc out and drop the DashMap entry lock before the
         // await, so no shard lock is held across the network I/O.
-        let entry = self.refresh_guards.entry(issuer.to_string()).or_default();
-        let guard = entry.value().clone();
-        drop(entry);
+        let guard_entry = self.refresh_guards.entry(issuer.to_string()).or_default();
+        let guard = guard_entry.value().clone();
+        drop(guard_entry);
         let mut last_fetch = guard.lock().await;
 
         // A prior holder of the guard may have populated our kid while we waited.
@@ -183,7 +193,7 @@ impl JwksClient {
         // The cyper client is `!Send`; callers reached from the axum extractor
         // wrap this future in `SendWrapper` (see `http::extractor`), so it is
         // free to await cyper directly here.
-        let client = get_http_client();
+        let client = get_http_client()?;
         let request = client
             .get(jwks_url)
             .map_err(|e| IggyError::CannotFetchJwks(format!("Failed to build request: {e}")))?
@@ -216,7 +226,7 @@ impl JwksClient {
             .collect();
 
         for key in keys_to_remove {
-            self.cache.remove(&key);
+            let _: Option<(CacheKey, DecodingKey)> = self.cache.remove(&key);
         }
 
         for key in jwks.keys {
@@ -252,7 +262,7 @@ impl JwksClient {
                     issuer: issuer.to_string(),
                     kid,
                 };
-                self.cache.insert(cache_key, decoding_key);
+                let _: Option<DecodingKey> = self.cache.insert(cache_key, decoding_key);
             }
         }
 
@@ -261,6 +271,10 @@ impl JwksClient {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code discards the results that it does not assert on"
+)]
 mod tests {
     use super::*;
     use jsonwebtoken::DecodingKey;

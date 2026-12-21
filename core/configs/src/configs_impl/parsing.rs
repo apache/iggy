@@ -19,8 +19,8 @@
 
 use figment::value::Value as FigmentValue;
 
-/// Parse an environment variable value into a FigmentValue with type inference.
-pub(crate) fn parse_env_value(value: &str) -> FigmentValue {
+/// Parse an environment variable value into a `FigmentValue` with type inference.
+pub fn parse_env_value(value: &str) -> FigmentValue {
     // Handle array syntax [a, b, c]
     if value.starts_with('[') && value.ends_with(']') {
         let inner = value.trim_start_matches('[').trim_end_matches(']');
@@ -54,6 +54,7 @@ pub(crate) fn parse_env_value(value: &str) -> FigmentValue {
 }
 
 /// Parse an environment variable value into a JSON value with type inference.
+#[must_use]
 pub fn parse_env_value_to_json(value: &str) -> serde_json::Value {
     if value.starts_with('[') && value.ends_with(']') {
         let inner = value.trim_start_matches('[').trim_end_matches(']');
@@ -85,7 +86,7 @@ pub fn parse_env_value_to_json(value: &str) -> serde_json::Value {
     serde_json::Value::String(value.to_owned())
 }
 
-pub(crate) fn split_array_elements(s: &str) -> Vec<&str> {
+pub fn split_array_elements(s: &str) -> Vec<&str> {
     let mut elements = Vec::new();
     let mut start = 0;
     let mut in_quotes = false;
@@ -105,7 +106,7 @@ pub(crate) fn split_array_elements(s: &str) -> Vec<&str> {
     elements
 }
 
-pub(crate) fn strip_quotes(s: &str) -> &str {
+pub fn strip_quotes(s: &str) -> &str {
     s.trim_matches('"')
 }
 

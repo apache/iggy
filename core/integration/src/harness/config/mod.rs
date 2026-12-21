@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Settings of the processes and clients that the harness starts.
+
 mod client;
 mod common;
 mod connectors_runtime;

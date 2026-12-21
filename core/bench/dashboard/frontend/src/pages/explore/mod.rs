@@ -40,7 +40,7 @@ use crate::api::{api_name, from_api_name};
 use crate::components::framework::{Framework, framework_line};
 use crate::components::page::{Crumb, breadcrumbs, data_status, page_head, page_shell};
 use crate::components::run_labels::{
-    END_TO_END_THROUGHPUT_NOTE, NO_RATE_LIMIT_NOTE, family_mark, version_tag_view,
+    DayLabel, END_TO_END_THROUGHPUT_NOTE, NO_RATE_LIMIT_NOTE, family_mark, version_tag_view,
 };
 use crate::components::select_field::SelectField;
 use crate::pages::compare::runs::opens_elsewhere;
@@ -94,8 +94,7 @@ pub fn explore() -> Html {
     let navigator = use_navigator();
     let query = use_location()
         .and_then(|location| location.query::<Vec<(String, String)>>().ok())
-        .map(ExploreQuery::from_pairs)
-        .unwrap_or_default();
+        .map_or_default(ExploreQuery::from_pairs);
     let shown = use_state(|| PAGE_SIZE);
     {
         let shown = shown.clone();
@@ -146,23 +145,24 @@ pub fn explore() -> Html {
         }
     });
 
-    let stats = match &*view {
-        Some(view) => stat_tiles(&view.stats),
-        None => Html::default(),
-    };
+    let stats = (*view)
+        .as_ref()
+        .map_or_else(Html::default, |view| stat_tiles(&view.stats));
     let show_more = {
         let shown = shown.clone();
         Callback::from(move |_| shown.set(*shown + PAGE_SIZE))
     };
-    let body = match &*view {
-        Some(view) => html! {
-            <>
-                { controls(view, &search_ref, &show) }
-                { results(view, *shown, &show, show_more) }
-            </>
+    let body = (*view).as_ref().map_or_else(
+        || data_status(&data),
+        |view| {
+            html! {
+                <>
+                    { controls(view, &search_ref, &show) }
+                    { results(view, *shown, &show, show_more) }
+                </>
+            }
         },
-        None => data_status(&data),
-    };
+    );
     let content = html! {
         <>
             { page_head(
@@ -207,20 +207,22 @@ fn run_row_view(props: &RunRowProps) -> Html {
     let row = &props.row;
     let throughput_note =
         (row.family == KindFamily::EndToEnd).then_some(END_TO_END_THROUGHPUT_NOTE);
-    let (throughput, latency) = match &row.numbers {
-        Some(numbers) => (
-            metric(&numbers.throughput, &numbers.messages, throughput_note),
-            match &numbers.latency {
-                Some(latency) => metric(&latency.p99, &format!("P50 {}", latency.p50), None),
-                None => no_value(Some(NO_RATE_LIMIT_NOTE)),
-            },
-        ),
-        None => (no_value(None), no_value(None)),
-    };
+    let (throughput, latency) = row.numbers.as_ref().map_or_else(
+        || (no_value(None), no_value(None)),
+        |numbers| {
+            (
+                metric(&numbers.throughput, &numbers.messages, throughput_note),
+                numbers.latency.as_ref().map_or_else(
+                    || no_value(Some(NO_RATE_LIMIT_NOTE)),
+                    |latency| metric(&latency.p99, &format!("P50 {}", latency.p50), None),
+                ),
+            )
+        },
+    );
     let version_detail = row
         .commit
         .as_deref()
-        .or(row.release.then_some(RELEASE_LABEL));
+        .or_else(|| row.release.then_some(RELEASE_LABEL));
     html! {
         <li>
             <Link<AppRoute>
@@ -267,10 +269,11 @@ fn run_row_view(props: &RunRowProps) -> Html {
                 }) }
                 { cell("Throughput", "explore-throughput", throughput) }
                 { cell("P99 latency", "explore-latency", latency) }
-                { cell("Date", "explore-date", match &row.start {
-                    Some(start) => start.view(),
-                    None => no_value(None),
-                }) }
+                { cell(
+                    "Date",
+                    "explore-date",
+                    row.start.as_ref().map_or_else(|| no_value(None), DayLabel::view),
+                ) }
             </Link<AppRoute>>
             <CompareToggle run={row.uuid} />
         </li>
@@ -457,11 +460,10 @@ fn facet_select(
     query: &ExploreQuery,
     show: &Callback<(ExploreQuery, HistoryEntry)>,
 ) -> Html {
-    let options: Vec<_> = [(
+    let options: Vec<_> = std::iter::once((
         String::new(),
         format!("{} ({})", facet.any_label(), counts.any),
-    )]
-    .into_iter()
+    ))
     .chain(
         counts
             .options
@@ -530,7 +532,7 @@ fn results(
 /// Without filters, an empty list means that no run is official, as in a local setup, so the
 /// way out is the other scope.
 fn empty_state(query: &ExploreQuery, show: &Callback<(ExploreQuery, HistoryEntry)>) -> Html {
-    let (title, note, action) = if query.has_filters() {
+    let (title, caption, action) = if query.has_filters() {
         (
             "No runs match",
             "No run matches the search and filters.",
@@ -558,7 +560,7 @@ fn empty_state(query: &ExploreQuery, show: &Callback<(ExploreQuery, HistoryEntry
     html! {
         <div class="explore-empty" role="status">
             <p class="explore-empty-title">{ title }</p>
-            <p class="explore-empty-note">{ note }</p>
+            <p class="explore-empty-note">{ caption }</p>
             if let Some((label, next)) = action {
                 <button
                     type="button"
@@ -583,15 +585,15 @@ fn cell(label: &'static str, class: &'static str, content: Html) -> Html {
     }
 }
 
-fn metric(main: &str, sub: &str, note: Option<&'static str>) -> Html {
+fn metric(main: &str, sub: &str, hint: Option<&'static str>) -> Html {
     html! {
         <>
-            <span class="explore-main" title={note}>{ main }</span>
+            <span class="explore-main" title={hint}>{ main }</span>
             <span class="explore-sub">{ sub }</span>
         </>
     }
 }
 
-fn no_value(note: Option<&'static str>) -> Html {
-    html! { <span class="explore-main" title={note}>{ NO_VALUE }</span> }
+fn no_value(hint: Option<&'static str>) -> Html {
+    html! { <span class="explore-main" title={hint}>{ NO_VALUE }</span> }
 }

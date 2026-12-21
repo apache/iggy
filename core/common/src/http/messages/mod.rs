@@ -15,5 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+/// The command that polls messages from a topic.
 pub mod poll_messages;
+/// The command that sends messages to a topic.
 pub mod send_messages;

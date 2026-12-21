@@ -19,22 +19,40 @@
 
 package org.apache.iggy.client.blocking;
 
+import org.apache.iggy.cluster.ClusterIdentity;
+import org.apache.iggy.cluster.ClusterMembers;
 import org.apache.iggy.cluster.ClusterMetadata;
+import org.apache.iggy.cluster.ClusterMutation;
+import org.apache.iggy.cluster.ClusterOperation;
+import org.apache.iggy.cluster.ClusterOperationSelector;
+import org.apache.iggy.cluster.ClusterRequest;
+import org.apache.iggy.exception.IggyOperationNotSupportedException;
 import org.apache.iggy.system.ClientInfo;
 import org.apache.iggy.system.ClientInfoDetails;
 import org.apache.iggy.system.MetadataChanges;
 import org.apache.iggy.system.MetadataChangesQuery;
 import org.apache.iggy.system.OptionSpec;
 import org.apache.iggy.system.OptionsScope;
+import org.apache.iggy.system.PageQuery;
+import org.apache.iggy.system.Snapshot;
+import org.apache.iggy.system.SnapshotCompression;
 import org.apache.iggy.system.Stats;
+import org.apache.iggy.system.SystemSnapshotType;
 
 import java.util.List;
+import java.util.Optional;
 
 public interface SystemClient {
 
     Stats getStats();
 
     ClusterMetadata getClusterMetadata();
+
+    /**
+     * Gets what tells this cluster apart from every other one: its name, its geo origin and its cluster uid, as
+     * the answering node reports them.
+     */
+    ClusterIdentity getClusterIdentity();
 
     /**
      * Describes the option catalog for a resource scope: every key its create command accepts, with
@@ -45,6 +63,22 @@ public interface SystemClient {
      * keys yet returns an empty list.
      */
     List<OptionSpec> describeOptions(OptionsScope scope);
+
+    /**
+     * Captures a diagnostic snapshot of the server state, such as logs, config and resource usage, as a
+     * compressed ZIP archive.
+     *
+     * <p>The request requires root or the global {@code manageServers} permission.
+     * When present, {@link SystemSnapshotType#All} must be the only entry.
+     * The HTTP client accepts archives of up to 64 MiB. TCP reserves 256 bytes of that limit for the frame header.
+     * The server reports {@code SNAPSHOT_FILE_COMPLETION_FAILED} (9000) if another collection is running,
+     * collection fails, or the archive exceeds the TCP frame limit. A timeout does not stop collection.
+     *
+     * @throws IggyOperationNotSupportedException if the client does not support snapshots
+     */
+    default Snapshot snapshot(SnapshotCompression compression, List<SystemSnapshotType> snapshotTypes) {
+        throw new IggyOperationNotSupportedException("snapshot", getClass().getSimpleName());
+    }
 
     /**
      * Reads one page of the node's metadata change log, or of its current state.
@@ -75,9 +109,70 @@ public interface SystemClient {
 
     ClientInfoDetails getMe();
 
-    ClientInfoDetails getClient(Long clientId);
+    /** The client of this ID, or empty when no client has it. */
+    Optional<ClientInfoDetails> getClient(Long clientId);
 
     List<ClientInfo> getClients();
 
     String ping();
+
+    default ClusterMembers getClusterMembersPage(PageQuery query) {
+        throw new IggyOperationNotSupportedException(
+                "getClusterMembersPage", getClass().getSimpleName());
+    }
+
+    default ClusterOperation getClusterOperation(ClusterOperationSelector selector, PageQuery query) {
+        throw new IggyOperationNotSupportedException(
+                "getClusterOperation", getClass().getSimpleName());
+    }
+
+    default ClusterMutation admitClusterNode(ClusterRequest.AdmitClusterNode request) {
+        throw new IggyOperationNotSupportedException(
+                "admitClusterNode", getClass().getSimpleName());
+    }
+
+    default ClusterMutation cancelClusterOperation(ClusterRequest.CancelClusterOperation request) {
+        throw new IggyOperationNotSupportedException(
+                "cancelClusterOperation", getClass().getSimpleName());
+    }
+
+    default ClusterMutation moveClusterPartition(ClusterRequest.MoveClusterPartition request) {
+        throw new IggyOperationNotSupportedException(
+                "moveClusterPartition", getClass().getSimpleName());
+    }
+
+    default ClusterMutation evacuateClusterNode(ClusterRequest.EvacuateClusterNode request) {
+        throw new IggyOperationNotSupportedException(
+                "evacuateClusterNode", getClass().getSimpleName());
+    }
+
+    default ClusterMutation redistributeClusterNodes(ClusterRequest.RedistributeClusterNodes request) {
+        throw new IggyOperationNotSupportedException(
+                "redistributeClusterNodes", getClass().getSimpleName());
+    }
+
+    default ClusterMutation replaceClusterNode(ClusterRequest.ReplaceClusterNode request) {
+        throw new IggyOperationNotSupportedException(
+                "replaceClusterNode", getClass().getSimpleName());
+    }
+
+    default ClusterMutation maintainClusterNode(ClusterRequest.MaintainClusterNode request) {
+        throw new IggyOperationNotSupportedException(
+                "maintainClusterNode", getClass().getSimpleName());
+    }
+
+    default ClusterMutation promoteMetadataVoters(ClusterRequest.PromoteMetadataVoters request) {
+        throw new IggyOperationNotSupportedException(
+                "promoteMetadataVoters", getClass().getSimpleName());
+    }
+
+    default ClusterMutation removeMetadataVoter(ClusterRequest.RemoveMetadataVoter request) {
+        throw new IggyOperationNotSupportedException(
+                "removeMetadataVoter", getClass().getSimpleName());
+    }
+
+    default ClusterMutation activateRelease(ClusterRequest.ActivateRelease request) {
+        throw new IggyOperationNotSupportedException(
+                "activateRelease", getClass().getSimpleName());
+    }
 }

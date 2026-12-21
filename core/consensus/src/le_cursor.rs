@@ -33,6 +33,7 @@ pub struct LeCursor<'a> {
 }
 
 impl<'a> LeCursor<'a> {
+    /// A cursor at the start of `bytes`.
     #[must_use]
     pub const fn new(bytes: &'a [u8]) -> Self {
         Self { bytes }
@@ -64,29 +65,26 @@ impl<'a> LeCursor<'a> {
 
     /// # Errors
     /// [`Truncated`] if fewer than 4 bytes remain.
-    ///
-    /// # Panics
-    /// Unreachable: the slice is length-checked before the array conversion.
     pub fn u32(&mut self) -> Result<u32, Truncated> {
-        Ok(u32::from_le_bytes(self.take(4)?.try_into().expect("4B")))
+        Ok(u32::from_le_bytes(self.take_array()?))
     }
 
     /// # Errors
     /// [`Truncated`] if fewer than 8 bytes remain.
-    ///
-    /// # Panics
-    /// Unreachable: the slice is length-checked before the array conversion.
     pub fn u64(&mut self) -> Result<u64, Truncated> {
-        Ok(u64::from_le_bytes(self.take(8)?.try_into().expect("8B")))
+        Ok(u64::from_le_bytes(self.take_array()?))
     }
 
     /// # Errors
     /// [`Truncated`] if fewer than 16 bytes remain.
-    ///
-    /// # Panics
-    /// Unreachable: the slice is length-checked before the array conversion.
     pub fn u128(&mut self) -> Result<u128, Truncated> {
-        Ok(u128::from_le_bytes(self.take(16)?.try_into().expect("16B")))
+        Ok(u128::from_le_bytes(self.take_array()?))
+    }
+
+    fn take_array<const N: usize>(&mut self) -> Result<[u8; N], Truncated> {
+        let (head, tail) = self.bytes.split_first_chunk::<N>().ok_or(Truncated)?;
+        self.bytes = tail;
+        Ok(*head)
     }
 }
 
@@ -99,13 +97,11 @@ impl<'a> LeCursor<'a> {
 /// `Err(None)` when the input is too short to hold a trailer, `Err(Some((expected,
 /// actual)))` when the stamp does not match; the caller maps both into its own
 /// error enum.
-///
-/// # Panics
-/// Unreachable: the split point is derived from the trailer's own size.
 pub fn split_verified_trailer(bytes: &[u8]) -> Result<&[u8], Option<(u64, u64)>> {
-    let content_len = bytes.len().checked_sub(size_of::<u64>()).ok_or(None)?;
-    let (content, trailer) = bytes.split_at(content_len);
-    let expected = u64::from_le_bytes(trailer.try_into().expect("trailer is 8 bytes"));
+    let (content, trailer) = bytes
+        .split_last_chunk::<{ size_of::<u64>() }>()
+        .ok_or(None)?;
+    let expected = u64::from_le_bytes(*trailer);
     let actual = crate::state_manifest::state_artifact_checksum(content);
     if expected == actual {
         Ok(content)

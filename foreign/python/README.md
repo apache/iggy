@@ -226,7 +226,7 @@ A malformed value fails even if a later occurrence would override it.
 
 `create_stream`, `create_topic` and `create_user` take typed options: `StreamOptions`, `TopicOptions` and `UserOptions`. Updates are patches: `update_stream`, `update_topic` and `update_user` change only the fields you pass, and `reset` returns keys to their server defaults.
 
-`create_stream`, `create_topic`, `create_consumer_group` and `create_user` resolve to the created `StreamDetails`, `TopicDetails`, `ConsumerGroupDetails` and `UserInfoDetails`. The created id and name are ready to use; live counters, such as a topic partition's `segments_count`, are zero in the create reply, so read them with `get_*`.
+`create_stream`, `create_topic`, `create_consumer_group` and `create_user` resolve to the created `StreamDetails`, `TopicDetails`, `ConsumerGroupDetails` and `UserInfoDetails`. The created id and name are ready to use. The `create_topic` reply reports one empty segment per partition. The offset, size and message count are zero.
 
 A topic's `message_expiry`, `max_topic_size`, `local_retention_age` and `local_retention_size` are the only resettable keys. `tiered_storage` can only be turned on by an update, never off. Settings such as the compression algorithm are fixed at creation and have no update field. `describe_options("stream" | "topic" | "user")` reports which keys are updatable, resettable, secret or read-only.
 
@@ -599,7 +599,8 @@ Zero disables either batching threshold, while a zero linger flushes as soon as
 the worker receives a send.
 
 `ProducerSharding.ORDERED` hashes the stream/topic destination so its sends use
-one sequential worker and retain dispatch order. `ProducerSharding.BALANCED`
+one worker, which writes the sends of each partition in dispatch order and
+different partitions independently. `ProducerSharding.BALANCED`
 assigns consecutive sends round-robin across the shards for throughput; ordering
 for one destination is not guaranteed.
 
@@ -609,7 +610,8 @@ When it is full, `BackpressureMode.block()` waits indefinitely,
 `fail_immediately()` raises `RuntimeError` without accepting the batch. A single
 batch larger than the whole budget always fails. A zero byte budget is
 unlimited. `max_in_flight` separately bounds concurrent write requests across
-all shards; zero uses the runtime maximum.
+all shards. The default zero sets no bound, so a partition that answers late
+holds up only its own sends; one writes a single request at a time.
 
 Binary driver retries and transport reconnection happen inside background workers.
 The Python API does not currently expose a background error callback, so a write

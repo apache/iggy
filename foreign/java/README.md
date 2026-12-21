@@ -38,7 +38,7 @@ See [Maven Central](https://central.sonatype.com/artifact/org.apache.iggy/iggy) 
 
 ### Snapshot Versions
 
-This checkout builds `0.10.3-SNAPSHOT`. After a snapshot is published, use the following configuration to resolve it from the ASF snapshot repository.
+This checkout builds `0.10.5-SNAPSHOT`. After a snapshot is published, use the following configuration to resolve it from the ASF snapshot repository.
 
 **Gradle:**
 
@@ -51,7 +51,7 @@ repositories {
 }
 
 dependencies {
-    implementation 'org.apache.iggy:iggy:0.10.3-SNAPSHOT'
+    implementation 'org.apache.iggy:iggy:0.10.5-SNAPSHOT'
 }
 ```
 
@@ -72,18 +72,16 @@ dependencies {
     <dependency>
         <groupId>org.apache.iggy</groupId>
         <artifactId>iggy</artifactId>
-        <version>0.10.3-SNAPSHOT</version>
+        <version>0.10.5-SNAPSHOT</version>
     </dependency>
 </dependencies>
 ```
 
 ### Source checkout
 
-The source checkout uses client protocol 0.12.3. Build it with a matching server.
-`CommandCode.System.ATTACH_CONSUMER_SESSION` (code 14) was removed. Use
-`CommandCode.System.BIND_SESSION` (code 15), which requires the registered
-session's private bind secret. Auxiliary poll connections reuse that session
-instead of logging in independently.
+The source checkout uses client protocol 0.12.5. Build it with a matching server. The client uses `GetPartitionEpochRoute` (command 110) when it negotiates epoch routing. With protocol 0.12.3, it uses `GetPartitionRoute` (command 105) for static routes.
+
+`CommandCode.System.ATTACH_CONSUMER_SESSION` (code 14) was removed. Use `CommandCode.System.BIND_SESSION` (code 15), which requires the registered session's private bind secret. Auxiliary poll connections reuse that session instead of logging in independently.
 
 Transport loss retains the logical identity and reconnect uses `BindSession`.
 A definitive stale or unauthenticated bind reply permits a fresh Register, and
@@ -500,7 +498,7 @@ PolledMessages polled = client.messages()
     .get();
 ```
 
-`CommitPolicy.manual()` (the default) stores nothing, and the application stores a `Checkpoint` with `storeConsumerPosition`. `CommitPolicy.onRead()` makes the server store the offset of the last message it returns as part of the read, in one round trip. While the primary stays up a message is delivered at most once. A failover before the store replicates can deliver the last batch again.
+`CommitPolicy.manual()` (the default) stores nothing, and the application stores a `Checkpoint` with `storeConsumerPosition` and deletes the offset of its partition with `deleteConsumerPosition`. `CommitPolicy.onRead()` makes the server store the offset of the last message it returns as part of the read, in one round trip. While the primary stays up a message is delivered at most once. A failover before the store replicates can deliver the last batch again.
 
 A poll of one partition refuses `CommitPolicy.auto(...)` with `INVALID_CONFIGURATION` (2), because it has nothing to count. A reader and a consumer accept it.
 
@@ -580,7 +578,8 @@ A fetch takes only an offset or `Next`. So the reader first polls a timestamp or
 
   If the partition has not read yet, the seek first looks up the stored offset, so the next read still starts after it. It writes first and moves the partition only once its writes succeed, and the partition starts no read meanwhile. A failed write fails the seek and leaves the position and the queued batches of the partition as they were.
   A seek that waits when `closeAsync()` starts still runs, unless its caller cancelled it: its writes then go before the rewind, and a refused write fails the seek, or the close. `commit` and `mark` are refused.
-- `Auto(AutoCommit)`: the reader counts each batch as `CommitAfter` says (`PROCESSING` at the next `next()` or the close, `DELIVERY` when `next()` returns it, `MARKED` on `mark(checkpoint)`), and stores the latest counted position at its `interval`, on its `every` event, before a rebalance takes a partition away, and on close.
+- `Auto(AutoCommit)`: the reader counts each batch as `CommitAfter` says (`PROCESSING` at the next `next()` or the close, `DELIVERY` when `next()` returns it, `MARKED` on `mark(checkpoint)`), and stores the latest counted position at its `interval`, on its `every` event, before a rebalance takes a partition away, and on close. A message that counts after its partition left the assignment is stored at once, and the server takes that store until it hands the partition over.
+  A refused store of such a partition goes again, and the close fails while it is still not stored.
   A store whose outcome stays unknown is released in the client, so the next store of the partition goes through. `AutoCommit.defaults()` stores every 10,000 messages or 5 s after processing.
 
 A `ReadException` names its partition. `HISTORY_UNAVAILABLE` (87) stops a partition until `seek` when its position came from an earlier read of a history that is gone. `TIERED_READ_FAILED` (96) stops a partition until `seek` at the first refusal: the object store refused the read of tiered data for a reason that a retry does not change, so neither the reader nor a poll sends the request again.
@@ -602,6 +601,8 @@ The blocking client builds a blocking reader with `org.apache.iggy.client.blocki
 
 An `IggyConsumer` hands over one message at a time from a reader. Under `Auto` with `PROCESSING`, a message counts when the next one is asked for, or after its handler succeeds in `consume`. A handler that fails leaves its message uncounted and ends `consume` with its error. During a `seek`, the consumer holds the messages of its partition back. A seek that moves drops them, and a failed one hands them over.
 
+When a partition leaves the assignment or the membership is lost, the consumer drops its held messages under `Manual` and `Auto`, and still hands them over under `OnRead`. After a lost membership the reader reads again from the stored offset once a sync grants the partition.
+
 ```java
 IggyConsumer consumer = IggyConsumer.build(client.reader(streamId, topicId, Consumer.group(groupId))
         .options(PollOptions.waitFor(Duration.ofSeconds(5)).withCommit(CommitPolicy.auto())))
@@ -611,6 +612,40 @@ consumer.shutdown().get();
 ```
 
 `shutdown()` stops a running loop after its current handler, counts the last message under `PROCESSING`, stores, moves offsets back under `OnRead`, and leaves the group.
+
+### Geo topic with its shadow topics
+
+`withShadows()` on the reader builder of a consumer group reads a geo topic and the shadow topic of each other datacenter as one `IggyGeoConsumer`. It joins a group of the same name on each topic, so offsets stay per log. The topic in this cluster needs the group before the build, and the consumer creates the group on a shadow topic that has none. A change of the reader builder after `build()` reaches no topic.
+
+```java
+IggyGeoConsumer consumer = client.reader(StreamId.of("orders"), TopicId.of("payments"),
+                Consumer.group(ConsumerId.of("billing")))
+        .options(PollOptions.waitFor(Duration.ofSeconds(5)).withCommit(CommitPolicy.manual()))
+        .withShadows()
+        .build()
+        .get();
+while (running) {
+    GeoReceivedMessage received;
+    try {
+        received = consumer.next().get();
+    } catch (ExecutionException error) {
+        // A GeoReadException of one topic: the consumer reads on.
+        continue;
+    }
+    // received.origin() tells where the message was written.
+    process(received.message());
+    consumer.commit(received.checkpoint()).get();
+}
+consumer.shutdown().get();
+```
+
+- The consumer finds the shadow streams of `orders`, such as `__shadow_dc-b_orders`, by `shadow_origin` and by name, and reads their topic `payments`. It lists the streams again every `discoveryInterval` (5 s by default): it starts to read a shadow topic that appears later without a restart, and stops reading one that is gone.
+- `origin()` is the `shadow_origin` of the shadow stream, or `GeoOrigin.local()` for the topic in this cluster, whose origin a client cannot read. Order holds within one origin and partition only. A topic that is slow or has no messages does not hold back the others.
+- `sources(GeoSources)` chooses the topics: `BOTH` (default), `LOCAL_ONLY` or `SHADOWS_ONLY`.
+- An error of one topic fails `next()` with a `GeoReadException` that names its origin, and the other topics are read on. A shadow topic that cannot be opened is reported once and tried again later. `seek(origin, partition, start)` moves a partition of one topic.
+- A message counts in its topic only once `next()` yields it. `shutdown()` stores nothing past the messages that the consumer read and did not yield, and a failed `seek` keeps them. Once a message is on its way to the future of `next()`, a cancel or a timeout of that future returns false, and the future completes with the message.
+- The futures of `next()` and `build()` complete on the thread of the consumer, which serves every topic, or on the thread that calls `next()`. A callback must not block: run blocking work with an async variant such as `thenApplyAsync` on an executor of the application.
+- `build()` refuses a standalone consumer, a group named by its id, and a transport that cannot list the streams. When it reads the topic in this cluster, it refuses a topic that is not a geo topic and a stream that is itself a shadow stream. The HTTP client has no reader.
 
 ### Transport notes
 
@@ -626,7 +661,7 @@ A call that spells the stream or topic differently and carries no context does n
 
 The HTTP client accepts a plain consumer only, because the server refuses a consumer group over HTTP. An interrupt of the calling thread ends a poll that stores nothing, also while it waits for the reply headers.
 
-The HTTP client sends a poll or an offset store whose context is all zero without a context. It sends any other context as it is, so the server refuses a context with incarnation 0 with `HISTORY_UNAVAILABLE` (87).
+The HTTP client sends a poll or an offset store whose context is all zero without a context. It sends any other context as it is, so the server refuses a context with incarnation 0 with `HISTORY_UNAVAILABLE` (87). An HTTP delete carries no context, so `deleteConsumerPosition` over HTTP deletes the offset of the partition that the server holds.
 
 ## Exception Handling
 

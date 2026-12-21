@@ -15,18 +15,56 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use std::fmt;
 use std::rc::Rc;
+use std::str::FromStr;
 
 use dioxus::prelude::*;
 
 use crate::Route;
 use crate::api::ApiError;
-use crate::components::{Crumb, ErrorView, Loading, PageHeader, api_client, use_session};
+use crate::components::{Crumb, ErrorView, Loading, PageHeader, use_api};
 use crate::format;
 use crate::models::IggyMessage;
 
+use super::inspector::MessageInspector;
+
 const PAGE_SIZE: u32 = 20;
 const PAYLOAD_PREVIEW_CHARS: usize = 60;
+
+/// The order of the rows, as the `direction` query value that the Svelte UI
+/// wrote, so its links keep their order.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MessageOrder {
+    #[default]
+    NewestFirst,
+    OldestFirst,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("unknown message order {0:?}, expected \"desc\" or \"asc\"")]
+pub struct UnknownMessageOrder(String);
+
+impl FromStr for MessageOrder {
+    type Err = UnknownMessageOrder;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "desc" => Ok(Self::NewestFirst),
+            "asc" => Ok(Self::OldestFirst),
+            _ => Err(UnknownMessageOrder(value.to_owned())),
+        }
+    }
+}
+
+impl fmt::Display for MessageOrder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::NewestFirst => "desc",
+            Self::OldestFirst => "asc",
+        })
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 struct MessagesPage {
@@ -43,9 +81,29 @@ struct MessagesPage {
 /// `offset` is the first offset of the page. `None` follows the newest page,
 /// so reloading picks up new messages.
 #[component]
-pub fn Messages(stream_id: u32, topic_id: u32, partition_id: u32, offset: Option<u64>) -> Element {
-    let session = use_session();
+pub fn Messages(
+    stream_id: u32,
+    topic_id: u32,
+    partition_id: u32,
+    offset: Option<u64>,
+    direction: MessageOrder,
+) -> Element {
+    let api = use_api();
     let navigator = navigator();
+    let mut inspecting = use_signal(|| None::<Rc<IggyMessage>>);
+    // Built once, so each row's props compare equal and the row is skipped.
+    let inspect = use_callback(move |message| inspecting.set(Some(message)));
+    // The page gets new props without a remount, so browser Back or Forward
+    // would otherwise leave a message from another page open.
+    let _: Effect = use_effect(use_reactive!(|(
+        stream_id,
+        topic_id,
+        partition_id,
+        offset,
+    )| {
+        let _: (u32, u32, u32, Option<u64>) = (stream_id, topic_id, partition_id, offset);
+        inspecting.set(None);
+    }));
 
     let mut page = use_resource(use_reactive!(|(
         stream_id,
@@ -53,7 +111,7 @@ pub fn Messages(stream_id: u32, topic_id: u32, partition_id: u32, offset: Option
         partition_id,
         offset,
     )| async move {
-        let client = api_client(session);
+        let client = api.client();
         let topic = client.topic(stream_id, topic_id).await?;
         let partition = topic
             .partitions
@@ -83,22 +141,28 @@ pub fn Messages(stream_id: u32, topic_id: u32, partition_id: u32, offset: Option
         })
     }));
 
-    let mut show = move |target: Option<u64>| {
-        // A second click would restart the poll in flight and fetch the same
-        // page again.
-        if page.pending() {
-            return;
-        }
-        if target == offset {
-            page.restart();
+    let mut show = move |target: Option<u64>, order: MessageOrder| {
+        if target == offset && order == direction {
+            // A second click would restart the poll in flight and fetch the
+            // same page again.
+            if !page.pending() {
+                page.restart();
+            }
         } else {
-            navigator.push(Route::Messages {
+            let _: Option<_> = navigator.push(Route::Messages {
                 stream_id,
                 topic_id,
                 partition_id,
                 offset: target,
+                direction: order,
             });
         }
+    };
+    // Oldest first starts at the beginning of the partition, and newest first
+    // at its end, so either order is one click from both ends.
+    let (toggle_label, toggle_target) = match direction {
+        MessageOrder::NewestFirst => ("Show oldest first", (Some(0), MessageOrder::OldestFirst)),
+        MessageOrder::OldestFirst => ("Show newest first", (None, MessageOrder::NewestFirst)),
     };
 
     let header = rsx! {
@@ -125,21 +189,26 @@ pub fn Messages(stream_id: u32, topic_id: u32, partition_id: u32, offset: Option
                 rsx! {
                     div { class: "pager",
                         span { class: "muted",
-                            "Topic {loaded.topic_name}, showing offsets {first_offset} to {shown_last_offset} of {current_offset}"
+                            "Topic {loaded.topic_name}, showing offsets {first_offset} to {shown_last_offset}, newest is {current_offset}"
                         }
                         button {
                             class: "secondary",
                             disabled: !has_older,
-                            onclick: move |_| show(Some(first_offset.saturating_sub(u64::from(PAGE_SIZE)))),
+                            onclick: move |_| show(Some(first_offset.saturating_sub(u64::from(PAGE_SIZE))), direction),
                             "Older"
                         }
                         button {
                             class: "secondary",
                             disabled: !has_newer,
-                            onclick: move |_| show(Some(shown_last_offset + 1)),
+                            onclick: move |_| show(Some(shown_last_offset + 1), direction),
                             "Newer"
                         }
-                        button { class: "secondary", onclick: move |_| show(None), "Latest" }
+                        button { class: "secondary", onclick: move |_| show(None, direction), "Latest" }
+                        button {
+                            class: "secondary",
+                            onclick: move |_| show(toggle_target.0, toggle_target.1),
+                            "{toggle_label}"
+                        }
                     }
                     table {
                         thead {
@@ -149,11 +218,16 @@ pub fn Messages(stream_id: u32, topic_id: u32, partition_id: u32, offset: Option
                                 th { "ID" }
                                 th { class: "num", "Bytes" }
                                 th { "Payload" }
+                                th {}
                             }
                         }
                         tbody {
-                            for message in loaded.messages.iter().rev() {
-                                MessageRow { key: "{message.header.offset}", message: Rc::clone(message) }
+                            for message in in_order(&loaded.messages, direction) {
+                                MessageRow {
+                                    key: "{message.header.offset}",
+                                    message: Rc::clone(message),
+                                    on_inspect: inspect,
+                                }
                             }
                         }
                     }
@@ -167,23 +241,43 @@ pub fn Messages(stream_id: u32, topic_id: u32, partition_id: u32, offset: Option
                     span { class: "muted",
                         "Topic {loaded.topic_name} has no messages from offset {loaded.requested_offset}."
                     }
-                    button { class: "secondary", onclick: move |_| show(None), "Latest" }
+                    button { class: "secondary", onclick: move |_| show(None, direction), "Latest" }
                 }
             },
         },
     };
 
     rsx! {
-        {header}
-        {body}
+        // Inert under the inspector, so the keyboard cannot reach another
+        // row's Inspect or the pager behind it.
+        div { inert: if inspecting.read().is_some() { "true" },
+            {header}
+            {body}
+        }
+        if let Some(message) = inspecting() {
+            MessageInspector {
+                key: "{message.header.offset}",
+                message,
+                on_close: move |()| inspecting.set(None),
+            }
+        }
+    }
+}
+
+fn in_order(
+    messages: &[Rc<IggyMessage>],
+    order: MessageOrder,
+) -> Box<dyn Iterator<Item = &Rc<IggyMessage>> + '_> {
+    match order {
+        MessageOrder::NewestFirst => Box::new(messages.iter().rev()),
+        MessageOrder::OldestFirst => Box::new(messages.iter()),
     }
 }
 
 #[component]
-fn MessageRow(message: Rc<IggyMessage>) -> Element {
-    // The full payload can be up to 64 MB, so it is decoded only once the
-    // row is opened.
-    let mut open = use_signal(|| false);
+fn MessageRow(message: Rc<IggyMessage>, on_inspect: EventHandler<Rc<IggyMessage>>) -> Element {
+    // The full payload can be up to 64 MB, so the row decodes only a preview
+    // and the inspector decodes the rest.
     let preview = format::payload_preview(&message.payload, PAYLOAD_PREVIEW_CHARS);
     let header = &message.header;
 
@@ -193,12 +287,12 @@ fn MessageRow(message: Rc<IggyMessage>) -> Element {
             td { {format::timestamp_precise(header.timestamp)} }
             td { class: "mono", {format::message_id(header.id)} }
             td { class: "num", "{header.payload_length}" }
-            td {
-                details { ontoggle: move |_| open.toggle(),
-                    summary { class: "mono", "{preview}" }
-                    if open() {
-                        pre { {format::payload(&message.payload)} }
-                    }
+            td { class: "mono", "{preview}" }
+            td { class: "num",
+                button {
+                    class: "secondary small",
+                    onclick: move |_| on_inspect.call(Rc::clone(&message)),
+                    "Inspect"
                 }
             }
         }

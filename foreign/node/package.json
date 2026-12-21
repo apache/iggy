@@ -1,7 +1,7 @@
 {
   "name": "apache-iggy",
   "type": "module",
-  "version": "0.11.1-edge.3",
+  "version": "0.11.1-edge.6",
   "description": "Official Apache Iggy NodeJS SDK",
   "keywords": [
     "iggy",
@@ -27,7 +27,6 @@
     "dist/**/*.js",
     "dist/**/*.d.ts",
     "dist/index.d.ts",
-    "!dist/bdd/",
     "!dist/examples/",
     "LICENSE",
     "NOTICE"
@@ -37,8 +36,7 @@
   "scripts": {
     "test:unit": "node --import @swc-node/register/esm-register --test --experimental-test-coverage './src/**/*.test.ts'",
     "test:e2e": "node --import @swc-node/register/esm-register --test --experimental-test-coverage --test-force-exit './src/e2e/*.e2e.ts'",
-    "test:bdd": "cucumber-js --exit",
-    "test": "npm run test:unit && npm run test:bdd && npm run test:e2e",
+    "test": "npm run test:unit && npm run test:e2e",
     "clean": "rm -Rf dist/",
     "lint": "eslint 'src/**/*.ts'",
     "commitlint": "commitlint --edit",
@@ -55,19 +53,22 @@
     "uuidv7": "1.2.1"
   },
   "devDependencies": {
-    "@commitlint/cli": "21.2.4",
-    "@commitlint/config-conventional": "21.2.4",
-    "@cucumber/cucumber": "13.3.0",
+    "@commitlint/cli": "21.3.0",
+    "@commitlint/config-conventional": "21.3.0",
     "@swc-node/register": "1.12.1",
     "@types/debug": "4.1.13",
-    "@types/node": "26.6.11",
+    "@types/node": "26.6.12",
     "c8": "^12.0.0",
     "husky": "9.1.7",
     "typescript": "6.0.3",
     "typescript-eslint": "^8.47.0"
   },
   "overrides": {
-    "flatted": "^3.4.2"
+    "flatted": "^3.4.2",
+    "test-exclude@8": {
+      "glob": "^14.0.6",
+      "minimatch": "^11.0.10"
+    }
   },
   "optionalDependencies": {
     "@swc/core-darwin-arm64": "^1.15.3",

@@ -20,7 +20,6 @@ use super::*;
 /// A replica of the headless group that places its batches and holds a
 /// committed message above its long-term floor, on a shard whose writer ends
 /// no rewrite.
-#[allow(clippy::future_not_send)]
 async fn placing_headless(replica: u8) -> HeadlessReplica {
     let replica = Box::pin(HeadlessReplica::journaled(replica, namespace(), &[], None)).await;
     place_partition(&replica.owner, namespace());
@@ -38,7 +37,6 @@ async fn placing_headless(replica: u8) -> HeadlessReplica {
 }
 
 /// Step `replica` until `done`.
-#[allow(clippy::future_not_send)]
 async fn stepped(replica: &HeadlessReplica, what: &str, done: impl Fn() -> bool) {
     let mut scratch = Vec::new();
     let stepping = async {
@@ -354,6 +352,7 @@ impl partitions::ManifestPublisher for RefusingPublisher {
     fn publish(
         &self,
         manifest: iggy_object_store::PartitionManifest,
+        base: partitions::ManifestBase,
         scope: TierScopeToken,
     ) -> LocalBoxFuture<'static, partitions::ManifestPublishOutcome> {
         let attempt = self.attempts.get();
@@ -363,7 +362,7 @@ impl partitions::ManifestPublisher for RefusingPublisher {
                 "503".to_owned(),
             )))))
         } else {
-            self.publisher.publish(manifest, scope)
+            self.publisher.publish(manifest, base, scope)
         }
     }
 }
@@ -689,7 +688,7 @@ async fn given_a_placing_partition_when_a_delete_pass_runs_should_list_its_long_
         until(&owner, |owner| floor(owner) == Some(1)).await;
         assert_eq!(owner.metrics().long_term_unannounced_objects_value(), 0);
 
-        owner.request_delete_objects(namespace(), revision, IggyTimestamp::now(), 0);
+        owner.request_delete_objects(namespace(), revision, IggyTimestamp::now(), None);
         until(&owner, |owner| {
             owner.metrics().long_term_unannounced_objects_value() == 1
         })
@@ -706,7 +705,7 @@ async fn given_a_placing_partition_when_a_delete_pass_runs_should_list_its_long_
         .unwrap();
     assert!(
         !matches!(
-            partition.begin_object_delete(IggyTimestamp::now(), 0),
+            partition.begin_object_delete(IggyTimestamp::now(), None),
             Some((job, _)) if matches!(job.work, ObjectDeleteWork::SweepLongTerm { .. })
         ),
         "the partition listed its objects in this view"

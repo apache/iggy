@@ -86,11 +86,11 @@ fn views(props: &AdvancedProps) -> Html {
     let uuid = props.uuid;
     let distribution = match &props.report {
         Loadable::Ready(report) if report.has_latency_distribution() => Some(report.clone()),
-        _ => None,
+        Loadable::Loading | Loadable::Ready(_) | Loadable::Failed(_) => None,
     };
     let percentiles = match &props.report {
         Loadable::Ready(report) if has_percentiles(report) => Some(report.clone()),
-        _ => None,
+        Loadable::Loading | Loadable::Ready(_) | Loadable::Failed(_) => None,
     };
     html! {
         <>

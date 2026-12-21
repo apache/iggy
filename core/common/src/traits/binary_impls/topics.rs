@@ -21,6 +21,7 @@ use crate::{
     BinaryClient, DEFAULT_PARTITIONS_COUNT, Identifier, IggyError, NamedPageQuery, Page, Topic,
     TopicClient, TopicCreateOptions, TopicDetails, TopicUpdateOptions,
 };
+use bytes::Bytes;
 use iggy_binary_protocol::WireName;
 use iggy_binary_protocol::codec::WireEncode;
 use iggy_binary_protocol::codes::{
@@ -134,15 +135,16 @@ impl<B: BinaryClient> TopicClient for B {
         fail_if_not_authenticated(self).await?;
         let wire_stream_id = identifier_to_wire(stream_id)?;
         let wire_topic_id = identifier_to_wire(topic_id)?;
-        self.send_raw_with_response(
-            DELETE_TOPIC_CODE,
-            DeleteTopicRequest {
-                stream_id: wire_stream_id,
-                topic_id: wire_topic_id,
-            }
-            .to_bytes(),
-        )
-        .await?;
+        let _: Bytes = self
+            .send_raw_with_response(
+                DELETE_TOPIC_CODE,
+                DeleteTopicRequest {
+                    stream_id: wire_stream_id,
+                    topic_id: wire_topic_id,
+                }
+                .to_bytes(),
+            )
+            .await?;
         Ok(())
     }
 }

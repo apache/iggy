@@ -40,7 +40,7 @@ use crate::protocol::handlers::{
     decode_guarded, encode_message, respond_or_close, unsupported_version_response,
 };
 
-pub const RANGE: ApiVersionRange = ApiVersionRange {
+pub(crate) const RANGE: ApiVersionRange = ApiVersionRange {
     api_key: API_KEY_FIND_COORDINATOR,
     min_version: 0,
     max_version: 4,
@@ -57,7 +57,7 @@ const UNSUPPORTED_KEY_TYPE_MESSAGE: &str = "only group coordination is supported
     clippy::unused_async,
     reason = "the shared handler signature, kept until a handler awaits the bridge"
 )]
-pub async fn handle(
+pub(crate) async fn handle(
     state: &GatewayState,
     connection: &ConnectionState,
     api_version: i16,

@@ -39,9 +39,13 @@ use bytes::{BufMut, BytesMut};
 /// validator requires exact consumption, so no length prefix is needed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreateTopicRequest {
+    /// Stream, by numeric id or by name.
     pub stream_id: WireIdentifier,
+    /// Partitions to create. An argument of the create, never stored as an option.
     pub partitions_count: u32,
+    /// Topic name, 1 to 255 bytes.
     pub name: WireName,
+    /// Topic settings as an options block. It runs to the end of the payload.
     pub options: WireOptions,
 }
 

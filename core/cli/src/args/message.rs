@@ -27,7 +27,7 @@ const MICROSECOND_FRACTION_DIGITS: usize = 6;
 const NANOS_PER_MICROSECOND: u128 = 1_000;
 
 #[derive(Debug, Clone, Subcommand)]
-pub(crate) enum MessageAction {
+pub enum MessageAction {
     /// Send messages to given topic ID and given stream ID
     ///
     /// Stream ID can be specified as a stream name or ID
@@ -60,7 +60,7 @@ pub(crate) enum MessageAction {
 }
 
 #[derive(Debug, Clone, Args)]
-pub(crate) struct SendMessagesArgs {
+pub struct SendMessagesArgs {
     /// ID of the stream to which the message will be sent
     ///
     /// Stream ID can be specified as a stream name or ID
@@ -190,7 +190,15 @@ fn parse_key_val(s: &str) -> Result<(HeaderKey, HeaderValue), IggyError> {
 
 #[derive(Debug, Clone, Args)]
 #[command(group = ArgGroup::new("polling_strategy").required(true))]
-pub(crate) struct PollMessagesArgs {
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each bool is a separate flag of the poll command"
+)]
+#[expect(
+    clippy::doc_markdown,
+    reason = "clap prints these doc comments as help text, where backticks would show"
+)]
+pub struct PollMessagesArgs {
     /// ID of the stream from which message will be polled
     ///
     /// Stream ID can be specified as a stream name or ID
@@ -299,16 +307,12 @@ pub(crate) struct PollMessagesArgs {
 
 impl PollMessagesArgs {
     pub(crate) fn polling_strategy(&self) -> PollingStrategy {
-        if let Some(timestamp) = self.timestamp.or(self.since) {
-            PollingStrategy::timestamp(timestamp)
-        } else if let Some(offset) = self.offset {
-            PollingStrategy::offset(offset)
-        } else if self.first {
-            PollingStrategy::first()
-        } else if self.last {
-            PollingStrategy::last()
-        } else {
-            PollingStrategy::next()
+        match (self.timestamp.or(self.since), self.offset) {
+            (Some(timestamp), _) => PollingStrategy::timestamp(timestamp),
+            (None, Some(offset)) => PollingStrategy::offset(offset),
+            (None, None) if self.first => PollingStrategy::first(),
+            (None, None) if self.last => PollingStrategy::last(),
+            (None, None) => PollingStrategy::next(),
         }
     }
 

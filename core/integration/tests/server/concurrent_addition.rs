@@ -22,77 +22,95 @@ use iggy_common::TransportProtocol;
 use integration::iggy_harness;
 use test_case::test_matrix;
 
-// Test matrix for race condition scenarios
-// Tests all combinations of:
-// - Transport: TCP, HTTP, QUIC, WebSocket (4)
-// - Resource: User, Stream, Topic, Partition, ConsumerGroup (5)
-// - Path: Hot (unique names), Cold (duplicate names) (2)
-// - Barrier: On (synchronized), Off (unsynchronized) (2)
-// Total: 4 × 5 × 2 × 2 = 80 test cases
-// Note: Partition + Cold is skipped (partitions don't have names)
-
-// TODO: Websocket fails for the `cold` type, cold means that we are creating resources with the same name.
-// It fails with the error assertion, instead of `AlreadyExist`, we get generic `Error`.
 #[iggy_harness(server(
     quic.max_idle_timeout = "500s",
     quic.keep_alive_interval = "15s"
 ))]
 #[test_matrix(
     [tcp(), http(), quic(), websocket()],
-    [user(), stream(), topic(), partition(), consumer_group()],
-    [hot(), cold()],
+    [
+        (user(), hot()),
+        (user(), cold()),
+        (stream(), hot()),
+        (stream(), cold()),
+        (topic(), hot()),
+        (topic(), cold()),
+        (partition(), hot()),
+        (consumer_group(), hot()),
+        (consumer_group(), cold()),
+    ],
     [barrier_on(), barrier_off()]
 )]
 async fn matrix(
     harness: &TestHarness,
     transport: TransportProtocol,
-    resource_type: ResourceType,
-    path_type: ScenarioType,
+    scenario: (ResourceType, ScenarioType),
     use_barrier: bool,
 ) {
+    let (resource_type, path_type) = scenario;
     concurrent_scenario::run(harness, transport, resource_type, path_type, use_barrier).await;
 }
 
-fn tcp() -> TransportProtocol {
+// Sign-in matrix: Transport (4) × Path (2) × Barrier (2) = 16 test cases.
+// A metadata prepare queue of one slot, with its waiting queue of two, holds
+// three requests at once. A burst of sign-ins overflows it, and the SDK must
+// send each refused sign-in again. The test counts the refusal warnings, so
+// the log level is fixed: the harness then ignores the caller's `RUST_LOG`.
+#[iggy_harness(server(metadata.prepare_queue_depth = "1", logging.level = "info"))]
+#[test_matrix(
+    [tcp(), http(), quic(), websocket()],
+    [hot(), cold()],
+    [barrier_on(), barrier_off()]
+)]
+async fn login_matrix(
+    harness: &TestHarness,
+    transport: TransportProtocol,
+    path_type: ScenarioType,
+    use_barrier: bool,
+) {
+    concurrent_scenario::run_login(harness, transport, path_type, use_barrier).await;
+}
+
+const fn tcp() -> TransportProtocol {
     TransportProtocol::Tcp
 }
 
-fn http() -> TransportProtocol {
+const fn http() -> TransportProtocol {
     TransportProtocol::Http
 }
 
-fn quic() -> TransportProtocol {
+const fn quic() -> TransportProtocol {
     TransportProtocol::Quic
 }
 
-fn websocket() -> TransportProtocol {
+const fn websocket() -> TransportProtocol {
     TransportProtocol::WebSocket
 }
 
-fn user() -> ResourceType {
+const fn user() -> ResourceType {
     ResourceType::User
 }
 
-fn stream() -> ResourceType {
+const fn stream() -> ResourceType {
     ResourceType::Stream
 }
 
-fn topic() -> ResourceType {
+const fn topic() -> ResourceType {
     ResourceType::Topic
 }
 
-fn partition() -> ResourceType {
+const fn partition() -> ResourceType {
     ResourceType::Partition
 }
 
-fn consumer_group() -> ResourceType {
+const fn consumer_group() -> ResourceType {
     ResourceType::ConsumerGroup
 }
 
-fn hot() -> ScenarioType {
+const fn hot() -> ScenarioType {
     ScenarioType::Hot
 }
 
-fn cold() -> ScenarioType {
+const fn cold() -> ScenarioType {
     ScenarioType::Cold
 }

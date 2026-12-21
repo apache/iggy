@@ -18,15 +18,25 @@
 use crate::{IggyByteSize, IggyExpiry, IggyTimestamp};
 use std::fmt::Display;
 
+/// One segment of a partition's log: its offsets, timestamps and size.
 #[derive(Default, Debug, Clone)]
 pub struct Segment {
+    /// A sealed segment takes no more messages.
     pub sealed: bool,
+    /// Timestamp of the first batch in microseconds, 0 before the first.
     pub start_timestamp: u64,
+    /// Timestamp of the last batch in microseconds, 0 before the first.
+    /// Retention counts the age of a sealed segment from it.
     pub end_timestamp: u64,
+    /// Bytes written to the segment's log, where the next batch starts.
     pub current_position: u32,
+    /// Offset of the first message.
     pub start_offset: u64,
+    /// Offset of the last message, `start_offset` while the segment is empty.
     pub end_offset: u64,
+    /// Bytes that the segment holds.
     pub size: IggyByteSize,
+    /// Size at which the segment is full.
     pub max_size: IggyByteSize,
 }
 
@@ -47,6 +57,9 @@ impl Display for Segment {
 }
 
 impl Segment {
+    /// An open, empty segment that starts at `start_offset` and is full at
+    /// `max_size_bytes`.
+    #[must_use]
     pub fn new(start_offset: u64, max_size_bytes: IggyByteSize) -> Self {
         Self {
             sealed: false,
@@ -60,18 +73,23 @@ impl Segment {
         }
     }
 
+    /// Whether the segment reached its maximum size.
+    #[must_use]
     pub fn is_full(&self) -> bool {
         self.size >= self.max_size
     }
 
+    /// Whether the last batch of the sealed segment is older than the
+    /// `expiry` duration at `now`. An open segment, a segment without a
+    /// batch and an expiry without a duration never expire.
+    #[must_use]
     pub fn is_expired(&self, now: IggyTimestamp, expiry: IggyExpiry) -> bool {
         if !self.sealed || self.end_timestamp == 0 {
             return false;
         }
 
         match expiry {
-            IggyExpiry::NeverExpire => false,
-            IggyExpiry::ServerDefault => false,
+            IggyExpiry::NeverExpire | IggyExpiry::ServerDefault => false,
             IggyExpiry::ExpireDuration(duration) => {
                 self.end_timestamp.saturating_add(duration.as_micros()) <= now.as_micros()
             }

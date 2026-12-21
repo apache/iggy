@@ -23,9 +23,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// The shed releases bodies until the charge above the floor is this part
-/// under what the budget allows. With no gap, a shard at its budget sheds a
-/// few bytes on every tick.
+/// under what the budget allows, or `SHED_SLACK_BYTES_MAX` under it if that is
+/// less. With no gap, a shard at its budget sheds a few bytes on every tick.
 pub const LOW_WATERMARK_DIVISOR: usize = 8;
+
+/// Caps the gap under the budget. The shed holds the shard thread while it
+/// frees the bodies, so an eighth of a large budget stalls every partition of
+/// the shard for milliseconds.
+const SHED_SLACK_BYTES_MAX: usize = 1024 * 1024;
 
 /// Byte budget for the journal memory of the partitions on one shard.
 ///
@@ -54,6 +59,9 @@ pub struct RepairRingBudget {
     used: Cell<JournalBytes>,
     /// The part of `used` that no shed takes.
     floor: Cell<usize>,
+    /// Direct writers reserve room before assigning an op. A later flush
+    /// or commit must always be able to retain its election evidence.
+    reserved_floor: Cell<usize>,
     floor_over: Cell<bool>,
     /// Live charges. A queue holds at most one live entry per live charge,
     /// its ticket or the stamp that its relief holds, so a queue longer than
@@ -154,6 +162,7 @@ impl JournalBytes {
 /// Where a [`RepairRingBudget`] stands, for the shard's gauges.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RepairRingUsage {
+    /// The budget's limit.
     pub budget_bytes: usize,
     /// What the repair rings charge.
     pub charged_bytes: usize,
@@ -165,6 +174,8 @@ pub struct RepairRingUsage {
     pub relief_bytes: usize,
     /// Committed resident bytes whose flush does not come in time.
     pub relief_excluded_bytes: usize,
+    /// The charged bytes that no shed takes: the newest entry of each ring
+    /// and the command at each commit point.
     pub floor_bytes: usize,
 }
 
@@ -183,10 +194,12 @@ pub struct RepairRingShed {
     pub checkpoints_asked: usize,
     /// Checkpointed commands released. Repair no longer serves them.
     pub commands_released: usize,
+    /// Where the budget stands after the shed.
     pub usage: RepairRingUsage,
 }
 
 impl RepairRingBudget {
+    /// A budget of `bytes_max` bytes, with nothing charged.
     #[must_use]
     pub const fn new(bytes_max: usize) -> Self {
         Self {
@@ -198,6 +211,7 @@ impl RepairRingBudget {
                 relief: 0,
             }),
             floor: Cell::new(0),
+            reserved_floor: Cell::new(0),
             floor_over: Cell::new(false),
             charges: Cell::new(0),
             next_charge: Cell::new(0),
@@ -211,6 +225,7 @@ impl RepairRingBudget {
         }
     }
 
+    /// Where the budget stands now.
     #[must_use]
     pub const fn usage(&self) -> RepairRingUsage {
         let used = self.used.get();
@@ -248,7 +263,8 @@ impl RepairRingBudget {
     /// [`Self::excess`] measured against the low watermark.
     pub(crate) fn excess_over_low_watermark(&self) -> Option<usize> {
         let sheddable_max = self.sheddable_max();
-        self.excess_over(sheddable_max - sheddable_max / LOW_WATERMARK_DIVISOR)
+        let slack = (sheddable_max / LOW_WATERMARK_DIVISOR).min(SHED_SLACK_BYTES_MAX);
+        self.excess_over(sheddable_max - slack)
     }
 
     /// `Some(over)` when the floor rose past the budget, or fell back under
@@ -269,7 +285,7 @@ impl RepairRingBudget {
     }
 
     pub(crate) fn pop_grown(&self) {
-        self.grown.borrow_mut().pop_front();
+        let _: Option<RingTicket> = self.grown.borrow_mut().pop_front();
     }
 
     pub(crate) fn oldest_released(&self) -> Option<RingTicket> {
@@ -277,7 +293,7 @@ impl RepairRingBudget {
     }
 
     pub(crate) fn pop_released(&self) {
-        self.released.borrow_mut().pop_front();
+        let _: Option<RingTicket> = self.released.borrow_mut().pop_front();
     }
 
     pub(crate) fn pop_relief_waiting(&self) -> Option<RingTicket> {
@@ -367,6 +383,8 @@ pub struct RingCharge {
     ticket: RingTicket,
     bytes: Cell<JournalBytes>,
     floor: Cell<usize>,
+    reserved: Cell<RepairFloor>,
+    installing: Cell<usize>,
     in_grown: Cell<bool>,
     in_released: Cell<bool>,
     relief: Cell<Relief>,
@@ -384,6 +402,8 @@ impl RingCharge {
             ticket: RingTicket { namespace, charge },
             bytes: Cell::new(JournalBytes::default()),
             floor: Cell::new(0),
+            reserved: Cell::default(),
+            installing: Cell::new(0),
             in_grown: Cell::new(false),
             in_released: Cell::new(false),
             relief: Cell::new(Relief::Waiting),
@@ -396,9 +416,60 @@ impl RingCharge {
         self.ticket
     }
 
+    pub(crate) fn belongs_to(
+        &self,
+        budget: &Rc<RepairRingBudget>,
+        namespace: IggyNamespace,
+    ) -> bool {
+        self.ticket.namespace == namespace && Rc::ptr_eq(&self.budget, budget)
+    }
+
     /// The `(bytes, floor)` of the last [`Self::update`].
     pub(crate) const fn charged(&self) -> (JournalBytes, usize) {
         (self.bytes.get(), self.floor.get())
+    }
+
+    pub(crate) fn reserve_floor(&self, candidate: RepairFloor) -> bool {
+        let current = self.reserved.get();
+        let next = current.max(candidate);
+        if next == current {
+            return true;
+        }
+        self.resize_floor(next, self.installing.get())
+    }
+
+    /// Keep a high-water mark while older prepares can still become the
+    /// newest. Once they drain, another partition may use the difference.
+    pub(crate) fn release_floor(&self, entry: Option<usize>, command: Option<usize>) {
+        let current = self.reserved.get();
+        let smaller = RepairFloor {
+            entry: entry.map_or(current.entry, |bytes| bytes.min(current.entry)),
+            command: command.map_or(current.command, |bytes| bytes.min(current.command)),
+        };
+        let released = self.resize_floor(smaller, self.installing.get());
+        debug_assert!(released);
+    }
+
+    /// The install replaces this journal, so the two floors share room.
+    /// Cancellation returns it even if the install never reaches its swap.
+    pub(crate) fn reserve_install(self: &Rc<Self>, bytes: usize) -> Option<InstallFloor> {
+        if self.installing.get() != 0 || !self.resize_floor(self.reserved.get(), bytes) {
+            return None;
+        }
+        Some(InstallFloor(Rc::clone(self)))
+    }
+
+    fn resize_floor(&self, next: RepairFloor, installing: usize) -> bool {
+        let before = self.reserved.get().total().max(self.installing.get());
+        let after = next.total().max(installing);
+        let others = self.budget.reserved_floor.get() - before;
+        if after > self.budget.bytes_max - others {
+            return false;
+        }
+        self.budget.reserved_floor.set(others + after);
+        self.reserved.set(next);
+        self.installing.set(installing);
+        true
     }
 
     /// Moves this journal's charge to `bytes`, of which no shed takes
@@ -544,6 +615,7 @@ impl RingCharge {
 
 impl Drop for RingCharge {
     fn drop(&mut self) {
+        self.release_floor(Some(0), Some(0));
         let budget = &self.budget;
         self.shift_relief(self.relief.get(), self.bytes.get().relief, 0);
         budget.used.set(budget.used.get().sub(self.bytes.get()));
@@ -551,6 +623,41 @@ impl Drop for RingCharge {
             .floor
             .set(budget.floor.get().saturating_sub(self.floor.get()));
         budget.charges.set(budget.charges.get().saturating_sub(1));
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RepairFloor {
+    pub(crate) entry: usize,
+    pub(crate) command: usize,
+}
+
+/// A fenced copy can keep sends inline until a transfer installs segments.
+#[derive(Clone, Copy, Debug)]
+pub struct ReplayFloor {
+    pub(crate) floor: RepairFloor,
+    pub(crate) segments: bool,
+}
+
+impl RepairFloor {
+    pub(crate) fn max(self, other: Self) -> Self {
+        Self {
+            entry: self.entry.max(other.entry),
+            command: self.command.max(other.command),
+        }
+    }
+
+    pub(crate) const fn total(self) -> usize {
+        self.entry.saturating_add(self.command)
+    }
+}
+
+pub struct InstallFloor(Rc<RingCharge>);
+
+impl Drop for InstallFloor {
+    fn drop(&mut self) {
+        let released = self.0.resize_floor(self.0.reserved.get(), 0);
+        debug_assert!(released);
     }
 }
 
@@ -568,6 +675,7 @@ pub struct RepairMemoryBudget {
 }
 
 impl RepairMemoryBudget {
+    /// A budget of `bytes_max` bytes, with nothing reserved.
     #[must_use]
     pub const fn new(bytes_max: usize) -> Self {
         Self {
@@ -628,7 +736,7 @@ impl RepairMemoryReservation {
             return;
         }
         self.bytes -= bytes;
-        self.budget.used.fetch_sub(bytes, Ordering::Relaxed);
+        let _: usize = self.budget.used.fetch_sub(bytes, Ordering::Relaxed);
     }
 
     pub(crate) const fn exhausted(&self) -> bool {
@@ -648,6 +756,10 @@ impl Drop for RepairMemoryReservation {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code stops at the first broken assumption"
+)]
 mod tests {
     use super::*;
     use std::sync::Barrier;
@@ -781,6 +893,21 @@ mod tests {
         charge.update(ring(BUDGET + FLOOR), BUDGET + 1, true);
         assert_eq!(budget.excess(), Some(FLOOR - 1));
         assert_eq!(budget.excess_over_low_watermark(), Some(FLOOR - 1));
+    }
+
+    /// The work of one shed must not grow with the budget.
+    #[test]
+    fn given_a_large_budget_when_past_it_should_take_a_bounded_slack_below_it() {
+        const BUDGET: usize = 512 * 1024 * 1024;
+        let budget = Rc::new(RepairRingBudget::new(BUDGET));
+        let charge = RingCharge::new(Rc::clone(&budget), IggyNamespace::new(1, 1, 0));
+
+        charge.update(ring(BUDGET + 1), 0, true);
+
+        assert_eq!(
+            budget.excess_over_low_watermark(),
+            Some(SHED_SLACK_BYTES_MAX + 1)
+        );
     }
 
     /// The floor reports once when it passes the budget, and once when it is

@@ -21,9 +21,9 @@ use std::ops::Range;
 use super::registry::MachineId;
 
 const MAGIC: &[u8; 8] = b"IGGYSMS1";
-const FIXED: usize = MAGIC.len() + size_of::<u64>() + size_of::<u32>();
+pub(super) const FIXED: usize = MAGIC.len() + size_of::<u64>() + size_of::<u32>();
 const COUNT_AT: usize = MAGIC.len() + size_of::<u64>();
-const MACHINE_FIXED: usize = size_of::<u16>() + size_of::<u32>();
+pub(super) const MACHINE_FIXED: usize = size_of::<u16>() + size_of::<u32>();
 
 /// Largest snapshot a partition writes or accepts from disk or a peer.
 /// Machines hold state about the partition, never user data.
@@ -53,6 +53,7 @@ impl Default for StateMachineSnapshot {
 }
 
 impl StateMachineSnapshot {
+    /// Every command at or below this op is applied, none above it.
     #[must_use]
     pub const fn op(&self) -> u64 {
         self.op
@@ -65,6 +66,7 @@ impl StateMachineSnapshot {
             .map(|(id, range)| (*id, &self.encoded[range.clone()]))
     }
 
+    /// Length of the encoding in bytes.
     #[must_use]
     pub const fn encoded_size(&self) -> usize {
         self.encoded.len()
@@ -195,12 +197,21 @@ impl Reader<'_> {
     }
 }
 
+/// Why bytes are not a [`StateMachineSnapshot`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SnapshotDecodeError {
-    TooLarge { length: usize },
+    /// The bytes are above [`SNAPSHOT_BYTES_MAX`].
+    TooLarge {
+        /// Length of the bytes.
+        length: usize,
+    },
+    /// The bytes end inside a field or a machine's state.
     Truncated,
+    /// The bytes do not start with the snapshot magic.
     Magic,
+    /// The machines are not in ascending id order, or one id repeats.
     MachineOrder,
+    /// Bytes follow the last machine's state.
     TrailingBytes,
 }
 

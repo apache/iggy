@@ -101,6 +101,7 @@ impl TryFrom<&[u8]> for AdvanceTieredFloor {
 /// A command payload that is not an [`AdvanceTieredFloor`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AdvanceDecodeError {
+    /// Bytes in the payload.
     pub length: usize,
 }
 
@@ -167,6 +168,10 @@ impl PartitionStateMachine for TieredFloor {
         Applied::Changed
     }
 
+    fn snapshot_size(&self) -> usize {
+        usize::from(self.tiered_up_to_offset.is_some()) * size_of::<u64>()
+    }
+
     fn snapshot_into(&self, out: &mut Vec<u8>) {
         if let Some(floor) = self.tiered_up_to_offset {
             out.extend_from_slice(&floor.to_le_bytes());
@@ -229,7 +234,7 @@ where
                 continue;
             };
             if command.kind == ADVANCE_TIERED_FLOOR {
-                floor.apply(op, command);
+                let _: Applied = floor.apply(op, command);
             }
         }
         floor.tiered_up_to_offset()

@@ -16,7 +16,9 @@
 // under the License.
 
 use crate::Validatable;
-use crate::defaults::*;
+use crate::defaults::{
+    MAX_PERSONAL_ACCESS_TOKEN_NAME_LENGTH, MIN_PERSONAL_ACCESS_TOKEN_NAME_LENGTH,
+};
 use crate::error::IggyError;
 use crate::utils::expiry::IggyExpiry;
 use serde::{Deserialize, Serialize};
@@ -25,7 +27,7 @@ use serde::{Deserialize, Serialize};
 /// It has additional payload:
 /// - `name` - unique name of the token, must be between 3 and 30 characters long.
 /// - `expiry` - expiry of the token.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CreatePersonalAccessToken {
     /// Unique name of the token, must be between 3 and 30 characters long.
     pub name: String,
@@ -35,7 +37,7 @@ pub struct CreatePersonalAccessToken {
 
 impl Default for CreatePersonalAccessToken {
     fn default() -> Self {
-        CreatePersonalAccessToken {
+        Self {
             name: "token".to_string(),
             expiry: IggyExpiry::NeverExpire,
         }

@@ -33,22 +33,22 @@ use crate::workload::options::WorkloadOptions;
 use crate::workload::shadow::{FIXTURE_GROUP_NAME, Shadow};
 
 #[derive(Debug, Clone)]
-pub struct Input {
-    pub stream: String,
-    pub topic: String,
+pub(crate) struct Input {
+    pub(crate) stream: String,
+    pub(crate) topic: String,
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
-pub enum Outcome {
+pub(crate) enum Outcome {
     /// The client is not a member.
     Reached,
     Refused,
 }
 
-pub const OUTCOMES: &[Outcome] = &[Outcome::Reached];
+pub(crate) const OUTCOMES: &[Outcome] = &[Outcome::Reached];
 
-pub fn sample(
-    shadow: &mut Shadow,
+pub(crate) fn sample(
+    shadow: &Shadow,
     outcome: Outcome,
     prng: &mut Xoshiro256PlusPlus,
     _options: &WorkloadOptions,
@@ -64,13 +64,13 @@ pub fn sample(
 }
 
 #[must_use]
-pub fn build_message(client: &SimClient, input: &Input) -> Message<RoutedRequestHeader> {
+pub(crate) fn build_message(client: &SimClient, input: &Input) -> Message<RoutedRequestHeader> {
     client.leave_consumer_group(&input.stream, &input.topic, FIXTURE_GROUP_NAME)
 }
 
 /// A client that was no member reached the goal of a leave too.
 #[must_use]
-pub const fn classify_reply(code: u32) -> Outcome {
+pub(crate) const fn classify_reply(code: u32) -> Outcome {
     if code == 0 || code == LeaveConsumerGroupResult::ConsumerGroupMemberNotFound as u32 {
         Outcome::Reached
     } else {
@@ -79,6 +79,6 @@ pub const fn classify_reply(code: u32) -> Outcome {
 }
 
 #[must_use]
-pub const fn predicted_effect(_input: &Input, _outcome: Outcome) -> Effect {
+pub(crate) const fn predicted_effect(_input: &Input, _outcome: Outcome) -> Effect {
     Effect::None
 }

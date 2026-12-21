@@ -16,6 +16,19 @@
 // under the License.
 
 use super::*;
+use crate::dispatch::migration::write_placement;
+use iggy_binary_protocol::codes::IMPORT_PARTITION_CODE;
+use iggy_binary_protocol::requests::cluster::{
+    ImportPartitionRequest, ImportPartitionResponse, WireImportPartitionStep, WireImportedBatches,
+    WireImportedMessage, WireStoredOffset, WireStoredOffsets,
+};
+use metadata::stm::migration::{
+    ImportPhase, ImportRecord, MigrationOperation, MigrationRequest, MigrationRole,
+};
+use metadata::stm::stamped_slab::WITHOUT_OP;
+use metadata::stm::stream::{Partition, Stream, StreamsInner, Topic};
+use metadata::stm::user::Users;
+use shard::migration_import::MigrationImportReply;
 
 /// A read carries the metadata op of the client's last write, and the
 /// connection floor can be older. The read must wait for that op, or a
@@ -33,9 +46,11 @@ async fn given_read_above_the_frontier_when_dispatched_should_wait_for_its_metad
     let drain = Rc::new(ClientDrain::new(&server_config));
     let read = handle_client_request(
         &shard,
-        &sessions,
-        &server_config,
-        &queues,
+        ClientDispatch {
+            sessions: &sessions,
+            server_config: &server_config,
+            queues: &queues,
+        },
         &drain,
         ClientOrigin::capture(&shard.bus, ROOT_TRANSPORT),
         held_get_me(1, UNAPPLIED_OP),
@@ -85,6 +100,63 @@ async fn given_unverified_storage_when_reading_should_allow_discovery_and_refuse
             "code {code} answered {status}"
         );
     }
+}
+
+/// A caller checks the cluster behind an address against this answer, so it
+/// must name the configured origin and the id of the change log, and say that
+/// the id is unknown while no operation has set it.
+#[compio::test]
+async fn given_a_bound_session_when_reading_the_cluster_identity_should_name_origin_and_uid() {
+    let (bus, shard, host) = root_host(ServerConfig::default());
+    bind_root_session(&shard, host.sessions()).await;
+    host.sessions()
+        .borrow_mut()
+        .set_cluster_roster(Rc::new(ClusterRoster {
+            geo_origin: "dc-a".to_owned(),
+            ..ClusterRoster::disabled()
+        }));
+    let identity = |frame: &[u8]| {
+        assert_eq!(reply_status(frame), 0);
+        ClusterIdentityResponse::decode_from(&frame[size_of::<ReplyHeader>()..]).unwrap()
+    };
+
+    host.on_client_request(
+        ROOT_TRANSPORT,
+        root_read(GET_CLUSTER_IDENTITY_CODE, 1).into_generic(),
+    );
+    await_replies(&bus, 1).await;
+    assert_eq!(
+        identity(&bus.client_replies.borrow()[0].1),
+        ClusterIdentityResponse {
+            name: "single-node".to_owned(),
+            geo_origin: "dc-a".to_owned(),
+            cluster_uid: None,
+            predecessors: Vec::new(),
+        }
+    );
+
+    shard
+        .plane
+        .metadata()
+        .change_log()
+        .append(
+            &PrepareHeader {
+                op: 1,
+                checksum: 0x5eed,
+                ..PrepareHeader::default()
+            },
+            Vec::new(),
+        )
+        .unwrap();
+    host.on_client_request(
+        ROOT_TRANSPORT,
+        root_read(GET_CLUSTER_IDENTITY_CODE, 2).into_generic(),
+    );
+    await_replies(&bus, 2).await;
+    assert_eq!(
+        identity(&bus.client_replies.borrow()[1].1).cluster_uid,
+        Some(0x5eed)
+    );
 }
 
 #[compio::test]
@@ -187,9 +259,11 @@ async fn given_held_read_when_its_binding_expires_should_refuse_at_the_deadline(
         .borrow_mut()
         .bind_authenticated_connection(
             ROOT_TRANSPORT,
-            ROOT_CLIENT,
-            ROOT_SESSION,
-            DEFAULT_ROOT_USER_ID,
+            SessionBinding {
+                client_id: ROOT_CLIENT,
+                session: ROOT_SESSION,
+                user_id: DEFAULT_ROOT_USER_ID,
+            },
             attachment.expiring_at(11),
             ROOT_SESSION,
             std::time::Instant::now(),
@@ -264,6 +338,147 @@ async fn given_a_partition_read_waiting_on_a_shard_when_the_topic_is_recreated_s
     }) {
         assert_read_refused_after_shard_wait(code, &body, ReadRevocation::Topic).await;
     }
+}
+
+/// `GetPartitionRoute` carries no epoch, so it refuses a partition whose
+/// voter set moved, and so does every read of a connection that did not
+/// declare `ROUTES_BY_EPOCH`. `GetPartitionEpochRoute` names the epoch of
+/// the view it reports. A partition that never moved serves every client.
+#[compio::test]
+async fn given_a_moved_partition_when_a_connection_reads_it_should_serve_only_epoch_routes() {
+    const TARGET_VIEW: u32 = 3;
+    let bus = SpyBus::default();
+    let mut shard = test_shard(&bus, 0, 1, FIRST_BOOT);
+    let (sender, shard_inbox, _shard_replies) = shard_channel(0, 1, 1);
+    shard.attach_senders(vec![sender]);
+    let shard = Rc::new(shard);
+    let metadata = shard.plane.metadata();
+    metadata.mux_stm.users().ensure_root_user("iggy", "hash");
+    let streams = metadata.mux_stm.streams();
+    let [moved, unmoved] = [0, 1].map(|id| IggyNamespace::new(0, 0, id));
+    streams.seed_namespace_on(unmoved, unmoved.inner(), 0, Durability::Persisted, &[0, 1]);
+    streams.seed_partition_move(moved, 0b111, &[0, 2], 10);
+    for namespace in [moved, unmoved] {
+        shard
+            .shards_table()
+            .insert(namespace, PartitionLocation::new(ShardId::new(0), 0));
+    }
+    let incarnation = streams.created_revision_for_namespace(moved).unwrap();
+    let sessions = bind_reader_session(&shard).await;
+    let server_config = Arc::new(ServerConfig::default());
+    let queues = ClientRequestQueues::default();
+    let drain = Rc::new(ClientDrain::new(&server_config));
+    let request = Cell::new(0);
+    let read = |code: u32, body: Bytes| {
+        request.set(request.get() + 1);
+        let mut message = wire_request(
+            Operation::NonReplicated,
+            READER_CLIENT,
+            READER_SESSION,
+            request.get(),
+            &body,
+        );
+        let header = bytemuck::checked::from_bytes_mut::<RequestHeader>(
+            &mut message.as_mut_slice()[..size_of::<RequestHeader>()],
+        );
+        header.reserved[..4].copy_from_slice(&code.to_le_bytes());
+        header.partition_incarnation = incarnation;
+        handle_client_request(
+            &shard,
+            ClientDispatch {
+                sessions: &sessions,
+                server_config: &server_config,
+                queues: &queues,
+            },
+            &drain,
+            ClientOrigin::capture(&shard.bus, READER_TRANSPORT),
+            message.into_generic(),
+            None,
+        )
+    };
+    let route = |partition_id| {
+        GetPartitionRouteRequest {
+            stream_id: WireIdentifier::numeric(0),
+            topic_id: WireIdentifier::numeric(0),
+            partition_id,
+        }
+        .to_bytes()
+    };
+    let poll = |partition_id| {
+        PollMessagesRequest {
+            consumer: WireConsumer::consumer(WireIdentifier::numeric(1)),
+            stream_id: WireIdentifier::numeric(0),
+            topic_id: WireIdentifier::numeric(0),
+            partition_id: Some(partition_id),
+            strategy: WirePollingStrategy::offset(0),
+            count: 1,
+            auto_commit: false,
+        }
+        .to_bytes()
+    };
+
+    read(GET_PARTITION_ROUTE_CODE, route(0)).await;
+    read(POLL_MESSAGES_CODE, poll(0)).await;
+    await_replies(&bus, 2).await;
+    assert_eq!(
+        bus.client_replies
+            .borrow()
+            .iter()
+            .map(|(_, frame)| reply_status(frame))
+            .collect::<Vec<_>>(),
+        [IggyError::EpochRoutesRequired.as_code(); 2],
+        "the legacy route and a poll of a connection routing by view"
+    );
+    assert!(shard_inbox.try_recv().is_err(), "no shard saw either read");
+
+    let mut epoch_route = Box::pin(read(GET_PARTITION_EPOCH_ROUTE_CODE, route(0)));
+    assert!(futures::poll!(epoch_route.as_mut()).is_pending());
+    let Ok(ShardFrame::Lifecycle(LifecycleFrame::PartitionRead {
+        read: PartitionRead::Primary,
+        reply,
+        ..
+    })) = shard_inbox.try_recv()
+    else {
+        panic!("the epoch route asks the owner for its primary");
+    };
+    reply
+        .try_send(PartitionReadReply::Primary {
+            configuration_epoch: 1,
+            view: TARGET_VIEW,
+            primary: 0,
+        })
+        .unwrap();
+    epoch_route.await;
+    await_replies(&bus, 3).await;
+    let (_, frame) = bus.client_replies.borrow_mut().pop().unwrap();
+    assert_eq!(reply_status(&frame), 0);
+    let answered = PartitionEpochRouteResponse::decode_from(&frame[size_of::<ReplyHeader>()..])
+        .expect("an epoch route");
+    assert_eq!(
+        (
+            answered.incarnation,
+            answered.configuration_epoch,
+            answered.view
+        ),
+        (incarnation, 1, TARGET_VIEW)
+    );
+
+    let mut static_poll = Box::pin(read(POLL_MESSAGES_CODE, poll(1)));
+    assert!(futures::poll!(static_poll.as_mut()).is_pending());
+    assert!(
+        shard_inbox.try_recv().is_ok(),
+        "a partition that never moved serves a connection routing by view"
+    );
+    drop(static_poll);
+    sessions
+        .borrow_mut()
+        .record_protocol_version(READER_TRANSPORT, IGGY_PROTOCOL_VERSION | ROUTES_BY_EPOCH);
+    let mut epoch_poll = Box::pin(read(POLL_MESSAGES_CODE, poll(0)));
+    assert!(futures::poll!(epoch_poll.as_mut()).is_pending());
+    assert!(
+        shard_inbox.try_recv().is_ok(),
+        "a connection routing by epoch reads the moved partition"
+    );
 }
 
 #[compio::test]
@@ -485,9 +700,11 @@ async fn given_expired_metadata_when_partition_reads_name_revoked_or_missing_top
             header.reserved[..4].copy_from_slice(&code.to_le_bytes());
             handle_client_request(
                 &shard,
-                &sessions,
-                &config,
-                &ClientRequestQueues::default(),
+                ClientDispatch {
+                    sessions: &sessions,
+                    server_config: &config,
+                    queues: &ClientRequestQueues::default(),
+                },
                 &Rc::new(ClientDrain::new(&config)),
                 ClientOrigin::capture(&shard.bus, READER_TRANSPORT),
                 read.into_generic(),
@@ -517,7 +734,6 @@ enum ReadRevocation {
     Connection,
 }
 
-#[allow(clippy::too_many_lines)]
 async fn assert_read_refused_after_shard_wait(code: u32, body: &[u8], change: ReadRevocation) {
     let bus = SpyBus::default();
     let mut shard = test_shard(&bus, 0, 1, FIRST_BOOT);
@@ -529,33 +745,18 @@ async fn assert_read_refused_after_shard_wait(code: u32, body: &[u8], change: Re
         .shards_table()
         .insert(namespace, PartitionLocation::new(ShardId::new(0), 0));
     let sessions = bind_reader_session(&shard).await;
-    let mut read = wire_request(
-        Operation::NonReplicated,
-        READER_CLIENT,
-        READER_SESSION,
-        1,
-        body,
-    );
-    let header = bytemuck::checked::from_bytes_mut::<RequestHeader>(
-        &mut read.as_mut_slice()[..size_of::<RequestHeader>()],
-    );
-    header.reserved[..4].copy_from_slice(&code.to_le_bytes());
-    header.partition_incarnation = shard
-        .plane
-        .metadata()
-        .mux_stm
-        .streams()
-        .created_revision_for_namespace(namespace)
-        .unwrap();
+    let read = shard_read_request(&shard, code, body, namespace);
     let server_config = Arc::new(ServerConfig::default());
 
     let queues = ClientRequestQueues::default();
     let drain = Rc::new(ClientDrain::new(&server_config));
     let mut dispatched = Box::pin(handle_client_request(
         &shard,
-        &sessions,
-        &server_config,
-        &queues,
+        ClientDispatch {
+            sessions: &sessions,
+            server_config: &server_config,
+            queues: &queues,
+        },
         &drain,
         ClientOrigin::capture(&shard.bus, READER_TRANSPORT),
         read.into_generic(),
@@ -584,45 +785,14 @@ async fn assert_read_refused_after_shard_wait(code: u32, body: &[u8], change: Re
         }
         ReadRevocation::Grants(rename) => {
             if let Some(operation) = rename {
-                let stream_id = WireIdentifier::numeric(namespace.stream_id().try_into().unwrap());
-                let name = WireName::new("renamed").unwrap();
-                let body = match operation {
-                    Operation::UpdateStreamResolved => UpdateStreamResolvedRequest {
-                        stream_id,
-                        name: Some(name),
-                        explicit_options: WireOptions::empty(),
-                        derived_options: WireOptions::empty(),
-                    }
-                    .to_bytes(),
-                    Operation::UpdateTopicResolved => UpdateTopicResolvedRequest {
-                        stream_id,
-                        topic_id: WireIdentifier::numeric(namespace.topic_id().try_into().unwrap()),
-                        name: Some(name),
-                        explicit_options: WireOptions::empty(),
-                        derived_options: WireOptions::empty(),
-                    }
-                    .to_bytes(),
-                    _ => panic!("{operation:?} renames neither a stream nor a topic"),
-                };
+                let body = rename_body(operation, namespace);
                 let renamed = metadata
                     .mux_stm
                     .update(prepare_message(operation, 0, 4, &body))
                     .unwrap();
                 assert_eq!(renamed.code, 0);
             }
-            let revoke = UpdatePermissionsRequest {
-                user_id: WireIdentifier::numeric(READER),
-                permissions: None,
-            };
-            let revoked = metadata
-                .mux_stm
-                .update(prepare_message(
-                    Operation::UpdatePermissions,
-                    0,
-                    4,
-                    &revoke.to_bytes(),
-                ))
-                .unwrap();
+            let revoked = metadata.mux_stm.update(revoke_reader_grants()).unwrap();
             assert_eq!(revoked.code, 0);
             Some(IggyError::Unauthorized)
         }
@@ -631,19 +801,10 @@ async fn assert_read_refused_after_shard_wait(code: u32, body: &[u8], change: Re
             Some(IggyError::TransientNotAccepted)
         }
         ReadRevocation::TopicDeleting => {
-            let delete = DeleteTopicRequest {
-                stream_id: WireIdentifier::numeric(namespace.stream_id().try_into().unwrap()),
-                topic_id: WireIdentifier::numeric(namespace.topic_id().try_into().unwrap()),
-            };
             assert_eq!(
                 metadata
                     .mux_stm
-                    .update(prepare_message(
-                        Operation::DeleteTopic,
-                        0,
-                        4,
-                        &delete.to_bytes(),
-                    ))
+                    .update(delete_topic(namespace))
                     .unwrap()
                     .code,
                 0
@@ -672,6 +833,76 @@ async fn assert_read_refused_after_shard_wait(code: u32, body: &[u8], change: Re
         size_of::<ReplyHeader>(),
         "{case} must refuse without a body"
     );
+}
+
+fn shard_read_request(
+    shard: &TestShard,
+    code: u32,
+    body: &[u8],
+    namespace: IggyNamespace,
+) -> Message<RequestHeader> {
+    let mut read = wire_request(
+        Operation::NonReplicated,
+        READER_CLIENT,
+        READER_SESSION,
+        1,
+        body,
+    );
+    let header = bytemuck::checked::from_bytes_mut::<RequestHeader>(
+        &mut read.as_mut_slice()[..size_of::<RequestHeader>()],
+    );
+    header.reserved[..4].copy_from_slice(&code.to_le_bytes());
+    header.partition_incarnation = shard
+        .plane
+        .metadata()
+        .mux_stm
+        .streams()
+        .created_revision_for_namespace(namespace)
+        .unwrap();
+    read
+}
+
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "the callers rename only through the two `Operation`s named here, and any other operation fails the test"
+)]
+fn rename_body(operation: Operation, namespace: IggyNamespace) -> Bytes {
+    let stream_id = WireIdentifier::numeric(namespace.stream_id().try_into().unwrap());
+    let name = WireName::new("renamed").unwrap();
+    match operation {
+        Operation::UpdateStreamResolved => UpdateStreamResolvedRequest {
+            stream_id,
+            name: Some(name),
+            explicit_options: WireOptions::empty(),
+            derived_options: WireOptions::empty(),
+        }
+        .to_bytes(),
+        Operation::UpdateTopicResolved => UpdateTopicResolvedRequest {
+            stream_id,
+            topic_id: WireIdentifier::numeric(namespace.topic_id().try_into().unwrap()),
+            name: Some(name),
+            explicit_options: WireOptions::empty(),
+            derived_options: WireOptions::empty(),
+        }
+        .to_bytes(),
+        _ => panic!("{operation:?} renames neither a stream nor a topic"),
+    }
+}
+
+fn revoke_reader_grants() -> Message<iggy_binary_protocol::PrepareHeader> {
+    let revoke = UpdatePermissionsRequest {
+        user_id: WireIdentifier::numeric(READER),
+        permissions: None,
+    };
+    prepare_message(Operation::UpdatePermissions, 0, 4, &revoke.to_bytes())
+}
+
+fn delete_topic(namespace: IggyNamespace) -> Message<iggy_binary_protocol::PrepareHeader> {
+    let delete = DeleteTopicRequest {
+        stream_id: WireIdentifier::numeric(namespace.stream_id().try_into().unwrap()),
+        topic_id: WireIdentifier::numeric(namespace.topic_id().try_into().unwrap()),
+    };
+    prepare_message(Operation::DeleteTopic, 0, 4, &delete.to_bytes())
 }
 
 /// The user of [`create_reader_request`], the first one after root, and
@@ -736,6 +967,10 @@ async fn bind_reader_session(shard: &Rc<TestShard>) -> Rc<RefCell<SessionManager
 
 /// Answer `frame` of the read `code` the way a shard does when it has no
 /// clients, is the partition primary and holds a stored offset.
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "the reads of these tests send a shard only client lists and the partition reads named here, and any other frame fails the test"
+)]
 fn answer_shard_read(code: u32, frame: LifecycleFrame) {
     const STORED_OFFSET: u64 = 5;
     match frame {
@@ -751,6 +986,7 @@ fn answer_shard_read(code: u32, frame: LifecycleFrame) {
             ..
         } => reply
             .try_send(PartitionReadReply::Primary {
+                configuration_epoch: 0,
                 view: 0,
                 primary: 0,
             })
@@ -762,6 +998,7 @@ fn answer_shard_read(code: u32, frame: LifecycleFrame) {
         } => reply
             .try_send(PartitionReadReply::Poll {
                 context: attachment.metadata.context(0),
+                empty_permit: None,
                 fragments: Vec::new().into(),
                 current_offset: STORED_OFFSET,
                 encryptor: None,
@@ -780,4 +1017,405 @@ fn answer_shard_read(code: u32, frame: LifecycleFrame) {
             .unwrap(),
         _ => panic!("code {code} sent an unexpected frame"),
     }
+}
+
+fn import_shard(bus: &SpyBus) -> (Rc<TestShard>, Receiver<ShardFrame>) {
+    let mut shard = test_shard(bus, 0, 1, FIRST_BOOT);
+    let namespace = IggyNamespace::new(0, 0, 0);
+    let mut inner = StreamsInner::default();
+    let mut stream = Stream::default();
+    let mut topic = Topic::default();
+    let mut partition = Partition::new(
+        0,
+        namespace.inner(),
+        iggy_common::IggyTimestamp::default(),
+        2,
+        0,
+    );
+    partition.created_op = 2;
+    partition.deleted_up_to_offset = 7;
+    topic.partitions.push(partition);
+    topic.next_consumer_group_id = 12;
+    stream.topics.insert(topic);
+    inner.items.insert(Arc::new(stream), WITHOUT_OP);
+    inner.cluster.migration.seed_active(MigrationOperation {
+        operation_id: 1,
+        migration_id: 9,
+        generation: 1,
+        peer_cluster: 2,
+        request: MigrationRequest {
+            request_id: 8,
+            expected_revision: 0,
+        },
+        subject_node: 0,
+        created_at_us: 0,
+        updated_op: 1,
+        role: MigrationRole::Import(ImportRecord {
+            aborted: None,
+            phase: ImportPhase::Closed,
+            manifest: [1; 32],
+            verification_key: [2; 32],
+            prepared: None,
+            opened: None,
+            groups: std::collections::BTreeMap::new(),
+        }),
+    });
+    shard.plane.metadata_mut().mux_stm =
+        Rc::new(TestMux::new((Users::default(), (inner.into(), ()))));
+    let (sender, inbox, _replies) = shard_channel(0, 1, 1);
+    shard.attach_senders(vec![sender]);
+    shard
+        .shards_table()
+        .insert(namespace, PartitionLocation::new(ShardId::new(0), 0));
+    commit_root_session(&shard);
+    (Rc::new(shard), inbox)
+}
+
+#[test]
+fn given_a_closed_import_when_resolving_local_placement_should_block_every_partition_write() {
+    let bus = SpyBus::default();
+    let (shard, _inbox) = import_shard(&bus);
+    let namespace = IggyNamespace::new(0, 0, 0);
+    for operation in [
+        Operation::SendMessages,
+        Operation::StoreConsumerOffset,
+        Operation::DeleteConsumerOffset,
+    ] {
+        let placement = shard.plane.metadata().mux_stm.streams().read(|state| {
+            write_placement(state, namespace, 0, operation, &[], IGGY_PROTOCOL_VERSION)
+        });
+        assert_eq!(placement, Err(IggyError::ClusterImportClosed));
+    }
+}
+
+#[test]
+fn given_an_opened_import_when_legacy_producer_writes_should_require_0_12_7() {
+    let imported_ns = IggyNamespace::new(0, 0, 0);
+    let fresh_ns = IggyNamespace::new(0, 0, 1);
+    let mut inner = StreamsInner::default();
+    let mut stream = Stream::default();
+    let mut topic = Topic::default();
+    for (id, ns, created_op) in [(0, imported_ns, 5), (1, fresh_ns, 20)] {
+        let mut partition = Partition::new(
+            id,
+            ns.inner(),
+            iggy_common::IggyTimestamp::default(),
+            created_op,
+            0,
+        );
+        partition.created_op = created_op;
+        topic.partitions.push(partition);
+    }
+    stream.topics.insert(topic);
+    inner.items.insert(Arc::new(stream), WITHOUT_OP);
+    inner.cluster.migration.seed_active(MigrationOperation {
+        operation_id: 1,
+        generation: 1,
+        migration_id: 7,
+        peer_cluster: 9,
+        subject_node: 0,
+        request: MigrationRequest {
+            request_id: 1,
+            expected_revision: 0,
+        },
+        created_at_us: 1,
+        updated_op: 10,
+        role: MigrationRole::Import(ImportRecord {
+            phase: ImportPhase::Opened,
+            manifest: [1; 32],
+            verification_key: [2; 32],
+            prepared: None,
+            opened: None,
+            groups: std::collections::BTreeMap::new(),
+            aborted: None,
+        }),
+    });
+    let mut producer_body = vec![6, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    producer_body.extend_from_slice(&[0; iggy_binary_protocol::batch::BATCH_PRODUCER_OFFSET]);
+    producer_body.push(1);
+    let mut plain_body = producer_body.clone();
+    *plain_body.last_mut().unwrap() = 0;
+    let routes = iggy_binary_protocol::version::ROUTES_BY_EPOCH;
+    let legacy = iggy_binary_protocol::version::MIGRATION_PROTOCOL | routes;
+    let current = IGGY_PROTOCOL_VERSION | routes;
+    assert_eq!(
+        write_placement(
+            &inner,
+            imported_ns,
+            0,
+            Operation::SendMessages,
+            &producer_body,
+            legacy
+        ),
+        Err(IggyError::ClusterMigrationProducerState)
+    );
+    assert_eq!(
+        write_placement(
+            &inner,
+            imported_ns,
+            0,
+            Operation::SendMessages,
+            &plain_body,
+            legacy
+        ),
+        Ok(true)
+    );
+    assert_eq!(
+        write_placement(
+            &inner,
+            imported_ns,
+            0,
+            Operation::SendMessages,
+            &producer_body,
+            current
+        ),
+        Ok(true)
+    );
+    assert_eq!(
+        write_placement(
+            &inner,
+            fresh_ns,
+            0,
+            Operation::SendMessages,
+            &producer_body,
+            legacy
+        ),
+        Ok(true)
+    );
+}
+
+#[compio::test]
+async fn given_an_owed_trim_when_importing_a_deleted_message_should_refuse_before_forwarding() {
+    let bus = SpyBus::default();
+    let (shard, inbox) = import_shard(&bus);
+    let messages = [WireImportedMessage {
+        offset: 7,
+        id: 1,
+        timestamp: 2,
+        origin_timestamp: 3,
+        user_headers: Bytes::new(),
+        payload: Bytes::from_static(b"deleted"),
+    }];
+    let body = ImportPartitionRequest {
+        operation_id: 1,
+        generation: 1,
+        stream_id: 0,
+        topic_id: 0,
+        partition_id: 0,
+        step: WireImportPartitionStep::Messages(WireImportedBatches::new(0, &messages).unwrap()),
+    }
+    .to_bytes();
+    let request = request_message(
+        Operation::NonReplicated,
+        ROOT_CLIENT,
+        ROOT_SESSION,
+        1,
+        &body,
+    );
+    let mut result = Box::pin(crate::dispatch::import::import_partition(&shard, request));
+    assert!(matches!(
+        futures::poll!(result.as_mut()),
+        std::task::Poll::Ready(Err(IggyError::ClusterRequestMismatch))
+    ));
+    assert!(inbox.try_recv().is_err());
+}
+
+#[compio::test]
+async fn given_import_replies_when_the_cap_is_one_byte_short_should_refuse_and_keep_the_connection()
+{
+    let offsets = WireStoredOffsets {
+        consumers: vec![WireStoredOffset { id: 1, offset: 13 }],
+        ..WireStoredOffsets::default()
+    };
+    let messages = vec![WireImportedMessage {
+        offset: 10,
+        id: 1,
+        timestamp: 2,
+        origin_timestamp: 3,
+        user_headers: Bytes::new(),
+        payload: Bytes::from_static(b"record"),
+    }];
+    for (step, owner, response) in [
+        (
+            WireImportPartitionStep::ReadOffsets,
+            Some(MigrationImportReply::Offsets(offsets.clone().into())),
+            ImportPartitionResponse::Offsets(offsets.clone()),
+        ),
+        (
+            WireImportPartitionStep::ReadEnd,
+            Some(MigrationImportReply::End {
+                start_offset: 3,
+                next_offset: 11,
+            }),
+            ImportPartitionResponse::End {
+                start_offset: 8,
+                next_offset: 11,
+                deleted_up_to_offset: 7,
+            },
+        ),
+        (
+            WireImportPartitionStep::ReadGroupCounter,
+            None,
+            ImportPartitionResponse::GroupCounter {
+                next_consumer_group_id: 12,
+            },
+        ),
+        (
+            WireImportPartitionStep::Offsets(offsets),
+            Some(MigrationImportReply::Installed { stored: 1 }),
+            ImportPartitionResponse::Installed { stored: 1 },
+        ),
+        (
+            WireImportPartitionStep::Messages(WireImportedBatches::new(0, &messages).unwrap()),
+            Some(MigrationImportReply::Appended {
+                next_offset: 11,
+                appended: 1,
+            }),
+            ImportPartitionResponse::Appended {
+                next_offset: 11,
+                appended: 1,
+            },
+        ),
+    ] {
+        let bus = SpyBus::default();
+        let (shard, inbox) = import_shard(&bus);
+        let sessions = Rc::new(RefCell::new(SessionManager::new()));
+        bind_root_session(&shard, &sessions).await;
+        let server_config = Arc::new(ServerConfig::default());
+        let body = ImportPartitionRequest {
+            operation_id: 1,
+            generation: 1,
+            stream_id: 0,
+            topic_id: 0,
+            partition_id: 0,
+            step,
+        }
+        .to_bytes();
+        let cap = HEADER_SIZE + response.encoded_size();
+        for (request_id, limit) in [(1, cap - 1), (2, cap)] {
+            let context = sessions
+                .borrow_mut()
+                .touch_connection(ROOT_TRANSPORT, true, std::time::Instant::now(), 0)
+                .unwrap();
+            let request = request_message(
+                Operation::NonReplicated,
+                ROOT_CLIENT,
+                ROOT_SESSION,
+                request_id,
+                &body,
+            )
+            .transmute_header(|old, header: &mut RoutedRequestHeader| {
+                *header = old;
+                header.reserved = IMPORT_PARTITION_CODE.to_le_bytes();
+            });
+            let mut read = Box::pin(handle_non_replicated_request(
+                &shard,
+                &sessions,
+                &server_config,
+                ClientOrigin::capture(&shard.bus, ROOT_TRANSPORT),
+                request,
+                context,
+                limit,
+            ));
+            if let Some(answer) = &owner {
+                assert!(futures::poll!(read.as_mut()).is_pending());
+                let Ok(ShardFrame::Lifecycle(LifecycleFrame::MigrationImport(import))) =
+                    inbox.try_recv()
+                else {
+                    panic!("the import must reach the partition owner");
+                };
+                import.reply.try_send(answer.clone()).unwrap();
+            }
+            read.await;
+        }
+        await_replies(&bus, 2).await;
+        let replies = bus.client_replies.borrow();
+        assert_eq!(
+            reply_status(&replies[0].1),
+            IggyError::ReplyTooLarge.as_code(),
+            "{response:?}"
+        );
+        assert_eq!(replies[0].1.len(), HEADER_SIZE);
+        assert_eq!(reply_status(&replies[1].1), 0);
+        assert_eq!(replies[1].1.len(), cap);
+        assert_eq!(
+            ImportPartitionResponse::decode_from(&replies[1].1[HEADER_SIZE..]).unwrap(),
+            response
+        );
+    }
+}
+
+#[compio::test]
+async fn given_an_admitted_offset_import_when_the_session_ends_should_withhold_the_owner_result() {
+    let bus = SpyBus::default();
+    let (shard, inbox) = import_shard(&bus);
+    let sessions = Rc::new(RefCell::new(SessionManager::new()));
+    bind_root_session(&shard, &sessions).await;
+    let config = Arc::new(ServerConfig::default());
+    let body = ImportPartitionRequest {
+        operation_id: 1,
+        generation: 1,
+        stream_id: 0,
+        topic_id: 0,
+        partition_id: 0,
+        step: WireImportPartitionStep::Offsets(WireStoredOffsets {
+            consumers: vec![WireStoredOffset { id: 1, offset: 13 }],
+            ..WireStoredOffsets::default()
+        }),
+    }
+    .to_bytes();
+    let context = sessions
+        .borrow_mut()
+        .touch_connection(ROOT_TRANSPORT, true, std::time::Instant::now(), 0)
+        .unwrap();
+    let request = request_message(
+        Operation::NonReplicated,
+        ROOT_CLIENT,
+        ROOT_SESSION,
+        1,
+        &body,
+    )
+    .transmute_header(|old, header: &mut RoutedRequestHeader| {
+        *header = old;
+        header.reserved = IMPORT_PARTITION_CODE.to_le_bytes();
+    });
+    let mut read = Box::pin(handle_non_replicated_request(
+        &shard,
+        &sessions,
+        &config,
+        ClientOrigin::capture(&shard.bus, ROOT_TRANSPORT),
+        request,
+        context,
+        HEADER_SIZE,
+    ));
+    assert!(futures::poll!(read.as_mut()).is_pending());
+    let Ok(ShardFrame::Lifecycle(LifecycleFrame::MigrationImport(import))) = inbox.try_recv()
+    else {
+        panic!("import did not reach the owner");
+    };
+    assert!(
+        shard
+            .plane
+            .metadata()
+            .client_table
+            .borrow_mut()
+            .end_session(
+                ROOT_CLIENT,
+                DEFAULT_ROOT_USER_ID,
+                ROOT_SESSION,
+                UNAPPLIED_OP
+            )
+    );
+    import
+        .reply
+        .try_send(MigrationImportReply::Installed { stored: 1 })
+        .unwrap();
+    read.await;
+    await_replies(&bus, 1).await;
+    let replies = bus.client_replies.borrow();
+    assert_eq!(
+        reply_status(&replies[0].1),
+        IggyError::StaleClient.as_code()
+    );
+    assert_eq!(replies[0].1.len(), HEADER_SIZE);
 }

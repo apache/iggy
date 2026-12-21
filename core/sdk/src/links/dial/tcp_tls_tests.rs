@@ -15,6 +15,13 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    clippy::shadow_unrelated,
+    reason = "test code discards the results that it does not assert on and reuses names for each step"
+)]
+
 use super::*;
 use crate::tcp::tcp_client::TcpClient;
 use iggy_common::{ConnectionString, TcpConnectionStringOptions};
@@ -51,7 +58,9 @@ async fn handshake(options: &str, trusted: bool, expected: Result<(), IggyError>
     let certified =
         rcgen::generate_simple_self_signed(vec!["localhost".into(), "127.0.0.1".into()]).unwrap();
     let ca = CaFile::new(&certified.cert.pem());
-    let server_config = rustls::ServerConfig::builder()
+    let server_config = rustls::ServerConfig::builder_with_provider(tls_crypto_provider().unwrap())
+        .with_safe_default_protocol_versions()
+        .unwrap()
         .with_no_client_auth()
         .with_single_cert(
             vec![certified.cert.der().clone()],
@@ -309,13 +318,16 @@ fn given_insecure_tls_client_when_redialing_replicas_should_not_repeat_warning()
         runtime.block_on(async {
             let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
             let certified = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-            let server_config = rustls::ServerConfig::builder()
-                .with_no_client_auth()
-                .with_single_cert(
-                    vec![certified.cert.der().clone()],
-                    PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der()).into(),
-                )
-                .unwrap();
+            let server_config =
+                rustls::ServerConfig::builder_with_provider(tls_crypto_provider().unwrap())
+                    .with_safe_default_protocol_versions()
+                    .unwrap()
+                    .with_no_client_auth()
+                    .with_single_cert(
+                        vec![certified.cert.der().clone()],
+                        PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der()).into(),
+                    )
+                    .unwrap();
             let acceptor = TlsAcceptor::from(Arc::new(server_config));
             let primary = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let replica = TcpListener::bind("127.0.0.1:0").await.unwrap();

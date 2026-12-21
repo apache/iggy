@@ -34,6 +34,7 @@ under the License.
         <PackageReference Include="Microsoft.Testing.Extensions.Retry"/>
         <PackageReference Include="Microsoft.Testing.Extensions.TrxReport"/>
         <PackageReference Include="Shouldly"/>
+        <PackageReference Include="System.Text.Json" PrivateAssets="all" Condition="'$(TargetFramework)' == 'net8.0'"/>
         <PackageReference Include="Testcontainers"/>
         <PackageReference Include="TUnit"/>
     </ItemGroup>

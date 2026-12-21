@@ -27,6 +27,8 @@ import org.apache.iggy.client.async.tcp.AsyncIggyTcpClientTransientFailoverTest.
 import org.apache.iggy.consumergroup.Consumer;
 import org.apache.iggy.exception.IggyErrorCode;
 import org.apache.iggy.exception.IggyInvalidArgumentException;
+import org.apache.iggy.exception.IggyOperationNotSupportedException;
+import org.apache.iggy.identifier.ConsumerId;
 import org.apache.iggy.identifier.StreamId;
 import org.apache.iggy.identifier.TopicId;
 import org.apache.iggy.message.DeferredPollOptions;
@@ -480,6 +482,42 @@ class AsyncIggyTcpClientRawRequestTest {
                     .isEqualTo(bytes(
                             toBytes(STREAM), toBytes(TOPIC), Unpooled.buffer().writeIntLE(0)));
             assertCapturedContext(List.of(requests.get(1), requests.get(2)));
+        });
+    }
+
+    @Test
+    void shouldSendTheOffsetCallsOfAnExternalGroupAndRefuseItsPolls() throws Exception {
+        Consumer external = Consumer.externalGroup(ConsumerId.of(7L));
+        assertRawRequests(request -> null, (client, requests) -> {
+            client.consumerOffsets()
+                    .storeConsumerOffset(STREAM, TOPIC, Optional.of(0L), external, BigInteger.TEN)
+                    .get(5, TimeUnit.SECONDS);
+            client.consumerOffsets()
+                    .getConsumerOffset(STREAM, TOPIC, Optional.of(0L), external)
+                    .get(5, TimeUnit.SECONDS);
+            byte[] rawDelete = rawDeleteOffset();
+            rawDelete[0] = (byte) Consumer.Kind.ExternalGroup.asCode();
+            client.sendBinaryRequest(DELETE_OFFSET_CODE, rawDelete).get(5, TimeUnit.SECONDS);
+
+            assertThat(requests)
+                    .filteredOn(request -> code(request) != GET_PARTITION_ROUTE_CODE)
+                    .extracting(AsyncIggyTcpClientRawRequestTest::code)
+                    .containsExactly(STORE_OFFSET_CODE, GET_OFFSET_CODE, DELETE_OFFSET_CODE);
+            assertThat(requests)
+                    .filteredOn(request -> code(request) != GET_PARTITION_ROUTE_CODE)
+                    .allSatisfy(request ->
+                            assertThat(request.body()[0]).isEqualTo((byte) Consumer.Kind.ExternalGroup.asCode()));
+            requests.clear();
+
+            assertThatThrownBy(() -> client.messages()
+                            .pollMessages(STREAM, TOPIC, Optional.of(0L), external, PollingStrategy.next(), 1L, false))
+                    .isInstanceOf(IggyOperationNotSupportedException.class);
+            assertThatThrownBy(() -> client.reader(STREAM, TOPIC, external))
+                    .isInstanceOf(IggyOperationNotSupportedException.class);
+            byte[] rawPoll = rawPoll();
+            rawPoll[0] = (byte) Consumer.Kind.ExternalGroup.asCode();
+            assertMalformed(client.sendBinaryRequest(POLL_CODE, rawPoll));
+            assertThat(requests).isEmpty();
         });
     }
 

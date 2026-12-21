@@ -22,6 +22,18 @@
 //! One test, because the count is process-wide and the test harness runs
 //! tests in parallel.
 
+#![expect(
+    clippy::future_not_send,
+    reason = "compio runs each test on one thread, and the buses it drives hold `Rc` and `RefCell` state"
+)]
+#![expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::shadow_unrelated,
+    reason = "test code stops at the first broken assumption and ignores the results it does not assert on"
+)]
+
 mod common;
 
 use common::{loopback, test_client_meta};
@@ -31,6 +43,7 @@ use message_bus::client_listener::RequestHandler;
 use message_bus::{
     ClientTransportKind, ConnectionCap, ConnectionInstaller, IggyMessageBus, fd_transfer,
 };
+use prometheus_client::metrics::gauge::Gauge;
 use std::num::NonZeroUsize;
 use std::rc::Rc;
 use std::time::Duration;
@@ -38,7 +51,6 @@ use std::time::Duration;
 const RELEASE_TIMEOUT: Duration = Duration::from_secs(5);
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 
-#[allow(clippy::future_not_send)]
 async fn tcp_pair() -> (TcpStream, TcpStream) {
     let listener = TcpListener::bind(loopback()).await.unwrap();
     let (connected, accepted) = futures::join!(
@@ -48,7 +60,6 @@ async fn tcp_pair() -> (TcpStream, TcpStream) {
     (accepted.unwrap().0, connected.unwrap())
 }
 
-#[allow(clippy::future_not_send)]
 async fn wait_for_live(cap: &ConnectionCap, live: usize, context: &str) {
     compio::time::timeout(RELEASE_TIMEOUT, async {
         while cap.live() != live {
@@ -60,19 +71,21 @@ async fn wait_for_live(cap: &ConnectionCap, live: usize, context: &str) {
 }
 
 #[compio::test]
-#[allow(clippy::future_not_send)]
 async fn given_capped_sockets_when_they_close_or_fail_the_upgrade_should_free_their_slots() {
     let bus = Rc::new(IggyMessageBus::new(0));
     let on_request: RequestHandler = Rc::new(|_, _| {});
     let cap = ConnectionCap::new(NonZeroUsize::new(2));
 
+    let shard_clients = Gauge::default();
     let (tcp_server, tcp_peer) = tcp_pair().await;
     let fd = fd_transfer::dup_fd(&tcp_server).expect("dup TCP fd");
     drop(tcp_server);
     bus.install_client_fd(
         fd,
         test_client_meta(1, ClientTransportKind::Tcp),
-        cap.try_acquire().expect("a free slot"),
+        cap.try_acquire()
+            .expect("a free slot")
+            .on_shard(&shard_clients),
         on_request.clone(),
     );
 
@@ -82,19 +95,24 @@ async fn given_capped_sockets_when_they_close_or_fail_the_upgrade_should_free_th
     bus.install_client_ws_fd(
         fd,
         test_client_meta(2, ClientTransportKind::Ws),
-        cap.try_acquire().expect("a free slot"),
+        cap.try_acquire()
+            .expect("a free slot")
+            .on_shard(&shard_clients),
         on_request,
     );
 
     assert_eq!(cap.live(), 2);
+    assert_eq!(shard_clients.get(), 2);
     assert!(cap.try_acquire().is_none(), "both slots are taken");
 
     let (result, _) = ws_peer.write_all(b"not an upgrade\r\n\r\n").await.into();
     result.expect("write to the WS listener");
     wait_for_live(&cap, 1, "a failed WS upgrade").await;
+    assert_eq!(shard_clients.get(), 1);
 
     compio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(cap.live(), 1, "the installed TCP connection keeps its slot");
     drop(tcp_peer);
     wait_for_live(&cap, 0, "a TCP peer close").await;
+    assert_eq!(shard_clients.get(), 0);
 }

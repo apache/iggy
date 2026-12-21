@@ -53,6 +53,12 @@
 //!      the bytes that DO arrive in phase 2 are 'B' bytes only - the
 //!      200 'A' bytes that were DMA'd-into-the-dropped-buffer are gone.
 
+#![expect(
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    reason = "test code stops at the first broken assumption and ignores the results it does not assert on"
+)]
+
 use std::io::ErrorKind;
 use std::time::Duration;
 

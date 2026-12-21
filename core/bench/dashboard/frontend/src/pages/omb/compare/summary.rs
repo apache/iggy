@@ -173,7 +173,7 @@ mod tests {
             ]
         );
         assert!(texts[0].contains("side by side with no change"));
-        assert!(level_texts(&[]).is_empty());
+        assert_eq!(level_texts(&[]), Vec::<&str>::new());
     }
 
     #[test]

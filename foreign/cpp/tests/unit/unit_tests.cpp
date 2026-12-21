@@ -500,6 +500,7 @@ TEST(OptionKeyTest, ReturnsCatalogNames) {
     EXPECT_EQ(iggy::to_string(iggy::TopicType::Geo), "geo");
     EXPECT_EQ(iggy::to_string(iggy::GeoMode::Geo), "geo");
     EXPECT_EQ(iggy::to_string(iggy::GeoMode::GeoTiered), "geo_tiered");
+    EXPECT_EQ(iggy::to_string(iggy::GeoMode::GeoLink), "geo_link");
     EXPECT_EQ(iggy::to_string(iggy::UserOptionKey::Status), "status");
     EXPECT_EQ(iggy::to_string(iggy::OptionsScope::User), "user");
     EXPECT_EQ(iggy::to_string(iggy::StreamEncryptionSource::Server), "server");
@@ -613,6 +614,7 @@ namespace iggy {
 class ReadExceptionTestPeer {
   public:
     static ReadException FromBridge(ffi::ReadErrorInfo &error) { return ReadException("read failed", error); }
+    static GeoReadException FromBridge(ffi::GeoReadErrorInfo &error) { return GeoReadException("read failed", error); }
 };
 
 }  // namespace iggy
@@ -626,6 +628,29 @@ TEST(ReadExceptionTest, IsLastingRefusalFollowsTheBridgeFlag) {
         const auto error = iggy::ReadExceptionTestPeer::FromBridge(read_error);
 
         EXPECT_EQ(error.IsLastingRefusal(), lasting_refusal);
+    }
+}
+
+TEST(GeoReadExceptionTest, ErrorOfTheSearchIsAReadExceptionWithoutAnOrigin) {
+    iggy::ffi::GeoReadErrorInfo read_error{};
+    read_error.read.has_partition_id = true;
+    read_error.read.partition_id     = 7;
+
+    try {
+        throw iggy::ReadExceptionTestPeer::FromBridge(read_error);
+    } catch (const iggy::ReadException &error) {
+        EXPECT_EQ(error.PartitionId(), 7u);
+        const auto *geo_error = dynamic_cast<const iggy::GeoReadException *>(&error);
+        ASSERT_NE(geo_error, nullptr);
+        EXPECT_EQ(geo_error->Origin(), nullptr);
+        EXPECT_EQ(geo_error->Stream(), nullptr);
+    }
+}
+
+TEST(GeoConsumerOptionsTest, DiscoveryIntervalMustBePositive) {
+    EXPECT_NO_THROW(iggy::GeoConsumerOptions().SetDiscoveryInterval(std::chrono::microseconds(1)));
+    for (const auto interval : {std::chrono::microseconds::zero(), std::chrono::microseconds(-1)}) {
+        EXPECT_THROW(iggy::GeoConsumerOptions().SetDiscoveryInterval(interval), iggy::IggyException);
     }
 }
 
@@ -704,6 +729,7 @@ TEST(IggyBlockingClientTest, MovedFromOperationsThrow) {
     EXPECT_THROW(client.Disconnect(), iggy::IggyException);
     EXPECT_THROW(client.Shutdown(), iggy::IggyException);
     EXPECT_THROW(client.Login("iggy", "iggy"), iggy::IggyException);
+    EXPECT_THROW(client.LoginWithPersonalAccessToken("token"), iggy::IggyException);
     EXPECT_THROW(client.Logout(), iggy::IggyException);
     EXPECT_THROW((void)client.GetUser(stream), iggy::IggyException);
     EXPECT_THROW((void)client.GetUsers(), iggy::IggyException);

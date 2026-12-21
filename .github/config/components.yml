@@ -22,11 +22,23 @@ components:
       - "Cargo.toml"
       - "Cargo.lock"
       - "rust-toolchain.toml"
+      - "clippy.toml"
       - ".cargo/**"
+
+  # Dependency policy applies across the workspace, including optional features.
+  rust-deny:
+    depends_on: ["ci-infrastructure"]
+    paths:
+      - "**/Cargo.toml"
+      - "!foreign/**"
+      - "Cargo.lock"
+      - "deny.toml"
+      - "scripts/ci/cargo-deny.sh"
+    tasks: ["deny"]
 
   # crates.io publish chain verification. Runs scripts/verify-crates-publish.sh,
   # which spins up cargo-http-registry as a local alt-registry and chain-publishes
-  # the four crates we ship to crates.io. Catches the class of bug that broke
+  # the five crates we ship to crates.io. Catches the class of bug that broke
   # Apache Iggy 0.8.0 rc1 (path-only workspace dep without `version =`).
   rust-publish:
     depends_on:
@@ -37,6 +49,7 @@ components:
       - "Cargo.lock"
       - "core/binary_protocol/Cargo.toml"
       - "core/common/Cargo.toml"
+      - "core/ipc/Cargo.toml"
       - "core/sdk/Cargo.toml"
       - "core/cli/Cargo.toml"
       - "scripts/verify-crates-publish.sh"
@@ -44,7 +57,7 @@ components:
     tasks:
       - "verify-publish"
 
-  # MSRV gate for the four crates we ship to crates.io. Compile-checks them
+  # MSRV gate for the five crates we ship to crates.io. Compile-checks them
   # against the workspace `rust-version` so the published MSRV stays honest.
   # Source-scoped (not just Cargo.toml) because an MSRV break usually comes
   # from a crate using an API newer than the floor.
@@ -56,6 +69,7 @@ components:
       - "core/sdk/**"
       - "core/common/**"
       - "core/binary_protocol/**"
+      - "core/ipc/**"
       - "core/cli/**"
     tasks:
       - "check-msrv"
@@ -134,6 +148,7 @@ components:
     paths:
       - "core/clock/**"
       - "core/consensus/**"
+      - "core/ipc/**"
       - "core/journal/**"
       - "core/shard/**"
       - "core/metadata/**"
@@ -178,6 +193,22 @@ components:
     tasks:
       - "test-storage-compat"
 
+  rust-scaling-compat:
+    depends_on:
+      - "rust-storage-compat"
+      - "rust-sdk"
+      - "rust-object-store"
+    paths:
+      - "core/upgrade/src/catalog.rs"
+      - "core/message_bus/**"
+      - "core/integration/tests/cluster/**"
+      - "core/integration/tests/server/geo_grow_partitions_fs.rs"
+      - "core/integration/tests/server/mod.rs"
+      - "core/integration/tests/server/raw_tcp.rs"
+      - "scripts/ci/scaling-compat.sh"
+    tasks:
+      - "test-scaling-compat"
+
   # Standalone simulation tool, does NOT affect server binary or foreign SDKs.
   # Split from rust-cluster to avoid triggering SDK tests on simulator-only changes.
   rust-simulator:
@@ -205,6 +236,16 @@ components:
     paths:
       - "core/object_store/**"
 
+  # Upgrade planner and supervisor. Listed on its own so a change confined to
+  # the crate still starts the Rust jobs.
+  rust-upgrade:
+    depends_on:
+      - "rust-workspace"
+      - "rust-binary-protocol"
+      - "rust-sdk"
+    paths:
+      - "core/upgrade/**"
+
   # Main Rust workspace testing
   rust:
     depends_on:
@@ -218,6 +259,7 @@ components:
       - "rust-simulator"
       - "rust-kafka-wire"
       - "rust-object-store"
+      - "rust-upgrade"
       - "rust-tools"
       - "rust-conformance"
       - "rust-cli"
@@ -231,7 +273,6 @@ components:
       - "Dockerfile*"
       - ".config/**" # nextest and cargo-rail configuration
       - "!foreign/**" # Exclude foreign SDKs
-      - "!web/**" # Exclude web UI
     tasks:
       - "check"
       - "fmt"
@@ -315,7 +356,6 @@ components:
       - "ci-infrastructure" # CI changes trigger full regression
     paths:
       - "foreign/go/**"
-      - "bdd/go/**"
       - "examples/go/**"
       # The SDK compiles against the VSR wire contract, so a change to the
       # protocol crate or the VSR server must rerun it.
@@ -360,21 +400,8 @@ components:
       - "ci-infrastructure" # CI changes trigger full regression
     paths:
       - "foreign/swift/**"
-      - "bdd/swift/**"
       - "examples/swift/**"
-      - "Package.swift"
-      - ".spi.yml"
     tasks: ["lint", "test", "build", "build-macos", "golden", "e2e"]
-
-  # Shared BDD infrastructure that affects all BDD tests
-  bdd-infrastructure:
-    paths:
-      - "scripts/run-bdd-tests.sh"
-      - "bdd/docker-compose.yml"
-      - "bdd/docker-compose.server.yml"
-      - "bdd/docker-compose.cluster.yml"
-      - "bdd/docker-compose.no-quorum.yml"
-      - "bdd/docker-compose.coverage.yml"
 
   # The conformance corpus, its orchestrator and its runner affect every SDK agent.
   conformance-infrastructure:
@@ -475,118 +502,6 @@ components:
     paths:
       - "conformance/agents/php/**"
     tasks: ["conformance-php"]
-
-  # Individual BDD tests per SDK - only run when specific SDK changes
-  bdd-rust:
-    depends_on:
-      - "rust-sdk"
-      - "rust-server"
-      - "bdd-infrastructure"
-      - "ci-infrastructure"
-    paths:
-      - "bdd/rust/**"
-      - "bdd/scenarios/**"
-    tasks: ["bdd-rust"]
-
-  bdd-python:
-    depends_on:
-      - "rust-server"
-      - "rust-sdk"
-      - "sdk-python"
-      - "bdd-infrastructure"
-      - "ci-infrastructure"
-    paths:
-      - "bdd/python/**"
-      - "bdd/scenarios/**"
-    tasks: ["bdd-python"]
-
-  bdd-php:
-    depends_on:
-      - "rust-server"
-      - "rust-sdk"
-      - "sdk-php"
-      - "bdd-infrastructure"
-      - "ci-infrastructure"
-    paths:
-      - "bdd/php/**"
-      - "bdd/scenarios/basic_messaging.feature"
-      - "bdd/scenarios/deferred_polling.feature"
-    tasks: ["bdd-php"]
-
-  bdd-go:
-    depends_on:
-      - "rust-server"
-      - "rust-sdk"
-      - "sdk-go"
-      - "bdd-infrastructure"
-      - "ci-infrastructure"
-    paths:
-      - "bdd/go/**"
-      - "bdd/scenarios/**"
-      # The Go suites run against the VSR server, so its sources gate them.
-      - "core/binary_protocol/**"
-      - "core/server/**"
-    tasks: ["bdd-go", "bdd-go-race"]
-
-  bdd-node:
-    depends_on:
-      - "rust-server"
-      - "rust-sdk"
-      - "sdk-node"
-      - "bdd-infrastructure"
-      - "ci-infrastructure"
-    paths:
-      - "bdd/node/**"
-      - "bdd/scenarios/**"
-    tasks: ["bdd-node"]
-
-  bdd-csharp:
-    depends_on:
-      - "rust-server"
-      - "rust-sdk"
-      - "sdk-csharp"
-      - "bdd-infrastructure"
-      - "ci-infrastructure"
-    paths:
-      - "bdd/csharp/**"
-      - "bdd/scenarios/**"
-    tasks: ["bdd-csharp"]
-
-  bdd-java:
-    depends_on:
-      - "rust-server"
-      - "rust-sdk"
-      - "sdk-java"
-      - "bdd-infrastructure"
-      - "ci-infrastructure"
-    paths:
-      - "bdd/java/**"
-      - "bdd/scenarios/**"
-    tasks: ["bdd-java"]
-
-  bdd-cpp:
-    depends_on:
-      - "rust-server"
-      - "rust-sdk"
-      - "sdk-cpp"
-      - "bdd-infrastructure"
-      - "ci-infrastructure"
-    paths:
-      - "bdd/cpp/**"
-      - "bdd/scenarios/**"
-    tasks: ["bdd-cpp"]
-
-  bdd-swift:
-    depends_on:
-      - "rust-server"
-      - "rust-sdk"
-      - "sdk-swift"
-      - "bdd-infrastructure"
-      - "ci-infrastructure"
-    paths:
-      - "bdd/swift/**"
-      - "bdd/scenarios/**"
-    tasks: ["bdd-swift"]
 
   examples-rust:
     depends_on:
@@ -690,20 +605,36 @@ components:
       - ".github/workflows/_test_docs.yml"
     tasks: ["build"]
 
-  web-ui:
-    paths:
-      - "web/**"
-    tasks: ["lint", "test", "build"]
-
   helm:
     paths:
       - "helm/**"
-      # The smoke builds the gateway image.
+      - "!helm/README.md"
+      # The smoke builds both images.
+      - "core/server/Dockerfile"
+      - ".dockerignore"
       - "gateways/kafka/Dockerfile"
       - "gateways/kafka/Dockerfile.dockerignore"
+      - ".github/actions/utils/setup-helm-tools/**"
+      - "scripts/ci/setup-helm-tools.sh"
       - "scripts/ci/setup-helm-smoke-cluster.sh"
+      - "scripts/ci/test-helm-packages.py"
       - "scripts/ci/test-helm.sh"
     tasks: ["validate", "smoke"]
+
+  helm-release:
+    paths:
+      - "helm/**"
+      - "core/server/Cargo.toml"
+      - "core/web_ui/Cargo.toml"
+      - "gateways/kafka/Cargo.toml"
+      - ".github/actions/utils/setup-helm-tools/**"
+      - "scripts/ci/setup-helm-tools.sh"
+      - "scripts/ci/package-helm.py"
+      - "scripts/ci/test-helm-release.py"
+      - "scripts/prepare-helm-release.py"
+      - ".github/workflows/helm.yml"
+      - ".github/workflows/publish.yml"
+    tasks: ["validate"]
 
   rust-bench-dashboard:
     paths:
@@ -716,7 +647,7 @@ components:
     paths:
       - "core/web_ui/**"
 
-  # wasm32 lints and the dx bundle the server will embed. A leaf, so an edit to
+  # wasm32 lints and the dx bundle that the server embeds. A leaf, so an edit to
   # the bundle scripts alone does not start the full Rust matrix.
   rust-web-ui-bundle:
     depends_on:
@@ -748,6 +679,8 @@ components:
       - "scripts/ci/coverage-replay.sh"
       - "scripts/ci/restore-runtime.sh"
       - "scripts/ci/test-runtime-artifacts.py"
+      - "scripts/ci/apt-install.sh"
+      - "scripts/ci/test-apt-install.py"
       - "scripts/run-examples-from-readme.sh"
       - "scripts/utils.sh"
       - ".github/workflows/**/*.yml"

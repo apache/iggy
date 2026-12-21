@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! The `[runtime]`, `[logging]` and `[encryption]` sections.
+
 use super::defaults::default_sysinfo_print_interval;
 use configs::{ConfigEnv, DisplayFromStrOrNumber};
 use iggy_common::IggyByteSize;
@@ -24,27 +26,42 @@ use serde_with::formats::PreferMany;
 use serde_with::{OneOrMany, serde_as};
 use server_common::log::LoggingSettings;
 
+/// The `[runtime]` section.
 #[derive(Debug, Deserialize, Serialize, Clone, ConfigEnv)]
 pub struct RuntimeConfig {
+    /// Directory of the runtime data, relative to the server `path`.
     pub path: String,
 }
 
+/// The `[logging]` section: log level, log files and their rotation.
 #[serde_as]
 #[derive(Debug, Deserialize, Serialize, Clone, ConfigEnv)]
 pub struct LoggingConfig {
+    /// Directory of the log files, relative to the server `path`.
     pub path: String,
+    /// Filter in `RUST_LOG` syntax, for example `warn,server=debug`. A bare
+    /// word must be a level. `RUST_LOG` overrides it.
     pub level: String,
+    /// Write logs to files as well. When false, logs go to stdout only.
     pub file_enabled: bool,
+    /// Size at which a log file rotates. 0 turns rotation off.
     #[config_env(leaf)]
     pub max_file_size: IggyByteSize,
+    /// Total size of all log files. Past it, the oldest files are deleted.
+    /// 0 sets no limit.
     #[config_env(leaf)]
     pub max_total_size: IggyByteSize,
+    /// Time between two checks for rotation, at least 1 s.
     #[config_env(leaf)]
     #[serde_as(as = "DisplayFromStrOrNumber")]
     pub rotation_check_interval: IggyDuration,
+    /// Age after its last write at which a rotated log file is deleted, at
+    /// least 1 s. 0 turns deletion by age off.
     #[config_env(leaf)]
     #[serde_as(as = "DisplayFromStrOrNumber")]
     pub retention: IggyDuration,
+    /// Time between two log lines with process and host usage, printed by
+    /// shard 0. 0 turns the line off. Any other value is at least 1 s.
     #[config_env(leaf)]
     #[serde_as(as = "DisplayFromStrOrNumber")]
     #[serde(default = "default_sysinfo_print_interval")]
@@ -65,10 +82,16 @@ impl From<&LoggingConfig> for LoggingSettings {
     }
 }
 
+/// The `[encryption]` section: encryption of message payloads and user
+/// headers at rest.
 #[serde_as]
 #[derive(Deserialize, Serialize, Clone, ConfigEnv)]
 pub struct EncryptionConfig {
+    /// Encrypt message payloads and user headers with AES-256-GCM-SIV.
+    /// Metadata and structural headers stay plain.
     pub enabled: bool,
+    /// The server key, 32 bytes as standard base64. It wraps the data key of
+    /// every encrypted stream, and encryption needs it.
     // skip_serializing keeps the key out of the runtime current_config.toml (and
     // the diagnostic snapshot that cats it). The live key is read from env /
     // on-disk config at boot, never from the snapshot.
@@ -153,6 +176,6 @@ mod tests {
         let defaulted = Figment::from(Toml::string("enabled = true"))
             .extract::<EncryptionConfig>()
             .expect("extracts");
-        assert!(defaulted.retired_kek_fingerprints.is_empty());
+        assert_eq!(defaulted.retired_kek_fingerprints, Vec::<String>::new());
     }
 }

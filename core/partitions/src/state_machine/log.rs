@@ -41,7 +41,7 @@ impl StateMachineLog {
     pub fn insert(&mut self, op: u64, prepare: Frozen<4096>) {
         if let Entry::Vacant(slot) = self.commands.entry(op) {
             self.bytes += memory_bytes(&prepare);
-            slot.insert(prepare);
+            let _: &mut Frozen<4096> = slot.insert(prepare);
         }
     }
 
@@ -63,6 +63,15 @@ impl StateMachineLog {
     /// Held ops in `ops`, ascending.
     pub fn ops(&self, ops: impl RangeBounds<u64>) -> impl DoubleEndedIterator<Item = u64> + '_ {
         self.commands.range(window(&ops)).map(|(op, _)| *op)
+    }
+
+    pub(crate) fn any_command(&self, from: u64, mut matches: impl FnMut(&[u8]) -> bool) -> bool {
+        self.commands.range(from..).any(|(_, prepare)| {
+            prepare
+                .as_slice()
+                .get(iggy_binary_protocol::HEADER_SIZE..)
+                .is_some_and(&mut matches)
+        })
     }
 
     /// Held headers in `ops`, ascending.
@@ -273,7 +282,10 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::reversed_empty_ranges)]
+    #[expect(
+        clippy::reversed_empty_ranges,
+        reason = "the test passes reversed ranges on purpose: they must select nothing"
+    )]
     fn given_empty_or_reversed_windows_when_selecting_should_select_nothing() {
         let mut log = StateMachineLog::default();
         for op in [1, 5, 9] {

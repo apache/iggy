@@ -181,6 +181,10 @@ export const isValidCompressionAlgorithm = (ca: number): ca is CompressionAlgori
 export const compressionAlgorithmName = (ca: CompressionAlgorithm): string =>
   ca === CompressionAlgorithm.Gzip ? 'gzip' : 'none';
 
+// id (u32), created_at (u64), partitions_count (u32), size_bytes (u64),
+// messages_count (u64), name length (u8)
+const TOPIC_FIXED_SIZE = 33;
+
 /**
  * Deserializes a topic header from a buffer.
  * Layout: 33 fixed bytes, name, then two length-prefixed options blocks
@@ -189,18 +193,30 @@ export const compressionAlgorithmName = (ca: CompressionAlgorithm): string =>
  * @param p - Buffer containing serialized topic data
  * @param pos - Starting position in the buffer
  * @returns Object with bytes read and deserialized topic data
+ * @throws DeserializeError if the buffer ends inside the fixed part or the name
  */
 export const deserializeBaseTopic = (p: Buffer, pos = 0): BaseTopicSerialized => {
   const start = pos;
+
+  // deserializeTopic owns the empty-buffer message; this is the inner decoder a
+  // loop calls, so a short buffer is only ever a truncated reply.
+  const remaining = p.length - pos;
+  if (remaining < TOPIC_FIXED_SIZE)
+    deserializeError('topic', pos, p.length, TOPIC_FIXED_SIZE);
+
+  const nameLength = p.readUInt8(pos + 32);
+  const named = TOPIC_FIXED_SIZE + nameLength;
+  if (remaining < named)
+    deserializeError('topic', pos, p.length, named, { nameLength });
+
   const id = p.readUInt32LE(pos);
   const createdAt = toDate(p.readBigUint64LE(pos + 4));
   const partitionsCount = p.readUInt32LE(pos + 12);
   const sizeBytes = p.readBigUInt64LE(pos + 16);
   const messagesCount = p.readBigUInt64LE(pos + 24);
 
-  const nameLength = p.readUInt8(pos + 32);
-  const name = p.subarray(pos + 33, pos + 33 + nameLength).toString();
-  pos += 33 + nameLength;
+  const name = p.subarray(pos + TOPIC_FIXED_SIZE, pos + named).toString();
+  pos += named;
 
   const explicit = deserializePrefixedOptions(p, pos);
   pos += explicit.bytesRead;
@@ -223,8 +239,9 @@ export const deserializeBaseTopic = (p: Buffer, pos = 0): BaseTopicSerialized =>
   const topicType = setting('topic_type') === TopicType.Geo ? TopicType.Geo : TopicType.Normal;
   // A normal topic refuses a mode and the durations at create, so stored ones
   // are ignored.
+  const storedGeoMode = setting('geo_mode');
   const geoMode = topicType === TopicType.Normal ? null
-    : setting('geo_mode') === GeoMode.GeoTiered ? GeoMode.GeoTiered : GeoMode.Geo;
+    : storedGeoMode === GeoMode.GeoTiered || storedGeoMode === GeoMode.GeoLink ? storedGeoMode : GeoMode.Geo;
   const duration = (key: string) => {
     const value = setting(key);
     return topicType === TopicType.Geo && typeof value === 'bigint' ? value : null;
@@ -369,7 +386,8 @@ export type PartitionResizePolicy = typeof PartitionResizePolicy[keyof typeof Pa
 
 /**
  * What a topic is, fixed at create. A geo topic's messages also become
- * readable in the other datacenters through the object store.
+ * readable in the other datacenters: through the object store, or over a link
+ * between the clusters in the `geo_link` mode.
  */
 export const TopicType = {
   Normal: 'normal',
@@ -381,11 +399,13 @@ export type TopicType = typeof TopicType[keyof typeof TopicType];
 /**
  * How a geo topic writes its messages, fixed at create. `geo` uploads a batch
  * to the object store before it commits, `geo_tiered` replicates it first and
- * uploads sealed segments later.
+ * uploads sealed segments later. `geo_link` replicates it first, and the other
+ * datacenters pull the committed messages over a link between the clusters.
  */
 export const GeoMode = {
   Geo: 'geo',
-  GeoTiered: 'geo_tiered'
+  GeoTiered: 'geo_tiered',
+  GeoLink: 'geo_link'
 } as const;
 
 export type GeoMode = typeof GeoMode[keyof typeof GeoMode];
@@ -395,8 +415,7 @@ export type GeoMode = typeof GeoMode[keyof typeof GeoMode];
  * `updateTopic`. Each overrides the server setting of the same name on every
  * node, and one left out leaves that setting. `0n` is a value here, not the
  * server-default sentinel of `messageExpiry`, so it is sent. An update can set
- * them but cannot reset them, and on a geo topic they and `TopicReadCache` are
- * the only keys it may change. A normal topic refuses them with error 4042,
+ * them but cannot reset them. A normal topic refuses them with error 4042,
  * invalid option value.
  */
 export type GeoTopicDurations = {

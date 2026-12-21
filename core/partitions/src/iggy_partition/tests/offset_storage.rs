@@ -46,7 +46,10 @@ async fn auto_commit_offset_persists_monotonically_explicit_store_rewinds() {
         let bytes = std::fs::read(p).expect("offset file exists");
         match crate::offset_storage::decode_offset_record(&bytes) {
             crate::offset_storage::OffsetRecord::Value { offset, .. } => offset,
-            other => panic!("offset file must hold a readable value, got {other:?}"),
+            other @ (crate::offset_storage::OffsetRecord::Torn
+            | crate::offset_storage::OffsetRecord::Corrupt { .. }) => {
+                panic!("offset file must hold a readable value, got {other:?}")
+            }
         }
     };
 
@@ -267,7 +270,10 @@ async fn auto_commit_cold_key_folds_against_file_once() {
         let bytes = std::fs::read(p).expect("offset file exists");
         match crate::offset_storage::decode_offset_record(&bytes) {
             crate::offset_storage::OffsetRecord::Value { offset, .. } => offset,
-            other => panic!("offset file must hold a readable value, got {other:?}"),
+            other @ (crate::offset_storage::OffsetRecord::Torn
+            | crate::offset_storage::OffsetRecord::Corrupt { .. }) => {
+                panic!("offset file must hold a readable value, got {other:?}")
+            }
         }
     };
 

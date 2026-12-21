@@ -163,22 +163,51 @@ impl IggyClient {
             return Err(IggyError::InvalidMessagesCount);
         }
 
-        if !partitioning.is_resolved()
-            && let Some(encryptor) = &self.encryptor
-        {
-            for message in &mut *messages {
-                message.payload = Bytes::from(encryptor.encrypt(&message.payload)?);
-                message.header.payload_length = message.payload.len() as u32;
+        let owed = partitioning.enter_layer();
+        let result = async {
+            if owed {
+                // Before the encryption, so that a failed one never runs again on the messages
+                // that it did encrypt.
+                partitioning.transformed_layer();
+                self.encrypt_messages(messages)?;
+            }
+            super::with_client!(self, client => client.send_messages_with_partitioning(stream_id, topic_id, partitioning, messages).await)
+        }
+        .await;
+        partitioning.leave_layer();
+        result
+    }
 
-                if let Some(ref user_headers) = message.user_headers {
-                    let encrypted_headers = encryptor.encrypt(user_headers)?;
-                    message.header.user_headers_length = encrypted_headers.len() as u32;
-                    message.user_headers = Some(Bytes::from(encrypted_headers));
-                }
+    /// [`Self::send_messages_with_partitioning`] without the send.
+    pub(crate) async fn transform_messages(
+        &self,
+        partitioning: &mut BinarySendPartitioning<'_>,
+        messages: &mut [IggyMessage],
+    ) -> Result<(), IggyError> {
+        if partitioning.enter_layer() {
+            partitioning.transformed_layer();
+            self.encrypt_messages(messages)?;
+        }
+        super::with_client!(self, client => client.transform_messages(partitioning, messages).await)
+    }
+
+    fn encrypt_messages(&self, messages: &mut [IggyMessage]) -> Result<(), IggyError> {
+        let Some(encryptor) = &self.encryptor else {
+            return Ok(());
+        };
+        for message in messages {
+            message.payload = Bytes::from(encryptor.encrypt(&message.payload)?);
+            message.header.payload_length = u32::try_from(message.payload.len())
+                .map_err(|_| IggyError::TooBigMessagePayload)?;
+
+            if let Some(ref user_headers) = message.user_headers {
+                let encrypted_headers = encryptor.encrypt(user_headers)?;
+                message.header.user_headers_length = u32::try_from(encrypted_headers.len())
+                    .map_err(|_| IggyError::TooBigUserHeaders)?;
+                message.user_headers = Some(Bytes::from(encrypted_headers));
             }
         }
-
-        super::with_client!(self, client => client.send_messages_with_partitioning(stream_id, topic_id, partitioning, messages).await)
+        Ok(())
     }
 }
 
@@ -192,7 +221,7 @@ mod tests {
     use iggy_binary_protocol::codes::POLL_MESSAGES_DEFERRED_CODE;
     use iggy_binary_protocol::requests::messages::DeferredPollMessagesRequest;
     use iggy_binary_protocol::responses::messages::{
-        PartitionRouteResponse, PollMessagesResponseHeader,
+        PartitionEpochRouteResponse, PollMessagesResponseHeader,
     };
     use iggy_binary_protocol::{WireDecode, WireEncode};
     use iggy_common::{Aes256GcmEncryptor, EncryptorKind, IggyDuration, PartitionContext};
@@ -207,8 +236,9 @@ mod tests {
     /// A cluster of one replica that routes the partition.
     fn routed_cluster() -> Arc<FakeCluster> {
         let cluster = FakeCluster::new(1);
-        *cluster.route.lock().unwrap() = Some(PartitionRouteResponse {
+        *cluster.route.lock().unwrap() = Some(PartitionEpochRouteResponse {
             incarnation: 7,
+            configuration_epoch: 0,
             metadata_op: 11,
             view: 0,
             partitions_count: 1,

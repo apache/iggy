@@ -105,18 +105,18 @@ fn head_layout(
     }
 }
 
-pub fn section_head(eyebrow: &'static str, title: &'static str, note: &'static str) -> Html {
+pub fn section_head(eyebrow: &'static str, title: &'static str, caption: &'static str) -> Html {
     html! {
         <div class="section-head">
             <p class="eyebrow">{ eyebrow }</p>
             <h2 class="section-title">{ title }</h2>
-            <p class="section-note">{ note }</p>
+            <p class="section-note">{ caption }</p>
         </div>
     }
 }
 
 /// One link in a breadcrumb trail, with the query of the view it opens.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Crumb {
     pub label: String,
     pub route: AppRoute,

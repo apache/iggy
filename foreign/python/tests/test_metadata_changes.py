@@ -407,6 +407,7 @@ class TestMetadataChangesVectors:
                 if isinstance(value, enum_type)
             }
             assert members == set(CONSTANTS[section]), section
+        assert str(MetadataChangeStatus.Expired) == "expired"
 
     @pytest.mark.unit
     def test_given_enum_members_when_used_as_keys_should_hash_by_value(self):

@@ -34,6 +34,17 @@
 //! (`src/protocol/handlers/fetch.rs`, exercised by `fetch_real_bridge_tests.rs`), but wiring a
 //! hand-built Fetch request/response codec into this specific acceptance test is left as a
 //! follow-up rather than bundled into this PR's scope.
+#![expect(
+    clippy::expect_used,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    clippy::panic,
+    clippy::shadow_unrelated,
+    clippy::unwrap_used,
+    unused_results,
+    reason = "test code stops at the first broken assumption, discards the results that it does \
+              not assert on and reuses names from one step to the next"
+)]
 
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -104,7 +115,6 @@ fn decode_create_topics_response(body: Bytes) -> (i16, Option<String>, i32) {
 /// `(topic error_code, partition error_code, leader_id of partition 0, node_ids in the brokers
 /// array, controller_id, first broker's host, first broker's port)` for the single requested
 /// topic.
-#[allow(clippy::type_complexity)]
 fn decode_metadata_response(body: Bytes) -> (i16, i16, i32, Vec<i32>, i32, Option<String>, i32) {
     let mut d = Decoder::new(body);
     let _throttle_time_ms = d.read_i32().expect("throttle_time_ms");

@@ -166,7 +166,7 @@ func newTwoReplicaClient(t *testing.T) (*IggyTcpClient, net.Conn, net.Conn) {
 	second, connection := net.Pipe()
 	t.Cleanup(func() { _ = second.Close() })
 	link := newTCPLink(connection, secondReplicaAddress)
-	link.markBound(client.sessionFence)
+	link.bindProtocol(client.sessionFence, vsr.ProtocolVersionMin)
 	client.links.slots[1] = &replicaSlot{endpoint: secondReplicaAddress, link: link, cancel: func() {}}
 	client.links.rosterOrder = []uint8{0, 1}
 	return client, first, second

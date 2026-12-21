@@ -97,9 +97,15 @@ The pools are:
 | `produce_large` | Large Produce requests that decode and send at once |
 | `authentication` | SASL credential checks, `IGGY_KAFKA_MAX_CONCURRENT_AUTHENTICATIONS`. Only with SASL |
 | `certificate_lookup` | Lookups of the Iggy user that a client certificate names. Only with client certificates |
+| `record_wait` | Places that the gateway reserves for waits in Iggy for the next record of the topics that Fetches wait on, `IGGY_KAFKA_RECORD_WAITS`. A place stays reserved while its group looks up routes or pauses after a failure, with no wait in Iggy |
 
 A pool that is full for a long time makes requests wait. Fetch then answers late, and Produce
-answers `REQUEST_TIMED_OUT`.
+answers `REQUEST_TIMED_OUT`. A full `record_wait` pool makes no request wait. The topics without a
+wait see the records of other writers at a probe round, which probes the topics one after
+another. For a Fetch of at most 100 topics, that is within about 200 ms plus the time of two
+rounds: the rest of the round that missed the write, and the next one. Each further 100 topics add
+about 100 ms and the time of one more round. See the Fetch limits in the
+[README](../README.md).
 
 A send is in doubt in two cases. Its answer did not come back by the deadline, or the connection
 broke during the send. The client gets `REQUEST_TIMED_OUT` (7) and retries. The
@@ -143,6 +149,7 @@ the peer, the listener, the cause and a detail, such as the error or the request
 | `idle_timeout` | debug | No request within `IGGY_KAFKA_IDLE_TIMEOUT_SECS`, or within `IGGY_KAFKA_PRE_AUTH_TIMEOUT_SECS` before authentication |
 | `shutdown` | debug | The gateway shut down |
 | `user_revoked` | info | The Iggy user of the connection was deleted, deactivated or renamed |
+| `reauthentication_required` | info | The SASL credential cache admitted the connection, and then the gateway did not follow Iggy's metadata change log. For 2 s no read reached the end of the log, or the gateway found a gap in it or stopped reading it. A password change can go unseen meanwhile, so the client signs in again |
 | `read_timeout` | warn | A request did not arrive in full within `IGGY_KAFKA_READ_TIMEOUT_SECS` |
 | `write_timeout` | warn | The client did not take a response within `IGGY_KAFKA_WRITE_TIMEOUT_SECS` |
 | `frame_too_large` | warn | A frame is larger than `IGGY_KAFKA_MAX_FRAME_SIZE`. A TLS or HTTP client on a plaintext listener looks the same |

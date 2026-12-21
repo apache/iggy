@@ -39,10 +39,16 @@ const SESSION_KEYRING_SERVICE_NAME: &str = "iggy-cli-session";
 /// an empty default store and race to install one. `get_default_store()` acts
 /// as the idempotency check, so a transient `Store::new()` failure stays
 /// retryable on the next call.
+///
+/// # Errors
+///
+/// Fails when the keyring backend of the OS cannot be opened.
 #[cfg(keyring_supported)]
 pub fn ensure_default_store() -> Result<()> {
     static INIT_LOCK: Mutex<()> = Mutex::new(());
-    let _guard = INIT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _guard = INIT_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if keyring_core::get_default_store().is_some() {
         return Ok(());
     }
@@ -51,20 +57,32 @@ pub fn ensure_default_store() -> Result<()> {
     Ok(())
 }
 
+/// Without a keyring backend for the target OS, there is nothing to
+/// register.
+///
+/// # Errors
+///
+/// None: there is no backend to open.
 #[cfg(not(keyring_supported))]
 pub fn ensure_default_store() -> Result<()> {
     Ok(())
 }
 
+/// The login session token of one server, stored in the OS keyring under
+/// the service `iggy-cli-session:<server address>`.
 pub struct ServerSession {
     server_address: String,
 }
 
 impl ServerSession {
-    pub fn new(server_address: String) -> Self {
+    /// Creates the session handle of the server at `server_address`.
+    #[must_use]
+    pub const fn new(server_address: String) -> Self {
         Self { server_address }
     }
 
+    /// The address of the server of this session.
+    #[must_use]
     pub fn get_server_address(&self) -> &str {
         &self.server_address
     }
@@ -73,10 +91,15 @@ impl ServerSession {
         format!("{SESSION_KEYRING_SERVICE_NAME}:{}", self.server_address)
     }
 
+    /// The name of the personal access token of the session, the same for
+    /// every server.
+    #[must_use]
     pub fn get_token_name(&self) -> String {
         String::from(SESSION_TOKEN_NAME)
     }
 
+    /// Whether the keyring holds a session token. The token can still be
+    /// expired on the server.
     pub fn is_active(&self) -> bool {
         if let Err(e) = ensure_default_store() {
             warn!(target: DIAGNOSTIC_TARGET, "keyring backend unavailable, treating session as inactive: {e}");
@@ -89,6 +112,12 @@ impl ServerSession {
         false
     }
 
+    /// Stores `token` in the keyring.
+    ///
+    /// # Errors
+    ///
+    /// Fails when no keyring backend is available or the keyring refuses the
+    /// write.
     pub fn store(&self, token: &str) -> Result<()> {
         ensure_default_store()?;
         let entry = Entry::new(&self.get_service_name(), &self.get_token_name())?;
@@ -96,6 +125,8 @@ impl ServerSession {
         Ok(())
     }
 
+    /// Reads the session token from the keyring. `None` when there is none or
+    /// the keyring is not available.
     pub fn get_token(&self) -> Option<String> {
         if let Err(e) = ensure_default_store() {
             warn!(target: DIAGNOSTIC_TARGET, "keyring backend unavailable, cannot read session token: {e}");
@@ -110,6 +141,12 @@ impl ServerSession {
         None
     }
 
+    /// Deletes the session token from the keyring.
+    ///
+    /// # Errors
+    ///
+    /// Fails when no keyring backend is available, when the keyring holds no
+    /// token, or when it refuses the delete.
     pub fn delete(&self) -> Result<()> {
         ensure_default_store()?;
         let entry = Entry::new(&self.get_service_name(), &self.get_token_name())?;

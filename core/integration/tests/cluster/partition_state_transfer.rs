@@ -36,15 +36,21 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use iggy::prelude::*;
-use integration::harness::{TestHarness, TestServerConfig, resolve_config_paths};
+use integration::harness::disk::{
+    installed_payloads_complete, is_segment_log, segment_length, walk,
+};
+use integration::harness::{ServerHandle, TestHarness, TestServerConfig, resolve_config_paths};
 use integration::iggy_harness;
 use serial_test::parallel;
+use server_common::disk_io::{DirectFile, DiskIo, covering_extent};
 use tokio::task::JoinHandle;
 use tokio::time::sleep;
 
+mod disk_io;
+
 const STREAM_NAME: &str = "partition-transfer-stream";
 const TOPIC_NAME: &str = "partition-transfer-topic";
-/// Partition ids are 0-based (CreateTopic assigns them from 0).
+/// Partition ids are 0-based (`CreateTopic` assigns them from 0).
 const PARTITION_ID: u32 = 0;
 /// Enough batches to push the evicted ring (capacity 64) well past the
 /// window a rejoiner could repair from op 1.
@@ -90,7 +96,7 @@ pub(super) const FULLY_SERVED_MARKER: &str = "partition state transfer fully ser
 const ABANDON_MARKER: &str =
     "partition state transfer stalled past its retry budget; abandoning with a backed-off re-arm";
 /// The second route off a dead transfer peer. A replica parked in
-/// `AwaitingTarget` re-arms the moment it adopts a StartView, and with the
+/// `AwaitingTarget` re-arms the moment it adopts a `StartView`, and with the
 /// stock config that beats the stall budget every time: the budget needs six
 /// rounds of `repair_retry_interval` (~6s) while `commit_busy_heartbeat_timeout` elects
 /// the new primary in 5s. Both routes prove the same thing - the replica did
@@ -1118,6 +1124,19 @@ fn flip_segment_byte(root: &Path, start_offset: u64, position: u64) {
                 == Some(start_offset)
     })
     .unwrap_or_else(|| panic!("no segment log starts at offset {start_offset}"));
+    if ServerHandle::disk_io(root).unwrap() == DiskIo::Direct {
+        compio::runtime::Runtime::new().unwrap().block_on(async {
+            let mut options = compio::fs::OpenOptions::new();
+            let _ = options.read(true).write(true);
+            let mut file = DirectFile::open(&path, options).await.unwrap();
+            let (start, skip, len) = covering_extent(position, 1).unwrap();
+            let mut block = file.read_aligned(start, len).await.unwrap();
+            assert_eq!(block.as_slice().len(), len, "damage an interior block");
+            block.as_mut_slice()[skip] ^= u8::MAX;
+            file.write_aligned(start, block).await.unwrap();
+        });
+        return;
+    }
     let file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -1246,8 +1265,7 @@ async fn poll_count(client: &IggyClient, count: u32) -> Result<u32, IggyError> {
             },
         )
         .await?;
-    #[allow(clippy::cast_possible_truncation)]
-    Ok(polled.messages.len() as u32)
+    Ok(u32::try_from(polled.messages.len()).expect("polled message count fits in u32"))
 }
 
 /// Polls node `node`'s installed segment files until every payload in
@@ -1270,49 +1288,6 @@ async fn await_installed_payloads(harness: &TestHarness, node: usize, expected: 
         }
         return;
     }
-}
-
-/// `Ok(())` when every payload in `expected` appears in node-local segment
-/// bytes at a non-decreasing position, otherwise the first discrepancy.
-fn installed_payloads_complete(data_path: &Path, expected: &[String]) -> Result<(), String> {
-    let mut chain = Vec::new();
-    let mut paths = Vec::new();
-    let _ = walk(data_path, &mut |path| {
-        if is_segment_log(path) {
-            paths.push(path.to_path_buf());
-        }
-        false
-    });
-    // Segment files are named for their zero-padded base offset, so lexical
-    // order is offset order.
-    paths.sort();
-    for path in paths {
-        let Ok(bytes) = std::fs::read(&path) else {
-            return Err(format!("{} could not be read", path.display()));
-        };
-        chain.extend_from_slice(&bytes);
-    }
-    let mut searched_from = 0;
-    for payload in expected {
-        let found = chain[searched_from..]
-            .windows(payload.len())
-            .position(|window| window == payload.as_bytes())
-            // A bare find would match `message-1` inside `message-10`.
-            .map(|offset| searched_from + offset)
-            .filter(|start| {
-                chain
-                    .get(start + payload.len())
-                    .is_none_or(|byte| !byte.is_ascii_digit())
-            });
-        let Some(start) = found else {
-            return Err(format!(
-                "{payload:?} is absent from the {} installed bytes after position {searched_from}",
-                chain.len()
-            ));
-        };
-        searched_from = start;
-    }
-    Ok(())
 }
 
 /// [`await_marker`], but satisfied only by an occurrence beyond `baseline` -
@@ -1387,9 +1362,9 @@ fn total_partition_log_bytes(root: &Path) -> u64 {
     let mut total = 0;
     let _ = walk(root, &mut |path| {
         if is_segment_log(path)
-            && let Ok(metadata) = std::fs::metadata(path)
+            && let Ok(length) = segment_length(path)
         {
-            total += metadata.len();
+            total += length;
         }
         false
     });
@@ -1421,21 +1396,14 @@ fn segment_files(root: &Path) -> BTreeMap<u64, (u64, u64)> {
                 .and_then(|stem| stem.parse().ok())
             && let Ok(metadata) = std::fs::metadata(path)
         {
-            files.insert(start_offset, (metadata.ino(), metadata.len()));
+            files.insert(
+                start_offset,
+                (metadata.ino(), segment_length(path).unwrap()),
+            );
         }
         false
     });
     files
-}
-
-/// A segment `.log`, named for its 20-digit zero-padded base offset (see
-/// `partitions::state_transfer`'s path builders).
-fn is_segment_log(path: &Path) -> bool {
-    path.extension().is_some_and(|extension| extension == "log")
-        && path
-            .file_stem()
-            .and_then(|stem| stem.to_str())
-            .is_some_and(|stem| stem.len() == 20 && stem.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
 /// The first offset file in a `kind_dir` directory, such as `consumers`.
@@ -1446,25 +1414,4 @@ fn find_offset_file(root: &Path, kind_dir: &str) -> Option<PathBuf> {
             .is_some_and(|name| name == kind_dir)
             && std::fs::metadata(path).is_ok_and(|metadata| metadata.len() >= 8)
     })
-}
-
-fn walk(root: &Path, matches: &mut dyn FnMut(&Path) -> bool) -> Option<PathBuf> {
-    let mut pending = vec![root.to_path_buf()];
-    while let Some(dir) = pending.pop() {
-        if dir.file_name().is_some_and(|name| name == "metadata") {
-            continue;
-        }
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                pending.push(path);
-            } else if matches(&path) {
-                return Some(path);
-            }
-        }
-    }
-    None
 }

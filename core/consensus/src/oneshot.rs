@@ -170,7 +170,7 @@ impl<T> Sender<T> {
                     State::Ready(_) => "Ready",
                     State::SenderDropped => "SenderDropped",
                     State::Done => "Done",
-                    _ => unreachable!(),
+                    State::Empty | State::Waiting(_) | State::ReceiverDropped => unreachable!(),
                 };
                 debug_assert!(false, "oneshot::Sender::send: unreachable state {label}");
                 // Restore (mem::replace moved it out). Ready round-trips
@@ -193,7 +193,10 @@ impl<T> Drop for Sender<T> {
             }
             // send already terminated, or receiver dropped first,
             // preserve terminal state.
-            other => *state = other,
+            other @ (State::Ready(_)
+            | State::SenderDropped
+            | State::ReceiverDropped
+            | State::Done) => *state = other,
         }
     }
 }
@@ -243,7 +246,10 @@ impl<T> FusedFuture for Receiver<T> {
 impl<T> Drop for Receiver<T> {
     fn drop(&mut self) {
         // Replacing Ready(_) drops any undelivered value.
-        let _ = mem::replace(&mut *self.inner.state.borrow_mut(), State::ReceiverDropped);
+        drop(mem::replace(
+            &mut *self.inner.state.borrow_mut(),
+            State::ReceiverDropped,
+        ));
     }
 }
 
@@ -264,7 +270,9 @@ mod tests {
 
         match fut.as_mut().poll(&mut cx) {
             Poll::Ready(Err(Canceled)) => {}
-            other => panic!("expected Ready(Err(Canceled)), got {other:?}"),
+            other @ (Poll::Ready(_) | Poll::Pending) => {
+                panic!("expected Ready(Err(Canceled)), got {other:?}")
+            }
         }
     }
 
@@ -317,17 +325,23 @@ mod tests {
         let mut fut = std::pin::pin!(rx);
         match fut.as_mut().poll(&mut cx) {
             Poll::Ready(Ok(value)) => assert_eq!(value, 42),
-            other => panic!("expected Ready(Ok(42)), got {other:?}"),
+            other @ (Poll::Ready(_) | Poll::Pending) => {
+                panic!("expected Ready(Ok(42)), got {other:?}")
+            }
         }
         // Second poll must NOT be Pending, Done state exists to prevent that deadlock.
         match fut.as_mut().poll(&mut cx) {
             Poll::Ready(Err(Canceled)) => {}
-            other => panic!("expected Ready(Err(Canceled)) on re-poll, got {other:?}"),
+            other @ (Poll::Ready(_) | Poll::Pending) => {
+                panic!("expected Ready(Err(Canceled)) on re-poll, got {other:?}")
+            }
         }
         // Third poll: still Ready(Err(Canceled)), not Pending.
         match fut.as_mut().poll(&mut cx) {
             Poll::Ready(Err(Canceled)) => {}
-            other => panic!("expected Ready(Err(Canceled)) on third poll, got {other:?}"),
+            other @ (Poll::Ready(_) | Poll::Pending) => {
+                panic!("expected Ready(Err(Canceled)) on third poll, got {other:?}")
+            }
         }
     }
 
@@ -341,11 +355,15 @@ mod tests {
         let mut fut = std::pin::pin!(rx);
         match fut.as_mut().poll(&mut cx) {
             Poll::Ready(Err(Canceled)) => {}
-            other => panic!("expected Ready(Err(Canceled)), got {other:?}"),
+            other @ (Poll::Ready(_) | Poll::Pending) => {
+                panic!("expected Ready(Err(Canceled)), got {other:?}")
+            }
         }
         match fut.as_mut().poll(&mut cx) {
             Poll::Ready(Err(Canceled)) => {}
-            other => panic!("expected Ready(Err(Canceled)) on re-poll, got {other:?}"),
+            other @ (Poll::Ready(_) | Poll::Pending) => {
+                panic!("expected Ready(Err(Canceled)) on re-poll, got {other:?}")
+            }
         }
     }
 
@@ -368,7 +386,9 @@ mod tests {
 
         match fut.as_mut().poll(&mut cx) {
             Poll::Ready(Ok(7)) => {}
-            other => panic!("expected Ready(Ok(7)), got {other:?}"),
+            other @ (Poll::Ready(_) | Poll::Pending) => {
+                panic!("expected Ready(Ok(7)), got {other:?}")
+            }
         }
         assert!(fut.is_terminated(), "post-delivery: terminated");
     }
@@ -385,7 +405,9 @@ mod tests {
         let mut fut = std::pin::pin!(rx);
         match fut.as_mut().poll(&mut cx) {
             Poll::Ready(Err(Canceled)) => {}
-            other => panic!("expected Ready(Err(Canceled)), got {other:?}"),
+            other @ (Poll::Ready(_) | Poll::Pending) => {
+                panic!("expected Ready(Err(Canceled)), got {other:?}")
+            }
         }
         assert!(fut.is_terminated(), "post-Canceled: terminated");
     }
@@ -401,7 +423,20 @@ mod tests {
         let mut cx = Context::from_waker(&waker);
         match Pin::new(&mut rx).poll(&mut cx) {
             Poll::Ready(Ok(value)) => assert_eq!(value, 123),
-            other => panic!("expected Ready(Ok(123)), got {other:?}"),
+            other @ (Poll::Ready(_) | Poll::Pending) => {
+                panic!("expected Ready(Ok(123)), got {other:?}")
+            }
         }
+    }
+
+    #[test]
+    fn given_a_channel_when_formatted_should_name_each_end_and_the_cancellation() {
+        let (tx, rx) = channel::<u64>();
+        assert_eq!(format!("{tx:?}"), "Sender { .. }");
+        assert_eq!(format!("{rx:?}"), "Receiver { .. }");
+        assert_eq!(
+            Canceled.to_string(),
+            "oneshot sender dropped without sending"
+        );
     }
 }

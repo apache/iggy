@@ -238,7 +238,7 @@ async fn given_member_holds_no_partitions_when_polling_a_partition_should_refuse
         )
         .await
         .unwrap();
-    assert!(owner_poll.messages.is_empty());
+    assert_eq!(owner_poll.messages, [] as [IggyMessage; 0]);
     assert_eq!(
         owner_poll.partition_id, 0,
         "an empty poll of an owned partition must echo its id"
@@ -727,7 +727,7 @@ async fn given_weak_offset_durability_when_owner_changes_should_preserve_progres
     assert_eq!(polled.messages.len(), 2);
     // The batch starts at offset 0, so the index of a message is its offset.
     let position = polled
-        .checkpoint_at(STORED_OFFSET as usize)
+        .checkpoint_at(usize::try_from(STORED_OFFSET).unwrap())
         .expect("the batch holds the stored offset");
     predecessor
         .store_consumer_position(&consumer, &stream_id, &topic_id, &position)

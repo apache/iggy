@@ -25,7 +25,7 @@ use reqwest::{Response, StatusCode};
 use serde_json::json;
 
 use crate::server::http_client::{
-    HttpClient, leader_and_follower, node_url, until_primary_resolved,
+    APPLIED_OP_HEADER, HttpClient, leader_and_follower, node_url, until_primary_resolved,
 };
 
 const VIEW_HEADER: &str = "iggy-view";
@@ -73,18 +73,19 @@ async fn given_a_request_without_credentials_when_it_is_rejected_should_omit_the
 }
 
 #[iggy_harness(cluster_nodes = 1)]
-async fn given_the_ping_route_when_it_succeeds_should_omit_the_iggy_view_header(
-    harness: &TestHarness,
-) {
+async fn given_public_probes_when_they_succeed_should_omit_cluster_headers(harness: &TestHarness) {
     let http = HttpClient::login_root(harness).await;
 
-    let response = http.get_anonymous("/ping").await;
-
-    assert_eq!(response.status(), StatusCode::OK);
-    assert!(
-        view_number(&response).is_none(),
-        "the pre-auth probe must not carry {VIEW_HEADER}"
-    );
+    for path in ["/ping", "/ready"] {
+        let response = http.get_anonymous(path).await;
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        for header in [VIEW_HEADER, APPLIED_OP_HEADER] {
+            assert!(
+                !response.headers().contains_key(header),
+                "{path} returned {header}"
+            );
+        }
+    }
 }
 
 /// The view the primary stamps on its own successful response: the value a
@@ -95,7 +96,7 @@ async fn primary_view(primary: &HttpClient) -> u64 {
 
 /// Three nodes, the smallest cluster that keeps a quorum through a leader
 /// change, one shard each so every request is served by shard 0, where the
-/// metadata consensus lives (see cluster_metadata_vsr.rs). No `http.jwt`
+/// metadata consensus lives (see `cluster_metadata_vsr.rs`). No `http.jwt`
 /// secret and no `cluster.auth`: bearers are node-local, forwarding is off,
 /// and a follower answers a linearizable read with the 307 primary redirect.
 #[iggy_harness(cluster_nodes = 3, server(sharding.cpu_allocation = "0..1"))]

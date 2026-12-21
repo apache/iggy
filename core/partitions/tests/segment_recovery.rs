@@ -15,7 +15,23 @@
 // specific language governing permissions and limitations
 // under the License.
 
-#![allow(clippy::future_not_send)]
+//! Boot recovery of a partition's segment files through the public loaders:
+//! torn tails and indexes, damage with batches after it, holes and anchored
+//! gaps, index rebuilds, the `persisted durability` loss checks and the
+//! checkpoint bound, and which of them fence the partition instead.
+
+#![expect(
+    clippy::expect_used,
+    clippy::panic,
+    unused_results,
+    reason = "test code stops at the first broken assumption and discards the results that it \
+              does not assert on"
+)]
+#![expect(
+    clippy::future_not_send,
+    reason = "compio runs each test on one thread, and the compio file handles that recovery opens \
+              hold `Rc` driver state"
+)]
 
 use bytes::Bytes;
 use iggy_common::{IggyByteSize, IggyError, PartitionStats};
@@ -54,6 +70,7 @@ fn test_config(tmp: &TempDir) -> PartitionsConfig {
         size_of_messages_required_to_save: IggyByteSize::from(
             iggy_common::DEFAULT_SIZE_OF_MESSAGES_REQUIRED_TO_SAVE,
         ),
+        disk_io: server_common::disk_io::DiskIo::Buffered,
         validate_checksum: true,
         segment_size: IggyByteSize::from(SEGMENT_MAX_SIZE),
         preallocate_segments: iggy_common::DEFAULT_PREALLOCATE_SEGMENTS,

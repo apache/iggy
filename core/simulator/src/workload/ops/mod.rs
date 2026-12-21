@@ -47,6 +47,7 @@ pub mod delete_topic;
 pub mod delete_user;
 pub mod join_fixture_group;
 pub mod leave_fixture_group;
+pub(crate) mod manage_cluster;
 pub mod poll_messages;
 pub mod replace_fixture_topic;
 pub mod send_messages;
@@ -57,18 +58,17 @@ pub mod update_stream;
 pub mod update_topic;
 pub mod update_user;
 
+use crate::client::SimClient;
+use crate::workload::actions::Action;
+use crate::workload::effect::Effect;
+use crate::workload::options::WorkloadOptions;
+use crate::workload::shadow::{Replacements, Shadow};
 use iggy_binary_protocol::{
     KIND_CONSUMER, KIND_CONSUMER_GROUP, KIND_EXTERNAL_GROUP, RoutedRequestHeader,
 };
 use rand::RngExt;
 use rand_xoshiro::Xoshiro256PlusPlus;
 use server_common::Message;
-
-use crate::client::SimClient;
-use crate::workload::actions::Action;
-use crate::workload::effect::Effect;
-use crate::workload::options::WorkloadOptions;
-use crate::workload::shadow::{Replacements, Shadow};
 
 /// Draw a consumer kind for the four consumer-offset ops, as the WIRE
 /// discriminant.
@@ -92,27 +92,25 @@ macro_rules! op_dispatch {
         /// Per-op `Input` packaged into one enum so the auditor stores
         /// heterogeneous in-flight entries without trait-object machinery.
         #[derive(Debug, Clone)]
-        pub enum InFlightInput {
+        pub(crate) enum InFlightInput {
             $( $variant($module::Input), )*
         }
 
         #[derive(Debug, Copy, Clone, Eq, PartialEq)]
-        pub enum InFlightOutcome {
+        pub(crate) enum InFlightOutcome {
             $( $variant($module::Outcome), )*
         }
 
         /// In-flight entry recorded on submit, removed on reply.
         ///
         /// `request_namespace` is the `header.group` the request was
-        /// submitted with; the auditor cross-checks it against the
-        /// reply's namespace so a misrouted reply cannot update the
-        /// wrong VSR group's bookkeeping.
+        /// submitted with.
         #[derive(Debug, Clone)]
-        pub struct InFlight {
-            pub action: Action,
-            pub input: InFlightInput,
-            pub outcome: InFlightOutcome,
-            pub request_namespace: u64,
+        pub(crate) struct InFlight {
+            pub(crate) action: Action,
+            pub(crate) input: InFlightInput,
+            pub(crate) outcome: InFlightOutcome,
+            pub(crate) request_namespace: u64,
             /// Fixture replacements of `request_namespace` at sample time.
             pub replacements: Replacements,
         }
@@ -120,7 +118,7 @@ macro_rules! op_dispatch {
         /// Sample an `Input` for `action` realizing the outcome at `outcome_id`
         /// within the op's `OUTCOMES`. `None` when sampling preconditions fail
         /// (e.g. no live namespace).
-        pub fn sample(
+        pub(crate) fn sample(
             action: Action,
             shadow: &mut Shadow,
             prng: &mut Xoshiro256PlusPlus,
@@ -151,7 +149,7 @@ macro_rules! op_dispatch {
         }
 
         #[must_use]
-        pub fn build_message(client: &SimClient, input: &InFlightInput) -> Message<RoutedRequestHeader> {
+        pub(crate) fn build_message(client: &SimClient, input: &InFlightInput) -> Message<RoutedRequestHeader> {
             match input {
                 $( InFlightInput::$variant(i) => $module::build_message(client, i), )*
             }
@@ -164,7 +162,7 @@ macro_rules! op_dispatch {
         /// op's result enum. `Workload::on_reply` rejects an unrecognized code
         /// before this runs.
         #[must_use]
-        pub const fn classify_reply(action: Action, code: u32) -> InFlightOutcome {
+        pub(crate) const fn classify_reply(action: Action, code: u32) -> InFlightOutcome {
             match action {
                 $( Action::$variant => InFlightOutcome::$variant($module::classify_reply(code)), )*
             }
@@ -174,7 +172,7 @@ macro_rules! op_dispatch {
         /// Panics if `input` and `outcome` carry mismatched op variants.
         /// Workload bug: the auditor pairs them at sample-time.
         #[must_use]
-        pub fn predicted_effect(input: &InFlightInput, outcome: &InFlightOutcome) -> Effect {
+        pub(crate) fn predicted_effect(input: &InFlightInput, outcome: &InFlightOutcome) -> Effect {
             match (input, outcome) {
                 $(
                     (InFlightInput::$variant(i), InFlightOutcome::$variant(o)) => {
@@ -219,4 +217,5 @@ op_dispatch! {
     StoreStaleOwnerOffset      => store_stale_owner_offset,
     PollMessages              => poll_messages,
     CreateKeyedStream          => create_keyed_stream,
+    ManageCluster               => manage_cluster,
 }

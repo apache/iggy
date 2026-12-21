@@ -23,12 +23,15 @@ use iggy_common::Identifier;
 use iggy_common::delete_stream::DeleteStream;
 use tracing::{Level, event};
 
+/// Deletes a stream.
 pub struct DeleteStreamCmd {
     delete_stream: DeleteStream,
 }
 
 impl DeleteStreamCmd {
-    pub fn new(stream_id: Identifier) -> Self {
+    /// Creates the command for the stream `stream_id`.
+    #[must_use]
+    pub const fn new(stream_id: Identifier) -> Self {
         Self {
             delete_stream: DeleteStream { stream_id },
         }

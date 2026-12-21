@@ -65,6 +65,7 @@ public final class Agent {
             "metadata_changes",
             "connection_info",
             "cluster_metadata",
+            "cluster_scaling",
             "wire_operation_ids");
 
     private static final Logger log = LoggerFactory.getLogger(Agent.class);
@@ -148,14 +149,18 @@ public final class Agent {
             String op = text(request, "op");
             return switch (op) {
                 case "create" -> create(test, text(request, "kind"), text(request, "entity"), request.get("args"));
-                case "call" ->
-                    invoke(
+                case "call" -> {
+                    Call call = test.scope().open();
+                    Reply reply = invoke(
                             test,
-                            test.scope().open(),
+                            call,
                             text(request, "entity"),
                             text(request, "method"),
                             request.get("args"),
                             optionalText(request, "save_as"));
+                    call.answered();
+                    yield reply;
+                }
                 case "start" ->
                     start(
                             test,
@@ -244,7 +249,9 @@ public final class Agent {
             return Reply.failure("no task " + name);
         }
         try {
-            return task.reply().get();
+            Reply reply = task.reply().get();
+            task.call().answered();
+            return reply;
         } catch (ExecutionException error) {
             return Reply.of(error);
         } catch (InterruptedException interrupted) {

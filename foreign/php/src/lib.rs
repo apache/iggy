@@ -15,39 +15,55 @@
 // specific language governing permissions and limitations
 // under the License.
 
-pub mod client;
-pub mod cluster;
-pub mod consumer;
-pub mod consumer_group;
-pub mod durability;
-pub mod error;
-pub mod identifier;
-pub mod message_iterator;
-pub mod metadata_changes;
-pub mod options;
-pub mod page;
-pub mod pending_poll;
-pub mod permissions;
-pub mod poll_options;
-pub mod reader;
-pub mod receive_message;
-pub mod runtime;
-pub mod send_message;
-pub mod sensitive_parameters;
-pub mod stream;
-pub mod topic;
-pub mod user;
-pub mod user_header;
+//! PHP extension for the Apache Iggy client.
+
+#![cfg_attr(
+    debug_assertions,
+    expect(
+        missing_docs,
+        reason = "ext-php-rs generates a public stub descriptor in debug builds"
+    )
+)]
+
+mod client;
+mod cluster;
+mod consumer;
+mod consumer_group;
+mod durability;
+mod error;
+mod geo_consumer;
+mod identifier;
+mod message_iterator;
+mod metadata_changes;
+mod options;
+mod page;
+mod pending_poll;
+mod permissions;
+mod poll_options;
+mod reader;
+mod receive_message;
+mod runtime;
+mod send_message;
+mod sensitive_parameters;
+mod stream;
+mod topic;
+mod user;
+mod user_header;
 
 use ext_php_rs::prelude::*;
 
 use crate::client::{IggyClient, PendingOperationsConfig};
-use crate::cluster::{ClusterMetadata, ClusterNode, ConnectionInfo, TransportEndpoints};
+use crate::cluster::{
+    ClusterIdentity, ClusterMetadata, ClusterNode, ConnectionInfo, TransportEndpoints,
+};
 use crate::consumer::{ConsumerOffsetInfo, IggyConsumer};
 use crate::consumer_group::{ConsumerGroup, ConsumerGroupDetails, ConsumerGroupMember};
 use crate::error::{
-    AuthenticationException, ConnectionException, IggyException, NotFoundException,
-    PendingOperationException, ReadException, TransientException,
+    AuthenticationException, ConnectionException, GeoReadException, IggyException,
+    NotFoundException, PendingOperationException, ReadException, TransientException,
+};
+use crate::geo_consumer::{
+    GeoMessageIterator, GeoOrigin, GeoReceivedMessage, GeoSources, IggyGeoConsumer,
 };
 use crate::message_iterator::MessageIterator;
 use crate::metadata_changes::{
@@ -76,9 +92,12 @@ use crate::topic::{Partition, Topic, TopicDetails};
 use crate::user::{IdentityInfo, UserInfo, UserInfoDetails};
 use crate::user_header::UserHeader;
 
+/// Registers the extension classes and request startup hook with PHP.
 #[php_module]
 pub fn get_module(module: ModuleBuilder) -> ModuleBuilder {
     module
+        // PIE accepts the crate name (iggy_php), but rejects the package name's hyphen.
+        .name(env!("CARGO_CRATE_NAME"))
         .request_startup_function(sensitive_parameters::mark_sensitive_parameters)
         .enumeration::<durability::Durability>()
         .enumeration::<StreamOptionKey>()
@@ -86,6 +105,7 @@ pub fn get_module(module: ModuleBuilder) -> ModuleBuilder {
         .enumeration::<OptionsScope>()
         .enumeration::<PageOrder>()
         .enumeration::<CommitAfter>()
+        .enumeration::<GeoSources>()
         .class::<CommitPolicy>()
         .class::<AutoCommit>()
         .class::<CommitEvery>()
@@ -106,15 +126,40 @@ pub fn get_module(module: ModuleBuilder) -> ModuleBuilder {
         .class::<TransientException>()
         .class::<PendingOperationException>()
         .class::<ReadException>()
+        .class::<GeoReadException>()
         .class::<PendingOperationsConfig>()
         .class::<IggyClient>()
         .class::<ConnectionInfo>()
+        .class::<ClusterIdentity>()
+        .class::<cluster::JoinGrantSecret>()
+        .class::<cluster::ClusterNodeEndpoint>()
+        .class::<cluster::ClusterObservation>()
+        .class::<cluster::MemberObservation>()
+        .class::<cluster::ClusterMember>()
+        .class::<cluster::ClusterMemberPage>()
+        .class::<cluster::ClusterMembers>()
+        .class::<cluster::ClusterActivationBlocker>()
+        .class::<cluster::ClusterActivationStatus>()
+        .class::<cluster::ClusterNodeStop>()
+        .class::<cluster::ClusterPlacementStatus>()
+        .class::<cluster::ClusterMetadataTransition>()
+        .class::<cluster::ClusterStoreBlocker>()
+        .class::<cluster::ClusterGroupMovement>()
+        .class::<cluster::ClusterGroupActivation>()
+        .class::<cluster::ClusterGroupProgress>()
+        .class::<cluster::ClusterGroupPage>()
+        .class::<cluster::ClusterOperation>()
+        .class::<cluster::ClusterMutation>()
         .class::<ClusterMetadata>()
         .class::<ClusterNode>()
         .class::<TransportEndpoints>()
         .class::<IggyConsumer>()
         .class::<ConsumerOffsetInfo>()
         .class::<MessageIterator>()
+        .class::<IggyGeoConsumer>()
+        .class::<GeoOrigin>()
+        .class::<GeoReceivedMessage>()
+        .class::<GeoMessageIterator>()
         .class::<PollOptions>()
         .class::<PollingStrategy>()
         .class::<Checkpoint>()

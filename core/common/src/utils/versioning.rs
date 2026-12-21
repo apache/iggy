@@ -20,11 +20,17 @@ use std::borrow::Cow;
 use std::fmt::Display;
 use std::str::FromStr;
 
+/// A `major.minor.patch` version with an optional prerelease label. Build
+/// metadata after `+` is dropped when parsing.
 #[derive(Debug, Clone)]
 pub struct SemanticVersion {
+    /// Major version number.
     pub major: u32,
+    /// Minor version number.
     pub minor: u32,
+    /// Patch version number.
     pub patch: u32,
+    /// The prerelease label after the first `-`. The comparisons ignore it.
     pub prerelease: Option<Cow<'static, str>>,
 }
 
@@ -69,7 +75,7 @@ const fn find_byte_in_range(bytes: &[u8], target: u8, start: usize, end: usize) 
     end
 }
 
-/// Find pos of a byte in a slice, return bytes.len() if not found any
+/// Find pos of a byte in a slice, return `bytes.len()` if not found any
 const fn find_byte_pos_or_len(bytes: &[u8], target: u8) -> usize {
     let mut i = 0;
 
@@ -84,6 +90,10 @@ const fn find_byte_pos_or_len(bytes: &[u8], target: u8) -> usize {
 }
 
 /// Extract substring in const context
+#[expect(
+    clippy::panic,
+    reason = "callers cut a str at ASCII separators, so the slice is valid UTF-8"
+)]
 const fn const_str_slice(s: &str, start: usize, end: usize) -> &str {
     let bytes = s.as_bytes();
 
@@ -93,8 +103,8 @@ const fn const_str_slice(s: &str, start: usize, end: usize) -> &str {
     );
     assert!(end <= bytes.len(), "End index out of bounds");
 
-    // SAFETY: Creating a slice within the bound of original byte slice.
-    let slice = unsafe { core::slice::from_raw_parts(bytes.as_ptr().add(start), end - start) };
+    let (_, tail) = bytes.split_at(start);
+    let (slice, _) = tail.split_at(end - start);
 
     match core::str::from_utf8(slice) {
         Ok(substr) => substr,
@@ -104,6 +114,10 @@ const fn const_str_slice(s: &str, start: usize, end: usize) -> &str {
 
 impl FromStr for SemanticVersion {
     type Err = IggyError;
+    #[expect(
+        clippy::unwrap_used,
+        reason = "`split` yields at least one item, also for an empty text"
+    )]
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         // Split on '+' to separate build metadata (which we ignore)
         let version_core = s.split('+').next().unwrap();
@@ -111,7 +125,7 @@ impl FromStr for SemanticVersion {
         // Split on '-' to separate prerelease identifier
         let mut parts = version_core.split('-');
         let version_numbers = parts.next().unwrap();
-        let prerelease = parts.next().map(|s| Cow::Owned(s.to_string()));
+        let prerelease = parts.next().map(|label| Cow::Owned(label.to_string()));
 
         // Parse major.minor.patch
         let mut version = version_numbers.split('.');
@@ -131,7 +145,7 @@ impl FromStr for SemanticVersion {
             .parse::<u32>()
             .map_err(|_| IggyError::InvalidNumberValue)?;
 
-        Ok(SemanticVersion {
+        Ok(Self {
             major,
             minor,
             patch,
@@ -141,6 +155,13 @@ impl FromStr for SemanticVersion {
 }
 
 impl SemanticVersion {
+    /// Parses `major.minor.patch[-prerelease][+build]` in a const context.
+    ///
+    /// # Panics
+    ///
+    /// For an empty or non-numeric version number. In a const item, that fails
+    /// the build.
+    #[must_use]
     pub const fn parse_const(s: &'static str) -> Self {
         let bytes = s.as_bytes();
 
@@ -179,12 +200,17 @@ impl SemanticVersion {
         }
     }
 
+    /// Whether the major, minor and patch numbers are equal. The prerelease is
+    /// ignored.
     #[must_use]
-    pub fn is_equal_to(&self, other: &SemanticVersion) -> bool {
+    pub const fn is_equal_to(&self, other: &Self) -> bool {
         self.major == other.major && self.minor == other.minor && self.patch == other.patch
     }
 
-    pub fn is_greater_than(&self, other: &SemanticVersion) -> bool {
+    /// Whether this version is above `other`, by major, then minor, then
+    /// patch. The prerelease is ignored.
+    #[must_use]
+    pub const fn is_greater_than(&self, other: &Self) -> bool {
         if self.major > other.major {
             return true;
         }
@@ -209,6 +235,12 @@ impl SemanticVersion {
         false
     }
 
+    /// The version as one number: the major number, then the minor and the
+    /// patch with three digits each, so `1.2.3` is `1002003`.
+    ///
+    /// # Errors
+    ///
+    /// [`IggyError::InvalidVersion`] when that number does not fit in `u32`.
     pub fn get_numeric_version(&self) -> Result<u32, IggyError> {
         let major = self.major;
         let minor = format!("{:03}", self.minor);
@@ -258,24 +290,24 @@ mod tests {
         let bytes = b"123";
         assert_eq!(const_parse_u32_range(bytes, 0, 3), 123);
 
-        let bytes = b"1.52.999";
-        assert_eq!(const_parse_u32_range(bytes, 0, 1), 1);
-        assert_eq!(const_parse_u32_range(bytes, 2, 4), 52);
-        assert_eq!(const_parse_u32_range(bytes, 5, 8), 999);
+        let version = b"1.52.999";
+        assert_eq!(const_parse_u32_range(version, 0, 1), 1);
+        assert_eq!(const_parse_u32_range(version, 2, 4), 52);
+        assert_eq!(const_parse_u32_range(version, 5, 8), 999);
     }
 
     #[test]
     #[should_panic(expected = "Cannot parse empty range as u32")]
     fn test_const_parse_u32_range_empty() {
         let bytes = b"123";
-        const_parse_u32_range(bytes, 1, 1);
+        let _: u32 = const_parse_u32_range(bytes, 1, 1);
     }
 
     #[test]
     #[should_panic(expected = "Invalid digit in version number")]
     fn test_const_parse_u32_range_invalid() {
         let bytes = b"12a";
-        const_parse_u32_range(bytes, 0, 3);
+        let _: u32 = const_parse_u32_range(bytes, 0, 3);
     }
 
     #[test]
@@ -290,24 +322,24 @@ mod tests {
     #[test]
     fn should_parse_semver_on_compile_time() {
         const SEMVER: SemanticVersion = SemanticVersion::parse_const("1.0.0-beta");
+        const SEMVER_1: SemanticVersion = SemanticVersion::parse_const("2.1.5-rc.1");
+        const SEMVER_2: SemanticVersion = SemanticVersion::parse_const("1.2.3+build.123");
+        const SEMVER_3: SemanticVersion = SemanticVersion::parse_const("3.2.1-alpha.2+build.456");
         assert_eq!(SEMVER.major, 1);
         assert_eq!(SEMVER.minor, 0);
         assert_eq!(SEMVER.patch, 0);
         assert_eq!(SEMVER.prerelease, Some(Cow::Borrowed("beta")));
 
-        const SEMVER_1: SemanticVersion = SemanticVersion::parse_const("2.1.5-rc.1");
         assert_eq!(SEMVER_1.major, 2);
         assert_eq!(SEMVER_1.minor, 1);
         assert_eq!(SEMVER_1.patch, 5);
         assert_eq!(SEMVER_1.prerelease, Some(Cow::Borrowed("rc.1")));
 
-        const SEMVER_2: SemanticVersion = SemanticVersion::parse_const("1.2.3+build.123");
         assert_eq!(SEMVER_2.major, 1);
         assert_eq!(SEMVER_2.minor, 2);
         assert_eq!(SEMVER_2.patch, 3);
         assert_eq!(SEMVER_2.prerelease, None);
 
-        const SEMVER_3: SemanticVersion = SemanticVersion::parse_const("3.2.1-alpha.2+build.456");
         assert_eq!(SEMVER_3.major, 3);
         assert_eq!(SEMVER_3.minor, 2);
         assert_eq!(SEMVER_3.patch, 1);

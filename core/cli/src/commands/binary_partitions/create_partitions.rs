@@ -23,12 +23,16 @@ use iggy_common::Identifier;
 use iggy_common::create_partitions::CreatePartitions;
 use tracing::{Level, event};
 
+/// Adds partitions to a topic.
 pub struct CreatePartitionsCmd {
     create_partition: CreatePartitions,
 }
 
 impl CreatePartitionsCmd {
-    pub fn new(stream_id: Identifier, topic_id: Identifier, partitions_count: u32) -> Self {
+    /// Creates the command that adds `partitions_count` partitions to topic
+    /// `topic_id` of stream `stream_id`.
+    #[must_use]
+    pub const fn new(stream_id: Identifier, topic_id: Identifier, partitions_count: u32) -> Self {
         Self {
             create_partition: CreatePartitions {
                 stream_id,
@@ -45,7 +49,7 @@ impl CliCommand for CreatePartitionsCmd {
         let mut partitions = String::from("partition");
         if self.create_partition.partitions_count > 1 {
             partitions.push('s');
-        };
+        }
 
         format!(
             "create {} {partitions} for topic with ID: {} and stream with ID: {}",
@@ -59,7 +63,7 @@ impl CliCommand for CreatePartitionsCmd {
         let mut partitions = String::from("partition");
         if self.create_partition.partitions_count > 1 {
             partitions.push('s');
-        };
+        }
 
         client
             .create_partitions(

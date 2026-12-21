@@ -21,18 +21,22 @@ use super::{
     build_register_request_message, resolve_replication_factor, unreplayable_secret_refusal,
     validate_partitions_limit,
 };
+use crate::impls::metadata::MetadataCutSeal;
 use crate::stm::StateMachine;
-use crate::stm::cluster::NodeBinding;
+use crate::stm::cluster::{BootstrapPhase, NodeBinding};
 use crate::stm::consumer_group::CompleteConsumerGroupRevocationRequest;
 use crate::stm::shadow::ShadowTopicRequest;
 use crate::stm::stream::TruncatePartitionRequest;
 use crate::stm::user::{DeletePersonalAccessTokenRequest, Users};
+use consensus::Sequencer;
 use consensus::{
     Canceled, Consensus, EXPIRED_SESSION_REQUEST_ID, EvictionContext, Pipeline, PreflightOutcome,
-    Project, RESERVED_CLIENT_ID, VsrConsensus, build_eviction_message,
-    build_result_rejection_reply, is_caught_up_primary, is_settled_primary,
+    Project, RESERVED_CLIENT_ID, VsrConsensus, apply_preflight_consensus_plane,
+    build_eviction_message, build_result_rejection_reply, is_caught_up_primary, is_settled_primary,
+    register_preflight, request_preflight,
 };
-
+use iggy_binary_protocol::requests::cluster::BindClusterNodeRequest;
+use iggy_binary_protocol::requests::cluster::{ReportClusterTransitionRequest, WirePlacementStep};
 use iggy_binary_protocol::requests::streams::RewrapStreamKeysRequest;
 use iggy_binary_protocol::requests::system::{FinalizeSessionRequest, RetirementDebt};
 use iggy_binary_protocol::requests::topics::CreateTopicWithAssignmentsRequest as PersistedCreateTopicRequest;
@@ -41,19 +45,16 @@ use iggy_binary_protocol::requests::users::login_register::{CredentialProof, Reg
 use iggy_binary_protocol::{
     GenericHeader, Operation, PrepareHeader, ReplyHeader, RoutedRequestHeader, WireEncode, WireName,
 };
+use iggy_common::wire_conversions::{resource_options_from_wire, resource_options_to_wire};
 use iggy_common::{
     IggyError, OptionsProvenance, OptionsScope, StorageIncarnation, UserId, derived_defaults,
     drop_options_fixed_by_type,
 };
-
-use iggy_common::wire_conversions::{resource_options_from_wire, resource_options_to_wire};
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
-use message_bus::MessageBus;
+use message_bus::{ClientKind, MessageBus};
 use server_common::Message;
 use server_common::iobuf::Owned;
-
-use iggy_binary_protocol::requests::cluster::BindClusterNodeRequest;
 use std::mem::size_of;
 
 impl<B, J, S, M, SB> IggyMetadata<VsrConsensus<B>, J, S, M, SB>
@@ -79,17 +80,29 @@ where
     ///
     /// # Panics
     /// If called with client zero or outside the metadata consensus shard.
-    #[allow(clippy::future_not_send)]
+    #[expect(
+        clippy::expect_used,
+        reason = "only shard 0 routes here, and shard 0 always owns the metadata consensus. A \
+                  register is a client operation, so its prepare projection cannot fail"
+    )]
+    #[expect(
+        clippy::panic,
+        reason = "wire validation rejects client 0, so a caller that passes it has a bug"
+    )]
     pub async fn submit_register_in_process(
         &self,
         client_id: u128,
         user_id: u32,
         registration: RegisterRequest,
     ) -> Result<BoundSession, MetadataSubmitError> {
-        assert!(client_id != 0, "client_id 0 is reserved for internal use");
-        if message_bus::is_server_internal_client(client_id) {
-            return Err(MetadataSubmitError::Unauthenticated);
+        match ClientKind::of(client_id) {
+            ClientKind::External => {}
+            ClientKind::Reserved => panic!("client_id 0 is reserved for internal use"),
+            ClientKind::Completion | ClientKind::Shared => {
+                return Err(MetadataSubmitError::Unauthenticated);
+            }
         }
+
         let consensus = self
             .consensus
             .as_ref()
@@ -129,7 +142,10 @@ where
             return Err(MetadataSubmitError::InProgress);
         }
         let request = build_register_request_message(consensus, client_id, user_id, registration);
-        let outcome = if !is_caught_up_primary(consensus) || consensus.pipeline_is_full() {
+        let outcome = if !is_caught_up_primary(consensus)
+            || consensus.pipeline_is_full()
+            || self.metadata_cut_seal(consensus).is_some()
+        {
             let (entry, receiver) = consensus::RequestEntry::with_subscriber(request);
             if consensus.push_queued_request(entry).is_err() {
                 return Err(MetadataSubmitError::PipelineFull);
@@ -218,6 +234,57 @@ where
         }
         outcome
     }
+    /// Run the admission preflight of a client request on the primary: a
+    /// register goes through the register gate, every other request through
+    /// the dedup and session check. The outcome (dedup, eviction send, cached
+    /// reply replay) is applied on the consensus plane. Returns whether the
+    /// request may be prepared. `on_request` calls it on arrival, and
+    /// `drain_request_queue_into_prepares` again when it promotes a queued
+    /// request.
+    pub(super) async fn preflight_request(
+        &self,
+        consensus: &VsrConsensus<B>,
+        message: &Message<RoutedRequestHeader>,
+    ) -> bool {
+        let client_id = message.header().client;
+        let session = message.header().session;
+        let request = message.header().request;
+        let request_checksum = message.header().request_checksum;
+        let operation = message.header().operation;
+        let user_id = message.header().user_id;
+        let outcome = if operation == Operation::Register {
+            register_preflight(
+                consensus,
+                &self.client_table,
+                client_id,
+                user_id,
+                message.body(),
+                request_checksum,
+                |credential| {
+                    self.accepts_registration_proof(
+                        user_id,
+                        credential,
+                        consensus.clock_realtime_micros(),
+                    )
+                },
+            )
+        } else {
+            request_preflight(
+                consensus,
+                &self.client_table,
+                client_id,
+                session,
+                request,
+                operation,
+            )
+        };
+        apply_preflight_consensus_plane(
+            consensus,
+            self.fence_lifecycle_preflight(outcome, message),
+            client_id,
+        )
+        .await
+    }
 
     /// Turn a non-`Dispatch` [`PreflightOutcome`] into the answer the home
     /// shard writes to the originating socket, or `None` to dispatch.
@@ -290,7 +357,11 @@ where
     /// Panics when called with the reserved client id `0`, on a non-consensus
     /// metadata shard, or if the prepare gate flips between validation and
     /// local dispatch.
-    #[allow(clippy::future_not_send)]
+    #[expect(
+        clippy::expect_used,
+        reason = "only shard 0 routes here, and shard 0 always owns the metadata consensus. A \
+                  logout is a client operation, so its prepare projection cannot fail"
+    )]
     pub async fn submit_logout_in_process(
         &self,
         client_id: u128,
@@ -368,7 +439,7 @@ where
         // Prepare queue full: absorb into the request queue with this
         // caller's reply subscriber, promoted as
         // commits free slots.
-        if consensus.pipeline_is_full() {
+        if consensus.pipeline_is_full() || self.metadata_cut_seal(consensus).is_some() {
             let (entry, receiver) = consensus::RequestEntry::with_subscriber(request);
             if consensus.push_queued_request(entry).is_err() {
                 return Err(MetadataSubmitError::PipelineFull);
@@ -409,7 +480,11 @@ where
     ///
     /// # Panics
     /// Requires metadata shard 0 and a nonzero client id.
-    #[allow(clippy::future_not_send)]
+    #[expect(
+        clippy::expect_used,
+        reason = "session expiry runs only on shard 0, and shard 0 always owns the metadata \
+                  consensus"
+    )]
     pub async fn submit_expired_logout_in_process(
         &self,
         client_id: u128,
@@ -429,7 +504,7 @@ where
         if consensus.pipeline_has_message_from_client(client_id) {
             return Err(MetadataSubmitError::InProgress);
         }
-        if consensus.pipeline_is_full() {
+        if consensus.pipeline_is_full() || self.metadata_cut_seal(consensus).is_some() {
             return Err(MetadataSubmitError::PipelineFull);
         }
 
@@ -468,7 +543,6 @@ where
     ///
     /// # Errors
     /// Returns an admission or consensus error before finalization commits.
-    #[allow(clippy::future_not_send)]
     pub async fn submit_session_finalization(
         &self,
         retired_through: u64,
@@ -489,7 +563,7 @@ where
         {
             return Ok(None);
         }
-        if consensus.pipeline_is_full() {
+        if consensus.pipeline_is_full() || self.metadata_cut_seal(consensus).is_some() {
             return Err(MetadataSubmitError::PipelineFull);
         }
         let capacity = consensus.retry_capacity(&self.client_table.borrow());
@@ -541,7 +615,6 @@ where
     /// # Panics
     /// On a shard without consensus (only shard 0 owns the metadata consensus
     /// group); callers must route here only on shard 0.
-    #[allow(clippy::future_not_send)]
     pub async fn submit_complete_revocation_in_process(
         &self,
         request: CompleteConsumerGroupRevocationRequest,
@@ -567,7 +640,6 @@ where
     /// # Errors
     /// Returns the same leadership, pipeline and cancellation errors as
     /// [`Self::submit_complete_revocation_in_process`].
-    #[allow(clippy::future_not_send)]
     pub async fn submit_complete_lifecycle_in_process(
         &self,
         request: crate::stm::lifecycle::CompleteLifecycleRequest,
@@ -583,7 +655,11 @@ where
         Ok(iggy_binary_protocol::result_code(reply.body()) == Some(0))
     }
 
-    #[allow(clippy::future_not_send)]
+    #[expect(
+        clippy::expect_used,
+        reason = "only shard 0 routes partition completions here, and shard 0 always owns the \
+                  metadata consensus"
+    )]
     async fn submit_partition_completion(
         &self,
         operation: Operation,
@@ -615,7 +691,7 @@ where
         if consensus.pipeline_has_message_from_client(internal_client_id) {
             return Err(MetadataSubmitError::InProgress);
         }
-        if consensus.pipeline_is_full() {
+        if consensus.pipeline_is_full() || self.metadata_cut_seal(consensus).is_some() {
             return Err(MetadataSubmitError::PipelineFull);
         }
 
@@ -657,7 +733,6 @@ where
     ///
     /// # Errors
     /// Returns a submission error if this replica cannot commit the initial root user.
-    #[allow(clippy::future_not_send)]
     pub async fn submit_root_user_in_process(
         &self,
         request: &CreateUserRequest,
@@ -675,7 +750,7 @@ where
         if consensus.pipeline_has_message_from_client(RESERVED_CLIENT_ID) {
             return Err(MetadataSubmitError::InProgress);
         }
-        if consensus.pipeline_is_full() {
+        if consensus.pipeline_is_full() || self.metadata_cut_seal(consensus).is_some() {
             return Err(MetadataSubmitError::PipelineFull);
         }
         let header = RoutedRequestHeader {
@@ -714,7 +789,6 @@ where
     ///
     /// # Panics
     /// If the prepare gate flips between validation and dispatch.
-    #[allow(clippy::future_not_send)]
     pub async fn submit_delete_personal_access_token_in_process(
         &self,
         user_id: UserId,
@@ -747,7 +821,6 @@ where
     /// `NotPrimary` / `NotCaughtUp` when this node cannot replicate,
     /// `PipelineFull` under pipeline pressure, `Canceled` if the prepare is
     /// dropped before commit.
-    #[allow(clippy::future_not_send)]
     pub async fn submit_rewrap_stream_keys_in_process(
         &self,
         request: RewrapStreamKeysRequest,
@@ -771,13 +844,14 @@ where
     /// `NotPrimary` / `NotCaughtUp` when this node cannot replicate,
     /// `PipelineFull` under pipeline pressure, `Canceled` if the prepare is
     /// dropped before commit or its reply cannot be read.
-    #[allow(clippy::future_not_send)]
     pub async fn submit_bind_node_in_process(
         &self,
         operation_id: u64,
         storage_incarnation: StorageIncarnation,
+        certificate: Option<[u8; 32]>,
     ) -> Result<NodeBinding, MetadataSubmitError> {
         let body = BindClusterNodeRequest {
+            certificate,
             operation_id,
             storage_incarnation: storage_incarnation.into(),
         }
@@ -786,6 +860,43 @@ where
             .submit_internal_operation(Operation::BindClusterNode, &body)
             .await?;
         NodeBinding::try_from(reply.body()).map_err(|()| MetadataSubmitError::Canceled)
+    }
+
+    /// Submit a step of a cluster operation that this node observed, the way
+    /// [`Self::submit_truncate_partition_in_process`] does. Metadata checks
+    /// the step against the operation it names, so a repeated report changes
+    /// nothing. `Ok(true)` when it committed and applied, `Ok(false)` when it
+    /// committed as a refusal.
+    ///
+    /// # Errors
+    /// `NotPrimary` / `NotCaughtUp` when this node cannot replicate,
+    /// `PipelineFull` under pipeline pressure, `Canceled` if the prepare is
+    /// dropped before commit.
+    pub async fn submit_report_cluster_transition_in_process(
+        &self,
+        request: &ReportClusterTransitionRequest,
+    ) -> Result<bool, MetadataSubmitError> {
+        if self
+            .consensus
+            .as_ref()
+            .is_some_and(|group| group.sequencer().current_sequence() == 0)
+        {
+            return Err(MetadataSubmitError::NotCaughtUp);
+        }
+        if matches!(
+            request,
+            ReportClusterTransitionRequest::AdvancePlacement {
+                step: WirePlacementStep::Move { .. },
+                ..
+            }
+        ) {
+            self.check_pending_placement_changes()
+                .map_err(|_| MetadataSubmitError::InProgress)?;
+        }
+        let reply = self
+            .submit_internal_operation(Operation::ReportClusterTransition, &request.to_bytes())
+            .await?;
+        Ok(iggy_binary_protocol::result_code(reply.body()) == Some(0))
     }
 
     /// Submit a replicated `TruncatePartition` originated by the server (the
@@ -802,7 +913,6 @@ where
     /// `NotPrimary` / `NotCaughtUp` when this node cannot replicate,
     /// `PipelineFull` under pipeline pressure, `Canceled` if the prepare is
     /// dropped before commit.
-    #[allow(clippy::future_not_send)]
     pub async fn submit_truncate_partition_in_process(
         &self,
         request: &TruncatePartitionRequest,
@@ -813,7 +923,6 @@ where
         Ok(iggy_binary_protocol::result_code(reply.body()) == Some(0))
     }
 
-    #[allow(clippy::future_not_send)]
     async fn submit_internal_operation(
         &self,
         operation: Operation,
@@ -832,7 +941,11 @@ where
                 },
             );
         }
-        if consensus.pipeline_is_full() {
+        if consensus.pipeline_is_full()
+            || self.metadata_cut_seal(consensus).is_some_and(|seal| {
+                !seal.admits(operation, body, consensus.sequencer().current_sequence())
+            })
+        {
             return Err(MetadataSubmitError::PipelineFull);
         }
         let header = RoutedRequestHeader {
@@ -847,6 +960,60 @@ where
         self.dispatch_prepare_and_await(consensus, prepare)
             .await
             .map_err(|Canceled| MetadataSubmitError::Canceled)
+    }
+
+    /// The seal of an open metadata transition, mirroring the partition cut:
+    /// the source is sealed once its cut committed or once the log holds an
+    /// uncommitted transition report while a transition stages, since the
+    /// header does not tell a cut from another report. VSR carries every
+    /// committed op into the next view's log, so a new primary that could
+    /// break the cut holds its prepare.
+    pub(super) fn metadata_cut_seal(&self, consensus: &VsrConsensus<B>) -> Option<MetadataCutSeal> {
+        let (operation_id, target_epoch, phase) = self.mux_stm.streams().read(|inner| {
+            inner
+                .cluster
+                .metadata_transition()
+                .map(|record| (record.operation_id, record.target.epoch, record.phase))
+        })?;
+        match phase {
+            BootstrapPhase::Authorized => self
+                .holds_uncommitted_transition_report(consensus)
+                .then_some(MetadataCutSeal::Source),
+            BootstrapPhase::Cut { cut_op, .. } => {
+                Some(if consensus.configuration_epoch() < target_epoch {
+                    MetadataCutSeal::Source
+                } else {
+                    MetadataCutSeal::Confirmation {
+                        operation_id,
+                        cut_op,
+                    }
+                })
+            }
+            BootstrapPhase::Confirmed { .. } | BootstrapPhase::Cancelled => None,
+        }
+    }
+
+    /// Whether the pipeline or the journal holds a transition report above
+    /// the applied point. The pipeline holds a fresh prepare before its
+    /// append, the journal one a view change carried before the rebuild.
+    fn holds_uncommitted_transition_report(&self, consensus: &VsrConsensus<B>) -> bool {
+        let head = consensus.sequencer().current_sequence();
+        (consensus.commit_min().saturating_add(1)..=head).any(|op| {
+            let in_pipeline = consensus.with_pipeline(|pipeline| {
+                pipeline.entry_by_op(op).is_some_and(|entry| {
+                    entry.header.operation == Operation::ReportClusterTransition
+                })
+            });
+            in_pipeline
+                || self.journal.as_ref().is_some_and(|journal| {
+                    usize::try_from(op)
+                        .ok()
+                        .and_then(|slot| journal.handle().header(slot))
+                        .is_some_and(|header| {
+                            header.operation == Operation::ReportClusterTransition
+                        })
+                })
+        })
     }
 
     /// Submit a replicated `ShadowTopic` originated by the server (the shadow
@@ -869,7 +1036,6 @@ where
     /// `NotPrimary` / `NotCaughtUp` when this node cannot replicate,
     /// `PipelineFull` under pipeline pressure, `Canceled` if the prepare is
     /// dropped before commit.
-    #[allow(clippy::future_not_send)]
     pub async fn submit_shadow_topic_in_process(
         &self,
         mut request: ShadowTopicRequest,
@@ -888,7 +1054,7 @@ where
                 },
             );
         }
-        if consensus.pipeline_is_full() {
+        if consensus.pipeline_is_full() || self.metadata_cut_seal(consensus).is_some() {
             return Err(MetadataSubmitError::PipelineFull);
         }
         if let Err(error) = self.assign_shadow_partitions(&mut request, frame_limit) {
@@ -949,7 +1115,24 @@ where
                     &create.request.stream_id,
                     &create.request.topic_id,
                 )?,
-            _ => return Ok(()),
+            ShadowTopicRequest::CreateStream { .. }
+            | ShadowTopicRequest::RenameStream { .. }
+            | ShadowTopicRequest::RemoveStream { .. }
+            | ShadowTopicRequest::DetachTopic { .. }
+            | ShadowTopicRequest::RemoveTopic { .. }
+            | ShadowTopicRequest::RestoreStream { .. }
+            | ShadowTopicRequest::SetReadCache { .. }
+            | ShadowTopicRequest::FollowSuccessor { .. }
+            | ShadowTopicRequest::SetGeoMode { .. }
+            | ShadowTopicRequest::StartTiering { .. }
+            | ShadowTopicRequest::FinishRecovery { .. } => return Ok(()),
+            ShadowTopicRequest::ProveTopics { .. } => {
+                return if request.fit_proofs_to_frame(frame_limit) {
+                    Ok(())
+                } else {
+                    Err(IggyError::InvalidCommand)
+                };
+            }
         };
         let members = replication_factor.map_or(0, usize::from);
         let partitions_count = request

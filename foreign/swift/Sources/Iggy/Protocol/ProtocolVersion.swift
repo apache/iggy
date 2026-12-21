@@ -32,7 +32,53 @@ public struct ProtocolVersion: Sendable, Hashable, Comparable, CustomStringConve
     /// The protocol version this SDK implements: the version of the
     /// `iggy_binary_protocol` crate it was ported from. The golden fixture
     /// carries the crate's value and a test fails when the two diverge.
-    public static let current = ProtocolVersion(major: 0, minor: 12, patch: 3)
+    public static let current = ProtocolVersion(major: 0, minor: 12, patch: 7)
+    static let minimum = ProtocolVersion(major: 0, minor: 12, patch: 3)
+    static let placement = ProtocolVersion(major: 0, minor: 12, patch: 4)
+    static let releaseActivation = ProtocolVersion(major: 0, minor: 12, patch: 5)
+    static let migration = ProtocolVersion(major: 0, minor: 12, patch: 6)
+    static let supervisedMigration = ProtocolVersion(major: 0, minor: 12, patch: 7)
+    static let routesByEpoch: UInt32 = 1 << 30
+
+    var negotiated: ProtocolVersion {
+        self < .placement ? .minimum : min(self, .current)
+    }
+
+    var declaration: UInt32 {
+        self < .placement ? packed : packed | Self.routesByEpoch
+    }
+
+    var routeCommand: CommandCode {
+        self < .placement ? .getPartitionRoute : .getPartitionEpochRoute
+    }
+
+    static func negotiateBinding(
+        session: UInt64, initial: ProtocolVersion, isolation: isolated (any Actor)? = #isolation,
+        exchange: (ProtocolVersion) async throws -> [UInt8]
+    ) async throws -> ProtocolVersion {
+        var version = initial
+        var negotiated = false
+        while true {
+            let body: [UInt8]
+            do {
+                body = try await exchange(version)
+            } catch let error as IggyError where error.code == .incompatibleProtocolVersion && !negotiated && version != .minimum {
+                version = .minimum
+                continue
+            }
+            let response = try Responses.loginRegister(body[...])
+            guard response.session != 0 else {
+                throw IggyError(.invalidSession, context: "the server bound session 0")
+            }
+            guard session == 0 || response.session == session else {
+                throw IggyError(.sessionMismatch, context: "asked to bind session \(session), the server bound \(response.session)")
+            }
+            let preferred = response.serverProtocolVersion.negotiated
+            if negotiated || preferred == version { return version }
+            version = preferred
+            negotiated = true
+        }
+    }
 
     public var major: UInt32 { packed >> 20 }
     public var minor: UInt32 { (packed >> 10) & 0x3FF }

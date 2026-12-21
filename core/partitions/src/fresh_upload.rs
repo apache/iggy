@@ -72,6 +72,7 @@ pub struct ExecutorFreshUploader<E> {
 }
 
 impl<E> ExecutorFreshUploader<E> {
+    /// Jobs that go through `executor`, with the object keys of `layout`.
     #[must_use]
     pub const fn new(executor: E, layout: KeyLayout) -> Self {
         Self {
@@ -122,7 +123,7 @@ impl<E: TierExecutor> FreshObjectUploader for ExecutorFreshUploader<E> {
                             Err(ObjectStoreError::PreconditionFailed { key })
                         }
                     }
-                    put => put,
+                    put => put.map(drop),
                 }
             })
             .boxed_local()
@@ -152,12 +153,16 @@ async fn holds_sent_bytes<S: ObjectStore>(
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code stops at the first broken assumption"
+)]
 mod tests {
     use super::*;
     use iggy_object_store::{
         DeleteOutcome, FreshObject, InlineTierExecutor, ListPage, ListRequest, MemoryStore,
-        ObjectMeta, ObjectRange, PutBody, PutParts, RecordingStore, StoreCall, TierJobHandle,
-        TierScope,
+        ObjectMeta, ObjectRange, PutBody, PutOutcome, PutParts, RecordingStore, StoreCall,
+        TierJobHandle, TierScope,
     };
     use std::cell::RefCell;
     use std::future::Future;
@@ -261,7 +266,7 @@ mod tests {
             key: &str,
             body: PutBody,
             options: &PutOptions,
-        ) -> Result<(), ObjectStoreError> {
+        ) -> Result<PutOutcome, ObjectStoreError> {
             self.puts.borrow_mut().push(options.clone());
             self.inner.put(key, body, options).await
         }
@@ -416,7 +421,7 @@ mod tests {
             key: &str,
             body: PutBody,
             options: &PutOptions,
-        ) -> Result<(), ObjectStoreError> {
+        ) -> Result<PutOutcome, ObjectStoreError> {
             self.0.put(key, body, options).await
         }
 

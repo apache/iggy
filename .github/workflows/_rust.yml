@@ -23,6 +23,9 @@ on:
         description: "JSON with checks (component/task entries)"
         type: string
         required: true
+      warm-scaling-cache:
+        type: boolean
+        default: false
       stack-base:
         description: "Base branch commit under a stack, for checks that compare against the base"
         type: string
@@ -34,21 +37,27 @@ permissions:
 
 jobs:
   checks:
-    name: ${{ matrix.task }}
+    name: ${{ matrix.partition && format('{0} ({1})', matrix.task, matrix.partition) || matrix.task }}
     if: ${{ fromJSON(inputs.plan).checks[0] != null }}
     strategy:
       fail-fast: true
       matrix:
         include: ${{ fromJSON(inputs.plan).checks }}
+    # The ASF Infra runner takes only the tasks proven on it, see pre-merge.yml.
     runs-on: ${{
       (matrix.task == 'build-aarch64-gnu' || matrix.task == 'build-aarch64-musl') && 'ubuntu-26.04-arm' ||
       (matrix.task == 'build-macos-aarch64' || matrix.task == 'clippy-macos-aarch64') && 'macos-15' ||
       matrix.task == 'build-windows-sdk' && 'windows-latest' ||
+      !(github.repository != 'apache/iggy' || vars.ASF_INFRA_RUNNER == 'false' || github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository) &&
+      contains(fromJSON('["check", "check-msrv", "clippy", "doctest", "fmt", "machete", "sort", "build-web-ui"]'), matrix.task) &&
+      fromJSON('["self-hosted", "asf-infra-public-runner"]') ||
       'ubuntu-26.04'
       }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: ${{ matrix.task == 'test-scaling-compat' && '0' || '1' }}
 
       # Re-runs replay the original event labels. Read live labels so applying
       # breaking:storage followed by a re-run can skip an intentional format break.
@@ -81,18 +90,52 @@ jobs:
             core.setOutput('skip', String(skip));
 
       - name: Run Rust check
-        if: steps.storage_hatch.outputs.skip != 'true'
+        if: matrix.task != 'test-scaling-compat' && steps.storage_hatch.outputs.skip != 'true'
         uses: ./.github/actions/rust/pre-merge
         with:
           task: ${{ matrix.task }}
+          partition: ${{ matrix.task == 'miri' && matrix.partition || '' }}
+          partitions: ${{ matrix.partitions }}
           component: ${{ matrix.component }}
           stack-base: ${{ inputs.stack-base }}
+
+      - name: Set up Rust for scaling compatibility
+        if: matrix.task == 'test-scaling-compat'
+        uses: ./.github/actions/utils/setup-rust
+        with:
+          free-disk-space: "false"
+
+      - name: Identify historical scaling builds
+        if: matrix.task == 'test-scaling-compat'
+        id: scaling
+        env:
+          SCALING_COMPAT_PARTITION: ${{ matrix.partition }}
+        run: |
+          key=$(./scripts/ci/scaling-compat.sh --cache-key)
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+
+      - name: Cache historical scaling servers and storage tests
+        if: matrix.task == 'test-scaling-compat'
+        id: scaling_cache
+        uses: actions/cache@v6
+        with:
+          lookup-only: ${{ inputs.warm-scaling-cache }}
+          path: ${{ runner.temp }}/scaling-history/${{ steps.scaling.outputs.key }}
+          key: scaling-history-${{ runner.os }}-${{ runner.arch }}-${{ matrix.partition }}-${{ steps.scaling.outputs.key }}
+
+      - name: Scaling release compatibility
+        if: matrix.task == 'test-scaling-compat' && (!inputs.warm-scaling-cache || steps.scaling_cache.outputs.cache-hit != 'true')
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+          SCALING_COMPAT_CACHE: ${{ runner.temp }}/scaling-history
+          SCALING_COMPAT_PARTITION: ${{ matrix.partition }}
+        run: ./scripts/ci/scaling-compat.sh
 
       - name: Upload reports
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: ${{ matrix.component }}-${{ matrix.task }}-reports-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ${{ matrix.component }}-${{ matrix.task }}${{ matrix.partition && format('-{0}', matrix.partition) || '' }}-reports-${{ github.run_id }}-${{ github.run_attempt }}
           path: reports/**
           if-no-files-found: ignore
           retention-days: 7

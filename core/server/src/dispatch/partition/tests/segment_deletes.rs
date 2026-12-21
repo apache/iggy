@@ -303,7 +303,11 @@ async fn given_recreate_after_segment_resolution_when_committing_should_report_h
 async fn answer_segment_delete_primary(inbox: &Receiver<ShardFrame>, primary: u8) {
     let (_, reply) = primary_read(inbox).await;
     reply
-        .try_send(PartitionReadReply::Primary { view: 0, primary })
+        .try_send(PartitionReadReply::Primary {
+            configuration_epoch: 0,
+            view: 0,
+            primary,
+        })
         .unwrap();
 }
 
@@ -388,6 +392,7 @@ fn create_topic_prepare() -> Message<PrepareHeader> {
                 consensus_group_id: 1,
                 members: Vec::new(),
             }],
+            initial_segments_count: 1,
         }
         .to_bytes(),
     )

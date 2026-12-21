@@ -59,6 +59,7 @@ final class RawPartitionRequests {
     private static final int CANCEL_DEFERRED_REQUEST = CommandCode.Messages.CANCEL_DEFERRED_REQUEST.getValue();
     private static final int STORE_CONSUMER_OFFSET = CommandCode.ConsumerOffset.STORE.getValue();
     private static final int DELETE_CONSUMER_OFFSET = CommandCode.ConsumerOffset.DELETE.getValue();
+    private static final int GET_CONSUMER_OFFSET = CommandCode.ConsumerOffset.GET.getValue();
     // A poll's count and auto-commit flag end its polling parameters.
     private static final int COUNT_AND_AUTO_COMMIT_BYTES = Integer.BYTES + 1;
     private static final int SEND_METADATA_LENGTH_BYTES = Integer.BYTES;
@@ -116,7 +117,7 @@ final class RawPartitionRequests {
                 // so a new raw request could only wait for its deadline.
                 throw IggyServerException.fromTcpResponse(IggyErrorCode.INVALID_COMMAND.getCode(), new byte[0]);
             }
-            if (code == CommandCode.ConsumerOffset.GET.getValue()) {
+            if (code == GET_CONSUMER_OFFSET) {
                 targetEnd(payload, code);
                 return pollRouter.partitionRequest(code, Unpooled.copiedBuffer(payload), Optional.empty());
             }
@@ -264,7 +265,12 @@ final class RawPartitionRequests {
 
     private static int consumerEnd(byte[] payload, int code) {
         int consumerKind = unsignedByteAt(payload, 0, code, "consumer");
-        if (consumerKind != Consumer.Kind.Consumer.asCode() && consumerKind != Consumer.Kind.ConsumerGroup.asCode()) {
+        boolean offsetCall =
+                code == GET_CONSUMER_OFFSET || code == STORE_CONSUMER_OFFSET || code == DELETE_CONSUMER_OFFSET;
+        boolean accepted = consumerKind == Consumer.Kind.Consumer.asCode()
+                || consumerKind == Consumer.Kind.ConsumerGroup.asCode()
+                || (offsetCall && consumerKind == Consumer.Kind.ExternalGroup.asCode());
+        if (!accepted) {
             throw malformed(code, "consumer", 0);
         }
         return identifierEnd(payload, 1, code);

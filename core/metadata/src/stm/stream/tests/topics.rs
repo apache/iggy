@@ -81,6 +81,7 @@ fn create_topic_stores_merged_options_and_typed_fields() {
             consensus_group_id: 1,
             members: Vec::new(),
         }],
+        initial_segments_count: 1,
     };
     let reply = StateHandler::apply(&request, &mut inner, IggyTimestamp::from(1));
     assert_eq!(reply.code, 0, "create must succeed");
@@ -155,6 +156,7 @@ fn given_committed_assignments_when_replaying_should_preserve_each_initial_view_
                 members: Vec::new(),
             },
         ],
+        initial_segments_count: 1,
     };
     let create_topic =
         CreateTopicWithAssignmentsRequest::decode_from(&create_topic.to_bytes()).unwrap();
@@ -271,6 +273,7 @@ fn create_topic_replaces_a_client_sent_sentinel_with_the_resolved_default() {
             consensus_group_id: 1,
             members: Vec::new(),
         }],
+        initial_segments_count: 1,
     };
     assert!(explicit.max_topic_size.is_some(), "sentinel was sent");
 
@@ -563,6 +566,7 @@ fn given_topic_with_retention_when_restoring_snapshot_should_rebuild_resolved_vi
             consensus_group_id: 1,
             members: Vec::new(),
         }],
+        initial_segments_count: 1,
     };
     assert_eq!(
         StateHandler::apply(&create, &mut inner, IggyTimestamp::from(1)).code,
@@ -603,7 +607,7 @@ fn given_stored_critical_marker_when_patch_declares_more_keys_should_store_the_b
     create_stream(&mut inner, "stream");
     inner
         .items
-        .make_mut(0)
+        .make_mut(0, WITHOUT_OP)
         .unwrap()
         .options
         .insert(marker_key.clone(), marker("encryption_key_wrapped"));
@@ -657,6 +661,7 @@ fn given_internal_or_unservable_topic_options_when_creating_should_not_echo_them
                 initial_view: 0,
                 members: Vec::new(),
             }],
+            initial_segments_count: 1,
         };
 
         let apply = StateHandler::apply(&create, &mut inner, IggyTimestamp::now());
@@ -781,6 +786,7 @@ fn given_partitions_of_two_creates_when_listing_those_of_one_op_should_keep_what
                 },
                 derived_options: WireOptions::empty(),
                 partitions: vec![assignment(0, 1, [0, 1]), assignment(1, 2, [1, 2])],
+                initial_segments_count: 1,
             },
             timestamp,
             at(TOPIC_OP),
@@ -817,6 +823,67 @@ fn given_partitions_of_two_creates_when_listing_those_of_one_op_should_keep_what
     );
 }
 
+/// The SDK partitions keyed sends with the same `XxHash32` (seed 0) modulo
+/// the partition count, so these key mappings must never change.
+#[test]
+fn given_three_partitions_when_routing_sends_should_rotate_balanced_and_hash_keyed_ones() {
+    let streams = Streams::default();
+    let timestamp = IggyTimestamp::from(1);
+    let stream = WireIdentifier::String(WireName::new("orders").unwrap());
+    let topic = WireIdentifier::String(WireName::new("events").unwrap());
+    let assignment = |partition_id| CreatedPartitionAssignment {
+        initial_view: 0,
+        partition_id,
+        consensus_group_id: u64::from(partition_id) + 1,
+        members: vec![0, 1],
+    };
+    let commands = [
+        StreamsCommand::CreateStream(
+            CreateStreamRequest {
+                name: WireName::new("orders").unwrap(),
+                options: WireOptions::empty(),
+            },
+            timestamp,
+            ApplyContext::default(),
+        ),
+        StreamsCommand::CreateTopicWithAssignments(
+            CreateTopicWithAssignmentsRequest {
+                request: CreateTopicRequest {
+                    stream_id: stream.clone(),
+                    partitions_count: 3,
+                    name: WireName::new("events").unwrap(),
+                    options: TopicCreateOptions {
+                        replication_factor: Some(2),
+                        ..Default::default()
+                    }
+                    .to_wire()
+                    .unwrap(),
+                },
+                derived_options: WireOptions::empty(),
+                partitions: (0..3).map(assignment).collect(),
+                initial_segments_count: 1,
+            },
+            timestamp,
+            ApplyContext::default(),
+        ),
+    ];
+    for command in commands {
+        streams.inner.try_apply(command).unwrap();
+    }
+
+    let balanced: Vec<_> = (0..4)
+        .map(|_| streams.next_balanced_partition(&stream, &topic))
+        .collect();
+    assert_eq!(balanced, [Some(0), Some(1), Some(2), Some(0)]);
+    for (key, partition) in [(&b"order-1"[..], 2), (b"order-2", 0), (b"order-4", 1)] {
+        assert_eq!(
+            streams.partition_by_messages_key(&stream, &topic, key),
+            Some(partition),
+            "key {key:?}"
+        );
+    }
+}
+
 #[test]
 fn given_rename_only_patch_when_applying_should_preserve_options_and_provenance() {
     let mut inner = StreamsInner::new();
@@ -847,6 +914,7 @@ fn given_rename_only_patch_when_applying_should_preserve_options_and_provenance(
             initial_view: 0,
             members: Vec::new(),
         }],
+        initial_segments_count: 1,
     };
     assert_eq!(
         StateHandler::apply(&create, &mut inner, IggyTimestamp::from(1)).code,

@@ -26,11 +26,12 @@
 use crate::format::Direction;
 use crate::sync::Unpoisoned;
 use iggy_binary_protocol::codes::{
-    CANCEL_DEFERRED_REQUEST_CODE, LOGIN_REGISTER_CODE, LOGOUT_USER_CODE, command_name,
+    BIND_SESSION_CODE, CANCEL_DEFERRED_REQUEST_CODE, LOGIN_REGISTER_CODE, LOGOUT_USER_CODE,
+    command_name,
 };
 use iggy_binary_protocol::{
     Command, GenericHeader, HEADER_SIZE, Operation, ReplyHeader, RequestHeader, read_size_field,
-    result_code, result_section_len,
+    result_code, result_section_len, routes_by_epoch,
 };
 use serde::{Deserialize, Serialize, Serializer};
 use std::collections::HashMap;
@@ -120,6 +121,14 @@ pub struct Frame {
     /// For a reply, whether its header marks a final committed result.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub committed: Option<bool>,
+    /// For a `Register` or `BindSession` request, the raw `protocol_version` u32
+    /// from the leading `ClientVersionInfo` prefix, including capability bits.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_version: Option<u32>,
+    /// For a `Register` or `BindSession` request, whether bit 30 (`ROUTES_BY_EPOCH`)
+    /// is set in `client_version`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub routes_by_epoch: Option<bool>,
     pub size: u32,
     /// Milliseconds since the listener started.
     pub at_ms: u64,
@@ -257,14 +266,14 @@ pub struct ClientArgs {
     pub client: String,
 }
 
-fn one() -> u32 {
+const fn one() -> u32 {
     1
 }
 
 impl Action {
     /// The direction of the frames that the action can change.
     #[must_use]
-    pub fn direction(self) -> Option<Direction> {
+    pub const fn direction(self) -> Option<Direction> {
         match self {
             Self::DropRequest => Some(Direction::Request),
             Self::DropReply => Some(Direction::Reply),
@@ -455,6 +464,10 @@ impl Listener {
 impl ListenerState {
     /// The action of the first rule that applies to `frame`, which also
     /// counts the frame for each rule that it matches.
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the rules stay locked for one pass, and the guard drops right after the loop"
+    )]
     fn action(&self, frame: &Frame) -> Option<(Action, Option<u64>)> {
         let mut rules = self.rules.locked();
         for rule in rules.iter_mut() {
@@ -513,7 +526,7 @@ async fn accept_loop(socket: TcpListener, state: Arc<ListenerState>) {
         let connection = state.connections.fetch_add(1, Ordering::Relaxed) + 1;
         let task = tokio::spawn(serve(client, connection, Arc::clone(&state)));
         let mut tasks = state.tasks.locked();
-        tasks.retain(|task| !task.is_finished());
+        tasks.retain(|pending| !pending.is_finished());
         tasks.push(task);
     }
 }
@@ -526,7 +539,10 @@ async fn serve(client: TcpStream, connection: u64, state: Arc<ListenerState>) {
             return;
         }
     };
-    if let Err(error) = client.set_nodelay(true).and(server.set_nodelay(true)) {
+    // Both sockets get the option, also when the first one refuses it.
+    let client_nodelay = client.set_nodelay(true);
+    let server_nodelay = server.set_nodelay(true);
+    if let Err(error) = client_nodelay.and(server_nodelay) {
         tracing::warn!("The proxy cannot set TCP_NODELAY: {error}");
     }
     let (client_read, client_write) = client.into_split();
@@ -634,12 +650,12 @@ async fn pump(
                 }
             }
             Some((Action::CloseBeforeForward, _)) => {
-                let _ = link.close.send(true);
+                let _send_result = link.close.send(true);
                 return Ok(());
             }
             Some((Action::CloseAfterForward, _)) => {
                 forward(&mut to, &bytes).await?;
-                let _ = link.close.send(true);
+                let _send_result = link.close.send(true);
                 return Ok(());
             }
         }
@@ -662,7 +678,7 @@ async fn read_frame(from: &mut OwnedReadHalf) -> io::Result<Option<Vec<u8>>> {
     }
     let mut frame = vec![0u8; size];
     frame[..HEADER_SIZE].copy_from_slice(&header);
-    from.read_exact(&mut frame[HEADER_SIZE..]).await?;
+    let _: usize = from.read_exact(&mut frame[HEADER_SIZE..]).await?;
     Ok(Some(frame))
 }
 
@@ -671,6 +687,10 @@ async fn forward(to: &mut OwnedWriteHalf, bytes: &[u8]) -> io::Result<()> {
     to.flush().await
 }
 
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "every `Command` of the protocol but a request and a reply is named after its variant"
+)]
 fn describe(link: &Link, direction: Direction, bytes: &[u8]) -> Frame {
     let header = &bytes[..HEADER_SIZE];
     let mut frame = Frame {
@@ -685,6 +705,8 @@ fn describe(link: &Link, direction: Direction, bytes: &[u8]) -> Frame {
         status: None,
         result: None,
         committed: None,
+        client_version: None,
+        routes_by_epoch: None,
         size: read_size_field(header).unwrap_or_default(),
         at_ms: u64::try_from(link.state.started.locked().elapsed().as_millis()).unwrap_or(u64::MAX),
         outcome: Outcome::Forwarded,
@@ -703,7 +725,7 @@ fn describe(link: &Link, direction: Direction, bytes: &[u8]) -> Frame {
                 // and gets no reply, so the poll keeps naming the reply.
                 if code != CANCEL_DEFERRED_REQUEST_CODE || !requests.contains_key(&request.request)
                 {
-                    requests.insert(
+                    let _previous = requests.insert(
                         request.request,
                         Sent {
                             code,
@@ -717,6 +739,12 @@ fn describe(link: &Link, direction: Direction, bytes: &[u8]) -> Frame {
                 frame.request = Some(request.request);
                 frame.client = Some(request.client.to_string());
                 frame.session = Some(request.session);
+                if let Some(version) =
+                    request_client_version(request.operation, code, &bytes[HEADER_SIZE..])
+                {
+                    frame.client_version = Some(version);
+                    frame.routes_by_epoch = Some(routes_by_epoch(version));
+                }
             }
         }
         Command::Reply => {
@@ -742,6 +770,10 @@ fn describe(link: &Link, direction: Direction, bytes: &[u8]) -> Frame {
 }
 
 /// The command code of a request, as the server dispatches it.
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "every `Operation` of the protocol but these three maps through `to_command_code`"
+)]
 fn request_code(request: &RequestHeader) -> u32 {
     match request.operation {
         Operation::Register => LOGIN_REGISTER_CODE,
@@ -749,6 +781,14 @@ fn request_code(request: &RequestHeader) -> u32 {
         Operation::NonReplicated => u32::from_le_bytes(request.reserved),
         operation => operation.to_command_code().unwrap_or_default(),
     }
+}
+
+fn request_client_version(operation: Operation, code: u32, body: &[u8]) -> Option<u32> {
+    if operation != Operation::Register && code != BIND_SESSION_CODE {
+        return None;
+    }
+    let prefix: [u8; 4] = body.get(..4)?.try_into().ok()?;
+    Some(u32::from_le_bytes(prefix))
 }
 
 fn name_of(code: u32) -> String {
@@ -777,6 +817,10 @@ fn log_end(result: io::Result<()>) {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "tests check side effects and validation errors"
+)]
 mod tests {
     use super::*;
     use iggy_binary_protocol::SIZE_FIELD_OFFSET;
@@ -794,6 +838,8 @@ mod tests {
             status: None,
             result: None,
             committed,
+            client_version: None,
+            routes_by_epoch: None,
             size: 256,
             at_ms: 0,
             outcome: Outcome::Forwarded,
@@ -1016,5 +1062,38 @@ mod tests {
     fn given_consensus_command_names_when_converting_should_use_snake_case() {
         assert_eq!(snake_case("PingClient"), "ping_client");
         assert_eq!(snake_case("Eviction"), "eviction");
+    }
+
+    #[test]
+    fn given_register_and_bind_session_bodies_when_decoding_version_should_report_epoch_bit() {
+        let capable =
+            iggy_binary_protocol::IGGY_PROTOCOL_VERSION | iggy_binary_protocol::ROUTES_BY_EPOCH;
+        let legacy = iggy_binary_protocol::IGGY_PROTOCOL_VERSION;
+        assert_eq!(
+            request_client_version(
+                Operation::Register,
+                LOGIN_REGISTER_CODE,
+                &capable.to_le_bytes()
+            ),
+            Some(capable)
+        );
+        assert!(routes_by_epoch(capable));
+        assert_eq!(
+            request_client_version(
+                Operation::NonReplicated,
+                BIND_SESSION_CODE,
+                &legacy.to_le_bytes()
+            ),
+            Some(legacy)
+        );
+        assert!(!routes_by_epoch(legacy));
+        assert_eq!(
+            request_client_version(Operation::CreateStream, 202, &capable.to_le_bytes()),
+            None
+        );
+        assert_eq!(
+            request_client_version(Operation::Register, LOGIN_REGISTER_CODE, &[1, 2, 3]),
+            None
+        );
     }
 }

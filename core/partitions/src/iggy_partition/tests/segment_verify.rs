@@ -21,14 +21,16 @@ use super::manifest_publish::{SEALED, partition_with_stored, regain_primacy};
 use super::remote_poll::layout;
 use super::segment_chain::PREFIX;
 use super::*;
+use crate::inspection::{RemoteMismatch, verify_remote_segments};
 use crate::segment_chain::SegmentRecord;
+use crate::segment_verify::SEGMENT_VERIFY_BATCH_MAX;
 use crate::{
     ExecutorSegmentVerifier, ObjectHead, SegmentHeads, SegmentVerifier, SegmentVerifyJob,
     SegmentVerifyReport, Unanswered, VerifyBegin, VerifyTally, head_segments, upload_segment,
 };
 use iggy_object_store::{
     DeleteOutcome, InlineTierExecutor, ListPage, ListRequest, MemoryStore, ObjectMeta, ObjectRange,
-    ObjectStore, ObjectStoreError, PutBody, PutOptions, RecordingStore, SegmentKey,
+    ObjectStore, ObjectStoreError, PutBody, PutOptions, PutOutcome, RecordingStore, SegmentKey,
     SegmentMetadata, SegmentObject, StoreCall, UserMetadata,
 };
 use std::time::SystemTime;
@@ -260,7 +262,7 @@ impl ObjectStore for OneKeyUnavailable {
         key: &str,
         body: PutBody,
         options: &PutOptions,
-    ) -> Result<(), ObjectStoreError> {
+    ) -> Result<PutOutcome, ObjectStoreError> {
         self.inner.put(key, body, options).await
     }
 
@@ -417,4 +419,26 @@ async fn given_a_job_started_under_a_revoked_grant_when_the_verifier_comes_back_
     };
     assert_eq!(partition.finish_segment_verify(revoked, &Ok(report)), None);
     assert_eq!(partition.stored_segment_findings(), (0, 0));
+}
+
+#[compio::test]
+async fn given_a_missing_remote_log_when_inspecting_should_stop_before_the_next_batch() {
+    let (_directory, partition) = Box::pin(partition_with_stored(2)).await;
+    let record = partition.sealed_segment_record(SEALED[0].0).unwrap();
+    let records: Vec<_> = (0..=SEGMENT_VERIFY_BATCH_MAX)
+        .map(|index| SegmentRecord {
+            start_offset: index as u64,
+            ..record
+        })
+        .collect();
+    let store = RecordingStore::new(MemoryStore::new());
+    let result = verify_remote_segments(&store, &layout(), PREFIX, &records).await;
+    assert!(matches!(
+        result,
+        Err(RemoteMismatch::Different {
+            start_offset: 0,
+            ..
+        })
+    ));
+    assert_eq!(store.calls().all().len(), SEGMENT_VERIFY_BATCH_MAX);
 }

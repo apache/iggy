@@ -25,18 +25,25 @@ use std::mem;
 use std::sync::OnceLock;
 use tracing::{Level, event};
 
+/// How `iggy cluster members` prints the nodes.
 pub enum GetClusterMembersOutput {
+    /// A table with a header row.
     Table,
+    /// One line per node, its fields separated by `|`.
     List,
 }
 
+/// Lists the nodes of the cluster and what the answering node observed of
+/// them.
 pub struct GetClusterMembersCmd {
     output: GetClusterMembersOutput,
     rows: ListRows,
 }
 
 impl GetClusterMembersCmd {
-    pub fn new(output: GetClusterMembersOutput, rows: ListRows) -> Self {
+    /// Creates the command that prints `rows` in the `output` format.
+    #[must_use]
+    pub const fn new(output: GetClusterMembersOutput, rows: ListRows) -> Self {
         Self { output, rows }
     }
 }
@@ -64,7 +71,7 @@ impl CliCommand for GetClusterMembersCmd {
                         next: None,
                     },
                 );
-                first_reply.get_or_init(|| reply);
+                let _: &ClusterMembers = first_reply.get_or_init(|| reply);
                 Ok(page)
             })
             .await
@@ -86,7 +93,7 @@ impl CliCommand for GetClusterMembersCmd {
         match self.output {
             GetClusterMembersOutput::Table => {
                 let mut table = Table::new();
-                table.set_header(vec![
+                let _: &mut Table = table.set_header(vec![
                     "Node ID",
                     "Name",
                     "IP",
@@ -98,7 +105,7 @@ impl CliCommand for GetClusterMembersCmd {
                     "Answer age",
                 ]);
                 for member in &members {
-                    table.add_row(vec![
+                    let _: &mut Table = table.add_row(vec![
                         member.node_id.to_string(),
                         member.endpoint.name.clone(),
                         member.endpoint.ip.clone(),

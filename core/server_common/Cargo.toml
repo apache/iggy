@@ -24,12 +24,17 @@ license = "Apache-2.0"
 publish = false
 
 [features]
+direct-io-tests = []
 # Simulator/test-only, additive: adds the deterministic `crypto::hash_with_fixed_salt`
 # helper so a replayed simulation seed reproduces identical replicated user
 # metadata. `crypto::hash_password` stays OS-random regardless of this feature,
 # so cargo feature unification into a co-built server cannot alter production
 # password hashing. No production caller.
 simulator = []
+# Test-only, additive: adds the `tracing_capture` module, which records the
+# tracing events a test triggers. A crate that tests its log lines enables it
+# as a dev-dependency. No production caller.
+tracing-capture = []
 
 [dependencies]
 aligned-vec = { workspace = true }
@@ -59,12 +64,17 @@ send_wrapper = { workspace = true, features = ["futures"] }
 serde = { workspace = true }
 smallvec = { workspace = true }
 thiserror = { workspace = true }
+tokio = { workspace = true, features = ["sync"] }
 tracing = { workspace = true }
 tracing-appender = { workspace = true }
 tracing-opentelemetry = { workspace = true }
 tracing-subscriber = { workspace = true }
 twox-hash = { workspace = true }
 whichever = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+io-uring = { workspace = true }
+linux-raw-sys = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 nix = { workspace = true }

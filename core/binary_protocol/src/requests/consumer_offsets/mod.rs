@@ -15,12 +15,19 @@
 // specific language governing permissions and limitations
 // under the License.
 
+/// `DeleteConsumerOffset`, code 122.
 pub mod delete_consumer_offset;
+/// `GetConsumerOffset`, code 120.
 pub mod get_consumer_offset;
+/// `GetGeoPositions`, code 125: the consumer positions a node holds of one log of a `geo_link`
+/// topic.
+pub mod get_geo_positions;
+/// `StoreConsumerOffset`, code 121.
 pub mod store_consumer_offset;
 
 pub use delete_consumer_offset::DeleteConsumerOffsetRequest;
 pub use get_consumer_offset::GetConsumerOffsetRequest;
+pub use get_geo_positions::GetGeoPositionsRequest;
 pub use store_consumer_offset::StoreConsumerOffsetRequest;
 
 /// Server projection appends this immutable owner token to replicated offset bodies.
@@ -49,6 +56,29 @@ mod tests {
     use crate::codec::{WireDecode, WireEncode};
     use crate::primitives::ack_level::AckLevel;
     use crate::primitives::consumer::WireConsumer;
+
+    #[test]
+    fn given_prepared_offset_bodies_when_splitting_should_return_body_and_generation() {
+        let generation = [8, 7, 6, 5, 4, 3, 2, 1];
+        let mut prepared = vec![0xA1, 0xA2, 0xA3];
+        prepared.extend_from_slice(&generation);
+        assert_eq!(
+            split_prepared_offset(&prepared),
+            Ok((&[0xA1, 0xA2, 0xA3][..], 0x0102_0304_0506_0708))
+        );
+        assert_eq!(
+            split_prepared_offset(&generation),
+            Ok((&[][..], 0x0102_0304_0506_0708))
+        );
+        assert_eq!(
+            split_prepared_offset(&generation[1..]),
+            Err(crate::WireError::UnexpectedEof {
+                offset: 0,
+                need: 8,
+                have: 7
+            })
+        );
+    }
 
     #[test]
     fn offset_writes_share_the_routing_request_prefix() {

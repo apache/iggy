@@ -45,7 +45,7 @@ use message_bus::SendError;
 use message_bus::lifecycle::ShutdownToken;
 use metadata::impls::metadata::StreamsFrontend;
 use metadata::stm::stream::Streams;
-use partitions::{BatchRetirement, RetirementDebtStatus};
+use partitions::{BatchRetirement, RetirementDebtStatus, RetirementSlice};
 use server_common::Message;
 use server_common::sharding::{CONSUMER_SESSION_REPORT_TIMEOUT, IggyNamespace};
 use shard::Receiver;
@@ -82,6 +82,15 @@ enum Pass {
     Drained,
 }
 
+/// The consumer group liveness loop of shard 0, until `stop` fires or
+/// `shutdown` triggers.
+///
+/// Every `interval` a backup reports the sessions bound on this node to the
+/// metadata primary, and the primary renews their leases and commits a
+/// logout for each member that it saw no sign of for `timeout`. Between
+/// reports it retires ended sessions, and after each wake it pays the
+/// retirement debts of the partitions this node leads. `system_path` is the
+/// server's system directory, where a copy records its retirement fence.
 pub async fn run<B, MJ, S, SB>(
     shard: Rc<ShellShard<B, MJ, S, SB>>,
     liveness: Rc<RefCell<ConsumerGroupLiveness>>,
@@ -216,11 +225,12 @@ async fn pay_retirement_debts<B, MJ, S, SB>(
         let mut tracker = liveness.borrow_mut();
         let debts = &mut tracker.retirement_debts;
         if debts.unpaid.get(&namespace) == Some(&(created_revision, debt_op)) {
-            debts.unpaid.remove(&namespace);
+            let _: Option<(u64, u64)> = debts.unpaid.remove(&namespace);
             if settled == DebtSettlement::Paid {
-                debts.paid.insert(namespace, (created_revision, debt_op));
+                let _: Option<(u64, u64)> =
+                    debts.paid.insert(namespace, (created_revision, debt_op));
             } else {
-                debts.paid.remove(&namespace);
+                let _: Option<(u64, u64)> = debts.paid.remove(&namespace);
             }
         }
     }
@@ -272,7 +282,8 @@ fn absorb_retirement_debts(
 
 /// `Some(Paid)` once a committed payment covers `debt_op`, `Some(Gone)` when
 /// the incarnation no longer exists, `None` while it is still owed. Only the
-/// node whose replica is a normal primary with an idle pipeline pays.
+/// node whose replica is a normal primary pays, once its pipeline holds every
+/// op above its commit point.
 async fn pay_retirement_debt<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     namespace: IggyNamespace,
@@ -296,13 +307,13 @@ where
         )
     };
     let metadata = shard.plane.metadata();
-    let sessions = match read().await {
+    let slice = match read().await {
         Some(shard::PartitionReadReply::RetirementDebt(RetirementDebtStatus::Paid)) => {
             return Some(DebtSettlement::Paid);
         }
         Some(shard::PartitionReadReply::RetirementDebt(RetirementDebtStatus::Unpaid(Some(
-            sessions,
-        )))) => sessions,
+            slice,
+        )))) => slice,
         Some(shard::PartitionReadReply::NotFound) => {
             return metadata
                 .mux_stm
@@ -318,23 +329,12 @@ where
     if applied < debt_op {
         return None;
     }
-    // A session absent from the table at `applied` but registered at or
-    // below it was finalized; newer ones are left alone.
-    let mut identities: Vec<SessionIdentity> = {
+    let finalized = {
         let table = metadata.client_table.borrow();
-        sessions
-            .into_iter()
-            .filter(|&(client_id, session)| {
-                session <= applied && table.session_epoch(client_id) != Some(session)
-            })
-            .map(|(client_id, session)| SessionIdentity {
-                client_id,
-                session,
-                metadata_watermark: debt_op.max(session),
-            })
-            .collect()
+        retired_identities(slice, debt_op, applied, |client_id| {
+            table.session_epoch(client_id)
+        })?
     };
-    identities.sort_unstable_by_key(|identity| identity.client_id);
     let batch_limit = MAX_SESSIONS_PER_RETIREMENT.min(
         shard
             .bus_max_message_size()
@@ -344,10 +344,10 @@ where
     if batch_limit == 0 {
         return None;
     }
-    let batches: Vec<&[SessionIdentity]> = if identities.is_empty() {
+    let batches: Vec<&[SessionIdentity]> = if finalized.is_empty() {
         vec![&[]]
     } else {
-        identities.chunks(batch_limit).collect()
+        finalized.chunks(batch_limit).collect()
     };
     let last = batches.len() - 1;
     // Each batch must commit before the next: the last one's `paid_through`
@@ -367,16 +367,47 @@ where
             return None;
         }
     }
-    let paid = matches!(
+    matches!(
         read().await,
         Some(shard::PartitionReadReply::RetirementDebt(
             RetirementDebtStatus::Paid
         ))
-    );
-    if paid {
-        shard.metrics().record_retirement_debt_paid();
+    )
+    .then_some(DebtSettlement::Paid)
+}
+
+/// The identities a payment of `debt_op` retires: the sessions of `slice`
+/// finalized at `applied`, by client. A session absent from the table at
+/// `applied` but registered at or below it was finalized; newer ones are left
+/// alone. `None` while a finalized session still has a request in the
+/// pipeline: that request commits ahead of the payment and writes a receipt
+/// the payment must forget. The gate admits no new request of the session, so
+/// a later sweep finds it committed.
+fn retired_identities(
+    slice: RetirementSlice,
+    debt_op: u64,
+    applied: u64,
+    session_epoch: impl Fn(u128) -> Option<u64>,
+) -> Option<Vec<SessionIdentity>> {
+    let finalized = |&(client_id, session): &(u128, u64)| {
+        let current = session_epoch(client_id);
+        session <= applied && current != Some(session)
+    };
+    if slice.pending.iter().any(finalized) {
+        return None;
     }
-    paid.then_some(DebtSettlement::Paid)
+    let mut identities: Vec<SessionIdentity> = slice
+        .sessions
+        .into_iter()
+        .filter(finalized)
+        .map(|(client_id, session)| SessionIdentity {
+            client_id,
+            session,
+            metadata_watermark: debt_op.max(session),
+        })
+        .collect();
+    identities.sort_unstable_by_key(|identity| identity.client_id);
+    Some(identities)
 }
 
 fn reply_committed(reply: &Message<GenericHeader>) -> bool {
@@ -600,7 +631,6 @@ async fn retire_sessions<B, MJ, S, SB>(
 
 /// One step of this node's retirement walk. The metadata primary finalizes
 /// once the reports settle. Every other node reports its completed walk.
-#[allow(clippy::too_many_lines)]
 async fn retire_batch<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     liveness: &RefCell<ConsumerGroupLiveness>,
@@ -677,7 +707,7 @@ async fn retire_batch<B, MJ, S, SB>(
         )
     };
     if consensus.is_primary() {
-        liveness.borrow_mut().retirement_reports.insert(
+        let _: Option<RetirementReport> = liveness.borrow_mut().retirement_reports.insert(
             consensus.node_id(),
             (retired_through, Some(Rc::new(withheld))),
         );
@@ -686,6 +716,35 @@ async fn retire_batch<B, MJ, S, SB>(
         }
         return;
     }
+    report_walk(
+        shard,
+        liveness,
+        consensus,
+        view,
+        retired_through,
+        &withheld,
+        report_interval,
+    )
+    .await;
+}
+
+/// Send the completed walk of this node, a backup, to the metadata primary
+/// of `view`, when a report is due.
+async fn report_walk<B, MJ, S, SB>(
+    shard: &Rc<ShellShard<B, MJ, S, SB>>,
+    liveness: &RefCell<ConsumerGroupLiveness>,
+    consensus: &VsrConsensus<B>,
+    view: u32,
+    retired_through: u64,
+    withheld: &Withheld,
+    report_interval: Duration,
+) where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
     if !liveness
         .borrow_mut()
         .retirement
@@ -701,7 +760,7 @@ async fn retire_batch<B, MJ, S, SB>(
         return;
     }
     let body = encode_retirement_progress(
-        Some(&withheld),
+        Some(withheld),
         shard.bus_max_message_size().saturating_sub(HEADER_SIZE),
     );
     let message = heartbeat_frame(consensus.cluster(), view, consensus.node_id(), &body, false)
@@ -757,7 +816,6 @@ fn start_walk<B, MJ, S, SB>(
 /// once. Then the unproven ones are retried until each is proven, or until
 /// the walk proves nothing for [`UNPROVABLE_AFTER`]. Returns whether the walk
 /// is complete.
-#[allow(clippy::too_many_lines)]
 async fn sweep_retirement<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     liveness: &RefCell<ConsumerGroupLiveness>,
@@ -777,77 +835,22 @@ where
         return false;
     };
     let view = consensus.view();
-    let mut ended: Vec<SessionIdentity> = metadata.client_table.borrow().ended_sessions().collect();
-    ended.sort_unstable_by_key(|identity| identity.client_id);
-    let Some(ended_through) = ended
-        .iter()
-        .map(|identity| identity.metadata_watermark)
-        .max()
+    let Some(SweepPlan {
+        batch,
+        cursor,
+        listed,
+        attempts,
+    }) = plan_sweep(shard, liveness)
     else {
         return false;
-    };
-    let (batch, cursor, listed, attempts) = {
-        let tracker = liveness.borrow();
-        let Some(progress) = &tracker.retirement else {
-            return false;
-        };
-        let now = shard.bus.monotonic_now();
-        let barrier = |namespace: &IggyNamespace| {
-            if !tracker.retirement_suspects.contains(namespace) {
-                Barrier::Await
-            } else if tracker
-                .retirement_suspect_barriers
-                .get(namespace)
-                .is_none_or(|sent| now.saturating_duration_since(*sent) >= SUSPECT_BARRIER_INTERVAL)
-            {
-                Barrier::Send
-            } else {
-                Barrier::Skip
-            }
-        };
-        let cursor = progress.cursor;
-        let listed = progress
-            .namespaces
-            .len()
-            .saturating_sub(cursor)
-            .min(MAX_RETIREMENTS_PER_PASS);
-        let attempts: Vec<(IggyNamespace, u64, Barrier)> = if listed > 0 {
-            // Also before this node builds it, a partition created above the
-            // watermark refuses every request of the batch.
-            progress.namespaces[cursor..cursor + listed]
-                .iter()
-                .filter(|partition| partition.created_op <= progress.retired_through)
-                .map(|partition| {
-                    (
-                        partition.namespace,
-                        partition.created_revision,
-                        barrier(&partition.namespace),
-                    )
-                })
-                .collect()
-        } else {
-            progress
-                .pending
-                .iter()
-                .take(MAX_RETIREMENTS_PER_PASS)
-                .map(|(namespace, (created_revision, _))| {
-                    (*namespace, *created_revision, barrier(namespace))
-                })
-                .collect()
-        };
-        let batch = RetirementBatch {
-            ended: Arc::from(ended),
-            ended_through,
-            retired_through: progress.retired_through,
-        };
-        (batch, cursor, listed, attempts)
     };
     {
         let now = shard.bus.monotonic_now();
         let mut tracker = liveness.borrow_mut();
         for (namespace, _, barrier) in &attempts {
             if *barrier == Barrier::Send {
-                tracker.retirement_suspect_barriers.insert(*namespace, now);
+                let _: Option<Instant> =
+                    tracker.retirement_suspect_barriers.insert(*namespace, now);
             }
         }
     }
@@ -858,15 +861,138 @@ where
     {
         return false;
     }
+    let (proven, started) = run_attempts(shard, liveness, &attempts, &batch, system_path).await;
+    if consensus.view() != view || !consensus.is_normal() {
+        return false;
+    }
+    let now = shard.bus.monotonic_now();
+    settle_sweep(liveness, now, &attempts, &proven, &started, cursor, listed)
+}
+
+/// What one pass of a walk tries, see [`plan_sweep`].
+struct SweepPlan {
+    batch: RetirementBatch,
+    /// Where the pass starts in the namespaces of the walk.
+    cursor: usize,
+    /// How many namespaces of the walk the pass tries first, `0` in a round
+    /// of retries.
+    listed: usize,
+    /// Each namespace that the pass tries, with its incarnation and barrier.
+    attempts: Vec<(IggyNamespace, u64, Barrier)>,
+}
+
+/// The next pass of this node's walk: its next namespaces, or else the
+/// unproven ones, over every session ended now. `None` without an ended
+/// session or a walk.
+fn plan_sweep<B, MJ, S, SB>(
+    shard: &Rc<ShellShard<B, MJ, S, SB>>,
+    liveness: &RefCell<ConsumerGroupLiveness>,
+) -> Option<SweepPlan>
+where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
+    let mut ended: Vec<SessionIdentity> = shard
+        .plane
+        .metadata()
+        .client_table
+        .borrow()
+        .ended_sessions()
+        .collect();
+    ended.sort_unstable_by_key(|identity| identity.client_id);
+    let ended_through = ended
+        .iter()
+        .map(|identity| identity.metadata_watermark)
+        .max()?;
+    let tracker = liveness.borrow();
+    let Some(progress) = &tracker.retirement else {
+        return None;
+    };
+    let now = shard.bus.monotonic_now();
+    let barrier = |namespace: &IggyNamespace| {
+        if !tracker.retirement_suspects.contains(namespace) {
+            Barrier::Await
+        } else if tracker
+            .retirement_suspect_barriers
+            .get(namespace)
+            .is_none_or(|sent| now.saturating_duration_since(*sent) >= SUSPECT_BARRIER_INTERVAL)
+        {
+            Barrier::Send
+        } else {
+            Barrier::Skip
+        }
+    };
+    let cursor = progress.cursor;
+    let listed = progress
+        .namespaces
+        .len()
+        .saturating_sub(cursor)
+        .min(MAX_RETIREMENTS_PER_PASS);
+    let attempts: Vec<(IggyNamespace, u64, Barrier)> = if listed > 0 {
+        // Also before this node builds it, a partition created above the
+        // watermark refuses every request of the batch.
+        progress.namespaces[cursor..cursor + listed]
+            .iter()
+            .filter(|partition| partition.created_op <= progress.retired_through)
+            .map(|partition| {
+                (
+                    partition.namespace,
+                    partition.created_revision,
+                    barrier(&partition.namespace),
+                )
+            })
+            .collect()
+    } else {
+        progress
+            .pending
+            .iter()
+            .take(MAX_RETIREMENTS_PER_PASS)
+            .map(|(namespace, (created_revision, _))| {
+                (*namespace, *created_revision, barrier(namespace))
+            })
+            .collect()
+    };
+    let batch = RetirementBatch {
+        ended: Arc::from(ended),
+        ended_through,
+        retired_through: progress.retired_through,
+    };
+    Some(SweepPlan {
+        batch,
+        cursor,
+        listed,
+        attempts,
+    })
+}
+
+/// Try each namespace of `attempts` until the pass deadline. Returns the
+/// namespaces proven retired, and the ones whose attempt started.
+async fn run_attempts<B, MJ, S, SB>(
+    shard: &Rc<ShellShard<B, MJ, S, SB>>,
+    liveness: &RefCell<ConsumerGroupLiveness>,
+    attempts: &[(IggyNamespace, u64, Barrier)],
+    batch: &RetirementBatch,
+    system_path: &str,
+) -> (BTreeSet<IggyNamespace>, BTreeSet<IggyNamespace>)
+where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
     // A group without a live member quorum stalls only its own attempt: the
     // pass deadline settles every attempt that answered in time. An attempt
     // that never started within it is not a retry.
     let started = RefCell::new(BTreeSet::new());
     let mut running = futures::stream::iter(attempts.iter().map(
         |&(namespace, created_revision, barrier)| {
-            let (batch, started) = (&batch, &started);
+            let started = &started;
             async move {
-                started.borrow_mut().insert(namespace);
+                let _: bool = started.borrow_mut().insert(namespace);
                 let retired = prove_retired(
                     shard,
                     liveness,
@@ -889,16 +1015,27 @@ where
             select(running.next(), deadline.as_mut()).await
         {
             if retired {
-                proven.insert(namespace);
+                let _: bool = proven.insert(namespace);
             }
         }
     }
     drop(running);
-    let started = started.into_inner();
-    if consensus.view() != view || !consensus.is_normal() {
-        return false;
-    }
-    let now = shard.bus.monotonic_now();
+    (proven, started.into_inner())
+}
+
+/// Record a pass of the walk: the proven namespaces leave it, and in a
+/// first round the others wait for a retry, else each started retry is
+/// marked. Returns whether the walk is complete, with every namespace proven
+/// or given up as unprovable.
+fn settle_sweep(
+    liveness: &RefCell<ConsumerGroupLiveness>,
+    now: Instant,
+    attempts: &[(IggyNamespace, u64, Barrier)],
+    proven: &BTreeSet<IggyNamespace>,
+    started: &BTreeSet<IggyNamespace>,
+    cursor: usize,
+    listed: usize,
+) -> bool {
     let mut tracker = liveness.borrow_mut();
     let ConsumerGroupLiveness {
         retirement,
@@ -910,11 +1047,11 @@ where
         return false;
     };
     let first_round = listed > 0;
-    for (namespace, created_revision, _) in &attempts {
+    for (namespace, created_revision, _) in attempts {
         if proven.contains(namespace) {
-            progress.pending.remove(namespace);
+            let _: Option<(u64, bool)> = progress.pending.remove(namespace);
         } else if first_round {
-            progress
+            let _: Option<(u64, bool)> = progress
                 .pending
                 .insert(*namespace, (*created_revision, false));
         } else if started.contains(namespace)
@@ -941,7 +1078,7 @@ where
     pending.retain(|namespace, (created_revision, retried)| {
         let given_up = *retried && (retirement_suspects.contains(namespace) || stalled);
         if given_up {
-            unprovable.insert(RetirementDebt {
+            let _: bool = unprovable.insert(RetirementDebt {
                 namespace: namespace.inner(),
                 created_revision: *created_revision,
             });
@@ -1068,7 +1205,7 @@ where
             .await
             {
                 Ok(()) => {
-                    liveness
+                    let _: Option<u64> = liveness
                         .borrow_mut()
                         .retirement_fences
                         .insert(namespace, created_revision);
@@ -1164,6 +1301,10 @@ struct RetirementBatch {
 }
 
 /// A server-originated `RetireSession` request for `namespace`.
+#[expect(
+    clippy::expect_used,
+    reason = "both callers, pay_retirement_debt and prove_retired, cut the identities into chunks of at most MAX_SESSIONS_PER_RETIREMENT (128) of 32 bytes, so a frame is at most a header and 4,112 bytes"
+)]
 fn retire_sessions_frame(
     cluster: u128,
     namespace: IggyNamespace,
@@ -1290,7 +1431,7 @@ fn build_retirement_groups(streams: &Streams, nodes: u8) -> RetirementGroups {
                         created_revision: partition.created_revision,
                     };
                     groups.sets[index].partitions.push(debt);
-                    groups.by_partition.insert(debt, index);
+                    let _: Option<usize> = groups.by_partition.insert(debt, index);
                 }
             }
         }
@@ -1313,7 +1454,7 @@ fn retirement_settlement(
         .iter()
         .filter(|(_, (_, withheld))| withheld.is_some())
         .fold(0, |mask, (&node, _)| mask | node_bit(node));
-    let vouchers: Vec<u32> = groups
+    let set_vouchers: Vec<u32> = groups
         .sets
         .iter()
         .map(|set| {
@@ -1332,27 +1473,27 @@ fn retirement_settlement(
         })
         .collect();
     let mut debt = Vec::new();
-    for (set, &vouchers) in groups.sets.iter().zip(&vouchers) {
+    for (set, &vouchers) in groups.sets.iter().zip(&set_vouchers) {
         if vouchers < set.quorum {
             debt.extend_from_slice(&set.partitions);
         }
     }
-    let mut withheld: BTreeMap<RetirementDebt, (usize, u32)> = BTreeMap::new();
+    let mut withheld_counts: BTreeMap<RetirementDebt, (usize, u32)> = BTreeMap::new();
     for (&node, (_, entries)) in reports {
         for entry in entries
             .iter()
             .flat_map(|withheld| withheld.partitions.iter())
         {
             if let Some(&index) = groups.by_partition.get(entry)
-                && vouchers[index] >= groups.sets[index].quorum
+                && set_vouchers[index] >= groups.sets[index].quorum
                 && groups.sets[index].mask & node_bit(node) != 0
             {
-                withheld.entry(*entry).or_insert((index, 0)).1 += 1;
+                withheld_counts.entry(*entry).or_insert((index, 0)).1 += 1;
             }
         }
     }
-    for (entry, (index, count)) in withheld {
-        if vouchers[index].saturating_sub(count) < groups.sets[index].quorum {
+    for (entry, (index, count)) in withheld_counts {
+        if set_vouchers[index].saturating_sub(count) < groups.sets[index].quorum {
             debt.push(entry);
         }
     }
@@ -1533,7 +1674,11 @@ fn heartbeat_message(
     heartbeat_frame(cluster, view, replica, &body, incomplete)
 }
 
-#[allow(clippy::cast_possible_truncation)]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "both callers cap the body at `MAX_CONSUMER_SESSIONS_PER_HEARTBEAT` (1024) records \
+              of 24 bytes"
+)]
 fn heartbeat_frame(
     cluster: u128,
     view: u32,

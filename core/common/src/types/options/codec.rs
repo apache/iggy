@@ -36,6 +36,7 @@ use std::str::FromStr;
 /// `key` itself. Bounds that depend on another key or on stored state are
 /// checked by the caller.
 pub trait OptionValueCodec: Sized {
+    /// The canonical kind: what admission stores a value of this type as.
     const KIND: HeaderKind;
 
     /// # Errors
@@ -49,6 +50,8 @@ pub trait OptionValueCodec: Sized {
     /// `InvalidHeaderValue` when the canonical form does not fit a header value.
     fn encode(&self) -> Result<HeaderValue, IggyError>;
 
+    /// The value as text, in a form that `decode` reads back from a `String`
+    /// entry.
     fn to_option_string(&self) -> String;
 }
 
@@ -121,7 +124,36 @@ impl OptionValueCodec for IggyDuration {
             OptionKey::LongTermRewriteMaxInterval => {
                 duration.get_duration() >= LONG_TERM_REWRITE_MAX_INTERVAL_MIN
             }
-            _ => true,
+            OptionKey::Name
+            | OptionKey::Username
+            | OptionKey::Status
+            | OptionKey::CompressionAlgorithm
+            | OptionKey::MessageExpiry
+            | OptionKey::MaxTopicSize
+            | OptionKey::SegmentSize
+            | OptionKey::Durability
+            | OptionKey::ConsumerOffsetDurability
+            | OptionKey::PartitionResizePolicy
+            | OptionKey::MessagesRequiredToSave
+            | OptionKey::SizeOfMessagesRequiredToSave
+            | OptionKey::PreallocateSegments
+            | OptionKey::ReplicationFactor
+            | OptionKey::EncryptionKey
+            | OptionKey::EncryptionKeyWrapped
+            | OptionKey::EncryptionKeySource
+            | OptionKey::EncryptionKeyFingerprint
+            | OptionKey::EncryptionKekFingerprint
+            | OptionKey::SegmentMaxAge
+            | OptionKey::TieredStorage
+            | OptionKey::LocalRetentionAge
+            | OptionKey::LocalRetentionSize
+            | OptionKey::TopicType
+            | OptionKey::GeoMode
+            | OptionKey::PositionsResumeTimeout
+            | OptionKey::ReadCacheSize
+            | OptionKey::ReadAhead
+            | OptionKey::ShadowOrigin
+            | OptionKey::CriticalKeys => true,
         };
         if !bounded {
             return Err(invalid(key));
@@ -176,7 +208,38 @@ impl OptionValueCodec for IggyByteSize {
             }
             OptionKey::ReadCacheSize => bytes == 0 || bytes >= TOPIC_READ_CACHE_SIZE_MIN,
             OptionKey::ReadAhead => bytes == 0 || bytes >= TOPIC_READ_AHEAD_MIN,
-            _ => true,
+            OptionKey::Name
+            | OptionKey::Username
+            | OptionKey::Status
+            | OptionKey::CompressionAlgorithm
+            | OptionKey::MessageExpiry
+            | OptionKey::MaxTopicSize
+            | OptionKey::SegmentSize
+            | OptionKey::Durability
+            | OptionKey::ConsumerOffsetDurability
+            | OptionKey::PartitionResizePolicy
+            | OptionKey::MessagesRequiredToSave
+            | OptionKey::PreallocateSegments
+            | OptionKey::ReplicationFactor
+            | OptionKey::EncryptionKey
+            | OptionKey::EncryptionKeyWrapped
+            | OptionKey::EncryptionKeySource
+            | OptionKey::EncryptionKeyFingerprint
+            | OptionKey::EncryptionKekFingerprint
+            | OptionKey::SegmentMaxAge
+            | OptionKey::TieredStorage
+            | OptionKey::LocalRetentionAge
+            | OptionKey::LocalRetentionSize
+            | OptionKey::TopicType
+            | OptionKey::GeoMode
+            | OptionKey::FreshUploadInterval
+            | OptionKey::ConsumerOffsetUploadInterval
+            | OptionKey::PositionsPublishInterval
+            | OptionKey::TombstoneGrace
+            | OptionKey::PositionsResumeTimeout
+            | OptionKey::LongTermRewriteMaxInterval
+            | OptionKey::ShadowOrigin
+            | OptionKey::CriticalKeys => true,
         };
         if !bounded {
             return Err(invalid(key));

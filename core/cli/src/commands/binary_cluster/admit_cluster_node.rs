@@ -32,11 +32,18 @@ const CLOCK_SKEW_MARGIN_US: u64 = 60 * 1_000_000;
 
 /// The request id, secret and expiry of a first attempt, to repeat it.
 pub struct AdmissionRetry {
+    /// Request id of the first attempt.
     pub request_id: ClusterRequestId,
+    /// Join secret that the first attempt minted.
     pub secret: JoinGrantSecret,
+    /// Expiry of the grant of the first attempt, in microseconds since the Unix epoch.
     pub expires_at: u64,
 }
 
+/// Admits a node absent from the static roster as a nonvoting learner.
+///
+/// Prints the join secret, the request id and the expiry before it sends
+/// the request, so a lost request can be repeated.
 pub struct AdmitClusterNodeCmd {
     endpoint: ClusterNodeEndpoint,
     slot: Option<u8>,
@@ -47,7 +54,14 @@ pub struct AdmitClusterNodeCmd {
 }
 
 impl AdmitClusterNodeCmd {
-    pub fn new(
+    /// Creates the command for the node at `endpoint`.
+    ///
+    /// `slot` is the slot of the node, the lowest free one when `None`, `rack`
+    /// its failure domain and `ttl` how long the grant stays valid. `retry`
+    /// repeats an earlier attempt. With `quiet_mode` the result is printed
+    /// with `println!` and not through tracing.
+    #[must_use]
+    pub const fn new(
         endpoint: ClusterNodeEndpoint,
         slot: Option<u8>,
         rack: Option<String>,

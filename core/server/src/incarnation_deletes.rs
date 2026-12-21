@@ -29,10 +29,13 @@
 //! topic is gone from metadata by then, so every removed incarnation is
 //! queued and the listing of one that never uploaded finds nothing.
 //!
-//! The partitions of a geo topic are left out: their objects wait for the
-//! tombstone of the topic, and the sweep of [`crate::geo_topics`] deletes
-//! them once its grace ends. So are the partitions of a shadow topic, whose
-//! objects are in the store of the peer that owns the topic.
+//! The partitions of a geo topic that places its batches are left out: their
+//! objects wait for the tombstone of the topic, and the sweep of
+//! [`crate::geo_topics`] deletes them once its grace ends. So are the
+//! partitions of a shadow topic that reads its peer's store, whose objects
+//! are in the store of the peer that owns the topic. A geo topic in the
+//! `geo_link` mode and a linked shadow topic tier their own logs into this
+//! cluster's store, so their partitions are queued like any other.
 //!
 //! The queue is memory only and holds what this node saw commit while it was
 //! the metadata primary. A restart, a primary change, a change feed that

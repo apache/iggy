@@ -54,8 +54,8 @@ func (r *ClusterNodeRole) UnmarshalBinary(b []byte) error {
 	return nil
 }
 
-func (r *ClusterNodeRole) String() string {
-	switch *r {
+func (r ClusterNodeRole) String() string {
+	switch r {
 	case RoleLeader:
 		return "leader"
 	case RoleFollower:

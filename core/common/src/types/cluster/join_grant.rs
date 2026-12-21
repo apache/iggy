@@ -41,9 +41,8 @@ impl JoinGrantSecret {
     /// # Errors
     /// `InvalidConfiguration` when the system random source fails.
     pub fn generate() -> Result<Self, IggyError> {
-        let random = ring::rand::SystemRandom::new();
         let mut secret = Self(SecretBox::default());
-        ring::rand::SecureRandom::fill(&random, secret.0.expose_secret_mut())
+        getrandom::fill(secret.0.expose_secret_mut())
             .map_err(|_| IggyError::InvalidConfiguration)?;
         Ok(secret)
     }
@@ -115,9 +114,26 @@ impl From<[u8; JOIN_GRANT_VERIFIER_SIZE]> for JoinGrantSecret {
 }
 
 impl JoinGrantVerifier {
+    /// The verifier bytes, as the wire carries them.
     #[must_use]
     pub const fn as_bytes(&self) -> &[u8; JOIN_GRANT_VERIFIER_SIZE] {
         &self.0
+    }
+
+    /// The lowercase hexadecimal verifier used in admission requests.
+    #[must_use]
+    pub fn expose_hex(&self) -> String {
+        hex(&self.0)
+    }
+}
+
+impl FromStr for JoinGrantVerifier {
+    type Err = IggyError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let mut bytes = [0; JOIN_GRANT_VERIFIER_SIZE];
+        parse_hex(text, &mut bytes)?;
+        Ok(Self(bytes))
     }
 }
 
@@ -143,22 +159,20 @@ impl Debug for JoinGrantVerifier {
 
 impl Serialize for JoinGrantVerifier {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&hex(&self.0))
+        serializer.serialize_str(&self.expose_hex())
     }
 }
 
 impl<'de> Deserialize<'de> for JoinGrantVerifier {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let text = String::deserialize(deserializer)?;
-        let mut bytes = [0; JOIN_GRANT_VERIFIER_SIZE];
-        parse_hex(&text, &mut bytes)
-            .map(|()| Self(bytes))
+        text.parse()
             .map_err(|_| D::Error::custom("a join grant verifier is 64 hex characters"))
     }
 }
 
-fn parse_hex(text: &str, bytes: &mut [u8; JOIN_GRANT_VERIFIER_SIZE]) -> Result<(), IggyError> {
-    if text.len() != 2 * JOIN_GRANT_VERIFIER_SIZE {
+pub fn parse_hex<const N: usize>(text: &str, bytes: &mut [u8; N]) -> Result<(), IggyError> {
+    if text.len() != 2 * N {
         return Err(IggyError::InvalidFormat);
     }
     let digit = |character: u8| -> Result<u8, IggyError> {
@@ -206,9 +220,26 @@ mod tests {
     }
 
     #[test]
+    fn given_a_verifier_when_parsing_should_require_exactly_64_hex_digits() {
+        let verifier: JoinGrantVerifier = SECRET.to_uppercase().parse().unwrap();
+        assert_eq!(verifier.expose_hex(), SECRET);
+        for invalid in [
+            &SECRET[..62],
+            &SECRET.replace('f', "z"),
+            &format!("{SECRET}00"),
+        ] {
+            assert!(matches!(
+                invalid.parse::<JoinGrantVerifier>(),
+                Err(IggyError::InvalidFormat)
+            ));
+        }
+    }
+
+    #[test]
     fn given_a_verifier_when_round_tripping_through_json_should_keep_it() {
         let verifier = JoinGrantSecret::generate().unwrap().verifier(1);
         let json = serde_json::to_string(&verifier).unwrap();
+        assert_eq!(json, format!("\"{}\"", verifier.expose_hex()));
         assert_eq!(json.len(), 2 + 64);
         assert_eq!(
             serde_json::from_str::<JoinGrantVerifier>(&json).unwrap(),

@@ -64,6 +64,10 @@ impl BenchmarkBatchGenerator {
         batch_generator
     }
 
+    #[expect(
+        clippy::unwrap_used,
+        reason = "the builder refuses only a payload above `MAX_PAYLOAD_SIZE`, and `IggyBenchArgs::validate` refuses such a message size for a run with producers"
+    )]
     pub fn generate_batch(&mut self) -> &mut BenchmarkMessagesBatch {
         if self.is_fixed {
             // Set origin timestamp for fixed batch.
@@ -117,6 +121,10 @@ impl BenchmarkBatchGenerator {
         self.build_single_fixed()
     }
 
+    #[expect(
+        clippy::unwrap_used,
+        reason = "the builder refuses only a payload above `MAX_PAYLOAD_SIZE`, and `IggyBenchArgs::validate` refuses such a message size for a run with producers"
+    )]
     #[inline]
     fn build_single_fixed(&self) -> BenchmarkMessagesBatch {
         let payload_length = self.message_size.max();

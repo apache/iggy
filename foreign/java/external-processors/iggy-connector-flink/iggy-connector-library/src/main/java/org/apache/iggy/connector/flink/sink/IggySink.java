@@ -26,11 +26,16 @@ import org.apache.iggy.client.blocking.tcp.IggyTcpClient;
 import org.apache.iggy.config.RetryPolicy;
 import org.apache.iggy.connector.config.IggyConnectionConfig;
 import org.apache.iggy.connector.config.TcpEndpoint;
+import org.apache.iggy.connector.error.ConnectorException;
 import org.apache.iggy.connector.serialization.SerializationSchema;
+import org.apache.iggy.stream.StreamDetails;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.io.Serializable;
 import java.time.Duration;
+import java.util.Optional;
 
 /**
  * Flink Sink implementation for writing to Iggy streams.
@@ -53,11 +58,15 @@ import java.time.Duration;
  *         .name("Iggy Sink");
  * }</pre>
  *
+ * <p>The sink writes to a topic of this cluster. It refuses a shadow stream, which serves the messages that another
+ * datacenter wrote to a geo topic and takes no writes: write to the geo topic in that datacenter instead.
+ *
  * @param <T> the type of records to write
  */
 public class IggySink<T> implements Sink<T>, Serializable {
 
     private static final long serialVersionUID = 1L;
+    private static final Logger log = LoggerFactory.getLogger(IggySink.class);
 
     private final IggyConnectionConfig connectionConfig;
     private final String streamId;
@@ -110,16 +119,48 @@ public class IggySink<T> implements Sink<T>, Serializable {
     @Override
     public SinkWriter<T> createWriter(WriterInitContext context) throws IOException {
         IggyTcpClient tcpClient = createTcpClient();
+        try {
+            refuseShadowStream(tcpClient);
+        } catch (RuntimeException e) {
+            try {
+                tcpClient.close();
+            } catch (RuntimeException closeError) {
+                e.addSuppressed(closeError);
+            }
+            throw e;
+        }
         return new IggySinkWriter<>(
                 tcpClient, streamId, topicId, serializer, batchSize, flushInterval, partitioningStrategy);
     }
 
+    private void refuseShadowStream(IggyTcpClient tcpClient) {
+        Optional<String> shadowOrigin;
+        try {
+            shadowOrigin = tcpClient
+                    .streams()
+                    .getStream(IggySinkWriter.parseStreamId(streamId))
+                    .flatMap(StreamDetails::shadowOrigin);
+        } catch (RuntimeException e) {
+            // A user that may send to the stream need not be allowed to read it.
+            log.warn("Could not read stream {} to check that it is not a shadow stream: {}", streamId, e.getMessage());
+            return;
+        }
+        if (shadowOrigin.isPresent()) {
+            throw new ConnectorException(
+                    "Stream " + streamId + " is the shadow stream of origin " + shadowOrigin.get()
+                            + ", which takes no writes. Write to the geo topic in the cluster of " + shadowOrigin.get()
+                            + " instead.",
+                    ConnectorException.ErrorCode.CONFIGURATION_ERROR,
+                    false);
+        }
+    }
+
     /**
-     * Creates a TCP Iggy client based on connection configuration.
+     * Creates a TCP Iggy client based on connection configuration, connected and logged in.
      *
      * @return configured TCP Iggy client
      */
-    private IggyTcpClient createTcpClient() {
+    protected IggyTcpClient createTcpClient() {
         try {
             TcpEndpoint endpoint = TcpEndpoint.parse(connectionConfig.getServerAddress());
 

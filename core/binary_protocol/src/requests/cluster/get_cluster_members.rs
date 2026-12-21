@@ -26,6 +26,8 @@ use bytes::BytesMut;
 /// Wire format: `[page]`
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GetClusterMembersRequest {
+    /// Page block in node id order. The server refuses a creation order, a name filter and a
+    /// creation cursor.
     pub page: WirePageQuery,
 }
 

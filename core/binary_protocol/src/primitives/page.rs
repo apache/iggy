@@ -57,6 +57,7 @@ pub enum WirePageOrder {
 }
 
 impl WirePageOrder {
+    /// Wire byte of the order: 0 for id, 1 for creation.
     #[must_use]
     pub const fn as_u8(self) -> u8 {
         match self {
@@ -88,7 +89,12 @@ pub enum WirePageCursor {
     /// A position in id order.
     Id(u64),
     /// A position in creation order.
-    Created { created_at: u64, id: u64 },
+    Created {
+        /// Creation time of the entry in microseconds.
+        created_at: u64,
+        /// Numeric id of the entry. It orders entries with the same `created_at`.
+        id: u64,
+    },
 }
 
 impl WirePageCursor {
@@ -148,7 +154,10 @@ pub(crate) fn optional_cursor_size(cursor: Option<&WirePageCursor>) -> usize {
     1 + cursor.map_or(0, WireEncode::encoded_size)
 }
 
-#[allow(clippy::cast_possible_truncation)]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "a cursor encodes to at most `CREATED_CURSOR_SIZE` (17) bytes"
+)]
 pub(crate) fn put_optional_cursor(buf: &mut BytesMut, cursor: Option<&WirePageCursor>) {
     match cursor {
         None => buf.put_u8(0),
@@ -181,7 +190,9 @@ pub(crate) fn read_optional_cursor(
 /// The page block that ends every list request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WirePageQuery {
+    /// Sort key of the walk.
     pub order: WirePageOrder,
+    /// Walk from the high end of the order. Wire byte 0 or 1, decode refuses any other.
     pub descending: bool,
     /// The most items of the page, 1 to [`MAX_PAGE_LIMIT`].
     pub limit: u32,

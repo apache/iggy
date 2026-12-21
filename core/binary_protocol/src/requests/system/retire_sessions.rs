@@ -21,6 +21,7 @@ use crate::codec::read_u64_le;
 use crate::requests::system::SessionIdentity;
 use crate::{WireDecode, WireEncode, WireError};
 
+/// Most identities that one retirement batch carries. Decode refuses more.
 pub const MAX_SESSIONS_PER_RETIREMENT: usize = 128;
 
 /// Server-originated partition barrier. Every identity is already ended in
@@ -38,8 +39,14 @@ pub const MAX_SESSIONS_PER_RETIREMENT: usize = 128;
 /// when only it is set, otherwise `paid_through | retired_through`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RetireSessionsRequest {
+    /// Ended sessions to retire, at most [`MAX_SESSIONS_PER_RETIREMENT`]. Decode refuses a zero
+    /// client id or session and a watermark below the session.
     pub identities: Vec<SessionIdentity>,
+    /// Nonzero on the last batch of a debt payment: the metadata op whose finalized sessions this
+    /// batch retires.
     pub paid_through: u64,
+    /// Nonzero for a retirement walk: the watermark that the commit raises the metadata frontier of
+    /// the partition to.
     pub retired_through: u64,
 }
 
@@ -175,6 +182,36 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn given_a_watermark_at_or_below_the_session_when_decoding_should_split_at_the_session() {
+        let identity = SessionIdentity {
+            client_id: 1,
+            session: 2,
+            metadata_watermark: 3,
+        };
+        for (metadata_watermark, valid) in [(2, true), (1, false)] {
+            let request = RetireSessionsRequest {
+                identities: vec![SessionIdentity {
+                    metadata_watermark,
+                    ..identity
+                }],
+                paid_through: 0,
+                retired_through: 0,
+            };
+            let decoded = RetireSessionsRequest::decode_from(&request.to_bytes());
+            if valid {
+                assert_eq!(decoded, Ok(request));
+            } else {
+                assert_eq!(
+                    decoded,
+                    Err(WireError::Validation(
+                        "invalid session retirement identity".into()
+                    ))
+                );
+            }
+        }
     }
 
     #[test]

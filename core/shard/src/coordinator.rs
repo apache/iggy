@@ -22,8 +22,7 @@
 //! accept / successful dial the coordinator:
 //!
 //! 1. takes the target shard: the owner of the replica link, which the
-//!    caller derives from the link placement, or the next client shard
-//!    via round-robin,
+//!    caller derives from the link placement, or the least-loaded eligible client shard,
 //! 2. duplicates the TCP fd,
 //! 3. sends a connection-setup `LifecycleFrame`
 //!    (`ReplicaInboundSetup` / `ReplicaOutboundSetup` /
@@ -57,10 +56,12 @@ use crate::{LifecycleFrame, ShardCtorError, ShardFrame, TaggedSender, validate_s
 use compio::net::TcpStream;
 use message_bus::installer::conn_info::{ClientConnMeta, ClientTransportKind};
 use message_bus::{ConnectionPermit, ReplicaLinkId, SendError, SharedTlsServerConfig, fd_transfer};
+use prometheus_client::metrics::gauge::Gauge;
 use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
-use tracing::warn;
+use tracing::{info, warn};
 
 /// Bit position of the target-shard tag inside a minted client id: the top 16
 /// bits carry the shard, the next 64 the boot nonce, the bottom 48 the mint
@@ -75,6 +76,40 @@ const CLIENT_ID_NONCE_SHIFT: u32 = 48;
 /// mint an id that an earlier boot already handed out.
 const CLIENT_SEQUENCE_MASK: u128 = (1 << CLIENT_ID_NONCE_SHIFT) - 1;
 
+/// Placement signals of one shard, shared by its [`TaggedSender`]s.
+#[derive(Debug, Default)]
+pub struct ShardPlacement {
+    pub(crate) delegated_clients: Gauge,
+    /// Replica links installed on the shard. The bus of the shard counts them.
+    pub installed_replica_links: Gauge,
+    /// 1 while the message pump of the shard runs too late to lead partitions.
+    /// Every shard of the node reads it, see `IggyShard::node_overloaded`.
+    pub pump_overloaded: Gauge,
+    /// When a partition of the shard last lost its primary on this node in a
+    /// view change the node did not ask for, on the bus clock in microseconds
+    /// plus one, or 0 if never. Every shard of the node reads it, see
+    /// `IggyShard::primary_probation`.
+    pub(crate) primary_lost_at_micros: AtomicU64,
+    partition_tick: AtomicU64,
+    failover_pending: AtomicBool,
+}
+
+impl ShardPlacement {
+    pub(crate) fn record_partition_tick(&self, tick: u64, pending: bool) {
+        self.failover_pending.store(pending, Ordering::Relaxed);
+        // Publish the sweep's vote status before the coordinator counts its tick.
+        self.partition_tick.store(tick, Ordering::Release);
+    }
+
+    pub(crate) fn partition_tick(&self) -> u64 {
+        self.partition_tick.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn failover_pending(&self) -> bool {
+        self.failover_pending.load(Ordering::Relaxed)
+    }
+}
+
 /// Coordinator owned by shard 0 only.
 ///
 /// Wrapped in `Rc` by the bootstrap and shared with the replica listener,
@@ -86,7 +121,7 @@ pub struct ShardZeroCoordinator {
     /// Each [`TaggedSender`] carries the id of the shard whose paired
     /// receiver drains it; the ctor asserts `senders[i].shard_id() == i`
     /// so a permuted Vec is caught at boot rather than misrouting frames.
-    senders: Rc<Vec<TaggedSender>>,
+    senders: Rc<[TaggedSender]>,
     /// Per-shard observability handle. Cloned at construction; bumps the
     /// `frame_drops_total{variant=fd_transfer}` counter when a `try_send`
     /// rejection occurs in the lifecycle path.
@@ -109,7 +144,7 @@ impl ShardZeroCoordinator {
     /// programming error; `TaggedSender` lifts the ordering invariant
     /// from a doc comment to a ctor check.
     pub fn new(
-        senders: Rc<Vec<TaggedSender>>,
+        senders: Rc<[TaggedSender]>,
         total_shards: u16,
         cfg: CoordinatorConfig,
         metrics: crate::metrics::ShardMetrics,
@@ -138,11 +173,11 @@ impl ShardZeroCoordinator {
     /// When `total_shards > 1` and `cfg.skip_shard_zero_for_clients` is
     /// true, the selection wraps over `[1, total_shards)`. Default false.
     fn next_client_target(&self) -> u16 {
-        rr_pick(
-            &self.client_rr,
-            self.total_shards,
-            self.cfg.skip_shard_zero_for_clients,
-        )
+        let first = u16::from(self.cfg.skip_shard_zero_for_clients && self.total_shards > 1);
+        let width = self.total_shards - first;
+        let cur = self.client_rr.get();
+        self.client_rr.set(cur.wrapping_add(1));
+        first + cur % width
     }
 
     /// Mint a client id: `target_shard` in the top 16 bits, this boot's nonce
@@ -172,11 +207,11 @@ impl ShardZeroCoordinator {
     }
 
     /// Mint a client id for a connection that terminates locally on shard 0
-    /// (QUIC or HTTP) instead of being round-robin delegated.
+    /// (QUIC or HTTP) without delegation.
     ///
     /// Shares the coordinator's `client_seq` counter with the delegated
     /// TCP/WS/TCP-TLS/WSS paths. Both a shard-0-local connection and a delegated
-    /// connection that round-robined to shard 0 encode `target_shard = 0`
+    /// connection delegated to shard 0 encode `target_shard = 0`
     /// in the top 16 bits; drawing from separate counters would let them
     /// mint the same id and collide in shard 0's single connection
     /// registry. One counter keeps every shard-0 id distinct.
@@ -301,7 +336,7 @@ impl ShardZeroCoordinator {
         Ok(())
     }
 
-    /// Ship a client TCP connection to the next round-robin target shard.
+    /// Ship a client TCP connection to the selected client shard.
     /// `permit` is the socket's slot in the node's connection cap. It rides
     /// in the setup frame, so every failure below frees it with the socket.
     ///
@@ -319,13 +354,15 @@ impl ShardZeroCoordinator {
         stream: TcpStream,
         permit: ConnectionPermit,
     ) -> Result<u128, SendError> {
-        self.ship_client_fd(stream, ClientTransportKind::Tcp, |fd, meta| {
-            LifecycleFrame::ClientConnectionSetup { fd, meta, permit }
-        })
+        self.ship_client_fd(
+            stream,
+            permit,
+            ClientTransportKind::Tcp,
+            |fd, meta, permit| LifecycleFrame::ClientConnectionSetup { fd, meta, permit },
+        )
     }
 
-    /// Ship a WebSocket client's pre-upgrade TCP connection to the next
-    /// round-robin target shard.
+    /// Ship a WebSocket client's pre-upgrade TCP connection to the selected client shard.
     ///
     /// Identical wire path to [`Self::delegate_client`] but ships
     /// [`LifecycleFrame::ClientWsConnectionSetup`] so the receiving
@@ -344,9 +381,12 @@ impl ShardZeroCoordinator {
         stream: TcpStream,
         permit: ConnectionPermit,
     ) -> Result<u128, SendError> {
-        self.ship_client_fd(stream, ClientTransportKind::Ws, |fd, meta| {
-            LifecycleFrame::ClientWsConnectionSetup { fd, meta, permit }
-        })
+        self.ship_client_fd(
+            stream,
+            permit,
+            ClientTransportKind::Ws,
+            |fd, meta, permit| LifecycleFrame::ClientWsConnectionSetup { fd, meta, permit },
+        )
     }
 
     /// Delegate a raw TCP socket and its listener's TLS configuration.
@@ -362,14 +402,17 @@ impl ShardZeroCoordinator {
         config: SharedTlsServerConfig,
         permit: ConnectionPermit,
     ) -> Result<u128, SendError> {
-        self.ship_client_fd(stream, ClientTransportKind::TcpTls, |fd, meta| {
-            LifecycleFrame::ClientTcpTlsConnectionSetup {
+        self.ship_client_fd(
+            stream,
+            permit,
+            ClientTransportKind::TcpTls,
+            |fd, meta, permit| LifecycleFrame::ClientTcpTlsConnectionSetup {
                 fd,
                 meta,
                 config,
                 permit,
-            }
-        })
+            },
+        )
     }
 
     /// Delegate WSS before TLS or WebSocket state is created. Both
@@ -385,16 +428,73 @@ impl ShardZeroCoordinator {
         config: SharedTlsServerConfig,
         permit: ConnectionPermit,
     ) -> Result<u128, SendError> {
-        self.ship_client_fd(stream, ClientTransportKind::Wss, |fd, meta| {
-            LifecycleFrame::ClientWssConnectionSetup {
+        self.ship_client_fd(
+            stream,
+            permit,
+            ClientTransportKind::Wss,
+            |fd, meta, permit| LifecycleFrame::ClientWssConnectionSetup {
                 fd,
                 meta,
                 config,
                 permit,
-            }
-        })
+            },
+        )
     }
 
+    /// Ship the accepted handshake of a shared memory client to `target`,
+    /// the shard that holds the TCP connection of the client. The round
+    /// robin of the TCP accepts already spread those connections, and a
+    /// second turn of it for each link would put all links on every other
+    /// shard. `build_setup` gets the metadata of the connection, with the
+    /// minted client id. Returns the target shard.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SendError::RoutingFailed`] when the target shard's inbox
+    /// refuses the frame. The setup and its permit drop with the frame.
+    #[cfg(target_os = "linux")]
+    pub fn delegate_ipc_client(
+        &self,
+        peer_addr: std::net::SocketAddr,
+        target: u16,
+        build_setup: impl FnOnce(ClientConnMeta) -> message_bus::installer::ipc::IpcClientSetup,
+    ) -> Result<u16, SendError> {
+        let client_id = self.mint_client_id(target);
+        let meta = ClientConnMeta::new(client_id, peer_addr, ClientTransportKind::Ipc);
+        let setup = Box::new(build_setup(meta));
+        self.send_ipc_frame(
+            target,
+            message_bus::installer::ipc::IpcFrame::ClientSetup(setup),
+        )?;
+        Ok(target)
+    }
+
+    /// Send a frame about shared memory clients to the shard `target`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SendError::RoutingFailed`] when `target` is not a shard
+    /// of this node, or when its inbox refuses the frame.
+    #[cfg(target_os = "linux")]
+    pub fn send_ipc_frame(
+        &self,
+        target: u16,
+        frame: message_bus::installer::ipc::IpcFrame,
+    ) -> Result<(), SendError> {
+        let sender = self
+            .senders
+            .get(usize::from(target))
+            .ok_or(SendError::RoutingFailed(target))?;
+        sender
+            .try_send(ShardFrame::lifecycle(LifecycleFrame::Ipc(frame)))
+            .map_err(|error| {
+                self.metrics
+                    .record_frame_drop(frame_drop_variant::IPC, classify_try_send_err(&error));
+                SendError::RoutingFailed(target)
+            })
+    }
+
+    /// The number of shards of this node.
     #[must_use]
     pub const fn total_shards(&self) -> u16 {
         self.total_shards
@@ -403,8 +503,13 @@ impl ShardZeroCoordinator {
     fn ship_client_fd(
         &self,
         stream: TcpStream,
+        permit: ConnectionPermit,
         transport: ClientTransportKind,
-        build_frame: impl FnOnce(fd_transfer::DupedFd, ClientConnMeta) -> LifecycleFrame,
+        build_frame: impl FnOnce(
+            fd_transfer::DupedFd,
+            ClientConnMeta,
+            ConnectionPermit,
+        ) -> LifecycleFrame,
     ) -> Result<u128, SendError> {
         let target = self.next_client_target();
         let client_id = self.mint_client_id(target);
@@ -412,13 +517,19 @@ impl ShardZeroCoordinator {
 
         let fd = fd_transfer::dup_fd(&stream).map_err(SendError::DupFailed)?;
         let meta = ClientConnMeta::new(client_id, peer_addr, transport);
-        let setup = build_frame(fd, meta);
+        let permit = permit.on_shard(
+            &self.senders[usize::from(target)]
+                .placement()
+                .delegated_clients,
+        );
+        let setup = build_frame(fd, meta, permit);
         if let Err(e) = self.senders[target as usize].try_send(ShardFrame::lifecycle(setup)) {
             self.metrics
                 .record_frame_drop(frame_drop_variant::FD_TRANSFER, classify_try_send_err(&e));
             warn!(
                 client_id,
-                target,
+                shard = target,
+                %peer_addr,
                 ?transport,
                 "client delegation try_send failed: {e:?}"
             );
@@ -426,6 +537,7 @@ impl ShardZeroCoordinator {
         }
 
         drop(stream);
+        info!(client_id, shard = target, %peer_addr, ?transport, "client socket delegated");
         Ok(client_id)
     }
 }
@@ -439,22 +551,11 @@ pub(crate) const fn classify_try_send_err<T>(err: &crossfire::TrySendError<T>) -
     }
 }
 
-/// Advance `counter` and return the next target shard.
-///
-/// When `skip_zero` is true and `total_shards > 1`, wraps over
-/// `[1, total_shards)`; otherwise wraps over `[0, total_shards)`. With
-/// `total_shards == 1` the flag is ignored and the function always
-/// returns 0.
-fn rr_pick(counter: &Cell<u16>, total_shards: u16, skip_zero: bool) -> u16 {
-    let use_skip = skip_zero && total_shards > 1;
-    let offset: u16 = u16::from(use_skip);
-    let width = total_shards.saturating_sub(offset).max(1);
-    let cur = counter.get();
-    counter.set(cur.wrapping_add(1));
-    offset + (cur % width)
-}
-
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code discards the results that it does not assert on"
+)]
 mod tests {
     use super::*;
     use crate::builder::IggyShardBuilder;
@@ -491,18 +592,16 @@ mod tests {
         epoch: 3,
     };
 
-    fn build_senders(total: u16) -> Rc<Vec<TaggedSender>> {
+    fn build_senders(total: u16) -> Vec<TaggedSender> {
         let mut senders = Vec::with_capacity(total as usize);
         for shard_id in 0..total {
             let (tx, _rx, _reply_rx) = crate::shard_channel(shard_id, 16, 16);
             senders.push(tx);
         }
-        Rc::new(senders)
+        senders
     }
 
-    fn build_senders_with_rx(
-        total: u16,
-    ) -> (Rc<Vec<TaggedSender>>, Vec<crate::Receiver<ShardFrame>>) {
+    fn build_senders_with_rx(total: u16) -> (Vec<TaggedSender>, Vec<crate::Receiver<ShardFrame>>) {
         let mut senders = Vec::with_capacity(total as usize);
         let mut receivers = Vec::with_capacity(total as usize);
         for shard_id in 0..total {
@@ -510,7 +609,7 @@ mod tests {
             senders.push(tx);
             receivers.push(rx);
         }
-        (Rc::new(senders), receivers)
+        (senders, receivers)
     }
 
     #[test]
@@ -521,7 +620,7 @@ mod tests {
         let (tx1, _rx1, _reply_rx1) = crate::shard_channel(1, 16, 16);
         let (tx2, _rx2, _reply_rx2) = crate::shard_channel(2, 16, 16);
         let (tx3, _rx3, _reply_rx3) = crate::shard_channel(3, 16, 16);
-        let permuted = Rc::new(vec![tx0, tx2, tx1, tx3]);
+        let permuted: Rc<[TaggedSender]> = Rc::from(vec![tx0, tx2, tx1, tx3]);
         let result = ShardZeroCoordinator::new(
             permuted,
             4,
@@ -544,7 +643,7 @@ mod tests {
     fn client_rr_spans_every_shard_by_default() {
         let senders = build_senders(4);
         let coord = ShardZeroCoordinator::new(
-            senders,
+            Rc::from(senders),
             4,
             CoordinatorConfig::default(),
             crate::metrics::ShardMetrics::for_shard(),
@@ -566,7 +665,7 @@ mod tests {
             skip_shard_zero_for_clients: true,
         };
         let coord = ShardZeroCoordinator::new(
-            senders,
+            Rc::from(senders),
             4,
             cfg,
             crate::metrics::ShardMetrics::for_shard(),
@@ -587,7 +686,7 @@ mod tests {
             skip_shard_zero_for_clients: true,
         };
         let coord = ShardZeroCoordinator::new(
-            senders,
+            Rc::from(senders),
             1,
             cfg,
             crate::metrics::ShardMetrics::for_shard(),
@@ -603,7 +702,7 @@ mod tests {
     fn mint_client_id_encodes_target_shard_and_boot_nonce() {
         let senders = build_senders(8);
         let coord = ShardZeroCoordinator::new(
-            senders,
+            Rc::from(senders),
             8,
             CoordinatorConfig::default(),
             crate::metrics::ShardMetrics::for_shard(),
@@ -633,7 +732,7 @@ mod tests {
         const MINTS: usize = 64;
         let mint_boot = |boot_nonce| {
             let coord = ShardZeroCoordinator::new(
-                build_senders(2),
+                Rc::from(build_senders(2)),
                 2,
                 CoordinatorConfig::default(),
                 crate::metrics::ShardMetrics::for_shard(),
@@ -679,6 +778,7 @@ mod tests {
             PartitionsConfig {
                 messages_required_to_save: 1,
                 size_of_messages_required_to_save: segment_size,
+                disk_io: server_common::disk_io::DiskIo::Buffered,
                 validate_checksum: true,
                 segment_size,
                 preallocate_segments: false,
@@ -725,7 +825,7 @@ mod tests {
     fn mint_never_carries_the_sequence_into_the_nonce_or_tag() {
         let senders = build_senders(4);
         let coord = ShardZeroCoordinator::new(
-            senders,
+            Rc::from(senders),
             4,
             CoordinatorConfig::default(),
             crate::metrics::ShardMetrics::for_shard(),
@@ -754,7 +854,7 @@ mod tests {
     fn shard_zero_local_and_delegated_ids_never_collide() {
         let senders = build_senders(4);
         let coord = ShardZeroCoordinator::new(
-            senders,
+            Rc::from(senders),
             4,
             CoordinatorConfig::default(),
             crate::metrics::ShardMetrics::for_shard(),
@@ -780,11 +880,10 @@ mod tests {
     }
 
     #[compio::test]
-    #[allow(clippy::future_not_send)]
     async fn delegate_replica_inbound_ships_setup_to_target_shard() {
         let (senders, receivers) = build_senders_with_rx(4);
         let coord = ShardZeroCoordinator::new(
-            senders,
+            Rc::from(senders),
             4,
             CoordinatorConfig::default(),
             crate::metrics::ShardMetrics::for_shard(),
@@ -819,7 +918,11 @@ mod tests {
                 assert_eq!(deadline, admission_deadline);
                 drop(fd);
             }
-            _ => panic!("expected ReplicaInboundSetup on target shard"),
+            ShardFrame::Consensus { .. }
+            | ShardFrame::Replica { .. }
+            | ShardFrame::Lifecycle(_) => {
+                panic!("expected ReplicaInboundSetup on target shard")
+            }
         }
 
         // Non-target shards must not receive any frame: delegation
@@ -837,11 +940,10 @@ mod tests {
     }
 
     #[compio::test]
-    #[allow(clippy::future_not_send)]
     async fn delegate_replica_outbound_ships_setup_with_link() {
         let (senders, receivers) = build_senders_with_rx(4);
         let coord = ShardZeroCoordinator::new(
-            senders,
+            Rc::from(senders),
             4,
             CoordinatorConfig::default(),
             crate::metrics::ShardMetrics::for_shard(),
@@ -865,16 +967,19 @@ mod tests {
                 assert_eq!(link, LINK);
                 drop(fd);
             }
-            _ => panic!("expected ReplicaOutboundSetup on target shard"),
+            ShardFrame::Consensus { .. }
+            | ShardFrame::Replica { .. }
+            | ShardFrame::Lifecycle(_) => {
+                panic!("expected ReplicaOutboundSetup on target shard")
+            }
         }
     }
 
     #[compio::test]
-    #[allow(clippy::future_not_send)]
     async fn delegate_replica_to_a_shard_the_node_lacks_is_refused() {
         let (senders, receivers) = build_senders_with_rx(4);
         let coord = ShardZeroCoordinator::new(
-            senders,
+            Rc::from(senders),
             4,
             CoordinatorConfig::default(),
             crate::metrics::ShardMetrics::for_shard(),
@@ -894,7 +999,7 @@ mod tests {
     fn close_replica_link_reaches_only_the_owner() {
         let (senders, receivers) = build_senders_with_rx(4);
         let coord = ShardZeroCoordinator::new(
-            senders,
+            Rc::from(senders),
             4,
             CoordinatorConfig::default(),
             crate::metrics::ShardMetrics::for_shard(),
@@ -913,11 +1018,10 @@ mod tests {
     }
 
     #[compio::test]
-    #[allow(clippy::future_not_send)]
     async fn delegate_client_ships_setup_with_meta_transport_tcp() {
         let (senders, receivers) = build_senders_with_rx(4);
         let coord = ShardZeroCoordinator::new(
-            senders,
+            Rc::from(senders),
             4,
             CoordinatorConfig::default(),
             crate::metrics::ShardMetrics::for_shard(),
@@ -947,16 +1051,19 @@ mod tests {
                 assert!(matches!(meta.transport, ClientTransportKind::Tcp));
                 drop(fd);
             }
-            _ => panic!("expected ClientConnectionSetup variant"),
+            ShardFrame::Consensus { .. }
+            | ShardFrame::Replica { .. }
+            | ShardFrame::Lifecycle(_) => {
+                panic!("expected ClientConnectionSetup variant")
+            }
         }
     }
 
     #[compio::test]
-    #[allow(clippy::future_not_send)]
     async fn delegate_ws_client_ships_setup_with_meta_transport_ws() {
         let (senders, receivers) = build_senders_with_rx(4);
         let coord = ShardZeroCoordinator::new(
-            senders,
+            Rc::from(senders),
             4,
             CoordinatorConfig::default(),
             crate::metrics::ShardMetrics::for_shard(),
@@ -990,12 +1097,15 @@ mod tests {
                 );
                 drop(fd);
             }
-            _ => panic!("expected ClientWsConnectionSetup variant"),
+            ShardFrame::Consensus { .. }
+            | ShardFrame::Replica { .. }
+            | ShardFrame::Lifecycle(_) => {
+                panic!("expected ClientWsConnectionSetup variant")
+            }
         }
     }
 
     #[compio::test]
-    #[allow(clippy::future_not_send)]
     async fn mixed_client_transports_share_placement_and_sequence() {
         const ACCEPTS: u16 = 16;
         let configs = [test_tls_config(), test_tls_config()];
@@ -1003,7 +1113,7 @@ mod tests {
             for skip_zero in [false, true] {
                 let (senders, receivers) = build_senders_with_rx(total_shards);
                 let coord = ShardZeroCoordinator::new(
-                    senders,
+                    Rc::from(senders),
                     total_shards,
                     CoordinatorConfig {
                         skip_shard_zero_for_clients: skip_zero,
@@ -1032,8 +1142,11 @@ mod tests {
                         sequences.insert(coord.mint_shard_zero_client_id() & CLIENT_SEQUENCE_MASK)
                     );
 
+                    let load = coord.senders[usize::from(target)].placement();
+                    assert_eq!(load.delegated_clients.get(), 1);
                     let frame = receivers[usize::from(target)].try_recv().unwrap();
                     let (fd, meta) = client_setup(frame, transport, config);
+                    assert_eq!(load.delegated_clients.get(), 0);
                     assert_eq!(meta.client_id, client_id);
                     assert_eq!(meta.transport, transport);
                     assert_eq!(meta.peer_addr, peer_addr);
@@ -1051,7 +1164,6 @@ mod tests {
     }
 
     #[compio::test]
-    #[allow(clippy::future_not_send)]
     async fn rejected_client_handoffs_close_both_socket_handles() {
         let config = test_tls_config();
         for transport in CLIENT_TRANSPORTS {
@@ -1075,7 +1187,7 @@ mod tests {
                     Some(receivers)
                 };
                 let coord = ShardZeroCoordinator::new(
-                    senders,
+                    Rc::from(senders),
                     2,
                     CoordinatorConfig {
                         skip_shard_zero_for_clients: true,
@@ -1090,6 +1202,7 @@ mod tests {
                     matches!(result, Err(SendError::RoutingFailed(1))),
                     "{transport:?}, disconnected={disconnected}: {result:?}"
                 );
+                assert_eq!(coord.senders[1].placement().delegated_clients.get(), 0);
                 assert_eq!(Arc::strong_count(&config), 1);
                 assert_socket_closed(&mut peer).await;
             }
@@ -1097,13 +1210,12 @@ mod tests {
     }
 
     #[compio::test]
-    #[allow(clippy::future_not_send)]
     async fn dropping_queued_tls_setups_releases_sockets_and_listener_configs() {
         let config = test_tls_config();
         for transport in [ClientTransportKind::TcpTls, ClientTransportKind::Wss] {
             let (senders, receivers) = build_senders_with_rx(1);
             let coord = ShardZeroCoordinator::new(
-                senders,
+                Rc::from(senders),
                 1,
                 CoordinatorConfig::default(),
                 crate::metrics::ShardMetrics::for_shard(),
@@ -1126,7 +1238,6 @@ mod tests {
             .1
     }
 
-    #[allow(clippy::future_not_send)]
     async fn tcp_pair() -> (TcpStream, TcpStream) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (connected, accepted) = futures::join!(
@@ -1159,7 +1270,9 @@ mod tests {
             ClientTransportKind::Wss => {
                 coord.delegate_wss_client(stream, Arc::clone(config), test_permit())
             }
-            _ => panic!("transport has no TCP delegation path: {transport:?}"),
+            ClientTransportKind::Quic | _ => {
+                panic!("transport has no TCP delegation path: {transport:?}")
+            }
         }
     }
 
@@ -1202,7 +1315,6 @@ mod tests {
         }
     }
 
-    #[allow(clippy::future_not_send)]
     async fn assert_socket_closed(peer: &mut TcpStream) {
         let result = compio::time::timeout(SOCKET_CLOSE_TIMEOUT, peer.read(vec![0]))
             .await

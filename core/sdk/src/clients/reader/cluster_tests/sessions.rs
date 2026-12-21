@@ -191,7 +191,7 @@ async fn given_a_partition_without_a_route_yet_when_refreshing_should_retry_with
     script_fetches(&cluster, [served_answer(PARTITION, OFFSET)]);
     let mut reader = standalone(client, [PARTITION]).build().await.unwrap();
     eventually("the refresh asks for the route", || {
-        cluster.count(GET_PARTITION_ROUTE_CODE) > 0
+        cluster.count(GET_PARTITION_EPOCH_ROUTE_CODE) > 0
     })
     .await;
     *cluster.route.lock().unwrap() = route;

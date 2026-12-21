@@ -28,8 +28,12 @@ use bytes::{BufMut, BytesMut};
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConsumerGroupMemberResponse {
+    /// Member id within the group.
     pub id: u32,
+    /// Number of entries of `partitions`. The encoder writes it as given, and the decoder reads
+    /// that many ids.
     pub partitions_count: u32,
+    /// Partitions assigned to the member.
     pub partitions: Vec<u32>,
 }
 
@@ -84,7 +88,9 @@ impl WireDecode for ConsumerGroupMemberResponse {
 /// The number of members must match `group.members_count`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConsumerGroupDetailsResponse {
+    /// The group. The decoder reads `members_count` members after it.
     pub group: ConsumerGroupResponse,
+    /// Members of the group with their partitions.
     pub members: Vec<ConsumerGroupMemberResponse>,
 }
 
@@ -136,8 +142,7 @@ mod tests {
     fn sample_member(id: u32, partitions: &[u32]) -> ConsumerGroupMemberResponse {
         ConsumerGroupMemberResponse {
             id,
-            #[allow(clippy::cast_possible_truncation)]
-            partitions_count: partitions.len() as u32,
+            partitions_count: u32::try_from(partitions.len()).unwrap(),
             partitions: partitions.to_vec(),
         }
     }

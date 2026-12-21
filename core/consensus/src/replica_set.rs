@@ -69,11 +69,15 @@ impl ReplicaSet {
         members[..nodes.len()].copy_from_slice(nodes);
         Ok(Self {
             nodes: members,
-            #[allow(clippy::cast_possible_truncation)]
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "the length check above bounds it by `REPLICAS_MAX` (32)"
+            )]
             len: nodes.len() as u8,
         })
     }
 
+    /// Number of members, 1 to [`REPLICAS_MAX`].
     #[must_use]
     #[expect(
         clippy::len_without_is_empty,
@@ -83,6 +87,7 @@ impl ReplicaSet {
         self.len
     }
 
+    /// Node ids of the members, in member order.
     #[must_use]
     pub fn nodes(&self) -> &[u8] {
         &self.nodes[..usize::from(self.len)]
@@ -104,12 +109,39 @@ impl ReplicaSet {
     }
 }
 
+/// The first view after `cut_view` in which `primary` leads `members`, the
+/// view the target configuration of a move starts in. `None` when `primary`
+/// is not a member or no such view fits.
+#[must_use]
+pub fn target_view_after(cut_view: u32, members: &[u8], primary: u8) -> Option<u32> {
+    let index = u32::try_from(members.iter().position(|member| *member == primary)?).ok()?;
+    let count = u32::try_from(members.len()).ok()?;
+    let first = cut_view.checked_add(1)?;
+    let offset = (index + count - first % count) % count;
+    first.checked_add(offset)
+}
+
+/// Why [`ReplicaSet::new`] refused a node list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReplicaSetError {
+    /// The list names no node.
     Empty,
-    TooMany { len: usize },
-    Duplicate { node: u8 },
-    NodeOutOfRange { node: u8 },
+    /// The list is longer than [`REPLICAS_MAX`].
+    TooMany {
+        /// Length of the list.
+        len: usize,
+    },
+    /// The list names a node twice.
+    Duplicate {
+        /// The repeated node id.
+        node: u8,
+    },
+    /// The list names a node id of [`REPLICAS_MAX`] or more: node masks hold
+    /// one bit per node id in a `u32`.
+    NodeOutOfRange {
+        /// The node id out of range.
+        node: u8,
+    },
 }
 
 impl fmt::Display for ReplicaSetError {
@@ -186,5 +218,11 @@ mod tests {
                 Err(ReplicaSetError::NodeOutOfRange { node })
             );
         }
+    }
+
+    #[test]
+    fn given_a_refused_set_when_reported_should_name_the_offending_node() {
+        let error = ReplicaSet::new(&[1, 2, 1]).expect_err("node 1 repeats");
+        assert!(error.to_string().contains("node 1"), "{error}");
     }
 }

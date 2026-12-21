@@ -42,13 +42,23 @@ use std::borrow::Cow;
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WireMetadataChangeRecord {
+    /// Metadata op that produced the record.
     pub op: u64,
+    /// Index of the record among the records of `op`, from 0.
     pub ordinal: u32,
+    /// Prepare checksum of `op`.
     pub checksum: u128,
+    /// Prepare timestamp of `op` in microseconds.
     pub timestamp: u64,
+    /// The acting user, `None` for a server action.
     pub actor_user_id: Option<u32>,
+    /// Group code of the record, see
+    /// [`WireMetadataChangeGroup`](crate::primitives::metadata_changes::WireMetadataChangeGroup).
     pub group: u8,
+    /// Kind code of the record, see
+    /// [`WireMetadataChangeKind`](crate::primitives::metadata_changes::WireMetadataChangeKind).
     pub kind: u8,
+    /// The body in the layout of `kind`, without the record envelope.
     pub body: Bytes,
 }
 
@@ -57,7 +67,10 @@ pub struct WireMetadataChangeRecord {
 /// Wire format: `[group:u8][body_len:u32][body]`
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WireMetadataItem {
+    /// Group code of the item, see
+    /// [`WireMetadataChangeGroup`](crate::primitives::metadata_changes::WireMetadataChangeGroup).
     pub group: u8,
+    /// The body in the item layout of `group`, without the item envelope.
     pub body: Bytes,
 }
 
@@ -79,16 +92,28 @@ pub struct WireMetadataItem {
 /// carries items and a token and no records.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GetMetadataChangesResponse {
+    /// Outcome of the query.
     pub status: WireMetadataChangeStatus,
+    /// Whether the page holds change records or current state items.
     pub phase: WireMetadataChangePhase,
+    /// Log id of the answering node, `None` before it applied op 1.
     pub log_id: Option<u128>,
+    /// Lowest op from which the requested groups are complete.
     pub oldest_op: u64,
+    /// Timestamp in microseconds above which the requested groups are complete, 0 when nothing
+    /// was evicted.
     pub retained_since: u64,
+    /// Highest metadata op that the answering node applied.
     pub head_op: u64,
+    /// Position to save after the records are applied, and to continue after.
     pub next: Option<WireMetadataChangeCursor>,
+    /// More records remain after `next`, or another current state page exists.
     pub has_more: bool,
+    /// Change records of a changes page.
     pub records: Vec<WireMetadataChangeRecord>,
+    /// Current state items of a current page.
     pub items: Vec<WireMetadataItem>,
+    /// Token of the next current state page.
     pub current_page_token: Option<WireMetadataCurrentPageToken>,
 }
 
@@ -109,8 +134,11 @@ impl WireEncode for WireMetadataChangeRecord {
         put_optional_u32(buf, self.actor_user_id);
         buf.put_u8(self.group);
         buf.put_u8(self.kind);
-        // Bodies are bounded by the options budget, far below `u32::MAX`.
-        #[allow(clippy::cast_possible_truncation)]
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "a body is bounded by the options budget, far below `u32::MAX`, and a \
+                      decoded one came with a u32 length"
+        )]
         buf.put_u32_le(self.body.len() as u32);
         buf.put_slice(&self.body);
     }
@@ -153,8 +181,11 @@ impl WireEncode for WireMetadataItem {
 
     fn encode(&self, buf: &mut BytesMut) {
         buf.put_u8(self.group);
-        // Item bodies are bounded by the options budget.
-        #[allow(clippy::cast_possible_truncation)]
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "an item body is bounded by the options budget, far below `u32::MAX`, and a \
+                      decoded one came with a u32 length"
+        )]
         buf.put_u32_le(self.body.len() as u32);
         buf.put_slice(&self.body);
     }
@@ -213,21 +244,29 @@ impl WireEncode for GetMetadataChangesResponse {
             next.encode(buf);
         }
         put_flag(buf, self.has_more);
-        // A page holds at most 1000 records or items.
-        #[allow(clippy::cast_possible_truncation)]
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "a page holds at most 1000 records, and a decoded one came with a u32 count"
+        )]
         buf.put_u32_le(self.records.len() as u32);
         for record in &self.records {
             record.encode(buf);
         }
-        #[allow(clippy::cast_possible_truncation)]
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "a page holds at most 1000 items, and a decoded one came with a u32 count"
+        )]
         buf.put_u32_le(self.items.len() as u32);
         for item in &self.items {
             item.encode(buf);
         }
         match &self.current_page_token {
             Some(token) => {
-                // A valid token is at most `MAX_PAGE_TOKEN_SIZE` bytes.
-                #[allow(clippy::cast_possible_truncation)]
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "a valid token is at most `MAX_PAGE_TOKEN_SIZE` bytes, and a decoded \
+                              one came with a u16 length"
+                )]
                 buf.put_u16_le(token.encoded_size() as u16);
                 token.encode(buf);
             }
@@ -437,8 +476,22 @@ mod tests {
         };
         let bytes = original.to_bytes();
         assert_eq!(
-            GetMetadataChangesResponse::decode(&bytes).unwrap().0,
-            original
+            GetMetadataChangesResponse::decode(&bytes),
+            Ok((original, bytes.len()))
+        );
+    }
+
+    #[test]
+    fn given_a_record_whose_group_and_kind_differ_when_round_tripping_should_keep_both() {
+        let original = WireMetadataChangeRecord {
+            group: 1,
+            kind: 2,
+            ..record(Some(4))
+        };
+        let bytes = original.to_bytes();
+        assert_eq!(
+            WireMetadataChangeRecord::decode(&bytes),
+            Ok((original, bytes.len()))
         );
     }
 
@@ -447,6 +500,29 @@ mod tests {
         let mut page = current_page();
         page.phase = WireMetadataChangePhase::Changes;
         assert!(GetMetadataChangesResponse::decode(&page.to_bytes()).is_err());
+    }
+
+    #[test]
+    fn given_a_changes_page_with_only_items_or_only_a_page_token_when_decoding_should_refuse() {
+        for page in [
+            GetMetadataChangesResponse {
+                phase: WireMetadataChangePhase::Changes,
+                current_page_token: None,
+                ..current_page()
+            },
+            GetMetadataChangesResponse {
+                phase: WireMetadataChangePhase::Changes,
+                items: vec![],
+                ..current_page()
+            },
+        ] {
+            assert_eq!(
+                GetMetadataChangesResponse::decode(&page.to_bytes()),
+                Err(WireError::Validation(Cow::Borrowed(
+                    "a changes page carries only records and a current page only items"
+                )))
+            );
+        }
     }
 
     #[test]

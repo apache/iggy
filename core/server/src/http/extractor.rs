@@ -27,9 +27,9 @@ use axum::Json;
 use axum::body::{Body, Bytes};
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{ConnectInfo, FromRequest, FromRequestParts, Request};
-use axum::http::HeaderMap;
 use axum::http::header::AUTHORIZATION;
 use axum::http::request::Parts;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use consensus::MetadataHandle;
 use iggy_binary_protocol::requests::users::login_register::CredentialProof;
@@ -172,7 +172,13 @@ where
         let (parts, body) = request.into_parts();
         let bytes = Bytes::from_request(Request::from_parts(parts.clone(), body), state)
             .await
-            .map_err(|_| WriteError::Rejected(IggyError::InvalidCommand))?;
+            .map_err(|rejection| {
+                if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
+                    WriteError::PayloadTooLarge
+                } else {
+                    WriteError::Rejected(IggyError::InvalidCommand)
+                }
+            })?;
         let update = match Json::<OptionsUpdate>::from_request(
             Request::from_parts(parts, Body::from(bytes.clone())),
             state,
@@ -279,7 +285,11 @@ impl Credential {
                 AuthError::Unauthenticated(IggyError::Unauthenticated) if self.trusted_issuer => {
                     AuthError::SessionNotAccepted
                 }
-                error => error,
+                error @ (AuthError::Unauthenticated(_)
+                | AuthError::SessionNotAccepted
+                | AuthError::SessionUnavailable
+                | AuthError::SessionIdOwnedByAnotherUser
+                | AuthError::SessionIdTaken) => error,
             })
     }
 }
@@ -438,7 +448,7 @@ pub(in crate::http) async fn resolve_credential(
                 if state.lags_behind(user_id, &credential, cluster_uid)? {
                     return Err(AuthError::SessionNotAccepted);
                 }
-                ensure_active_user(&state.shard, user_id, &credential)?;
+                let _: u64 = ensure_active_user(&state.shard, user_id, &credential)?;
                 (user_id, credential)
             }
             TokenSubject::TrustedIssuer(issuer) => {
@@ -506,6 +516,10 @@ fn refused_member(bytes: &[u8]) -> Option<String> {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code discards the results that it does not assert on"
+)]
 mod tests {
     use super::*;
     use crate::http::reads::tests::read_state;
@@ -576,6 +590,46 @@ mod tests {
                 .await
                 .is_err(),
             "without a layer the extractor still verifies the bearer"
+        );
+    }
+
+    /// An update body past the body limit answers 413 `payload_too_large`,
+    /// as a forwarding node does, and a malformed one still answers 400.
+    #[compio::test]
+    async fn given_an_oversized_update_body_when_extracting_should_answer_413() {
+        // axum's default limit applies when no `DefaultBodyLimit` layer is set.
+        const DEFAULT_BODY_LIMIT: usize = 2 * 1024 * 1024;
+        let mut answers = Vec::new();
+        for body in [vec![b' '; DEFAULT_BODY_LIMIT + 1], b"{".to_vec()] {
+            let request = Request::builder()
+                .method("PUT")
+                .uri("/streams/1")
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .expect("request");
+            let Err(rejection) = JsonUpdate::from_request(request, &()).await else {
+                panic!("the body must be refused");
+            };
+            let response = rejection.into_response();
+            let status = response.status();
+            let error = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("error body");
+            let code = serde_json::from_slice::<serde_json::Value>(&error)
+                .expect("a JSON error body")["code"]
+                .as_str()
+                .map(str::to_owned);
+            answers.push((status, code));
+        }
+        assert_eq!(
+            answers,
+            [
+                (
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    Some("payload_too_large".to_owned())
+                ),
+                (StatusCode::BAD_REQUEST, Some("invalid_command".to_owned())),
+            ]
         );
     }
 

@@ -61,6 +61,7 @@ const VIEW_CHANGE_STATUS_BACKOFF_SHIFT_MAX: u32 = 4;
 pub struct TickClock(Rc<Cell<u64>>);
 
 impl TickClock {
+    /// Ticks the driver advanced so far.
     #[must_use]
     pub fn now(&self) -> u64 {
         self.0.get()
@@ -143,7 +144,6 @@ impl Timeout {
 }
 
 /// Timeout types in VSR.
-#[allow(unused)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TimeoutKind {
     Prepare,
@@ -177,6 +177,8 @@ pub struct TimeoutManager {
     /// see [`Self::end_view_change_rounds`]. Each one after the first doubles
     /// the status timeout.
     view_change_rounds: u32,
+    /// Scheduling hint for this heartbeat interval only. No vote is retained.
+    pub(crate) early_view_change: bool,
 }
 
 impl TimeoutManager {
@@ -217,7 +219,7 @@ impl TimeoutManager {
     pub const IDLE_HEARTBEAT_TIMEOUT_TICKS: u64 = 1200;
 
     #[must_use]
-    pub const fn new(clock: TickClock) -> Self {
+    pub(crate) const fn new(clock: TickClock) -> Self {
         Self {
             clock,
             prepare: Timeout::new(Self::PREPARE_TICKS),
@@ -230,6 +232,7 @@ impl TimeoutManager {
             request_start_view_message: Timeout::new(Self::REQUEST_START_VIEW_MESSAGE_TICKS),
             prepare_attempts: 0,
             view_change_rounds: 0,
+            early_view_change: false,
         }
     }
 
@@ -238,6 +241,7 @@ impl TimeoutManager {
     /// already in flight is discarded: call before the replica starts
     /// ticking (i.e. before `init` / `init_as_backup`).
     pub const fn set_normal_heartbeat_ticks(&mut self, ticks: u64) {
+        self.early_view_change = false;
         self.normal_heartbeat = Timeout::new(ticks);
         self.check_quorum = Timeout::new(ticks);
     }
@@ -292,12 +296,12 @@ impl TimeoutManager {
     }
 
     #[must_use]
-    pub const fn request_start_view_ticks(&self) -> u64 {
+    pub(crate) const fn request_start_view_ticks(&self) -> u64 {
         self.request_start_view_message.after
     }
 
     #[must_use]
-    pub const fn clock(&self) -> &TickClock {
+    pub(crate) const fn clock(&self) -> &TickClock {
         &self.clock
     }
 
@@ -321,8 +325,14 @@ impl TimeoutManager {
     }
 
     #[must_use]
-    pub fn fired(&self, kind: TimeoutKind) -> bool {
+    pub(crate) fn fired(&self, kind: TimeoutKind) -> bool {
         self.get(kind).fired(self.clock.now())
+    }
+
+    pub(crate) fn expired_heartbeat_tick(&self) -> Option<u64> {
+        self.normal_heartbeat
+            .fired(self.clock.now())
+            .then_some(self.normal_heartbeat.deadline)
     }
 
     /// The earliest deadline of the timeouts, `u64::MAX` when every one is
@@ -374,21 +384,21 @@ impl TimeoutManager {
         }
     }
 
-    pub fn start(&mut self, kind: TimeoutKind) {
+    pub(crate) fn start(&mut self, kind: TimeoutKind) {
         let now = self.clock.now();
         self.get_mut(kind).start(now);
-        self.clear_backoff(kind);
+        self.clear_interval_state(kind);
     }
 
-    pub fn start_with(&mut self, kind: TimeoutKind, ticks: u64) {
+    pub(crate) fn start_with(&mut self, kind: TimeoutKind, ticks: u64) {
         let now = self.clock.now();
         self.get_mut(kind).start_with(now, ticks);
-        self.clear_backoff(kind);
+        self.clear_interval_state(kind);
     }
 
-    pub const fn stop(&mut self, kind: TimeoutKind) {
+    pub(crate) const fn stop(&mut self, kind: TimeoutKind) {
         self.get_mut(kind).stop();
-        self.clear_backoff(kind);
+        self.clear_interval_state(kind);
     }
 
     /// Restart the interval of the running timer of `kind`.
@@ -396,10 +406,10 @@ impl TimeoutManager {
     /// # Panics
     /// In debug builds, if that timer is stopped. A stopped timer stays
     /// stopped, so callers that cannot prove it runs want [`Self::start`].
-    pub fn reset(&mut self, kind: TimeoutKind) {
+    pub(crate) fn reset(&mut self, kind: TimeoutKind) {
         let now = self.clock.now();
         self.get_mut(kind).reset(now);
-        self.clear_backoff(kind);
+        self.clear_interval_state(kind);
     }
 
     /// Re-arm the running prepare timeout after the backoff of its next
@@ -467,7 +477,7 @@ impl TimeoutManager {
     }
 
     #[must_use]
-    pub const fn is_ticking(&self, kind: TimeoutKind) -> bool {
+    pub(crate) const fn is_ticking(&self, kind: TimeoutKind) -> bool {
         self.get(kind).is_ticking()
     }
 
@@ -479,9 +489,11 @@ impl TimeoutManager {
         self.view_change_status.after.saturating_mul(1 << shift)
     }
 
-    const fn clear_backoff(&mut self, kind: TimeoutKind) {
+    const fn clear_interval_state(&mut self, kind: TimeoutKind) {
         if matches!(kind, TimeoutKind::Prepare) {
             self.prepare_attempts = 0;
+        } else if matches!(kind, TimeoutKind::NormalHeartbeat) {
+            self.early_view_change = false;
         }
     }
 }
@@ -727,6 +739,37 @@ mod tests {
             ticks_until_fired(&clock, &timeouts, TimeoutKind::Prepare),
             AFTER
         );
+        timeouts.backoff_prepare(salt);
+        let first = AFTER << 1;
+        let restarted_wait = ticks_until_fired(&clock, &timeouts, TimeoutKind::Prepare);
+        assert!(
+            (first..=2 * first).contains(&restarted_wait),
+            "a restart must back off from the first attempt again: waited {restarted_wait} ticks"
+        );
+    }
+
+    #[test]
+    fn given_configured_retransmit_intervals_when_started_should_fire_after_them() {
+        const RETRANSMIT: u64 = 3;
+        const REQUEST_START_VIEW: u64 = 5;
+        let (clock, mut timeouts) = manager();
+        timeouts.set_view_change_retransmit_ticks(RETRANSMIT);
+        timeouts.set_request_start_view_ticks(REQUEST_START_VIEW);
+        assert_eq!(timeouts.request_start_view_ticks(), REQUEST_START_VIEW);
+
+        for (kind, after) in [
+            (TimeoutKind::StartViewChangeMessage, RETRANSMIT),
+            (TimeoutKind::DoViewChangeMessage, RETRANSMIT),
+            (TimeoutKind::RequestStartViewMessage, REQUEST_START_VIEW),
+        ] {
+            timeouts.start(kind);
+            assert_eq!(
+                ticks_until_fired(&clock, &timeouts, kind),
+                after,
+                "{kind:?}"
+            );
+            timeouts.stop(kind);
+        }
     }
 
     #[test]
@@ -782,6 +825,16 @@ mod tests {
             ticks_until_fired(&clock, &timeouts, TimeoutKind::ViewChangeStatus),
             AFTER
         );
+    }
+
+    #[test]
+    fn given_fixed_inputs_when_drawing_jitter_should_draw_the_reference_value() {
+        // XXH3-64 with seed 7 of the attempt in the high and the tick in the low
+        // 64 bits, little-endian, computed outside this crate. A seeded run
+        // replays only while every build draws the same value.
+        assert_eq!(jitter(7, 3, 1000, u64::MAX), 0x6656_4144_c71e_904b);
+        assert_eq!(jitter(7, 4, 1000, u64::MAX), 0x86c2_c5cc_8ad5_254c);
+        assert_eq!(jitter(7, 3, 1000, 99), 59);
     }
 
     #[test]

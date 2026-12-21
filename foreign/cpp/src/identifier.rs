@@ -19,16 +19,20 @@ use crate::ffi;
 use iggy::prelude::Identifier as RustIdentifier;
 
 impl ffi::Identifier {
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "the C++ bridge transfers ownership of these arguments"
+    )]
     pub fn set_string(&mut self, id: String) -> Result<(), String> {
         *self = RustIdentifier::named(&id)
-            .map(ffi::Identifier::from)
+            .map(Self::from)
             .map_err(|error| format!("Could not create string identifier: {error}"))?;
         Ok(())
     }
 
     pub fn set_numeric(&mut self, id: u32) -> Result<(), String> {
         *self = RustIdentifier::numeric(id)
-            .map(ffi::Identifier::from)
+            .map(Self::from)
             .map_err(|error| format!("Could not create numeric identifier: {error}"))?;
         Ok(())
     }

@@ -75,10 +75,10 @@ use tokio::net::TcpStream;
 use tokio::time::{Instant, sleep, timeout};
 
 /// The client whose dedup state each test puts under pressure.
-const CLIENT_A: u128 = 0xA11CE0001;
+const CLIENT_A: u128 = 0x000A_11CE_0001;
 
 /// New identities refused while every registry slot is protected.
-const CHURN_CLIENTS: [u128; 3] = [0xB0B0001, 0xB0B0002, 0xB0B0003];
+const CHURN_CLIENTS: [u128; 3] = [0x0B0B_0001, 0x0B0B_0002, 0x0B0B_0003];
 
 /// The topic the gap spec produces into, and how many batches it sends before
 /// its next metadata request. One batch already gaps the sequence; four makes
@@ -107,6 +107,10 @@ async fn given_a_low_client_table_cap_when_connects_churn_should_keep_a_live_ded
     let payload = create_stream_payload("adv-k-dedup");
     let committed = commit_request(&mut stream_a, CLIENT_A, session_a, 1, &payload).await;
 
+    #[expect(
+        clippy::collection_is_never_read,
+        reason = "the vector keeps the churn connections open, so their sessions fill the client table while the test replays"
+    )]
     let mut churn_streams = Vec::with_capacity(CHURN_CLIENTS.len());
     let mut refused = 0;
     for client in CHURN_CLIENTS {
@@ -121,7 +125,10 @@ async fn given_a_low_client_table_cap_when_connects_churn_should_keep_a_live_ded
 
     match replay_request(&mut stream_a, CLIENT_A, session_a, 1, &payload).await {
         Verdict::Success(replayed) => assert_replayed_from_cache(&committed, &replayed, 1),
-        other => panic!("registry pressure erased a live receipt: {other:?}"),
+        other @ (Verdict::Rejected(_)
+        | Verdict::NoResultSection
+        | Verdict::Ignored
+        | Verdict::Evicted(_)) => panic!("registry pressure erased a live receipt: {other:?}"),
     }
     drop(stream_a);
 
@@ -129,7 +136,10 @@ async fn given_a_low_client_table_cap_when_connects_churn_should_keep_a_live_ded
     assert_eq!(resumed_session, session_a);
     match replay_request(&mut resumed_stream, CLIENT_A, resumed_session, 1, &payload).await {
         Verdict::Success(replayed) => assert_replayed_from_cache(&committed, &replayed, 1),
-        other => panic!("matching Register lost the original receipt: {other:?}"),
+        other @ (Verdict::Rejected(_)
+        | Verdict::NoResultSection
+        | Verdict::Ignored
+        | Verdict::Evicted(_)) => panic!("matching Register lost the original receipt: {other:?}"),
     }
 }
 
@@ -169,7 +179,10 @@ async fn given_a_retry_past_the_reply_floor_when_the_retention_budget_still_hold
         Verdict::Success(replayed) => {
             assert_replayed_from_cache(&committed, &replayed, 1);
         }
-        other => panic!(
+        other @ (Verdict::Rejected(_)
+        | Verdict::NoResultSection
+        | Verdict::Ignored
+        | Verdict::Evicted(_)) => panic!(
             "a committed request replayed past the reply floor lost its result: request 1 \
              was applied and confirmed, and {later_requests} newer commits of this size fit \
              the retention budget, so its reply must still replay; a terminal \
@@ -236,7 +249,10 @@ async fn given_partition_batches_spent_request_ids_when_a_metadata_request_is_re
         Verdict::Success(replayed) => {
             assert_replayed_from_cache(&committed, &replayed, gapped_request);
         }
-        other => panic!(
+        other @ (Verdict::Rejected(_)
+        | Verdict::NoResultSection
+        | Verdict::Ignored
+        | Verdict::Evicted(_)) => panic!(
             "a metadata request above a partition-plane gap lost its dedup: request \
              {gapped_request} committed after {GAP_BATCHES} batches spent the ids below it, \
              so its retry must be answered from the cache rather than re-executed; the \
@@ -257,7 +273,12 @@ async fn given_partition_batches_spent_request_ids_when_a_metadata_request_is_re
         Verdict::Success(replayed) => {
             assert_replayed_from_cache(&committed, &replayed, gapped_request);
         }
-        other => panic!("changed payload must return the first metadata receipt: {other:?}"),
+        other @ (Verdict::Rejected(_)
+        | Verdict::NoResultSection
+        | Verdict::Ignored
+        | Verdict::Evicted(_)) => {
+            panic!("changed payload must return the first metadata receipt: {other:?}")
+        }
     }
     let observer = harness.tcp_root_client().await.unwrap();
     assert!(
@@ -376,7 +397,9 @@ async fn login_on(stream: &mut TcpStream, client: u128) -> Option<u64> {
         Verdict::Evicted(reason) => {
             panic!("register of client {client:#x} was evicted with reason {reason}")
         }
-        other => panic!("register of client {client:#x} did not commit: {other:?}"),
+        other @ (Verdict::Rejected(_) | Verdict::NoResultSection | Verdict::Ignored) => {
+            panic!("register of client {client:#x} did not commit: {other:?}")
+        }
     }
 }
 
@@ -398,7 +421,10 @@ async fn commit_request(
             Verdict::Rejected(code) if is_transient(code) && Instant::now() < deadline => {
                 sleep(RETRY_PAUSE).await;
             }
-            other => panic!("request {request} did not commit: {other:?}"),
+            other @ (Verdict::Rejected(_)
+            | Verdict::NoResultSection
+            | Verdict::Ignored
+            | Verdict::Evicted(_)) => panic!("request {request} did not commit: {other:?}"),
         }
     }
 }
@@ -431,10 +457,12 @@ async fn commit_batch(
             Exchange::Reply { status, .. } if is_transient(status) && Instant::now() < deadline => {
                 sleep(RETRY_PAUSE).await;
             }
-            other => panic!(
-                "batch at request {request} did not commit: {:?}",
-                other.verdict()
-            ),
+            other @ (Exchange::Reply { .. } | Exchange::Eviction { .. } | Exchange::Ignored) => {
+                panic!(
+                    "batch at request {request} did not commit: {:?}",
+                    other.verdict()
+                )
+            }
         }
     }
 }
@@ -457,7 +485,11 @@ async fn replay_request(
             Verdict::Rejected(code) if is_transient(code) && Instant::now() < deadline => {
                 sleep(RETRY_PAUSE).await;
             }
-            other => return other,
+            other @ (Verdict::Success(_)
+            | Verdict::Rejected(_)
+            | Verdict::NoResultSection
+            | Verdict::Ignored
+            | Verdict::Evicted(_)) => return other,
         }
     }
 }
@@ -596,7 +628,7 @@ async fn exchange(stream: &mut TcpStream, header: &RequestHeader, body: &Bytes) 
     }
 }
 
-fn is_transient(code: u32) -> bool {
+const fn is_transient(code: u32) -> bool {
     code == IggyError::TransientNotCommitted.as_code()
         || code == IggyError::TransientNotAccepted.as_code()
         || code == IggyError::NotPrimary.as_code()

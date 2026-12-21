@@ -15,5 +15,5 @@
 // specific language governing permissions and limitations
 // under the License.
 
-pub mod subtext;
-pub mod title;
+mod subtext;
+mod title;

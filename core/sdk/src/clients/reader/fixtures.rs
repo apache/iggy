@@ -29,7 +29,7 @@ use iggy_binary_protocol::requests::consumer_offsets::StoreConsumerOffsetRequest
 use iggy_binary_protocol::responses::consumer_offsets::ConsumerOffsetResponse;
 use iggy_binary_protocol::responses::messages::{
     FetchMessagesResponse, FetchMessagesSection, FetchMessagesSectionHeader,
-    PartitionRouteResponse, PollMessagesResponseHeader,
+    PartitionEpochRouteResponse, PollMessagesResponseHeader,
 };
 use iggy_binary_protocol::{WireDecode, WireEncode};
 use iggy_common::locking::{IggyRwLock, IggyRwLockFn};
@@ -54,14 +54,14 @@ pub(super) const PRIMARY: u8 = 0;
 const VIEW: u32 = 0;
 /// The history of a batch until a test changes it. Metadata revisions start at 1, so no real
 /// partition has the incarnation 0 of an uncaptured context.
-pub(crate) const CONTEXT: PartitionContext = PartitionContext {
+pub const CONTEXT: PartitionContext = PartitionContext {
     incarnation: 1,
     owner_generation: 0,
     metadata_op: 1,
 };
 
 /// A section as the server writes it: its table entry and its records.
-pub(crate) type Section = (FetchMessagesSectionHeader, Vec<u8>);
+pub type Section = (FetchMessagesSectionHeader, Vec<u8>);
 
 /// A reader on a client that never connects.
 pub(super) fn builder_for(consumer: Consumer) -> ReaderBuilder {
@@ -82,8 +82,9 @@ pub(super) fn builder_on(client: TcpClient, consumer: Consumer) -> ReaderBuilder
 /// store and delete that a test does not script.
 pub(super) async fn connect_to_one_replica() -> (TcpClient, Arc<FakeCluster>) {
     let cluster = FakeCluster::new(REPLICAS);
-    *cluster.route.lock().unwrap() = Some(PartitionRouteResponse {
+    *cluster.route.lock().unwrap() = Some(PartitionEpochRouteResponse {
         incarnation: CONTEXT.incarnation,
+        configuration_epoch: 0,
         metadata_op: CONTEXT.metadata_op,
         view: VIEW,
         partitions_count: PARTITIONS_COUNT,
@@ -123,7 +124,7 @@ pub(super) fn stored_offsets(cluster: &FakeCluster) -> Vec<u64> {
 }
 
 /// The reply of an offset lookup of `partition`, which is empty without a stored offset.
-pub(crate) fn lookup_answer(partition: u32, stored: Option<u64>) -> Answer {
+pub fn lookup_answer(partition: u32, stored: Option<u64>) -> Answer {
     Answer::Body(stored.map_or_else(Vec::new, |stored| {
         ConsumerOffsetResponse {
             partition_id: partition,
@@ -144,14 +145,14 @@ pub(super) fn partition_and_offsets(batch: &PolledMessages) -> (u32, Vec<u64>) {
     (batch.partition_id, offsets)
 }
 
-pub(crate) fn message_at(offset: u64) -> IggyMessage {
+pub fn message_at(offset: u64) -> IggyMessage {
     let mut message = IggyMessage::from_str("payload").unwrap();
     message.header.offset = offset;
     message
 }
 
 /// An unstamped batch of `partition` with one message at each of `offsets`.
-pub(crate) fn batch(
+pub fn batch(
     partition: u32,
     offsets: impl IntoIterator<Item = u64>,
     current_offset: u64,
@@ -165,7 +166,7 @@ pub(crate) fn batch(
 }
 
 /// [`batch`] in the history `context`.
-pub(crate) fn batch_in(
+pub fn batch_in(
     partition: u32,
     offsets: impl IntoIterator<Item = u64>,
     current_offset: u64,
@@ -184,7 +185,7 @@ pub(crate) fn batch_in(
 /// A section of `partition` with one empty message at each of `offsets`, after which the
 /// partition continues at `next_offset`. A zeroed frame is such a message, and the client does
 /// not check its checksum.
-pub(crate) fn served(partition: u32, offsets: &[u64], next_offset: u64) -> Section {
+pub fn served(partition: u32, offsets: &[u64], next_offset: u64) -> Section {
     let mut records = Vec::new();
     for offset in offsets {
         let mut batch = vec![0; BATCH_HEADER_SIZE + BATCH_MESSAGE_HEADER_SIZE];
@@ -207,11 +208,7 @@ pub(crate) fn served(partition: u32, offsets: &[u64], next_offset: u64) -> Secti
 
 /// A section that refuses `partition` with `error`.
 /// A poll reply of `partition` that carries the history `context`.
-pub(crate) fn polled_answer_in(
-    partition: u32,
-    offsets: &[u64],
-    context: PartitionContext,
-) -> Answer {
+pub fn polled_answer_in(partition: u32, offsets: &[u64], context: PartitionContext) -> Answer {
     let next_offset = offsets.last().map_or(0, |last| last + 1);
     let (section, records) = served(partition, offsets, next_offset);
     let mut body = PollMessagesResponseHeader {
@@ -226,7 +223,7 @@ pub(crate) fn polled_answer_in(
     Answer::Body(body)
 }
 
-pub(crate) fn refused(partition: u32, error: &IggyError) -> Section {
+pub fn refused(partition: u32, error: &IggyError) -> Section {
     let header = FetchMessagesSectionHeader {
         partition_id: partition,
         status: error.as_code(),
@@ -240,7 +237,7 @@ pub(crate) fn refused(partition: u32, error: &IggyError) -> Section {
 }
 
 /// The body of a fetch reply with `served`, as the server writes it.
-pub(crate) fn fetch_body(served: &[Section]) -> Bytes {
+pub fn fetch_body(served: &[Section]) -> Bytes {
     FetchMessagesResponse {
         sections: served
             .iter()
@@ -255,6 +252,6 @@ pub(crate) fn fetch_body(served: &[Section]) -> Bytes {
 }
 
 /// The sections of a fetch reply with `served`, as the client returns them.
-pub(crate) fn sections(served: &[Section]) -> Vec<FetchedSection> {
+pub fn sections(served: &[Section]) -> Vec<FetchedSection> {
     FetchedSection::from_reply(&fetch_body(served)).unwrap()
 }

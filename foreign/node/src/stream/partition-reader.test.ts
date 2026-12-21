@@ -1184,6 +1184,17 @@ describe('partition reader', () => {
       PollingStrategyKind.Next, [1n]]);
   });
 
+  it('waits on a new arrival after the last wait was aborted', async () => {
+    const reader = await open(new FakeTopic(0n), [1], { commit: CommitPolicy.OnRead });
+    try {
+      const waited = reader['arrival'];
+      await assert.rejects(reader.next({ signal: AbortSignal.timeout(20) }));
+      assert.notEqual(reader['arrival'], waited);
+    } finally {
+      await reader.close();
+    }
+  });
+
   it('ends a catch-up whose read by offset finds nothing, reports the lost range and reads on', async () => {
     const topic = new FakeTopic(8n);
     const reader = await open(topic, [1], { commit: CommitPolicy.OnRead });
@@ -3185,7 +3196,11 @@ describe('partition reader', () => {
       topic.routeLookupsHang = true;
       const reader = await open(topic, [1], { commit: CommitPolicy.OnRead }, start);
       if (lookedUp) {
-        await assert.rejects(reader.next({ signal: AbortSignal.timeout(300) }));
+        const cancellation = new AbortController();
+        const pending = assert.rejects(reader.next({ signal: cancellation.signal }), /stop before delivery/);
+        await waitFor(() => topic.offsetLookups.length > 0 && topic.routeLookups > 0, 'the reader did not look up the offset and route');
+        cancellation.abort(new Error('stop before delivery'));
+        await pending;
         assert.deepEqual(topic.offsetLookups, [1]);
       }
       topic.uncertainWriteLands = true;
@@ -3524,6 +3539,73 @@ describe('partition reader', () => {
     const settled = syncs.map((at) => at - started).filter((at) => at >= SETTLED_AFTER_MS && at < SETTLED_UNTIL_MS);
     assert.ok(settled.length >= 1 && settled.length <= 2,
       `${settled.length} of ${syncs.length} syncs came ${SETTLED_AFTER_MS} to ${SETTLED_UNTIL_MS} ms after the start`);
+  });
+
+  for (const [when, passes, joins, leaves] of [['before', 0, 1, 0], ['during', 1, 2, 1]] as const) {
+    it(`refuses a topic that was replaced ${when} a rejoin`, async () => {
+      const topic = new FakeTopic(0n);
+      topic.assigned = [1];
+      const client = topic.client();
+      let checks = 0;
+      const reader = await PartitionReader.openChecked(async () => client, {
+        streamId: 1, topicId: 2, consumer: { kind: ConsumerKind.Group, id: 5 }, options: { maxWait: 100 }, retryInterval: 60_000
+      }, async () => {
+        checks += 1;
+        if (checks > passes) throw responseError(0, 2010);
+      });
+      try {
+        await once(topic.emitter, 'synced');
+        topic.forgottenRefusal = 5009;
+        await assert.rejects(reader.next({ signal: AbortSignal.timeout(5_000) }),
+          (error: ReadError) => (error.error as ResponseError).errorCode === 2010);
+        assert.deepEqual([topic.joins.length, topic.leaves], [joins, leaves]);
+      } finally {
+        await reader.close();
+      }
+    });
+  }
+
+  it('starts no read until a rejoin passed its check', async () => {
+    const topic = new FakeTopic(0n);
+    topic.assigned = [1];
+    const client = topic.client();
+    let checks = 0;
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => { release = resolve; });
+    const reader = await PartitionReader.openChecked(async () => client, {
+      streamId: 1, topicId: 2, consumer: { kind: ConsumerKind.Group, id: 5 }, options: { maxWait: 100 }, retryInterval: 5
+    }, async () => {
+      checks += 1;
+      if (checks > 1) await released;
+    });
+    try {
+      await once(topic.emitter, 'synced');
+      topic.forgottenRefusal = CONSUMER_GROUP_MEMBER_NOT_FOUND;
+      await waitFor(() => checks === 2, 'the second join was not checked');
+      const reads = topic.reads.length;
+      topic.limit = 2n;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      assert.deepEqual([topic.joins.length, topic.reads.length], [2, reads]);
+      release();
+      assert.deepEqual(offsets([await reader.next({ signal: AbortSignal.timeout(2_000) })]), [0n, 1n]);
+    } finally {
+      release();
+      await reader.close();
+    }
+  });
+
+  it('opens a group consumer as the callback of a map, which passes an index too, and joins again', async () => {
+    const topic = new FakeTopic(0n);
+    topic.assigned = [1];
+    const client = topic.client();
+    const requests = [{ name: 'readers', streamId: 1, topicId: 2, createGroup: false }];
+    const [consumer] = await Promise.all(requests.map(openConsumerGroup(async () => client)));
+    try {
+      topic.emitter.emit('sessionReset');
+      await waitFor(() => topic.joins.length === 2, 'the member did not join again');
+    } finally {
+      await consumer.shutdown();
+    }
   });
 
   it('joins again and syncs at once when a read finds the member gone, without waiting for the pause', async () => {

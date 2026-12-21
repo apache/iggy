@@ -27,6 +27,7 @@ use std::borrow::Cow;
 /// Wire format: `[operation_id:8][revision:8][node_id:1][existing:1]`
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ManageClusterResponse {
+    /// Id of the operation that the request started or names.
     pub operation_id: u64,
     /// The membership revision after the request.
     pub revision: u64,

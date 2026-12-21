@@ -64,6 +64,7 @@ rmcp = { workspace = true, features = [
     "transport-streamable-http-client-reqwest",
 ] }
 serde_json = { workspace = true }
+server_common = { workspace = true, features = ["direct-io-tests"] }
 # Starts Floci, the S3 store of the tests that run tiered storage on s3.
 testcontainers = { workspace = true }
 tokio = { workspace = true }
@@ -78,6 +79,7 @@ cfg_aliases = { workspace = true }
 
 [dev-dependencies]
 assert_cmd = { workspace = true }
+aws-lc-rs = { workspace = true }
 base64 = { workspace = true }
 blake3 = { workspace = true }
 bytemuck = { workspace = true }
@@ -88,19 +90,22 @@ dtor = { workspace = true }
 figment = { workspace = true }
 hex = { workspace = true }
 humantime = { workspace = true }
+# The tests build `iggy` with the shared memory link. A dev-dependency keeps
+# the feature out of the builds of crates that depend on this one.
+iggy = { workspace = true, features = ["ipc"] }
 iggy-cli = { workspace = true }
 jsonwebtoken = { workspace = true }
 keyring-core = { workspace = true }
+peer_link = { workspace = true }
 predicates = { workspace = true }
-ring = { workspace = true }
 secrecy = { workspace = true }
 serde = { workspace = true }
 serial_test = { workspace = true }
-server_common = { workspace = true }
 sysinfo = { workspace = true }
 tempfile = { workspace = true }
 test-case = { workspace = true }
 twox-hash = { workspace = true }
+upgrade = { workspace = true }
 zip = { workspace = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))'.dev-dependencies]

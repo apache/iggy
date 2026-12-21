@@ -48,11 +48,13 @@ pub enum PartitionResizePolicy {
 }
 
 impl PartitionResizePolicy {
+    /// Whether the topic may add partitions.
     #[must_use]
     pub const fn allows_growth(self) -> bool {
         matches!(self, Self::Mutable | Self::GrowOnly)
     }
 
+    /// Whether the topic may delete partitions.
     #[must_use]
     pub const fn allows_shrink(self) -> bool {
         matches!(self, Self::Mutable)

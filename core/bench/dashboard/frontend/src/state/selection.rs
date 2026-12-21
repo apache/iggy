@@ -28,7 +28,7 @@ use yew::prelude::*;
 /// The compare page shows at most this many runs, so a selection can't hold more.
 pub const MAX_COMPARED_RUNS: usize = 3;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Selection<Id> {
     /// In pick order, without repeats.
     runs: Vec<Id>,
@@ -67,7 +67,7 @@ impl<Id: Copy + PartialEq> Selection<Id> {
         self.runs.contains(&run)
     }
 
-    pub fn is_full(&self) -> bool {
+    pub const fn is_full(&self) -> bool {
         self.runs.len() >= MAX_COMPARED_RUNS
     }
 }
@@ -198,7 +198,10 @@ mod tests {
         );
 
         assert_eq!(selection.runs(), [run(5), run(6), run(7)]);
-        assert!(after(selection, [SelectionAction::Clear]).runs().is_empty());
+        assert_eq!(
+            after(selection, [SelectionAction::Clear]).runs(),
+            Vec::<Uuid>::new()
+        );
     }
 
     #[test]

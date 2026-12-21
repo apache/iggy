@@ -21,13 +21,12 @@ use serial_test::parallel;
 #[tokio::test]
 #[parallel]
 pub async fn should_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::help_message();
+    let iggy_cmd_test = IggyCmdTest::help_message();
 
-    iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
-            vec!["help"],
-            format!(
-                r#"CLI for Iggy message streaming platform
+    iggy_cmd_test.execute_test_for_help_command(&TestHelpCmd::new(
+        vec!["help"],
+        format!(
+            r#"CLI for Iggy message streaming platform
 
 {USAGE_PREFIX} [OPTIONS] [COMMAND]
 
@@ -51,6 +50,7 @@ Commands:
   consumer-offset  consumer offset operations [alias: o]
   message          message operations [alias: m]
   context          context operations [alias: ctx]
+  connector        connectors runtime operations [alias: conn]
   login            login to Iggy server [alias: li]
   logout           logout from Iggy server [alias: lo]
   session          login session operations [alias: sess]
@@ -246,13 +246,29 @@ Options:
 {CLAP_INDENT}
           [possible values: bash, elvish, fish, powershell, zsh]
 
+      --connectors-api-url <CONNECTORS_API_URL>
+          Connectors runtime HTTP API base URL
+{CLAP_INDENT}
+          Used by the connector commands. Falls back to the active context,
+          defaulting to http://localhost:8081.
+
+      --connectors-api-key <CONNECTORS_API_KEY>
+          Connectors runtime HTTP API key
+{CLAP_INDENT}
+          Sent as the api-key header. Falls back to IGGY_CONNECTORS_API_KEY,
+          then to the active context. When no key is set and the runtime
+          answers 401 on a terminal, the key is prompted for and the request
+          retried once.
+
+      --connectors-tls-ca-file <CONNECTORS_TLS_CA_FILE>
+          CA certificate file for a connectors runtime that uses TLS
+
   -h, --help
           Print help (see a summary with '-h')
 
   -V, --version
           Print version
 "#,
-            ),
-        ))
-        .await;
+        ),
+    ));
 }

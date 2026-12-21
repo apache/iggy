@@ -38,7 +38,6 @@ use std::rc::Rc;
 /// # Errors
 /// As [`metadata_changes_page`], plus `InvalidCommand` for a body that does
 /// not decode and `Unauthenticated` without a caller.
-#[allow(clippy::future_not_send)]
 pub async fn metadata_changes_reply<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     body: &[u8],
@@ -71,7 +70,6 @@ where
 /// `InvalidCommand` for a request the rules refuse, `Unauthorized` when the
 /// caller lost the grant, `TransientNotAccepted` when no coherent image was
 /// captured or shard 0 did not answer within the read budget.
-#[allow(clippy::future_not_send)]
 pub async fn metadata_changes_page<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     query: MetadataChangesQuery,

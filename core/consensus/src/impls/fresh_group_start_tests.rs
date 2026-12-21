@@ -15,12 +15,122 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::{JoinMode, ViewRestore, VsrConsensus, fresh_group_start};
-use crate::LocalPipeline;
-use crate::test_bus::NoopBus;
+use super::{
+    ConsensusTimers, HeartbeatSchedule, JoinMode, PlaneKind, Status, ViewRestore, VsrAction,
+    VsrConsensus, VsrRestore, fresh_group_start,
+};
+use crate::test_bus::{NoopBus, advance_and_tick};
+use crate::vsr_timeout::TimeoutKind;
+use crate::{LocalPipeline, ReplicaSet};
 use server_common::sharding::METADATA_GROUP;
 
 const CREATED_VIEW: u32 = 4;
+const PARTITION_GROUP: u64 = 7;
+const INCARNATION: u128 = 99;
+
+/// Intervals unlike every built-in one, so a timer left on its default shows.
+fn configured_timers() -> ConsensusTimers {
+    ConsensusTimers {
+        heartbeat: HeartbeatSchedule::default(),
+        prepare_ticks: 3,
+        view_change_retransmit_ticks: 5,
+        view_change_status_ticks: 7,
+        request_start_view_ticks: 11,
+        probe_attempts_max: 2,
+    }
+}
+
+fn restored(timers: &ConsensusTimers, join: JoinMode) -> VsrConsensus<NoopBus> {
+    VsrConsensus::restored(
+        1,
+        0,
+        ReplicaSet::all(3),
+        PARTITION_GROUP,
+        NoopBus,
+        LocalPipeline::new(),
+        VsrRestore {
+            timers,
+            durable_view: Some((CREATED_VIEW, CREATED_VIEW)),
+            view_fallback: None,
+            seed_view: None,
+            incarnation: Some(INCARNATION),
+            join,
+        },
+    )
+}
+
+/// Every plane boots through `restored`, so the configured timers, the
+/// boot incarnation and the durable view must all land there.
+#[test]
+fn given_configured_timers_when_restoring_should_run_each_timer_at_its_interval() {
+    let timers = configured_timers();
+    let consensus = restored(&timers, JoinMode::Init);
+    assert_eq!(consensus.view(), CREATED_VIEW);
+    assert_eq!(consensus.incarnation(), INCARNATION);
+    assert_eq!(
+        consensus.request_start_view_ticks(),
+        timers.request_start_view_ticks
+    );
+
+    for (kind, ticks) in [
+        (TimeoutKind::Prepare, timers.prepare_ticks),
+        (
+            TimeoutKind::StartViewChangeMessage,
+            timers.view_change_retransmit_ticks,
+        ),
+        (
+            TimeoutKind::DoViewChangeMessage,
+            timers.view_change_retransmit_ticks,
+        ),
+        (
+            TimeoutKind::ViewChangeStatus,
+            timers.view_change_status_ticks,
+        ),
+        (
+            TimeoutKind::RequestStartViewMessage,
+            timers.request_start_view_ticks,
+        ),
+    ] {
+        let mut timeouts = consensus.timeouts.borrow_mut();
+        timeouts.start(kind);
+        for _ in 1..ticks {
+            timeouts.clock().advance();
+        }
+        assert!(!timeouts.fired(kind), "{kind:?} fired early");
+        timeouts.clock().advance();
+        assert!(timeouts.fired(kind), "{kind:?} fired late");
+        timeouts.stop(kind);
+    }
+}
+
+/// With nobody answering, the probe gives up on the configured attempt and
+/// elects.
+#[test]
+fn given_a_probe_attempt_ceiling_when_nobody_answers_should_elect_on_that_attempt() {
+    const TICKS_MAX: u64 = 1_000;
+    let timers = configured_timers();
+    let consensus = restored(
+        &timers,
+        JoinMode::ProbeAsBackup {
+            await_state_transfer: false,
+        },
+    );
+    assert_eq!(consensus.status(), Status::Recovering);
+
+    let mut probes = 0;
+    for _ in 0..TICKS_MAX {
+        let actions = advance_and_tick(&consensus, PlaneKind::Partitions);
+        probes += actions
+            .iter()
+            .filter(|action| matches!(action, VsrAction::SendRequestStartView { .. }))
+            .count();
+        if consensus.status() != Status::Recovering {
+            break;
+        }
+    }
+    assert_eq!(consensus.status(), Status::ViewChange);
+    assert_eq!(probes, timers.probe_attempts_max as usize - 1);
+}
 
 /// Fresh replicas must agree on the committed assignment's initial view,
 /// including a chosen view above zero, before the group starts serving.

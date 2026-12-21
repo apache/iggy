@@ -15,8 +15,6 @@
 // specific language governing permissions and limitations
 // under the License.
 
-#![allow(clippy::cast_precision_loss)]
-
 use super::individual::calculate_percentile;
 use bench_report::latency_distribution::{
     DistributionPercentiles, HistogramBin, LatencyDistribution, LogNormalParams,
@@ -39,6 +37,8 @@ pub fn compute_latency_distribution(sorted_latencies_ms: &[f64]) -> LatencyDistr
         p50_ms: calculate_percentile(sorted_latencies_ms, 50.0),
         p95_ms: calculate_percentile(sorted_latencies_ms, 95.0),
         p99_ms: calculate_percentile(sorted_latencies_ms, 99.0),
+        p999_ms: Some(calculate_percentile(sorted_latencies_ms, 99.9)),
+        p9999_ms: Some(calculate_percentile(sorted_latencies_ms, 99.99)),
     };
     let log_normal_params = estimate_log_normal(sorted_latencies_ms);
     let bins = build_histogram(sorted_latencies_ms, percentiles.p99_ms);
@@ -55,6 +55,10 @@ pub fn compute_latency_distribution(sorted_latencies_ms: &[f64]) -> LatencyDistr
 /// Samples beyond the upper limit are counted into the last bin.
 /// `Density = count / (total_samples * bin_width)`, so the histogram area
 /// sums to the fraction of data within the displayed range (~0.99).
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "`f64` holds integers up to 2^53 exactly, far above the counts, bytes and microseconds of one run"
+)]
 fn build_histogram(sorted: &[f64], p99: f64) -> Vec<HistogramBin> {
     let min_val = sorted[0];
     let max_val = (p99 * RANGE_FACTOR).min(sorted[sorted.len() - 1]);
@@ -96,6 +100,10 @@ fn build_histogram(sorted: &[f64], p99: f64) -> Vec<HistogramBin> {
     bins
 }
 
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "`f64` holds integers up to 2^53 exactly, far above the counts, bytes and microseconds of one run"
+)]
 fn estimate_log_normal(sorted: &[f64]) -> LogNormalParams {
     let positive: Vec<f64> = sorted.iter().copied().filter(|&x| x > 0.0).collect();
 
@@ -166,6 +174,9 @@ mod tests {
         assert!(dist.percentiles.p05_ms < dist.percentiles.p50_ms);
         assert!(dist.percentiles.p50_ms < dist.percentiles.p95_ms);
         assert!(dist.percentiles.p95_ms < dist.percentiles.p99_ms);
+        let tail = dist.percentiles.p999_ms.unwrap();
+        assert!(dist.percentiles.p99_ms < tail);
+        assert!(tail < dist.percentiles.p9999_ms.unwrap());
     }
 
     #[test]

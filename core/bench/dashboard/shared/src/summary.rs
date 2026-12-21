@@ -43,27 +43,43 @@ pub const UNCAPPED_HEADLINES: [Metric; 1] = [Metric::Throughput];
 /// workload label.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BenchmarkSummary {
+    /// Identifier of the run, from its report.
     pub uuid: Uuid,
     /// Start of the run, as recorded in the report.
     pub timestamp: String,
     /// For example `Pinned producer, 20 producers`.
     pub title: String,
+    /// Test environment label: `hardware.identifier`, else the server hostname.
     pub machine: String,
     /// The machine that ran the bench. In a cluster run, the server nodes are other machines.
     pub hardware: BenchmarkHardware,
+    /// Server nodes, `1` for a single-node run.
     pub nodes: usize,
     /// For display, for example `0.10.0-rc.1` or `0.10.0 at 91e020636`.
     pub version: String,
+    /// Where the run sorts on its history line.
     pub version_order: VersionOrder,
+    /// The `gitref` cut to at most 9 characters when it is a commit hash, for example
+    /// `71f29618b`.
+    /// `None` for a tag, a version or a branch.
     pub commit: Option<String>,
     /// The `gitref` is a release tag `server-X.Y.Z`. All other runs are builds.
     pub release: bool,
+    /// `--gitref`: the commit, branch or tag under test, else the version that the server
+    /// reported.
     pub gitref: Option<String>,
-    pub gitref_date: Option<String>,
+    pub(crate) gitref_date: Option<String>,
+    /// `--suite` label. A run is official when the configuration lists its suite, so a run
+    /// without a label never is.
     pub suite: Option<String>,
+    /// Decides comparability and the group that stands for the run.
     pub kind_family: KindFamily,
+    /// Every value that decides the workload of the run.
     pub workload_key: WorkloadKey,
+    /// Warnings that the numbers describe a different load from the one asked for. Empty for a
+    /// clean run.
     pub badges: Vec<Badge>,
+    /// Comparable metrics of each actor group, in report order.
     pub groups: Vec<GroupMetrics>,
 }
 
@@ -72,6 +88,7 @@ pub struct BenchmarkSummary {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Comparability {
+    /// The same workload on the same machine and topology.
     LikeForLike,
     /// The same workload on another machine or topology.
     EnvironmentDiffers,
@@ -84,6 +101,7 @@ pub enum Comparability {
 impl BenchmarkSummary {
     /// The thresholds decide the badges. They come from the configuration file that the server
     /// reads at start, so a summary never outlives its thresholds.
+    #[must_use]
     pub fn new(report: &BenchmarkReportLight, thresholds: &Thresholds) -> Self {
         let params = &report.params;
         let version = RunVersion::new(
@@ -120,6 +138,8 @@ impl BenchmarkSummary {
         }
     }
 
+    /// The history line of the run: its workload, machine and node count.
+    #[must_use]
     pub fn history_key(&self) -> HistoryKey {
         HistoryKey {
             workload: self.workload_key.clone(),
@@ -128,12 +148,15 @@ impl BenchmarkSummary {
         }
     }
 
+    /// The metrics of the `kind` group. `None` when the run has no such group.
+    #[must_use]
     pub fn group(&self, kind: GroupMetricsKind) -> Option<&GroupMetrics> {
         self.groups.iter().find(|group| group.kind == kind)
     }
 
     /// The numbers that the run page leads with, from the main group.
-    pub fn headline_metrics(&self) -> &'static [Metric] {
+    #[must_use]
+    pub const fn headline_metrics(&self) -> &'static [Metric] {
         if self.workload_key.rate_limit.is_some() {
             &RATE_LIMITED_HEADLINES
         } else {
@@ -141,6 +164,9 @@ impl BenchmarkSummary {
         }
     }
 
+    /// How comparable the results of this run and `other` are. The kind family weighs most,
+    /// then the workload key, then the machine and the node count.
+    #[must_use]
     pub fn comparability(&self, other: &Self) -> Comparability {
         if self.kind_family != other.kind_family {
             Comparability::DifferentWorkloads
@@ -156,6 +182,7 @@ impl BenchmarkSummary {
 
 impl Comparability {
     /// One plain sentence for a reader who doesn't know the bench.
+    #[must_use]
     pub const fn explanation(self) -> &'static str {
         match self {
             Self::LikeForLike => {
@@ -194,6 +221,7 @@ fn title(params: &BenchmarkParams) -> String {
 
 /// The actors of a run in plain words, for example `8 producers, 8 consumers`.
 /// `BenchmarkParams::format_actors_info` would write "1 Producers".
+#[must_use]
 pub fn actors(params: &BenchmarkParams) -> String {
     actor_counts(
         params.benchmark_kind,
@@ -204,6 +232,7 @@ pub fn actors(params: &BenchmarkParams) -> String {
 }
 
 /// The actors of a workload, as [`actors`] writes them.
+#[must_use]
 pub fn workload_actors(key: &WorkloadKey) -> String {
     actor_counts(key.kind, key.producers, key.consumers, key.consumer_groups)
 }
@@ -240,6 +269,7 @@ fn actor_counts(
 }
 
 /// The exact kind in plain words, for example `Pinned producer`.
+#[must_use]
 pub const fn kind_name(kind: BenchmarkKind) -> &'static str {
     match kind {
         BenchmarkKind::PinnedProducer => "Pinned producer",

@@ -15,12 +15,19 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    unused_results,
+    clippy::let_underscore_untyped,
+    reason = "test code discards the results that it does not assert on"
+)]
+
 use super::*;
 use crate::ViewChangeReason;
 use crate::test_bus::{NoopBus, advance_and_tick};
 use crate::vsr_timeout::TimeoutKind;
 use iggy_binary_protocol::CommitReplyEntry;
 use server_common::sharding::METADATA_GROUP;
+use server_common::tracing_capture::{LoggedEvent, logged_events};
 
 const WINDOW_TICKS: u64 = 8;
 
@@ -44,7 +51,7 @@ fn reply(replica: u8, counter: u64) -> CommitReplyEntry {
 }
 
 #[test]
-fn given_two_voters_when_a_leaving_backup_replies_should_keep_the_write_quorum() {
+fn given_two_voters_when_a_backup_declines_handoff_should_keep_its_copy_confirmed() {
     let consensus = primary(2);
     for _ in 0..3 * WINDOW_TICKS {
         for action in advance_and_tick(&consensus, PlaneKind::Metadata) {
@@ -61,6 +68,34 @@ fn given_two_voters_when_a_leaving_backup_replies_should_keep_the_write_quorum()
         }
         assert!(consensus.is_acting_primary());
     }
+    assert_eq!(
+        consensus.confirmed_in_sync_nodes(crate::MEMBER_LAG_MAX),
+        Some(0b11)
+    );
+}
+
+#[test]
+fn given_an_unavailable_copy_when_a_backup_replies_should_keep_quorum_without_confirming_it() {
+    let consensus = primary(2);
+    for _ in 0..3 * WINDOW_TICKS {
+        for action in advance_and_tick(&consensus, PlaneKind::Metadata) {
+            if let VsrAction::SendCommit {
+                timestamp_monotonic,
+                ..
+            } = action
+            {
+                consensus.handle_commit_reply(&CommitReplyEntry {
+                    flags: CommitReplyEntry::COPY_UNAVAILABLE,
+                    ..reply(1, timestamp_monotonic)
+                });
+            }
+        }
+        assert!(consensus.is_acting_primary());
+    }
+    assert_eq!(
+        consensus.confirmed_in_sync_nodes(crate::MEMBER_LAG_MAX),
+        Some(1)
+    );
 }
 
 #[test]
@@ -312,6 +347,62 @@ fn given_replies_that_stop_after_a_check_when_one_window_passes_should_step_down
     );
 }
 
+/// At five replicas the write quorum is the primary and two members. Member
+/// 1 answers to the end and member 2 stops, so the step-down warning counts
+/// the primary and member 1 as responding, and not member 2, whose last
+/// answer leaves the window on the very tick of the step-down.
+#[test]
+fn given_a_quorum_member_that_stops_answering_when_the_primary_steps_down_should_warn_with_the_members_still_answering()
+ {
+    const STEADY: u8 = 1;
+    const STOPPING: u8 = 2;
+    const STOPS_AFTER_TICK: u64 = WINDOW_TICKS + 1;
+    let consensus = primary(5);
+    let mut tick = 0;
+    let events = logged_events(|| {
+        while consensus.is_acting_primary() && tick < 3 * WINDOW_TICKS {
+            tick += 1;
+            for action in advance_and_tick(&consensus, PlaneKind::Metadata) {
+                if let VsrAction::SendCommit {
+                    timestamp_monotonic,
+                    ..
+                } = action
+                {
+                    consensus.handle_commit_reply(&reply(STEADY, timestamp_monotonic));
+                    if tick <= STOPS_AFTER_TICK {
+                        consensus.handle_commit_reply(&reply(STOPPING, timestamp_monotonic));
+                    }
+                }
+            }
+        }
+    });
+
+    assert_eq!(tick, STOPS_AFTER_TICK + WINDOW_TICKS);
+    assert_eq!(
+        events
+            .into_iter()
+            .filter(|event| event.level == tracing::Level::WARN)
+            .collect::<Vec<_>>(),
+        [LoggedEvent {
+            target: "consensus::impls",
+            level: tracing::Level::WARN,
+            fields: vec![
+                (
+                    "message",
+                    "primary lost heartbeat quorum; relinquishing leadership and probing \
+                     the view"
+                        .to_owned()
+                ),
+                ("namespace_raw", METADATA_GROUP.to_string()),
+                ("quorum", "3".to_owned()),
+                ("replica", "0".to_owned()),
+                ("responding", "2".to_owned()),
+                ("view", "0".to_owned()),
+            ],
+        }]
+    );
+}
+
 /// Answer every heartbeat for three windows from each member but `silent`,
 /// flagging those in `fenced`, and return the primary's status.
 fn leading_after_answers(
@@ -337,4 +428,147 @@ fn leading_after_answers(
         }
     }
     consensus.status()
+}
+/// A reply answers a heartbeat of this group only, so replies stamped with
+/// another group keep no write quorum alive.
+#[test]
+fn given_replies_stamped_with_another_group_when_windows_pass_should_step_down() {
+    const OTHER_GROUP: u64 = METADATA_GROUP + 1;
+    let consensus = primary(3);
+    for _ in 0..3 * WINDOW_TICKS {
+        for action in advance_and_tick(&consensus, PlaneKind::Metadata) {
+            if let VsrAction::SendCommit {
+                timestamp_monotonic,
+                ..
+            } = action
+            {
+                for member in 1..consensus.replica_count() {
+                    consensus.handle_commit_reply(&CommitReplyEntry {
+                        group: OTHER_GROUP,
+                        ..reply(member, timestamp_monotonic)
+                    });
+                }
+            }
+        }
+    }
+    assert_eq!(consensus.status(), Status::Recovering);
+}
+
+#[test]
+fn given_an_idle_partition_when_a_backup_stops_replying_should_expire_its_copy() {
+    let consensus = primary(3);
+    assert_eq!(
+        consensus.confirmed_in_sync_nodes(crate::MEMBER_LAG_MAX),
+        Some(1)
+    );
+    let mut first = true;
+    for _ in 0..3 * WINDOW_TICKS {
+        for action in advance_and_tick(&consensus, PlaneKind::Metadata) {
+            if let VsrAction::SendCommit {
+                timestamp_monotonic,
+                ..
+            } = action
+            {
+                consensus.handle_commit_reply(&reply(1, timestamp_monotonic));
+                if first {
+                    consensus.handle_commit_reply(&reply(2, timestamp_monotonic));
+                    assert_eq!(
+                        consensus.confirmed_in_sync_nodes(crate::MEMBER_LAG_MAX),
+                        Some(0b111)
+                    );
+                    first = false;
+                }
+            }
+        }
+    }
+    assert_eq!(
+        consensus.confirmed_in_sync_nodes(crate::MEMBER_LAG_MAX),
+        Some(0b011)
+    );
+    consensus.reset_quorum_window();
+    consensus.commit_announcements.borrow_mut().reset();
+    assert_eq!(
+        consensus.confirmed_in_sync_nodes(crate::MEMBER_LAG_MAX),
+        Some(1)
+    );
+}
+
+#[test]
+fn given_a_newer_fence_when_an_older_heartbeat_arrives_should_keep_the_copy_unconfirmed() {
+    let mut progress = ReplicaCommitProgress::default();
+    progress.record_service_reply(5, true);
+    progress.record_service_reply(8, false);
+    progress.record_service_reply(6, true);
+    progress.record_service_reply(8, true);
+    assert!(!progress.recently_serving(9, WINDOW_TICKS));
+    progress.record_service_reply(10, true);
+    progress.record_service_reply(7, false);
+    assert!(progress.recently_serving(11, WINDOW_TICKS));
+    assert!(!progress.recently_serving(10 + WINDOW_TICKS, WINDOW_TICKS));
+}
+
+#[test]
+fn given_a_registered_backup_when_it_restarts_should_discard_its_service_reply() {
+    let consensus = primary(3);
+    consensus.set_incarnation(1);
+    let challenge = consensus.peer_challenge(1).unwrap();
+    assert!(consensus.register_peer_incarnation(1, challenge, 2));
+    drop(advance_and_tick(&consensus, PlaneKind::Metadata));
+    consensus.commit_announcements.borrow_mut().replicas[1]
+        .record_service_reply(consensus.now_ticks(), true);
+    assert_eq!(
+        consensus.confirmed_in_sync_nodes(crate::MEMBER_LAG_MAX),
+        Some(3)
+    );
+    let restart_challenge = consensus.peer_challenge(1).unwrap();
+    assert!(consensus.register_peer_incarnation(1, restart_challenge, 3));
+    assert_eq!(
+        consensus.confirmed_in_sync_nodes(crate::MEMBER_LAG_MAX),
+        Some(1)
+    );
+}
+
+#[test]
+fn given_backup_acks_when_checking_a_commit_point_should_confirm_only_members_holding_it_in_this_view()
+ {
+    const COMMIT: u64 = 5;
+    let consensus = primary(3);
+    let serve = |group: &VsrConsensus<NoopBus>| {
+        let now = group.now_ticks();
+        for member in 1..3 {
+            group.commit_announcements.borrow_mut().replicas[member]
+                .record_service_reply(now, true);
+        }
+    };
+    drop(advance_and_tick(&consensus, PlaneKind::Metadata));
+    serve(&consensus);
+    consensus.note_backup_ack(1, COMMIT);
+    consensus.note_backup_ack(2, COMMIT - 1);
+    assert_eq!(
+        consensus.confirmed_nodes_holding(COMMIT, crate::MEMBER_LAG_MAX),
+        Some(0b011),
+        "a backup whose ack stops below the commit point holds no evidence for it"
+    );
+    assert_eq!(
+        consensus.confirmed_nodes_holding(COMMIT - 1, crate::MEMBER_LAG_MAX),
+        Some(0b111)
+    );
+
+    consensus.commit_announcements.borrow_mut().reset();
+    serve(&consensus);
+    assert_eq!(
+        consensus.confirmed_nodes_holding(COMMIT, crate::MEMBER_LAG_MAX),
+        Some(0b001),
+        "acks of an earlier view are no evidence in this one"
+    );
+    consensus.view_start_head.set(COMMIT);
+    assert_eq!(
+        consensus.confirmed_nodes_holding(COMMIT, crate::MEMBER_LAG_MAX),
+        Some(0b111),
+        "every member serving the view holds the log it started with"
+    );
+    assert_eq!(
+        consensus.confirmed_nodes_holding(COMMIT + 1, crate::MEMBER_LAG_MAX),
+        Some(0b001)
+    );
 }

@@ -309,7 +309,7 @@ async fn reconcile_defers_rebuild_while_confirm_remove_in_flight() {
     // A pass with no inline drain must defer: the partition stays in the
     // map, stays tombstoned, and its directory is untouched (teardown
     // was NOT re-driven).
-    reconcile_once(&ctx).await;
+    Box::pin(reconcile_once(&ctx)).await;
     assert!(
         partitions.contains(&ns),
         "defer must leave the partition in the map"
@@ -412,7 +412,10 @@ async fn reconcile_lifts_boot_fence_once_namespace_leaves_target() {
             shard::ShardFrame::Lifecycle(shard::LifecycleFrame::MetadataSubmit(
                 shard::MetadataSubmit::CompleteLifecycle { request, .. },
             )) => Some(request),
-            _ => None,
+            shard::ShardFrame::Consensus { .. }
+            | shard::ShardFrame::Replica { .. }
+            | shard::ShardFrame::Lifecycle(_)
+            | _ => None,
         })
         .collect();
     assert_eq!(
@@ -921,7 +924,7 @@ async fn apply_discards_insert_owned_for_tombstoned_namespace() {
 
     // Stage the build without applying it, then fence: models a
     // tombstone landing between the reconciler pass and the pump drain.
-    reconcile_once(&ctx).await;
+    Box::pin(reconcile_once(&ctx)).await;
     assert!(shard.has_staged_insert_owned(ns));
     partitions.tombstone(ns);
     shard.apply_reconcile_ops();
@@ -996,7 +999,7 @@ async fn reconcile_rebuilds_after_deferred_confirm_remove_drains() {
     .expect("teardown disk delete succeeds");
     shard.enqueue_reconcile_op(ReconcileOp::ConfirmRemove { namespace: ns });
 
-    reconcile_once(&ctx).await;
+    Box::pin(reconcile_once(&ctx)).await;
     assert!(
         partitions.is_tombstoned(&ns),
         "the pass under test must be the deferring one"
@@ -1104,4 +1107,83 @@ async fn given_live_partition_when_its_routing_row_is_lost_should_rewrite_the_ro
         Path::new(&partition_dir).exists(),
         "its files must stay on disk"
     );
+}
+
+#[compio::test]
+async fn given_a_parked_poll_when_reconciler_tombstones_the_partition_should_wake_before_confirm_remove()
+ {
+    let tmp = TempDir::new().expect("tempdir for system path");
+    let config = test_config(&tmp);
+    let mux = TestMux::default();
+    mux.users().ensure_root_user("iggy", "password-hash");
+    seed_stream(&mux, 1, "stream-tombstone-wake");
+    seed_topic(&mux, 2, 0, "topic-tombstone-wake", vec![assignment(0, 1)]);
+
+    let shard = build_test_shard(0, &config, mux);
+    let ctx = make_ctx(Rc::clone(&shard), Rc::new(config));
+    let ns = IggyNamespace::new(0, 0, 0);
+
+    reconcile_pass(&ctx).await;
+    assert!(shard.plane.partitions().contains(&ns));
+
+    let metadata = shard
+        .plane
+        .metadata()
+        .mux_stm
+        .streams()
+        .poll_metadata(ns, None, 41)
+        .expect("poll metadata");
+    let request = shard::DeferredPollRequest::new(
+        partitions::PollingConsumer::Consumer(1, 0),
+        partitions::PollingArgs::new(iggy_common::PollingStrategy::offset(0), 1, false),
+        metadata,
+        shard::DeferredPollContext {
+            session: None,
+            user_id: 0,
+            credential: None,
+            quota: shard::PollQuotaIdentity::Session(41),
+            primary: false,
+        },
+        iggy_common::DeferredPollOptions {
+            max_wait: Duration::from_secs(5).into(),
+            min_count: 1,
+            request_timeout: Duration::from_secs(15).into(),
+            ..Default::default()
+        },
+    )
+    .with_deadlines(u64::MAX, u64::MAX);
+    let (reply_tx, reply_rx) = shard::channel(1);
+    shard.admit_deferred_poll(ns, request, &reply_tx);
+    shard.service_deferred_polls().await;
+    let initial = reply_rx.try_recv();
+    assert!(
+        matches!(initial, Err(crossfire::TryRecvError::Empty)),
+        "the poll must park while the partition is empty and live: {initial:?}"
+    );
+
+    // Delete the topic so the reconciler tombstones the partition and removes
+    // its routing row; run `reconcile_once` without draining `ConfirmRemove`.
+    seed_delete_topic(&shard.plane.metadata().mux_stm, 3, 0, 0);
+    Box::pin(reconcile_once(&ctx)).await;
+    assert!(
+        shard.plane.partitions().is_tombstoned(&ns),
+        "reconcile_once must tombstone the departing partition"
+    );
+    assert!(
+        shard.plane.partitions().contains(&ns),
+        "ConfirmRemove has not drained yet"
+    );
+
+    shard.service_deferred_polls().await;
+    let reply = reply_rx.try_recv();
+    assert!(
+        matches!(
+            reply,
+            Ok(shard::PartitionReadReply::Rejected(
+                iggy_common::IggyError::TransientNotAccepted
+            ))
+        ),
+        "the parked poll must wake at the tombstone before ConfirmRemove: {reply:?}"
+    );
+    assert!(reply_rx.try_recv().is_err(), "one answer");
 }

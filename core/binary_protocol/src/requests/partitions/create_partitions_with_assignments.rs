@@ -23,13 +23,27 @@ use crate::primitives::partition_assignment::{
 use crate::requests::partitions::CreatePartitionsRequest;
 use bytes::{BufMut, BytesMut};
 
+#[expect(
+    clippy::panic,
+    reason = "callers pass the size of a `CreatePartitionsRequest` (at most 518 bytes) and one \
+              assignment per partition of its `u32` `partitions_count`, and `encode` has no \
+              error path"
+)]
 fn usize_to_u32(value: usize, context: &str) -> u32 {
     u32::try_from(value).unwrap_or_else(|_| panic!("{context} exceeds u32"))
 }
 
+/// Prepare-resolved `CreatePartitions`: the client request with the assignments that the
+/// metadata primary chose.
+///
+/// Wire format:
+/// `[request_len:u32][CreatePartitionsRequest][count:u32][assignment]*[members]`. Decode refuses
+/// a count other than `request.partitions_count`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreatePartitionsWithAssignmentsRequest {
+    /// The client request as it was sent.
     pub request: CreatePartitionsRequest,
+    /// One assignment per new partition, as many as `request.partitions_count`.
     pub partitions: Vec<CreatedPartitionAssignment>,
 }
 
@@ -112,8 +126,8 @@ impl WireDecode for CreatePartitionsWithAssignmentsRequest {
             CreatedPartitionAssignment::ENCODED_SIZE,
         ));
         for _ in 0..partitions_count {
-            let (partition, consumed) = CreatedPartitionAssignment::decode(&buf[offset..])?;
-            offset += consumed;
+            let (partition, partition_size) = CreatedPartitionAssignment::decode(&buf[offset..])?;
+            offset += partition_size;
             partitions.push(partition);
         }
         offset += decode_members(buf, offset, &mut partitions)?;
@@ -167,6 +181,33 @@ mod tests {
     }
 
     #[test]
+    fn given_member_lists_when_round_tripping_should_consume_every_byte() {
+        let assignment = |partition_id, members: Vec<u8>| CreatedPartitionAssignment {
+            initial_view: 9,
+            partition_id,
+            consensus_group_id: 11,
+            members,
+        };
+        let request = CreatePartitionsWithAssignmentsRequest {
+            request: CreatePartitionsRequest {
+                stream_id: WireIdentifier::numeric(1),
+                topic_id: WireIdentifier::numeric(2),
+                partitions_count: 2,
+            },
+            partitions: vec![assignment(3, vec![1, 2, 3]), assignment(4, vec![2, 3, 4])],
+        };
+        let bytes = request.to_bytes();
+        assert_eq!(
+            CreatePartitionsWithAssignmentsRequest::decode(&bytes),
+            Ok((request.clone(), bytes.len()))
+        );
+        assert_eq!(
+            CreatePartitionsWithAssignmentsRequest::decode_from(&bytes),
+            Ok(request)
+        );
+    }
+
+    #[test]
     fn given_malformed_assignments_when_decoding_should_reject() {
         let mut request = CreatePartitionsWithAssignmentsRequest {
             request: CreatePartitionsRequest {
@@ -200,6 +241,15 @@ mod tests {
                 .to_le_bytes(),
         );
         assert!(CreatePartitionsWithAssignmentsRequest::decode_from(&embedded_trailing).is_err());
+        assert_eq!(
+            CreatePartitionsWithAssignmentsRequest::decode_from(&bytes[..request_end]),
+            Err(WireError::UnexpectedEof {
+                offset: request_end,
+                need: 4,
+                have: 0
+            }),
+            "a body cut after the request lacks the assignment count"
+        );
         assert!(matches!(
             CreatePartitionsWithAssignmentsRequest::decode_from(&u32::MAX.to_le_bytes()),
             Err(WireError::UnexpectedEof { .. })

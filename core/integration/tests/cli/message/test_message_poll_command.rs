@@ -55,7 +55,10 @@ struct TestMessagePollCmd {
 }
 
 impl TestMessagePollCmd {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each argument sets one field of the test case, so a params struct would repeat the case struct"
+    )]
     fn new(
         stream_name: String,
         topic_name: String,
@@ -113,14 +116,14 @@ impl TestMessagePollCmd {
 
         // Use actual stream ID if available, otherwise use stream name as fallback
         if let Some(stream_id) = self.actual_stream_id {
-            command.push(format!("{}", stream_id));
+            command.push(format!("{stream_id}"));
         } else {
             command.push(self.stream_name.clone());
         }
 
         // Use actual topic ID if available, otherwise use topic name as fallback
         if let Some(topic_id) = self.actual_topic_id {
-            command.push(format!("{}", topic_id));
+            command.push(format!("{topic_id}"));
         } else {
             command.push(self.topic_name.clone());
         }
@@ -214,17 +217,14 @@ impl IggyCmdTestCase for TestMessagePollCmd {
     }
 
     fn verify_command(&self, command_state: Assert) {
-        let stream_id = if let Some(stream_id) = self.actual_stream_id {
-            format!("{}", stream_id)
-        } else {
-            self.stream_name.clone()
-        };
+        let stream_id = self.actual_stream_id.map_or_else(
+            || self.stream_name.clone(),
+            |stream_id| format!("{stream_id}"),
+        );
 
-        let topic_id = if let Some(topic_id) = self.actual_topic_id {
-            format!("{}", topic_id)
-        } else {
-            self.topic_name.clone()
-        };
+        let topic_id = self
+            .actual_topic_id
+            .map_or_else(|| self.topic_name.clone(), |topic_id| format!("{topic_id}"));
 
         let polled_status = match self.message_count {
             1 => "Polled 1 message".into(),
@@ -245,7 +245,7 @@ impl IggyCmdTestCase for TestMessagePollCmd {
                     self.headers.0.to_string_value()
                 )))
                 .stdout(contains(self.headers.1.kind().to_string()))
-                .stdout(contains(self.headers.1.to_string_value()).count(self.message_count))
+                .stdout(contains(self.headers.1.to_string_value()).count(self.message_count));
         }
 
         // Check if messages are printed based on the strategy
@@ -253,7 +253,7 @@ impl IggyCmdTestCase for TestMessagePollCmd {
             PollInput::Offset(offset) => {
                 self.messages
                     .iter()
-                    .skip(offset as usize)
+                    .skip(usize::try_from(offset).unwrap())
                     .take(self.message_count)
                     .fold(status, |status, message| status.stdout(contains(message)));
             }
@@ -360,13 +360,13 @@ fn given_since_without_a_unit_when_polling_should_report_a_clap_error() {
 #[tokio::test]
 #[parallel]
 pub async fn should_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::help_message();
+    let iggy_cmd_test = IggyCmdTest::help_message();
 
     iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
+        .execute_test_for_help_command(&TestHelpCmd::new(
             vec!["message", "poll", "--help"],
             format!(
-                r#"Poll messages from given topic ID and given stream ID
+                r"Poll messages from given topic ID and given stream ID
 
 Stream ID can be specified as a stream name or ID
 Topic ID can be specified as a topic name or ID
@@ -484,22 +484,22 @@ Options:
 
   -h, --help
           Print help (see a summary with '-h')
-"#,
+",
             ),
         ))
-        .await;
+        ;
 }
 
 #[tokio::test]
 #[parallel]
 pub async fn should_short_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::default();
+    let iggy_cmd_test = IggyCmdTest::default();
 
     iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
+        .execute_test_for_help_command(&TestHelpCmd::new(
             vec!["message", "poll", "-h"],
             format!(
-                r#"Poll messages from given topic ID and given stream ID
+                r"Poll messages from given topic ID and given stream ID
 
 {USAGE_PREFIX} message poll [OPTIONS] <--offset <OFFSET>|--first|--last|--next|--timestamp <TIME>|--since <DURATION>> <STREAM_ID> <TOPIC_ID> [PARTITION_ID]
 
@@ -523,8 +523,8 @@ Options:
   -s, --show-headers                     Include the message headers in the output
       --output-file <OUTPUT_FILE>        Store polled message into file in binary format
   -h, --help                             Print help (see more with '--help')
-"#,
+",
             ),
         ))
-        .await;
+        ;
 }

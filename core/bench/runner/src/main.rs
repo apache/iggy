@@ -15,6 +15,19 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Runs the standard performance suite on the last commits of a git ref.
+//!
+//! The runner builds `iggy-bench` once and copies it to a temporary directory
+//! together with the scripts, so the same binary and the same scripts measure
+//! every commit. Then it checks out each of the last `--count` commits up to
+//! `--gitref` and runs `scripts/performance/run-standard-performance-suite.sh`.
+//! The results go to `<output-dir>/<gitref>`.
+
+#![expect(
+    clippy::future_not_send,
+    reason = "git2::Repository is not Sync, and only the block_on of main drives these futures"
+)]
+
 mod app;
 mod args;
 
@@ -40,8 +53,7 @@ async fn main() -> Result<()> {
     tracing_subscriber::registry()
         .with(fmt::layer().event_format(Format::default().with_thread_ids(true)))
         .with(env_filter)
-        .try_init()
-        .unwrap();
+        .try_init()?;
 
     info!("Starting IggyBenchRunner with args: {:?}", args);
 
@@ -53,7 +65,7 @@ async fn main() -> Result<()> {
     info!("Output directory: {}", args.output_dir);
     info!("Log level: {}", args.log_level);
 
-    let app = IggyBenchRunnerApp::new(args)?;
+    let app = IggyBenchRunnerApp::new(args);
     let res = app.run().await;
     info!("Benchmark run result: {:?}", res);
     res
