@@ -46,9 +46,7 @@ pub struct GroupPlacement {
     pub(super) staged_cut: Option<StagedCut>,
 }
 
-/// The committed cut of a move whose target is a single node or holds only
-/// incoming nodes. No other target voter holds the history then, so an
-/// incoming node keeps staging through the cut as a source-epoch learner.
+/// The cut an incoming node must recover before entering the target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct StagedCut {
     pub(super) operation: u64,
@@ -116,13 +114,11 @@ impl GroupPlacement {
                     ..
                 },
             )) => (
-                (record.target.members.len() == 1 || record.all_targets_incoming()).then_some(
-                    StagedCut {
-                        operation: record.operation_id,
-                        op: cut_op,
-                        checksum: cut_checksum,
-                    },
-                ),
+                Some(StagedCut {
+                    operation: record.operation_id,
+                    op: cut_op,
+                    checksum: cut_checksum,
+                }),
                 Some((
                     AuthorizedTransition {
                         target: GroupConfiguration::try_from(&record.target)?,
@@ -147,16 +143,14 @@ impl GroupPlacement {
 
     /// Whether `node` copies the group as a learner of its open move, which
     /// adds `node` to a committed configuration that does not hold it.
-    /// Past the cut, only a target that is a single node or holds only
-    /// incoming nodes keeps its source-epoch learners until they enter it.
-    /// No other target voter holds the history for them to copy from.
+    /// Even retained voters may have missed the cut, so incoming nodes
+    /// keep copying the source until they enter the target or it confirms.
     #[must_use]
     pub fn stages(&self, node: u8) -> bool {
         self.committed.members().member(node).is_none()
-            && self.transition.is_some_and(|(transition, _)| {
-                (!transition.cut_committed || self.staged_cut.is_some())
-                    && transition.target.members().member(node).is_some()
-            })
+            && self
+                .transition
+                .is_some_and(|(transition, _)| transition.target.members().member(node).is_some())
     }
 
     /// The number of voters of the committed configuration.

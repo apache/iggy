@@ -139,7 +139,8 @@ fn given_a_copy_when_its_move_passed_it_by_should_name_it_left_behind() {
     // (phase, learner, epoch, committed voter epoch, left behind)
     let cases = [
         (MovePhase::Staging, true, 0, None, false),
-        (cut, true, 0, None, true),
+        (cut, true, 0, None, false),
+        (cut, true, 1, None, true),
         (confirmed(), false, 0, Some(1), true),
         (confirmed(), false, 1, Some(1), false),
         (cut, false, 0, Some(0), false),
@@ -156,7 +157,7 @@ fn given_a_copy_when_its_move_passed_it_by_should_name_it_left_behind() {
 }
 
 #[test]
-fn given_a_cut_to_only_incoming_nodes_when_a_learner_still_copies_should_keep_it() {
+fn given_a_cut_when_a_learner_still_copies_should_keep_it_until_confirmation() {
     let cut = MovePhase::CutCommitted {
         cut_op: 9,
         cut_checksum: 5,
@@ -168,8 +169,8 @@ fn given_a_cut_to_only_incoming_nodes_when_a_learner_still_copies_should_keep_it
         "the sealed source is the only copy of the history the target can reach"
     );
     assert!(
-        left_behind_copy(Some(&moved([0, 1, 2], [0, 4, 5], cut)), true, 0, None),
-        "a retained voter carries the history, so the learner rebuilds in the target"
+        !left_behind_copy(Some(&moved([0, 1, 2], [2, 3, 4], cut)), true, 0, None),
+        "voters 0 and 1 can commit the cut without retained voter 2"
     );
     assert!(
         left_behind_copy(

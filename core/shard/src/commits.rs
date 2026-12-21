@@ -878,11 +878,17 @@ where
                 learner,
                 mut bodies,
             }) => {
+                let header = request.header();
+                if self.group_consensus(header.group).is_none_or(|consensus| {
+                    consensus.configuration_epoch() != header.configuration_epoch
+                        || consensus.partition_incarnation() != header.partition_incarnation
+                }) {
+                    return;
+                }
                 let served = self
                     .serve_prepares(&request, live, Some(&mut bodies), learner)
                     .await;
                 if live {
-                    let header = request.header();
                     self.defer_unserved_replay(
                         header.group,
                         header.replica,

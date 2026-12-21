@@ -831,10 +831,10 @@ async fn given_a_staged_learner_when_the_primary_commits_past_it_should_report_i
 }
 
 #[compio::test]
-async fn given_an_empty_group_when_a_learner_takes_its_view_should_count_it_staged_until_an_op_commits()
+async fn given_an_empty_group_when_a_learner_confirms_it_should_count_it_staged_until_an_op_commits()
  {
     let mut partition = with_handover(test_partition_with_replicas(1));
-    partition.note_view_served(3);
+    partition.note_staged(3, 0);
     assert!(
         partition.learner_staged(3, 0),
         "nothing committed is all the history"
@@ -850,9 +850,10 @@ async fn given_an_empty_group_when_a_learner_takes_its_view_should_count_it_stag
         .expect("advance request");
     Box::pin(partition.on_request(write, None)).await;
     commit_all(&mut partition).await;
-    assert!(!partition.learner_staged(3, 0), "the view holds no op");
-    partition.note_view_served(4);
-    assert!(!partition.learner_staged(4, 0), "the view holds no op");
+    assert!(
+        !partition.learner_staged(3, 1),
+        "an empty prefix holds no op"
+    );
 }
 
 /// Registered the way every builder does it. Boxed: a partition is large.

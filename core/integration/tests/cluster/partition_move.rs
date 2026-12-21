@@ -47,7 +47,9 @@ use iggy_binary_protocol::codes::{
     BIND_SESSION_CODE, GET_PARTITION_EPOCH_ROUTE_CODE, GET_PARTITION_ROUTE_CODE,
     POLL_MESSAGES_CODE, POLL_MESSAGES_DEFERRED_CODE, SEND_MESSAGES_CODE,
 };
-use iggy_binary_protocol::consensus::{GenericHeader, PrepareHeader, RequestHeader};
+use iggy_binary_protocol::consensus::{
+    GenericHeader, PrepareHeader, RequestHeader, StateChunkHeader,
+};
 use iggy_binary_protocol::requests::cluster::ReportClusterTransitionRequest;
 use iggy_binary_protocol::requests::messages::send_messages::{RawMessage, SendMessagesEncoder};
 use iggy_binary_protocol::requests::messages::{
@@ -103,7 +105,7 @@ const SERVING_MARKER: &str = "serving partition state transfer";
 const EVICTED_RING_CAPACITY: &str = "64";
 /// One op per message, past the repair ring.
 const HISTORY_OPS: u32 = 100;
-/// How long the move must keep staging while its learner pulls no chunk.
+/// How long the move must keep staging while the transfer is incomplete.
 const CHUNK_HOLD: Duration = Duration::from_secs(5);
 
 #[tokio::test]
@@ -1614,8 +1616,10 @@ async fn given_a_real_parked_poll_when_cut_is_committed_should_wake() {
     expect_messages(&admin, &stream, &topic, 0, 21).await;
 }
 
-/// A four-node cluster that drops each state chunk pull while `held` is set.
-fn chunk_held_cluster() -> (TestHarness, Arc<AtomicBool>) {
+fn chunk_held_cluster(blocked: Command) -> (TestHarness, Arc<AtomicBool>) {
+    // This non-tiered partition has one segment followed by its offsets.
+    const OFFSETS_ARTIFACT: u32 = 1;
+    const ARTIFACT: usize = std::mem::offset_of!(StateChunkHeader, artifact);
     let held = Arc::new(AtomicBool::new(false));
     let observed = Arc::clone(&held);
     let overrides = HashMap::from([
@@ -1631,8 +1635,10 @@ fn chunk_held_cluster() -> (TestHarness, Arc<AtomicBool>) {
         .server(TestServerConfig::builder().extra_envs(env).build())
         .filter_peer_frames(move |frame| {
             !observed.load(Ordering::Acquire)
-                || frame[std::mem::offset_of!(GenericHeader, command)]
-                    != Command::RequestStateChunk as u8
+                || frame[std::mem::offset_of!(GenericHeader, command)] != blocked as u8
+                || (blocked == Command::StateChunk
+                    && frame[ARTIFACT..ARTIFACT + size_of::<u32>()]
+                        != OFFSETS_ARTIFACT.to_ne_bytes())
         })
         .build()
         .expect("chunk-held cluster");
@@ -1642,7 +1648,17 @@ fn chunk_held_cluster() -> (TestHarness, Arc<AtomicBool>) {
 #[tokio::test]
 async fn given_a_learner_that_pulls_no_chunk_when_its_move_runs_should_not_cut_before_it_holds_the_history()
  {
-    let (mut harness, held) = chunk_held_cluster();
+    check_incomplete_transfer(Command::RequestStateChunk).await;
+}
+
+#[tokio::test]
+async fn given_an_idle_partition_when_the_last_chunk_reply_is_delayed_should_wait_for_install_before_cutting()
+ {
+    check_incomplete_transfer(Command::StateChunk).await;
+}
+
+async fn check_incomplete_transfer(blocked: Command) {
+    let (mut harness, held) = chunk_held_cluster(blocked);
     harness.start().await.expect("start cluster");
     let client = root_client(&harness, 0).await;
     let ids = create_topic(
@@ -1675,13 +1691,17 @@ async fn given_a_learner_that_pulls_no_chunk_when_its_move_runs_should_not_cut_b
     );
     held.store(true, Ordering::Release);
     let admitted = admit_move(&client, &planned.request).await;
+    let marker = if blocked == Command::StateChunk {
+        FULLY_SERVED_MARKER
+    } else {
+        SERVING_MARKER
+    };
     let deadline = Instant::now() + MOVE_BUDGET;
-    while (0..harness.cluster_size())
-        .all(|node| harness.node(node).stdout_occurrences(SERVING_MARKER) == 0)
+    while (0..harness.cluster_size()).all(|node| harness.node(node).stdout_occurrences(marker) == 0)
     {
         assert!(
             Instant::now() < deadline,
-            "no source offered node {} a state transfer",
+            "no source reached {marker} for node {}",
             planned.incoming
         );
         sleep(POLL_INTERVAL).await;
@@ -1695,12 +1715,17 @@ async fn given_a_learner_that_pulls_no_chunk_when_its_move_runs_should_not_cut_b
         assert_eq!(
             (moved.phase, moved.cut_op),
             (ClusterGroupMovePhase::Staging, 0),
-            "the move cut while node {} held only its transfer manifest: {moved:?}",
+            "the move cut while node {} still lacked the history: {moved:?}",
             planned.incoming
         );
-        send(&client, &stream, &topic, MOVED_PARTITION, sent..sent + 1).await;
-        sent += 1;
+        if blocked == Command::RequestStateChunk {
+            send(&client, &stream, &topic, MOVED_PARTITION, sent..sent + 1).await;
+            sent += 1;
+        }
         sleep(POLL_INTERVAL).await;
+    }
+    if blocked == Command::StateChunk {
+        expect_messages(&client, &stream, &topic, MOVED_PARTITION, sent).await;
     }
     held.store(false, Ordering::Release);
     await_move(&harness, &planned).await;

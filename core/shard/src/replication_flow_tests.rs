@@ -23,9 +23,13 @@
 use super::*;
 use crate::partition_placement_tests::{PlacementShard, insert, owner_with_repair_memory};
 
-use consensus::{PartitionsHandle, REPLICATION_BATCH_BYTES_MAX, ReplicationSend};
+use consensus::{
+    Learner, LearnerSet, PartitionsHandle, REPLICATION_BATCH_BYTES_MAX, ReplicationSend,
+    configuration_installs,
+};
 
 use iggy_binary_protocol::{ConsensusHeader, Operation, PrepareProgressHeader};
+use iggy_common::StorageIncarnation;
 
 use journal::prepare_journal::PrepareJournal;
 use message_bus::IggyMessageBus;
@@ -98,6 +102,71 @@ fn ready_reply(
             header.seal();
         },
     )
+}
+
+#[compio::test]
+async fn given_a_learner_confirmation_when_binding_its_sender_should_only_credit_the_registered_learner()
+ {
+    const LEARNER: u8 = 3;
+    const STRANGER: u8 = 4;
+    let (shard, _) = recording_shard();
+    let namespace = insert(&shard, 0, 1, 0);
+    let partition = shard.plane.partitions().get_by_ns(&namespace).unwrap();
+    let consensus = partition.consensus();
+    let learners = LearnerSet::new(
+        &consensus.members(),
+        &[Learner {
+            node: LEARNER,
+            incarnation: StorageIncarnation::from(1),
+        }],
+    )
+    .unwrap();
+    consensus.register_learners(learners).unwrap();
+    let origin = |link_node| FrameOrigin {
+        link_node,
+        queued_at: configuration_installs(),
+        link: None,
+    };
+    let progress = |replica, applied| {
+        MessageBag::PrepareProgress(ready_reply(consensus, replica, 0, 0, applied))
+    };
+    for (node, replica, applied) in [
+        (STRANGER, u8::MAX, 0),
+        (LEARNER, 1, 0),
+        (LEARNER, u8::MAX, 1),
+    ] {
+        shard
+            .on_replica_frame(progress(replica, applied), origin(node))
+            .await;
+        assert!(!partition.learner_staged(LEARNER, 0));
+        assert!(!partition.learner_staged(STRANGER, 0));
+    }
+
+    shard
+        .on_replica_frame(progress(u8::MAX, 0), origin(LEARNER))
+        .await;
+    assert!(partition.learner_staged(LEARNER, 0));
+}
+
+#[compio::test]
+async fn given_a_waiting_transfer_when_the_front_group_leaves_should_admit_the_next_group_immediately()
+ {
+    let (shard, _) = recording_shard();
+    let busy = insert(&shard, 0, 0, 0).inner();
+    let front = insert(&shard, 1, 0, 0).inner();
+    let next = insert(&shard, 2, 0, 0).inner();
+    shard.served_segment_cache_bytes_max.set(0);
+    shard.partition_offer_builds.borrow_mut().insert(busy, 0);
+    assert!(!shard.admit_partition_transfer(front));
+    assert!(!shard.admit_partition_transfer(next));
+
+    shard.drop_transfers_of_left_epoch(busy);
+    assert!(
+        !shard.admit_partition_transfer(next),
+        "the front group has priority"
+    );
+    shard.drop_transfers_of_left_epoch(front);
+    assert!(shard.admit_partition_transfer(next));
 }
 
 #[compio::test]

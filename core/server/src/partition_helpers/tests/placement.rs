@@ -42,7 +42,7 @@ fn given_a_static_group_without_a_move_when_resolving_should_keep_the_derived_vo
 
 #[test]
 fn given_a_staging_move_when_resolving_should_keep_sources_voting_and_stage_the_incoming_node() {
-    let placement = moving(false, None);
+    let placement = moving(MovePhase::Staging);
 
     assert_eq!(
         resolve(&placement, 0, incarnation(0)),
@@ -69,11 +69,11 @@ fn given_a_staging_move_when_resolving_should_keep_sources_voting_and_stage_the_
 }
 
 #[test]
-fn given_a_committed_cut_when_resolving_should_start_target_members_at_the_target_view() {
-    let placement = moving(true, Some(TARGET_VIEW));
+fn given_a_committed_cut_when_resolving_should_start_retained_voters_at_the_target_view() {
+    let placement = moving(cut_committed());
     let target = placement.transition.expect("transition").0.target;
 
-    for node in [0, 3] {
+    for node in [0, 1] {
         assert!(!placement.stages(node));
         assert_eq!(
             resolve(&placement, node, incarnation(node)),
@@ -338,25 +338,13 @@ fn singleton_move(cut_committed: bool) -> GroupPlacement {
     }
 }
 
-fn moving(cut_committed: bool, target_view: Option<u32>) -> GroupPlacement {
-    let target = GroupConfiguration::new(
-        ConfigurationEpoch::from(1),
-        ReplicaSet::new(&[0, 1, 3]).expect("target"),
-        &[incarnation(0), incarnation(1), incarnation(3)],
+fn moving(phase: MovePhase) -> GroupPlacement {
+    GroupPlacement::committed(
+        &moving_partition(),
+        Some(&move_record([0, 1, INCOMING], phase)),
+        MOVE_NODES,
     )
-    .expect("target configuration");
-    GroupPlacement {
-        committed: GroupConfiguration::derived(ReplicaSet::all(REPLICAS)),
-        committed_view: None,
-        transition: Some((
-            AuthorizedTransition {
-                target,
-                cut_committed,
-            },
-            target_view,
-        )),
-        staged_cut: None,
-    }
+    .expect("placement")
 }
 
 fn resolve(
@@ -402,63 +390,47 @@ fn given_a_move_in_any_phase_when_a_node_mounts_an_incoming_copy_should_resolve_
 }
 
 #[test]
-fn given_a_cut_to_only_incoming_nodes_when_a_copy_restarts_should_stage_only_before_target_entry() {
+fn given_a_committed_cut_when_an_incoming_copy_restarts_should_stage_only_before_target_entry() {
     let metadata = moving_partition();
-    let record = move_record([INCOMING, 4, 5], cut_committed());
-    let disjoint =
-        GroupPlacement::committed(&metadata, Some(&record), MOVE_NODES).expect("placement");
-    let recorded = RecordedConfiguration {
-        group: record.namespace,
-        partition_incarnation: record.partition_incarnation,
-        configuration: GroupConfiguration::try_from(&record.target).expect("target"),
-    };
-    for node in [INCOMING, 4, 5] {
-        assert!(disjoint.stages(node), "node {node}");
-        let resolved = resolve(&disjoint, node, incarnation(node)).expect("learner");
-        assert_eq!(
-            resolved.configuration, disjoint.committed,
-            "node {node} copies the sealed source, no target voter holds the history"
-        );
-        assert!(resolved.learners.is_some(), "node {node}");
-        assert_eq!(
-            disjoint.resolve(
-                IggyNamespace::from_raw(record.namespace),
-                record.partition_incarnation,
-                node,
-                incarnation(node),
-                Some(&recorded),
-            ),
-            Ok(ResolvedGroup::voter(
-                &recorded.configuration,
-                Some(TARGET_VIEW)
-            )),
-            "node {node} already voted in the target"
-        );
+    for target in [[INCOMING, 4, 5], [2, INCOMING, 4], [0, 1, INCOMING]] {
+        let record = move_record(target, cut_committed());
+        let placement =
+            GroupPlacement::committed(&metadata, Some(&record), MOVE_NODES).expect("placement");
+        let recorded = RecordedConfiguration {
+            group: record.namespace,
+            partition_incarnation: record.partition_incarnation,
+            configuration: GroupConfiguration::try_from(&record.target).expect("target"),
+        };
+        for node in target.into_iter().filter(|node| *node >= INCOMING) {
+            assert!(placement.stages(node), "node {node}");
+            let resolved = resolve(&placement, node, incarnation(node)).expect("learner");
+            assert_eq!(
+                resolved.configuration, placement.committed,
+                "node {node} must be able to copy the cut from the sealed source"
+            );
+            assert!(resolved.learners.is_some(), "node {node}");
+            assert_eq!(
+                placement.resolve(
+                    IggyNamespace::from_raw(record.namespace),
+                    record.partition_incarnation,
+                    node,
+                    incarnation(node),
+                    Some(&recorded),
+                ),
+                Ok(ResolvedGroup::voter(
+                    &recorded.configuration,
+                    Some(TARGET_VIEW)
+                )),
+                "node {node} already voted in the target"
+            );
+        }
     }
-    let overlapping = GroupPlacement::committed(
-        &metadata,
-        Some(&move_record([0, 1, INCOMING], cut_committed())),
-        MOVE_NODES,
-    )
-    .expect("placement");
-    assert!(
-        !overlapping.stages(INCOMING),
-        "retained voters carry the history into the target"
-    );
 }
 
 #[compio::test]
 async fn given_a_cancelling_move_when_its_incoming_copy_reloads_should_keep_staging_it() {
     let namespace = IggyNamespace::new(1, 1, 0);
     let metadata = moving_partition();
-    let placement = |phase| {
-        GroupPlacement::committed(
-            &metadata,
-            Some(&move_record([0, 1, INCOMING], phase)),
-            MOVE_NODES,
-        )
-        .expect("placement")
-    };
     let root = tempfile::tempdir().unwrap();
     let config = solo_config(&root);
     let partitions = solo_partitions(&config);
@@ -482,7 +454,7 @@ async fn given_a_cancelling_move_when_its_incoming_copy_reloads_should_keep_stag
             cluster_id: CLUSTER,
             self_replica_id: INCOMING,
         },
-        placement(MovePhase::Staging),
+        moving(MovePhase::Staging),
         0,
         Rc::new(IggyMessageBus::new(0)),
     )
@@ -502,7 +474,7 @@ async fn given_a_cancelling_move_when_its_incoming_copy_reloads_should_keep_stag
             cluster_id: CLUSTER,
             self_replica_id: INCOMING,
         },
-        placement(MovePhase::Cancelling),
+        moving(MovePhase::Cancelling),
         Rc::new(IggyMessageBus::new(0)),
         &partitions,
         None,

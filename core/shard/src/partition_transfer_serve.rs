@@ -783,15 +783,6 @@ where
         };
         if artifact == last_artifact && end >= artifact_bytes.len() && !served.fully_served {
             served.fully_served = true;
-            // A learner counts as staged only once it pulled the whole
-            // history. The manifest alone would let the cut seal the source
-            // before the learner holds anything.
-            if let TransferPeer::Learner(node) = requester {
-                partition.note_staged(node, offer.commit_op);
-            }
-            // Once per transfer, at the last byte of the last artifact.
-            // The descriptor log only proves a REQUEST arrived; this is
-            // the serving side's proof that the pull ran to completion.
             tracing::info!(
                 target: "shard",
                 shard = self.id,
@@ -973,6 +964,9 @@ where
         self.parked_partition_transfer_requests
             .borrow_mut()
             .retain(|(group, _), _| *group != namespace);
+        self.partition_transfer_waiters
+            .borrow_mut()
+            .retain(|(group, _)| *group != namespace);
         self.drop_served_state_for(namespace);
     }
 

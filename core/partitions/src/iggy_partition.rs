@@ -399,7 +399,7 @@ where
     deferred_views: Vec<server_common::MessageBag>,
     /// Monotonic deadline of the drain before this source's cut.
     pub(crate) handover_drain: Option<std::time::Instant>,
-    /// Per staged learner node, the op through which the primary served it.
+    /// The last applied op confirmed by each staged learner.
     #[expect(
         clippy::box_collection,
         reason = "an idle partition stores only the pointer"

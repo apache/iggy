@@ -219,17 +219,32 @@ fn given_a_reorder_when_a_member_misses_the_cut_should_rebuild_its_copy_in_the_t
     moving.settle(Fault::None);
 }
 
-/// A learner cut off from the cut converts its repair to a state transfer,
-/// which the simulator does not serve, so this test ends at the grace.
 #[test]
 fn given_a_move_to_only_incoming_nodes_when_its_learners_miss_the_cut_past_the_grace_should_keep_their_copies()
  {
-    let mut moving = placed(DISJOINT_SEED, 6, &|_, idle| {
+    keep_learners_past_grace(placed(DISJOINT_SEED, 6, &|_, idle| {
         idle.iter().copied().take(3).collect()
-    });
+    }));
+}
+
+#[test]
+fn given_a_retained_voter_that_missed_the_cut_when_it_restarts_should_keep_learners_past_the_grace()
+{
+    keep_learners_past_grace(placed(SHARED_SEED, 5, &|source, idle| {
+        vec![source[2], idle[0], idle[1]]
+    }));
+}
+
+/// The simulator does not serve the state transfer a missed cut may need.
+fn keep_learners_past_grace(mut moving: Moving) {
     moving.send_until_acked();
     let operation_id = moving.admit();
     let incoming = moving.incoming();
+    let retained = moving
+        .target
+        .iter()
+        .copied()
+        .find(|node| moving.source.contains(node));
     let mut cut_off = false;
     let mut staged = Vec::new();
     let mut keep_until = None;
@@ -237,14 +252,37 @@ fn given_a_move_to_only_incoming_nodes_when_its_learners_miss_the_cut_past_the_g
         let record = moving.record(operation_id);
         if !cut_off {
             cut_off = moving.cut_off_learners_at_drain(&record);
+            if cut_off && let Some(node) = retained {
+                for &peer in &moving.source {
+                    if peer != node {
+                        set_link_drops(&mut moving.sim, peer, node, Some(is_moved_group));
+                    }
+                }
+            }
         }
         let now = moving.sim.executor.timer().monotonic_now();
-        if cut_off && keep_until.is_none() && matches!(record.phase, MovePhase::CutCommitted { .. })
+        if cut_off
+            && keep_until.is_none()
+            && let MovePhase::CutCommitted { cut_op, .. } = record.phase
         {
             staged = incoming
                 .iter()
-                .map(|node| moving.with_copy(*node, |copy| copy.consensus().commit_min()))
+                .map(|node| {
+                    moving
+                        .with_copy(*node, |copy| copy.consensus().commit_min())
+                        .expect("staged learner")
+                })
                 .collect();
+            if let Some(node) = retained {
+                moving.persist_applied_metadata(&[node]);
+                assert!(
+                    moving
+                        .with_copy(node, |copy| copy.consensus().commit_min())
+                        .is_some_and(|op| op < cut_op)
+                );
+                moving.sim.replica_crash(node);
+                moving.sim.replica_restart(node);
+            }
             keep_until = Some(
                 now + Duration::from_micros(crate::STRANDED_COPY_GRACE_MICROS) + STRANDED_MARGIN,
             );
@@ -257,7 +295,7 @@ fn given_a_move_to_only_incoming_nodes_when_its_learners_miss_the_cut_past_the_g
                         copy.consensus().configuration_epoch(),
                         copy.consensus().commit_min()
                     )),
-                    staged.map(|commit| (true, record.source.epoch, commit)),
+                    Some((true, record.source.epoch, staged)),
                     "node {node} must keep its staged learner copy while no target voter holds \
                      the history: {:?}",
                     moving.states()

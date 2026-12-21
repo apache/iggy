@@ -557,8 +557,8 @@ async fn given_a_staged_learner_when_it_pulls_a_transfer_should_serve_its_node_a
         .await;
     assert_eq!(sent.borrow().len(), 2, "the rest of the last artifact");
     assert!(
-        staged(),
-        "the last byte of the last artifact stages the learner at the offered commit"
+        !staged(),
+        "sending the last byte cannot prove that the learner installed it"
     );
 }
 
@@ -1198,7 +1198,7 @@ async fn given_a_parked_transfer_request_when_the_partition_enters_a_move_target
     Box::pin(pin_transfer_plans(&owner, &[moved])).await;
 
     // The tick enters the target before it answers the parked requests.
-    let _: Vec<Message<RoutedRequestHeader>> = owner.handover_submissions().collect();
+    owner.drive_handovers().await;
     assert_eq!(
         partitions
             .get_by_ns(&moved)

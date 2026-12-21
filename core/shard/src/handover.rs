@@ -24,7 +24,10 @@ use consensus::{
 };
 use iggy_binary_protocol::primitives::cluster::PartitionStoreBlocker;
 use iggy_binary_protocol::requests::cluster::ReportClusterTransitionRequest;
-use iggy_binary_protocol::{PrepareHeader, RoutedRequestHeader};
+use iggy_binary_protocol::{
+    Command, ConsensusHeader, HEADER_SIZE, PrepareHeader, PrepareProgressHeader,
+    RoutedRequestHeader,
+};
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
 use message_bus::MessageBus;
@@ -237,33 +240,31 @@ where
     T: ShardsTable,
     SB: SuperblockStore,
 {
-    pub(crate) fn handover_submissions(
-        &self,
-    ) -> impl Iterator<Item = Message<RoutedRequestHeader>> + '_ {
+    pub(crate) async fn drive_handovers(&self) {
         let now = self.bus.monotonic_now();
-        let due = self.handovers.borrow().next_pass.is_none_or(|at| now >= at);
-        let moves = if due {
-            self.handovers.borrow_mut().next_pass = Some(now + HANDOVER_PASS_INTERVAL);
-            let moves = self.plane.metadata().mux_stm.streams().active_moves();
-            self.handovers.borrow_mut().retain(&moves);
-            self.release_finished_learners(&moves);
-            moves
-        } else {
-            Vec::new()
-        };
-        moves.into_iter().filter_map(move |record| {
-            self.stage_learners(&record);
+        if self.handovers.borrow().next_pass.is_some_and(|at| now < at) {
+            return;
+        }
+        self.handovers.borrow_mut().next_pass = Some(now + HANDOVER_PASS_INTERVAL);
+        let moves = self.plane.metadata().mux_stm.streams().active_moves();
+        self.handovers.borrow_mut().retain(&moves);
+        self.release_finished_learners(&moves);
+        for record in moves {
+            self.stage_learners(&record).await;
             let action = self.handover_action(&record, now);
             self.push_learner_commit(&record);
             match action {
-                HandoverAction::Idle => None,
+                HandoverAction::Idle => {}
                 HandoverAction::Report(report) => {
                     self.forward_metadata_submit(MetadataSubmit::ReportClusterTransition(report));
-                    None
                 }
-                HandoverAction::Submit(request) => Some(request),
+                HandoverAction::Submit(request) => {
+                    let (reply, _unread) = crate::channel(1);
+                    self.dispatch_partition_submit(request, reply, None, None)
+                        .await;
+                }
             }
-        })
+        }
     }
 
     /// While the source drains, its learners learn each commit at once
@@ -278,7 +279,7 @@ where
         }
     }
 
-    fn stage_learners(&self, record: &MoveRecord) {
+    async fn stage_learners(&self, record: &MoveRecord) {
         let namespace = IggyNamespace::from_raw(record.namespace);
         let Some(partition) = self.plane.partitions().get_by_ns(&namespace) else {
             return;
@@ -286,9 +287,12 @@ where
         let consensus = partition.consensus();
         if record.phase == MovePhase::Cancelling
             || partition.created_revision() != record.partition_incarnation
-            || consensus.is_learner()
             || consensus.configuration_epoch() != record.source.epoch
         {
+            return;
+        }
+        if consensus.is_learner() {
+            Self::confirm_staged_history(partition).await;
             return;
         }
         let Some(learners) = GroupConfiguration::try_from(&record.target)
@@ -366,6 +370,42 @@ where
                 );
             }
         }
+    }
+
+    /// Retry on every move pass, even on an idle partition. A busy learner
+    /// can fall outside the staging window between two commit heartbeats.
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "a progress header is 256 bytes"
+    )]
+    async fn confirm_staged_history(partition: &IggyPartition<B, SB>) {
+        if partition.requires_state_transfer() || partition.replication_progress().is_none() {
+            return;
+        }
+        let consensus = partition.consensus();
+        let applied = consensus.commit_min();
+        let primary = consensus.primary_index(consensus.view());
+        let reply = Message::<PrepareProgressHeader>::new(HEADER_SIZE).transmute_header(
+            |_, reply: &mut PrepareProgressHeader| {
+                reply.command = Command::PrepareProgress;
+                reply.size = HEADER_SIZE as u32;
+                reply.cluster = consensus.cluster();
+                reply.group = consensus.group();
+                reply.view = consensus.view();
+                reply.replica = consensus.replica();
+                reply.partition_incarnation = consensus.partition_incarnation();
+                reply.configuration_epoch = consensus.configuration_epoch();
+                reply.kind = PrepareProgressHeader::REPLY;
+                reply.ready = 1;
+                reply.held_op = applied;
+                reply.received_op = applied;
+                reply.seal();
+            },
+        );
+        let _: Option<()> = consensus
+            .send_to_member(primary, reply.into_generic().into_frozen())
+            .await
+            .ok();
     }
 
     fn handover_action(&self, record: &MoveRecord, now: Instant) -> HandoverAction {

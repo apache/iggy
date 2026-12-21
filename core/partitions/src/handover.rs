@@ -839,23 +839,14 @@ where
             })
     }
 
-    /// Records that learner `node` was served this group's history through `op`.
+    /// Records the applied prefix that learner `node` confirmed.
     pub fn note_staged(&self, node: u8, op: u64) {
         let mut staged = self.staged_learners.borrow_mut();
         let through = staged.get_or_insert_default().entry(node).or_default();
         *through = (*through).max(op);
     }
 
-    /// Records that learner `node` took this group's view. The view carries no
-    /// op, so it is all the committed history only while nothing is committed.
-    pub fn note_view_served(&self, node: u8) {
-        if self.consensus().commit_min() == 0 {
-            self.note_staged(node, 0);
-        }
-    }
-
-    /// Whether learner `node` was served the committed history of this group
-    /// up to at most `lag` ops.
+    /// An empty prefix only confirms an empty group, even within the lag.
     #[must_use]
     pub fn learner_staged(&self, node: u8, lag: u64) -> bool {
         let commit = self.consensus().commit_min();
@@ -863,7 +854,9 @@ where
             .borrow()
             .as_ref()
             .and_then(|staged| staged.get(&node))
-            .is_some_and(|through| through.saturating_add(lag) >= commit)
+            .is_some_and(|through| {
+                commit == 0 || (*through > 0 && through.saturating_add(lag) >= commit)
+            })
     }
 
     /// Forgets the progress of every node `stages` no longer names.
