@@ -37,6 +37,7 @@ async fn given_offer_below_local_counter_when_installed_should_refuse_rewind() {
     }
 
     let behind = crate::state_transfer::ConsumerOffsetsWire {
+        link_generations: Vec::new(),
         producers: Vec::new(),
         owner_retirement: None,
         owners: Vec::new(),
@@ -94,6 +95,7 @@ async fn given_an_empty_chain_installed_at_a_frontier_when_a_stale_offer_arrives
     );
 
     let stale = crate::state_transfer::ConsumerOffsetsWire {
+        link_generations: Vec::new(),
         producers: Vec::new(),
         owner_retirement: None,
         owners: Vec::new(),

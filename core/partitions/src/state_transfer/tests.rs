@@ -133,17 +133,19 @@ fn partition_transfer_formats_match_replica_wire_revision() {
             CONSUMER_OFFSETS_VERSION_MIN,
             CONSUMER_OFFSETS_VERSION,
             CONSUMER_OFFSETS_ACTIVATED_VERSION,
+            CONSUMER_OFFSETS_LINKED_VERSION,
             &snapshot[..8],
             geo_positions[0],
             (LINK_TRIM_MACHINE.0, TRIM_LINKED_SEGMENTS.0),
             link_trim_snapshot.as_slice(),
         ),
         (
-            20,
+            21,
             *b"ICO1",
             8,
             9,
             12,
+            13,
             b"IGGYSMS1".as_slice(),
             2,
             (9, 17),
@@ -244,6 +246,7 @@ async fn given_persistent_offset_io_failure_when_retried_should_stop_at_attempt_
 
 fn table() -> ConsumerOffsetsWire {
     ConsumerOffsetsWire {
+        link_generations: Vec::new(),
         producers: Vec::new(),
         owner_retirement: None,
         owners: Vec::new(),
@@ -435,6 +438,7 @@ fn transferred_prepare_checksum_is_covered_by_the_artifact() {
 #[test]
 fn given_empty_table_when_encoded_should_round_trip() {
     let empty = ConsumerOffsetsWire {
+        link_generations: Vec::new(),
         producers: Vec::new(),
         owner_retirement: None,
         owners: Vec::new(),
@@ -521,7 +525,7 @@ fn given_truncated_bytes_when_decoded_should_reject() {
 fn given_unknown_version_when_decoded_should_reject() {
     for version in [
         CONSUMER_OFFSETS_VERSION_MIN - 1,
-        CONSUMER_OFFSETS_ACTIVATED_VERSION + 1,
+        CONSUMER_OFFSETS_LINKED_VERSION + 1,
     ] {
         let mut wrong = table().encode();
         wrong[CONSUMER_OFFSETS_MAGIC.len()] = version;
@@ -544,9 +548,11 @@ fn given_entry_in_every_section_when_encoded_should_match_the_version_pins() {
     // reminder to change its version.
     const WITHOUT_EXTERNAL_LEN: usize = 602;
     const WITH_EXTERNAL_LEN: usize = 614;
+    const WITH_LINK_GENERATION_LEN: usize = 630;
 
     const INCARNATION: u64 = 1;
     let with_external = ConsumerOffsetsWire {
+        link_generations: Vec::new(),
         dedup_capacity: consensus::CLIENTS_TABLE_MAX,
         required_metadata_frontier: 3,
         prepare_checksum: Some(1),
@@ -592,19 +598,34 @@ fn given_entry_in_every_section_when_encoded_should_match_the_version_pins() {
         ..with_external.clone()
     };
 
-    for (wire, len) in [
-        (&without_external, WITHOUT_EXTERNAL_LEN),
-        (&with_external, WITH_EXTERNAL_LEN),
+    let with_link_generation = ConsumerOffsetsWire {
+        link_generations: vec![(1, 1)],
+        ..with_external.clone()
+    };
+
+    for (wire, version, len) in [
+        (
+            &without_external,
+            CONSUMER_OFFSETS_VERSION,
+            WITHOUT_EXTERNAL_LEN,
+        ),
+        (&with_external, CONSUMER_OFFSETS_VERSION, WITH_EXTERNAL_LEN),
+        (
+            &with_link_generation,
+            CONSUMER_OFFSETS_LINKED_VERSION,
+            WITH_LINK_GENERATION_LEN,
+        ),
     ] {
         let encoded = wire.encode();
         assert_eq!(
             (encoded[CONSUMER_OFFSETS_MAGIC.len()], encoded.len()),
-            (CONSUMER_OFFSETS_VERSION, len),
+            (version, len),
             "a consumer-offsets layout changed; bump its version with it"
         );
     }
     assert_eq!(
-        CONSUMER_OFFSETS_VERSION, 9,
+        (CONSUMER_OFFSETS_VERSION, CONSUMER_OFFSETS_LINKED_VERSION),
+        (9, 13),
         "a consumer-offsets version moved; confirm its layout moved with it"
     );
 }
@@ -683,6 +704,7 @@ fn given_foreign_magic_when_decoded_should_reject() {
 #[test]
 fn given_unordered_dedup_clients_when_decoded_should_reject() {
     let unordered = ConsumerOffsetsWire {
+        link_generations: Vec::new(),
         producers: Vec::new(),
         owner_retirement: None,
         owners: Vec::new(),
@@ -709,6 +731,7 @@ fn given_unordered_dedup_clients_when_decoded_should_reject() {
 #[test]
 fn given_reserved_client_in_dedup_when_decoded_should_reject() {
     let reserved = ConsumerOffsetsWire {
+        link_generations: Vec::new(),
         producers: Vec::new(),
         owner_retirement: None,
         owners: Vec::new(),
@@ -849,6 +872,7 @@ fn given_owner_count_past_ceiling_when_decoded_should_reject_before_allocating()
 #[test]
 fn given_duplicate_or_unordered_ids_when_decoded_should_reject() {
     let duplicate = ConsumerOffsetsWire {
+        link_generations: Vec::new(),
         producers: Vec::new(),
         owner_retirement: None,
         owners: Vec::new(),
@@ -874,6 +898,7 @@ fn given_duplicate_or_unordered_ids_when_decoded_should_reject() {
         })
     );
     let unordered = ConsumerOffsetsWire {
+        link_generations: Vec::new(),
         producers: Vec::new(),
         owner_retirement: None,
         owners: Vec::new(),

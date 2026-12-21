@@ -16,9 +16,9 @@
 // under the License.
 
 use super::{
-    ConsumerOffsetAction, ConsumerOffsetEffect, IggyPartition, NoAckPhase, NoAckStep,
-    PendingConsumerOffsetCommit, PendingConsumerOffsetMutation, PendingNoAck, committed_reply_body,
-    keyed_by_group, upsert_committed_offset,
+    ConsumerOffsetEffect, IggyPartition, NoAckPhase, NoAckStep, PendingConsumerOffsetCommit,
+    PendingConsumerOffsetMutation, PendingNoAck, committed_reply_body, keyed_by_group,
+    upsert_committed_offset,
 };
 use crate::PollingConsumer;
 use crate::consumer_offset_capacity::{ConsumerOffsetCapacity, ConsumerOffsetCapacityError};
@@ -277,7 +277,10 @@ where
                 return;
             }
         };
-        let pending = PendingConsumerOffsetCommit::explicit(kind, consumer_id, offset);
+        let mut pending = PendingConsumerOffsetCommit::explicit(kind, consumer_id, offset);
+        if kind == ConsumerKind::ExternalGroup {
+            pending.owner_generation = request_header.owner_generation;
+        }
         self.no_ack.push_back(PendingNoAck {
             request_header,
             pending,
@@ -380,7 +383,7 @@ where
                     tracked,
                     self.durable_consumer_offsets.emptied_at(),
                 );
-                if let ConsumerOffsetAction::Ready(effect) = plan.action {
+                if let Some(effect) = plan.ready_effect() {
                     self.publish_no_ack_effect(effect);
                 } else {
                     self.no_ack.front_mut().expect("no_ack head exists").phase =

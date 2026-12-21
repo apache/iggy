@@ -46,8 +46,8 @@ use tracing::warn;
 use crate::iggy_index::IGGY_INDEX_SIZE;
 use crate::offset_storage::{
     OffsetFilePermit, OffsetOpenHint, PersistedOffset, delete_persisted_offset,
-    delete_persisted_offset_with_storage, persist_emptied_marker_with_storage, persist_offset,
-    persist_offset_retained_with_hint, read_offset_max,
+    delete_persisted_offset_with_storage, persist_emptied_marker_with_storage,
+    persist_offset_retained_with_hint, persist_offset_with_generation, read_offset_max,
 };
 use crate::{IggyIndexWriter, MessagesWriter, Segment};
 
@@ -748,6 +748,9 @@ pub enum OffsetFileOwner {
 pub struct OffsetIoJob {
     pub(crate) path: String,
     pub(crate) offset: u64,
+    /// The link generation written with an external group's offset, `0` for
+    /// none.
+    pub(crate) generation: u64,
     pub(crate) fold_max: bool,
     pub(crate) persisted: bool,
     pub(crate) open_hint: OffsetOpenHint,
@@ -1729,6 +1732,7 @@ impl OffsetIoJob {
                     match persist_offset_retained_with_hint(
                         &self.path,
                         value.offset,
+                        self.generation,
                         self.file.take(),
                         self.open_hint,
                     )
@@ -1755,11 +1759,14 @@ impl OffsetIoJob {
                         Err(error) => Err(error),
                     }
                 }
-                OffsetFileOwner::Uncached => {
-                    persist_offset(&self.path, value.offset, self.persisted)
-                        .await
-                        .map(|()| value)
-                }
+                OffsetFileOwner::Uncached => persist_offset_with_generation(
+                    &self.path,
+                    value.offset,
+                    self.generation,
+                    self.persisted,
+                )
+                .await
+                .map(|()| value),
             },
             other => other,
         };
@@ -1937,6 +1944,7 @@ mod tests {
         let job = OffsetIoJob {
             path: offset.to_str().unwrap().to_owned(),
             offset: 7,
+            generation: 0,
             fold_max: false,
             persisted: true,
             open_hint: OffsetOpenHint::OpenFirst,

@@ -265,7 +265,20 @@ pub const MIGRATION_PROTOCOL: u32 = pack_protocol_version(0, 12, 6);
 /// Revision 20 adds move abandonment, deadline aborts, producer state in import fences
 /// and signed preparation. Metadata formats 28 through 30 and partition formats
 /// 11 and 12 carry the corresponding recovery state.
-pub const REPLICA_WIRE_REVISION: u32 = 20;
+///
+/// Revision 21 adds partition command kind 17 for machine 9, which commits
+/// how far a `geo_link` partition that a peer holds may remove segments. The
+/// machine's trim point is part of the partition's state machine snapshot,
+/// so checkpoints and state transfers carry it. Revision 21 also keeps the
+/// link generation that a `StoreConsumerOffset` of an external group names
+/// in `owner_generation`. A partition refuses a store that names a lower
+/// generation than the one that stored the offset, and an apply leaves such
+/// a store without effect. The offset file of such a group holds the
+/// generation after the offset record, and partition format 13 carries the
+/// generations in a state transfer. Revision 20 cannot apply kind 17,
+/// refuses a snapshot that holds machine 9, refuses a store that names a
+/// generation, applies one without the check and reads no format 13.
+pub const REPLICA_WIRE_REVISION: u32 = 21;
 
 /// The highest mutually supported client version with epoch routing when available.
 #[must_use]

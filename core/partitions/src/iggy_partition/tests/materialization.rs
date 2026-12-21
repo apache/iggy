@@ -38,6 +38,7 @@ async fn given_transfer_above_cap_when_file_write_fails_should_refuse_until_retr
             .into_owned(),
     );
     let wire = crate::state_transfer::ConsumerOffsetsWire {
+        link_generations: Vec::new(),
         producers: Vec::new(),
         owner_retirement: None,
         owners: Vec::new(),

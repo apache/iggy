@@ -1258,14 +1258,14 @@ where
             _ => message,
         };
         if let Some((kind, consumer_id, _, _)) = consumer_offset
-            && !self.matches_consumer_owner(
+            && (!self.matches_consumer_owner(
                 kind,
                 consumer_id,
                 message.header().client,
                 message.header().session,
                 message.header().owner_generation,
                 message.header().operation,
-            )
+            ) || self.is_stale_link_store(kind, consumer_id, message.header()))
         {
             Self::send_partition_deny_or_log(
                 consensus,
@@ -1669,14 +1669,14 @@ where
         )
         .then(|| Self::parse_consumer_offset_request(header.operation, &request.message));
         if let Some(Ok((kind, consumer_id, _, _))) = offset_request
-            && !self.matches_consumer_owner(
+            && (!self.matches_consumer_owner(
                 kind,
                 consumer_id,
                 header.client,
                 header.session,
                 header.owner_generation,
                 header.operation,
-            )
+            ) || self.is_stale_link_store(kind, consumer_id, header))
         {
             return ControlFlow::Break(
                 self.deny_queued_request(

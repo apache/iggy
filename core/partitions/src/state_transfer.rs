@@ -107,6 +107,10 @@ pub const CONSUMER_OFFSETS_VERSION: u8 = 9;
 pub const CONSUMER_OFFSETS_HANDOVER_VERSION: u8 = 11;
 /// Version written once the release level has been activated.
 pub const CONSUMER_OFFSETS_ACTIVATED_VERSION: u8 = 12;
+/// Version of a checkpoint that holds the link generation of an external
+/// group's offset, before or after activation. A partition whose offsets
+/// hold none keeps writing the versions above.
+pub const CONSUMER_OFFSETS_LINKED_VERSION: u8 = 13;
 /// The oldest version that `ConsumerOffsetsWire::decode` reads. Version 8
 /// builds kept no producers, so its artifact reads as an empty producer table.
 pub const CONSUMER_OFFSETS_VERSION_MIN: u8 = 8;
@@ -684,6 +688,10 @@ pub(crate) struct ConsumerOffsetsWire {
     pub groups: Vec<(u32, u64)>,
     /// `(consumer group id, offset)` of external groups, ascending by id.
     pub external_groups: Vec<(u32, u64)>,
+    /// `(consumer group id, link generation)` of the external groups in
+    /// `external_groups` whose offset a link generation stored, ascending by
+    /// id.
+    pub link_generations: Vec<(u32, u64)>,
     /// This group's dedup slice, ascending by client. Carried so a replica
     /// rejoining behind the repair floor can absorb a replay of what the group
     /// already committed instead of re-executing it.
@@ -780,6 +788,11 @@ pub enum ConsumerOffsetsWireError {
     InvalidStateMachines(SnapshotDecodeError),
     /// The release floor disagrees with the artifact version or exceeds its metadata frontier.
     InvalidActivationFloor,
+    /// A link generation is `0` or names an external group without an offset.
+    InvalidLinkGeneration {
+        /// The external group it names.
+        id: u32,
+    },
 }
 
 impl From<Truncated> for ConsumerOffsetsWireError {
@@ -817,7 +830,8 @@ impl fmt::Display for ConsumerOffsetsWireError {
             Self::UnsupportedVersion { version } => write!(
                 f,
                 "consumer-offsets artifact version {version} is not understood \
-                 (this build reads {CONSUMER_OFFSETS_VERSION_MIN} to {CONSUMER_OFFSETS_VERSION})"
+                 (this build reads {CONSUMER_OFFSETS_VERSION_MIN} to \
+                 {CONSUMER_OFFSETS_LINKED_VERSION})"
             ),
             Self::ChecksumMismatch { expected, actual } => write!(
                 f,
@@ -862,6 +876,11 @@ impl fmt::Display for ConsumerOffsetsWireError {
                     "consumer offset artifact release version differs from its activation floor"
                 )
             }
+            Self::InvalidLinkGeneration { id } => write!(
+                f,
+                "consumer-offsets artifact link generation of external group {id} is zero or \
+                 names no offset"
+            ),
         }
     }
 }
@@ -2048,6 +2067,9 @@ pub struct PlannedOffsetWrite {
     pub(crate) id: u32,
     pub(crate) path: String,
     pub(crate) value: u64,
+    /// The link generation stored with an external group's offset, `0` for
+    /// none.
+    pub(crate) generation: u64,
 }
 
 pub(crate) struct PendingInstall {
@@ -2161,7 +2183,10 @@ pub(crate) async fn stage_offset_writes(
         let writes = batch.iter().map(|write| async move {
             (
                 &write.path,
-                retry_offset_mutation(|| stage_offset_replacement(&write.path, write.value)).await,
+                retry_offset_mutation(|| {
+                    stage_offset_replacement(&write.path, write.value, write.generation)
+                })
+                .await,
             )
         });
         for (path, result) in futures::future::join_all(writes).await {

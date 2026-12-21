@@ -113,8 +113,10 @@ pub fn lose_unsynced(
         }
     }
     let external_group_offsets = std::mem::take(&mut retained.external_group_offsets);
+    let link_generations = std::mem::take(&mut retained.link_generations);
     *retained = RetainedPartitionState::empty(segment_size);
     retained.external_group_offsets = external_group_offsets;
+    retained.link_generations = link_generations;
 }
 
 /// Remove the directory of a deleted incarnation.

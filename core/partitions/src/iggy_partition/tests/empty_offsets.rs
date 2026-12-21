@@ -41,6 +41,7 @@ async fn given_empty_transfer_frontier_when_incoming_offsets_are_clamped_out_sho
             .unwrap();
     }
     let wire = crate::state_transfer::ConsumerOffsetsWire {
+        link_generations: Vec::new(),
         producers: Vec::new(),
         owner_retirement: None,
         owners: Vec::new(),

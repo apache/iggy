@@ -29,6 +29,7 @@ use futures::future::LocalBoxFuture;
 use iggy_binary_protocol::codes::{
     FETCH_MESSAGES_CODE, GET_CLUSTER_IDENTITY_CODE, GET_PARTITION_EPOCH_ROUTE_CODE,
 };
+use iggy_binary_protocol::consensus::Operation;
 use iggy_binary_protocol::requests::messages::fetch_messages::FetchMessagesRequest;
 use iggy_binary_protocol::responses::messages::fetch_messages::{
     FetchMessagesResponse, FetchMessagesSection, FetchMessagesSectionHeader,
@@ -76,6 +77,10 @@ struct Shadow {
     metrics: ShardMetrics,
     partition: LinkedShadowPartition,
     next: Cell<u64>,
+    /// The offset after the last one the partition committed.
+    committed: Cell<u64>,
+    /// The generation that the replica's stores of the position name.
+    generation: Cell<u64>,
     /// The batches handed over, as `(first offset, end offset, the
     /// partition id in the batch header)`.
     handed: RefCell<Vec<(u64, u64, u64)>>,
@@ -103,10 +108,10 @@ impl LinkedLogs for Shadow {
     }
 
     fn linked_log(&self, _: IggyNamespace, _: u64) -> LinkedLogView {
-        // Nothing commits, so the pull stores no position on the origin.
         LinkedLogView::Leading {
             next: self.next.get(),
-            committed_next: 0,
+            committed_next: self.committed.get(),
+            generation: self.generation.get(),
         }
     }
 
@@ -298,6 +303,8 @@ fn shadow_at(addresses: SharedLinkAddresses) -> Shadow {
             },
         },
         next: Cell::new(0),
+        committed: Cell::new(0),
+        generation: Cell::new(1),
         handed: RefCell::new(Vec::new()),
     }
 }
@@ -418,4 +425,59 @@ async fn given_a_held_piece_when_the_resolver_moves_the_link_to_another_node_sho
     );
     assert_eq!(offsets(&new_reads), [1, 0, 3]);
     assert!(fenced.contains(&FencedKey::of(&shadow.partition)));
+}
+
+#[compio::test]
+async fn given_a_leading_replica_when_it_stores_its_position_should_name_the_generation_of_its_view()
+ {
+    const VIEW_GENERATION: u64 = (7 << 32) | 4;
+    let stored = Rc::new(Cell::new(false));
+    let answered = Rc::clone(&stored);
+    let peer = FakePeer::start(move |request: &Request| match request.code {
+        GET_CLUSTER_IDENTITY_CODE => Some(Answer::Payload(identity())),
+        GET_PARTITION_EPOCH_ROUTE_CODE => Some(route()),
+        // The reads wait at the origin, so only the position moves.
+        FETCH_MESSAGES_CODE => Some(Answer::Silent),
+        _ if request.header.operation == Operation::StoreConsumerOffset => {
+            answered.set(true);
+            Some(Answer::Payload(Vec::new()))
+        }
+        _ => None,
+    })
+    .await;
+    let shadow = Rc::new(shadow_of(&peer));
+    shadow.next.set(15);
+    shadow.committed.set(15);
+    shadow.generation.set(VIEW_GENERATION);
+    let mut settings = LinkPullSettings::new("dc-b".to_owned());
+    settings.tick = Duration::from_millis(10);
+    let pull = TopicPull::new(
+        Rc::clone(&shadow),
+        TopicKey::of(&shadow.partition),
+        Rc::new(TopicMembers::new(vec![shadow.partition.clone()])),
+        Rc::new(settings),
+        Rc::new(RefCell::new(HashSet::new())),
+    );
+    let (_signal, token) = Shutdown::new();
+    let running = pull.run(token);
+    let waited = async {
+        while !stored.get() {
+            compio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    futures::pin_mut!(running);
+    let stored_first = compio::time::timeout(
+        PULL_LIMIT,
+        futures::future::select(running, Box::pin(waited)),
+    )
+    .await
+    .is_ok_and(|first| matches!(first, futures::future::Either::Right(_)));
+    assert!(stored_first, "the pull stored no position");
+
+    let stores = peer.with_operation(Operation::StoreConsumerOffset);
+    assert_eq!(stores.len(), 1);
+    assert_eq!(
+        stores[0].header.owner_generation, VIEW_GENERATION,
+        "the store names no generation, so the origin cannot tell it from a late one"
+    );
 }

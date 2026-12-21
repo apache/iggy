@@ -328,6 +328,9 @@ pub struct RetainedPartitionState {
     pub consumer_group_offsets: Vec<(u32, u64)>,
     /// Durable offsets of external groups, as `(group id, offset)`.
     pub external_group_offsets: Vec<(u32, u64)>,
+    /// The link generations stored with those offsets, as `(group id,
+    /// generation)`, for the groups that have one.
+    pub link_generations: Vec<(u32, u64)>,
     pub(crate) emptied_at: u64,
     pub(crate) consumer_group_owners:
         std::collections::BTreeMap<u64, iggy_partition::InstalledConsumerGroupOwner>,

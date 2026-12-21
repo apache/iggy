@@ -1133,6 +1133,17 @@ partition committed, as the offset of the external group `__link_<origin>` of th
 topic, with the `[geo] origin` of the pulling cluster. It creates the group when it is missing.
 A position that did not move is stored again every 30 s, so a store that reached the origin
 late cannot keep the group below the shadow's position.
+
+Each store names a link generation: the incarnation of the shadow partition, then the view in
+which the storing replica leads it. The origin keeps the highest generation with the offset, in
+the offset file, across restarts and in state transfers. It refuses a store that names a lower
+one, so a shadow primary that a view change deposed cannot move the position back with a store
+it decided before. Such a store that a newer one overtook in the origin's log commits without
+effect. A shadow topic adopted again later has a newer incarnation and stores as before. A shadow
+whose partitions come back with an older incarnation or lower views, such as one restored from a
+backup, is refused until the position is reset: delete the offsets of `__link_<origin of the
+peer>` on the topic, or the group, as a user that may manage the topic. The next store of the
+peer then starts the position over.
 The origin's retention never removes a message above the lowest offset that such a group
 stored, so a peer that lags or is down holds the origin's retention, beside the consumers of the
 origin itself. A group holds nothing until its first store. Every group whose name starts with

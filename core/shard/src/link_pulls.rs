@@ -190,6 +190,9 @@ pub enum LinkedLogView {
         next: u64,
         /// See `IggyPartition::offset_frontier`.
         committed_next: u64,
+        /// The generation that a store of the link position names on the
+        /// origin, see `IggyPartition::link_generation`.
+        generation: u64,
     },
 }
 
@@ -408,6 +411,7 @@ where
         LinkedLogView::Leading {
             next: partition.linked_next_offset(),
             committed_next: partition.offset_frontier(),
+            generation: partition.link_generation(),
         }
     }
 

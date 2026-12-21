@@ -2201,6 +2201,7 @@ mod geo_positions;
 mod handover_recovery;
 mod history;
 mod journal_budget;
+mod link_generation;
 mod link_hold;
 mod link_recovery;
 mod linked_append;

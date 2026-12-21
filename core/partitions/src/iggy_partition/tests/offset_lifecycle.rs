@@ -699,6 +699,7 @@ async fn given_read_when_failed_install_converges_should_reject_the_previous_his
         holds_placed: false,
     };
     let offered_state = crate::state_transfer::ConsumerOffsetsWire {
+        link_generations: Vec::new(),
         producers: Vec::new(),
         owner_retirement: None,
         owners: Vec::new(),

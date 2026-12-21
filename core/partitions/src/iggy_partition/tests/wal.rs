@@ -719,6 +719,7 @@ async fn transfer_establishes_wal_body_ownership_without_losing_the_active_index
                 );
             }
             let offsets = crate::state_transfer::ConsumerOffsetsWire {
+                link_generations: Vec::new(),
                 producers: Vec::new(),
                 owner_retirement: None,
                 owners: Vec::new(),

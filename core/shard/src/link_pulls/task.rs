@@ -1517,7 +1517,11 @@ impl<L: LinkedLogs> TopicPull<L> {
         let now = Instant::now();
         let mut stores = Vec::new();
         for (&partition_id, pulled) in &mut self.partitions {
-            let LinkedLogView::Leading { committed_next, .. } = self
+            let LinkedLogView::Leading {
+                committed_next,
+                generation,
+                ..
+            } = self
                 .logs
                 .linked_log(pulled.member.namespace, pulled.member.created_revision)
             else {
@@ -1529,14 +1533,14 @@ impl<L: LinkedLogs> TopicPull<L> {
                     .due(committed_next, now, self.settings.position_interval)
             {
                 let member = (pulled.member.namespace, pulled.member.created_revision);
-                stores.push((partition_id, member, offset));
+                stores.push((partition_id, member, offset, generation));
             }
         }
         if stores.is_empty() {
             return;
         }
         let links = self.logs.peer_links();
-        for (partition_id, (namespace, created_revision), offset) in stores {
+        for (partition_id, (namespace, created_revision), offset, generation) in stores {
             let logs = Rc::clone(&self.logs);
             let links = Rc::clone(&links);
             let origin = self.key.origin.clone();
@@ -1547,7 +1551,10 @@ impl<L: LinkedLogs> TopicPull<L> {
                     partition_id,
                 },
                 incarnation: Some(self.key.incarnation),
-                owner_generation: 0,
+                // The origin refuses a store that names an older generation
+                // than the one that stored the position, so the store of a
+                // primary that a view change deposed cannot move it back.
+                owner_generation: generation,
             };
             let request = StoreConsumerOffsetRequest {
                 consumer: WireConsumer::external_group(
@@ -1566,7 +1573,7 @@ impl<L: LinkedLogs> TopicPull<L> {
                 // store was decided under.
                 if !matches!(
                     logs.linked_log(namespace, created_revision),
-                    LinkedLogView::Leading { .. }
+                    LinkedLogView::Leading { generation: current, .. } if current == generation
                 ) {
                     return Event::PositionDropped(partition_id);
                 }

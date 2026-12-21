@@ -457,6 +457,7 @@ where
             consumer_offsets: self.retained_consumer_offsets(ConsumerKind::Consumer),
             consumer_group_offsets: self.retained_consumer_offsets(ConsumerKind::ConsumerGroup),
             external_group_offsets: self.retained_consumer_offsets(ConsumerKind::ExternalGroup),
+            link_generations: self.durable_consumer_offsets.link_generations(),
             emptied_at: self.durable_consumer_offsets.emptied_at(),
             consumer_group_owners: std::mem::take(&mut self.consumer_group_owners),
             history_transition: self.history_transition,
@@ -507,6 +508,7 @@ where
             consumer_offsets,
             consumer_group_offsets,
             external_group_offsets,
+            link_generations,
             emptied_at,
             consumer_group_owners,
             history_transition,
@@ -572,14 +574,7 @@ where
                 offset,
             );
         }
-        for (group_id, offset) in external_group_offsets {
-            let _: bool = self.durable_consumer_offsets.record_explicit(
-                ConsumerKind::ExternalGroup,
-                group_id,
-                offset,
-                offset,
-            );
-        }
+        self.adopt_retained_external_offsets(external_group_offsets, link_generations);
         self.durable_consumer_offsets.set_emptied_at(emptied_at);
         // Zero counters can describe an empty partition or its first batch.
         // Preserve both bits so an uncommitted first batch does not become a
@@ -661,6 +656,25 @@ where
         }
         if let Some(persistence) = &self.persistence {
             let _: bool = persistence.certify_log_view(self.consensus.log_view(), 0, 0);
+        }
+    }
+
+    #[cfg(any(test, feature = "simulator"))]
+    fn adopt_retained_external_offsets(
+        &self,
+        offsets: Vec<(u32, u64)>,
+        link_generations: Vec<(u32, u64)>,
+    ) {
+        for (group_id, offset) in offsets {
+            let _: bool = self.durable_consumer_offsets.record_explicit(
+                ConsumerKind::ExternalGroup,
+                group_id,
+                offset,
+                offset,
+            );
+        }
+        for (group_id, generation) in link_generations {
+            self.seed_recovered_link_generation(group_id, generation);
         }
     }
 
