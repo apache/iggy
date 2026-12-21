@@ -2,7 +2,7 @@
 
 Run the Apache Iggy server and optional Web UI on Kubernetes
 
-![Version: 0.9.0](https://img.shields.io/badge/Version-0.9.0-informational?style=flat-square) ![Type: application](https://img.shields.io/badge/Type-application-informational?style=flat-square) ![AppVersion: 0.10.1-edge.13](https://img.shields.io/badge/AppVersion-0.10.1--edge.13-informational?style=flat-square)
+![Version: 0.9.0](https://img.shields.io/badge/Version-0.9.0-informational?style=flat-square) ![Type: application](https://img.shields.io/badge/Type-application-informational?style=flat-square) ![AppVersion: 0.10.1-edge.14](https://img.shields.io/badge/AppVersion-0.10.1--edge.14-informational?style=flat-square)
 
 ## Prerequisites
 
@@ -54,7 +54,7 @@ helm install iggy ./helm/charts/iggy --wait
 
 ## Installation
 
-This chart defaults to `apache/iggy:0.10.1-edge.13`. Use `helm show values ./helm/charts/iggy` to inspect the settings before installing. Choose one installation per namespace for the following examples.
+This chart defaults to `apache/iggy:0.10.1-edge.14`. Use `helm show values ./helm/charts/iggy` to inspect the settings before installing. Choose one installation per namespace for the following examples.
 
 ### With Persistence
 

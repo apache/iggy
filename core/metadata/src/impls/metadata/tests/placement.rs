@@ -184,6 +184,7 @@ fn given_a_promoted_node_when_placing_new_partitions_should_use_its_admission_ra
     let snapshot = metadata
         .placement_context(
             (0..4).map(|node| (node, WireReachability::Reachable, true)),
+            0,
             Some(std::time::Instant::now()),
         )
         .unwrap();
@@ -232,12 +233,14 @@ fn given_a_live_receiver_without_capacity_when_planning_should_require_its_relea
                 (2, WireReachability::Unreachable, false),
                 (3, WireReachability::Unknown, false),
             ],
+            0b0110,
             Some(std::time::Instant::now()),
         )
         .unwrap();
     assert_eq!(snapshot.available, 0b0001);
     assert_eq!(snapshot.reachable, 0b0011);
     assert_eq!(snapshot.unreachable, 0b0100);
+    assert_eq!(snapshot.sustained_unreachable, 0b0100);
 }
 
 #[test]

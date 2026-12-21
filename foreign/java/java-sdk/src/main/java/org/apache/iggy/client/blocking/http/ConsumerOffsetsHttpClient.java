@@ -25,6 +25,7 @@ import org.apache.iggy.consumergroup.Consumer;
 import org.apache.iggy.consumeroffset.ConsumerOffsetInfo;
 import org.apache.iggy.identifier.StreamId;
 import org.apache.iggy.identifier.TopicId;
+import org.apache.iggy.message.Checkpoint;
 import org.apache.iggy.partition.PartitionContext;
 
 import java.math.BigInteger;
@@ -82,14 +83,29 @@ class ConsumerOffsetsHttpClient implements ConsumerOffsetsClient {
     @Override
     public void deleteConsumerOffset(
             StreamId streamId, TopicId topicId, Optional<Long> partitionId, Consumer consumer) {
-        httpClient.checkProgress(InternalHttpClient.ProgressKey.of(streamId, topicId, partitionId, Optional.empty()));
+        delete(streamId, topicId, partitionId, consumer, Optional.empty());
+    }
+
+    /** The HTTP delete has no field for a context, so the context only selects the progress block that refuses it. */
+    @Override
+    public void deleteConsumerPosition(StreamId streamId, TopicId topicId, Consumer consumer, Checkpoint checkpoint) {
+        delete(streamId, topicId, Optional.of(checkpoint.partitionId()), consumer, Optional.of(checkpoint.context()));
+    }
+
+    private void delete(
+            StreamId streamId,
+            TopicId topicId,
+            Optional<Long> partitionId,
+            Consumer consumer,
+            Optional<PartitionContext> context) {
+        httpClient.checkProgress(InternalHttpClient.ProgressKey.of(streamId, topicId, partitionId, context));
         var request = httpClient.prepareDeleteRequest(
                 path(streamId, topicId) + "/" + PathSegment.encode(consumer.id(), "Consumer id"),
                 new BasicNameValuePair(CONSUMER_KIND, kind(consumer)),
                 partitionId
                         .map(id -> new BasicNameValuePair("partition_id", id.toString()))
                         .orElse(null));
-        httpClient.executeUnrepeatable(request);
+        httpClient.executeUnrepeatable(request, InternalHttpClient.WriteRetry.ON_429_OR_503);
     }
 
     private void store(StreamId streamId, TopicId topicId, StoreConsumerOffset command) {

@@ -102,6 +102,8 @@ public class Producer {
 
 Creation uses `StreamOptions` and `TopicOptions`. Updates use `StreamUpdate`, `TopicUpdate` and `UserUpdate`. Their builders send only named fields and explicit reset keys. Compression and other creation-only options cannot change later.
 
+> Unreleased: `Message.of` gives a new message the current time in microseconds as its origin timestamp, as in the Rust SDK. Over TCP the server stores that time. Over HTTP the server ignores it and sets the time at which it reads the request. `Message.of(id, payload, userHeaders)` creates a message with an id and a byte payload. In `0.10.0` the origin timestamp of a new message is 0, and the HTTP client sends the id where the server does not read it, so the server gives the message a new id.
+
 ### Consumer
 
 ```java
@@ -212,6 +214,17 @@ var client = Iggy.tcpClientBuilder()
 ```
 
 Beyond streams, topics, and messages, the client exposes consumer groups, partitions, users, and personal access tokens through `client.consumerGroups()`, `client.partitions()`, `client.users()`, and `client.personalAccessTokens()`. The SDK's custom exception types inherit from `IggyException`. Failed futures can wrap them in `CompletionException` when joined.
+
+> Unreleased: `client.partitions().deleteSegments(stream, topic, partitionId, segmentsCount)` deletes the oldest sealed segments of a partition. The active segment keeps its messages. Both transports require `partitionId` and `segmentsCount` to be between 0 and 4294967295 inclusive.
+>
+> The HTTP client never retries a segment delete or follows a redirect. A lost reply or an ambiguous HTTP 503 raises `IggyServerException` with `TRANSIENT_NOT_COMMITTED` (57). The delete can still take effect, so a second call can delete the next sealed segments. An explicit `TRANSIENT_NOT_ACCEPTED` (58) means the server refused the request.
+>
+> `client.consumerOffsets().deleteConsumerPosition(stream, topic, consumer, checkpoint)` deletes the offset of the partition of a `Checkpoint`. Over TCP the delete carries the history of that partition, as `storeConsumerPosition` does, so the server refuses it once the partition was deleted and recreated.
+> An HTTP delete carries no history, so over HTTP it deletes the offset of the partition that the server holds now. The blocking and async clients also delete an offset with `deleteConsumerOffset`. `0.10.0` has none of these methods.
+>
+> Unreleased: `client.system().getClient(id)` returns an empty `Optional` for a client that does not exist, as the Rust SDK returns `None`. In `0.10.0` it returns the details without an `Optional`, and a missing client fails the call with an `IndexOutOfBoundsException`.
+>
+> Unreleased: the `userId` of a client info is 0 for a client signed in as root, and empty only for a client that has not signed in. `0.10.0` gives an empty `userId` for root.
 
 ## Deferred reads and recovery
 

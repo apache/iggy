@@ -1687,6 +1687,7 @@ fn context(available: u32) -> PlacementContext {
         available,
         reachable: available,
         unreachable: !available,
+        sustained_unreachable: 0,
         racks: Vec::new(),
         primaries: [0; SLOTS],
         metadata_primary: None,

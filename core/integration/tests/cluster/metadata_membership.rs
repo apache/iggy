@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::common_move::{admitted, create_topic};
+use super::common_move::{admitted, create_topic, expect_messages, movement, send};
 use super::crash_recovery_corruption::stderr_is_captured;
 use super::membership_admin::admission;
 use super::placement_operations::{ClusterAction, holders_of, run};
@@ -242,12 +242,36 @@ async fn given_three_voters_when_promoting_two_learners_should_vote_through_stal
     for node in [1, 2] {
         await_output(harness, node, &earlier[usize::from(node)], RECOVERY_BOUND).await;
     }
-    // The cut commits with nodes 0, 1 and 4, and the target cannot confirm
-    // without node 2 or 3, so node 0 crashes between the two.
     for node in [2, 3] {
         harness.stop_node(node).expect("stop a node");
     }
     let survivor = logged_in(harness, 0).await;
+    let before = survivor
+        .get_cluster_members_page(&PageQuery::default())
+        .await
+        .expect("read members");
+    let refused = survivor
+        .remove_metadata_voter(&RemoveMetadataVoter {
+            request_id: ClusterRequestId::generate().expect("request id"),
+            expected_revision: before.revision,
+            node: node_id(4),
+            primary_node: node_id(0),
+        })
+        .await;
+    assert!(
+        matches!(refused, Err(IggyError::ClusterMetadataQuorumUnavailable)),
+        "two of four cannot elect: {refused:?}"
+    );
+    await_voters(&survivor, &GROWN_NODES).await;
+    let previous = outputs(harness, GROWN_NODES.len());
+    start_nodes(harness, &[2, 3]);
+    for node in [2, 3] {
+        await_output(harness, node, &previous[usize::from(node)], RECOVERY_BOUND).await;
+    }
+    harness
+        .stop_node(3)
+        .expect("retain the minimum viable target quorum");
+    harness.node_mut(4).expect_exit();
     let earlier = harness.node(0).stdout_plain();
     remove_voter(&survivor, 4, 0).await;
     await_output(harness, 0, &earlier, "at Cut {").await;
@@ -255,7 +279,7 @@ async fn given_three_voters_when_promoting_two_learners_should_vote_through_stal
     harness
         .kill_node(0)
         .expect("crash node 0 before the confirmation");
-    for node in [0, 2, 3] {
+    for node in [0, 3] {
         harness.start_node(node).expect("start a node");
     }
     let survivor = logged_in(harness, 1).await;
@@ -280,6 +304,7 @@ async fn given_three_voters_when_promoting_two_learners_should_vote_through_stal
     let returned = move_partition(&survivor, stream_id, topic_id, &STATIC_NODES).await;
     await_completed(&survivor, returned.operation_id).await;
     let earlier = harness.node(3).stdout_plain();
+    harness.node_mut(3).expect_exit();
     remove_voter(&survivor, 3, 0).await;
     await_voters(&survivor, &STATIC_NODES).await;
     await_output(harness, 3, &earlier, "at Cut {").await;
@@ -524,47 +549,38 @@ async fn given_an_entered_voter_when_restarting_from_each_disk_shape_should_vote
         .await;
     }
 
+    let remaining_voter = logged_in(harness, 3).await;
     for (node, rest) in [(0, &[1, 2, 3, 4][..]), (1, &[2, 3, 4]), (2, &[3, 4])] {
-        let outgoing =
-            HttpClient::login_root_no_redirect(node_url(harness, usize::from(node))).await;
-        let before = harness.node(usize::from(node)).stdout_plain();
-        remove_voter(writer, node, 3).await;
-        await_voters(writer, rest).await;
-        let roster = writer
+        harness.node_mut(usize::from(node)).expect_exit();
+        remove_voter(&remaining_voter, node, 3).await;
+        await_voters(&remaining_voter, rest).await;
+        let roster = remaining_voter
             .get_cluster_metadata()
             .await
-            .expect("read the roster");
+            .expect("surviving roster");
         assert_eq!(
             roster
                 .nodes
                 .iter()
-                .map(|node| node.replica_id)
+                .map(|member| member.replica_id)
                 .collect::<Vec<_>>(),
             rest
         );
-        await_output(harness, node, &before, "at Cut {").await;
         assert_eq!(
-            outgoing.get("/cluster/members").await.status(),
-            reqwest::StatusCode::SERVICE_UNAVAILABLE
-        );
-        let reported: ClusterMetadata = outgoing
-            .get("/cluster/metadata")
-            .await
-            .json()
-            .await
-            .expect("removed voter's roster");
-        assert_eq!(
-            reported
+            roster
                 .nodes
                 .iter()
                 .find(|peer| peer.role == ClusterNodeRole::Leader)
                 .map(|peer| peer.replica_id),
             Some(3)
         );
-        harness
-            .stop_node(usize::from(node))
-            .expect("stop the removed voter");
+        let exit = harness
+            .node_mut(usize::from(node))
+            .wait_for_exit(BUDGET)
+            .expect("removed voter exited");
+        assert!(exit.success(), "voter {node} failed: {exit}");
     }
+    drop(remaining_voter);
     drop(clients);
     for node in [3, 4] {
         harness.stop_node(node).expect("stop a node");
@@ -908,9 +924,36 @@ pub(super) async fn bind_with(
     harness.node_mut(node).remove_env(JOIN_SECRET_ENV);
 }
 
+async fn admit_voter_change<F, Attempt>(client: &TcpClient, attempt: F)
+where
+    F: Fn(u64) -> Attempt,
+    Attempt: Future<Output = Result<ClusterMutation, IggyError>>,
+{
+    tokio::time::timeout(BUDGET, async {
+        loop {
+            let revision = client
+                .get_cluster_members_page(&PageQuery::default())
+                .await
+                .expect("members")
+                .revision;
+            match attempt(revision).await {
+                Ok(_) => break,
+                Err(
+                    IggyError::ClusterNodeStorageUnknown
+                    | IggyError::ClusterMetadataQuorumUnavailable
+                    | IggyError::ClusterRevisionChanged,
+                ) => sleep(POLL).await,
+                Err(error) => panic!("voter change refused: {error}"),
+            }
+        }
+    })
+    .await
+    .expect("the target voters never reached a viable quorum");
+}
+
 pub(super) async fn promote(client: &TcpClient, nodes: &[u8], primary_node: u8) {
     let request_id = ClusterRequestId::generate().expect("request id");
-    admitted(client, BUDGET, |revision| {
+    admit_voter_change(client, |revision| {
         let promotion = PromoteMetadataVoters {
             request_id,
             expected_revision: revision,
@@ -924,7 +967,7 @@ pub(super) async fn promote(client: &TcpClient, nodes: &[u8], primary_node: u8) 
 
 pub(super) async fn remove_voter(client: &TcpClient, node: u8, primary_node: u8) {
     let request_id = ClusterRequestId::generate().expect("request id");
-    admitted(client, BUDGET, |revision| {
+    admit_voter_change(client, |revision| {
         let removal = RemoveMetadataVoter {
             request_id,
             expected_revision: revision,
@@ -1208,4 +1251,148 @@ pub(super) async fn logged_in(harness: &TestHarness, node: usize) -> TcpClient {
 
 fn node_id(node: u8) -> ClusterNodeId {
     ClusterNodeId::try_from(node).expect("node id")
+}
+
+#[iggy_harness(cluster_nodes=3,server(sharding.cpu_allocation="0..1",cluster.auth.enabled=true,cluster.auth.shared_secret="metadata-membership-test-secret-0123456789abcdef"))]
+async fn given_an_offline_voter_when_discovering_the_roster_should_match_the_primary_observation(
+    harness: &mut TestHarness,
+) {
+    let primary = metadata_primary(harness, &STATIC_NODES).await;
+    let client = logged_in(harness, usize::from(primary)).await;
+    let stopped = (primary + 1) % 3;
+    harness
+        .stop_node(usize::from(stopped))
+        .expect("stop a backup");
+    tokio::time::timeout(BUDGET, async {
+        loop {
+            let page = client
+                .get_cluster_members_page(&PageQuery::default())
+                .await
+                .expect("members");
+            if page.members.items.iter().any(|member| {
+                member.node_id.get() == stopped
+                    && member.observation.reachability == ClusterReachability::Unreachable
+            }) {
+                let roster = client.get_cluster_metadata().await.expect("metadata");
+                let entry = roster
+                    .nodes
+                    .iter()
+                    .find(|node| node.replica_id == stopped)
+                    .expect("retained voter");
+                assert_eq!(entry.status, ClusterNodeStatus::Unreachable);
+                break;
+            }
+            sleep(POLL).await;
+        }
+    })
+    .await
+    .expect("the primary observed the offline voter");
+}
+
+#[iggy_harness(cluster_nodes=3,server(sharding.cpu_allocation="0..1",cluster.auth.enabled=true,cluster.auth.shared_secret="metadata-membership-test-secret-0123456789abcdef"))]
+async fn given_a_removed_voter_when_repromoting_the_same_disk_should_refuse_and_leave_the_roster_unchanged(
+    harness: &mut TestHarness,
+) {
+    let primary = metadata_primary(harness, &STATIC_NODES).await;
+    let client = logged_in(harness, usize::from(primary)).await;
+    bind_learner(harness, &client, 3).await;
+    promote(&client, &[3], primary).await;
+    await_voters(&client, &[0, 1, 2, 3]).await;
+    harness.node_mut(3).expect_exit();
+    remove_voter(&client, 3, primary).await;
+    await_voters(&client, &STATIC_NODES).await;
+    let before = client
+        .get_cluster_members_page(&PageQuery::default())
+        .await
+        .expect("members");
+    let result = client
+        .promote_metadata_voters(&PromoteMetadataVoters {
+            request_id: ClusterRequestId::generate().expect("request id"),
+            expected_revision: before.revision,
+            nodes: vec![ClusterNodeId::try_from(3).expect("slot")],
+            primary_node: ClusterNodeId::try_from(primary).expect("primary"),
+        })
+        .await;
+    assert!(
+        matches!(result, Err(IggyError::ClusterMetadataVoterRemoved)),
+        "{result:?}"
+    );
+    let after = client
+        .get_cluster_members_page(&PageQuery::default())
+        .await
+        .expect("members");
+    assert_eq!(after.revision, before.revision);
+    assert_eq!(after.active_operation, None);
+}
+
+#[iggy_harness(cluster_nodes=3,server(sharding.cpu_allocation="0..1",cluster.auth.enabled=true,cluster.auth.shared_secret="metadata-membership-test-secret-0123456789abcdef"))]
+async fn given_a_staged_learner_when_cancelling_a_move_should_keep_writes_and_allow_another_move(
+    harness: &mut TestHarness,
+) {
+    let client = logged_in(harness, 0).await;
+    let (stream_id, topic_id) = create_topic(
+        &client,
+        STREAM_NAME,
+        TOPIC_NAME,
+        &TopicCreateOptions {
+            partitions_count: Some(1),
+            replication_factor: Some(3),
+            durability: Durability::Persisted,
+            ..TopicCreateOptions::default()
+        },
+    )
+    .await;
+    let stream = Identifier::numeric(stream_id).expect("stream");
+    let topic = Identifier::numeric(topic_id).expect("topic");
+    send(&client, &stream, &topic, 0, 0..20).await;
+    bind_learner(harness, &client, 3).await;
+    let first = move_partition(&client, stream_id, topic_id, &[0, 1, 3]).await;
+    let operation_id = first.operation_id;
+    tokio::time::timeout(BUDGET, async {
+        loop {
+            let progress = movement(&client, operation_id).await;
+            assert_eq!(progress.phase, ClusterGroupMovePhase::Staging);
+            if progress.missing_nodes.is_empty() {
+                break;
+            }
+            sleep(POLL).await;
+        }
+    })
+    .await
+    .expect("learner staged before cancellation");
+    harness.stop_node(3).expect("stop the incoming learner");
+    let request_id = ClusterRequestId::generate().expect("cancel request");
+    let cancelled = admitted(&client, BUDGET, |expected_revision| {
+        let client = &client;
+        async move {
+            client
+                .cancel_cluster_operation(&CancelClusterOperation {
+                    request_id,
+                    expected_revision,
+                    operation_id,
+                })
+                .await
+        }
+    })
+    .await;
+    assert_eq!(cancelled.operation_id, operation_id);
+    tokio::time::timeout(BUDGET, async {
+        loop {
+            let operation = read_operation(&client, operation_id).await;
+            if operation.state == ClusterOperationState::Abandoned {
+                break;
+            }
+            sleep(POLL).await;
+        }
+    })
+    .await
+    .expect("source committed the abandonment");
+    send(&client, &stream, &topic, 0, 20..21).await;
+    harness.start_node(3).expect("restart the incoming learner");
+    promote(&client, &[3], 0).await;
+    await_voters(&client, &[0, 1, 2, 3]).await;
+    let second = move_partition(&client, stream_id, topic_id, &[0, 1, 3]).await;
+    assert!(second.operation_id > first.operation_id);
+    await_completed(&client, second.operation_id).await;
+    expect_messages(&client, &stream, &topic, 0, 21).await;
 }

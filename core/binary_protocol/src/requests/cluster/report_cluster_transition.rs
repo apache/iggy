@@ -39,6 +39,7 @@ use std::borrow::Cow;
 /// MetadataCut:    [operation_id:8][source_epoch:8][target_digest:16][cut_view:4]
 /// MetadataConfirmed: [operation_id:8][target_epoch:8][cut_op:8]
 /// StoreDuty:      [node:1][duty:1][successor:1]
+///   FencedOwnerReleased: [incarnation:16] after the successor
 /// AdvancePlacement: [operation_id:8][expected_revision:8][step_kind:1][step]
 ///   Settle: empty
 ///   Move:   [namespace:8][partition_incarnation:8][from:1][to:1][primary:1]
@@ -52,6 +53,15 @@ use std::borrow::Cow;
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReportClusterTransitionRequest {
+    /// The primary requests an abort after the pause deadline.
+    MigrationExpired {
+        /// Export to resolve.
+        operation_id: u64,
+        /// Attempt that owns the seal.
+        generation: u64,
+        /// Original deadline in Unix microseconds.
+        deadline_us: u64,
+    },
     /// A static roster node records the disk it runs on, once.
     BindStaticDisk {
         /// Configured node slot whose disk is bound.
@@ -75,6 +85,22 @@ pub enum ReportClusterTransitionRequest {
         cut_checksum: u128,
         /// View in which the source primary proposed the cut.
         cut_view: u32,
+    },
+    /// The source configuration of a partition move committed an explicit
+    /// abandonment before any cut committed.
+    MoveAbandoned {
+        /// Id of the cluster operation this report settles.
+        operation_id: u64,
+        /// Packed namespace of the partition group.
+        namespace: u64,
+        /// Creation revision that distinguishes a recreated partition.
+        partition_incarnation: u64,
+        /// Configuration epoch of the group in which abandonment committed.
+        source_epoch: u64,
+        /// Committed op of the abandonment command in the source log.
+        abandon_op: u64,
+        /// Checksum of the abandonment prepare header, or 0 after state transfer.
+        abandon_checksum: u128,
     },
     /// The target configuration committed its first op. `acked_nodes` holds
     /// bit `n` for each target node known to store it.
@@ -296,6 +322,18 @@ pub enum WireStoreDuty {
         /// Retired node whose store namespace was checked.
         replica: u8,
     },
+    /// The metadata primary proved a departing store owner is fenced and
+    /// transferred its claim and/or object sweep duties to `successor`.
+    /// Never relayed.
+    FencedOwnerReleased {
+        /// Surviving node taking over the claim and/or remaining objects.
+        successor: Option<u8>,
+        /// Disk of the owner whose fence the metadata primary checked.
+        incarnation: u128,
+    },
+    /// The current metadata primary replaces an existing claim successor while
+    /// the leaving claim owner is sustained unreachable. Never relayed.
+    ReplaceClaimSuccessor,
 }
 
 /// One step of a placement operation.
@@ -323,13 +361,40 @@ pub enum WirePlacementStep {
         /// Node slot that leads the target configuration first.
         primary: u8,
     },
-    /// Count the leaving node `node`, which no longer answers, as having
-    /// stored the target of confirmed move `move_id` or dropped its source
-    /// copy.
+    /// Legacy waiver step preserved for deterministic replay of pre-revision-20 WAL entries.
     WaiveLeavingNode {
         /// Id of the confirmed move whose witness can be waived.
         move_id: u64,
         /// Node slot named by this report or placement step.
+        node: u8,
+    },
+    /// Waive the wait for a sustained-unreachable leaving node on confirmed move `move_id`
+    /// without fabricating target acks or disk release proofs.
+    WaiveMoveWait {
+        /// Id of the confirmed move whose wait is waived.
+        move_id: u64,
+        /// Node slot named by this placement step.
+        node: u8,
+    },
+    /// Supersede a confirmed move whose target has a waived leaving node by
+    /// starting a replacement move that preserves the unreleased source donors.
+    ReplaceWaivedTarget {
+        /// Id of the confirmed move whose waived target is being replaced.
+        move_id: u64,
+        /// Waived leaving target node slot being replaced.
+        from: u8,
+        /// Replacement target node slot.
+        to: u8,
+        /// Node slot that leads the replacement target configuration first.
+        primary: u8,
+    },
+    /// Cancel a staged replacement move whose incoming target is sustained
+    /// unreachable so it can abandon on the source log before another target
+    /// supersedes it while preserving retained donors.
+    CancelStagedMove {
+        /// Id of the staged replacement move to cancel.
+        move_id: u64,
+        /// Sustained-unreachable incoming target node slot.
         node: u8,
     },
 }
@@ -338,6 +403,9 @@ const SETTLE_STEP: u8 = 0;
 const MOVE_STEP: u8 = 1;
 const METADATA_VOTERS_STEP: u8 = 2;
 const WAIVE_LEAVING_NODE_STEP: u8 = 3;
+const WAIVE_MOVE_WAIT_STEP: u8 = 4;
+const REPLACE_WAIVED_TARGET_STEP: u8 = 5;
+const CANCEL_STAGED_MOVE_STEP: u8 = 6;
 const ADVANCE_PLACEMENT_HEAD_SIZE: usize = 8 + 8 + 1;
 const MOVE_STEP_SIZE: usize = 8 + 8 + 1 + 1 + 1;
 const CLAIMED_DUTY: u8 = 1;
@@ -345,11 +413,14 @@ const TRANSFER_CLAIM_DUTY: u8 = 2;
 const CLAIM_RELEASED_DUTY: u8 = 3;
 const OBJECTS_SETTLED_DUTY: u8 = 4;
 const NAMESPACE_SWEPT_DUTY: u8 = 5;
+const FENCED_OWNER_RELEASED_DUTY: u8 = 6;
+const REPLACE_CLAIM_SUCCESSOR_DUTY: u8 = 7;
 const NO_SUCCESSOR: u8 = u8::MAX;
 
 const KIND_SIZE: usize = 1;
 const BIND_STATIC_DISK_SIZE: usize = 1 + 16;
 const CUT_COMMITTED_SIZE: usize = 8 + 8 + 8 + 8 + 8 + 16 + 4;
+const MOVE_ABANDONED_SIZE: usize = 8 + 8 + 8 + 8 + 8 + 16;
 const CONFIRMED_SIZE: usize = 8 + 8 + 8 + 8 + 8 + 4;
 const RELEASED_SIZE: usize = 8 + 1 + 16;
 const STAGED_SIZE: usize = 8 + 8 + 8 + 8 + 4;
@@ -359,6 +430,7 @@ const METADATA_CUT_SIZE: usize = 8 + 8 + 16 + 4;
 const METADATA_CONFIRMED_SIZE: usize = 8 + 8 + 8;
 const PARTITION_STORE_CHECKED_SIZE: usize = 8 + 8 + 1 + 1 + 8;
 const STORE_DUTY_SIZE: usize = 1 + 1 + 1;
+const FENCED_OWNER_RELEASED_SIZE: usize = STORE_DUTY_SIZE + 16;
 const AUTHORIZE_ACTIVATION_SIZE: usize = 8 + 32;
 const ACTIVATION_CROSSED_SIZE: usize = 8 * 5 + 1 + 16 * 2;
 const FINISH_ACTIVATION_SIZE: usize = 8;
@@ -373,6 +445,8 @@ impl ReportClusterTransitionRequest {
         match self {
             Self::BindStaticDisk { .. } => WireClusterTransitionKind::BindStaticDisk,
             Self::CutCommitted { .. } => WireClusterTransitionKind::CutCommitted,
+            Self::MoveAbandoned { .. } => WireClusterTransitionKind::MoveAbandoned,
+            Self::MigrationExpired { .. } => WireClusterTransitionKind::MigrationExpired,
             Self::Confirmed { .. } => WireClusterTransitionKind::Confirmed,
             Self::Released { .. } => WireClusterTransitionKind::Released,
             Self::BoundSourceReleased { .. } => WireClusterTransitionKind::BoundSourceReleased,
@@ -398,7 +472,7 @@ impl ReportClusterTransitionRequest {
     }
 
     /// Whether `size` bytes can hold one encoded report of a kind a node
-    /// relays. A placement step is never relayed.
+    /// relays. A placement step or a fenced owner release is never relayed.
     #[must_use]
     pub const fn is_encoded_size(size: usize) -> bool {
         matches!(
@@ -406,6 +480,7 @@ impl ReportClusterTransitionRequest {
             Some(
                 BIND_STATIC_DISK_SIZE
                     | CUT_COMMITTED_SIZE
+                    | MOVE_ABANDONED_SIZE
                     | CONFIRMED_SIZE
                     | RELEASED_SIZE
                     // Also `STAGED_SIZE`, which has the same length.
@@ -424,6 +499,13 @@ impl ReportClusterTransitionRequest {
     const fn move_header(&self) -> Option<(u64, u64, u64, u64)> {
         match *self {
             Self::CutCommitted {
+                operation_id,
+                namespace,
+                partition_incarnation,
+                source_epoch: epoch,
+                ..
+            }
+            | Self::MoveAbandoned {
                 operation_id,
                 namespace,
                 partition_incarnation,
@@ -456,6 +538,7 @@ impl ReportClusterTransitionRequest {
             | Self::ActivationCrossed { .. }
             | Self::FinishActivation { .. }
             | Self::OrderMetadataActivationBarrier { .. }
+            | Self::MigrationExpired { .. }
             | Self::MigrationProducerState { .. }
             | Self::MigrationSealed { .. }
             | Self::MigrationUnsealed { .. }
@@ -467,6 +550,7 @@ impl ReportClusterTransitionRequest {
         match self {
             Self::BindStaticDisk { .. } => BIND_STATIC_DISK_SIZE,
             Self::CutCommitted { .. } => CUT_COMMITTED_SIZE,
+            Self::MoveAbandoned { .. } => MOVE_ABANDONED_SIZE,
             Self::Confirmed { .. } => CONFIRMED_SIZE,
             Self::Released { .. } | Self::BoundSourceReleased { .. } => RELEASED_SIZE,
             Self::Staged { .. } => STAGED_SIZE,
@@ -484,18 +568,30 @@ impl ReportClusterTransitionRequest {
                 ..
             } => ADVANCE_PLACEMENT_HEAD_SIZE + 1,
             Self::AdvancePlacement {
-                step: WirePlacementStep::WaiveLeavingNode { .. },
+                step:
+                    WirePlacementStep::WaiveLeavingNode { .. }
+                    | WirePlacementStep::WaiveMoveWait { .. }
+                    | WirePlacementStep::CancelStagedMove { .. },
                 ..
             } => ADVANCE_PLACEMENT_HEAD_SIZE + 8 + 1,
+            Self::AdvancePlacement {
+                step: WirePlacementStep::ReplaceWaivedTarget { .. },
+                ..
+            } => ADVANCE_PLACEMENT_HEAD_SIZE + 8 + 3,
             Self::MetadataStaged { .. } => METADATA_STAGED_SIZE,
             Self::MetadataCut { .. } => METADATA_CUT_SIZE,
             Self::MetadataConfirmed { .. } => METADATA_CONFIRMED_SIZE,
+            Self::StoreDuty {
+                duty: WireStoreDuty::FencedOwnerReleased { .. },
+                ..
+            } => FENCED_OWNER_RELEASED_SIZE,
             Self::StoreDuty { .. } => STORE_DUTY_SIZE,
             Self::AuthorizeActivation { .. } => AUTHORIZE_ACTIVATION_SIZE,
             Self::ActivationCrossed { .. } => ACTIVATION_CROSSED_SIZE,
             Self::FinishActivation { .. } | Self::OrderMetadataActivationBarrier { .. } => {
                 FINISH_ACTIVATION_SIZE
             }
+            Self::MigrationExpired { .. } => 24,
             Self::MigrationProducerState { .. } => MIGRATION_PRODUCER_STATE_SIZE,
             Self::MigrationSealed { .. } => MIGRATION_SEALED_SIZE,
             Self::MigrationUnsealed { .. } => MIGRATION_UNSEALED_SIZE,
@@ -517,6 +613,14 @@ fn decode_store_duty(buf: &[u8], at: usize) -> Result<WireStoreDuty, WireError> 
         NAMESPACE_SWEPT_DUTY => Ok(WireStoreDuty::NamespaceSwept {
             replica: check_node_id(read_u8(buf, at + 1)?, at + 1)?,
         }),
+        FENCED_OWNER_RELEASED_DUTY => Ok(WireStoreDuty::FencedOwnerReleased {
+            successor: match read_u8(buf, at + 1)? {
+                NO_SUCCESSOR => None,
+                node => Some(check_node_id(node, at + 1)?),
+            },
+            incarnation: read_u128_le(buf, at + 2)?,
+        }),
+        REPLACE_CLAIM_SUCCESSOR_DUTY => Ok(WireStoreDuty::ReplaceClaimSuccessor),
         value => Err(WireError::UnknownDiscriminant {
             type_name: "WireStoreDuty",
             value,
@@ -539,6 +643,20 @@ fn decode_placement_step(buf: &[u8], at: usize) -> Result<WirePlacementStep, Wir
             primary: check_node_id(read_u8(buf, at + 1)?, at + 1)?,
         }),
         WAIVE_LEAVING_NODE_STEP => Ok(WirePlacementStep::WaiveLeavingNode {
+            move_id: read_u64_le(buf, at + 1)?,
+            node: check_node_id(read_u8(buf, at + 9)?, at + 9)?,
+        }),
+        WAIVE_MOVE_WAIT_STEP => Ok(WirePlacementStep::WaiveMoveWait {
+            move_id: read_u64_le(buf, at + 1)?,
+            node: check_node_id(read_u8(buf, at + 9)?, at + 9)?,
+        }),
+        REPLACE_WAIVED_TARGET_STEP => Ok(WirePlacementStep::ReplaceWaivedTarget {
+            move_id: read_u64_le(buf, at + 1)?,
+            from: check_node_id(read_u8(buf, at + 9)?, at + 9)?,
+            to: check_node_id(read_u8(buf, at + 10)?, at + 10)?,
+            primary: check_node_id(read_u8(buf, at + 11)?, at + 11)?,
+        }),
+        CANCEL_STAGED_MOVE_STEP => Ok(WirePlacementStep::CancelStagedMove {
             move_id: read_u64_le(buf, at + 1)?,
             node: check_node_id(read_u8(buf, at + 9)?, at + 9)?,
         }),
@@ -581,6 +699,14 @@ impl WireEncode for ReportClusterTransitionRequest {
                 buf.put_u64_le(cut_op);
                 buf.put_u128_le(cut_checksum);
                 buf.put_u32_le(cut_view);
+            }
+            Self::MoveAbandoned {
+                abandon_op,
+                abandon_checksum,
+                ..
+            } => {
+                buf.put_u64_le(abandon_op);
+                buf.put_u128_le(abandon_checksum);
             }
             Self::Confirmed {
                 confirm_op,
@@ -686,6 +812,15 @@ impl WireEncode for ReportClusterTransitionRequest {
             | Self::OrderMetadataActivationBarrier { generation } => {
                 buf.put_u64_le(generation);
             }
+            Self::MigrationExpired {
+                operation_id,
+                generation,
+                deadline_us,
+            } => {
+                buf.put_u64_le(operation_id);
+                buf.put_u64_le(generation);
+                buf.put_u64_le(deadline_us);
+            }
             Self::MigrationProducerState {
                 operation_id,
                 namespace,
@@ -751,9 +886,14 @@ impl WireStoreDuty {
             Self::ClaimReleased => (CLAIM_RELEASED_DUTY, None),
             Self::ObjectsSettled { successor } => (OBJECTS_SETTLED_DUTY, successor),
             Self::NamespaceSwept { replica } => (NAMESPACE_SWEPT_DUTY, Some(replica)),
+            Self::FencedOwnerReleased { successor, .. } => (FENCED_OWNER_RELEASED_DUTY, successor),
+            Self::ReplaceClaimSuccessor => (REPLACE_CLAIM_SUCCESSOR_DUTY, None),
         };
         buf.put_u8(code);
         buf.put_u8(successor.unwrap_or(NO_SUCCESSOR));
+        if let Self::FencedOwnerReleased { incarnation, .. } = self {
+            buf.put_u128_le(incarnation);
+        }
     }
 }
 
@@ -780,6 +920,28 @@ fn encode_placement_step(step: WirePlacementStep, buf: &mut BytesMut) {
         }
         WirePlacementStep::WaiveLeavingNode { move_id, node } => {
             buf.put_u8(WAIVE_LEAVING_NODE_STEP);
+            buf.put_u64_le(move_id);
+            buf.put_u8(node);
+        }
+        WirePlacementStep::WaiveMoveWait { move_id, node } => {
+            buf.put_u8(WAIVE_MOVE_WAIT_STEP);
+            buf.put_u64_le(move_id);
+            buf.put_u8(node);
+        }
+        WirePlacementStep::ReplaceWaivedTarget {
+            move_id,
+            from,
+            to,
+            primary,
+        } => {
+            buf.put_u8(REPLACE_WAIVED_TARGET_STEP);
+            buf.put_u64_le(move_id);
+            buf.put_u8(from);
+            buf.put_u8(to);
+            buf.put_u8(primary);
+        }
+        WirePlacementStep::CancelStagedMove { move_id, node } => {
+            buf.put_u8(CANCEL_STAGED_MOVE_STEP);
             buf.put_u64_le(move_id);
             buf.put_u8(node);
         }
@@ -814,6 +976,14 @@ impl WireDecode for ReportClusterTransitionRequest {
                 cut_op: read_u64_le(buf, at + 32)?,
                 cut_checksum: read_u128_le(buf, at + 40)?,
                 cut_view: read_u32_le(buf, at + 56)?,
+            },
+            WireClusterTransitionKind::MoveAbandoned => Self::MoveAbandoned {
+                operation_id: read_u64_le(buf, at)?,
+                namespace: read_u64_le(buf, at + 8)?,
+                partition_incarnation: read_u64_le(buf, at + 16)?,
+                source_epoch: read_u64_le(buf, at + 24)?,
+                abandon_op: read_u64_le(buf, at + 32)?,
+                abandon_checksum: read_u128_le(buf, at + 40)?,
             },
             WireClusterTransitionKind::Confirmed => Self::Confirmed {
                 operation_id: read_u64_le(buf, at)?,
@@ -900,6 +1070,11 @@ impl WireDecode for ReportClusterTransitionRequest {
                     generation: read_u64_le(buf, at)?,
                 }
             }
+            WireClusterTransitionKind::MigrationExpired => Self::MigrationExpired {
+                operation_id: read_u64_le(buf, at)?,
+                generation: read_u64_le(buf, at + 8)?,
+                deadline_us: read_u64_le(buf, at + 16)?,
+            },
             WireClusterTransitionKind::MigrationProducerState => Self::MigrationProducerState {
                 operation_id: read_u64_le(buf, at)?,
                 namespace: read_u64_le(buf, at + 8)?,
@@ -955,7 +1130,11 @@ impl WireDecode for ReportClusterTransitionRequest {
 mod tests {
     use super::*;
 
-    fn reports() -> [ReportClusterTransitionRequest; 15] {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "fixture array listing every non-activation report variant"
+    )]
+    fn reports() -> [ReportClusterTransitionRequest; 20] {
         [
             ReportClusterTransitionRequest::BindStaticDisk {
                 slot: 2,
@@ -1046,6 +1225,43 @@ mod tests {
                 operation_id: 40,
                 node: 31,
                 incarnation: 0x88,
+            },
+            ReportClusterTransitionRequest::StoreDuty {
+                node: 2,
+                duty: WireStoreDuty::FencedOwnerReleased {
+                    successor: Some(0),
+                    incarnation: u128::MAX - 1,
+                },
+            },
+            ReportClusterTransitionRequest::AdvancePlacement {
+                operation_id: 12,
+                expected_revision: 13,
+                step: WirePlacementStep::WaiveMoveWait {
+                    move_id: 44,
+                    node: 2,
+                },
+            },
+            ReportClusterTransitionRequest::AdvancePlacement {
+                operation_id: 12,
+                expected_revision: 13,
+                step: WirePlacementStep::ReplaceWaivedTarget {
+                    move_id: 44,
+                    from: 2,
+                    to: 4,
+                    primary: 0,
+                },
+            },
+            ReportClusterTransitionRequest::AdvancePlacement {
+                operation_id: 12,
+                expected_revision: 13,
+                step: WirePlacementStep::CancelStagedMove {
+                    move_id: 45,
+                    node: 4,
+                },
+            },
+            ReportClusterTransitionRequest::StoreDuty {
+                node: 1,
+                duty: WireStoreDuty::ReplaceClaimSuccessor,
             },
         ]
     }
@@ -1198,6 +1414,23 @@ mod tests {
         assert_eq!(&reports()[10].to_bytes()[..], &[24, 3, 4, 1]);
         assert_eq!(&reports()[11].to_bytes()[..], &[24, 1, 2, u8::MAX]);
         assert!(ReportClusterTransitionRequest::decode(&[24, 1, 5, u8::MAX]).is_err());
+    }
+
+    #[test]
+    fn given_a_fenced_owner_release_when_encoding_should_pin_the_owner_disk_and_never_pass_as_relayed()
+     {
+        let release = reports()[15].to_bytes();
+        let mut expected = vec![24, 2, 6, 0];
+        expected.extend_from_slice(&(u128::MAX - 1).to_le_bytes());
+        assert_eq!(&release[..], &expected[..]);
+        assert!(!ReportClusterTransitionRequest::is_encoded_size(
+            release.len()
+        ));
+        let mut successor = release.to_vec();
+        successor[3] = 32;
+        assert!(ReportClusterTransitionRequest::decode(&successor).is_err());
+        let without_disk = [24, 2, 6, 0];
+        assert!(ReportClusterTransitionRequest::decode(&without_disk).is_err());
     }
 
     #[test]

@@ -37,6 +37,8 @@ import org.apache.iggy.identifier.StreamId;
 import org.apache.iggy.identifier.TopicId;
 import org.apache.iggy.message.CommitErrorScope;
 import org.apache.iggy.message.DeferredPollOptions;
+import org.apache.iggy.message.HeaderKey;
+import org.apache.iggy.message.HeaderValue;
 import org.apache.iggy.message.Message;
 import org.apache.iggy.message.Partitioning;
 import org.apache.iggy.message.PartitioningKind;
@@ -47,7 +49,9 @@ import org.apache.iggy.message.PollingStrategy;
 import org.apache.iggy.message.SendMessagesResponse;
 import org.apache.iggy.partition.Partition;
 import org.apache.iggy.partition.PartitionContext;
+import tools.jackson.databind.annotation.JsonSerialize;
 
+import java.math.BigInteger;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.time.Duration;
@@ -289,7 +293,10 @@ class MessagesHttpClient implements MessagesClient {
 
     private SendMessagesResponse post(
             StreamId streamId, TopicId topicId, Partitioning partitioning, List<Message> messages) {
-        var command = new SendMessages(partitioning, messages, sendContext(streamId, topicId, partitioning));
+        var command = new SendMessages(
+                partitioning,
+                messages.stream().map(SentMessage::of).toList(),
+                sendContext(streamId, topicId, partitioning));
         var request = httpClient.preparePostRequest(path(streamId, topicId), command);
         String body;
         try {
@@ -338,6 +345,22 @@ class MessagesHttpClient implements MessagesClient {
 
     private record SendMessages(
             Partitioning partitioning,
-            List<Message> messages,
+            List<SentMessage> messages,
             @JsonInclude(JsonInclude.Include.NON_ABSENT) Optional<PartitionContext> context) {}
+
+    /** A message as the server reads it: the id at the top level, and no origin timestamp, which the server sets. */
+    private record SentMessage(
+            @JsonInclude(JsonInclude.Include.NON_NULL) String id,
+            byte[] payload,
+
+            @JsonSerialize(using = UserHeadersSerializer.class)
+            Map<HeaderKey, HeaderValue> userHeaders) {
+
+        // A u128 id can exceed the JSON numbers that the server reads, so it is decimal text. The server generates an
+        // id for a message without one.
+        static SentMessage of(Message message) {
+            BigInteger id = message.header().id().toBigInteger();
+            return new SentMessage(id.signum() == 0 ? null : id.toString(), message.payload(), message.userHeaders());
+        }
+    }
 }

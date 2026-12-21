@@ -32,6 +32,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use tempfile::TempDir;
 use tokio::sync::Notify;
 
+#[cfg(target_os = "linux")]
+mod scaling;
+
 const SLOTS: u8 = 3;
 const CLUSTER: u128 = 7;
 
@@ -169,7 +172,19 @@ async fn given_a_crash_at_every_executor_call_when_resuming_should_finish_with_t
             }
             drop(controller);
             let mut resumed = controller_over(&world, directory.path());
-            let outcome = resumed.run().await.expect("resume");
+            let mut outcome = resumed.run().await.expect("resume");
+            if let RunOutcome::Halted(recovery) = &outcome {
+                assert_eq!(recovery.cause, RecoveryCause::StopOutcomeUnknown);
+                assert!(matches!(moment, Moment::After));
+                let prior = world.state().calls.clone();
+                assert!(matches!(
+                    resumed.run().await.unwrap(),
+                    RunOutcome::Halted(_)
+                ));
+                assert_eq!(prior, world.state().calls);
+                resumed.resume().expect("explicit recovery");
+                outcome = resumed.run().await.expect("resume after recovery");
+            }
 
             assert!(
                 matches!(outcome, RunOutcome::Completed(_)),
@@ -404,7 +419,19 @@ async fn given_a_crash_at_every_restore_call_when_resuming_should_restore_the_sa
             }
             drop(controller);
             let mut resumed = controller_over(&world, directory.path());
-            let outcome = resumed.run().await.expect("resume");
+            let mut outcome = resumed.run().await.expect("resume");
+            if let RunOutcome::Halted(recovery) = &outcome {
+                assert_eq!(recovery.cause, RecoveryCause::StopOutcomeUnknown);
+                assert!(matches!(moment, Moment::After));
+                let prior = world.state().calls.clone();
+                assert!(matches!(
+                    resumed.run().await.unwrap(),
+                    RunOutcome::Halted(_)
+                ));
+                assert_eq!(prior, world.state().calls);
+                resumed.resume().expect("explicit recovery");
+                outcome = resumed.run().await.expect("resume after recovery");
+            }
 
             let RunOutcome::Completed(report) = outcome else {
                 panic!("call {crash} {moment:?}: {outcome:?}");
@@ -439,6 +466,22 @@ struct WorldState {
     preparations: usize,
     extra: Option<ProcessIdentity>,
     hidden: bool,
+    forced_stop: bool,
+    missing_history: bool,
+    evidence_fault: Option<EvidenceFault>,
+    frontier: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EvidenceFault {
+    DuplicateLine,
+    Malformed,
+    UnknownField,
+    ZeroCheckpoint,
+    BelowFrontier,
+    Missing,
+    OtherDisk,
+    UnknownState,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -571,6 +614,26 @@ impl WorldState {
 
 #[async_trait]
 impl RestartExecutor for FakeExecutor {
+    async fn recover_stop(
+        &mut self,
+        _plan: &CoordinatedPlan,
+        slot: NodeSlot,
+    ) -> Result<(), ExecutorError> {
+        if self.world.state().missing_history {
+            return Err(ExecutorError::Uncertain(format!("{slot} has no history")));
+        }
+        Ok(())
+    }
+
+    async fn verify_stopped(
+        &mut self,
+        _plan: &CoordinatedPlan,
+        _backup: &BackupRecord,
+    ) -> Result<(), ExecutorError> {
+        assert!(self.world.state().running.is_empty());
+        Ok(())
+    }
+
     async fn prepare_rehearsal(
         &mut self,
         _plan: &CoordinatedPlan,
@@ -611,7 +674,9 @@ impl RestartExecutor for FakeExecutor {
         let crash = self.world.enter(format!("stop {}", process.slot.0)).await?;
         let _: Option<ProcessIdentity> = self.world.state().running.remove(&process.slot);
         self.world.leave(crash).await;
-        Ok(StopReport { forced: false })
+        Ok(StopReport {
+            forced: self.world.state().forced_stop,
+        })
     }
 
     async fn sample(&mut self, _canaries: &[Canary]) -> Result<Ledger, ExecutorError> {
@@ -710,13 +775,19 @@ impl RestartExecutor for FakeExecutor {
                         )
                     })
                     .collect(),
+                slot_copies: plan
+                    .slots
+                    .keys()
+                    .map(|&slot| (slot, planned_copies_for_slot(plan, slot)))
+                    .collect(),
             });
             cutoff
         };
         self.world.leave(crash).await;
+        let frontier = self.world.state().frontier.unwrap_or(5);
         Ok(RehearsalReport {
             cutoff,
-            metadata: MetadataPosition(5),
+            metadata: MetadataPosition(frontier),
             growth: 0,
         })
     }
@@ -745,10 +816,38 @@ impl RestartExecutor for FakeExecutor {
         &mut self,
         slot: NodeSlot,
         _build: &PinnedBuild,
+        _planned_copies: usize,
     ) -> Result<String, ExecutorError> {
         let crash = self.world.enter(format!("preflight {}", slot.0)).await?;
         self.world.leave(crash).await;
-        Ok("Local metadata preflight passed.".to_owned())
+        if self.world.state().missing_history {
+            return Ok("Local storage preflight passed.\nAwaiting history: 1.\n  stream 1 topic 1 partition 0 needs history from a peer.".to_owned());
+        }
+        let key = target().identity.key;
+        let fault = self.world.state().evidence_fault;
+        let applied = match fault {
+            Some(EvidenceFault::ZeroCheckpoint) => 0,
+            Some(EvidenceFault::BelowFrontier) => 4,
+            _ => 5,
+        };
+        let disk = u128::from(slot.0) + 1 + u128::from(fault == Some(EvidenceFault::OtherDisk));
+        let mut evidence = serde_json::json!({"schema":1,"slot":slot.0,"disk":disk.to_string(),"wire":key.wire.0,"build":key.server.to_string(),"checkpoint":0,"applied":applied,"copies":[]});
+        match fault {
+            Some(EvidenceFault::UnknownField) => evidence["unproven"] = serde_json::json!(true),
+            Some(EvidenceFault::UnknownState) => {
+                evidence["copies"] = serde_json::json!([{"namespace":0,"creation":0,"epoch":1,"state":"lost","head":null,"committed":null}]);
+            }
+            _ => {}
+        }
+        let line = match fault {
+            Some(EvidenceFault::DuplicateLine) => {
+                format!("IGGY_PREFLIGHT {evidence}\nIGGY_PREFLIGHT {evidence}")
+            }
+            Some(EvidenceFault::Malformed) => "IGGY_PREFLIGHT {\"schema\":1,\"slot\":".to_owned(),
+            Some(EvidenceFault::Missing) => String::new(),
+            _ => format!("IGGY_PREFLIGHT {evidence}"),
+        };
+        Ok(format!("Local storage preflight passed.\n{line}"))
     }
 
     async fn reconcile(&mut self, selection: &Selection) -> Result<Reconciliation, SelectionError> {
@@ -1446,6 +1545,7 @@ mod local_execution {
             canaries_verified: false,
             build: source(),
             slots: BTreeMap::new(),
+            slot_copies: BTreeMap::new(),
             backup: BackupRecord {
                 slots: BTreeMap::new(),
                 object_stores: Vec::new(),
@@ -1511,6 +1611,7 @@ mod local_execution {
                     data_directory: live.clone(),
                 },
             )]),
+            slot_copies: BTreeMap::from([(slot, 1)]),
         };
         plan.kind = CoordinatedKind::Restore;
         plan.recovery = Some(record.clone());
@@ -1812,6 +1913,52 @@ mod local_execution {
     }
 
     #[tokio::test]
+    async fn given_local_preflight_when_output_names_a_missing_copy_should_keep_it() {
+        let root = TempDir::new().unwrap();
+        let mut settings = local_settings(root.path());
+        settings.launches[0].arguments = vec![
+            "-c".to_owned(),
+            "printf '%s\\n' \"$1\"".to_owned(),
+            "sh".to_owned(),
+            "Local storage preflight passed.\nAwaiting history: 1.\nChain rebuild unverified: 2."
+                .to_owned(),
+        ];
+        let mut build = source();
+        build.executable = PathBuf::from("/bin/sh");
+        build.digest = crate::supervisor::digest_file(&build.executable).unwrap();
+        let mut executor = LocalRestartExecutor::new(settings).unwrap();
+        let report = executor.preflight(NodeSlot(0), &build, 0).await.unwrap();
+        assert!(
+            report.contains("Awaiting history: 1."),
+            "lost both warnings, kept {report:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn given_changed_preflight_executable_when_checking_storage_should_refuse() {
+        let root = TempDir::new().unwrap();
+        let mut settings = local_settings(root.path());
+        settings.launches[0].arguments = vec![
+            "-c".to_owned(),
+            "printf '%s\\n' \"$1\"".to_owned(),
+            "sh".to_owned(),
+            "Local storage preflight passed.".to_owned(),
+        ];
+        let mut build = source();
+        build.executable = PathBuf::from("/bin/sh");
+        assert_ne!(
+            build.digest,
+            crate::supervisor::digest_file(&build.executable).unwrap()
+        );
+        let mut executor = LocalRestartExecutor::new(settings).unwrap();
+        let result = executor.preflight(NodeSlot(0), &build, 0).await;
+        assert!(
+            result.is_err(),
+            "preflight ran despite mismatched pinned digest, response={result:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn given_a_hung_preflight_when_the_deadline_expires_should_kill_and_reap_the_process() {
         let root = TempDir::new().unwrap();
         let mut settings = local_settings(root.path());
@@ -1822,10 +1969,11 @@ mod local_execution {
         ];
         let mut probe = source();
         probe.executable = PathBuf::from("/bin/sh");
+        probe.digest = crate::supervisor::digest_file(&probe.executable).unwrap();
         let mut executor = LocalRestartExecutor::new(settings).unwrap();
         let failure = tokio::time::timeout(
             Duration::from_secs(5),
-            executor.preflight(NodeSlot(0), &probe),
+            executor.preflight(NodeSlot(0), &probe, 0),
         )
         .await
         .unwrap()
@@ -1833,6 +1981,27 @@ mod local_execution {
         assert!(failure.to_string().contains("timed out"), "{failure}");
         let pid = fs::read_to_string(root.path().join("pid")).unwrap();
         assert!(!Path::new("/proc").join(pid.trim()).exists());
+    }
+
+    #[tokio::test]
+    async fn given_many_planned_copies_when_preflighting_should_scale_report_cap_past_one_mib() {
+        let root = TempDir::new().unwrap();
+        let mut settings = local_settings(root.path());
+        settings.launches[0].arguments = vec![
+            "-c".to_owned(),
+            "printf 'Local storage preflight passed.\\n'; dd if=/dev/zero bs=1024 count=1100 2>/dev/null | tr '\\0' 'x'".to_owned(),
+        ];
+        let mut build = source();
+        build.executable = PathBuf::from("/bin/sh");
+        build.digest = crate::supervisor::digest_file(&build.executable).unwrap();
+        let mut executor = LocalRestartExecutor::new(settings).unwrap();
+        let refused = executor.preflight(NodeSlot(0), &build, 0).await;
+        assert!(
+            refused.is_err(),
+            "report over 1 MiB must fail when 0 copies are planned"
+        );
+        let accepted = executor.preflight(NodeSlot(0), &build, 256).await.unwrap();
+        assert!(accepted.len() > 1024 * 1024);
     }
 }
 
@@ -2176,4 +2345,281 @@ fn given_oversized_assessment_when_replaying_should_verify_payload_before_and_af
             crate::journal::MAX_FRAME_BYTES
         );
     }
+}
+
+#[tokio::test]
+async fn given_forced_stop_when_restarting_should_halt_before_another_stop_or_backup() {
+    let world = World::new();
+    world.state().forced_stop = true;
+    let directory = TempDir::new().unwrap();
+    let mut controller = controller_over(&world, directory.path());
+    let _generation = controller
+        .accept(restart_digest(), restart_plan(&world))
+        .unwrap();
+    let result = controller.run().await.unwrap();
+    let state = world.state();
+    let stops = state
+        .calls
+        .iter()
+        .filter(|call| call.starts_with("stop "))
+        .count();
+    let backups = state.backups.len();
+    drop(state);
+    let completed = matches!(result, RunOutcome::Completed(_));
+    assert!(
+        stops == 1 && backups == 0 && !completed,
+        "forced stop continued, stops={stops}, backups={backups}, completed={completed}"
+    );
+}
+
+#[tokio::test]
+async fn given_missing_history_on_all_copies_when_restarting_should_refuse_selection() {
+    let world = World::new();
+    world.state().missing_history = true;
+    let directory = TempDir::new().unwrap();
+    let mut plan = restart_plan(&world);
+    let inputs = Arc::make_mut(plan.assessment.as_mut().unwrap());
+    let mut group = inputs.observation.groups[0].clone();
+    group.namespace = crate::ids::GroupNamespace(1);
+    group.revision.created_revision = 1;
+    let _previous = inputs
+        .observation
+        .committed_groups
+        .insert(group.namespace, group.revision);
+    inputs.observation.groups.push(group);
+    let digest = assess(
+        &compiled_matrix().unwrap(),
+        &inputs.request,
+        &inputs.observation,
+        &inputs.control,
+    )
+    .unwrap()
+    .digest;
+    let mut controller = controller_over(&world, directory.path());
+    let _generation = controller.accept(digest, plan).unwrap();
+    let result = controller.run().await.unwrap();
+    let count = world
+        .state()
+        .calls
+        .iter()
+        .filter(|call| call.starts_with("preflight "))
+        .count();
+    assert_eq!(count, 3);
+    let selected = controller
+        .journal()
+        .state()
+        .selection
+        .as_ref()
+        .is_some_and(|choice| choice.build == target().digest);
+    let completed = matches!(result, RunOutcome::Completed(_));
+    assert!(
+        !selected && !completed,
+        "three missing-history reports, selected_target={selected}, completed={completed}"
+    );
+}
+
+#[tokio::test]
+async fn given_lost_forced_stop_reply_when_resuming_should_hold_coordinated_backup() {
+    let baseline = World::new();
+    let baseline_root = TempDir::new().unwrap();
+    let mut baseline_controller = controller_over(&baseline, baseline_root.path());
+    let _accepted = baseline_controller
+        .accept(restart_digest(), restart_plan(&baseline))
+        .unwrap();
+    assert!(matches!(
+        baseline_controller.run().await.unwrap(),
+        RunOutcome::Completed(_)
+    ));
+    let first_stop = position(&baseline.state().calls, "stop 0");
+    let world = World::new();
+    world.state().crash = Some((first_stop, Moment::After));
+    world.state().forced_stop = true;
+    let directory = TempDir::new().unwrap();
+    let mut controller = controller_over(&world, directory.path());
+    let _generation = controller
+        .accept(restart_digest(), restart_plan(&world))
+        .unwrap();
+    tokio::select! {
+        outcome = controller.run() => panic!("missing forced stop interruption: {outcome:?}"),
+        () = world.crashed.notified() => {}
+    }
+    drop(controller);
+    world.state().forced_stop = false;
+    let mut resumed = controller_over(&world, directory.path());
+    let completed = matches!(resumed.run().await.unwrap(), RunOutcome::Completed(_));
+    let state = resumed.journal().state().latest_plan().unwrap();
+    let outcome = state
+        .steps
+        .iter()
+        .find(|step| step.intent.effect == IntendedEffect::StopProcess)
+        .unwrap()
+        .outcome
+        .as_ref();
+    assert!(
+        !completed && world.state().backups.is_empty(),
+        "reconciled stop={outcome:?}, completed={completed}"
+    );
+}
+
+#[tokio::test]
+async fn given_missing_duplicate_malformed_contradictory_unknown_or_stale_preflight_evidence_when_restarting_should_refuse_selection()
+ {
+    for fault in [
+        EvidenceFault::DuplicateLine,
+        EvidenceFault::Malformed,
+        EvidenceFault::UnknownField,
+        EvidenceFault::BelowFrontier,
+        EvidenceFault::ZeroCheckpoint,
+        EvidenceFault::Missing,
+        EvidenceFault::OtherDisk,
+        EvidenceFault::UnknownState,
+    ] {
+        let world = World::new();
+        world.state().evidence_fault = Some(fault);
+        let directory = TempDir::new().expect("journal");
+        let mut controller = controller_over(&world, directory.path());
+        let _generation = controller
+            .accept(restart_digest(), restart_plan(&world))
+            .expect("accept");
+        let outcome = controller.run().await.expect("run");
+        let selected = controller
+            .journal()
+            .state()
+            .selection
+            .as_ref()
+            .is_some_and(|choice| choice.build == target().digest);
+        assert!(
+            matches!(&outcome, RunOutcome::Halted(recovery) if recovery.cause == RecoveryCause::PreflightRefused)
+                && !selected,
+            "{fault:?} evidence, selected_target={selected}, outcome={outcome:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn given_a_zero_metadata_frontier_when_restarting_should_refuse_a_zero_checkpoint_as_proof() {
+    let world = World::new();
+    world.state().evidence_fault = Some(EvidenceFault::ZeroCheckpoint);
+    world.state().frontier = Some(0);
+    let directory = TempDir::new().expect("journal");
+    let mut controller = controller_over(&world, directory.path());
+    let _generation = controller
+        .accept(restart_digest(), restart_plan(&world))
+        .expect("accept");
+    let outcome = controller.run().await.expect("run");
+    assert!(
+        matches!(&outcome, RunOutcome::Halted(recovery) if recovery.cause == RecoveryCause::PreflightRefused
+            && recovery.detail.contains("metadata")),
+        "{outcome:?}"
+    );
+}
+
+#[tokio::test]
+async fn given_preflight_evidence_bound_to_another_image_executable_or_frontier_when_selecting_should_refuse()
+ {
+    let world = World::new();
+    let directory = TempDir::new().expect("journal");
+    let mut controller = controller_over(&world, directory.path());
+    let _generation = controller
+        .accept(restart_digest(), restart_plan(&world))
+        .expect("accept");
+    assert!(matches!(
+        controller.run().await.expect("run"),
+        RunOutcome::Completed(_)
+    ));
+    let completed = controller
+        .journal()
+        .state()
+        .latest_plan()
+        .expect("plan")
+        .clone();
+    assert!(
+        preflight::refusal(&completed).is_none(),
+        "the recorded evidence of a completed restart verifies"
+    );
+    let mut cases: Vec<(&str, PlanState<CoordinatedPlan>)> = Vec::new();
+    let mut image = completed.clone();
+    for step in &mut image.steps {
+        if let Some(StepOutcome::Coordinated(CoordinatedOutcome::BackedUp(record))) =
+            &mut step.outcome
+        {
+            record.slots.get_mut(&NodeSlot(1)).expect("slot 1").manifest = Digest::of(b"later");
+        }
+    }
+    cases.push(("another stopped image", image));
+    let mut frontier = completed.clone();
+    for step in &mut frontier.steps {
+        if let Some(StepOutcome::Coordinated(CoordinatedOutcome::Rehearsed(report))) =
+            &mut step.outcome
+        {
+            report.metadata = MetadataPosition(4);
+        }
+    }
+    cases.push(("another metadata frontier", frontier));
+    let mut executable = completed.clone();
+    for step in &mut executable.steps {
+        if let IntendedEffect::Coordinated(CoordinatedEffect::PreflightVolume {
+            executable: digest,
+        }) = &mut step.intent.effect
+        {
+            *digest = source().digest;
+        }
+    }
+    cases.push(("another executable", executable));
+    let mut duplicate = completed;
+    let preflighted = duplicate
+        .steps
+        .iter()
+        .find(|step| {
+            matches!(
+                step.outcome,
+                Some(StepOutcome::Coordinated(
+                    CoordinatedOutcome::Preflighted { .. }
+                ))
+            )
+        })
+        .cloned()
+        .expect("a preflight step");
+    duplicate.steps.push(preflighted);
+    cases.push(("a duplicate slot report", duplicate));
+    for (case, plan) in cases {
+        assert!(
+            matches!(
+                preflight::refusal(&plan),
+                Some(Action::Halt(RecoveryRequired {
+                    cause: RecoveryCause::PreflightRefused,
+                    ..
+                }))
+            ),
+            "{case} was accepted"
+        );
+    }
+}
+
+#[test]
+fn given_a_restore_plan_without_assessment_when_reading_planned_copies_should_use_recovery_counts()
+{
+    let world = World::new();
+    let mut plan = restart_plan(&world);
+    let slot0 = NodeSlot(0);
+    let slot1 = NodeSlot(1);
+    let slot_copies = BTreeMap::from([(slot0, 128), (slot1, 64)]);
+    plan.kind = CoordinatedKind::Restore;
+    plan.assessment = None;
+    plan.recovery = Some(RecoveryRecord {
+        generation: PlanGeneration(1),
+        backup: BackupRecord {
+            slots: BTreeMap::new(),
+            recovery_point: Digest::of(b"backup"),
+            object_stores: Vec::new(),
+        },
+        cutoff: Ledger::default(),
+        canaries_verified: true,
+        build: source(),
+        slots: BTreeMap::new(),
+        slot_copies,
+    });
+    assert_eq!(planned_copies_for_slot(&plan, slot0), 128);
+    assert_eq!(planned_copies_for_slot(&plan, slot1), 64);
+    assert_eq!(planned_copies_for_slot(&plan, NodeSlot(9)), 0);
 }

@@ -17,18 +17,17 @@
 
 //! Release activation barriers and evidence of the release level reached by a partition.
 
+use crate::IggyPartition;
+use crate::state_machine::{
+    Applied, CommandKind, MachineCommand, MachineId, MachineRestoreError, PartitionStateMachine,
+    SNAPSHOT_BYTES_MAX, StateMachineSnapshot,
+};
 use consensus::le_cursor::LeCursor;
 use iggy_binary_protocol::{Operation, PrepareHeader, RoutedRequestHeader};
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
 use server_common::Message;
 use server_common::sharding::METADATA_GROUP;
-
-use crate::IggyPartition;
-use crate::state_machine::{
-    Applied, CommandKind, MachineCommand, MachineId, MachineRestoreError, PartitionStateMachine,
-    SNAPSHOT_BYTES_MAX, StateMachineSnapshot,
-};
 
 /// Command kind that orders a release activation barrier on a partition.
 pub const RELEASE_ACTIVATION: CommandKind = CommandKind(12);
@@ -576,13 +575,18 @@ mod tests {
             ..legacy
         };
         let activated_bytes = activated.encode();
-        assert_eq!(&activated_bytes[..5], b"ICO1\x0a");
+        assert_eq!(&activated_bytes[..5], b"ICO1\x0c");
         assert_eq!(
             ConsumerOffsetsWire::decode(&activated_bytes).unwrap(),
             activated
         );
 
-        for (mut bytes, version) in [(legacy_bytes, 10), (activated_bytes, 9)] {
+        for (mut bytes, version) in [
+            (legacy_bytes.clone(), 10),
+            (legacy_bytes, 12),
+            (activated_bytes.clone(), 9),
+            (activated_bytes, 11),
+        ] {
             bytes[4] = version;
             let trailer = bytes.len() - size_of::<u64>();
             let checksum = consensus::state_artifact_checksum(&bytes[..trailer]);

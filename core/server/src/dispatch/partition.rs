@@ -388,12 +388,16 @@ where
         return None;
     }
     let node = shard.replica_topology().self_replica_id;
-    let placement = shard
-        .plane
-        .metadata()
-        .mux_stm
-        .streams()
-        .read(|state| write_placement(state, scope, node, header.operation, body));
+    let placement = shard.plane.metadata().mux_stm.streams().read(|state| {
+        write_placement(
+            state,
+            scope,
+            node,
+            header.operation,
+            body,
+            origin.protocol_version(),
+        )
+    });
     match placement {
         Ok(stored_here) => Some(stored_here),
         Err(error) => {

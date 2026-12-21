@@ -31,7 +31,7 @@ use message_bus::MessageBus;
 use partitions::migration_import::{
     ImportFenceTarget, ImportPlacement, StoredOffsets, import_batches, place_import,
 };
-use partitions::{LinkedAppendError, LinkedGap};
+use partitions::{IggyPartition, LinkedAppendError, LinkedGap};
 use server_common::Message;
 use server_common::sharding::IggyNamespace;
 use std::time::Duration;
@@ -56,8 +56,14 @@ pub enum MigrationImportStep {
     ReadOffsets,
     /// Read the committed end.
     ReadEnd,
+    /// Report this copy’s retained range before a migration pause.
+    ReadLocalRange(u64),
+    /// Read the canonical checkpoint section of the partition producer table.
+    ReadProducers,
     /// End import writes to this partition.
     Fence {
+        /// Retry windows at the sealed source position.
+        producers: bytes::Bytes,
         /// The prepared import operation.
         operation_id: u64,
         /// First source offset retained at the seal.
@@ -70,6 +76,8 @@ pub enum MigrationImportStep {
 /// What the owner of the partition answers to a [`MigrationImportStep`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum MigrationImportReply {
+    /// Producer windows in canonical checkpoint order.
+    Producers(bytes::Bytes),
     /// The first `appended` messages committed and the log continues at
     /// `next_offset`. Fewer than the step carried when the pipeline filled.
     Appended {
@@ -192,49 +200,32 @@ where
                     IggyError::TransientNotAccepted,
                 ));
             };
-            if !partition.consensus().is_primary() {
+            if !partition.consensus().is_primary()
+                && !matches!(step, MigrationImportStep::ReadLocalRange(_))
+            {
                 return Started::Done(MigrationImportReply::Rejected(IggyError::NotPrimary));
             }
             if matches!(
                 step,
-                MigrationImportStep::ReadOffsets | MigrationImportStep::ReadEnd
+                MigrationImportStep::ReadOffsets
+                    | MigrationImportStep::ReadEnd
+                    | MigrationImportStep::ReadLocalRange(_)
+                    | MigrationImportStep::ReadProducers
             ) {
-                if !partition.state_machines_current()
-                    || partition.consensus().needs_superblock_persist()
-                    || partition.consensus().is_learner()
-                    || partition.requires_state_transfer()
-                    || partition.read_history_is_changing()
-                    || partition.sealed_source()
-                {
-                    return Started::Done(MigrationImportReply::Rejected(
-                        IggyError::TransientNotAccepted,
-                    ));
-                }
-                if partition.history_deleted() {
-                    return Started::Done(MigrationImportReply::Rejected(
-                        IggyError::HistoryUnavailable,
-                    ));
-                }
-                if !partition.migration_offsets_fit() {
-                    return Started::Done(MigrationImportReply::Rejected(
-                        IggyError::ClusterMigrationUnsupportedProfile,
-                    ));
-                }
-                return Started::Done(if matches!(step, MigrationImportStep::ReadOffsets) {
-                    MigrationImportReply::Offsets(partition.stored_offsets())
-                } else {
-                    MigrationImportReply::End {
-                        start_offset: partition.migration_start_offset(),
-                        next_offset: partition.migration_end_offset(),
-                    }
-                });
+                return Self::read_migration_state(partition, &step);
             }
             if let MigrationImportStep::Fence {
+                producers,
                 operation_id,
                 start_offset,
                 next_offset,
             } = step
             {
+                if !ImportFenceTarget::valid_producers(next_offset, &producers) {
+                    return Started::Done(MigrationImportReply::Rejected(
+                        IggyError::InvalidCommand,
+                    ));
+                }
                 let target = ImportFenceTarget {
                     operation_id,
                     namespace: namespace.inner(),
@@ -243,15 +234,21 @@ where
                     start_offset,
                     next_offset,
                 };
-                if partition
-                    .import_fence()
-                    .is_some_and(|record| record.target != target)
-                {
+                if let Some(record) = partition.import_fence() {
+                    let same_producers = partition
+                        .migration_producers()
+                        .is_some_and(|installed| installed == producers);
+                    if record.target != target || !same_producers {
+                        return Started::Done(MigrationImportReply::Rejected(
+                            IggyError::ClusterRequestMismatch,
+                        ));
+                    }
                     return Started::Done(MigrationImportReply::Rejected(
-                        IggyError::ClusterRequestMismatch,
+                        IggyError::TransientNotAccepted,
                     ));
                 }
-                if let Some(request) = partition.import_fence_request(target, operation_id)
+                if let Some(request) =
+                    partition.import_fence_with_producers(target, operation_id, &producers)
                     && let Err(error) = self.admit_import_request(request).await
                 {
                     return Started::Done(MigrationImportReply::Rejected(error));
@@ -277,6 +274,8 @@ where
             }
             MigrationImportStep::ReadOffsets
             | MigrationImportStep::ReadEnd
+            | MigrationImportStep::ReadLocalRange(_)
+            | MigrationImportStep::ReadProducers
             | MigrationImportStep::Fence { .. } => {
                 Started::Done(MigrationImportReply::Rejected(IggyError::InvalidCommand))
             }
@@ -367,6 +366,54 @@ where
             offsets: false,
             proposed,
         }
+    }
+
+    fn read_migration_state(
+        partition: &IggyPartition<B, SB>,
+        step: &MigrationImportStep,
+    ) -> Started {
+        if !partition.local_state_machines_current()
+            || partition.consensus().needs_superblock_persist()
+            || partition.consensus().is_learner()
+            || partition.requires_state_transfer()
+            || partition.read_history_is_changing()
+            || partition.sealed_source()
+        {
+            return Started::Done(MigrationImportReply::Rejected(
+                IggyError::TransientNotAccepted,
+            ));
+        }
+        if partition.history_deleted() {
+            return Started::Done(MigrationImportReply::Rejected(
+                IggyError::HistoryUnavailable,
+            ));
+        }
+        if !partition.migration_offsets_fit() {
+            return Started::Done(MigrationImportReply::Rejected(
+                IggyError::ClusterMigrationUnsupportedProfile,
+            ));
+        }
+        if let MigrationImportStep::ReadLocalRange(floor) = step
+            && partition.migration_coverage(*floor).is_none()
+        {
+            return Started::Done(MigrationImportReply::Rejected(
+                IggyError::HistoryUnavailable,
+            ));
+        }
+        if matches!(step, MigrationImportStep::ReadProducers) {
+            return Started::Done(partition.migration_producers().map_or(
+                MigrationImportReply::Rejected(IggyError::ClusterMigrationUnsupportedProfile),
+                |table| MigrationImportReply::Producers(table.into()),
+            ));
+        }
+        Started::Done(if matches!(step, MigrationImportStep::ReadOffsets) {
+            MigrationImportReply::Offsets(partition.stored_offsets())
+        } else {
+            MigrationImportReply::End {
+                start_offset: partition.migration_start_offset(),
+                next_offset: partition.migration_end_offset(),
+            }
+        })
     }
 
     // Refusals arrive during admission on this same pump. Waiting for a

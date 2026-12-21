@@ -25,36 +25,6 @@ import (
 	iggcon "github.com/apache/iggy/foreign/go/contracts"
 )
 
-type clusterPageArgs struct {
-	Order      string  `json:"order"`
-	Descending bool    `json:"descending"`
-	Limit      *uint32 `json:"limit"`
-	Cursor     *string `json:"cursor"`
-}
-
-func (args clusterPageArgs) query() (iggcon.PageQuery, error) {
-	query := iggcon.NewPageQuery()
-	switch args.Order {
-	case "", "id":
-	case "created":
-		query.Order = iggcon.PageOrderCreated
-	default:
-		return query, fmt.Errorf("unknown page order %q", args.Order)
-	}
-	query.Descending = args.Descending
-	if args.Limit != nil {
-		query.Limit = *args.Limit
-	}
-	if args.Cursor != nil {
-		cursor, err := iggcon.ParsePageCursor(*args.Cursor)
-		if err != nil {
-			return query, err
-		}
-		query.Cursor = &cursor
-	}
-	return query, nil
-}
-
 type clusterMutationArgs struct {
 	RequestID        string  `json:"request_id"`
 	ExpectedRevision wireU64 `json:"expected_revision"`
@@ -81,7 +51,7 @@ func clusterCall(ctx context.Context, cli iggcon.Client, method string, raw json
 		}
 		return result(map[string]any{"name": identity.Name, "geo_origin": identity.GeoOrigin, "cluster_uid": uid})
 	case "get_cluster_members_page":
-		var args clusterPageArgs
+		var args pageArgs
 		if err := decode(raw, &args); err != nil {
 			return argumentError(err)
 		}
@@ -96,7 +66,7 @@ func clusterCall(ctx context.Context, cli iggcon.Client, method string, raw json
 		return result(clusterMembersView(members))
 	case "get_cluster_operation":
 		var args struct {
-			clusterPageArgs
+			pageArgs
 			Selector json.RawMessage `json:"selector"`
 		}
 		if err := decode(raw, &args); err != nil {

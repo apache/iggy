@@ -138,6 +138,13 @@ describe('e2e -> user', async () => {
     assert.deepEqual(updatedUser?.permissions, perms2);
   });
 
+  it('e2e -> user::updatePermissions without permissions removes them', async () => {
+    const user = await c.user.get({ userId: username });
+    assert.ok(user);
+    assert.ok(await c.user.updatePermissions({ userId: user.id }));
+    assert.equal((await c.user.get({ userId: user.id }))?.permissions, null);
+  });
+
   it('e2e -> user::delete', async () => {
     const user = await c.user.get({ userId: username });
     assert.ok(user);

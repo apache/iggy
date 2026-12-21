@@ -35,6 +35,11 @@ const READ_OFFSETS_KIND: u8 = 3;
 const READ_GROUP_COUNTER_KIND: u8 = 4;
 const READ_END_KIND: u8 = 5;
 const FENCE_KIND: u8 = 6;
+const READ_LOCAL_RANGE_KIND: u8 = 7;
+const READ_PRODUCERS_KIND: u8 = 8;
+const FENCE_WITH_PRODUCERS_KIND: u8 = 9;
+/// Space reserved for the producer section in a bounded partition command.
+pub const MAX_MIGRATION_PRODUCER_BYTES: usize = 60 * 1024;
 const MESSAGE_HEAD_SIZE: usize = BATCH_MESSAGE_HEADER_SIZE;
 const OFFSET_SIZE: usize = 4 + 8;
 
@@ -86,8 +91,14 @@ pub enum WireImportPartitionStep {
     ReadGroupCounter,
     /// Read the committed end, including a deleted prefix.
     ReadEnd,
+    /// Read the addressed replica’s retained range without forwarding to the primary.
+    ReadLocalRange,
+    /// Read the canonical producer checkpoint section.
+    ReadProducers,
     /// Order the last import write before the partition opens.
     Fence {
+        /// Producer state at the sealed source position.
+        producers: Bytes,
         /// The first retained source offset, equal to the end for an empty range.
         start_offset: u64,
         /// The first client offset after handover.
@@ -256,6 +267,8 @@ pub struct WireStoredOffset {
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ImportPartitionResponse {
+    /// A canonical producer checkpoint section.
+    Producers(Bytes),
     /// The messages are in the log, which continues at `next_offset`.
     Appended {
         /// The offset the next message takes.
@@ -424,8 +437,10 @@ impl WireEncode for ImportPartitionRequest {
             + match &self.step {
                 WireImportPartitionStep::Messages(messages) => 4 + messages.bytes.len(),
                 WireImportPartitionStep::Offsets(offsets) => offsets.encoded_size(),
-                WireImportPartitionStep::Fence { .. } => 16,
-                WireImportPartitionStep::ReadEnd
+                WireImportPartitionStep::Fence { producers, .. } => 16 + producers.len(),
+                WireImportPartitionStep::ReadProducers
+                | WireImportPartitionStep::ReadLocalRange
+                | WireImportPartitionStep::ReadEnd
                 | WireImportPartitionStep::ReadOffsets
                 | WireImportPartitionStep::ReadGroupCounter => 0,
             }
@@ -446,14 +461,22 @@ impl WireEncode for ImportPartitionRequest {
                 buf.put_u8(OFFSETS_KIND);
                 offsets.encode(buf);
             }
+            WireImportPartitionStep::ReadProducers => buf.put_u8(READ_PRODUCERS_KIND),
+            WireImportPartitionStep::ReadLocalRange => buf.put_u8(READ_LOCAL_RANGE_KIND),
             WireImportPartitionStep::ReadEnd => buf.put_u8(READ_END_KIND),
             WireImportPartitionStep::Fence {
                 start_offset,
                 next_offset,
+                producers,
             } => {
-                buf.put_u8(FENCE_KIND);
+                buf.put_u8(if producers.is_empty() {
+                    FENCE_KIND
+                } else {
+                    FENCE_WITH_PRODUCERS_KIND
+                });
                 buf.put_u64_le(*start_offset);
                 buf.put_u64_le(*next_offset);
+                buf.extend_from_slice(producers);
             }
             WireImportPartitionStep::ReadOffsets => buf.put_u8(READ_OFFSETS_KIND),
             WireImportPartitionStep::ReadGroupCounter => buf.put_u8(READ_GROUP_COUNTER_KIND),
@@ -491,14 +514,29 @@ impl ImportPartitionRequest {
                 (WireImportPartitionStep::Offsets(offsets), size)
             }
             READ_END_KIND => (WireImportPartitionStep::ReadEnd, 0),
-            FENCE_KIND => {
+            READ_LOCAL_RANGE_KIND => (WireImportPartitionStep::ReadLocalRange, 0),
+            READ_PRODUCERS_KIND => (WireImportPartitionStep::ReadProducers, 0),
+            FENCE_KIND | FENCE_WITH_PRODUCERS_KIND => {
                 let (start_offset, next_offset) = decode_range(buf, HEAD_SIZE)?;
+                let producers = if kind == FENCE_WITH_PRODUCERS_KIND {
+                    let bytes = &buf[HEAD_SIZE + 16..];
+                    if bytes.is_empty() || bytes.len() > MAX_MIGRATION_PRODUCER_BYTES {
+                        return Err(WireError::Validation(
+                            "invalid migration producer section length".into(),
+                        ));
+                    }
+                    Bytes::copy_from_slice(bytes)
+                } else {
+                    Bytes::new()
+                };
+                let length = 16 + producers.len();
                 (
                     WireImportPartitionStep::Fence {
                         start_offset,
                         next_offset,
+                        producers,
                     },
-                    16,
+                    length,
                 )
             }
             READ_OFFSETS_KIND => (WireImportPartitionStep::ReadOffsets, 0),
@@ -541,6 +579,7 @@ impl WireEncode for ImportPartitionResponse {
         1 + match self {
             Self::Appended { .. } => 8 + 4,
             Self::Installed { .. } => 4,
+            Self::Producers(bytes) => bytes.len(),
             Self::Offsets(offsets) => offsets.encoded_size(),
             Self::End { .. } => 24,
             Self::GroupCounter { .. } => 8,
@@ -560,6 +599,10 @@ impl WireEncode for ImportPartitionResponse {
             Self::Installed { stored } => {
                 buf.put_u8(OFFSETS_KIND);
                 buf.put_u32_le(*stored);
+            }
+            Self::Producers(bytes) => {
+                buf.put_u8(READ_PRODUCERS_KIND);
+                buf.extend_from_slice(bytes);
             }
             Self::Offsets(offsets) => {
                 buf.put_u8(READ_OFFSETS_KIND);
@@ -588,6 +631,10 @@ impl WireEncode for ImportPartitionResponse {
 impl WireDecode for ImportPartitionResponse {
     fn decode(buf: &[u8]) -> Result<(Self, usize), WireError> {
         match read_u8(buf, 0)? {
+            READ_PRODUCERS_KIND if buf.len() - 1 <= MAX_MIGRATION_PRODUCER_BYTES => Ok((
+                Self::Producers(Bytes::copy_from_slice(&buf[1..])),
+                buf.len(),
+            )),
             MESSAGES_KIND => Ok((
                 Self::Appended {
                     next_offset: read_u64_le(buf, 1)?,
@@ -848,6 +895,7 @@ mod tests {
     fn given_a_retained_range_when_decoding_should_reject_inversion_or_deleted_records() {
         let inverted = ImportPartitionRequest {
             step: WireImportPartitionStep::Fence {
+                producers: Bytes::new(),
                 start_offset: 7,
                 next_offset: 6,
             },
@@ -904,11 +952,11 @@ mod tests {
     #[test]
     fn given_an_unknown_kind_when_decoding_should_refuse_it() {
         let mut bytes = requests()[0].to_bytes().to_vec();
-        bytes[HEAD_SIZE - 1] = 9;
+        bytes[HEAD_SIZE - 1] = 10;
 
         assert!(matches!(
             ImportPartitionRequest::decode_from(&bytes),
-            Err(WireError::UnknownDiscriminant { value: 9, .. })
+            Err(WireError::UnknownDiscriminant { value: 10, .. })
         ));
     }
 
@@ -1077,6 +1125,7 @@ mod tests {
             request(WireImportPartitionStep::ReadGroupCounter),
             request(WireImportPartitionStep::ReadEnd),
             request(WireImportPartitionStep::Fence {
+                producers: Bytes::new(),
                 start_offset: 41,
                 next_offset: u64::MAX,
             }),

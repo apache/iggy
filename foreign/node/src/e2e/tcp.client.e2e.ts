@@ -26,6 +26,8 @@ describe('e2e -> client', async () => {
   it('e2e -> client::getMe', async () => {
     const cli = await c.client.getMe();
     assert.ok(cli);
+    assert.equal(typeof cli.userId, 'number');
+    assert.deepEqual(cli.consumerGroups, []);
   });
 
   it('e2e -> client::get#id', async () => {
