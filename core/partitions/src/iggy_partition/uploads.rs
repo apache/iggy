@@ -508,24 +508,22 @@ where
         } else {
             Vec::new()
         };
-        let (work, running) = if !due.is_empty() {
-            let start_offsets = due.iter().map(|(start_offset, _)| *start_offset).collect();
-            (
-                crate::ObjectDeleteWork::Delete { start_offsets },
-                RunningObjectDelete::Delete(due),
-            )
-        } else if let Some(from) = sweep_from {
+        let (work, running) = if due.is_empty() {
             (
                 crate::ObjectDeleteWork::Sweep {
                     segment_starts: self.segment_start_offsets(),
                     bound,
                     keep_up_to,
-                    from,
+                    from: sweep_from?,
                 },
                 RunningObjectDelete::Sweep { committed_up_to },
             )
         } else {
-            return None;
+            let start_offsets = due.iter().map(|(start_offset, _)| *start_offset).collect();
+            (
+                crate::ObjectDeleteWork::Delete { start_offsets },
+                RunningObjectDelete::Delete(due),
+            )
         };
         let scope = iggy_object_store::TierScope::new();
         let token = scope.token();
