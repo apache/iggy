@@ -62,9 +62,8 @@
 //! has no whole send queued, so the segments that manifest lists hold every
 //! whole batch the partition acknowledged.
 
-use std::cmp::Ordering;
-use std::time::Duration;
-
+use crate::IggyPartition;
+use crate::segment_chain::SegmentRecord;
 use bytes::Bytes;
 use futures::FutureExt;
 use futures::future::LocalBoxFuture;
@@ -76,10 +75,9 @@ use iggy_object_store::{
 };
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
+use std::cmp::Ordering;
+use std::time::Duration;
 use tracing::{debug, info, warn};
-
-use crate::IggyPartition;
-use crate::segment_chain::SegmentRecord;
 
 /// The shortest time between the starts of two stores of the manifest of a
 /// partition that places its batches.
@@ -588,9 +586,10 @@ where
     /// The writer of a manifest this replica builds: its view, in no cluster
     /// lifetime yet. The shard that publishes it names its own, see
     /// [`ManifestWriter::cluster_uid`].
-    const fn manifest_writer(&self) -> ManifestWriter {
+    fn manifest_writer(&self) -> ManifestWriter {
         ManifestWriter {
             cluster_uid: 0,
+            configuration_epoch: self.consensus().configuration_epoch(),
             view: self.consensus().view(),
         }
     }
@@ -921,18 +920,16 @@ where
     reason = "test code stops at the first broken assumption"
 )]
 mod tests {
-    use std::cell::{Cell, RefCell};
-    use std::ops::Range;
-    use std::pin::pin;
-
+    use super::*;
     use futures::channel::oneshot;
     use futures::poll;
     use iggy_object_store::{
         DeleteOutcome, ListPage, ListRequest, MemoryStore, ObjectMeta, ObjectPrefix, ObjectRange,
         PutOutcome,
     };
-
-    use super::*;
+    use std::cell::{Cell, RefCell};
+    use std::ops::Range;
+    use std::pin::pin;
 
     const KEY: &str = "iggy/streams/1/topics/2/partitions/0/4096/manifest";
     const CLUSTER: u128 = 0x0123_4567_89ab_cdef_0011_2233_4455_6677;
@@ -940,6 +937,7 @@ mod tests {
     fn writer(view: u32) -> ManifestWriter {
         ManifestWriter {
             cluster_uid: CLUSTER,
+            configuration_epoch: 0,
             view,
         }
     }
@@ -1222,6 +1220,7 @@ mod tests {
         let wire = Wire::default();
         let retired = ManifestWriter {
             cluster_uid: 7,
+            configuration_epoch: 0,
             view: 40,
         };
         let mut body = PartitionManifest::decode(&manifest_of(40, 10)).unwrap();

@@ -16,11 +16,9 @@
 // under the License.
 
 use super::*;
-
-use std::rc::Rc;
-
 use iggy_binary_protocol::PrepareHeader;
 use server_common::sharding::IggyNamespace;
+use std::rc::Rc;
 
 #[compio::test]
 async fn certified_empty_wal_without_superblock_preserves_its_log_view() {
@@ -403,5 +401,7 @@ async fn given_a_source_superblock_write_when_entering_a_late_view_should_persis
     assert_eq!(writes.len(), 2);
     let written = consensus::VsrState::try_from(writes[1].as_slice()).unwrap();
     assert_eq!(written.configuration.unwrap().configuration, target);
-    assert_eq!((written.view, written.log_view), (8, 5));
+    // The target's first view is fixed by the cut. The earlier, higher
+    // source view belongs to a different configuration epoch.
+    assert_eq!((written.view, written.log_view), (5, 5));
 }

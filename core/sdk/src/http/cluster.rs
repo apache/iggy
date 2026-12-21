@@ -245,17 +245,16 @@ fn valid_migration_status(operation: &ClusterOperation) -> bool {
             ClusterOperationKind::MigrationExport | ClusterOperationKind::MigrationImport
         );
     };
-    let expected = if matches!(
+    let import = matches!(
         status.phase,
         ClusterMigrationPhase::Closed
             | ClusterMigrationPhase::Prepared
             | ClusterMigrationPhase::Opened
-    ) {
-        ClusterOperationKind::MigrationImport
-    } else {
-        ClusterOperationKind::MigrationExport
-    };
-    operation.kind == expected
+    );
+    let revoked = operation.kind == ClusterOperationKind::MigrationImport
+        && status.phase == ClusterMigrationPhase::Aborted
+        && status.decision.is_none();
+    (revoked || import == (operation.kind == ClusterOperationKind::MigrationImport))
         && status.generation != 0
         && status.groups_sealed <= status.groups_total
         && status.groups_unsealed <= status.groups_total
@@ -602,5 +601,73 @@ mod tests {
                 request.line
             );
         }
+    }
+
+    #[tokio::test]
+    async fn given_an_aborted_import_when_reading_operation_should_accept_only_without_decision() {
+        let digest = "07".repeat(32);
+        let id = "11".repeat(16);
+        let base = serde_json::json!({
+            "operation_id": 19,
+            "request_id": id,
+            "kind": "migration_import",
+            "state": "cancelled",
+            "revision": 20,
+            "node_id": 0,
+            "created_at": 1_700_000_000_000_000_u64,
+            "expires_at": 0,
+            "updated_op": 20,
+            "bound_incarnation": "0".repeat(32),
+            "blocker": "none",
+            "observation": {
+                "observer": 0,
+                "observer_role": "primary",
+                "metadata_view": 1,
+                "configuration_epoch": 0,
+                "served_at": 1_700_000_000_000_100_u64
+            },
+            "migration": {
+                "migration_id": id,
+                "generation": 1,
+                "peer_cluster": id,
+                "phase": "aborted",
+                "catalog_revision": 0,
+                "manifest": digest,
+                "target_root": digest,
+                "evidence": digest,
+                "groups_total": 1,
+                "groups_sealed": 0,
+                "groups_unsealed": 0,
+                "receipts_present": 0,
+                "receipts_total": 3,
+                "decision": null,
+                "blocker": null
+            },
+            "groups": { "items": [], "next": null }
+        });
+        let mut with_decision = base.clone();
+        with_decision["migration"]["decision"] =
+            serde_json::json!({"op": 21, "grant": false, "checksum": id, "digest": digest});
+        let server = ScriptedServer::start(vec![
+            Reply::text(200, &base.to_string()),
+            Reply::text(200, &with_decision.to_string()),
+        ])
+        .await;
+        let client = server.client();
+        let valid = client
+            .get_cluster_operation(ClusterOperationSelector::Active, &PageQuery::default())
+            .await
+            .expect("aborted import without decision");
+        assert_eq!(valid.kind, ClusterOperationKind::MigrationImport);
+        assert_eq!(
+            valid.migration.expect("migration").phase,
+            ClusterMigrationPhase::Aborted
+        );
+        assert_eq!(
+            client
+                .get_cluster_operation(ClusterOperationSelector::Active, &PageQuery::default())
+                .await,
+            Err(IggyError::InvalidJsonResponse)
+        );
     }
 }

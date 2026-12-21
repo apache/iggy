@@ -118,7 +118,7 @@ where
                         inner
                             .cluster
                             .removed_metadata_voter(origin.link_node)
-                            .is_some_and(|record| record.source.epoch == epoch)
+                            .is_some_and(|record| epoch <= record.source.epoch)
                     });
                     if leaving {
                         let probe = consensus.storage_view_probe().into_generic().into_frozen();
@@ -231,12 +231,7 @@ where
         }
         if let Some(epoch) = message.sender_epoch() {
             let local = consensus.configuration_epoch();
-            let metadata = self
-                .plane
-                .metadata()
-                .consensus
-                .as_ref()
-                .is_some_and(|metadata| metadata.group() == group);
+            let metadata = group == METADATA_GROUP;
             if metadata
                 && epoch < local
                 && let MessageBag::PrepareProgress(probe) = message
@@ -260,13 +255,18 @@ where
                     })
                 });
             }
-            // A node that missed the metadata cut repairs up to it from the
-            // voters that already entered the next epoch.
+            // A node that missed the metadata cut (including a removed source
+            // voter learning its removal) repairs up to it from the voters that
+            // already entered a newer epoch.
             if metadata && epoch < local && is_learner_pull(message) {
-                return consensus
-                    .role_of(link_node)
-                    .is_some()
-                    .then_some(Delivery::LearnerPull);
+                let allowed = consensus.role_of(link_node).is_some()
+                    || self.plane.metadata().mux_stm.streams().read(|inner| {
+                        inner
+                            .cluster
+                            .removed_metadata_voter(link_node)
+                            .is_some_and(|record| epoch <= record.source.epoch)
+                    });
+                return allowed.then_some(Delivery::LearnerPull);
             }
             if metadata
                 && epoch > local

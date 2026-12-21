@@ -40,6 +40,7 @@ import org.apache.iggy.system.Stats;
 import org.apache.iggy.system.SystemSnapshotType;
 
 import java.util.List;
+import java.util.Optional;
 
 final class SystemTcpClient implements SystemClient {
 
@@ -90,7 +91,7 @@ final class SystemTcpClient implements SystemClient {
     }
 
     @Override
-    public ClientInfoDetails getClient(Long clientId) {
+    public Optional<ClientInfoDetails> getClient(Long clientId) {
         return FutureUtil.resolve(delegate.getClient(clientId));
     }
 

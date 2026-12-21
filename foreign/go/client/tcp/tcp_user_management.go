@@ -22,7 +22,6 @@ import (
 
 	binaryserialization "github.com/apache/iggy/foreign/go/binary_serialization"
 	iggcon "github.com/apache/iggy/foreign/go/contracts"
-	ierror "github.com/apache/iggy/foreign/go/errors"
 	"github.com/apache/iggy/foreign/go/internal/command"
 )
 
@@ -32,9 +31,8 @@ func (c *IggyTcpClient) GetUser(ctx context.Context, identifier iggcon.Identifie
 		return nil, err
 	}
 	if len(buffer) == 0 {
-		return nil, ierror.ErrResourceNotFound
+		return nil, nil
 	}
-
 	return binaryserialization.DeserializeUser(buffer)
 }
 

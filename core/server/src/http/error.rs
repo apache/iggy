@@ -19,8 +19,7 @@
 //! read / partition-write error enums, their `IntoResponse` renderings, the
 //! `?consistency=` and `?ack=` query DTOs, and the primary-redirect helpers.
 
-use std::net::IpAddr;
-
+use crate::cluster_meta::ClusterRoster;
 use axum::Json;
 use axum::http::header::{LOCATION, RETRY_AFTER};
 use axum::http::{HeaderValue, StatusCode};
@@ -30,10 +29,9 @@ use iggy_binary_protocol::Operation;
 use iggy_common::{IggyError, ReplicaEndpoint};
 use serde::de::IntoDeserializer;
 use serde::{Deserialize, Serialize};
+use std::net::IpAddr;
 use thiserror::Error;
 use tracing::error;
-
-use crate::cluster_meta::ClusterRoster;
 
 #[derive(Debug, Error)]
 pub(in crate::http) enum CustomError {
@@ -118,7 +116,10 @@ impl IntoResponse for CustomError {
                     | IggyError::ClusterActivationLevelMismatch
                     | IggyError::ClusterActivationCancellationClosed
                     | IggyError::ClusterStoreAuthorityUnknown
-                    | IggyError::ClusterVoterCertificateUnpinned => StatusCode::CONFLICT,
+                    | IggyError::ClusterVoterCertificateUnpinned
+                    | IggyError::ClusterMetadataQuorumUnavailable
+                    | IggyError::ClusterCutCommitted
+                    | IggyError::ClusterMetadataVoterRemoved => StatusCode::CONFLICT,
                     // Stored state this build cannot read, not a caller error.
                     IggyError::UnsupportedCriticalOption(_) => StatusCode::INTERNAL_SERVER_ERROR,
                     // The write path ran out of replays of a request id whose
@@ -770,7 +771,6 @@ fn primary_node(roster: &ClusterRoster, primary_index: u8) -> Option<(&ResolvedC
 #[cfg(test)]
 mod tests {
     use super::*;
-
     use axum::body::to_bytes;
     use configs::cluster::{ClusterNodeConfig, TransportPorts};
     use serde_json::Value;
@@ -1161,6 +1161,12 @@ mod tests {
                 IggyError::ClusterVoterCertificateUnpinned,
                 StatusCode::CONFLICT,
             ),
+            (
+                IggyError::ClusterMetadataQuorumUnavailable,
+                StatusCode::CONFLICT,
+            ),
+            (IggyError::ClusterCutCommitted, StatusCode::CONFLICT),
+            (IggyError::ClusterMetadataVoterRemoved, StatusCode::CONFLICT),
         ] {
             let response = WriteError::Rejected(error.clone()).into_response();
             assert_eq!(response.status(), status, "{error:?}");

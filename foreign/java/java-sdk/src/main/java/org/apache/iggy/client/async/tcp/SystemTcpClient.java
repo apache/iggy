@@ -52,6 +52,7 @@ import org.slf4j.LoggerFactory;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -200,20 +201,14 @@ public class SystemTcpClient implements SystemClient {
     }
 
     @Override
-    public CompletableFuture<ClientInfoDetails> getClient(Long clientId) {
+    public CompletableFuture<Optional<ClientInfoDetails>> getClient(Long clientId) {
         var payload = Unpooled.buffer(4);
         payload.writeIntLE(clientId.intValue());
 
         log.debug("Getting client info for client ID: {}", clientId);
 
-        return AsyncTcpConnection.mapResponse(
-                connection().send(CommandCode.System.GET_CLIENT.getValue(), payload), response -> {
-                    try {
-                        return BytesDeserializer.readClientInfoDetails(response);
-                    } finally {
-                        response.release();
-                    }
-                });
+        return connection()
+                .exchangeForOptional(CommandCode.System.GET_CLIENT, payload, BytesDeserializer::readClientInfoDetails);
     }
 
     @Override

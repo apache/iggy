@@ -52,6 +52,7 @@ use iggy_binary_protocol::{
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
 use message_bus::MessageBus;
+use metadata::cluster_evidence::MetadataTargetProbe;
 use metadata::impls::metadata::PartitionPrimaryTransfer;
 use metadata::stm::stream::{PartitionReplication, PartitionReplicationPass};
 use partitions::{IggyPartition, PreparedPrimaryTransfer};
@@ -59,9 +60,7 @@ use server_common::Message;
 use server_common::MessageBag;
 use server_common::sharding::IggyNamespace;
 use server_common::sharding::METADATA_GROUP;
-use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::ops::Bound;
 use std::time::{Duration, Instant};
 use std::{iter, mem};
 
@@ -70,6 +69,14 @@ use std::{iter, mem};
 pub const PROBE_INTERVAL: Duration = Duration::from_secs(1);
 /// How long a probe answer stays evidence that its peer hears this primary.
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+/// Consecutive timed-out probe rounds in the current view required before a
+/// peer counts as sustained unreachable (distinct from unknown or a single
+/// missed probe).
+pub const SUSTAINED_UNREACHABLE_ROUNDS: u8 = 2;
+/// Bounded wait for a fresh target-quorum probe round before admitting or
+/// cutting a metadata membership transition.
+const FRESH_TARGET_PROBE_WAIT: Duration = Duration::from_millis(500);
+const FRESH_TARGET_PROBE_POLL: Duration = Duration::from_millis(10);
 const STABLE_INTERVAL: Duration = Duration::from_secs(5);
 /// One stuck election must not prevent balancing on a surviving quorum.
 const FAILOVER_WAIT_MAX: Duration = Duration::from_secs(30);
@@ -121,210 +128,36 @@ const DIRECTORY_RETAIN_CHUNK: usize = 1024;
 /// short at any cluster size.
 const PARTITION_REPLICATION_CHUNK: usize = 1024;
 
-/// Shard 0: this node's own partition reports for its metadata replies. Its
-/// shards report each change and retract each partition they stop leading,
-/// so a report stays until it changes or a reply carries its retraction.
-#[derive(Debug, Default)]
-pub struct PartitionStatusOutbox {
-    entries: RefCell<BTreeMap<u64, OutboxEntry>>,
-    probe_view: Cell<Option<(u32, u64, Instant)>>,
-    /// Namespaces whose incarnation, epoch, view or in-sync nodes changed
-    /// since a reply last carried them, oldest first, each once.
-    changes: RefCell<VecDeque<u64>>,
-    cursor: Cell<Option<u64>>,
-}
-
-#[derive(Debug)]
-struct OutboxEntry {
-    status: PartitionStatusEntry,
-    confirmed_at: Instant,
-    /// A probe sent a zero mask. Send fresh evidence before the cycle returns.
-    expired: Cell<bool>,
-    /// Waits in `changes`.
-    changed: bool,
-}
-
-/// Where the outbox stood before a reply that may not leave this node.
-#[derive(Debug, Clone, Copy)]
-pub struct OutboxUnsent {
-    /// How many changes lead the reply.
-    changes_sent: usize,
-    cursor: Option<u64>,
-}
-
-impl PartitionStatusOutbox {
-    fn observe_probe_view(&self, view: u32, installed_at: u64, now: Instant) {
-        if self
-            .probe_view
-            .get()
-            .is_none_or(|(previous, installed, _)| (previous, installed) != (view, installed_at))
-        {
-            self.probe_view.set(Some((view, installed_at, now)));
-        }
-    }
-
-    #[cfg(test)]
-    pub fn record(&self, statuses: &[PartitionStatusEntry]) {
-        self.record_at(statuses, Instant::now());
-    }
-
-    pub(crate) fn record_at(&self, statuses: &[PartitionStatusEntry], confirmed_at: Instant) {
-        let mut entries = self.entries.borrow_mut();
-        let mut changes = self.changes.borrow_mut();
-        for status in statuses {
-            let mut moved = true;
-            let entry = entries
-                .entry(status.namespace)
-                .and_modify(|held| {
-                    held.confirmed_at = confirmed_at;
-                    let expired = held.expired.replace(false);
-                    if held.status == *status {
-                        moved = expired;
-                        return;
-                    }
-                    moved = expired
-                        || (
-                            held.status.created_revision,
-                            held.status.configuration_epoch,
-                            held.status.view,
-                            held.status.in_sync_nodes,
-                        ) != (
-                            status.created_revision,
-                            status.configuration_epoch,
-                            status.view,
-                            status.in_sync_nodes,
-                        );
-                    held.status = *status;
-                })
-                .or_insert_with(|| OutboxEntry {
-                    status: *status,
-                    confirmed_at,
-                    expired: Cell::new(false),
-                    changed: false,
-                });
-            if moved && !entry.changed {
-                entry.changed = true;
-                changes.push_back(status.namespace);
-            }
-        }
-    }
-
-    /// Up to `limit` reports: the changes first, oldest first, then the cycle
-    /// after the cursor, wrapping, advancing it. Unless every report waits as
-    /// a change, the changes take at most half the batch, rounded up, so the
-    /// cycle reaches each report within twice the batches all reports fill. A
-    /// retraction leaves once it goes out as a change. Returns where the
-    /// outbox stood before, for a reply that does not leave this node.
-    #[cfg(test)]
-    pub fn next_batch(&self, limit: usize) -> (Vec<PartitionStatusEntry>, OutboxUnsent) {
-        self.next_batch_at(limit, Instant::now())
-    }
-
-    fn next_batch_at(
-        &self,
-        limit: usize,
-        now: Instant,
-    ) -> (Vec<PartitionStatusEntry>, OutboxUnsent) {
-        let confirmed = |entry: &OutboxEntry| {
-            let mut status = entry.status;
-            if now.saturating_duration_since(entry.confirmed_at) >= PROBE_TIMEOUT
-                || self
-                    .probe_view
-                    .get()
-                    .is_some_and(|(_, _, since)| entry.confirmed_at <= since)
-            {
-                entry.expired.set(true);
-                status.in_sync_nodes = 0;
-            }
-            status
-        };
-        let mut entries = self.entries.borrow_mut();
-        let mut changes = self.changes.borrow_mut();
-        let changes_max = if changes.len() < entries.len() {
-            limit - limit / 2
-        } else {
-            limit
-        };
-        let mut batch = Vec::new();
-        while batch.len() < changes_max
-            && let Some(namespace) = changes.pop_front()
-        {
-            let Some(entry) = entries.get_mut(&namespace) else {
-                continue;
-            };
-            entry.changed = false;
-            batch.push(confirmed(entry));
-            if entry.status.in_sync_nodes == 0 {
-                let _: Option<OutboxEntry> = entries.remove(&namespace);
-            }
-        }
-        let changes_sent = batch.len();
-        let after = self.cursor.get();
-        let start = after.map_or(Bound::Unbounded, Bound::Excluded);
-        let end = after.map_or(Bound::Excluded(0), Bound::Included);
-        batch.extend(
-            entries
-                .range((start, Bound::Unbounded))
-                .chain(entries.range((Bound::Unbounded, end)))
-                .take((limit - changes_sent).min(entries.len()))
-                .map(|(_, entry)| confirmed(entry)),
-        );
-        if batch.len() > changes_sent
-            && let Some(last) = batch.last()
-        {
-            self.cursor.set(Some(last.namespace));
-        }
-        let unsent = OutboxUnsent {
-            changes_sent,
-            cursor: after,
-        };
-        (batch, unsent)
-    }
-
-    /// Undo a `batch` that did not leave this node: its changes lead the next
-    /// batch again, and the cycle resumes where it stood.
-    pub fn forget_unsent(&self, batch: &[PartitionStatusEntry], unsent: OutboxUnsent) {
-        let mut entries = self.entries.borrow_mut();
-        let mut changes = self.changes.borrow_mut();
-        for status in batch.iter().take(unsent.changes_sent).rev() {
-            let entry = entries
-                .entry(status.namespace)
-                .or_insert_with(|| OutboxEntry {
-                    status: *status,
-                    confirmed_at: Instant::now(),
-                    expired: Cell::new(false),
-                    changed: false,
-                });
-            if !entry.changed {
-                entry.changed = true;
-                changes.push_front(status.namespace);
-            }
-        }
-        self.cursor.set(unsent.cursor);
-    }
-
-    /// The partitions this node leads, as its shards last reported them, and
-    /// those whose retraction no reply carried yet.
-    pub fn namespaces(&self) -> Vec<u64> {
-        self.entries.borrow().keys().copied().collect()
-    }
-}
-
 mod answers;
 mod grants;
 mod losses;
+mod metadata_target;
+mod outbox;
 mod shedding;
 #[cfg(test)]
-mod tests;
+pub mod tests;
 
 use answers::HeartbeatAnswers;
 use grants::{CededView, GrantLog};
 use losses::LostPrimary;
 #[cfg(test)]
 use losses::on_probation;
+pub use outbox::{OutboxUnsent, PartitionStatusOutbox};
 pub use shedding::NodeHandoffState;
 use shedding::SHED_GRANT_TIMEOUT;
 pub use shedding::SHED_PASS_INTERVAL;
+
+/// Metadata consensus state and peer observations from shard 0 for cluster
+/// discovery responses.
+#[derive(Debug, Clone)]
+pub struct ClusterDiscovery {
+    /// Advertised metadata primary replica id, if known.
+    pub primary: Option<u8>,
+    /// Whether local metadata consensus is in normal status.
+    pub local_normal: bool,
+    /// Peer observations from shard 0 when this node is the metadata primary.
+    pub observations: Vec<PeerObservation>,
+}
 
 pub struct PrimaryRebalance {
     view: Option<u32>,
@@ -373,6 +206,8 @@ pub struct PrimaryRebalance {
     /// A round fills `moves` with thousands of entries, so they are judged
     /// once per probe interval instead of on every tick.
     next_watch: Instant,
+    /// Last completed metadata target voter probe in the current view.
+    last_target_probe: Option<MetadataTargetProbe>,
     /// Per node id. A target ready for a move can still be one that a backup
     /// cannot hear in time, and only a lost view shows it. Moving to it again
     /// at once would repeat the view changes forever.
@@ -408,6 +243,9 @@ pub struct PeerObservation {
     /// The node's role in the metadata group: a voter with its member index,
     /// or a learner.
     pub role: GroupRole,
+    /// Whether this peer missed at least [`SUSTAINED_UNREACHABLE_ROUNDS`]
+    /// consecutive probe rounds in the current metadata view without answering.
+    pub sustained_unreachable: bool,
 }
 
 impl PeerObservation {
@@ -548,12 +386,19 @@ struct Peer {
     /// The peer answered the newest probe that left this node, so it accepts no
     /// older probe after the next one.
     replied: bool,
+    missed_rounds: u8,
+    missed_at: Option<Instant>,
+    disconnected_since: Option<Instant>,
+    target_challenge: Option<metadata_target::Challenge>,
     /// The last partition report sent to this peer.
     status_cursor: Option<u64>,
     /// The last directory change sent to this peer.
     changes_sent: u64,
     /// The last reply warrants one early probe for more changes.
     status_burst: bool,
+    /// The boot of the peer that the metadata group last confirmed. Suspicion
+    /// and readiness belong to that life only.
+    life: Option<u128>,
 }
 
 impl Peer {
@@ -567,11 +412,61 @@ impl Peer {
             .is_some_and(|live| now.saturating_duration_since(live) <= PROBE_TIMEOUT)
     }
 
+    /// The peer once the group confirmed its boot `life`: `None` while the life
+    /// is unchanged, else a peer that keeps only whether it was heard in this
+    /// view and the reports sent to it.
+    fn of_life(&self, life: Option<u128>) -> Option<Self> {
+        let life = life?;
+        self.life.is_some_and(|known| known != life).then(|| Self {
+            heard: self.heard,
+            status_cursor: self.status_cursor,
+            changes_sent: self.changes_sent,
+            life: Some(life),
+            ..Self::default()
+        })
+    }
+
+    fn follow_life(&mut self, life: Option<u128>) {
+        if let Some(next) = self.of_life(life) {
+            *self = next;
+        } else if life.is_some() {
+            self.life = life;
+        }
+    }
+
     fn forget_unsent(&mut self, nonce: u128) {
         if self.nonce == Some(nonce) {
             self.nonce = None;
             self.heard = true;
         }
+    }
+
+    fn observe_transport(&mut self, now: Instant, connected: bool) {
+        if connected {
+            self.disconnected_since = None;
+        } else {
+            let _since = self.disconnected_since.get_or_insert(now);
+        }
+        if self.missed_at.is_some_and(|last| {
+            now.saturating_duration_since(last) > PROBE_TIMEOUT + PROBE_INTERVAL
+        }) {
+            self.missed_rounds = 0;
+            self.missed_at = None;
+        }
+    }
+
+    const fn timeout(&mut self, now: Instant) {
+        self.heard = true;
+        self.missed_rounds = self.missed_rounds.saturating_add(1);
+        self.missed_at = Some(now);
+    }
+
+    const fn answered(&mut self, now: Instant) {
+        self.live_at = Some(now);
+        self.heard = true;
+        self.missed_rounds = 0;
+        self.missed_at = None;
+        self.disconnected_since = None;
     }
 }
 
@@ -662,17 +557,19 @@ impl PrimaryRebalance {
         peer.answered_at = peer.sent_at;
         peer.ready_at = (header.ready == 1).then_some(now);
         peer.tiered_storage_ready_at = (header.tiered_storage_ready == 1).then_some(now);
-        peer.live_at = Some(now);
-        peer.heard = true;
+        peer.answered(now);
         peer.replied = true;
         true
     }
 
-    /// Voters in member order, then learners.
+    /// Voters in member order, then learners. `life` names the boot the group
+    /// confirmed for a member, so a voter that restarted since its last probe
+    /// shows nothing of its earlier life.
     fn observations<'a>(
         &'a self,
         members: &'a ReplicaSet,
         self_member: u8,
+        life: impl Fn(u8) -> Option<u128> + 'a,
         now: Instant,
     ) -> impl Iterator<Item = PeerObservation> + 'a {
         let view = self.view.unwrap_or_default();
@@ -691,9 +588,13 @@ impl PrimaryRebalance {
                             metadata_view: view,
                             ready: self.eligible.get(usize::from(*node)).copied() == Some(true),
                             role: GroupRole::Voter { member },
+                            sustained_unreachable: false,
                         };
                     }
-                    peer.observation(*node, GroupRole::Voter { member }, view, now)
+                    peer.of_life(life(member))
+                        .as_ref()
+                        .unwrap_or(peer)
+                        .observation(*node, GroupRole::Voter { member }, view, now)
                 });
         let learners = self.learners.iter().map(move |learner| {
             learner
@@ -846,7 +747,7 @@ impl PrimaryRebalance {
         let view = self.view?;
         let required_peers = quorum.checked_sub(1)?;
         let mut newest = [None; QUORUM_REPLICATION_MAX - 1];
-        for observation in self.observations(members, self_member, now) {
+        for observation in self.observations(members, self_member, |_| None, now) {
             let mut candidate = observation.voter_evidence(view, now, Duration::MAX);
             for rank in newest.iter_mut().take(required_peers) {
                 if candidate > *rank {
@@ -933,6 +834,17 @@ impl Peer {
                 .ready_at
                 .is_some_and(|ready| now.duration_since(ready) <= PROBE_TIMEOUT),
             role,
+            sustained_unreachable: !live
+                && ((self.missed_rounds >= SUSTAINED_UNREACHABLE_ROUNDS
+                    && self.missed_at.is_some_and(|at| {
+                        now.saturating_duration_since(at) <= PROBE_TIMEOUT + PROBE_INTERVAL
+                    }))
+                    || (self.sent_at.is_some_and(|sent| {
+                        now.saturating_duration_since(sent) <= PROBE_TIMEOUT + PROBE_INTERVAL
+                    }) && self.disconnected_since.is_some_and(|at| {
+                        now.saturating_duration_since(at)
+                            >= PROBE_TIMEOUT * u32::from(SUSTAINED_UNREACHABLE_ROUNDS)
+                    }))),
         }
     }
 }
@@ -971,6 +883,7 @@ impl Default for PrimaryRebalance {
             admission_opened: None,
             moves: BTreeMap::new(),
             next_watch: Instant::now(),
+            last_target_probe: None,
             backoffs: Vec::new(),
             lost_primaries: Vec::new(),
             grants: GrantLog::default(),
@@ -1499,8 +1412,9 @@ where
             let ready = if replica == consensus.replica() {
                 self.accepts_primary_placement()
             } else {
-                state.peers[index]
-                    .ready_at
+                let peer = &mut state.peers[index];
+                peer.follow_life(consensus.confirmed_peer_incarnation(replica));
+                peer.ready_at
                     .is_some_and(|ready| now.duration_since(ready) <= PROBE_TIMEOUT)
             };
             if state.eligible[node] != ready {
@@ -1511,11 +1425,12 @@ where
                 continue;
             }
             let peer = &mut state.peers[index];
+            peer.observe_transport(now, self.bus.replica_is_up(members.nodes()[index]));
             let elapsed = peer.sent_at.map_or(PROBE_TIMEOUT + PROBE_INTERVAL, |sent| {
                 now.duration_since(sent)
             });
             if peer.nonce.is_some() && elapsed > PROBE_TIMEOUT {
-                peer.heard = true;
+                peer.timeout(now);
             }
             // A backup that answered a probe sent before admission opened
             // would otherwise wait a full interval for its own credit. The
@@ -1559,11 +1474,12 @@ where
                 break;
             }
             let peer = &mut learner.peer;
+            peer.observe_transport(now, self.bus.replica_is_up(learner.node));
             let elapsed = peer.sent_at.map_or(PROBE_TIMEOUT + PROBE_INTERVAL, |sent| {
                 now.duration_since(sent)
             });
             if peer.nonce.is_some() && elapsed > PROBE_TIMEOUT {
-                peer.heard = true;
+                peer.timeout(now);
             }
             if (peer.nonce.is_some() && elapsed <= PROBE_TIMEOUT) || elapsed < PROBE_INTERVAL {
                 continue;
@@ -1869,6 +1785,28 @@ where
     /// [`PROBE_TIMEOUT`]. Every other report passes.
     #[must_use]
     pub fn store_heir_ready(&self, report: &ReportClusterTransitionRequest) -> bool {
+        if let ReportClusterTransitionRequest::StoreDuty {
+            node,
+            duty:
+                WireStoreDuty::FencedOwnerReleased {
+                    successor,
+                    incarnation,
+                },
+        } = report
+        {
+            return self.fenced_store_owner_ready(
+                *node,
+                iggy_common::StorageIncarnation::from(*incarnation),
+                *successor,
+            );
+        }
+        if let ReportClusterTransitionRequest::StoreDuty {
+            node,
+            duty: WireStoreDuty::ReplaceClaimSuccessor,
+        } = report
+        {
+            return self.claim_successor_replacement_ready(*node);
+        }
         let ReportClusterTransitionRequest::StoreDuty {
             node,
             duty: WireStoreDuty::ObjectsSettled { successor },
@@ -1904,6 +1842,41 @@ where
                 })
     }
 
+    /// Bit `n` for every node currently observed live in the metadata primary's
+    /// current view (independent of partition leadership eligibility).
+    #[must_use]
+    pub fn live_metadata_nodes_mask(&self) -> u32 {
+        self.peer_observations()
+            .iter()
+            .filter(|peer| peer.reachability == PeerReachability::Reachable)
+            .filter_map(|peer| 1_u32.checked_shl(u32::from(peer.node)))
+            .fold(0, |mask, bit| mask | bit)
+    }
+
+    /// Bit `n` for every node that missed at least
+    /// [`SUSTAINED_UNREACHABLE_ROUNDS`] consecutive probe rounds in the current
+    /// metadata view without answering.
+    #[must_use]
+    pub fn sustained_unreachable_nodes_mask(&self) -> u32 {
+        self.peer_observations()
+            .iter()
+            .filter(|peer| peer.sustained_unreachable)
+            .filter_map(|peer| 1_u32.checked_shl(u32::from(peer.node)))
+            .fold(0, |mask, bit| mask | bit)
+    }
+
+    /// Last completed metadata target voter probe on shard 0 in the current view.
+    #[must_use]
+    pub fn last_metadata_target_probe(&self) -> Option<MetadataTargetProbe> {
+        let consensus = self.plane.metadata().consensus.as_ref()?;
+        let state = self.primary_rebalance.borrow();
+        (self.id == 0
+            && state.view == Some(consensus.view())
+            && state.installed_at == consensus.installed_at())
+        .then_some(state.last_target_probe)
+        .flatten()
+    }
+
     /// What shard 0 of the metadata primary observes of every node of the
     /// group in its current view, voters in member order and then learners.
     #[must_use]
@@ -1922,6 +1895,7 @@ where
             .observations(
                 &consensus.members(),
                 consensus.replica(),
+                |member| consensus.confirmed_peer_incarnation(member),
                 self.bus.monotonic_now(),
             )
             .filter(|observation| consensus.role_of(observation.node) == Some(observation.role))
@@ -2121,6 +2095,12 @@ where
         if header.replica != consensus.primary_node(header.view) {
             return;
         }
+        if header.kind == PrimaryRebalanceKind::MetadataProbe
+            && metadata_target::is_challenge(header.nonce)
+        {
+            self.reply_target_challenge(consensus, header).await;
+            return;
+        }
         if header.kind != PrimaryRebalanceKind::MetadataProbe && consensus_ready(consensus) {
             // A probe the inbox refused expires the coordinator's move after
             // `PROBE_TIMEOUT`.
@@ -2202,6 +2182,10 @@ where
         now: Instant,
     ) {
         if consensus.is_primary() && consensus_ready(consensus) {
+            if metadata_target::is_challenge(header.nonce) {
+                self.record_target_reply(consensus, &header, now);
+                return;
+            }
             let (answered, evidence) = {
                 let mut state = self.primary_rebalance.borrow_mut();
                 let answered = state.observe_peer(&consensus.members(), &header, now);

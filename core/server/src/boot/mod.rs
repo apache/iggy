@@ -35,17 +35,12 @@ mod memory;
 pub mod metadata_transition;
 mod partition_preflight;
 mod recovery;
+pub(crate) mod rehearsal;
 mod storage_preflight;
 #[cfg(feature = "systemd")]
 pub mod systemd;
 mod threads;
 mod topology;
-
-pub use crate::dispatch::host::ServerHost;
-pub use credentials::{apply_default_root_credentials, initialize_root_user};
-pub use fd_limit::{OpenFileLimit, OpenFileLimitError, raise_open_file_limit};
-pub use storage_preflight::storage_preflight;
-pub use threads::ShardHandles;
 
 use crate::STORAGE_FORMAT;
 use crate::boot::credentials::{RootCredentials, load_replica_tls_ctx, resolve_root_credentials};
@@ -74,6 +69,7 @@ use crate::boot::topology::{
     warn_listener_bindings,
 };
 use crate::consumer_group::lease::ConsumerGroupLiveness;
+pub use crate::dispatch::host::ServerHost;
 use crate::dispatch::reads::{partition_frontier_budget, read_frontier_budget};
 use crate::dispatch::session_ops::warm_dummy_password_hash;
 use crate::geo_links::NodeLinks;
@@ -103,6 +99,8 @@ use configs::partition::PartitionConfig;
 use configs::server::ServerConfig;
 use configs::sharding::ShardingConfig;
 use consensus::{Learner, MetadataBootstrap, MetadataHandle, PartitionsHandle};
+pub use credentials::{apply_default_root_credentials, initialize_root_user};
+pub use fd_limit::{OpenFileLimit, OpenFileLimitError, raise_open_file_limit};
 use iggy_binary_protocol::primitives::cluster::CLUSTER_NODE_SLOTS;
 use iggy_binary_protocol::{Operation, PrepareHeader};
 use iggy_common::{IggyDuration, StorageIncarnation, Validatable};
@@ -137,6 +135,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
+pub use storage_preflight::storage_preflight;
+pub use threads::ShardHandles;
 use tracing::{error, info, warn};
 
 const STORAGE_FORMAT_FILE: &str = "storage-format";
@@ -189,6 +189,7 @@ pub async fn load_boot_config(node: Option<u8>, fresh: bool) -> Result<ServerCon
         && config.cluster.enabled
         && let Some(node) = node
     {
+        rehearsal::configure(&mut config, node).map_err(ServerError::Config)?;
         let directory = Path::new(&config.path);
         let cluster = cluster_domain_id(&config.cluster.name);
         if let Some(record) = metadata_bootstrap::load(directory, cluster, node).await? {
@@ -222,6 +223,7 @@ pub async fn load_boot_config(node: Option<u8>, fresh: bool) -> Result<ServerCon
                 }
             }
             config.cluster.nodes = formation;
+            rehearsal::remap_nodes(&mut config.cluster.nodes).map_err(ServerError::Config)?;
             if config.cluster.join.enabled
                 && let Some(admission) =
                     crate::join::inspect_join_record(&config, Some(node)).await?

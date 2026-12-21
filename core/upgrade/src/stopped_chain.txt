@@ -1,1 +1,0 @@
-cluster::release_chain::given_one_history_when_restarting_through_each_adjacent_revision_should_keep_every_record

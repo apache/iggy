@@ -460,6 +460,9 @@ fn given_an_import_when_a_topic_is_created_inside_or_outside_its_window_should_t
 fn given_an_export_when_a_topic_was_created_after_it_began_should_not_take_imports() {
     let operation = MigrationOperation {
         role: MigrationRole::Export(ExportRecord {
+            deadline_us: None,
+            verifier: None,
+            proof: None,
             phase: ExportPhase::Capturing,
             catalog_revision: 0,
             metadata: FrozenMetadata {
@@ -469,6 +472,7 @@ fn given_an_export_when_a_topic_was_created_after_it_began_should_not_take_impor
             groups: BTreeMap::new(),
             sealed_groups: 0,
             unsealed_groups: 0,
+            unseal_acked_groups: 0,
             seal_request: None,
             final_manifest: None,
             decision: None,
@@ -493,6 +497,7 @@ fn import_operation(operation_id: u64, phase: ImportPhase) -> MigrationOperation
         created_at_us: 0,
         updated_op: operation_id,
         role: MigrationRole::Import(ImportRecord {
+            aborted: None,
             phase,
             manifest: [1; 32],
             verification_key: [2; 32],

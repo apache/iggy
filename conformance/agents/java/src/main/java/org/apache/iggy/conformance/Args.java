@@ -28,7 +28,6 @@ import org.apache.iggy.message.CommitPolicy;
 import org.apache.iggy.message.HeaderKey;
 import org.apache.iggy.message.HeaderValue;
 import org.apache.iggy.message.Message;
-import org.apache.iggy.message.MessageHeader;
 import org.apache.iggy.message.MessageId;
 import org.apache.iggy.message.Partitioning;
 import org.apache.iggy.message.PollingStrategy;
@@ -36,6 +35,10 @@ import org.apache.iggy.system.MetadataChangeCursor;
 import org.apache.iggy.system.MetadataChangeGroup;
 import org.apache.iggy.system.MetadataChangeStart;
 import org.apache.iggy.system.MetadataCurrentPageToken;
+import org.apache.iggy.system.NamedPageQuery;
+import org.apache.iggy.system.PageCursor;
+import org.apache.iggy.system.PageOrder;
+import org.apache.iggy.system.PageQuery;
 import org.apache.iggy.user.GlobalPermissions;
 import org.apache.iggy.user.Permissions;
 import org.apache.iggy.user.UserStatus;
@@ -290,6 +293,25 @@ final class Args {
         return groups;
     }
 
+    /** {@code order}, {@code descending}, {@code limit} and {@code cursor}, each with the default of the SDK. */
+    PageQuery page() {
+        var query = PageQuery.builder().descending(flag("descending"));
+        optionalU32("limit").ifPresent(query::limit);
+        optionalText("cursor").map(PageCursor::parse).ifPresent(query::cursor);
+        query.order(
+                switch (optionalText("order").orElse("id")) {
+                    case "id" -> PageOrder.ID;
+                    case "created" -> PageOrder.CREATED;
+                    default -> throw new IllegalArgumentException("Invalid page order");
+                });
+        return query.build();
+    }
+
+    /** The arguments of {@link #page} and a {@code name} filter. */
+    NamedPageQuery namedPage() {
+        return new NamedPageQuery(page(), optionalText("name"));
+    }
+
     /** A list of {@code {id, payload}} or {@code {id, payload_hex}}, with optional headers. */
     List<Message> messages(String field) {
         List<Message> messages = new ArrayList<>();
@@ -306,18 +328,7 @@ final class Args {
         byte[] payload = has("payload") ? text("payload").getBytes(StandardCharsets.UTF_8) : hex("payload_hex");
         // Id 0 lets the SDK pick the id.
         BigInteger id = has("id") ? u128(text("id")) : BigInteger.ZERO;
-        MessageHeader header = new MessageHeader(
-                BigInteger.ZERO,
-                MessageId.from(id),
-                BigInteger.ZERO,
-                BigInteger.ZERO,
-                BigInteger.ZERO,
-                0L,
-                (long) payload.length,
-                BigInteger.ZERO);
-        Message message = new Message(header, payload, Map.of());
-        Map<HeaderKey, HeaderValue> headers = headers("headers");
-        return headers.isEmpty() ? message : message.withUserHeaders(headers);
+        return Message.of(MessageId.from(id), payload, headers("headers"));
     }
 
     /** A list of {@code {key: {kind, value}, value: {kind, value}}}, since a key has a kind of its own. */

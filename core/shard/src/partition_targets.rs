@@ -398,6 +398,10 @@ where
             built_consensus,
             partitions.config().segment_size,
         );
+        // Simulator partitions have no on-disk segment files, so even single-copy
+        // partitions must keep their committed batches in the in-memory journal
+        // ring for polls and learner pre-copy.
+        partition.log.journal().inner.set_repair_retention(true);
         #[expect(
             clippy::expect_used,
             reason = "the partition was built just above and has registered, restored and \

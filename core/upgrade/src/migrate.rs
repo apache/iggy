@@ -27,8 +27,8 @@ use crate::cluster_control::RequestKey;
 use crate::ids::{Digest, DiskIncarnation, NodeSlot, PlanGeneration};
 use crate::journal::StepNumber;
 pub use control::{
-    Action, MigrationError, ensure_available, ensure_voter_start, execute, opened_operation,
-    pending, status, summary,
+    Action, DeadlineRefusal, MigrationError, diagnostic, ensure_available, ensure_voter_start,
+    execute, opened_operation, pending, status, status_prefix, summary,
 };
 use iggy::prelude::{
     ClusterMigrationDecision, MigrationAttestation, MigrationDecision, MigrationDigest,
@@ -126,6 +126,9 @@ impl AttestationVerifier {
 /// A migration action durably recorded before dispatch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MigrationIntent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Original deadline for the write pause, in Unix microseconds.
+    pub deadline_us: Option<u64>,
     /// The generation that owns the request.
     pub generation: PlanGeneration,
     /// Its position in the transfer.
@@ -146,6 +149,9 @@ pub struct MigrationStepState {
     pub intent: MigrationIntent,
     /// The result, absent while reconciliation is pending.
     pub outcome: Option<MigrationOutcome>,
+    /// Whether the step was dispatched before its outcome was recorded.
+    #[serde(default)]
+    pub dispatched: bool,
 }
 
 /// An operation the controller may perform on a transfer.
@@ -281,7 +287,9 @@ impl MigrationEffect {
         let Some(last) = steps.last() else {
             return Ok((!abort).then_some(Self::Reserve));
         };
-        let granted = steps.iter().any(|step| step.intent.effect == Self::Grant);
+        let granted = steps
+            .iter()
+            .any(|step| matches!(step.outcome, Some(MigrationOutcome::Granted(_))));
         if abort && granted {
             return Err(MigrationRefusal);
         }
@@ -381,12 +389,9 @@ impl MigrationOutcome {
                 | (Self::Prepared, Effect::Prepare)
                 | (Self::Fenced(_), Effect::Fence)
                 | (
-                    Self::Granted(ClusterMigrationDecision { grant: true, .. }),
-                    Effect::Grant
-                )
-                | (
-                    Self::Aborted(ClusterMigrationDecision { grant: false, .. }),
-                    Effect::Abort
+                    Self::Granted(ClusterMigrationDecision { grant: true, .. })
+                        | Self::Aborted(ClusterMigrationDecision { grant: false, .. }),
+                    Effect::Abort | Effect::Grant
                 )
                 | (Self::Certified(_), Effect::Attest)
                 | (Self::Source, Effect::SelectSource)
@@ -403,6 +408,7 @@ impl MigrationOutcome {
                         | Effect::Finish
                         | Effect::Prepare
                         | Effect::Fence
+                        | Effect::Grant
                 )
         )
     }

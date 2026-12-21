@@ -223,6 +223,18 @@ extension Consumer: ArgumentForm {
     }
 }
 
+/// `{message: index}`: the message at the index of the last `poll_messages`
+/// answer of the client, whose checkpoint the call takes.
+struct CheckpointArgument: ArgumentForm {
+    let message: UInt32
+
+    init(argument: JSON) throws {
+        var fields = try Arguments(argument)
+        message = try fields.required("message")
+        try fields.finish()
+    }
+}
+
 /// `never`, `server_default`, or microseconds. The wire reads 0 as the server
 /// default and `UInt64.max` as never, which `.after` refuses to send.
 extension IggyExpiry: ArgumentForm {
@@ -297,6 +309,35 @@ extension OptionsScope: ArgumentForm {
     }
 }
 
+extension SnapshotCompression: ArgumentForm {
+    init(argument: JSON) throws {
+        switch argument {
+        case .string("stored"): self = .stored
+        case .string("deflated"): self = .deflated
+        case .string("bzip2"): self = .bzip2
+        case .string("zstd"): self = .zstd
+        case .string("lzma"): self = .lzma
+        case .string("xz"): self = .xz
+        default: throw Fault("unknown snapshot compression \(argument)")
+        }
+    }
+}
+
+extension SystemSnapshotType: ArgumentForm {
+    init(argument: JSON) throws {
+        switch argument {
+        case .string("filesystem_overview"): self = .filesystemOverview
+        case .string("process_list"): self = .processList
+        case .string("resource_usage"): self = .resourceUsage
+        case .string("test"): self = .test
+        case .string("server_logs"): self = .serverLogs
+        case .string("server_config"): self = .serverConfig
+        case .string("all"): self = .all
+        default: throw Fault("unknown snapshot type \(argument)")
+        }
+    }
+}
+
 /// Global permissions only, each flag false unless named.
 extension Permissions: ArgumentForm {
     init(argument: JSON) throws {
@@ -342,6 +383,32 @@ extension MetadataChangeGroup: ArgumentForm {
             throw Fault("unknown metadata change group \(argument)")
         }
         self = group
+    }
+}
+
+extension PageOrder: ArgumentForm {
+    init(argument: JSON) throws {
+        switch argument {
+        case .string("id"): self = .id
+        case .string("created"): self = .created
+        default: throw Fault("unknown page order \(argument)")
+        }
+    }
+}
+
+extension Arguments {
+    /// `order`, `descending`, `limit` and `cursor`, each with the default of
+    /// the SDK when absent. A cursor is the text form of the SDK.
+    mutating func pageQuery() throws -> PageQuery {
+        let cursor: String? = try optional("cursor")
+        return try PageQuery(
+            order: optional("order") ?? .id, descending: optional("descending") ?? false, limit: optional("limit") ?? PageQuery.defaultLimit,
+            cursor: cursor.map { try PageCursor(text: $0) })
+    }
+
+    /// The arguments of ``pageQuery()`` and the name filter.
+    mutating func namedPageQuery() throws -> NamedPageQuery {
+        NamedPageQuery(page: try pageQuery(), name: try optional("name"))
     }
 }
 

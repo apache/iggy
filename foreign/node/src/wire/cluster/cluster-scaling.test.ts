@@ -28,6 +28,7 @@ import { Operation, operationForCode } from '../vsr/operation.js';
 import { negotiatedProtocolVersion } from '../vsr/register.js';
 import { GET_CLUSTER_MEMBERS, GET_CLUSTER_OPERATION } from './cluster-scaling.command.js';
 import { deserializeClusterMembers, deserializeClusterOperation } from './cluster-scaling.js';
+import { mapClusterNodeStatus } from './cluster.type.js';
 import { deriveJoinGrantVerifier, generateJoinGrantSecret, generateClusterRequestId } from './join-grant.js';
 
 const fixture = JSON.parse(readFileSync(
@@ -40,6 +41,11 @@ const high = 1n << 63n;
 const common = { requestId, expectedRevision };
 
 describe('cluster scaling', () => {
+  it('distinguishes missing observations from invalid status codes', () => {
+    assert.equal(mapClusterNodeStatus(5), 'Unknown');
+    assert.throws(() => mapClusterNodeStatus(6), /Invalid ClusterNodeStatus/);
+  });
+
   it('derives the join grant verifier from both 128-bit cluster ids', () => {
     for (const { cluster_id_hex, verifier_hex } of grant.cases) {
       const verifier = deriveJoinGrantVerifier(BigInt('0x' + cluster_id_hex), bytes(grant.secret_hex));

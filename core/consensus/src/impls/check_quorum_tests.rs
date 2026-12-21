@@ -527,3 +527,48 @@ fn given_a_registered_backup_when_it_restarts_should_discard_its_service_reply()
         Some(1)
     );
 }
+
+#[test]
+fn given_backup_acks_when_checking_a_commit_point_should_confirm_only_members_holding_it_in_this_view()
+ {
+    const COMMIT: u64 = 5;
+    let consensus = primary(3);
+    let serve = |group: &VsrConsensus<NoopBus>| {
+        let now = group.now_ticks();
+        for member in 1..3 {
+            group.commit_announcements.borrow_mut().replicas[member]
+                .record_service_reply(now, true);
+        }
+    };
+    drop(advance_and_tick(&consensus, PlaneKind::Metadata));
+    serve(&consensus);
+    consensus.note_backup_ack(1, COMMIT);
+    consensus.note_backup_ack(2, COMMIT - 1);
+    assert_eq!(
+        consensus.confirmed_nodes_holding(COMMIT, crate::MEMBER_LAG_MAX),
+        Some(0b011),
+        "a backup whose ack stops below the commit point holds no evidence for it"
+    );
+    assert_eq!(
+        consensus.confirmed_nodes_holding(COMMIT - 1, crate::MEMBER_LAG_MAX),
+        Some(0b111)
+    );
+
+    consensus.commit_announcements.borrow_mut().reset();
+    serve(&consensus);
+    assert_eq!(
+        consensus.confirmed_nodes_holding(COMMIT, crate::MEMBER_LAG_MAX),
+        Some(0b001),
+        "acks of an earlier view are no evidence in this one"
+    );
+    consensus.view_start_head.set(COMMIT);
+    assert_eq!(
+        consensus.confirmed_nodes_holding(COMMIT, crate::MEMBER_LAG_MAX),
+        Some(0b111),
+        "every member serving the view holds the log it started with"
+    );
+    assert_eq!(
+        consensus.confirmed_nodes_holding(COMMIT + 1, crate::MEMBER_LAG_MAX),
+        Some(0b001)
+    );
+}

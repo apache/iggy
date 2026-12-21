@@ -35,8 +35,8 @@ use consensus::{
     build_eviction_message, build_result_rejection_reply, is_caught_up_primary, is_settled_primary,
     register_preflight, request_preflight,
 };
+use iggy_binary_protocol::requests::cluster::BindClusterNodeRequest;
 use iggy_binary_protocol::requests::cluster::{ReportClusterTransitionRequest, WirePlacementStep};
-
 use iggy_binary_protocol::requests::streams::RewrapStreamKeysRequest;
 use iggy_binary_protocol::requests::system::{FinalizeSessionRequest, RetirementDebt};
 use iggy_binary_protocol::requests::topics::CreateTopicWithAssignmentsRequest as PersistedCreateTopicRequest;
@@ -45,19 +45,16 @@ use iggy_binary_protocol::requests::users::login_register::{CredentialProof, Reg
 use iggy_binary_protocol::{
     GenericHeader, Operation, PrepareHeader, ReplyHeader, RoutedRequestHeader, WireEncode, WireName,
 };
+use iggy_common::wire_conversions::{resource_options_from_wire, resource_options_to_wire};
 use iggy_common::{
     IggyError, OptionsProvenance, OptionsScope, StorageIncarnation, UserId, derived_defaults,
     drop_options_fixed_by_type,
 };
-
-use iggy_common::wire_conversions::{resource_options_from_wire, resource_options_to_wire};
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
 use message_bus::{ClientKind, MessageBus};
 use server_common::Message;
 use server_common::iobuf::Owned;
-
-use iggy_binary_protocol::requests::cluster::BindClusterNodeRequest;
 use std::mem::size_of;
 
 impl<B, J, S, M, SB> IggyMetadata<VsrConsensus<B>, J, S, M, SB>
@@ -992,7 +989,7 @@ where
                     }
                 })
             }
-            BootstrapPhase::Confirmed { .. } => None,
+            BootstrapPhase::Confirmed { .. } | BootstrapPhase::Cancelled => None,
         }
     }
 

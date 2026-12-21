@@ -88,8 +88,17 @@ pub enum Event {
     Started(NodeSlot, Digest),
 }
 
+#[derive(Debug, Clone, Copy)]
+pub enum GraceExpiry {
+    Authorized,
+    Revoked,
+    NewBoot,
+}
+
 #[derive(Debug, Clone)]
 pub struct WorldState {
+    pub grace: Option<GraceExpiry>,
+    pub dispatch_lock: Option<PathBuf>,
     pub nodes: BTreeMap<NodeSlot, FakeNode>,
     pub primary: NodeSlot,
     pub view: u32,
@@ -97,6 +106,7 @@ pub struct WorldState {
     pub applied: u64,
     pub operations: BTreeMap<u64, FakeOperation>,
     pub active: Option<u64>,
+    pub partitions: Vec<crate::assessment::GroupEvidence>,
     pub blocker: Option<ServerBlocker>,
     pub unsafe_reads: u32,
     pub rejoin_reads: u32,
@@ -153,6 +163,8 @@ impl FakeWorld {
     /// `voters` healthy voters in slots 1 to `voters`, all on `source`, slot 1 the primary.
     pub fn new(voters: u8, source: Digest, releases: BTreeMap<Digest, ReleaseIdentity>) -> Self {
         let mut state = WorldState {
+            grace: None,
+            dispatch_lock: None,
             nodes: BTreeMap::new(),
             primary: NodeSlot(1),
             view: 1,
@@ -160,6 +172,7 @@ impl FakeWorld {
             applied: 100,
             operations: BTreeMap::new(),
             active: None,
+            partitions: vec![],
             blocker: None,
             unsafe_reads: 0,
             rejoin_reads: 2,
@@ -200,11 +213,14 @@ impl FakeWorld {
         }
     }
 
+    /// # Panics
+    /// Panics if a failed fixture poisoned the simulation state.
     pub fn state(&self) -> MutexGuard<'_, WorldState> {
         self.state.lock().expect("the fake world lock")
     }
 
     /// A copy of the world now, so no lock outlives the statement.
+    #[must_use]
     pub fn snapshot(&self) -> WorldState {
         self.state().clone()
     }
@@ -379,6 +395,12 @@ impl WorldState {
 
 #[async_trait]
 impl ClusterControl for FakeWorld {
+    async fn partition_groups(
+        &self,
+        _members: &MembersView,
+    ) -> Result<Vec<crate::assessment::GroupEvidence>, ControlError> {
+        Ok(self.state().partitions.clone())
+    }
     async fn release_state(&self, _members: &MembersView) -> Result<ReleaseState, ControlError> {
         Ok(ReleaseState {
             activation_level: ActivationLevel(1),
@@ -597,6 +619,16 @@ impl ClusterControl for FakeWorld {
 
 #[async_trait]
 impl SlotExecutor for FakeWorld {
+    fn lock_dispatch(&self, _slot: NodeSlot) -> Result<Option<fs::File>, ExecutorError> {
+        let Some(path) = self.state().dispatch_lock.clone() else {
+            return Ok(None);
+        };
+        let file =
+            fs::File::open(path).map_err(|error| ExecutorError::Uncertain(error.to_string()))?;
+        file.try_lock()
+            .map_err(|error| ExecutorError::Uncertain(error.to_string()))?;
+        Ok(Some(file))
+    }
     async fn probe(&mut self, recorded: &ProcessIdentity) -> Result<ProcessState, ExecutorError> {
         let mut state = self.state();
         if state.draining == Some(recorded.boot) {
@@ -620,6 +652,25 @@ impl SlotExecutor for FakeWorld {
         } else {
             ProcessState::Exited
         })
+    }
+
+    async fn begin_stop(
+        &mut self,
+        recorded: &ProcessIdentity,
+    ) -> Result<Option<StopReport>, ExecutorError> {
+        let expiry = self.state().grace.take();
+        match expiry {
+            None => return self.stop(recorded).await.map(Some),
+            Some(GraceExpiry::Authorized) => {}
+            Some(GraceExpiry::Revoked) => self.state().active = None,
+            Some(GraceExpiry::NewBoot) => self.apply(Twist::ExternalRestart(recorded.slot)),
+        }
+        Ok(None)
+    }
+
+    async fn escalate(&mut self, recorded: &ProcessIdentity) -> Result<StopReport, ExecutorError> {
+        let _stopped = self.stop(recorded).await?;
+        Ok(StopReport { forced: true })
     }
 
     async fn stop(&mut self, recorded: &ProcessIdentity) -> Result<StopReport, ExecutorError> {

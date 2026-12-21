@@ -219,6 +219,33 @@ fn given_a_pruned_export_when_replaying_its_generation_or_requests_should_refuse
 }
 
 #[test]
+fn given_an_aborted_or_pruned_export_when_a_stale_seal_arrives_should_refuse_it_without_change() {
+    let (mut inner, mut op) = activated();
+    let first = begin(&mut inner, 100, 1, op);
+    let (key, group) = first_group(&inner, first);
+    let member = group.participants[0];
+    op = abort_and_unseal(&mut inner, first, 101, op + 1);
+    for pruned in [false, true] {
+        if pruned {
+            for generation in 2..=MIGRATION_HISTORY as u64 + 1 {
+                let request_id = u128::from(generation) * 100;
+                let export = begin(&mut inner, request_id, generation, op);
+                op = abort_and_unseal(&mut inner, export, request_id + 1, op + 1);
+            }
+            assert!(inner.cluster.migration.operation(first).is_none());
+        }
+        let before = inner.cluster.migration.clone();
+        op += 1;
+        let stale = seal_request(0x700 + u128::from(pruned), &inner, first);
+        assert_ne!(apply_at(&mut inner, &stale, client(op)).code, 0);
+        op += 1;
+        let receipt = sealed(first, key, member.slot, u128::from(member.disk), 9);
+        assert_ne!(report(&mut inner, receipt, op).code, 0);
+        assert_eq!(inner.cluster.migration, before);
+    }
+}
+
+#[test]
 fn given_an_import_when_beginning_again_or_retrying_with_another_manifest_should_refuse_both() {
     let (mut inner, op) = activated();
     let catalog = std::mem::take(&mut inner.items);
@@ -698,4 +725,180 @@ async fn given_an_import_in_the_wal_when_replaying_should_open_only_on_the_signe
         });
         assert_eq!(restored, (Some(uid), expected));
     }
+}
+
+fn compare_migration_after_snapshot(inner: &mut StreamsInner, op: u64) {
+    let streams: Streams = inner.clone().into();
+    let mut snapshot = IggySnapshot::create(&streams, op, 0).unwrap();
+    snapshot.snapshot_mut().change_log.log_id = Some(LOCAL_CLUSTER);
+    let restored = MetadataSnapshot::decode(&snapshot.encode().unwrap()).unwrap();
+    let state = restored.streams.unwrap().cluster.migration;
+    assert_eq!(state, inner.cluster.migration);
+    inner.cluster.migration = state;
+}
+
+#[test]
+fn given_each_migration_phase_when_snapshotting_should_restore_the_gate_and_finish() {
+    for should_abort in [false, true] {
+        let (mut inner, mut op) = activated();
+        let export = begin(&mut inner, 1, 1, op);
+        compare_migration_after_snapshot(&mut inner, op);
+        op += 1;
+        seal(&mut inner, 2, export, op);
+        compare_migration_after_snapshot(&mut inner, op);
+        let (key, group) = first_group(&inner, export);
+        let member = group.participants[0];
+        let first = sealed(export, key, member.slot, u128::from(member.disk), 9);
+        op += 1;
+        assert_eq!(report(&mut inner, first, op).code, 0);
+        compare_migration_after_snapshot(&mut inner, op);
+        op = seal_every_group(&mut inner, export, op);
+        compare_migration_after_snapshot(&mut inner, op);
+        let decision = if should_abort {
+            WireMigrationDecision::Abort
+        } else {
+            grant(final_manifest(&inner, export))
+        };
+        let request = decide_request(3, &inner, export, decision);
+        op += 1;
+        committed(&apply_at(&mut inner, &request, checksummed(op)));
+        compare_migration_after_snapshot(&mut inner, op);
+        if should_abort {
+            for group in frozen_groups(&inner, export) {
+                op += 1;
+                assert_eq!(report(&mut inner, unseal(export, group, op), op).code, 0);
+                compare_migration_after_snapshot(&mut inner, op);
+            }
+            assert_eq!(phase(&inner, export), ExportPhase::Aborted);
+        } else {
+            assert_eq!(phase(&inner, export), ExportPhase::Granted);
+        }
+    }
+    let (mut inner, mut op, import) = closed_import();
+    compare_migration_after_snapshot(&mut inner, op);
+    op += 1;
+    let prepare = prepare_request(&inner, 2, import, TARGET_ROOT);
+    committed(&apply_at(&mut inner, &prepare, client(op)));
+    compare_migration_after_snapshot(&mut inner, op);
+    for (key, group) in import_groups(&inner, import) {
+        for member in group.participants {
+            op += 1;
+            let receipt = fenced(
+                import,
+                key,
+                member.slot,
+                u128::from(member.disk),
+                NEXT_OFFSET,
+            );
+            assert_eq!(report(&mut inner, receipt, op).code, 0);
+            compare_migration_after_snapshot(&mut inner, op);
+        }
+    }
+    op += 1;
+    let open = open_request(&inner, 3, import, EVIDENCE);
+    committed(&apply_at(&mut inner, &open, client(op)));
+    compare_migration_after_snapshot(&mut inner, op);
+    assert_eq!(import_phase(&inner, import), ImportPhase::Opened);
+}
+
+#[test]
+fn given_an_old_unseal_when_its_export_is_evicted_should_keep_the_authority_to_repair_it() {
+    for sealed in [true, false] {
+        let (mut inner, mut op) = activated();
+        let first = begin(&mut inner, 100, 1, op);
+        let key = first_group(&inner, first).0;
+        if sealed {
+            op += 1;
+            seal(&mut inner, 99, first, op);
+        }
+        op = abort_and_unseal(&mut inner, first, 101, op + 1);
+        assert!(inner.cluster.migration.issued_unseal(first, key));
+        for generation in 2..=MIGRATION_HISTORY as u64 + 1 {
+            let request_id = u128::from(generation) * 100;
+            let export = begin(&mut inner, request_id, generation, op);
+            op = abort_and_unseal(&mut inner, export, request_id + 1, op + 1);
+        }
+        assert!(inner.cluster.migration.operation(first).is_none());
+        assert!(
+            inner.cluster.migration.issued_unseal(first, key),
+            "the metadata check for a historical repair must keep admitting the issued unseal"
+        );
+        assert_eq!(inner.cluster.migration.issued_seal(first, key), sealed);
+        compare_migration_after_snapshot(&mut inner, op);
+        assert_eq!(inner.cluster.migration.issued_seal(first, key), sealed);
+        assert!(inner.cluster.migration.issued_unseal(first, key));
+
+        // Once every participant unseals the evicted group, its repair entry is removed.
+        for slot in [1_u8, 2] {
+            op += 1;
+            let unseal_report = ReportClusterTransitionRequest::MigrationUnsealed {
+                operation_id: first,
+                namespace: key.namespace,
+                incarnation: key.incarnation,
+                configuration_epoch: key.configuration_epoch,
+                node: slot,
+                unseal_op: 70 + u64::from(slot),
+            };
+            assert_eq!(report(&mut inner, unseal_report, op).code, 0);
+        }
+        assert!(
+            !inner.cluster.migration.issued_unseal(first, key),
+            "evicted aborted group must be removed once every replica unseals it"
+        );
+    }
+
+    // Deleting the partition also removes its evicted aborted group entries.
+    let (mut inner, mut op) = activated();
+    let first = begin(&mut inner, 100, 1, op);
+    let key = first_group(&inner, first).0;
+    op = abort_and_unseal(&mut inner, first, 101, op + 1);
+    for generation in 2..=MIGRATION_HISTORY as u64 + 1 {
+        let request_id = u128::from(generation) * 100;
+        let export = begin(&mut inner, request_id, generation, op);
+        op = abort_and_unseal(&mut inner, export, request_id + 1, op + 1);
+    }
+    assert!(inner.cluster.migration.issued_unseal(first, key));
+    inner
+        .cluster
+        .migration
+        .retire_partition(key.namespace, key.incarnation);
+    assert!(
+        !inner.cluster.migration.issued_unseal(first, key),
+        "deleting a partition must prune its evicted aborted repair entries"
+    );
+}
+
+#[test]
+fn given_a_revoked_import_when_replaying_a_saved_opening_should_keep_the_target_closed() {
+    let (mut inner, op, import) = closed_import();
+    let op = prepare_and_fence(&mut inner, import, op);
+    let statement = MigrationOpening::revocation(
+        MIGRATION_ID.try_into().unwrap(),
+        1,
+        TARGET_CLUSTER.into(),
+        LOCAL_CLUSTER.into(),
+        import,
+        [4; 32].into(),
+    );
+    let abort = resolved_request(
+        52,
+        inner.cluster.revision,
+        WireClusterAction::DecideMigration {
+            operation_id: import,
+            decision: WireMigrationDecision::Abort,
+            proof: Some(
+                MigrationSignature::sign_preparation(&SIGNING_SEED, &statement)
+                    .unwrap()
+                    .into(),
+            ),
+        },
+    );
+    committed(&apply_at(&mut inner, &abort, client(op)));
+    assert_eq!(import_phase(&inner, import), ImportPhase::Aborted);
+    assert_eq!(inner.cluster.migration.generation_floor(), 1);
+    compare_migration_after_snapshot(&mut inner, op);
+    let open = open_request(&inner, 53, import, EVIDENCE);
+    assert_ne!(apply_at(&mut inner, &open, client(op + 1)).code, 0);
+    assert_eq!(inner.cluster.migration.gate(), MigrationGate::ImportClosed);
+    assert_eq!(apply_at(&mut inner, &abort, client(op + 2)).code, 0);
 }

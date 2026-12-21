@@ -257,6 +257,10 @@ wire_code_enum! {
         OpenImport = 24,
         /// Install one step of the catalog of a closed import.
         ImportCatalog = 25,
+        /// Cancel a pending admission, placement, activation, move or metadata transition.
+        CancelOperation = 26,
+        /// Commit a migration decision under the signed-preparation rule.
+        DecideSignedMigration = 27,
     }
 }
 
@@ -301,6 +305,10 @@ wire_code_enum! {
         MigrationUnsealed = 31,
         /// A frozen participant cannot seal while it holds producer history.
         MigrationProducerState = 32,
+        /// The source configuration of a partition move committed an explicit abandonment.
+        MoveAbandoned = 33,
+        /// Abort an undecided export at its original deadline.
+        MigrationExpired = 34,
     }
 }
 
@@ -385,6 +393,7 @@ impl WireClusterActionKind {
             Self::BeginMigration
                 | Self::SealMigration
                 | Self::DecideMigration
+                | Self::DecideSignedMigration
                 | Self::BeginImport
                 | Self::PrepareImport
                 | Self::OpenImport
@@ -636,7 +645,15 @@ mod tests {
             WireClusterActionKind::from_code(25).expect("an imported catalog step"),
             WireClusterActionKind::ImportCatalog
         );
-        assert!(WireClusterActionKind::from_code(26).is_err());
+        assert_eq!(
+            WireClusterActionKind::from_code(26).expect("an operation cancellation"),
+            WireClusterActionKind::CancelOperation
+        );
+        assert_eq!(
+            WireClusterActionKind::from_code(27).expect("a signed migration decision"),
+            WireClusterActionKind::DecideSignedMigration
+        );
+        assert!(WireClusterActionKind::from_code(28).is_err());
         assert!(WireClusterTransitionKind::from_code(0).is_err());
         assert!(WireClusterTransitionKind::from_code(7).is_err());
         assert!(WireClusterTransitionKind::from_code(9).is_err());
@@ -648,7 +665,15 @@ mod tests {
             WireClusterTransitionKind::from_code(32).expect("a migration producer blocker"),
             WireClusterTransitionKind::MigrationProducerState
         );
-        assert!(WireClusterTransitionKind::from_code(33).is_err());
+        assert_eq!(
+            WireClusterTransitionKind::from_code(33).expect("a move abandonment"),
+            WireClusterTransitionKind::MoveAbandoned
+        );
+        assert_eq!(
+            WireClusterTransitionKind::from_code(34).unwrap(),
+            WireClusterTransitionKind::MigrationExpired
+        );
+        assert!(WireClusterTransitionKind::from_code(35).is_err());
         assert!(WirePlacementPhase::from_code(0).is_err());
         assert!(WirePlacementPhase::from_code(6).is_err());
         assert!(WireGroupMovePhase::from_code(7).is_err());

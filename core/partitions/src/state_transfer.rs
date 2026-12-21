@@ -33,7 +33,6 @@
 //! tiered partition, and stays behind its group until then.
 
 pub use crate::free_space::TransferSlot;
-
 use crate::iggy_partition::{InstalledConsumerGroupOwner, InstalledPartitionHistory};
 use crate::io::{PartitionIoQuiescence, ReadWindow};
 use crate::journal::RepairTailLease;
@@ -42,7 +41,6 @@ use crate::partition_storage::{read_revision_record, write_revision_record};
 #[cfg(test)]
 use crate::producer_state::{PRODUCER_BATCHES_RETAINED, ProducerBatch};
 use crate::producer_state::{PRODUCERS_MAX, ProducerEntry};
-
 use crate::segment_anchor::ANCHOR_SUFFIX;
 use crate::segment_chain::{CHAIN_FILE, Chain, LiveChain, ObjectPrefix, SegmentRecord};
 use crate::state_machine::{
@@ -52,7 +50,6 @@ use crate::types::OFFSETS_DIR;
 use compio::io::AsyncWriteAtExt;
 use consensus::client_table::{CLIENTS_TABLE_SLOT_MAX, ClientTable, ClientTableMode};
 use consensus::le_cursor::Truncated;
-
 use consensus::{
     ArtifactProgress, DedupWatermark, ReplicaSet, StateArtifactHasher, state_artifact_checksum,
 };
@@ -69,15 +66,12 @@ use iggy_binary_protocol::{
     batch::BatchProducer, requests::partitions::TransitionPartitionHistoryRequest,
 };
 use iggy_common::ConsumerKind;
-
+use server_common::DISK_USAGE;
 use server_common::disk_io::{BLOCK_SIZE, DataFile, DiskIo};
 use server_common::fatal::NoteDescriptorExhaustion;
 use server_common::fs_utils::run_blocking;
 use server_common::iobuf::Frozen;
-
 use server_common::send_messages::decode_batch_slice;
-
-use server_common::DISK_USAGE;
 use server_common::yield_to_reactor;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -109,8 +103,10 @@ pub(crate) const CONSUMER_OFFSETS_MAGIC: [u8; 4] = *b"ICO1";
 /// Version 8 carries the op of the delete that emptied the offset table.
 /// Version 9 carries the producer table of idempotent producers.
 pub const CONSUMER_OFFSETS_VERSION: u8 = 9;
+/// Unactivated partition checkpoint carrying extended handover decisions.
+pub const CONSUMER_OFFSETS_HANDOVER_VERSION: u8 = 11;
 /// Version written once the release level has been activated.
-pub const CONSUMER_OFFSETS_ACTIVATED_VERSION: u8 = 10;
+pub const CONSUMER_OFFSETS_ACTIVATED_VERSION: u8 = 12;
 /// The oldest version that `ConsumerOffsetsWire::decode` reads. Version 8
 /// builds kept no producers, so its artifact reads as an empty producer table.
 pub const CONSUMER_OFFSETS_VERSION_MIN: u8 = 8;

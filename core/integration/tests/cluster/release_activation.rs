@@ -990,7 +990,7 @@ async fn given_an_activated_candidate_checkpoint_when_the_previous_build_reopens
         candidate.select(harness.node_mut(slot));
         assert!(
             refusal.contains(
-                "snapshot format version 26 is incompatible with this build, which reads version 25"
+                "snapshot format version 29 is incompatible with this build, which reads version 25"
             ),
             "the previous reader refused for an unexpected reason: {refusal}"
         );

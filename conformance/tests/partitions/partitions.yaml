@@ -1,0 +1,133 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+schema_version: "1.0"
+description: >-
+  An SDK adds partitions to the end of a topic, removes partitions from its end, and deletes the
+  oldest sealed segments of a partition.
+initial_data:
+  - name: create_stream
+    arguments: {name: orders}
+  - name: create_topic
+    arguments: {stream_id: orders, name: events, partitions_count: 2, message_expiry: never}
+
+tests:
+  - description: A topic grows by the partitions that a client creates.
+    create_entities:
+      - client: {id: client0}
+    operations:
+      - object: client0
+        name: create_partitions
+        arguments: {stream_id: orders, topic_id: events, partitions_count: 2}
+      - object: client0
+        name: get_topic
+        arguments: {stream_id: orders, topic_id: events}
+        expect_result:
+          partitions_count: 4
+          partitions:
+            - {id: 0}
+            - {id: 1}
+            - {id: 2, current_offset: 0, messages_count: 0}
+            - {id: 3, current_offset: 0, messages_count: 0}
+
+  - description: A new partition takes messages.
+    create_entities:
+      - client: {id: client0}
+    operations:
+      - object: client0
+        name: create_partitions
+        arguments: {stream_id: orders, topic_id: events, partitions_count: 1}
+      - object: client0
+        name: send_messages
+        arguments:
+          stream_id: orders
+          topic_id: events
+          partitioning: {partition_id: 2}
+          messages:
+            - {payload: into the new partition}
+      - object: client0
+        name: poll_messages
+        arguments: {stream_id: orders, topic_id: events, partition_id: 2, strategy: {offset: 0}, count: 10}
+        expect_result:
+          partition_id: 2
+          count: 1
+          messages:
+            - {offset: 0, payload: into the new partition}
+
+  - description: A topic shrinks by the partitions that a client deletes from its end.
+    create_entities:
+      - client: {id: client0}
+    operations:
+      - object: client0
+        name: delete_partitions
+        arguments: {stream_id: orders, topic_id: events, partitions_count: 1}
+      - object: client0
+        name: get_topic
+        arguments: {stream_id: orders, topic_id: events}
+        expect_result:
+          partitions_count: 1
+          partitions:
+            - {id: 0}
+
+  - description: A create of partitions in a topic that does not exist fails.
+    create_entities:
+      - client: {id: client0}
+    operations:
+      - object: client0
+        name: create_partitions
+        arguments: {stream_id: orders, topic_id: missing, partitions_count: 1}
+        expect_error: {name: topic_id_not_found}
+
+  - description: A delete of segments keeps the active segment and its messages.
+    create_entities:
+      - client: {id: client0}
+    operations:
+      - object: client0
+        name: send_messages
+        arguments:
+          stream_id: orders
+          topic_id: events
+          partitioning: {partition_id: 0}
+          messages:
+            - {payload: first}
+            - {payload: second}
+      # Swapped, the arguments would name partition 2, which does not exist.
+      - object: client0
+        name: delete_segments
+        arguments: {stream_id: orders, topic_id: events, partition_id: 0, segments_count: 2}
+      - object: client0
+        name: get_topic
+        arguments: {stream_id: orders, topic_id: events}
+        expect_result:
+          partitions:
+            - {id: 0, segments_count: 1, messages_count: 2}
+            - {id: 1}
+      - object: client0
+        name: poll_messages
+        arguments: {stream_id: orders, topic_id: events, partition_id: 0, strategy: {offset: 0}, count: 10}
+        expect_result: {count: 2}
+
+  # A sealed segment needs a batch of at least 1 MiB, the smallest segment size
+  # of a topic. A delete that fails shows that the call reaches the server.
+  - description: A delete of segments in a partition that does not exist fails.
+    create_entities:
+      - client: {id: client0}
+    operations:
+      - object: client0
+        name: delete_segments
+        arguments: {stream_id: orders, topic_id: events, partition_id: 5, segments_count: 1}
+        expect_error: {name: partition_not_found}

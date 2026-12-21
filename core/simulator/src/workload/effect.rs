@@ -22,6 +22,7 @@
 //! address entities by name (`WireIdentifier::named`). Id-keyed effects
 //! return once reply-body parsing lands.
 
+use crate::workload::ops::manage_cluster::ExpectedChange;
 use server_common::sharding::IggyNamespace;
 
 #[derive(Debug, Clone)]
@@ -106,6 +107,12 @@ pub enum Effect {
     PasswordChanged {
         user: String,
         new_password: String,
+    },
+    /// An accepted cluster request, with what it must leave in the committed
+    /// cluster state.
+    ClusterChange {
+        request_id: u128,
+        change: ExpectedChange,
     },
 }
 

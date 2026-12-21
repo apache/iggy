@@ -91,6 +91,8 @@ impl LocalRestartExecutor {
             control.release_state(&members).await?
         };
         let mut survey = Survey {
+            maintenance: None,
+            partitions: vec![],
             release_state: Some(release_state),
             lifetime,
             members,
@@ -263,6 +265,43 @@ struct Report {
     primary: NodeSlot,
 }
 
+pub async fn rolling_inventory(
+    control: &SdkClusterControl,
+    members: &MembersView,
+    endpoints: &[crate::cluster_control::ClusterEndpoint],
+) -> Result<Vec<GroupEvidence>, ControlError> {
+    let mut routes = RouteSessions::new();
+    for endpoint in endpoints.iter().filter(|endpoint| {
+        members
+            .members
+            .iter()
+            .any(|entry| entry.slot == endpoint.slot && entry.role == MemberRole::Voter)
+    }) {
+        let _prior = routes.insert(endpoint.slot, control.session(endpoint).await?);
+    }
+    let session = routes.get(&members.observer).ok_or(ControlError::Evidence(
+        crate::cluster_control::ControlFailure::NoEndpoint,
+    ))?;
+    let read = async || {
+        partition_reports(control, session, &routes, true)
+            .await
+            .map_err(|error| {
+                if let RestartError::Request(reason) = error {
+                    return reason;
+                }
+                ControlError::Evidence(crate::cluster_control::ControlFailure::Supervisor(
+                    members.observer,
+                    error.to_string(),
+                ))
+            })
+    };
+    let first = read().await?;
+    if first != read().await? || control.members().await? != *members {
+        return Err(ControlError::RevisionChanged);
+    }
+    Ok(first.into_iter().map(|report| report.group).collect())
+}
+
 async fn partition_reports(
     control: &SdkClusterControl,
     session: &TcpClient,
@@ -405,19 +444,19 @@ async fn report(
         }
         .map_err(|_| RestartError::InvalidPlan("invalid replica route report"))?;
         let evidence = (route.configuration_epoch, route.view, route.primary_replica);
-        if route.incarnation == 0
-            || route.incarnation != partition.context.incarnation
+        if route.incarnation == 0 || !voters.contains(&NodeSlot(route.primary_replica)) {
+            return Err(RestartError::InvalidPlan(
+                "invalid route incarnation or primary",
+            ));
+        }
+        if route.incarnation != partition.context.incarnation
             || route.metadata_op < partition.context.metadata_op
             || route.partitions_count != count
-            || !voters.contains(&NodeSlot(route.primary_replica))
             || agreed
                 .replace(evidence)
                 .is_some_and(|known| known != evidence)
         {
-            return Err(unavailable(format!(
-                "the replica reports for {namespace} disagree on history, membership or primary"
-            ))
-            .into());
+            return Err(ControlError::RevisionChanged.into());
         }
     }
     drop(replies);

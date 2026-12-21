@@ -27,7 +27,8 @@ use crate::workload::change_log_oracle::check_change_log_head;
 use crate::workload::state_checker::StateChecker;
 use crate::workload::{CLIENT_REQUEST_QUEUE_MAX, Workload};
 use crate::{CommitHoldKind, CommitPrefixHole, Simulator};
-use consensus::Consensus;
+use consensus::{Consensus, PartitionsHandle};
+use partitions::Partition;
 use server_common::sharding::IggyNamespace;
 use shard::metrics::frame_drop_reason;
 use std::collections::HashMap;
@@ -65,8 +66,9 @@ const COMMIT_PREFIX_APPLIED_HEAD_TICKS: u32 = 2_000;
 /// reading can be compared against the last.
 #[derive(Debug, Default)]
 pub struct Invariants {
-    commit_offset: HashMap<(u8, IggyNamespace), u64>,
-    view: HashMap<(u8, IggyNamespace), u64>,
+    commit_offset: HashMap<(u8, IggyNamespace), (u64, u64)>,
+    rebuilding: std::collections::HashSet<(u8, IggyNamespace)>,
+    view: HashMap<(u8, IggyNamespace), (u64, u32)>,
     /// Metadata incarnation each replica ran under at the last check, so a
     /// restart is told apart from a live regression of `view`.
     replica_incarnation: HashMap<u8, u128>,
@@ -163,34 +165,7 @@ impl Invariants {
                     Some(ns),
                     sim.partition_commit_prefix_hole(usize::from(replica_idx), ns),
                 );
-                if let Some(offsets) = sim.offsets(usize::from(replica_idx), ns) {
-                    let cur = offsets.commit_offset;
-                    if let Some(&prev) = self.commit_offset.get(&(replica_idx, ns)) {
-                        assert_no_regression(seed, "commit_offset", replica_idx, ns, prev, cur);
-                    }
-                    self.commit_offset.insert((replica_idx, ns), cur);
-                }
-                if let Some(view) = sim.consensus_view(usize::from(replica_idx), ns) {
-                    if let Some(&prev) = self.view.get(&(replica_idx, ns)) {
-                        assert_no_regression(seed, "consensus view", replica_idx, ns, prev, view);
-                    }
-                    if let Some(sent) = sim
-                        .partition_incarnation(usize::from(replica_idx), ns)
-                        .and_then(|incarnation| {
-                            sim.partition_sent_view(replica_idx, ns, incarnation)
-                        })
-                    {
-                        assert_no_regression(
-                            seed,
-                            "consensus view below one it sent in",
-                            replica_idx,
-                            ns,
-                            u64::from(sent),
-                            view,
-                        );
-                    }
-                    self.view.insert((replica_idx, ns), view);
-                }
+                self.check_partition_progress(sim, seed, replica_idx, ns);
             }
         }
 
@@ -207,6 +182,58 @@ impl Invariants {
         self.state_checker.check(sim, seed);
     }
 
+    fn check_partition_progress(
+        &mut self,
+        sim: &Simulator,
+        seed: u64,
+        replica_idx: u8,
+        ns: IggyNamespace,
+    ) {
+        let shard = sim.replicas[usize::from(replica_idx)].partition_shard(ns);
+        let Some(partition) = shard.plane.partitions().peek_by_ns(&ns) else {
+            return;
+        };
+        let group = partition.consensus();
+        let key = (replica_idx, ns);
+        let applied = group.commit_min();
+        if partition.requires_state_transfer()
+            || group.is_storage_recovering()
+            || group.is_transferring()
+        {
+            let _new = self.rebuilding.insert(key);
+        } else if !group.is_learner() {
+            let current = partition.offsets().commit_offset;
+            let previous = self.commit_offset.get(&key).copied();
+            if self.rebuilding.contains(&key) && previous.is_some_and(|(op, _)| applied < op) {
+                assert!(
+                    !group.is_primary()
+                        || !group.is_normal()
+                        || !group.applied_view_start()
+                        || group.needs_superblock_persist(),
+                    "rebuilding primary served before its previous commit on {key:?}, applied={applied} previous={previous:?} seed={seed:#x}"
+                );
+            } else {
+                let _settled = self.rebuilding.remove(&key);
+                if let Some((_, offset)) = self.commit_offset.insert(key, (applied, current)) {
+                    assert_no_regression(seed, "commit_offset", replica_idx, ns, offset, current);
+                }
+            }
+        }
+        let view = (group.configuration_epoch(), group.view());
+        if let Some(previous) = self.view.insert(key, view) {
+            assert!(
+                view >= previous,
+                "epoch and view regressed on {key:?}: {previous:?} to {view:?}, seed={seed:#x}"
+            );
+        }
+        if let Some(sent) = sim.partition_sent_view(replica_idx, ns, partition.created_revision()) {
+            assert!(
+                view >= sent,
+                "epoch and view below a sent frame on {key:?}: {sent:?} to {view:?}, seed={seed:#x}"
+            );
+        }
+    }
+
     /// Drop the marks of `(replica_idx, ns)` when it hosts another incarnation than
     /// the one they were taken on.
     fn reset_on_new_incarnation(&mut self, sim: &Simulator, replica_idx: u8, ns: IggyNamespace) {
@@ -220,6 +247,7 @@ impl Invariants {
             .is_some_and(|previous| previous != incarnation)
         {
             self.commit_offset.remove(&key);
+            let _retired = self.rebuilding.remove(&key);
             self.view.remove(&key);
             self.commit_hole_ticks.remove(&(replica_idx, Some(ns)));
         }

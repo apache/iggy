@@ -26,7 +26,6 @@ use crate::{
     Consensus, GroupConfiguration, GroupRole, LearnerSet, Pipeline, PlaneKind, PrepareLogEvent,
     ReplicaLogContext, ReplicaSet, SimEventKind, ViewChangeReason, emit_sim_event,
 };
-
 use iggy_binary_protocol::{
     Command, ConsensusHeader, DoViewChangeHeader, PrepareHeader, ReplyHeader,
 };
@@ -226,6 +225,32 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
                 .filter_map(|node| 1_u32.checked_shl(u32::from(node)))
                 .fold(0, |nodes, bit| nodes | bit)
         })
+    }
+
+    /// Nodes confirmed in sync within `lag_max` that this primary knows to
+    /// hold `op` in its current view: a backup that acknowledged `op` or a
+    /// later op here, or any confirmed member when the view started with `op`
+    /// in its log. `None` unless this replica is the acting primary.
+    #[must_use]
+    pub fn confirmed_nodes_holding(&self, op: u64, lag_max: Duration) -> Option<u32> {
+        let confirmed = self.confirmed_in_sync_nodes(lag_max)?;
+        if op <= self.view_start_head.get() {
+            return Some(confirmed);
+        }
+        let members = self.members.get();
+        let announcements = self.commit_announcements.borrow();
+        let holding = (0..self.replica_count.get())
+            .filter(|&member| {
+                member == self.replica.get()
+                    || announcements
+                        .replicas
+                        .get(usize::from(member))
+                        .is_some_and(|progress| progress.acked >= op)
+            })
+            .filter_map(|member| members.node(member))
+            .filter_map(|node| 1_u32.checked_shl(u32::from(node)))
+            .fold(0, |nodes, bit| nodes | bit);
+        Some(confirmed & holding)
     }
 
     /// Earliest tick when a reported backup can lose its heartbeat confirmation

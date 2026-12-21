@@ -255,6 +255,7 @@ export const describeResourceOptions = (
       await self.session.logout();
       await self.session.login({ username, password });
       const me = await self.client.getMe();
+      assert.ok(me.userId !== null);
       return (await c.user.get({ userId: me.userId }))?.userName;
     };
     try {
