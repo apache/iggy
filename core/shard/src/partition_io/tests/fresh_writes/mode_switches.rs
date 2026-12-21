@@ -443,22 +443,29 @@ async fn given_a_send_staged_in_an_earlier_view_when_its_partition_leads_again_s
 /// lead `view`. Nothing here waits, so the pump runs no tick and no event
 /// until the partition leads again, as on a shard that stalled.
 async fn lead_again(owner: &IoTestShard, stuck: IggyNamespace, view: u32) {
-    let consensus = || {
-        owner
-            .plane
-            .partitions()
-            .get_by_ns(&stuck)
-            .unwrap()
-            .consensus()
-    };
-    let leads = || {
-        let consensus = consensus();
-        consensus.view() == view && consensus.is_primary() && consensus.is_normal()
-    };
+    campaign(owner, stuck, view).await;
+    win_campaign(owner, stuck, view).await;
+}
+
+/// Make the partition `stuck` leave the view it leads for `view`, whose
+/// primary it is, and wait for the vote of the other replica.
+async fn campaign(owner: &IoTestShard, stuck: IggyNamespace, view: u32) {
     owner
         .on_start_view_change(start_view_change(stuck, view))
         .await;
-    assert!(!consensus().is_normal());
+    let partitions = owner.plane.partitions();
+    let consensus = partitions.get_by_ns(&stuck).unwrap().consensus();
+    assert!(consensus.view() == view && consensus.is_primary() && !consensus.is_normal());
+}
+
+/// Give the partition `stuck`, which [`campaign`]s for `view`, the vote of
+/// the other replica, so it leads `view`.
+async fn win_campaign(owner: &IoTestShard, stuck: IggyNamespace, view: u32) {
+    let leads = || {
+        let partitions = owner.plane.partitions();
+        let consensus = partitions.get_by_ns(&stuck).unwrap().consensus();
+        consensus.view() == view && consensus.is_primary() && consensus.is_normal()
+    };
     let vote = do_view_change_suffix(stuck, 1, view, 0, 0, &DvcSuffix::empty()).transmute_header(
         |old, header: &mut DoViewChangeHeader| {
             *header = old;
@@ -546,6 +553,60 @@ async fn given_a_send_held_behind_an_upload_in_an_earlier_view_when_its_partitio
         0,
         "a send of view 0 prepared in view {RETURN_VIEW}"
     );
+}
+
+/// A send that went to the partition with its messages before a switch to
+/// `geo` is not answered yet, so the next send would wait here behind it.
+/// That send arrives while the replica campaigns for view 2, which it would
+/// lead. It does not lead the partition then, and another primary may still
+/// commit later sends in view 1, so the send is answered at once and never
+/// goes to the partition in view 2.
+#[compio::test]
+async fn given_a_send_that_arrives_while_its_partition_campaigns_when_the_campaign_wins_should_not_place_it()
+ {
+    const CAMPAIGN_VIEW: u32 = 2;
+    let directory = tempfile::tempdir().unwrap();
+    let owner = Box::pin(placing_owner(directory.path())).await;
+    give_publisher(&owner);
+    owner.set_fresh_uploader(Some(TestUploader::new()));
+    let stuck = place_stuck_partition(&owner);
+    switch_partition(&owner, stuck, true);
+
+    let late = pumped(&owner, async {
+        until(&owner, |owner| {
+            owner
+                .plane
+                .partitions()
+                .get_by_ns(&stuck)
+                .unwrap()
+                .takes_placed_sends()
+        })
+        .await;
+        let unanswered_direct = owner.count_direct_send(stuck);
+        assert!(unanswered_direct.is_some());
+
+        campaign(&owner, stuck, CAMPAIGN_VIEW).await;
+        let late = submit_send_to(&owner, stuck, 1, 100);
+        until(&owner, |owner| {
+            owner.holds_routed_sends() || !late.is_empty()
+        })
+        .await;
+        win_campaign(&owner, stuck, CAMPAIGN_VIEW).await;
+        drop(unanswered_direct);
+        until(&owner, |owner| {
+            !late.is_empty() || prepared(owner, stuck) > 0
+        })
+        .await;
+        late
+    })
+    .await;
+
+    assert_eq!(
+        prepared(&owner, stuck),
+        0,
+        "a send that arrived during the campaign prepared in view {CAMPAIGN_VIEW}"
+    );
+    assert_ne!(status(&late), 0);
 }
 
 /// A vote of the other replica of `partition`'s group for `view`. Two views

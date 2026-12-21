@@ -90,7 +90,7 @@ use crate::send_routes::SendRoutes;
 use crate::shards_table::ShardsTable;
 use crate::{IggyShard, LifecycleFrame, RestorableMetadataStm, Sender, ShardFrame};
 use bytes::Bytes;
-use consensus::PartitionsHandle;
+use consensus::{Consensus, PartitionsHandle};
 use iggy_binary_protocol::batch::BatchHeader;
 use iggy_binary_protocol::placement::{self, Placement};
 use iggy_binary_protocol::{GenericHeader, PrepareHeader, RoutedRequestHeader};
@@ -826,12 +826,28 @@ where
     }
 
     /// The tenure that a send of `namespace` arriving now arrives in. `None`
-    /// when the shard holds no such partition.
+    /// when this replica does not lead the partition in normal status, as
+    /// while it campaigns for a view it would lead: another primary may
+    /// still commit sends of the view before.
     pub(crate) fn send_tenure(&self, namespace: IggyNamespace) -> Option<SendTenure> {
         self.plane
             .partitions()
             .get_by_ns(&namespace)
+            .filter(|partition| {
+                let consensus = partition.consensus();
+                consensus.is_primary() && consensus.is_normal()
+            })
             .map(SendTenure::of)
+    }
+
+    /// Whether a send of `namespace` that arrived in `tenure` may still go
+    /// to its partition: it arrived in a tenure, and that one goes on.
+    pub(crate) fn in_send_tenure(
+        &self,
+        namespace: IggyNamespace,
+        tenure: Option<SendTenure>,
+    ) -> bool {
+        tenure.is_some() && tenure == self.send_tenure(namespace)
     }
 
     /// Add the messages of `request` to the open window, and keep the
@@ -1472,14 +1488,15 @@ where
     /// them. The sends of a partition arrived in its tenures in order, so
     /// the first one tells for all.
     fn end_holds_of_other_tenures(&self) {
-        let partitions = self.plane.partitions();
         let mut stale = Vec::new();
         self.fresh_writes
             .delayed
             .borrow_mut()
             .retain(|namespace, sends| {
-                let tenure = partitions.get_by_ns(namespace).map(SendTenure::of);
-                if sends.front().is_none_or(|send| send.tenure == tenure) {
+                if sends
+                    .front()
+                    .is_none_or(|send| self.in_send_tenure(*namespace, send.tenure))
+                {
                     return true;
                 }
                 stale.push((*namespace, std::mem::take(sends)));

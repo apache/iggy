@@ -46,7 +46,7 @@ use crate::fresh_writes::micros;
 use crate::rewrite_pacing::{backlog_delay, backlog_refuses};
 use crate::shards_table::ShardsTable;
 use crate::{IggyShard, RestorableMetadataStm, Sender};
-use consensus::PartitionsHandle;
+use consensus::{Consensus, PartitionsHandle};
 use iggy_binary_protocol::{GenericHeader, Operation, PrepareHeader, RoutedRequestHeader};
 use iggy_common::IggyError;
 use journal::superblock::SuperblockStore;
@@ -162,9 +162,9 @@ where
     SB: SuperblockStore,
 {
     /// Where `request` goes. Only a `SendMessages` to a partition here that
-    /// keeps the long-term log and that this replica leads can take the
-    /// object store or wait. Any other request goes to its partition, which
-    /// answers a backup's with where the primary is.
+    /// keeps the long-term log and that this replica leads in normal status
+    /// can take the object store or wait. Any other request goes to its
+    /// partition, which answers a backup's with where the primary is.
     pub(crate) fn route_send(&self, request: &RoutedRequestHeader) -> SendRoute {
         let namespace = IggyNamespace::from_raw(request.group);
         if request.operation != Operation::SendMessages {
@@ -190,7 +190,8 @@ where
             .partitions()
             .get_by_ns(&namespace)
             .filter(|partition| {
-                partition.consensus().is_primary() && partition.keeps_long_term_log()
+                let consensus = partition.consensus();
+                consensus.is_primary() && consensus.is_normal() && partition.keeps_long_term_log()
             })
             .map(IggyPartition::places_batches);
         match places {
@@ -324,8 +325,9 @@ where
     }
 
     /// Answer as not accepted the sends that wait here for each partition
-    /// whose tenure is no longer the one they arrived in. They arrived in the
-    /// tenures of the partition in order, so the first one tells for all.
+    /// whose tenure is no longer the one they arrived in, or that arrived in
+    /// none. They arrived in the tenures of the partition in order, so the
+    /// first one tells for all.
     fn deny_held_sends_of_other_tenures(&self) {
         let stale: Vec<IggyNamespace> = self
             .fresh_writes
@@ -336,7 +338,7 @@ where
             .filter(|(namespace, held)| {
                 held.sends
                     .front()
-                    .is_some_and(|send| send.tenure != self.send_tenure(**namespace))
+                    .is_some_and(|send| !self.in_send_tenure(**namespace, send.tenure))
             })
             .map(|(namespace, _)| *namespace)
             .collect();
@@ -371,9 +373,10 @@ where
     }
 
     /// How the long-term backlog of the partition of `request` lets it go
-    /// on. Only a send that goes to a partition this replica leads with its
-    /// messages waits for the backlog here: a placed send waits in the fresh
-    /// writes, and a backup answers with where the primary is.
+    /// on. Only a send that goes to a partition this replica leads in normal
+    /// status with its messages waits for the backlog here: a placed send
+    /// waits in the fresh writes, and any other replica answers with where
+    /// the primary is.
     fn backlog_pace(&self, request: &RoutedRequestHeader) -> BacklogPace {
         if request.operation != Operation::SendMessages {
             return BacklogPace::Now;
@@ -384,7 +387,9 @@ where
             .partitions()
             .get_by_ns(&namespace)
             .filter(|partition| {
-                partition.consensus().is_primary()
+                let consensus = partition.consensus();
+                consensus.is_primary()
+                    && consensus.is_normal()
                     && partition.keeps_long_term_log()
                     && !partition.places_batches()
             })
