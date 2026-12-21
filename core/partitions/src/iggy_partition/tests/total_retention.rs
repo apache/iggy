@@ -367,6 +367,48 @@ async fn given_a_removed_segment_whose_files_came_back_when_the_partition_boots_
     }
 }
 
+/// A poll for one message from a timestamp below the leftovers of two
+/// removed segments.
+#[compio::test]
+async fn given_two_removed_segments_whose_files_came_back_when_polling_by_timestamp_should_reach_past_the_trim_point()
+ {
+    let root = tempfile::tempdir().unwrap();
+    let (config, mut partition) = Box::pin(tiered_partition_on_disk(root.path())).await;
+    let directory = PathBuf::from(config.get_partition_path(1, 1, 0));
+    let leftovers: Vec<(PathBuf, Vec<u8>)> = SEALED_STARTS
+        .iter()
+        .flat_map(|start| ["log", "index"].map(|extension| file(&directory, *start, extension)))
+        .map(|path| {
+            let bytes = std::fs::read(&path).unwrap();
+            (path, bytes)
+        })
+        .collect();
+    let trimmed_end = SEALED[1].1;
+    Box::pin(partition.remove_sealed_segments_up_to(trimmed_end)).await;
+    Box::pin(settle_partition_io(&mut partition, &repair_config())).await;
+    assert_eq!(partition.chain_trim_point(), Some(trimmed_end));
+    drop(partition);
+    for (path, bytes) in &leftovers {
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    let mut rebooted = Box::pin(reboot(&config)).await;
+    assert_eq!(starts(&rebooted)[..2], SEALED_STARTS);
+    let last_offset = RECEIVER_OPS - 1;
+    rebooted.offset.store(last_offset, Ordering::Release);
+    rebooted.dirty_offset.store(last_offset, Ordering::Relaxed);
+    rebooted.set_offset_space_used(true);
+    commit_consumer_offset(&rebooted, SEALED[0].0);
+
+    let args = PollingArgs::new(PollingStrategy::timestamp(IggyTimestamp::from(0)), 1, false);
+    let result = rebooted
+        .build_poll_plan(PollingConsumer::Consumer(7, 0), &args, false)
+        .execute()
+        .await;
+    assert_eq!(result.read_error, None);
+    assert_eq!(result.last_matching_offset, Some(trimmed_end + 1));
+}
+
 #[compio::test]
 async fn given_expired_remote_segments_when_no_truncation_is_committed_should_keep_them() {
     let (directory, mut partition) = Box::pin(partition_with_remote_segments()).await;
