@@ -25,7 +25,10 @@ use super::fresh_writes::{
 };
 use super::segment_uploads::{namespace, pumped, until};
 use super::*;
+use iggy_binary_protocol::WireDecode;
+use iggy_binary_protocol::batch::{BATCH_HEADER_SIZE, BatchHeader, BatchProducer};
 use iggy_binary_protocol::placement::{self, PLACED_BATCH_SIZE, PlacedBatch};
+use iggy_binary_protocol::responses::messages::SendMessagesResponse;
 use iggy_object_store::{FreshIndex, FreshObjectId, FreshProofRow, MemoryStore, ObjectStore};
 use partitions::ProvenBatch;
 
@@ -381,6 +384,147 @@ async fn given_sends_queued_in_the_partition_when_it_refuses_a_copy_should_claim
         .chain(copied..copied + AFTER)
         .collect();
     assert_eq!(claims(&objects, stuck), expected);
+}
+
+/// A batch of an idempotent producer prepares, and a copy of it from
+/// another client waits in the request queue behind full prepares. Once the
+/// batch commits, the partition answers the copy as a duplicate when it
+/// promotes it, and takes no offset for it. The objects sealed after that
+/// claim the offsets their batches commit at.
+#[compio::test]
+async fn given_a_queued_copy_of_a_producer_batch_when_the_partition_refuses_it_at_promotion_should_claim_where_the_later_batches_commit()
+ {
+    const PREPARES: u64 = consensus::PIPELINE_PREPARE_QUEUE_MAX as u64;
+    const AFTER: u64 = 2;
+    let directory = tempfile::tempdir().unwrap();
+    let owner = Box::pin(placing_owner(directory.path())).await;
+    let stuck = place_stuck_partition(&owner);
+    let uploader = TestUploader::new();
+    owner.set_fresh_uploader(Some(uploader.clone()));
+    let producer = BatchProducer::new(7, 0, 0).unwrap();
+    let partition = |owner: &IoTestShard| {
+        let partitions = owner.plane.partitions();
+        let partition = partitions.get_by_ns(&stuck).unwrap();
+        (
+            partition.consensus().sequencer().current_sequence(),
+            partition.queued_send_messages(),
+            partition.consensus().commit_min(),
+        )
+    };
+    let handed = |owner: &IoTestShard, prepared: u64, queued: u64| {
+        owner.fresh_pending_bytes(stuck) == (0, 0) && {
+            let (sequence, waiting, _) = partition(owner);
+            sequence == prepared && waiting == queued
+        }
+    };
+
+    let (prepared, copy, later) = pumped(&owner, async {
+        let mut prepared = Vec::new();
+        prepared.push(submit_producer_send_to(&owner, stuck, 1, producer));
+        until(&owner, |owner| handed(owner, 1, 0)).await;
+        for request in 2..=PREPARES {
+            prepared.push(submit_send_to(&owner, stuck, request, 100));
+            until(&owner, |owner| handed(owner, request, 0)).await;
+        }
+        let copy = submit_producer_send_to(&owner, stuck, PREPARES + 1, producer);
+        until(&owner, |owner| handed(owner, PREPARES, 1)).await;
+        assert!(copy.is_empty(), "the copy waits in the request queue");
+
+        acknowledge(&owner, stuck, 1..=PREPARES).await;
+        until(&owner, |owner| partition(owner).2 == PREPARES).await;
+        until(&owner, |_| !copy.is_empty()).await;
+        assert_eq!(partition(&owner), (PREPARES, 0, PREPARES));
+
+        let mut later = Vec::new();
+        for request in PREPARES + 2..=PREPARES + 1 + AFTER {
+            later.push(submit_send_to(&owner, stuck, request, 100));
+            until(&owner, |owner| handed(owner, request - 1, 0)).await;
+        }
+        acknowledge(&owner, stuck, PREPARES + 1..=PREPARES + AFTER).await;
+        until(&owner, |_| later.iter().all(|answer| !answer.is_empty())).await;
+        (prepared, copy, later)
+    })
+    .await;
+
+    assert_eq!(base_offset(&copy), 0, "the copy is answered as a duplicate");
+    let prepared_at: Vec<u64> = prepared.iter().map(base_offset).collect();
+    assert_eq!(prepared_at, (0..PREPARES).collect::<Vec<_>>());
+    let committed_at: Vec<u64> = later.iter().map(base_offset).collect();
+    assert_eq!(committed_at, [PREPARES, PREPARES + 1]);
+    let objects = Box::pin(stored_objects(uploader.store())).await;
+    let expected: Vec<u64> = prepared_at
+        .into_iter()
+        .chain([PREPARES])
+        .chain(committed_at)
+        .collect();
+    assert_eq!(
+        claims(&objects, stuck),
+        expected,
+        "the copy claims where it would go while it waits, and every other batch where it commits"
+    );
+}
+
+/// [`submit_send_to`] of a batch of the idempotent producer `producer`.
+fn submit_producer_send_to(
+    owner: &IoTestShard,
+    partition: IggyNamespace,
+    request: u64,
+    producer: BatchProducer,
+) -> Receiver<Option<Message<GenericHeader>>> {
+    let mut send = sized_send_request(partition, request, 100);
+    let body = &mut send.as_mut_slice()[size_of::<RoutedRequestHeader>()..];
+    let mut batch = BatchHeader::decode(&body[..BATCH_HEADER_SIZE]).unwrap();
+    batch.producer = Some(producer);
+    batch.batch_checksum = batch.checksum_for_blob(&body[BATCH_HEADER_SIZE..]);
+    batch.encode_into(&mut body[..BATCH_HEADER_SIZE]);
+    let (reply, answer) = channel(1);
+    owner.senders[0]
+        .try_send(ShardFrame::lifecycle(LifecycleFrame::PartitionSubmit {
+            request: send,
+            reply,
+            attachment: None,
+        }))
+        .unwrap();
+    answer
+}
+
+/// Answer the prepares `ops` of `partition` for the replica of its group
+/// that never answers by itself.
+async fn acknowledge(owner: &IoTestShard, partition: IggyNamespace, ops: RangeInclusive<u64>) {
+    for op in ops {
+        let prepare = owner
+            .plane
+            .partitions()
+            .get_by_ns(&partition)
+            .unwrap()
+            .consensus()
+            .with_pipeline(|pipeline| pipeline.entry_by_op(op).unwrap().header);
+        let ack = Message::<PrepareOkHeader>::new(size_of::<PrepareOkHeader>()).transmute_header(
+            |_, ack: &mut PrepareOkHeader| {
+                ack.command = Command::PrepareOk;
+                ack.cluster = prepare.cluster;
+                ack.replica = 1;
+                ack.view = prepare.view;
+                ack.op = prepare.op;
+                ack.prepare_checksum = prepare.checksum;
+                ack.operation = prepare.operation;
+                ack.group = prepare.group;
+                ack.size = u32::try_from(size_of::<PrepareOkHeader>()).unwrap();
+                ack.seal();
+            },
+        );
+        owner.on_message(MessageBag::PrepareOk(ack)).await;
+    }
+}
+
+/// The offset that the answer to a send, once it is there, confirms.
+fn base_offset(answer: &Receiver<Option<Message<GenericHeader>>>) -> u64 {
+    let reply = answer.try_recv().unwrap().unwrap();
+    SendMessagesResponse::decode(reply.body())
+        .unwrap()
+        .0
+        .confirmations[0]
+        .base_offset
 }
 
 /// The rows of the partitions this shard leads ride the same object.
