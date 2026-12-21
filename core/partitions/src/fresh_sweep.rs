@@ -66,9 +66,12 @@
 //! or proves. A row of batches carries no offsets, but every batch of it
 //! that committed is at or below the floor of its partition when a sweep
 //! first found the object unnamed, and so below the floor of any later
-//! sweep. The delete checks such a row against the floor of an earlier
-//! sweep, which the stored manifest has long reached under a steady stream
-//! of writes, and a row of proofs against the last batch it proves.
+//! sweep. A batch that commits later is no exception: a copy that holds
+//! its placed batches holds every op of its view's log in its journal,
+//! committed or not, and names the objects of those ops. The delete checks
+//! such a row against the floor of an earlier sweep, which the stored
+//! manifest has long reached under a steady stream of writes, and a row of
+//! proofs against the last batch it proves.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::Rc;

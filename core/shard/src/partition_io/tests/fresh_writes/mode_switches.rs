@@ -460,8 +460,8 @@ async fn campaign(owner: &IoTestShard, stuck: IggyNamespace, view: u32) {
 }
 
 /// Give the partition `stuck`, which [`campaign`]s for `view`, the vote of
-/// the other replica, which holds every op the partition committed and no
-/// other, so it leads `view`.
+/// the other replica, which holds every op the partition prepared, so it
+/// leads `view`.
 async fn win_campaign(owner: &IoTestShard, stuck: IggyNamespace, view: u32) {
     let leads = || {
         let partitions = owner.plane.partitions();
@@ -469,13 +469,25 @@ async fn win_campaign(owner: &IoTestShard, stuck: IggyNamespace, view: u32) {
         consensus.view() == view && consensus.is_primary() && consensus.is_normal()
     };
     let committed = committed(owner, stuck);
-    let vote = do_view_change_suffix(stuck, 1, view, 0, committed, &DvcSuffix::empty())
-        .transmute_header(|old, header: &mut DoViewChangeHeader| {
+    let head = prepared(owner, stuck);
+    let uncommitted: Vec<PrepareHeader> = {
+        let partitions = owner.plane.partitions();
+        let journal = &partitions.get_by_ns(&stuck).unwrap().log.journal().inner;
+        (committed + 1..=head)
+            .rev()
+            .map(|op| journal.header_by_op(op).unwrap())
+            .collect()
+    };
+    let bodies = (1u128 << uncommitted.len()) - 1;
+    let suffix = DvcSuffix::new(uncommitted, 0, bodies);
+    let vote = do_view_change_suffix(stuck, 1, view, 0, head, &suffix).transmute_header(
+        |old, header: &mut DoViewChangeHeader| {
             *header = old;
             header.commit = committed;
             header.flags = DoViewChangeHeader::FLAG_LOG_SCANNED;
             header.seal();
-        });
+        },
+    );
     owner.on_message(MessageBag::DoViewChange(vote)).await;
     let mut scratch = Vec::new();
     for _ in 0..8 {
@@ -610,6 +622,59 @@ async fn given_a_send_that_arrives_while_its_partition_campaigns_when_the_campai
         "a send that arrived during the campaign prepared in view {CAMPAIGN_VIEW}"
     );
     assert_ne!(status(&late), 0);
+}
+
+/// A placed send prepares in view 0 and is answered at the view change,
+/// and the log of view 2, which this copy leads, holds its prepare. Until
+/// the op commits, the journal of the copy holds the prepare, so every
+/// sweep finds its object named, past the grace too.
+#[compio::test]
+async fn given_a_placed_send_prepared_before_a_view_change_when_sweeps_run_before_it_commits_should_keep_its_object()
+ {
+    const NEXT_VIEW: u32 = 2;
+    let directory = tempfile::tempdir().unwrap();
+    let (owner, executor) = Box::pin(swept_owner(directory.path())).await;
+    let store = executor.0.store();
+    owner.set_manifest_publisher(Some(Rc::new(ExecutorManifestPublisher::new(
+        executor.clone(),
+        layout(),
+    ))));
+    let stuck = place_stuck_partition(&owner);
+    switch_partition(&owner, stuck, true);
+    let now = IggyTimestamp::now();
+
+    let objects = pumped(&owner, async {
+        until(&owner, |owner| {
+            owner
+                .plane
+                .partitions()
+                .get_by_ns(&stuck)
+                .unwrap()
+                .takes_placed_sends()
+        })
+        .await;
+        let send = submit_send_to(&owner, stuck, 1, 100);
+        until(&owner, |owner| prepared(owner, stuck) == 1).await;
+        let objects = fresh_objects(store);
+        assert_eq!(objects.len(), 1);
+
+        lead_again(&owner, stuck, NEXT_VIEW).await;
+        until(&owner, |_| !send.is_empty()).await;
+        assert!(owner.fresh_writes.awaited_objects().is_empty());
+        assert_eq!((prepared(&owner, stuck), committed(&owner, stuck)), (1, 0));
+
+        sweep(&owner, now).await;
+        assert_eq!(owner.metrics().fresh_objects_unnamed_value(), 0);
+        sweep(&owner, past_grace(now)).await;
+        objects
+    })
+    .await;
+
+    assert_eq!(owner.metrics().fresh_objects_unnamed_value(), 0);
+    assert_eq!(owner.metrics().fresh_sweeps_held_value(), 0);
+    assert_eq!(owner.fresh_sweeps_settled(), 2);
+    assert_eq!(committed(&owner, stuck), 0);
+    assert_eq!(fresh_objects(store), objects);
 }
 
 /// A send of view 0 waits behind a whole batch that no stored manifest
