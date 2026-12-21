@@ -402,9 +402,13 @@ async fn given_an_evicted_front_whose_first_object_is_gone_when_the_chain_file_i
 }
 
 /// With every segment still on disk nothing below the local log can be
-/// missing, so the node serves the partition without reading the store.
+/// missing, so the node serves the partition without reading the store. The
+/// floor comes back from the WAL checkpoint without the advances that moved
+/// it, and once the store answers, the segments it holds leave the disk as
+/// the topic's local retention says.
 #[tokio::test]
-async fn given_every_segment_on_disk_when_the_chain_file_is_lost_should_serve_without_the_store() {
+async fn given_every_segment_on_disk_when_the_chain_file_is_lost_should_serve_without_the_store_and_evict_again()
+ {
     let store = tempfile::tempdir().expect("a directory for the object store");
     let mut harness = single_node_with_fs_store(store.path());
     harness.start().await.expect("the server boots");
@@ -426,9 +430,10 @@ async fn given_every_segment_on_disk_when_the_chain_file_is_lost_should_serve_wi
     .await;
     send_every_message(&client, &stream, &topic).await;
     let data_path = harness.server().data_path();
-    wait_for_upload(store.path()).await;
+    let floor = wait_for_floor_below_the_open_segment(store.path(), &data_path).await;
     drop(client);
 
+    // The stop checkpoints the partition past every advance.
     harness.server_mut().stop().expect("the server stops");
     let stored = segment_logs(store.path());
     let local = segment_logs(&data_path);
@@ -454,6 +459,28 @@ async fn given_every_segment_on_disk_when_the_chain_file_is_lost_should_serve_wi
             .stdout_contains("waits for the object store to account"),
         "the partition waited for the store"
     );
+
+    client
+        .update_topic(
+            &stream,
+            &topic,
+            &TopicUpdateOptions {
+                local_retention_age: Some(IggyExpiry::ExpireDuration(IggyDuration::from(
+                    Duration::from_secs(1),
+                ))),
+                ..TopicUpdateOptions::default()
+            },
+        )
+        .await
+        .expect("the topic takes a local retention");
+    send_messages(&client, &stream, &topic, MESSAGES..2 * MESSAGES).await;
+    wait_until_only_the_open_segment_is_local(store.path(), &data_path).await;
+    let latest = wait_for_floor_below_the_open_segment(store.path(), &data_path).await;
+
+    assert!(latest > floor, "the floor stayed at {floor}");
+    assert_manifest_lists_stored_segments(store.path()).await;
+    assert_reads_every_message(&client, &stream, &topic).await;
+    assert_eq!(metric(&http, CHAIN_REBUILDS).await, 0);
 }
 
 /// A primary verifies the stored segments on its first pass after a restart.
@@ -761,6 +788,36 @@ async fn wait_until_only_the_open_segment_is_local(store: &Path, data_path: &Pat
     }
 }
 
+/// Waits until the stored manifest's floor is the offset before the open
+/// segment under `data_path`, so that the floor covers every sealed segment,
+/// and returns it.
+async fn wait_for_floor_below_the_open_segment(store: &Path, data_path: &Path) -> u64 {
+    let deadline = Instant::now() + TIERING_DEADLINE;
+    loop {
+        let open_start = segment_logs(data_path)
+            .iter()
+            .filter_map(|name| name.strip_suffix(".log"))
+            .filter(|stem| is_start_offset(stem))
+            .filter_map(|stem| stem.parse::<u64>().ok())
+            .max()
+            .expect("the open segment's log");
+        let floor = read_manifest(store.to_owned())
+            .await
+            .and_then(|manifest| manifest.floor);
+        if let Some(open_floor) = open_start.checked_sub(1)
+            && floor == Some(open_floor)
+        {
+            return open_floor;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "within {TIERING_DEADLINE:?} the stored manifest's floor did not reach the open \
+             segment at {open_start}: {floor:?}"
+        );
+        sleep(POLL_INTERVAL).await;
+    }
+}
+
 /// Whether `name` is a start offset as segment files spell it.
 fn is_start_offset(name: &str) -> bool {
     name.len() == 20 && name.bytes().all(|byte| byte.is_ascii_digit())
@@ -869,7 +926,17 @@ fn summed(exposition: &str, series: &str) -> u64 {
 }
 
 pub async fn send_every_message(client: &IggyClient, stream: &Identifier, topic: &Identifier) {
-    for index in 0..MESSAGES {
+    send_messages(client, stream, topic, 0..MESSAGES).await;
+}
+
+/// Sends one message a request for each index in `indexes`.
+async fn send_messages(
+    client: &IggyClient,
+    stream: &Identifier,
+    topic: &Identifier,
+    indexes: std::ops::Range<u64>,
+) {
+    for index in indexes {
         let mut messages = vec![
             IggyMessage::builder()
                 .payload(payload(index).into())

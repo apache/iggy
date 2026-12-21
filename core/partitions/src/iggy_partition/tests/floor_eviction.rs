@@ -15,13 +15,26 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::eviction::{KEEP_NOTHING, chain_records, evict, reboot, tiered_partition_on_disk};
+use super::checkpoint_policy::reboot_into;
+use super::eviction::{
+    KEEP_NOTHING, chain_records, checkpoint_wal, evict, reboot, replicate_offsets,
+    tiered_partition_on_disk, tiered_partition_with_wal, wal_segment_size,
+};
+use super::remote_poll::layout;
 use super::segment_chain::{PREFIX, tiered_partition};
 use super::*;
-use crate::SegmentLocation;
+use crate::segment_chain::SegmentRecord;
 use crate::segment_chain::{ChainRecord, chain_path, hash_segment_file};
 use crate::state_machine::MachineCommand;
 use crate::tiered_floor::{ADVANCE_TIERED_FLOOR, AdvanceTieredFloor};
+use crate::{
+    ExecutorSegmentVerifier, ObjectHead, SegmentHeads, SegmentLocation, SegmentUpload,
+    SegmentVerifier, SegmentVerifyReport, Unanswered, VerifyBegin, upload_segment,
+};
+use iggy_object_store::{
+    InlineTierExecutor, MemoryStore, ObjectMeta, ObjectStoreError, SegmentMetadata, UserMetadata,
+};
+use std::time::SystemTime;
 
 /// Sealed segments of a partition with [`RECEIVER_OPS`] one-message ops, as
 /// `(first offset, last offset)`.
@@ -51,8 +64,20 @@ pub(super) async fn advance_over(
 
 /// Apply `advance` as the commit path does: to the floor machine, and then to
 /// the partition's own bookkeeping.
-pub(super) async fn apply(
-    partition: &mut IggyPartition<IggyMessageBus>,
+pub(super) async fn apply<B: MessageBus>(
+    partition: &mut IggyPartition<B>,
+    op: u64,
+    advance: AdvanceTieredFloor,
+) {
+    apply_to_floor(partition, op, advance);
+    partition.note_tiered_advance(advance);
+    Box::pin(settle_partition_io(partition, &repair_config())).await;
+}
+
+/// Apply `advance` to the floor machine alone, as a restart that restores the
+/// floor from a WAL checkpoint past the advance leaves it.
+fn apply_to_floor<B: MessageBus>(
+    partition: &mut IggyPartition<B>,
     op: u64,
     advance: AdvanceTieredFloor,
 ) {
@@ -69,11 +94,9 @@ pub(super) async fn apply(
         )
         .unwrap();
     assert_eq!(applied, crate::state_machine::Applied::Changed);
-    partition.note_tiered_advance(advance);
-    Box::pin(settle_partition_io(partition, &repair_config())).await;
 }
 
-fn locations(partition: &IggyPartition<IggyMessageBus>) -> Vec<SegmentLocation> {
+fn locations<B: MessageBus>(partition: &IggyPartition<B>) -> Vec<SegmentLocation> {
     partition
         .log
         .segments()
@@ -152,6 +175,7 @@ async fn given_an_advance_that_contradicts_the_local_segment_when_it_applies_sho
     // Nothing later clears a divergence, so the segments never leave.
     Box::pin(evict(&mut partition, u64::MAX, KEEP_NOTHING)).await;
     assert_eq!(locations(&partition), [LOCAL, LOCAL, LOCAL]);
+    assert!(matches!(partition.begin_floor_repair(0), VerifyBegin::Idle));
 }
 
 #[compio::test]
@@ -289,7 +313,7 @@ const UNSEALED_ADVANCE: AdvanceTieredFloor = AdvanceTieredFloor {
 
 /// The checkpoint keeps the floor and lets the WAL drop the advance, so a
 /// checkpoint taken before the chain holds the advance would leave a restarted
-/// replica with a floor it can never match against its segments.
+/// replica to find the segment in the store before it can evict it.
 #[compio::test]
 async fn given_an_advance_not_yet_in_the_chain_when_a_checkpoint_is_due_should_wait_for_its_record()
 {
@@ -334,6 +358,13 @@ fn break_chain_file(directory: &Path) -> PathBuf {
     std::fs::rename(&chain, &kept).unwrap();
     std::fs::create_dir(&chain).unwrap();
     kept
+}
+
+/// Put back the chain file that [`break_chain_file`] set aside as `kept`.
+fn restore_chain_file(directory: &Path, kept: &Path) {
+    let chain = chain_path(&directory.to_string_lossy());
+    std::fs::remove_dir(&chain).unwrap();
+    std::fs::rename(kept, &chain).unwrap();
 }
 
 /// A failed append is retried after a delay that grows to a minute, and the
@@ -392,4 +423,387 @@ async fn given_a_recorded_advance_when_the_next_job_is_chosen_should_leave_the_q
     ));
 
     assert_eq!(partition.pending_advances, [second]);
+}
+
+/// Sealed segments of [`tiered_partition_with_wal`] once offsets 0 to 4 are
+/// committed, as `(first offset, last offset)`.
+const WAL_SEALED: [(u64, u64); 2] = [(0, 1), (2, 3)];
+
+/// The op of the advance whose record fails.
+const UNRECORDED_ADVANCE_OP: u64 = 6;
+
+type MemoryVerifier = ExecutorSegmentVerifier<InlineTierExecutor<MemoryStore>>;
+
+/// A verifier whose store holds the objects of `segments` of `partition`,
+/// uploaded from its directory as the primary uploads them.
+async fn verifier_holding<B: MessageBus>(
+    partition: &IggyPartition<B>,
+    directory: &Path,
+    segments: &[(u64, u64)],
+) -> MemoryVerifier {
+    let verifier =
+        ExecutorSegmentVerifier::new(InlineTierExecutor::new(MemoryStore::new()), layout());
+    for (start, _) in segments {
+        let upload = SegmentUpload {
+            disk_io: server_common::disk_io::DiskIo::Buffered,
+            prefix: PREFIX,
+            record: partition.sealed_segment_record(*start).unwrap(),
+            log_path: directory
+                .join(format!("{start:020}.log"))
+                .to_string_lossy()
+                .into_owned(),
+            index_path: directory
+                .join(format!("{start:020}.index"))
+                .to_string_lossy()
+                .into_owned(),
+        };
+        upload_segment(verifier.executor().store(), &layout(), &upload)
+            .await
+            .unwrap();
+    }
+    verifier
+}
+
+/// What a run of the segment cleaner asks of `partition` against the store of
+/// `verifier`, and the I/O it leaves: the next job of its verify pass, or
+/// else of its floor repair.
+async fn cleaner_run<B: MessageBus>(partition: &mut IggyPartition<B>, verifier: &MemoryVerifier) {
+    if let VerifyBegin::Job { id, job, scope } =
+        partition.begin_segment_verify(IggyTimestamp::now(), 0)
+    {
+        let outcome = verifier.verify(job, scope).await;
+        let _ = partition.finish_segment_verify(id, &outcome);
+    } else if let VerifyBegin::Job { id, job, scope } = partition.begin_floor_repair(0) {
+        let outcome = verifier.verify(job, scope).await;
+        let _ = partition.finish_floor_repair(id, &outcome);
+    }
+    Box::pin(settle_partition_io(partition, &repair_config())).await;
+}
+
+/// How a replica whose chain file failed an append ends before it boots
+/// again.
+#[derive(Debug, Clone, Copy)]
+enum Ending {
+    /// It crashes once a checkpoint passed the advance.
+    Crash,
+    /// The chain file heals, and a graceful stop checkpoints the partition.
+    Stop,
+}
+
+/// A backup that applied the advance over its first segment while its chain
+/// file failed every append, then took a WAL checkpoint past the advance, and
+/// booted again with the chain file whole, under `root`.
+async fn rebooted_after_an_unrecorded_advance(
+    root: &Path,
+    ending: Ending,
+) -> (PathBuf, IggyPartition<RecordingBus>) {
+    let (config, mut backup) = Box::pin(tiered_partition_with_wal(root)).await;
+    backup.register_builtin_state_machines().unwrap();
+    let directory = PathBuf::from(config.get_partition_path(1, 1, 0));
+    let persistence = Rc::clone(backup.persistence.as_ref().unwrap());
+    let parent = Box::pin(replicate_offsets(&mut backup, &config, 0..=4, 0)).await;
+    let kept = break_chain_file(&directory);
+    let first = backup.sealed_segment_record(WAL_SEALED[0].0).unwrap();
+    let advance = AdvanceTieredFloor {
+        start: first.start_offset,
+        up_to: first.end_offset,
+        hash: first.hash,
+    };
+    let prepare = command_prepare_of(
+        UNRECORDED_ADVANCE_OP,
+        parent,
+        ADVANCE_TIERED_FLOOR.0,
+        &advance.encode(),
+    );
+    let writer = hold_wal_writer(&persistence);
+    Box::pin(backup.on_replicate(prepare)).await;
+    writer.await;
+    Box::pin(commit_on_heartbeat(
+        &mut backup,
+        &config,
+        UNRECORDED_ADVANCE_OP,
+    ))
+    .await;
+    Box::pin(settle_partition_io(&mut backup, &config)).await;
+    assert_eq!(backup.tiered_floor(), Some(first.end_offset));
+    assert_eq!(backup.pending_advances, [advance], "the record failed");
+
+    if matches!(ending, Ending::Stop) {
+        restore_chain_file(&directory, &kept);
+        backup.hold_shutdown_for_checkpoint();
+        backup.begin_shutdown_io();
+        Box::pin(settle_partition_io(&mut backup, &config)).await;
+        assert_eq!(backup.pending_tiering(), None, "the stop dropped the retry");
+    }
+    persistence.request_checkpoint();
+    Box::pin(checkpoint_wal(&mut backup, &config)).await;
+    assert_eq!(persistence.checkpoint_op(), UNRECORDED_ADVANCE_OP);
+    drop(persistence);
+    drop(backup);
+    if matches!(ending, Ending::Crash) {
+        restore_chain_file(&directory, &kept);
+    }
+    assert!(
+        !chain_records(&directory)
+            .await
+            .iter()
+            .any(|record| matches!(record, ChainRecord::Advanced(_))),
+        "the chain holds no advance"
+    );
+
+    let (mut rebooted, _) = recording_partition_at(1, 3);
+    rebooted.register_builtin_state_machines().unwrap();
+    rebooted.runtime_options.durability = iggy_common::Durability::Replicated;
+    rebooted.runtime_options.consumer_offset_durability = iggy_common::Durability::Replicated;
+    rebooted.runtime_options.segment_size = Some(wal_segment_size());
+    let mut rebooted = Box::pin(reboot_into(&config, 0, rebooted)).await;
+    rebooted.set_io_notifier(
+        Rc::new(|_, _| {}),
+        crate::largest_legal_job_charge().unwrap(),
+    );
+    Box::pin(rebooted.open_segment_chain(PREFIX)).await.unwrap();
+    assert_eq!(rebooted.tiered_floor(), Some(first.end_offset));
+    (directory, rebooted)
+}
+
+/// Apply the advance over the second segment of `backup`, which its chain
+/// records, run the segment cleaner against a store that holds both segments
+/// as recorded, and evict with an envelope that keeps nothing. Returns where
+/// the segments are.
+async fn evict_after_the_next_advance(
+    directory: &Path,
+    backup: &mut IggyPartition<RecordingBus>,
+) -> Vec<SegmentLocation> {
+    let verifier = Box::pin(verifier_holding(&*backup, directory, &WAL_SEALED)).await;
+    let second = backup.sealed_segment_record(WAL_SEALED[1].0).unwrap();
+    Box::pin(apply(
+        backup,
+        UNRECORDED_ADVANCE_OP + 1,
+        AdvanceTieredFloor {
+            start: second.start_offset,
+            up_to: second.end_offset,
+            hash: second.hash,
+        },
+    ))
+    .await;
+    assert_eq!(backup.tiered_floor(), Some(second.end_offset));
+
+    Box::pin(cleaner_run(backup, &verifier)).await;
+    Box::pin(evict(backup, second.end_offset, KEEP_NOTHING)).await;
+    locations(backup)
+}
+
+#[compio::test]
+async fn given_an_advance_a_checkpoint_passed_before_its_record_when_the_replica_crashed_should_still_evict_every_segment_the_floor_covers()
+ {
+    let root = tempfile::tempdir().unwrap();
+    let (directory, mut backup) = Box::pin(rebooted_after_an_unrecorded_advance(
+        root.path(),
+        Ending::Crash,
+    ))
+    .await;
+
+    let locations = Box::pin(evict_after_the_next_advance(&directory, &mut backup)).await;
+
+    assert_eq!(locations, [REMOTE, REMOTE, LOCAL]);
+}
+
+#[compio::test]
+async fn given_an_advance_a_checkpoint_passed_before_its_record_when_the_replica_stopped_should_still_evict_every_segment_the_floor_covers()
+ {
+    let root = tempfile::tempdir().unwrap();
+    let (directory, mut backup) = Box::pin(rebooted_after_an_unrecorded_advance(
+        root.path(),
+        Ending::Stop,
+    ))
+    .await;
+
+    let locations = Box::pin(evict_after_the_next_advance(&directory, &mut backup)).await;
+
+    assert_eq!(locations, [REMOTE, REMOTE, LOCAL]);
+}
+
+/// A lost chain file with every segment still on disk gets a new chain, as
+/// when tiering turns on. The floor comes back from the WAL checkpoint, and
+/// the advances below it do not apply again.
+#[compio::test]
+async fn given_a_new_chain_under_an_existing_floor_when_the_store_holds_the_segments_should_evict_every_segment_the_floor_covers()
+ {
+    let root = tempfile::tempdir().unwrap();
+    let (config, mut partition) = Box::pin(tiered_partition_on_disk(root.path())).await;
+    let directory = PathBuf::from(config.get_partition_path(1, 1, 0));
+    let verifier = Box::pin(verifier_holding(&partition, &directory, &SEALED)).await;
+    let mut advances = Vec::new();
+    for (op, segment) in (100..).zip(SEALED) {
+        let advance = Box::pin(advance_over(&directory, segment)).await;
+        Box::pin(apply(&mut partition, op, advance)).await;
+        advances.push((op, advance));
+    }
+    drop(partition);
+    std::fs::remove_file(chain_path(&directory.to_string_lossy())).unwrap();
+
+    let mut rebooted = Box::pin(reboot(&config)).await;
+    for (op, advance) in advances {
+        apply_to_floor(&mut rebooted, op, advance);
+    }
+    rebooted.enable_tiering(PREFIX);
+    Box::pin(settle_partition_io(&mut rebooted, &config)).await;
+    let floor = SEALED[1].1;
+    assert_eq!(rebooted.tiered_floor(), Some(floor));
+    assert!(
+        SEALED
+            .iter()
+            .all(|(start, _)| rebooted.sealed_segment_record(*start).is_some()),
+        "the new chain records every sealed segment"
+    );
+
+    Box::pin(cleaner_run(&mut rebooted, &verifier)).await;
+    Box::pin(evict(&mut rebooted, floor, KEEP_NOTHING)).await;
+
+    assert_eq!(locations(&rebooted), [REMOTE, REMOTE, LOCAL]);
+}
+
+/// A tiered partition whose floor covers its first segment while its chain
+/// holds no advance for it, as a restart after a checkpoint that passed the
+/// advance before its record leaves it.
+async fn partition_with_an_unrecorded_floor(
+    root: &Path,
+) -> (PathBuf, IggyPartition<IggyMessageBus>) {
+    let (config, mut partition) = Box::pin(tiered_partition_on_disk(root)).await;
+    let directory = PathBuf::from(config.get_partition_path(1, 1, 0));
+    let first = Box::pin(advance_over(&directory, SEALED[0])).await;
+    apply_to_floor(&mut partition, 100, first);
+    partition.set_local_envelope(Some(KEEP_NOTHING));
+    (directory, partition)
+}
+
+/// The answers of a store that holds the segment of `record` with
+/// `metadata` on its `.log`, and an `.index` of one entry.
+fn stored_heads(record: SegmentRecord, metadata: &SegmentMetadata) -> SegmentHeads {
+    let meta = |size, crc32c, metadata| ObjectMeta {
+        size,
+        etag: String::new(),
+        last_modified: SystemTime::UNIX_EPOCH,
+        metadata,
+        crc32c: Some(crc32c),
+    };
+    SegmentHeads {
+        log: ObjectHead::Found(meta(
+            record.size,
+            record.crc32c,
+            UserMetadata::from(metadata),
+        )),
+        index: Some(ObjectHead::Found(meta(
+            crate::iggy_index::IGGY_INDEX_SIZE as u64,
+            0,
+            UserMetadata::new(),
+        ))),
+        record,
+    }
+}
+
+/// The number of the job the floor repair of `partition` starts, and the
+/// segments it asks the store for.
+fn floor_repair_job<B: MessageBus>(partition: &mut IggyPartition<B>) -> (u64, Vec<SegmentRecord>) {
+    let VerifyBegin::Job { id, job, .. } = partition.begin_floor_repair(0) else {
+        panic!("no floor repair job");
+    };
+    (id, job.segments)
+}
+
+#[compio::test]
+async fn given_a_store_that_holds_other_bytes_when_the_floor_repair_runs_should_keep_the_segment_until_the_floor_moves()
+ {
+    let root = tempfile::tempdir().unwrap();
+    let (directory, mut partition) =
+        Box::pin(partition_with_an_unrecorded_floor(root.path())).await;
+    let (id, asked) = floor_repair_job(&mut partition);
+    assert_eq!(
+        asked,
+        [partition.sealed_segment_record(SEALED[0].0).unwrap()]
+    );
+    let other_bytes = SegmentMetadata {
+        hash: [9; 32],
+        ..SegmentMetadata::from(&asked[0])
+    };
+    let report = SegmentVerifyReport {
+        answered: vec![stored_heads(asked[0], &other_bytes)],
+        unanswered: None,
+    };
+
+    assert_eq!(partition.finish_floor_repair(id, &Ok(report)), Some(0));
+    Box::pin(evict(&mut partition, SEALED[0].1, KEEP_NOTHING)).await;
+    assert_eq!(locations(&partition), [LOCAL, LOCAL, LOCAL]);
+    assert!(
+        matches!(partition.begin_floor_repair(0), VerifyBegin::Idle),
+        "the store is asked again only once the floor moves"
+    );
+
+    let second = Box::pin(advance_over(&directory, SEALED[1])).await;
+    Box::pin(apply(&mut partition, 101, second)).await;
+    assert_eq!(floor_repair_job(&mut partition).1, asked);
+    assert_eq!(locations(&partition), [LOCAL, LOCAL, LOCAL]);
+}
+
+#[compio::test]
+async fn given_a_store_that_does_not_answer_when_the_floor_repair_runs_should_ask_again_at_the_next_run()
+ {
+    let root = tempfile::tempdir().unwrap();
+    let (_directory, mut partition) =
+        Box::pin(partition_with_an_unrecorded_floor(root.path())).await;
+    let (id, asked) = floor_repair_job(&mut partition);
+    let report = SegmentVerifyReport {
+        answered: Vec::new(),
+        unanswered: Some(Unanswered {
+            start_offset: asked[0].start_offset,
+            error: ObjectStoreError::Unavailable("503".to_owned()),
+        }),
+    };
+
+    assert_eq!(partition.finish_floor_repair(id, &Ok(report)), Some(0));
+    Box::pin(evict(&mut partition, SEALED[0].1, KEEP_NOTHING)).await;
+    assert_eq!(locations(&partition), [LOCAL, LOCAL, LOCAL]);
+
+    let (id, asked_again) = floor_repair_job(&mut partition);
+    assert_eq!(asked_again, asked);
+    let report = SegmentVerifyReport {
+        answered: vec![stored_heads(asked[0], &SegmentMetadata::from(&asked[0]))],
+        unanswered: None,
+    };
+    assert_eq!(partition.finish_floor_repair(id, &Ok(report)), Some(1));
+    Box::pin(settle_partition_io(&mut partition, &repair_config())).await;
+    assert_eq!(locations(&partition), [REMOTE, LOCAL, LOCAL]);
+}
+
+/// Boot recovery can record another `max_timestamp` for the same bytes than
+/// the replica that uploaded them.
+#[compio::test]
+async fn given_a_stored_object_whose_timestamps_differ_from_the_record_when_the_floor_repair_runs_should_confirm_the_segment()
+ {
+    let root = tempfile::tempdir().unwrap();
+    let (directory, mut partition) =
+        Box::pin(partition_with_an_unrecorded_floor(root.path())).await;
+    let (id, asked) = floor_repair_job(&mut partition);
+    let other_timestamps = SegmentMetadata {
+        max_timestamp: asked[0].max_timestamp + 1,
+        ..SegmentMetadata::from(&asked[0])
+    };
+    let report = SegmentVerifyReport {
+        answered: vec![stored_heads(asked[0], &other_timestamps)],
+        unanswered: None,
+    };
+
+    assert_eq!(partition.finish_floor_repair(id, &Ok(report)), Some(1));
+    Box::pin(settle_partition_io(&mut partition, &repair_config())).await;
+
+    assert_eq!(locations(&partition), [REMOTE, LOCAL, LOCAL]);
+    assert!(
+        chain_records(&directory)
+            .await
+            .contains(&ChainRecord::Advanced(AdvanceTieredFloor {
+                start: asked[0].start_offset,
+                up_to: asked[0].end_offset,
+                hash: asked[0].hash,
+            }))
+    );
 }

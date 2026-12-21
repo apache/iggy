@@ -47,6 +47,7 @@ use tracing::warn;
 
 use crate::IggyPartition;
 use crate::segment::{Segment, SegmentLocation};
+use crate::segment_verify_job::FloorRepair;
 use crate::state_transfer::{
     ChunkHasher, OFFER_HASH_CHUNK_LEN, STAGING_SUFFIX, fsync_dir, hash_segment_range,
 };
@@ -815,6 +816,10 @@ pub(crate) struct SegmentChain {
     /// The digest of the active segment, `None` once any of its bytes reached
     /// the segment without passing through it.
     digest: Option<Box<SegmentDigest>>,
+    /// What the floor repair learned of the store's copy of the segments
+    /// that wait for a proof, see [`Self::unconfirmed_through`]. `None` until
+    /// its first job.
+    pub(crate) floor_repair: Option<Box<FloorRepair>>,
 }
 
 /// A record the rotation job appends before it creates the next segment, so the
@@ -1057,6 +1062,7 @@ impl SegmentChain {
             diverged: BTreeMap::new(),
             trim_point: chain.trim_point,
             digest,
+            floor_repair: None,
         };
         let mut diverged = Vec::new();
         for (up_to, hash) in advances {
@@ -1280,6 +1286,39 @@ impl SegmentChain {
         self.sealed
             .values()
             .take_while(|segment| self.confirmed.contains(&segment.start_offset))
+    }
+
+    /// The sealed segments ending at or below `floor` that wait for a proof
+    /// that the store holds them, in offset order, see
+    /// [`Self::lacks_confirmation`].
+    pub(crate) fn unconfirmed_through(
+        &self,
+        floor: u64,
+    ) -> impl Iterator<Item = &SegmentRecord> + '_ {
+        self.sealed
+            .values()
+            .take_while(move |segment| segment.end_offset <= floor)
+            .filter(move |segment| self.lacks_confirmation(segment))
+    }
+
+    /// Whether `segment` is the latest record of a sealed segment whose hash
+    /// no advance matched, and that no recorded advance contradicts or waits
+    /// for. A remote segment needs no match, since it left the disk.
+    pub(crate) fn lacks_confirmation(&self, segment: &SegmentRecord) -> bool {
+        let (start_offset, end_offset) = (segment.start_offset, segment.end_offset);
+        self.sealed.get(&start_offset) == Some(segment)
+            && !self.confirmed.contains(&start_offset)
+            && !self.remote.contains(&start_offset)
+            && self
+                .diverged
+                .range(start_offset..=end_offset)
+                .next()
+                .is_none()
+            && self
+                .advances
+                .range(start_offset..=end_offset)
+                .next()
+                .is_none()
     }
 
     /// The sealed segments from `start_offset` on whose hash a floor advance

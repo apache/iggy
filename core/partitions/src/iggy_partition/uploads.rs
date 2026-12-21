@@ -763,9 +763,10 @@ where
     }
 
     /// A checkpoint keeps the floor and lets the WAL drop the advances that
-    /// moved it. One taken before the chain holds them would leave a restarted
-    /// replica unable to evict their segments, or any segment after them. It
-    /// waits only while the I/O lane is about to record them.
+    /// moved it. One taken before the chain holds them leaves a restarted
+    /// replica to find their segments in the store, see
+    /// [`Self::begin_floor_repair`], before it evicts them or any segment
+    /// after them. It waits only while the I/O lane is about to record them.
     ///
     /// A failed append is retried after a delay that keeps growing, and only
     /// checkpoints bound the WAL, so a checkpoint does not wait for a retry.
@@ -779,6 +780,15 @@ where
                 .as_ref()
                 .is_some_and(|pending| pending.failures == 0)
             && !self.pending_advances.is_empty()
+    }
+
+    /// Whether the last step toward a complete chain failed, and the I/O lane
+    /// waits to run it again.
+    pub(crate) fn tiering_retry_pending(&self) -> bool {
+        self.maintenance
+            .tiering
+            .as_ref()
+            .is_some_and(|pending| pending.failures > 0)
     }
 
     /// Take a floor advance this replica applied. The store holds the

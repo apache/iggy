@@ -594,7 +594,9 @@ async fn given_a_tiered_receiver_when_an_install_backs_up_should_charge_the_copy
 const WAL_RECORDS_PER_SEGMENT: u64 = 2;
 
 /// A backup with a prepare WAL and a chain under `root`.
-async fn tiered_partition_with_wal(root: &Path) -> (PartitionsConfig, IggyPartition<RecordingBus>) {
+pub(super) async fn tiered_partition_with_wal(
+    root: &Path,
+) -> (PartitionsConfig, IggyPartition<RecordingBus>) {
     let mut config = repair_config();
     config.path_layout.streams_root = root.to_string_lossy().into_owned();
     let directory = config.get_partition_path(1, 1, 0);
@@ -619,7 +621,7 @@ async fn tiered_partition_with_wal(root: &Path) -> (PartitionsConfig, IggyPartit
     (config, partition)
 }
 
-fn wal_segment_size() -> IggyByteSize {
+pub(super) fn wal_segment_size() -> IggyByteSize {
     let record_len = checksummed_segment_prepare(1, 0, 0, b"payload")
         .as_slice()
         .len()
@@ -629,7 +631,7 @@ fn wal_segment_size() -> IggyByteSize {
 
 /// Replicate and commit one record per offset, each as op `offset + 1`.
 /// Returns the checksum the next prepare chains to.
-async fn replicate_offsets(
+pub(super) async fn replicate_offsets(
     partition: &mut IggyPartition<RecordingBus>,
     config: &PartitionsConfig,
     offsets: std::ops::RangeInclusive<u64>,
@@ -650,7 +652,10 @@ async fn replicate_offsets(
 }
 
 /// Run one WAL checkpoint to its end.
-async fn checkpoint_wal(partition: &mut IggyPartition<RecordingBus>, config: &PartitionsConfig) {
+pub(super) async fn checkpoint_wal(
+    partition: &mut IggyPartition<RecordingBus>,
+    config: &PartitionsConfig,
+) {
     let persistence = Rc::clone(partition.persistence.as_ref().unwrap());
     let writer = hold_wal_writer(&persistence);
     partition.checkpoint_persistence(config).await;

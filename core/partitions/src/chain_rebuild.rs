@@ -298,6 +298,11 @@ impl fmt::Display for ChainLostReason {
 /// records that front. A copy with peers is refused for a state transfer:
 /// its primary would commit the trim point of that front as a truncation
 /// of every replica.
+///
+/// A new chain under an existing floor holds no advance for the segments at
+/// or below it. The floor repair, see
+/// [`crate::IggyPartition::begin_floor_repair`], finds them in the store
+/// once the partition serves, so boot does not wait for the store.
 #[must_use]
 pub fn chain_loss(local: &LocalFront<'_>) -> ChainLoss {
     let from = local.first_kept();

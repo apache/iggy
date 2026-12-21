@@ -660,7 +660,8 @@ what is left on disk:
   acknowledged, so it never stands in for a lost log.
 - The first `.log` starts at the first offset that retention kept, so nothing
   can be missing: the partition starts a new chain, as when a topic turns
-  tiering on.
+  tiering on. Its segments at or below the tiered floor stay on disk until the
+  floor repair described below finds them in the store.
 - The first `.log` starts later, and the partition has no tiered floor and no
   `.index` or `.anchor` left below it, so nothing was evicted. Retention that
   ran before tiering took effect commits no truncation and leaves such a
@@ -760,6 +761,27 @@ from the same request that starts its object deletes. A node with
 `cleaner_enabled = false` in `[data_maintenance.messages]` checks no segment,
 and its `partition_stored_segments_missing` and
 `partition_stored_segments_diverged` stay at 0 whatever the store lost.
+
+A replica evicts a segment only once its chain records a floor advance that
+matches the segment, and it evicts in offset order. A segment at or below the
+tiered floor can still lack that record: when a WAL checkpoint passed the
+advance while the chain file failed its append, as on a full disk, and a
+restart or a graceful stop followed, or under a new chain for a lost one. No
+later advance covers it, so neither it nor any later segment would leave the
+disk, and as the primary the replica would store no new manifest. So each
+replica of a partition of a tiered topic checks such segments against the
+store on each run of the message cleaner, once its chain records every
+advance it applied and takes appends again. The check sends one HEAD for the
+`.log` and one for the `.index` of at most 64 such segments a job, in the same
+housekeeping jobs as the check above and under its limit of 4 jobs a shard. A
+job of the check above goes first. A `.log` of the recorded size, CRC32C,
+offsets and hash, beside an `.index` of a whole number of entries, proves the
+segment stored: the replica records the advance in its chain, and the segment
+leaves the disk as the topic's local retention says. The timestamps in the
+metadata are not compared. A segment that the store lacks, or holds
+otherwise, is logged as a warning, stays on disk and is checked again once the
+floor moves. A store that does not answer is asked again at the next run.
+Boot never waits for the store for this.
 
 A committed delete of a partition, or of the topic or stream that holds it,
 queues the delete of the partition's objects in the memory of the metadata
