@@ -405,6 +405,45 @@ fn given_a_primary_elect_when_a_checkpoint_passes_its_merged_head_should_keep_th
     assert_eq!(elect.commit_min(), PASSED);
 }
 
+/// A `StartView` can install another log at the head and commit point this
+/// backup already holds, with the journal untouched. The snapshot of the old
+/// log still matches those numbers, and the next vote would present the old
+/// head under the adopted view, where the merge reads it as canonical.
+#[test]
+fn given_a_snapshot_when_a_start_view_replaces_the_head_at_the_same_numbers_should_drop_it() {
+    let history = history();
+    let backup = backup_at(OLD_VIEW, OLD_VIEW, HEAD, HEAD - 1);
+    backup.set_local_dvc_suffix(held(&history, HEAD - 1, HEAD));
+    assert!(!backup.local_dvc_suffix_stale());
+
+    let mut replaced = PrepareHeader {
+        timestamp: at(&history, HEAD).timestamp + 1,
+        view: ADOPTED_VIEW,
+        ..at(&history, HEAD)
+    };
+    replaced.checksum = replaced.identity_checksum();
+    let start_view = make_start_view(ADOPTED_VIEW, HEAD, HEAD - 1, ADOPTED_VIEW_PRIMARY, 0);
+    backup.handle_start_view(
+        PlaneKind::Metadata,
+        start_view.header(),
+        bytemuck::cast_slice(&[replaced, at(&history, HEAD - 1)]),
+    );
+    assert_eq!(backup.log_view(), ADOPTED_VIEW);
+
+    assert!(
+        backup.local_dvc_suffix_stale(),
+        "the snapshot of the replaced log still reads as fresh"
+    );
+    assert!(
+        dvc_of(&backup)
+            .suffix
+            .headers()
+            .iter()
+            .all(|header| header.checksum != at(&history, HEAD).checksum),
+        "the vote presents the replaced head under view {ADOPTED_VIEW}"
+    );
+}
+
 #[test]
 fn given_a_deadlocked_merge_when_adopting_a_later_view_should_clear_the_deadlock() {
     let candidate = backup_in(PARTITION_GROUP, OLD_VIEW, OLD_VIEW, HEAD, HEAD);

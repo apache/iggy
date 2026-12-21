@@ -1102,6 +1102,10 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         let announced = self.adopt_start_view_suffix(header, suffix);
         *self.adopted_view.borrow_mut() = Some(adopted);
         self.adopted_view_dirty.set(true);
+        // The snapshot describes the log of the previous `log_view`. A view that
+        // keeps the head, the commit point and the journal would leave it
+        // matching its tag, and the next vote would present it under this view.
+        self.invalidate_local_dvc_suffix();
         self.sequencer.set_sequence(announced);
         // Settle a gated suffix's fate as a backup too, so a later election inherits
         // a decided barrier rather than a latched one.
