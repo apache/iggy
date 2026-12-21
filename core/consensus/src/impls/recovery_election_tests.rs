@@ -261,6 +261,8 @@ impl Cluster {
                 self.receive_do_view_change(from, to, action)
             }
             VsrAction::SendRequestStartView { view, group } => {
+                // The shard stamps each probe with the prober's incarnation.
+                let incarnation = self.replica(from).incarnation();
                 let probe = message(0, |header: &mut RequestStartViewHeader| {
                     header.command = Command::RequestStartView;
                     header.cluster = 1;
@@ -268,6 +270,7 @@ impl Cluster {
                     header.replica = from;
                     header.view = *view;
                     header.group = *group;
+                    header.incarnation = incarnation;
                 });
                 receiver.handle_request_start_view(plane, probe.header())
             }

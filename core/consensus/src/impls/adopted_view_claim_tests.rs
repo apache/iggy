@@ -34,7 +34,7 @@ use crate::view_change_quorum::{
 };
 use crate::vsr_timeout::TimeoutKind;
 use crate::{
-    HistoryRecovery, LocalPipeline, MergeOutcome, RepairEvidence, ViewChangeReason,
+    HistoryRecovery, LocalPipeline, MergeOutcome, RecoveryReply, RepairEvidence, ViewChangeReason,
     merge_dvc_quorum,
 };
 use iggy_binary_protocol::{DoViewChangeHeader, StartViewChangeHeader, StartViewHeader};
@@ -429,6 +429,57 @@ fn given_a_live_backup_probing_behind_a_newer_view_when_a_stale_start_view_of_it
         backup.sequencer().current_sequence(),
         ACKED_HEAD,
         "a StartView sent earlier in view {OLD_VIEW} rewound the acknowledged head"
+    );
+}
+
+/// A restarted replica whose own durable view is above every answer to its
+/// probe accepts a `StartView` of that view only when it echoes this boot's
+/// incarnation.
+#[test]
+fn given_a_replica_bound_at_its_own_view_when_an_unsolicited_start_view_of_that_view_arrives_should_keep_its_head()
+ {
+    const ACKED_HEAD: u64 = 3;
+    const COMMIT: u64 = 2;
+    let mut restarted =
+        VsrConsensus::new(1, BACKUP, 3, METADATA_GROUP, NoopBus, LocalPipeline::new());
+    restarted.restore_view(ViewRestore {
+        durable_view: Some((OLD_VIEW, OLD_VIEW)),
+        view_fallback: None,
+        seed_view: None,
+    });
+    restarted.restore_history(
+        HistoryRecovery::Certified {
+            view: OLD_VIEW,
+            truncate_from: None,
+        },
+        (ACKED_HEAD, 0),
+        None,
+    );
+    restarted.sequencer().set_sequence(ACKED_HEAD);
+    restarted.restore_commit_state(COMMIT, COMMIT);
+    restarted.set_incarnation(0x1234);
+    restarted.require_recovery_view();
+    // Both other voters answer from a view below this replica's own view.
+    for member in [OLD_PRIMARY, ADOPTED_VIEW_PRIMARY] {
+        restarted.record_recovery_view(RecoveryReply {
+            member,
+            view: 0,
+            trusted: true,
+            history: CopyHistory::Recorded,
+            unserved: false,
+            retired: 0,
+        });
+    }
+    assert!(!restarted.awaits_recovery_view());
+    assert_eq!(restarted.view(), OLD_VIEW);
+
+    // The primary of the view sent it before this replica restarted.
+    let stale = make_start_view(OLD_VIEW, COMMIT, COMMIT, OLD_PRIMARY, 0);
+    restarted.handle_start_view(PlaneKind::Metadata, stale.header(), &[]);
+    assert_eq!(
+        restarted.sequencer().current_sequence(),
+        ACKED_HEAD,
+        "a StartView of view {OLD_VIEW} sent before the restart truncated op {ACKED_HEAD}"
     );
 }
 

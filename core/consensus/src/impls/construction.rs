@@ -1378,7 +1378,11 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             namespace_raw = self.group,
             "Every other voter answered the recovery probe of this boot, so its view is bound."
         );
-        self.view.set(self.view().max(recovery.highest));
+        // The durable view of this replica floors the bound, so a `StartView` of
+        // that view must echo this boot's incarnation too: one sent before the
+        // restart can name a head below an op this replica acknowledged.
+        recovery.highest = recovery.highest.max(self.view());
+        self.view.set(recovery.highest);
         self.start_view_change_view.set(self.view());
         self.probe_attempts.set(0);
         // The view is bound, so ask its primary at once, not one interval later.
