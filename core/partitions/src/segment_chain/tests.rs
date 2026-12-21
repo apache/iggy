@@ -359,7 +359,7 @@ fn given_advances_waiting_for_segments_when_one_seals_should_settle_only_those_i
         valid_len: HEADER_SIZE as u64,
         torn_tail: false,
     };
-    let mut chain = SegmentChain::load(String::new(), LiveChain::new(&empty), None);
+    let (mut chain, _) = SegmentChain::load(String::new(), LiveChain::new(&empty), None);
     // The first ends its segment, the second ends inside the next one, and
     // the third is two segments ahead.
     for up_to in [9, 14, 29] {
@@ -381,7 +381,38 @@ fn given_advances_waiting_for_segments_when_one_seals_should_settle_only_those_i
         Vec::<u64>::new()
     );
     assert_eq!(waiting(&chain), Vec::<u64>::new());
-    assert_eq!(chain.diverged().iter().copied().collect::<Vec<_>>(), [14]);
+    assert_eq!(chain.diverged().keys().copied().collect::<Vec<_>>(), [14]);
+}
+
+/// Boot settles every recorded advance again, and reports each one that a
+/// sealed segment contradicts, as an append does.
+#[test]
+fn given_an_advance_a_sealed_segment_contradicts_when_loading_should_return_and_carry_it() {
+    let advanced = |up_to, hash| {
+        ChainRecord::Advanced(crate::tiered_floor::AdvanceTieredFloor {
+            start: up_to,
+            up_to,
+            hash,
+        })
+    };
+    let records = [
+        ChainRecord::Sealed(segment(0, HashSource::CommitPath)),
+        ChainRecord::Sealed(segment(10, HashSource::CommitPath)),
+        advanced(9, [7; 32]),
+        advanced(19, [9; 32]),
+    ];
+    let chain = decode_chain(&chain_bytes(&records)).unwrap();
+
+    let (chain, diverged) = SegmentChain::load(String::new(), LiveChain::new(&chain), None);
+
+    assert_eq!(diverged, [19]);
+    assert!(chain.evictable(0, 9));
+    let snapshot = chain.snapshot(&[], std::iter::empty());
+    assert!(
+        snapshot.records.contains(&advanced(19, [9; 32])),
+        "{:?}",
+        snapshot.records
+    );
 }
 
 #[test]

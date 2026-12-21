@@ -18,7 +18,7 @@
 //! A tiered partition's chain crossing a state transfer.
 
 use super::eviction::{KEEP_NOTHING, chain_records, confirm, evict, reboot};
-use super::floor_eviction::advance_over;
+use super::floor_eviction::{advance_over, apply};
 use super::remote_poll::{attach, layout};
 use super::segment_chain::{PREFIX, tiered_partition};
 use super::*;
@@ -537,6 +537,43 @@ async fn given_an_advance_not_yet_in_the_chain_when_its_chain_is_installed_shoul
     Box::pin(evict(&mut rebooted, u64::MAX, KEEP_NOTHING)).await;
 
     assert_eq!(locations(&rebooted)[0], SegmentLocation::Remote);
+}
+
+/// A committed advance that the sender's own segment contradicts. The
+/// receiver takes the sender's bytes, so it holds the same contradiction,
+/// and keeps it across a restart.
+#[compio::test]
+async fn given_a_diverged_advance_when_its_chain_is_installed_should_carry_the_divergence() {
+    let (directory, origin) = Box::pin(tiered_partition(&segment_records(RECEIVER_OPS), 0)).await;
+    let mut origin = Box::new(origin);
+    let other_bytes = AdvanceTieredFloor {
+        hash: [9; 32],
+        ..Box::pin(advance_over(directory.path(), (0, 1))).await
+    };
+    Box::pin(apply(&mut origin, RECEIVER_OPS, other_bytes)).await;
+    assert_eq!(origin.tiered_divergences(), [1]);
+
+    let offer = Box::pin(serve_offer(&mut origin)).await;
+
+    assert!(
+        offered_chain(&offer)
+            .records
+            .contains(&ChainRecord::Advanced(AdvanceTieredFloor {
+                start: 1,
+                ..other_bytes
+            })),
+        "{:?}",
+        offered_chain(&offer).records
+    );
+    let root = tempfile::tempdir().unwrap();
+    let (config, mut receiver) = Box::pin(receiver_on_disk(root.path())).await;
+    receiver.register_builtin_state_machines().unwrap();
+    Box::pin(install_offer_with_reuse(&mut receiver, &offer)).await;
+    assert_eq!(receiver.tiered_divergences(), [1]);
+    drop(receiver);
+
+    let rebooted = Box::pin(reboot(&config)).await;
+    assert_eq!(rebooted.tiered_divergences(), [1]);
 }
 
 /// A rebuilt replica holds the sender's records and front, keeps no bytes of

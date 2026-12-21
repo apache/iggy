@@ -800,6 +800,13 @@ where
     /// that this replica's segments contradict, and stage the eviction of the
     /// segments an advance confirmed.
     pub(super) fn chain_settled(&mut self, diverged: &[u64]) {
+        self.report_divergences(diverged);
+        self.stage_eviction(IggyTimestamp::now());
+    }
+
+    /// Report the advances, by the last offset they cover, that this
+    /// replica's segments contradict.
+    pub(crate) fn report_divergences(&self, diverged: &[u64]) {
         for up_to in diverged {
             error!(
                 target: "partitions::iggy_partition",
@@ -808,7 +815,6 @@ where
                 "a tiered floor advance does not match this replica's segment, which stays on disk"
             );
         }
-        self.stage_eviction(IggyTimestamp::now());
     }
 
     /// The last offsets of the floor advances that this replica's own
@@ -819,7 +825,7 @@ where
     pub fn tiered_divergences(&self) -> Vec<u64> {
         self.segment_chain
             .as_ref()
-            .map_or_default(|chain| chain.diverged().iter().copied().collect())
+            .map_or_default(|chain| chain.diverged().keys().copied().collect())
     }
 
     /// Keep what the topic says stays on local disk, for the evictions that a
