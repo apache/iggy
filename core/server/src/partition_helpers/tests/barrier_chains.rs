@@ -206,11 +206,18 @@ async fn evict_the_kept_segments(
     write_receipt_checkpoint(&wal, config, namespace, 8, 8);
     journal.checkpoint(8).await.unwrap();
     drop(journal);
+    Box::pin(evict_and_store(config, barrier)).await;
+    runtime
+}
+
+/// Remove segment 0, evict segments 2 and 4, and store `barrier` as the
+/// offset of a consumer.
+async fn evict_and_store(config: &ServerConfig, barrier: u64) {
     let partitions_config = solo_partitions_config(config);
     for start_offset in [0, 2, 4] {
         std::fs::remove_file(partitions_config.get_messages_path(1, 1, 0, start_offset)).unwrap();
     }
-    let _ = std::fs::remove_file(partitions_config.get_index_path(1, 1, 0, 0));
+    std::fs::remove_file(partitions_config.get_index_path(1, 1, 0, 0)).unwrap();
     // Only the name of a file below the front counts.
     for start_offset in [2, 4] {
         std::fs::write(partitions_config.get_index_path(1, 1, 0, start_offset), []).unwrap();
@@ -223,7 +230,6 @@ async fn evict_the_kept_segments(
     )
     .await
     .expect("store the consumer offset");
-    runtime
 }
 
 /// Load the copy of [`namespace`] under `config` as boot does, with the
