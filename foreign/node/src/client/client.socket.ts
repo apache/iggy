@@ -1355,12 +1355,13 @@ export class CommandResponseStream extends EventEmitter {
     });
     // The link reports failures and evictions from inside its socket handlers,
     // whose catch blocks would take a listener exception for a transport
-    // failure, so public listeners run on the next tick instead.
+    // failure, so public listeners run in a microtask instead, which still precedes
+    // the caller's continuation of a connect() that this failure rejects.
     connection.on('error', (error: unknown) => {
       if (connection.ending || this.lifetime.signal.aborted) return;
       // A custom DNS lookup can fail with a value that is not an Error.
       const reported = error instanceof Error ? error : new Error('connection failed', { cause: error });
-      process.nextTick(() => {
+      queueMicrotask(() => {
         // Keep diagnostic link errors separate from EventEmitter's special
         // 'error' event: internal events.once waits must survive link recovery.
         if (!this.lifetime.signal.aborted)
@@ -1387,6 +1388,9 @@ export class CommandResponseStream extends EventEmitter {
       const ownerSignal = AbortSignal.any([this.lifetime.signal, this.sessionLifetime.signal]);
       this.bootstrapFailure = undefined;
       const pending = (async () => {
+        // A synchronous custom lookup runs inside the first dial. Waiting a tick lets
+        // `bootstrapPromise` exist by then, so a call made from the lookup shares this dial.
+        await Promise.resolve();
         const endpoints = [...new Map([this.configuredEndpoint, ...this.knownEndpoints].map((endpoint) => [endpointKey(endpoint), endpoint])).values()];
         const reconnect = this.options.reconnect ?? { enabled: true, interval: 5_000, maxRetries: 12 };
         let dialed = false;

@@ -21,6 +21,15 @@ import { CommandResponseStream, getRawClient } from './client.socket.js';
 import { CommandAPI } from '../wire/command-set.js';
 import { normalizeClientConfig } from './client.config.js';
 
+/** Destroys a raw client and waits for its sockets to close, also when `destroy()` throws. */
+const destroyRawClient = async (client: RawClient): Promise<void> => {
+  try {
+    await client.destroy();
+  } finally {
+    await client.ended;
+  }
+};
+
 /** Every facade call shares one session and its independently multiplexed replica links. */
 export class Client extends CommandAPI {
   readonly _config: ClientConfig;
@@ -28,10 +37,7 @@ export class Client extends CommandAPI {
   /** Holds the public `end` listeners, which run once every client that `destroy()` closes has closed. */
   private readonly ends = new EventEmitter();
   private readonly eventListeners = new WeakMap<object, object>();
-  private readonly destroyPromise: Promise<void>;
-  private resolveDestroy!: () => void;
-  private rejectDestroy!: (error: unknown) => void;
-  private destroying = false;
+  private destroyPromise?: Promise<void>;
 
   constructor(config: ClientConfigOrString) {
     const normalized = normalizeClientConfig(config);
@@ -39,10 +45,6 @@ export class Client extends CommandAPI {
     super(async () => client);
     this._config = normalized;
     this.events = client;
-    this.destroyPromise = new Promise<void>((resolve, reject) => {
-      this.resolveDestroy = resolve;
-      this.rejectDestroy = reject;
-    });
   }
 
   /** Registers a listener for a connection lifecycle event. */
@@ -74,24 +76,28 @@ export class Client extends CommandAPI {
 
   /** Cancels calls immediately and resolves after the final `end` event. */
   destroy(): Promise<void> {
-    if (this.destroying) return this.destroyPromise;
-    this.destroying = true;
-    // Wait for both clients even when one fails, so that `end` never precedes a socket closure.
-    void Promise.allSettled([this.destroyEvents(), this.destroyProvidedClient()]).then((results) => {
-      const failed = results.find((result): result is PromiseRejectedResult => result.status === 'rejected');
-      this.finishDestroy(failed ? () => this.rejectDestroy(failed.reason) : this.resolveDestroy);
-    });
+    if (this.destroyPromise) return this.destroyPromise;
+    let settle!: { resolve: () => void, reject: (error: unknown) => void };
+    // Assigned before cleanup starts, so a listener that calls `destroy()` again shares this shutdown.
+    this.destroyPromise = new Promise<void>((resolve, reject) => { settle = { resolve, reject }; });
+    void this.shutdown().then(settle.resolve, settle.reject);
     return this.destroyPromise;
   }
 
-  private finishDestroy(settle: () => void): void {
-    // Listener exceptions follow EventEmitter semantics, outside a promise chain.
-    process.nextTick(() => {
-      try {
-        this.ends.emit('end');
-      } finally {
-        settle();
-      }
+  private async shutdown(): Promise<void> {
+    // Wait for both clients even when one fails, so that `end` never precedes a socket closure.
+    const results = await Promise.allSettled([destroyRawClient(this.events), this.destroyProvidedClient()]);
+    const failed = results.find((result): result is PromiseRejectedResult => result.status === 'rejected');
+    await new Promise<void>((resolve, reject) => {
+      // Listener exceptions follow EventEmitter semantics, outside a promise chain.
+      process.nextTick(() => {
+        try {
+          this.ends.emit('end');
+        } finally {
+          if (failed) reject(failed.reason);
+          else resolve();
+        }
+      });
     });
   }
 
@@ -100,22 +106,9 @@ export class Client extends CommandAPI {
     return [this.events, event === 'error' ? 'connectionError' : event];
   }
 
-  private async destroyEvents(): Promise<void> {
-    try {
-      this.events.destroy();
-    } finally {
-      await this.events.ended;
-    }
-  }
-
   private async destroyProvidedClient(): Promise<void> {
     const client = await this.clientProvider();
-    if (client === this.events) return;
-    try {
-      await client.destroy();
-    } finally {
-      if (client instanceof CommandResponseStream) await client.ended;
-    }
+    if (client !== this.events) await destroyRawClient(client);
   }
 
   private bindListener<E extends keyof ClientEventMap>(listener: (this: this, ...args: ClientEventMap[E]) => void) {
@@ -148,10 +141,8 @@ export class SimpleClient extends CommandAPI {
    * Destroys the underlying client connection.
    */
   async destroy() {
-    const client = await this.clientProvider();
-    await client.destroy();
+    await destroyRawClient(await this.clientProvider());
   }
-
 }
 
 /**

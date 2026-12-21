@@ -19,7 +19,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { once, type EventEmitter } from 'node:events';
 import { createServer, Socket, type AddressInfo, type Server } from 'node:net';
-import { setImmediate as nextTick } from 'node:timers/promises';
+import { setImmediate as nextTick, setTimeout as sleep } from 'node:timers/promises';
 import { describe, it } from 'node:test';
 import { Client, SimpleClient, SingleClient } from './client.js';
 import { CommandResponseStream, getRawClient, NotConnectedError } from './client.socket.js';
@@ -69,6 +69,14 @@ const clientConfig = (server: Server): ClientConfig => ({
   reconnect: { enabled: false, interval: 0, maxRetries: 0 },
   heartbeatInterval: 0
 });
+
+/** Runs `script` as a module in a child process. The script exits with 0 when its assertions hold. */
+const assertScriptExits = (script: string): void => {
+  const result = spawnSync(process.execPath,
+    ['--import', '@swc-node/register/esm-register', '--input-type=module', '--eval', script],
+    { encoding: 'utf8', timeout: 10_000 });
+  assert.equal(result.status, 0, result.stderr || String(result.error));
+};
 
 const record = (client: Client): string[] => {
   const events: string[] = [];
@@ -304,6 +312,32 @@ describe('Client lifecycle events', () => {
     }
   });
 
+  it('shares the first dial with a connect() made from a synchronous lookup', async () => {
+    const server = await startServer();
+    let accepted = 0;
+    server.server.on('connection', () => { accepted += 1; });
+    let reentered = false;
+    const config = clientConfig(server.server);
+    let raw!: CommandResponseStream;
+    const client: Client = new Client({ ...config, options: { ...config.options, host: 'bootstrap.example.test', family: 4,
+      lookup: (_hostname: string, _options: unknown, callback: (error: null, address: string, family: number) => void) => {
+        if (!reentered) {
+          reentered = true;
+          raw.connect().catch(() => undefined);
+        }
+        callback(null, '127.0.0.1', 4);
+      } } as ClientConfig['options'] });
+    try {
+      raw = await client.clientProvider() as CommandResponseStream;
+      await raw.connect();
+      assert.equal(accepted, 1);
+      await Promise.race([client.destroy(), sleep(2_000).then(() => assert.fail('destroy hung'))]);
+    } finally {
+      await client.destroy();
+      await server.close();
+    }
+  });
+
   it('delivers connected before connect resolves, so disconnect cannot overtake it', async () => {
     const server = await startServer();
     const client = new Client(clientConfig(server.server));
@@ -336,6 +370,21 @@ describe('Client lifecycle events', () => {
       await client.destroy();
       await server.close();
     }
+  });
+
+  it('announces the dial and its error when destroy follows an unreadable CA file', async () => {
+    const server = await startServer();
+    const config = clientConfig(server.server);
+    const client = new Client({ ...config, transport: 'TLS', options: { ...config.options, caFile: '/nonexistent/ca.pem' } });
+    const events = record(client);
+    const raw = await client.clientProvider() as CommandResponseStream;
+    try {
+      await assert.rejects(raw.connect(), TypeError);
+    } finally {
+      await client.destroy();
+      await server.close();
+    }
+    assert.deepEqual(events, ['connecting', 'error', 'end']);
   });
 
   it('shares a reentrant shutdown and closes the provider when a raw reset listener throws', async () => {
@@ -454,6 +503,24 @@ describe('Client lifecycle events', () => {
     }
   });
 
+  it('waits for the close signal of a raw client wrapper whose destroy returns nothing', async () => {
+    const server = await startServer();
+    const inner = new CommandResponseStream(clientConfig(server.server));
+    const destroyInner = inner.destroy.bind(inner);
+    const wrapper = Object.create(inner, {
+      destroy: { value: () => { setTimeout(destroyInner, 25); } }
+    }) as CommandResponseStream;
+    try {
+      await inner.connect();
+      const socket = inner.getReadStream() as Socket;
+      await new SimpleClient(wrapper).destroy();
+      assert.equal(socket.destroyed, true);
+    } finally {
+      destroyInner();
+      await server.close();
+    }
+  });
+
   it('accepts custom raw clients whose synchronous destroy returns a socket', async () => {
     const socket = new Socket();
     const client = new SimpleClient({
@@ -494,8 +561,7 @@ describe('Client lifecycle events', () => {
   });
 
   it('does not turn an end listener exception into an unhandled rejection', () => {
-    const result = spawnSync(process.execPath, [
-      '--import', '@swc-node/register/esm-register', '--input-type=module', '--eval', `
+    assertScriptExits(`
         import { CommandResponseStream } from ${JSON.stringify(new URL('./client.socket.ts', import.meta.url).href)};
         process.on('unhandledRejection', () => process.exit(2));
         process.once('uncaughtException', (error, origin) => {
@@ -505,9 +571,7 @@ describe('Client lifecycle events', () => {
         client.on('end', () => { throw new Error('listener failed'); });
         client.destroy();
         setTimeout(() => process.exit(4), 2000);
-      `
-    ], { encoding: 'utf8', timeout: 10_000 });
-    assert.equal(result.status, 0, result.stderr || String(result.error));
+      `);
   });
 
   it('announces one connecting phase across retry bursts until a link succeeds', async () => {
@@ -610,8 +674,7 @@ describe('Client lifecycle events', () => {
   });
 
   it('keeps connected listener exceptions outside transport retry handling', () => {
-    const result = spawnSync(process.execPath, [
-      '--import', '@swc-node/register/esm-register', '--input-type=module', '--eval', `
+    assertScriptExits(`
         import { createServer } from 'node:net';
         import { once } from 'node:events';
         import { CommandResponseStream } from ${JSON.stringify(new URL('./client.socket.ts', import.meta.url).href)};
@@ -634,15 +697,12 @@ describe('Client lifecycle events', () => {
         client.on('connected', () => { calls += 1; throw new Error('listener failed'); });
         client.sendCommand(${COMMAND_CODE.Ping}, Buffer.alloc(0)).catch(() => process.exit(2));
         setTimeout(() => process.exit(5), 2000);
-      `
-    ], { encoding: 'utf8', timeout: 10_000 });
-    assert.equal(result.status, 0, result.stderr || String(result.error));
+      `);
   });
 
   for (const event of ['eviction', 'connectionError'] as const) {
     it(`keeps ${event} listener exceptions outside eviction handling`, () => {
-      const result = spawnSync(process.execPath, [
-        '--import', '@swc-node/register/esm-register', '--input-type=module', '--eval', `
+      assertScriptExits(`
           import { createServer } from 'node:net';
           import { once } from 'node:events';
           import { CommandResponseStream } from ${JSON.stringify(new URL('./client.socket.ts', import.meta.url).href)};
@@ -672,9 +732,7 @@ describe('Client lifecycle events', () => {
           client.on(${JSON.stringify(event)}, () => { calls += 1; throw new Error('listener failed'); });
           client.sendCommand(${COMMAND_CODE.Ping}, Buffer.alloc(0)).catch(() => {});
           setTimeout(() => process.exit(5), 2000);
-        `
-      ], { encoding: 'utf8', timeout: 10_000 });
-      assert.equal(result.status, 0, result.stderr || String(result.error));
+        `);
     });
   }
 

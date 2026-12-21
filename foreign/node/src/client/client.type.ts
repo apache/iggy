@@ -159,6 +159,8 @@ export type RawClient = {
   disconnect?: () => void,
   /** Destroys the connection. Socket closure is reported through `end`. */
   destroy: () => void,
+  /** Resolves once every socket has closed after `destroy()`. A wrapper exposes it so that callers can wait. */
+  readonly ended?: Promise<void>,
   /** Tracks one facade operation across multiple command submissions. */
   hold?: () => () => void,
   /** Registers an event listener */

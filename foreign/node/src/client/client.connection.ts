@@ -161,8 +161,9 @@ export class IggyConnection extends EventEmitter {
   private async dial(signal?: AbortSignal): Promise<this> {
     try {
       signal?.throwIfAborted();
-      // Queued first, so that a failure while creating the transport follows it.
-      process.nextTick(() => {
+      // Queued first, so that a failure while creating the transport follows it. A microtask
+      // runs before a caller's continuation of the connect() that this dial rejects.
+      queueMicrotask(() => {
         if (!this.cancelled)
           this.emit('connecting');
       });
@@ -305,6 +306,8 @@ export class IggyConnection extends EventEmitter {
   }
 
   private onData(data: Buffer | string): void {
+    // A listener that ran first can fail the link, and a timer started now would outlive it.
+    if (this.failed) return;
     try {
       if (!Buffer.isBuffer(data))
         throw new ProtocolFrameError('socket returned text instead of binary data');
