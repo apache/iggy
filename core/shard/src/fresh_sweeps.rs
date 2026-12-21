@@ -42,8 +42,9 @@
 //!
 //! A shard answers that it cannot tell while a placing partition that is
 //! still committed may be missing batches its group holds: one outside
-//! normal status, one a state transfer is replacing or waits to replace,
-//! one fenced for a rebuild, and one this shard should hold and does not.
+//! normal status, one recovering its storage after a restart, one a state
+//! transfer is replacing or waits to replace, one fenced for a rebuild, and
+//! one this shard should hold and does not.
 //! The sweep then deletes nothing, and the first shard reports it held until
 //! a sweep settles. A partition whose delete committed holds no sweep back.
 //!

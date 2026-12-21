@@ -629,6 +629,49 @@ fn given_a_replica_in_a_view_change_when_it_sweeps_should_delete_nothing() {
     assert!(fresh_objects(&store).contains(&kept));
 }
 
+/// A replica that restarts recovers its storage, and while it does its copy
+/// may miss committed placed batches that name its objects, so its sweeps
+/// delete nothing. Once the recovery ends, an object that nothing names
+/// goes after its grace again.
+#[test]
+fn given_a_restarted_replica_when_its_storage_recovery_ends_should_delete_an_unnamed_object_again()
+{
+    const SENDS: usize = 3;
+    const RESTARTED: u8 = 1;
+    for seed in SCENARIO_SEEDS {
+        let (mut sim, client, store) = placing_cluster(seed);
+        for index in 0..SENDS {
+            send_until_committed(&mut sim, &client, index);
+        }
+        settle_everywhere(&mut sim);
+
+        sim.replica_crash(RESTARTED);
+        restart(&mut sim, RESTARTED, &store);
+        let recovering = |sim: &Simulator| {
+            with_partition(sim, RESTARTED, |copy| {
+                copy.consensus().is_storage_recovering()
+            })
+        };
+        assert!(recovering(&sim), "seed {seed:#x}");
+        let orphan = store_unnamed_object(&store, RESTARTED);
+        step_until_done(&mut sim, |sim| !recovering(sim));
+        assert!(!recovering(&sim), "the recovery ended, seed {seed:#x}");
+        settle_everywhere(&mut sim);
+
+        let now = IggyTimestamp::from(1_700_000_000_000_000);
+        assert!(sweep(&mut sim, RESTARTED, now), "seed {seed:#x}");
+        assert!(
+            sweep(&mut sim, RESTARTED, past_grace(now)),
+            "seed {seed:#x}"
+        );
+        assert!(!fresh_objects(&store).contains(&orphan), "seed {seed:#x}");
+        let served = polled(&mut sim, RESTARTED);
+        for index in 0..SENDS {
+            assert_eq!(holds(&served, &payload(index)), 1, "seed {seed:#x}");
+        }
+    }
+}
+
 /// The seeds every scenario below runs under, one cluster for each.
 const SCENARIO_SEEDS: [u64; 4] = [0x5245_5354, 0x5245_5355, 0x0BAD_5EED, 7];
 

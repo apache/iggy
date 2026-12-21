@@ -2389,8 +2389,9 @@ The first shard of each node sweeps the fresh objects that this replica wrote.
 | `fresh_objects_deleted`           | counter | Fresh objects this replica deleted.                                                                                                               |
 | `fresh_sweeps_held`               | gauge   | 1 while the last sweep deleted nothing because a shard could not tell what it reads.                                                              |
 
-A sweep deletes nothing while a placing partition of this node is rebuilt or waits for a state
-transfer, since the rebuilt copy still reads those objects. `fresh_sweeps_held` is then 1, and
+A sweep deletes nothing while a placing partition of this node is rebuilt, waits for a state
+transfer or recovers its storage after a restart, since the copy still reads those objects or
+repairs batches that name them. `fresh_sweeps_held` is then 1, and
 `fresh_objects` and `fresh_object_oldest_age_seconds` grow until the partition is back. A hold
 that lasts longer than the 10 minutes of grace is also logged as a warning.
 
