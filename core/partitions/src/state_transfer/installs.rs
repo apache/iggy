@@ -313,10 +313,7 @@ where
             InstallPhase::OffsetDirectories if !install.offset_dirs_changed.contains(&true) => {
                 install.phase = InstallPhase::Publish;
             }
-            InstallPhase::Publish => {
-                self.publish_installed_state(&mut install);
-                install.phase = InstallPhase::RetryCheckpoint;
-            }
+            InstallPhase::Publish => self.publish_and_advance_install(&mut install),
             InstallPhase::RetryCheckpoint if self.persistence.is_none() => {
                 install.phase = InstallPhase::WalReset;
             }
@@ -1383,7 +1380,7 @@ where
         self.consumer_offset_capacity_for(kind).clear_stranded(id);
     }
 
-    fn publish_installed_state(&mut self, install: &mut PendingInstall) {
+    fn publish_and_advance_install(&mut self, install: &mut PendingInstall) {
         if let Some(retry_table) = install.retry_table.take() {
             *self.dedup_mut() = retry_table;
         }
@@ -1466,6 +1463,7 @@ where
         self.publish_installed_segments(install);
         self.stats.set_current_offset(end);
         self.forget_whole_end();
+        install.phase = InstallPhase::RetryCheckpoint;
     }
 
     /// Keep the transferred chain, and count every installed segment, the

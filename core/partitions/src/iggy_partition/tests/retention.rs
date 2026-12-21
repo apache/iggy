@@ -666,7 +666,10 @@ async fn given_a_deferred_trim_when_sealing_should_discard_the_removal() {
     };
     let through = MESSAGES_PER_SEGMENT - 1;
     partition.maintenance.retention = Some(through);
-    assert!(partition.retention_is_ready(through));
+    assert_eq!(
+        partition.ready_retention_continuation(),
+        Some(crate::PartitionIoContinuation::Retention)
+    );
     let seal = partition
         .command_request(MIGRATION_SEAL, &target.encode(), 1)
         .unwrap();
@@ -674,7 +677,7 @@ async fn given_a_deferred_trim_when_sealing_should_discard_the_removal() {
     partition.consensus().advance_commit_max(1);
     partition.commit_journal(&super::repair_config()).await;
     assert!(partition.migration_seal().is_some());
-    assert!(!partition.retention_is_ready(through));
+    assert_eq!(partition.ready_retention_continuation(), None);
     assert_eq!(partition.maintenance.retention, None);
     assert_eq!(partition.log.segments().len(), 3);
 }
