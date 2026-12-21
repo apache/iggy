@@ -22,9 +22,9 @@ use iggy_binary_protocol::WireError;
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum AssembleError {
     /// The record after a held piece is neither the rest of its batch nor the
-    /// next batch, or an empty read did not end the peer's log with the held
-    /// piece, so the peer no longer has the rest. The held piece ended before
-    /// `expected`, and the assembler dropped it.
+    /// next batch, or an empty read reached the peer's end, which the read
+    /// that cut the piece had not, so the peer may no longer have the rest.
+    /// The held piece ended before `expected`, and the assembler dropped it.
     #[error(
         "the record at offset {found} does not follow the held one, which ends before {expected}"
     )]
@@ -51,7 +51,8 @@ pub enum AssembleError {
 /// holds such a record until the next reply shows whether the rest follows.
 /// That reply comes at once, because the messages after the cut exist. A read
 /// that reached the last committed message holds nothing back. An empty read
-/// releases the held record only when the peer's log ends with it.
+/// that reaches the peer's end never releases the held record: the peer's
+/// end moved back to it or below, so the peer lost or replaced the batch.
 #[derive(Debug, Default)]
 pub struct BatchAssembler {
     held: Option<FetchedBatch>,
@@ -104,15 +105,15 @@ impl BatchAssembler {
             if partition.reached_end()
                 && let Some(held) = self.held.take()
             {
-                // The peer commits whole batches: only a log that ends with
-                // the held record proves it whole, any other end lost the rest.
-                if partition.current_offset.checked_add(1) != Some(held.end_offset()) {
-                    return Err(AssembleError::Discontinuity {
-                        expected: held.end_offset(),
-                        found: partition.next_offset,
-                    });
-                }
-                whole.push(held);
+                // The read that held the record stopped before the peer's
+                // last committed message. An end at or below the record now
+                // means the peer moved back, and a log restored from an older
+                // state can end there with other batches, so nothing proves
+                // the record whole.
+                return Err(AssembleError::Discontinuity {
+                    expected: held.end_offset(),
+                    found: partition.next_offset,
+                });
             }
             return Ok(());
         }
@@ -274,7 +275,7 @@ mod tests {
     }
 
     #[test]
-    fn given_a_held_batch_when_an_empty_read_reaches_the_end_should_release_it() {
+    fn given_a_held_piece_when_the_peers_end_moves_back_to_it_should_drop_it_and_report_the_gap() {
         let mut assembler = BatchAssembler::new();
         let mut whole = Vec::new();
         assembler
@@ -286,11 +287,21 @@ mod tests {
         assembler
             .push(partition_of(Vec::new(), 5, 1), &mut whole)
             .unwrap();
-        assert!(whole.is_empty());
-        assembler
+        assert!(assembler.held().is_some());
+
+        let error = assembler
             .push(partition_of(Vec::new(), 0, 1), &mut whole)
-            .unwrap();
-        assert_eq!(whole.len(), 1);
+            .unwrap_err();
+
+        assert_eq!(
+            error,
+            AssembleError::Discontinuity {
+                expected: 1,
+                found: 1
+            }
+        );
+        assert!(assembler.held().is_none());
+        assert!(whole.is_empty());
     }
 
     #[test]

@@ -217,16 +217,25 @@ fn given_a_cut_batch_whose_rest_the_origin_removed_when_the_read_comes_back_empt
 }
 
 #[test]
-fn given_a_held_batch_when_the_origins_log_ends_with_it_should_hand_it_over_whole() {
+fn given_a_cut_batch_prefix_when_a_restored_origin_ends_with_it_should_read_again_from_the_shadows_next_offset()
+ {
     let mut follow = PartitionFollow::new();
-    let step = read(&mut follow, 10, reply(vec![piece(10, 0, 2)], 20, 12));
+    // The read stopped at a limit inside the batch 10..14.
+    let step = read(&mut follow, 10, reply(vec![piece(10, 0, 2)], 14, 12));
     assert!(step.handovers.is_empty());
+    assert_eq!(follow.fetch_from(10), 12);
 
-    // The origin lost the offsets after 11, so the batch 10..12 ends its log.
+    // The origin came back from an older state whose log ends at 11.
     let step = read(&mut follow, 10, reply(Vec::new(), 11, 12));
 
-    assert_eq!(spans(&step), [(10, 12, HandoverGap::Next)]);
+    assert_eq!(spans(&step), []);
+    assert_eq!(step.skips, []);
     assert_eq!(step.next, NextRead::Now);
+    assert_eq!(follow.fetch_from(10), 10);
+
+    let step = read(&mut follow, 10, reply(vec![batch(10, 2)], 11, 12));
+
+    assert_eq!(spans(&step), [(10, 12, HandoverGap::Next)]);
 }
 
 #[test]
