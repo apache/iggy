@@ -27,6 +27,13 @@ documentation = "https://iggy.apache.org/docs"
 repository = "https://github.com/apache/iggy"
 publish = false
 
+[features]
+# Test-only, additive: makes the `testing` module public, with batch records
+# built by hand and a peer node on a loopback socket that answers as a test
+# tells it to, so that a crate can test what it does over a link. A crate
+# enables it as a dev-dependency. No production caller.
+testing = []
+
 [dependencies]
 async-channel = { workspace = true }
 bytemuck = { workspace = true }

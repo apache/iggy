@@ -18,6 +18,12 @@
 //! Test support: batch records built by hand and a peer node on a loopback
 //! socket that answers as a test tells it to.
 
+#![expect(
+    clippy::unwrap_used,
+    clippy::missing_panics_doc,
+    reason = "a test double stops at the first broken assumption"
+)]
+
 use crate::fetch::{FetchedBatch, FetchedPartition};
 use bytes::{BufMut, BytesMut};
 use compio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -46,13 +52,16 @@ use std::net::SocketAddr;
 use std::rc::Rc;
 use std::sync::Arc;
 
+/// The partition id that [`fetched_batch`] writes into its batch header.
 pub const TEST_PARTITION: u64 = 7;
+/// The user id that a [`FakePeer`] signs every session in as.
 pub const TEST_USER: u32 = 7;
 const FIRST_SESSION: u64 = 100;
 
 /// One batch record whose messages have the offsets `base_offset +
 /// first_delta` and up, as the peer sends the piece of a batch that starts at
 /// message `first_delta`.
+#[must_use]
 pub fn batch_record(
     partition_id: u64,
     base_offset: u64,
@@ -87,6 +96,8 @@ pub fn batch_record(
     record
 }
 
+/// [`batch_record`] of [`TEST_PARTITION`] as a fetch returns it.
+#[must_use]
 pub fn fetched_batch(base_offset: u64, first_delta: u32, payloads: &[&str]) -> FetchedBatch {
     let record = batch_record(TEST_PARTITION, base_offset, first_delta, payloads);
     let mut buffer = Owned::zeroed(FetchedBatch::HEADER_ROOM);
@@ -96,6 +107,7 @@ pub fn fetched_batch(base_offset: u64, first_delta: u32, payloads: &[&str]) -> F
 
 /// [`fetched_batch`] with its header changed by `edit`. `resign` gives the
 /// piece a checksum that matches the changed header.
+#[must_use]
 pub fn fetched_batch_with(
     base_offset: u64,
     first_delta: u32,
@@ -115,6 +127,8 @@ pub fn fetched_batch_with(
     FetchedBatch::from_buffer(buffer).unwrap()
 }
 
+/// A read partition that holds `batches`.
+#[must_use]
 pub fn partition_of(
     batches: Vec<FetchedBatch>,
     current_offset: u64,
@@ -137,14 +151,17 @@ pub fn partition_of(
 /// A request as the fake peer received it.
 #[derive(Debug, Clone)]
 pub struct Request {
-    pub(crate) header: RequestHeader,
+    /// The header the request came with.
+    pub header: RequestHeader,
     /// The command code of a request that is not replicated, else zero.
-    pub(crate) code: u32,
-    pub(crate) payload: Vec<u8>,
+    pub code: u32,
+    /// The body after the header.
+    pub payload: Vec<u8>,
     /// Which accepted connection carried it, from zero.
-    pub(crate) connection: usize,
+    pub connection: usize,
 }
 
+/// How a [`FakePeer`] answers one request.
 pub enum Answer {
     /// Success with this payload.
     Payload(Vec<u8>),
@@ -156,8 +173,11 @@ pub enum Answer {
     Rejected(IggyError),
     /// This body as it is.
     Raw(Vec<u8>),
+    /// No reply.
     Silent,
+    /// The connection closes without a reply.
     Close,
+    /// An eviction of the session for this reason.
     Evict(EvictionReason),
 }
 
@@ -167,7 +187,8 @@ type Handler = Rc<RefCell<dyn FnMut(&Request) -> Option<Answer>>>;
 /// default: sign-ins and binds succeed, pings are answered, and the cluster
 /// has this one node.
 pub struct FakePeer {
-    pub(crate) address: SocketAddr,
+    /// Where the peer listens.
+    pub address: SocketAddr,
     state: Rc<State>,
     _accept: JoinHandle<()>,
 }
@@ -181,11 +202,13 @@ struct State {
 }
 
 impl FakePeer {
-    pub(crate) async fn start(handler: impl FnMut(&Request) -> Option<Answer> + 'static) -> Self {
+    /// A peer on a loopback port of its own, without TLS.
+    pub async fn start(handler: impl FnMut(&Request) -> Option<Answer> + 'static) -> Self {
         Self::start_at("127.0.0.1:0".parse().unwrap(), None, handler).await
     }
 
-    pub(crate) async fn start_at(
+    /// A peer at `address`, behind TLS when `tls` is set.
+    pub async fn start_at(
         address: SocketAddr,
         tls: Option<Arc<rustls::ServerConfig>>,
         handler: impl FnMut(&Request) -> Option<Answer> + 'static,
@@ -228,32 +251,40 @@ impl FakePeer {
         }
     }
 
-    pub(crate) fn requests(&self) -> Vec<Request> {
+    /// Every request received, in order.
+    #[must_use]
+    pub fn requests(&self) -> Vec<Request> {
         self.state.requests.borrow().clone()
     }
 
     /// The requests of command `code` that are not replicated.
-    pub(crate) fn with_code(&self, code: u32) -> Vec<Request> {
+    #[must_use]
+    pub fn with_code(&self, code: u32) -> Vec<Request> {
         self.requests()
             .into_iter()
             .filter(|request| request.code == code)
             .collect()
     }
 
-    pub(crate) fn with_operation(&self, operation: Operation) -> Vec<Request> {
+    /// The requests of `operation`.
+    #[must_use]
+    pub fn with_operation(&self, operation: Operation) -> Vec<Request> {
         self.requests()
             .into_iter()
             .filter(|request| request.header.operation == operation)
             .collect()
     }
 
-    pub(crate) fn connections(&self) -> usize {
+    /// How many connections the peer accepted.
+    #[must_use]
+    pub fn connections(&self) -> usize {
         *self.state.connections.borrow()
     }
 }
 
 /// The roster of a cluster of the nodes at `addresses`, replica ids from
 /// zero, led by the replica `leader`.
+#[must_use]
 pub fn roster(addresses: &[SocketAddr], leader: u8) -> Vec<u8> {
     let nodes = addresses
         .iter()

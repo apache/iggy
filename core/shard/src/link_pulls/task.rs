@@ -1120,10 +1120,14 @@ impl<L: LinkedLogs> TopicPull<L> {
             // chain the read as expected: the reads out do not continue the
             // shadow, so the next one starts a chain at its end.
             pulled.pipeline.reset();
-            if expected != requested {
-                let _: Step = pulled.follow.on_fetched(next, requested, fetched);
-            }
-            return self.after(partition_id, NextRead::Now);
+            // A fence covers the whole incarnation, and a failure waits its
+            // backoff, whatever offset the read started at.
+            let next_read = if expected == requested {
+                NextRead::Now
+            } else {
+                pulled.follow.on_fetched(next, requested, fetched).next
+            };
+            return self.after(partition_id, next_read);
         }
         if fetched.status.is_ok() {
             pulled.catch_up.note_link_read(behind_by_more_than_a_read(

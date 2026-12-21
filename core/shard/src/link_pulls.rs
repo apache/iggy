@@ -50,6 +50,8 @@ mod follow;
 mod pipeline;
 #[cfg(test)]
 mod pipeline_tests;
+#[cfg(test)]
+mod pull_tests;
 mod task;
 #[cfg(test)]
 mod tests;
