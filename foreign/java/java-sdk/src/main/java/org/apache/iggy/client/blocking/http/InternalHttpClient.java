@@ -698,13 +698,13 @@ final class InternalHttpClient implements Closeable {
         } catch (IggyServerException refusal) {
             throw verifyRefusal(request, context, settle(request, context, refusal));
         } catch (IggyMalformedResponseException unreadable) {
-            throw mayCommit(request) && insufficientStorage(context) ? unknownOutcome(unreadable) : unreadable;
+            throw writeAnsweredWith507(request, context) ? unknownOutcome(unreadable) : unreadable;
         } catch (IOException e) {
             boolean unrepeatable = committingPoll(request) || context.getAttribute(WRITE_RETRY) != null;
             if (unrepeatable && Boolean.TRUE.equals(context.getAttribute(ATTEMPTED))) {
                 throw deferredFailure(true, e);
             }
-            if (mayCommit(request) && insufficientStorage(context)) {
+            if (writeAnsweredWith507(request, context)) {
                 throw unknownOutcome("the body of an HTTP 507 could not be read", e);
             }
             throw new IggyConnectionException("HTTP request failed", e);
@@ -752,6 +752,11 @@ final class InternalHttpClient implements Closeable {
             Thread.currentThread().interrupt();
             return false;
         }
+    }
+
+    /** Whether a write got an HTTP 507, which only its body tells apart from a proxy's answer. */
+    private static boolean writeAnsweredWith507(HttpRequest request, HttpContext context) {
+        return mayCommit(request) && insufficientStorage(context);
     }
 
     private static boolean insufficientStorage(HttpContext context) {
