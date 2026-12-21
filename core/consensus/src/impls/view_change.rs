@@ -1033,7 +1033,8 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         // Adoption may discard an uncommitted WAL suffix, never a committed prefix. A
         // newer view's head covers every op committed before that view, the skip
         // above keeps what a Normal replica acked in its view, and this guard keeps
-        // what this replica knows is committed. A restarted replica relies on no
+        // what this replica knows is committed, except for commits it never held
+        // (see `may_adopt_below_known_commit`). A restarted replica relies on no
         // StartView sent before its restart reaching it; the incarnation guard
         // enforces that for probe answers when incarnations are set.
         //
@@ -1041,7 +1042,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         // cannot truncate it; the plane sweeps it on every adoption
         // (`reconcile_{metadata,partition}_view_divergence`, above-head branch)
         // before the primary's next prepare can land on a relic.
-        if msg_op < self.commit_max() {
+        if msg_op < self.commit_max() && !self.may_adopt_below_known_commit(msg_op) {
             tracing::warn!(
                 target: "consensus::impls",
                 group = self.group,
@@ -1062,6 +1063,19 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         }
 
         ControlFlow::Continue(())
+    }
+
+    /// Whether a `StartView` with head `msg_op` below `commit_max` discards
+    /// only commits that this replica heard of and never held.
+    ///
+    /// Under `replicated` durability a view change can drop an op with every
+    /// replica that held it (`MergeQuorums::unservable_discards`). A backup
+    /// that learned of its commit from a heartbeat cannot bring it back, and
+    /// refusing the view keeps it out of an idle group for good.
+    fn may_adopt_below_known_commit(&self, msg_op: u64) -> bool {
+        !self.recovered_log_complete.get()
+            && msg_op >= self.commit_min()
+            && msg_op >= self.commit_max().min(self.sequencer.current_sequence())
     }
 
     /// Adopt the view of a `StartView` whose evidence passed: install its log,
@@ -1110,6 +1124,22 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         // later view change must not count it as trusted.
         if !needs_reconciliation {
             self.untrusted_log.set(false);
+        }
+        // The view lost commits this replica never held. Forget them, so that
+        // the prepare that reuses one of their op numbers waits for its own.
+        let lost_known_commit = msg_op < self.commit_max.get();
+        self.adopted_below_known_commit.set(lost_known_commit);
+        if lost_known_commit {
+            tracing::warn!(
+                target: "consensus::impls",
+                group = self.group,
+                replica = self.replica.get(),
+                view = msg_view,
+                op = msg_op,
+                commit_max = self.commit_max.get(),
+                "adopting a view that lost ops this replica heard committed but never held"
+            );
+            self.commit_max.set(msg_commit.max(self.commit_min.get()));
         }
         self.advance_commit_max(msg_commit);
         self.reset_view_change_state();
