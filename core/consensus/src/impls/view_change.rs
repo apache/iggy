@@ -447,6 +447,9 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             namespace_raw = self.group,
             "beginning view probe"
         );
+        // Only the caller knows whether the log survived: see
+        // `handle_normal_heartbeat_timeout`.
+        self.probing_acknowledged_log.set(false);
         self.status.set(Status::Recovering);
         self.probe_attempts.set(0);
         self.withdraw_view_change_vote();
@@ -994,12 +997,16 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         // Within one view the primary's log only grows. A Normal replica already
         // in that log_view must keep its acknowledged head when a StartView arrives
         // late or forwarded prepares overtake it. Only its commit watermark can advance.
-        // Normal only: a restarted replica re-derives its head from a journal that
-        // can still hold a suffix the view discarded. Skipping on that head would
-        // drop the answer to its own probe, and its election would push the
-        // discarded suffix back.
+        // A live replica that probes behind a newer view keeps its head too, as
+        // it never restarted. A restarted replica re-derives its head from a
+        // journal that can still hold a suffix the view discarded. Skipping on
+        // that head would drop the answer to its own probe, and its election
+        // would push the discarded suffix back.
         let head = self.sequencer.current_sequence();
-        if self.status.get() == Status::Normal
+        let status = self.status.get();
+        let holds_acknowledged_head = status == Status::Normal
+            || (status == Status::Recovering && self.probing_acknowledged_log.get());
+        if holds_acknowledged_head
             && !self.view_log_unproven()
             && msg_view == self.log_view.get()
             && msg_op <= head
@@ -1084,6 +1091,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         self.merge_deadlocked.set(false);
         self.status.set(Status::Normal);
         self.rejoined_on_recovered_log.set(false);
+        self.probing_acknowledged_log.set(false);
         self.ceded_primaryship.set(false);
         // The view's log comes from a settled primary, but until repair fills this
         // replica's holes from it the log can still lack acknowledged ops, so a

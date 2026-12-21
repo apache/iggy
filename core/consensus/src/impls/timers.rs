@@ -383,6 +383,10 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
                 "heartbeat timed out behind a newer view; probing to catch up"
             );
             self.begin_view_probe();
+            // Normal in its view until now, so its journal holds every op it
+            // acknowledged there, unless a repair is still filling the log.
+            self.probing_acknowledged_log
+                .set(!self.view_log_unproven.get());
             return Vec::new();
         }
 
@@ -629,6 +633,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         }
         self.view.set(new_view);
         self.status.set(Status::ViewChange);
+        self.probing_acknowledged_log.set(false);
         self.reset_view_change_state();
         self.unprove_superseded_merge();
         self.sent_own_start_view_change.set(true);

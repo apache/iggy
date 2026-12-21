@@ -276,6 +276,7 @@ where
             recovery_election_allowed,
             recovered_log_complete,
             rejoined_on_recovered_log,
+            probing_acknowledged_log,
             untrusted_log,
             untrusted_view_change_timeouts,
             storage_recovering,
@@ -389,6 +390,8 @@ where
             .replace(recovered_log_complete.into_inner());
         self.rejoined_on_recovered_log
             .replace(rejoined_on_recovered_log.into_inner());
+        self.probing_acknowledged_log
+            .replace(probing_acknowledged_log.into_inner());
         self.untrusted_log.replace(untrusted_log.into_inner());
         self.untrusted_view_change_timeouts
             .replace(untrusted_view_change_timeouts.into_inner());
@@ -901,6 +904,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             recovery_election_allowed: Cell::new(true),
             recovered_log_complete: Cell::new(true),
             rejoined_on_recovered_log: Cell::new(false),
+            probing_acknowledged_log: Cell::new(false),
             untrusted_log: Cell::new(false),
             untrusted_view_change_timeouts: Cell::new(0),
             storage_recovering: Cell::new(false),
