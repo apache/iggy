@@ -33,7 +33,7 @@ use futures::future::LocalBoxFuture;
 use iggy_common::{IggyExpiry, IggyTimestamp};
 use iggy_object_store::{
     InlineTierExecutor, MemoryStore, ObjectStore, ObjectStoreError, PutBody, PutOptions,
-    PutOutcome, SegmentKey, SegmentMetadata, SegmentObject, TierJobCancelled,
+    PutOutcome, SegmentKey, SegmentMetadata, SegmentObject, TierJobCancelled, UserMetadata,
 };
 use server_common::disk_io::{BLOCK_SIZE, DataFile, DiskIo, direct_test_supported};
 use std::cell::{Cell, RefCell};
@@ -416,6 +416,76 @@ async fn given_objects_in_the_store_when_uploading_should_accept_its_own_and_ref
         assert!(!failure.is_transient());
         assert_eq!(object(&store, &log_key).await, other);
         assert_eq!(store.len(), 1, "the index did not follow a refused log");
+    }
+
+    // The same bytes under metadata that describes the segment otherwise are
+    // a divergence too, except for the largest timestamp, which replicas can
+    // recover otherwise.
+    let recorded = SegmentMetadata::from(&next.record);
+    let described = [
+        (
+            "max_timestamp",
+            SegmentMetadata {
+                max_timestamp: recorded.max_timestamp + 1,
+                ..recorded
+            },
+        ),
+        (
+            "size",
+            SegmentMetadata {
+                size: recorded.size + 1,
+                ..recorded
+            },
+        ),
+        (
+            "start_timestamp",
+            SegmentMetadata {
+                start_timestamp: recorded.start_timestamp + 1,
+                ..recorded
+            },
+        ),
+        (
+            "end_timestamp",
+            SegmentMetadata {
+                end_timestamp: recorded.end_timestamp + 1,
+                ..recorded
+            },
+        ),
+        (
+            "starts_after_gap",
+            SegmentMetadata {
+                starts_after_gap: !recorded.starts_after_gap,
+                ..recorded
+            },
+        ),
+    ];
+    let recorded_log = log[..usize::try_from(next.record.size).unwrap()].to_vec();
+    for (field, metadata) in described {
+        let store = MemoryStore::new();
+        let options = PutOptions {
+            metadata: UserMetadata::from(&metadata),
+            crc32c: Some(next.record.crc32c),
+            ..PutOptions::default()
+        };
+        store
+            .put(
+                &log_key,
+                PutBody::from_bytes(recorded_log.clone()),
+                &options,
+            )
+            .await
+            .unwrap();
+
+        let outcome = upload(&store, &next).await;
+
+        if field == "max_timestamp" {
+            assert!(outcome.is_ok(), "{field}: {outcome:?}");
+        } else {
+            assert!(
+                matches!(&outcome, Err(UploadError::Diverged { key }) if *key == log_key),
+                "{field}: {outcome:?}"
+            );
+        }
     }
 }
 

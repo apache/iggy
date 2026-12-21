@@ -821,10 +821,48 @@ async fn given_a_store_that_does_not_answer_when_the_floor_repair_runs_should_as
     assert_eq!(locations(&partition), [REMOTE, LOCAL, LOCAL]);
 }
 
+/// A change of one field of a segment's metadata.
+type MetadataShift = fn(&mut SegmentMetadata);
+
+/// A rebuilt chain takes the other fields from the object, and gap recovery
+/// reads where a segment starts after a gap, so only the largest timestamp
+/// may differ.
+#[compio::test]
+async fn given_a_stored_object_whose_metadata_differs_beyond_its_largest_timestamp_when_the_floor_repair_runs_should_keep_the_segment()
+ {
+    let shifts: [(&str, MetadataShift); 3] = [
+        ("start_timestamp", |metadata| metadata.start_timestamp += 1),
+        ("end_timestamp", |metadata| metadata.end_timestamp += 1),
+        ("starts_after_gap", |metadata| {
+            metadata.starts_after_gap = !metadata.starts_after_gap;
+        }),
+    ];
+    for (field, shift) in shifts {
+        let root = tempfile::tempdir().unwrap();
+        let (_directory, mut partition) =
+            Box::pin(partition_with_an_unrecorded_floor(root.path())).await;
+        let (id, asked) = floor_repair_job(&mut partition);
+        let mut other = SegmentMetadata::from(&asked[0]);
+        shift(&mut other);
+        let report = SegmentVerifyReport {
+            answered: vec![stored_heads(asked[0], &other)],
+            unanswered: None,
+        };
+
+        assert_eq!(
+            partition.finish_floor_repair(id, &Ok(report)),
+            Some(0),
+            "{field}"
+        );
+        Box::pin(evict(&mut partition, SEALED[0].1, KEEP_NOTHING)).await;
+        assert_eq!(locations(&partition), [LOCAL, LOCAL, LOCAL], "{field}");
+    }
+}
+
 /// Boot recovery can record another `max_timestamp` for the same bytes than
 /// the replica that uploaded them.
 #[compio::test]
-async fn given_a_stored_object_whose_timestamps_differ_from_the_record_when_the_floor_repair_runs_should_confirm_the_segment()
+async fn given_a_stored_object_whose_largest_timestamp_differs_from_the_record_when_the_floor_repair_runs_should_confirm_the_segment()
  {
     let root = tempfile::tempdir().unwrap();
     let (directory, mut partition) =

@@ -780,11 +780,11 @@ store on each run of the message cleaner, once its chain records every
 advance it applied and takes appends again. The check sends one HEAD for the
 `.log` and one for the `.index` of at most 64 such segments a job, in the same
 housekeeping jobs as the check above and under its limit of 4 jobs a shard. A
-job of the check above goes first. A `.log` of the recorded size, CRC32C,
-offsets and hash, beside an `.index` of a whole number of entries, proves the
+job of the check above goes first. A `.log` that the check above counts as
+verified, beside an `.index` of a whole number of entries, proves the
 segment stored: the replica records the advance in its chain, and the segment
-leaves the disk as the topic's local retention says. The timestamps in the
-metadata are not compared. A segment that the store lacks, or holds
+leaves the disk as the topic's local retention says. Only the largest timestamp
+in the metadata may differ. A segment that the store lacks, or holds
 otherwise, is logged as a warning and stays on disk. It is checked again once
 the floor moves, or else after two runs, a wait that doubles with each such
 answer up to 64 runs, so a segment the primary stores again later still

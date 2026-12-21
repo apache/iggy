@@ -26,9 +26,8 @@ use futures::FutureExt;
 use futures::future::LocalBoxFuture;
 use iggy_common::IggyTimestamp;
 use iggy_object_store::{
-    KeyLayout, ObjectMeta, ObjectPrefix, ObjectStore, ObjectStoreError, SegmentKey,
-    SegmentMetadata, SegmentObject, TierExecutor, TierJobClass, TierJobRequest, TierScope,
-    TierScopeToken,
+    KeyLayout, ObjectPrefix, ObjectStore, ObjectStoreError, SegmentKey, SegmentObject,
+    TierExecutor, TierJobClass, TierJobRequest, TierScope, TierScopeToken,
 };
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
@@ -37,9 +36,9 @@ use tracing::{debug, error, info, warn};
 use crate::IggyPartition;
 use crate::segment_chain::SegmentRecord;
 use crate::segment_verify::{
-    Divergence, Finding, ObjectHead, SEGMENT_VERIFY_BATCH_MAX, SegmentHeads, SegmentVerifies,
-    SegmentVerifyJob, SegmentVerifyOutcome, SegmentVerifyReport, Transition, Unanswered,
-    VerifyBegin, VerifyTally, index_divergence, log_divergence, log_metadata_differs,
+    Finding, ObjectHead, SEGMENT_VERIFY_BATCH_MAX, SegmentHeads, SegmentVerifies, SegmentVerifyJob,
+    SegmentVerifyOutcome, SegmentVerifyReport, Transition, Unanswered, VerifyBegin, VerifyTally,
+    index_divergence, log_divergence, log_metadata_differs,
 };
 use crate::tiered_floor::AdvanceTieredFloor;
 
@@ -616,7 +615,7 @@ fn stored_copy_finding(heads: &SegmentHeads) -> Option<Finding> {
     let ObjectHead::Found(log) = &heads.log else {
         return Some(Finding::Missing(SegmentObject::Log));
     };
-    if let Some(divergence) = stored_log_divergence(log, &heads.record) {
+    if let Some(divergence) = log_divergence(log, &heads.record) {
         return Some(Finding::Diverged(SegmentObject::Log, divergence));
     }
     match &heads.index {
@@ -624,21 +623,6 @@ fn stored_copy_finding(heads: &SegmentHeads) -> Option<Finding> {
             .map(|divergence| Finding::Diverged(SegmentObject::Index, divergence)),
         Some(ObjectHead::NotFound) | None => Some(Finding::Missing(SegmentObject::Index)),
     }
-}
-
-/// [`log_divergence`], except that metadata describing the recorded offsets,
-/// size and hash describes the same bytes whatever its timestamps say: boot
-/// recovery can record another `max_timestamp` for them.
-fn stored_log_divergence(held: &ObjectMeta, record: &SegmentRecord) -> Option<Divergence> {
-    log_divergence(held, record).filter(|divergence| {
-        *divergence != Divergence::Metadata
-            || !SegmentMetadata::try_from(&held.metadata).is_ok_and(|metadata| {
-                metadata.start_offset == record.start_offset
-                    && metadata.end_offset == record.end_offset
-                    && metadata.size == record.size
-                    && metadata.hash == record.hash
-            })
-    })
 }
 
 fn log_unanswered(namespace_raw: u64, unanswered: &Unanswered, postponed: bool) {

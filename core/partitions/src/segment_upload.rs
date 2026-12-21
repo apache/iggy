@@ -47,7 +47,7 @@ use crate::iggy_index::IGGY_INDEX_SIZE;
 use crate::remote_segments::IndexCheck;
 use crate::segment_chain::{SegmentHasher, SegmentRecord};
 use crate::segment_recovery::MAX_RECOVERABLE_BATCH_BYTES;
-use crate::segment_verify::{index_divergence, log_metadata_differs};
+use crate::segment_verify::{index_divergence, log_divergence, log_metadata_differs};
 use crate::state_transfer::{ChunkHasher, hash_segment_range};
 use tracing::warn;
 
@@ -242,10 +242,10 @@ async fn upload_segment_at<S: ObjectStore>(
 /// `.index` under `index_key`.
 ///
 /// An object that is there already counts as stored when it is the same one:
-/// a `.log` of the recorded size and checksum whose metadata names the
-/// recorded offsets and hash, and an `.index` that holds whole entries. A
-/// retried upload and one that a new primary repeats both meet their own
-/// objects this way, also where that primary recorded other timestamps.
+/// a `.log` of the recorded size and checksum whose metadata describes the
+/// recorded segment, and an `.index` that holds whole entries. A retried
+/// upload and one that a new primary repeats both meet their own objects
+/// this way, also where that primary recorded another largest timestamp.
 ///
 /// # Errors
 /// [`UploadError::MediaFault`] when the local files are not what the chain
@@ -352,15 +352,15 @@ pub async fn store_segment<S: ObjectStore>(
         Ok(()) => {}
         Err(ObjectStoreError::PreconditionFailed { .. }) => {
             let held = store.head(&log_key).await.map_err(UploadError::Store)?;
-            if !holds_recorded_log(&held, record) {
+            if log_divergence(&held, record).is_some() {
                 return Err(UploadError::Diverged { key: log_key });
             }
             if log_metadata_differs(&held, record) {
                 warn!(
                     key = log_key,
                     start_offset = record.start_offset,
-                    "the store holds the segment's bytes under metadata that differs from this \
-                     replica's record"
+                    "the store holds the segment's bytes under another largest timestamp than \
+                     this replica records"
                 );
             }
         }
@@ -413,20 +413,6 @@ pub fn is_recorded_log(held: &ObjectMeta, record: &SegmentRecord) -> bool {
 /// no record says more of it.
 pub const fn is_whole_index(held: &ObjectMeta) -> bool {
     held.size != 0 && held.size.is_multiple_of(IGGY_INDEX_SIZE as u64)
-}
-
-/// Whether `held`, the object under a segment's `.log` key, holds the bytes
-/// `record` describes: of the recorded size, with the recorded CRC32C when the
-/// store keeps one, and with metadata that names the recorded offsets and
-/// hash. The rest of the metadata is not compared, since another primary may
-/// have recorded other timestamps for the same bytes.
-fn holds_recorded_log(held: &ObjectMeta, record: &SegmentRecord) -> bool {
-    held.size == record.size
-        && held.crc32c.is_none_or(|crc32c| crc32c == record.crc32c)
-        && SegmentMetadata::try_from(&held.metadata).is_ok_and(|metadata| {
-            (metadata.start_offset, metadata.end_offset, metadata.hash)
-                == (record.start_offset, record.end_offset, record.hash)
-        })
 }
 
 /// Put `body` under `key` with the create-only `options`, unless an object
