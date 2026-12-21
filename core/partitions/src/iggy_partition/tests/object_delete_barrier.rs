@@ -1,0 +1,323 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+use super::eviction::{KEEP_NOTHING, confirm, evict};
+use super::object_delete::{pass, past_the_grace_period};
+use super::remote_poll::{attach, layout};
+use super::segment_chain::{PREFIX, tiered_partition};
+use super::*;
+use crate::{ExecutorDeleter, SegmentLocation, upload_segment};
+use iggy_common::PollingStrategy;
+use iggy_object_store::{
+    DeleteOutcome, InlineTierExecutor, ListPage, ListRequest, MemoryStore, ObjectMeta, ObjectRange,
+    ObjectStore, ObjectStoreError, PutBody, PutOptions, PutOutcome, SegmentKey, SegmentObject,
+};
+
+/// Sealed segments of a partition with [`RECEIVER_OPS`] one-message ops, as
+/// `(start offset, end offset)`. The active segment starts at offset 4.
+const SEALED: [(u64, u64); 2] = [(0, 1), (2, 3)];
+
+const CONSUMER: u32 = 7;
+
+fn polling_consumer() -> PollingConsumer {
+    PollingConsumer::Consumer(usize::try_from(CONSUMER).unwrap(), 0)
+}
+
+/// The client that stores the consumer's offsets.
+const CLIENT: u128 = 42;
+
+/// One bucket that several replicas of a partition delete from and read.
+struct Shared(Rc<MemoryStore>);
+
+impl ObjectStore for Shared {
+    async fn put(
+        &self,
+        key: &str,
+        body: PutBody,
+        options: &PutOptions,
+    ) -> Result<PutOutcome, ObjectStoreError> {
+        self.0.put(key, body, options).await
+    }
+
+    async fn get_range(
+        &self,
+        key: &str,
+        range: std::ops::Range<u64>,
+    ) -> Result<ObjectRange, ObjectStoreError> {
+        self.0.get_range(key, range).await
+    }
+
+    async fn head(&self, key: &str) -> Result<ObjectMeta, ObjectStoreError> {
+        self.0.head(key).await
+    }
+
+    async fn delete(&self, keys: &[String]) -> Result<DeleteOutcome, ObjectStoreError> {
+        self.0.delete(keys).await
+    }
+
+    async fn list(&self, request: &ListRequest<'_>) -> Result<ListPage, ObjectStoreError> {
+        self.0.list(request).await
+    }
+}
+
+type SharedDeleter = ExecutorDeleter<InlineTierExecutor<Shared>>;
+
+fn deleter_of(store: &Rc<MemoryStore>) -> SharedDeleter {
+    ExecutorDeleter::new(InlineTierExecutor::new(Shared(Rc::clone(store))), layout())
+}
+
+/// Both keys of the segment that starts at `start_offset`, as a store lists
+/// them.
+fn keys_of(start_offset: u64) -> [String; 2] {
+    [SegmentObject::Index, SegmentObject::Log].map(|object| {
+        layout().segment_key(&SegmentKey {
+            prefix: PREFIX,
+            start_offset,
+            object,
+        })
+    })
+}
+
+fn holds(store: &MemoryStore, start_offset: u64) -> bool {
+    let keys = store.keys();
+    keys_of(start_offset).iter().all(|key| keys.contains(key))
+}
+
+/// Two replicas of a tiered partition over one bucket that holds both sealed
+/// segments. The primary keeps them on disk, and the backup keeps the first
+/// one only in the bucket.
+struct Replicas {
+    _directories: [tempfile::TempDir; 2],
+    primary: Box<IggyPartition<IggyMessageBus>>,
+    backup: Box<IggyPartition<IggyMessageBus>>,
+    store: Rc<MemoryStore>,
+}
+
+async fn replicas() -> Replicas {
+    let records = segment_records(RECEIVER_OPS);
+    let (primary_directory, primary) = Box::pin(tiered_partition(&records, 0)).await;
+    let (backup_directory, mut backup) = Box::pin(tiered_partition(&records, 0)).await;
+    let store = Rc::new(MemoryStore::new());
+    while let Some(next) = backup.next_segment_upload() {
+        upload_segment(&*store, &layout(), &next).await.unwrap();
+        backup.note_segment_uploaded(&next.record);
+    }
+    confirm(&mut backup, &[SEALED[0].0]);
+    Box::pin(evict(&mut backup, SEALED[0].1, KEEP_NOTHING)).await;
+    assert_eq!(backup.log.segments()[0].location, SegmentLocation::Remote);
+    attach(&mut backup, Rc::new(Shared(Rc::clone(&store))));
+    backup.consensus.set_view(1);
+    assert!(!backup.consensus.is_primary());
+    Replicas {
+        _directories: [primary_directory, backup_directory],
+        primary: Box::new(primary),
+        backup: Box::new(backup),
+        store,
+    }
+}
+
+/// Commit a store of `offset` for [`CONSUMER`] by [`CLIENT`], as every
+/// replica applies it.
+async fn commit_store(partition: &mut IggyPartition<IggyMessageBus>, offset: u64) {
+    let op = partition.consensus().commit_min() + 1;
+    let mut body = StoreConsumerOffsetRequest {
+        consumer: WireConsumer::consumer(WireIdentifier::Numeric(CONSUMER)),
+        stream_id: WireIdentifier::Numeric(1),
+        topic_id: WireIdentifier::Numeric(1),
+        partition_id: Some(0),
+        offset,
+        ack: AckLevel::Quorum,
+    }
+    .to_bytes()
+    .to_vec();
+    body.extend_from_slice(&0u64.to_le_bytes());
+    let header_size = std::mem::size_of::<PrepareHeader>();
+    let total = header_size + body.len();
+    let mut message = Message::<PrepareHeader>::new(total);
+    message.as_mut_slice()[header_size..].copy_from_slice(&body);
+    let message = message.transmute_header(|_, header: &mut PrepareHeader| {
+        header.command = Command::Prepare;
+        header.partition_incarnation = partition.created_revision();
+        header.retry_capacity = u32::try_from(consensus::PARTITION_DEDUP_CLIENTS_MAX).unwrap();
+        header.client = CLIENT;
+        header.session = 1;
+        header.request = op;
+        header.operation = Operation::StoreConsumerOffset;
+        header.op = op;
+        header.group = IggyNamespace::new(1, 1, 0).inner();
+        header.size = u32::try_from(total).unwrap();
+    });
+    partition
+        .apply_replicated_operation(message)
+        .await
+        .expect("journal the store");
+    partition.consensus().sequencer().set_sequence(op);
+    partition.consensus().advance_commit_max(op);
+    Box::pin(settle_partition_io(partition, &repair_config())).await;
+    assert_eq!(partition.consensus().commit_min(), op);
+    assert_eq!(
+        partition.get_consumer_offset(polling_consumer()),
+        Some(offset)
+    );
+}
+
+/// Enforce a committed truncation through `up_to_offset`, as the pump does.
+async fn enforce(partition: &mut IggyPartition<IggyMessageBus>, up_to_offset: u64) {
+    Box::pin(partition.remove_sealed_segments_up_to(up_to_offset)).await;
+    Box::pin(settle_partition_io(partition, &repair_config())).await;
+}
+
+fn lead(partition: &mut IggyPartition<IggyMessageBus>) {
+    loop {
+        let view = partition.consensus.view() + 1;
+        partition.consensus.set_view(view);
+        if partition.consensus.is_primary() {
+            break;
+        }
+    }
+    assert!(partition.deletes_objects());
+}
+
+/// Poll [`CONSUMER`] with `strategy`, and return the last offset the poll
+/// read, or the error that stopped it.
+async fn poll(
+    partition: &mut IggyPartition<IggyMessageBus>,
+    strategy: PollingStrategy,
+) -> Result<Option<u64>, IggyError> {
+    let args = PollingArgs::new(strategy, 10, false);
+    let result = partition
+        .build_poll_plan(polling_consumer(), &args, false)
+        .execute()
+        .await;
+    match result.read_error {
+        Some(error) => Err(error),
+        None => Ok(result.last_matching_offset),
+    }
+}
+
+/// Run delete passes on `partition` with the committed watermark
+/// `committed_up_to`: the sweep of a new primary, then one past the grace
+/// period of everything queued so far.
+async fn delete_passes(
+    partition: &mut IggyPartition<IggyMessageBus>,
+    deleter: &SharedDeleter,
+    committed_up_to: u64,
+) {
+    let _: Option<_> = pass(partition, deleter, IggyTimestamp::now(), committed_up_to).await;
+    let _: Option<_> = pass(partition, deleter, past_the_grace_period(), committed_up_to).await;
+}
+
+/// The primary removes the first segment before it applies a store inside
+/// it, and the backup applies the store first, so its barrier keeps the
+/// segment.
+#[compio::test]
+async fn given_a_store_that_a_backup_applied_before_the_truncation_when_the_primary_deletes_should_keep_the_objects_the_backup_reads()
+ {
+    let Replicas {
+        _directories,
+        mut primary,
+        mut backup,
+        store,
+    } = Box::pin(replicas()).await;
+    let watermark = SEALED[0].1;
+
+    Box::pin(enforce(&mut primary, watermark)).await;
+    assert_eq!(primary.log.segments()[0].start_offset, SEALED[1].0);
+    Box::pin(commit_store(&mut primary, 0)).await;
+
+    Box::pin(commit_store(&mut backup, 0)).await;
+    Box::pin(enforce(&mut backup, watermark)).await;
+    assert_eq!(backup.log.segments()[0].start_offset, SEALED[0].0);
+
+    let deleter = deleter_of(&store);
+    Box::pin(delete_passes(&mut primary, &deleter, watermark)).await;
+
+    lead(&mut backup);
+    assert_eq!(
+        Box::pin(poll(&mut backup, PollingStrategy::next())).await,
+        Ok(Some(RECEIVER_OPS - 1))
+    );
+    assert!(holds(&store, SEALED[0].0));
+}
+
+/// A backup was away while the primary removed the first segment past the
+/// consumer, which then rewound into it. The backup returns, applies every
+/// store, and its barrier keeps the segment.
+#[compio::test]
+async fn given_a_consumer_that_rewound_below_the_trim_point_when_the_primary_deletes_should_keep_the_objects_a_returning_backup_reads()
+ {
+    let Replicas {
+        _directories,
+        mut primary,
+        mut backup,
+        store,
+    } = Box::pin(replicas()).await;
+    let watermark = SEALED[0].1;
+    let past_the_segment = SEALED[1].1;
+
+    Box::pin(commit_store(&mut primary, 0)).await;
+    Box::pin(commit_store(&mut primary, past_the_segment)).await;
+    Box::pin(enforce(&mut primary, watermark)).await;
+    assert_eq!(primary.log.segments()[0].start_offset, SEALED[1].0);
+    Box::pin(commit_store(&mut primary, 0)).await;
+
+    for offset in [0, past_the_segment, 0] {
+        Box::pin(commit_store(&mut backup, offset)).await;
+    }
+    Box::pin(enforce(&mut backup, watermark)).await;
+    assert_eq!(backup.log.segments()[0].start_offset, SEALED[0].0);
+
+    let deleter = deleter_of(&store);
+    Box::pin(delete_passes(&mut primary, &deleter, watermark)).await;
+
+    lead(&mut backup);
+    for strategy in [PollingStrategy::next(), PollingStrategy::first()] {
+        assert_eq!(
+            Box::pin(poll(&mut backup, strategy)).await,
+            Ok(Some(RECEIVER_OPS - 1)),
+            "{strategy:?}"
+        );
+    }
+    assert!(holds(&store, SEALED[0].0));
+}
+
+/// A replica that trimmed through a watermark that no consumer barrier
+/// clamped leads, with no segment of its own below that trim point, as one
+/// whose chain was rebuilt from the watermark.
+#[compio::test]
+async fn given_a_trim_point_above_a_committed_offset_when_a_new_primary_sweeps_should_keep_the_objects_the_consumer_needs()
+ {
+    let records = segment_records(RECEIVER_OPS);
+    let (_directory, mut partition) = Box::pin(tiered_partition(&records, 0)).await;
+    let store = Rc::new(MemoryStore::new());
+    while let Some(next) = partition.next_segment_upload() {
+        upload_segment(&*store, &layout(), &next).await.unwrap();
+        partition.note_segment_uploaded(&next.record);
+    }
+    let watermark = SEALED[1].1;
+    Box::pin(enforce(&mut partition, watermark)).await;
+    assert_eq!(partition.chain_trim_point(), Some(watermark));
+    Box::pin(commit_store(&mut partition, 0)).await;
+    lead(&mut partition);
+
+    let deleter = deleter_of(&store);
+    Box::pin(delete_passes(&mut partition, &deleter, watermark)).await;
+
+    for (start_offset, _) in SEALED {
+        assert!(holds(&store, start_offset), "segment {start_offset}");
+    }
+}

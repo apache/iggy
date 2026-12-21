@@ -409,10 +409,20 @@ where
     }
 
     /// The last offset a segment may hold for its objects to be deleted: the
-    /// lower of the committed truncation watermark and this replica's own
-    /// trim point. `None` while either is missing.
+    /// lowest of the committed truncation watermark, this replica's own trim
+    /// point and the committed consumer barrier. `None` while the watermark
+    /// or the trim point is missing.
+    ///
+    /// Each replica enforces the watermark against its own barrier, at a
+    /// moment no partition commit orders, so a peer can keep a segment that
+    /// this replica removed. The peer then reads that segment from these
+    /// objects for as long as a committed offset needs it.
     pub(super) fn object_delete_bound(&self, committed_up_to: Option<u64>) -> Option<u64> {
-        Some(committed_up_to?.min(self.chain_trim_point()?))
+        let bound = committed_up_to?.min(self.chain_trim_point()?);
+        Some(
+            self.committed_offset_barrier()
+                .map_or(bound, |barrier| bound.min(barrier)),
+        )
     }
 
     pub(super) fn segment_start_offsets(&self) -> Vec<u64> {
@@ -432,8 +442,8 @@ where
     /// segments an earlier primary queued are not known here, and reads
     /// where the ones that may be gone end. Every later
     /// job deletes the objects of the queued segments whose grace period
-    /// ended by `now` and that end at or below both `committed_up_to`, the
-    /// truncation watermark metadata holds, and this replica's trim point.
+    /// ended by `now` and that end at or below [`Self::object_delete_bound`]
+    /// of `committed_up_to`, the truncation watermark metadata holds.
     ///
     /// A replica that is not the primary drops what it queued and cancels
     /// the job it started, so a pass over a demoted replica is what stops

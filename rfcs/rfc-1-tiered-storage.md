@@ -517,10 +517,11 @@ boot accepts and nothing afterwards can tell from expiry.
 The primary deletes objects only of segments its own barrier-clamped removal accepted, never
 straight from the watermark, because `DeleteSegments` resolves its offset unclamped and the
 watermark can sit above segments every replica still keeps. A replica that becomes primary lists
-the prefix once and deletes every object whose segment ends at or below both `deleted_up_to_offset`
-and its own verified trim point, which covers a primary move mid-deletion and an upload that landed
-after its segment was deleted. It never deletes merely below its own front, since a replica that
-expired further before tiering has a front above segments its peers still hold as markers.
+the prefix once and deletes every object whose segment ends at or below `deleted_up_to_offset`, its
+own verified trim point and every consumer offset it committed, which covers a primary move
+mid-deletion and an upload that landed after its segment was deleted. It never deletes merely below
+its own front, since a replica that expired further before tiering has a front above segments its
+peers still hold as markers.
 
 Deletion is two-phase: an object becomes deletable only a grace period after the removal that
 retired it was accepted, and no housekeeping job deletes an object younger than the grace period,
@@ -721,7 +722,7 @@ admission records explicitly set critical keys as well.
 | Undecodable chain record, or chain front above its trim point | Boot refuses the partition and it is rebuilt from its peers, so a lost front never reaches the front truncation. |
 | Chain file missing on a tiered partition | The replica rebuilds its markers from the store before serving the partition, or refuses it when a front stays unaccounted for. The rebuilt trim point drives no truncation or deletion until verified. |
 | Single-replica re-anchor gap | The `.anchor` stays beside the segment, and the segment's advance carries `start = floor + 1`, so the floor and eviction keep moving. |
-| Object missing on GET | Below what the primary's removal reached: retire locally. A primary whose metadata trails the latest watermark treats it as transient. Otherwise data loss: `TieredReadFailed` and a metric. |
+| Object missing on GET | Deletes stop at every committed consumer offset, so a segment a replica still lists keeps its objects. A primary whose metadata trails the latest watermark treats it as transient. Otherwise data loss: `TieredReadFailed` and a metric. |
 | Replica behind in the partition's op sequence | It evicts less until it applies the latest floor. Reads are unaffected. |
 | Replica restarts or is rebuilt by state transfer | Markers rebuild segment metadata, fetched indexes stay on disk and the read cache starts empty. The floor comes back from the machines' snapshot at the checkpoint and the commands above it, or with the install's snapshot. |
 | State-machine log or checkpoint unreadable | Boot refuses the partition and it is rebuilt from its peers, as for the data log. |

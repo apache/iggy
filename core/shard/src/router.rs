@@ -1969,9 +1969,11 @@ where
             Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
         M: RestorableMetadataStm,
     {
-        // Pump-side enforcement of a committed delete watermark. The
-        // committed offset is identical on every replica, so the local
-        // deletion converges; idempotent if already trimmed past it.
+        // Pump-side enforcement of a committed delete watermark, idempotent
+        // if already trimmed past it. Each replica clamps it by its own
+        // consumer barrier, which partition commits move at no order against
+        // this one, so replicas can keep different segments. The primary's
+        // object deletes stop at its committed barrier for that reason.
         if let Some(partition) = self.plane.partitions().get_mut_by_ns(&namespace) {
             let removal = partition.remove_sealed_segments_up_to(up_to_offset).await;
             if removal.segments > 0 {

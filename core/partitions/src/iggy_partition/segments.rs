@@ -497,6 +497,18 @@ where
         consumers.chain(groups).min_by_key(|(offset, _, _)| *offset)
     }
 
+    /// The lowest offset a consumer or a consumer group committed on this
+    /// replica, `None` while none is stored. Unlike
+    /// [`Self::min_committed_offset`], it does not move with a poll the
+    /// primary served before the poll's automatic commit applied.
+    #[must_use]
+    pub fn committed_offset_barrier(&self) -> Option<u64> {
+        [ConsumerKind::Consumer, ConsumerKind::ConsumerGroup]
+            .into_iter()
+            .filter_map(|kind| self.durable_consumer_offsets.min_committed(kind))
+            .min()
+    }
+
     /// Time-expiry plus size-retention in one pass, for a partition that is not
     /// tiered and holds whole batches: remove the leading sealed
     /// segments that have expired or that push the partition's SEALED bytes

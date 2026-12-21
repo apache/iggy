@@ -18,9 +18,10 @@
 //! The deletion of the objects of segments a tiered partition no longer has.
 //!
 //! Only the partition primary deletes, and only the objects of a segment that
-//! ended at or below both the truncation watermark metadata committed and the
-//! primary's own trim point. A segment waits [`RETIRED_OBJECT_GRACE`] between
-//! the moment the primary learned it is gone and the delete.
+//! ended at or below the truncation watermark metadata committed, the
+//! primary's own trim point and every consumer offset committed on it. A
+//! segment waits [`RETIRED_OBJECT_GRACE`] between the moment the primary
+//! learned it is gone and the delete.
 //!
 //! The segments that wait are kept in memory. A primary that starts without
 //! them lists its incarnation's objects once and takes up the ones that
