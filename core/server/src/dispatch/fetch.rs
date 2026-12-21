@@ -752,7 +752,7 @@ fn every_target_reads(
     )
 }
 
-fn section_is_uncertain(status: u32) -> bool {
+const fn section_is_uncertain(status: u32) -> bool {
     status == IggyError::ShardCommunicationError.as_code()
         || status == IggyError::TransientNotCommitted.as_code()
 }

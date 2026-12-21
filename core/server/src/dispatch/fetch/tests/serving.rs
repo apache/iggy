@@ -625,7 +625,7 @@ fn given_expired_freshness_on_committing_fetch_when_sections_are_uncertain_shoul
             next_offset: 1,
             records_len: 0,
         },
-        Default::default(),
+        ResponseFragments::new(),
     );
     let uncertain = error_section(1, &IggyError::ShardCommunicationError);
     let empty = (
@@ -638,7 +638,7 @@ fn given_expired_freshness_on_committing_fetch_when_sections_are_uncertain_shoul
             next_offset: 0,
             records_len: 0,
         },
-        Default::default(),
+        ResponseFragments::new(),
     );
 
     let mixed = served_sections(
@@ -652,10 +652,7 @@ fn given_expired_freshness_on_committing_fetch_when_sections_are_uncertain_shoul
         mixed[1].0.status,
         IggyError::ShardCommunicationError.as_code()
     );
-    assert_eq!(
-        mixed[2].0.status,
-        IggyError::TransientNotAccepted.as_code()
-    );
+    assert_eq!(mixed[2].0.status, IggyError::TransientNotAccepted.as_code());
 
     assert_eq!(
         served_sections(vec![uncertain], Err(IggyError::TransientNotAccepted), true).err(),

@@ -197,6 +197,19 @@ pub(in crate::dispatch) enum ServedReadEffect {
     MayAutoCommit,
 }
 
+impl ServedReadEffect {
+    pub(in crate::dispatch) const fn for_poll_reply(
+        auto_commit: bool,
+        reply: Option<&shard::PartitionReadReply>,
+    ) -> Self {
+        if auto_commit && !matches!(reply, Some(shard::PartitionReadReply::Rejected(_))) {
+            Self::MayAutoCommit
+        } else {
+            Self::ReadOnly
+        }
+    }
+}
+
 /// Authorize a partition read again after its owner answered, before the
 /// reply is built. While the read waits, the session can end, a grant can be
 /// revoked, and the stream or topic can be renamed, deleted or recreated. The

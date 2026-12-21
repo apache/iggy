@@ -543,6 +543,24 @@ pub(in crate::http) fn check_partition_freshness(state: &HttpInner) -> Result<()
     }
 }
 
+/// Recheck metadata freshness after an HTTP poll read returns from its owner.
+/// Reports `TransientNotCommitted` (HTTP 504) if freshness expired after a
+/// possible auto-commit instead of a retryable `503`.
+pub(in crate::http) fn check_served_poll_freshness(
+    state: &HttpInner,
+    auto_commit: bool,
+    reply: Option<&shard::PartitionReadReply>,
+) -> Result<(), ReadError> {
+    let Err(error) = check_partition_freshness(state) else {
+        return Ok(());
+    };
+    if auto_commit && !matches!(reply, Some(shard::PartitionReadReply::Rejected(_))) {
+        Err(ReadError::Rejected(IggyError::TransientNotCommitted))
+    } else {
+        Err(ReadError::Rejected(error))
+    }
+}
+
 /// Authorize an HTTP data-plane write (produce / consumer-offset) on (stream,
 /// topic). A resolution miss returns `Ok(())` so the write proceeds to the
 /// dispatch gates, which render the existing 404; a resolved entity whose rule
@@ -2481,12 +2499,11 @@ pub(in crate::http) mod tests {
                 h.configuration_epoch = 1;
                 h.seal();
             });
-        let dvc = Message::<DoViewChangeHeader>::new(size_of::<DoViewChangeHeader>())
-            .transmute_header(|_, h: &mut DoViewChangeHeader| {
+        let dvc_size = size_of::<DoViewChangeHeader>() + size_of::<PrepareHeader>();
+        let dvc = Message::<DoViewChangeHeader>::new(dvc_size).transmute_header(
+            |_, h: &mut DoViewChangeHeader| {
                 h.command = Command::DoViewChange;
-                h.size =
-                    u32::try_from(size_of::<DoViewChangeHeader>() + size_of::<PrepareHeader>())
-                        .unwrap();
+                h.size = u32::try_from(dvc_size).unwrap();
                 h.view = 3;
                 h.replica = 2;
                 h.op = 1;
@@ -2494,11 +2511,13 @@ pub(in crate::http) mod tests {
                 h.group = consensus.group();
                 h.configuration_epoch = 1;
                 h.seal();
-            });
-        let _ = consensus.handle_start_view_change(PlaneKind::Metadata, svc.header());
-        let _ =
+            },
+        );
+        let _: Vec<VsrAction> =
+            consensus.handle_start_view_change(PlaneKind::Metadata, svc.header());
+        let _: Vec<VsrAction> =
             consensus.handle_do_view_change(PlaneKind::Metadata, dvc.header(), prepare.as_slice());
-        let _ = consensus.start_pending_view(PlaneKind::Metadata);
+        let _: Vec<VsrAction> = consensus.start_pending_view(PlaneKind::Metadata);
         consensus.mark_superblock_durable(consensus.view(), consensus.log_view());
         for _ in 0..16 {
             consensus.tick_clock().advance();
@@ -2533,6 +2552,8 @@ pub(in crate::http) mod tests {
         consensus.advance_commit_max(1);
         consensus.advance_commit_min(1);
         assert!(consensus.applied_view_start());
-        assert!(authorize_read(&state, &identity, Consistency::Linearizable, |_, _| Ok(())).is_ok());
+        assert!(
+            authorize_read(&state, &identity, Consistency::Linearizable, |_, _| Ok(())).is_ok()
+        );
     }
 }

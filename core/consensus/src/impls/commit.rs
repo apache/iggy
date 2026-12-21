@@ -261,9 +261,8 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             };
         }
         stamps[..count].sort_unstable_by(|left, right| right.cmp(left));
-        let evidence_deadline = stamps[quorum - 1].map_or(0, |held_since| {
-            held_since.saturating_add(window_micros)
-        });
+        let evidence_deadline =
+            stamps[quorum - 1].map_or(0, |held_since| held_since.saturating_add(window_micros));
         Some(evidence_deadline.max(grace_deadline))
     }
 

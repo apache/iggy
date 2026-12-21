@@ -167,8 +167,8 @@ use crate::http::metrics::{LongTermLagSample, TopicUsageSample, gauge_value};
 use crate::http::reads::{
     authorize_data_plane, authorize_offset_write, authorize_read, await_metadata_floor,
     await_recovery_barrier, check_partition_freshness, check_partition_incarnation,
-    gate_local_read, read_local, read_whole_list, resolve_gate_stream, resolve_gate_topic,
-    resolve_gate_user, resolve_read_topic, topic_durability,
+    check_served_poll_freshness, gate_local_read, read_local, read_whole_list, resolve_gate_stream,
+    resolve_gate_topic, resolve_gate_user, resolve_read_topic, topic_durability,
 };
 use crate::http::reply::{
     committed_payload, decode_consumer_group_details, decode_raw_pat_token, decode_stream_details,
@@ -1573,13 +1573,7 @@ async fn poll_messages_impl(
             .await;
         // The owner may already have auto-committed. Report `TransientNotCommitted`
         // (504) if freshness expired after a possible offset update.
-        if let Err(error) = check_partition_freshness(&state) {
-            let uncertain =
-                query.auto_commit && !matches!(reply, Some(PartitionReadReply::Rejected(_)));
-            return Err(ReadError::Rejected(
-                uncertain.then_some(IggyError::TransientNotCommitted).unwrap_or(error),
-            ));
-        }
+        check_served_poll_freshness(&state, query.auto_commit, reply.as_ref())?;
         authorize_read(&state, &identity, consistency, rule)?;
         check_partition_incarnation(&state, namespace, local.incarnation)?;
         polled_messages_reply(&state, partition_id, &query.strategy, reply)

@@ -1461,17 +1461,12 @@ where
     // Auto-commit is at-most-once: denial here can discard an already committed
     // batch. Delivery must still stop when the session or grant was revoked, or
     // the partition was deleted.
-    let effect = if auto_commit && !matches!(reply, Some(PartitionReadReply::Rejected(_))) {
-        ServedReadEffect::MayAutoCommit
-    } else {
-        ServedReadEffect::ReadOnly
-    };
     authorize_served_partition_read(
         shard,
         Some(attachment),
         namespace,
         header.partition_incarnation,
-        effect,
+        ServedReadEffect::for_poll_reply(auto_commit, reply.as_ref()),
         Permissioner::poll_messages,
     )
     .map_err(ReadPolledMessagesError::Rejected)?;
