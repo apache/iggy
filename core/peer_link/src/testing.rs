@@ -25,6 +25,7 @@
 )]
 
 use crate::fetch::{FetchedBatch, FetchedPartition};
+use crate::session::PeerSession;
 use bytes::{BufMut, BytesMut};
 use compio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use compio::net::TcpListener;
@@ -125,6 +126,13 @@ pub fn fetched_batch_with(
     let mut buffer = Owned::zeroed(FetchedBatch::HEADER_ROOM);
     buffer.extend_from_slice(&record);
     FetchedBatch::from_buffer(buffer).unwrap()
+}
+
+/// The session of the client `client_id` that the metadata op
+/// `registered_op` registered.
+#[must_use]
+pub const fn peer_session(client_id: u128, registered_op: u64) -> PeerSession {
+    PeerSession::new(client_id, registered_op)
 }
 
 /// A read partition that holds `batches`.

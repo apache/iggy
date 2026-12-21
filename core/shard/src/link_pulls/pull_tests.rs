@@ -64,6 +64,10 @@ const MIN_BACKOFF: Duration = Duration::from_millis(300);
 /// Bounds a pull that should stop on its own, so a regression fails the test
 /// instead of hanging it.
 const PULL_LIMIT: Duration = Duration::from_secs(10);
+/// The partition ids that the batch headers of two origin nodes carry, so a
+/// test tells which node a handed over batch came from.
+const OLD_NODE: u64 = 1;
+const NEW_NODE: u64 = 2;
 
 /// The shadow side of a pull: one linked shadow partition that this replica
 /// leads, whose log takes every handover at once.
@@ -72,6 +76,9 @@ struct Shadow {
     metrics: ShardMetrics,
     partition: LinkedShadowPartition,
     next: Cell<u64>,
+    /// The batches handed over, as `(first offset, end offset, the
+    /// partition id in the batch header)`.
+    handed: RefCell<Vec<(u64, u64, u64)>>,
 }
 
 impl LinkedLogs for Shadow {
@@ -112,6 +119,15 @@ impl LinkedLogs for Shadow {
         if let Some(last) = handovers.last() {
             self.next.set(last.batch.end_offset());
         }
+        self.handed
+            .borrow_mut()
+            .extend(handovers.iter().map(|handover| {
+                (
+                    handover.batch.first_offset(),
+                    handover.batch.end_offset(),
+                    handover.batch.header().partition_id,
+                )
+            }));
         let (done, outcome) = oneshot::channel();
         let _: Option<()> = done
             .send(HandoverOutcome {
@@ -232,7 +248,23 @@ async fn origin_with_a_hole(past_hole: Answer) -> (FakePeer, Reads) {
     .await
 }
 
+fn addresses_of(peer: &FakePeer) -> LinkAddresses {
+    LinkAddresses {
+        seeds: vec![peer.address],
+        hosts: Vec::new(),
+    }
+}
+
 fn shadow_of(peer: &FakePeer) -> Shadow {
+    shadow_at(SharedLinkAddresses::new(
+        addresses_of(peer),
+        ResolverWake::default(),
+    ))
+}
+
+/// A shadow whose link dials the addresses that the node's resolver
+/// publishes in `addresses`.
+fn shadow_at(addresses: SharedLinkAddresses) -> Shadow {
     let dial = LinkDial {
         tls: None,
         credentials: Credentials::UsernamePassword(
@@ -242,14 +274,10 @@ fn shadow_of(peer: &FakePeer) -> Shadow {
         connect_timeout: Duration::from_secs(2),
         request_timeout: Duration::from_secs(2),
     };
-    let addresses = LinkAddresses {
-        seeds: vec![peer.address],
-        hosts: Vec::new(),
-    };
     let entry = PeerLinkEntry {
         origin: ORIGIN.to_owned(),
         dial: Some(dial),
-        addresses: SharedLinkAddresses::new(addresses, ResolverWake::default()),
+        addresses,
         status: SharedLinkStatus::configured(),
         store_status: None,
         accepted_successor: None,
@@ -270,6 +298,7 @@ fn shadow_of(peer: &FakePeer) -> Shadow {
             },
         },
         next: Cell::new(0),
+        handed: RefCell::new(Vec::new()),
     }
 }
 
@@ -346,4 +375,47 @@ async fn given_a_read_past_a_hole_when_the_origin_refuses_it_for_now_after_the_s
         gap >= MIN_BACKOFF,
         "the read after the refusal went out {gap:?} after it"
     );
+}
+
+#[compio::test]
+async fn given_a_held_piece_when_the_resolver_moves_the_link_to_another_node_should_read_again_from_the_shadows_next_offset()
+ {
+    // A node of the same cluster and incarnation whose log has other batches
+    // than the one the old node cut. The batch headers name the node.
+    let (new_node, new_reads) = origin(|from| match from {
+        0 => {
+            let mut records = record(NEW_NODE, 0, 0, 1);
+            records.extend_from_slice(&record(NEW_NODE, 1, 0, 2));
+            section(STATUS_OK, 2, 3, &records)
+        }
+        1 => section(STATUS_OK, 2, 3, &record(NEW_NODE, 1, 0, 2)),
+        _ => refused(&IggyError::HistoryUnavailable),
+    })
+    .await;
+    let addresses = SharedLinkAddresses::new(LinkAddresses::default(), ResolverWake::default());
+    let resolver = addresses.clone();
+    let moved_to = addresses_of(&new_node);
+    let (old_node, old_reads) = origin(move |from| match from {
+        // The read stops at its limit inside the batch 0..2, and the
+        // resolver moves the link before the rest is read.
+        0 => {
+            assert!(resolver.publish(moved_to.clone()));
+            section(STATUS_OK, 2, 1, &record(OLD_NODE, 0, 0, 1))
+        }
+        _ => refused(&IggyError::HistoryUnavailable),
+    })
+    .await;
+    assert!(addresses.publish(addresses_of(&old_node)));
+    let shadow = Rc::new(shadow_at(addresses));
+
+    let fenced = pull_until_stopped(&shadow).await;
+
+    assert_eq!(offsets(&old_reads), [0]);
+    assert_eq!(
+        *shadow.handed.borrow(),
+        [(0, 1, NEW_NODE), (1, 3, NEW_NODE)],
+        "the shadow takes only the batches of the node it reads now"
+    );
+    assert_eq!(offsets(&new_reads), [1, 0, 3]);
+    assert!(fenced.contains(&FencedKey::of(&shadow.partition)));
 }

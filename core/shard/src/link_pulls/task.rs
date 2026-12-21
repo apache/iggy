@@ -687,11 +687,18 @@ impl<L: LinkedLogs> TopicPull<L> {
 
     fn on_taken(&mut self, partition_id: u32, taken: Taken) {
         match taken.answer {
-            Answer::Fetched { fetched, waited } => {
+            Answer::Fetched {
+                fetched,
+                waited,
+                session,
+            } => {
+                if let Some(pulled) = self.partitions.get_mut(&partition_id) {
+                    pulled.follow.on_session(session);
+                }
                 self.on_fetched(
                     partition_id,
                     taken.requested,
-                    fetched,
+                    *fetched,
                     waited,
                     taken.chained,
                 );
@@ -1078,9 +1085,14 @@ impl<L: LinkedLogs> TopicPull<L> {
                 .remove(&partition_id)
                 .unwrap_or_else(|| unanswered(partition_id));
             if let Some(pulled) = self.partitions.get_mut(&partition_id) {
-                let _: bool = pulled
-                    .pipeline
-                    .answer(seq, Answer::Fetched { fetched, waited });
+                let _: bool = pulled.pipeline.answer(
+                    seq,
+                    Answer::Fetched {
+                        fetched: Box::new(fetched),
+                        waited,
+                        session: link.session(),
+                    },
+                );
             }
         }
     }

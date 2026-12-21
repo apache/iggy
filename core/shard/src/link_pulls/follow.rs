@@ -22,7 +22,7 @@
 use std::time::{Duration, Instant};
 
 use partitions::LinkedAppendError;
-use peer_link::{BatchAssembler, FetchedBatch, FetchedPartition, LinkError};
+use peer_link::{BatchAssembler, FetchedBatch, FetchedPartition, LinkError, PeerSession};
 
 use super::HandoverStop;
 
@@ -198,6 +198,9 @@ struct ProvenGap {
 #[derive(Debug, Default)]
 pub struct PartitionFollow {
     assembler: BatchAssembler,
+    /// The link session of the last answer, the one that a piece the
+    /// assembler holds came in.
+    session: Option<PeerSession>,
     gap: Option<ProvenGap>,
     state: Option<PullState>,
     failures: u32,
@@ -216,6 +219,7 @@ impl PartitionFollow {
     pub const fn new() -> Self {
         Self {
             assembler: BatchAssembler::new(),
+            session: None,
             gap: None,
             state: None,
             failures: 0,
@@ -377,6 +381,16 @@ impl PartitionFollow {
     /// The partition took batches from the origin's bucket.
     pub const fn on_bucket_taken(&mut self) {
         self.state = Some(PullState::CatchingUp);
+    }
+
+    /// An answer came in the link session `session`. A new session can
+    /// reach another node of the origin, whose log need not hold the rest of
+    /// a batch that the old one cut, so a piece held from another session
+    /// is dropped and the next read starts at the shadow's next offset.
+    pub fn on_session(&mut self, session: PeerSession) {
+        if self.session.replace(session) != Some(session) {
+            let _: Option<FetchedBatch> = self.assembler.reset();
+        }
     }
 
     /// The whole fetch failed before any partition was read.
