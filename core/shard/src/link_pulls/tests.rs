@@ -23,7 +23,7 @@
 
 use std::time::{Duration, Instant};
 
-use consensus::PartitionsHandle;
+use consensus::{JoinMode, PartitionsHandle};
 use iggy_binary_protocol::PartitionContext;
 use iggy_binary_protocol::batch::{
     BATCH_HEADER_SIZE, BATCH_MESSAGE_HEADER_SIZE, BatchHeader, calculate_batch_checksum,
@@ -790,6 +790,33 @@ fn given_a_committed_offset_when_storing_positions_should_store_once_per_interva
 }
 
 #[test]
+fn given_a_stored_offset_that_does_not_move_when_storing_positions_should_store_it_again_every_thirty_seconds()
+ {
+    let interval = Duration::from_secs(1);
+    let start = Instant::now();
+    let mut pacer = PositionPacer::default();
+    assert_eq!(pacer.due(12, start, interval), Some(11));
+    pacer.on_stored(11);
+
+    assert_eq!(
+        pacer.due(12, start + Duration::from_secs(29), interval),
+        None,
+        "too soon to store the same offset again"
+    );
+    let again = start + Duration::from_secs(30);
+    assert_eq!(pacer.due(12, again, interval), Some(11));
+    pacer.on_stored(11);
+    assert_eq!(
+        pacer.due(12, again + Duration::from_secs(29), interval),
+        None
+    );
+    assert_eq!(
+        pacer.due(12, again + Duration::from_secs(30), interval),
+        Some(11)
+    );
+}
+
+#[test]
 fn given_pull_states_when_reported_should_show_one_state_and_count_skips() {
     let metrics = ShardMetrics::for_shard();
     let label = LinkedPartitionLabel {
@@ -899,6 +926,37 @@ async fn given_a_replica_that_is_not_the_primary_when_handed_over_should_propose
     // View 1 makes replica 1 the primary.
     let (shard, _inbox) = shard_with_linked_partition(1);
     let namespace = IggyNamespace::new(0, 0, 0);
+    assert_eq!(shard.linked_log(namespace, 7), LinkedLogView::NotLeading);
+    assert_eq!(shard.linked_partitions(), []);
+
+    let outcome = shard
+        .propose_linked(
+            namespace,
+            7,
+            vec![Handover {
+                batch: batch(0, 1),
+                gap: HandoverGap::Next,
+            }],
+        )
+        .await;
+
+    assert!(outcome.proposed.is_empty());
+    assert!(matches!(outcome.stop, Some(HandoverStop::NotPrimary)));
+}
+
+#[compio::test]
+async fn given_a_recovering_linked_partition_when_scanned_should_list_none_and_propose_nothing() {
+    // View 0 makes this replica the primary, but it returns from a restart.
+    let (shard, _inbox) = shard_with_linked_partition(0);
+    let namespace = IggyNamespace::new(0, 0, 0);
+    {
+        let partitions = shard.plane.partitions();
+        let consensus = partitions.get_by_ns(&namespace).unwrap().consensus();
+        consensus.join(JoinMode::ProbeAsBackup {
+            await_state_transfer: false,
+        });
+        assert!(consensus.is_primary());
+    }
     assert_eq!(shard.linked_log(namespace, 7), LinkedLogView::NotLeading);
     assert_eq!(shard.linked_partitions(), []);
 

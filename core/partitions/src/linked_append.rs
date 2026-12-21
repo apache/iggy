@@ -297,12 +297,14 @@ where
         self.mint_frontier()
     }
 
-    /// Whether this replica is where the link appends: a link feeds the log
-    /// and the replica is the primary of its view. It may still answer a
-    /// batch as not accepted for a while, see [`Self::takes_linked_batches`].
+    /// Whether this replica is where the link appends and stores the
+    /// shadow's position on the origin: a link feeds the log, and the replica
+    /// acts as the primary, as [`Self::state_machines_current`] says, without
+    /// a primaryship ceded at boot. It may still answer a batch as not
+    /// accepted for a while, see [`Self::takes_linked_batches`].
     #[must_use]
-    pub const fn leads_linked_log(&self) -> bool {
-        self.linked && self.consensus().is_primary() && self.fatal.is_none()
+    pub fn leads_linked_log(&self) -> bool {
+        self.linked && self.state_machines_current() && !self.consensus().has_ceded_primaryship()
     }
 
     /// Whether [`Self::on_linked_request`] proposes a batch now: a link

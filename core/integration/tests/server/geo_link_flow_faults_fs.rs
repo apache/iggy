@@ -16,9 +16,9 @@
 // under the License.
 
 //! The pull of a `geo_link` topic through faults: a peer that restarts
-//! mid-pull, a shadow partition whose primary moves, an origin that stops
-//! and returns, a topic deleted and created again, and an origin that lost
-//! the tail that the shadow holds.
+//! mid-pull, a shadow partition whose primary moves and whose old primary
+//! returns, an origin that stops and returns, a topic deleted and created
+//! again, and an origin that lost the tail that the shadow holds.
 
 use std::fs;
 use std::path::Path;
@@ -27,14 +27,15 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use iggy::prelude::*;
+use iggy_common::link_group_name;
 use integration::harness::{GeoSide, partition_primary};
 use tokio::time::{Instant, sleep};
 
 use super::geo_link_flow_fs::{
     DEADLINE, Linked, QUIET_WAIT, RETRY, STREAM, assert_offsets, assert_same_messages, clients,
-    create_and_follow, create_topic, geo_link_options, link_pair, named, numeric, payload_text,
-    pull_labels, read_range, send_texts, serves, started, wait_for, wait_for_series,
-    wait_until_served, with_state,
+    create_and_follow, create_topic, geo_link_options, link_offset, link_pair, named, numeric,
+    payload_text, pull_labels, read_range, send_texts, serves, started, wait_for,
+    wait_for_link_offset, wait_for_series, wait_until_served, with_state,
 };
 
 /// Messages of each send of the producer that runs through a restart.
@@ -42,6 +43,9 @@ const PRODUCER_BATCH: u64 = 5;
 const PRODUCER_PACE: Duration = Duration::from_millis(50);
 /// Messages the producer sends before, during and after a restart.
 const PRODUCED_PER_PHASE: u64 = 50;
+/// `[partition] checkpoint_idle_delay` of a peer whose replica must return
+/// from its checkpoint.
+const CHECKPOINT_IDLE_DELAY: &str = "1s";
 
 #[tokio::test]
 async fn given_a_peer_that_pulls_under_traffic_when_it_restarts_should_resume_with_no_duplicate_and_no_hole()
@@ -136,6 +140,110 @@ async fn given_a_three_node_peer_when_the_primary_of_a_shadow_partition_stops_sh
         &format!("the shadow after its primary moved from {primary} to {moved_to:?}"),
     );
     assert_same_messages(&origin, &shadow, "partition 0");
+}
+
+/// The old primary returns at the view it crashed in and boots as a backup
+/// that the view math still names the primary. Its checkpoint holds the
+/// position it stored before the crash, below what the new primary stored
+/// since.
+#[tokio::test]
+async fn given_a_three_node_peer_when_the_old_primary_of_a_shadow_partition_returns_should_never_move_the_link_position_back()
+ {
+    const BEFORE_CRASH: u64 = 14;
+    const AFTER_CRASH: u64 = 39;
+    let mut pair = started(link_pair().nodes(3).side_env(
+        GeoSide::B,
+        "IGGY_PARTITION_CHECKPOINT_IDLE_DELAY",
+        CHECKPOINT_IDLE_DELAY,
+    ))
+    .await;
+    let linked = create_and_follow(&pair, GeoSide::A, &geo_link_options(1)).await;
+    let (client_a, client_b) = clients(&pair).await;
+    let group = link_group_name(pair.b().origin());
+    send_texts(&client_a, linked.own(), 0, "before", 0..BEFORE_CRASH + 1, 5).await;
+    wait_until_served(&client_b, linked.shadow(), 0, BEFORE_CRASH).await;
+    wait_for_link_offset(&client_a, linked.own(), 0, &group, BEFORE_CRASH).await;
+    // Rounds of the checkpoint idle delay, so that the primary's checkpoint
+    // covers what it committed.
+    sleep(QUIET_WAIT).await;
+    let (shadow_stream, shadow_topic) = linked.shadow();
+    let primary = wait_for(
+        || async {
+            partition_primary(&client_b, &shadow_stream, &shadow_topic, 0)
+                .await
+                .ok()
+        },
+        Option::is_some,
+        "the primary of the shadow partition",
+    )
+    .await
+    .map(usize::from)
+    .expect("a primary");
+    drop(client_b);
+
+    pair.cluster_mut(GeoSide::B)
+        .harness_mut()
+        .kill_node(primary)
+        .expect("the primary of the shadow partition crashes");
+    let client_b = pair.b().root_client().await.expect("a client of dc-b");
+    wait_for(
+        || async {
+            partition_primary(&client_b, &shadow_stream, &shadow_topic, 0)
+                .await
+                .ok()
+        },
+        |found| found.is_some_and(|found| usize::from(found) != primary),
+        "the primary of the shadow partition after the crash",
+    )
+    .await;
+    send_texts(
+        &client_a,
+        linked.own(),
+        0,
+        "after",
+        BEFORE_CRASH + 1..AFTER_CRASH + 1,
+        5,
+    )
+    .await;
+    wait_until_served(&client_b, linked.shadow(), 0, AFTER_CRASH).await;
+    wait_for_link_offset(&client_a, linked.own(), 0, &group, AFTER_CRASH).await;
+
+    let watching = Arc::new(AtomicBool::new(true));
+    let watcher = tokio::spawn(lowest_link_offset(
+        pair.a().root_client().await.expect("a client of dc-a"),
+        linked,
+        group.clone(),
+        Arc::clone(&watching),
+    ));
+    pair.cluster_mut(GeoSide::B)
+        .harness_mut()
+        .start_node(primary)
+        .expect("the old primary returns");
+    wait_for(
+        || async {
+            pair.b()
+                .harness()
+                .root_client_for_node(primary)
+                .await
+                .is_ok()
+        },
+        |answers| *answers,
+        "a login on the old primary",
+    )
+    .await;
+    sleep(QUIET_WAIT).await;
+    watching.store(false, Ordering::Release);
+    let lowest = watcher.await.expect("the watcher ends");
+
+    assert_eq!(
+        lowest,
+        Some(AFTER_CRASH),
+        "the origin's {group} went back while node {primary} returned"
+    );
+    assert_eq!(
+        link_offset(&client_a, linked.own(), 0, &group).await,
+        Some(AFTER_CRASH)
+    );
 }
 
 #[tokio::test]
@@ -343,6 +451,24 @@ async fn produce_until_stopped(
         sleep(PRODUCER_PACE).await;
     }
     next
+}
+
+/// The lowest offset of `group` on partition 0 of `linked` in the origin
+/// from now until `watching` turns false.
+async fn lowest_link_offset(
+    client: IggyClient,
+    linked: Linked,
+    group: String,
+    watching: Arc<AtomicBool>,
+) -> Option<u64> {
+    let mut lowest: Option<u64> = None;
+    while watching.load(Ordering::Acquire) {
+        if let Some(stored) = link_offset(&client, linked.own(), 0, &group).await {
+            lowest = Some(lowest.map_or(stored, |lowest| lowest.min(stored)));
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+    lowest
 }
 
 async fn wait_for_sent(sent: &AtomicU64, at_least: u64) {

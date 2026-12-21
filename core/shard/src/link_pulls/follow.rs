@@ -574,8 +574,15 @@ impl Skips {
     }
 }
 
+/// How long the link leaves a stored offset that did not move before it
+/// stores it again, so that a late store of a replica that no longer leads
+/// cannot hold the origin's position down. Far above `position_interval`:
+/// each idle partition costs the origin one replicated store per period.
+const POSITION_REFRESH: Duration = Duration::from_secs(30);
+
 /// When the link stores the shadow's committed offset on the origin: once
-/// per `interval` at most, only when it moved, one store at a time.
+/// per `interval` at most, one store at a time, and only when it moved or
+/// when [`POSITION_REFRESH`] passed since the last try.
 #[derive(Debug, Default)]
 pub struct PositionPacer {
     stored: Option<u64>,
@@ -589,11 +596,15 @@ impl PositionPacer {
     /// [`Self::on_stored`] or [`Self::on_failed`] ends.
     pub fn due(&mut self, committed_next: u64, now: Instant, interval: Duration) -> Option<u64> {
         let offset = committed_next.checked_sub(1)?;
+        let wait = if self.stored == Some(offset) {
+            interval.max(POSITION_REFRESH)
+        } else {
+            interval
+        };
         if self.storing
-            || self.stored == Some(offset)
             || self
                 .last_attempt
-                .is_some_and(|last| now.saturating_duration_since(last) < interval)
+                .is_some_and(|last| now.saturating_duration_since(last) < wait)
         {
             return None;
         }

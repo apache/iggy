@@ -1018,8 +1018,10 @@ Its consumer positions move over the link instead, see
 
 A cluster pulls the `geo_link` topics of each peer that has link settings, and needs a
 `[geo] origin` of its own to do so. Each shard pulls the partitions of the linked shadow topics
-whose log this node leads, as the primary of the partition. It looks for them every 500 ms, so a
-new primary starts to pull within that time after a view change.
+whose log this node leads, as the primary of the partition that serves its view and applied the
+log the view started with. A node that restarts does not pull until its partition rejoins the
+current view. The shard looks for these partitions every 500 ms, so a new primary starts to pull
+within that time after it applied its view.
 
 1. For each such partition, the shard reads the origin's partition with `FetchMessages`
    (code 109), from the shadow's next offset. One read names up to
@@ -1129,6 +1131,8 @@ not in the `geo_link_pulled_*` counters.
 Every `[geo] link_position_interval` at most, the link stores on the origin how far each shadow
 partition committed, as the offset of the external group `__link_<origin>` of the origin's
 topic, with the `[geo] origin` of the pulling cluster. It creates the group when it is missing.
+A position that did not move is stored again every 30 s, so a store that reached the origin
+late cannot keep the group below the shadow's position.
 The origin's retention never removes a message above the lowest offset that such a group
 stored, so a peer that lags or is down holds the origin's retention, beside the consumers of the
 origin itself. A group holds nothing until its first store. Every group whose name starts with

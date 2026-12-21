@@ -371,6 +371,9 @@ enum Event {
         offset: u64,
         result: Result<(), LinkError>,
     },
+    /// This replica stopped leading the partition's log before its position
+    /// left, so it sent none.
+    PositionDropped(u32),
     GroupCreated(Result<(), LinkError>),
 }
 
@@ -506,6 +509,11 @@ impl<L: LinkedLogs> TopicPull<L> {
                 offset,
                 result,
             } => self.on_position_stored(partition_id, offset, result),
+            Event::PositionDropped(partition_id) => {
+                if let Some(pulled) = self.partitions.get_mut(&partition_id) {
+                    pulled.pacer.on_failed();
+                }
+            }
             Event::GroupCreated(result) => {
                 self.creating_group = false;
                 if let Err(error) = result {
@@ -1491,7 +1499,8 @@ impl<L: LinkedLogs> TopicPull<L> {
     }
 
     /// Store the committed offset of every partition whose offset moved, at
-    /// most once per [`LinkPullSettings::position_interval`] each.
+    /// most once per [`LinkPullSettings::position_interval`] each, and store
+    /// it again now and then while it stays put, see [`PositionPacer`].
     fn store_positions(&mut self) {
         let now = Instant::now();
         let mut stores = Vec::new();
@@ -1507,14 +1516,16 @@ impl<L: LinkedLogs> TopicPull<L> {
                     .pacer
                     .due(committed_next, now, self.settings.position_interval)
             {
-                stores.push((partition_id, offset));
+                let member = (pulled.member.namespace, pulled.member.created_revision);
+                stores.push((partition_id, member, offset));
             }
         }
         if stores.is_empty() {
             return;
         }
         let links = self.logs.peer_links();
-        for (partition_id, offset) in stores {
+        for (partition_id, (namespace, created_revision), offset) in stores {
+            let logs = Rc::clone(&self.logs);
             let links = Rc::clone(&links);
             let origin = self.key.origin.clone();
             let target = PartitionTarget {
@@ -1538,7 +1549,16 @@ impl<L: LinkedLogs> TopicPull<L> {
             };
             let cluster_uid = self.cluster_uid;
             self.events.push(Box::pin(async move {
-                let result = match links.verified(&origin).await {
+                let verified = links.verified(&origin).await;
+                // The check of the link can outlast the leadership that the
+                // store was decided under.
+                if !matches!(
+                    logs.linked_log(namespace, created_revision),
+                    LinkedLogView::Leading { .. }
+                ) {
+                    return Event::PositionDropped(partition_id);
+                }
+                let result = match verified {
                     Ok(link) if link.cluster_uid() == cluster_uid => link
                         .checked_link()
                         .send_partition(STORE_CONSUMER_OFFSET_CODE, &target, &request)
