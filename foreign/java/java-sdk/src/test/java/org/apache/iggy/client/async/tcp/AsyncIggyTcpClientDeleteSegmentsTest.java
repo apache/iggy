@@ -26,12 +26,12 @@ import org.apache.iggy.client.async.tcp.vsr.VsrOperation;
 import org.apache.iggy.exception.IggyInvalidArgumentException;
 import org.apache.iggy.identifier.StreamId;
 import org.apache.iggy.identifier.TopicId;
-import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 
 import java.net.InetAddress;
 import java.net.ServerSocket;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -54,8 +54,10 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  */
 class AsyncIggyTcpClientDeleteSegmentsTest {
 
-    @Test
-    void shouldSendThePartitionAndTheSegmentsCountAfterTheIdentifiers() throws Exception {
+    @ParameterizedTest
+    @CsvSource({"3, 5, 0300000005000000", "0, 4294967295, 00000000ffffffff", "4294967295, 0, ffffffff00000000"})
+    void shouldSendThePartitionAndTheSegmentsCountAfterTheIdentifiers(
+            long partitionId, long segmentsCount, String expectedFields) throws Exception {
         try (ServerSocket socket = new ServerSocket(0, 4, InetAddress.getLoopbackAddress())) {
             List<Request> deletes = new CopyOnWriteArrayList<>();
             CompletableFuture<Void> server = serve(socket, request -> {
@@ -79,7 +81,7 @@ class AsyncIggyTcpClientDeleteSegmentsTest {
                 client.login().get(5, TimeUnit.SECONDS);
 
                 client.partitions()
-                        .deleteSegments(StreamId.of(1L), TopicId.of(2L), 3L, 5L)
+                        .deleteSegments(StreamId.of(1L), TopicId.of(2L), partitionId, segmentsCount)
                         .get(5, TimeUnit.SECONDS);
             } finally {
                 client.close().get(5, TimeUnit.SECONDS);
@@ -87,7 +89,7 @@ class AsyncIggyTcpClientDeleteSegmentsTest {
             server.get(5, TimeUnit.SECONDS);
 
             // Each numeric identifier is its kind, its length 4 and the u32 id.
-            byte[] expected = {1, 4, 1, 0, 0, 0, 1, 4, 2, 0, 0, 0, 3, 0, 0, 0, 5, 0, 0, 0};
+            byte[] expected = HexFormat.of().parseHex("010401000000010402000000" + expectedFields);
             assertThat(deletes).singleElement().extracting(Request::body).isEqualTo(expected);
         }
     }

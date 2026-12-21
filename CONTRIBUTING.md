@@ -10,6 +10,11 @@ PRs without one may be closed at maintainer's discretion.
     - Maintainer may request for more details or a different approach
 3. Then code
 
+The [`needs-assignment` label](https://github.com/apache/iggy/issues?q=is%3Aissue+is%3Aopen+label%3Aneeds-assignment)
+lists open issues with no assignee, no `postponed` label and no open PR in the
+issue's **Development** section. `Relates to #123` alone does not create that link.
+The triage bot keeps it up to date. Comment on the issue and wait for assignment before starting.
+
 Connector issues and PRs go to [apache/iggy-connectors](https://github.com/apache/iggy-connectors).
 
 ### Good First Issues
@@ -95,7 +100,7 @@ Do not open a public issue or PR for it.
 3. Wait until a maintainer agrees on the approach and assigns the issue to you.
 4. Open one PR with the test and the fix, and link the issue with "Closes #123".
 5. If the fix is hard, the PR can hold only the test, marked `#[ignore]`. Put any suggested
-   fix in a TODO in the test, and link the issue with "Relates to #123".
+   fix in a TODO in the test, and mention the issue with "Relates to #123".
 
 ### Green CI
 

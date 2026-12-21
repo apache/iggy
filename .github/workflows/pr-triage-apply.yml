@@ -32,7 +32,7 @@ name: PR Triage Apply
 # pr-triage-reconcile.yml also starts it through workflow_dispatch for a PR
 # whose opening it never saw, and a maintainer can do the same by hand.
 #
-# Two jobs:
+# PR triage jobs:
 #   resolve  reads the numeric ids out of the artifact, checks the collect
 #            run really belongs to the claimed PR, and outputs the PR number
 #            and the trigger ids. A comment or review with no command and no
@@ -366,16 +366,14 @@ jobs:
               pr="$cpr"
               ;;
             pull_request)
-              # PR lifecycle. The action comes from the artifact, which a fork
-              # can forge, so it is checked against a fixed list and only
-              # selects whether the welcome comment is considered; the apply
-              # job acts on the PR's live state from the API, not on the
-              # action.
+              # A fork can forge the action. Only pass known actions to the
+              # jobs below, which read live PR and issue state from the API.
               cpr="$(jq -r '.pull_request.number // ""' "$f")"
               lifecycle="$(jq -r '.action // ""' "$f")"
               require_num "$cpr" pr_number
               case "$lifecycle" in
                 opened|ready_for_review|converted_to_draft|closed) ;;
+                reopened) echo "skip=true" >> "$GITHUB_OUTPUT" ;;
                 *)
                   # Never print the action: it is fork-controlled, and the runner
                   # runs workflow commands from any line a step prints.
@@ -409,6 +407,17 @@ jobs:
             echo "pr_number=${pr}"
             echo "review_id=${rid}"
           } >> "$GITHUB_OUTPUT"
+
+  # Opening triage can close the PR. Refresh issue ownership after it settles,
+  # including on reopen, which does not repeat the PR acceptance checks.
+  assignment-label:
+    needs: [resolve, apply]
+    if: ${{ !cancelled() && needs.resolve.outputs.lifecycle_action != '' }}
+    uses: $/.github/workflows/issue-labeler-assigner.yml
+    permissions:
+      issues: write
+      pull-requests: read
+      contents: read
 
   apply:
     needs: resolve
