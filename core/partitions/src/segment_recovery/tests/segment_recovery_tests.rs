@@ -516,8 +516,9 @@ async fn given_exhausted_probe_budget_with_no_walked_batch_when_classifying_shou
 
 /// A segment whose last batch is not its newest one, as after an import
 /// from a source whose clock ran ahead. Wherever recovery reads every batch,
-/// from byte 0 or from the first entry of an index it keeps, it recovers
-/// the largest timestamp as the running replica kept it.
+/// from byte 0, from the first entry of an index it keeps, or from the only
+/// entry of a durable segment's index when that entry is at byte 0, it
+/// recovers the largest timestamp as the running replica kept it.
 #[compio::test]
 async fn given_a_last_batch_older_than_an_earlier_one_when_recovering_every_batch_should_keep_the_largest_timestamp()
  {
@@ -531,14 +532,21 @@ async fn given_a_last_batch_older_than_an_earlier_one_when_recovering_every_batc
             index.extend_from_slice(&field.to_le_bytes());
         }
     }
+    let first_entry = index[..IGGY_INDEX_SIZE].to_vec();
 
-    for (walk, index) in [("byte 0", Vec::new()), ("full", index)] {
+    for (walk, index, durable_segments) in [
+        ("byte 0", Vec::new(), false),
+        ("full", index, false),
+        ("only entry at byte 0", first_entry, true),
+    ] {
         let tmp = tempdir().expect("tempdir");
         let config = test_config(&tmp);
         prepare_partition_dir(&config);
         let (_messages_path, index_path) = write_segment(&config, 0, &log, &index);
 
-        let recovered = recover(&config).await.unwrap();
+        let recovered = recover_under_fsync(&config, durable_segments)
+            .await
+            .unwrap();
 
         let segment = &recovered[0].segment;
         assert_eq!(

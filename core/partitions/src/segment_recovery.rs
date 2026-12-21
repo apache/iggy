@@ -1816,8 +1816,9 @@ struct WalkedBounds {
     start_timestamp: u64,
     end_timestamp: u64,
     /// The largest batch timestamp where the walk read every batch. A walk
-    /// from the last index entry reads only the tail, and sparse indexes
-    /// differ between replicas, so it gives the last batch's timestamp.
+    /// from a last index entry past byte 0 reads only the tail, and sparse
+    /// indexes differ between replicas, so it gives the last batch's
+    /// timestamp.
     max_timestamp: u64,
     end_offset: u64,
     messages_size: u64,
@@ -2816,11 +2817,16 @@ async fn recover_indexed_bounds(
         start_offset,
     )
     .await?;
+    let read_every_batch = last.position == 0;
     Ok(Some(WalkedBounds {
-        verified: (last.position == 0).then_some(walk.walked),
+        verified: read_every_batch.then_some(walk.walked),
         start_timestamp: first.timestamp,
         end_timestamp: walk.end_timestamp,
-        max_timestamp: walk.end_timestamp,
+        max_timestamp: if read_every_batch {
+            walk.max_timestamp
+        } else {
+            walk.end_timestamp
+        },
         end_offset: walk.end_offset,
         messages_size: walk.position,
         index_size: entry_count * IGGY_INDEX_SIZE as u64,
