@@ -936,6 +936,8 @@ struct PendingPartitionMaintenance {
     shutdown_drain: Option<crate::PersistenceDrain>,
     checkpoint: Option<PendingCheckpoint>,
     retention: Option<u64>,
+    /// What the peers of a `geo_link` topic hold of the queued removal.
+    retention_hold: Option<LinkHold>,
     removing: Option<Segment>,
     /// The trim point the removal appends before it unlinks.
     removal_trim: Option<u64>,
@@ -953,6 +955,7 @@ impl PendingPartitionMaintenance {
         shutdown_drain: None,
         checkpoint: None,
         retention: None,
+        retention_hold: None,
         removing: None,
         removal_trim: None,
         eviction: None,
@@ -971,6 +974,7 @@ impl PendingPartitionMaintenance {
             shutdown_drain,
             checkpoint,
             retention,
+            retention_hold,
             removing,
             removal_trim,
             eviction,
@@ -984,10 +988,16 @@ impl PendingPartitionMaintenance {
             && shutdown_drain.is_none()
             && checkpoint.is_none()
             && retention.is_none()
+            && retention_hold.is_none()
             && removing.is_none()
             && removal_trim.is_none()
             && eviction.is_none()
             && tiering.is_none()
+    }
+
+    fn clear_retention(&mut self) {
+        self.retention = None;
+        self.retention_hold = None;
     }
 }
 
@@ -1980,6 +1990,6 @@ pub use uploads::UploadDemand;
 
 use checkpoint_policy::CheckpointPolicy;
 pub use checkpoint_policy::{CheckpointDelays, CheckpointTrigger};
-pub use link_hold::{HeldRetention, HoldEffect, LinkHoldCap};
+pub use link_hold::{HeldRetention, HoldEffect, LinkHold, LinkHoldCap};
 pub use replication::{ReplicatedOperation, checked_batch_last_offset};
 pub use size_budget::{PartitionSizeBudget, partition_size_budget};

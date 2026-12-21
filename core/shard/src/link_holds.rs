@@ -32,9 +32,9 @@ use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
 use metadata::impls::metadata::StreamsFrontend;
 use metadata::stm::stream::GeoLinkHolder;
-use partitions::{HeldRetention, IggyPartition, LinkHoldCap, partition_size_budget};
+use partitions::{HeldRetention, IggyPartition, LinkHold, LinkHoldCap, partition_size_budget};
 use server_common::sharding::IggyNamespace;
-use tracing::{debug, warn};
+use tracing::warn;
 
 use crate::IggyShard;
 use crate::metrics::LinkHoldLabel;
@@ -153,17 +153,16 @@ where
     T: ShardsTable,
     SB: SuperblockStore,
 {
-    /// Where a committed truncation through `up_to_offset` stops on this
-    /// replica's copy of the partition of `namespace`: below what the peers
-    /// that pull a `geo_link` topic hold, as this replica applied their
-    /// positions, up to the cap. The primary that asked for the truncation
-    /// judged the holds from its own copy, which can lack one.
-    pub(crate) fn link_held_truncation(
+    /// What stops a committed truncation of the partition of `namespace` on
+    /// this replica: the positions of the peers that pull its `geo_link`
+    /// topic, as this replica applied them, up to the cap. `None` when no
+    /// peer holds it. The primary that asked for the truncation judged the
+    /// holds from its own copy, which can lack one.
+    pub(crate) fn link_hold(
         &self,
         namespace: IggyNamespace,
         partition: &IggyPartition<B, SB>,
-        up_to_offset: u64,
-    ) -> u64
+    ) -> Option<LinkHold>
     where
         M: StreamsFrontend,
     {
@@ -171,13 +170,10 @@ where
         let streams = self.plane.metadata().mux_stm.streams();
         let holders = streams.geo_link_holders(namespace, &settings.peers);
         if holders.is_empty() {
-            return up_to_offset;
+            return None;
         }
-        let Some((message_expiry, max_topic_size, partition_count, segment_size)) =
-            streams.topic_retention_config(namespace.stream_id(), namespace.topic_id())
-        else {
-            return up_to_offset;
-        };
+        let (message_expiry, max_topic_size, partition_count, segment_size) =
+            streams.topic_retention_config(namespace.stream_id(), namespace.topic_id())?;
         let max_bytes = partition_size_budget(
             max_topic_size,
             partition_count,
@@ -186,30 +182,13 @@ where
             partition.keeps_long_term_log(),
         )
         .map(|budget| budget.max_bytes);
-        let group_ids: Vec<u32> = holders.iter().map(|holder| holder.group_id).collect();
-        let Some(limit) = partition
-            .link_hold_limit(
-                IggyTimestamp::from(self.bus.realtime_micros()),
-                message_expiry,
-                max_bytes,
-                &group_ids,
-                settings.cap,
-            )
-            .filter(|limit| *limit < up_to_offset)
-        else {
-            return up_to_offset;
-        };
-        // Debug, not warn: the same truncation comes back while the hold
-        // stands.
-        debug!(
-            target: "shard",
-            shard = self.id,
-            namespace_raw = namespace.inner(),
-            up_to_offset,
-            limit,
-            "a peer's hold keeps part of a committed truncation of a geo_link partition"
-        );
-        limit
+        Some(LinkHold {
+            now: IggyTimestamp::from(self.bus.realtime_micros()),
+            message_expiry,
+            max_bytes,
+            holders: holders.iter().map(|holder| holder.group_id).collect(),
+            cap: settings.cap,
+        })
     }
 }
 

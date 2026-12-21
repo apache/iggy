@@ -72,6 +72,26 @@ impl LinkHoldCap {
     }
 }
 
+/// What a removal from a partition whose topic the peers hold stops at.
+///
+/// The offsets that the external groups `holders` stored hold it, judged
+/// again before each segment leaves, up to what the topic's limits widened
+/// by `cap` keep.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkHold {
+    /// When the removal was asked for. A segment that the cap released
+    /// then is released when it leaves, which is never earlier.
+    pub now: IggyTimestamp,
+    /// The topic's `message_expiry`.
+    pub message_expiry: IggyExpiry,
+    /// The partition's share of `max_topic_size`, `None` for no limit.
+    pub max_bytes: Option<u64>,
+    /// The link groups of the peers, as external group ids.
+    pub holders: Vec<u32>,
+    /// How far past the topic's limits the holds keep.
+    pub cap: LinkHoldCap,
+}
+
 /// What retention removes from a partition whose topic the peers hold, as
 /// [`IggyPartition::total_retention_end_held`] judges it.
 ///

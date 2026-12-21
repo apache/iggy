@@ -1112,7 +1112,7 @@ where
                     *phase = QuarantinePhase::Done(Err(std::io::Error::other(error)));
                 }
             }
-            crate::PartitionIoContinuation::Retention => self.maintenance.retention = None,
+            crate::PartitionIoContinuation::Retention => self.maintenance.clear_retention(),
             crate::PartitionIoContinuation::Eviction => self.maintenance.eviction = None,
             crate::PartitionIoContinuation::Tiering => self.maintenance.tiering = None,
             crate::PartitionIoContinuation::Commit

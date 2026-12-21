@@ -912,7 +912,7 @@ where
 
     pub(crate) fn cancel_history_maintenance(&mut self) {
         self.maintenance.checkpoint = None;
-        self.maintenance.retention = None;
+        self.maintenance.clear_retention();
         self.maintenance.eviction = None;
         self.maintenance.flush_after_checkpoint = None;
     }
