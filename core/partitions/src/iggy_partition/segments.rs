@@ -882,6 +882,15 @@ where
         self.remove_segments_up_to(up_to_offset, Some(hold)).await
     }
 
+    /// Drop the removal that waits for the I/O lane, so that it cannot run
+    /// without the hold of a peer that stored a position since it was
+    /// queued. For a partition whose topic the peers hold before its log
+    /// commits a trim, which nothing leaves until then.
+    pub fn cancel_queued_retention(&mut self) {
+        self.maintenance.clear_retention();
+        self.maintenance.release_if_idle();
+    }
+
     async fn remove_segments_up_to(
         &mut self,
         up_to_offset: u64,
@@ -904,13 +913,16 @@ where
         } else {
             up_to_offset
         };
-        if hold.is_some() {
+        // A held removal reaches no further than the trim point it was
+        // given, which a removal queued before without a hold can pass.
+        let through = if hold.is_some() {
             self.maintenance.retention_hold = hold;
-        }
-        let through = self
-            .maintenance
-            .retention
-            .map_or(up_to_offset, |previous| previous.max(up_to_offset));
+            up_to_offset
+        } else {
+            self.maintenance
+                .retention
+                .map_or(up_to_offset, |previous| previous.max(up_to_offset))
+        };
         // A removal queued before a peer stored its position reaches past it.
         let through = self
             .link_held_through()

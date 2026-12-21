@@ -456,3 +456,43 @@ async fn given_queued_held_truncation_when_hold_appears_before_io_lane_runs_shou
         "the I/O lane judges the hold stored after the removal was queued"
     );
 }
+
+#[compio::test]
+async fn given_queued_truncation_past_the_trim_point_when_a_held_truncation_restages_should_stop_at_the_trim_point()
+ {
+    let (_directory, mut partition) =
+        Box::pin(tiered_partition(&segment_records(RECEIVER_OPS), 0)).await;
+    let watermark = SEALED[1].1;
+    Box::pin(partition.remove_sealed_segments_up_to(watermark)).await;
+    let trim_point = SEALED[0].1;
+
+    let hold = link_hold(&partition, DAY_CAP);
+    Box::pin(partition.remove_held_segments_up_to(trim_point, hold)).await;
+    Box::pin(settle_partition_io(&mut partition, &repair_config())).await;
+
+    assert_eq!(
+        starts(&partition),
+        [SEALED[1].0, watermark + 1],
+        "a held removal goes no further than the trim point, whatever was queued before"
+    );
+}
+
+#[compio::test]
+async fn given_queued_truncation_without_a_hold_when_a_hold_appears_before_any_trim_should_keep_held_segments()
+ {
+    let (_directory, mut partition) =
+        Box::pin(tiered_partition(&segment_records(RECEIVER_OPS), 0)).await;
+    let watermark = SEALED[1].1;
+    Box::pin(partition.remove_sealed_segments_up_to(watermark)).await;
+    hold_at(&partition, SEALED[0].0);
+
+    // What a replica does on the pass that finds the hold and no trim.
+    partition.cancel_queued_retention();
+    Box::pin(settle_partition_io(&mut partition, &repair_config())).await;
+
+    assert_eq!(
+        starts(&partition),
+        [SEALED[0].0, SEALED[1].0, watermark + 1],
+        "nothing leaves a held partition before its log commits a trim"
+    );
+}

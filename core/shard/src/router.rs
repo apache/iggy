@@ -1974,6 +1974,7 @@ where
             // A later pass enforces the watermark once the metadata here
             // names every group whose position the partition applied.
             if self.link_holders_pending(namespace, partition) {
+                partition.cancel_queued_retention();
                 tracing::debug!(
                     shard = self.id,
                     namespace_raw = namespace.inner(),
@@ -1989,7 +1990,10 @@ where
                         .remove_held_segments_up_to(up_to_offset.min(trim_point), hold.clone())
                         .await
                 }
-                (Some(_), None) => SegmentRemoval::default(),
+                (Some(_), None) => {
+                    partition.cancel_queued_retention();
+                    SegmentRemoval::default()
+                }
                 (None, _) => partition.remove_sealed_segments_up_to(up_to_offset).await,
             };
             if removal.segments > 0 {
