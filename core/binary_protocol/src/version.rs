@@ -272,7 +272,13 @@ pub const MIGRATION_PROTOCOL: u32 = pack_protocol_version(0, 12, 6);
 /// would stay in staging, and an earlier source drops it. A
 /// `ReplaceWaivedTarget` step is refused at four moves in flight even when the
 /// move it replaces is one of them, which an earlier build applies.
-pub const REPLICA_WIRE_REVISION: u32 = 21;
+///
+/// Revision 22 seals the batch of a `SendMessages` prepare into its identity.
+/// The seal leaves out the offsets, timestamps, linked flags and batch checksum
+/// that the primary stamps after projection. Earlier builds wrote a zero seal
+/// for such a prepare and reject a sealed one. Revisions 21 and 22 refuse
+/// replica links in both directions.
+pub const REPLICA_WIRE_REVISION: u32 = 22;
 
 /// The highest mutually supported client version with epoch routing when available.
 #[must_use]
