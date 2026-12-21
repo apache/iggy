@@ -412,8 +412,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             && self.sequencer.current_sequence() == 0
             && self.log_view() == 0
             && self
-                .recovery_view
-                .get()
+                .recovery_view()
                 .is_some_and(|recovery| recovery.established && recovery.trusted == 0)
         {
             // A fresh static roster elects its configured first primary after every disk reports.

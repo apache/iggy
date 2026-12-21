@@ -368,6 +368,49 @@ fn given_a_lost_voter_every_responder_retired_when_it_never_answers_should_bind_
     assert_eq!(prober.retired_by(), 0);
 }
 
+/// Node 0 answers before any node is retired, so its answer names none. Then
+/// this node retires node 2. The answer on record cannot vouch for that
+/// retirement, so node 0 is asked again, and its new answer binds the view.
+#[test]
+fn given_an_answer_from_before_a_retirement_when_both_voters_retired_the_lost_node_should_bind() {
+    const LOST: u8 = 2;
+    let prober = VsrConsensus::new(1, 1, 3, 0, NoopBus, LocalPipeline::new());
+    prober.set_incarnation(7);
+    prober.require_recovery_view();
+    prober.record_recovery_view(recovery_reply(0, 0));
+    assert_eq!(prober.recovery_view_awaited(), 1 << LOST);
+
+    prober.note_retired_nodes(1 << LOST);
+    assert_eq!(
+        prober.recovery_probe_targets(),
+        (1 << 0) | (1 << LOST),
+        "the answer from before the retirement is asked for again"
+    );
+    prober.record_recovery_view(recovery_reply(0, 1 << LOST));
+    assert!(!prober.awaits_recovery_view());
+}
+
+/// Four voters and node 3 lost. This node retired node 3 before node 0
+/// answered without it. A later answer of node 0 names the retirement and
+/// starts a new round, so the view binds once every responder named it.
+#[test]
+fn given_a_newer_answer_that_names_a_retirement_when_every_responder_names_it_should_bind() {
+    const LOST: u8 = 3;
+    let prober = VsrConsensus::new(1, 1, 4, 0, NoopBus, LocalPipeline::new());
+    prober.set_incarnation(7);
+    prober.require_recovery_view();
+    prober.note_retired_nodes(1 << LOST);
+    prober.record_recovery_view(recovery_reply(0, 0));
+    prober.record_recovery_view(recovery_reply(2, 1 << LOST));
+    assert!(prober.awaits_recovery_view());
+    assert_eq!(prober.recovery_probe_targets(), 0b1101);
+
+    for member in [0, 2] {
+        prober.record_recovery_view(recovery_reply(member, 1 << LOST));
+    }
+    assert!(!prober.awaits_recovery_view());
+}
+
 #[test]
 fn given_a_retired_node_a_responder_kept_when_binding_should_wait_for_its_answer() {
     let prober = VsrConsensus::new(1, 0, 3, 0, NoopBus, LocalPipeline::new());

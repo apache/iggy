@@ -899,7 +899,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             untrusted_view_change_timeouts: Cell::new(0),
             storage_recovering: Cell::new(false),
             storage_recovering_durable: Cell::new(false),
-            recovery_view: Cell::new(None),
+            recovery_view: RefCell::new(None),
             entry_fenced: Cell::new(false),
             storage_recovery_head: Cell::new(None),
             peer_incarnations: RefCell::new(PeerIncarnations::new(replica_count)),
@@ -1133,6 +1133,16 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         self.storage_recovering.set(true);
     }
 
+    /// This boot's recovery view. Boxed: only a restarted replica holds one,
+    /// and only until its view binds, while every partition carries the field.
+    pub(super) fn recovery_view(&self) -> Option<RecoveryView> {
+        self.recovery_view.borrow().as_deref().copied()
+    }
+
+    fn set_recovery_view(&self, view: Option<RecoveryView>) {
+        *self.recovery_view.borrow_mut() = view.map(Box::new);
+    }
+
     /// Fence a restarted copy: begin storage recovery and probe for the view
     /// until every other voter answered this boot. Clears the head a finished
     /// recovery recorded.
@@ -1142,7 +1152,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             return;
         }
         self.begin_storage_recovery();
-        self.recovery_view.set(Some(RecoveryView::default()));
+        self.set_recovery_view(Some(RecoveryView::default()));
         self.storage_recovery_head.set(None);
         self.begin_view_probe();
     }
@@ -1173,7 +1183,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         if self.storage_recovering.replace(false) {
             self.storage_recovery_head.set(Some(head));
         }
-        self.recovery_view.set(None);
+        self.set_recovery_view(None);
     }
 
     /// The view last made durable, and whether storage recovery is over.
@@ -1186,9 +1196,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     /// view binds. See [`Self::require_recovery_view`].
     #[must_use]
     pub fn awaits_recovery_view(&self) -> bool {
-        self.recovery_view
-            .get()
-            .is_some_and(|view| !view.established)
+        self.recovery_view().is_some_and(|view| !view.established)
     }
 
     /// Send the next probe or `RequestStartView` at the next tick, whatever
@@ -1203,10 +1211,29 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     /// a bitmask of member indexes. Zero once the view is bound.
     #[must_use]
     pub fn recovery_view_awaited(&self) -> u32 {
-        let Some(recovery) = self.recovery_view.get().filter(|view| !view.established) else {
+        let Some(recovery) = self.recovery_view().filter(|view| !view.established) else {
             return 0;
         };
         self.recovery_roster_others() & !recovery.responders & !self.waived_members(&recovery)
+    }
+
+    /// The members this boot's recovery probe goes to: those it still waits
+    /// for, and every responder while the answers on record do not cover a
+    /// node this node retired and still waits for. A newer answer can name
+    /// that retirement.
+    #[must_use]
+    pub fn recovery_probe_targets(&self) -> u32 {
+        let Some(recovery) = self.recovery_view().filter(|view| !view.established) else {
+            return 0;
+        };
+        let awaited = self.recovery_view_awaited();
+        let retired_awaited = self.retired_nodes.get() & self.nodes_of_members(awaited);
+        if recovery.retired_round != recovery.responders
+            || retired_awaited & !recovery.retired_reports != 0
+        {
+            return awaited | recovery.responders;
+        }
+        awaited
     }
 
     /// Count one reply to this boot's probe. The view is bound once every other
@@ -1223,7 +1250,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             retired,
         } = reply;
         self.note_history_evidence(member, unserved);
-        let Some(mut recovery) = self.recovery_view.get() else {
+        let Some(mut recovery) = self.recovery_view() else {
             return;
         };
         if recovery.established {
@@ -1232,7 +1259,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         let bit = 1u32 << member;
         if retired & self.nodes_of_members(1 << self.replica.get()) != 0 {
             recovery.retired_by |= bit;
-            self.recovery_view.set(Some(recovery));
+            self.set_recovery_view(Some(recovery));
             return;
         }
         recovery.retired_by &= !bit;
@@ -1240,14 +1267,20 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         let requested =
             self.retirement_requests.get() & !self.nodes_of_members(recovery.responders | bit);
         if requested & !retired != 0 {
-            self.recovery_view.set(Some(recovery));
+            self.set_recovery_view(Some(recovery));
             return;
         }
-        recovery.retired_reports = if recovery.responders == 0 {
+        if recovery.retired_round & bit != 0
+            && retired & self.retired_nodes.get() & !recovery.retired_reports != 0
+        {
+            recovery.retired_round = 0;
+        }
+        recovery.retired_reports = if recovery.retired_round == 0 {
             retired
         } else {
             recovery.retired_reports & retired
         };
+        recovery.retired_round |= bit;
         recovery.responders |= bit;
         if trusted {
             recovery.trusted |= bit;
@@ -1259,7 +1292,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         }
         recovery.highest = recovery.highest.max(view);
         self.bind_answered_recovery_view(&mut recovery);
-        self.recovery_view.set(Some(recovery));
+        self.set_recovery_view(Some(recovery));
     }
 
     /// Publish the nodes this node durably retired as lost, and bind a recovery
@@ -1275,9 +1308,13 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         for member in (0..self.replica_count.get()).filter(|member| retired & (1 << member) != 0) {
             self.drop_votes_of(member);
         }
-        if let Some(mut recovery) = self.recovery_view.get().filter(|view| !view.established) {
+        if let Some(mut recovery) = self.recovery_view().filter(|view| !view.established) {
+            // Answers from before this retirement cannot vouch for it.
+            if nodes & !previous & !recovery.retired_reports != 0 {
+                recovery.retired_round = 0;
+            }
             self.bind_answered_recovery_view(&mut recovery);
-            self.recovery_view.set(Some(recovery));
+            self.set_recovery_view(Some(recovery));
         }
     }
 
@@ -1314,8 +1351,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     /// The members whose latest answer to this boot's probe said they retired this node.
     #[must_use]
     pub fn retired_by(&self) -> u32 {
-        self.recovery_view
-            .get()
+        self.recovery_view()
             .filter(|view| !view.established)
             .map_or(0, |view| view.retired_by)
     }
@@ -1390,7 +1426,9 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     /// The members that have not answered and that this node and every
     /// responder retired as lost.
     pub(super) fn waived_members(&self, recovery: &RecoveryView) -> u32 {
-        if recovery.responders == 0 {
+        // A responder outside the round answered before a retirement it may have
+        // made since, so nothing is waived until it answers again.
+        if recovery.responders == 0 || recovery.retired_round != recovery.responders {
             return 0;
         }
         self.members_of_nodes(self.retired_nodes.get() & recovery.retired_reports)
