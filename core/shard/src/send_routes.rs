@@ -122,6 +122,20 @@ impl SendRoutes {
         self.held_bytes.get()
     }
 
+    /// Whether a send of `namespace` waits here, the first of which arrived
+    /// in a tenure that `matches`.
+    pub(crate) fn holds_from(
+        &self,
+        namespace: IggyNamespace,
+        matches: impl FnOnce(Option<SendTenure>) -> bool,
+    ) -> bool {
+        self.held
+            .borrow()
+            .get(&namespace)
+            .and_then(|held| held.sends.front())
+            .is_some_and(|send| matches(send.tenure))
+    }
+
     /// When the first send of a partition that waits here for its backlog
     /// may leave, on the bus's monotonic clock.
     pub(crate) fn next_due(&self) -> Option<u64> {
@@ -165,11 +179,15 @@ where
     /// keeps the long-term log and that this replica leads in normal status
     /// can take the object store or wait. Any other request goes to its
     /// partition, which answers a backup's with where the primary is.
+    ///
+    /// The sends of the partition that arrived in an earlier tenure are
+    /// answered first, so `request` waits behind none of them.
     pub(crate) fn route_send(&self, request: &RoutedRequestHeader) -> SendRoute {
         let namespace = IggyNamespace::from_raw(request.group);
         if request.operation != Operation::SendMessages {
             return SendRoute::Direct;
         }
+        self.end_sends_of_other_tenures(namespace);
         if self
             .fresh_writes
             .routes

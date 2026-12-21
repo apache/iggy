@@ -429,6 +429,111 @@ async fn given_a_send_staged_in_an_earlier_view_when_its_partition_leads_again_s
     assert!(not_accepted(&late));
 }
 
+/// A send waits for its upload while its partition leads view 0. The
+/// partition leads view 2, and a send of that view comes before any tick of
+/// the fresh writes, while the upload still runs. The send of view 0 is
+/// answered as not accepted, and the one of view 2 goes to its partition
+/// once its own upload is stored: it does not wait behind the earlier one.
+#[compio::test]
+async fn given_a_send_staged_in_an_earlier_view_when_a_send_of_the_new_view_arrives_should_refuse_only_the_earlier_one()
+ {
+    const RETURN_VIEW: u32 = 2;
+    let directory = tempfile::tempdir().unwrap();
+    let owner = Box::pin(placing_owner(directory.path())).await;
+    give_publisher(&owner);
+    let uploader = GatedUploader::new();
+    owner.set_fresh_uploader(Some(uploader.clone()));
+    owner.set_fresh_upload_pace(Duration::ZERO, 2);
+    let stuck = place_stuck_partition(&owner);
+    switch_partition(&owner, stuck, true);
+
+    let (earlier, later) = pumped(&owner, async {
+        until(&owner, |owner| {
+            owner
+                .plane
+                .partitions()
+                .get_by_ns(&stuck)
+                .unwrap()
+                .takes_placed_sends()
+        })
+        .await;
+        let earlier = submit_send_to(&owner, stuck, 1, 100);
+        until(&owner, |_| uploader.started() == 1).await;
+
+        lead_again(&owner, stuck, RETURN_VIEW).await;
+        assert!(earlier.is_empty(), "nothing answered the send in between");
+        // Handed over as the pump hands over the frame of a send.
+        let request = sized_send_request(stuck, 2, 100);
+        assert_eq!(owner.route_send(request.header()), SendRoute::Place);
+        let (reply, later) = channel(1);
+        assert!(!owner.offer_routed_fresh_send(request, reply));
+        until(&owner, |_| uploader.started() == 2).await;
+
+        uploader.settle(0, true);
+        until(&owner, |_| !earlier.is_empty()).await;
+        uploader.settle(1, true);
+        until(&owner, |owner| {
+            prepared(owner, stuck) == 1 || !later.is_empty()
+        })
+        .await;
+        (earlier, later)
+    })
+    .await;
+
+    assert!(not_accepted(&earlier));
+    assert!(
+        later.is_empty(),
+        "the send of view {RETURN_VIEW} was refused"
+    );
+    assert_eq!(prepared(&owner, stuck), 1);
+}
+
+/// A send waits for its upload while its partition leads view 0, and the
+/// partition stops placing its batches and leads view 2. A send of that
+/// view goes to the partition at once, with its messages: the send of view
+/// 0 is answered as not accepted, so nothing is left to wait behind.
+#[compio::test]
+async fn given_a_send_staged_in_an_earlier_view_when_the_partition_stops_placing_should_not_hold_a_send_of_the_new_view()
+ {
+    const RETURN_VIEW: u32 = 2;
+    let directory = tempfile::tempdir().unwrap();
+    let owner = Box::pin(placing_owner(directory.path())).await;
+    give_publisher(&owner);
+    let uploader = GatedUploader::new();
+    owner.set_fresh_uploader(Some(uploader.clone()));
+    owner.set_fresh_upload_pace(Duration::ZERO, 1);
+    let stuck = place_stuck_partition(&owner);
+    switch_partition(&owner, stuck, true);
+
+    pumped(&owner, async {
+        until(&owner, |owner| {
+            owner
+                .plane
+                .partitions()
+                .get_by_ns(&stuck)
+                .unwrap()
+                .takes_placed_sends()
+        })
+        .await;
+        let earlier = submit_send_to(&owner, stuck, 1, 100);
+        until(&owner, |_| uploader.started() == 1).await;
+        owner
+            .plane
+            .partitions()
+            .get_mut_by_ns(&stuck)
+            .unwrap()
+            .set_places_batches(false);
+
+        lead_again(&owner, stuck, RETURN_VIEW).await;
+        assert!(earlier.is_empty(), "nothing answered the send in between");
+        let later = sized_send_request(stuck, 2, 100);
+        assert_eq!(owner.route_send(later.header()), SendRoute::Direct);
+        assert!(not_accepted(&earlier));
+        uploader.settle(0, true);
+    })
+    .await;
+}
+
 /// Make the partition `stuck`, which leads an earlier view, leave it and
 /// lead `view`. Nothing here waits, so the pump runs no tick and no event
 /// until the partition leads again, as on a shard that stalled.

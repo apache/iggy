@@ -907,6 +907,35 @@ where
         tenure.is_some() && tenure == self.send_tenure(namespace)
     }
 
+    /// Answer as not accepted the sends of `namespace` that wait on this
+    /// shard, wherever they wait, when they arrived in another tenure than
+    /// the one that goes on now. Asked before a send joins them: it would be
+    /// refused with them, and with none left of an earlier tenure, the first
+    /// send of each queue tells for all of it.
+    pub(crate) fn end_sends_of_other_tenures(&self, namespace: IggyNamespace) {
+        let fresh = &self.fresh_writes;
+        let ended = |tenure| !self.in_send_tenure(namespace, tenure);
+        let stale = fresh
+            .staged
+            .borrow()
+            .get(&namespace)
+            .and_then(VecDeque::front)
+            .is_some_and(|send| ended(send.tenure))
+            || fresh
+                .delayed
+                .borrow()
+                .get(&namespace)
+                .and_then(VecDeque::front)
+                .is_some_and(|send| ended(send.tenure))
+            || fresh.routes.holds_from(namespace, ended);
+        if !stale {
+            return;
+        }
+        self.deny_staged_sends(namespace);
+        self.deny_delayed_fresh_sends(namespace);
+        self.deny_held_sends(namespace);
+    }
+
     /// Add the messages of `request` to the open window, and keep the
     /// request that commits where they sit. Answers the producer here when
     /// the send cannot be taken, and holds the send back a while when the
@@ -2129,11 +2158,7 @@ where
                 .then(|| partition.has_request_room())
             });
             let Some(room) = room else {
-                let _: bool = fresh.awaiting_room.borrow_mut().remove(&namespace);
-                let dropped = fresh.staged.borrow_mut().remove(&namespace);
-                for send in dropped.into_iter().flatten() {
-                    self.deny_staged_send(namespace, send);
-                }
+                self.deny_staged_sends(namespace);
                 return;
             };
             let send = {
@@ -2239,6 +2264,17 @@ where
         fresh
             .staged_sends
             .set(fresh.staged_sends.get().saturating_sub(1));
+    }
+
+    /// Answer every send of `namespace` that waits for its upload, or for
+    /// room in the partition, as not accepted.
+    fn deny_staged_sends(&self, namespace: IggyNamespace) {
+        let fresh = &self.fresh_writes;
+        let _: bool = fresh.awaiting_room.borrow_mut().remove(&namespace);
+        let denied = fresh.staged.borrow_mut().remove(&namespace);
+        for send in denied.into_iter().flatten() {
+            self.deny_staged_send(namespace, send);
+        }
     }
 
     /// Answer `send` as not accepted, and with it every send of its
