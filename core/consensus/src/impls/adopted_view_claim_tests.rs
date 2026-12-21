@@ -409,6 +409,29 @@ fn given_a_primary_elect_when_a_checkpoint_passes_its_merged_head_should_keep_th
 /// backup already holds, with the journal untouched. The snapshot of the old
 /// log still matches those numbers, and the next vote would present the old
 /// head under the adopted view, where the merge reads it as canonical.
+/// A backup that probes behind a newer view without a restart keeps the ops
+/// it acknowledged in its own view.
+#[test]
+fn given_a_live_backup_probing_behind_a_newer_view_when_a_stale_start_view_of_its_view_arrives_should_keep_its_head()
+ {
+    const ACKED_HEAD: u64 = 10;
+    const COMMIT: u64 = 5;
+    let backup = backup_at(OLD_VIEW, OLD_VIEW, ACKED_HEAD, COMMIT);
+    backup.set_incarnation(0xbeef);
+    backup.observe_newer_view(OLD_VIEW + 1);
+    backup.handle_normal_heartbeat_timeout(PlaneKind::Metadata, false);
+    assert_eq!(backup.status(), Status::Recovering);
+
+    // The primary of the view sent it before it prepared op 6.
+    let stale = make_start_view(OLD_VIEW, COMMIT, COMMIT, OLD_PRIMARY, 0);
+    backup.handle_start_view(PlaneKind::Metadata, stale.header(), &[]);
+    assert_eq!(
+        backup.sequencer().current_sequence(),
+        ACKED_HEAD,
+        "a StartView sent earlier in view {OLD_VIEW} rewound the acknowledged head"
+    );
+}
+
 #[test]
 fn given_a_snapshot_when_a_start_view_replaces_the_head_at_the_same_numbers_should_drop_it() {
     let history = history();

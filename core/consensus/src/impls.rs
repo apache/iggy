@@ -1874,6 +1874,10 @@ where
     /// only a safeguard: each runs at boot, before anything but `join` sets
     /// the flag, and `join` sets it after `init_as_backup` returns.
     rejoined_on_recovered_log: Cell<bool>,
+    /// This replica began its view probe from normal status on a log it has
+    /// kept since: every op in it was acknowledged in `log_view`, so a late
+    /// `StartView` of that view must not rewind it.
+    probing_acknowledged_log: Cell<bool>,
     /// This replica left `Recovering` through the probe-exhaustion election
     /// on a log read back after a restart (see
     /// [`Self::rejoined_on_recovered_log`]) while

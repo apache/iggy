@@ -445,6 +445,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
 
         self.status.set(Status::Normal);
         self.rejoined_on_recovered_log.set(false);
+        self.probing_acknowledged_log.set(false);
         self.ceded_primaryship.set(false);
         // Merged from a trusted quorum or from every replica, so no surviving log
         // was left out, and repair filled the merged log before the view starts.
