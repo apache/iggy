@@ -16,7 +16,7 @@
 // under the License.
 
 use super::{
-    IggyPartition, LocalEnvelope, ObjectDeletes, RunningObjectDelete,
+    DeleteTenure, IggyPartition, LocalEnvelope, ObjectDeletes, RunningObjectDelete,
     TIERING_RETRY_BACKOFF_BASE_MICROS, TIERING_RETRY_BACKOFF_MAX_SHIFT,
 };
 use crate::PartitionsConfig;
@@ -377,18 +377,31 @@ where
             && consensus.applied_view_start()
     }
 
-    /// The delete state of the current view. What an earlier view left is
-    /// dropped, and its job cancelled: a primary only acts on what it learned
-    /// while it has been the primary without a break.
+    /// The delete state of the current view and configuration. What an
+    /// earlier one left is dropped, and its job cancelled: a primary only
+    /// acts on what it learned while it has been the primary without a
+    /// break.
     fn object_deletes_of_this_view(&mut self) -> &mut ObjectDeletes {
-        let view = self.consensus.view();
-        if self.object_deletes.view != Some(view) {
+        if !self.object_deletes_are_current() {
             self.object_deletes = ObjectDeletes {
-                view: Some(view),
+                tenure: Some(DeleteTenure {
+                    configuration_epoch: self.consensus.configuration_epoch(),
+                    view: self.consensus.view(),
+                    swept: false,
+                }),
                 ..ObjectDeletes::default()
             };
         }
         &mut self.object_deletes
+    }
+
+    /// Whether the delete state belongs to the current view and
+    /// configuration.
+    fn object_deletes_are_current(&self) -> bool {
+        self.object_deletes.tenure.is_some_and(|tenure| {
+            tenure.configuration_epoch == self.consensus.configuration_epoch()
+                && tenure.view == self.consensus.view()
+        })
     }
 
     /// Queue the objects of the segment from `start_offset` to `end_offset`
@@ -474,13 +487,13 @@ where
         if deletes.running.is_some() {
             return None;
         }
-        if deletes.swept {
+        if deletes.swept() {
             deletes.kept.release(bound, now, &mut deletes.retired);
             if deletes.retired.is_empty() {
                 return None;
             }
         }
-        let (work, running) = if self.object_deletes.swept {
+        let (work, running) = if self.object_deletes.swept() {
             let segments = self.log.segments();
             let due = self.object_deletes.retired.due(now, bound, |start_offset| {
                 segments
@@ -554,7 +567,7 @@ where
         if !awaited {
             return;
         }
-        if !self.deletes_objects() || self.object_deletes.view != Some(self.consensus.view()) {
+        if !self.deletes_objects() || !self.object_deletes_are_current() {
             self.object_deletes = ObjectDeletes::default();
             return;
         }
@@ -588,7 +601,9 @@ where
                 }
                 let kept_count = kept.len();
                 deletes.kept.keep(kept);
-                deletes.swept = true;
+                if let Some(tenure) = &mut deletes.tenure {
+                    tenure.swept = true;
+                }
                 debug!(
                     target: "partitions::iggy_partition",
                     namespace_raw,

@@ -21,6 +21,7 @@ use super::segment_chain::{PREFIX, tiered_partition};
 use super::segment_upload::Recording;
 use super::*;
 use crate::orphan_sweep_job::read_claim;
+use crate::segment_chain::{Chain, ChainRecord, HEADER_SIZE, RECORD_SIZE};
 use crate::{
     ClaimStamp, DeletedIncarnations, ExecutorDeleter, INCARNATION_DELETE_RETRY, IncarnationSettled,
     MAX_QUEUED_INCARNATIONS, MAX_QUEUED_ORPHANS, ObjectDeleteDone, ObjectDeleteWork, ObjectDeleter,
@@ -897,7 +898,7 @@ async fn given_an_index_without_its_log_when_a_primary_sweeps_should_keep_it_and
     assert_eq!(sweep_then_delete(&mut partition, &deleter).await, None);
 
     assert!(
-        partition.object_deletes.swept,
+        partition.object_deletes.swept(),
         "a missing object is an answer"
     );
     assert_eq!(queued(&partition), [0_u64; 0]);
@@ -932,7 +933,7 @@ async fn given_a_head_that_fails_when_a_primary_sweeps_should_delete_nothing_and
         pass(&mut partition, &deleter, now, committed).await,
         Some(sweep_of(&partition, committed))
     );
-    assert!(!partition.object_deletes.swept);
+    assert!(!partition.object_deletes.swept());
     assert_eq!(queued(&partition), [0_u64; 0]);
     assert_eq!(
         store(&deleter).inner.keys(),
@@ -1132,7 +1133,7 @@ async fn given_a_job_in_flight_when_passes_run_should_start_no_other_and_cancel_
             .begin_object_delete(now, Some(committed))
             .is_none()
     );
-    assert!(!partition.object_deletes.swept);
+    assert!(!partition.object_deletes.swept());
 
     // The next view's primary is another replica.
     let view = partition.consensus.view() + 1;
@@ -1181,7 +1182,7 @@ async fn given_a_listing_that_ends_after_primacy_moved_when_it_finishes_should_q
     partition.finish_object_delete(job.id, listed, now);
 
     assert_eq!(queued(&partition), [0_u64; 0]);
-    assert!(!partition.object_deletes.swept);
+    assert!(!partition.object_deletes.swept());
 }
 
 /// Primacy moved away and came back with no pass in between, so nothing
@@ -1205,7 +1206,61 @@ async fn given_a_listing_of_an_earlier_view_when_it_finishes_should_queue_nothin
     );
 
     assert_eq!(queued(&partition), [0_u64; 0]);
-    assert!(!partition.object_deletes.swept);
+    assert!(!partition.object_deletes.swept());
+}
+
+/// A replica listed as the primary of a view, lost the primacy, and leads
+/// the next configuration from the same view number. A segment removed in
+/// between was not queued, since a backup queues nothing, so only a new
+/// listing finds its objects.
+#[compio::test]
+async fn given_a_new_configuration_at_the_view_of_the_listing_when_a_pass_runs_should_list_again() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut partition = test_partition_on_shared_bus(3);
+    partition.set_partition_dir(directory.path().to_string_lossy().into_owned());
+    let records = vec![ChainRecord::TrimPoint(SEALED[0].1)];
+    partition
+        .adopt_segment_chain(&Chain {
+            prefix: PREFIX,
+            valid_len: (HEADER_SIZE + records.len() * RECORD_SIZE) as u64,
+            records,
+            torn_tail: false,
+        })
+        .unwrap();
+    let committed = Some(SEALED[0].1);
+    let now = IggyTimestamp::now();
+    let (job, _scope) = partition.begin_object_delete(now, committed).unwrap();
+    assert!(matches!(job.work, ObjectDeleteWork::Sweep { .. }));
+    partition.finish_object_delete(
+        job.id,
+        Ok(ObjectDeleteDone::Swept(Ok(SweptObjects::default()))),
+        now,
+    );
+    assert!(partition.begin_object_delete(now, committed).is_none());
+
+    let listed_in = partition.consensus().view();
+    partition.consensus.set_view(listed_in + 1);
+    assert!(!partition.consensus().is_primary());
+    let next = consensus::GroupConfiguration::new(
+        1.into(),
+        consensus::ReplicaSet::new(&[0, 1, 2]).unwrap(),
+        &[1_u128.into(), 2_u128.into(), 3_u128.into()],
+    )
+    .unwrap();
+    partition
+        .consensus()
+        .enter_configuration_in_place(next, listed_in)
+        .unwrap();
+    assert_eq!(partition.consensus().view(), listed_in);
+    assert!(partition.deletes_objects());
+
+    let work = partition
+        .begin_object_delete(now, committed)
+        .map(|(job, _scope)| job.work);
+    assert!(
+        matches!(work, Some(ObjectDeleteWork::Sweep { .. })),
+        "{work:?}"
+    );
 }
 
 #[compio::test]
