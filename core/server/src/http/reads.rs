@@ -2426,4 +2426,113 @@ pub(in crate::http) mod tests {
             "stepped-down metadata primary must fail closed on linearizable reads"
         );
     }
+
+    #[compio::test]
+    async fn given_unapplied_view_start_when_authorizing_linearizable_read_should_fail_closed() {
+        use consensus::{
+            ConfigurationEpoch, Consensus as _, GroupConfiguration, PlaneKind, ReplicaSet,
+            Sequencer as _, VsrAction,
+        };
+        use iggy_binary_protocol::{
+            Command, CommitReplyEntry, ConsensusHeader as _, DoViewChangeHeader, PrepareHeader,
+            StartViewChangeHeader,
+        };
+        use server_common::Message;
+
+        let state = read_state();
+        let identity =
+            authenticated_identity(&state, ROOT_USER_ID, ROOT_USER_CREATED_AT_MICROS).await;
+        let consensus = state
+            .shard
+            .plane
+            .metadata()
+            .consensus
+            .as_ref()
+            .expect("metadata consensus exists");
+        let config = GroupConfiguration::new(
+            ConfigurationEpoch::from(1),
+            ReplicaSet::new(&[0, 1, 2]).unwrap(),
+            &[1, 2, 3].map(iggy_common::StorageIncarnation::from),
+        )
+        .unwrap();
+        consensus.enter_configuration_in_place(config, 0).unwrap();
+        consensus.mark_superblock_durable(0, 0);
+        consensus.sequencer().set_sequence(1);
+        let prepare = Message::<PrepareHeader>::new(size_of::<PrepareHeader>()).transmute_header(
+            |_, h: &mut PrepareHeader| {
+                h.command = Command::Prepare;
+                h.cluster = 1;
+                h.operation = Operation::CreateStream;
+                h.size = u32::try_from(size_of::<PrepareHeader>()).unwrap();
+                h.op = 1;
+                h.timestamp = 1;
+                h.group = consensus.group();
+                h.checksum = h.identity_checksum();
+            },
+        );
+        consensus.pipeline_message(PlaneKind::Metadata, &prepare);
+        let svc = Message::<StartViewChangeHeader>::new(size_of::<StartViewChangeHeader>())
+            .transmute_header(|_, h: &mut StartViewChangeHeader| {
+                h.command = Command::StartViewChange;
+                h.size = u32::try_from(size_of::<StartViewChangeHeader>()).unwrap();
+                h.view = 3;
+                h.replica = 1;
+                h.group = consensus.group();
+                h.configuration_epoch = 1;
+                h.seal();
+            });
+        let dvc = Message::<DoViewChangeHeader>::new(size_of::<DoViewChangeHeader>())
+            .transmute_header(|_, h: &mut DoViewChangeHeader| {
+                h.command = Command::DoViewChange;
+                h.size =
+                    u32::try_from(size_of::<DoViewChangeHeader>() + size_of::<PrepareHeader>())
+                        .unwrap();
+                h.view = 3;
+                h.replica = 2;
+                h.op = 1;
+                h.present_bitset = 1;
+                h.group = consensus.group();
+                h.configuration_epoch = 1;
+                h.seal();
+            });
+        let _ = consensus.handle_start_view_change(PlaneKind::Metadata, svc.header());
+        let _ =
+            consensus.handle_do_view_change(PlaneKind::Metadata, dvc.header(), prepare.as_slice());
+        let _ = consensus.start_pending_view(PlaneKind::Metadata);
+        consensus.mark_superblock_durable(consensus.view(), consensus.log_view());
+        for _ in 0..16 {
+            consensus.tick_clock().advance();
+            for action in consensus.tick(PlaneKind::Metadata) {
+                if let VsrAction::SendCommit {
+                    view,
+                    group,
+                    timestamp_monotonic,
+                    ..
+                } = action
+                {
+                    consensus.handle_commit_reply(&CommitReplyEntry::new(
+                        group,
+                        0,
+                        view,
+                        timestamp_monotonic,
+                        1,
+                        consensus.configuration_epoch(),
+                    ));
+                }
+            }
+            if consensus.has_quorum_lease() {
+                break;
+            }
+        }
+        assert!(consensus::is_settled_primary(consensus));
+        assert!(!consensus.applied_view_start());
+        assert!(matches!(
+            authorize_read(&state, &identity, Consistency::Linearizable, |_, _| Ok(())),
+            Err(ReadError::NotPrimary)
+        ));
+        consensus.advance_commit_max(1);
+        consensus.advance_commit_min(1);
+        assert!(consensus.applied_view_start());
+        assert!(authorize_read(&state, &identity, Consistency::Linearizable, |_, _| Ok(())).is_ok());
+    }
 }

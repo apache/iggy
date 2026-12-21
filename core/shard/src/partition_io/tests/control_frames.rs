@@ -230,6 +230,7 @@ async fn given_a_prepare_ok_from_outside_the_group_when_dispatched_should_drop_i
         LocalPipeline::new(),
     );
     consensus.init();
+    crate::test_support::grant_quorum_lease(&consensus, PlaneKind::Partitions);
     partitions.insert(
         namespace,
         IggyPartition::with_in_memory_storage(
@@ -304,6 +305,7 @@ async fn given_a_partition_transfer_offer_when_serving_a_chunk_should_stamp_the_
         LocalPipeline::new(),
     );
     consensus.init();
+    crate::test_support::grant_quorum_lease(&consensus, PlaneKind::Partitions);
     partitions.insert(
         namespace,
         IggyPartition::with_in_memory_storage(
@@ -1312,6 +1314,7 @@ fn serve_to_requester(owner: &IoTestShard, bus: &Rc<IggyMessageBus>, namespace: 
         LocalPipeline::new(),
     );
     consensus.init();
+    crate::test_support::grant_quorum_lease(&consensus, PlaneKind::Partitions);
     let mut partition = IggyPartition::with_in_memory_storage(
         Arc::new(PartitionStats::default()),
         consensus,

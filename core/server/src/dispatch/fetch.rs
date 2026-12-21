@@ -20,7 +20,8 @@
 //! target.
 
 use crate::dispatch::authz::{
-    authorize_partition_read, authorize_served_incarnation, authorize_served_topic_read,
+    ServedReadEffect, authorize_partition_read, authorize_served_incarnation,
+    authorize_served_topic_read,
 };
 
 use crate::dispatch::failure::ClientOrigin;
@@ -213,6 +214,7 @@ where
             shard,
             Some(attachment),
             target.namespace,
+            ServedReadEffect::ReadOnly,
             Permissioner::poll_messages,
         )
     });
@@ -750,10 +752,18 @@ fn every_target_reads(
     )
 }
 
+fn section_is_uncertain(status: u32) -> bool {
+    status == IggyError::ShardCommunicationError.as_code()
+        || status == IggyError::TransientNotCommitted.as_code()
+}
+
 /// The sections of a fetch whose caller check after the reads ended with
 /// `served`. A session or permission lost during the reads fails the fetch
 /// only while no read stored an offset. Otherwise the stored sections reach
-/// the client and the others report the loss (D15).
+/// the client and the others report the loss (D15). Uncertain section errors
+/// (such as a lost owner reply) are preserved instead of being overwritten
+/// with a retryable `TransientNotAccepted`, and a whole-fetch freshness
+/// failure after a possible auto-commit surfaces as `TransientNotCommitted`.
 fn served_sections(
     sections: Vec<Section>,
     served: Result<(), IggyError>,
@@ -762,17 +772,27 @@ fn served_sections(
     let Err(error) = served else {
         return Ok(sections);
     };
-    if !auto_commit
-        || sections
-            .iter()
-            .all(|(header, _)| header.messages_count == 0)
-    {
+    if !auto_commit {
+        return Err(error);
+    }
+    let has_committed = sections
+        .iter()
+        .any(|(header, _)| header.status == STATUS_OK && header.messages_count > 0);
+    let has_uncertain = sections
+        .iter()
+        .any(|(header, _)| section_is_uncertain(header.status));
+    if !has_committed {
+        if has_uncertain && matches!(error, IggyError::TransientNotAccepted) {
+            return Err(IggyError::TransientNotCommitted);
+        }
         return Err(error);
     }
     Ok(sections
         .into_iter()
         .map(|section| {
-            if section.0.status == STATUS_OK && section.0.messages_count > 0 {
+            if (section.0.status == STATUS_OK && section.0.messages_count > 0)
+                || section_is_uncertain(section.0.status)
+            {
                 section
             } else {
                 error_section(section.0.partition_id, &error)

@@ -114,7 +114,7 @@ pub use poll::deferred::{
     OversizedTurn, PollQuotaIdentity, ReadinessTarget, ReadinessWait, ReadinessWatch, ReadyTarget,
     ServedState, WatchedState,
 };
-pub use poll::{ConsumerAttachment, PollCompleted};
+pub use poll::{ConsumerAttachment, PollCompleted, authorize_partition_operation};
 /// How often the replication gauges and partition reports refresh.
 pub use primary_rebalance::PROBE_INTERVAL as PARTITION_REPORT_INTERVAL;
 pub use primary_rebalance::{

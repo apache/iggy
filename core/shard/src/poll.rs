@@ -51,7 +51,8 @@ use iggy_common::{IggyError, IggyTimestamp};
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
 use metadata::impls::metadata::StreamsFrontend;
-use metadata::stm::stream::PollMetadata;
+use metadata::stm::stream::{PollMetadata, Streams};
+use metadata::stm::user::Users;
 use partitions::{
     IggyPartition, PollCompletion, PollPlan, PollReadResult, PollingConsumer, ReservedPollReply,
 };
@@ -241,6 +242,92 @@ impl HeldReads {
     }
 }
 
+/// Authorize a partition-plane write (`SendMessages`, `StoreConsumerOffset`,
+/// `DeleteConsumerOffset`) on `(stream_id, topic_id)` for `user_id`, including
+/// the `manage_link_group` gate on `geo_link` topics.
+///
+/// # Errors
+/// Returns `IggyError::Unauthorized` when the user lacks the required grant.
+pub fn authorize_partition_operation(
+    streams: &Streams,
+    users: &Users,
+    operation: Operation,
+    body: &[u8],
+    user_id: u32,
+    stream_id: usize,
+    topic_id: usize,
+) -> Result<(), IggyError> {
+    let link_group = matches!(
+        operation,
+        Operation::StoreConsumerOffset | Operation::DeleteConsumerOffset
+    ) && WireConsumer::decode(body).is_ok_and(|(consumer, _)| {
+        matches!(consumer.kind, KIND_CONSUMER_GROUP | KIND_EXTERNAL_GROUP)
+            && streams.names_link_group(stream_id, topic_id, &consumer.id)
+    });
+    users.authorize(|permissioner| match operation {
+        Operation::SendMessages => permissioner.append_messages(user_id, stream_id, topic_id),
+        Operation::StoreConsumerOffset => {
+            permissioner.store_consumer_offset(user_id, stream_id, topic_id)?;
+            if link_group {
+                permissioner.manage_link_group(user_id, stream_id, topic_id)?;
+            }
+            Ok(())
+        }
+        Operation::DeleteConsumerOffset => {
+            permissioner.delete_consumer_offset(user_id, stream_id, topic_id)?;
+            if link_group {
+                permissioner.manage_link_group(user_id, stream_id, topic_id)?;
+            }
+            Ok(())
+        }
+        Operation::Reserved
+        | Operation::Register
+        | Operation::NonReplicated
+        | Operation::Logout
+        | Operation::CreateTopicWithAssignments
+        | Operation::CreatePartitionsWithAssignments
+        | Operation::RemoveConsumerGroupMember
+        | Operation::CompleteConsumerGroupRevocation
+        | Operation::TruncatePartition
+        | Operation::FinalizeSession
+        | Operation::CompleteLifecycle
+        | Operation::UpdateStreamResolved
+        | Operation::UpdateTopicResolved
+        | Operation::UpdateUserResolved
+        | Operation::RewrapStreamKeys
+        | Operation::ShadowTopic
+        | Operation::ManageClusterResolved
+        | Operation::BindClusterNode
+        | Operation::ReportClusterTransition
+        | Operation::CreateStream
+        | Operation::DeleteStream
+        | Operation::CreateTopic
+        | Operation::DeleteTopic
+        | Operation::CreatePartitions
+        | Operation::DeletePartitions
+        | Operation::DeleteSegments
+        | Operation::CreateConsumerGroup
+        | Operation::DeleteConsumerGroup
+        | Operation::CreateUser
+        | Operation::DeleteUser
+        | Operation::ChangePassword
+        | Operation::UpdatePermissions
+        | Operation::CreatePersonalAccessToken
+        | Operation::DeletePersonalAccessToken
+        | Operation::JoinConsumerGroup
+        | Operation::LeaveConsumerGroup
+        | Operation::UpdateResource
+        | Operation::RetireGeoOrigin
+        | Operation::ManageCluster
+        | Operation::RetireSession
+        | Operation::InstallConsumerGroupOwner
+        | Operation::TransitionPartitionHistory
+        | Operation::RetireConsumerGroupOwners
+        | Operation::StateMachineCommand
+        | Operation::RollSegment => Ok(()),
+    })
+}
+
 impl<B, MJ, S, M, T, SB> IggyShard<B, MJ, S, M, T, SB>
 where
     B: MessageBus + 'static,
@@ -276,79 +363,44 @@ where
             return Ok(());
         }
         let user_id = attachment.map_or(header.user_id, |attached| attached.session.user_id());
-        let stream_id = namespace.stream_id();
-        let topic_id = namespace.topic_id();
-        let link_group = matches!(
+        authorize_partition_operation(
+            streams,
+            users,
             header.operation,
-            Operation::StoreConsumerOffset | Operation::DeleteConsumerOffset
-        ) && WireConsumer::decode(request.body()).is_ok_and(|(consumer, _)| {
-            matches!(consumer.kind, KIND_CONSUMER_GROUP | KIND_EXTERNAL_GROUP)
-                && streams.names_link_group(stream_id, topic_id, &consumer.id)
-        });
-        users.authorize(|permissioner| match header.operation {
-            Operation::SendMessages => permissioner.append_messages(user_id, stream_id, topic_id),
-            Operation::StoreConsumerOffset => {
-                permissioner.store_consumer_offset(user_id, stream_id, topic_id)?;
-                if link_group {
-                    permissioner.manage_link_group(user_id, stream_id, topic_id)?;
-                }
-                Ok(())
-            }
-            Operation::DeleteConsumerOffset => {
-                permissioner.delete_consumer_offset(user_id, stream_id, topic_id)?;
-                if link_group {
-                    permissioner.manage_link_group(user_id, stream_id, topic_id)?;
-                }
-                Ok(())
-            }
-            Operation::Reserved
-            | Operation::Register
-            | Operation::NonReplicated
-            | Operation::Logout
-            | Operation::CreateTopicWithAssignments
-            | Operation::CreatePartitionsWithAssignments
-            | Operation::RemoveConsumerGroupMember
-            | Operation::CompleteConsumerGroupRevocation
-            | Operation::TruncatePartition
-            | Operation::FinalizeSession
-            | Operation::CompleteLifecycle
-            | Operation::UpdateStreamResolved
-            | Operation::UpdateTopicResolved
-            | Operation::UpdateUserResolved
-            | Operation::RewrapStreamKeys
-            | Operation::ShadowTopic
-            | Operation::ManageClusterResolved
-            | Operation::BindClusterNode
-            | Operation::ReportClusterTransition
-            | Operation::CreateStream
-            | Operation::DeleteStream
-            | Operation::CreateTopic
-            | Operation::DeleteTopic
-            | Operation::CreatePartitions
-            | Operation::DeletePartitions
-            | Operation::DeleteSegments
-            | Operation::CreateConsumerGroup
-            | Operation::DeleteConsumerGroup
-            | Operation::CreateUser
-            | Operation::DeleteUser
-            | Operation::ChangePassword
-            | Operation::UpdatePermissions
-            | Operation::CreatePersonalAccessToken
-            | Operation::DeletePersonalAccessToken
-            | Operation::JoinConsumerGroup
-            | Operation::LeaveConsumerGroup
-            | Operation::UpdateResource
-            | Operation::RetireGeoOrigin
-            | Operation::ManageCluster
-            | Operation::RetireSession
-            | Operation::InstallConsumerGroupOwner
-            | Operation::TransitionPartitionHistory
-            | Operation::RetireConsumerGroupOwners
-            | Operation::StateMachineCommand
-            | Operation::RollSegment => Ok(()),
-        })
+            request.body(),
+            user_id,
+            namespace.stream_id(),
+            namespace.topic_id(),
+        )
     }
 
+    pub(crate) fn validate_partition_readiness(
+        &self,
+        namespace: IggyNamespace,
+        metadata: &PollMetadata,
+    ) -> Result<(), IggyError> {
+        self.plane
+            .partitions()
+            .with_partition(&namespace, |partition| {
+                let consensus = partition.consensus();
+                if consensus.is_normal_backup() {
+                    return Err(IggyError::NotPrimary);
+                }
+                let admissible = !partition.requires_state_transfer()
+                    && consensus.is_primary()
+                    && consensus.is_normal()
+                    && !consensus.is_transferring()
+                    && metadata.matches_partition(self.shards_table.epoch_for(namespace));
+                if admissible {
+                    Ok(())
+                } else {
+                    Err(IggyError::TransientNotAccepted)
+                }
+            })
+            .unwrap_or(Err(IggyError::TransientNotAccepted))
+    }
+
+    #[cfg(test)]
     pub(crate) fn validate_partition_attachment(
         &self,
         request: &Message<RoutedRequestHeader>,
@@ -362,27 +414,7 @@ where
         {
             return Err(IggyError::TransientNotAccepted);
         }
-        self.plane
-            .partitions()
-            .with_partition(&namespace, |partition| {
-                let consensus = partition.consensus();
-                if consensus.is_normal_backup() {
-                    return Err(IggyError::NotPrimary);
-                }
-                let admissible = !partition.requires_state_transfer()
-                    && consensus.is_primary()
-                    && consensus.is_normal()
-                    && !consensus.is_transferring()
-                    && attachment
-                        .metadata
-                        .matches_partition(self.shards_table.epoch_for(namespace));
-                if admissible {
-                    Ok(())
-                } else {
-                    Err(IggyError::TransientNotAccepted)
-                }
-            })
-            .unwrap_or(Err(IggyError::TransientNotAccepted))
+        self.validate_partition_readiness(namespace, &attachment.metadata)
     }
 
     /// Execute a routed read on the partition owner's pump.
@@ -964,10 +996,13 @@ where
             .with_partition(&namespace, |partition| {
                 let consensus = partition.consensus();
                 let view = consensus.view();
+                let local_primary = consensus.primary_index(view) == consensus.replica();
                 if consensus.is_normal()
                     && !consensus.is_transferring()
-                    && !(consensus.has_ceded_primaryship()
-                        && consensus.primary_index(view) == consensus.replica())
+                    && (!local_primary
+                        || (!consensus.has_ceded_primaryship()
+                            && !consensus.has_observed_newer_view()
+                            && consensus.has_quorum_lease()))
                 {
                     PartitionReadReply::Primary {
                         configuration_epoch: consensus.configuration_epoch(),
@@ -1289,15 +1324,9 @@ where
                     ..
                 } = &read
                 {
-                    let consensus = partition.consensus();
-                    if !consensus.is_primary()
-                        || !consensus.is_normal()
-                        || consensus.is_transferring()
-                        || consensus.has_observed_newer_view()
-                        || !consensus.has_quorum_lease()
-                        || !attachment
-                            .metadata
-                            .matches_partition(self.shards_table.epoch_for(namespace))
+                    if !attachment
+                        .metadata
+                        .matches_partition(self.shards_table.epoch_for(namespace))
                     {
                         return Some(IggyError::TransientNotAccepted);
                     }
@@ -1434,6 +1463,12 @@ where
             return;
         }
         if let Some(attachment) = &attachment {
+            if let Some(error) = self.primary_poll_completion_rejection(namespace) {
+                // The only reply on this channel of one slot: an error means
+                // that the requester stopped waiting.
+                let _: Option<()> = reply.try_send(PartitionReadReply::Rejected(error)).ok();
+                return;
+            }
             let now_micros = self.bus.realtime_micros();
             let authorization = self.plane.metadata().mux_stm.users().read(|users| {
                 let (user_id, metadata, account_valid) = match attachment {
@@ -1482,6 +1517,30 @@ where
         }
         self.accept_poll_result(namespace, result, reply, None)
             .await;
+    }
+
+    /// Re-check primary serving authority before an attached immediate poll
+    /// completes (and potentially auto-commits) after detached disk I/O.
+    fn primary_poll_completion_rejection(&self, namespace: IggyNamespace) -> Option<IggyError> {
+        self.plane
+            .partitions()
+            .with_partition(&namespace, |partition| {
+                let consensus = partition.consensus();
+                if consensus.is_normal_backup() {
+                    return Some(IggyError::NotPrimary);
+                }
+                if !consensus.is_primary()
+                    || !consensus.is_normal()
+                    || consensus.is_transferring()
+                    || consensus.needs_superblock_persist()
+                    || consensus.has_observed_newer_view()
+                    || !consensus.has_quorum_lease()
+                {
+                    return Some(IggyError::TransientNotAccepted);
+                }
+                None
+            })
+            .unwrap_or(Some(IggyError::TransientNotAccepted))
     }
 
     async fn accept_poll_result(

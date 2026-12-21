@@ -1505,32 +1505,20 @@ struct SentHeartbeat {
 /// Monotonic heartbeat evidence recorded for one member in the current term.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct QuorumEvidence {
-    /// Heartbeat counter (`timestamp_monotonic`) of the newest reply seen.
-    heartbeat_seq: u64,
-    /// Consensus tick when that heartbeat was sent.
-    sent_tick: u64,
-    /// Bus monotonic microseconds when that heartbeat was sent.
-    sent_micros: u64,
+    /// Heartbeat that this member answered.
+    heartbeat: SentHeartbeat,
     /// Whether that reply confirmed the member can acknowledge in this view.
     acknowledging: bool,
 }
 
 impl QuorumEvidence {
-    fn record(
-        slot: &mut Option<Self>,
-        heartbeat_seq: u64,
-        sent_tick: u64,
-        sent_micros: u64,
-        acknowledging: bool,
-    ) {
+    fn record(slot: &mut Option<Self>, heartbeat: SentHeartbeat, acknowledging: bool) {
         if slot.is_none_or(|last| {
-            heartbeat_seq > last.heartbeat_seq
-                || (heartbeat_seq == last.heartbeat_seq && !acknowledging)
+            heartbeat.seq > last.heartbeat.seq
+                || (heartbeat.seq == last.heartbeat.seq && !acknowledging)
         }) {
             *slot = Some(Self {
-                heartbeat_seq,
-                sent_tick,
-                sent_micros,
+                heartbeat,
                 acknowledging,
             });
         }
@@ -1538,7 +1526,7 @@ impl QuorumEvidence {
 
     const fn acknowledging_tick(self) -> Option<u64> {
         if self.acknowledging {
-            Some(self.sent_tick)
+            Some(self.heartbeat.sent_tick)
         } else {
             None
         }
@@ -1546,7 +1534,7 @@ impl QuorumEvidence {
 
     const fn acknowledging_micros(self) -> Option<u64> {
         if self.acknowledging {
-            Some(self.sent_micros)
+            Some(self.heartbeat.sent_micros)
         } else {
             None
         }

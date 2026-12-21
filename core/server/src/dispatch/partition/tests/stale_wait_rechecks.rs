@@ -24,6 +24,7 @@ use iggy_common::{IggyByteSize, IggyTimestamp, PartitionStats, TopicRuntimeOptio
 use iggy_object_store::{
     FreshObjectId, InlineTierExecutor, KeyLayout, MemoryStore, ObjectStoreError, TierScopeToken,
 };
+use message_bus::MessageBus as _;
 use partitions::{
     ExecutorFreshUploader, ExecutorManifestPublisher, FreshObjectUploader, FreshUploadOutcome,
     IggyIndexWriter, IggyPartition, MessagesWriter, Segment,
@@ -42,8 +43,7 @@ const HELPER_TRANSPORT_ID: u128 = 202;
 const HELPER_SESSION: u64 = 1;
 
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(5);
-const INITIAL_EVIDENCE_AGE: Duration = Duration::from_millis(7_800);
-const EXPIRE_WAIT: Duration = Duration::from_millis(260);
+const EXPIRED_MONOTONIC_MICROS: u64 = 9_000_000;
 const SEGMENT_BYTES: u64 = 1_048_576;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -127,18 +127,14 @@ struct WaitHarness {
 }
 
 impl WaitHarness {
-    fn new(condition: StaleCondition) -> Self {
-        let now = Instant::now();
+    fn new(_condition: StaleCondition) -> Self {
+        let bus = SpyBus::default();
+        bus.monotonic.set(Some(0));
+        let now = bus.monotonic_now();
         let frontier = Arc::new(
             metadata::AppliedFrontier::default().with_partition_freshness(now, HEARTBEAT_TIMEOUT),
         );
-        let initial_age = match condition {
-            StaleCondition::FreshnessExpired => INITIAL_EVIDENCE_AGE,
-            StaleCondition::RbacRevoked => Duration::ZERO,
-        };
-        assert!(frontier.credit_partition_freshness(now, initial_age));
-
-        let bus = SpyBus::default();
+        assert!(frontier.credit_partition_freshness(now, Duration::ZERO));
         let metadata_consensus =
             VsrConsensus::new(1, 0, 3, METADATA_GROUP, bus.clone(), LocalPipeline::new());
         metadata_consensus.init();
@@ -261,11 +257,15 @@ impl WaitHarness {
         });
     }
 
-    async fn trigger_stale_condition(&self, condition: StaleCondition) {
+    fn trigger_stale_condition(&self, condition: StaleCondition) {
         match condition {
             StaleCondition::FreshnessExpired => {
-                compio::time::sleep(EXPIRE_WAIT).await;
-                assert!(!self.frontier.partition_requests_allowed(Instant::now()));
+                self.bus.monotonic.set(Some(EXPIRED_MONOTONIC_MICROS));
+                assert!(
+                    !self
+                        .frontier
+                        .partition_requests_allowed(self.bus.monotonic_now())
+                );
             }
             StaleCondition::RbacRevoked => {
                 let revoke = UpdatePermissionsRequest {
@@ -509,7 +509,7 @@ async fn assert_routable_wait_rechecks(condition: StaleCondition) {
         })
         .await;
 
-        harness.trigger_stale_condition(condition).await;
+        harness.trigger_stale_condition(condition);
         let partition = harness.build_partition(None, false).await;
         harness.materialize_via_reconcile(partition);
 
@@ -544,7 +544,7 @@ async fn assert_parked_frame_rechecks(condition: StaleCondition) {
         })
         .await;
 
-        harness.trigger_stale_condition(condition).await;
+        harness.trigger_stale_condition(condition);
         let partition = harness.build_partition(None, false).await;
         harness.materialize_via_reconcile(partition);
 
@@ -616,12 +616,6 @@ async fn assert_send_routes_hold_rechecks(condition: StaleCondition) {
         })
         .await;
 
-        if condition == StaleCondition::FreshnessExpired {
-            let _: bool = harness
-                .frontier
-                .credit_partition_freshness(Instant::now(), INITIAL_EVIDENCE_AGE);
-            assert!(harness.frontier.partition_requests_allowed(Instant::now()));
-        }
         let admission = harness
             .dispatch_writer_send(1, b"stale-send-routes-write")
             .await;
@@ -629,7 +623,7 @@ async fn assert_send_routes_hold_rechecks(condition: StaleCondition) {
         compio::time::sleep(Duration::from_millis(20)).await;
         assert_eq!(harness.commit_min(), 0);
 
-        harness.trigger_stale_condition(condition).await;
+        harness.trigger_stale_condition(condition);
         uploader.settle(0, true);
         wait_until("held write replied", || {
             !harness.replies_for(WRITER_TRANSPORT_ID).is_empty()
@@ -679,7 +673,7 @@ async fn assert_fresh_writes_staging_rechecks(condition: StaleCondition) {
         assert_eq!(admission, PartitionAdmission::Admitted);
         wait_until("fresh upload in flight", || uploader.started() == 1).await;
 
-        harness.trigger_stale_condition(condition).await;
+        harness.trigger_stale_condition(condition);
         uploader.settle(0, true);
         wait_until("staged write replied", || {
             !harness.replies_for(WRITER_TRANSPORT_ID).is_empty()

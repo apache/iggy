@@ -92,6 +92,11 @@ pub type RecordedReplies = Rc<RefCell<Vec<(u128, Vec<u8>)>>>;
 /// `(target replica id, frame bytes)` per `send_to_replica` call.
 pub type RecordedReplicaSends = Rc<RefCell<Vec<(u8, Vec<u8>)>>>;
 
+fn spy_monotonic_origin() -> &'static Instant {
+    static ORIGIN: OnceLock<Instant> = OnceLock::new();
+    ORIGIN.get_or_init(Instant::now)
+}
+
 /// Records every client-bound reply and replica-bound frame (target +
 /// bytes) instead of writing to a socket, and counts connection-lost hook
 /// installs; everything else is a no-op. The two `ShellBus` halves are
@@ -208,10 +213,13 @@ impl MessageBus for SpyBus {
             .unwrap_or_else(|| iggy_common::IggyTimestamp::now().as_micros())
     }
     fn monotonic_micros(&self) -> u64 {
-        static ORIGIN: OnceLock<Instant> = OnceLock::new();
         self.monotonic.get().unwrap_or_else(|| {
-            u64::try_from(ORIGIN.get_or_init(Instant::now).elapsed().as_micros())
-                .unwrap_or(u64::MAX)
+            u64::try_from(spy_monotonic_origin().elapsed().as_micros()).unwrap_or(u64::MAX)
+        })
+    }
+    fn monotonic_now(&self) -> Instant {
+        self.monotonic.get().map_or_else(Instant::now, |micros| {
+            *spy_monotonic_origin() + std::time::Duration::from_micros(micros)
         })
     }
     fn set_connection_lost_fn(&self, _f: ConnectionLostFn) {}

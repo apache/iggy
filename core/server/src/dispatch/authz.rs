@@ -99,82 +99,18 @@ where
     let Some(user_id) = user_id else {
         return Some(IggyError::Unauthenticated.as_code());
     };
-    let streams = shard.plane.metadata().mux_stm.streams();
-    let link_group = matches!(
+    let metadata = shard.plane.metadata();
+    shard::authorize_partition_operation(
+        metadata.mux_stm.streams(),
+        metadata.mux_stm.users(),
         operation,
-        Operation::StoreConsumerOffset | Operation::DeleteConsumerOffset
-    ) && WireConsumer::decode(body).is_ok_and(|(consumer, _)| {
-        offset_names_link_group(streams, stream_id, topic_id, &consumer)
-    });
-    let decision =
-        shard
-            .plane
-            .metadata()
-            .mux_stm
-            .users()
-            .authorize(|permissioner| match operation {
-                Operation::SendMessages => {
-                    permissioner.append_messages(user_id, stream_id, topic_id)
-                }
-                Operation::StoreConsumerOffset => {
-                    permissioner.store_consumer_offset(user_id, stream_id, topic_id)?;
-                    manage_link_group(permissioner, link_group, user_id, stream_id, topic_id)
-                }
-                Operation::DeleteConsumerOffset => {
-                    permissioner.delete_consumer_offset(user_id, stream_id, topic_id)?;
-                    manage_link_group(permissioner, link_group, user_id, stream_id, topic_id)
-                }
-                // The caller only routes the three partition ops above here. The
-                // rest are listed exhaustively (no `_`) so a newly added op
-                // forces a gate decision at compile time instead of silently
-                // slipping through ungated.
-                Operation::Reserved
-                | Operation::Register
-                | Operation::NonReplicated
-                | Operation::Logout
-                | Operation::CreateTopicWithAssignments
-                | Operation::CreatePartitionsWithAssignments
-                | Operation::RemoveConsumerGroupMember
-                | Operation::CompleteConsumerGroupRevocation
-                | Operation::TruncatePartition
-                | Operation::FinalizeSession
-                | Operation::RetireSession
-                | Operation::CompleteLifecycle
-                | Operation::RewrapStreamKeys
-                | Operation::ShadowTopic
-                | Operation::ManageClusterResolved
-                | Operation::BindClusterNode
-                | Operation::ReportClusterTransition
-                | Operation::TransitionPartitionHistory
-                | Operation::InstallConsumerGroupOwner
-                | Operation::RetireConsumerGroupOwners
-                | Operation::StateMachineCommand
-                | Operation::CreateStream
-                | Operation::UpdateStreamResolved
-                | Operation::DeleteStream
-                | Operation::CreateTopic
-                | Operation::UpdateTopicResolved
-                | Operation::DeleteTopic
-                | Operation::CreatePartitions
-                | Operation::DeletePartitions
-                | Operation::DeleteSegments
-                | Operation::CreateConsumerGroup
-                | Operation::DeleteConsumerGroup
-                | Operation::CreateUser
-                | Operation::UpdateUserResolved
-                | Operation::UpdateResource
-                | Operation::DeleteUser
-                | Operation::ChangePassword
-                | Operation::UpdatePermissions
-                | Operation::CreatePersonalAccessToken
-                | Operation::DeletePersonalAccessToken
-                | Operation::JoinConsumerGroup
-                | Operation::RetireGeoOrigin
-                | Operation::ManageCluster
-                | Operation::LeaveConsumerGroup
-                | Operation::RollSegment => Ok(()),
-            });
-    decision.err().map(|error| error.as_code())
+        body,
+        user_id,
+        stream_id,
+        topic_id,
+    )
+    .err()
+    .map(|error| error.as_code())
 }
 
 /// Whether an offset op of `consumer` on the topic `(stream_id, topic_id)`
@@ -190,20 +126,6 @@ pub fn offset_names_link_group(
 ) -> bool {
     matches!(consumer.kind, KIND_CONSUMER_GROUP | KIND_EXTERNAL_GROUP)
         && streams.names_link_group(stream_id, topic_id, &consumer.id)
-}
-
-fn manage_link_group(
-    permissioner: &Permissioner,
-    link_group: bool,
-    user_id: u32,
-    stream_id: usize,
-    topic_id: usize,
-) -> Result<(), IggyError> {
-    if link_group {
-        permissioner.manage_link_group(user_id, stream_id, topic_id)
-    } else {
-        Ok(())
-    }
 }
 
 /// Run an unscoped non-replicated-read rule for the acting user. A `None` user
@@ -267,6 +189,14 @@ where
         .map(|error| error.as_code())
 }
 
+/// Whether the owner read preceding a post-read authorization check may have
+/// advanced consumer progress (auto-commit).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::dispatch) enum ServedReadEffect {
+    ReadOnly,
+    MayAutoCommit,
+}
+
 /// Authorize a partition read again after its owner answered, before the
 /// reply is built. While the read waits, the session can end, a grant can be
 /// revoked, and the stream or topic can be renamed, deleted or recreated. The
@@ -279,6 +209,7 @@ pub(in crate::dispatch) fn authorize_served_partition_read<B, MJ, S, SB>(
     attachment: Option<&SessionAttachment>,
     namespace: IggyNamespace,
     incarnation: u64,
+    effect: ServedReadEffect,
     rule: impl FnOnce(&Permissioner, u32, usize, usize) -> Result<(), IggyError>,
 ) -> Result<(), IggyError>
 where
@@ -288,7 +219,7 @@ where
     S: 'static,
     SB: SuperblockStore + 'static,
 {
-    authorize_served_topic_read(shard, attachment, namespace, rule)?;
+    authorize_served_topic_read(shard, attachment, namespace, effect, rule)?;
     authorize_served_incarnation(shard, namespace, incarnation)
 }
 
@@ -299,6 +230,7 @@ pub(in crate::dispatch) fn authorize_served_topic_read<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     attachment: Option<&SessionAttachment>,
     namespace: IggyNamespace,
+    effect: ServedReadEffect,
     rule: impl FnOnce(&Permissioner, u32, usize, usize) -> Result<(), IggyError>,
 ) -> Result<(), IggyError>
 where
@@ -314,7 +246,10 @@ where
         .applied_frontier()
         .partition_requests_allowed(shard.bus.monotonic_now())
     {
-        return Err(IggyError::TransientNotAccepted);
+        return Err(match effect {
+            ServedReadEffect::ReadOnly => IggyError::TransientNotAccepted,
+            ServedReadEffect::MayAutoCommit => IggyError::TransientNotCommitted,
+        });
     }
     authorize_attached(attachment, shard.bus.realtime_micros(), || {
         authorize_uid(
@@ -891,15 +826,28 @@ mod tests {
         let namespace = crate::dispatch::test_support::create_one_partition(&shard);
         let attachment = crate::dispatch::test_support::attach_root_session(&shard, 1, 1);
 
-        let result = authorize_served_topic_read(
+        let read_only = authorize_served_topic_read(
             &shard,
             Some(&attachment),
             namespace,
+            ServedReadEffect::ReadOnly,
             Permissioner::get_consumer_offset,
         );
         assert!(
-            matches!(result, Err(IggyError::TransientNotAccepted)),
-            "served topic read must fail closed with TransientNotAccepted once freshness expires, got {result:?}"
+            matches!(read_only, Err(IggyError::TransientNotAccepted)),
+            "read-only served topic read must fail closed with TransientNotAccepted once freshness expires, got {read_only:?}"
+        );
+
+        let auto_commit = authorize_served_topic_read(
+            &shard,
+            Some(&attachment),
+            namespace,
+            ServedReadEffect::MayAutoCommit,
+            Permissioner::poll_messages,
+        );
+        assert!(
+            matches!(auto_commit, Err(IggyError::TransientNotCommitted)),
+            "served topic read that may have auto-committed must fail closed with TransientNotCommitted once freshness expires, got {auto_commit:?}"
         );
     }
 }

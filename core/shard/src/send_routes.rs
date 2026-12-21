@@ -323,6 +323,10 @@ where
                 if let Err(error) = self.authorize_partition_write(&request, attachment.as_ref()) {
                     let _: bool =
                         Self::answer_partition_submit_deny(request.header(), Some(reply), &error);
+                    if matches!(error, IggyError::TransientNotAccepted) {
+                        self.deny_held_sends(namespace);
+                        break;
+                    }
                     continue;
                 }
                 if route == SendRoute::Place {

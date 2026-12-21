@@ -7,7 +7,7 @@ A cluster has a metadata primary and separate partition primaries. SDKs discover
 
 ## Where requests are served
 
-Metadata reads can use a replica's local state. A caller that needs a known metadata change can carry a minimum metadata operation and wait for that node to catch up. Counters on other nodes can lag a successful write until a later prepare or commit broadcast.
+Metadata reads can use a replica's local state. A caller that needs a known metadata change can carry a minimum metadata operation and wait for that node to catch up. Counters on other nodes can lag a successful write until a later prepare or commit broadcast. HTTP reads that request `consistency=linearizable` require a settled metadata primary with an active quorum lease. When the metadata primary loses its lease or steps down and has no redirect target, those reads fail closed with `503 not_primary`.
 
 Partition requests use the partition route. It identifies the primary, view, partition incarnation and metadata progress. An incarnation identifies one history of a partition. Recreating a partition changes that identity. Consumer group operations also carry an ownership generation, so a former member cannot store progress for a new owner.
 
@@ -17,7 +17,11 @@ The SDK retains this context with a request. A route refresh does not replace th
 
 The Rust SDK caches each partition route. A route is looked up again before the next request once five seconds passed since its last lookup and since its primary last answered a request for any partition, and the lookup asks the metadata primary first. A node that hands its partitions off answers nothing as a primary, so a client that writes to a partition only now and then finds the new primary instead of waiting for a slow node to refuse the request.
 
-A primary that hands a partition off to another replica refuses new requests for the partition with `TransientNotAccepted` until the handoff ends. It waits half a second at most for accepted writes that are not committed yet, and leaves the rest to the next primary. It first applies every write it knows is committed and finishes the disk writes it started, which can take longer. Its refusal names its view. A node can also refuse a partition request with `TransientNotAccepted` before the partition sees it, for example while the node catches up on metadata. The Rust SDK retries these refusals on the same route after a backoff, and looks the route up again only once two seconds passed since the last lookup. A refusal that names a newer view than the route means that the handoff started, so the SDK asks the metadata primary for the route at once.
+A primary that hands a partition off to another replica refuses new requests for the partition with `TransientNotAccepted` until the handoff ends. It waits half a second at most for accepted writes that are not committed yet, and leaves the rest to the next primary. It first applies every write it knows is committed and finishes the disk writes it started, which can take longer. Its refusal names its view.
+
+A node can also refuse a partition request with `TransientNotAccepted` before the partition sees it, for example while the node catches up on metadata. A partition write that waited before dispatch, while parked, or during staging also rechecks metadata freshness and caller permissions before commit. If metadata freshness expired during the wait, the node rejects it with retryable `TransientNotAccepted`. If the caller's permission was revoked during the wait, the node rejects it with `Unauthorized`.
+
+The Rust SDK retries `TransientNotAccepted` refusals on the same route after a backoff, and looks the route up again only once two seconds passed since the last lookup. A refusal that names a newer view than the route means that the handoff started, so the SDK asks the metadata primary for the route at once.
 
 A partition write that waits two seconds for its reply makes the Rust SDK ask another replica for the route, and it asks again every two seconds. When the partition has a new primary, the SDK sends the same request there, with the same session and request number. The new primary answers it from its log, so the write does not wait for the old primary until its deadline.
 

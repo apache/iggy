@@ -160,7 +160,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         let mut timeouts = self.timeouts.borrow_mut();
 
         if timeouts.fired(TimeoutKind::CheckQuorum)
-            || (self.is_acting_primary() && !self.has_quorum_lease())
+            || (self.is_acting_primary() && !self.has_check_quorum_monotonic_lease())
         {
             drop(timeouts);
             self.handle_check_quorum_timeout();

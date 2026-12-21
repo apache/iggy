@@ -177,11 +177,14 @@ where
             return None;
         }
         let consensus = partition.consensus();
-        let micros = consensus.replication_deadline().min(
-            consensus
-                .member_lag_deadline(consensus::MEMBER_LAG_MAX)
-                .unwrap_or(u64::MAX),
-        );
+        let micros = consensus
+            .replication_deadline()
+            .min(
+                consensus
+                    .member_lag_deadline(consensus::MEMBER_LAG_MAX)
+                    .unwrap_or(u64::MAX),
+            )
+            .min(consensus.quorum_lease_deadline().unwrap_or(u64::MAX));
         let (view, status, _) = self.next_report(namespace, partition, sent);
         if view.is_some() || status.is_some() {
             return None;

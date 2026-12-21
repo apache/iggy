@@ -464,8 +464,9 @@ impl HttpInner {
     }
 
     /// True when this node is the settled metadata primary: normal, unceded,
-    /// not transferring, without an observed newer view, and past its recovery
-    /// barrier.
+    /// not transferring, without an observed newer view, holding a fresh
+    /// quorum lease, past its recovery barrier, and having applied its view
+    /// start.
     pub(in crate::http) fn is_settled_metadata_primary(&self) -> bool {
         self.is_metadata_primary()
             && self
@@ -474,7 +475,9 @@ impl HttpInner {
                 .metadata()
                 .consensus
                 .as_ref()
-                .is_some_and(consensus::is_settled_primary)
+                .is_some_and(|consensus| {
+                    consensus::is_settled_primary(consensus) && consensus.applied_view_start()
+                })
     }
 
     pub(in crate::http) fn metadata_primary_node(&self) -> Option<u8> {

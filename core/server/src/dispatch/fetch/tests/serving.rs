@@ -611,3 +611,55 @@ fn error_header(partition_id: u32, error: &IggyError) -> FetchMessagesSectionHea
         records_len: 0,
     }
 }
+
+#[test]
+fn given_expired_freshness_on_committing_fetch_when_sections_are_uncertain_should_preserve_uncertainty()
+ {
+    let committed = (
+        FetchMessagesSectionHeader {
+            partition_id: 0,
+            status: STATUS_OK,
+            current_offset: 0,
+            messages_count: 1,
+            context: PartitionContext::default(),
+            next_offset: 1,
+            records_len: 0,
+        },
+        Default::default(),
+    );
+    let uncertain = error_section(1, &IggyError::ShardCommunicationError);
+    let empty = (
+        FetchMessagesSectionHeader {
+            partition_id: 2,
+            status: STATUS_OK,
+            current_offset: 0,
+            messages_count: 0,
+            context: PartitionContext::default(),
+            next_offset: 0,
+            records_len: 0,
+        },
+        Default::default(),
+    );
+
+    let mixed = served_sections(
+        vec![committed, uncertain.clone(), empty],
+        Err(IggyError::TransientNotAccepted),
+        true,
+    )
+    .expect("committed section keeps the fetch reply");
+    assert_eq!(mixed[0].0.status, STATUS_OK);
+    assert_eq!(
+        mixed[1].0.status,
+        IggyError::ShardCommunicationError.as_code()
+    );
+    assert_eq!(
+        mixed[2].0.status,
+        IggyError::TransientNotAccepted.as_code()
+    );
+
+    assert_eq!(
+        served_sections(vec![uncertain], Err(IggyError::TransientNotAccepted), true).err(),
+        Some(IggyError::TransientNotCommitted),
+        "whole-fetch freshness failure after uncertain auto-commit must return TransientNotCommitted"
+    );
+}

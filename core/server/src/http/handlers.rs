@@ -1571,9 +1571,15 @@ async fn poll_messages_impl(
             .shard
             .partition_read_budgeted(namespace, read, budget)
             .await;
-        // The owner may already have auto-committed. At-most-once polls can
-        // lose a batch here, but revoked credentials must never receive it.
-        check_partition_freshness(&state).map_err(ReadError::Rejected)?;
+        // The owner may already have auto-committed. Report `TransientNotCommitted`
+        // (504) if freshness expired after a possible offset update.
+        if let Err(error) = check_partition_freshness(&state) {
+            let uncertain =
+                query.auto_commit && !matches!(reply, Some(PartitionReadReply::Rejected(_)));
+            return Err(ReadError::Rejected(
+                uncertain.then_some(IggyError::TransientNotCommitted).unwrap_or(error),
+            ));
+        }
         authorize_read(&state, &identity, consistency, rule)?;
         check_partition_incarnation(&state, namespace, local.incarnation)?;
         polled_messages_reply(&state, partition_id, &query.strategy, reply)

@@ -16,8 +16,8 @@
 // under the License.
 
 use super::{
-    CommitOutcome, PREPARE_QUEUE_CEILING, PipelineEntry, QuorumEvidence, Status, VsrAction,
-    VsrConsensus,
+    CommitOutcome, PREPARE_QUEUE_CEILING, PipelineEntry, QuorumEvidence, REPLICAS_MAX, Status,
+    VsrAction, VsrConsensus,
 };
 
 use crate::vsr_timeout::TimeoutKind;
@@ -154,9 +154,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         // alive, and an older unfenced reply cannot revive a fenced member.
         QuorumEvidence::record(
             &mut evidence[usize::from(entry.replica)],
-            heartbeat.seq,
-            heartbeat.sent_tick,
-            heartbeat.sent_micros,
+            heartbeat,
             !entry.acks_fenced(),
         );
     }
@@ -173,47 +171,100 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         }
     }
 
-    /// Whether this acting primary still holds a quorum lease on the bus's
-    /// monotonic clock. Independent of tick cadence so a CPU-starved primary
-    /// stops serving reads once the quorum window passes in wall time.
+    /// Whether this acting primary holds a fresh quorum lease on the bus's
+    /// monotonic clock. Multi-voter groups require fresh acknowledging backup
+    /// replies up to replication quorum with no initial grace period, so a
+    /// stale primary cannot serve primary reads before backups confirm it.
     #[must_use]
     pub fn has_quorum_lease(&self) -> bool {
         if !self.is_acting_primary() {
             return false;
         }
         let quorum = self.quorum_replication();
-        if quorum == 1 {
-            return !self.acks_fenced();
+        let local = usize::from(!self.acks_fenced());
+        if local >= quorum {
+            return true;
         }
         let now_micros = self.message_bus.monotonic_micros();
         let window_micros = self
             .heartbeat_schedule
             .get()
             .quorum_window_micros(self.group_idle.get());
-        if self.quorum_monotonic_expires_at(now_micros, window_micros, quorum) > now_micros {
+        let self_replica = usize::from(self.replica.get());
+        let fresh_backups = self
+            .quorum_evidence
+            .borrow()
+            .iter()
+            .enumerate()
+            .filter(|&(replica, entry)| {
+                replica != self_replica
+                    && entry.is_some_and(|ev| {
+                        ev.acknowledging
+                            && ev.heartbeat.sent_micros.saturating_add(window_micros) > now_micros
+                    })
+            })
+            .count();
+        local + fresh_backups >= quorum
+    }
+
+    /// Whether the monotonic quorum window still holds for `CheckQuorum`
+    /// step-down, including the initial grace window after becoming primary so
+    /// a newly elected primary has one window to collect its first replies.
+    pub(super) fn has_check_quorum_monotonic_lease(&self) -> bool {
+        if !self.is_acting_primary() {
+            return false;
+        }
+        if self.has_quorum_lease() {
             return true;
         }
+        let now_micros = self.message_bus.monotonic_micros();
+        let window_micros = self
+            .heartbeat_schedule
+            .get()
+            .quorum_window_micros(self.group_idle.get());
         self.quorum_window_started_micros
             .get()
             .saturating_add(window_micros)
             > now_micros
     }
 
-    fn quorum_monotonic_expires_at(
-        &self,
-        now_micros: u64,
-        window_micros: u64,
-        quorum: usize,
-    ) -> u64 {
-        let mut evidence: Vec<Option<u64>> = self
-            .quorum_evidence
-            .borrow()
-            .iter()
-            .map(|entry| entry.and_then(QuorumEvidence::acknowledging_micros))
-            .collect();
-        evidence[usize::from(self.replica.get())] = (!self.acks_fenced()).then_some(now_micros);
-        evidence.sort_unstable_by(|left, right| right.cmp(left));
-        evidence[quorum - 1].map_or(0, |held_since| held_since.saturating_add(window_micros))
+    /// Earliest monotonic microsecond deadline at which this acting primary's
+    /// `CheckQuorum` lease (or initial grace window) expires if no fresher
+    /// replies arrive. Used to wake quiet partitions on the first tick after a
+    /// CPU stall crosses lease expiry.
+    #[must_use]
+    pub fn quorum_lease_deadline(&self) -> Option<u64> {
+        if !self.is_acting_primary() {
+            return None;
+        }
+        let quorum = self.quorum_replication();
+        if quorum == 1 {
+            return self.acks_fenced().then_some(0);
+        }
+        let window_micros = self
+            .heartbeat_schedule
+            .get()
+            .quorum_window_micros(self.group_idle.get());
+        let grace_deadline = self
+            .quorum_window_started_micros
+            .get()
+            .saturating_add(window_micros);
+        let evidence = self.quorum_evidence.borrow();
+        let count = evidence.len().min(REPLICAS_MAX);
+        let self_replica = usize::from(self.replica.get());
+        let mut stamps = [None; REPLICAS_MAX];
+        for (index, slot) in stamps.iter_mut().take(count).enumerate() {
+            *slot = if index == self_replica {
+                (!self.acks_fenced()).then_some(u64::MAX)
+            } else {
+                evidence[index].and_then(QuorumEvidence::acknowledging_micros)
+            };
+        }
+        stamps[..count].sort_unstable_by(|left, right| right.cmp(left));
+        let evidence_deadline = stamps[quorum - 1].map_or(0, |held_since| {
+            held_since.saturating_add(window_micros)
+        });
+        Some(evidence_deadline.max(grace_deadline))
     }
 
     /// Step down when no replication quorum of members that acknowledge in this
@@ -242,7 +293,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         // The quorum holds since the oldest tick among its newest members.
         let expires =
             evidence[quorum - 1].map_or(0, |held_since| held_since.saturating_add(window));
-        if expires <= now || !self.has_quorum_lease() {
+        if expires <= now || !self.has_check_quorum_monotonic_lease() {
             let responding = self
                 .quorum_evidence
                 .borrow()
@@ -254,8 +305,9 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
                     } else {
                         entry.is_some_and(|ev| {
                             ev.acknowledging
-                                && ev.sent_tick.saturating_add(window) > now
-                                && ev.sent_micros.saturating_add(window_micros) > now_micros
+                                && ev.heartbeat.sent_tick.saturating_add(window) > now
+                                && ev.heartbeat.sent_micros.saturating_add(window_micros)
+                                    > now_micros
                         })
                     }
                 })

@@ -46,7 +46,8 @@ use server_common::sharding::{IggyNamespace, PartitionLocation, ShardId};
 
 use super::completion::PollCompletionLane;
 use super::test_support::{
-    PollTestMetadata, partition_with_messages, partitions_config, primary_with_pending_view_write,
+    PollTestMetadata, grant_quorum_lease, partition_with_messages, partitions_config,
+    primary_with_pending_view_write,
 };
 use crate::shards_table::{PapayaShardsTable, ShardsTable};
 use crate::{
@@ -1413,13 +1414,12 @@ async fn given_primary_with_a_pending_view_write_when_reading_primary_should_ans
     owner.expire_held_reads();
     assert_eq!(owner.held_read_count(), 1);
 
-    let landed = owner
-        .plane
-        .partitions()
-        .get_mut_by_ns(&namespace)
-        .unwrap()
-        .persist_superblock_if_needed()
-        .await;
+    let landed = {
+        let partition = owner.plane.partitions().get_mut_by_ns(&namespace).unwrap();
+        let landed = partition.persist_superblock_if_needed().await;
+        grant_quorum_lease(partition.consensus());
+        landed
+    };
     assert!(landed);
     owner.expire_held_reads();
 
@@ -1465,13 +1465,12 @@ async fn given_primary_with_a_pending_view_write_when_looking_up_the_primary_now
     ));
     assert_eq!(owner.held_read_count(), 0);
 
-    let landed = owner
-        .plane
-        .partitions()
-        .get_mut_by_ns(&namespace)
-        .unwrap()
-        .persist_superblock_if_needed()
-        .await;
+    let landed = {
+        let partition = owner.plane.partitions().get_mut_by_ns(&namespace).unwrap();
+        let landed = partition.persist_superblock_if_needed().await;
+        grant_quorum_lease(partition.consensus());
+        landed
+    };
     assert!(landed);
 
     assert!(matches!(
@@ -2201,6 +2200,7 @@ fn insert_built_partition(
         LocalPipeline::new(),
     );
     consensus.init();
+    grant_quorum_lease(&consensus);
     let mut partition = IggyPartition::with_in_memory_storage(
         Arc::new(PartitionStats::default()),
         consensus,

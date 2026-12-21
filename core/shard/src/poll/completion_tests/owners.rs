@@ -816,6 +816,7 @@ async fn given_a_pending_view_write_when_read_on_primary_should_serve_only_after
         if landed {
             let partition = owner.plane.partitions().get_mut_by_ns(&namespace).unwrap();
             assert!(partition.persist_superblock_if_needed().await);
+            grant_quorum_lease(partition.consensus());
             // The tick finds the primary started. It serves nothing itself:
             // a held read runs again through the inbox, or is refused when
             // the inbox is full.

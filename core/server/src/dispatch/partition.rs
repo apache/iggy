@@ -25,7 +25,7 @@
 
 use crate::consumer_group::maybe_rewrite_consumer_offset_request;
 use crate::dispatch::authz::{
-    authorize_attached, authorize_partition_op, authorize_partition_read,
+    ServedReadEffect, authorize_attached, authorize_partition_op, authorize_partition_read,
     authorize_served_partition_read,
 };
 use crate::dispatch::failure::{
@@ -1330,14 +1330,21 @@ where
     S: 'static,
     SB: SuperblockStore + 'static,
 {
+    let auto_commit = poll.args.auto_commit;
     let reply = shard
         .partition_read(namespace, PartitionRead::DeferredPoll(Box::new(poll)))
         .await;
+    let effect = if auto_commit && !matches!(reply, Some(PartitionReadReply::Rejected(_))) {
+        ServedReadEffect::MayAutoCommit
+    } else {
+        ServedReadEffect::ReadOnly
+    };
     authorize_served_partition_read(
         shard,
         Some(attachment),
         namespace,
         request.header().partition_incarnation,
+        effect,
         Permissioner::poll_messages,
     )?;
     match reply {
@@ -1441,6 +1448,7 @@ where
     if !crate::namespace::stores_partition(shard, namespace) {
         return Err(ReadPolledMessagesError::Rejected(IggyError::NotPrimary));
     }
+    let auto_commit = args.auto_commit;
     let read = PartitionRead::PollOnPrimary {
         consumer,
         args,
@@ -1453,11 +1461,17 @@ where
     // Auto-commit is at-most-once: denial here can discard an already committed
     // batch. Delivery must still stop when the session or grant was revoked, or
     // the partition was deleted.
+    let effect = if auto_commit && !matches!(reply, Some(PartitionReadReply::Rejected(_))) {
+        ServedReadEffect::MayAutoCommit
+    } else {
+        ServedReadEffect::ReadOnly
+    };
     authorize_served_partition_read(
         shard,
         Some(attachment),
         namespace,
         header.partition_incarnation,
+        effect,
         Permissioner::poll_messages,
     )
     .map_err(ReadPolledMessagesError::Rejected)?;
@@ -1646,6 +1660,7 @@ pub(in crate::dispatch) async fn handle_get_consumer_offset<B, MJ, S, SB>(
                 attachment,
                 namespace,
                 context.incarnation,
+                ServedReadEffect::ReadOnly,
                 Permissioner::get_consumer_offset,
             ) {
                 send_non_replicated_deny(shard, request, origin, error.as_code()).await;
@@ -1828,11 +1843,9 @@ where
 ///
 /// Without a row, one [`PartitionRead::Primary`] goes to the hash owner. The
 /// owner holds it until the partition can serve, and answers from the
-/// partition itself, never from a row. `Primary` and `Rejected` both let the
-/// request go on to the owner, which serves or refuses it. `NotFound` or no
-/// answer within `admission_left` means that the owner is not due to build
-/// the partition, or did not build it in time, and the request is refused
-/// here. With no time left the read is not sent.
+/// partition itself, never from a row. Only `Primary` permits dispatch to the
+/// owner. `Rejected`, `NotFound` or no answer within `admission_left` refuses
+/// the request here. With no time left the read is not sent.
 ///
 /// This is still no readiness gate. An earlier probe of the owner ran here, on
 /// the theory that the table could not be trusted; it could not close the

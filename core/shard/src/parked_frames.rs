@@ -828,7 +828,10 @@ where
                     return;
                 }
                 if let Some(attachment) = &attachment
-                    && let Err(error) = self.validate_partition_attachment(&request, attachment)
+                    && let Err(error) = self.validate_partition_readiness(
+                        IggyNamespace::from_raw(request.header().group),
+                        &attachment.metadata,
+                    )
                 {
                     let _: bool =
                         Self::answer_partition_submit_deny(request.header(), Some(reply), &error);

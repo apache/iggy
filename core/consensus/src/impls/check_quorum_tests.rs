@@ -673,7 +673,12 @@ fn given_slow_tick_primary_when_monotonic_quorum_window_expires_should_lose_leas
     consensus.set_normal_heartbeat_ticks(WINDOW_TICKS);
     consensus.set_commit_message_ticks(1);
     consensus.init();
-    assert!(consensus.has_quorum_lease());
+    let window_micros = WINDOW_TICKS * crate::vsr_timeout::TICK_INTERVAL_MICROS;
+    // Before any backup answers, primary reads must not rely on the initial
+    // election grace period, while CheckQuorum still grants one window.
+    assert!(!consensus.has_quorum_lease());
+    assert!(consensus.has_check_quorum_monotonic_lease());
+    assert_eq!(consensus.quorum_lease_deadline(), Some(window_micros));
 
     clock.set(crate::vsr_timeout::TICK_INTERVAL_MICROS);
     let mut answered = false;
@@ -688,10 +693,20 @@ fn given_slow_tick_primary_when_monotonic_quorum_window_expires_should_lose_leas
         }
     }
     assert!(answered);
-    assert!(consensus.has_quorum_lease());
+    assert_eq!(
+        consensus.quorum_lease_deadline(),
+        Some(crate::vsr_timeout::TICK_INTERVAL_MICROS + window_micros)
+    );
 
-    // Advance wall clock across the full quorum window without advancing ticks.
-    let window_micros = WINDOW_TICKS * crate::vsr_timeout::TICK_INTERVAL_MICROS;
+    // At `window_micros`, the initial grace period has already expired, so the
+    // lease holds only because backup 1's reply renewed it.
+    clock.set(window_micros);
+    assert!(
+        consensus.has_quorum_lease(),
+        "backup reply must extend the monotonic quorum lease past the initial grace period"
+    );
+
+    // Advance wall clock to the renewed deadline without advancing ticks.
     clock.set(crate::vsr_timeout::TICK_INTERVAL_MICROS + window_micros);
     assert!(
         !consensus.has_quorum_lease(),
