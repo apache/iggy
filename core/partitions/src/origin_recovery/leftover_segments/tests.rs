@@ -290,6 +290,27 @@ async fn given_a_log_its_metadata_does_not_describe_when_taking_should_leave_it(
     }
 }
 
+/// The gap flag is reported on its own, with the reason naming it, not as an
+/// offset or size mismatch that the object does not have.
+#[compio::test]
+async fn given_a_log_its_metadata_marks_as_after_a_gap_when_taking_should_name_the_gap() {
+    let after_gap = SegmentMetadata {
+        starts_after_gap: true,
+        ..metadata(10, 14)
+    };
+    let store = MemoryStore::new();
+    put_log(&store, (10, 14), (&after_gap).into()).await;
+    put_index(&store, (10, 14), IGGY_INDEX_SIZE).await;
+
+    let taken = take(&store, Some(manifest())).await;
+
+    let reasons = left(&taken);
+    let [(10, 14, LeftReason::Metadata(reason))] = reasons.as_slice() else {
+        panic!("{taken:?}");
+    };
+    assert!(reason.contains("gap"), "{reason}");
+}
+
 #[compio::test]
 async fn given_a_log_with_room_for_one_more_segment_when_taking_should_leave_the_rest() {
     let mut full = manifest();

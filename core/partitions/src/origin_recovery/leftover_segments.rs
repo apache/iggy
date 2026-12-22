@@ -312,12 +312,16 @@ fn stored_segment(
         .map_err(|error| LeftReason::Metadata(error.to_string()))?;
     if (metadata.start_offset, metadata.end_offset) != (start_offset, end_offset)
         || metadata.size != held.size
-        || metadata.starts_after_gap
     {
         return Err(LeftReason::Metadata(format!(
             "it describes offsets {}..={} in {} bytes, and the object is {} bytes",
             metadata.start_offset, metadata.end_offset, metadata.size, held.size
         )));
+    }
+    if metadata.starts_after_gap {
+        return Err(LeftReason::Metadata(
+            "its metadata marks it as starting after a gap".to_owned(),
+        ));
     }
     Ok(ManifestSegment {
         start_offset,
