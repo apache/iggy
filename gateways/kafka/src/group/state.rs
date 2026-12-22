@@ -1890,26 +1890,32 @@ pub fn sync_or_store_step(
     SyncStep::Step(step)
 }
 
-/// Ends the store that [`sync_or_store_step`] asked for, and answers the leader. Once stored, the
-/// group turns `Stable` and its parked members get their assignments. A refused store opens a
-/// rebalance, and the leader gets `refusal`. A group that moved on during the store, because a
-/// member left or a session ended, answers `REBALANCE_IN_PROGRESS`. A group that is gone answers
-/// the refusal of the store, else `gone`.
+/// Ends the store that [`sync_or_store_step`] asked for, and answers the leader that sent
+/// `request`. Once stored, the group turns `Stable` and its parked members get their assignments. A
+/// refused store opens a rebalance, and the leader gets the refusal. A group that moved on during
+/// the store, because a member left or a session ended, answers `REBALANCE_IN_PROGRESS`. A leader
+/// that is no longer a member changes nothing. A group that is gone answers the refusal of the
+/// store, else `gone`.
 pub fn finish_store(
     groups: &mut Groups,
-    group_id: &StrBytes,
-    member_id: &StrBytes,
-    generation_id: i32,
+    request: &SyncRequest,
     stored: Result<(), i16>,
     gone: i16,
     now: Instant,
 ) -> SyncResult {
-    let Some(group) = groups.get_mut(group_id) else {
+    let Some(group) = groups.get_mut(&request.group_id) else {
         return SyncResult::error(stored.err().unwrap_or(gone));
     };
+    // A group that emptied during the store can have formed again, up to the same generation and a
+    // store of its own. Member ids do not repeat, so the leader of that store is another member.
+    if let Err(error) =
+        group.validate_member(&request.member_id, request.group_instance_id.as_ref())
+    {
+        return SyncResult::error(error);
+    }
     // The store can outlast the session, with no tick since.
-    group.restart_session(member_id, now);
-    if group.phase != Phase::CompletingRebalance || group.generation_id != generation_id {
+    group.restart_session(&request.member_id, now);
+    if group.phase != Phase::CompletingRebalance || group.generation_id != request.generation_id {
         return SyncResult::error(ERROR_REBALANCE_IN_PROGRESS);
     }
     let Some(assignments) = group.storing.take() else {
@@ -1918,7 +1924,7 @@ pub fn finish_store(
     match stored {
         Ok(()) => {
             group.apply_assignments(&assignments, now);
-            group.sync_result(member_id)
+            group.sync_result(&request.member_id)
         }
         Err(refusal) => {
             group.prepare_rebalance(now, None);

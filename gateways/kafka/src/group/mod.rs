@@ -851,15 +851,7 @@ impl GroupCoordinator {
             .serves(&request.group_id)
             .err()
             .unwrap_or(ERROR_UNKNOWN_MEMBER_ID);
-        state::finish_store(
-            &mut groups,
-            &request.group_id,
-            &request.member_id,
-            request.generation_id,
-            stored,
-            gone,
-            Instant::now(),
-        )
+        state::finish_store(&mut groups, request, stored, gone, Instant::now())
     }
 
     /// Stores the group that a static member's takeover left, then answers the member.
@@ -1571,6 +1563,16 @@ mod tests {
         }
     }
 
+    fn leave_of(member: &JoinResult) -> LeaveRequest {
+        LeaveRequest {
+            group_id: id("orders"),
+            members: vec![LeavingMember {
+                member_id: member.member_id.clone(),
+                group_instance_id: None,
+            }],
+        }
+    }
+
     async fn heartbeat(coordinator: &GroupCoordinator, member: &JoinResult) -> i16 {
         coordinator
             .heartbeat(&id("orders"), member.generation_id, &member.member_id, None)
@@ -1645,6 +1647,44 @@ mod tests {
             ERROR_NONE,
             "the leader keeps its member id"
         );
+    }
+
+    /// A group that empties and forms again starts at generation 1 again, so the store that its
+    /// first leader left behind names the generation that the next leader stores.
+    #[tokio::test]
+    async fn given_a_store_left_behind_when_the_group_forms_again_should_not_complete_its_generation()
+     {
+        let refused = Err(ERROR_COORDINATOR_NOT_AVAILABLE);
+        for (left_behind, own) in [(Ok(()), Ok(())), (Ok(()), refused), (refused, Ok(()))] {
+            let (coordinator, mut stores) = coordinator_with_held_stores();
+            let departed = coordinator.join(&join_request("orders")).await;
+            let departed_answer = spawn_sync(&coordinator, leader_sync(&departed));
+            let first_store = stores.recv().await.unwrap();
+            let left = coordinator.leave(&leave_of(&departed)).await;
+            assert_eq!(left.members[0].error, ERROR_NONE);
+            let leader = coordinator.join(&join_request("orders")).await;
+            assert_eq!(leader.generation_id, departed.generation_id);
+            let leader_answer = spawn_sync(&coordinator, leader_sync(&leader));
+            let second_store = stores.recv().await.unwrap();
+
+            first_store.send(left_behind).unwrap();
+            assert_eq!(
+                departed_answer.await.unwrap().error,
+                ERROR_UNKNOWN_MEMBER_ID
+            );
+            assert_eq!(
+                coordinator.list_groups().await[0].state,
+                GROUP_STATE_COMPLETING_REBALANCE,
+                "the group waits for its own store"
+            );
+
+            second_store.send(own).unwrap();
+            let synced = leader_answer.await.unwrap();
+            assert_eq!(synced.error, own.err().unwrap_or(ERROR_NONE));
+            if own.is_ok() {
+                assert_eq!(synced.assignment, assignment_of(&leader.member_id));
+            }
+        }
     }
 
     /// A static member that comes back keeps its assignment, without a rebalance, however long the

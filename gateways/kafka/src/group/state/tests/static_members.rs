@@ -1037,6 +1037,37 @@ fn given_a_follower_parked_in_sync_when_the_leader_answers_it_should_survive_the
     assert_eq!(group.phase, Phase::Stable);
 }
 
+/// Kafka answers the waiting `SyncGroup` of a replaced member with this code, a leader's too.
+#[test]
+fn given_a_static_leader_replaced_during_its_store_when_the_store_ends_should_be_fenced() {
+    let config = config();
+    let mut groups = Groups::new();
+    let now = Instant::now();
+    let leader = joined(join_step(
+        &mut groups,
+        &config,
+        &static_join("", "i-a", &["x"]),
+        now,
+    ));
+    let sync = static_sync(&leader.member_id, "i-a", leader.generation_id);
+    let SyncStep::Store(_, _waiting) = sync_or_store_step(&mut groups, &config, &sync, now, true)
+    else {
+        panic!("the leader's sync is stored first");
+    };
+    let returned = joined(join_step(
+        &mut groups,
+        &config,
+        &static_join("", "i-a", &["x"]),
+        now,
+    ));
+    assert_eq!(returned.generation_id, leader.generation_id + 1);
+
+    let answered = finish_store(&mut groups, &sync, Ok(()), ERROR_UNKNOWN_MEMBER_ID, now);
+
+    assert_eq!(answered.error, ERROR_FENCED_INSTANCE_ID);
+    assert_eq!(groups[&group_id()].phase, Phase::CompletingRebalance);
+}
+
 /// `stable_static_pair` with `i-b` replaced once.
 fn replaced_follower(
     groups: &mut Groups,
