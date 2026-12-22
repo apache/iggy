@@ -27,6 +27,7 @@
 //! `DescribeGroups` handlers report it as `Empty` from there.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -124,14 +125,26 @@ impl Phase {
     }
 }
 
-/// Outcome of one state-machine step: answer now, or park until `wake_at`.
+/// Outcome of one state-machine step: answer now, or park until `wake_at` and hold `waiting`
+/// until the resume step ran.
 pub enum Step<T> {
     Respond(T),
     Wait {
         member_id: StrBytes,
+        waiting: Waiting,
         wake_at: Instant,
     },
 }
+
+/// Held by a request for as long as its member waits for the answer, on a barrier or on a store in
+/// the coordinator log.
+///
+/// A connection serves one request at a time, so the member cannot send a heartbeat meanwhile, and
+/// its session must not end. The member shares the count, so a request that is cancelled stops
+/// waiting without a call. It is cloned only under the coordinator's lock, so a tick sees every
+/// request that waits.
+#[derive(Clone, Default)]
+pub struct Waiting(Arc<()>);
 
 /// Outcome of one `JoinGroup` step when the coordinator log keeps the groups.
 pub enum JoinStep {
@@ -151,7 +164,9 @@ pub struct Replacement {
     new_member_id: StrBytes,
     previous_leader: StrBytes,
     supports_skip_assignment: bool,
-    previous: PreviousJoin,
+    previous: Box<PreviousJoin>,
+    /// Held until the member is answered.
+    _waiting: Waiting,
 }
 
 /// What a join changes on a member, as it was before.
@@ -167,9 +182,10 @@ struct PreviousJoin {
 pub enum SyncStep {
     Step(Step<SyncResult>),
     /// The leader's sync completes the generation. Store this state, then call
-    /// [`finish_store`]. Until then the group stays `CompletingRebalance`, so no member learns its
-    /// assignment before the state is stored.
-    Store(GroupSnapshot),
+    /// [`finish_store`], and hold the leader's [`Waiting`] until then. The group stays
+    /// `CompletingRebalance` meanwhile, so no member learns its assignment before the state is
+    /// stored.
+    Store(GroupSnapshot, Waiting),
 }
 
 /// What one `LeaveGroup` removed, which decides how the group reacts afterwards.
@@ -189,6 +205,8 @@ pub struct Member {
     protocols: Vec<(StrBytes, Bytes)>,
     assignment: Bytes,
     session_deadline: Instant,
+    /// Shared with each request of this member that waits for its answer.
+    waiting: Waiting,
     /// Has this member rejoined in the rebalance currently being prepared?
     rejoined: bool,
     /// Has this member sent `SyncGroup` in the current generation?
@@ -223,6 +241,7 @@ impl Member {
             protocols: retained_protocols(&request.protocols),
             assignment: Bytes::new(),
             session_deadline: now + request.session_timeout,
+            waiting: Waiting::default(),
             rejoined: true,
             synced: false,
             join_response: None,
@@ -268,6 +287,11 @@ impl Member {
         self.rebalance_timeout = previous.rebalance_timeout;
         self.protocols = previous.protocols;
         self.session_deadline = now + self.session_timeout;
+    }
+
+    /// Does a request of this member wait for its answer?
+    fn waits(&self) -> bool {
+        Arc::strong_count(&self.waiting.0) > 1
     }
 
     fn roster_bytes(&self, member_id: &StrBytes) -> usize {
@@ -422,6 +446,7 @@ impl GroupState {
                     .collect(),
                 assignment: stored.assignment.clone(),
                 session_deadline: now + session_timeout,
+                waiting: Waiting::default(),
                 rejoined: false,
                 synced: true,
                 join_response: None,
@@ -504,13 +529,13 @@ impl GroupState {
         }
     }
 
-    /// Every stored deadline is already due. Pending ids count: a group still waiting on
-    /// `MEMBER_ID_REQUIRED` is visible until that id expires. An empty map is vacuously due,
-    /// which only matters for a group tick should already have removed.
+    /// Every stored deadline is already due, and no member waits for an answer. Pending ids count:
+    /// a group still waiting on `MEMBER_ID_REQUIRED` is visible until that id expires. An empty map
+    /// is vacuously due, which only matters for a group tick should already have removed.
     fn deadlines_elapsed(&self, now: Instant) -> bool {
         self.members
             .values()
-            .all(|member| member.session_deadline <= now)
+            .all(|member| member.session_deadline <= now && !member.waits())
             && self.pending.values().all(|deadline| *deadline <= now)
     }
 
@@ -619,6 +644,15 @@ impl GroupState {
         }
         changed |= !expired_pending.is_empty();
 
+        // A member whose request waits cannot send a heartbeat, so its session starts again here,
+        // whoever ticks the group. The sweep would evict the member that did the right thing,
+        // while one that never rejoined survives on its heartbeats. Kafka exempts such a member
+        // outright (`MemberMetadata.hasSatisfiedHeartbeat`: `isAwaitingJoin || isAwaitingSync`).
+        // Here its deadline stays in `next_deadline`, so no park sleeps through the whole
+        // rebalance window.
+        for member in self.members.values_mut().filter(|member| member.waits()) {
+            member.session_deadline = now + member.session_timeout;
+        }
         let expired: Vec<StrBytes> = self
             .members
             .iter()
@@ -798,6 +832,29 @@ impl GroupState {
     fn wake_at(&self, now: Instant) -> Instant {
         let floor = now + MIN_PARK;
         self.next_deadline().unwrap_or(floor).max(floor)
+    }
+
+    /// Parks a request of `member_id` until the group's next deadline.
+    fn park<T>(&self, member_id: &StrBytes, now: Instant) -> Step<T> {
+        Step::Wait {
+            member_id: member_id.clone(),
+            waiting: self.waiting(member_id),
+            wake_at: self.wake_at(now),
+        }
+    }
+
+    /// What a request of `member_id` holds while it waits. For a member that is not here, it keeps
+    /// nobody alive.
+    fn waiting(&self, member_id: &StrBytes) -> Waiting {
+        self.members
+            .get(member_id)
+            .map_or_default(|member| member.waiting.clone())
+    }
+
+    fn restart_session(&mut self, member_id: &StrBytes, now: Instant) {
+        if let Some(member) = self.members.get_mut(member_id) {
+            member.session_deadline = now + member.session_timeout;
+        }
     }
 
     fn prepare_rebalance(&mut self, now: Instant, trigger: Option<&StrBytes>) {
@@ -1007,7 +1064,7 @@ impl GroupState {
         let Some(mut member) = self.members.remove(&replacement.new_member_id) else {
             return;
         };
-        member.undo_join(replacement.previous, now);
+        member.undo_join(*replacement.previous, now);
         self.insert_member(replacement.old_member_id.clone(), member);
         if self.leader.as_ref() == Some(&replacement.new_member_id) {
             self.leader = Some(replacement.old_member_id);
@@ -1672,28 +1729,6 @@ fn rejoin_step(
     }
 }
 
-/// Keep a member parked on a barrier alive across the session sweep.
-///
-/// A parked member is inside its own `JoinGroup` or `SyncGroup` call and cannot send a
-/// heartbeat, so
-/// the sweep would evict the member that did the right thing while one that never rejoined
-/// survives on its heartbeats. Kafka exempts them outright
-/// (`MemberMetadata.hasSatisfiedHeartbeat`: `isAwaitingJoin || isAwaitingSync`). Refreshing
-/// rather than exempting keeps the member's own session deadline chained in `next_deadline`,
-/// which is what stops a park from pinning a connection for the whole rebalance window.
-fn refresh_parked_session(
-    groups: &mut Groups,
-    group_id: &StrBytes,
-    member_id: &StrBytes,
-    now: Instant,
-) {
-    if let Some(group) = groups.get_mut(group_id)
-        && let Some(member) = group.members.get_mut(member_id)
-    {
-        member.session_deadline = now + member.session_timeout;
-    }
-}
-
 /// The waiter is checked against its instance id's holder again, so one whose instance was
 /// taken over while it slept is answered `FENCED_INSTANCE_ID`, as Kafka's `replaceStaticMember`
 /// answers it at once.
@@ -1704,7 +1739,6 @@ pub fn join_resume_step(
     group_instance_id: Option<&StrBytes>,
     now: Instant,
 ) -> Step<JoinResult> {
-    refresh_parked_session(groups, group_id, member_id, now);
     if !tick_group(groups, group_id, now) {
         return Step::Respond(JoinResult::error(
             ERROR_UNKNOWN_MEMBER_ID,
@@ -1743,9 +1777,7 @@ pub fn heartbeat_step(
     if generation_id != group.generation_id {
         return ERROR_ILLEGAL_GENERATION;
     }
-    if let Some(member) = group.members.get_mut(member_id) {
-        member.session_deadline = now + member.session_timeout;
-    }
+    group.restart_session(member_id, now);
     if group.phase == Phase::PreparingRebalance {
         ERROR_REBALANCE_IN_PROGRESS
     } else {
@@ -1763,7 +1795,7 @@ pub fn sync_step(
     match sync_or_store_step(groups, config, request, now, false) {
         SyncStep::Step(step) => step,
         // Asked for no store, so never reached.
-        SyncStep::Store(_) => Step::Respond(SyncResult::error(ERROR_UNKNOWN_SERVER_ERROR)),
+        SyncStep::Store(..) => Step::Respond(SyncResult::error(ERROR_UNKNOWN_SERVER_ERROR)),
     }
 }
 
@@ -1825,9 +1857,7 @@ pub fn sync_or_store_step(
         Phase::PreparingRebalance => Step::Respond(SyncResult::error(ERROR_REBALANCE_IN_PROGRESS)),
         Phase::Stable => {
             group.mark_synced(&request.member_id);
-            if let Some(member) = group.members.get_mut(&request.member_id) {
-                member.session_deadline = now + member.session_timeout;
-            }
+            group.restart_session(&request.member_id, now);
             Step::Respond(group.sync_result(&request.member_id))
         }
         // A leader that syncs again while its first sync is stored waits like a follower.
@@ -1844,23 +1874,16 @@ pub fn sync_or_store_step(
                         .collect(),
                 );
                 group.mark_synced(&request.member_id);
-                if let Some(member) = group.members.get_mut(&request.member_id) {
-                    member.session_deadline = now + member.session_timeout;
-                }
-                return SyncStep::Store(snapshot);
+                group.restart_session(&request.member_id, now);
+                return SyncStep::Store(snapshot, group.waiting(&request.member_id));
             }
             group.apply_assignments(&request.assignments, now);
             Step::Respond(group.sync_result(&request.member_id))
         }
         Phase::CompletingRebalance => {
             group.mark_synced(&request.member_id);
-            if let Some(member) = group.members.get_mut(&request.member_id) {
-                member.session_deadline = now + member.session_timeout;
-            }
-            Step::Wait {
-                member_id: request.member_id.clone(),
-                wake_at: group.wake_at(now),
-            }
+            group.restart_session(&request.member_id, now);
+            group.park(&request.member_id, now)
         }
     };
     SyncStep::Step(step)
@@ -1883,6 +1906,8 @@ pub fn finish_store(
     let Some(group) = groups.get_mut(group_id) else {
         return SyncResult::error(stored.err().unwrap_or(gone));
     };
+    // The store can outlast the session, with no tick since.
+    group.restart_session(member_id, now);
     if group.phase != Phase::CompletingRebalance || group.generation_id != generation_id {
         return SyncResult::error(ERROR_REBALANCE_IN_PROGRESS);
     }
@@ -1910,7 +1935,6 @@ pub fn sync_resume_step(
     generation_id: i32,
     now: Instant,
 ) -> Step<SyncResult> {
-    refresh_parked_session(groups, group_id, member_id, now);
     if !tick_group(groups, group_id, now) {
         return Step::Respond(SyncResult::error(ERROR_UNKNOWN_MEMBER_ID));
     }
@@ -1926,10 +1950,7 @@ pub fn sync_resume_step(
     if group.phase == Phase::Stable {
         return Step::Respond(group.sync_result(member_id));
     }
-    Step::Wait {
-        member_id: member_id.clone(),
-        wake_at: group.wake_at(now),
-    }
+    group.park(member_id, now)
 }
 
 /// Never creates a group, and removes one the leave empties rather than leaving it for
@@ -2493,6 +2514,8 @@ fn replace_static(
     *holder = new_member_id.clone();
     let previous = rejoining.previous_join();
     rejoining.rejoin(request, now, config.max_rebalance_timeout);
+    // A request of the previous incarnation can still wait, and says nothing about this one.
+    rejoining.waiting = Waiting::default();
     let _: Option<Member> = group.members.insert(new_member_id.clone(), rejoining);
     if group.leader.as_ref() == Some(old_member_id) {
         group.leader = Some(new_member_id.clone());
@@ -2511,10 +2534,11 @@ fn replace_static(
                 let replacement = Replacement {
                     instance_id,
                     old_member_id: old_member_id.clone(),
+                    _waiting: group.waiting(&new_member_id),
                     new_member_id,
                     previous_leader,
                     supports_skip_assignment: request.supports_skip_assignment,
-                    previous,
+                    previous: Box::new(previous),
                 };
                 if store_first {
                     return JoinStep::Store(group.snapshot(), replacement);
@@ -2551,6 +2575,8 @@ pub fn finish_replacement(
         Some(_) => return JoinResult::error(ERROR_FENCED_INSTANCE_ID, StrBytes::new()),
         None => return JoinResult::error(ERROR_UNKNOWN_MEMBER_ID, StrBytes::new()),
     }
+    // As in `finish_store`.
+    group.restart_session(&replacement.new_member_id, now);
     match stored {
         Ok(()) => group.replaced_result(&replacement),
         Err(refusal) => {
@@ -2573,16 +2599,13 @@ fn park_or_respond(group: &mut GroupState, member_id: &StrBytes, now: Instant) -
     // Two calls can be in flight for one member id, and only one snapshot is ever minted, so the
     // loser finds nothing here. While a barrier is open it is right to wait for the next one.
     // Once it has closed there is nothing left to wait for, and parking again would be
-    // permanent: the session refresh on resume means such a waiter is never reaped, so it would
-    // hold its connection, its `max_connections` permit and its member slot until the process
-    // dies, and the group could never empty for reclamation either.
+    // permanent: a member that waits is never reaped, so the waiter would hold its connection,
+    // its `max_connections` permit and its member slot until the process dies, and the group
+    // could never empty for reclamation either.
     if group.phase != Phase::PreparingRebalance {
         return Step::Respond(group.current_generation_result(member_id));
     }
-    Step::Wait {
-        member_id: member_id.clone(),
-        wake_at: group.wake_at(now),
-    }
+    group.park(member_id, now)
 }
 
 /// Kafka shapes a member id as `groupInstanceId-UUID` for a static member, and as `clientId-UUID`

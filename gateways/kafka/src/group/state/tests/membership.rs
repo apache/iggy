@@ -381,6 +381,72 @@ fn given_a_parked_sync_waiter_when_its_own_session_passes_should_stay_a_member()
     );
 }
 
+/// As for the join barrier: the first follower to resume must not evict the other one, which
+/// would open a rebalance and lose the generation for every member.
+#[test]
+fn given_two_parked_sync_waiters_when_both_sessions_pass_should_give_both_their_assignments() {
+    let config = config();
+    let mut groups = Groups::new();
+    let now = Instant::now();
+    let leader = member_id_of(&join_step(
+        &mut groups,
+        &config,
+        &request_with("", &["x"], 600, 300),
+        now,
+    ));
+    let waiter = request_with("", &["x"], 10, 300);
+    let first = member_id_of(&join_step(&mut groups, &config, &waiter, now));
+    let second = member_id_of(&join_step(&mut groups, &config, &waiter, now));
+    let _ = join_step(
+        &mut groups,
+        &config,
+        &request_with(leader.as_str(), &["x"], 600, 300),
+        now,
+    );
+    let generation = groups[&group_id()].generation_id;
+    let _first_parked = sync_step(&mut groups, &config, &sync_request(&first, generation), now);
+    let _second_parked = sync_step(
+        &mut groups,
+        &config,
+        &sync_request(&second, generation),
+        now,
+    );
+
+    let woken = now + Duration::from_secs(11);
+    let resumed = sync_resume_step(&mut groups, &group_id(), &first, None, generation, woken);
+    assert!(matches!(resumed, Step::Wait { .. }));
+    assert!(groups[&group_id()].members.contains_key(&second));
+
+    let assign = SyncRequest {
+        assignments: vec![
+            (first.clone(), Bytes::from_static(b"first")),
+            (second.clone(), Bytes::from_static(b"second")),
+        ],
+        ..sync_request(&leader, generation)
+    };
+    assert_eq!(
+        error_of_sync(&sync_step(&mut groups, &config, &assign, woken)),
+        ERROR_NONE
+    );
+    for (member_id, assignment) in [
+        (first, Bytes::from_static(b"first")),
+        (second, Bytes::from_static(b"second")),
+    ] {
+        let Step::Respond(answered) = sync_resume_step(
+            &mut groups,
+            &group_id(),
+            &member_id,
+            None,
+            generation,
+            woken,
+        ) else {
+            panic!("the leader's sync answers each parked follower");
+        };
+        assert_eq!(answered.error, ERROR_NONE);
+        assert_eq!(answered.assignment, assignment);
+    }
+}
+
 /// A member rejoining an open barrier wants the NEXT generation. Handing it the previous
 /// generation's uncollected answer lets it leave while the barrier still counts it.
 #[test]

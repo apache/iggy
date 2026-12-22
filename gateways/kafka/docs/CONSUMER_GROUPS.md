@@ -362,6 +362,10 @@ Expiry is judged against the recorded deadline, not against when the sweep happe
 heartbeat that arrives after its own member's deadline finds the member already gone. A broker
 whose timer thread has not fired yet would still accept it. This is stricter, and deterministic.
 
+A member does not expire while its `JoinGroup` or `SyncGroup` waits for an answer, as in Kafka. Its
+connection serves one request at a time, so it cannot send a heartbeat then. That includes the time
+that the coordinator log takes to store a generation or a static member's new id.
+
 What this does not do is evict a member of a group **nobody is talking to**. If the surviving
 members are heartbeating, a dead member is evicted at most one heartbeat interval after its
 deadline, and that same heartbeat returns `REBALANCE_IN_PROGRESS`, so the rebalance starts in the
