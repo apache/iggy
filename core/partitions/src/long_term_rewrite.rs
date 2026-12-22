@@ -35,7 +35,11 @@
 //! A segment of a cluster that this one recovered can hold other bytes under
 //! a key of the partition, since the recovery adopts batches under new
 //! timestamps. The rewrite never replaces such an object, and the plans of
-//! the view end the next segment at another batch instead.
+//! the view end the next segment at another batch instead. A partition whose
+//! only batch above the floor makes that key stores no segment until a later
+//! batch commits. In the `geo` mode, where sends wait behind the whole tail,
+//! none does, so an operator switches the topic back to `geo_tiered` to take
+//! the next send whole, as the geo topics documentation describes.
 //!
 //! The long-term log holds the registration of a segment before its object
 //! is stored. A plan reads the headers of the batches to find where the
