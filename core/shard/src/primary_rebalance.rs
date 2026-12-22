@@ -1004,7 +1004,10 @@ where
                 node,
                 entry.view,
                 entry.timestamp_monotonic,
-                !entry.storage_recovering() && !entry.leaving() && !entry.copy_unavailable(),
+                !entry.storage_recovering()
+                    && !entry.leaving()
+                    && !entry.copy_unavailable()
+                    && !entry.acks_fenced(),
             );
         }
     }
@@ -1726,13 +1729,13 @@ where
             if self.failover_pending(state, consensus, now) {
                 return;
             }
-            // A backed-off target that may get no move now also sits out as a
-            // source: it lost the primaries moved to it, so it rarely has any
-            // to give.
+            // A node out of its move allowance may take no primary this round,
+            // but it stays a ready voter and may still give primaries away, so
+            // only the choice of target leaves it out.
             let mut allowances = state.move_allowances(now);
-            let mut candidates = state.eligible.clone();
-            for (eligible, allowance) in candidates.iter_mut().zip(&allowances) {
-                *eligible &= *allowance > 0;
+            let mut receivable = state.eligible.clone();
+            for (node, allowance) in receivable.iter_mut().zip(&allowances) {
+                *node &= *allowance > 0;
             }
             // Each planned move joins the moves in flight, so the next
             // pick counts it as done and the round ends in balance.
@@ -1742,15 +1745,19 @@ where
                 .map(|(namespace, pending)| (*namespace, pending.plan))
                 .collect();
             while inflight.len() < REBALANCE_MOVES_INFLIGHT_MAX
-                && let Some(plan) =
-                    metadata.primary_rebalance_candidate(&candidates, state.cursor, &inflight)
+                && let Some(plan) = metadata.primary_rebalance_candidate(
+                    &state.eligible,
+                    state.cursor,
+                    &inflight,
+                    Some(&receivable),
+                )
             {
                 let target = usize::from(plan.target);
                 if let Some(allowance) = allowances.get_mut(target)
-                    && let Some(eligible) = candidates.get_mut(target)
+                    && let Some(node) = receivable.get_mut(target)
                 {
                     *allowance = allowance.saturating_sub(1);
-                    *eligible &= *allowance > 0;
+                    *node &= *allowance > 0;
                 }
                 let mut probe =
                     probe_header(consensus, self.next_forward_nonce(consensus.replica()));
@@ -2455,6 +2462,7 @@ where
                     expected_view: header.partition_view,
                     target: header.target,
                     expires_at: now + GRANT_TIMEOUT,
+                    shedding: false,
                 },
             },
         );
@@ -2531,6 +2539,22 @@ where
         }
         refresh_partition_dvc_suffix(partition);
         let consensus = partition.consensus();
+        // An overloaded primary commits with fewer voters than a view change
+        // needs, and the grant can outwait pending work while a backup goes
+        // away. Recheck that a view change quorum still answers before shedding
+        // leadership, so the partition is not left with a view change that
+        // nobody can finish.
+        if request.shedding
+            && self.handoff_candidates(consensus, 0).count_ones() as usize + 1
+                < consensus.quorum_view_change()
+        {
+            tracing::info!(
+                namespace_raw = namespace.inner(),
+                target = request.target,
+                "overloaded primary keeps a partition: too few voters remain to finish its view change"
+            );
+            return;
+        }
         let actions = consensus.request_primary_transfer(request.expected_view, request.target);
         if actions.is_empty() {
             return;
@@ -2634,6 +2658,7 @@ where
                 expected_view: consensus.view(),
                 target,
                 expires_at,
+                shedding: *shedding,
             };
             if self.rebalance_incarnation_current(namespace, request.created_revision)
                 && partitions

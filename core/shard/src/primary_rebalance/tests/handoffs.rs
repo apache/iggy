@@ -440,6 +440,7 @@ async fn given_grants_up_to_the_inflight_limit_since_the_last_tick_when_the_shar
             expected_view: partition.consensus().view(),
             target: TARGET,
             expires_at: shard.bus.monotonic_now() + GRANT_TIMEOUT,
+            shedding: false,
         };
         assert!(partition.defer_primary_transfer(request));
     };
@@ -660,6 +661,12 @@ fn given_a_member_without_a_clean_heartbeat_answer_when_handing_off_should_never
             &[SOURCE, TARGET],
             &[TARGET],
             CommitReplyEntry::STORAGE_RECOVERING,
+        ),
+        (
+            "a fenced voter",
+            &[SOURCE, TARGET],
+            &[TARGET],
+            CommitReplyEntry::ACKS_FENCED,
         ),
     ] {
         let (shard, _inbox) = owner();
@@ -1370,6 +1377,7 @@ fn given_busy_source_history_when_capturing_frontier_should_allow_drain_but_not_
         expected_view: PARTITION_VIEW,
         target: TARGET,
         expires_at: Instant::now() + GRANT_TIMEOUT,
+        shedding: false,
     };
     assert!(partition.defer_primary_transfer(request));
     assert!(partition.history_is_busy());

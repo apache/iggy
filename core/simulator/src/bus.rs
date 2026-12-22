@@ -647,6 +647,7 @@ mod tests {
             expected_view: 0,
             target: 1,
             expires_at: start + timeout,
+            shedding: false,
         };
         assert!(grant.is_active_at(MessageBus::monotonic_now(&bus)));
         assert_eq!(MessageBus::monotonic_now(&bus), start);

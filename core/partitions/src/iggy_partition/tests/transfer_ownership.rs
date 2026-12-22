@@ -1189,6 +1189,7 @@ async fn given_busy_wal_when_primary_transfer_drains_should_fence_admission_and_
                     expected_view,
                     target: request.target,
                     expires_at,
+                    shedding: false,
                 })
             );
             assert!(partition.transition.is_none());

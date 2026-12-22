@@ -87,6 +87,66 @@ fn given_four_voters_when_shedding_should_require_a_view_change_quorum() {
     }
 }
 
+/// The quorum an overloaded handoff needs can fall while the grant waits for
+/// pending work to drain. The source rechecks the view change quorum before it
+/// hands leadership away, so it keeps a partition no remaining voter could take
+/// over, instead of leaving it without a primary.
+#[compio::test]
+async fn given_an_overloaded_grant_when_a_voter_falls_before_it_applies_should_keep_the_partition()
+{
+    const VOTERS: u8 = 4;
+    for (offline, hands_off) in [(1 << 3, true), ((1 << 3) | (1 << TARGET), false)] {
+        let (shard, _inbox) = owner_at::<PingPongSuperblock>(None, 0, VOTERS, 0);
+        let namespace = IggyNamespace::new(1, 1, 0);
+        insert_led_partition(&shard, namespace);
+        let now = shard.bus.monotonic_now();
+        shard.bus.now.set(Some(now));
+        shard.bus.links_down.set(offline);
+        let created_revision = shard
+            .plane
+            .partitions()
+            .get_by_ns(&namespace)
+            .unwrap()
+            .created_revision();
+        let request = PreparedPrimaryTransfer {
+            created_revision,
+            configuration_epoch: 0,
+            expected_view: 0,
+            target: SOURCE,
+            expires_at: now + GRANT_TIMEOUT,
+            shedding: true,
+        };
+
+        // The view change a granted transfer starts sends frames this bus does
+        // not record. The reachability of each voter is read from `links_down`,
+        // not the connection, so the quorum recheck still sees the loss.
+        shard.bus.disconnected.set(true);
+        shard.apply_primary_transfer(namespace, request).await;
+        shard.bus.disconnected.set(false);
+
+        let status = shard
+            .plane
+            .partitions()
+            .get_by_ns(&namespace)
+            .unwrap()
+            .consensus()
+            .status();
+        if hands_off {
+            assert_eq!(
+                status,
+                Status::ViewChange,
+                "a view change quorum still answers"
+            );
+        } else {
+            assert_eq!(
+                status,
+                Status::Normal,
+                "too few voters remain to finish the view change"
+            );
+        }
+    }
+}
+
 #[test]
 fn given_an_overloaded_node_when_its_drain_outlasts_the_grant_of_a_node_that_leaves_should_keep_waiting()
  {

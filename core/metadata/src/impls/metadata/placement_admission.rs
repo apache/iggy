@@ -149,6 +149,7 @@ where
         eligible: &[bool],
         after: Option<IggyNamespace>,
         inflight: &BTreeMap<IggyNamespace, PartitionPrimaryTransfer>,
+        receivable: Option<&[bool]>,
     ) -> Option<PartitionPrimaryTransfer> {
         self.placement.borrow_mut().primary_rebalance_candidate(
             self.mux_stm.streams(),
@@ -156,6 +157,7 @@ where
             eligible,
             after,
             inflight,
+            receivable,
         )
     }
 
