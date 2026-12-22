@@ -745,7 +745,7 @@ pub(in crate::http) mod tests {
     use crate::consumer_group::lease::SessionActivity;
     use crate::dispatch::ServedReadEffect;
     use crate::dispatch::test_support::{
-        LINK_GROUP, LINKED_TOPIC, PLAIN_TOPIC, STREAM_READER, TOPIC_MANAGER,
+        LINK_GROUP, LINKED_TOPIC, PLAIN_TOPIC, STREAM_READER, TOPIC_MANAGER, acknowledge_heartbeat,
         create_link_group_topics, create_one_partition_in, create_reader_request, prepare_message,
         recreate_topic_in, register_reply,
     };
@@ -798,9 +798,9 @@ pub(in crate::http) mod tests {
     use iggy_binary_protocol::responses::streams::get_stream::GetStreamResponse;
     use iggy_binary_protocol::responses::topics::get_topic::GetTopicResponse;
     use iggy_binary_protocol::{
-        Command, CommitReplyEntry, ConsensusHeader as _, ConsumerSession, DoViewChangeHeader,
-        Operation, PrepareHeader, StartViewChangeHeader, WireConsumer, WireDecode, WireEncode,
-        WireIdentifier, WireName, WireOptions,
+        Command, ConsensusHeader as _, ConsumerSession, DoViewChangeHeader, Operation,
+        PrepareHeader, StartViewChangeHeader, WireConsumer, WireDecode, WireEncode, WireIdentifier,
+        WireName, WireOptions,
     };
     use iggy_common::create_personal_access_token::CreatePersonalAccessToken;
     use iggy_common::defaults::DEFAULT_ROOT_USER_ID as ROOT_USER_ID;
@@ -2536,34 +2536,6 @@ pub(in crate::http) mod tests {
         consensus.enter_configuration_in_place(config, 0).unwrap();
         consensus.mark_superblock_durable(0, 0);
         consensus
-    }
-
-    fn acknowledge_heartbeat(consensus: &VsrConsensus<Rc<IggyMessageBus>>) {
-        for _ in 0..16 {
-            consensus.tick_clock().advance();
-            for action in consensus.tick(PlaneKind::Metadata) {
-                if let VsrAction::SendCommit {
-                    view,
-                    group,
-                    timestamp_monotonic,
-                    ..
-                } = action
-                {
-                    consensus.handle_commit_reply(&CommitReplyEntry::new(
-                        group,
-                        0,
-                        view,
-                        timestamp_monotonic,
-                        1,
-                        consensus.configuration_epoch(),
-                    ));
-                }
-            }
-            if consensus.has_quorum_lease() {
-                return;
-            }
-        }
-        panic!("one backup must establish the quorum lease");
     }
 
     #[compio::test]

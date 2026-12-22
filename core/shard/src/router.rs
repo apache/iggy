@@ -2545,15 +2545,14 @@ mod tests {
                 streams_root: root.to_string_lossy().into_owned(),
             },
         };
+        let users = Users::default();
+        users.ensure_root_user("iggy", "password-hash");
         let metadata = IggyMetadata::new(
             None,
             None,
             None,
             None,
-            MuxStateMachine::<variadic!(Users, Streams)>::new((
-                Users::default(),
-                (streams.into(), ()),
-            )),
+            MuxStateMachine::<variadic!(Users, Streams)>::new((users, (streams.into(), ()))),
             None,
         );
         let (sender, inbox, replies) = shard_channel(0, SHARD_INBOX_CAPACITY, SHARD_INBOX_CAPACITY);
