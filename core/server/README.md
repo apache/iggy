@@ -1044,24 +1044,16 @@ boot the probe sends the same puts when the identity object is already there,
 and a store that does otherwise stops the boot. The `fs` backend keeps one
 lock file next to each probe key, so a root holds at most one per node.
 
-The store identity object claims the prefix for one cluster. While replica 0 is
-the caught-up metadata primary and no topic keeps data in the store, it writes
-the object. A tiered topic keeps data in the store, and so does a topic whose
-partitions place their batches. If the key already holds an object, the write
-fails. Each node reads the object
-back through its own store every minute, or every 5 seconds while the object is
-missing or the store does not answer. While the object names the node's own
-cluster, the node runs uploads and object deletes.
+The store identity object claims the prefix for one cluster. Before the first claim, the lowest numbered metadata voter that stays after any pending voter change is responsible for the claim. After that, metadata names the owner. The designated voter writes the object only while it is the caught-up metadata primary and no topic keeps data in the store. Tiered topics and topics whose partitions place batches both keep data in the store.
 
-While another replica leads metadata, no node claims the prefix, and each node
-logs that no cluster claimed it yet. `iggy cluster metadata` shows the leader.
-Restart the leader, and the next replica takes over. Repeat until replica 0
-leads.
+If the key already holds an object, the write fails. Each node reads the object back through its own store every minute, or every 5 seconds while the object is missing or the store does not answer. While the object names the node's own cluster, the node runs uploads and object deletes.
+
+While another replica leads metadata, no node claims the prefix. Use `iggy cluster metadata` to check which voter leads. If the owner already claimed the prefix and another node reports it missing, check that both nodes reach the same store and prefix.
 
 Each shard exports two gauges for its node:
 
 - `object_store_identity_verified` is 1 while the node passes its check. It is
-  0 until replica 0 claims the prefix, and while the object is missing or names
+  0 until the designated voter claims the prefix, and while the object is missing or names
   another cluster.
 - `object_store_unreachable` is 1 while the store does not answer the check. A
   node that passed keeps passing through an outage.
@@ -1104,7 +1096,7 @@ A node logs that the object names another cluster when:
 - Another cluster uses the same prefix. Give this cluster another `prefix`.
 - This cluster's metadata was rebuilt, which gives it a new `cluster_uid`. The
   objects under the prefix belong to its earlier lifetime. Give the cluster
-  another `prefix`, or delete every object under the prefix, and replica 0
+  another `prefix`, or delete every object under the prefix, and the owner
   claims it again. A cluster rebuilt after every node lost its disk can
   instead take back the geo topics of its earlier lifetime with
   `[geo] recover_cluster_uid`, as [Recover an origin that lost its
@@ -1112,12 +1104,7 @@ A node logs that the object names another cluster when:
 - The object holds bytes that no cluster wrote. Put the `fs` copy back, or
   write the two lines again on `s3` or `gcs`.
 
-Give every node the same store and the same prefix. The check cannot tell every
-pair of stores apart. For example, replica 0 reaches an empty store, and the
-other nodes reach a store with an earlier claim of the same cluster. Then every
-node passes its check. Until a topic keeps data in the store, replica 0 also
-claims again after any check that did not pass, so if its `fs` mount drops, it
-claims the empty mount point.
+Give every node the same store and the same prefix. The check cannot tell every pair of stores apart. For example, the owner reaches an empty store and the other nodes reach a store with an earlier claim of the same cluster. Then every node passes its check. Until a topic keeps data in the store, the owner retries a failed check and can claim an empty mount point if its `fs` mount drops.
 
 ### Geo peers
 

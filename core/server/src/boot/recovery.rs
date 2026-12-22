@@ -1389,7 +1389,9 @@ fn entering_metadata_role(
 )]
 mod tests {
     use super::*;
+    use crate::boot::topology::resolve_tcp_topology;
     use crate::dispatch::test_support::{TestMux, prepare_message};
+    use crate::join::JoinRecord;
     use consensus::ConfigurationEpoch;
     use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssignment;
     use iggy_binary_protocol::requests::streams::CreateStreamRequest;
@@ -1403,9 +1405,64 @@ mod tests {
         HeaderKey, HeaderValue, OptionKey, OptionValue, OptionsProvenance, ResourceOptions,
         StreamEncryptionKey, StreamKeyOrigin, WrapSet,
     };
+    use message_bus::replica::auth;
     use metadata::stm::StateMachine as _;
 
     const CONFIG_KEY: &str = "/rvT1xP4V8u1EAhk4xDdqzqM2UOPXyy9XYkl4uRShgE=";
+
+    #[compio::test]
+    async fn given_a_join_record_when_restoring_metadata_consensus_should_fence_only_the_reloaded_learner()
+     {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config: ServerConfig = toml::from_str(include_str!("../../config.toml")).unwrap();
+        config.cluster.enabled = true;
+        config.cluster.join.enabled = true;
+        let fresh = JoinRecord {
+            configuration: None,
+            cluster: auth::cluster_domain_id(&config.cluster.name),
+            operation_id: 9,
+            slot: 2,
+            storage_incarnation: StorageIncarnation::from(7),
+            endpoint: "127.0.0.1:18072".parse().unwrap(),
+            directory_revision: 9,
+            voters: Vec::new(),
+            disk_minted: true,
+        };
+        fresh.publish(directory.path()).await.unwrap();
+        let restored = JoinRecord::load(directory.path()).unwrap().unwrap();
+        for (admission, fenced) in [(fresh, false), (restored, true)] {
+            let topology = resolve_tcp_topology(&config, Some(2), Some(admission)).unwrap();
+            let owner = RecoveredOwnerState {
+                journal: PrepareJournal::open(&directory.path().join("journal.wal"), 0)
+                    .await
+                    .unwrap(),
+                snapshot: None,
+                last_applied_op: None,
+                last_journaled_op: None,
+                client_table: ClientTable::new(consensus::CLIENTS_TABLE_MAX),
+                superblock: PingPongSuperblock::open(directory.path()).await.unwrap(),
+                recovered_state: None,
+                snapshot_checkpoint: (0, 0),
+                history: HistoryRecovery::Certified {
+                    view: 0,
+                    truncate_from: None,
+                },
+                retirement_requests: 0,
+                storage_empty: true,
+                metadata_group: resolve_metadata_group(&topology, &MetadataRestore::Static, None)
+                    .unwrap(),
+            };
+            let consensus = restore_metadata_consensus(
+                &owner,
+                &topology,
+                &config,
+                Rc::new(IggyMessageBus::new(0)),
+            )
+            .unwrap();
+            assert!(consensus.is_learner());
+            assert_eq!(consensus.entry_fenced(), fenced);
+        }
+    }
 
     #[test]
     fn given_a_durable_metadata_role_when_restoring_the_group_should_follow_it_over_a_stale_roster()

@@ -333,6 +333,8 @@ fn assess(
             endpoint,
         },
         (ClusterOperationState::Pending, _) if released => {
+            warn!(operation_id = request.operation_id, slot = reserved, storage_incarnation = %presented,
+                "This disk was released from slot {reserved}. Join with a new disk instead.");
             Assessment::Refuse(JoinRefusal::Cancelled)
         }
         (ClusterOperationState::Pending, _) => Assessment::Bind,

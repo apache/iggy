@@ -17,7 +17,7 @@
 
 //! The store identity check of a node, see [`StoreIdentity`].
 //!
-//! Replica 0 claims the root of the object store for this cluster, and every
+//! One metadata voter claims the root of the object store for this cluster, and every
 //! node reads the claim back through its own store. A node passes the check
 //! once it reads back its own `cluster_uid`, and fails it again when a check
 //! finds the object missing, foreign or refused. Each shard holds its
@@ -30,16 +30,17 @@
 //! the same value. That operation creates the root user with a password hash
 //! under a fresh salt, so two clusters with the same name get two ids.
 //!
-//! The claimer is replica 0 until it reports the root it verified, then the
-//! node metadata names. A metadata primary that verified the root takes the
+//! Before the first claim, the lowest numbered metadata voter that will
+//! stay after the pending voter change claims the root. Metadata then names
+//! the owner. A metadata primary that verified the root takes the
 //! claim of a leaving owner, which stops claiming and recovering and then
 //! releases it. The claimer claims only while it is the caught-up metadata
 //! primary and no topic keeps data in the store, so while another replica leads metadata,
 //! nothing claims the root. A tiered topic keeps data there, and so does a
-//! topic that places its batches. Until a topic does, replica 0 claims again
-//! after any check that did not pass, so a replica 0 whose `fs` mount drops
+//! topic that places its batches. Until a topic does, the owner claims again
+//! after any check that did not pass, so an owner whose `fs` mount drops
 //! claims the empty mount point. The check also cannot tell two stores apart
-//! when replica 0 reaches an empty store and the other nodes reach one that
+//! when the owner reaches an empty store and the other nodes reach one that
 //! holds an earlier claim of this cluster.
 //!
 //! The first check of a process that reads back this cluster's id also
@@ -56,9 +57,9 @@
 //! the store does not answer the check.
 //!
 //! A root that another cluster claimed is refused, unless the operator named
-//! that cluster in `[geo] recover_cluster_uid`: replica 0, as the caught-up
+//! that cluster in `[geo] recover_cluster_uid`. The claimer, as the caught-up
 //! metadata primary, then recovers the geo topics of that cluster and claims
-//! the root, see [`crate::origin_recovery`]. Until then replica 0, and every
+//! the root, see [`crate::origin_recovery`]. Until then the claimer, and every
 //! node whose metadata holds the topics it restored, checks again every few
 //! seconds.
 
@@ -334,7 +335,7 @@ impl<S: ObjectStore> IdentityChecker<S> {
             check = self.check(cluster_uid, false).await;
         }
         // A node told to recover, or one whose metadata holds topics restored
-        // from the cluster its store names, checks again soon: replica 0
+        // from the cluster its store names, checks again soon. The owner
         // claims the store once it restored them.
         let awaits_recovery = check.foreign_uid().is_some_and(|found| {
             retired == Some(found)
@@ -421,8 +422,8 @@ impl<S: ObjectStore> IdentityChecker<S> {
     }
 
     /// Wait `delay` before the next check. Ends early once `streams` holds
-    /// topics restored from the cluster the last check found, since replica
-    /// 0 claims the store right after the restore.
+    /// topics restored from the cluster the last check found, since the owner
+    /// claims the store right after the restore.
     async fn wait(&self, streams: &Streams, delay: Duration) {
         let Some(found) = self.unrestored_claim else {
             compio::time::sleep(delay).await;
@@ -549,16 +550,15 @@ impl<S: ObjectStore> IdentityChecker<S> {
                 root,
                 cluster_uid,
                 "the store identity object is gone, so this node stops its uploads and object \
-                 deletes until replica 0 claims the root again"
+                 deletes until the designated metadata voter claims the root again"
             ),
             IdentityCheck::Missing => warn!(
                 root,
                 cluster_uid,
-                "no cluster claimed the object store root yet. Replica 0 claims it while it is \
-                 the caught-up metadata primary and no topic keeps data in the store, so while \
-                 another replica leads metadata, restart that replica until replica 0 leads. If \
-                 replica 0 claimed it already, this node does not reach the store that replica \
-                 0 reaches"
+                "the object store root is unclaimed. The lowest numbered metadata voter that \
+                 stays after the voter change makes the first claim. It must be the caught-up \
+                 metadata primary. If it already claimed the root, check that every node uses \
+                 the same store and prefix"
             ),
             IdentityCheck::Foreign(found) => error!(
                 root,
@@ -657,7 +657,7 @@ fn restores_from(inner: &StreamsInner, cluster_uid: u128) -> bool {
 }
 
 /// Whether a check may claim the root. Only a caught-up primary knows every
-/// topic that keeps data in the store: a replica 0 that is behind, or rebuilt
+/// topic that keeps data in the store. A claimer that is behind, or rebuilt
 /// empty, could otherwise claim a new empty store that the other nodes never
 /// see. The check after a pass only reads, and the check after any other
 /// result claims again, unless `store_data` says that a topic keeps data in

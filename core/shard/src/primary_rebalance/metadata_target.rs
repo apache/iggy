@@ -33,17 +33,37 @@ use server_common::Message;
 use std::time::Instant;
 
 const TARGET_PROBE: u128 = 1 << 127;
+// Target probes use bits 0..72 for the exchange and 72..104 for the voter mask.
+// A restarted learner marks its reply separately from both.
+const FENCED_ENTRY: u128 = 1 << 126;
 const MASK_SHIFT: u32 = 72;
 
 #[derive(Clone, Copy)]
 pub(super) struct Challenge {
     nonce: u128,
     sent_at: Instant,
-    ready: Option<bool>,
+    reply: Option<TargetReply>,
+}
+
+#[derive(Clone, Copy)]
+enum TargetReply {
+    NotReady,
+    Ready,
+    Fenced,
 }
 
 pub(super) const fn is_challenge(nonce: u128) -> bool {
     nonce & TARGET_PROBE != 0
+}
+
+fn target_quorum(target: u32) -> usize {
+    let count = u8::try_from(target.count_ones()).unwrap_or_default();
+    quorum_replication(count).max(quorum_view_change(count))
+}
+
+fn can_count_fenced(target: u32, available: u32, voters: &ReplicaSet) -> bool {
+    available == target
+        || (available & node_mask(voters.nodes())).count_ones() as usize >= target_quorum(target)
 }
 
 impl PrimaryRebalance {
@@ -79,20 +99,27 @@ where
         let primary = header.replica;
         let target =
             u32::try_from((header.nonce >> MASK_SHIFT) & u128::from(u32::MAX)).unwrap_or_default();
-        let count = u8::try_from(target.count_ones()).unwrap_or_default();
         let connected = (0..32u8)
             .filter(|node| {
                 target & node_mask(&[*node]) != 0
                     && (*node == consensus.node_id() || self.bus.replica_is_up(*node))
             })
             .fold(0, |nodes, node| nodes | node_mask(&[node]));
-        let quorum = quorum_replication(count).max(quorum_view_change(count));
-        // A fenced entry votes only once every other target voter answered it,
-        // so until then the source voters have to commit and elect alone.
-        let voters = node_mask(consensus.members().nodes());
-        let entry_ready = !consensus.entry_fenced()
-            || connected == target
-            || (connected & voters).count_ones() as usize >= quorum;
+        let entry_ready =
+            !consensus.entry_fenced() || can_count_fenced(target, connected, &consensus.members());
+        if consensus.entry_fenced() {
+            header.nonce |= FENCED_ENTRY;
+            if !entry_ready {
+                let missing = target & !connected;
+                tracing::warn!(
+                    learner = consensus.node_id(),
+                    missing_voters = missing,
+                    "Fenced learner {} needs voter {} to answer before it can vote in the target group",
+                    consensus.node_id(),
+                    missing.trailing_zeros()
+                );
+            }
+        }
         let frontier = self.plane.metadata().applied_frontier();
         header.ready = u8::from(
             frontier.storage_verified()
@@ -101,7 +128,7 @@ where
                 && !consensus.has_untrusted_log()
                 && !consensus.is_transferring()
                 && entry_ready
-                && connected.count_ones() as usize >= quorum,
+                && connected.count_ones() as usize >= target_quorum(target),
         );
         header.replica = consensus.node_id();
         header.kind = PrimaryRebalanceKind::MetadataReply;
@@ -125,11 +152,17 @@ where
         }
         if let Some(peer) = state.target_peer(&consensus.members(), header.replica)
             && let Some(challenge) = peer.target_challenge.as_mut()
-            && challenge.nonce == header.nonce
-            && challenge.ready.is_none()
+            && challenge.nonce == header.nonce & !FENCED_ENTRY
+            && challenge.reply.is_none()
             && now.saturating_duration_since(challenge.sent_at) <= FRESH_TARGET_PROBE_WAIT
         {
-            challenge.ready = Some(header.ready == 1);
+            challenge.reply = Some(if header.ready != 1 {
+                TargetReply::NotReady
+            } else if header.nonce & FENCED_ENTRY != 0 {
+                TargetReply::Fenced
+            } else {
+                TargetReply::Ready
+            });
             peer.answered(now);
         }
     }
@@ -192,6 +225,7 @@ where
             }
         }
         let mut confirmed = target & node_mask(&[consensus.node_id()]);
+        let mut fenced = 0;
         for _ in 0..=FRESH_TARGET_PROBE_WAIT.as_millis() / FRESH_TARGET_PROBE_POLL.as_millis() {
             if !current() {
                 return 0;
@@ -210,9 +244,13 @@ where
                     else {
                         return 0;
                     };
-                    if let Some(ready) = challenge.ready {
-                        if ready && self.bus.replica_is_up(node) {
-                            confirmed |= bit;
+                    if let Some(reply) = challenge.reply {
+                        if self.bus.replica_is_up(node) {
+                            match reply {
+                                TargetReply::Ready => confirmed |= bit,
+                                TargetReply::Fenced => fenced |= bit,
+                                TargetReply::NotReady => {}
+                            }
                         }
                         pending &= !bit;
                     }
@@ -223,6 +261,9 @@ where
                 break;
             }
             self.bus.sleep(remaining.min(FRESH_TARGET_PROBE_POLL)).await;
+        }
+        if fenced != 0 && can_count_fenced(target, confirmed | fenced, &members) {
+            confirmed |= fenced;
         }
         if current() {
             self.record_completed_target_probe(source, operation_id, target, confirmed);
@@ -283,7 +324,7 @@ where
                     peer.target_challenge = Some(Challenge {
                         nonce,
                         sent_at: now,
-                        ready: None,
+                        reply: None,
                     });
                     pending |= node_mask(&[node]);
                 }

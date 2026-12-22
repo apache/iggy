@@ -31,11 +31,11 @@ use journal::{Journal, JournalHandle};
 use message_bus::replica::join::{JoinDecision, JoinRequest};
 use message_bus::replica::join_handshake::join_seed;
 use message_bus::{IggyMessageBus, MessageBus};
-use metadata::IggyMetadata;
 use metadata::impls::metadata::{StreamsFrontend, metadata_wal_head};
 use metadata::stm::cluster::{
     ClusterState, MetadataTransitionRecord, metadata_target_quorum_check, node_mask,
 };
+use metadata::{IggyMetadata, MetadataSubmitError};
 use server_common::Message;
 use shard::shards_table::ShardsTable;
 use shard::{IggyShard, MetadataSubmit, RestorableMetadataStm};
@@ -287,6 +287,12 @@ impl MetadataTransitionDriver {
                 false
             }
             MetadataStep::AwaitTarget(nodes) => {
+                tracing::debug!(
+                    operation_id,
+                    node = self.node,
+                    ?nodes,
+                    "Removed voter is waiting for a commit quorum to enter the target metadata group before stopping"
+                );
                 shard.ask_metadata_epoch(&nodes).await;
                 false
             }
@@ -609,6 +615,12 @@ impl MetadataTransitionDriver {
             Ok(false) => warn!(
                 operation_id,
                 "The metadata group refused the cut of transition {operation_id}."
+            ),
+            Err(MetadataSubmitError::DepartingVoterDuty(node)) => warn!(
+                operation_id,
+                node,
+                blocker = "store_duty",
+                "Metadata transition {operation_id} cannot cut while departing voter {node} holds a store duty."
             ),
             Err(error) => warn!(
                 operation_id,

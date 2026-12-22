@@ -277,6 +277,31 @@ impl ClusterState {
         }
     }
 
+    /// Select the replicated release after verifying the retiring disk. A node
+    /// that only inherited objects owes a settlement. Older fenced releases
+    /// refused that case and must keep refusing it on replay.
+    ///
+    /// # Errors
+    /// Returns the fence that still blocks the handoff.
+    pub fn fenced_owner_release(
+        &self,
+        streams: &StreamsInner,
+        owner: u8,
+        disk: StorageIncarnation,
+        successor: Option<u8>,
+    ) -> Result<WireStoreDuty, FencedOwnerRefusal> {
+        match self.fenced_owner_duty(streams, owner, disk, successor) {
+            Ok(_) => Ok(WireStoreDuty::FencedOwnerReleased {
+                successor,
+                incarnation: disk.into(),
+            }),
+            Err(FencedOwnerRefusal::NoDuty) if self.sweeps_for_another(owner, u32::MAX) => {
+                Ok(WireStoreDuty::ObjectsSettled { successor })
+            }
+            Err(reason) => Err(reason),
+        }
+    }
+
     #[must_use]
     fn fences_store_writes(&self, node: u8, static_roster: u32, streams: &StreamsInner) -> bool {
         self.removed_metadata_voter(node).is_some()
@@ -371,7 +396,7 @@ impl ClusterState {
                 continue;
             };
             if self
-                .fenced_owner_duty(streams, node, disk, Some(reporter))
+                .fenced_owner_release(streams, node, disk, Some(reporter))
                 .is_ok()
             {
                 return Some((
@@ -1201,6 +1226,75 @@ mod tests {
             .insert(1, release(0x11, Some(2)));
         assert!(admitted(&inner).is_ok());
         assert!(matches!(plan(&inner), PlacementPlan::Step(_)));
+    }
+
+    #[test]
+    fn given_a_dead_heir_when_no_store_topics_remain_should_pass_inherited_objects_on() {
+        let mut inner = with_store_duty(
+            Some(StoreClaim {
+                node: 2,
+                incarnation: StorageIncarnation::from(0x12),
+                successor: None,
+                revision: 1,
+            }),
+            Some(1),
+            false,
+        );
+        store_on(&mut inner, &[2, 3]);
+        inner.cluster.store.releases.insert(
+            0,
+            StoreRelease {
+                incarnation: StorageIncarnation::from(0x10),
+                successor: Some(1),
+            },
+        );
+        let voters = inner.cluster.metadata_configuration.as_mut().unwrap();
+        voters.members.remove(0);
+        voters.incarnations.remove(0);
+        let unreachable = node_mask(&[1]);
+        assert_eq!(inner.cluster.store_duty(1, MOVABLE_ROSTER, &inner), None);
+        assert!(inner.cluster.sweeps_for_another(1, MOVABLE_ROSTER));
+        assert_eq!(
+            inner
+                .cluster
+                .fenced_store_owner_report(2, &inner, true, true, 0),
+            None
+        );
+        assert_eq!(
+            inner
+                .cluster
+                .fenced_store_owner_report(2, &inner, false, true, unreachable),
+            None
+        );
+        let legacy = WireStoreDuty::FencedOwnerReleased {
+            successor: Some(2),
+            incarnation: 0x11,
+        };
+        assert_eq!(
+            inner.record_store_duty(1, legacy, 40),
+            Err(ReportClusterTransitionResult::TransitionMismatch)
+        );
+        let (owner, duty) = inner
+            .cluster
+            .fenced_store_owner_report(2, &inner, true, true, unreachable)
+            .expect("the verified primary can take the dead heir's inherited objects");
+        assert_eq!(owner, 1);
+        assert_eq!(duty, legacy);
+        let release = inner
+            .cluster
+            .fenced_owner_release(&inner, owner, StorageIncarnation::from(0x11), Some(2))
+            .unwrap();
+        assert_eq!(
+            release,
+            WireStoreDuty::ObjectsSettled { successor: Some(2) }
+        );
+        inner.record_store_duty(owner, release, 41).unwrap();
+        assert_eq!(inner.cluster.store.releases[&1].successor, Some(2));
+        assert_eq!(
+            inner.cluster.retained_store_duty(1, MOVABLE_ROSTER, &inner),
+            None
+        );
+        assert_eq!(inner.cluster.store.claim.unwrap().node, 2);
     }
 
     fn keep_store_data(inner: &mut StreamsInner, tiered: bool) {

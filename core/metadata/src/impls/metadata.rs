@@ -1574,7 +1574,7 @@ pub enum MetadataSubmitError {
     InProgress,
     /// A voter that the open metadata transition removes would take or still
     /// holds a store duty.
-    DepartingVoterDuty,
+    DepartingVoterDuty(u8),
     /// The pending prepare was canceled before commit (a view change reset
     /// the pipeline). The caller retries; the SDK read-timeout replay reaches
     /// the new primary.
@@ -1630,8 +1630,8 @@ impl std::fmt::Display for MetadataSubmitError {
             Self::NotCaughtUp => f.write_str("primary not yet caught up on commit_journal"),
             Self::PipelineFull => f.write_str("metadata prepare queue is full"),
             Self::InProgress => f.write_str("another in-flight prepare from this client"),
-            Self::DepartingVoterDuty => {
-                f.write_str("a voter that the open metadata transition removes has a store duty")
+            Self::DepartingVoterDuty(node) => {
+                write!(f, "store duty blocks removal of metadata voter {node}")
             }
             Self::RequestTooOld => {
                 f.write_str("request is at or below the watermark without a retained receipt")

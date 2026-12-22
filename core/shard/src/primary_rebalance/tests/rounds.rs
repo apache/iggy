@@ -944,6 +944,66 @@ async fn given_a_restarted_learner_when_a_target_voter_is_down_should_refuse_a_t
 }
 
 #[compio::test]
+async fn given_a_fenced_learner_when_a_connected_source_voter_is_behind_should_not_count_its_vote()
+{
+    let (primary, _inbox) = owner();
+    let voters = GroupConfiguration::derived(ReplicaSet::all(REPLICAS));
+    let learners = LearnerSet::new(
+        &voters.members(),
+        &[3, 4].map(|node| Learner {
+            node,
+            incarnation: StorageIncarnation::from(u128::from(node) + 1),
+        }),
+    )
+    .unwrap();
+    primary
+        .plane
+        .metadata()
+        .consensus
+        .as_ref()
+        .unwrap()
+        .register_learners(learners.clone())
+        .unwrap();
+    let bus = Rc::new(RecordingBus::default());
+    bus.now.set(Some(Instant::now()));
+    bus.links_down.set(1 << 4);
+    let mut group = VsrConsensus::learner(
+        CLUSTER,
+        3,
+        voters,
+        learners,
+        METADATA_GROUP,
+        Rc::clone(&bus),
+        LocalPipeline::new(),
+        ConsensusClock::system(),
+    )
+    .unwrap();
+    group.set_view(METADATA_VIEW);
+    group.fence_entry();
+    let (learner, _learner_inbox) = owner_of::<PingPongSuperblock>(bus, group, None);
+    for (caught_up, expected) in [(false, 0b00011), (true, 0b01111)] {
+        let mut round = pin!(primary.probe_metadata_target_voters(&[0, 1, 2, 3, 4]));
+        assert_eq!(futures::poll!(&mut round), Poll::Pending);
+        let probe = primary.bus.sent.borrow().last().unwrap().1;
+        learner.on_primary_rebalance(probe, Vec::new()).await;
+        let reply = learner.bus.sent.borrow().last().unwrap().1;
+        primary.on_primary_rebalance(reply, Vec::new()).await;
+        for (replica, ready) in [(1, true), (2, caught_up), (4, false)] {
+            let mut answer = probe;
+            answer.replica = replica;
+            answer.kind = PrimaryRebalanceKind::MetadataReply;
+            answer.ready = u8::from(ready);
+            primary.on_primary_rebalance(answer, Vec::new()).await;
+        }
+        assert_eq!(
+            round.await,
+            expected,
+            "source voter 2 caught up: {caught_up}"
+        );
+    }
+}
+
+#[compio::test]
 async fn given_overlapping_target_probes_when_running_should_serialize_and_preserve_each_challenge()
 {
     let (shard, _inbox) = owner();

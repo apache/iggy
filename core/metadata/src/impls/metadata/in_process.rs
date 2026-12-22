@@ -37,7 +37,9 @@ use consensus::{
     register_preflight, request_preflight,
 };
 use iggy_binary_protocol::requests::cluster::BindClusterNodeRequest;
-use iggy_binary_protocol::requests::cluster::{ReportClusterTransitionRequest, WirePlacementStep};
+use iggy_binary_protocol::requests::cluster::{
+    ReportClusterTransitionRequest, WirePlacementStep, WireStoreDuty,
+};
 use iggy_binary_protocol::requests::streams::RewrapStreamKeysRequest;
 use iggy_binary_protocol::requests::system::{FinalizeSessionRequest, RetirementDebt};
 use iggy_binary_protocol::requests::topics::CreateTopicWithAssignmentsRequest as PersistedCreateTopicRequest;
@@ -910,8 +912,37 @@ where
                 .map_err(|_| MetadataSubmitError::InProgress)?;
         }
         self.check_departing_duties(request)?;
+        let mut report = *request;
+        if let ReportClusterTransitionRequest::StoreDuty {
+            node,
+            duty:
+                WireStoreDuty::FencedOwnerReleased {
+                    incarnation,
+                    successor,
+                },
+        } = report
+        {
+            let Ok(duty) = self.mux_stm.streams().read(|inner| {
+                inner
+                    .cluster
+                    .fenced_owner_release(inner, node, incarnation.into(), successor)
+            }) else {
+                return Ok(false);
+            };
+            // ObjectsSettled omits the disk. Its fence must still be current
+            // when the operation gets the next position in the log.
+            if matches!(duty, WireStoreDuty::ObjectsSettled { .. })
+                && self
+                    .consensus
+                    .as_ref()
+                    .is_some_and(|group| group.commit_min() != group.sequencer().current_sequence())
+            {
+                return Err(MetadataSubmitError::NotCaughtUp);
+            }
+            report = ReportClusterTransitionRequest::StoreDuty { node, duty };
+        }
         let reply = self
-            .submit_internal_operation(Operation::ReportClusterTransition, &request.to_bytes())
+            .submit_internal_operation(Operation::ReportClusterTransition, &report.to_bytes())
             .await?;
         Ok(iggy_binary_protocol::result_code(reply.body()) == Some(0))
     }
@@ -946,7 +977,7 @@ where
                     "Node {node} is leaving the metadata voters, so it takes over no store duty."
                 );
             }
-            return Err(MetadataSubmitError::DepartingVoterDuty);
+            return Err(MetadataSubmitError::DepartingVoterDuty(node));
         }
         let removes = cut && streams.read(|inner| inner.cluster.departing_voters() != 0);
         if removes {

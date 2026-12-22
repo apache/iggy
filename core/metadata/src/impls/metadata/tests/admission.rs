@@ -971,7 +971,7 @@ fn given_an_open_voter_removal_when_a_store_duty_reaches_the_departing_voter_sho
         if holds_claim || duty.is_some() {
             assert_eq!(
                 submitted,
-                Some(Err(MetadataSubmitError::DepartingVoterDuty))
+                Some(Err(MetadataSubmitError::DepartingVoterDuty(3)))
             );
             assert_eq!(consensus.pipeline_len(), 0);
         } else {
@@ -979,6 +979,53 @@ fn given_an_open_voter_removal_when_a_store_duty_reaches_the_departing_voter_sho
             assert_eq!(consensus.pipeline_len(), 1);
         }
     }
+}
+
+#[test]
+fn given_a_pending_topic_create_when_cutting_a_voter_removal_should_wait_for_the_create() {
+    let mut streams = movable();
+    let _: ManageClusterResponse = reply(&remove_voter(&mut streams, 20, 3, 1));
+    let record = &streams.cluster.metadata_transitions[&20];
+    let cut = ReportClusterTransitionRequest::MetadataCut {
+        operation_id: 20,
+        source_epoch: record.source.epoch,
+        target_digest: record.target_digest(),
+        cut_view: 0,
+    };
+    let metadata = primary_with_clients(
+        NoopBus,
+        UsersInner::new().into(),
+        streams,
+        1,
+        [FIRST_CLIENT],
+    );
+    metadata.set_static_roster(3);
+    let consensus = metadata.consensus.as_ref().unwrap();
+    consensus.sequencer().set_sequence(1);
+    consensus.restore_commit_state(1, 1);
+    let create = build_prepare_message(
+        consensus,
+        &RoutedRequestHeader::default(),
+        Operation::CreateTopicWithAssignments,
+        &[],
+    );
+    consensus.sequencer().set_sequence(create.header().op);
+    consensus.pipeline_message(PlaneKind::Metadata, &create);
+    assert_eq!(
+        metadata
+            .submit_report_cluster_transition_in_process(&cut)
+            .now_or_never(),
+        Some(Err(MetadataSubmitError::NotCaughtUp))
+    );
+    assert_eq!(consensus.pipeline_len(), 1);
+    drop_uncommitted_suffix(consensus);
+    assert_eq!(
+        metadata
+            .submit_report_cluster_transition_in_process(&cut)
+            .now_or_never(),
+        None
+    );
+    assert_eq!(consensus.pipeline_len(), 1);
 }
 
 #[test]

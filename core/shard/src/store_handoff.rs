@@ -143,7 +143,7 @@ pub fn fenced_owner_refusal(
     if !reporter_verified {
         return Some(FencedOwnerRefusal::SuccessorUnverified);
     }
-    if let Err(refusal) = cluster.fenced_owner_duty(streams, owner, owner_disk, successor) {
+    if let Err(refusal) = cluster.fenced_owner_release(streams, owner, owner_disk, successor) {
         return Some(refusal);
     }
     if !owner_unreachable {

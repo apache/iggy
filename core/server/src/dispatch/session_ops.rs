@@ -1129,7 +1129,7 @@ const fn logout_deny_code(error: &MetadataSubmitError) -> IggyError {
         MetadataSubmitError::NotPrimary
         | MetadataSubmitError::NotCaughtUp
         | MetadataSubmitError::PipelineFull
-        | MetadataSubmitError::DepartingVoterDuty
+        | MetadataSubmitError::DepartingVoterDuty(_)
         | MetadataSubmitError::PrimaryUnreachable
         | MetadataSubmitError::ClientIdOwnedByAnotherUser
         | MetadataSubmitError::Unauthenticated

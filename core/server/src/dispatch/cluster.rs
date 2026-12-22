@@ -556,7 +556,7 @@ fn operation_response(
             placement_operation(record, inner, context, observation, groups)
         }
         SelectedOperation::Metadata(record) => {
-            metadata_operation(record, cluster.revision, observation, groups, evidence)
+            metadata_operation(record, inner, observation, groups, evidence)
         }
         SelectedOperation::Activation(record) => activation_operation(
             record,
@@ -735,12 +735,34 @@ fn activation_readiness_blocker(
 
 fn metadata_operation(
     record: &MetadataTransitionRecord,
-    revision: u64,
+    inner: &StreamsInner,
     observation: WireClusterObservation,
     groups: PageResponse<WireOperationGroup>,
     evidence: &ClusterEvidence,
 ) -> ClusterOperationResponse {
+    let revision = inner.cluster.revision;
     let mut status = metadata_transition_status(record);
+    let departing = status.source_voters & !status.target_voters;
+    let duty_holder = if record.phase == BootstrapPhase::Authorized && departing != 0 {
+        let roster = if record.source.epoch == 0 {
+            status.source_voters
+        } else {
+            inner
+                .cluster
+                .static_bindings
+                .keys()
+                .fold(0, |mask, node| mask | node_mask(&[*node]))
+        };
+        record.source.members.iter().copied().find(|node| {
+            departing & node_mask(&[*node]) != 0
+                && inner
+                    .cluster
+                    .retained_store_duty(*node, roster, inner)
+                    .is_some()
+        })
+    } else {
+        None
+    };
     let shortfall = if record.phase == BootstrapPhase::Authorized
         && evidence.observer_role == WireObserverRole::Primary
     {
@@ -789,15 +811,19 @@ fn metadata_operation(
             WireClusterOperationState::InProgress
         },
         revision,
-        node_id: u8::try_from(changed.trailing_zeros())
-            .ok()
-            .filter(|_| changed != 0)
-            .unwrap_or(record.primary_node),
+        node_id: duty_holder.unwrap_or_else(|| {
+            u8::try_from(changed.trailing_zeros())
+                .ok()
+                .filter(|_| changed != 0)
+                .unwrap_or(record.primary_node)
+        }),
         created_at_us: record.created_at_us,
         expires_at_us: 0,
         updated_op: record.updated_op,
         bound_incarnation: 0,
-        blocker: if shortfall.is_some() {
+        blocker: if duty_holder.is_some() {
+            WireClusterBlocker::StoreDuty
+        } else if shortfall.is_some() {
             WireClusterBlocker::UnavailableVoter
         } else {
             WireClusterBlocker::None
@@ -1176,6 +1202,7 @@ mod tests {
     use iggy_common::{Durability, IggyTimestamp, JoinGrantSecret};
     use metadata::stm::ApplyContext;
     use metadata::stm::cluster::{RequestRecord, StoredConfiguration};
+    use metadata::stm::store_duties::StoreClaim;
     use metadata::stm::stream::Streams;
     use std::sync::atomic::AtomicU8;
 
@@ -2002,6 +2029,63 @@ mod tests {
         assert_eq!(response.members.items[0].storage_incarnation, 0x1010);
         assert_eq!(response.members.items[1].storage_incarnation, 0x2020);
         assert_eq!(response.members.items[2].storage_incarnation, 0);
+    }
+
+    #[test]
+    fn given_a_removal_when_the_voter_holds_the_store_claim_should_report_the_blocking_node() {
+        let mut inner = StreamsInner::new();
+        inner.cluster.revision = 40;
+        inner.cluster.metadata_transitions.insert(
+            40,
+            MetadataTransitionRecord {
+                operation_id: 40,
+                request_id: 6,
+                source: StoredConfiguration {
+                    epoch: 0,
+                    members: vec![0, 1, 2],
+                    incarnations: Vec::new(),
+                },
+                target: StoredConfiguration {
+                    epoch: 1,
+                    members: vec![0, 1],
+                    incarnations: [0x10, 0x11].map(StorageIncarnation::from).to_vec(),
+                },
+                primary_node: 0,
+                staged_nodes: 0,
+                phase: BootstrapPhase::Authorized,
+                created_at_us: NOW_US,
+                updated_op: 40,
+            },
+        );
+        let now = Instant::now();
+        let peers = [
+            voter(0, Some(now), PeerReachability::Reachable),
+            voter(1, Some(now), PeerReachability::Reachable),
+        ];
+        let evidence = observed_evidence(0, 0, VIEW, 0, WireObserverRole::Primary, &peers, now);
+        let read = |state: &StreamsInner| {
+            operation_response(
+                state,
+                &evidence,
+                state.stats_registry.directory(),
+                &GetClusterOperationRequest {
+                    selector: WireClusterOperationSelector::Active,
+                    page: WirePageQuery::default(),
+                },
+                (NOW_US, now),
+            )
+            .unwrap()
+        };
+        assert_eq!(read(&inner).blocker, WireClusterBlocker::None);
+        inner.cluster.store.claim = Some(StoreClaim {
+            node: 2,
+            incarnation: StorageIncarnation::from(0x12),
+            successor: None,
+            revision: 41,
+        });
+        let response = read(&inner);
+        assert_eq!(response.blocker, WireClusterBlocker::StoreDuty);
+        assert_eq!(response.node_id, 2);
     }
 
     #[test]
