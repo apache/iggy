@@ -580,29 +580,45 @@ async fn given_an_overdue_probe_when_probing_again_should_withhold_evidence_unti
 }
 
 /// A probe carries the metadata configuration epoch of its primary. A backup
-/// in a newer epoch must not refresh its admission from a primary still in the
-/// old one, or a revoked user keeps writing past the freshness window.
+/// that entered a newer epoch must not refresh its admission from a primary
+/// still in the old one, the direction a revoked user's write takes, or it
+/// keeps writing past the freshness window.
 #[compio::test]
-async fn given_a_metadata_probe_from_another_configuration_epoch_should_not_credit_admission() {
+async fn given_a_metadata_probe_from_an_older_configuration_epoch_should_not_credit_admission() {
     let (shard, _inbox) = owner_at::<PingPongSuperblock>(None, 1, 3, 0);
     let consensus = shard.plane.metadata().consensus.as_ref().unwrap();
     let frontier = shard.plane.metadata().applied_frontier();
     let epoch = shard.bus.monotonic_now();
+    let target = GroupConfiguration::new(
+        1.into(),
+        ReplicaSet::all(3),
+        &[1, 2, 3].map(StorageIncarnation::from),
+    )
+    .unwrap();
+    consensus.sequencer().set_sequence(1);
+    consensus.advance_commit_max(1);
+    consensus.advance_commit_min(1);
+    consensus.enter_configuration_in_place(target, 3).unwrap();
+    frontier.advance(1);
+
+    // The old primary, still in epoch 0, probes this backup, now in epoch 1.
     let mut probe = probe_header(consensus, 100);
     probe.replica = 0;
     probe.quorum_age_ns = 0;
-    probe.configuration_epoch = consensus.configuration_epoch() + 1;
+    probe.commit = 1;
+    probe.configuration_epoch = consensus.configuration_epoch() - 1;
     let mut previous = probe;
     previous.nonce -= 1;
     shard.on_primary_rebalance(previous, Vec::new()).await;
     shard.on_primary_rebalance(probe, Vec::new()).await;
     assert!(
         !frontier.partition_requests_allowed(epoch),
-        "a probe from another configuration epoch gives no freshness credit"
+        "a probe from an older configuration epoch gives no freshness credit"
     );
 
+    // A probe in this backup's own epoch opens admission on the same evidence.
     probe.configuration_epoch = consensus.configuration_epoch();
-    probe.nonce += 1;
+    probe.nonce += 10;
     let mut matching_previous = probe;
     matching_previous.nonce -= 1;
     shard
@@ -611,7 +627,7 @@ async fn given_a_metadata_probe_from_another_configuration_epoch_should_not_cred
     shard.on_primary_rebalance(probe, Vec::new()).await;
     assert!(
         frontier.partition_requests_allowed(epoch),
-        "the same evidence in this epoch opens admission"
+        "the same evidence in this backup's epoch opens admission"
     );
 }
 
@@ -694,4 +710,86 @@ async fn given_an_expired_held_probe_when_a_fresh_probe_arrives_should_credit_th
         !frontier.partition_requests_allowed(now + FRESHNESS_WINDOW),
         "the credit is that of the fresh probe, not the expired held one"
     );
+}
+
+/// A matching configuration epoch is not proof of a live quorum on its own. Two
+/// isolated source voters that hold the committed cut stay in the old epoch and
+/// probe each other with matching epochs, so a backup whose log holds the cut
+/// must withhold admission credit, or a revoked principal keeps writing past
+/// the freshness window.
+#[compio::test]
+async fn given_a_held_metadata_cut_when_probed_in_the_source_epoch_should_withhold_admission() {
+    // A backup with no open cut credits admission from a fresh, matching-epoch
+    // probe: the same evidence the sealed backup below receives.
+    let (healthy, _inbox) = owner_at::<PingPongSuperblock>(None, 1, 3, 0);
+    prime_and_credit_backup(&healthy).await;
+    assert!(
+        healthy
+            .plane
+            .metadata()
+            .applied_frontier()
+            .partition_requests_allowed(healthy.bus.monotonic_now()),
+        "a fresh matching-epoch probe opens admission without a held cut"
+    );
+
+    // The same probe, to a backup whose log holds the committed cut out of its
+    // epoch, credits nothing: the epoch comparison cannot tell its stale quorum
+    // apart from a live one, so the seal of the source must close admission.
+    let (sealed, _inbox) =
+        owner_with_metadata_transition::<PingPongSuperblock>(1, 3, 0, source_cut_transition());
+    let consensus = sealed.plane.metadata().consensus.as_ref().unwrap();
+    assert!(
+        sealed.plane.metadata().source_sealed_by_cut(consensus),
+        "the held cut seals the source epoch"
+    );
+    prime_and_credit_backup(&sealed).await;
+    assert!(
+        !sealed
+            .plane
+            .metadata()
+            .applied_frontier()
+            .partition_requests_allowed(sealed.bus.monotonic_now()),
+        "a backup holding the cut must not credit admission from its stale epoch"
+    );
+}
+
+/// Prime a backup with a first probe and credit it from a second, both fresh
+/// and in the backup's own epoch. The second carries the evidence.
+async fn prime_and_credit_backup(shard: &TestShard) {
+    let consensus = shard.plane.metadata().consensus.as_ref().unwrap();
+    let mut probe = probe_header(consensus, 100);
+    probe.replica = 0;
+    probe.quorum_age_ns = 0;
+    let mut previous = probe;
+    previous.nonce -= 1;
+    shard.on_primary_rebalance(previous, Vec::new()).await;
+    shard.on_primary_rebalance(probe, Vec::new()).await;
+}
+
+/// A committed cut of the metadata group out of epoch 0 toward epoch 1, as the
+/// log of a source voter holds it before the voter enters the target.
+fn source_cut_transition() -> MetadataTransitionRecord {
+    MetadataTransitionRecord {
+        operation_id: 20,
+        request_id: 1,
+        source: StoredConfiguration {
+            epoch: 0,
+            members: vec![0, 1, 2],
+            incarnations: Vec::new(),
+        },
+        target: StoredConfiguration {
+            epoch: 1,
+            members: vec![0, 1],
+            incarnations: [0x10, 0x11].map(StorageIncarnation::from).to_vec(),
+        },
+        primary_node: 0,
+        staged_nodes: 0,
+        phase: BootstrapPhase::Cut {
+            cut_op: 5,
+            cut_view: 0,
+            target_view: 1,
+        },
+        created_at_us: 0,
+        updated_op: 0,
+    }
 }

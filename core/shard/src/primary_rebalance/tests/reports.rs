@@ -993,7 +993,7 @@ fn coordinator_of(members: &[u8], learners: &[u8]) -> (TestShard, Receiver<Shard
         .register_learners(LearnerSet::new(&members, &learners).expect("learners"))
         .expect("registers");
     consensus.init();
-    owner_of(bus, consensus, None)
+    owner_of(bus, consensus, None, MuxStateMachine::default())
 }
 
 async fn answer_probe_of(shard: &TestShard, node: u8) {

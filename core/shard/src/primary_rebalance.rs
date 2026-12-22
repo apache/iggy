@@ -2843,6 +2843,14 @@ where
         now: Instant,
         evidence_age: Duration,
     ) -> bool {
+        if self.plane.metadata().source_sealed_by_cut(consensus) {
+            // The local log holds a cut out of this node's configuration. Two
+            // isolated source voters in the same stale epoch would otherwise
+            // keep crediting admission from each other, matching epochs and
+            // all, and serve a principal the cut revoked past the window. The
+            // epoch comparison alone misses them: neither has left the epoch.
+            return false;
+        }
         let opened = self
             .plane
             .metadata()
