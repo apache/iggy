@@ -537,7 +537,9 @@ fn test_owner_with_slots<B: MessageBus + Clone + 'static>(
     stream.topics.insert(topic);
     inner.items.insert(Arc::new(stream), WITHOUT_OP);
     shape(&mut inner);
-    let metadata = IoTestMetadata::new((Users::default(), (inner.into(), ())));
+    let users = Users::default();
+    users.ensure_root_user("iggy", "password-hash");
+    let metadata = IoTestMetadata::new((users, (inner.into(), ())));
     let metadata = IggyMetadata::new(None, None, None, None, metadata, None);
     let (sender, inbox, replies) = shard_channel(0, 2, 1);
     let owner = IoTestShard::<B>::new(

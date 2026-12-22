@@ -197,6 +197,7 @@ pub async fn dispatch_vsr_actions<B, P, J>(
                 group,
                 timestamp_monotonic,
                 target,
+                ..
             } => {
                 sender
                     .commit_reply(*view, *group, *timestamp_monotonic, *target)

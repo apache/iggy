@@ -1280,6 +1280,8 @@ impl CommitOutcome {
                 group: entry.group,
                 timestamp_monotonic: entry.timestamp_monotonic,
                 target: entry.replica,
+                configuration_epoch: entry.configuration_epoch,
+                partition_incarnation: entry.partition_incarnation,
             }),
             Self::Ignored | Self::RespondStartView => None,
         }
@@ -1437,6 +1439,10 @@ pub enum VsrAction {
         timestamp_monotonic: u64,
         /// Member index of the primary.
         target: u8,
+        /// Configuration that accepted the heartbeat.
+        configuration_epoch: u64,
+        /// Partition history that accepted the heartbeat.
+        partition_incarnation: u64,
     },
     /// Ask `member` which boot it runs: a recovery probe carrying `challenge`,
     /// whose answer registers the incarnation it echoes back.
@@ -1449,6 +1455,31 @@ pub enum VsrAction {
 }
 
 impl VsrAction {
+    /// Keep the latest accepted heartbeat while this group waits for its view write.
+    #[must_use]
+    pub fn supersedes_commit_reply(&self, held: &Self) -> bool {
+        let key = |action: &Self| {
+            if let Self::SendCommitReply {
+                partition_incarnation,
+                configuration_epoch,
+                view,
+                timestamp_monotonic,
+                ..
+            } = *action
+            {
+                Some((
+                    partition_incarnation,
+                    configuration_epoch,
+                    view,
+                    timestamp_monotonic,
+                ))
+            } else {
+                None
+            }
+        };
+        key(self) > key(held)
+    }
+
     /// Whether this is the log-less `DoViewChange` of [`is_empty_vote`].
     #[must_use]
     pub fn is_empty_vote(&self) -> bool {

@@ -50,6 +50,7 @@ const SEGMENT_BYTES: u64 = 1_048_576;
 enum StaleCondition {
     FreshnessExpired,
     RbacRevoked,
+    SessionEnded,
 }
 
 impl StaleCondition {
@@ -57,6 +58,7 @@ impl StaleCondition {
         match self {
             Self::FreshnessExpired => IggyError::TransientNotAccepted.as_code(),
             Self::RbacRevoked => IggyError::Unauthorized.as_code(),
+            Self::SessionEnded => IggyError::StaleClient.as_code(),
         }
     }
 }
@@ -265,6 +267,16 @@ impl WaitHarness {
                     !self
                         .frontier
                         .partition_requests_allowed(self.bus.monotonic_now())
+                );
+            }
+            StaleCondition::SessionEnded => {
+                assert!(
+                    self.shard
+                        .plane
+                        .metadata()
+                        .client_table
+                        .borrow_mut()
+                        .end_session(WRITER_CLIENT_ID, WRITER_USER_ID, WRITER_SESSION, 4,)
                 );
             }
             StaleCondition::RbacRevoked => {
@@ -499,6 +511,65 @@ async fn wait_until(desc: &str, pred: impl Fn() -> bool) {
     }
 }
 
+async fn assert_migration_receipt_rechecks(condition: StaleCondition) {
+    let harness = WaitHarness::new();
+    let partition = harness.build_partition(None, false).await;
+    harness.materialize_via_reconcile(partition);
+    with_pump(&harness.shard, async {
+        wait_until("partition materialized", || {
+            harness
+                .shard
+                .plane
+                .partitions()
+                .contains(&harness.namespace)
+        })
+        .await;
+        let lookup = || {
+            let request = harness
+                .send_messages_request(WRITER_CLIENT_ID, WRITER_SESSION, 1, b"receipt")
+                .transmute_header(|old, header: &mut RoutedRequestHeader| {
+                    *header = old;
+                    header.group = harness.namespace.inner();
+                });
+            let attachment = capture_offset_attachment(
+                harness.shard.plane.metadata().mux_stm.streams(),
+                harness.namespace,
+                request.body(),
+                WRITER_CLIENT_ID,
+                harness.writer_session.clone(),
+                Operation::SendMessages,
+            )
+            .unwrap();
+            harness
+                .shard
+                .migration_receipt(request, Some(attachment), Duration::from_secs(1))
+        };
+        assert!(matches!(
+            lookup().await,
+            Err(IggyError::ClusterOperationActive)
+        ));
+        let mut pending = Box::pin(lookup());
+        assert!(futures::poll!(&mut pending).is_pending());
+        harness.trigger_stale_condition(condition);
+        assert_eq!(
+            pending.await.err().unwrap().as_code(),
+            condition.expected_status()
+        );
+        assert_eq!(harness.commit_min(), 0);
+    })
+    .await;
+}
+
+#[compio::test]
+async fn given_expired_freshness_when_looking_up_a_migration_receipt_should_refuse() {
+    assert_migration_receipt_rechecks(StaleCondition::FreshnessExpired).await;
+}
+
+#[compio::test]
+async fn given_revoked_permission_when_looking_up_a_migration_receipt_should_refuse() {
+    assert_migration_receipt_rechecks(StaleCondition::RbacRevoked).await;
+}
+
 async fn assert_routable_wait_rechecks(condition: StaleCondition) {
     let harness = WaitHarness::new();
     Box::pin(with_pump(&harness.shard, async {
@@ -637,7 +708,7 @@ async fn assert_send_routes_hold_rechecks(condition: StaleCondition) {
         );
         let expected_commits = match condition {
             StaleCondition::FreshnessExpired => 0,
-            StaleCondition::RbacRevoked => 1,
+            StaleCondition::RbacRevoked | StaleCondition::SessionEnded => 1,
         };
         assert_eq!(harness.commit_min(), expected_commits);
     })
@@ -728,4 +799,24 @@ async fn given_expired_freshness_when_write_is_staged_for_fresh_upload_should_re
 #[compio::test]
 async fn given_revoked_permission_when_write_is_staged_for_fresh_upload_should_reject() {
     assert_fresh_writes_staging_rechecks(StaleCondition::RbacRevoked).await;
+}
+
+#[compio::test]
+async fn given_ended_session_when_write_waits_for_routable_partition_should_reject() {
+    assert_routable_wait_rechecks(StaleCondition::SessionEnded).await;
+}
+
+#[compio::test]
+async fn given_ended_session_when_write_is_parked_should_reject() {
+    assert_parked_frame_rechecks(StaleCondition::SessionEnded).await;
+}
+
+#[compio::test]
+async fn given_ended_session_when_write_is_held_in_send_routes_should_reject() {
+    assert_send_routes_hold_rechecks(StaleCondition::SessionEnded).await;
+}
+
+#[compio::test]
+async fn given_ended_session_when_write_is_staged_for_fresh_upload_should_reject() {
+    assert_fresh_writes_staging_rechecks(StaleCondition::SessionEnded).await;
 }

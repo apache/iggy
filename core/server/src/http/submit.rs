@@ -697,17 +697,22 @@ mod tests {
     use consensus::Plane;
     use futures::{FutureExt as _, poll};
     use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssignment;
+    use iggy_binary_protocol::requests::segments::DeleteSegmentsRequest;
     use iggy_binary_protocol::requests::streams::CreateStreamRequest;
     use iggy_binary_protocol::requests::topics::{
         CreateTopicRequest, CreateTopicWithAssignmentsRequest,
     };
     use iggy_binary_protocol::requests::users::login_register::CredentialProof;
     use iggy_binary_protocol::{
-        ConsumerSession, PrepareHeader, WireEncode, WireIdentifier, WireName, WireOptions,
+        ConsumerSession, PrepareHeader, WireDecode, WireEncode, WireIdentifier, WireName,
+        WireOptions,
     };
     use iggy_common::defaults::DEFAULT_ROOT_USER_ID;
     use metadata::stm::StateMachine as _;
+    use metadata::stm::stream::TruncatePartitionRequest;
     use metadata::stm::user::{ROOT_USER_ACCESS_REVISION, ROOT_USER_CREATED_AT_MICROS};
+    use server_common::sharding::{PartitionLocation, ShardId};
+    use shard::shards_table::ShardsTable;
     use shard::{
         LifecycleFrame, PartitionRead, PartitionReadReply, Receiver, ShardFrame, shard_channel,
     };
@@ -939,6 +944,91 @@ mod tests {
                 prepare,
             );
         }
+    }
+
+    #[compio::test]
+    async fn given_a_lagging_owner_when_deleting_segments_should_retry_with_the_same_request() {
+        let fixture = PendingCreate::new();
+        let namespace = IggyNamespace::new(0, 0, 0);
+        let created_revision = fixture
+            .state
+            .shard
+            .plane
+            .metadata()
+            .mux_stm
+            .streams()
+            .created_revision_for_namespace(namespace)
+            .unwrap();
+        fixture.state.shard.shards_table().insert(
+            namespace,
+            PartitionLocation::new(ShardId::new(0), created_revision),
+        );
+        let body = DeleteSegmentsRequest {
+            stream_id: WireIdentifier::numeric(0),
+            topic_id: WireIdentifier::numeric(0),
+            partition_id: 0,
+            segments_count: 2,
+        }
+        .to_bytes();
+        let request = build_request_message(
+            Operation::DeleteSegments,
+            PendingCreate::CLIENT,
+            PendingCreate::SESSION,
+            FIRST_REQUEST_ID + 1,
+            &body,
+        );
+        let mut resolve = pin!(resolve_delete_segments_with_retry(
+            &fixture.state.shard,
+            &fixture.session,
+            &request,
+            Instant::now() + Duration::from_secs(2),
+        ));
+        let owner = async {
+            for lagging in [true, false] {
+                let ShardFrame::Lifecycle(LifecycleFrame::PartitionRead {
+                    read: PartitionRead::Primary,
+                    reply,
+                    ..
+                }) = fixture.owner_inbox.recv().await.unwrap()
+                else {
+                    panic!("expected a partition primary lookup");
+                };
+                reply
+                    .try_send(PartitionReadReply::Primary {
+                        configuration_epoch: 0,
+                        view: 0,
+                        primary: 0,
+                    })
+                    .unwrap();
+                let ShardFrame::Lifecycle(LifecycleFrame::PartitionRead {
+                    read: PartitionRead::ResolveSegmentDeleteOffset { count: 2 },
+                    reply: offset_reply,
+                    ..
+                }) = fixture.owner_inbox.recv().await.unwrap()
+                else {
+                    panic!("expected an offset lookup");
+                };
+                offset_reply
+                    .try_send(PartitionReadReply::SegmentDeleteOffset {
+                        up_to_offset: Some(if lagging { 7 } else { 17 }),
+                        lagging,
+                        created_revision,
+                    })
+                    .unwrap();
+            }
+        };
+        futures::select_biased! {
+            () = owner.fuse() => {},
+            _ = resolve.as_mut().fuse() => panic!("resolution finished before the retry"),
+        }
+        let Ok(resolved) = resolve.await else {
+            panic!("the second offset lookup should succeed")
+        };
+        assert_eq!(resolved.header().operation, Operation::TruncatePartition);
+        assert_eq!(resolved.header().request, request.header().request);
+        let truncate = TruncatePartitionRequest::decode_from(request_body(&resolved)).unwrap();
+        assert_eq!(truncate.up_to_offset, 17);
+        assert_eq!(truncate.expected_history, Some(created_revision));
     }
 
     /// The owner shard of the new partition has not answered, so the create

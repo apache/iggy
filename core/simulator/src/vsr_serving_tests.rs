@@ -29,6 +29,7 @@ use super::*;
 static METADATA_COMMIT_REPLIES_VIEW_1: AtomicUsize = AtomicUsize::new(0);
 static PARTITION_COMMIT_REPLIES_VIEW_1: AtomicUsize = AtomicUsize::new(0);
 static METADATA_PROGRESS_REPLIES_VIEW_1: AtomicUsize = AtomicUsize::new(0);
+static PARTITION_PROGRESS_REPLIES: AtomicUsize = AtomicUsize::new(0);
 
 fn count_commit_replies_view_1(packet: &packet::Packet, counter: &AtomicUsize) -> bool {
     if packet.message.header().command == Command::CommitReply
@@ -62,6 +63,18 @@ fn observe_metadata_progress_replies(packet: &packet::Packet) -> bool {
         if header.kind == PrepareProgressHeader::REPLY && header.view == 1 {
             METADATA_PROGRESS_REPLIES_VIEW_1.fetch_add(1, Ordering::Relaxed);
         }
+    }
+    false
+}
+
+fn observe_partition_progress_replies(packet: &packet::Packet) -> bool {
+    if packet.message.header().command == Command::PrepareProgress
+        && let Ok(progress) = packet.message.try_as_typed::<PrepareProgressHeader>()
+        && progress.header().kind == PrepareProgressHeader::REPLY
+        && progress.header().group == IggyNamespace::new(1, 1, 0).inner()
+        && progress.header().nonce == 1234
+    {
+        PARTITION_PROGRESS_REPLIES.fetch_add(1, Ordering::Relaxed);
     }
     false
 }
@@ -260,6 +273,61 @@ fn given_failing_superblock_when_probed_for_prepare_progress_should_withhold_rep
         0,
         "backup must withhold PrepareProgress(REPLY) while superblock persist is pending"
     );
+}
+
+#[test]
+fn given_failing_partition_superblock_when_probed_for_prepare_progress_should_withhold_reply() {
+    let namespace = IggyNamespace::new(1, 1, 0);
+    for fail_write in [false, true] {
+        let mut sim = new_three_node_sim();
+        sim.seed_stream_topic_partition(namespace);
+        sim.init_partition(namespace);
+        isolate_replica_zero(&mut sim);
+        for _ in 0..800 {
+            sim.step();
+        }
+        if fail_write {
+            sim.replicas[0]
+                .partition_superblocks
+                .borrow()
+                .get(&namespace)
+                .unwrap()
+                .1
+                .set_fail_writes();
+        }
+        heal_pair(&mut sim, 0, 1);
+        for _ in 0..400 {
+            sim.step();
+        }
+        let backup = sim.replicas[0]
+            .partition_shard(namespace)
+            .plane
+            .partitions()
+            .peek_by_ns(&namespace)
+            .unwrap()
+            .consensus();
+        assert_eq!(backup.view(), 1);
+        assert_eq!(backup.needs_superblock_persist(), fail_write);
+        PARTITION_PROGRESS_REPLIES.store(0, Ordering::Relaxed);
+        *sim.network
+            .link_drop_packet_fn(ProcessId::Replica(0), ProcessId::Replica(1)) =
+            Some(observe_partition_progress_replies);
+        let primary = sim.replicas[1]
+            .partition_shard(namespace)
+            .plane
+            .partitions()
+            .peek_by_ns(&namespace)
+            .unwrap()
+            .consensus();
+        futures::executor::block_on(primary.send_replication_probe(0, 1234, 0));
+        for _ in 0..50 {
+            sim.step();
+        }
+        assert_eq!(
+            PARTITION_PROGRESS_REPLIES.load(Ordering::Relaxed),
+            usize::from(!fail_write)
+        );
+    }
 }
 
 static NEWER_VIEW_COMMIT_COUNT: AtomicUsize = AtomicUsize::new(0);

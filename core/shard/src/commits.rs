@@ -90,7 +90,7 @@ where
         if let Some(ref consensus) = planes.0.consensus
             && consensus.group() == header.group
         {
-            self.on_metadata_commit_entry(consensus, &header, sender, node)
+            self.on_metadata_commit_entry(consensus, &header, sender)
                 .await;
             return;
         }
@@ -119,13 +119,17 @@ where
         // elections nobody joined drops the real primary's lower-view
         // heartbeats there, and they are how it learns whom to repair from.
         let outcome = self.apply_heartbeat(consensus, &header).await;
-        if outcome.reply(&header).is_some() && partition.persist_superblock_if_needed().await {
-            commit_batch::queue_commit_reply(
-                &self.reply_outbox,
-                consensus,
-                &header,
-                node.partition_reply_flags(partition),
-            );
+        if let Some(reply) = outcome.reply(&header) {
+            if partition.persist_superblock_if_needed().await {
+                commit_batch::queue_commit_reply(
+                    &self.reply_outbox,
+                    consensus,
+                    &reply,
+                    node.partition_reply_flags(partition),
+                );
+            } else {
+                partition.defer_wire_actions(vec![reply]);
+            }
         }
         match outcome {
             CommitOutcome::Advanced => {
@@ -168,7 +172,6 @@ where
         consensus: &VsrConsensus<B>,
         header: &CommitEntry,
         sender: u8,
-        node: NodeHandoffState,
     ) where
         B: MessageBus + 'static,
         MJ: JournalHandle,
@@ -192,14 +195,19 @@ where
         // Ahead of `handle_commit`, which drops a lower-view heartbeat from
         // the real primary once this replica's view climbed alone.
         let outcome = self.apply_heartbeat(consensus, header).await;
-        if outcome.reply(header).is_some() && planes.0.persist_superblock_if_needed(consensus).await
-        {
-            commit_batch::queue_commit_reply(
-                &self.reply_outbox,
-                consensus,
-                header,
-                node.metadata_reply_flags(),
-            );
+        if let Some(reply) = outcome.reply(header) {
+            {
+                let mut pending = self.pending_metadata_reply.borrow_mut();
+                if pending
+                    .as_ref()
+                    .is_none_or(|held| reply.supersedes_commit_reply(held))
+                {
+                    *pending = Some(reply);
+                }
+            }
+            if planes.0.persist_superblock_if_needed(consensus).await {
+                self.queue_metadata_commit_reply(consensus);
+            }
         }
         match outcome {
             CommitOutcome::Advanced => {
@@ -224,6 +232,17 @@ where
                 }
             }
             CommitOutcome::Accepted | CommitOutcome::Ignored => {}
+        }
+    }
+
+    pub(super) fn queue_metadata_commit_reply(&self, consensus: &VsrConsensus<B>) {
+        if let Some(reply) = self.pending_metadata_reply.take() {
+            commit_batch::queue_commit_reply(
+                &self.reply_outbox,
+                consensus,
+                &reply,
+                self.node_handoff_state().metadata_reply_flags(),
+            );
         }
     }
 

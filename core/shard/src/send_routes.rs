@@ -321,6 +321,7 @@ where
                     break;
                 };
                 if let Err(error) = self.authorize_partition_write(&request, attachment.as_ref()) {
+                    self.metrics.record_fresh_send_denied();
                     let _: bool =
                         Self::answer_partition_submit_deny(request.header(), Some(reply), &error);
                     if matches!(error, IggyError::TransientNotAccepted) {

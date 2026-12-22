@@ -307,6 +307,7 @@ where
             last_commit_flush_tick: Cell::new(None),
             commit_outbox: commit_batch::CommitOutbox::default(),
             reply_outbox: commit_batch::ReplyOutbox::default(),
+            pending_metadata_reply: RefCell::default(),
             metadata_transfer_decode_failures: Cell::new(None),
         })
     }
@@ -691,6 +692,7 @@ where
             last_commit_flush_tick: Cell::new(None),
             commit_outbox: commit_batch::CommitOutbox::default(),
             reply_outbox: commit_batch::ReplyOutbox::default(),
+            pending_metadata_reply: RefCell::default(),
             metadata_transfer_decode_failures: Cell::new(None),
         }
     }

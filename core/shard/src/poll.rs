@@ -369,12 +369,6 @@ where
             return Err(IggyError::TransientNotAccepted);
         }
         let users = self.plane.metadata().mux_stm.users();
-        // Raw protocol tests without a user table pass `attachment: None` and
-        // leave `users` empty; all production nodes and shell clusters seed
-        // root and always run the permissioner.
-        if attachment.is_none() && users.read(|state| state.items.is_empty()) {
-            return Ok(());
-        }
         let user_id = attachment.map_or(header.user_id, |attached| attached.session.user_id());
         authorize_partition_operation(
             streams,

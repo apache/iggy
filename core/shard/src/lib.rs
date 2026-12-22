@@ -33,7 +33,6 @@ pub mod coordinator;
 pub mod host;
 pub mod metrics;
 mod partition_io;
-use iggy_binary_protocol::DoViewChangeHeader;
 pub use partition_io::{DEFAULT_PARTITION_IO_CAPACITY, PartitionIoLimits, PartitionIoLimitsError};
 use partitions::state_transfer::TransferPeer;
 mod fresh_writes;
@@ -129,10 +128,10 @@ pub use sender_binding::FrameOrigin;
 use iggy_binary_protocol::Command;
 use iggy_binary_protocol::responses::system::GetMetadataChangesResponse;
 use iggy_binary_protocol::{
-    CHECKSUM_UNSEALED, ConsumerSession, ConsumerSessionHeartbeatHeader, ForwardCompletionHeader,
-    ForwardLogoutResultHeader, ForwardRegisterResultHeader, GenericHeader, PrepareHeader,
-    RequestPreparesHeader, RequestStateTransferHeader, RoutedRequestHeader, SegmentDeleteHeader,
-    StateChunkHeader,
+    CHECKSUM_UNSEALED, ConsumerSession, ConsumerSessionHeartbeatHeader, DoViewChangeHeader,
+    ForwardCompletionHeader, ForwardLogoutResultHeader, ForwardRegisterResultHeader, GenericHeader,
+    PrepareHeader, RequestPreparesHeader, RequestStateTransferHeader, RoutedRequestHeader,
+    SegmentDeleteHeader, StateChunkHeader,
 };
 use iggy_common::variadic;
 use iggy_common::{EncryptorKind, IggyError, IggyExpiry, IggyTimestamp, MetadataChangesQuery};
@@ -3211,6 +3210,7 @@ where
     /// Replies owed to each peer node, sent at the end of the partition tick
     /// and at the start of the metadata tick.
     reply_outbox: commit_batch::ReplyOutbox,
+    pending_metadata_reply: RefCell<Option<VsrAction>>,
 
     /// Decode failures charged against one snapshot generation, as
     /// `(snapshot_seq, failures)`. `None` until a pulled artifact set first

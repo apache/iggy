@@ -51,6 +51,13 @@ fn reply(replica: u8, counter: u64) -> CommitReplyEntry {
 }
 
 #[test]
+fn given_one_voter_when_checking_the_initial_lease_should_need_no_backup() {
+    let consensus = primary(1);
+    assert!(consensus.has_quorum_lease());
+    assert!(!consensus.awaiting_initial_quorum_lease());
+}
+
+#[test]
 fn given_two_voters_when_a_backup_declines_handoff_should_keep_its_copy_confirmed() {
     let consensus = primary(2);
     for _ in 0..3 * WINDOW_TICKS {

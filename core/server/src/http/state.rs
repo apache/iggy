@@ -513,8 +513,19 @@ impl HttpInner {
         client_ip: Option<IpAddr>,
     ) -> ReadError {
         let self_id = self.shard.replica_topology().self_replica_id;
-        let location = self
-            .metadata_primary_node()
+        let primary = self.metadata_primary_node();
+        if primary == Some(self_id)
+            && self
+                .shard
+                .plane
+                .metadata()
+                .consensus
+                .as_ref()
+                .is_some_and(|group| !group.has_quorum_lease())
+        {
+            return ReadError::AwaitingQuorum;
+        }
+        let location = primary
             .filter(|&primary| primary != self_id)
             .and_then(|primary| {
                 let peer = self.node_http_authority(primary)?;

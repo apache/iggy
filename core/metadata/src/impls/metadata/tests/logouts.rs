@@ -94,6 +94,49 @@ async fn given_a_primary_past_its_quorum_window_when_a_session_starts_or_ends_sh
     assert!(consensus.pipeline_is_empty());
 }
 
+#[compio::test]
+async fn given_an_unleased_primary_when_registration_would_be_refused_should_wait_for_quorum() {
+    let metadata = clocked_primary_plane();
+    let consensus = metadata.consensus.as_ref().unwrap();
+    let registration = RegisterRequest {
+        credential: CredentialProof::account(1, 1),
+        bind_verifier: [0x5a; 32],
+    };
+    metadata.mux_stm.users().ensure_root_user("iggy", "hash");
+    metadata
+        .client_table
+        .borrow_mut()
+        .commit_register(1, 7, [0x5a; 32], register_reply(1, 1))
+        .unwrap();
+    assert!(consensus::is_caught_up_primary(consensus));
+    assert!(!consensus.has_quorum_lease());
+    assert_eq!(
+        metadata
+            .submit_register_in_process(1, 0, registration)
+            .now_or_never(),
+        Some(Err(MetadataSubmitError::NotCaughtUp))
+    );
+    assert_eq!(
+        metadata
+            .submit_register_in_process(1, 7, registration)
+            .now_or_never(),
+        Some(Err(MetadataSubmitError::NotCaughtUp))
+    );
+    grant_metadata_quorum_lease(consensus);
+    assert_eq!(
+        metadata
+            .submit_register_in_process(1, 0, registration)
+            .now_or_never(),
+        Some(Err(MetadataSubmitError::ClientIdOwnedByAnotherUser))
+    );
+    assert_eq!(
+        metadata
+            .submit_register_in_process(1, 7, registration)
+            .now_or_never(),
+        Some(Err(MetadataSubmitError::Unauthenticated))
+    );
+}
+
 /// A login waits in the queue when the quorum window ends. The preflight would
 /// drop it there, so it stays queued for a primary that a quorum answers again.
 #[compio::test]

@@ -2032,12 +2032,21 @@ where
             };
             self.release_staged_send(namespace, bytes);
             if let Err(error) = self.authorize_partition_write(&request, attachment.as_ref()) {
-                let stop = self.reject_staged_send(namespace, object_id, &request, reply, &error);
-                if stop {
-                    return;
+                self.answer_refused_staged_send(
+                    namespace,
+                    object_id,
+                    request.header(),
+                    reply,
+                    &error,
+                );
+                let _: bool = fresh.awaiting_room.borrow_mut().remove(&namespace);
+                let remaining = fresh.staged.borrow_mut().remove(&namespace);
+                for staged in remaining.into_iter().flatten() {
+                    self.deny_staged_send(namespace, staged);
                 }
-                self.cooperate().await;
-                continue;
+                self.deny_held_sends(namespace);
+                self.deny_delayed_fresh_sends(namespace);
+                return;
             }
             let (sender, receiver) = consensus::oneshot_channel();
             partitions
@@ -2107,33 +2116,6 @@ where
         fresh
             .staged_sends
             .set(fresh.staged_sends.get().saturating_sub(1));
-    }
-
-    /// Refuse one staged send after its upload settled while preserving its
-    /// error code. Returns `true` when `error` is
-    /// `TransientNotAccepted` and all remaining queued sends of `namespace`
-    /// were also rejected to prevent out-of-order commits ahead of a retry.
-    fn reject_staged_send(
-        &self,
-        namespace: IggyNamespace,
-        object_id: FreshObjectId,
-        request: &Message<RoutedRequestHeader>,
-        reply: SubmitReply,
-        error: &IggyError,
-    ) -> bool {
-        self.answer_refused_staged_send(namespace, object_id, request.header(), reply, error);
-        if !matches!(error, IggyError::TransientNotAccepted) {
-            return false;
-        }
-        let fresh = &self.fresh_writes;
-        let _: bool = fresh.awaiting_room.borrow_mut().remove(&namespace);
-        let remaining = fresh.staged.borrow_mut().remove(&namespace);
-        for staged in remaining.into_iter().flatten() {
-            self.deny_staged_send(namespace, staged);
-        }
-        self.deny_held_sends(namespace);
-        self.deny_delayed_fresh_sends(namespace);
-        true
     }
 
     /// Answer `send` as not accepted, and with it every send of its

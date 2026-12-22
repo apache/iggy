@@ -559,7 +559,7 @@ pub(in crate::http) fn authorize_served_poll(
     authorize_read(state, identity, consistency, rule).map_err(|error| {
         let stopped_leading = matches!(
             error,
-            ReadError::RedirectToPrimary(_) | ReadError::NotPrimary
+            ReadError::RedirectToPrimary(_) | ReadError::NotPrimary | ReadError::AwaitingQuorum
         );
         if stopped_leading && effect == ServedReadEffect::MayAutoCommit {
             ReadError::Rejected(IggyError::TransientNotCommitted)
@@ -751,6 +751,7 @@ pub(in crate::http) mod tests {
     };
     use crate::http::error::{AuthError, ConsistencyQuery, WriteError};
     use crate::http::extractor::{Authenticated, Identity, resolve_credential};
+    use crate::http::forward::metadata_commit_floor;
     use crate::http::handlers::{
         attest_cluster_migration, create_pat, get_client, get_clients, get_metadata_changes,
         get_metrics, get_stats, get_user,
@@ -768,7 +769,10 @@ pub(in crate::http) mod tests {
     use axum::http::{Request, StatusCode, header::AUTHORIZATION};
     use axum::response::IntoResponse;
     use configs::server::ServerConfig;
-    use consensus::{LocalPipeline, MetadataHandle, VsrConsensus};
+    use consensus::{
+        ConfigurationEpoch, Consensus as _, GroupConfiguration, LocalPipeline, MetadataHandle,
+        PlaneKind, ReplicaSet, Sequencer as _, VsrAction, VsrConsensus,
+    };
     use futures::future::{Either, select};
     use futures::poll;
     use hyper::service::Service as _;
@@ -794,7 +798,8 @@ pub(in crate::http) mod tests {
     use iggy_binary_protocol::responses::streams::get_stream::GetStreamResponse;
     use iggy_binary_protocol::responses::topics::get_topic::GetTopicResponse;
     use iggy_binary_protocol::{
-        ConsumerSession, Operation, PrepareHeader, WireConsumer, WireDecode, WireEncode,
+        Command, CommitReplyEntry, ConsensusHeader as _, ConsumerSession, DoViewChangeHeader,
+        Operation, PrepareHeader, StartViewChangeHeader, WireConsumer, WireDecode, WireEncode,
         WireIdentifier, WireName, WireOptions,
     };
     use iggy_common::create_personal_access_token::CreatePersonalAccessToken;
@@ -819,6 +824,7 @@ pub(in crate::http) mod tests {
     };
     use partitions::{IggyPartitions, PartitionPathLayout, PartitionsConfig};
     use send_wrapper::SendWrapper;
+    use server_common::Message;
     use server_common::sharding::{METADATA_GROUP, PartitionLocation, ShardId};
     use shard::shards_table::{PapayaShardsTable, ShardsTable};
     use shard::{
@@ -2519,28 +2525,8 @@ pub(in crate::http) mod tests {
         assert_eq!(error.into_response().status(), StatusCode::GATEWAY_TIMEOUT);
     }
 
-    #[compio::test]
-    async fn given_unapplied_view_start_when_authorizing_linearizable_read_should_fail_closed() {
-        use consensus::{
-            ConfigurationEpoch, Consensus as _, GroupConfiguration, PlaneKind, ReplicaSet,
-            Sequencer as _, VsrAction,
-        };
-        use iggy_binary_protocol::{
-            Command, CommitReplyEntry, ConsensusHeader as _, DoViewChangeHeader, PrepareHeader,
-            StartViewChangeHeader,
-        };
-        use server_common::Message;
-
-        let state = read_state();
-        let identity =
-            authenticated_identity(&state, ROOT_USER_ID, ROOT_USER_CREATED_AT_MICROS).await;
-        let consensus = state
-            .shard
-            .plane
-            .metadata()
-            .consensus
-            .as_ref()
-            .expect("metadata consensus exists");
+    fn configure_three_voters(state: &HttpInner) -> &VsrConsensus<Rc<IggyMessageBus>> {
+        let consensus = state.shard.plane.metadata().consensus.as_ref().unwrap();
         let config = GroupConfiguration::new(
             ConfigurationEpoch::from(1),
             ReplicaSet::new(&[0, 1, 2]).unwrap(),
@@ -2549,6 +2535,83 @@ pub(in crate::http) mod tests {
         .unwrap();
         consensus.enter_configuration_in_place(config, 0).unwrap();
         consensus.mark_superblock_durable(0, 0);
+        consensus
+    }
+
+    fn acknowledge_heartbeat(consensus: &VsrConsensus<Rc<IggyMessageBus>>) {
+        for _ in 0..16 {
+            consensus.tick_clock().advance();
+            for action in consensus.tick(PlaneKind::Metadata) {
+                if let VsrAction::SendCommit {
+                    view,
+                    group,
+                    timestamp_monotonic,
+                    ..
+                } = action
+                {
+                    consensus.handle_commit_reply(&CommitReplyEntry::new(
+                        group,
+                        0,
+                        view,
+                        timestamp_monotonic,
+                        1,
+                        consensus.configuration_epoch(),
+                    ));
+                }
+            }
+            if consensus.has_quorum_lease() {
+                return;
+            }
+        }
+        panic!("one backup must establish the quorum lease");
+    }
+
+    #[compio::test]
+    async fn given_an_applied_view_when_one_backup_replies_should_allow_reads_and_the_commit_floor()
+    {
+        let state = read_state();
+        let identity =
+            authenticated_identity(&state, ROOT_USER_ID, ROOT_USER_CREATED_AT_MICROS).await;
+        let consensus = configure_three_voters(&state);
+        assert!(consensus::is_settled_primary(consensus));
+        assert!(consensus.applied_view_start());
+        assert!(!consensus.has_quorum_lease());
+        let read = || authorize_read(&state, &identity, Consistency::Linearizable, |_, _| Ok(()));
+        let error = read().expect_err("the local vote alone cannot authorize a read");
+        assert!(matches!(error, ReadError::AwaitingQuorum));
+        let response = error.into_response();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["code"], "not_primary");
+        assert!(body["reason"].as_str().unwrap().contains("quorum"));
+        assert_eq!(metadata_commit_floor(&state), None);
+        assert!(matches!(
+            authorize_served_poll(
+                &state,
+                &identity,
+                Consistency::Linearizable,
+                ServedReadEffect::MayAutoCommit,
+                |_, _| Ok(())
+            ),
+            Err(ReadError::Rejected(IggyError::TransientNotCommitted))
+        ));
+        acknowledge_heartbeat(consensus);
+        assert!(read().is_ok());
+        assert_eq!(
+            metadata_commit_floor(&state),
+            Some(state.shard.plane.metadata().applied_frontier().get())
+        );
+    }
+
+    #[compio::test]
+    async fn given_unapplied_view_start_when_authorizing_linearizable_read_should_fail_closed() {
+        let state = read_state();
+        let identity =
+            authenticated_identity(&state, ROOT_USER_ID, ROOT_USER_CREATED_AT_MICROS).await;
+        let consensus = configure_three_voters(&state);
         consensus.sequencer().set_sequence(1);
         let prepare = Message::<PrepareHeader>::new(size_of::<PrepareHeader>()).transmute_header(
             |_, h: &mut PrepareHeader| {
@@ -2593,30 +2656,7 @@ pub(in crate::http) mod tests {
             consensus.handle_do_view_change(PlaneKind::Metadata, dvc.header(), prepare.as_slice());
         let _: Vec<VsrAction> = consensus.start_pending_view(PlaneKind::Metadata);
         consensus.mark_superblock_durable(consensus.view(), consensus.log_view());
-        for _ in 0..16 {
-            consensus.tick_clock().advance();
-            for action in consensus.tick(PlaneKind::Metadata) {
-                if let VsrAction::SendCommit {
-                    view,
-                    group,
-                    timestamp_monotonic,
-                    ..
-                } = action
-                {
-                    consensus.handle_commit_reply(&CommitReplyEntry::new(
-                        group,
-                        0,
-                        view,
-                        timestamp_monotonic,
-                        1,
-                        consensus.configuration_epoch(),
-                    ));
-                }
-            }
-            if consensus.has_quorum_lease() {
-                break;
-            }
-        }
+        acknowledge_heartbeat(consensus);
         assert!(consensus::is_settled_primary(consensus));
         assert!(!consensus.applied_view_start());
         assert!(matches!(

@@ -221,6 +221,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     #[must_use]
     pub fn awaiting_initial_quorum_lease(&self) -> bool {
         if self.quorum_lease_established.get()
+            || usize::from(!self.acks_fenced()) >= self.quorum_replication()
             || !self.is_acting_primary()
             || self.has_observed_newer_view()
         {

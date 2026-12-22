@@ -284,8 +284,15 @@ where
     let Ok(registration) = RegisterRequest::decode_from(verifier_body) else {
         return PreflightOutcome::Reject(IggyError::InvalidCommand.as_code());
     };
+    let refuse_registration = || {
+        if consensus.has_quorum_lease() {
+            PreflightOutcome::Reject(IggyError::Unauthenticated.as_code())
+        } else {
+            PreflightOutcome::NotReady
+        }
+    };
     if !accepts_credential(&registration.credential) {
-        return PreflightOutcome::Reject(IggyError::Unauthenticated.as_code());
+        return refuse_registration();
     }
     let table = client_table.borrow();
     match table.registered_session(
@@ -311,7 +318,7 @@ where
                     .into_frozen(),
             )
         }
-        Err(_) => PreflightOutcome::Reject(IggyError::Unauthenticated.as_code()),
+        Err(_) => refuse_registration(),
         Ok(None) if consensus.pipeline_has_message_from_client(client_id) => {
             PreflightOutcome::NotReady
         }
@@ -1339,6 +1346,47 @@ mod tests {
                 ));
                 assert_eq!(client_table.borrow().get_epoch(client_id), None);
             }
+        }
+    }
+
+    #[test]
+    fn given_an_unleased_primary_when_checking_registration_should_defer_terminal_refusals() {
+        let consensus = VsrConsensus::new(1, 0, 3, 0, ClientSpyBus::new(), LocalPipeline::new());
+        consensus.init();
+        let table = fresh_client_table();
+        let registration = RegisterRequest {
+            credential: CredentialProof::account(1, 1),
+            bind_verifier: [0x5a; 32],
+        }
+        .to_bytes();
+        table
+            .borrow_mut()
+            .commit_register(
+                1,
+                ACTING_USER_ID,
+                [0x5a; 32],
+                synthesize_register_reply(&consensus, 1, 17),
+            )
+            .unwrap();
+        let register = |client, valid| {
+            register_preflight(
+                &consensus,
+                &table,
+                client,
+                ACTING_USER_ID + 1,
+                &registration,
+                0,
+                |_| valid,
+            )
+        };
+        assert!(matches!(register(1, true), PreflightOutcome::NotReady));
+        assert!(matches!(register(2, false), PreflightOutcome::NotReady));
+        assert!(matches!(register(2, true), PreflightOutcome::Dispatch));
+        grant_quorum_lease(&consensus);
+        for outcome in [register(1, true), register(2, false)] {
+            assert!(
+                matches!(outcome, PreflightOutcome::Reject(code) if code == IggyError::Unauthenticated.as_code())
+            );
         }
     }
 
