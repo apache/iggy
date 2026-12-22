@@ -496,7 +496,7 @@ where
     superblock_intent: Cell<Option<SuperblockIntent>>,
     superblock_running: Cell<Option<(SuperblockIntent, bool)>>,
     superblock_completed: Cell<Option<(SuperblockIntent, bool)>>,
-    pending_wire_actions: RefCell<Option<PendingWireActions>>,
+    pending_wire_actions: RefCell<Option<Box<PendingWireActions>>>,
     /// Consecutive failed superblock writes, and the clock reading after which
     /// the next attempt may run. A persistent `ENOSPC` / `EIO` would otherwise
     /// re-run a full `atomic_replace` on every 10 ms consensus tick. Reset on

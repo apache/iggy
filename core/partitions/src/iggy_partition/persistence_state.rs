@@ -1513,11 +1513,13 @@ where
         {
             *pending = None;
         }
-        let pending = pending.get_or_insert_with(|| PendingWireActions {
-            configuration_epoch: self.consensus.configuration_epoch(),
-            view: self.consensus.view(),
-            log_view: self.consensus.log_view(),
-            actions: Vec::new(),
+        let pending = pending.get_or_insert_with(|| {
+            Box::new(PendingWireActions {
+                configuration_epoch: self.consensus.configuration_epoch(),
+                view: self.consensus.view(),
+                log_view: self.consensus.log_view(),
+                actions: Vec::new(),
+            })
         });
         for action in actions {
             // Timers keep firing during a held write. Retain only their latest snapshot.
