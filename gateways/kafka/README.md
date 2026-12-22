@@ -488,7 +488,10 @@ cargo run -p iggy-gateway-kafka
   `metadata.cluster.check.enable=false` names neither the cluster nor the node, and gets no check.
 - The owner of log partition 0 is the controller. Only the controller creates and deletes topics
   and adds partitions. The others answer `NOT_CONTROLLER` (41), and Kafka admin clients retry at
-  the controller.
+  the controller. When a gateway knows no controller, it also answers 41, and its Metadata and
+  DescribeCluster name controller -1. Kafka admin clients then wait and ask again. This is so while
+  no gateway owns partition 0, for example when the only gateway that runs starts again after a
+  crash. A gateway that lists no other gateway is always the controller.
 - The bridge's Iggy user creates the topics `coordinators` and `coordinator_owners` and the Iggy
   consumer group `kafka-gateways` in the stream `<default stream>.meta`, where the cluster id
   lives. It needs `manage_topics` there, or an operator creates the topics first and grants it
@@ -512,7 +515,7 @@ cargo run -p iggy-gateway-kafka
 - To add a gateway, restart the others with an `IGGY_KAFKA_BROKERS` that lists it, then start
   it. A gateway that owns log partitions but is missing from a list leaves their groups without
   a coordinator there: `FindCoordinator` answers `COORDINATOR_NOT_AVAILABLE` (15), and the
-  gateway log names it.
+  gateway log names it. If it owns partition 0, there is no controller there either.
 - To lower the takeover time after a crash, lower Iggy's `heartbeat.interval`. It must stay above
   (3 times `consumer_group.heartbeat_interval` + 6.2 s) / 1.2. With
   `consumer_group.heartbeat_interval = "1s"`, that is about 7.7 s. An 8 s `heartbeat.interval`

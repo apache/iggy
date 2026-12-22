@@ -114,9 +114,9 @@ use crate::protocol::api::{
 use crate::protocol::bounds_guard::validate_create_partitions_shape;
 use crate::protocol::handlers::topic_config::{RequestedNames, topic_cap_message};
 use crate::protocol::handlers::{
-    MAX_REQUEST_TIMEOUT, another_controller, clamp_request_timeout, decode_guarded, encode_message,
-    handle_versioned_request, is_supported_version, log_undecoded_admin_request, respond_or_close,
-    unsupported_version_response,
+    MAX_REQUEST_TIMEOUT, clamp_request_timeout, decode_guarded, encode_message,
+    handle_versioned_request, is_controller, is_supported_version, log_undecoded_admin_request,
+    respond_or_close, unsupported_version_response,
 };
 
 /// Every version Kafka itself serves. v0 and v1 are the legacy wire shape, v2 and v3 flexible.
@@ -217,7 +217,8 @@ pub async fn handle(
             );
         }
     };
-    if another_controller(state, &connection.brokers) {
+    let deadline = Instant::now() + clamp_request_timeout(req.timeout_ms);
+    if !is_controller(state, &connection.brokers, deadline).await {
         return respond_or_close(
             encode_inner(api_version, &req.topics, ERROR_NOT_CONTROLLER),
             "CreatePartitions",
@@ -258,7 +259,6 @@ pub async fn handle(
         return respond(api_version, results);
     }
 
-    let deadline = Instant::now() + clamp_request_timeout(req.timeout_ms);
     results.extend(
         grow_all_topics(
             bridge,

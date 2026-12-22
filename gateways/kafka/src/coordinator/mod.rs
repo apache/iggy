@@ -33,6 +33,7 @@
 //! change log shows. So a topic created again under a deleted one's name never starts at the
 //! deleted topic's offsets, also when no gateway heard of the deletion.
 
+mod owners;
 mod partition;
 pub mod record;
 pub mod replay;
@@ -58,6 +59,7 @@ use crate::bridge::{
     BridgeError, CoordinatorLink, DeletedTopic, IggyBridge, OffsetCalls, OffsetGroupListing,
     OffsetWrite, TopicShapes,
 };
+use crate::coordinator::owners::Owners;
 use crate::coordinator::partition::{APPEND_TIMEOUT, LoadError, PartitionLog, Stop, Stopped};
 use crate::coordinator::record::{Announcement, Body, CommittedOffset};
 use crate::coordinator::replay::{ExpiredOffsets, GroupOffsets, PartitionState, TopicPartition};
@@ -199,6 +201,7 @@ pub fn partition_of_group(group_id: &str) -> u32 {
 #[derive(Debug, Clone)]
 pub struct Placement {
     own: u16,
+    controller: Option<u16>,
     /// The owner of each partition, `None` where none is known. `None` as a whole without the
     /// coordinator log: then this gateway is the controller and every listed gateway is live.
     owners: Option<Vec<Option<u16>>>,
@@ -208,22 +211,32 @@ impl Placement {
     /// This gateway alone is the controller, and every listed gateway counts as live.
     #[must_use]
     pub const fn alone(own: u16) -> Self {
-        Self { own, owners: None }
-    }
-
-    /// A placement with `owners` as the owner of each partition, for a test of the answers.
-    #[cfg(test)]
-    pub(crate) const fn with_owners(own: u16, owners: Vec<Option<u16>>) -> Self {
         Self {
             own,
+            controller: Some(own),
+            owners: None,
+        }
+    }
+
+    /// A placement with `controller`, and with `owners` as the owner of each partition, for a test
+    /// of the answers.
+    #[cfg(test)]
+    pub(crate) const fn with_owners(
+        own: u16,
+        controller: Option<u16>,
+        owners: Vec<Option<u16>>,
+    ) -> Self {
+        Self {
+            own,
+            controller,
             owners: Some(owners),
         }
     }
 
-    /// The controller, this gateway where none is known.
+    /// The controller, or `None` while none is known.
     #[must_use]
-    pub fn controller(&self) -> u16 {
-        self.owner(0)
+    pub const fn controller(&self) -> Option<u16> {
+        self.controller
     }
 
     /// Whether `node_id` owns a partition, or is this gateway. Every gateway is live without the
@@ -235,13 +248,6 @@ impl Placement {
                 .owners
                 .as_ref()
                 .is_none_or(|owners| owners.contains(&Some(node_id)))
-    }
-
-    fn owner(&self, partition: u32) -> u16 {
-        self.owners
-            .as_ref()
-            .and_then(|owners| owners.get(partition as usize).copied().flatten())
-            .unwrap_or(self.own)
     }
 }
 
@@ -259,8 +265,8 @@ pub struct Coordination {
     loading: Mutex<HashSet<u32>>,
     /// Until when each partition rests after it stopped here or its load failed.
     rested: Mutex<HashMap<u32, Instant>>,
-    /// The newest announced claim and owner of each partition.
-    owners: RwLock<HashMap<u32, (u64, u16)>>,
+    /// The announced owner of each partition.
+    owners: RwLock<Owners>,
     /// The announcements of this gateway still to send, the newest per partition.
     announcements: Mutex<HashMap<u32, Announcement>>,
     /// Wakes the task that sends them.
@@ -346,15 +352,15 @@ impl ExpiryHolds {
 }
 
 impl Coordination {
-    /// Joins the lease group and starts serving the partitions Iggy gives this gateway. Makes
-    /// itself the home of `groups`.
+    /// Reads which gateway owns each partition, joins the lease group and starts serving the
+    /// partitions Iggy gives this gateway. Makes itself the home of `groups`.
     ///
     /// # Errors
     ///
     /// [`BridgeError::InvalidConfig`] when the bridge cannot read Iggy's metadata change log, or
     /// `config` sets a zero retention or check interval, and [`BridgeError::Timeout`] when the
     /// first read of the change log does not end in time. Another [`BridgeError`] when the log
-    /// cannot be prepared in Iggy or the lease group not joined.
+    /// cannot be prepared in Iggy, the announcements not read or the lease group not joined.
     pub async fn start(
         bridge: &Arc<IggyBridge>,
         groups: GroupCoordinator,
@@ -395,10 +401,6 @@ impl Coordination {
             None => return Err(BridgeError::Timeout),
         }
         let link = Arc::new(bridge.coordinator_link(PARTITIONS, WRITERS).await?);
-        if let Err(error) = link.join_lease().await {
-            link.close().await;
-            return Err(error);
-        }
         let (stopped, stops) = mpsc::unbounded_channel();
         let this = Arc::new(Self {
             node_id,
@@ -409,7 +411,7 @@ impl Coordination {
             served: RwLock::new(HashMap::new()),
             loading: Mutex::new(HashSet::new()),
             rested: Mutex::new(HashMap::new()),
-            owners: RwLock::new(HashMap::new()),
+            owners: RwLock::new(Owners::default()),
             announcements: Mutex::new(HashMap::new()),
             announce: Notify::new(),
             deleted_topics: Mutex::new(VecDeque::new()),
@@ -426,6 +428,10 @@ impl Coordination {
             lease_read: Mutex::new(Instant::now()),
             cancel,
         });
+        if let Err(error) = this.join().await {
+            this.link.close().await;
+            return Err(error);
+        }
         groups.set_home(Arc::clone(&this) as Arc<dyn GroupHome>);
         let lease_loop = tokio::spawn(Arc::clone(&this).lease_on(stops));
         *this
@@ -448,6 +454,14 @@ impl Coordination {
             "coordinating consumer groups with the other gateways"
         );
         Ok(this)
+    }
+
+    /// Reads the announcements, then joins the lease group. A gateway that serves its first client
+    /// before it knows the other owners can name no coordinator and no controller. The join comes
+    /// last, so a start that fails takes no partition from another gateway.
+    async fn join(&self) -> Result<(), BridgeError> {
+        self.read_owners(Duration::ZERO).await?;
+        self.link.join_lease().await
     }
 
     /// Leaves the lease group, so Iggy hands this gateway's partitions to the others without
@@ -499,14 +513,28 @@ impl Coordination {
         self.owner_of(partition_of_group(group_id))
     }
 
-    /// The controller: the owner of log partition 0, or `None` while unknown.
+    /// The controller: the gateway that announced log partition 0 last, or `None` while unknown.
     #[must_use]
     pub fn controller(&self) -> Option<u16> {
-        self.owner_of(0)
+        self.owners().controller(self.node_id, |partition, claim| {
+            self.serves_claim(partition, claim)
+        })
+    }
+
+    /// Whether this gateway is the controller. Another gateway can have announced log partition 0
+    /// since the last read here, so this reads the announcements to the end first, by `deadline`.
+    pub async fn is_controller(&self, deadline: Instant) -> bool {
+        let read = timeout_at(deadline, self.read_owners(Duration::ZERO)).await;
+        if let Err(error) = read.unwrap_or(Err(BridgeError::Timeout)) {
+            warn!(%error, "could not read the coordinator announcements; refusing a topic change");
+            return false;
+        }
+        self.controller() == Some(self.node_id)
     }
 
     /// Warns, once per gateway, that `node_id` owns partitions but a listener of this gateway does
-    /// not list it. Its groups get `COORDINATOR_NOT_AVAILABLE` here until every list names it.
+    /// not list it. Until every list names it, its groups get `COORDINATOR_NOT_AVAILABLE` here,
+    /// and topic changes `NOT_CONTROLLER` while it is the controller.
     pub fn warn_unlisted(&self, node_id: u16) {
         let first = self
             .unlisted
@@ -516,9 +544,10 @@ impl Coordination {
         if first {
             warn!(
                 node_id,
-                "a gateway that IGGY_KAFKA_BROKERS does not list coordinates groups; \
-                 FindCoordinator answers COORDINATOR_NOT_AVAILABLE (15) for them until this \
-                 gateway restarts with a list that names it"
+                "a gateway that IGGY_KAFKA_BROKERS does not list owns partitions of the \
+                 coordinator log; FindCoordinator answers COORDINATOR_NOT_AVAILABLE (15) for its \
+                 groups, and topic changes get NOT_CONTROLLER (41) while it is the controller, \
+                 until this gateway restarts with a list that names it"
             );
         }
     }
@@ -544,6 +573,7 @@ impl Coordination {
     pub fn placement(&self) -> Placement {
         Placement {
             own: self.node_id,
+            controller: self.controller(),
             owners: Some(
                 (0..PARTITIONS)
                     .map(|partition| self.owner_of(partition))
@@ -749,8 +779,7 @@ impl Coordination {
         }
         // An announcement of this gateway that it no longer serves is stale.
         self.owners()
-            .get(&partition)
-            .map(|(_, node_id)| *node_id)
+            .node_of(partition)
             .filter(|node_id| *node_id != self.node_id)
     }
 
@@ -977,14 +1006,13 @@ impl Coordination {
     }
 
     /// Queues an announcement that this gateway owns `partition` under `claim`, for
-    /// [`Self::announce_on`]. This gateway routes by it at once.
+    /// [`Self::announce_on`].
     fn announce(&self, partition: u32, claim: u64) {
         let announcement = Announcement {
             partition,
             claim,
             node_id: self.node_id,
         };
-        self.take_announcement(announcement);
         let _: Option<Announcement> = self.announcements().insert(partition, announcement);
         self.announce.notify_one();
     }
@@ -1063,50 +1091,41 @@ impl Coordination {
             .is_some_and(|log| log.claim == claim && log.is_serving())
     }
 
-    fn take_announcement(&self, announcement: Announcement) {
-        if announcement.partition >= PARTITIONS {
-            return;
-        }
-        let mut owners = self.owners.write().unwrap_or_else(PoisonError::into_inner);
-        let newer = owners
-            .get(&announcement.partition)
-            .is_none_or(|(claim, _)| announcement.claim >= *claim);
-        if newer {
-            let _: Option<(u64, u16)> = owners.insert(
-                announcement.partition,
-                (announcement.claim, announcement.node_id),
-            );
-        }
-    }
-
-    /// Reads every announcement, from the oldest Iggy keeps, as it lands.
+    /// Reads each announcement as it lands.
     async fn follow_owners(self: Arc<Self>) {
-        let mut next = 0;
         loop {
             let read = tokio::select! {
                 () = self.cancel.cancelled() => return,
-                read = self.link.read_announcements(next, ANNOUNCEMENT_WAIT) => read,
+                read = self.read_owners(ANNOUNCEMENT_WAIT) => read,
             };
-            match read {
-                Ok(read) => {
-                    for logged in read.records {
-                        next = logged.offset + 1;
-                        match Announcement::decode(&logged.payload) {
-                            Ok(Some(announcement)) => self.take_announcement(announcement),
-                            Ok(None) => {}
-                            Err(error) => {
-                                debug!(%error, "skipping an announcement that does not decode");
-                            }
-                        }
-                    }
+            if let Err(error) = read {
+                debug!(%error, "could not read the coordinator announcements; retrying");
+                tokio::select! {
+                    () = self.cancel.cancelled() => return,
+                    () = tokio::time::sleep(LEASE_POLL) => {}
                 }
-                Err(error) => {
-                    debug!(%error, "could not read the coordinator announcements; retrying");
-                    tokio::select! {
-                        () = self.cancel.cancelled() => return,
-                        () = tokio::time::sleep(LEASE_POLL) => {}
-                    }
-                }
+            }
+        }
+    }
+
+    /// Reads the announcements after those taken, to the end of the owner topic. Waits up to `wait`
+    /// for one when there is none.
+    async fn read_owners(&self, wait: Duration) -> Result<(), BridgeError> {
+        loop {
+            let next = self.owners().next();
+            let read = self.link.read_announcements(next, wait).await?;
+            let last = read.complete || read.records.is_empty();
+            let mut owners = self.owners.write().unwrap_or_else(PoisonError::into_inner);
+            for logged in read.records {
+                let announcement = Announcement::decode(&logged.payload).unwrap_or_else(|error| {
+                    debug!(%error, "skipping an announcement that does not decode");
+                    None
+                });
+                owners.take(logged.offset, announcement);
+            }
+            drop(owners);
+            if last {
+                return Ok(());
             }
         }
     }
@@ -1670,7 +1689,7 @@ impl Coordination {
         self.rested.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn owners(&self) -> std::sync::RwLockReadGuard<'_, HashMap<u32, (u64, u16)>> {
+    fn owners(&self) -> std::sync::RwLockReadGuard<'_, Owners> {
         self.owners.read().unwrap_or_else(PoisonError::into_inner)
     }
 

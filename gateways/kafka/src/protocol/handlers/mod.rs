@@ -176,18 +176,34 @@ pub async fn dispatch(
     }
 }
 
-/// Whether another gateway that `brokers` lists is the controller. Kafka admin clients send
-/// `CreateTopics`, `DeleteTopics` and `CreatePartitions` to the controller, and retry on
-/// `NOT_CONTROLLER` after a Metadata refresh. One controller keeps two requests from adding
-/// partitions to one topic at once. While no gateway is known as controller, or the controller is
-/// not listed, each gateway serves the request: Metadata then names this gateway, and a client
-/// told to look elsewhere would come back here until it times out.
-pub(crate) fn another_controller(state: &GatewayState, brokers: &Brokers) -> bool {
-    state.coordination.as_ref().is_some_and(|coordination| {
-        coordination
-            .controller()
-            .is_some_and(|node_id| brokers.listed_or_own(node_id) != brokers.node_id)
-    })
+/// Whether this gateway is the controller for a listener that lists `brokers`, made sure of by
+/// `deadline`.
+///
+/// Only the controller serves `CreateTopics`, `DeleteTopics` and `CreatePartitions`: two gateways
+/// that add partitions to one topic at the same time can add them twice. The others answer
+/// `NOT_CONTROLLER`. A Kafka admin client then reads the Metadata again, and goes to the controller
+/// it names. While it names none, the client waits and asks again.
+pub(crate) async fn is_controller(
+    state: &GatewayState,
+    brokers: &Brokers,
+    deadline: Instant,
+) -> bool {
+    // Without the coordinator log, or without another gateway in its list, each gateway is its own
+    // controller.
+    let Some(coordination) = &state.coordination else {
+        return true;
+    };
+    if brokers.peers.is_empty() {
+        return true;
+    }
+    let placement = coordination.placement();
+    let Some(controller) = brokers.controller(&placement) else {
+        if let Some(unlisted) = placement.controller() {
+            coordination.warn_unlisted(unlisted);
+        }
+        return false;
+    };
+    controller == brokers.node_id && coordination.is_controller(deadline).await
 }
 
 /// Whether a request carries a transactional id, which this gateway never serves.

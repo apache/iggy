@@ -272,7 +272,11 @@ a warning. A gateway with `IGGY_KAFKA_COORDINATOR_LOG=true` does not start. The 
   appends a claim, numbered above every claim before it, and reads on to the claim. The first
   claim with the highest number owns the partition. The owner restores the groups of the
   partition and announces itself on the topic `coordinator_owners`. Every gateway reads the
-  announcements to answer `FindCoordinator` and to name partition leaders.
+  announcements to answer `FindCoordinator` and to name the controller, the owner of partition 0.
+  A gateway that starts reads all of them before it serves its first client.
+- Two gateways that add partitions to one topic at the same time can add them twice. So before the
+  controller changes a topic, it reads whether another gateway announced partition 0 since. A
+  gateway that knows no controller changes no topic, and names controller -1.
 - The claim counts as soon as it is in the log. The new owner reads it back while the append still
   waits for its reply, which can be late on a slow link. So the groups keep a coordinator also
   then.
