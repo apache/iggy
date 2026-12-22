@@ -20,9 +20,9 @@
 //! Each is a view change through the partition I/O lane, as a failover is, so
 //! they start at the pace of failover votes and leave room for those.
 
-use super::{HANDOFF_NODES, REBALANCE_MOVES_INFLIGHT_MAX};
+use super::REBALANCE_MOVES_INFLIGHT_MAX;
 use crate::{IggyShard, RestorableMetadataStm, ShardsTable};
-use consensus::{MetadataHandle, PartitionsHandle, ReplicaSet, VsrConsensus};
+use consensus::PartitionsHandle;
 use iggy_binary_protocol::PrepareHeader;
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
@@ -143,76 +143,6 @@ where
             {
                 let _: bool =
                     self.start_primary_transfer(|| partition.defer_primary_transfer(request));
-            }
-        }
-    }
-
-    /// How many of the moves of `namespaces` each node takes part in.
-    pub(super) fn member_moves<'a>(
-        &self,
-        consensus: &VsrConsensus<B>,
-        namespaces: impl IntoIterator<Item = &'a IggyNamespace>,
-    ) -> MemberMoves {
-        let mut moves = MemberMoves([0; HANDOFF_NODES]);
-        for &namespace in namespaces {
-            if let Some(members) = self.committed_members(consensus, namespace) {
-                moves.add(&members);
-            }
-        }
-        moves
-    }
-
-    /// Counts the move of `namespace` in `moves` if each of its members takes
-    /// part in fewer than [`MEMBER_MOVES_INFLIGHT_MAX`] moves. Returns whether
-    /// it did.
-    pub(super) fn admit_member_move(
-        &self,
-        consensus: &VsrConsensus<B>,
-        moves: &mut MemberMoves,
-        namespace: IggyNamespace,
-    ) -> bool {
-        let Some(members) = self
-            .committed_members(consensus, namespace)
-            .filter(|members| moves.admit(members))
-        else {
-            return false;
-        };
-        moves.add(&members);
-        true
-    }
-
-    /// The committed members of `namespace`, whose view change a move joins.
-    fn committed_members(
-        &self,
-        consensus: &VsrConsensus<B>,
-        namespace: IggyNamespace,
-    ) -> Option<ReplicaSet> {
-        self.plane
-            .metadata()
-            .mux_stm
-            .streams()
-            .with_committed_partition(namespace, |partition| {
-                partition.replica_set(consensus.replica_count())
-            })
-    }
-}
-
-/// How many moves of a round each node takes part in, by node id.
-pub(super) struct MemberMoves([usize; HANDOFF_NODES]);
-
-impl MemberMoves {
-    fn admit(&self, members: &ReplicaSet) -> bool {
-        members.nodes().iter().all(|&node| {
-            self.0
-                .get(usize::from(node))
-                .is_some_and(|&moves| moves < MEMBER_MOVES_INFLIGHT_MAX)
-        })
-    }
-
-    fn add(&mut self, members: &ReplicaSet) {
-        for &node in members.nodes() {
-            if let Some(moves) = self.0.get_mut(usize::from(node)) {
-                *moves += 1;
             }
         }
     }

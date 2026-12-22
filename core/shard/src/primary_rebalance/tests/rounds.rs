@@ -288,6 +288,64 @@ async fn given_more_moves_than_a_member_takes_part_in_when_some_end_should_plan_
     assert_eq!(source_probes_sent(&shard), ENDED);
 }
 
+/// A member at its limit holds up only the partitions that it stores.
+#[compio::test]
+async fn given_a_member_at_its_move_limit_when_planning_should_still_move_the_partitions_without_it()
+ {
+    const NODES: u8 = 5;
+    const CROWDED: usize = 4 * MEMBER_MOVES_INFLIGHT_MAX;
+    const APART: usize = 6;
+    let (shard, _inbox) = owner_at::<PingPongSuperblock>(None, 0, NODES, 0);
+    let metadata = shard.plane.metadata();
+    let streams = metadata.mux_stm.streams();
+    // Node 1 leads the first topic, and node 3 the second one.
+    for (topic, partitions, view, members) in
+        [(1, CROWDED, 1, &[0, 1, 2][..]), (2, APART, 0, &[3, 4][..])]
+    {
+        let last = IggyNamespace::new(1, topic, partitions - 1);
+        streams.seed_namespace_on(
+            last,
+            last.inner(),
+            view,
+            iggy_common::Durability::Persisted,
+            members,
+        );
+        let views: Vec<_> = (0..partitions)
+            .map(|partition| {
+                let namespace = IggyNamespace::new(1, topic, partition);
+                PartitionPlacementView {
+                    namespace,
+                    created_revision: streams.created_revision_for_namespace(namespace).unwrap(),
+                    configuration_epoch: 0,
+                    view,
+                }
+            })
+            .collect();
+        metadata.observe_partition_views(&views);
+    }
+    let nodes = usize::from(NODES);
+    *shard.primary_rebalance.borrow_mut() = PrimaryRebalance {
+        view: Some(metadata.consensus.as_ref().unwrap().view()),
+        peers: vec![Peer::default(); nodes],
+        eligible: vec![true; nodes],
+        backoffs: vec![TargetBackoff::default(); nodes],
+        ..PrimaryRebalance::default()
+    };
+
+    tick_with_ready_peers(&shard, shard.bus.monotonic_now() + STABLE_INTERVAL * 2).await;
+
+    let state = shard.primary_rebalance.borrow();
+    let planned = |topic| {
+        state
+            .pending
+            .keys()
+            .filter(|namespace| namespace.topic_id() == topic)
+            .count()
+    };
+    assert_eq!(planned(1), MEMBER_MOVES_INFLIGHT_MAX);
+    assert_eq!(planned(2), APART / 2, "nodes 3 and 4 end in balance");
+}
+
 #[compio::test]
 async fn given_a_round_of_moves_when_replies_arrive_out_of_order_should_advance_each_move_alone() {
     const PARTITIONS: usize = 12;

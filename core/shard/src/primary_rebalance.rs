@@ -53,7 +53,7 @@ use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
 use message_bus::MessageBus;
 use metadata::cluster_evidence::MetadataTargetProbe;
-use metadata::impls::metadata::PartitionPrimaryTransfer;
+use metadata::impls::metadata::{MovesInflight, PartitionPrimaryTransfer};
 use metadata::stm::stream::{PartitionReplication, PartitionReplicationPass};
 use partitions::{IggyPartition, PreparedPrimaryTransfer};
 use server_common::Message;
@@ -143,9 +143,10 @@ use grants::{CededView, GrantLog};
 use losses::on_probation;
 use losses::{LostPrimary, record_failed_move};
 pub use outbox::{OutboxUnsent, PartitionStatusOutbox};
-pub use pacing::ViewMoves;
+use pacing::MEMBER_MOVES_INFLIGHT_MAX;
 #[cfg(test)]
-use pacing::{MEMBER_MOVES_INFLIGHT_MAX, VOLUNTARY_VIEW_CHANGES_INFLIGHT_MAX};
+use pacing::VOLUNTARY_VIEW_CHANGES_INFLIGHT_MAX;
+pub use pacing::ViewMoves;
 pub use shedding::NodeHandoffState;
 pub use shedding::SHED_PASS_INTERVAL;
 #[cfg(test)]
@@ -1718,20 +1719,18 @@ where
             }
             // Each planned move joins the moves in flight, so the next
             // pick counts it as done and the round ends in balance.
-            let mut inflight: BTreeMap<_, _> = state
-                .pending
-                .iter()
-                .map(|(namespace, pending)| (*namespace, pending.plan))
-                .collect();
-            let mut member_moves = self.member_moves(consensus, inflight.keys());
-            while inflight.len() < REBALANCE_MOVES_INFLIGHT_MAX
+            let mut inflight = MovesInflight {
+                moves: state
+                    .pending
+                    .iter()
+                    .map(|(namespace, pending)| (*namespace, pending.plan))
+                    .collect(),
+                per_member_max: MEMBER_MOVES_INFLIGHT_MAX,
+            };
+            while inflight.moves.len() < REBALANCE_MOVES_INFLIGHT_MAX
                 && let Some(plan) =
                     metadata.primary_rebalance_candidate(&candidates, state.cursor, &inflight)
             {
-                // The next pick would be this one again, so the round ends.
-                if !self.admit_member_move(consensus, &mut member_moves, plan.namespace) {
-                    break;
-                }
                 let target = usize::from(plan.target);
                 if let Some(allowance) = allowances.get_mut(target)
                     && let Some(eligible) = candidates.get_mut(target)
@@ -1748,7 +1747,8 @@ where
                 probe.configuration_epoch = plan.configuration_epoch;
                 probe.partition_view = plan.view;
                 state.cursor = Some(plan.namespace);
-                let _: Option<PartitionPrimaryTransfer> = inflight.insert(plan.namespace, plan);
+                let _: Option<PartitionPrimaryTransfer> =
+                    inflight.moves.insert(plan.namespace, plan);
                 let _: Option<PendingMove> = state.pending.insert(
                     plan.namespace,
                     PendingMove {

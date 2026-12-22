@@ -284,6 +284,16 @@ pub struct PartitionPlacementView {
     pub view: u32,
 }
 
+/// The moves of a round that did not end yet. A pick counts each as done.
+#[derive(Debug)]
+pub struct MovesInflight {
+    /// Each move, by the partition that it moves.
+    pub moves: BTreeMap<IggyNamespace, PartitionPrimaryTransfer>,
+    /// How many of the moves one node may take part in. Every member of a
+    /// partition joins the view change of its move.
+    pub per_member_max: usize,
+}
+
 /// One suggested transfer, fenced by the observed view, epoch and committed incarnation.
 /// Execution must separately confirm source and target partition readiness.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

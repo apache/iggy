@@ -56,7 +56,10 @@ const VIEW_JUMP: usize = 8;
 const NO_CURSOR_ODDS: usize = 4;
 /// Picks of one round that the full walk judges.
 const ROUND_PICKS: usize = 6;
-const NO_MOVES: BTreeMap<IggyNamespace, PartitionPrimaryTransfer> = BTreeMap::new();
+const NO_MOVES: MovesInflight = MovesInflight {
+    moves: BTreeMap::new(),
+    per_member_max: usize::MAX,
+};
 /// A stream, a topic, or twice as often some partitions.
 const DELETE_KINDS: usize = 4;
 /// Created views of single-partition topics on 3 nodes. Node 0 leads five,
@@ -393,7 +396,10 @@ fn given_unchanged_inputs_when_picking_within_a_round_should_reuse_the_hidden_co
     let first = placement
         .primary_rebalance_candidate(&deleting, 3, &[true; 3], None, &NO_MOVES)
         .unwrap();
-    let inflight = BTreeMap::from([(first.namespace, first)]);
+    let inflight = MovesInflight {
+        moves: BTreeMap::from([(first.namespace, first)]),
+        ..NO_MOVES
+    };
     // A tree at the same revision cannot differ from the counted one, so a
     // changed tree that kept its revision exposes a skipped count.
     let mut inner = deleting.read(Clone::clone);
@@ -447,7 +453,10 @@ fn given_a_new_lifecycle_intent_when_picking_within_a_round_should_count_again()
     let first = placement
         .primary_rebalance_candidate(&streams, 3, &[true; 3], None, &NO_MOVES)
         .unwrap();
-    let inflight = BTreeMap::from([(first.namespace, first)]);
+    let inflight = MovesInflight {
+        moves: BTreeMap::from([(first.namespace, first)]),
+        ..NO_MOVES
+    };
     let deleting = begin_topic_delete(&streams, HIDDEN_TOPIC);
 
     let second = placement
@@ -597,7 +606,7 @@ fn given_moves_in_flight_when_picking_a_round_should_plan_the_moves_of_single_pi
 
     let (streams, mut placement) = unbalanced();
     let mut round = Vec::new();
-    let mut inflight = BTreeMap::new();
+    let mut inflight = NO_MOVES;
     while let Some(transfer) = placement.primary_rebalance_candidate(
         &streams,
         NODES,
@@ -611,7 +620,7 @@ fn given_moves_in_flight_when_picking_a_round_should_plan_the_moves_of_single_pi
             round.len() < views.len(),
             "each move must reduce the imbalance"
         );
-        inflight.insert(transfer.namespace, transfer);
+        inflight.moves.insert(transfer.namespace, transfer);
         round.push(transfer);
     }
 
@@ -645,7 +654,7 @@ fn given_moves_in_flight_when_picking_a_round_should_plan_the_moves_of_single_pi
         .primary_rebalance_candidate(&streams, NODES, &ELIGIBLE, None, &inflight)
         .expect("node 2 owes node 0 a move");
     assert_eq!(after_the_round.target, 0);
-    assert!(!inflight.contains_key(&after_the_round.namespace));
+    assert!(!inflight.moves.contains_key(&after_the_round.namespace));
 }
 
 #[test]
@@ -1691,23 +1700,28 @@ fn assert_pick_matches_scan(
     context: &str,
 ) {
     let nodes = u8::try_from(eligible.len()).unwrap();
-    // A round: each pick joins the moves in flight and moves the cursor.
-    let mut inflight = BTreeMap::new();
-    let mut after = after;
-    for _ in 0..ROUND_PICKS {
-        let picked =
-            placement.primary_rebalance_candidate(streams, nodes, eligible, after, &inflight);
-        let scanned =
-            streams.read(|inner| placement.scan(inner, nodes, eligible, after, &inflight));
-        assert_eq!(
-            picked, scanned,
-            "{context}: eligible {eligible:?}, after {after:?}, in flight {inflight:?}"
-        );
-        let Some(picked) = picked else {
-            break;
+    for per_member_max in [usize::MAX, 2] {
+        // A round: each pick joins the moves in flight and moves the cursor.
+        let mut inflight = MovesInflight {
+            per_member_max,
+            ..NO_MOVES
         };
-        inflight.insert(picked.namespace, picked);
-        after = Some(picked.namespace);
+        let mut after = after;
+        for _ in 0..ROUND_PICKS {
+            let picked =
+                placement.primary_rebalance_candidate(streams, nodes, eligible, after, &inflight);
+            let scanned =
+                streams.read(|inner| placement.scan(inner, nodes, eligible, after, &inflight));
+            assert_eq!(
+                picked, scanned,
+                "{context}: eligible {eligible:?}, after {after:?}, in flight {inflight:?}"
+            );
+            let Some(picked) = picked else {
+                break;
+            };
+            inflight.moves.insert(picked.namespace, picked);
+            after = Some(picked.namespace);
+        }
     }
     if let Some((replicas, classes)) = &placement.classes {
         assert_eq!(
@@ -1727,25 +1741,34 @@ impl PlacementState {
     /// One primary move to a ready member of the same partition leading at
     /// least two fewer partitions, the widest such gap first. A partition
     /// qualifies only while enough of its members are ready to elect. Equal
-    /// gaps go to the lowest source node, then rotate with `after`.
+    /// gaps go to the lowest source node, then rotate with `after`. A member
+    /// at its limit of moves takes part in no more of them.
     fn scan(
         &self,
         inner: &StreamsInner,
         nodes: u8,
         eligible: &[bool],
         after: Option<IggyNamespace>,
-        inflight: &BTreeMap<IggyNamespace, PartitionPrimaryTransfer>,
+        inflight: &MovesInflight,
     ) -> Option<PartitionPrimaryTransfer> {
         let ready = |node: u8| eligible.get(usize::from(node)).copied().unwrap_or(false);
         let mut counts = vec![0_u64; usize::from(nodes)];
+        let mut member_moves = vec![0; usize::from(nodes)];
         self.for_each_partition(inner, |namespace, partition, report| {
             let view = report.map_or(partition.created_view, |report| report.view);
             // A move in flight leads from its target already.
-            let moving = inflight.get(&namespace).filter(|moving| {
+            let moving = inflight.moves.get(&namespace).filter(|moving| {
                 report.is_some_and(|report| {
                     (report.created_revision, report.view) == (moving.created_revision, moving.view)
                 })
             });
+            if moving.is_some() {
+                for node in partition.replica_set(nodes).nodes() {
+                    if let Some(moves) = member_moves.get_mut(usize::from(*node)) {
+                        *moves += 1;
+                    }
+                }
+            }
             let primary = moving.map_or_else(
                 || partition.primary_node(view, nodes),
                 |moving| Some(moving.target),
@@ -1760,7 +1783,7 @@ impl PlacementState {
             let Some(report) = report else {
                 return;
             };
-            if inflight.contains_key(&namespace) {
+            if inflight.moves.contains_key(&namespace) {
                 return;
             }
             let Some(source) = partition
@@ -1771,7 +1794,13 @@ impl PlacementState {
             };
             let members = partition.replica_set(nodes);
             let ready_members = members.nodes().iter().filter(|node| ready(**node)).count();
-            if ready_members < quorum_view_change(members.len()) {
+            if ready_members < quorum_view_change(members.len())
+                || members
+                    .nodes()
+                    .iter()
+                    .filter_map(|node| member_moves.get(usize::from(*node)))
+                    .any(|&moves| moves >= inflight.per_member_max)
+            {
                 return;
             }
             let Some(target) = members
