@@ -2546,7 +2546,9 @@ where
             target = request.target,
             "rebalancing partition primary after target readiness confirmation"
         );
-        partition.primary_tenure.note_handoff(request.expected_view);
+        partition
+            .primary_tenure
+            .note_handoff(request.configuration_epoch, request.expected_view);
         let (local, wire) = split_local_actions(actions);
         dispatch_partition_journal_actions(consensus, partition, &local).await;
         dispatch_partition_wire_actions::<B, _, MJ, _>(consensus, partition, wire).await;
