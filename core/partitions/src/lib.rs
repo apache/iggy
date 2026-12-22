@@ -117,6 +117,7 @@ pub use orphan_sweep::{
 mod fresh_proofs;
 mod orphan_sweep_job;
 pub use fresh_proofs::{FreshProofs, ProofWalk, RebuiltProofs};
+pub use orphan_sweep_job::read_claim;
 mod fresh_upload;
 pub use fresh_upload::{ExecutorFreshUploader, FreshObjectUploader, FreshUploadOutcome};
 mod fresh_sweep;
@@ -142,9 +143,10 @@ pub use manifest_publish::{
     ManifestPublished, ManifestPublisher, put_manifest,
 };
 pub use origin_recovery::{
-    DropReason, DroppedBatch, FRESH_INDEX_FIRST_READ, FreshScan, PartitionRecovery,
-    RECOVERY_PLAN_BATCHES_MAX, RecoveryInstallError, RecoveryPlan, RecoveryPlanError, SkipReason,
-    SkippedObject, plan_partition, scan_fresh_objects,
+    DropReason, DroppedBatch, FRESH_INDEX_FIRST_READ, FreshScan, LeftReason, LeftSegment,
+    PartitionRecovery, PublishedSegments, RECOVERY_PLAN_BATCHES_MAX, RecoveryInstallError,
+    RecoveryPlan, RecoveryPlanError, SkipReason, SkippedObject, plan_partition, scan_fresh_objects,
+    take_leftover_segments,
 };
 pub use proven_batch::{ProvenBatch, ProvenBatchError};
 mod topic_object;
