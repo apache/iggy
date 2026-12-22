@@ -61,6 +61,17 @@ async fn given_a_client_in_the_rack_of_a_backup_when_reading_offsets_should_read
             .expect("primary of partition 0"),
     );
     let backup = (0..NODES).find(|node| *node != primary).unwrap();
+    // A client keeps the in-sync replicas it looked up for 30 seconds, and a
+    // new partition has none until its primary reports them.
+    let backup_id = u8::try_from(backup).expect("node id");
+    let details = wait_for_topic(&root, &stream, &topic, READ_BUDGET, |details| {
+        details.partitions[0].in_sync_members.contains(&backup_id)
+    })
+    .await;
+    assert!(
+        details.partitions[0].in_sync_members.contains(&backup_id),
+        "the backup was not reported in sync within {READ_BUDGET:?}"
+    );
     let client = rack_client(&harness, backup).await;
 
     // The first read learns the route of the partition from its primary.
