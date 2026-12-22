@@ -2445,6 +2445,10 @@ fn admit(
             }
             let cap = group.rebalance_started + group.max_rebalance_timeout();
             group.join_deadline = Some((now + config.initial_rebalance_delay).min(cap));
+        } else if group.join_deadline.is_none() {
+            // The last member went while an id was on its way back, which closed the window. An
+            // id that nobody claims would hold this member until that id's session ends.
+            group.join_deadline = Some(now + group.max_rebalance_timeout());
         }
         group.bump();
     } else {
