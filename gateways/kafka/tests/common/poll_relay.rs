@@ -16,8 +16,8 @@
 // under the License.
 
 //! A relay between a bridge and a test `iggy-server` that holds back the polls of some partitions,
-//! or every send, as a node does that stops answering, or sends replies slowly or late, as a slow
-//! link does.
+//! or every send, or loses a request, as a node does that stops answering, or sends replies slowly
+//! or late, as a slow link does.
 
 #![allow(
     dead_code,
@@ -27,7 +27,7 @@
 
 use std::mem::offset_of;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use iggy_binary_protocol::WireDecode;
@@ -54,8 +54,8 @@ const CHUNK: usize = 64 * 1024;
 /// [`Self::stall_sends`] holds, each send of messages. It sends the kept ones on when their stall
 /// ends. Iggy then answers them late, on the connections they came in on. While [`Self::pace`]
 /// holds a rate, it passes replies back at that many bytes a second, and while [`Self::lag`] holds
-/// a time, that much later. It counts the polls and the topic reads that pass, see [`Self::polls`]
-/// and [`Self::topic_reads`].
+/// a time, that much later. [`Self::lose_next`] makes it lose one request. It counts the polls and
+/// the topic reads that pass, see [`Self::polls`] and [`Self::topic_reads`].
 pub struct PollRelay {
     address: String,
     stall: watch::Sender<Stalls>,
@@ -65,11 +65,13 @@ pub struct PollRelay {
     counts: Arc<Counts>,
 }
 
-/// What the relay counts.
+/// What the relay counts, and the request it loses.
 #[derive(Default)]
 struct Counts {
     polls: AtomicUsize,
     topic_reads: AtomicUsize,
+    /// The command code of the next request to lose, 0 for none.
+    lose: AtomicU32,
 }
 
 impl PollRelay {
@@ -142,6 +144,17 @@ impl PollRelay {
         self.lag.send_replace(lag);
     }
 
+    /// Loses the next request with the command code `code`, so it gets no answer. The requests
+    /// after it pass.
+    pub fn lose_next(&self, code: u32) {
+        self.counts.lose.store(code, Ordering::SeqCst);
+    }
+
+    /// Whether the request of [`Self::lose_next`] came and is lost.
+    pub fn lost(&self) -> bool {
+        self.counts.lose.load(Ordering::SeqCst) == 0
+    }
+
     /// Connections opened through the relay so far.
     pub fn connections(&self) -> usize {
         self.connections.load(Ordering::SeqCst)
@@ -197,6 +210,12 @@ async fn pass_requests(
                 }
                 if request_code(&frame) == Some(GET_TOPIC_CODE) {
                     counts.topic_reads.fetch_add(1, Ordering::SeqCst);
+                }
+                if request_code(&frame).is_some_and(|code| {
+                    let taken = counts.lose.compare_exchange(code, 0, Ordering::SeqCst, Ordering::SeqCst);
+                    code != 0 && taken.is_ok()
+                }) {
+                    continue;
                 }
                 if stalls.borrow().hold(&frame, stalled) {
                     kept.push(frame);

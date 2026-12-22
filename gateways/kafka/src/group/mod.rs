@@ -1075,18 +1075,23 @@ impl GroupCoordinator {
         }
     }
 
-    /// Every group currently in the map, ordered by group id.
+    /// Every group in the map that this gateway coordinates, ordered by group id. A group whose
+    /// partition stopped stays in the map until the home evicts it, but every call for it gets
+    /// refused meanwhile.
     ///
     /// Does not tick. A list names no group, and sweeping here would open rebalances as a side
     /// effect of reading. Groups whose sessions and pending ids are already past `now` are left
     /// out, which is the same membership `DescribeGroups` would see after it did tick.
     pub async fn list_groups(&self) -> Vec<GroupListing> {
         let groups = self.groups.lock().await;
-        state::list_groups(&groups, Instant::now())
+        let mut listings = state::list_groups(&groups, Instant::now());
+        listings.retain(|group| self.serves(&group.group_id).is_ok());
+        drop(groups);
+        listings
     }
 
-    /// The groups per Kafka state and their members, for the metrics. Counts the groups that
-    /// [`Self::list_groups`] lists, and does not tick for the same reason.
+    /// The groups per Kafka state and their members, for the metrics. Counts a group until the home
+    /// evicts it. Does not tick, as [`Self::list_groups`].
     pub async fn census(&self) -> GroupCensus {
         let groups = self.groups.lock().await;
         state::census(&groups, Instant::now())
@@ -1541,6 +1546,24 @@ mod tests {
                 "a group that a join left here would hide the stored one from the next load"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn given_a_group_of_a_partition_that_stopped_when_listing_should_leave_it_out() {
+        let coordinator = coordinator();
+        let home = Arc::new(MovingHome {
+            groups: coordinator.clone(),
+            served: std::sync::atomic::AtomicBool::new(true),
+            refusal: ERROR_NOT_COORDINATOR,
+        });
+        coordinator.set_home(Arc::clone(&home) as Arc<dyn GroupHome>);
+        let member = coordinator.join(&join_request("orders")).await;
+        assert_eq!(member.error, ERROR_NONE);
+        assert_eq!(coordinator.list_groups().await.len(), 1);
+
+        home.served
+            .store(false, std::sync::atomic::Ordering::Release);
+        assert_eq!(coordinator.list_groups().await.len(), 0);
     }
 
     /// A home that keeps each stored snapshot, and refuses stores once told to.

@@ -52,6 +52,7 @@ use iggy::prelude::{
     Partitioning, Permissions, PollOptions, PollingStrategy, StreamClient, StreamCreateOptions,
     TopicClient, TopicCreateOptions, UserClient, UserCreateOptions, UserStatus,
 };
+use iggy_binary_protocol::codes::SYNC_CONSUMER_GROUP_CODE;
 use kafka_protocol::messages::create_topics_request::CreatableTopic;
 use kafka_protocol::messages::join_group_request::JoinGroupRequestProtocol;
 use kafka_protocol::messages::metadata_request::MetadataRequestTopic;
@@ -62,8 +63,8 @@ use kafka_protocol::messages::offset_fetch_request::OffsetFetchRequestTopic;
 use kafka_protocol::messages::{
     CreateTopicsRequest, CreateTopicsResponse, DescribeGroupsRequest, DescribeGroupsResponse,
     GroupId, JoinGroupRequest, JoinGroupResponse, LeaveGroupRequest, LeaveGroupResponse,
-    MetadataRequest, MetadataResponse, OffsetCommitRequest, OffsetCommitResponse,
-    OffsetFetchRequest, OffsetFetchResponse, TopicName,
+    ListGroupsRequest, ListGroupsResponse, MetadataRequest, MetadataResponse, OffsetCommitRequest,
+    OffsetCommitResponse, OffsetFetchRequest, OffsetFetchResponse, TopicName,
 };
 use kafka_protocol::protocol::StrBytes;
 use secrecy::SecretString;
@@ -85,9 +86,10 @@ use iggy_gateway_kafka::listener::{ListenerConfig, SecurityProtocol, parse_broke
 use iggy_gateway_kafka::protocol::acl::PrincipalPermissions;
 use iggy_gateway_kafka::protocol::api::{
     API_KEY_CREATE_TOPICS, API_KEY_DESCRIBE_GROUPS, API_KEY_JOIN_GROUP, API_KEY_LEAVE_GROUP,
-    API_KEY_METADATA, API_KEY_OFFSET_COMMIT, API_KEY_OFFSET_FETCH, ConnectionState,
-    ERROR_COORDINATOR_LOAD_IN_PROGRESS, ERROR_GROUP_AUTHORIZATION_FAILED, ERROR_NONE,
-    ERROR_NOT_CONTROLLER, ERROR_NOT_COORDINATOR, GatewayState, handle_connection_request,
+    API_KEY_LIST_GROUPS, API_KEY_METADATA, API_KEY_OFFSET_COMMIT, API_KEY_OFFSET_FETCH,
+    ConnectionState, ERROR_COORDINATOR_LOAD_IN_PROGRESS, ERROR_GROUP_AUTHORIZATION_FAILED,
+    ERROR_NONE, ERROR_NOT_CONTROLLER, ERROR_NOT_COORDINATOR, GatewayState,
+    handle_connection_request,
 };
 use iggy_gateway_kafka::server::{BoundListener, bind_listener};
 use iggy_gateway_kafka::{CoordinatorLog, GatewayConfig, KafkaGateway};
@@ -333,6 +335,52 @@ async fn given_a_slow_link_when_another_gateway_took_a_group_over_should_not_con
     );
 
     takeover.stop(&relay).await;
+}
+
+/// The gateway asks Iggy for its share of the log on a connection of its own, which can be slow
+/// while the others work.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn given_a_share_read_without_an_answer_when_a_partition_stops_should_load_it_again() {
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let server = TestServer::spawn(data_dir.path()).await;
+    let relay = PollRelay::start(&server, &[]).await;
+    let gateways = start_gateways(&[relay.config(&server)]).await;
+    let gateway = &gateways[0];
+    let group = "audit";
+    agreed_coordinator(&[gateway], group).await;
+    let (member_id, generation) = join_and_sync(gateway.addr, group).await;
+    assert_eq!(listed_groups(gateway.addr).await, [group]);
+
+    relay.lose_next(SYNC_CONSUMER_GROUP_CODE);
+    eventually(SETTLE, "a read that gets no answer", || async {
+        relay.lost().then_some(())
+    })
+    .await;
+    claim_elsewhere(&server, group).await;
+    eventually(SETTLE, "the gateway to stop the partition", || async {
+        let code = heartbeat(gateway.addr, group, &member_id, generation).await;
+        (code != ERROR_NONE).then_some(())
+    })
+    .await;
+    assert_eq!(
+        listed_groups(gateway.addr).await,
+        Vec::<String>::new(),
+        "the gateway refuses every call for the group"
+    );
+
+    // The read that got no answer fails after 15 s.
+    let reload = Duration::from_secs(8);
+    eventually(reload, "the gateway to load the group again", || async {
+        let code = heartbeat(gateway.addr, group, &member_id, generation).await;
+        (code == ERROR_NONE).then_some(())
+    })
+    .await;
+    assert_eq!(listed_groups(gateway.addr).await, [group]);
+
+    for gateway in gateways {
+        gateway.stop().await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1249,6 +1297,18 @@ impl SlowTakeover {
         self.slow.stop().await;
         self.fast.stop().await;
     }
+}
+
+/// The groups that the gateway at `addr` lists.
+async fn listed_groups(addr: std::net::SocketAddr) -> Vec<String> {
+    let request = ListGroupsRequest::default();
+    let response: ListGroupsResponse = call(addr, API_KEY_LIST_GROUPS, 4, &request).await;
+    assert_eq!(response.error_code, ERROR_NONE);
+    response
+        .groups
+        .iter()
+        .map(|group| group.group_id.to_string())
+        .collect()
 }
 
 /// Commits `offset` for `group`, which has no members, at the gateway at `addr`.

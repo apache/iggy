@@ -674,7 +674,12 @@ impl Coordination {
 
     /// Every group the log holds state or offsets for, in the partitions this gateway serves.
     pub async fn logged_groups(&self) -> BTreeSet<String> {
-        let logs: Vec<Arc<PartitionLog>> = self.served().values().cloned().collect();
+        let logs: Vec<Arc<PartitionLog>> = self
+            .served()
+            .values()
+            .filter(|log| log.is_serving())
+            .cloned()
+            .collect();
         let mut groups = BTreeSet::new();
         for log in logs {
             log.with_state(|state| {
@@ -735,44 +740,55 @@ impl Coordination {
 
     /// Reads this gateway's share of the partitions every [`LEASE_POLL`], and loads or releases
     /// partitions to match it.
+    ///
+    /// Takes a stop first, also while a read runs: until then the stopped partition is not loaded
+    /// again. The next read starts right after it, because the one before does not say who Iggy
+    /// gives the partition to since.
     async fn lease_on(self: Arc<Self>, mut stops: mpsc::UnboundedReceiver<Stopped>) {
         let mut tick = interval(LEASE_POLL);
         tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut last_read = Instant::now();
         loop {
-            tokio::select! {
+            let read = tokio::select! {
+                biased;
                 () = self.leasing.cancelled() => return,
-                Some(stopped) = stops.recv() => self.take_stop(stopped).await,
-                _ = tick.tick() => {
-                    let read = tokio::select! {
-                        () = self.leasing.cancelled() => return,
-                        read = self.link.assignment() => read,
-                    };
-                    match read {
-                        Ok(Some(assigned)) => {
-                            last_read = self.read_lease_now();
-                            self.reconcile(&assigned);
-                        }
-                        Ok(None) => {
-                            last_read = self.read_lease_now();
-                            self.release_all(Stop::Released).await;
-                            if self.leasing.is_cancelled() {
-                                return;
-                            }
-                            warn!("this gateway is no member of the coordinator lease group; joining again");
-                            if let Err(error) = self.link.join_lease().await {
-                                warn!(%error, "could not join the coordinator lease group");
-                            }
-                        }
-                        Err(error) if last_read.elapsed() >= LEASE_TIMEOUT => {
-                            if !self.served().is_empty() {
-                                warn!(%error, "could not read the coordinator lease for {LEASE_TIMEOUT:?}; stopping every coordinator partition");
-                            }
-                            self.release_all(Stop::Released).await;
-                        }
-                        Err(error) => debug!(%error, "could not read the coordinator lease"),
+                Some(stopped) = stops.recv() => {
+                    self.take_stop(stopped).await;
+                    continue;
+                }
+                read = self.link.assignment() => read,
+            };
+            match read {
+                Ok(Some(assigned)) => {
+                    last_read = self.read_lease_now();
+                    self.reconcile(&assigned);
+                }
+                Ok(None) => {
+                    last_read = self.read_lease_now();
+                    self.release_all(Stop::Released).await;
+                    if self.leasing.is_cancelled() {
+                        return;
+                    }
+                    warn!(
+                        "this gateway is no member of the coordinator lease group; joining again"
+                    );
+                    if let Err(error) = self.link.join_lease().await {
+                        warn!(%error, "could not join the coordinator lease group");
                     }
                 }
+                Err(error) if last_read.elapsed() >= LEASE_TIMEOUT => {
+                    if !self.served().is_empty() {
+                        warn!(%error, "could not read the coordinator lease for {LEASE_TIMEOUT:?}; stopping every coordinator partition");
+                    }
+                    self.release_all(Stop::Released).await;
+                }
+                Err(error) => debug!(%error, "could not read the coordinator lease"),
+            }
+            tokio::select! {
+                biased;
+                () = self.leasing.cancelled() => return,
+                Some(stopped) = stops.recv() => self.take_stop(stopped).await,
+                _ = tick.tick() => {}
             }
         }
     }
