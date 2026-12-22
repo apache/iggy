@@ -186,13 +186,17 @@ async fn given_a_draining_primary_when_a_vote_consensus_joins_arrives_should_can
 }
 
 const GROUP: u64 = 5;
-const VIEW: u32 = 3;
+/// Two votes of five are no quorum, so a primary that joined one stays in
+/// its view.
+const VOTERS: u8 = 5;
+/// A view that replica 0 leads.
+const VIEW: u32 = 5;
 
 fn partition_consensus(replica: u8) -> VsrConsensus<Rc<RecordingBus>> {
     let bus = Rc::new(RecordingBus::default());
     bus.now.set(Some(Instant::now()));
     let mut consensus =
-        VsrConsensus::new(CLUSTER, replica, REPLICAS, GROUP, bus, LocalPipeline::new());
+        VsrConsensus::new(CLUSTER, replica, VOTERS, GROUP, bus, LocalPipeline::new());
     consensus.init();
     consensus.set_view(VIEW);
     consensus.set_log_view(VIEW);
@@ -214,9 +218,10 @@ fn observed(
     )
 }
 
-/// A normal primary, a normal backup, and a primary that already joined a
-/// vote to leave its view.
-fn replica_states() -> [(&'static str, VsrConsensus<Rc<RecordingBus>>); 3] {
+/// A normal primary, a normal backup, a primary that joined a vote to leave
+/// its view but still leads it, and the primary of a view that ceded its role
+/// when it restarted.
+fn replica_states() -> [(&'static str, VsrConsensus<Rc<RecordingBus>>); 4] {
     let voted = partition_consensus(0);
     let vote = Message::<StartViewChangeHeader>::new(HEADER_SIZE).transmute_header(
         |_, header: &mut StartViewChangeHeader| {
@@ -229,10 +234,15 @@ fn replica_states() -> [(&'static str, VsrConsensus<Rc<RecordingBus>>); 3] {
         },
     );
     let _: Vec<_> = voted.handle_start_view_change(PlaneKind::Partitions, vote.header());
+    assert!(voted.is_normal() && voted.votes_to_leave_view());
+    let ceded = partition_consensus(0);
+    ceded.init_as_backup();
+    assert!(ceded.is_primary() && ceded.is_normal() && ceded.has_ceded_primaryship());
     [
         ("primary", partition_consensus(0)),
         ("backup", partition_consensus(1)),
         ("primary that voted", voted),
+        ("primary that ceded", ceded),
     ]
 }
 
@@ -243,7 +253,7 @@ fn replica_states() -> [(&'static str, VsrConsensus<Rc<RecordingBus>>); 3] {
 fn given_a_view_frame_the_shard_drops_when_consensus_handles_it_should_change_nothing() {
     let mut dropped = Vec::new();
     for view in VIEW - 1..=VIEW + 3 {
-        for sender in 0..REPLICAS {
+        for sender in 0..VOTERS {
             for (state, consensus) in replica_states() {
                 let header = *Message::<StartViewChangeHeader>::new(HEADER_SIZE)
                     .transmute_header(|_, header: &mut StartViewChangeHeader| {
@@ -332,5 +342,20 @@ fn given_a_view_frame_the_shard_drops_when_consensus_handles_it_should_change_no
         format!("backup: start_view({}) of 2", VIEW + 1),
     ] {
         assert!(dropped.contains(&expected), "not dropped: {expected}");
+    }
+    // Only a primary that keeps its view refuses the vote of a backup for
+    // sure, so consensus judges the votes that reach these two.
+    for state in ["primary that voted", "primary that ceded"] {
+        for frame in [
+            format!("start_view_change({}) of 2", VIEW + 1),
+            format!(
+                "do_view_change({}, {}) of 2",
+                VIEW + 1,
+                DoViewChangeHeader::FLAG_UNTRUSTED_LOG
+            ),
+        ] {
+            let kept = format!("{state}: {frame}");
+            assert!(!dropped.contains(&kept), "dropped: {kept}");
+        }
     }
 }
