@@ -111,6 +111,7 @@ pub fn make_start_view_change(view: u32, replica: u8) -> Message<StartViewChange
 }
 
 /// A [`MessageBus`] that accepts everything and remembers nothing.
+#[derive(Clone)]
 pub struct NoopBus;
 
 #[expect(

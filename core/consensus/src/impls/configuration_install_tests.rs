@@ -414,6 +414,74 @@ fn given_a_restarted_learner_when_fenced_should_wait_for_no_recovery_view() {
 }
 
 #[test]
+fn given_a_learner_when_entering_as_a_voter_should_fence_only_a_disk_with_an_earlier_life() {
+    for earlier_life in [false, true] {
+        let mut learner = learner();
+        if earlier_life {
+            learner.fence_entry();
+        }
+        learner
+            .enter_configuration(target_configuration(&[0, 1, 2, LEARNER_NODE]), 5)
+            .expect("enter");
+
+        assert_eq!(learner.is_storage_recovering(), earlier_life);
+        assert_eq!(learner.awaits_recovery_view(), earlier_life);
+        assert_eq!(
+            learner.recovery_view_awaited(),
+            if earlier_life { 0b0111 } else { 0 }
+        );
+        assert!(!learner.entry_fenced(), "a voter has entered");
+    }
+}
+
+#[test]
+fn given_a_learner_when_following_a_configuration_should_take_its_voters_without_a_vote() {
+    let learner = learner();
+    learner.fence_entry();
+    let target = target_configuration(&[0, 1]);
+    assert_eq!(
+        voter(1, &[0, 1, 2]).follow_configuration_in_place(target, 5),
+        Err(EntryError::NotInGroup { node: 1 })
+    );
+    assert_eq!(
+        learner.follow_configuration_in_place(target_configuration(&[0, LEARNER_NODE]), 5),
+        Err(EntryError::NotInGroup { node: LEARNER_NODE })
+    );
+    let installed = learner.installed_at();
+
+    learner
+        .follow_configuration_in_place(target, 5)
+        .expect("follow");
+
+    assert!(learner.is_learner());
+    assert_eq!(learner.configuration(), target);
+    assert_eq!(learner.view(), 5);
+    assert_eq!(
+        learner.role_of(LEARNER_NODE),
+        Some(GroupRole::Learner {
+            incarnation: StorageIncarnation::from(100 + u128::from(LEARNER_NODE))
+        })
+    );
+    assert!(learner.installed_at() > installed);
+    assert!(
+        learner.needs_superblock_persist(),
+        "the epoch is not durable"
+    );
+    assert!(learner.entry_fenced(), "a later vote stays fenced");
+    assert!(!learner.is_storage_recovering());
+    assert_eq!(
+        learner.follow_configuration_in_place(target, 5),
+        Err(EntryError::Epoch {
+            installed: u64::from(target.epoch()),
+            target: u64::from(target.epoch())
+        })
+    );
+    for _ in 0..1_000 {
+        assert!(advance_and_tick(&learner, PlaneKind::Metadata).is_empty());
+    }
+}
+
+#[test]
 fn given_a_static_group_when_snapshotting_its_state_should_record_no_configuration() {
     let consensus = voter(1, &[0, 1, 2]);
     assert_eq!(consensus.vsr_state(0, 0).configuration, None);

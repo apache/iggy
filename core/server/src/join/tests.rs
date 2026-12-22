@@ -98,7 +98,10 @@ async fn given_a_recorded_voter_endpoint_that_changed_when_restarting_should_nam
     assert!(refused.to_string().contains(JOIN_RECORD_FILE), "{refused}");
     assert_eq!(
         JoinRecord::load(directory.path()).expect("readable"),
-        Some(admitted)
+        Some(JoinRecord {
+            disk_minted: false,
+            ..admitted
+        })
     );
 }
 
@@ -148,7 +151,10 @@ async fn given_a_joiner_when_preflighting_should_require_an_existing_admission_w
     offline.cluster.join.operation_id = OPERATION + 1;
     assert_eq!(
         inspect_join_record(&offline, Some(SLOT)).await.unwrap(),
-        Some(admitted)
+        Some(JoinRecord {
+            disk_minted: false,
+            ..admitted
+        })
     );
     offline.cluster.join.enabled = false;
     assert!(matches!(
@@ -195,9 +201,20 @@ async fn given_admitted_node_or_its_full_disk_clone_when_restarting_without_the_
             .await
             .expect("boots from its record")
             .expect("a joiner");
-        assert_eq!(reused, admitted);
+        assert_eq!(
+            reused,
+            JoinRecord {
+                disk_minted: false,
+                ..admitted.clone()
+            }
+        );
     }
     assert_eq!(authority.calls.get(), calls, "no seed is asked again");
+
+    std::fs::remove_file(original.path().join(JOIN_RECORD_FILE)).expect("move the record aside");
+    let rejoined = admit(&original, seed).await;
+    assert_eq!(rejoined.storage_incarnation, admitted.storage_incarnation);
+    assert!(!rejoined.disk_minted, "the disk had an earlier life");
 }
 
 #[compio::test]
@@ -233,7 +250,10 @@ async fn given_admitted_node_at_a_new_endpoint_when_booting_should_refuse_before
     );
     assert_eq!(
         JoinRecord::load(directory.path()).expect("readable"),
-        Some(admitted)
+        Some(JoinRecord {
+            disk_minted: false,
+            ..admitted
+        })
     );
 }
 
@@ -463,10 +483,14 @@ async fn given_node_absent_from_every_roster_when_joining_should_skip_seeds_that
     .expect("identity")
     .expect("minted before the first attempt");
     assert_eq!(record.storage_incarnation, identity.storage_incarnation);
+    assert!(record.disk_minted);
     assert_eq!(authority.bound(), Some(identity.storage_incarnation));
     assert_eq!(
         JoinRecord::load(directory.path()).expect("readable"),
-        Some(record)
+        Some(JoinRecord {
+            disk_minted: false,
+            ..record
+        })
     );
 }
 

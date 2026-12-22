@@ -85,7 +85,14 @@ where
                 target & node_mask(&[*node]) != 0
                     && (*node == consensus.node_id() || self.bus.replica_is_up(*node))
             })
-            .count();
+            .fold(0, |nodes, node| nodes | node_mask(&[node]));
+        let quorum = quorum_replication(count).max(quorum_view_change(count));
+        // A fenced entry votes only once every other target voter answered it,
+        // so until then the source voters have to commit and elect alone.
+        let voters = node_mask(consensus.members().nodes());
+        let entry_ready = !consensus.entry_fenced()
+            || connected == target
+            || (connected & voters).count_ones() as usize >= quorum;
         let frontier = self.plane.metadata().applied_frontier();
         header.ready = u8::from(
             frontier.storage_verified()
@@ -93,7 +100,8 @@ where
                 && (consensus_ready(consensus) || consensus.is_learner())
                 && !consensus.has_untrusted_log()
                 && !consensus.is_transferring()
-                && connected >= quorum_replication(count).max(quorum_view_change(count)),
+                && entry_ready
+                && connected.count_ones() as usize >= quorum,
         );
         header.replica = consensus.node_id();
         header.kind = PrimaryRebalanceKind::MetadataReply;

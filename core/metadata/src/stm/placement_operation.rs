@@ -19,7 +19,7 @@
 //! replacements and maintenance windows, and the partition moves they start
 //! one coordinator step at a time.
 
-use crate::stm::cluster::{ClusterState, MAX_CLUSTER_OPERATIONS, MovePhase, node_mask};
+use crate::stm::cluster::{ClusterState, MovePhase, cluster_history_limit, node_mask};
 use crate::stm::result::{ManageClusterResult, ReportClusterTransitionResult};
 use crate::stm::snapshot::SnapshotError;
 use crate::stm::stream::{Partition, StreamsInner, find_partition};
@@ -288,7 +288,13 @@ impl ClusterState {
 
     /// Nodes in maintenance, leaving placement, or departing the metadata voter set take no new copies or primary duties.
     pub(crate) fn draining_nodes(&self) -> u32 {
-        self.leaving_nodes() | self.maintained_nodes() | self.departing_voters()
+        self.outgoing_nodes() | self.maintained_nodes()
+    }
+
+    /// Nodes that take over no store duty: each leaves its placement, or the
+    /// metadata voters once the open transition cuts.
+    pub(crate) fn outgoing_nodes(&self) -> u32 {
+        self.leaving_nodes() | self.departing_voters()
     }
 
     pub(crate) fn departing_voters(&self) -> u32 {
@@ -383,7 +389,7 @@ impl ClusterState {
             return Err(ManageClusterResult::OperationActive);
         }
         let kind = self.placement_kind(action, static_roster, partitions)?;
-        if self.placements.len() >= MAX_CLUSTER_OPERATIONS {
+        if self.placements.len() >= cluster_history_limit() {
             let oldest = self
                 .oldest_prunable_placement()
                 .ok_or(ManageClusterResult::HistoryFull)?;
@@ -1267,16 +1273,19 @@ mod tests {
     use super::*;
     use crate::placement_plan::{PlacementContext, PlacementPlan, PlacementWalk, plan_slice};
     use crate::stm::ApplyContext;
-    use crate::stm::cluster::BootstrapPhase;
     use crate::stm::cluster::tests::{
         START_US, STATIC_ROSTER, admission_request, apply_at, assert_refused, client, endpoint,
         learner_fixture, movable, partition, promote, reply, report, resolved_request,
     };
+    use crate::stm::cluster::{BootstrapPhase, MAX_CLUSTER_OPERATIONS};
+    use crate::stm::lifecycle::apply_with_lifecycle_completion;
     use crate::stm::result::ApplyReply;
     use crate::stm::store_duties::StoreClaim;
+    use iggy_binary_protocol::WireIdentifier;
     use iggy_binary_protocol::requests::cluster::{
         BindClusterNodeRequest, ReportClusterTransitionRequest,
     };
+    use iggy_binary_protocol::requests::topics::DeleteTopicRequest;
     use iggy_common::{IggyError, IggyTimestamp};
 
     #[test]
@@ -2379,5 +2388,71 @@ mod tests {
         );
         assert_eq!(inner.partition_transition(namespace, 1), Some(36));
         inner.cluster.validate().expect("valid cluster state");
+    }
+
+    #[test]
+    fn given_a_replacement_move_when_its_partition_is_deleted_should_let_go_of_its_donor() {
+        for (abandoned_first, donor_released) in [(false, false), (true, false), (true, true)] {
+            let (mut inner, namespace, context) = confirmed_move_with_dead_target();
+            let waive = WirePlacementStep::WaiveMoveWait {
+                move_id: 21,
+                node: 3,
+            };
+            assert_eq!(advance(&mut inner, 31, 30, 30, waive).code, 0);
+            let replace = WirePlacementStep::ReplaceWaivedTarget {
+                move_id: 21,
+                from: 3,
+                to: 4,
+                primary: 0,
+            };
+            assert_eq!(advance(&mut inner, 32, 30, 31, replace).code, 0);
+            if abandoned_first {
+                let cancel = WirePlacementStep::CancelStagedMove {
+                    move_id: 32,
+                    node: 4,
+                };
+                assert_eq!(advance(&mut inner, 33, 30, 32, cancel).code, 0);
+                let abandoned = ReportClusterTransitionRequest::MoveAbandoned {
+                    operation_id: 32,
+                    namespace: namespace.inner(),
+                    partition_incarnation: 1,
+                    source_epoch: 1,
+                    abandon_op: 15,
+                    abandon_checksum: 99,
+                };
+                assert_eq!(report(&mut inner, abandoned, 34).code, 0);
+            }
+            if donor_released {
+                // A confirmed move records the release of its donor the same way.
+                let movement = inner.cluster.moves.get_mut(&32).expect("replacement move");
+                movement.released_nodes = node_mask(&[2]);
+                inner.cluster.validate().expect("a donor that released");
+            }
+            assert!(inner.cluster.moves[&32].holds_retained_donors());
+
+            let delete = DeleteTopicRequest {
+                stream_id: WireIdentifier::numeric(0),
+                topic_id: WireIdentifier::numeric(0),
+            };
+            inner.apply_context = client(40);
+            let deleted =
+                apply_with_lifecycle_completion(&delete, &mut inner, IggyTimestamp::from(START_US));
+            assert_eq!(deleted.code, 0);
+
+            let movement = &inner.cluster.moves[&32];
+            assert_eq!(movement.phase, MovePhase::Abandoned);
+            assert!(!movement.holds_retained_donors());
+            assert!(!inner.cluster.stores_copies(2, STATIC_ROSTER, &inner));
+            let record = inner.cluster.placement(30).expect("evacuate 3");
+            let plan = plan_slice(&inner, record, &context, &mut PlacementWalk::default(), 8);
+            assert_eq!(plan, PlacementPlan::Step(WirePlacementStep::Settle));
+            let revision = inner.cluster.placement(30).expect("evacuate 3").revision;
+            assert_eq!(
+                advance(&mut inner, 60, 30, revision, WirePlacementStep::Settle).code,
+                0
+            );
+            assert_eq!(inner.cluster.oldest_prunable_move(), Some(32));
+            inner.cluster.validate().expect("valid cluster state");
+        }
     }
 }

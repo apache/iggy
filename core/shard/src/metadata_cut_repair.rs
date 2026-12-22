@@ -18,8 +18,7 @@
 use crate::prepare_repair::{PreparesRequest, RepairRangeReply};
 use crate::{IggyShard, MetadataStm, control_body_checksum, control_suffix_body_verified};
 use consensus::{
-    BootstrapPhase, MetadataHandle, Sequencer, StateTransferStage, VsrConsensus,
-    verify_prepare_integrity,
+    MetadataHandle, Sequencer, StateTransferStage, VsrConsensus, verify_prepare_integrity,
 };
 use futures::future::LocalBoxFuture;
 use iggy_binary_protocol::{
@@ -31,8 +30,17 @@ use journal::{Journal, JournalHandle};
 use message_bus::MessageBus;
 use metadata::CommitWalkStop;
 use metadata::impls::metadata::StreamsFrontend;
+use metadata::stm::cluster::node_mask;
 use server_common::Message;
 use server_common::iobuf::Owned;
+use std::cell::Cell;
+
+/// What this node knows of a metadata cut that it has not entered yet.
+#[derive(Default)]
+pub struct CutProgress {
+    pub(super) pull: Cell<Option<CutPull>>,
+    leavers: Cell<EpochLeavers>,
+}
 
 #[derive(Clone, Copy)]
 pub struct CutPull {
@@ -64,7 +72,50 @@ impl CutPull {
     }
 }
 
+/// The nodes seen past one configuration epoch of the metadata group.
+#[derive(Clone, Copy, Default)]
+struct EpochLeavers {
+    epoch: u64,
+    nodes: u32,
+}
+
 impl<B: MessageBus, MJ, S, M, T, SB: SuperblockStore> IggyShard<B, MJ, S, M, T, SB> {
+    /// The nodes that sent a metadata frame of a newer epoch than the one this
+    /// node is in. Each stored the cut out of this epoch before it entered.
+    pub fn nodes_past_metadata_epoch(&self) -> u32 {
+        let Some(consensus) = self.plane.metadata().consensus.as_ref() else {
+            return 0;
+        };
+        let seen = self.metadata_cut.leavers.get();
+        if seen.epoch == consensus.configuration_epoch() {
+            seen.nodes
+        } else {
+            0
+        }
+    }
+
+    pub(super) fn note_node_past_metadata_epoch(&self, node: u8) {
+        let Some(consensus) = self.plane.metadata().consensus.as_ref() else {
+            return;
+        };
+        self.metadata_cut.leavers.set(EpochLeavers {
+            epoch: consensus.configuration_epoch(),
+            nodes: self.nodes_past_metadata_epoch() | node_mask(&[node]),
+        });
+    }
+
+    /// Ask each of `nodes` for a frame that names its metadata epoch.
+    pub async fn ask_metadata_epoch(&self, nodes: &[u8]) {
+        let Some(consensus) = self.plane.metadata().consensus.as_ref() else {
+            return;
+        };
+        for &node in nodes {
+            let probe = consensus.storage_view_probe().into_generic().into_frozen();
+            // A lost probe is not sent again here, the next pass asks again.
+            let _: Option<()> = self.bus.send_to_replica(node, probe).await.ok();
+        }
+    }
+
     pub(super) fn request_metadata_cut_history<'a>(
         &'a self,
         consensus: &'a VsrConsensus<B>,
@@ -75,10 +126,10 @@ impl<B: MessageBus, MJ, S, M, T, SB: SuperblockStore> IggyShard<B, MJ, S, M, T, 
         MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
     {
         Box::pin(async move {
-            let Some(member) = consensus.members().member(node) else {
+            let Some((member, node)) = self.cut_history_source(consensus, node) else {
                 return;
             };
-            if self.metadata_cut_pull.get().is_some_and(|pull| {
+            if self.metadata_cut.pull.get().is_some_and(|pull| {
                 pull.transfer_epoch.is_some()
                     && self
                         .metadata_transfer
@@ -96,14 +147,14 @@ impl<B: MessageBus, MJ, S, M, T, SB: SuperblockStore> IggyShard<B, MJ, S, M, T, 
             };
             let op = next_cut_op(consensus, journal.handle());
             let now = self.ticks();
-            if self.metadata_cut_pull.get().is_some_and(|pull| {
+            if self.metadata_cut.pull.get().is_some_and(|pull| {
                 pull.op == op
                     && now.saturating_sub(pull.sent_at) < consensus.request_start_view_ticks()
             }) {
                 return;
             }
             let nonce = iggy_common::random_id::get_uuid();
-            self.metadata_cut_pull.set(Some(CutPull {
+            self.metadata_cut.pull.set(Some(CutPull {
                 op,
                 node,
                 nonce,
@@ -124,6 +175,23 @@ impl<B: MessageBus, MJ, S, M, T, SB: SuperblockStore> IggyShard<B, MJ, S, M, T, 
             )
             .await;
         })
+    }
+
+    /// The voter that `node`'s newer epoch is asked about: `node` itself, or
+    /// each known voter in turn while this node holds a configuration that
+    /// does not name `node`.
+    fn cut_history_source(&self, consensus: &VsrConsensus<B>, node: u8) -> Option<(u8, u8)> {
+        let members = consensus.members();
+        if let Some(member) = members.member(node) {
+            return Some((member, node));
+        }
+        let known: Vec<(u8, u8)> = (0..consensus.replica_count())
+            .filter(|member| *member != consensus.replica())
+            .filter_map(|member| members.node(member).map(|voter| (member, voter)))
+            .collect();
+        let turn = self.ticks() / consensus.request_start_view_ticks().max(1);
+        let turn = usize::try_from(turn).unwrap_or_default();
+        known.get(turn.checked_rem(known.len())?).copied()
     }
 
     pub(super) fn serve_metadata_cut_history<'a>(
@@ -150,32 +218,7 @@ impl<B: MessageBus, MJ, S, M, T, SB: SuperblockStore> IggyShard<B, MJ, S, M, T, 
             {
                 return;
             }
-            let covered = metadata.mux_stm.streams().read(|inner| {
-                inner
-                    .cluster
-                    .metadata_transitions
-                    .values()
-                    .rev()
-                    .find(|r| {
-                        r.source.epoch == request.configuration_epoch
-                            && matches!(
-                                r.phase,
-                                BootstrapPhase::Cut { .. } | BootstrapPhase::Confirmed { .. }
-                            )
-                    })
-                    .is_some_and(|record| {
-                        let cut = match record.phase {
-                            BootstrapPhase::Authorized | BootstrapPhase::Cancelled => return false,
-                            BootstrapPhase::Cut { cut_op, .. }
-                            | BootstrapPhase::Confirmed { cut_op, .. } => cut_op,
-                        };
-                        request.from_op <= cut
-                            && record.source.members.contains(&consensus.node_id())
-                            && (record.source.members.contains(&node)
-                                || record.target.members.contains(&node))
-                    })
-            });
-            if !covered {
+            if !self.follows_metadata_history(consensus, node, request.configuration_epoch) {
                 return;
             }
             let Some(journal) = metadata.journal.as_ref().map(JournalHandle::handle) else {
@@ -201,6 +244,11 @@ impl<B: MessageBus, MJ, S, M, T, SB: SuperblockStore> IggyShard<B, MJ, S, M, T, 
                 }
                 return;
             };
+            // The requester already holds the last op of its epoch. An older
+            // op is one that its restart dropped.
+            if prepare_header.configuration_epoch > request.configuration_epoch {
+                return;
+            }
             let Some(prepare) = journal.entry(&prepare_header).await else {
                 return;
             };
@@ -233,13 +281,34 @@ impl<B: MessageBus, MJ, S, M, T, SB: SuperblockStore> IggyShard<B, MJ, S, M, T, 
         })
     }
 
+    /// Whether `node`, still at `epoch`, may read the history that led out of
+    /// that epoch: any member or learner of this group, and a voter that a
+    /// later change removed.
+    pub(super) fn follows_metadata_history(
+        &self,
+        consensus: &VsrConsensus<B>,
+        node: u8,
+        epoch: u64,
+    ) -> bool
+    where
+        M: StreamsFrontend,
+    {
+        consensus.role_of(node).is_some()
+            || self.plane.metadata().mux_stm.streams().read(|inner| {
+                inner
+                    .cluster
+                    .removed_metadata_voter(node)
+                    .is_some_and(|record| epoch <= record.source.epoch)
+            })
+    }
+
     async fn start_cut_transfer(&self, consensus: &VsrConsensus<B>, sender: u8, epoch: u64) {
         let Some(peer) = consensus.members().member(sender) else {
             return;
         };
-        if let Some(mut pull) = self.metadata_cut_pull.get() {
+        if let Some(mut pull) = self.metadata_cut.pull.get() {
             pull.transfer_epoch = Some(epoch);
-            self.metadata_cut_pull.set(Some(pull));
+            self.metadata_cut.pull.set(Some(pull));
         }
         if consensus.state_transfer_stage() == StateTransferStage::Idle {
             consensus.begin_state_transfer_await();
@@ -268,7 +337,8 @@ impl<B: MessageBus, MJ, S, M, T, SB: SuperblockStore> IggyShard<B, MJ, S, M, T, 
             };
             let committed = consensus.commit_min();
             let authorized = || {
-                self.metadata_cut_pull
+                self.metadata_cut
+                    .pull
                     .get()
                     .is_some_and(|pull| pull.accepts(consensus, envelope, sender))
             };
@@ -303,7 +373,7 @@ impl<B: MessageBus, MJ, S, M, T, SB: SuperblockStore> IggyShard<B, MJ, S, M, T, 
                 let _guard = metadata.hold_journal_writes().await;
                 if !authorized()
                     || consensus.commit_min() != committed
-                    || consensus.configuration_epoch() != header.configuration_epoch
+                    || consensus.configuration_epoch() < header.configuration_epoch
                     || next_cut_op(consensus, journal) != header.op
                     || cut_parent(consensus, journal, previous) != Some(header.parent)
                 {
@@ -404,7 +474,7 @@ fn cut_prepare(
         && header.cluster == envelope.cluster
         && header.command == Command::Prepare
         && header.size as usize == body.len()
-        && header.configuration_epoch == epoch
+        && header.configuration_epoch <= epoch
         && header.checksum != 0
         && verify_prepare_integrity(header, body).is_ok())
     .then_some(prepare)

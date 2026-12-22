@@ -32,7 +32,7 @@ use crate::stm::user::{
     ChangePasswordRequest, CreatePersonalAccessTokenRequest, DeletePersonalAccessTokenRequest,
     PAT_TOKEN_HASH_BYTES, Users,
 };
-use consensus::{CLIENTS_TABLE_MAX, ConfigurationEpoch, HistoryCertificate};
+use consensus::{CLIENTS_TABLE_MAX, ConfigurationEpoch, HistoryCertificate, Learner};
 use iggy_binary_protocol::consensus::{Command, Operation};
 use iggy_binary_protocol::primitives::metadata_changes::WireMetadataChangeKind;
 use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssignment;

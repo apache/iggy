@@ -890,6 +890,60 @@ async fn given_a_two_voter_target_when_the_backup_cannot_contact_its_peer_should
 }
 
 #[compio::test]
+async fn given_a_restarted_learner_when_a_target_voter_is_down_should_refuse_a_target_that_needs_its_vote()
+ {
+    const LEARNER: u8 = 3;
+    for (target, links_down, restarted, ready) in [
+        (&[0, 1, 2, 3][..], 0, true, 1),
+        // Voters 0 and 1 commit in a group of four, but three have to elect.
+        (&[0, 1, 2, 3][..], 1 << 2, true, 0),
+        (&[0, 1, 2, 3][..], 1 << 2, false, 1),
+        (&[0, 1, 2, 3, 4][..], 1 << 2, true, 0),
+        (&[0, 1, 2, 3, 4][..], 1 << 2, false, 1),
+        (&[0, 1, 2, 3, 4][..], 1 << 4, true, 1),
+    ] {
+        let (primary, _inbox) = owner();
+        let mut round = pin!(primary.probe_metadata_target_voters(target));
+        assert_eq!(futures::poll!(&mut round), Poll::Pending);
+        let probe = primary.bus.sent.borrow().last().unwrap().1;
+        let bus = Rc::new(RecordingBus::default());
+        bus.now.set(Some(Instant::now()));
+        let voters = GroupConfiguration::derived(ReplicaSet::all(REPLICAS));
+        let learners = LearnerSet::new(
+            &voters.members(),
+            &[Learner {
+                node: LEARNER,
+                incarnation: StorageIncarnation::from(4),
+            }],
+        )
+        .unwrap();
+        let mut consensus = VsrConsensus::learner(
+            CLUSTER,
+            LEARNER,
+            voters,
+            learners,
+            METADATA_GROUP,
+            Rc::clone(&bus),
+            LocalPipeline::new(),
+            ConsensusClock::system(),
+        )
+        .unwrap();
+        consensus.set_view(METADATA_VIEW);
+        if restarted {
+            consensus.fence_entry();
+        }
+        let (learner, _learner_inbox) = owner_of::<PingPongSuperblock>(bus, consensus, None);
+        learner.bus.links_down.set(links_down);
+        learner.on_primary_rebalance(probe, Vec::new()).await;
+        let reply = learner.bus.sent.borrow().last().unwrap().1;
+        assert_eq!(
+            reply.ready, ready,
+            "{target:?} down {links_down:#b} {restarted}"
+        );
+    }
+}
+
+#[compio::test]
 async fn given_overlapping_target_probes_when_running_should_serialize_and_preserve_each_challenge()
 {
     let (shard, _inbox) = owner();

@@ -1063,6 +1063,14 @@ pub(in crate::boot) fn restore_metadata_consensus(
         restore,
     )?;
     restore_retirements(&consensus, owner, topology.self_replica_id, retired_nodes);
+    // Only a disk minted in this boot cannot be an old copy of one that voted.
+    let first_life = topology
+        .admission
+        .as_ref()
+        .is_some_and(|admission| admission.disk_minted);
+    if !first_life {
+        consensus.fence_entry();
+    }
     if consensus.replica_count() > 1 {
         consensus.require_recovery_view();
     }

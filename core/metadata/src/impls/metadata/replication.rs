@@ -284,6 +284,7 @@ where
             WireClusterAction::ReplaceNode { .. }
                 | WireClusterAction::EvacuateNode { .. }
                 | WireClusterAction::PromoteMetadataVoters(_)
+                | WireClusterAction::RemoveMetadataVoter { .. }
                 | WireClusterAction::RedistributeNodes { .. }
         ) {
             self.check_pending_placement_changes()?;

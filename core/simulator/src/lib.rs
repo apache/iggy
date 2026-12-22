@@ -205,6 +205,10 @@ pub(crate) struct SimReplica {
     /// Copies their move left behind, with when that was first seen, in
     /// realtime micros.
     stranded_copies: RefCell<BTreeMap<IggyNamespace, u64>>,
+    /// Set once the transition driver told this node to leave the metadata
+    /// group. The next step stops it, as a server shuts down then.
+    #[cfg(test)]
+    departed: Rc<Cell<bool>>,
 }
 
 impl SimReplica {
@@ -255,6 +259,8 @@ impl SimReplica {
             group_offset_cleanups: Vec::new(),
             transition_reports: RefCell::default(),
             stranded_copies: RefCell::default(),
+            #[cfg(test)]
+            departed: Rc::default(),
         }
     }
 
@@ -1175,6 +1181,19 @@ impl Simulator {
         }
     }
 
+    /// Fire the pumps' consensus-tick timers (view change, retransmits) and run
+    /// them to quiescence. Crashed replicas have no live pump tasks, so they are
+    /// skipped implicitly.
+    fn tick_consensus(&mut self) {
+        #[cfg(test)]
+        self.stop_departed_replicas();
+        self.wake_partitions_if_every_one_is_due();
+        self.apply_throttles();
+        self.executor.advance_time(CONSENSUS_TICK_INTERVAL);
+        self.run_pumps();
+        self.persist_retirements();
+    }
+
     /// [`Self::step`], with the replica that sent each reply.
     ///
     /// # Panics
@@ -1183,15 +1202,8 @@ impl Simulator {
         // Ahead of this step's own traffic, so a driver sees replies in delivery
         // order rather than the order a handshake happened to interrupt.
         let mut client_replies = std::mem::take(&mut self.deferred_client_replies);
-
-        // Phase 0: Fire the pumps' consensus-tick timers (view change,
-        // retransmits) and run them to quiescence. Crashed replicas have no
-        // live pump tasks, so they are skipped implicitly.
-        self.wake_partitions_if_every_one_is_due();
-        self.apply_throttles();
-        self.executor.advance_time(CONSENSUS_TICK_INTERVAL);
-        self.run_pumps();
-        self.persist_retirements();
+        // Phase 0: Fire the pumps' consensus-tick timers.
+        self.tick_consensus();
 
         // Phase 1: Deliver ready packets from the network into the shard
         // routers. `dispatch` classifies and enqueues onto the owning
@@ -2106,6 +2118,8 @@ impl Simulator {
             group_offset_cleanups,
             transition_reports: RefCell::default(),
             stranded_copies: RefCell::default(),
+            #[cfg(test)]
+            departed: Rc::default(),
         };
 
         self.rejoin_replica(replica_index, materialized_namespaces, metadata_lost);
@@ -3340,6 +3354,9 @@ mod membership_growth_tests;
 
 #[cfg(test)]
 mod partition_move_tests;
+
+#[cfg(test)]
+mod membership_recovery_tests;
 
 #[cfg(test)]
 mod tests;

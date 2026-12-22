@@ -220,7 +220,7 @@ Keep the departing node online. Make sure that the remaining nodes can hold ever
 | Replace node 2 with an unused, bound node 3 | `iggy cluster replace 2 3` | After the operation completes with a removal receipt for node 2 and its disk |
 | Restart node 3 temporarily | `iggy cluster maintain 3` | Keep its disk. Wait for a fresh safe stop assessment before stopping the process. |
 
-Evacuation and replacement move copies before removing the old metadata vote. Removing a vote alone fences the old disk. It does not release the admission or authorize reuse of the slot. Complete evacuation or replacement and keep the receipt. A returning disk can learn of its removal from the surviving voters over an authenticated connection. The server preserves that disk's data and stops. Keep the disk offline if the surviving voters cannot confirm its removal.
+Evacuation and replacement move copies before removing the old metadata vote. Removing a vote alone fences the old disk. It does not release the admission or authorize reuse of the slot. Complete evacuation or replacement and keep the receipt. A removed voter keeps running until enough of the remaining voters to commit entered the new voter group, then its server stops. A returning disk can learn of its removal from the surviving voters over an authenticated connection. The server preserves that disk's data and stops. Keep the disk offline if the surviving voters cannot confirm its removal.
 
 If the operation stalls, read its [placement status](/docs/sdk/cluster-placement#read-the-status). Cancelling the placement stops new moves. Completed moves stay in effect. To cancel one pending move, use that move's operation ID. The source voters must still be able to commit the decision.
 
@@ -236,7 +236,7 @@ If one of three voters is offline, removing either healthy voter leaves one of t
 
 ### Finish store duties
 
-A departing node can still own the store claim or a namespace of objects. Wait for a verified successor to take over each duty. A missed probe cannot release a claim. A delegated namespace can keep a slot reserved until a complete sweep finds no remaining objects. If the operation reports `store_duty`, restore access to the same store and check the claim and the successor's readiness before retrying.
+A departing node can still own the store claim or a namespace of objects. Wait for a verified successor to take over each duty. A missed probe cannot release a claim. A delegated namespace can keep a slot reserved until a complete sweep finds no remaining objects. A voter that is about to be removed takes over no duty, and removing the vote of a node that still holds the objects of another node returns `ClusterStoreObjectsHeld` (15052). A voter removal that was accepted before its voter got a duty stays authorized while the voter holds it. Cancel it with `iggy cluster cancel <id>` and evacuate the node instead, which settles its objects. If the operation reports `store_duty`, restore access to the same store and check the claim and the successor's readiness before retrying.
 
 Before releasing a disk, match the [removal receipt](/docs/sdk/cluster-placement#stop-a-node) to its node ID and storage incarnation. A maintenance assessment can expire even if the membership revision stays the same. After maintenance, wait for the same disk to rejoin and close the window with `iggy cluster cancel <id>`.
 

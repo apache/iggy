@@ -2479,12 +2479,7 @@ pub fn promote(inner: &mut StreamsInner, op: u64, nodes: &[u8], primary_node: u8
 }
 
 /// Removes `node` at `op`, with request id `op`.
-pub(in crate::stm) fn remove_voter(
-    inner: &mut StreamsInner,
-    op: u64,
-    node: u8,
-    primary_node: u8,
-) -> ApplyReply {
+pub fn remove_voter(inner: &mut StreamsInner, op: u64, node: u8, primary_node: u8) -> ApplyReply {
     let request = resolved_request(
         u128::from(op),
         inner.cluster.revision,

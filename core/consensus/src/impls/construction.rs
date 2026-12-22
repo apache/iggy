@@ -72,6 +72,60 @@ where
         let Some(replica) = configuration.members().member(node) else {
             return Err(EntryError::NotInGroup { node });
         };
+        let recovering = self.is_storage_recovering() || self.entry_fenced();
+        self.replace_configuration(&configuration, LearnerSet::EMPTY, replica, view)?;
+        self.init();
+        if recovering {
+            if self.replica_count() == 1 {
+                // The committed cut is the sole voter's head. No other
+                // voter can answer a probe in this configuration.
+                self.storage_recovery_head
+                    .set(Some(self.sequencer.current_sequence()));
+            } else {
+                self.require_recovery_view();
+            }
+        }
+        Ok(())
+    }
+
+    /// Follow `configuration` as the learner this replica is, once it
+    /// committed the source's cut as its last op. It stays without a vote and
+    /// waits for the `StartView` of a target primary, as a restarted learner
+    /// does.
+    ///
+    /// # Errors
+    /// If this replica is no learner or `configuration` gives it a vote, its
+    /// epoch does not follow the installed one, or an op above the commit
+    /// point remains.
+    pub fn follow_configuration_in_place(
+        &self,
+        configuration: GroupConfiguration,
+        view: u32,
+    ) -> Result<(), EntryError> {
+        let node = self.node_id();
+        let learners = self
+            .learners()
+            .learner(node)
+            .filter(|_| self.is_learner())
+            .and_then(|own| LearnerSet::new(&configuration.members(), &[*own]).ok())
+            .ok_or(EntryError::NotInGroup { node })?;
+        let fenced = self.entry_fenced();
+        self.replace_configuration(&configuration, learners, LEARNER_MEMBER, view)?;
+        self.entry_fenced.set(fenced);
+        self.begin_state_transfer_await();
+        Ok(())
+    }
+
+    /// Replace the group with `configuration` at `view`, in which this node
+    /// holds the member index `replica`.
+    fn replace_configuration(
+        &self,
+        configuration: &GroupConfiguration,
+        learners: LearnerSet,
+        replica: u8,
+        view: u32,
+    ) -> Result<(), EntryError> {
+        let node = self.node_id();
         let installed = self.configuration_epoch();
         let target = u64::from(configuration.epoch());
         if target <= installed {
@@ -146,8 +200,8 @@ where
         *entered.loopback_notifier.get_mut() = self.loopback_notifier.borrow_mut().take();
         *entered.loopback_queue.get_mut() = std::mem::take(&mut *self.loopback_queue.borrow_mut());
         *entered.installed.get_mut() = Some(Box::new(InstalledConfiguration {
-            configuration,
-            learners: LearnerSet::EMPTY,
+            configuration: *configuration,
+            learners,
             entry_view: Some(view),
             installed_at: CONFIGURATION_INSTALLS.fetch_add(1, Ordering::SeqCst) + 1,
             node,
@@ -155,18 +209,7 @@ where
         entered.set_view(view);
         entered.log_view.set(view);
         entered.view_start_head.set(op);
-        let recovering = self.is_storage_recovering();
         self.adopt(entered);
-        self.init();
-        if recovering {
-            if self.replica_count() == 1 {
-                // The committed cut is the sole voter's head. No other
-                // voter can answer a probe in this configuration.
-                self.storage_recovery_head.set(Some(op));
-            } else {
-                self.require_recovery_view();
-            }
-        }
         Ok(())
     }
 
@@ -226,6 +269,7 @@ where
             storage_recovering,
             storage_recovering_durable,
             recovery_view,
+            entry_fenced,
             storage_recovery_head,
             peer_incarnations,
             history,
@@ -339,6 +383,7 @@ where
         self.storage_recovering_durable
             .replace(storage_recovering_durable.into_inner());
         self.recovery_view.replace(recovery_view.into_inner());
+        self.entry_fenced.replace(entry_fenced.into_inner());
         self.storage_recovery_head
             .replace(storage_recovery_head.into_inner());
         self.peer_incarnations
@@ -842,6 +887,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             storage_recovering: Cell::new(false),
             storage_recovering_durable: Cell::new(false),
             recovery_view: Cell::new(None),
+            entry_fenced: Cell::new(false),
             storage_recovery_head: Cell::new(None),
             peer_incarnations: RefCell::new(PeerIncarnations::new(replica_count)),
             history: Cell::new(CopyHistory::Recorded),
@@ -1085,6 +1131,21 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         self.recovery_view.set(Some(RecoveryView::default()));
         self.storage_recovery_head.set(None);
         self.begin_view_probe();
+    }
+
+    /// This learner's disk may be an old copy of one that already voted, so it
+    /// enters its first configuration as a voter that
+    /// [`Self::require_recovery_view`] fences.
+    pub fn fence_entry(&self) {
+        if self.is_learner() {
+            self.entry_fenced.set(true);
+        }
+    }
+
+    /// Whether [`Self::fence_entry`] holds for this learner.
+    #[must_use]
+    pub const fn entry_fenced(&self) -> bool {
+        self.entry_fenced.get()
     }
 
     /// The log head at which the last storage recovery finished, `None` before

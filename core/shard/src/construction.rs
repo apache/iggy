@@ -26,6 +26,7 @@ use super::{
 };
 
 use crate::host::{NoopHost, ShardHost};
+use crate::metadata_cut_repair::CutProgress;
 
 use crate::partition_io::PartitionIoLimits;
 use crate::retirement::RetirementChanges;
@@ -251,7 +252,7 @@ where
             shard_park_shedding: Cell::new(false),
             partition_submit_stalled: Cell::new(false),
             metadata_repair: RefCell::new(None),
-            metadata_cut_pull: Cell::new(None),
+            metadata_cut: CutProgress::default(),
             metadata_transfer: RefCell::new(None),
             metadata_gap_ticks: Cell::new(0),
             metadata_walk_stuck_op: Cell::new(0),
@@ -635,7 +636,7 @@ where
             shard_park_shedding: Cell::new(false),
             partition_submit_stalled: Cell::new(false),
             metadata_repair: RefCell::new(None),
-            metadata_cut_pull: Cell::new(None),
+            metadata_cut: CutProgress::default(),
             metadata_transfer: RefCell::new(None),
             metadata_gap_ticks: Cell::new(0),
             metadata_walk_stuck_op: Cell::new(0),

@@ -229,7 +229,7 @@ pub fn plan_slice(
             let duty = leaving.filter(|node| {
                 inner
                     .cluster
-                    .store_duty(*node, record.static_roster, inner)
+                    .retained_store_duty(*node, record.static_roster, inner)
                     .is_some()
             });
             match (duty, context.metadata_primary) {

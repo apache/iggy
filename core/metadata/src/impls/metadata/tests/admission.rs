@@ -16,7 +16,14 @@
 // under the License.
 
 use super::*;
-use crate::stm::cluster::BootstrapPhase;
+use crate::stm::cluster::tests::{
+    EXPIRES_US, START_US, admission_request, apply_at, client, learner_fixture, movable,
+    remove_voter, reply, resolved_request,
+};
+use crate::stm::cluster::{BootstrapPhase, NodeBinding};
+use crate::stm::store_duties::StoreClaim;
+use iggy_binary_protocol::requests::cluster::{WirePlacementStep, WireStoreDuty};
+use iggy_binary_protocol::responses::cluster::ManageClusterResponse;
 use iggy_common::StorageIncarnation;
 use message_bus::RESERVED_CLIENT_ID;
 
@@ -914,6 +921,105 @@ fn given_an_empty_metadata_journal_when_a_static_disk_reports_should_reserve_op_
         Some(Err(MetadataSubmitError::NotCaughtUp))
     );
     assert_eq!(consensus.sequencer().current_sequence(), 0);
+}
+
+#[test]
+fn given_an_open_voter_removal_when_a_store_duty_reaches_the_departing_voter_should_refuse_it_and_the_cut()
+ {
+    for (holds_claim, duty) in [
+        (false, Some(WireStoreDuty::TransferClaim)),
+        (false, Some(WireStoreDuty::Claimed)),
+        (true, None),
+        (false, None),
+    ] {
+        let mut streams = movable();
+        let _: ManageClusterResponse = reply(&remove_voter(&mut streams, 20, 3, 1));
+        if holds_claim {
+            streams.cluster.store.claim = Some(StoreClaim {
+                node: 3,
+                incarnation: StorageIncarnation::from(0x13),
+                successor: None,
+                revision: 21,
+            });
+        }
+        let record = &streams.cluster.metadata_transitions[&20];
+        let report = duty.map_or_else(
+            || ReportClusterTransitionRequest::MetadataCut {
+                operation_id: 20,
+                source_epoch: record.source.epoch,
+                target_digest: record.target_digest(),
+                cut_view: 0,
+            },
+            |duty| ReportClusterTransitionRequest::StoreDuty { node: 3, duty },
+        );
+        let metadata = primary_with_clients(
+            NoopBus,
+            UsersInner::new().into(),
+            streams,
+            1,
+            [FIRST_CLIENT],
+        );
+        metadata.set_static_roster(3);
+        let consensus = metadata.consensus.as_ref().expect("metadata group");
+        consensus.sequencer().set_sequence(1);
+        consensus.restore_commit_state(1, 1);
+
+        let submitted = metadata
+            .submit_report_cluster_transition_in_process(&report)
+            .now_or_never();
+
+        if holds_claim || duty.is_some() {
+            assert_eq!(
+                submitted,
+                Some(Err(MetadataSubmitError::DepartingVoterDuty))
+            );
+            assert_eq!(consensus.pipeline_len(), 0);
+        } else {
+            assert_eq!(submitted, None, "a cut without a duty waits for its commit");
+            assert_eq!(consensus.pipeline_len(), 1);
+        }
+    }
+}
+
+#[test]
+fn given_a_released_disk_without_a_receipt_when_binding_its_old_slot_should_refuse() {
+    for (disk, refused) in [(0x13_u128, true), (0x23, false)] {
+        let mut streams = learner_fixture();
+        let evacuation = resolved_request(
+            20,
+            streams.cluster.revision,
+            WireClusterAction::EvacuateNode { node: 3 },
+        );
+        let _: ManageClusterResponse = reply(&apply_at(&mut streams, &evacuation, client(20)));
+        streams
+            .advance_placement(20, 20, WirePlacementStep::Settle, 21, START_US)
+            .expect("the evacuation completes");
+        let admission = admission_request(22, 21, Some(3), EXPIRES_US);
+        let _: ManageClusterResponse = reply(&apply_at(&mut streams, &admission, client(22)));
+        streams.cluster.placements.clear();
+        let metadata = primary_with_clients(
+            NoopBus,
+            UsersInner::new().into(),
+            streams,
+            1,
+            [FIRST_CLIENT],
+        );
+
+        let bound = metadata
+            .submit_bind_node_in_process(22, StorageIncarnation::from(disk), None)
+            .now_or_never();
+
+        assert_eq!(
+            matches!(
+                bound,
+                Some(Ok(NodeBinding::Refused(IggyError::ClusterAdmissionRefused)))
+            ),
+            refused,
+            "disk {disk:#x}: {bound:?}"
+        );
+        let consensus = metadata.consensus.as_ref().expect("metadata group");
+        assert_eq!(consensus.pipeline_len(), usize::from(!refused));
+    }
 }
 
 /// The metadata group of nodes 0 to 2 growing to node 3, which staged.

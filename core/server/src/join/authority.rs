@@ -136,23 +136,23 @@ impl JoinAuthority for ServerJoinAuthority {
             return JoinDecision::Refused(JoinRefusal::Unavailable);
         }
         let streams = metadata.mux_stm.streams();
+        let certificate = |slot: u8| {
+            shard
+                .bus
+                .replica_handshake_ctx()
+                .and_then(|ctx| ctx.tls.as_deref())
+                .and_then(|tls| {
+                    tls.voter_certificates
+                        .get(usize::from(slot))
+                        .copied()
+                        .flatten()
+                })
+        };
         if request.operation_id == 0 {
             if !metadata.is_caught_up_primary() {
                 return JoinDecision::Refused(JoinRefusal::Unavailable);
             }
             return streams.read(|inner| {
-                let certificate = |slot: u8| {
-                    shard
-                        .bus
-                        .replica_handshake_ctx()
-                        .and_then(|ctx| ctx.tls.as_deref())
-                        .and_then(|tls| {
-                            tls.voter_certificates
-                                .get(usize::from(slot))
-                                .copied()
-                                .flatten()
-                        })
-                };
                 let expected = inner
                     .cluster
                     .admissions
@@ -187,25 +187,18 @@ impl JoinAuthority for ServerJoinAuthority {
         }) {
             return JoinDecision::Refused(JoinRefusal::Consumed);
         }
-        match assess(record.as_ref(), request, self.cluster_id, now_us)
+        let released = streams.read(|inner| {
+            inner
+                .cluster
+                .is_released_disk(request.slot, request.storage_incarnation)
+        });
+        match assess(record.as_ref(), request, self.cluster_id, now_us, released)
             .at_seed(metadata.is_caught_up_primary())
         {
             Assessment::Accept {
                 slot: accepted_slot,
                 endpoint,
             } => streams.read(|inner| {
-                let certificate = |slot: u8| {
-                    shard
-                        .bus
-                        .replica_handshake_ctx()
-                        .and_then(|ctx| ctx.tls.as_deref())
-                        .and_then(|tls| {
-                            tls.voter_certificates
-                                .get(usize::from(slot))
-                                .copied()
-                                .flatten()
-                        })
-                };
                 acceptance(
                     &inner.cluster,
                     &self.static_members,
@@ -302,11 +295,13 @@ pub(super) fn static_members(config: &ServerConfig) -> Vec<DirectoryMember> {
 /// Judge `request` against the committed admission `record`. The secret is
 /// checked before the binding is revealed, and the slot and endpoint before
 /// any bind. A cancelled operation has no verifier left to check it against.
+/// A disk that the slot `released` cannot bind it again.
 fn assess(
     record: Option<&AdmissionRecord>,
     request: &JoinRequest,
     cluster_id: u128,
     now_us: u64,
+    released: bool,
 ) -> Assessment {
     let Some(record) = record else {
         return Assessment::Refuse(JoinRefusal::UnknownOperation);
@@ -337,6 +332,9 @@ fn assess(
             slot: reserved,
             endpoint,
         },
+        (ClusterOperationState::Pending, _) if released => {
+            Assessment::Refuse(JoinRefusal::Cancelled)
+        }
         (ClusterOperationState::Pending, _) => Assessment::Bind,
         (ClusterOperationState::Expired, _) => Assessment::Refuse(JoinRefusal::Expired),
         _ => Assessment::Refuse(JoinRefusal::Cancelled),
@@ -479,7 +477,7 @@ mod tests {
             (None, NOW_US, JoinRefusal::UnknownOperation),
             (Some(&pending), NOW_US + 2, JoinRefusal::Expired),
         ] {
-            let assessment = assess(observed, &request(DISK), CLUSTER, now);
+            let assessment = assess(observed, &request(DISK), CLUSTER, now, false);
             assert_eq!(
                 assessment.clone().at_seed(false),
                 Assessment::Refuse(JoinRefusal::Unavailable)
@@ -546,16 +544,26 @@ mod tests {
         ];
         for (record, request, expected) in cases {
             assert_eq!(
-                assess(record, &request, CLUSTER, NOW_US),
+                assess(record, &request, CLUSTER, NOW_US, false),
                 expected,
                 "{expected:?}"
             );
         }
         assert_eq!(
-            assess(Some(&bound), &wrong_secret, CLUSTER + 1, NOW_US),
+            assess(Some(&bound), &wrong_secret, CLUSTER + 1, NOW_US, false),
             refuse(JoinRefusal::SecretMismatch),
             "a secret of another cluster reveals nothing about the operation"
         );
+        for (record, expected) in [
+            (&pending, refuse(JoinRefusal::Cancelled)),
+            (&expired, refuse(JoinRefusal::Expired)),
+        ] {
+            assert_eq!(
+                assess(Some(record), &request(DISK), CLUSTER, NOW_US, true),
+                expected,
+                "a disk that the slot released binds nothing"
+            );
+        }
     }
 
     #[test]

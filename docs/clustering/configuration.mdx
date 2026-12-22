@@ -243,9 +243,11 @@ The node cannot tell a broken seed from its own wrong setting, so it never gives
 
 A node that logs this for every seed is the misconfigured one. Check that `cluster.auth.shared_secret` matches the seeds, that `cluster.name` names their cluster, and that `commit_heartbeat_grid` and the `commit_busy_heartbeat_*` and `commit_idle_heartbeat_*` settings of `[cluster]` match theirs, then restart the node.
 
-An admitted node outside `cluster.nodes` starts as a metadata learner. It follows the primary's committed metadata and catches up after a restart. Voters continue to elect and commit while the learner is offline. The learner holds no vote and contributes no acknowledgements or evidence that an operation is absent.
+An admitted node outside `cluster.nodes` starts as a metadata learner. It follows the primary's committed metadata and catches up after a restart. Voters continue to elect and commit while the learner is offline. The learner holds no vote and contributes no acknowledgements or evidence that an operation is absent. It keeps following the metadata when a voter change does not name it.
 
-Evacuation or replacement releases the named disk. A fresh admission can reuse its slot if no inherited store namespace still reserves it. Its replica endpoint must pass the join checks above. To reuse an original roster slot, start the new disk with an empty discovery list, the fresh grant and the replica addresses of the current seeds. The authenticated join answer supplies the original formation and current voters.
+A learner that restarted since it joined becomes a voter that recovers first, because its disk can be an old copy. It votes once every other new voter answered it. The promotion starts only while every new voter is connected, or while enough of the current voters are connected to commit and to elect a primary in the new group without it.
+
+Evacuation or replacement releases the named disk. A fresh admission can reuse its slot if no inherited store namespace still reserves it, but only with a new disk. The cluster refuses the released disk. Its replica endpoint must pass the join checks above. To reuse an original roster slot, start the new disk with an empty discovery list, the fresh grant and the replica addresses of the current seeds. The authenticated join answer supplies the original formation and current voters.
 
 ## Authentication and TLS
 

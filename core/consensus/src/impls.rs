@@ -1813,6 +1813,9 @@ where
     storage_recovering: Cell<bool>,
     storage_recovering_durable: Cell<bool>,
     recovery_view: Cell<Option<RecoveryView>>,
+    /// This learner's disk may be an old copy of one that already voted, so it
+    /// enters a configuration as a recovering voter.
+    entry_fenced: Cell<bool>,
     storage_recovery_head: Cell<Option<u64>>,
     peer_incarnations: RefCell<PeerIncarnations>,
     history: Cell<CopyHistory>,

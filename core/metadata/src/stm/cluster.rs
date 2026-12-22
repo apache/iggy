@@ -63,6 +63,9 @@ use std::ops::Bound::{Excluded, Unbounded};
 
 mod membership;
 mod moves;
+#[cfg(any(test, feature = "simulator"))]
+pub use membership::ClusterHistoryLimit;
+pub(in crate::stm) use membership::cluster_history_limit;
 pub use membership::{MetadataTargetQuorumError, metadata_target_quorum_check};
 
 /// Most admission operations kept, most partition moves and most placement
@@ -790,6 +793,20 @@ impl ClusterState {
         self.operation_reply(request.operation_id, false)
     }
 
+    /// Whether `disk` left `slot` for good. Its admission still says so once
+    /// the receipt of the evacuation or replacement is pruned.
+    #[must_use]
+    pub fn is_released_disk(&self, slot: u8, disk: StorageIncarnation) -> bool {
+        self.placements.values().any(|receipt| {
+            receipt.phase == PlacementPhase::Completed
+                && receipt.kind.leaving_disk() == Some((slot, disk))
+        }) || self.admissions.values().any(|admission| {
+            admission.state == AdmissionState::Released
+                && admission.slot.get() == slot
+                && admission.bound_incarnation == disk
+        })
+    }
+
     pub(crate) fn release_admission(&mut self, node: u8, disk: StorageIncarnation, op: u64) {
         if let Some(admission) = self.admissions.values_mut().find(|admission| {
             admission.slot.get() == node
@@ -970,14 +987,20 @@ impl ClusterState {
     }
 
     /// Mark the move in progress `operation_id` abandoned, because its
-    /// partition was deleted.
+    /// partition was deleted. No later move can take over the donors it
+    /// retains, so it lets go of them, also when it was abandoned before.
     pub(crate) fn abandon_move(&mut self, operation_id: u64, metadata_op: u64) {
         if let Some(record) = self
             .moves
             .get_mut(&operation_id)
-            .filter(|record| record.is_active())
+            .filter(|record| record.is_active() || record.holds_retained_donors())
         {
             record.phase = MovePhase::Abandoned;
+            record.retained_donors.clear();
+            // A donor that released or was waived is no member any more.
+            let members = node_mask(&record.source.members) | node_mask(&record.target.members);
+            record.released_nodes &= members;
+            record.waived_nodes &= members;
             record.updated_op = metadata_op;
             self.revision = metadata_op;
         }
@@ -1345,24 +1368,7 @@ impl ClusterState {
                 if let WireClusterAction::ReplaceNode { spare, .. } = request.action
                     && *node != spare
                 {
-                    if self.retired_static_slots() & node_mask(&[spare]) != 0 {
-                        return Err(IggyError::ClusterNodeStorageUnknown);
-                    }
-                    if self.is_member(*node, resolved.static_roster)
-                        && self
-                            .storage_incarnation(*node, resolved.static_roster)
-                            .is_some()
-                        && self.is_member(spare, resolved.static_roster)
-                        && self
-                            .storage_incarnation(spare, resolved.static_roster)
-                            .is_some()
-                        && self.removed_metadata_voter(spare).is_some()
-                    {
-                        return Err(IggyError::ClusterMetadataVoterRemoved);
-                    }
-                    if self.stores_copies(spare, resolved.static_roster, partitions) {
-                        return Err(IggyError::ClusterSpareInUse);
-                    }
+                    self.admit_spare(*node, spare, resolved.static_roster, partitions)?;
                 }
             }
             WireClusterAction::PromoteMetadataVoters(promotion) => {
@@ -1383,6 +1389,13 @@ impl ClusterState {
                             return Err(IggyError::ClusterMetadataVoterRemoved);
                         }
                     }
+                }
+            }
+            WireClusterAction::RemoveMetadataVoter { node, .. } => {
+                if self.is_metadata_voter(*node)
+                    && self.sweeps_for_another(*node, resolved.static_roster)
+                {
+                    return Err(IggyError::ClusterStoreObjectsHeld);
                 }
             }
             WireClusterAction::RedistributeNodes { nodes } => {
@@ -1409,7 +1422,6 @@ impl ClusterState {
             | WireClusterAction::CancelOperation { .. }
             | WireClusterAction::MovePartition(_)
             | WireClusterAction::MaintainNode { .. }
-            | WireClusterAction::RemoveMetadataVoter { .. }
             | WireClusterAction::BeginMigration { .. }
             | WireClusterAction::SealMigration { .. }
             | WireClusterAction::DecideMigration { .. }
@@ -1419,6 +1431,31 @@ impl ClusterState {
             | WireClusterAction::OpenImport { .. }
             | WireClusterAction::ImportCatalog(_)
             | WireClusterAction::ActivateRelease { .. } => {}
+        }
+        Ok(())
+    }
+
+    /// Check that `spare` can replace `node`.
+    fn admit_spare(
+        &self,
+        node: u8,
+        spare: u8,
+        static_roster: u32,
+        partitions: &StreamsInner,
+    ) -> Result<(), IggyError> {
+        if self.retired_static_slots() & node_mask(&[spare]) != 0 {
+            return Err(IggyError::ClusterNodeStorageUnknown);
+        }
+        if self.is_member(node, static_roster)
+            && self.storage_incarnation(node, static_roster).is_some()
+            && self.is_member(spare, static_roster)
+            && self.storage_incarnation(spare, static_roster).is_some()
+            && self.removed_metadata_voter(spare).is_some()
+        {
+            return Err(IggyError::ClusterMetadataVoterRemoved);
+        }
+        if self.stores_copies(spare, static_roster, partitions) {
+            return Err(IggyError::ClusterSpareInUse);
         }
         Ok(())
     }
@@ -1781,18 +1818,9 @@ impl ClusterState {
                 | ConfigurationError::LearnerConflict { .. }
                 | ConfigurationError::TooManyNodes { .. } => ManageClusterResult::InvalidCommand,
             })?;
-        if self.metadata_transitions.len() >= MAX_CLUSTER_OPERATIONS {
+        if self.metadata_transitions.len() >= cluster_history_limit() {
             let oldest = self
-                .metadata_transitions
-                .values()
-                .find(|record| {
-                    !record.is_open()
-                        && !record.source.members.iter().any(|node| {
-                            self.removed_metadata_voter(*node)
-                                .is_some_and(|removal| removal.operation_id == record.operation_id)
-                        })
-                })
-                .map(|record| record.operation_id)
+                .oldest_prunable_transition()
                 .ok_or(ManageClusterResult::HistoryFull)?;
             let _: Option<MetadataTransitionRecord> = self.metadata_transitions.remove(&oldest);
             self.requests
@@ -2020,6 +2048,15 @@ impl MetadataTransitionRecord {
     #[must_use]
     pub const fn is_confirmed(&self) -> bool {
         matches!(self.phase, BootstrapPhase::Confirmed { .. })
+    }
+
+    /// Whether the source voters handed over to the target.
+    #[must_use]
+    pub const fn is_cut(&self) -> bool {
+        matches!(
+            self.phase,
+            BootstrapPhase::Cut { .. } | BootstrapPhase::Confirmed { .. }
+        )
     }
 
     /// Whether the transition was cancelled before cutting.

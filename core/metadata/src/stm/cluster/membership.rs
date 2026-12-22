@@ -15,13 +15,20 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::{ClusterState, MovePhase, node_mask};
+use super::{ClusterState, MAX_CLUSTER_OPERATIONS, MetadataTransitionRecord, MovePhase, node_mask};
 use crate::stm::placement_operation::{PlacementPhase, PlacementRecord};
 use crate::stm::result::ManageClusterResult;
 use crate::stm::stream::StreamsInner;
 use consensus::BootstrapPhase;
 use iggy_binary_protocol::primitives::cluster::CLUSTER_NODE_SLOTS;
 use iggy_binary_protocol::requests::cluster::{WireClusterAction, WirePromoteMetadataVoters};
+#[cfg(any(test, feature = "simulator"))]
+use std::cell::Cell;
+
+#[cfg(any(test, feature = "simulator"))]
+thread_local! {
+    static HISTORY_LIMIT: Cell<usize> = const { Cell::new(MAX_CLUSTER_OPERATIONS) };
+}
 
 /// Why a metadata membership transition target cannot safely commit or elect.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -101,7 +108,87 @@ pub fn metadata_target_quorum_check(
     }
 }
 
+/// Lowers the kept history of metadata voter changes and of placement
+/// operations on this thread until it is dropped, so a test fills it in a few
+/// operations.
+#[cfg(any(test, feature = "simulator"))]
+pub struct ClusterHistoryLimit(usize);
+
+#[cfg(any(test, feature = "simulator"))]
+impl ClusterHistoryLimit {
+    /// Keep at most `limit` records of each.
+    #[must_use]
+    pub fn new(limit: usize) -> Self {
+        Self(HISTORY_LIMIT.replace(limit))
+    }
+}
+
+#[cfg(any(test, feature = "simulator"))]
+impl Drop for ClusterHistoryLimit {
+    fn drop(&mut self) {
+        HISTORY_LIMIT.set(self.0);
+    }
+}
+
+#[cfg(any(test, feature = "simulator"))]
+pub(in crate::stm) fn cluster_history_limit() -> usize {
+    HISTORY_LIMIT.get()
+}
+
+#[cfg(not(any(test, feature = "simulator")))]
+pub(in crate::stm) const fn cluster_history_limit() -> usize {
+    MAX_CLUSTER_OPERATIONS
+}
+
 impl ClusterState {
+    /// The closed metadata voter change that a full history drops first. The
+    /// newest cut stays, because a voter that catches up by state transfer
+    /// enters its configuration from that record. The removal of a disk goes
+    /// only when nothing else can, because it is the proof that a returning
+    /// disk asks for.
+    pub(super) fn oldest_prunable_transition(&self) -> Option<u64> {
+        let newest_cut = self
+            .metadata_transitions
+            .values()
+            .rev()
+            .find(|record| record.is_cut())
+            .map(|record| record.operation_id);
+        let prunable = || {
+            self.metadata_transitions.values().filter(|record| {
+                !record.is_open()
+                    && Some(record.operation_id) != newest_cut
+                    && !record.source.members.iter().any(|node| {
+                        self.removed_metadata_voter(*node)
+                            .is_some_and(|removal| removal.operation_id == record.operation_id)
+                    })
+            })
+        };
+        prunable()
+            .find(|record| !self.proves_removal(record))
+            .or_else(|| prunable().next())
+            .map(|record| record.operation_id)
+    }
+
+    /// Whether `record` is the removal that a returning disk would be told of.
+    fn proves_removal(&self, record: &MetadataTransitionRecord) -> bool {
+        record.is_cut()
+            && record
+                .source
+                .members
+                .iter()
+                .enumerate()
+                .filter(|(_, node)| !record.target.members.contains(node))
+                .any(|(index, node)| {
+                    let disk = if record.source.epoch == 0 {
+                        self.static_binding(*node)
+                    } else {
+                        record.source.incarnations.get(index).copied()
+                    };
+                    disk.and_then(|disk| self.metadata_removal_of(*node, disk))
+                        .is_some_and(|removal| removal.operation_id == record.operation_id)
+                })
+    }
+
     /// Return the next manual voter set only when ordinary admission can accept the change.
     #[must_use]
     pub fn proposed_metadata_target(

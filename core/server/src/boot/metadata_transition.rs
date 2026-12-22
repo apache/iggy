@@ -21,7 +21,7 @@ use crate::{metadata_bootstrap, retired_nodes};
 use configs::cluster::ClusterNodeConfig;
 use consensus::{
     BootstrapEndpoint, BootstrapPhase, Consensus, GroupConfiguration, MetadataBootstrap,
-    MetadataHandle, Sequencer as _, VsrConsensus,
+    MetadataHandle, Sequencer as _, VsrConsensus, quorum_replication,
 };
 use iggy_binary_protocol::PrepareHeader;
 use iggy_binary_protocol::requests::cluster::ReportClusterTransitionRequest;
@@ -34,7 +34,7 @@ use message_bus::{IggyMessageBus, MessageBus};
 use metadata::IggyMetadata;
 use metadata::impls::metadata::{StreamsFrontend, metadata_wal_head};
 use metadata::stm::cluster::{
-    ClusterState, MetadataTransitionRecord, metadata_target_quorum_check,
+    ClusterState, MetadataTransitionRecord, metadata_target_quorum_check, node_mask,
 };
 use server_common::Message;
 use shard::shards_table::ShardsTable;
@@ -95,13 +95,15 @@ enum MetadataStep {
         configuration: Box<GroupConfiguration>,
         view: u32,
     },
+    /// Ask the target voters that did not enter yet for their epoch.
+    AwaitTarget(Vec<u8>),
     Leave,
 }
 
 /// This node's metadata consensus, as the driver reads it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct LocalGroup {
-    primary: bool,
+    role: LocalRole,
     storage_verified: bool,
     view: u32,
     epoch: u64,
@@ -109,6 +111,16 @@ struct LocalGroup {
     idle_head: Option<u64>,
     /// Every promoted node was served the committed cut, or the wait ran out.
     learners_hold_cut: bool,
+    /// The nodes seen past this node's epoch, a node bitmask.
+    entered_nodes: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LocalRole {
+    Primary,
+    Backup,
+    /// Copies the group without a vote.
+    Learner,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -209,33 +221,19 @@ impl MetadataTransitionDriver {
             return false;
         };
         let now = consensus.message_bus().monotonic_now();
+        let entered_nodes = shard.nodes_past_metadata_epoch();
         let transition = metadata.mux_stm.streams().read(|state| {
             let cluster = &state.cluster;
-            let record = self.select_transition(cluster, consensus.configuration_epoch())?;
-            let local = LocalGroup {
-                primary: consensus.is_primary(),
-                storage_verified: metadata.applied_frontier().storage_verified(),
-                view: consensus.view(),
-                epoch: consensus.configuration_epoch(),
-                commit_min: consensus.commit_min(),
-                idle_head: consensus
-                    .pipeline_is_empty()
-                    .then(|| consensus.sequencer().current_sequence()),
-                learners_hold_cut: match record.phase {
-                    BootstrapPhase::Cut { cut_op, .. } if consensus.is_primary() => self
-                        .learners_hold_cut(record, now, |node| {
-                            metadata.learner_staged(node, cut_op)
-                        }),
-                    BootstrapPhase::Authorized
-                    | BootstrapPhase::Cut { .. }
-                    | BootstrapPhase::Confirmed { .. }
-                    | BootstrapPhase::Cancelled => true,
-                },
-            };
+            let record = self.select_transition(
+                cluster,
+                consensus.configuration_epoch(),
+                consensus.is_learner(),
+            )?;
+            let local = self.local_group(metadata, consensus, record, now, entered_nodes);
             let recover_storage = matches!(
                 record.phase,
                 BootstrapPhase::Confirmed { cut_op, .. } if local.commit_min > cut_op
-            );
+            ) && record.target.members.contains(&self.node);
             let step = self.next_step(cluster, record, &local);
             let target_check = matches!(step, MetadataStep::Cut(_))
                 .then(|| (record.target.members.clone(), record.primary_node));
@@ -288,6 +286,10 @@ impl MetadataTransitionDriver {
                     .await;
                 false
             }
+            MetadataStep::AwaitTarget(nodes) => {
+                shard.ask_metadata_epoch(&nodes).await;
+                false
+            }
             MetadataStep::Leave => {
                 warn!(
                     operation_id,
@@ -297,6 +299,49 @@ impl MetadataTransitionDriver {
                 );
                 true
             }
+        }
+    }
+
+    fn local_group<B, J, S, M, SB>(
+        &self,
+        metadata: &IggyMetadata<VsrConsensus<B>, J, S, M, SB>,
+        consensus: &VsrConsensus<B>,
+        record: &MetadataTransitionRecord,
+        now: Instant,
+        entered_nodes: u32,
+    ) -> LocalGroup
+    where
+        B: MessageBus + Clone + 'static,
+        J: JournalHandle,
+        J::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+        M: RestorableMetadataStm,
+        SB: SuperblockStore,
+    {
+        let role = if consensus.is_learner() {
+            LocalRole::Learner
+        } else if consensus.is_primary() {
+            LocalRole::Primary
+        } else {
+            LocalRole::Backup
+        };
+        LocalGroup {
+            role,
+            storage_verified: metadata.applied_frontier().storage_verified(),
+            view: consensus.view(),
+            epoch: consensus.configuration_epoch(),
+            commit_min: consensus.commit_min(),
+            idle_head: consensus
+                .pipeline_is_empty()
+                .then(|| consensus.sequencer().current_sequence()),
+            learners_hold_cut: match record.phase {
+                BootstrapPhase::Cut { cut_op, .. } if role == LocalRole::Primary => self
+                    .learners_hold_cut(record, now, |node| metadata.learner_staged(node, cut_op)),
+                BootstrapPhase::Authorized
+                | BootstrapPhase::Cut { .. }
+                | BootstrapPhase::Confirmed { .. }
+                | BootstrapPhase::Cancelled => true,
+            },
+            entered_nodes,
         }
     }
 
@@ -323,6 +368,7 @@ impl MetadataTransitionDriver {
                     MetadataStep::Report(_) => "Report",
                     MetadataStep::Cut(_) => "Cut",
                     MetadataStep::Enter { .. } => "Enter",
+                    MetadataStep::AwaitTarget(_) => "AwaitTarget",
                     MetadataStep::Leave => "Leave",
                 },
                 "Metadata voter transition"
@@ -586,11 +632,17 @@ impl MetadataTransitionDriver {
         M: RestorableMetadataStm,
         SB: SuperblockStore,
     {
-        match consensus.enter_configuration_in_place(*configuration, view) {
+        let entered = if configuration.members().member(self.node).is_some() {
+            consensus.enter_configuration_in_place(*configuration, view)
+        } else {
+            consensus.follow_configuration_in_place(*configuration, view)
+        };
+        match entered {
             Ok(()) => {
                 // The entered view's log is the WAL through the cut, so it is
                 // proven here and no view change certifies it.
                 if !consensus.awaits_recovery_view()
+                    && !consensus.is_learner()
                     && let Some(journal) = metadata.journal.as_ref()
                 {
                     let (op, checksum) = metadata_wal_head(journal.handle(), u64::MAX);
@@ -620,6 +672,7 @@ impl MetadataTransitionDriver {
         &self,
         cluster: &'a ClusterState,
         local_epoch: u64,
+        learner: bool,
     ) -> Option<&'a MetadataTransitionRecord> {
         cluster
             .removed_metadata_voter(self.node)
@@ -629,7 +682,7 @@ impl MetadataTransitionDriver {
                         record.phase,
                         BootstrapPhase::Cut { .. } | BootstrapPhase::Confirmed { .. }
                     ) && record.target.epoch > local_epoch
-                        && record.target.members.contains(&self.node)
+                        && (learner || record.target.members.contains(&self.node))
                 })
             })
             .or_else(|| cluster.metadata_transitions.values().next_back())
@@ -641,10 +694,13 @@ impl MetadataTransitionDriver {
         record: &MetadataTransitionRecord,
         local: &LocalGroup,
     ) -> MetadataStep {
-        let Some(wanted) = self.wanted_record(cluster, record) else {
+        let Some(wanted) = self.wanted_record(cluster, record, local) else {
             return MetadataStep::Idle;
         };
         if self.recorded.borrow().as_ref() != Some(&wanted) {
+            if let Some(nodes) = self.awaited_target_voters(record, local) {
+                return MetadataStep::AwaitTarget(nodes);
+            }
             return MetadataStep::Record(Box::new(wanted));
         }
         match record.phase {
@@ -663,16 +719,45 @@ impl MetadataTransitionDriver {
         }
     }
 
+    /// The target voters this removed voter still waits for before it records
+    /// the cut, `None` when it waits for none. A recorded cut refuses the next
+    /// boot, so until as many voters entered as the target needs to commit, this
+    /// node may be the only one that knows that the cut committed.
+    fn awaited_target_voters(
+        &self,
+        record: &MetadataTransitionRecord,
+        local: &LocalGroup,
+    ) -> Option<Vec<u8>> {
+        if !matches!(record.phase, BootstrapPhase::Cut { .. })
+            || !record.source.members.contains(&self.node)
+            || record.target.members.contains(&self.node)
+        {
+            return None;
+        }
+        let (entered, awaited): (Vec<u8>, Vec<u8>) = record
+            .target
+            .members
+            .iter()
+            .partition(|node| local.entered_nodes & node_mask(&[**node]) != 0);
+        let voters = u8::try_from(record.target.members.len()).unwrap_or(u8::MAX);
+        (entered.len() < quorum_replication(voters)).then_some(awaited)
+    }
+
     /// The bootstrap record this node keeps for `record`, `None` when the
-    /// transition does not involve it.
+    /// transition does not involve it. A learner that the transition does not
+    /// name keeps the cut that it has yet to follow.
     fn wanted_record(
         &self,
         cluster: &ClusterState,
         record: &MetadataTransitionRecord,
+        local: &LocalGroup,
     ) -> Option<MetadataBootstrap> {
-        if !record.source.members.contains(&self.node)
-            && !record.target.members.contains(&self.node)
-        {
+        let named = record.source.members.contains(&self.node)
+            || record.target.members.contains(&self.node);
+        let follows = local.role == LocalRole::Learner
+            && record.target.epoch > local.epoch
+            && record.is_cut();
+        if !named && !follows {
             return None;
         }
         let source = GroupConfiguration::try_from(&record.source).ok()?;
@@ -710,7 +795,7 @@ impl MetadataTransitionDriver {
                 incarnation: self.storage.into(),
             });
         }
-        if !local.primary
+        if local.role != LocalRole::Primary
             || local.epoch != record.source.epoch
             || record.staged_nodes & promoted != promoted
         {
@@ -724,8 +809,9 @@ impl MetadataTransitionDriver {
         })
     }
 
-    /// A target member enters once it holds the cut, the source primary once
-    /// every promoted node holds it too, and the target primary confirms.
+    /// A target member or a learner enters once it holds the cut, the source
+    /// primary once every promoted node holds it too, and the target primary
+    /// confirms.
     fn cut_step(
         &self,
         record: &MetadataTransitionRecord,
@@ -734,18 +820,15 @@ impl MetadataTransitionDriver {
         cut_op: u64,
         target_view: u32,
     ) -> MetadataStep {
-        if !record.target.members.contains(&self.node) {
-            return if record.source.members.contains(&self.node) {
-                MetadataStep::Leave
-            } else {
-                MetadataStep::Idle
-            };
+        if record.source.members.contains(&self.node) && !record.target.members.contains(&self.node)
+        {
+            return MetadataStep::Leave;
         }
         let target_epoch = record.target.epoch;
         if local.epoch < target_epoch {
             if local.commit_min < cut_op
                 || local.idle_head != Some(local.commit_min)
-                || (local.primary && !local.learners_hold_cut)
+                || (local.role == LocalRole::Primary && !local.learners_hold_cut)
             {
                 return MetadataStep::Idle;
             }
@@ -754,7 +837,8 @@ impl MetadataTransitionDriver {
                 view: target_view,
             };
         }
-        if record.is_confirmed() || local.epoch != target_epoch || !local.primary {
+        if record.is_confirmed() || local.epoch != target_epoch || local.role != LocalRole::Primary
+        {
             return MetadataStep::Idle;
         }
         MetadataStep::Report(ReportClusterTransitionRequest::MetadataConfirmed {
@@ -1105,6 +1189,103 @@ mod tests {
     }
 
     #[test]
+    fn given_a_learner_that_a_cut_does_not_name_when_stepping_should_record_and_follow_it() {
+        let state = cluster(
+            BootstrapPhase::Cut {
+                cut_op: 40,
+                cut_view: 4,
+                target_view: 5,
+            },
+            1 << 31,
+        );
+        let record = &state.metadata_transitions[&20];
+        let following = LocalGroup {
+            role: LocalRole::Learner,
+            ..backup(1)
+        };
+        let node = driver(4, None);
+        assert_eq!(
+            node.next_step(&state, record, &backup(1)),
+            MetadataStep::Idle
+        );
+        let MetadataStep::Record(bootstrap) = node.next_step(&state, record, &following) else {
+            panic!("the learner records the cut before it follows");
+        };
+        assert_eq!(bootstrap.node, 4);
+        let recorded_node = driver(4, Some(*bootstrap));
+        let behind = LocalGroup {
+            commit_min: 39,
+            ..following
+        };
+        assert_eq!(
+            recorded_node.next_step(&state, record, &behind),
+            MetadataStep::Idle
+        );
+        assert!(matches!(
+            recorded_node.next_step(&state, record, &following),
+            MetadataStep::Enter { view: 5, .. }
+        ));
+        let followed = LocalGroup {
+            epoch: 2,
+            ..following
+        };
+        assert_eq!(
+            recorded_node.next_step(&state, record, &followed),
+            MetadataStep::Idle
+        );
+
+        let authorized = cluster(BootstrapPhase::Authorized, 0);
+        assert_eq!(
+            driver(4, None).next_step(
+                &authorized,
+                &authorized.metadata_transitions[&20],
+                &following
+            ),
+            MetadataStep::Idle
+        );
+    }
+
+    #[test]
+    fn given_a_removed_voter_when_the_cut_commits_should_leave_once_enough_target_voters_entered() {
+        let mut state = cluster(
+            BootstrapPhase::Cut {
+                cut_op: 40,
+                cut_view: 4,
+                target_view: 5,
+            },
+            0,
+        );
+        let transition = state.metadata_transitions.get_mut(&20).unwrap();
+        transition.source = transition.target.clone();
+        transition.source.epoch = 1;
+        let _node = transition.target.members.remove(1);
+        let _disk = transition.target.incarnations.remove(1);
+        let record = &state.metadata_transitions[&20];
+        let node = driver(7, None);
+        for (entered_nodes, awaited) in [(0, vec![0, 31]), (1, vec![31])] {
+            let local = LocalGroup {
+                entered_nodes,
+                ..primary(1)
+            };
+            assert_eq!(
+                node.next_step(&state, record, &local),
+                MetadataStep::AwaitTarget(awaited)
+            );
+        }
+        let entered = LocalGroup {
+            entered_nodes: 1 | 1 << 31,
+            ..primary(1)
+        };
+        let MetadataStep::Record(bootstrap) = node.next_step(&state, record, &entered) else {
+            panic!("the target can commit without this voter");
+        };
+        assert_eq!(
+            driver(7, Some(*bootstrap)).next_step(&state, record, &backup(1)),
+            MetadataStep::Leave
+        );
+    }
+
+    #[test]
     fn given_a_removed_voter_when_recovering_should_require_the_exact_disk_and_transition() {
         let mut state = cluster(
             BootstrapPhase::Confirmed {
@@ -1341,6 +1522,7 @@ mod tests {
             | MetadataStep::Report(_)
             | MetadataStep::Cut(_)
             | MetadataStep::Enter { .. }
+            | MetadataStep::AwaitTarget(_)
             | MetadataStep::Leave) => panic!("expected a record, got {other:?}"),
         }
     }
@@ -1381,19 +1563,20 @@ mod tests {
 
     const fn backup(epoch: u64) -> LocalGroup {
         LocalGroup {
-            primary: false,
+            role: LocalRole::Backup,
             storage_verified: true,
             view: 4,
             epoch,
             commit_min: 40,
             idle_head: Some(40),
             learners_hold_cut: true,
+            entered_nodes: 0,
         }
     }
 
     const fn primary(epoch: u64) -> LocalGroup {
         LocalGroup {
-            primary: true,
+            role: LocalRole::Primary,
             ..backup(epoch)
         }
     }
@@ -1465,7 +1648,7 @@ mod tests {
             PathBuf::new(),
         );
         let selected = driver
-            .select_transition(&cluster, 0)
+            .select_transition(&cluster, 0, false)
             .expect("selected transition");
         assert_eq!(
             selected.operation_id, 20,
@@ -1482,7 +1665,7 @@ mod tests {
             PathBuf::new(),
         );
         let learner_selected = learner
-            .select_transition(&cluster, 0)
+            .select_transition(&cluster, 0, false)
             .expect("learner selected transition");
         assert_eq!(learner_selected.operation_id, 30);
     }

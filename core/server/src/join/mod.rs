@@ -282,6 +282,9 @@ async fn join_with(
     }
     let secret = cluster.join.secret.parse().map_err(JoinError::Secret)?;
     let ctx = joiner_ctx(config)?;
+    let disk_minted = storage_identity::load(&directory, cluster_id, slot)
+        .await?
+        .is_none();
     let identity = storage_identity::load_or_mint(&directory, cluster_id, slot).await?;
     let request = JoinRequest {
         operation_id: cluster.join.operation_id,
@@ -324,6 +327,7 @@ async fn join_with(
             .filter(|member| !member.storage_incarnation.is_bound())
             .map(|member| (member.slot, member.endpoint))
             .collect(),
+        disk_minted,
     };
     if !voters_match(config, &record) {
         return Err(JoinError::SeedVoterMismatch {

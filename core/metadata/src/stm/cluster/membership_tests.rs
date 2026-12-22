@@ -462,3 +462,99 @@ fn given_a_legacy_cancel_admission_when_targeting_a_move_or_metadata_transition_
         BootstrapPhase::Cancelled
     );
 }
+
+#[test]
+fn given_a_reused_slot_when_the_transition_history_fills_should_keep_the_removal_of_the_old_disk() {
+    let _limit = ClusterHistoryLimit::new(4);
+    let mut inner = learner_fixture();
+    let old_disk = StorageIncarnation::from(0x13_u128);
+    let _promotion = reply(&promote(&mut inner, 20, &[3], 0));
+    publish(&mut inner, 20, &[(3, 0x13)], 0);
+    let _removal = reply(&remove_voter(&mut inner, 25, 3, 0));
+    publish(&mut inner, 25, &[], 0);
+    let release = resolved_request(
+        33,
+        inner.cluster.revision,
+        WireClusterAction::EvacuateNode { node: 3 },
+    );
+    let _released = reply(&apply_at(&mut inner, &release, client(33)));
+    inner
+        .advance_placement(33, 33, WirePlacementStep::Settle, 34, START_US)
+        .expect("evacuation settles");
+    bound_learner(&mut inner, 36, 3, 0x23, "10.0.0.33");
+    assert!(inner.cluster.removed_metadata_voter(3).is_none());
+
+    let removal = |streams: &StreamsInner| {
+        streams
+            .cluster
+            .metadata_removal_of(3, old_disk)
+            .map(|record| record.operation_id)
+    };
+    for op in (38..58).step_by(2) {
+        cancelled_promotion(&mut inner, op, &[3]);
+        assert_eq!(removal(&inner), Some(25), "promotion {op}");
+        assert!(inner.cluster.metadata_transitions.len() <= 4);
+        inner.cluster.validate().expect("valid history");
+    }
+}
+
+#[test]
+fn given_a_history_of_removals_when_it_fills_should_drop_the_oldest_and_keep_the_newest_cut() {
+    let _limit = ClusterHistoryLimit::new(4);
+    let mut inner = learner_fixture();
+    let mut removals = Vec::new();
+    let mut op = 20;
+    for life in 0..4_u128 {
+        let disk = 0x13 + life * 0x10;
+        if life > 0 {
+            bound_learner(&mut inner, op, 3, disk, "10.0.0.33");
+            op += 2;
+        }
+        let _promotion = reply(&promote(&mut inner, op, &[3], 0));
+        publish(&mut inner, op, &[(3, disk)], 0);
+        op += 5;
+        let _removal = reply(&remove_voter(&mut inner, op, 3, 0));
+        publish(&mut inner, op, &[], 0);
+        removals.push((StorageIncarnation::from(disk), op));
+        op += 5;
+        let release = resolved_request(
+            u128::from(op),
+            inner.cluster.revision,
+            WireClusterAction::EvacuateNode { node: 3 },
+        );
+        let _released = reply(&apply_at(&mut inner, &release, client(op)));
+        inner
+            .advance_placement(op, op, WirePlacementStep::Settle, op + 1, START_US)
+            .expect("evacuation settles");
+        op += 2;
+        inner.cluster.validate().expect("valid history");
+    }
+    let kept: Vec<Option<u64>> = removals
+        .iter()
+        .map(|(disk, _)| {
+            inner
+                .cluster
+                .metadata_removal_of(3, *disk)
+                .map(|record| record.operation_id)
+        })
+        .collect();
+    assert_eq!(
+        kept,
+        [
+            None,
+            Some(removals[1].1),
+            Some(removals[2].1),
+            Some(removals[3].1)
+        ]
+    );
+}
+
+fn cancelled_promotion(inner: &mut StreamsInner, op: u64, nodes: &[u8]) {
+    let _promotion = reply(&promote(inner, op, nodes, 0));
+    let revision = inner.cluster.revision;
+    let _cancelled = reply(&apply_at(
+        inner,
+        &cancel(u128::from(op + 1), revision, op),
+        client(op + 1),
+    ));
+}

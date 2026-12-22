@@ -18,10 +18,11 @@
 use super::{
     BoundSession, IggyMetadata, MetadataSubmitError, StreamsFrontend, build_logout_request_message,
     build_partition_completion_request_message, build_prepare_message,
-    build_register_request_message, resolve_replication_factor, unreplayable_secret_refusal,
-    validate_partitions_limit,
+    build_register_request_message, resolve_replication_factor, static_roster_mask,
+    unreplayable_secret_refusal, validate_partitions_limit,
 };
 use crate::impls::metadata::MetadataCutSeal;
+use crate::impls::metadata::placement_admission::pending_headers;
 use crate::stm::StateMachine;
 use crate::stm::cluster::{BootstrapPhase, NodeBinding};
 use crate::stm::consumer_group::CompleteConsumerGroupRevocationRequest;
@@ -56,6 +57,7 @@ use message_bus::{ClientKind, MessageBus};
 use server_common::Message;
 use server_common::iobuf::Owned;
 use std::mem::size_of;
+use tracing::debug;
 
 impl<B, J, S, M, SB> IggyMetadata<VsrConsensus<B>, J, S, M, SB>
 where
@@ -850,6 +852,20 @@ where
         storage_incarnation: StorageIncarnation,
         certificate: Option<[u8; 32]>,
     ) -> Result<NodeBinding, MetadataSubmitError> {
+        // Apply knows a released disk only by its receipt, which is pruned.
+        let released = self.mux_stm.streams().read(|inner| {
+            inner
+                .cluster
+                .admission(operation_id)
+                .is_some_and(|admission| {
+                    inner
+                        .cluster
+                        .is_released_disk(admission.slot.get(), storage_incarnation)
+                })
+        });
+        if released {
+            return Ok(NodeBinding::Refused(IggyError::ClusterAdmissionRefused));
+        }
         let body = BindClusterNodeRequest {
             certificate,
             operation_id,
@@ -893,10 +909,62 @@ where
             self.check_pending_placement_changes()
                 .map_err(|_| MetadataSubmitError::InProgress)?;
         }
+        self.check_departing_duties(request)?;
         let reply = self
             .submit_internal_operation(Operation::ReportClusterTransition, &request.to_bytes())
             .await?;
         Ok(iggy_binary_protocol::result_code(reply.body()) == Some(0))
+    }
+
+    /// Refuse a report that gives a store duty to a voter that the open
+    /// metadata transition removes, and the cut while such a voter holds one.
+    /// A cut also waits for each uncommitted op that can start one.
+    fn check_departing_duties(
+        &self,
+        report: &ReportClusterTransitionRequest,
+    ) -> Result<(), MetadataSubmitError> {
+        let consensus = self
+            .consensus
+            .as_ref()
+            .ok_or(MetadataSubmitError::NotPrimary)?;
+        let streams = self.mux_stm.streams();
+        let static_nodes = self.static_roster.get();
+        let roster = static_roster_mask(static_nodes.unwrap_or_else(|| consensus.replica_count()));
+        let holder =
+            streams.read(|inner| inner.cluster.departing_duty_holder(report, roster, inner));
+        let cut = matches!(report, ReportClusterTransitionRequest::MetadataCut { .. });
+        if let Some(node) = holder {
+            if cut {
+                debug!(
+                    node,
+                    "Node {node} still has a store duty, so its removal from the metadata voters waits."
+                );
+            } else {
+                debug!(
+                    node,
+                    kind = ?report.kind(),
+                    "Node {node} is leaving the metadata voters, so it takes over no store duty."
+                );
+            }
+            return Err(MetadataSubmitError::DepartingVoterDuty);
+        }
+        let removes = cut && streams.read(|inner| inner.cluster.departing_voters() != 0);
+        if removes {
+            let changes = pending_headers(consensus, |header| {
+                matches!(
+                    header.operation,
+                    Operation::CreateTopicWithAssignments
+                        | Operation::UpdateTopicResolved
+                        | Operation::ShadowTopic
+                        | Operation::ManageClusterResolved
+                )
+            })
+            .map_err(|_| MetadataSubmitError::NotCaughtUp)?;
+            if !changes.is_empty() {
+                return Err(MetadataSubmitError::NotCaughtUp);
+            }
+        }
+        Ok(())
     }
 
     /// Submit a replicated `TruncatePartition` originated by the server (the
