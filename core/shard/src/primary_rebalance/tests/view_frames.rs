@@ -246,6 +246,20 @@ fn replica_states() -> [(&'static str, VsrConsensus<Rc<RecordingBus>>); 4] {
     ]
 }
 
+fn do_view_change_header(view: u32, sender: u8, flags: u8) -> DoViewChangeHeader {
+    *Message::<DoViewChangeHeader>::new(HEADER_SIZE)
+        .transmute_header(|_, header: &mut DoViewChangeHeader| {
+            header.cluster = CLUSTER;
+            header.group = GROUP;
+            header.view = view;
+            header.replica = sender;
+            header.flags = flags;
+            header.command = Command::DoViewChange;
+            header.size = u32::try_from(HEADER_SIZE).unwrap();
+        })
+        .header()
+}
+
 /// The shard drops view frames that consensus ignores, by rules that mirror
 /// those of consensus. Each frame a rule drops goes to consensus here, so a
 /// consensus that starts to act on one fails this test.
@@ -280,17 +294,7 @@ fn given_a_view_frame_the_shard_drops_when_consensus_handles_it_should_change_no
                 DoViewChangeHeader::FLAG_LOG_SCANNED,
             ] {
                 for (state, consensus) in replica_states() {
-                    let header = *Message::<DoViewChangeHeader>::new(HEADER_SIZE)
-                        .transmute_header(|_, header: &mut DoViewChangeHeader| {
-                            header.cluster = CLUSTER;
-                            header.group = GROUP;
-                            header.view = view;
-                            header.replica = sender;
-                            header.flags = flags;
-                            header.command = Command::DoViewChange;
-                            header.size = u32::try_from(HEADER_SIZE).unwrap();
-                        })
-                        .header();
+                    let header = do_view_change_header(view, sender, flags);
                     if !crate::view_changes::ignores_do_view_change(&consensus, &header, &[]) {
                         continue;
                     }
@@ -343,19 +347,22 @@ fn given_a_view_frame_the_shard_drops_when_consensus_handles_it_should_change_no
     ] {
         assert!(dropped.contains(&expected), "not dropped: {expected}");
     }
-    // Only a primary that keeps its view refuses the vote of a backup for
-    // sure, so consensus judges the votes that reach these two.
-    for state in ["primary that voted", "primary that ceded"] {
-        for frame in [
-            format!("start_view_change({}) of 2", VIEW + 1),
-            format!(
-                "do_view_change({}, {}) of 2",
-                VIEW + 1,
-                DoViewChangeHeader::FLAG_UNTRUSTED_LOG
+}
+
+/// Only a primary that keeps its view refuses the vote of a backup for sure,
+/// so consensus judges the votes that reach the others.
+#[test]
+fn given_a_primary_that_voted_or_ceded_when_a_backup_votes_should_leave_the_vote_to_consensus() {
+    let vote = do_view_change_header(VIEW + 1, 2, DoViewChangeHeader::FLAG_UNTRUSTED_LOG);
+    for (state, consensus) in replica_states() {
+        let refuses = state == "primary";
+        assert_eq!(
+            (
+                crate::view_changes::primary_refuses_vote(&consensus, 2, VIEW + 1),
+                crate::view_changes::ignores_do_view_change(&consensus, &vote, &[]),
             ),
-        ] {
-            let kept = format!("{state}: {frame}");
-            assert!(!dropped.contains(&kept), "dropped: {kept}");
-        }
+            (refuses, refuses),
+            "{state}"
+        );
     }
 }
