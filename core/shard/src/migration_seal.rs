@@ -240,10 +240,10 @@ where
                 }
             }
         }
-        self.report_pending_unseal_acks(disk);
+        self.report_pending_unseal_acks();
     }
 
-    fn report_pending_unseal_acks(&self, disk: iggy_common::StorageIncarnation) {
+    fn report_pending_unseal_acks(&self) {
         let node = self.partition_consensus.self_replica_id;
         if !self
             .plane
@@ -302,7 +302,7 @@ where
             state
                 .cluster
                 .migration
-                .pending_unseal_acks_for(node, disk, &local, PARTITION_BATCH)
+                .pending_unseal_acks_for(node, &local, PARTITION_BATCH)
         });
         for (operation_id, key, unseal_op) in pending {
             self.forward_metadata_submit(MetadataSubmit::ReportClusterTransition(
