@@ -16,6 +16,9 @@
 // under the License.
 
 use super::*;
+use consensus::ConfigurationEpoch;
+use iggy_common::IggyError;
+use partitions::handover::GroupCut;
 
 /// One cap holds the bytes of every send that has not reached its
 /// partition, whether its object is open, waits for an upload or uploads.
@@ -268,6 +271,75 @@ async fn given_a_primary_that_takes_no_requests_when_a_send_arrives_should_answe
         assert_eq!(owner.metrics().fresh_load_value(), (0, 1, 0, 0));
     })
     .await;
+}
+
+/// Commit the cut of a move of the partition [`namespace`], as its drained
+/// primary does. It leads the source, which the cut seals.
+async fn seal_source(owner: &IoTestShard) {
+    const NEXT_EPOCH: u64 = 1;
+    let target = GroupConfiguration::new(
+        ConfigurationEpoch::from(NEXT_EPOCH),
+        ReplicaSet::new(&[0, 1, 2]).unwrap(),
+        &[100, 101, 102].map(StorageIncarnation::from),
+    )
+    .unwrap();
+    let cut = GroupCut {
+        authorized_op: 1,
+        source_epoch: ConfigurationEpoch::STATIC,
+        target,
+        designated: 0,
+    };
+    let partitions = owner.plane.partitions();
+    let request = {
+        let partition = partitions.get_mut_by_ns(&namespace()).unwrap();
+        partition.begin_handover_drain(std::time::Instant::now() + Duration::from_secs(60));
+        partition.cut_request(&cut, 1).unwrap()
+    };
+    owner.senders[0]
+        .try_send(ShardFrame::lifecycle(LifecycleFrame::PartitionSubmit {
+            request,
+            reply: channel(1).0,
+            attachment: None,
+        }))
+        .unwrap();
+    until(owner, |owner| {
+        let partition = owner.plane.partitions().get_by_ns(&namespace()).unwrap();
+        partition.sealed_source()
+    })
+    .await;
+    partitions
+        .get_mut_by_ns(&namespace())
+        .unwrap()
+        .end_handover_drain();
+}
+
+/// The sealed source still has a primary in normal status, which refuses
+/// every send. One stored first would leave its claim on offsets that the
+/// target of the move gives to other messages.
+#[compio::test]
+async fn given_a_source_that_its_move_sealed_when_a_send_arrives_should_answer_it_and_upload_nothing()
+ {
+    let directory = tempfile::tempdir().unwrap();
+    let owner = Box::pin(placing_owner(directory.path())).await;
+    let uploader = TestUploader::new();
+    owner.set_fresh_uploader(Some(uploader.clone()));
+
+    let answer = pumped(&owner, async {
+        seal_source(&owner).await;
+        let answer = submit_send(&owner, 1, 100);
+        until(&owner, |_| !answer.is_empty()).await;
+        answer
+    })
+    .await;
+
+    let answer = answer.try_recv().unwrap().unwrap();
+    let answer = answer.try_into_typed::<ReplyHeader>().unwrap();
+    assert_eq!(
+        answer.header().status,
+        IggyError::TransientNotAccepted.as_code()
+    );
+    assert_eq!(uploader.store().keys(), Vec::<String>::new());
+    assert_eq!(owner.metrics().fresh_load_value(), (0, 1, 0, 0));
 }
 
 /// The sends of a partition that stops taking requests are answered while

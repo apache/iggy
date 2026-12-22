@@ -202,6 +202,9 @@ where
     /// it stores a send's messages, and again before it hands the request
     /// over.
     ///
+    /// A group with an [open cut](Self::open_cut) takes none: the object of
+    /// a send it refused would keep a claim on offsets of the partition.
+    ///
     /// It does not ask whether the partition places its next send: a send
     /// that was uploading when the partition stopped placing still commits
     /// as placed.
@@ -211,6 +214,7 @@ where
             && !self.refuses_requests()
             && self.takes_messages_of_its_topic()
             && !self.holds_whole_batches_above_the_stored_floor()
+            && self.open_cut().is_none()
     }
 
     /// Whether a send would go to the object store for this partition but
@@ -223,6 +227,7 @@ where
             && !self.refuses_requests()
             && self.takes_messages_of_its_topic()
             && self.holds_whole_batches_above_the_stored_floor()
+            && self.open_cut().is_none()
     }
 
     /// Whether this replica proves the placed batches its partition
