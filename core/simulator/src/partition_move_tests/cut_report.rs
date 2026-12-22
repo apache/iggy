@@ -17,6 +17,8 @@
 
 use super::*;
 use iggy_binary_protocol::primitives::cluster::PartitionStoreBlocker;
+use server_common::tracing_capture::{LoggedEvent, logged_events};
+use tracing::Level;
 
 const STORE_SEED: u64 = 0x5EED_B070;
 const CONTROL_STEPS: usize = 6_000;
@@ -28,6 +30,9 @@ const PARTIAL_MOVES: [(u8, u8); 4] = [(3, 2), (4, 2), (6, 3), (7, 4)];
 const ONE_LEAVES: (u8, u8) = (3, 1);
 /// Enough for a committed cut to reach metadata, and less than a heartbeat timeout.
 const REPORT_STEPS: usize = 200;
+/// Twice as long as a source waits for a target node to hold its cut before it
+/// warns.
+const UNHELD_CUT_STEPS: usize = 2_000;
 
 #[test]
 fn given_a_journaled_cut_when_the_source_store_check_fails_before_the_report_should_confirm_without_reopening()
@@ -204,6 +209,59 @@ fn given_the_only_staying_voter_down_when_the_cut_commits_should_confirm_from_th
     finish_move(&mut moving, operation, cut_op, "the staying voter returned");
 }
 
+/// Metadata shows this move in staging without a cut, so the log must name the
+/// nodes that can end the wait. Here the staying voter ends it. After a wait
+/// this long an incoming node needs a state transfer, which no simulated
+/// partition serves.
+#[test]
+fn given_a_cut_that_every_target_copy_missed_when_the_wait_lasts_should_warn_once_and_name_the_target_nodes()
+ {
+    const CASE: &str = "the staying voter returns";
+    let (copies, leaving) = PARTIAL_MOVES[0];
+    let mut moving = partial_move(copies, leaving);
+    let operation = moving.admit();
+    let target = moving.target.clone();
+    let holding = moving.source[..usize::from(leaving)].to_vec();
+    let cut_op = commit_cut_on(&holding, &target, &mut moving, operation, CASE);
+
+    assert_eq!(restore_warnings(&mut moving, REPORT_STEPS), []);
+    let warnings = restore_warnings(&mut moving, UNHELD_CUT_STEPS);
+    let named: Vec<_> = warnings
+        .iter()
+        .map(|warning| (warning.field("operation_id"), warning.field("target_nodes")))
+        .collect();
+    assert_eq!(
+        named,
+        [(
+            Some(operation.to_string().as_str()),
+            Some(format!("{target:?}").as_str())
+        )]
+    );
+    assert_eq!(moving.record(operation).phase, MovePhase::Staging);
+
+    moving.set_source_drops(target[0], None);
+    let recorded = (0..MOVE_STEPS).any(|_| {
+        moving.sim.step();
+        moving.record(operation).phase != MovePhase::Staging
+    });
+    assert!(recorded, "{CASE}: still waits: {:?}", moving.states());
+    for &node in &target {
+        moving.set_source_drops(node, None);
+    }
+    finish_move(&mut moving, operation, cut_op, CASE);
+}
+
+/// The warnings logged within `steps` that name the nodes to restore.
+fn restore_warnings(moving: &mut Moving, steps: usize) -> Vec<LoggedEvent> {
+    let mut events = logged_events(|| {
+        for _ in 0..steps {
+            moving.sim.step();
+        }
+    });
+    events.retain(|event| event.level == Level::WARN && event.field("target_nodes").is_some());
+    events
+}
+
 /// The only target copy that receives the cut before the restart.
 #[derive(Debug, Clone, Copy)]
 enum Holder {
@@ -279,30 +337,9 @@ fn restart_nodes_after_cut(
         .copied()
         .filter(|node| Some(*node) != holder)
         .collect();
-    let isolated = (0..MOVE_STEPS).any(|_| {
-        moving.sim.step();
-        let drains = moving.drains(&moving.record(operation));
-        if drains {
-            for &node in &missing {
-                moving.set_source_drops(node, Some(is_moved_group));
-            }
-        }
-        drains
-    });
-    assert!(isolated, "{case}: never drained: {:?}", moving.states());
-
     let leaving = moving.source[..usize::from(leaving)].to_vec();
     let holding: Vec<u8> = leaving.iter().copied().chain(holder).collect();
-    let committed = (0..MOVE_STEPS).any(|_| {
-        moving.sim.step();
-        holding
-            .iter()
-            .all(|&node| moving.committed_cut(node).is_some())
-    });
-    assert!(committed, "{case}: no cut committed: {:?}", moving.states());
-    let cut_op = moving
-        .committed_cut(holding[0])
-        .expect("a leaving voter holds the cut");
+    let cut_op = commit_cut_on(&holding, &missing, &mut moving, operation, &case);
     for _ in 0..REPORT_STEPS {
         moving.sim.step();
     }
@@ -343,6 +380,38 @@ fn restart_nodes_after_cut(
         moving.set_source_drops(node, None);
     }
     finish_move(&mut moving, operation, cut_op, &case);
+}
+
+/// Commit the cut on the `holding` nodes while the `missing` nodes receive
+/// nothing of it. Returns the op of the cut.
+fn commit_cut_on(
+    holding: &[u8],
+    missing: &[u8],
+    moving: &mut Moving,
+    operation: u64,
+    case: &str,
+) -> u64 {
+    let isolated = (0..MOVE_STEPS).any(|_| {
+        moving.sim.step();
+        let drains = moving.drains(&moving.record(operation));
+        if drains {
+            for &node in missing {
+                moving.set_source_drops(node, Some(is_moved_group));
+            }
+        }
+        drains
+    });
+    assert!(isolated, "{case}: never drained: {:?}", moving.states());
+    let committed = (0..MOVE_STEPS).any(|_| {
+        moving.sim.step();
+        holding
+            .iter()
+            .all(|&node| moving.committed_cut(node).is_some())
+    });
+    assert!(committed, "{case}: no cut committed: {:?}", moving.states());
+    moving
+        .committed_cut(holding[0])
+        .expect("a leaving voter holds the cut")
 }
 
 fn finish_move(moving: &mut Moving, operation: u64, cut_op: u64, case: &str) {

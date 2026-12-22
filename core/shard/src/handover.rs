@@ -66,6 +66,9 @@ pub struct Handovers {
     blocked: HashSet<u64>,
     staging: HashSet<IggyNamespace>,
     cut_waits: HashMap<u64, Instant>,
+    /// When to warn of a committed cut that no target node holds, `None` once
+    /// that is done.
+    unheld_cuts: HashMap<u64, Option<Instant>>,
     progress: HashMap<u64, (LearnerProgress, Instant)>,
     /// Commit points of each moving source at its last passes, oldest first.
     commits: HashMap<IggyNamespace, [u64; STAGED_LAG_PASSES + 1]>,
@@ -220,6 +223,8 @@ impl Handovers {
             .retain(|operation_id, _| active(*operation_id));
         self.blocked.retain(|operation_id| active(*operation_id));
         self.cut_waits
+            .retain(|operation_id, _| active(*operation_id));
+        self.unheld_cuts
             .retain(|operation_id, _| active(*operation_id));
         self.progress.retain(|group, _| namespaces.contains(group));
         self.drain_retry_at
@@ -527,6 +532,7 @@ where
                     // Writes wait for the report, so the voters that stay must
                     // not wait for a heartbeat to learn that the cut committed.
                     partition.consensus().request_eager_commit();
+                    warn_of_unheld_cut(&mut handovers, record, partition, now);
                     return HandoverAction::Idle;
                 }
                 return report_once(&mut handovers, record, Step::CutReport, now, report);
@@ -1044,6 +1050,37 @@ where
             .learners()
             .iter()
             .any(|learner| partition.learner_staged(learner.node, 0))
+}
+
+/// The source serves nothing during this wait, and metadata shows the move in
+/// staging without a cut. Only this log names the nodes that can end it.
+fn warn_of_unheld_cut<B: MessageBus, SB: SuperblockStore>(
+    handovers: &mut Handovers,
+    record: &MoveRecord,
+    partition: &IggyPartition<B, SB>,
+    now: Instant,
+) {
+    // Only a primary hears which target nodes hold the cut.
+    let consensus = partition.consensus();
+    if !consensus.is_primary() || !consensus.is_normal() {
+        return;
+    }
+    let warn_at = handovers
+        .unheld_cuts
+        .entry(record.operation_id)
+        .or_insert(Some(now + LEARNER_CUT_WAIT));
+    if warn_at.take_if(|warn_at| now >= *warn_at).is_some() {
+        warn!(
+            operation_id = record.operation_id,
+            namespace_raw = record.namespace,
+            target_nodes = ?record.target.members,
+            "Partition {} serves no reads or writes, because no target node of move {} holds its \
+             cut. Restore one of the nodes {:?}.",
+            record.namespace,
+            record.operation_id,
+            record.target.members
+        );
+    }
 }
 
 /// Each member witnesses only its own copy.
