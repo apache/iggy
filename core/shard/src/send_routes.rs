@@ -287,6 +287,27 @@ where
                 if route == SendRoute::Hold {
                     break;
                 }
+                if route == SendRoute::Direct {
+                    // The backlog can cross the refusal limit while a send waits
+                    // here for its delay. A send let through now would commit
+                    // past that limit, so refuse it and the sends behind it,
+                    // which must not overtake its resend.
+                    let refused = {
+                        let held = self.fresh_writes.routes.held.borrow();
+                        held.get(&namespace)
+                            .and_then(|sends| sends.sends.front())
+                            .is_some_and(|send| {
+                                matches!(
+                                    self.backlog_pace(send.request.header()),
+                                    BacklogPace::Refused
+                                )
+                            })
+                    };
+                    if refused {
+                        self.deny_held_sends(namespace);
+                        break;
+                    }
+                }
                 let next = {
                     let routes = &self.fresh_writes.routes;
                     let mut held = routes.held.borrow_mut();

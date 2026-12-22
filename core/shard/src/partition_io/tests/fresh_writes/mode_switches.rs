@@ -469,6 +469,57 @@ async fn given_a_partition_that_does_not_place_when_its_backlog_passes_the_limit
     assert!(not_accepted(&refused));
 }
 
+/// A send is held for the backlog while it is between one and two times the
+/// limit. The backlog then passes twice the limit while the send waits. On
+/// release it is checked again and answered as not accepted, rather than
+/// committed past the refusal bound its producer was promised.
+#[compio::test]
+async fn given_a_held_direct_send_when_the_backlog_passes_the_refusal_limit_should_refuse_it_on_release()
+ {
+    let directory = tempfile::tempdir().unwrap();
+    let owner = Box::pin(placing_owner(directory.path())).await;
+    give_publisher(&owner);
+    owner.set_fresh_uploader(Some(TestUploader::new()));
+    owner.set_long_term_writer(Some(Rc::new(HeldWriter)));
+    owner.set_long_term_backlog_limit(0);
+    switch(&owner, false);
+
+    let held = pumped(&owner, async {
+        until(&owner, |owner| takes_whole_sends(owner, namespace())).await;
+        let first = submit_send(&owner, 1, 100);
+        until(&owner, |owner| committed_end(owner) == 1).await;
+        assert_eq!(status(&first), 0);
+        owner.request_rewrite_segments(namespace(), staged_revision(&owner));
+        let backlog = |owner: &IoTestShard| {
+            owner
+                .plane
+                .partitions()
+                .get_by_ns(&namespace())
+                .unwrap()
+                .long_term_backlog()
+        };
+        until(&owner, |owner| backlog(owner).is_some()).await;
+        let backlog = backlog(&owner).unwrap();
+        assert!(backlog > 2);
+
+        // The send arrives while the backlog sits near twice the limit, so it
+        // waits here with a deadline rather than committing or being refused.
+        owner.set_long_term_backlog_limit(backlog.div_ceil(2));
+        let held = submit_send(&owner, 2, 100);
+        until(&owner, IoTestShard::holds_routed_sends).await;
+        assert_eq!(committed_end(&owner), 1);
+
+        // The backlog passes twice the limit before the deadline is up.
+        owner.set_long_term_backlog_limit(1);
+        until(&owner, |_| !held.is_empty()).await;
+        assert_eq!(committed_end(&owner), 1, "the held send did not commit");
+        held
+    })
+    .await;
+
+    assert!(not_accepted(&held));
+}
+
 /// [`placing_owner`] with an uploader and a rewrite that never ends, so a
 /// whole batch its partition commits stays unpublished.
 async fn unpublished_owner(directory: &Path) -> IoTestShard {
@@ -768,6 +819,9 @@ async fn given_a_send_held_for_the_backlog_behind_an_upload_when_its_delay_is_ov
         assert!(owner.holds_routed_sends(), "still behind the upload");
         assert_eq!(committed_end(&owner), 1);
 
+        // Lift the backlog gate so the released send is not refused for a
+        // backlog that only the stalled rewrite would relieve.
+        owner.set_long_term_backlog_limit(0);
         uploader.settle(1, true);
         until(&owner, |owner| committed_end(owner) == 3).await;
         assert!(!owner.holds_routed_sends());
