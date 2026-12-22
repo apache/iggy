@@ -195,9 +195,11 @@ const routeBody = (metadataOp: bigint, primary: number): Buffer => {
 };
 
 /** One page of every partition: in sync on nodes 2, 1 and 0, except partition 3, in sync on node 2 only. */
-const partitionsPage = (): Buffer => {
-  const head = Buffer.alloc(5);
-  head.writeUInt32LE(PARTITIONS_COUNT, 1);
+const partitionsPage = (next: number[] = []): Buffer => {
+  const head = Buffer.alloc(1 + next.length + 4);
+  let offset = head.writeUInt8(next.length, 0);
+  offset += Buffer.from(next).copy(head, offset);
+  head.writeUInt32LE(PARTITIONS_COUNT, offset);
   return Buffer.concat([head, ...Array.from({ length: PARTITIONS_COUNT }, (_, partition) => {
     const counters = Buffer.alloc(64);
     counters.writeUInt32LE(partition, 0);
@@ -245,7 +247,7 @@ const sentPartition = (frame: Buffer): number => {
  * otherwise. Node 1 answers a FetchMessagesFromReplica with `onReplicaFetch`.
  */
 const startRackCluster = async (onReplicaFetch: (frame: Buffer) => Buffer,
-  primaryOf: (partition: number) => number = () => 2) => {
+  primaryOf: (partition: number) => number = () => 2, onPartitions: () => Buffer = () => partitionsPage()) => {
   const sent: number[] = [];
   let routeLookups = 0;
   const nodes: Node[] = [];
@@ -266,7 +268,7 @@ const startRackCluster = async (onReplicaFetch: (frame: Buffer) => Buffer,
           primaryOf(frame.readUInt32LE(frame.length - 4)))));
       case COMMAND_CODE.GetNodeRacks:
         return void socket.write(reply(frame, nodeRacksBody([[0, 'zone-b'], [1, RACK], [2, 'zone-b']])));
-      case COMMAND_CODE.GetPartitions: return void socket.write(reply(frame, partitionsPage()));
+      case COMMAND_CODE.GetPartitions: return void socket.write(reply(frame, onPartitions()));
       case COMMAND_CODE.FetchMessages: return void socket.write(reply(frame, servedSections(frame)));
       case COMMAND_CODE.FetchMessagesFromReplica: return void socket.write(onReplicaFetch(frame));
       default: socket.write(reply(frame));
@@ -377,6 +379,18 @@ describe('rack-aware client', () => {
       assert.equal(cluster.count(cluster.local, COMMAND_CODE.FetchMessagesFromReplica), 1);
       assert.equal(cluster.count(cluster.primary, COMMAND_CODE.FetchMessages), 1);
       assert.equal(pausedNodes(cluster.client).has(1), false);
+    } finally { await cluster.close(); }
+  });
+
+  it('stops the in-sync walk and reads from the primary when a page repeats its cursor', async () => {
+    const cluster = await startRackCluster((frame) => reply(frame, servedSections(frame)),
+      () => 2, () => partitionsPage([1]));
+    try {
+      await cluster.client.readinessGroups(1, 2, [0, 1]);
+      assert.equal((await fetch(cluster.client, fetchBody([0, 1]))).length, 2);
+      assert.equal(cluster.count(cluster.local, COMMAND_CODE.FetchMessagesFromReplica), 0);
+      assert.equal(cluster.count(cluster.primary, COMMAND_CODE.FetchMessages), 1);
+      assert.equal(cluster.count(cluster.coordinator, COMMAND_CODE.GetPartitions), 2);
     } finally { await cluster.close(); }
   });
 

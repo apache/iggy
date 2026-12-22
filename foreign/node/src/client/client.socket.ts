@@ -114,6 +114,10 @@ const POLL_AUTOCOMMIT_SIZE = 1;
 // Deferred polls and fetches together, as MAX_DEFERRED_REQUESTS
 // in core/sdk/src/driver.rs. The server parks as many per session and shard.
 const MAX_DEFERRED_REQUESTS = 64;
+// A fetch leaves this long before its deadline for the reply, as
+// MIN_DEFERRED_POLL_REPLY_MARGIN_US. A replica read that fails within it of the
+// deadline may have carried no request, so the replica is not paused for it.
+const REPLY_MARGIN_MS = Number(MIN_DEFERRED_POLL_REPLY_MARGIN_US / US_PER_MS);
 const MAX_ROUTE_LOOKUPS_IN_FLIGHT = 16;
 const IDENTIFIER_PREFIX_SIZE = 2;
 const SEND_METADATA_LENGTH_SIZE = 4;
@@ -983,7 +987,8 @@ export class CommandResponseStream extends EventEmitter {
     // A sign-in, sign-out or disconnect of the caller ends the call, as on the primary path.
     this.ensureLineage(lineage, COMMAND_CODE.FetchMessages);
     if (isSessionFailure(attempt.error)) this.recoverSession(generation);
-    if (!isSessionRefusal(attempt.error) && generation === this.routingGeneration && Date.now() < deadline)
+    if (!isSessionRefusal(attempt.error) && generation === this.routingGeneration &&
+        Date.now() < deadline - REPLY_MARGIN_MS)
       this.pauseReplica(replica, attempt.error);
     return undefined;
   }
@@ -1000,12 +1005,16 @@ export class CommandResponseStream extends EventEmitter {
     const inSync = new Map<number, number[]>();
     try {
       let cursor: PageCursor | undefined;
-      do {
+      for (;;) {
         const page = GET_PARTITIONS.deserialize(await this.sendCommand(COMMAND_CODE.GetPartitions, Buffer.concat([
           topic, serializePageQuery(COMMAND_CODE.GetPartitions, { limit: MAX_PAGE_LIMIT, cursor })]), options));
         for (const partition of page.items) inSync.set(partition.id, partition.inSyncMembers);
+        if (!page.next) break;
+        // A cursor that does not move would ask for the same page forever.
+        if (cursor !== undefined && page.next.toString() === cursor.toString())
+          throw new DeserializeError('in-sync replica page answered the cursor it was sent');
         cursor = page.next;
-      } while (cursor);
+      }
     } catch (error) {
       options.signal?.throwIfAborted();
       debug('in-sync replica lookup failed', error);
