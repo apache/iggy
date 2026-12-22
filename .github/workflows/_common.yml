@@ -132,7 +132,7 @@ jobs:
       # GitHub refuses to start an action that is off the ASF allowlist.
       # Composite actions that only publish.yml runs fail after the merge.
       - name: Check action refs against the ASF allowlist
-        uses: apache/infrastructure-actions/allowlist-check@f436360f15b178920b45a4dac74a0552eb1b81a2 # allowlist-check/v1.0.5
+        uses: apache/infrastructure-actions/allowlist-check@5e01f169e3cdf2312d210f227aca8b2627bf6dd1 # allowlist-check/v1.0.6
 
   license-headers:
     name: License headers
