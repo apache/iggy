@@ -18,20 +18,19 @@
 use super::{
     INDEX_SCAN_YIELD_STRIDE, IndexedSegment, MAX_INDEX_ANCHOR_PROBE_ENTRIES,
     MAX_RECOVERABLE_BATCH_BYTES, PartitionIdentity, PartitionRecoveryError, SCAN_WINDOW_CAPACITY,
-    ScanScratch, batch_verifies, file_scanner::FileScanner, file_scanner::read_u64_le, header_at,
-    open_messages_file, unverified_residue,
+    ScanScratch, batch_verifies, file_len, file_scanner::FileScanner, file_scanner::read_u64_le,
+    header_at, open_messages_file, unverified_residue,
 };
 
-use crate::IggyIndex;
 use crate::iggy_index::IGGY_INDEX_SIZE;
 use crate::io::ReadWindow;
-use compio::fs;
-use compio::io::AsyncReadAtExt;
+use crate::read_runtime::yield_between_chunks;
+use crate::{IggyIndex, WalFile};
 use iggy_common::IggyError;
-use server_common::disk_io::DataFile;
+use journal::durable_storage::{DurableFile, DurableStorage, OpenMode};
 use server_common::fatal::NoteDescriptorExhaustion;
 use server_common::send_messages::{BatchHeader, COMMAND_HEADER_SIZE};
-use server_common::yield_to_reactor;
+use std::path::Path;
 use tracing::{error, warn};
 
 /// How far the index has outrun the log, in the terms the refusal reports.
@@ -64,7 +63,7 @@ pub(super) struct IndexValidation {
 /// read at most once even for an index with one entry per batch.
 struct IndexLogScanner<'scan> {
     identity: PartitionIdentity<'scan>,
-    file: &'scan DataFile,
+    file: &'scan WalFile,
     path: &'scan str,
     file_len: u64,
     durable_segments: bool,
@@ -77,7 +76,7 @@ struct IndexLogScanner<'scan> {
 impl<'scan> IndexLogScanner<'scan> {
     fn new(
         segment: &IndexedSegment<'scan>,
-        file: &'scan DataFile,
+        file: &'scan WalFile,
         window: &'scan mut ReadWindow,
     ) -> Self {
         window.clear();
@@ -136,12 +135,12 @@ impl<'scan> IndexLogScanner<'scan> {
         let window_end = self.window_start + self.window.as_slice().len() as u64;
         if position < self.window_start || header_end > window_end {
             if window_end > 0 {
-                yield_to_reactor().await;
+                yield_between_chunks().await;
             }
             let fill = usize::try_from((self.file_len - position).min(SCAN_WINDOW_CAPACITY as u64))
                 .unwrap_or(SCAN_WINDOW_CAPACITY);
             self.window
-                .read(self.file, position, fill)
+                .read_segment(self.file, position, fill)
                 .await
                 .map_err(|source| {
                     error!(
@@ -169,6 +168,60 @@ impl<'scan> IndexLogScanner<'scan> {
                 }),
         )
     }
+}
+
+/// Index anchors for one segment: `(entry_count, first, last)`.
+///
+/// A `.log` with NO `.index` beside it reads exactly like a 0-byte one, and
+/// both belong on the index-less walk. It is an ordinary shape:
+/// `SegmentStorage::new` creates the log before the index, so a crash or a
+/// failed open between the two leaves precisely that pair, as does any
+/// operator restore that drops an index. The reader's open is bare
+/// `read(true)` and folds ENOENT into `CannotReadFile`, which propagates as a
+/// plain `PartitionRecoveryError::Iggy` -- not a `Refused` the caller
+/// can fence -- so it would abort the whole boot for a segment the walk
+/// rebuilds. Stat through the `NotFound`-lenient [`file_len`] first; every
+/// other stat failure still fails stop there.
+pub(super) async fn load_index_anchors(
+    identity: PartitionIdentity<'_>,
+    index_path: &str,
+) -> Result<(u64, Option<IggyIndex>, Option<IggyIndex>), PartitionRecoveryError> {
+    let entry_count = file_len(identity.storage, index_path).await? / IGGY_INDEX_SIZE as u64;
+    if entry_count == 0 {
+        return Ok((0, None, None));
+    }
+    let file = open_index_file(identity, index_path).await?;
+    let first = read_index_entry(identity, &file, index_path, 0).await?;
+    let last = if entry_count == 1 {
+        first
+    } else {
+        read_index_entry(identity, &file, index_path, entry_count - 1).await?
+    };
+    Ok((entry_count, Some(first), Some(last)))
+}
+
+/// Retain the underlying I/O error for the descriptor exhaustion check.
+async fn open_index_file(
+    identity: PartitionIdentity<'_>,
+    index_path: &str,
+) -> Result<WalFile, PartitionRecoveryError> {
+    identity
+        .storage
+        .open(Path::new(index_path), OpenMode::Read)
+        .await
+        .note_descriptor_exhaustion(|| format!("opening {index_path}"))
+        .map_err(|source| {
+            error!(
+                target: "partitions::segment_recovery",
+                stream_id = identity.stream_id,
+                topic_id = identity.topic_id,
+                partition_id = identity.partition_id,
+                path = %index_path,
+                error = %source,
+                "failed to open sparse index during recovery"
+            );
+            PartitionRecoveryError::from(IggyError::CannotReadFile)
+        })
 }
 
 /// Highest index entry below the last one that the log can still prove,
@@ -222,21 +275,7 @@ pub(super) async fn find_provable_index_anchor(
             searched_entries: 0,
         });
     };
-    let file = fs::File::open(index_path)
-        .await
-        .note_descriptor_exhaustion(|| format!("opening {index_path}"))
-        .map_err(|source| {
-            error!(
-                target: "partitions::segment_recovery",
-                stream_id = identity.stream_id,
-                topic_id = identity.topic_id,
-                partition_id = identity.partition_id,
-                path = %index_path,
-                error = %source,
-                "failed to open sparse index for anchor search during recovery"
-            );
-            PartitionRecoveryError::from(IggyError::CannotReadFile)
-        })?;
+    let file = open_index_file(identity, index_path).await?;
     // Lowest log byte a probed entry has already paid for; the next probed
     // entry is budgeted by the span from its own position up to here.
     let mut budgeted_down_to = messages_size;
@@ -283,7 +322,7 @@ pub(super) async fn find_provable_index_anchor(
             }
         }
         if scanner.take_refilled() || entry_index.is_multiple_of(INDEX_SCAN_YIELD_STRIDE) {
-            yield_to_reactor().await;
+            yield_between_chunks().await;
         }
         if searched_entries == MAX_INDEX_ANCHOR_PROBE_ENTRIES {
             break;
@@ -303,26 +342,25 @@ pub(super) async fn find_provable_index_anchor(
 /// The index entry at `entry_index`, read with one pread of its 24 bytes.
 async fn read_index_entry(
     identity: PartitionIdentity<'_>,
-    file: &fs::File,
+    file: &WalFile,
     index_path: &str,
     entry_index: u64,
 ) -> Result<IggyIndex, PartitionRecoveryError> {
-    let (read, raw) = file
-        .read_exact_at([0u8; IGGY_INDEX_SIZE], entry_index * IGGY_INDEX_SIZE as u64)
+    let raw = file
+        .read(entry_index * IGGY_INDEX_SIZE as u64, IGGY_INDEX_SIZE)
         .await
-        .into();
-    read.map_err(|source| {
-        error!(
-            target: "partitions::segment_recovery",
-            stream_id = identity.stream_id,
-            topic_id = identity.topic_id,
-            partition_id = identity.partition_id,
-            path = %index_path,
-            error = %source,
-            "failed to read a sparse index entry for anchor search during recovery"
-        );
-        PartitionRecoveryError::from(IggyError::CannotReadFile)
-    })?;
+        .map_err(|source| {
+            error!(
+                target: "partitions::segment_recovery",
+                stream_id = identity.stream_id,
+                topic_id = identity.topic_id,
+                partition_id = identity.partition_id,
+                path = %index_path,
+                error = %source,
+                "failed to read a sparse index entry for anchor search during recovery"
+            );
+            PartitionRecoveryError::from(IggyError::CannotReadFile)
+        })?;
     Ok(IggyIndex::new(
         read_u64_le(&raw, 0),
         read_u64_le(&raw, 8),
@@ -366,8 +404,8 @@ pub(super) async fn index_is_consistent(
         entry_count,
         ..
     } = segment;
-    let (index_file, messages_file) =
-        open_validation_files(identity, index_path, messages_path).await?;
+    let index_file = open_index_file(identity, index_path).await?;
+    let messages_file = open_messages_file(identity, messages_path).await?;
     let ScanScratch {
         window: index_window,
         spill: log_window,
@@ -385,7 +423,7 @@ pub(super) async fn index_is_consistent(
         let chunk_bytes =
             usize::try_from(chunk_entries).unwrap_or(per_chunk_entries) * IGGY_INDEX_SIZE;
         index_window
-            .read(&index_file, byte_position, chunk_bytes)
+            .read_segment(&index_file, byte_position, chunk_bytes)
             .await
             .map_err(|source| {
                 error!(
@@ -441,7 +479,7 @@ pub(super) async fn index_is_consistent(
             previous = Some((entry_offset, entry_position));
             entry_index += 1;
             if entry_index.is_multiple_of(INDEX_SCAN_YIELD_STRIDE) {
-                yield_to_reactor().await;
+                yield_between_chunks().await;
             }
         }
         byte_position += chunk_bytes as u64;
@@ -451,32 +489,6 @@ pub(super) async fn index_is_consistent(
         mappings_match,
         max_timestamp: log_scanner.max_timestamp,
     })
-}
-
-/// The index and the log of the segment that [`index_is_consistent`]
-/// validates, opened in that order.
-async fn open_validation_files(
-    identity: PartitionIdentity<'_>,
-    index_path: &str,
-    messages_path: &str,
-) -> Result<(DataFile, DataFile), PartitionRecoveryError> {
-    let index_file = fs::File::open(index_path)
-        .await
-        .note_descriptor_exhaustion(|| format!("opening {index_path}"))
-        .map_err(|source| {
-            error!(
-                target: "partitions::segment_recovery",
-                stream_id = identity.stream_id,
-                topic_id = identity.topic_id,
-                partition_id = identity.partition_id,
-                path = %index_path,
-                error = %source,
-                "failed to open sparse index for validation during recovery"
-            );
-            PartitionRecoveryError::from(IggyError::CannotReadFile)
-        })?;
-    let messages_file = open_messages_file(identity, messages_path).await?;
-    Ok((DataFile::Buffered(index_file), messages_file))
 }
 
 /// Whether the entry breaks the shape every index producer writes: offsets

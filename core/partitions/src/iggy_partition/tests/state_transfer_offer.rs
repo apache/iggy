@@ -15,7 +15,10 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use super::peer_log::ORIGIN_ROOT;
+use super::segment_chain::PREFIX;
 use super::*;
+use crate::PeerLogError;
 
 /// An offer whose frontier sits below this replica's own offset counter is
 /// refused: installing it would rewind the counter, and the next replicated
@@ -360,6 +363,27 @@ async fn given_waiting_backup_of_two_when_it_holds_a_stored_consumer_offset_shou
         std::path::Path::new(&offset_file).exists(),
         "boot removed the offset file of a replica that waits for a transfer"
     );
+}
+
+#[compio::test]
+async fn given_a_wal_above_the_checkpoint_when_recovering_a_waiting_shadow_should_refuse() {
+    let (_directory, mut backup) = Box::pin(waiting_backup_with_wal(wal_sends(0))).await;
+    let wal = backup.persistence.as_ref().unwrap();
+    assert!(wal.head() > wal.checkpoint_op());
+    assert_eq!(backup.log.journal().inner.resident_messages(), 0);
+    assert!(
+        backup
+            .log
+            .segments()
+            .iter()
+            .all(|segment| segment.size.as_bytes_u64() == 0)
+    );
+
+    assert_eq!(
+        backup.recover_peer_log(ORIGIN_ROOT.to_owned(), PREFIX),
+        Err(PeerLogError::HoldsMessages)
+    );
+    assert!(backup.peer_log().is_none());
 }
 
 /// Nothing in the WAL proves that the group committed a prepare above its

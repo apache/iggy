@@ -272,6 +272,13 @@ where
         }
     }
 
+    /// Whether a simulator liveness check can expect an offer from this copy.
+    #[cfg(feature = "simulator")]
+    #[must_use]
+    pub fn can_offer_state_transfer(&self) -> bool {
+        self.check_serves_offer().is_ok()
+    }
+
     async fn build_state_transfer_offer(
         &mut self,
         config: &PartitionsConfig,
@@ -367,12 +374,6 @@ where
             return Err(PartitionTransferUnavailable::NotCaughtUpPrimary);
         }
         if self.partition_dir.is_none() {
-            // Also defuses the in-memory trap where `segment.size` grows with
-            // no bytes on disk ("simulated in-memory batch persistence").
-            // TODO: simulator cluster partitions have no directory, so the
-            // simulator never serves or installs a partition state transfer.
-            // A simulated replica that needs one stays behind until the
-            // simulator models partition state transfer.
             return Err(PartitionTransferUnavailable::NoPartitionDir);
         }
         if self.repair().is_some() {
@@ -754,7 +755,7 @@ where
             target,
             &mut hasher,
             None,
-            self.disk_io(),
+            self.storage(),
         )
         .await
         .map_err(|source| PartitionTransferUnavailable::SegmentUnreadable {
@@ -847,10 +848,8 @@ where
         })?;
         // Durable state is the only store of external offsets, so no live map can disagree.
         let external_groups = self.snapshot_offset_kind(ConsumerKind::ExternalGroup, |_| true)?;
-        // The append counter, not the segment end: retention can GC every
-        // sealed segment while the counter stands at N, and the receiver
-        // must resume minting at N either way.
-        let next_offset = self.offset_frontier();
+        // Retention can remove every sealed segment without resetting the frontier.
+        let next_offset = self.offset_frontier_with_peer_manifest();
         let dedup = self.dedup().watermarks_sorted();
         let commit_op = self.consensus().commit_min();
         let prepare_checksum = if commit_op == 0 {

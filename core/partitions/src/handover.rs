@@ -706,19 +706,24 @@ where
                 })
     }
 
-    /// Advance the commit point to `cut_op` unless an op this copy journaled
-    /// above it fails to chain down from the cut that metadata recorded, so a
-    /// divergent suffix never applies. Holes stay for repair to fill. Returns
-    /// whether it advanced.
+    /// Advance to the cut only if every resident prepare above the commit
+    /// point through `cut_op` chains back from the cut recorded by metadata.
+    /// Repair can fill a missing prefix, even when the journal is empty.
     pub fn commit_through_cut(&self, cut_op: u64, cut_checksum: u128) -> bool {
         let journal = &self.log.journal().inner;
-        let mut expected = Some(cut_checksum);
-        for op in (self.consensus().commit_max().saturating_add(1)..=cut_op).rev() {
-            expected = match journal.header_by_op(op) {
-                Some(header) if expected == Some(header.checksum) => Some(header.parent),
-                Some(_) => return false,
-                None => None,
+        let first = self.consensus().commit_max().saturating_add(1);
+        let mut expected = cut_checksum;
+        for op in (first..=cut_op).rev() {
+            let Some(header) = journal.header_by_op(op) else {
+                if op > first && journal.holds_op_in(first..=op - 1) {
+                    return false;
+                }
+                break;
             };
+            if header.checksum != expected {
+                return false;
+            }
+            expected = header.parent;
         }
         self.consensus().advance_commit_max(cut_op);
         true

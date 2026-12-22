@@ -24,7 +24,7 @@ use futures::FutureExt;
 use futures::future::LocalBoxFuture;
 use iggy_binary_protocol::placement::Placement;
 use iggy_object_store::{KeyLayout, ObjectRange, ObjectStoreError};
-use server_common::disk_io::{BLOCK_SIZE, ByteBudget, direct_test_supported};
+use server_common::disk_io::{BLOCK_SIZE, ByteBudget, DataFile, direct_test_supported};
 use server_common::send_messages::{
     IggyMessage, IggyMessageHeader, IggyMessages, SendMessagesOwned,
 };
@@ -93,7 +93,7 @@ fn plan(objects: &Rc<Objects>) -> PlacedReadPlan {
 /// [`plan`] through a cache of `cache_bytes`.
 fn plan_through(objects: &Rc<Objects>, cache_bytes: usize) -> PlacedReadPlan {
     PlacedReadPlan {
-        disk_io: DiskIo::Buffered,
+        local: LocalReads::default(),
         cache: None,
         partition_dir: PartitionDirResolution::NoFiles,
         segments: Vec::new(),
@@ -693,7 +693,7 @@ async fn walked_headers(
         open_segment(
             &directory.to_string_lossy(),
             segment.start_offset,
-            DiskIo::Buffered,
+            &WalStorage::default(),
         )
         .await?,
     );
@@ -867,7 +867,7 @@ async fn given_direct_io_when_polling_placed_records_should_use_the_local_cache_
         read_ahead_fetch_bytes: BLOCK_SIZE as u64,
     });
     let mut plan = PlacedReadPlan {
-        disk_io: DiskIo::Direct,
+        local: LocalReads::direct(),
         cache: Some(Rc::clone(&cache)),
         partition_dir: PartitionDirResolution::Resolved(
             directory.path().to_string_lossy().into_owned(),
@@ -1214,9 +1214,14 @@ async fn given_a_local_index_when_finding_where_a_walk_starts_should_take_the_lo
     let path = directory.path().to_str().unwrap();
     let segment = indexed_segment(directory.path(), 400);
     let entry_at = |offset| async move {
-        local_index_entry(path, &segment, &Wanted::reading_from(offset, u64::MAX))
-            .await
-            .map(|entry| (entry.offset, entry.position))
+        local_index_entry(
+            path,
+            &segment,
+            &Wanted::reading_from(offset, u64::MAX),
+            &WalStorage::default(),
+        )
+        .await
+        .map(|entry| (entry.offset, entry.position))
     };
 
     assert_eq!(entry_at(0).await, None);
@@ -1224,18 +1229,31 @@ async fn given_a_local_index_when_finding_where_a_walk_starts_should_take_the_lo
     assert_eq!(entry_at(9).await, Some((9, 200)));
     assert_eq!(entry_at(14).await, Some((12, 300)));
     for (timestamp, expected) in [(0, None), (10, None), (20, Some(0)), (21, Some(9))] {
-        let entry = local_index_entry(path, &segment, &by_timestamp(timestamp)).await;
+        let entry = local_index_entry(
+            path,
+            &segment,
+            &by_timestamp(timestamp),
+            &WalStorage::default(),
+        )
+        .await;
         assert_eq!(entry.map(|entry| entry.offset), expected, "{timestamp}");
     }
 
     let short = indexed_segment(directory.path(), 300);
-    let entry = local_index_entry(path, &short, &Wanted::reading_from(14, u64::MAX)).await;
+    let entry = local_index_entry(
+        path,
+        &short,
+        &Wanted::reading_from(14, u64::MAX),
+        &WalStorage::default(),
+    )
+    .await;
     assert_eq!(entry, None, "past the bytes the segment counts");
     let elsewhere = tempfile::tempdir().unwrap();
     let entry = local_index_entry(
         elsewhere.path().to_str().unwrap(),
         &segment,
         &Wanted::reading_from(7, u64::MAX),
+        &WalStorage::default(),
     )
     .await;
     assert_eq!(entry, None, "no index");
