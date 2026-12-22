@@ -51,6 +51,9 @@ pub(crate) const FRAME_HEADER_BYTES: usize = LENGTH_BYTES + DIGEST_BYTES;
 
 /// What a plan record carries: the immutable inputs of one plan kind.
 pub trait PlanPayload: Serialize + DeserializeOwned + Clone + PartialEq + Eq + fmt::Debug {
+    /// The format this plan writes and the newest one it can replay.
+    const FORMAT: u32 = JOURNAL_FORMAT;
+
     /// Whether large plan records and checkpoints use a separate checksummed payload.
     const EXTERNAL_PAYLOADS: bool = false;
 
@@ -956,7 +959,7 @@ impl<P: PlanPayload> ControlJournal<P> {
             return Err(JournalError::ReopenRequired);
         }
         let record = JournalRecord {
-            format: JOURNAL_FORMAT,
+            format: P::FORMAT,
             sequence: self.state.next_sequence,
             term,
             entry,
@@ -1037,7 +1040,7 @@ impl<P: PlanPayload> ControlJournal<P> {
         self.store.create(&records_name(next_index))?;
         self.store.sync_directory()?;
         let checkpoint = Checkpoint {
-            format: JOURNAL_FORMAT,
+            format: P::FORMAT,
             records: next_index,
             state: pruned.clone(),
         };
@@ -1149,6 +1152,12 @@ impl<P: PlanPayload> JournalState<P> {
         Ok(())
     }
 
+    fn invalidate_legacy_preparation(&mut self) {
+        if let Some(step) = self.plans.last_mut().and_then(|plan| plan.steps.last_mut()) {
+            step.stop_prepared = false;
+        }
+    }
+
     fn apply_entry(&mut self, entry: &JournalEntry<P>, format: u32) -> Result<(), Conflict> {
         match entry {
             JournalEntry::OwnerClaimed { .. } => Ok(()),
@@ -1170,7 +1179,7 @@ impl<P: PlanPayload> JournalState<P> {
                 let plan = self.open_plan_mut(*generation)?;
                 let target = plan.finish(*step, outcome)?;
                 if let Some((slot, boot)) = target {
-                    if format == JOURNAL_FORMAT {
+                    if format >= JOURNAL_FORMAT {
                         plan.observe_stop(slot, outcome);
                     }
                     let _: bool = self.ended_boots.insert((slot, boot));
@@ -1865,10 +1874,10 @@ fn load_prefix<P: PlanPayload>(store: &dyn JournalStore) -> Result<JournalPrefix
             .ok_or_else(|| JournalError::CorruptCheckpoint(directory.join(CHECKPOINT_FILE)))?;
         let checkpoint: Checkpoint<P> = decode_journal_payload(store, payload, &mut payloads)?;
         format = Some(checkpoint.format);
-        if !matches!(checkpoint.format, 1 | JOURNAL_FORMAT) {
+        if !(1..=P::FORMAT).contains(&checkpoint.format) {
             return Err(JournalError::Format {
                 found: checkpoint.format,
-                expected: JOURNAL_FORMAT,
+                expected: P::FORMAT,
             });
         }
         (checkpoint.state, checkpoint.records)
@@ -1903,22 +1912,31 @@ fn load_prefix<P: PlanPayload>(store: &dyn JournalStore) -> Result<JournalPrefix
     });
     for payload in &frames.payloads {
         let record: JournalRecord<P> = decode_journal_payload(store, payload, &mut payloads)?;
-        if !matches!(record.format, 1 | JOURNAL_FORMAT)
-            || format
-                .replace(record.format)
-                .is_some_and(|earlier| earlier != record.format)
+        let upgrade = format == Some(JOURNAL_FORMAT)
+            && record.format == P::FORMAT
+            && record.format > JOURNAL_FORMAT
+            && matches!(record.entry, JournalEntry::OwnerClaimed { .. });
+        if !(1..=P::FORMAT).contains(&record.format)
+            || (format.is_some_and(|earlier| earlier != record.format) && !upgrade)
         {
             return Err(JournalError::Format {
                 found: record.format,
-                expected: JOURNAL_FORMAT,
+                expected: P::FORMAT,
             });
         }
+        if upgrade {
+            state.invalidate_legacy_preparation();
+        }
+        format = Some(record.format);
         state.apply(&record)?;
+    }
+    if format == Some(JOURNAL_FORMAT) && P::FORMAT > JOURNAL_FORMAT {
+        state.invalidate_legacy_preparation();
     }
     if format == Some(1) && damage.is_none() {
         damage = Some(JournalError::Format {
             found: 1,
-            expected: JOURNAL_FORMAT,
+            expected: P::FORMAT,
         });
     }
     let valid_bytes = u64::try_from(frames.valid_bytes).unwrap_or(u64::MAX);

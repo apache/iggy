@@ -113,6 +113,9 @@ pub struct WorldState {
     pub start_exits: bool,
     pub drain_probes: u32,
     pub draining: Option<BootIdentity>,
+    pub empty_occupant_reads: u32,
+    pub uncertain_verifications: u32,
+    pub members_error: Option<ControlError>,
     pub foreign_holder: Option<NodeSlot>,
     pub events: Vec<Event>,
     pub most_down: usize,
@@ -179,6 +182,9 @@ impl FakeWorld {
             start_exits: false,
             drain_probes: 0,
             draining: None,
+            empty_occupant_reads: 0,
+            uncertain_verifications: 0,
+            members_error: None,
             foreign_holder: None,
             events: Vec::new(),
             most_down: 0,
@@ -437,6 +443,9 @@ impl ClusterControl for FakeWorld {
         }
         let view = {
             let mut state = self.state();
+            if let Some(error) = &state.members_error {
+                return Err(error.clone());
+            }
             if !state.primary_reachable() {
                 return Err(ControlError::NoPrimary(ControlFailure::Unavailable(
                     state.primary,
@@ -750,14 +759,18 @@ impl SlotExecutor for FakeWorld {
     }
 
     async fn occupants(&mut self, slot: NodeSlot) -> Result<Vec<ProcessIdentity>, ExecutorError> {
-        if self.state().foreign_holder == Some(slot) {
+        let mut state = self.state();
+        if state.empty_occupant_reads > 0 {
+            state.empty_occupant_reads -= 1;
+            return Ok(Vec::new());
+        }
+        if state.foreign_holder == Some(slot) {
             return Err(ExecutorError::Refused {
                 kind: ExecutorRefusal::ForeignOccupant,
                 detail: "process 987 (tail)".into(),
             });
         }
-        Ok(self
-            .state()
+        Ok(state
             .nodes
             .get(&slot)
             .and_then(|node| node.process)
@@ -852,7 +865,11 @@ impl SlotExecutor for FakeWorld {
         process: &ProcessIdentity,
         disk: DiskIncarnation,
     ) -> Result<(), ExecutorError> {
-        let state = self.state();
+        let mut state = self.state();
+        if state.uncertain_verifications > 0 {
+            state.uncertain_verifications -= 1;
+            return Err(ExecutorError::Uncertain("lease unavailable".into()));
+        }
         if state.nodes[&process.slot].disk != disk {
             return Err(ExecutorError::Refused {
                 kind: ExecutorRefusal::WrongDisk,

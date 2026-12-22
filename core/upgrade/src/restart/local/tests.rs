@@ -94,6 +94,46 @@ fn given_a_new_boot_when_waiting_for_the_wire_revision_should_ignore_the_previou
 }
 
 #[test]
+fn given_a_selected_child_when_adopting_should_wait_only_for_a_missing_wire_revision() {
+    let directory = TempDir::new().unwrap();
+    let path = directory.path().join("server.log");
+    fs::write(&path, BOOT_LOG_BOUNDARY).unwrap();
+    let log = fs::metadata(&path).unwrap();
+    let other = tempfile::tempfile().unwrap().metadata().unwrap();
+    let check = |state| {
+        verify_boot_identity(NodeSlot(2), &log, &log, logged_wire(&path), 20, || {
+            Ok(state)
+        })
+    };
+    assert!(matches!(
+        check(ProcessState::Running),
+        Err(ExecutorError::Uncertain(_))
+    ));
+    let wrong_stdout = verify_boot_identity(NodeSlot(2), &log, &other, None, 20, || {
+        panic!("a different stdout must refuse adoption before probing the child")
+    });
+    for result in [wrong_stdout, check(ProcessState::Exited)] {
+        assert!(matches!(
+            result,
+            Err(ExecutorError::Refused {
+                kind: ExecutorRefusal::IdentityMismatch,
+                ..
+            })
+        ));
+    }
+    fs::write(&path, format!("{BOOT_LOG_BOUNDARY}\n{WIRE_LOG_FIELD}19\n")).unwrap();
+    assert!(matches!(
+        check(ProcessState::Running),
+        Err(ExecutorError::Refused {
+            kind: ExecutorRefusal::IdentityMismatch,
+            ..
+        })
+    ));
+    fs::write(&path, format!("{BOOT_LOG_BOUNDARY}\n{WIRE_LOG_FIELD}20\n")).unwrap();
+    check(ProcessState::Running).expect("matching boot");
+}
+
+#[test]
 fn given_a_linked_parent_when_validating_a_restore_should_accept_the_original_disk() {
     let root = TempDir::new().unwrap();
     let data = root.path().join("data");

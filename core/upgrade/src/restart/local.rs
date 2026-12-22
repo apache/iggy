@@ -1062,32 +1062,14 @@ impl RestartExecutor for LocalRestartExecutor {
                         process.pid.0
                     ))
                 })?;
-            let logged = logged_wire(&launch.log_file);
-            if (log.dev(), log.ino()) != (stdout.dev(), stdout.ino())
-                || supervisor.probe(process)? != ProcessState::Running
-            {
-                return Err(refused(
-                    ExecutorRefusal::IdentityMismatch,
-                    format!("cannot verify boot log and process lifetime for {slot}"),
-                ));
-            }
-            match logged {
-                Some(logged) if logged == build.identity.key.wire.0 => {}
-                Some(logged) => {
-                    return Err(refused(
-                        ExecutorRefusal::IdentityMismatch,
-                        format!(
-                            "{slot} logged replica wire revision {logged}, the build declares {}",
-                            build.identity.key.wire.0
-                        ),
-                    ));
-                }
-                None => {
-                    return Err(ExecutorError::Uncertain(format!(
-                        "{slot} logged no replica wire revision yet"
-                    )));
-                }
-            }
+            verify_boot_identity(
+                slot,
+                &log,
+                &stdout,
+                logged_wire(&launch.log_file),
+                build.identity.key.wire.0,
+                || supervisor.probe(process),
+            )?;
         }
         Ok(occupants)
     }
@@ -2367,6 +2349,34 @@ fn metadata_position(report: &str) -> Result<MetadataPosition, ExecutorError> {
         .ok_or_else(|| {
             unavailable("preflight omitted the applied metadata position and checkpoint".into())
         })
+}
+
+fn verify_boot_identity(
+    slot: NodeSlot,
+    log: &fs::Metadata,
+    stdout: &fs::Metadata,
+    logged: Option<u32>,
+    expected: u32,
+    probe: impl FnOnce() -> Result<ProcessState, SupervisorError>,
+) -> Result<(), ExecutorError> {
+    if (log.dev(), log.ino()) != (stdout.dev(), stdout.ino()) || probe()? != ProcessState::Running {
+        return Err(refused(
+            ExecutorRefusal::IdentityMismatch,
+            format!("cannot verify boot log and process lifetime for {slot}"),
+        ));
+    }
+    match logged {
+        Some(revision) if revision == expected => Ok(()),
+        Some(revision) => Err(refused(
+            ExecutorRefusal::IdentityMismatch,
+            format!(
+                "{slot} logged replica wire revision {revision}, the build declares {expected}"
+            ),
+        )),
+        None => Err(ExecutorError::Uncertain(format!(
+            "{slot} logged no replica wire revision yet"
+        ))),
+    }
 }
 
 /// The replica wire revision the newest boot in `log` reported.

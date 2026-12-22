@@ -53,6 +53,7 @@ pub struct ReleaseCompatibility {
 mod tests {
     use super::*;
     use message_bus::replica::handshake::MAX_COMPATIBLE_RELEASES;
+    use partitions::segment_chain::{Chain, ChainRecord, HEADER_SIZE, ObjectPrefix, RECORD_SIZE};
     use semver::Version;
     use std::collections::{BTreeMap, BTreeSet};
 
@@ -294,13 +295,13 @@ mod tests {
     }
 
     #[test]
-    fn metadata_transfer_formats_match_replica_wire_revision() {
+    fn state_transfer_formats_match_replica_wire_revision() {
         assert_eq!(
             BUILD_FORMATS,
             Formats {
-                client_protocol: iggy_binary_protocol::IGGY_PROTOCOL_VERSION,
+                client_protocol: iggy_binary_protocol::version::pack_protocol_version(0, 12, 7),
                 replica_wire_revision: 20,
-                storage_marker: crate::STORAGE_FORMAT,
+                storage_marker: b"IGGY-METADATA-SEGMENTS-1\n",
                 min_readable_snapshot_version: 21,
                 snapshot_written_version: 25,
                 snapshot_movement_version: 28,
@@ -315,6 +316,23 @@ mod tests {
                 state_manifest_entry_len: 25,
             },
             "bump REPLICA_WIRE_REVISION before changing any state transfer format constant"
+        );
+        let chain = Chain {
+            prefix: ObjectPrefix {
+                stream_id: 1,
+                topic_id: 2,
+                partition_id: 3,
+                created_revision: 4,
+            },
+            records: vec![ChainRecord::TrimPoint(5)],
+            valid_len: 152,
+            torn_tail: false,
+        }
+        .encode();
+        assert_eq!(
+            (&chain[..8], HEADER_SIZE, RECORD_SIZE, chain.len()),
+            (b"IGGYCHN1".as_slice(), 48, 104, 152),
+            "bump REPLICA_WIRE_REVISION before changing the segment chain layout"
         );
         assert_eq!(
             (

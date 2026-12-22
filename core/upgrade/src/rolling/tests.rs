@@ -1255,13 +1255,7 @@ async fn given_a_closed_last_window_when_resuming_should_check_every_slot_again(
     ] {
         let world = world(3);
         let directory = TempDir::new().unwrap();
-        let mut controller = planned(&world, directory.path(), None).await;
-        world.fault(Call::Cancel, 3, Fault::CrashAfter);
-        tokio::select! {
-            result = controller.drive(false) => panic!("expected crash, got {result:?}"),
-            () = world.crashed() => {}
-        }
-        drop(controller);
+        drop(before_final_checks(&world, directory.path()).await);
         world.apply(fault);
         let mut resumed = controller_over(&world, directory.path());
         assert!(
@@ -1274,22 +1268,31 @@ async fn given_a_closed_last_window_when_resuming_should_check_every_slot_again(
 
 #[tokio::test(start_paused = true)]
 async fn given_a_rejoined_process_when_it_loses_connectivity_should_keep_the_window_open() {
-    let world = world(3);
-    let directory = TempDir::new().unwrap();
-    let mut controller = planned(&world, directory.path(), None).await;
-    world.fault(Call::Cancel, 1, Fault::CrashBefore);
-    tokio::select! {
-        result = controller.drive(false) => panic!("expected crash, got {result:?}"),
-        () = world.crashed() => {}
+    for (slot, cause) in [
+        (NodeSlot(2), RecoveryCause::NodeDidNotReturn),
+        (NodeSlot(3), RecoveryCause::AnotherNodeLost),
+    ] {
+        let world = world(3);
+        let directory = TempDir::new().unwrap();
+        let mut controller = planned(&world, directory.path(), None).await;
+        world.fault(Call::Cancel, 1, Fault::CrashBefore);
+        tokio::select! {
+            result = controller.drive(false) => panic!("expected crash, got {result:?}"),
+            () = world.crashed() => {}
+        }
+        drop(controller);
+        world.apply(Twist::Lose(slot));
+        let mut resumed = controller_over(&world, directory.path());
+        let start = Instant::now();
+        let result = resumed.drive(true).await.unwrap();
+        let RollProgress::Halted(halt) = result else {
+            panic!("{result:?}")
+        };
+        assert_eq!(halt.cause, cause);
+        assert_eq!(halt.slot, Some(slot));
+        assert!(start.elapsed() >= resumed.policy.request_budget);
+        assert!(world.snapshot().active.is_some());
     }
-    drop(controller);
-    world.apply(Twist::Lose(NodeSlot(2)));
-    let mut resumed = controller_over(&world, directory.path());
-    assert!(matches!(
-        resumed.drive(true).await.unwrap(),
-        RollProgress::Halted(_)
-    ));
-    assert!(world.snapshot().active.is_some());
 }
 
 #[tokio::test(start_paused = true)]
@@ -1580,12 +1583,7 @@ async fn given_unknown_dispatch_when_cancelled_should_leave_stop_pending_without
 async fn given_unsettled_earlier_slot_when_finishing_should_await_recovery() {
     let world = world(3);
     let directory = TempDir::new().unwrap();
-    let mut controller = planned(&world, directory.path(), None).await;
-    world.fault(Call::Cancel, 3, Fault::CrashAfter);
-    tokio::select! {
-        result = controller.drive(false) => panic!("{result:?}"),
-        () = world.crashed() => {}
-    }
+    let mut controller = before_final_checks(&world, directory.path()).await;
     for (awaiting, recovering, untrusted) in [(1, 0, 0), (0, 1, 0), (0, 0, 1), (0, 0, -1)] {
         {
             let mut state = world.state();
@@ -1625,12 +1623,9 @@ async fn given_transient_rejoin_miss_when_closing_should_retry_the_same_intent()
     world.apply(Twist::Reelect);
     world.state().primary = NodeSlot(3);
     world.state().applied += 1;
-    world
-        .state()
-        .nodes
-        .get_mut(&NodeSlot(2))
-        .unwrap()
-        .catching_up = 1;
+    for slot in [NodeSlot(2), NodeSlot(1)] {
+        world.state().nodes.get_mut(&slot).unwrap().catching_up = 1;
+    }
     assert_eq!(
         controller.drive(true).await.unwrap(),
         RollProgress::Completed
@@ -1641,12 +1636,7 @@ async fn given_transient_rejoin_miss_when_closing_should_retry_the_same_intent()
 async fn given_an_election_during_final_checks_when_finishing_should_require_fresh_evidence() {
     let world = world(3);
     let directory = TempDir::new().unwrap();
-    let mut controller = planned(&world, directory.path(), None).await;
-    world.fault(Call::Cancel, 3, Fault::CrashAfter);
-    tokio::select! {
-        result = controller.drive(false) => panic!("expected crash, got {result:?}"),
-        () = world.crashed() => {}
-    }
+    let mut controller = before_final_checks(&world, directory.path()).await;
     world.twist_next(Call::Evidence, Twist::Reelect);
     assert!(matches!(
         controller.drive(true).await.unwrap(),
@@ -1669,12 +1659,7 @@ async fn given_roleless_members_and_a_catching_up_voter_when_finishing_should_re
         let roleless = NodeSlot(4);
         world.state().nodes.get_mut(&roleless).unwrap().role = MemberRole::None;
         let directory = TempDir::new().unwrap();
-        let mut controller = planned(&world, directory.path(), None).await;
-        world.fault(Call::Cancel, 3, Fault::CrashAfter);
-        tokio::select! {
-            result = controller.drive(false) => panic!("expected crash, got {result:?}"),
-            () = world.crashed() => {}
-        }
+        let mut controller = before_final_checks(&world, directory.path()).await;
         world
             .state()
             .nodes
@@ -1698,7 +1683,13 @@ async fn given_a_committed_cancel_when_closing_should_record_the_revision_withou
     controller.request_cancel().unwrap();
     let before = Instant::now();
     assert!(matches!(
-        controller.close(NodeSlot(2)).await.unwrap(),
+        controller
+            .close(
+                NodeSlot(2),
+                Instant::now() + controller.policy.request_budget
+            )
+            .await
+            .unwrap(),
         CloseOutcome::Done
     ));
     assert_eq!(before, Instant::now());
@@ -2142,12 +2133,7 @@ async fn given_a_restarted_slot_not_ready_when_another_voter_is_lost_should_halt
     // Also verify verify_final_set attributes a lost voter rather than a reachable slot.
     let final_world = self::world(3);
     let final_dir = TempDir::new().expect("final journal directory");
-    let mut final_ctrl = planned(&final_world, final_dir.path(), None).await;
-    final_world.fault(Call::Cancel, 3, Fault::CrashAfter);
-    tokio::select! {
-        result = final_ctrl.drive(false) => panic!("expected crash after close: {result:?}"),
-        () = final_world.crashed() => {}
-    }
+    let final_ctrl = before_final_checks(&final_world, final_dir.path()).await;
     let order = final_ctrl.open_plan().unwrap().plan.order;
     drop(final_ctrl);
     let primary = final_world.snapshot().primary;
@@ -2174,13 +2160,7 @@ async fn given_transient_no_primary_during_final_checks_when_driving_should_retr
     for (skip_reads, permanent) in [(0, false), (1, false), (0, true)] {
         let world = world(3);
         let directory = TempDir::new().expect("journal directory");
-        let mut controller = planned(&world, directory.path(), None).await;
-        world.fault(Call::Cancel, 3, Fault::CrashAfter);
-        tokio::select! {
-            result = controller.drive(false) => panic!("expected crash after last close: {result:?}"),
-            () = world.crashed() => {}
-        }
-        drop(controller);
+        drop(before_final_checks(&world, directory.path()).await);
 
         if permanent {
             // Pause at the first members() read of verify_final_set after the last close settles.
@@ -2286,12 +2266,7 @@ async fn given_verify_final_set_with_later_exited_slot_or_ready_slot_waiting_on_
     // Later slot exited while an earlier slot is Reachable: must halt immediately on the exited slot.
     let exited_world = world(3);
     let exited_dir = TempDir::new().expect("exited journal");
-    let mut exited_ctrl = planned(&exited_world, exited_dir.path(), None).await;
-    exited_world.fault(Call::Cancel, 3, Fault::CrashAfter);
-    tokio::select! {
-        result = exited_ctrl.drive(false) => panic!("expected crash: {result:?}"),
-        () = exited_world.crashed() => {}
-    }
+    let exited_ctrl = before_final_checks(&exited_world, exited_dir.path()).await;
     let order = exited_ctrl.open_plan().unwrap().plan.order;
     drop(exited_ctrl);
     exited_world.fault_next(Call::Members, Fault::CrashBefore);
@@ -2325,12 +2300,7 @@ async fn given_verify_final_set_with_later_exited_slot_or_ready_slot_waiting_on_
     // Ready slot whose settled_evidence waits on a lost voter must attribute AnotherNodeLost.
     let waiting_world = world(3);
     let waiting_dir = TempDir::new().expect("waiting journal");
-    let mut waiting_ctrl = planned(&waiting_world, waiting_dir.path(), None).await;
-    waiting_world.fault(Call::Cancel, 3, Fault::CrashAfter);
-    tokio::select! {
-        result = waiting_ctrl.drive(false) => panic!("expected crash: {result:?}"),
-        () = waiting_world.crashed() => {}
-    }
+    let waiting_ctrl = before_final_checks(&waiting_world, waiting_dir.path()).await;
     let waiting_order = waiting_ctrl.open_plan().unwrap().plan.order;
     drop(waiting_ctrl);
     let waiting_primary = waiting_world.snapshot().primary;
@@ -2439,4 +2409,247 @@ async fn given_fake_world_members_faults_when_lose_reply_or_crash_after_should_a
         () = world.crashed() => {}
     }
     assert_eq!(world.snapshot().nodes[&NodeSlot(2)].catching_up, 1);
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct LegacyRollingPlan(RollingPlan);
+
+impl crate::journal::PlanPayload for LegacyRollingPlan {
+    const FORMAT: u32 = 2;
+    type Effect = crate::journal::Absent;
+    type Selection = crate::journal::Absent;
+}
+
+async fn prepared_stop(world: &FakeWorld, path: &Path) -> RollingController<FakeWorld, FakeWorld> {
+    let mut controller = planned(world, path, None).await;
+    let slot = NodeSlot(2);
+    controller.open(slot).await.unwrap();
+    world.fault(
+        Call::Members,
+        world.call_count(Call::Members) + 2,
+        Fault::CrashBefore,
+    );
+    tokio::select! {
+        result = controller.stop(slot) => panic!("expected crash after preparation: {result:?}"),
+        () = world.crashed() => {}
+    }
+    assert!(steps(&controller).last().unwrap().stop_prepared);
+    controller
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_prepared_rolling_stop_when_a_format_two_writer_returns_should_refuse_before_dispatch()
+ {
+    let directory = TempDir::new().unwrap();
+    let path = directory.path();
+    let world = world(3);
+    let controller = prepared_stop(&world, path).await;
+    drop(controller);
+    for compact in [false, true] {
+        if compact {
+            let mut resumed = controller_over(&world, path);
+            resumed.journal.compact().unwrap();
+        }
+        assert!(matches!(
+            ControlJournal::<LegacyRollingPlan>::open(path),
+            Err(JournalError::Format {
+                found: 3,
+                expected: 2
+            })
+        ));
+    }
+    let mut resumed = controller_over(&world, path);
+    resumed.request_cancel().unwrap();
+    assert_eq!(resumed.drive(true).await.unwrap(), RollProgress::Cancelled);
+    assert_eq!(world.snapshot().events, Vec::<Event>::new());
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_running_process_without_open_files_when_cancelling_should_pause_and_bound_occupant_checks()
+ {
+    for empty_reads in [1, 1000] {
+        let directory = TempDir::new().unwrap();
+        let world = world(3);
+        let mut controller = prepared_stop(&world, directory.path()).await;
+        controller.request_cancel().unwrap();
+        world.state().empty_occupant_reads = empty_reads;
+        let start = Instant::now();
+        let result = controller.drive(true).await.unwrap();
+        assert!(start.elapsed() >= controller.policy.poll_interval);
+        if empty_reads == 1 {
+            assert_eq!(result, RollProgress::Cancelled);
+        } else {
+            let RollProgress::Halted(halt) = result else {
+                panic!("{result:?}")
+            };
+            assert_eq!(halt.cause, RecoveryCause::StopOutcomeUnknown);
+            assert!(halt.detail.contains("no stop was dispatched"));
+            assert!(start.elapsed() >= controller.policy.request_budget);
+            assert!(world.snapshot().active.is_some());
+        }
+        assert_eq!(world.snapshot().events, Vec::<Event>::new());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_restored_source_when_closing_should_wait_for_readiness_and_recheck_the_boot_on_retry()
+ {
+    for exits in [false, true] {
+        let world = world(3);
+        let directory = TempDir::new().unwrap();
+        let mut controller = planned(&world, directory.path(), None).await;
+        let slot = NodeSlot(2);
+        controller.open(slot).await.unwrap();
+        controller.request_cancel().unwrap();
+        world.apply(Twist::ExternalRestart(slot));
+        world.state().nodes.get_mut(&slot).unwrap().catching_up = 2;
+        if exits {
+            let first_checked_close = world.call_count(Call::Operation) + 3;
+            world.fault(Call::Operation, first_checked_close, Fault::Refuse);
+            let mut state = world.state();
+            state.draining = state.nodes[&slot].process.map(|process| process.boot);
+            state.drain_probes = 2;
+        }
+        let start = Instant::now();
+        let result = controller.drive(true).await.unwrap();
+        assert!(start.elapsed() >= controller.policy.poll_interval);
+        if exits {
+            let RollProgress::Halted(halt) = result else {
+                panic!("{result:?}")
+            };
+            assert_eq!(halt.cause, RecoveryCause::NodeDidNotReturn);
+            assert!(controller.open_plan().unwrap().outstanding().is_some());
+            assert!(world.snapshot().active.is_some());
+            assert_eq!(world.call_count(Call::Cancel), 0);
+        } else {
+            assert_eq!(result, RollProgress::Cancelled);
+        }
+        assert_eq!(world.snapshot().events, Vec::<Event>::new());
+    }
+}
+
+async fn before_final_checks(
+    world: &FakeWorld,
+    path: &Path,
+) -> RollingController<FakeWorld, FakeWorld> {
+    let mut controller = planned(world, path, None).await;
+    world.fault(Call::Cancel, 3, Fault::CrashAfter);
+    tokio::select! {
+        result = controller.drive(false) => panic!("expected crash after last close: {result:?}"),
+        () = world.crashed() => {}
+    }
+    controller
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_final_check_retry_when_cancelled_should_apply_the_marker_before_completing() {
+    for skip in [0, 1] {
+        let directory = TempDir::new().unwrap();
+        let world = world(3);
+        let mut controller = before_final_checks(&world, directory.path()).await;
+        let marker = directory
+            .path()
+            .join(cancel_marker(&controller.open_plan().unwrap()));
+        let read = world.call_count(Call::Members) + 1 + skip;
+        world.state().cancellation = Some((Call::Members, read, marker.clone()));
+        world.fault(Call::Members, read, Fault::Refuse);
+        assert_eq!(
+            controller.drive(true).await.unwrap(),
+            RollProgress::Cancelled
+        );
+        assert!(!marker.exists());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_final_checks_when_verification_is_uncertain_should_retry_at_the_gauge_interval() {
+    for uncertain in [false, true] {
+        let directory = TempDir::new().unwrap();
+        let world = world(3);
+        let mut controller = before_final_checks(&world, directory.path()).await;
+        if uncertain {
+            world.state().uncertain_verifications = 1;
+        } else {
+            world
+                .state()
+                .nodes
+                .get_mut(&NodeSlot(3))
+                .unwrap()
+                .catching_up = 1;
+        }
+        let start = Instant::now();
+        assert_eq!(
+            controller.drive(true).await.unwrap(),
+            RollProgress::Completed
+        );
+        assert!(start.elapsed() >= GAUGE_POLL_INTERVAL);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_permanent_refusal_when_reading_final_members_should_halt_immediately() {
+    let refused = ControlError::Refused(ControlFailure::MissingUid);
+    for failure in [
+        refused.clone(),
+        ControlError::NoPrimary(ControlFailure::Candidate(Box::new(refused))),
+    ] {
+        let directory = TempDir::new().unwrap();
+        let world = world(3);
+        let mut controller = before_final_checks(&world, directory.path()).await;
+        world.state().members_error = Some(failure.clone());
+        let start = Instant::now();
+        let result = controller.drive(true).await.unwrap();
+        let RollProgress::Halted(halt) = result else {
+            panic!("{result:?}")
+        };
+        assert_eq!(halt.cause, RecoveryCause::VerificationFailed);
+        assert_eq!(halt.detail, failure.to_string());
+        assert_eq!(start, Instant::now());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_legacy_preparation_when_upgrading_the_writer_should_preserve_unknown_dispatch() {
+    let world = world(3);
+    let source = TempDir::new().unwrap();
+    let plan = prepared_stop(&world, source.path())
+        .await
+        .open_plan()
+        .unwrap();
+    let directory = TempDir::new().unwrap();
+    let path = directory.path();
+    let (mut legacy, _) = ControlJournal::<LegacyRollingPlan>::open(path).unwrap();
+    let generation = legacy
+        .accept_plan(plan.digest, LegacyRollingPlan(plan.plan))
+        .unwrap();
+    let [open, stop] = plan.steps.as_slice() else {
+        panic!("expected an open and a prepared stop")
+    };
+    let _: RecordSequence = legacy
+        .append(JournalEntry::StepIntended(open.intent.clone()))
+        .unwrap();
+    let _: RecordSequence = legacy
+        .append(JournalEntry::StepFinished {
+            generation,
+            step: open.intent.step,
+            outcome: open.outcome.clone().unwrap(),
+        })
+        .unwrap();
+    let _: RecordSequence = legacy
+        .append(JournalEntry::StopPrepared(stop.intent.clone()))
+        .unwrap();
+    drop(legacy);
+    for _ in 0..2 {
+        let mut controller = controller_over(&world, path);
+        if !controller.open_plan().unwrap().cancel_requested {
+            controller.request_cancel().unwrap();
+        }
+        let result = controller.drive(true).await.unwrap();
+        let RollProgress::Halted(halt) = result else {
+            panic!("{result:?}")
+        };
+        assert_eq!(halt.cause, RecoveryCause::StopOutcomeUnknown);
+        assert!(world.snapshot().active.is_some());
+        assert_eq!(world.snapshot().events, Vec::<Event>::new());
+    }
 }

@@ -2379,7 +2379,7 @@ pub enum StartGateRefusal {
     RestoreInProgress,
     /// A coordinated restart holds the deployment before target selection.
     #[error(
-        "Restart in progress. All slots stay stopped until the target set is selected or the restart is cancelled."
+        "Restart in progress. Keep all slots stopped. Run restart --resume to finish target selection or apply the pending cancellation."
     )]
     RestartInProgress,
 }
