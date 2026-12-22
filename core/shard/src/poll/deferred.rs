@@ -108,9 +108,12 @@ pub enum PollQuotaIdentity {
 }
 
 /// How many commits a backup may know but not have applied yet and still
-/// serve a read that does not need the primary: one full prepare pipeline.
-/// A backup further behind serves data that the primary had long ago.
-pub const MAX_REPLICA_READ_LAG: u64 = consensus::PIPELINE_PREPARE_QUEUE_MAX as u64;
+/// serve a read that does not need the primary: one full prepare pipeline at
+/// the deepest a node may run it. The default depth is lower, but an operator
+/// can raise `prepare_queue_depth` up to this ceiling, and a backup pipelined
+/// that deep is still current. A backup further behind serves data that the
+/// primary had long ago.
+pub const MAX_REPLICA_READ_LAG: u64 = consensus::PREPARE_QUEUE_CEILING as u64;
 
 /// The caller of a deferred request. A readiness wait shares one context
 /// across its targets.
