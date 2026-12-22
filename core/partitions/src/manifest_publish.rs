@@ -729,14 +729,15 @@ where
                 ..ManifestPublishes::default()
             };
         }
-        // A failed store without the mark may have replaced the last one
-        // that had it, so the mark is stored again even when the last stored
-        // manifest carries it.
+        // A failed store may still have replaced the last one that was
+        // confirmed. So a pass that owes a retry stores a manifest that
+        // equals that one, and a mark that may be gone does not wait.
         let sets_mark = marked && !publishes.marks.in_store;
         if publishes.running.is_some()
             || publishes.deposed_in.is_some()
             || (publishes.published == Some(progress)
                 && publishes.marks.published == marked
+                && publishes.retry_at.is_none()
                 && !sets_mark
                 && !publishes.repeat_due(now))
             || (paced
