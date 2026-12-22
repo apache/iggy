@@ -285,13 +285,18 @@ async fn given_log_reads_that_hang_when_another_gateway_claims_a_group_should_re
     .await;
     assert_eq!(refusal, ERROR_NOT_COORDINATOR);
     assert!(
-        claimed.elapsed() < session / 2,
+        claimed.elapsed() < session * 2 / 3,
         "the member needs time to find the other gateway before its session there ends"
+    );
+    assert_eq!(
+        leave(gateway.addr, "long", &long_id).await,
+        ERROR_NOT_COORDINATOR,
+        "a gateway that took the group over would keep the member"
     );
     assert_eq!(
         heartbeat(gateway.addr, "long", &long_id, long_generation).await,
         ERROR_NONE,
-        "a longer session leaves its member more time"
+        "a longer session leaves its member more time, and the leave did not remove it"
     );
 
     eventually(SETTLE, "the gateway to give its partitions up", || async {
@@ -305,6 +310,37 @@ async fn given_log_reads_that_hang_when_another_gateway_claims_a_group_should_re
     );
 
     relay.stall(false);
+    for gateway in gateways {
+        gateway.stop().await;
+    }
+}
+
+/// The reads that wait for a record can hang while Iggy answers where the log ends. That shows the
+/// gateway for each heartbeat that no other one took the group over.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn given_log_reads_that_hang_when_iggy_shows_no_other_claim_should_keep_the_member() {
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let server = TestServer::spawn(data_dir.path()).await;
+    let relay = PollRelay::start(&server, LOG_PARTITIONS).await;
+    let gateways = start_gateways(&[relay.config(&server)]).await;
+    let gateway = &gateways[0];
+    agreed_coordinator(&[gateway], "orders").await;
+    let (member_id, generation) = join_and_sync_for(gateway.addr, "orders", 6_000).await;
+
+    relay.stall_waits(true);
+    let stalled = Instant::now();
+    while stalled.elapsed() < Duration::from_secs(12) {
+        assert_eq!(
+            heartbeat(gateway.addr, "orders", &member_id, generation).await,
+            ERROR_NONE,
+            "after {:?}",
+            stalled.elapsed()
+        );
+        sleep(Duration::from_millis(500)).await;
+    }
+
+    relay.stall_waits(false);
     for gateway in gateways {
         gateway.stop().await;
     }

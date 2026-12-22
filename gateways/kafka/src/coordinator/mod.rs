@@ -1723,6 +1723,11 @@ impl GroupHome for Coordination {
         self.serving(group_id).is_ok_and(|log| log.age() <= limit)
     }
 
+    async fn confirm(&self, group_id: &str, since: Instant, deadline: Instant) -> Result<(), i16> {
+        let log = self.serving(group_id)?;
+        log.confirm(&self.link, since, deadline).await
+    }
+
     async fn store(&self, group_id: &str, snapshot: GroupSnapshot) -> Result<(), i16> {
         let log = self.serving(group_id)?;
         log.append(vec![Body::Group {

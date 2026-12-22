@@ -98,6 +98,14 @@ const DEFAULT_INITIAL_REBALANCE_DELAY: Duration = Duration::from_secs(3);
 /// Below the 30 s after which the Java admin client gives up on a request (`request.timeout.ms`).
 const DEFAULT_DELETION_HOLD: Duration = Duration::from_secs(25);
 
+/// How long ago the home may have confirmed a group for a heartbeat that does not make it ask
+/// again. A home that reads its log without trouble confirms its groups at least every second.
+const HEARTBEAT_CONFIRMED: Duration = Duration::from_secs(2);
+
+/// How long a heartbeat waits for the home to confirm the group. Short, because a member whose
+/// group moved needs the rest of its session to find the new coordinator.
+const HEARTBEAT_CONFIRM_WAIT: Duration = Duration::from_millis(500);
+
 /// Bounds on the state an unauthenticated client can make this gateway retain.
 ///
 /// Only `max_members_per_group` has a Kafka analogue (`group.max.size`, unlimited by default).
@@ -215,6 +223,21 @@ pub trait GroupHome: Send + Sync {
     /// it.
     fn confirmed_within(&self, _group_id: &str, _limit: Duration) -> bool {
         true
+    }
+
+    /// Makes sure, by `deadline`, that no other gateway took `group_id` over before `since`.
+    ///
+    /// # Errors
+    ///
+    /// The Kafka code that sends the client to look again: when another gateway did, and when
+    /// nothing shows by `deadline` that none did.
+    async fn confirm(
+        &self,
+        _group_id: &str,
+        _since: Instant,
+        _deadline: Instant,
+    ) -> Result<(), i16> {
+        Ok(())
     }
 
     /// Keeps the state of a completed generation, before any member learns its assignment, and
@@ -682,6 +705,26 @@ impl GroupCoordinator {
         self.home.get().map_or(Ok(()), |home| home.serves(group_id))
     }
 
+    /// As [`GroupHome::confirmed_within`]. A gateway without a home shares its groups with none.
+    fn confirmed_within(&self, group_id: &str, limit: Duration) -> bool {
+        self.home
+            .get()
+            .is_none_or(|home| home.confirmed_within(group_id, limit))
+    }
+
+    /// Makes sure within `wait` that no other gateway coordinates `group_id` now.
+    ///
+    /// # Errors
+    ///
+    /// As [`GroupHome::confirm`].
+    async fn confirm(&self, group_id: &str, wait: Duration) -> Result<(), i16> {
+        let Some(home) = self.home.get() else {
+            return Ok(());
+        };
+        let now = Instant::now();
+        home.confirm(group_id, now, now + wait).await
+    }
+
     /// The locked groups, when this gateway coordinates `group_id`.
     ///
     /// Asks under the lock, because a home stops serving a group before it takes the lock to evict
@@ -909,11 +952,14 @@ impl GroupCoordinator {
         )
     }
 
-    /// Refreshes a member's session and reports whether it must rejoin. Never parks.
+    /// Refreshes a member's session and reports whether it must rejoin. Never parks, but waits up
+    /// to half a second for a home that is behind to confirm the group.
     ///
-    /// Answers `NOT_COORDINATOR` when the home did not confirm the group within half the member's
-    /// session. A gateway that took the group over started each session again, so the member has
-    /// the other half to find it. The session goes on here, in case no gateway did.
+    /// Without that, answers `NOT_COORDINATOR` once the last confirmation is older than half the
+    /// member's session, or half its rebalance timeout when that is shorter. A gateway that took
+    /// the group over keeps the member for as long as the whole one, so the member has the other
+    /// half to find it. Not sooner, because some clients rebalance on that code, and Iggy can stop
+    /// answering for a moment while no gateway took the group. So the session goes on here.
     pub async fn heartbeat(
         &self,
         group_id: &StrBytes,
@@ -933,21 +979,29 @@ impl GroupCoordinator {
             group_instance_id,
             Instant::now(),
         );
-        let session = state::session_timeout(&groups, group_id, member_id)
+        let kept = state::kept_without_contact(&groups, group_id, member_id)
             .unwrap_or(self.config.min_session_timeout);
         drop(groups);
-        if self
-            .home
-            .get()
-            .is_some_and(|home| !home.confirmed_within(group_id, session / 2))
+        let limit = kept / 2;
+        if self.confirmed_within(group_id, limit.min(HEARTBEAT_CONFIRMED))
+            || self.confirm(group_id, HEARTBEAT_CONFIRM_WAIT).await.is_ok()
+            || self.confirmed_within(group_id, limit)
         {
-            return ERROR_NOT_COORDINATOR;
+            answer
+        } else {
+            ERROR_NOT_COORDINATOR
         }
-        answer
     }
 
     /// Removes `request`'s members and releases whoever is parked on the group. Never parks.
+    ///
+    /// Removes no member unless the home confirms the group first. A gateway that took the group
+    /// over still has the member, and only a leave there frees its partitions.
     pub async fn leave(&self, request: &LeaveRequest) -> LeaveResult {
+        let wait = self.config.min_session_timeout / 2;
+        if let Err(error) = self.confirm(&request.group_id, wait).await {
+            return LeaveResult::error(error);
+        }
         match self.served_groups(&request.group_id).await {
             Ok(mut groups) => state::leave_step(&mut groups, request, Instant::now()),
             Err(error) => LeaveResult::error(error),
@@ -1653,10 +1707,23 @@ mod tests {
         );
     }
 
-    /// A home that confirmed its groups `behind` ago, as when its reads of the log hang.
+    /// A home that confirmed its groups `behind` ago, as when its reads of the log hang. It confirms
+    /// them again only while Iggy `answers`.
     #[derive(Default)]
     struct LaggingHome {
         behind: std::sync::Mutex<Duration>,
+        answers: std::sync::atomic::AtomicBool,
+    }
+
+    impl LaggingHome {
+        fn lag(&self, behind: Duration) {
+            *self.behind.lock().unwrap() = behind;
+        }
+
+        fn answer(&self) {
+            self.answers
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     #[async_trait]
@@ -1669,31 +1736,52 @@ mod tests {
             *self.behind.lock().unwrap() <= limit
         }
 
+        async fn confirm(
+            &self,
+            _group_id: &str,
+            _since: Instant,
+            deadline: Instant,
+        ) -> Result<(), i16> {
+            if self.answers.load(std::sync::atomic::Ordering::Relaxed) {
+                return Ok(());
+            }
+            tokio::time::sleep_until(deadline).await;
+            Err(ERROR_NOT_COORDINATOR)
+        }
+
         async fn store(&self, _group_id: &str, _snapshot: GroupSnapshot) -> Result<(), i16> {
             Ok(())
         }
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn given_a_home_behind_by_over_half_a_session_when_members_heartbeat_should_refuse_them()
-    {
+    /// The one member of a group on a [`LaggingHome`], with its assignment.
+    async fn lagging_member(
+        request: &JoinRequest,
+    ) -> (GroupCoordinator, Arc<LaggingHome>, JoinResult) {
         let coordinator = coordinator();
         let home = Arc::new(LaggingHome::default());
         coordinator.set_home(Arc::clone(&home) as Arc<dyn GroupHome>);
-        let member = coordinator.join(&join_request("orders")).await;
+        let member = coordinator.join(request).await;
         assert_eq!(
             coordinator.sync(leader_sync(&member)).await.error,
             ERROR_NONE
         );
+        (coordinator, home, member)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_a_home_behind_by_over_half_a_session_when_members_heartbeat_should_refuse_them()
+    {
+        let (coordinator, home, member) = lagging_member(&join_request("orders")).await;
         let stranger = JoinResult {
             member_id: id("stranger"),
             ..JoinResult::error(ERROR_NONE, StrBytes::new())
         };
 
-        *home.behind.lock().unwrap() = Duration::from_secs(5);
+        home.lag(Duration::from_secs(5));
         assert_eq!(heartbeat(&coordinator, &member).await, ERROR_NONE);
 
-        *home.behind.lock().unwrap() = Duration::from_secs(6);
+        home.lag(Duration::from_secs(6));
         for _ in 0..3 {
             tokio::time::sleep(Duration::from_secs(4)).await;
             assert_eq!(
@@ -1707,7 +1795,7 @@ mod tests {
             "the gateway that took the group over can know this member"
         );
 
-        *home.behind.lock().unwrap() = Duration::ZERO;
+        home.lag(Duration::ZERO);
         assert_eq!(
             heartbeat(&coordinator, &member).await,
             ERROR_NONE,
@@ -1715,6 +1803,58 @@ mod tests {
         );
         assert_eq!(
             heartbeat(&coordinator, &stranger).await,
+            ERROR_UNKNOWN_MEMBER_ID
+        );
+    }
+
+    /// The gateway that took the group over can end a rebalance without this member after 2 s, long
+    /// before the end of its session.
+    #[tokio::test(start_paused = true)]
+    async fn given_a_rebalance_shorter_than_the_session_when_a_home_is_behind_should_refuse_sooner()
+    {
+        let join = JoinRequest {
+            session_timeout: Duration::from_secs(30),
+            rebalance_timeout: Duration::from_secs(2),
+            ..join_request("orders")
+        };
+        let (coordinator, home, member) = lagging_member(&join).await;
+
+        home.lag(Duration::from_secs(1));
+        assert_eq!(heartbeat(&coordinator, &member).await, ERROR_NONE);
+
+        home.lag(Duration::from_millis(1_001));
+        assert_eq!(
+            heartbeat(&coordinator, &member).await,
+            ERROR_NOT_COORDINATOR
+        );
+
+        home.answer();
+        assert_eq!(
+            heartbeat(&coordinator, &member).await,
+            ERROR_NONE,
+            "Iggy shows that no other gateway took the group"
+        );
+    }
+
+    /// The gateway that took the group over keeps the member, so only a leave there frees its
+    /// partitions.
+    #[tokio::test(start_paused = true)]
+    async fn given_a_group_that_the_home_cannot_confirm_when_a_member_leaves_should_keep_it() {
+        let (coordinator, home, member) = lagging_member(&join_request("orders")).await;
+
+        let refused = coordinator.leave(&leave_of(&member)).await;
+        assert_eq!(refused.error, ERROR_NOT_COORDINATOR);
+        assert!(refused.members.is_empty());
+        assert_eq!(heartbeat(&coordinator, &member).await, ERROR_NONE);
+
+        home.answer();
+        let left = coordinator.leave(&leave_of(&member)).await;
+        assert_eq!(
+            (left.error, left.members[0].error),
+            (ERROR_NONE, ERROR_NONE)
+        );
+        assert_eq!(
+            heartbeat(&coordinator, &member).await,
             ERROR_UNKNOWN_MEMBER_ID
         );
     }

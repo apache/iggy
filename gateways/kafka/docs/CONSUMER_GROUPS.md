@@ -291,12 +291,19 @@ a warning. A gateway with `IGGY_KAFKA_COORDINATOR_LOG=true` does not start. The 
   `NOT_COORDINATOR` (16) when it finds a newer claim, or when it cannot do that in the request's
   time. The requests that wait at the same time share one question.
 - The reads of the log can hang while the other calls of a gateway work. The gateway then does not
-  see the claim of another one. So a heartbeat gets `NOT_COORDINATOR` (16) when the last read to the
-  end of the partition started over half the member's session ago. The new owner starts each session
-  again, so the member has the other half to find it.
+  see the claim of another one. So once the last read to the end of the partition started over 2 s
+  ago, a heartbeat asks Iggy the same question, and waits up to half a second for the answer.
+  Without an answer, the heartbeat gets `NOT_COORDINATOR` (16) when that read started over half the
+  member's session ago, or over half its rebalance timeout, whichever is shorter. The new owner
+  starts each session again, and a rebalance there waits for the member that long. So the member has
+  the other half to find it. Some clients rebalance on that code, so a shorter limit would turn a
+  short failover of Iggy into a rebalance.
+- A leave writes nothing either, and the new owner would keep the member and its partitions. So each
+  `LeaveGroup` asks Iggy first. Without an answer within 3 s, it gets `NOT_COORDINATOR` (16), and the
+  member stays.
 - The owner stops serving a partition when another gateway claims it or an append fails. It also
-  stops when no read reaches the end of the partition for 10 s, or when it cannot read its share for
-  10 s.
+  stops when it cannot make sure for 10 s that its copy of the partition is complete, or when it
+  cannot read its share for 10 s.
 - While the owner loads a partition, the calls for its groups answer
   `COORDINATOR_LOAD_IN_PROGRESS` (14), and clients retry. `SyncGroup` answers
   `REBALANCE_IN_PROGRESS` (27) instead, as in Kafka, and the member joins again. The Java consumer

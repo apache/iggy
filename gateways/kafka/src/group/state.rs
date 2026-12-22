@@ -1836,14 +1836,16 @@ pub fn heartbeat_step(
     }
 }
 
-/// The session timeout of `member_id`, or `None` when the group has no such member.
-pub fn session_timeout(
+/// How long a gateway that takes the group over keeps `member_id` at least when the member does not
+/// come to it: until its session ends, which starts again there, or until a rebalance that another
+/// member opens ends without it. `None` when the group has no such member.
+pub fn kept_without_contact(
     groups: &Groups,
     group_id: &StrBytes,
     member_id: &StrBytes,
 ) -> Option<Duration> {
     let member = groups.get(group_id)?.members.get(member_id)?;
-    Some(member.session_timeout)
+    Some(member.session_timeout.min(member.rebalance_timeout))
 }
 
 #[cfg(test)]

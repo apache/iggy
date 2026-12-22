@@ -49,8 +49,8 @@ use crate::protocol::api::{
 };
 
 /// How long a read waits in Iggy for a record to land. [`PartitionLog::age`] counts from the start
-/// of a read, so the copy of an idle partition gets up to two waits old. Heartbeats count on it
-/// below half the shortest session, 3 s by default.
+/// of a read, so the copy of an idle partition gets up to two waits old. A heartbeat asks Iggy once
+/// the copy is over 2 s old.
 const TAIL_WAIT: Duration = Duration::from_millis(500);
 
 /// How long a caller waits for its append to be read back, unless it gives a deadline.
@@ -706,7 +706,8 @@ impl PartitionLog {
     }
 
     /// Reads every record as it lands, until the partition stops. Gives it up once the copy is
-    /// [`MAX_AGE`] old, also while a read hangs.
+    /// [`MAX_AGE`] old, also while a read hangs. A [`Self::confirm`] can show meanwhile that the
+    /// copy is current, and then the hung read starts again.
     async fn read_on(
         self: Arc<Self>,
         link: Arc<CoordinatorLink>,
@@ -720,6 +721,9 @@ impl PartitionLog {
             let read = tokio::select! {
                 () = self.stop.cancelled() => break None,
                 () = sleep_until(give_up) => {
+                    if self.age() < MAX_AGE {
+                        continue;
+                    }
                     warn!(partition = self.partition, last_error = ?failure, "no coordinator log read reached the end of the partition for {MAX_AGE:?}; giving the partition up");
                     break Some(Stop::InDoubt);
                 }

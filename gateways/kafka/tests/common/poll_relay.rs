@@ -51,8 +51,9 @@ const CHUNK: usize = 64 * 1024;
 /// A relay in front of a test server for every Iggy connection of one bridge.
 ///
 /// While [`Self::stall`] holds, it keeps each poll of the stalled partitions, and while
-/// [`Self::stall_sends`] holds, each send of messages. It sends the kept ones on when their stall
-/// ends. Iggy then answers them late, on the connections they came in on. While
+/// [`Self::stall_waits`] holds, each of those polls that waits for messages. While
+/// [`Self::stall_sends`] holds, it keeps each send of messages. It sends the kept ones on when their
+/// stall ends. Iggy then answers them late, on the connections they came in on. While
 /// [`Self::stall_send_replies`] holds, the sends pass, but not their replies. While [`Self::pace`]
 /// holds a rate, it passes replies back at that many bytes a second, and while [`Self::lag`] holds
 /// a time, that much later. [`Self::lose_next`] makes it lose one request. It counts the polls and
@@ -128,7 +129,15 @@ impl PollRelay {
 
     /// Starts or ends the stall of polls. Ending it sends on every poll it kept.
     pub fn stall(&self, stall: bool) {
-        self.stall.send_modify(|stalls| stalls.polls = stall);
+        let polls = stall.then_some(StalledPolls::All);
+        self.stall.send_modify(|stalls| stalls.polls = polls);
+    }
+
+    /// Starts or ends the stall of the polls that wait in Iggy for messages. Ending it sends on every
+    /// poll it kept.
+    pub fn stall_waits(&self, stall: bool) {
+        let polls = stall.then_some(StalledPolls::Waiting);
+        self.stall.send_modify(|stalls| stalls.polls = polls);
     }
 
     /// Starts or ends the stall of sends. Ending it sends on every send it kept.
@@ -185,16 +194,29 @@ impl PollRelay {
 #[derive(Debug, Clone, Copy, Default)]
 struct Stalls {
     /// The polls of the stalled partitions.
-    polls: bool,
+    polls: Option<StalledPolls>,
     /// Every send of messages.
     sends: bool,
     /// The replies on each connection that carries a send of messages.
     send_replies: bool,
 }
 
+/// Which polls of the stalled partitions the relay keeps.
+#[derive(Debug, Clone, Copy)]
+enum StalledPolls {
+    All,
+    /// Those that wait in Iggy for messages.
+    Waiting,
+}
+
 impl Stalls {
     fn hold(self, frame: &[u8], stalled: &[u32]) -> bool {
-        (self.polls && polled_partition(frame).is_some_and(|polled| stalled.contains(&polled)))
+        let polls = match self.polls {
+            None => false,
+            Some(StalledPolls::All) => true,
+            Some(StalledPolls::Waiting) => waits(frame),
+        };
+        (polls && polled_partition(frame).is_some_and(|polled| stalled.contains(&polled)))
             || (self.sends && is_send(frame))
     }
 }
@@ -334,6 +356,13 @@ fn request_code(frame: &[u8]) -> Option<u32> {
     Some(u32::from_le_bytes(
         header[code_at..code_at + 4].try_into().ok()?,
     ))
+}
+
+/// Whether a request frame is a poll that waits for messages.
+fn waits(frame: &[u8]) -> bool {
+    request_code(frame) == Some(POLL_MESSAGES_DEFERRED_CODE)
+        && DeferredPollMessagesRequest::decode(&frame[HEADER_SIZE..])
+            .is_ok_and(|(poll, _)| poll.wait_us > 0)
 }
 
 /// The partition that a request frame polls, if it is a poll. The SDK sends a poll with options,
