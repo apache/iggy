@@ -15,7 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use crate::partition_reconciler::{SourceCopyDuty, copy_duty, incoming_copy, left_behind_copy};
+use crate::partition_reconciler::{
+    SourceCopyDuty, copy_duty, incoming_copy, left_behind_copy, owes_source_copy,
+};
 use iggy_common::StorageIncarnation;
 use metadata::stm::cluster::{MovePhase, MoveRecord, StoredConfiguration, node_mask};
 use std::collections::BTreeMap;
@@ -172,6 +174,37 @@ fn given_a_voter_below_the_committed_epoch_when_no_move_covers_it_should_name_it
     );
     assert!(!left_behind_copy(None, false, 1, Some(1)));
     assert!(left_behind_copy(None, true, 0, None));
+}
+
+#[test]
+fn given_any_move_when_asking_whether_a_node_owes_a_copy_should_match_the_duty() {
+    let mut release = moved([0, 1, 2], [0, 1, 3], confirmed());
+    release.acked_nodes = node_mask(&[0, 1, INCOMING]);
+
+    let mut hold = moved([0, 1, 2], [0, 1, 3], confirmed());
+    hold.acked_nodes = node_mask(&[0, 1]);
+
+    let mut released = moved([0, 1, 2], [0, 1, 3], confirmed());
+    released.acked_nodes = node_mask(&[0, 1, INCOMING]);
+    released.released_nodes = node_mask(&[SOURCE_ONLY]);
+
+    let mut retained_staging = moved([0, 1, 3], [0, 1, 4], MovePhase::Staging);
+    retained_staging
+        .retained_donors
+        .insert(SOURCE_ONLY, StorageIncarnation::from(102));
+
+    let plain_staging = moved([0, 1, 2], [0, 1, 3], MovePhase::Staging);
+
+    for record in [release, hold, released, retained_staging, plain_staging] {
+        for node in [0, 1, SOURCE_ONLY, INCOMING] {
+            assert_eq!(
+                owes_source_copy(&record, node),
+                copy_duty(record.clone(), node) != SourceCopyDuty::None,
+                "{:?} node {node}",
+                record.phase
+            );
+        }
+    }
 }
 
 fn confirmed() -> MovePhase {
