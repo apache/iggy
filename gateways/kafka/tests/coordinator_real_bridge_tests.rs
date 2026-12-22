@@ -808,6 +808,88 @@ async fn given_a_partition_that_leaves_the_share_when_no_gateway_claims_it_shoul
     gateway.stop().await;
 }
 
+/// The gateway before stops when it reads the claim, which can be long before the reply of the
+/// append comes. Without a reply, the append fails after 15 s.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn given_a_claim_without_a_reply_when_a_gateway_takes_over_should_coordinate_at_once() {
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let server = TestServer::spawn(data_dir.path()).await;
+    create_topic(server.test_config()).await;
+    let relay = PollRelay::start(&server, &[]).await;
+    let sockets = [(); 2].map(|()| bind_listener("127.0.0.1:0").expect("bind ephemeral port"));
+    let addrs = sockets
+        .each_ref()
+        .map(|socket| socket.local_addr().expect("local addr"));
+    let brokers = listed(&addrs);
+    let [first_socket, second_socket] = sockets;
+    let first = start_gateway(
+        server.test_config(),
+        gateway_config(1, brokers.clone()),
+        first_socket,
+        addrs[0],
+    )
+    .await;
+    let groups: Vec<String> = LOG_PARTITIONS
+        .iter()
+        .map(|partition| {
+            (0..1_000)
+                .map(|n| format!("group-{n}"))
+                .find(|group| partition_of_group(group) == *partition)
+                .expect("a group of each partition")
+        })
+        .collect();
+    eventually(SETTLE, "the gateway to coordinate every group", || async {
+        let named = coordinators(first.addr, &groups).await?;
+        named.iter().all(|node| *node == 1).then_some(())
+    })
+    .await;
+    let mut members = Vec::with_capacity(groups.len());
+    for group in &groups {
+        let (member_id, generation) = join_and_sync(first.addr, group).await;
+        members.push((group, member_id, generation));
+    }
+
+    relay.stall_send_replies(true);
+    let second = start_gateway(
+        relay.config(&server),
+        gateway_config(2, brokers),
+        second_socket,
+        addrs[1],
+    )
+    .await;
+    let (group, member_id, generation) =
+        eventually(SETTLE, "a claim to stop the first", || async {
+            for (group, member_id, generation) in &members {
+                if heartbeat(first.addr, group, member_id, *generation).await != ERROR_NONE {
+                    return Some((*group, member_id, *generation));
+                }
+            }
+            None
+        })
+        .await;
+    eventually(
+        Duration::from_secs(5),
+        "the second gateway to coordinate the group",
+        || async {
+            let code = heartbeat(second.addr, group, member_id, generation).await;
+            (code == ERROR_NONE).then_some(())
+        },
+    )
+    .await;
+
+    relay.stall_send_replies(false);
+    assert_eq!(
+        commit(second.addr, group, member_id, generation, 7, "").await,
+        ERROR_NONE,
+        "the append of the claim leaves the partition to the next one"
+    );
+
+    for gateway in [first, second] {
+        gateway.stop().await;
+    }
+}
+
 /// A group without members that commits nothing for the retention loses its offsets in Iggy too,
 /// so its keys stop counting against `partition.consumer_offsets_max`. A group that commits on
 /// keeps them, and an expired group commits again from scratch.

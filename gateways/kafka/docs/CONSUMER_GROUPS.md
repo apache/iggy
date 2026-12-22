@@ -268,6 +268,9 @@ a warning. A gateway with `IGGY_KAFKA_COORDINATOR_LOG=true` does not start. The 
   claim with the highest number owns the partition. The owner restores the groups of the
   partition and announces itself on the topic `coordinator_owners`. Every gateway reads the
   announcements to answer `FindCoordinator` and to name partition leaders.
+- The claim counts as soon as it is in the log. The new owner reads it back while the append still
+  waits for its reply, which can be late on a slow link. So the groups keep a coordinator also
+  then.
 - The owner stores the state of each completed generation when the leader's `SyncGroup` arrives:
   members, subscriptions in the selected protocol, assignments and static instance ids. The group
   stays `CompletingRebalance` until the record is read back, so no member learns its assignment

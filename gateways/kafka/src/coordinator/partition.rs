@@ -18,13 +18,15 @@
 //! One coordinator log partition that this gateway owns.
 //!
 //! A load reads the partition from its last checkpoint, then appends a claim and reads on to it.
-//! When the claim wins, the partition is served: one task reads every record as it lands, and
-//! one task appends. An append answers its caller only once the reader has reached it and found
+//! It does not wait for the reply of the append, since the owner before stops once it reads the
+//! claim. When the claim wins, the partition is served: one task reads every record as it lands,
+//! and one task appends. An append answers its caller only once the reader has reached it and found
 //! no newer claim before it. So the caller learns that its write counts, and a coordinator that
 //! lost the partition learns it from its next write, or sooner from the reader.
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::pin::pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -54,7 +56,7 @@ const TAIL_WAIT: Duration = Duration::from_millis(500);
 /// How long a caller waits for its append to be read back, unless it gives a deadline.
 const APPEND_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// How long a load waits to read its own claim back.
+/// How long a load reads on to its own claim after the reply of the append.
 const CLAIM_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// The [`PartitionLog::age`] at which the partition is given up: its reads fail, hang or do not
@@ -219,6 +221,15 @@ pub struct Claimed {
     pub read_at: Instant,
 }
 
+/// The claim that a load appends.
+#[derive(Clone, Copy)]
+struct OwnClaim {
+    /// The id of its record.
+    id: u128,
+    claim: u64,
+    node_id: u16,
+}
+
 /// Reads `partition` from its last checkpoint, then appends a claim and reads on to it, and to the
 /// end of the partition.
 ///
@@ -228,7 +239,7 @@ pub struct Claimed {
 /// [`LoadError::Bridge`] when a call to Iggy fails or the claim does not come back in time.
 /// [`LoadError::Unreadable`] when a newer gateway wrote the partition.
 pub async fn claim(
-    link: &CoordinatorLink,
+    link: &Arc<CoordinatorLink>,
     partition: u32,
     node_id: u16,
 ) -> Result<Option<Claimed>, LoadError> {
@@ -261,16 +272,51 @@ pub async fn claim(
     let payload = record.encode().map_err(|error| {
         BridgeError::InvalidConfig(format!("coordinator claim does not encode: {error}"))
     })?;
-    link.append(partition, vec![(id, payload)]).await?;
+    let mut append = Box::pin({
+        let link = Arc::clone(link);
+        async move { link.append(partition, vec![(id, payload)]).await }
+    });
+    let own = OwnClaim { id, claim, node_id };
+    let mut read_back = pin!(read_back(link, partition, own, state, next));
+    tokio::select! {
+        claimed = &mut read_back => {
+            // A send that is dropped before its reply blocks the next append of the partition.
+            drop(tokio::spawn(async move {
+                if let Err(error) = append.await {
+                    debug!(partition, %error, "no reply to a claim whose load ended before it");
+                }
+            }));
+            return claimed;
+        }
+        appended = &mut append => appended?,
+    }
+    timeout(CLAIM_TIMEOUT, read_back)
+        .await
+        .map_err(|_elapsed| BridgeError::Timeout)?
+}
 
-    let deadline = Instant::now() + CLAIM_TIMEOUT;
+/// Reads on from `next` to the claim `own`, and to the end of the partition. Its errors are those
+/// of [`claim`], but a read that fails goes again until the caller gives up: the claim can be in
+/// the log, and then no other gateway serves the partition.
+async fn read_back(
+    link: &CoordinatorLink,
+    partition: u32,
+    own: OwnClaim,
+    mut state: PartitionState,
+    mut next: u64,
+) -> Result<Option<Claimed>, LoadError> {
+    let OwnClaim { id, claim, node_id } = own;
     let mut won = false;
     loop {
         let read_at = Instant::now();
-        if read_at >= deadline {
-            return Err(BridgeError::Timeout.into());
-        }
-        let read = link.read(partition, next, TAIL_WAIT).await?;
+        let read = match link.read(partition, next, TAIL_WAIT).await {
+            Ok(read) => read,
+            Err(error) => {
+                debug!(partition, %error, "could not read on to the claim of a load");
+                sleep(READ_RETRY).await;
+                continue;
+            }
+        };
         for logged in &read.records {
             next = logged.offset + 1;
             let applied = apply_logged(&mut state, partition, logged)?;
