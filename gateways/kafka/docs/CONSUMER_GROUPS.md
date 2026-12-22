@@ -290,7 +290,10 @@ a warning. A gateway with `IGGY_KAFKA_COORDINATOR_LOG=true` does not start. The 
   throws an exception when `SyncGroup` answers 14.
 - A new owner restores each group `Stable` in its stored generation, and starts each member's
   session again. A member that heartbeats within its session timeout keeps its assignment, with
-  no rebalance.
+  no rebalance. The log does not say which members sent `SyncGroup`, because the leader's
+  `SyncGroup` stores the generation before the other members get their assignments. So the new
+  owner sets no sync deadline, as in Kafka. A member that died before its `SyncGroup` keeps its
+  partitions until its session ends.
 - The owner writes a checkpoint: every live group and offset again, between a begin and an end
   record. It writes one after 10,000 records, or after as many records as there are live
   entries when that is more, and when the last one is a day old, also across a change of owner.
@@ -464,7 +467,8 @@ dynamic member that does not rejoin is removed. When the sync deadline passes, e
 that generation that has not synced is removed and the group rebalances, an absent static member
 included, as in Kafka. The deadline still applies after the leader syncs and the group is
 `Stable`. A member that syncs late, or a static member that returns to its assignment, no longer
-owes a sync.
+owes a sync. The deadline does not survive a change of the owner ([More than one
+gateway](#more-than-one-gateway)).
 
 The session still bounds a static member. If it does not come back within `session.timeout.ms`,
 it is evicted and the group rebalances, as for a dynamic member.

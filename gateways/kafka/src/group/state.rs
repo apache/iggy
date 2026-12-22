@@ -421,6 +421,9 @@ impl GroupState {
     /// The group a coordinator log kept, `Stable` in the generation it stored. Each member's
     /// session starts again at `now`, and it keeps only the selected protocol, as Kafka's
     /// coordinator does when it loads a group. `None` for a snapshot with no members.
+    ///
+    /// The log does not say which members synced, so each counts as synced. A sync deadline would
+    /// remove healthy members too, which send no second `SyncGroup`.
     pub(super) fn restore(
         snapshot: &GroupSnapshot,
         now: Instant,
