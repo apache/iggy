@@ -267,7 +267,7 @@ public final class TcpConnectionString {
     }
 
     private static String parseClientRack(String value) {
-        if (value.isEmpty()) {
+        if (value.trim().isEmpty()) {
             throw invalid("option 'client_rack' must not be empty");
         }
         return value;
