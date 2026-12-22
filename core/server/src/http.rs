@@ -401,8 +401,8 @@ const READY_PATH: &str = "/ready";
 ///
 /// `metrics_endpoint`, present only when `[http.metrics]` is enabled, mounts
 /// the auth-only scrape route among the local routes (a scrape must describe
-/// the serving node, never a forwarded primary) and switches on the
-/// request-counting layer.
+/// the serving node, never a forwarded primary), mounts the route that names
+/// the node to scrape, and switches on the request-counting layer.
 fn router(
     state: HttpState,
     max_request_size: usize,
@@ -443,7 +443,9 @@ fn router(
         .route("/clients", get(get_clients))
         .route("/clients/{client_id}", get(get_client));
     let local = match metrics_endpoint {
-        Some(endpoint) => local.route(endpoint, get(handlers::get_metrics)),
+        Some(endpoint) => local
+            .route(endpoint, get(handlers::get_metrics))
+            .route(forward::NODE_METRICS_PATH, get(forward::get_node_metrics)),
         None => local,
     };
     let router = Router::new()
@@ -485,7 +487,7 @@ fn router(
     // `with_state` above, which would otherwise stay boxed handlers that
     // axum rebuilds per request. Identity on already-finalized routes, so
     // both the plain and the TLS serve paths share the finalized form.
-    merge_web_ui(router, web_ui).with_state(())
+    merge_web_ui(router, web_ui, metrics_endpoint).with_state(())
 }
 
 /// Every request of a partition runs on the primary of its partition group,
@@ -692,11 +694,19 @@ fn close_connection(version: Version, mut response: Response) -> Response {
 ///
 /// Without the `iggy-web` feature the assets are not compiled in, so an enabled
 /// flag only warns instead of serving.
-fn merge_web_ui(router: Router, web_ui: bool) -> Router {
+fn merge_web_ui(
+    router: Router,
+    web_ui: bool,
+    #[cfg_attr(
+        not(feature = "iggy-web"),
+        expect(unused_variables, reason = "only the embedded UI reads it")
+    )]
+    metrics_endpoint: Option<&str>,
+) -> Router {
     #[cfg(feature = "iggy-web")]
     let router = if web_ui {
         info!("Web UI enabled at /ui");
-        router.merge(web::router())
+        router.merge(web::router(metrics_endpoint))
     } else {
         router
     };

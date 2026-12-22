@@ -94,7 +94,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::body::{Body, to_bytes};
-use axum::extract::{Request, State};
+use axum::extract::{Path as RoutePath, Request, State};
 use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
@@ -127,7 +127,10 @@ use crate::http::error::{
     CustomError, PartitionWriteError, ReadError, coded_error_response, error_response,
     forward_busy, gateway_timeout_response, relay_refused, with_retry_after,
 };
-use crate::http::extractor::{VerifiedBearer, bearer_token, credential_key, resolve_credential};
+use crate::http::extractor::{
+    Identity, VerifiedBearer, bearer_token, credential_key, resolve_credential,
+};
+use crate::http::handlers::get_metrics;
 use crate::http::peer::{DispatchError, FORWARD_RETRY_INTERVAL, PeerResolver};
 use crate::http::relay_proof::{RELAY_PROOF_LIFETIME, RelayKey, UnprovenRelay, parse_decimal};
 use crate::http::state::{
@@ -169,6 +172,10 @@ const PARTITION_PRIMARY_HEADER: HeaderName = HeaderName::from_static("iggy-parti
 /// another cluster node ([`metadata_floor`]).
 pub(in crate::http) const METADATA_FLOOR_PATH: &str = "/cluster/metadata-floor";
 
+/// The metrics of one node of the cluster, relayed when another node gets the
+/// request ([`relay_node_metrics`]).
+pub(in crate::http) const NODE_METRICS_PATH: &str = "/cluster/nodes/{replica_id}/metrics";
+
 /// The route a metadata floor request proves: it relays no partition request.
 const NO_PARTITION_ROUTE: HeaderValue = HeaderValue::from_static("");
 
@@ -192,6 +199,11 @@ const RELAY_MARGIN: Duration = Duration::from_millis(100);
 /// budget with no per-attempt bound (the HTTP client itself has no timeout).
 /// A partition relay attempt ends at the request deadline instead.
 const FORWARD_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(35);
+
+/// Bound on a metrics relay to a named node, its address lookup included. Far
+/// below [`FORWARD_ATTEMPT_TIMEOUT`], because a caller that polls every node
+/// must not wait that long on each round for one that is down.
+const NODE_METRICS_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Budget of a metadata relay, from its body read across retryable attempts.
 /// Sized to ride out a full view change (detection is up to the heartbeat
@@ -932,6 +944,101 @@ pub(in crate::http) async fn answer_metadata_floor(
     })
 }
 
+/// `GET /cluster/nodes/{replica_id}/metrics`: [`get_metrics`] of the node that
+/// the path names, whichever node a load balancer picked. This node answers
+/// for itself and relays the scrape to any other node, which applies the same
+/// permission rule. Mounted with the scrape route, at a fixed path, because
+/// nodes can configure different `http.metrics.endpoint` values.
+pub(in crate::http) async fn get_node_metrics(
+    State(state): State<HttpState>,
+    RoutePath(replica_id): RoutePath<u8>,
+    identity: Identity,
+    headers: HeaderMap,
+) -> Response {
+    if is_local_replica(&state, replica_id) {
+        return get_metrics(State(state), identity).await.into_response();
+    }
+    SendWrapper::new(relay_node_metrics(&state, &headers, replica_id)).await
+}
+
+/// Relay a metrics scrape to node `replica`, which is not this one. The caller
+/// verified the bearer, and the target authenticates and authorizes it again.
+///
+/// One attempt and one hop: the caller polls, so its next poll is the retry,
+/// and a target that is another node than the roster says refuses instead of
+/// relaying on.
+async fn relay_node_metrics(
+    state: &HttpInner,
+    request_headers: &HeaderMap,
+    replica: u8,
+) -> Response {
+    if request_headers.contains_key(FORWARDED_HEADER) {
+        return node_unreachable();
+    }
+    let Some(peer) = state.node_http_authority(replica) else {
+        return ReadError::NotFound.into_response();
+    };
+    if !state.forward.active() {
+        return error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "relay_unavailable",
+            "this node cannot reach the other nodes for you; set the http.jwt secrets or cluster.auth identically on every node",
+        );
+    }
+    let Some(_guard) = ForwardGuard::admit(&state.forward.in_flight) else {
+        return forward_busy();
+    };
+    let socket = &peer.endpoint;
+    let url = format!(
+        "{}://{socket}{}",
+        state.forward.scheme,
+        NODE_METRICS_PATH.replace("{replica_id}", &replica.to_string())
+    );
+    let body = Bytes::new();
+    let send = async || {
+        attempt(
+            &peer.client,
+            &Method::GET,
+            forwarded_headers(request_headers),
+            &body,
+            &url,
+            RelayKind::Node,
+            NODE_METRICS_TIMEOUT,
+        )
+        .await
+    };
+    let lookup_deadline = Instant::now() + NODE_METRICS_TIMEOUT;
+    let relay = peer.peers.dispatch(socket, lookup_deadline, send);
+    match compio::time::timeout(NODE_METRICS_TIMEOUT, relay).await {
+        // This node accepted the bearer, so a 401 is a disagreement between
+        // nodes. Passed on, it would tell the caller to drop a valid session.
+        Ok(Ok(AttemptOutcome::Relay(response)))
+            if response.status() == StatusCode::UNAUTHORIZED =>
+        {
+            warn!(replica, "a node refused a bearer that this node accepted");
+            with_retry_after(error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "node_refused_credential",
+                "the node did not accept a credential that this node accepts; it lags, or its key material differs",
+            ))
+        }
+        Ok(Ok(AttemptOutcome::Relay(response))) => response,
+        Ok(Ok(AttemptOutcome::Retry(_))) | Err(_) => node_unreachable(),
+        Ok(Err(error)) => {
+            debug!(replica, %error, "metrics relay failed");
+            node_unreachable()
+        }
+    }
+}
+
+fn node_unreachable() -> Response {
+    with_retry_after(error_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "node_unreachable",
+        "the node did not answer in time",
+    ))
+}
+
 /// This node's applied metadata op, when no metadata op acknowledged anywhere
 /// can be above it: this node is the settled primary of a view whose start it
 /// applied, with any recovered suffix applied too. A newer primary's merged
@@ -1244,6 +1351,9 @@ enum RelayKind {
     /// primary and refused for a reason another turn cannot change. A read
     /// also retries a transport failure after its send.
     Partition(PartitionEffect),
+    /// A read that only the named node can answer, so no reply sends it to
+    /// another one.
+    Node,
 }
 
 /// Bound connect, send and buffered replies by `timeout`. Successful partition
@@ -1276,6 +1386,9 @@ async fn attempt(
 }
 
 fn forward_timeout(kind: RelayKind) -> Response {
+    if kind == RelayKind::Node {
+        return node_unreachable();
+    }
     if kind == RelayKind::Partition(PartitionEffect::Read) {
         return with_retry_after(error_response(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1483,8 +1596,11 @@ fn classify_transport_error(error: &cyper::Error, kind: RelayKind) -> AttemptOut
         debug!(%error, "forward connect failed; re-resolving primary");
         return AttemptOutcome::Retry(None);
     }
-    if kind == RelayKind::Partition(PartitionEffect::Read) {
-        debug!(%error, "relayed read failed after its send; re-resolving primary");
+    if matches!(
+        kind,
+        RelayKind::Node | RelayKind::Partition(PartitionEffect::Read)
+    ) {
+        debug!(%error, "relayed read failed after its send");
         return AttemptOutcome::Retry(None);
     }
     warn!(%error, "forward transport error after connect; outcome unknown");
@@ -1520,6 +1636,7 @@ fn classify_reply(
             status == StatusCode::SERVICE_UNAVAILABLE
                 && error_code(&body) == Some(IggyError::NotPrimary.as_code())
         }
+        RelayKind::Node => false,
     };
     if not_primary {
         return AttemptOutcome::Retry(hint);

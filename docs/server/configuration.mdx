@@ -193,6 +193,8 @@ scrape_configs:
       - targets: ["localhost:3000"]
 ```
 
+While metrics are enabled, `GET /cluster/nodes/{replica_id}/metrics` answers for the node it names, whichever node gets the request. See [Scrape one node of a cluster](/docs/server/monitoring#scrape-one-node-of-a-cluster).
+
 ### `[http.tls]`
 
 | Key | Default | Description |

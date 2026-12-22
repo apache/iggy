@@ -23,7 +23,9 @@ use axum::extract::Path;
 use axum::http::{HeaderMap, Response, StatusCode, header};
 use axum::response::IntoResponse;
 use axum::routing::get;
+use bytes::Bytes;
 use rust_embed::Embed;
+use serde_json::json;
 
 /// Precompressed copies that the bundle ships next to its assets, as the
 /// content coding and the file suffix, most preferred first.
@@ -46,11 +48,40 @@ impl WebAssets {
     }
 }
 
-pub fn router() -> Router {
+/// `metrics_endpoint` is the scrape path the server resolved at start-up,
+/// `None` when metrics are off.
+pub fn router(metrics_endpoint: Option<&str>) -> Router {
+    let config = runtime_config(metrics_endpoint);
     Router::new()
+        // Shadows the `config.json` of the bundle, which cannot know them.
+        .route(
+            "/ui/config.json",
+            get(move || async move { serve_config(config) }),
+        )
         .route("/ui/{*wildcard}", get(serve_web_asset))
         .route("/ui", get(serve_index))
         .route("/ui/", get(serve_index))
+}
+
+/// The settings the UI reads before its first API call. An empty `api_url`
+/// means the origin that served the UI.
+fn runtime_config(metrics_endpoint: Option<&str>) -> Bytes {
+    let config = json!({
+        "api_url": "",
+        "metrics_enabled": metrics_endpoint.is_some(),
+        "metrics_path": metrics_endpoint.unwrap_or_default(),
+    });
+    Bytes::from(config.to_string())
+}
+
+fn serve_config(config: Bytes) -> impl IntoResponse {
+    (
+        [
+            (header::CONTENT_TYPE, "application/json"),
+            (header::CACHE_CONTROL, cache_control("config.json")),
+        ],
+        config,
+    )
 }
 
 async fn serve_index(headers: HeaderMap) -> impl IntoResponse {
@@ -249,6 +280,19 @@ mod tests {
     fn given_app_shell_or_config_when_choosing_cache_control_should_revalidate() {
         assert_eq!(cache_control("index.html"), "no-cache");
         assert_eq!(cache_control("config.json"), "no-cache");
+    }
+
+    #[test]
+    fn given_metrics_setting_when_building_the_config_should_name_the_endpoint() {
+        let parse = |config: Bytes| serde_json::from_slice::<serde_json::Value>(&config).unwrap();
+        assert_eq!(
+            parse(runtime_config(Some("/custom"))),
+            json!({"api_url": "", "metrics_enabled": true, "metrics_path": "/custom"})
+        );
+        assert_eq!(
+            parse(runtime_config(None)),
+            json!({"api_url": "", "metrics_enabled": false, "metrics_path": ""})
+        );
     }
 
     const WASM: &str = "assets/iggy-web-ui_bg.wasm";

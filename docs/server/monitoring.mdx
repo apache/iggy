@@ -19,6 +19,20 @@ The token is printed once. The Prometheus scrape config is in [`[http.metrics]`]
 
 The token can read every metric the server exports. Keep it in a Kubernetes Secret or your secrets manager. With the [Helm chart](/docs/server/helm), set it through `server.serviceMonitor.authorization`.
 
+## Scrape one node of a cluster
+
+`/metrics` describes the node that answers. Behind a load balancer that can be a different node on each scrape, which makes counters appear to reset. Point Prometheus at each node, or name the node in the path:
+
+```bash
+curl -s -H "Authorization: Bearer <token>" http://localhost:3000/cluster/nodes/1/metrics
+```
+
+`GET /cluster/metadata` lists the `replica_id` of each node. A node that gets a request for another one relays it, and the named node checks the token and its permissions again. The path is the same on every node, whatever `http.metrics.endpoint` says.
+
+Relaying needs the same `http.jwt` secrets or `cluster.auth` on every node. Without them, a node answers only for itself and returns 503 for the others. It also returns 503 when the named node doesn't answer within 3 seconds, and 404 when the cluster has no such node or that node has metrics off.
+
+The [Web UI](/docs/web_ui/start) charts these metrics for one node or the whole cluster.
+
 ## What's exported
 
 The core metrics are below. The gauges are read fresh on every scrape.
