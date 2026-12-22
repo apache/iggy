@@ -298,6 +298,15 @@ fn only_a_marked_and_proven_request_reads_its_partition_route() {
     assert_eq!(hop(&headers), Err(HopRefusal::MalformedRoute));
 }
 
+#[tokio::test]
+async fn a_malformed_route_under_a_valid_proof_answers_the_relaying_node_as_retryable() {
+    let response = HopRefusal::MalformedRoute.into_response();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let error: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(error["code"], "transient_not_accepted", "{error}");
+}
+
 #[test]
 fn given_relay_fields_without_a_valid_proof_when_reading_the_hop_should_refuse_them() {
     let key = RelayKey::derive(KEY_MATERIAL);
