@@ -482,7 +482,9 @@ async fn run(cli: Cli) -> Result<ExitCode, CommandError> {
             let _outcome = migrate::execute(&cli.deployment, Action::Retire).await?;
             status(&deployment, &StatusArguments::default())
         }
-        Command::Resume if migrate::pending(&deployment)? => {
+        Command::Resume
+            if migrate::pending(&deployment)? || migrate::stale_signing_key(&deployment)? =>
+        {
             let outcome = migrate::execute(&cli.deployment, Action::Resume).await?;
             let _reported = status(&deployment, &StatusArguments::default())?;
             Ok(migration_exit(outcome))
