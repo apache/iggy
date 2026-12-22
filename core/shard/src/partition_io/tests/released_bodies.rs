@@ -364,9 +364,7 @@ async fn given_a_detached_repair_read_when_the_requester_index_changes_owner_sho
         .consensus()
         .enter_configuration_in_place(target, REPAIR_VIEW)
         .unwrap();
-    donor
-        .owner
-        .drop_transfers_of_left_epoch(donor.namespace.inner());
+    donor.owner.drop_transfers_for(donor.namespace.inner());
     donor.owner.settle_served_reads().await;
     assert!(
         donor.sent.borrow().is_empty(),

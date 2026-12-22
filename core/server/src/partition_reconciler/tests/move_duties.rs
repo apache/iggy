@@ -139,7 +139,7 @@ fn given_a_copy_when_its_move_passed_it_by_should_name_it_left_behind() {
     // (phase, learner, epoch, committed voter epoch, left behind)
     let cases = [
         (MovePhase::Staging, true, 0, None, false),
-        (cut, true, 0, None, false),
+        (cut, true, 0, None, true),
         (cut, true, 1, None, true),
         (confirmed(), false, 0, Some(1), true),
         (confirmed(), false, 1, Some(1), false),
@@ -157,7 +157,7 @@ fn given_a_copy_when_its_move_passed_it_by_should_name_it_left_behind() {
 }
 
 #[test]
-fn given_a_cut_when_a_learner_still_copies_should_keep_it_until_confirmation() {
+fn given_a_cut_when_the_source_can_elect_should_keep_learners_until_confirmation() {
     let cut = MovePhase::CutCommitted {
         cut_op: 9,
         cut_checksum: 5,
@@ -171,6 +171,14 @@ fn given_a_cut_when_a_learner_still_copies_should_keep_it_until_confirmation() {
     assert!(
         !left_behind_copy(Some(&moved([0, 1, 2], [2, 3, 4], cut)), true, 0, None),
         "voters 0 and 1 can commit the cut without retained voter 2"
+    );
+    let mut replaced = moved([0, 1, 2], [0, 1, 3], cut);
+    replaced
+        .retained_donors
+        .insert(4, StorageIncarnation::from(104));
+    assert!(
+        left_behind_copy(Some(&replaced), true, 0, None),
+        "an earlier donor cannot vote with node 2"
     );
     assert!(
         left_behind_copy(

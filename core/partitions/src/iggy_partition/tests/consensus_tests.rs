@@ -858,6 +858,13 @@ async fn given_unflushed_wal_when_reporting_replication_progress_should_honor_to
             expected,
             "{durability:?}: ordinary materialization does not replace the held history"
         );
+        backup.consensus().advance_commit_max(header.op);
+        backup.consensus().advance_commit_min(header.op);
+        assert_eq!(backup.durable_applied_op(), None, "applied before WAL sync");
+        persistence.sync();
+        assert!(persistence.start());
+        Rc::clone(&persistence).run().await;
+        assert_eq!(backup.durable_applied_op(), Some(header.op));
     }
 }
 

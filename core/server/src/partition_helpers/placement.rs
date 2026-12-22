@@ -114,7 +114,7 @@ impl GroupPlacement {
                     ..
                 },
             )) => (
-                Some(StagedCut {
+                record.source_can_elect_after_cut().then_some(StagedCut {
                     operation: record.operation_id,
                     op: cut_op,
                     checksum: cut_checksum,
@@ -143,8 +143,8 @@ impl GroupPlacement {
 
     /// Whether `node` copies the group as a learner of its open move, which
     /// adds `node` to a committed configuration that does not hold it.
-    /// Even retained voters may have missed the cut, so incoming nodes
-    /// keep copying the source until they enter the target or it confirms.
+    /// An incoming node needs history even when it must rejoin as a
+    /// target voter because the sealed source can no longer elect.
     #[must_use]
     pub fn stages(&self, node: u8) -> bool {
         self.committed.members().member(node).is_none()
@@ -193,7 +193,8 @@ impl GroupPlacement {
             transition: self.transition.map(|(transition, _)| transition),
         };
         let restored = authority.restore(node, storage, recorded)?;
-        // A target voter may already have voted past the cut's entry view.
+        // Only a source that can still elect can serve a restarted learner.
+        // A recorded target voter may already have voted past the entry view.
         let role = if self.staged_cut.is_some()
             && self.stages(node)
             && recorded.is_none_or(|record| record.configuration.epoch() <= self.committed.epoch())

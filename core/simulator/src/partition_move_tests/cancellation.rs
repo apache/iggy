@@ -476,6 +476,26 @@ fn cancel_then_stop_source_primary(fault: Fault) -> (Moving, u64, u8) {
         if armed && let Some(held) = moving.trigger(fault, &record) {
             let victim = held.crashed[0];
             cancel_move(&mut moving, movement);
+            // A successor still seeing Staging can propose a new cut. This
+            // test isolates the fate of the one prepared in the old view.
+            assert!(
+                (0..SETUP_STEPS).any(|_| {
+                    moving.sim.step();
+                    moving.source.iter().all(|node| {
+                        moving
+                            .applied_record(*node, movement)
+                            .is_some_and(|record| record.phase == MovePhase::Cancelling)
+                    })
+                }),
+                "the source voters did not observe cancellation"
+            );
+            for &node in moving.source.iter().filter(|node| **node != victim) {
+                assert_eq!(
+                    moving.with_copy(node, |copy| copy.open_cut().is_some()),
+                    Some(fault == Fault::CutCommitUnknown),
+                    "{fault:?} on node {node} before stopping {victim}"
+                );
+            }
             moving.sim.replica_crash(victim);
             heal(&mut moving);
             return (moving, movement, victim);

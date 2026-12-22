@@ -15,7 +15,6 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use crate::commit_batch;
 use crate::shards_table::ShardsTable;
 use crate::{IggyShard, MetadataSubmit, RestorableMetadataStm};
 use consensus::{
@@ -64,6 +63,16 @@ pub struct Handovers {
     blocked: HashSet<u64>,
     staging: HashSet<IggyNamespace>,
     cut_waits: HashMap<u64, Instant>,
+    progress: HashMap<u64, (LearnerProgress, Instant)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LearnerProgress {
+    copy: PartitionIncarnation,
+    epoch: u64,
+    view: u32,
+    primary: u8,
+    applied: u64,
 }
 
 type StoreCheckResult = Result<(), PartitionStoreBlocker>;
@@ -207,6 +216,7 @@ impl Handovers {
         self.blocked.retain(|operation_id| active(*operation_id));
         self.cut_waits
             .retain(|operation_id, _| active(*operation_id));
+        self.progress.retain(|group, _| namespaces.contains(group));
         self.drain_retry_at
             .retain(|namespace, _| namespaces.contains(&namespace.inner()));
     }
@@ -227,8 +237,81 @@ enum Step {
 /// Partition borrows end before dispatch can wake another task.
 enum HandoverAction {
     Idle,
+    Repair(IggyNamespace),
     Submit(Message<RoutedRequestHeader>),
     Report(ReportClusterTransitionRequest),
+}
+
+impl<B: MessageBus, MJ, S, M, T, SB: SuperblockStore> IggyShard<B, MJ, S, M, T, SB> {
+    pub(super) async fn confirm_staged_history(&self, partition: &IggyPartition<B, SB>) {
+        let Some(applied) = partition.durable_applied_op() else {
+            return;
+        };
+        let consensus = partition.consensus();
+        let progress = LearnerProgress {
+            copy: partition.incarnation(),
+            epoch: consensus.configuration_epoch(),
+            view: consensus.view(),
+            primary: consensus.primary_node(consensus.view()),
+            applied,
+        };
+        self.send_learner_progress(partition, progress).await;
+    }
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "a progress header is 256 bytes"
+    )]
+    async fn send_learner_progress(
+        &self,
+        partition: &IggyPartition<B, SB>,
+        progress: LearnerProgress,
+    ) {
+        let consensus = partition.consensus();
+        let group = consensus.group();
+        let now = self.bus.monotonic_now();
+        if self
+            .handovers
+            .borrow()
+            .progress
+            .get(&group)
+            .is_some_and(|(last, at)| {
+                *last == progress && now.saturating_duration_since(*at) < STEP_RESEND_INTERVAL
+            })
+        {
+            return;
+        }
+        let reply = Message::<PrepareProgressHeader>::new(HEADER_SIZE).transmute_header(
+            |_, reply: &mut PrepareProgressHeader| {
+                reply.command = Command::PrepareProgress;
+                reply.size = HEADER_SIZE as u32;
+                reply.cluster = consensus.cluster();
+                reply.group = group;
+                reply.view = progress.view;
+                reply.replica = u8::MAX;
+                reply.partition_incarnation = consensus.partition_incarnation();
+                reply.configuration_epoch = progress.epoch;
+                reply.kind = PrepareProgressHeader::REPLY;
+                reply.ready = 1;
+                reply.held_op = progress.applied;
+                reply.received_op = progress.applied;
+                reply.seal();
+            },
+        );
+        // The source primary's member index can name a different node after entry.
+        if self
+            .bus
+            .send_to_replica(progress.primary, reply.into_generic().into_frozen())
+            .await
+            .is_ok()
+        {
+            let _previous = self
+                .handovers
+                .borrow_mut()
+                .progress
+                .insert(group, (progress, now));
+        }
+    }
 }
 
 impl<B, MJ, S, M, T, SB> IggyShard<B, MJ, S, M, T, SB>
@@ -252,9 +335,17 @@ where
         for record in moves {
             self.stage_learners(&record).await;
             let action = self.handover_action(&record, now);
-            self.push_learner_commit(&record);
             match action {
                 HandoverAction::Idle => {}
+                HandoverAction::Repair(namespace) => {
+                    if let Some(partition) = self.plane.partitions().get_mut_by_ns(&namespace) {
+                        let consensus = partition.consensus();
+                        let primary = consensus.primary_index(consensus.view());
+                        let _: bool = self
+                            .maybe_request_partition_repair(partition, primary)
+                            .await;
+                    }
+                }
                 HandoverAction::Report(report) => {
                     self.forward_metadata_submit(MetadataSubmit::ReportClusterTransition(report));
                 }
@@ -267,32 +358,40 @@ where
         }
     }
 
-    /// While the source drains, its learners learn each commit at once
-    /// instead of a heartbeat later, so the lag that holds the cut closes.
-    fn push_learner_commit(&self, record: &MoveRecord) {
-        let namespace = IggyNamespace::from_raw(record.namespace);
-        let Some(partition) = self.plane.partitions().get_by_ns(&namespace) else {
-            return;
-        };
-        if partition.handover_drain_deadline().is_some() {
-            commit_batch::queue_learner_commit(&self.commit_outbox, partition.consensus());
-        }
-    }
-
     async fn stage_learners(&self, record: &MoveRecord) {
         let namespace = IggyNamespace::from_raw(record.namespace);
         let Some(partition) = self.plane.partitions().get_by_ns(&namespace) else {
             return;
         };
         let consensus = partition.consensus();
-        if record.phase == MovePhase::Cancelling
-            || partition.created_revision() != record.partition_incarnation
-            || consensus.configuration_epoch() != record.source.epoch
-        {
+        if partition.created_revision() != record.partition_incarnation {
+            return;
+        }
+        if consensus.configuration_epoch() == record.target.epoch {
+            // A successful send can still be lost. Retry the last source
+            // confirmation until metadata reports target confirmation.
+            if let MovePhase::CutCommitted { cut_op, .. } = record.phase {
+                let last = self
+                    .handovers
+                    .borrow()
+                    .progress
+                    .get(&record.namespace)
+                    .copied();
+                if let Some((progress, _)) = last
+                    && progress.copy == partition.incarnation()
+                    && progress.epoch == record.source.epoch
+                    && progress.applied == cut_op
+                {
+                    self.send_learner_progress(partition, progress).await;
+                }
+            }
+            return;
+        }
+        if consensus.configuration_epoch() != record.source.epoch {
             return;
         }
         if consensus.is_learner() {
-            Self::confirm_staged_history(partition).await;
+            self.confirm_staged_history(partition).await;
             return;
         }
         let Some(learners) = GroupConfiguration::try_from(&record.target)
@@ -370,42 +469,6 @@ where
                 );
             }
         }
-    }
-
-    /// Retry on every move pass, even on an idle partition. A busy learner
-    /// can fall outside the staging window between two commit heartbeats.
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "a progress header is 256 bytes"
-    )]
-    async fn confirm_staged_history(partition: &IggyPartition<B, SB>) {
-        if partition.requires_state_transfer() || partition.replication_progress().is_none() {
-            return;
-        }
-        let consensus = partition.consensus();
-        let applied = consensus.commit_min();
-        let primary = consensus.primary_index(consensus.view());
-        let reply = Message::<PrepareProgressHeader>::new(HEADER_SIZE).transmute_header(
-            |_, reply: &mut PrepareProgressHeader| {
-                reply.command = Command::PrepareProgress;
-                reply.size = HEADER_SIZE as u32;
-                reply.cluster = consensus.cluster();
-                reply.group = consensus.group();
-                reply.view = consensus.view();
-                reply.replica = consensus.replica();
-                reply.partition_incarnation = consensus.partition_incarnation();
-                reply.configuration_epoch = consensus.configuration_epoch();
-                reply.kind = PrepareProgressHeader::REPLY;
-                reply.ready = 1;
-                reply.held_op = applied;
-                reply.received_op = applied;
-                reply.seal();
-            },
-        );
-        let _: Option<()> = consensus
-            .send_to_member(primary, reply.into_generic().into_frozen())
-            .await
-            .ok();
     }
 
     fn handover_action(&self, record: &MoveRecord, now: Instant) -> HandoverAction {
@@ -495,7 +558,7 @@ where
                     now,
                 );
                 if partition.consensus().configuration_epoch() != installed {
-                    self.drop_transfers_of_left_epoch(namespace.inner());
+                    self.drop_transfers_for(namespace.inner());
                 }
                 action
             }
@@ -520,6 +583,20 @@ fn drive_post_cut<B: MessageBus + Clone, SB: SuperblockStore>(
     now: Instant,
 ) -> HandoverAction {
     if installed == record.source.epoch {
+        if !record
+            .target
+            .members
+            .contains(&partition.consensus().node_id())
+            || !partition.commit_through_cut(cut_op, cut_checksum)
+        {
+            return HandoverAction::Idle;
+        }
+        if partition.consensus().commit_min() < cut_op {
+            return HandoverAction::Repair(namespace);
+        }
+        if partition.consensus().is_learner() && partition.durable_applied_op() != Some(cut_op) {
+            return HandoverAction::Idle;
+        }
         if matches!(record.phase, MovePhase::Confirmed { .. })
             || learners_hold_cut(handovers, record, partition, now)
         {
@@ -823,14 +900,6 @@ fn enter_target<B, SB>(
     SB: SuperblockStore,
 {
     let node = partition.consensus().node_id();
-    if !record.target.members.contains(&node) {
-        return;
-    }
-    // A retained voter can miss the final commit heartbeat when the source primary
-    // enters the target first. The same checksum walk protects learners and voters.
-    if !partition.commit_through_cut(cut_op, cut_checksum) {
-        return;
-    }
     let Some((applied, checksum, _)) = partition.committed_cut() else {
         return;
     };
@@ -1102,14 +1171,24 @@ where
     SB: SuperblockStore,
 {
     let consensus = partition.consensus();
-    if !consensus.is_primary() {
-        return true;
-    }
-    let held = consensus
-        .learners()
-        .learners()
-        .iter()
-        .all(|learner| partition.learner_staged(learner.node, 0));
+    let held = if consensus.is_learner() {
+        handovers
+            .progress
+            .get(&record.namespace)
+            .is_some_and(|(progress, _)| {
+                progress.copy == partition.incarnation()
+                    && progress.epoch == record.source.epoch
+                    && progress.view == consensus.view()
+                    && progress.applied == consensus.commit_min()
+            })
+    } else {
+        !consensus.is_primary()
+            || consensus
+                .learners()
+                .learners()
+                .iter()
+                .all(|learner| partition.learner_staged(learner.node, 0))
+    };
     if held {
         return true;
     }
@@ -1124,7 +1203,7 @@ where
             namespace_raw = record.namespace,
             node = consensus.node_id(),
             remaining_ms = deadline.saturating_duration_since(now).as_millis(),
-            "Source primary waits for learners to hold the committed cut"
+            "Waiting for learner confirmation of the committed cut"
         );
         return false;
     }
@@ -1132,7 +1211,7 @@ where
         warn!(
             operation_id = record.operation_id,
             namespace_raw = record.namespace,
-            "The source primary of move {} enters the target before every learner holds the cut.",
+            "Move {} enters the target before all learner confirmations arrive.",
             record.operation_id
         );
     }

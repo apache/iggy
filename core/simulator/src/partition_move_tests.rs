@@ -235,6 +235,109 @@ fn given_a_retained_voter_that_missed_the_cut_when_it_restarts_should_keep_learn
     }));
 }
 
+#[test]
+fn given_a_busy_source_when_a_learner_stages_should_move_under_continuous_writes() {
+    const WARMUP_WRITES: usize = 96;
+    const SEND_INTERVAL_STEPS: usize = 12;
+    let mut moving = placed(SHARED_SEED, 4, &|source, idle| {
+        vec![source[0], source[1], idle[0]]
+    });
+    for _ in 0..WARMUP_WRITES {
+        moving.send_until_acked();
+    }
+    let operation = moving.admit();
+    let cut = (0..SETUP_STEPS)
+        .find_map(|_| {
+            moving.try_send();
+            for _ in 0..SEND_INTERVAL_STEPS {
+                moving.sim.step();
+            }
+            match moving.record(operation).phase {
+                MovePhase::CutCommitted { cut_op, .. } | MovePhase::Confirmed { cut_op, .. } => {
+                    Some(cut_op)
+                }
+                MovePhase::Staging
+                | MovePhase::Cancelling
+                | MovePhase::Completed
+                | MovePhase::Abandoned => None,
+            }
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "move under load stalled: {:?} {:?}",
+                moving.record(operation),
+                moving.states()
+            )
+        });
+    assert!(
+        moving.acks.len() > WARMUP_WRITES,
+        "no write committed while staging"
+    );
+    assert!(
+        (0..MOVE_STEPS).any(|_| {
+            moving.sim.step();
+            moving.record(operation).phase == MovePhase::Completed
+        }),
+        "the move did not finish"
+    );
+    moving.send_until_acked();
+    moving.settle(Fault::None);
+    moving.check(Fault::None, cut, moving.record(operation).target.epoch);
+}
+
+#[test]
+fn given_two_copies_when_the_learner_is_down_across_the_cut_should_confirm_from_the_retained_voter()
+{
+    let mut moving =
+        placed_with_copies(SHARED_SEED, 3, 2, &|source, idle| vec![source[0], idle[0]]);
+    let retained = moving.target[0];
+    let incoming = moving.target[1];
+    moving.primary_node = retained;
+    moving.send_until_acked();
+    let operation = moving.admit();
+    let mut isolated = false;
+    let mut stopped = false;
+    let mut restarted = false;
+    for _ in 0..REBUILD_STEPS {
+        let record = moving.record(operation);
+        if !isolated {
+            isolated = moving.cut_off_learners_at_drain(&record);
+        }
+        if isolated
+            && !stopped
+            && moving.with_copy(retained, IggyPartition::sealed_source) == Some(true)
+        {
+            assert_eq!(
+                moving.with_copy(incoming, IggyPartition::committed_cut),
+                Some(None)
+            );
+            moving.sim.replica_crash(incoming);
+            stopped = true;
+        }
+        if stopped && !restarted && moving.recorded_epoch(retained) == Some(record.target.epoch) {
+            assert!(matches!(record.phase, MovePhase::CutCommitted { .. }));
+            moving.set_learner_drops(None);
+            moving.sim.replica_restart(incoming);
+            restarted = true;
+        }
+        if matches!(
+            record.phase,
+            MovePhase::Confirmed { .. } | MovePhase::Completed
+        ) {
+            assert!(restarted);
+            moving.send_until_acked();
+            moving.settle(Fault::None);
+            return;
+        }
+        moving.sim.step();
+    }
+    panic!(
+        "move stalled with stopped={stopped}, restarted={restarted}: {:?} {:?}",
+        moving.record(operation),
+        moving.states()
+    );
+}
+
 /// The simulator does not serve the state transfer a missed cut may need.
 fn keep_learners_past_grace(mut moving: Moving) {
     moving.send_until_acked();

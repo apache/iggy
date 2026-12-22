@@ -336,7 +336,7 @@ where
     }
 
     /// Both incoming votes and outgoing actions name members of the old epoch.
-    pub(crate) fn drop_deferred_views(&mut self) {
+    pub(crate) fn drop_old_epoch_views(&mut self) {
         *self.pending_wire_actions.get_mut() = None;
         self.deferred_views.clear();
         if !matches!(

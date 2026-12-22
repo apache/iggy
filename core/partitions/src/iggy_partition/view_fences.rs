@@ -101,16 +101,32 @@ where
             >= commit_max
     }
 
+    /// Learners confirm only the applied history they can recover after a crash.
+    #[must_use]
+    pub fn durable_applied_op(&self) -> Option<u64> {
+        let applied = self.consensus.commit_min();
+        (!self.requires_state_transfer()
+            && self.can_report_progress()
+            && self
+                .persistence
+                .as_ref()
+                .is_none_or(|wal| wal.is_durable_through(applied)))
+        .then_some(applied)
+    }
+
+    fn can_report_progress(&self) -> bool {
+        self.consensus.is_normal()
+            && !self.consensus.is_transferring()
+            && !self.consensus.has_untrusted_log()
+            && !self.view_fenced()
+            && !self.read_history_is_changing()
+    }
+
     /// The held prefix finds replication gaps. The received prefix inside it
     /// follows the same per-operation durability contract as prepare acks.
     #[must_use]
     pub fn replication_progress(&self) -> Option<consensus::BackupPrefix> {
-        if !self.consensus.is_normal()
-            || self.consensus.is_transferring()
-            || self.consensus.has_untrusted_log()
-            || self.view_fenced()
-            || self.read_history_is_changing()
-        {
+        if !self.can_report_progress() {
             return None;
         }
         let held_through = self.held_through();

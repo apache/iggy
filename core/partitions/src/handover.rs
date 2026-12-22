@@ -950,7 +950,7 @@ where
         }
         self.consensus_mut()
             .enter_configuration(open.cut.target, target_view)?;
-        self.drop_deferred_views();
+        self.drop_old_epoch_views();
         self.drop_tier_work_of_view();
         self.drop_served_transfers();
         // The open cut seals the group until its confirmation, so the drain is over.

@@ -77,7 +77,7 @@ fn prepare(group: u64, op: u64) -> Message<PrepareHeader> {
     )
 }
 
-fn ready_reply(
+pub fn ready_reply(
     consensus: &VsrConsensus<Rc<IggyMessageBus>>,
     replica: u8,
     nonce: u64,
@@ -121,7 +121,7 @@ async fn given_a_learner_confirmation_when_binding_its_sender_should_only_credit
         }],
     )
     .unwrap();
-    consensus.register_learners(learners).unwrap();
+    consensus.register_learners(learners.clone()).unwrap();
     let origin = |link_node| FrameOrigin {
         link_node,
         queued_at: configuration_installs(),
@@ -142,6 +142,37 @@ async fn given_a_learner_confirmation_when_binding_its_sender_should_only_credit
         assert!(!partition.learner_staged(STRANGER, 0));
     }
 
+    for (view, incarnation, ready) in [(1, 1, 1), (0, 0, 1), (0, 1, 0)] {
+        let frame = ready_reply(consensus, u8::MAX, 0, 0, 0).transmute_header(
+            |original, header: &mut PrepareProgressHeader| {
+                *header = original;
+                header.view = view;
+                header.partition_incarnation = incarnation;
+                header.ready = ready;
+                header.seal();
+            },
+        );
+        shard
+            .on_replica_frame(MessageBag::PrepareProgress(frame), origin(LEARNER))
+            .await;
+        assert!(
+            !partition.learner_staged(LEARNER, 0),
+            "view {view}, incarnation {incarnation}, ready {ready}"
+        );
+    }
+
+    let backup = insert(&shard, 1, 1, 1);
+    let backup = shard.plane.partitions().get_by_ns(&backup).unwrap();
+    backup.consensus().register_learners(learners).unwrap();
+    let reply = ready_reply(backup.consensus(), u8::MAX, 0, 0, 0);
+    shard
+        .on_replica_frame(MessageBag::PrepareProgress(reply), origin(LEARNER))
+        .await;
+    assert!(
+        !backup.learner_staged(LEARNER, 0),
+        "only a primary credits progress"
+    );
+
     shard
         .on_replica_frame(progress(u8::MAX, 0), origin(LEARNER))
         .await;
@@ -160,12 +191,12 @@ async fn given_a_waiting_transfer_when_the_front_group_leaves_should_admit_the_n
     assert!(!shard.admit_partition_transfer(front));
     assert!(!shard.admit_partition_transfer(next));
 
-    shard.drop_transfers_of_left_epoch(busy);
+    shard.drop_transfers_for(busy);
     assert!(
         !shard.admit_partition_transfer(next),
         "the front group has priority"
     );
-    shard.drop_transfers_of_left_epoch(front);
+    shard.drop_transfers_for(front);
     assert!(shard.admit_partition_transfer(next));
 }
 

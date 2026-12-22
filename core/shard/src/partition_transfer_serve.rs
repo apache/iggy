@@ -237,13 +237,9 @@ where
     ) where
         B: MessageBus,
     {
-        let planes = self.plane.inner();
-        let config = planes.1.0.config().clone();
-        let Some(partition) = planes
-            .1
-            .0
-            .get_mut_by_ns(&IggyNamespace::from_raw(header.group))
-        else {
+        let partitions = self.plane.partitions();
+        let namespace = IggyNamespace::from_raw(header.group);
+        let Some(partition) = partitions.get_mut_by_ns(&namespace) else {
             return;
         };
         if !self.partition_incarnation_matches(
@@ -263,6 +259,9 @@ where
             "RequestStateTransfer",
         ) {
             return;
+        }
+        if let TransferPeer::Learner(node) = requester {
+            partition.retain_staged(|staged| staged != node);
         }
         // Only a request that passed the gates replaces a parked one. A re-send
         // keeps the wait that its nonce already spent parked, so re-sends
@@ -334,7 +333,7 @@ where
             None => {
                 self.build_partition_offer(
                     partition,
-                    &config,
+                    partitions.config(),
                     header,
                     requester,
                     waited_ticks,
@@ -960,7 +959,7 @@ where
     }
 
     /// Removal and epoch entry both invalidate requester indices and learners.
-    pub(crate) fn drop_transfers_of_left_epoch(&self, namespace: u64) {
+    pub(crate) fn drop_transfers_for(&self, namespace: u64) {
         self.parked_partition_transfer_requests
             .borrow_mut()
             .retain(|(group, _), _| *group != namespace);

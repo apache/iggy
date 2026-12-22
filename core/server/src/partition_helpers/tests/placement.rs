@@ -390,7 +390,7 @@ fn given_a_move_in_any_phase_when_a_node_mounts_an_incoming_copy_should_resolve_
 }
 
 #[test]
-fn given_a_committed_cut_when_an_incoming_copy_restarts_should_stage_only_before_target_entry() {
+fn given_a_committed_cut_when_an_incoming_copy_restarts_should_stage_only_with_a_source_quorum() {
     let metadata = moving_partition();
     for target in [[INCOMING, 4, 5], [2, INCOMING, 4], [0, 1, INCOMING]] {
         let record = move_record(target, cut_committed());
@@ -403,12 +403,17 @@ fn given_a_committed_cut_when_an_incoming_copy_restarts_should_stage_only_before
         };
         for node in target.into_iter().filter(|node| *node >= INCOMING) {
             assert!(placement.stages(node), "node {node}");
-            let resolved = resolve(&placement, node, incarnation(node)).expect("learner");
-            assert_eq!(
-                resolved.configuration, placement.committed,
-                "node {node} must be able to copy the cut from the sealed source"
-            );
-            assert!(resolved.learners.is_some(), "node {node}");
+            let resolved = resolve(&placement, node, incarnation(node)).expect("incoming copy");
+            if target == [0, 1, INCOMING] {
+                assert_eq!(
+                    resolved,
+                    ResolvedGroup::voter(&recorded.configuration, Some(TARGET_VIEW)),
+                    "node 2 cannot elect a source primary alone"
+                );
+            } else {
+                assert_eq!(resolved.configuration, placement.committed);
+                assert!(resolved.learners.is_some(), "node {node}");
+            }
             assert_eq!(
                 placement.resolve(
                     IggyNamespace::from_raw(record.namespace),

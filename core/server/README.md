@@ -485,9 +485,11 @@ more on each of them, and with a factor equal to the number of racks a rack of
 one node stores every partition. A node that is down is picked only when too few
 are up. The assignment never moves. While a member is down its partitions run
 with fewer copies, and the member catches up from the others when it comes back.
-A new metadata primary refuses creates with `TransientNotAccepted` (58) until
-every node has answered its probe or missed it, so the node whose failure
-started the view is not picked.
+At startup and after a metadata view change, the primary waits for every
+voter to answer its first readiness probe or miss it. The whole report expires
+when the oldest positive answer expires. Until the primary refreshes it,
+`CreateTopic` and `CreatePartitions` can return `TransientNotAccepted` (58)
+even if enough other voters are ready. Retry with backoff.
 
 The metadata primary reports in `/metrics`, on its first shard, the cluster's
 `partitions_under_replicated`, partitions with a member out of sync, and

@@ -497,6 +497,9 @@ async fn given_a_staged_learner_when_it_pulls_a_transfer_should_serve_its_node_a
             .contains_key(&(namespace.inner(), TransferPeer::Learner(STRANGER)))
     );
 
+    let partition = partitions.get_by_ns(&namespace).unwrap();
+    partition.note_staged(LEARNER, partition.consensus().commit_min());
+    assert!(partition.learner_staged(LEARNER, 0));
     owner
         .on_learner_pull(MessageBag::RequestStateTransfer(transfer(u8::MAX)), LEARNER)
         .await;
@@ -519,7 +522,10 @@ async fn given_a_staged_learner_when_it_pulls_a_transfer_should_serve_its_node_a
             .unwrap()
             .learner_staged(LEARNER, 0)
     };
-    assert!(!staged(), "the manifest alone proves no copy");
+    assert!(
+        !staged(),
+        "a new transfer invalidates the old copy's credit"
+    );
 
     let chunk = |offset: u64, len: u32| {
         Message::<RequestStateChunkHeader>::new(size_of::<RequestStateChunkHeader>())
@@ -877,7 +883,7 @@ async fn given_source_transfer_requests_when_the_epoch_changes_before_serving_sh
         .consensus()
         .enter_configuration_in_place(target, 0)
         .unwrap();
-    owner.drop_transfers_of_left_epoch(namespace.inner());
+    owner.drop_transfers_for(namespace.inner());
     owner.settle_served_reads().await;
     assert!(
         targets.borrow().is_empty(),

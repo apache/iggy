@@ -29,6 +29,55 @@ const ENTRY_SEED: u64 = 0x5EED_E471;
 const SLOW_WRITE: Duration = Duration::from_secs(10);
 
 #[test]
+fn given_a_lost_cut_confirmation_when_the_learner_enters_should_retry_to_the_source_primary() {
+    const RETRY_BOUND: Duration = Duration::from_secs(3);
+    let mut moving =
+        placed_with_copies(SHARED_SEED, 3, 2, &|source, idle| vec![source[0], idle[0]]);
+    let primary = moving.target[0];
+    let learner = moving.target[1];
+    moving.primary_node = primary;
+    moving.send_until_acked();
+    let operation = moving.admit();
+    let target_epoch = moving.record(operation).target.epoch;
+    step_until(&mut moving, "source never drained", |moving| {
+        moving.with_copy(primary, |copy| copy.handover_drain_deadline().is_some()) == Some(true)
+    });
+    set_link_drops(
+        &mut moving.sim,
+        learner,
+        primary,
+        Some(|packet| {
+            packet.message.header().command == Command::PrepareProgress && is_moved_group(packet)
+        }),
+    );
+    step_until(&mut moving, "learner never entered", |moving| {
+        moving
+            .state(learner)
+            .is_some_and(|(_, _, epoch)| epoch == target_epoch)
+    });
+    assert_eq!(
+        moving.with_copy(primary, IggyPartition::sealed_source),
+        Some(true)
+    );
+    set_link_drops(&mut moving.sim, learner, primary, None);
+    let deadline = moving.sim.executor.timer().monotonic_now() + RETRY_BOUND;
+    step_until(
+        &mut moving,
+        "the source never received the retry",
+        |moving| {
+            assert!(
+                moving.sim.executor.timer().monotonic_now() < deadline,
+                "waited for the cut timeout"
+            );
+            moving
+                .state(primary)
+                .is_some_and(|(_, _, epoch)| epoch == target_epoch)
+        },
+    );
+    moving.send_until_acked();
+}
+
+#[test]
 fn given_a_source_vote_waiting_for_a_slow_write_when_the_designated_primary_enters_the_target_should_keep_its_view()
  {
     let mut moving = placed(ENTRY_SEED, 4, &|source, idle| {
