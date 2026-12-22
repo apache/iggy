@@ -53,7 +53,12 @@ case "$mode" in
     '
     ;;
   *)
-    echo "Usage: $0 [policy|advisories|advisory-ids] [cargo-deny options]" >&2
+    cat >&2 <<EOF
+Usage: $0
+       $0 policy [cargo-deny options]
+       $0 advisories [cargo-deny options]
+       $0 advisory-ids
+EOF
     exit 2
     ;;
 esac
