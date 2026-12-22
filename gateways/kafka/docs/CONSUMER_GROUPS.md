@@ -204,9 +204,11 @@ deletion ends before the retry, the retry finds no offsets of the group. Within 
 answers 0, once, as Kafka answers the deletion that the client asked for. A later request answers
 `GROUP_ID_NOT_FOUND` (69).
 
-A gateway does not see the members on another gateway. Through a gateway where a group has no
-members, `DeleteGroups` deletes the group. `OffsetDelete` there also deletes offsets of the topics
-that those members subscribe to. Point admin tools at the gateway that the group's consumers use
+Only the coordinator of a group knows its members, so every other gateway that
+`IGGY_KAFKA_BROKERS` lists answers `NOT_COORDINATOR` (16). Kafka's admin clients ask
+`FindCoordinator` first. Gateways that do not list each other cannot do that. Through one where a
+group has no members, `DeleteGroups` deletes the group. `OffsetDelete` there also deletes offsets of
+the topics that those members subscribe to
 ([`OFFSET_STORAGE.md`](OFFSET_STORAGE.md#more-than-one-gateway)).
 
 `OffsetDelete` reads the topics that the members subscribe to from their metadata for the selected
@@ -383,7 +385,8 @@ the new primary starts the timeout again.
 With `IGGY_KAFKA_COORDINATOR_LOG=false`, group membership is process memory alone. With
 `IGGY_KAFKA_BROKERS`, every gateway's `FindCoordinator` then names the gateway with the lowest node
 id, so the members of a group meet on that one gateway. The other gateways answer `ListGroups`
-with no groups. While the coordinating gateway is down, the groups wait for it.
+with no groups, and every other group and offset request with `NOT_COORDINATOR` (16). While the
+coordinating gateway is down, the groups wait for it, and no gateway deletes a group.
 
 Without `IGGY_KAFKA_BROKERS`, each gateway names itself as the coordinator. A client that can
 reach two such gateways ends up in two independent groups under one name:

@@ -507,7 +507,8 @@ cargo run -p iggy-gateway-kafka
   would start at the deleted topic's offsets. Give every gateway's bridge user the same
   permissions, since gateways with and without the log name different coordinators.
 - With `IGGY_KAFKA_COORDINATOR_LOG=false`, the gateway with the lowest node id coordinates every
-  group, and while it is down the groups wait for it.
+  group, and while it is down the groups wait for it. The others answer every group and offset
+  request with `NOT_COORDINATOR` (16).
 - Gateways with and without the log name different coordinators for a group. To upgrade from a
   build without the log, set `IGGY_KAFKA_COORDINATOR_LOG=false` until every gateway runs this
   build, then turn it on with every gateway stopped. Turned on one gateway at a time, a group

@@ -249,6 +249,23 @@ pub trait GroupHome: Send + Sync {
     async fn store(&self, group_id: &str, snapshot: GroupSnapshot) -> Result<(), i16>;
 }
 
+/// The home of the groups on a gateway that coordinates none. Without the coordinator log, the
+/// listed gateway with the lowest node id coordinates every group, and only that one knows their
+/// members.
+#[derive(Debug, Clone, Copy)]
+pub struct AnotherGateway;
+
+#[async_trait]
+impl GroupHome for AnotherGateway {
+    fn serves(&self, _group_id: &str) -> Result<(), i16> {
+        Err(ERROR_NOT_COORDINATOR)
+    }
+
+    async fn store(&self, _group_id: &str, _snapshot: GroupSnapshot) -> Result<(), i16> {
+        Err(ERROR_NOT_COORDINATOR)
+    }
+}
+
 /// One `JoinGroup` request, normalized across wire versions.
 #[derive(Debug, Clone)]
 pub struct JoinRequest {

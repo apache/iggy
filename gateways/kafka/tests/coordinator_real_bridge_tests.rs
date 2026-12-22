@@ -71,7 +71,7 @@ use kafka_protocol::messages::{
     GroupId, JoinGroupRequest, JoinGroupResponse, LeaveGroupRequest, LeaveGroupResponse,
     ListGroupsRequest, ListGroupsResponse, MetadataRequest, MetadataResponse, OffsetCommitRequest,
     OffsetCommitResponse, OffsetDeleteRequest, OffsetDeleteResponse, OffsetFetchRequest,
-    OffsetFetchResponse, TopicName,
+    OffsetFetchResponse, SyncGroupRequest, SyncGroupResponse, TopicName,
 };
 use kafka_protocol::protocol::StrBytes;
 use secrecy::SecretString;
@@ -96,7 +96,7 @@ use iggy_gateway_kafka::protocol::api::{
     API_KEY_CREATE_PARTITIONS, API_KEY_CREATE_TOPICS, API_KEY_DELETE_GROUPS, API_KEY_DELETE_TOPICS,
     API_KEY_DESCRIBE_CLUSTER, API_KEY_DESCRIBE_GROUPS, API_KEY_JOIN_GROUP, API_KEY_LEAVE_GROUP,
     API_KEY_LIST_GROUPS, API_KEY_METADATA, API_KEY_OFFSET_COMMIT, API_KEY_OFFSET_DELETE,
-    API_KEY_OFFSET_FETCH, ConnectionState, ERROR_COORDINATOR_LOAD_IN_PROGRESS,
+    API_KEY_OFFSET_FETCH, API_KEY_SYNC_GROUP, ConnectionState, ERROR_COORDINATOR_LOAD_IN_PROGRESS,
     ERROR_GROUP_AUTHORIZATION_FAILED, ERROR_NONE, ERROR_NOT_CONTROLLER, ERROR_NOT_COORDINATOR,
     ERROR_UNKNOWN_MEMBER_ID, ERROR_UNKNOWN_TOPIC_OR_PARTITION, GatewayState, NO_CONTROLLER_ID,
     handle_connection_request,
@@ -1432,6 +1432,71 @@ async fn given_a_bridge_user_without_manage_servers_when_the_log_is_on_by_defaul
     gateway.stop().await;
 }
 
+/// Without the log, the gateway with the lowest node id coordinates every group. The other one does
+/// not know the members of a group, and took a live group for an empty one.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn given_no_log_when_a_group_request_reaches_another_gateway_should_refuse_it() {
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let server = TestServer::spawn(data_dir.path()).await;
+    create_topic(server.test_config()).await;
+    let sockets = [(); 2].map(|()| bind_listener("127.0.0.1:0").expect("bind ephemeral port"));
+    let addrs = [0, 1].map(|at: usize| sockets[at].local_addr().expect("local addr"));
+    let [socket, other_socket] = sockets;
+    let config = |node_id| GatewayConfig {
+        coordinator_log: CoordinatorLog::Off,
+        ..gateway_config(node_id, listed(&addrs))
+    };
+    let coordinator = start_gateway(server.test_config(), config(1), socket, addrs[0]).await;
+    let other = start_gateway(server.test_config(), config(2), other_socket, addrs[1]).await;
+    let group = "live";
+    let (member_id, generation) = join_and_sync(coordinator.addr, group).await;
+    assert_eq!(
+        commit(coordinator.addr, group, &member_id, generation, 42, "").await,
+        ERROR_NONE
+    );
+
+    let addr = other.addr;
+    let join = JoinGroupRequest::default()
+        .with_group_id(GroupId(StrBytes::from_static_str(group)))
+        .with_session_timeout_ms(30_000)
+        .with_rebalance_timeout_ms(30_000)
+        .with_protocol_type(StrBytes::from_static_str("consumer"));
+    let joined: JoinGroupResponse = call(addr, API_KEY_JOIN_GROUP, 3, &join).await;
+    let sync = SyncGroupRequest::default()
+        .with_group_id(GroupId(StrBytes::from_static_str(group)))
+        .with_generation_id(generation)
+        .with_member_id(member_id.clone());
+    let synced: SyncGroupResponse = call(addr, API_KEY_SYNC_GROUP, 2, &sync).await;
+    let refused = [
+        ("JoinGroup", joined.error_code),
+        ("SyncGroup", synced.error_code),
+        (
+            "Heartbeat",
+            heartbeat(addr, group, &member_id, generation).await,
+        ),
+        ("LeaveGroup", leave(addr, group, &member_id).await),
+        ("OffsetCommit", commit_alone(addr, group, 7).await),
+        ("OffsetFetch", fetch(addr, group).await.0),
+        ("DescribeGroups", describe(addr, group).await),
+        ("OffsetDelete", delete_offset(addr, group).await),
+        ("DeleteGroups", delete_group(addr, group).await),
+    ];
+    for (request, code) in refused {
+        assert_eq!(code, ERROR_NOT_COORDINATOR, "{request}");
+    }
+
+    assert_eq!(
+        heartbeat(coordinator.addr, group, &member_id, generation).await,
+        ERROR_NONE
+    );
+    assert_eq!(fetch(coordinator.addr, group).await.1, 42);
+    assert_eq!(describe(coordinator.addr, group).await, ERROR_NONE);
+
+    other.stop().await;
+    coordinator.stop().await;
+}
+
 /// Iggy can take until the lease group's rebalancing timeout to hand a partition over, and the
 /// next gateway claims it only then. A lease member that never claims stands for that wait: the
 /// partitions Iggy gives it must keep their coordinator meanwhile.
@@ -2389,6 +2454,14 @@ fn expiry_config(retention: Duration) -> CoordinationConfig {
         retention_check: Duration::from_hours(1),
         ..CoordinationConfig::default()
     }
+}
+
+/// The code of `DescribeGroups` at the gateway at `addr` for `group`.
+async fn describe(addr: std::net::SocketAddr, group: &'static str) -> i16 {
+    let request = DescribeGroupsRequest::default()
+        .with_groups(vec![GroupId(StrBytes::from_static_str(group))]);
+    let response: DescribeGroupsResponse = call(addr, API_KEY_DESCRIBE_GROUPS, 5, &request).await;
+    response.groups[0].error_code
 }
 
 /// A bridge config for a new Iggy user that may do all but read Iggy's metadata change log.
