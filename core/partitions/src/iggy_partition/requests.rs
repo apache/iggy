@@ -19,6 +19,7 @@ use super::{
     Disposition, IggyPartition, NoAckPhase, PROMOTION_DENIALS_MAX, PendingNoAck,
     committed_reply_body, segment_holding,
 };
+use crate::geo_positions::{ADOPT_GEO_POSITIONS, encode_adoptions};
 use crate::journal::MessageLookup;
 use crate::migration_import::IMPORTED_OFFSET_GENERATION;
 use consensus::client_table::is_partition_receipt_operation;
@@ -35,6 +36,7 @@ use iggy_binary_protocol::requests::partitions::{
 use iggy_binary_protocol::requests::system::RetireSessionsRequest;
 use iggy_binary_protocol::{AckLevel, Operation, ReplyHeader, RoutedRequestHeader, WireDecode};
 use iggy_common::{ConsumerKind, IggyError};
+use iggy_object_store::{GeoPosition, PositionHolder};
 use journal::superblock::SuperblockStore;
 use message_bus::{MessageBus, is_auto_commit_client};
 use server_common::Message;
@@ -340,7 +342,46 @@ where
                 )
                 .await;
             }
+            Disposition::DeleteAdopted {
+                reset,
+                delete,
+                order,
+            } => {
+                self.replicate_adopted_delete(reset, delete, order, reply)
+                    .await;
+            }
         }
+    }
+
+    /// Replicate `reset` and then `delete`, in this order, so the delete is
+    /// answered only once the reset committed. A reset that commits alone is
+    /// harmless: the client's retry finds nothing left to delete.
+    async fn replicate_adopted_delete(
+        &mut self,
+        reset: Message<RoutedRequestHeader>,
+        delete: Message<RoutedRequestHeader>,
+        order: LocalRequestOrder,
+        mut reply: Option<consensus::Sender<Message<ReplyHeader>>>,
+    ) {
+        let reset_prepare = self.pipeline_local_request(reset, None, None);
+        self.on_replicate(reset_prepare).await;
+        if self.refuses_prepares()
+            || !self.state_machines_current()
+            || self.consensus.pipeline_is_full()
+            || !self.reserve_request_floor(&delete)
+        {
+            Self::send_partition_deny_or_log(
+                &self.consensus,
+                delete.header(),
+                IggyError::TransientNotAccepted.as_code(),
+                "adopted position delete deny reply send failed",
+                reply.take(),
+            )
+            .await;
+            return;
+        }
+        let prepare = self.pipeline_local_request(delete, reply, Some(order));
+        self.on_replicate(prepare).await;
     }
 
     /// Run the admission checks of [`Self::admit_request`] in their order and
@@ -430,6 +471,13 @@ where
         self.refuse_invalid_offset_change(&message, reply, consumer_offset, offset_blocked)
             .await?;
 
+        if message.header().operation == Operation::DeleteConsumerOffset
+            && !offset_blocked
+            && let Some((kind, consumer_id, _, _)) = consumer_offset
+            && let Some(reset) = self.adopted_position_reset(kind, consumer_id)
+        {
+            return self.dispose_adopted_delete(message, reply, &reset).await;
+        }
         self.dispose_admitted_request(
             message,
             reply,
@@ -1404,6 +1452,7 @@ where
         if matches!(message.header().operation, Operation::DeleteConsumerOffset)
             && !offset_blocked
             && let Some((kind, consumer_id, _, _)) = consumer_offset
+            && self.adopted_position_reset(kind, consumer_id).is_none()
             && let Err(error) = self.ensure_consumer_offset_exists(kind, consumer_id)
         {
             emit_partition_diag(
@@ -1591,6 +1640,56 @@ where
             let prepare = self.pipeline_local_request(message, reply.take(), Some(order));
             ControlFlow::Continue(Disposition::Replicate(prepare))
         }
+    }
+
+    /// Admit the delete of a position that its reader took from another
+    /// datacenter, with `reset`, the adoption that commits ahead of it. Both
+    /// go into the pipeline together or neither does, because a promotion
+    /// from the request queue could not add the reset.
+    async fn dispose_adopted_delete(
+        &self,
+        delete: Message<RoutedRequestHeader>,
+        reply: &mut Option<consensus::Sender<Message<ReplyHeader>>>,
+        reset: &(PositionHolder, GeoPosition),
+    ) -> ControlFlow<(), Disposition> {
+        let consensus = self.consensus();
+        let fits = !self.local_request_must_queue()
+            && consensus
+                .with_pipeline(|pipeline| pipeline.len() + 2 <= pipeline.prepare_queue_max());
+        let admitted = if fits {
+            self.next_local_request_order().ok().and_then(|order| {
+                let command = encode_adoptions(std::slice::from_ref(reset))
+                    .first()
+                    .and_then(|payload| {
+                        self.command_request(ADOPT_GEO_POSITIONS, payload, delete.header().request)
+                            .ok()
+                    })
+                    .filter(|command| {
+                        let body = &command.as_slice()[size_of::<RoutedRequestHeader>()..];
+                        self.command_refusal(command.header(), body).is_none()
+                            && self.reserve_request_floor(command)
+                    })?;
+                Some((command, order))
+            })
+        } else {
+            None
+        };
+        let Some((reset_command, order)) = admitted else {
+            Self::send_partition_deny_or_log(
+                consensus,
+                delete.header(),
+                IggyError::TransientNotAccepted.as_code(),
+                "adopted position delete deny reply send failed",
+                reply.take(),
+            )
+            .await;
+            return ControlFlow::Break(());
+        };
+        ControlFlow::Continue(Disposition::DeleteAdopted {
+            reset: reset_command,
+            delete,
+            order,
+        })
     }
 
     /// Promote requests in local admission order after their predecessors settle.

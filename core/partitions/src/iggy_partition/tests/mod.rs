@@ -2197,6 +2197,8 @@ mod eviction;
 mod floor_eviction;
 mod free_space;
 mod fresh_proofs;
+mod geo_position_races;
+mod geo_position_room;
 mod geo_positions;
 mod handover_recovery;
 mod history;

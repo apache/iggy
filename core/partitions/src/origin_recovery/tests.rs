@@ -27,7 +27,7 @@ use futures::executor::block_on;
 use iggy_binary_protocol::placement;
 use iggy_object_store::{
     FreshBatch, FreshObject, FreshObjectHeader, FreshPartition, FreshProducer, ManifestSegment,
-    MemoryStore, SealedFreshObject,
+    MemoryStore, PositionsKey, SealedFreshObject,
 };
 
 const RETIRED: u128 = 0x0a0a;
@@ -540,11 +540,166 @@ fn given_a_plan_when_encoding_should_decode_to_the_same_plan() {
         manifest: None,
         proven_end: 0,
         batches: Vec::new(),
-        ..plan
+        ..plan.clone()
     };
 
-    for plan in [plan, empty] {
+    let mut positioned = plan.clone();
+    positioned.positions = BTreeMap::from([(billing(), offset(1, 9))]);
+
+    for plan in [plan, empty, positioned] {
         assert_eq!(RecoveryPlan::decode(&plan.encode().unwrap()), Ok(plan));
+    }
+}
+
+#[test]
+fn given_positions_around_the_cutover_when_taking_them_should_move_back_the_ones_past_it() {
+    let mut recovery = recovered();
+    let last = recovery.plan.cutover() - 1;
+    let reader = PositionHolder::Consumer;
+
+    recovery.take_positions(BTreeMap::from([
+        (billing(), offset(0, last + 10)),
+        (reader(1), offset(2, last + 1)),
+        (reader(2), offset(0, last)),
+        (
+            reader(3),
+            GeoPosition {
+                reset: 4,
+                value: PositionValue::Unset,
+            },
+        ),
+    ]));
+
+    assert_eq!(
+        recovery.plan.positions,
+        BTreeMap::from([
+            (billing(), offset(1, last)),
+            (reader(1), offset(3, last)),
+            (reader(2), offset(0, last)),
+            (
+                reader(3),
+                GeoPosition {
+                    reset: 4,
+                    value: PositionValue::Unset
+                }
+            ),
+        ])
+    );
+    assert_eq!(recovery.positions_moved_back, 2);
+}
+
+#[test]
+fn given_a_position_in_a_partition_that_lost_all_when_taking_it_should_start_the_consumer_over() {
+    let mut recovery = plan(None, &scan([]), true);
+
+    recovery.take_positions(BTreeMap::from([(billing(), offset(0, 29))]));
+
+    assert_eq!(
+        recovery.plan.positions[&billing()],
+        GeoPosition {
+            reset: 1,
+            value: PositionValue::Unset
+        }
+    );
+    assert!(recovery.plan.holds_anything());
+}
+
+#[test]
+fn given_objects_of_several_nodes_when_reading_the_own_positions_should_keep_the_highest_of_each_consumer()
+ {
+    let store = MemoryStore::new();
+    let log = |origin: &str| GeoLog {
+        origin: origin.to_owned(),
+        stream_id: 1,
+        topic_id: 2,
+        created_revision: 9,
+    };
+    let place = |origin: &str, replica, position| {
+        let object = PositionsObject {
+            key: PositionsKey {
+                log: log(origin),
+                replica,
+            },
+            published_at: 0,
+            partitions: BTreeMap::from([(0, BTreeMap::from([(billing(), position)]))]),
+        };
+        let key = layout().positions_key(&object.key);
+        put(&store, &key, object.encode().unwrap().into());
+    };
+    place("dc-a", 0, offset(0, 29));
+    place("dc-a", 1, offset(1, 5));
+    place("dc-b", 0, offset(7, 7));
+    let damaged = PositionsKey {
+        log: log("dc-a"),
+        replica: 2,
+    };
+    put(
+        &store,
+        &layout().positions_key(&damaged),
+        Bytes::from_static(b"damaged"),
+    );
+
+    let read = block_on(read_own_positions(&store, &layout(), "dc-a")).unwrap();
+
+    assert_eq!(
+        read,
+        BTreeMap::from([(
+            log("dc-a"),
+            BTreeMap::from([(0, BTreeMap::from([(billing(), offset(1, 5))]))])
+        )])
+    );
+}
+
+#[test]
+fn given_more_positions_than_one_table_holds_when_taking_them_should_keep_live_consumers_over_ended_ones()
+ {
+    let mut recovery = recovered();
+    let cutover = recovery.plan.cutover();
+    let ended = GeoPosition {
+        reset: 1,
+        value: PositionValue::Unset,
+    };
+    let cap = u32::try_from(GEO_POSITIONS_PER_KIND_MAX).unwrap();
+    let mut merged = BTreeMap::new();
+    for id in 0..10 {
+        let _: Option<GeoPosition> = merged.insert(PositionHolder::Consumer(id), ended);
+    }
+    for id in 10..cap + 10 {
+        let _: Option<GeoPosition> =
+            merged.insert(PositionHolder::Consumer(id), offset(0, cutover + 5));
+    }
+
+    recovery.take_positions(merged);
+
+    assert_eq!(recovery.plan.positions.len(), GEO_POSITIONS_PER_KIND_MAX);
+    assert_eq!(recovery.positions_moved_back, GEO_POSITIONS_PER_KIND_MAX);
+    assert!(
+        !recovery
+            .plan
+            .positions
+            .contains_key(&PositionHolder::Consumer(0))
+    );
+    assert_eq!(
+        recovery
+            .plan
+            .positions
+            .get(&PositionHolder::Consumer(cap + 9)),
+        Some(&offset(1, cutover - 1))
+    );
+    assert_eq!(
+        RecoveryPlan::decode(&recovery.plan.encode().unwrap()),
+        Ok(recovery.plan)
+    );
+}
+
+fn billing() -> PositionHolder {
+    PositionHolder::Group("billing".to_owned())
+}
+
+const fn offset(reset: u64, offset: u64) -> GeoPosition {
+    GeoPosition {
+        reset,
+        value: PositionValue::Offset(offset),
     }
 }
 
@@ -557,7 +712,10 @@ fn given_a_plan_a_reader_would_refuse_when_encoding_or_decoding_should_refuse_it
     inside.proven_end = 11;
     let mut other = plan.clone();
     other.prefix.partition_id += 1;
+    let mut past = plan.clone();
+    past.positions = BTreeMap::from([(billing(), offset(0, plan.cutover()))]);
 
+    assert_eq!(past.encode(), Err(RecoveryPlanError::Positions));
     assert_eq!(gap.encode(), Err(RecoveryPlanError::Batches { offset: 12 }));
     assert_eq!(inside.encode(), Err(RecoveryPlanError::ProvenEnd(11)));
     assert!(matches!(

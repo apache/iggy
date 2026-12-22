@@ -1620,9 +1620,11 @@ peer](#keep-a-copy-of-a-peer).
   failback](#failover-and-failback).
 - The node that leads a partition stores its positions, as it uploads its messages. Groups
   commit at the leader, and the other replicas hold the same positions. A node that stops
-  leading a partition keeps its last positions of it in its object, and the new leader stores
-  the partition at its first round. The other clusters take the highest position across the
-  nodes, so the older ones do not win.
+  leading a partition keeps its last positions of it in its object, also after a restart, and the
+  new leader stores the partition at its first round. The other clusters take the highest position
+  across the nodes, so the older ones do not win.
+- A node replaces only the object that it stored last. When a put that it gave up on reaches the
+  bucket late, the bucket refuses it, so an older position never replaces an acknowledged one.
 - A position is a reset counter and an offset. Of two positions the one with the higher reset
   wins, and within one reset the higher offset. A group that stores an offset below the one it
   had, a seek backwards, or deletes its offset, counts one reset up, so the other datacenters
@@ -1631,12 +1633,22 @@ peer](#keep-a-copy-of-a-peer).
   consumers that read here decide its position here, and the other datacenters take it once the
   group stops there.
 - A position ahead of what this cluster serves is kept. The group's polls wait there until the
-  messages arrive, and the position is never moved back.
+  messages arrive, and the position is never moved back. Only the [recovery of an origin that lost
+  its disks](#recover-an-origin-that-lost-its-disks) moves one back, when the messages it passed are
+  gone.
+- A delete of the offset that a group took from another datacenter counts one reset up like any
+  other, so it starts over in every datacenter.
 - A group created in this cluster after a position for its name arrived starts from that
   position. Its first polls are answered with `TransientNotAccepted` (58), which the SDKs retry,
   until the position is bound to it.
 - Deleting a group in one cluster stores a tombstone for its name, which keeps its old position
   from coming back from the other clusters. The other clusters keep their groups of that name.
+- A partition holds the positions of up to 4,096 consumer groups, 4,096 external offsets and 4,096
+  plain consumers, those of the other datacenters included. From 4,032 of a kind on, it drops the
+  tombstones and the deleted offsets that no peer holds an older position for. While a kind is
+  full, an offset store of a new consumer that would wait for the bucket is answered with
+  `TooManyConsumerOffsets` (3024), and the node logs a warning once per partition. The consumers
+  that have a position go on.
 - Membership, generations and partition assignments do not move. Consumers join and rebalance in
   the cluster they connect to.
 - A consumer that reads the topic with its shadow topics joins an ordinary group of its name on
@@ -2116,12 +2128,21 @@ gives its topic id to a new topic of any kind, or once the bucket holds a tombst
 so copy what it holds before you create topics there. When you delete a restored topic on the
 rebuilt cluster before a peer listed it there, that peer keeps its shadow topic the same way.
 
-Nothing else comes back from the bucket: consumer offsets, consumer groups, users and
-permissions, normal topics, and the idempotent producer state of the published messages are
-not in it. The producers of proven and adopted batches are restored, so their retries are
-still recognized. The rebuilt cluster takes the positions of the geo topics' consumer groups
-from its peers, as a returning cluster does: create the groups again with their names, and each
-one starts from the position its peers hold.
+The positions of the consumers of `geo` and `geo_tiered` topics come back with their partitions:
+those that the lost cluster's nodes stored in the bucket. A consumer can have read further than
+the messages that came back, and the rebuilt cluster gives those offsets to new messages. So a
+position past Q moves back to Q, one reset higher, and the peers that took the old position take
+this one. The consumer reads every message sent since the recovery. In a peer it can read some of
+them twice, those it consumed there before the peer took the move. `positions_moved_back` in the
+report counts these consumers. An object of positions that does not decode is left out, with a
+warning. The positions of `geo_link` topics are not in the bucket, so they come from the peers
+alone, and none moves back.
+
+Nothing else comes back from the bucket: consumer groups, users and permissions, normal topics
+with their consumer offsets, and the idempotent producer state of the published messages are not
+in it. The producers of proven and adopted batches are restored, so their retries are still
+recognized. The rebuilt cluster also takes the higher positions that its peers hold, as a returning
+cluster does: create the groups again with their names, and each one starts from its position.
 
 ### Procedure
 
@@ -2257,6 +2278,7 @@ The report lists, per partition:
 | `dropped`                           | Each batch left out, with its object, its offsets and why.      |
 | `segments_taken_back`               | Long-term segments taken that the manifest does not list.       |
 | `segments_left`                     | Each long-term segment above the manifest's floor that was not. |
+| `positions_moved_back`              | Consumers whose position was past Q and moved back to it.       |
 | `geo_mode`                          | `geo` or `geo_tiered`, as the topic object last named it.       |
 | `unuploaded_tail_lost`              | The lost disks may have held messages past the cutover.         |
 
@@ -2389,6 +2411,7 @@ the `_total` suffix, and histograms the `_bucket`, `_sum` and `_count` suffixes.
 | `geo_positions_store_failures_total`    | The ones the bucket refused.                                                                                                                                                   |
 | `geo_positions_commits_confirmed_total` | Offset stores of consumer groups on geo and shadow topics answered once the bucket held their positions.                                                                       |
 | `geo_positions_commits_uncertain_total` | The ones answered with `TransientNotCommitted` (57) instead: their positions were not stored within 10 s, or their partition stopped being led here. The SDKs send them again. |
+| `geo_positions_commits_refused_total`   | The ones answered with `TooManyConsumerOffsets` (3024) because their partition holds the positions of as many consumers of the kind as it can.                                 |
 | `geo_positions_resume_waiting`          | 1 while group polls on the shard wait for the peers' positions after the node started.                                                                                         |
 
 ### Write path

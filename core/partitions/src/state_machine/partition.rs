@@ -25,7 +25,7 @@ use super::{
     RegistrationError, StateMachineError, StateMachineSnapshot, state_machine_pipeline_slots,
 };
 use crate::IggyPartition;
-use crate::geo_positions::GeoPositions;
+use crate::geo_positions::{ADOPT_GEO_POSITIONS, GeoPositions};
 use crate::handover::Handover;
 use crate::long_term::LongTermLog;
 use crate::migration_import::{ImportFence, MIGRATION_IMPORT_FENCE};
@@ -226,6 +226,11 @@ where
             if let Some(refusal) = self.import_fence_command_refusal(command) {
                 return Some((IggyError::InvalidCommand, refusal));
             }
+        }
+        if command.kind == ADOPT_GEO_POSITIONS
+            && let Some(refusal) = self.adoption_refusal(command.payload)
+        {
+            return Some((IggyError::TransientNotAccepted, refusal));
         }
         if !self.state_machines_current() {
             return Some((
