@@ -109,6 +109,8 @@ Each transport configures TLS in its own section, and the `self_signed` semantic
 
 With `self_signed = false`, `cert_file` and `key_file` must both exist. For production, provide proper certificate files everywhere. Ephemeral certificates **change on every start**, so a trust configuration pinned to one generated certificate does not survive a restart.
 
+A TLS connection of a TCP or WebSocket client, and a replica link with TLS, has a read buffer and a write buffer of 64 KiB each and keeps both until it closes. After a burst of traffic it holds up to 128 KiB of memory, so 10,000 TLS clients can need about 1.2 GiB for these buffers.
+
 ## Heartbeat
 
 ```toml

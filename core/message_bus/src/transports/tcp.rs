@@ -181,6 +181,7 @@ impl TransportConn for TcpTransportConn {
                 in_tx,
                 max_message_size,
                 Some(stats),
+                "tcp",
                 label,
                 reader_peer,
             )),
@@ -189,6 +190,7 @@ impl TransportConn for TcpTransportConn {
                 in_tx,
                 max_message_size,
                 None,
+                "tcp",
                 label,
                 reader_peer,
             )),
@@ -359,10 +361,12 @@ impl<R: AsyncRead> AsyncRead for ReadAhead<R> {
 ///
 /// Generic over the read half so the replica plane can hand in a
 /// [`ReadAhead`] wrapping [`CountingRead`] while the client plane hands
-/// in the bare `TcpStream`. `stats` is `Some` on every replica link and
-/// counts decoded frames against the socket reads `CountingRead` counts.
+/// in the bare `TcpStream`, and the TCP-TLS pump its TLS read half.
+/// `stats` is `Some` on every plaintext replica link and counts decoded
+/// frames against the socket reads `CountingRead` counts. `transport`
+/// tells the transports that share this loop apart in the log.
 ///
-/// No `select!` over the TCP read. Cooperative shutdown is delivered
+/// No `select!` over the plaintext TCP read. Cooperative shutdown is delivered
 /// via [`spawn_shutdown_watchdog`], which calls `libc::shutdown(SHUT_RD)`
 /// when the bus token fires; the in-flight read returns `Ok(0)` and
 /// `framing::read_message` surfaces it as an EOF error on the next
@@ -373,6 +377,7 @@ pub(crate) async fn reader_loop<R: AsyncRead>(
     in_tx: async_channel::Sender<server_common::Message<iggy_binary_protocol::GenericHeader>>,
     max_message_size: usize,
     stats: Option<Rc<ReplicaReadStats>>,
+    transport: &'static str,
     label: &'static str,
     peer: String,
 ) {
@@ -383,12 +388,12 @@ pub(crate) async fn reader_loop<R: AsyncRead>(
                     stats.record_frame();
                 }
                 if in_tx.send(msg).await.is_err() {
-                    debug!(%label, %peer, "tcp reader: inbound queue dropped");
+                    debug!(%label, %peer, "{transport} reader: inbound queue dropped");
                     return;
                 }
             }
             Err(e) => {
-                debug!(%label, %peer, "tcp reader: read error: {e:?}");
+                debug!(%label, %peer, error = ?e, "{transport} reader: read error");
                 return;
             }
         }
