@@ -60,7 +60,9 @@ use kafka_protocol::messages::{OffsetDeleteRequest, OffsetDeleteResponse};
 use kafka_protocol::records::Record;
 
 use crate::auth::AuthenticatedPrincipal;
-use crate::bridge::{BridgeError, IggyBridge, OffsetCalls, ScannedGroups, TopicTarget};
+use crate::bridge::{
+    BridgeError, IggyBridge, OffsetCalls, OffsetWrite, ScannedGroups, TopicTarget,
+};
 use crate::coordinator::unix_millis;
 use crate::error::Result;
 use crate::group::{OffsetDeletion, Subscribed, is_valid_group_id};
@@ -336,7 +338,7 @@ async fn delete_unsubscribed(
                     if subscribed.contains(name) {
                         ERROR_GROUP_SUBSCRIBED_TO_TOPIC
                     } else {
-                        deletions.push((target, index, -1));
+                        deletions.push(OffsetWrite::new(target, index, -1));
                         positions.push((topic_at, partition_at));
                         continue;
                     }

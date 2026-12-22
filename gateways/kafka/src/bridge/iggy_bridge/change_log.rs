@@ -79,6 +79,9 @@ pub struct TopicShape {
     /// The op of Iggy's metadata log that created the Iggy topic. A topic created again under the
     /// name gets another.
     pub incarnation: u64,
+    /// When Iggy created the topic, in microseconds since the Unix epoch. A read of the topic
+    /// returns the same time.
+    pub(crate) created_at: u64,
     pub(crate) partitions: u32,
     /// Iggy's numeric ids of the stream and the topic, which permission grants name.
     pub stream_id: u32,
@@ -795,6 +798,7 @@ struct StreamEntry {
 #[derive(Debug)]
 struct TopicEntry {
     key: TopicKey,
+    created_at: u64,
     name: String,
     partitions: u32,
     geo: bool,
@@ -887,6 +891,7 @@ impl Mirror {
             MetadataChange::TopicCreated(topic) | MetadataChange::TopicUpdated(topic) => {
                 self.put_topic(
                     topic_key!(topic),
+                    topic.created_at,
                     &topic.name,
                     Some(topic.partitions_count),
                     geo_of(&topic.options),
@@ -958,7 +963,13 @@ impl Mirror {
                 );
             }
             MetadataCurrentItem::Topic(topic) => {
-                self.put_topic(topic_key!(topic), &topic.name, None, geo_of(&topic.options));
+                self.put_topic(
+                    topic_key!(topic),
+                    topic.created_at,
+                    &topic.name,
+                    None,
+                    geo_of(&topic.options),
+                );
             }
             MetadataCurrentItem::Partitions(partitions) => {
                 self.set_partitions(topic_key!(partitions), partitions.partitions_count);
@@ -1013,6 +1024,7 @@ impl Mirror {
                 let kafka_topic = self.kafka_topic_of(topic.key, mapping, &shadows)?;
                 let shape = TopicShape {
                     incarnation: topic.key.topic_created_op,
+                    created_at: topic.created_at,
                     partitions: topic.partitions,
                     stream_id: topic.key.stream_id,
                     topic_id: topic.key.topic_id,
@@ -1147,6 +1159,7 @@ impl Mirror {
     fn put_topic(
         &mut self,
         key: TopicKey,
+        created_at: u64,
         name: &str,
         given_partitions: Option<u32>,
         given_geo: Option<bool>,
@@ -1167,6 +1180,7 @@ impl Mirror {
             slot,
             TopicEntry {
                 key,
+                created_at,
                 name: name.to_owned(),
                 partitions: given_partitions.unwrap_or(known_partitions),
                 geo: given_geo.unwrap_or(known_geo),
@@ -1663,12 +1677,13 @@ mod tests {
         );
     }
 
-    /// The coordinator log checks commits against the partition count, and tags each with the
-    /// incarnation.
+    /// A commit needs the partition count and the creation time to know its topic, and the
+    /// coordinator log tags it with the incarnation.
     #[test]
     fn given_topic_and_partition_changes_should_keep_each_kafka_topic_shape() {
         let (mut mirror, _) = seeded();
         let mut grown = topic(KAFKA, 1, 10, "orders");
+        grown.created_at = 1_700;
         grown.partitions_count = 3;
         apply_all(&mut mirror, &[MetadataChange::TopicUpdated(grown)]);
         apply_all(
@@ -1690,6 +1705,7 @@ mod tests {
             mirror.kafka_topic_shapes(&mapping()).get("orders"),
             Some(&TopicShape {
                 incarnation: 10,
+                created_at: 1_700,
                 partitions: 5,
                 stream_id: KAFKA,
                 topic_id: 1,

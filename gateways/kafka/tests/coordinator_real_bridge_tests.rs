@@ -858,6 +858,64 @@ async fn given_a_topic_created_again_while_no_gateway_runs_when_fetching_should_
     gateway.stop().await;
 }
 
+/// Iggy's change log shows a moment later that a topic was created again. A commit that comes before
+/// that must not count for the older topic, whose offsets the gateway then removes.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn given_a_topic_created_again_when_a_group_commits_at_once_should_keep_its_offset() {
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let server = TestServer::spawn(data_dir.path()).await;
+    create_topic(server.test_config()).await;
+    let relay = PollRelay::start(&server, &[]).await;
+    let gateways = start_gateways(&[relay.config(&server)]).await;
+    let addr = gateways[0].addr;
+    let group = "payments";
+    agreed_coordinator(&[&gateways[0]], group).await;
+    let no_member = StrBytes::new();
+    assert_eq!(
+        commit(addr, group, &no_member, -1, 100, "older topic").await,
+        ERROR_NONE
+    );
+
+    relay.stall_reads(Some(GET_METADATA_CHANGES_CODE));
+    eventually(SETTLE, "a read of the change log that waits", || async {
+        (relay.kept() > 0).then_some(())
+    })
+    .await;
+    let bridge = connect(server.test_config()).await;
+    bridge
+        .delete_kafka_topic(TOPIC)
+        .await
+        .expect("delete the topic");
+    bridge
+        .create_kafka_topic(TOPIC, 2)
+        .await
+        .expect("create the topic again");
+    bridge.close().await.expect("close the bridge");
+    assert_eq!(
+        commit(addr, group, &no_member, -1, 200, "newer topic").await,
+        ERROR_COORDINATOR_LOAD_IN_PROGRESS,
+        "the gateway knows only the older topic"
+    );
+    relay.stall_reads(None);
+    eventually(SETTLE, "a commit for the newer topic", || async {
+        let code = commit(addr, group, &no_member, -1, 200, "newer topic").await;
+        (code == ERROR_NONE).then_some(())
+    })
+    .await;
+
+    // Longer than the gateway takes to hear of the deletion and to remove the older offsets.
+    let committed = (ERROR_NONE, 200, "newer topic".to_string());
+    for _ in 0..20 {
+        assert_eq!(fetch(addr, group).await, committed);
+        sleep(Duration::from_millis(100)).await;
+    }
+
+    for gateway in gateways {
+        gateway.stop().await;
+    }
+}
+
 /// A bridge user without `manage_servers` cannot read Iggy's change log. With the log on only by
 /// default, the gateway then starts without it, as before the log, and coordinates its groups
 /// alone.
