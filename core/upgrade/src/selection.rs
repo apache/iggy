@@ -431,7 +431,7 @@ pub fn reconcile(
 ///
 /// Compares the selectors and disks with `selection`, or the lack of one,
 /// without writing a selector, so a restore reads the files before its first
-/// stop and a cancel reads them before it records a selection.
+/// stop and a restart reads them before it records a selection.
 ///
 /// # Errors
 /// Returns the [`Contradiction`] found or the file failure.
