@@ -49,7 +49,8 @@ where
     ///
     /// # Errors
     /// If this node is not a voter of `configuration`, its epoch does not
-    /// follow the installed one, or an op above the commit point remains.
+    /// follow the installed one, an op above the commit point remains, or a
+    /// state transfer still installs.
     pub fn enter_configuration(
         &mut self,
         configuration: GroupConfiguration,
@@ -81,6 +82,11 @@ where
         let commit = self.commit_min.get();
         if commit != op || !self.pipeline.borrow().is_empty() {
             return Err(EntryError::Uncommitted { commit, op });
+        }
+        // An install publishes its history before its last writes, and then
+        // ends the transfer that an entry in between would have reset.
+        if self.state_transfer_stage.get() == StateTransferStage::Installing {
+            return Err(EntryError::Installing);
         }
         let pipeline = std::mem::take(&mut *self.pipeline.borrow_mut());
         let mut entered = Self::with_member_index(
