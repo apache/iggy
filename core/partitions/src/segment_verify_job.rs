@@ -412,7 +412,7 @@ where
     /// A segment the store lacks, or holds otherwise, is asked for again once
     /// the floor moved, or after a number of passes of the segment cleaner
     /// that doubles with each such answer at the same floor, up to
-    /// [`FLOOR_REPAIR_RETRY_PASSES_MAX`]. One the store did not answer for is
+    /// `FLOOR_REPAIR_RETRY_PASSES_MAX`. One the store did not answer for is
     /// asked for again by the next job.
     pub fn finish_floor_repair(
         &mut self,
