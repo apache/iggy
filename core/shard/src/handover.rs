@@ -47,6 +47,9 @@ const STEP_RESEND_INTERVAL: Duration = Duration::from_millis(500);
 /// How far a learner or a retained target may trail the commit point for the
 /// drain to begin. The drain stops new writes while they catch up the rest.
 const STAGED_LAG_OPS: u64 = 64;
+/// On a busy source they may instead trail by what these last passes committed.
+/// That is 200 ms of writes, so they catch up well before the drain expires.
+const STAGED_LAG_PASSES: usize = 4;
 /// Freshness window for checking retained target voters before a cut.
 const TARGET_READY_LAG_MAX: Duration = Duration::from_secs(5);
 /// A learner that misses the cut can repair from a retained source.
@@ -64,6 +67,8 @@ pub struct Handovers {
     staging: HashSet<IggyNamespace>,
     cut_waits: HashMap<u64, Instant>,
     progress: HashMap<u64, (LearnerProgress, Instant)>,
+    /// Commit points of each moving source at its last passes, oldest first.
+    commits: HashMap<IggyNamespace, [u64; STAGED_LAG_PASSES + 1]>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -219,6 +224,28 @@ impl Handovers {
         self.progress.retain(|group, _| namespaces.contains(group));
         self.drain_retry_at
             .retain(|namespace, _| namespaces.contains(&namespace.inner()));
+        self.commits
+            .retain(|namespace, _| namespaces.contains(&namespace.inner()));
+    }
+
+    fn note_commit(&mut self, namespace: IggyNamespace, commit: u64) {
+        let commits = self
+            .commits
+            .entry(namespace)
+            .or_insert([commit; STAGED_LAG_PASSES + 1]);
+        commits.rotate_left(1);
+        commits[STAGED_LAG_PASSES] = commit;
+    }
+
+    /// The lag at which a drain may begin. A busy source commits more than
+    /// [`STAGED_LAG_OPS`] before any confirmation arrives, so a fixed number of
+    /// ops would keep its move staging for as long as the writes last.
+    fn drain_lag(&self, namespace: IggyNamespace) -> u64 {
+        self.commits
+            .get(&namespace)
+            .map_or(STAGED_LAG_OPS, |commits| {
+                STAGED_LAG_OPS.max(commits[STAGED_LAG_PASSES].saturating_sub(commits[0]))
+            })
     }
 }
 
@@ -400,7 +427,11 @@ where
         else {
             return;
         };
-        let _: bool = self.handovers.borrow_mut().staging.insert(namespace);
+        {
+            let mut handovers = self.handovers.borrow_mut();
+            let _: bool = handovers.staging.insert(namespace);
+            handovers.note_commit(namespace, consensus.commit_min());
+        }
         if *consensus.learners() == learners {
             return;
         }
@@ -741,11 +772,11 @@ where
         }
         return HandoverAction::Idle;
     };
-    let staged = |node| {
-        partition.learner_staged(node, STAGED_LAG_OPS)
-            && consensus.message_bus().replica_is_up(node)
+    let drain_lag = handovers.drain_lag(namespace);
+    let staged = |node, lag| {
+        partition.learner_staged(node, lag) && consensus.message_bus().replica_is_up(node)
     };
-    if let Some(report) = staged_report(record, staged) {
+    if let Some(report) = staged_report(record, |node| staged(node, drain_lag)) {
         if partition
             .handover_drain_deadline()
             .is_some_and(|deadline| now >= deadline)
@@ -754,7 +785,8 @@ where
         }
         return report_once(handovers, record, Step::Staged, now, report);
     }
-    let (blocker, drained) = retained_cut_readiness(record, partition, membership_blocker, staged);
+    let (blocker, drained) =
+        retained_cut_readiness(record, partition, membership_blocker, drain_lag, staged);
     if blocker.is_none() {
         let _: bool = handovers.blocked.remove(&record.operation_id);
     } else if membership_blocker.is_some() && partition.handover_drain_deadline().is_some() {
@@ -833,19 +865,22 @@ fn retained_cut_readiness<B: MessageBus, SB: SuperblockStore>(
     record: &MoveRecord,
     partition: &IggyPartition<B, SB>,
     membership_blocker: Option<&'static str>,
-    staged: impl Fn(u8) -> bool,
+    drain_lag: u64,
+    staged: impl Fn(u8, u64) -> bool,
 ) -> (Option<&'static str>, bool) {
     let consensus = partition.consensus();
     let blocker = membership_blocker.or_else(|| {
         let ready_retained = consensus
             .confirmed_nodes_holding(
-                consensus.commit_min().saturating_sub(STAGED_LAG_OPS),
+                consensus.commit_min().saturating_sub(drain_lag),
                 TARGET_READY_LAG_MAX,
             )
             .unwrap_or(0);
-        cut_blocker_with_readiness(record, &staged, |node| {
-            ready_retained & node_mask(&[node]) != 0
-        })
+        cut_blocker_with_readiness(
+            record,
+            |node| staged(node, drain_lag),
+            |node| ready_retained & node_mask(&[node]) != 0,
+        )
     });
     // The cut follows the drained commit point, so the designated target
     // primary and a target quorum must be ready (retained members holding
@@ -855,8 +890,12 @@ fn retained_cut_readiness<B: MessageBus, SB: SuperblockStore>(
         let holding = consensus
             .confirmed_nodes_holding(consensus.commit_min(), TARGET_READY_LAG_MAX)
             .unwrap_or(0);
-        cut_blocker_with_readiness(record, &staged, |node| holding & node_mask(&[node]) != 0)
-            .is_none()
+        cut_blocker_with_readiness(
+            record,
+            |node| staged(node, STAGED_LAG_OPS),
+            |node| holding & node_mask(&[node]) != 0,
+        )
+        .is_none()
     };
     (blocker, drained)
 }

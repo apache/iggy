@@ -19,7 +19,7 @@ use crate::bus::SharedSimOutbox;
 use crate::client::SimClient;
 use crate::deps::SimSuperblock;
 use crate::metadata_read_frontier_tests::commit_write;
-use crate::packet::{Packet, ProcessId};
+use crate::packet::{Packet, PacketSimulatorOptions, ProcessId};
 use crate::partition_repair_driver_tests::{prepare_for, sized_cluster};
 use crate::stale_prepare_commit_tests::polled;
 use crate::unservable_op_view_change_tests::set_link_drops;
@@ -29,7 +29,7 @@ use consensus::{MetadataHandle, PartitionsHandle, Sequencer, Status, VsrState};
 use iggy_binary_protocol::{
     Command, HEADER_SIZE, PrepareHeader, PrepareOkHeader, WireIdentifier, result_code,
 };
-use iggy_common::{ClusterNodeId, ClusterRequestId, IggyError, MoveClusterPartition};
+use iggy_common::{ClusterNodeId, ClusterRequestId, IggyByteSize, IggyError, MoveClusterPartition};
 use metadata::impls::metadata::StreamsFrontend;
 use metadata::placement_plan::group_movement;
 use metadata::stm::cluster::{MovePhase, MoveRecord};
@@ -37,8 +37,9 @@ use partitions::IggyPartition;
 use partitions::handover::{CUT_GROUP, Handover};
 use partitions::state_machine::MachineCommand;
 use server_common::sharding::IggyNamespace;
-use server_common::{Message, MessageBag};
+use server_common::{MemoryPool, MemoryPoolSettings, Message, MessageBag};
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 use strum::{EnumIter, IntoEnumIterator};
 
@@ -237,20 +238,42 @@ fn given_a_retained_voter_that_missed_the_cut_when_it_restarts_should_keep_learn
 
 #[test]
 fn given_a_busy_source_when_a_learner_stages_should_move_under_continuous_writes() {
-    const WARMUP_WRITES: usize = 96;
-    const SEND_INTERVAL_STEPS: usize = 12;
-    let mut moving = placed(SHARED_SEED, 4, &|source, idle| {
-        vec![source[0], source[1], idle[0]]
-    });
-    for _ in 0..WARMUP_WRITES {
-        moving.send_until_acked();
-    }
+    const WRITERS: u8 = 32;
+    const SEND_INTERVAL_STEPS: usize = 2;
+    const STAGING_STEPS: usize = 1_000;
+    let (mut moving, writers) = placed_with_writers(WRITERS);
     let operation = moving.admit();
-    let cut = (0..SETUP_STEPS)
-        .find_map(|_| {
-            moving.try_send();
-            for _ in 0..SEND_INTERVAL_STEPS {
-                moving.sim.step();
+    let record = moving.record(operation);
+    let primary = moving.source_primary(&record).expect("a source primary");
+    let mut payloads = HashMap::new();
+    let cut = (0..STAGING_STEPS)
+        .find_map(|step| {
+            for writer in writers
+                .iter()
+                .skip(step % SEND_INTERVAL_STEPS)
+                .step_by(SEND_INTERVAL_STEPS)
+            {
+                let client = writer.client_id();
+                let payload = format!("send-{client}-{step}");
+                let request =
+                    writer.send_messages(moving.namespace, &[Bytes::from(payload.clone())]);
+                payloads.insert((client, request.header().request), payload);
+                moving
+                    .sim
+                    .submit_request(client, primary, request.into_generic());
+            }
+            for reply in moving.sim.step() {
+                let header = reply.header();
+                if header.status == 0
+                    && !setup_reply_is_transient(&reply)
+                    && let Some(payload) = payloads.remove(&(header.client, header.request))
+                {
+                    moving.acks.push(Ack {
+                        payload,
+                        op: header.commit,
+                        epoch: record.source.epoch,
+                    });
+                }
             }
             match moving.record(operation).phase {
                 MovePhase::CutCommitted { cut_op, .. } | MovePhase::Confirmed { cut_op, .. } => {
@@ -270,16 +293,14 @@ fn given_a_busy_source_when_a_learner_stages_should_move_under_continuous_writes
             )
         });
     assert!(
-        moving.acks.len() > WARMUP_WRITES,
-        "no write committed while staging"
-    );
-    assert!(
         (0..MOVE_STEPS).any(|_| {
             moving.sim.step();
             moving.record(operation).phase == MovePhase::Completed
         }),
         "the move did not finish"
     );
+    // Replies that arrive in one step come in no order.
+    moving.acks.sort_unstable_by_key(|ack| ack.op);
     moving.send_until_acked();
     moving.settle(Fault::None);
     moving.check(Fault::None, cut, moving.record(operation).target.epoch);
@@ -1330,6 +1351,52 @@ fn placed_with_copies(
     sim.bind_static_disks();
     sim.register_client_with_primary(&client);
     placed_in(sim, client, copies, choose)
+}
+
+/// Three copies that move one copy to a farther node, and `count` clients that
+/// write next to the one that moves it. Links deliver in one step, so the source
+/// commits more ops than any fixed lag before the learner can confirm them.
+fn placed_with_writers(count: u8) -> (Moving, Vec<SimClient>) {
+    const NODES: u8 = 4;
+    const LEARNER_DELAY_STEPS: u64 = 1;
+    MemoryPool::init_pool(&MemoryPoolSettings {
+        enabled: false,
+        size: IggyByteSize::default(),
+        bucket_capacity: 1,
+    });
+    let mut clients: Vec<SimClient> = (0..=u128::from(count))
+        .map(|id| SimClient::new(id + 1))
+        .collect();
+    let mut sim = Simulator::new(
+        usize::from(NODES),
+        clients.iter().map(SimClient::client_id),
+        PacketSimulatorOptions {
+            node_count: NODES,
+            client_count: count + 1,
+            seed: SHARED_SEED,
+            ordered: true,
+            ..PacketSimulatorOptions::default()
+        },
+    );
+    sim.bind_static_disks();
+    for client in &clients {
+        sim.register_client_with_primary(client);
+    }
+    let mover = clients.pop().expect("one client more than writers");
+    let mut moving = placed_in(sim, mover, COPIES, &|source, idle| {
+        vec![source[0], source[1], idle[0]]
+    });
+    for writer in &clients {
+        moving.sim.discover_partition_contexts(writer);
+    }
+    let learner = ProcessId::Replica(moving.target[2]);
+    for &node in &moving.source {
+        *moving
+            .sim
+            .network
+            .link_extra_delay(ProcessId::Replica(node), learner) = LEARNER_DELAY_STEPS;
+    }
+    (moving, clients)
 }
 
 fn placed_in(
