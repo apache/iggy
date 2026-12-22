@@ -832,6 +832,85 @@ async fn given_a_gateway_that_restarts_when_its_member_heartbeats_should_find_th
     gateway.stop().await;
 }
 
+/// The cleanup removes the groups without members in several appends. The groups can form again
+/// while one of them waits.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn given_groups_that_form_again_during_the_cleanup_when_the_gateway_restarts_should_keep_them()
+ {
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let server = TestServer::spawn(data_dir.path()).await;
+    let relay = PollRelay::start(&server, &[]).await;
+    create_topic(server.test_config()).await;
+    // In one log partition, so one cleanup takes them all.
+    let groups: Vec<String> = (0..200)
+        .map(|number| format!("group-{number}"))
+        .filter(|group| partition_of_group(group) == 0)
+        .take(3)
+        .collect();
+    assert_eq!(groups.len(), 3);
+    let config = |brokers| GatewayConfig {
+        coordination: CoordinationConfig {
+            removals_per_append: 1,
+            ..CoordinationConfig::default()
+        },
+        ..gateway_config(1, brokers)
+    };
+
+    let socket = bind_listener("127.0.0.1:0").expect("bind ephemeral port");
+    let addr = socket.local_addr().expect("local addr");
+    let brokers = parse_brokers(&format!("1@{addr}")).expect("one listed gateway");
+    let gateway = start_gateway(relay.config(&server), config(brokers.clone()), socket, addr).await;
+    agreed_coordinator(&[&gateway], &groups[0]).await;
+    let mut members = Vec::new();
+    for group in &groups {
+        members.push(join_and_sync(addr, group).await);
+    }
+    relay.stall_sends(true);
+    for (group, (member_id, _)) in groups.iter().zip(&members) {
+        assert_eq!(leave(addr, group, member_id).await, ERROR_NONE);
+    }
+    eventually(SETTLE, "the first removal to wait", || async {
+        (relay.kept() > 0).then_some(())
+    })
+    .await;
+    let forming: Vec<_> = groups
+        .iter()
+        .cloned()
+        .map(|group| tokio::spawn(async move { join_and_sync(addr, &group).await }))
+        .collect();
+    eventually(SETTLE, "every group to form again", || async {
+        (listed_groups(addr).await.len() == groups.len()).then_some(())
+    })
+    .await;
+    // The generations wait for the log behind the first removal.
+    sleep(Duration::from_millis(200)).await;
+    relay.stall_sends(false);
+    let mut members = Vec::new();
+    for (group, member) in groups.iter().zip(forming) {
+        let (member_id, generation) = member.await.expect("the group forms again");
+        assert_eq!(
+            commit(addr, group, &member_id, generation, 7, "again").await,
+            ERROR_NONE
+        );
+        members.push((member_id, generation));
+    }
+    gateway.stop().await;
+
+    let socket = bind_listener(&addr.to_string()).expect("bind the same port again");
+    let gateway = start_gateway(server.test_config(), config(brokers), socket, addr).await;
+    agreed_coordinator(&[&gateway], &groups[0]).await;
+    for (group, (member_id, generation)) in groups.iter().zip(&members) {
+        assert_eq!(
+            heartbeat(addr, group, member_id, *generation).await,
+            ERROR_NONE,
+            "the restarted gateway restores {group} from the log"
+        );
+    }
+
+    gateway.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[serial]
 async fn given_checkpoints_in_the_log_when_the_gateway_restarts_should_load_the_latest_state() {

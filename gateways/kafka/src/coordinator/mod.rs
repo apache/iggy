@@ -58,13 +58,14 @@ use crate::bridge::{
     BridgeError, CoordinatorLink, DeletedTopic, IggyBridge, OffsetCalls, OffsetGroupListing,
     OffsetWrite, TopicShapes,
 };
-use crate::coordinator::partition::{LoadError, PartitionLog, Stop, Stopped};
+use crate::coordinator::partition::{APPEND_TIMEOUT, LoadError, PartitionLog, Stop, Stopped};
 use crate::coordinator::record::{Announcement, Body, CommittedOffset};
 use crate::coordinator::replay::{ExpiredOffsets, GroupOffsets, PartitionState, TopicPartition};
 use crate::group::{CommitRequest, GroupCoordinator, GroupHome, GroupRemoval, GroupSnapshot};
 use crate::observability::CoordinatorCensus;
 use crate::protocol::api::{
-    ERROR_COORDINATOR_LOAD_IN_PROGRESS, ERROR_NOT_COORDINATOR, ERROR_UNKNOWN_TOPIC_OR_PARTITION,
+    ERROR_COORDINATOR_LOAD_IN_PROGRESS, ERROR_COORDINATOR_NOT_AVAILABLE, ERROR_NOT_COORDINATOR,
+    ERROR_UNKNOWN_TOPIC_OR_PARTITION,
 };
 
 /// Partitions of the coordinator log.
@@ -149,6 +150,9 @@ pub struct CoordinationConfig {
     pub expiries_per_check: usize,
     /// The groups whose offsets one deletion in Iggy takes. Their joins and commits wait for it.
     pub expiries_per_deletion: usize,
+    /// The groups without members whose state one append removes from the log, at most, so a
+    /// cleanup of many groups stays under Iggy's message size.
+    pub removals_per_append: usize,
 }
 
 impl CoordinationConfig {
@@ -167,6 +171,7 @@ impl Default for CoordinationConfig {
             retention_check: DEFAULT_RETENTION_CHECK,
             expiries_per_check: 1_000,
             expiries_per_deletion: 100,
+            removals_per_append: DROPS_PER_APPEND,
         }
     }
 }
@@ -364,10 +369,11 @@ impl Coordination {
             || config.retention_check.is_zero()
             || config.expiries_per_check == 0
             || config.expiries_per_deletion == 0
+            || config.removals_per_append == 0
         {
             return Err(BridgeError::InvalidConfig(
-                "the offsets retention, the interval of its check and the expiries of a check \
-                 must be above zero"
+                "the offsets retention, the interval of its check, the expiries of a check and \
+                 the removals of an append must be above zero"
                     .to_string(),
             ));
         }
@@ -1165,21 +1171,44 @@ impl Coordination {
         }
     }
 
+    /// Removes from `log` the state of the groups that have no members here, up to the first
+    /// append that fails.
     async fn forget_gone_groups(&self, log: &PartitionLog) {
         let logged: Vec<String> = log
             .with_state(|state| state.groups.keys().cloned().collect())
             .await;
-        // Read now, not before the appends of the other partitions: a group that formed
-        // meanwhile must keep its state.
         let gone = self.groups.absent(logged).await;
-        let bodies = gone
-            .into_iter()
-            .map(|group_id| Body::Group {
-                group_id,
-                snapshot: None,
+        for group_ids in gone.chunks(self.config.removals_per_append) {
+            if let Err(error) = self.append_removals(log, group_ids).await {
+                debug!(
+                    partition = log.partition,
+                    error, "could not remove the groups without members from the log"
+                );
+                return;
+            }
+        }
+    }
+
+    /// Removes from `log` the state of those of `group_ids` that still have no group here.
+    ///
+    /// Looks for the groups in the step that queues the removals. So a group that formed again
+    /// keeps its state, and a group that forms later stores its state behind the removal.
+    async fn append_removals(&self, log: &PartitionLog, group_ids: &[String]) -> Result<(), i16> {
+        let deadline = Instant::now() + APPEND_TIMEOUT;
+        let place = log.place(deadline, ERROR_COORDINATOR_NOT_AVAILABLE).await?;
+        let queued = self
+            .groups
+            .queue_absent(group_ids, |absent| {
+                log.encode_removals(absent)
+                    .map(|removals| removals.map(|append| place.queue(append)))
             })
-            .collect();
-        let _: bool = append_drops(log, bodies, "emptied groups").await;
+            .await?;
+        if let Some(queued) = queued {
+            let _: u64 = queued
+                .read_back(deadline, ERROR_COORDINATOR_NOT_AVAILABLE)
+                .await?;
+        }
+        Ok(())
     }
 
     /// Deletes the offsets of each group whose offsets expired (`PartitionState::expired`),

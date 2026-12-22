@@ -768,6 +768,25 @@ impl GroupCoordinator {
             .collect()
     }
 
+    /// Calls `queue` with the ids among `group_ids` that name no group here now. A group forms
+    /// under the same lock, so what `queue` queues comes before everything that a group formed
+    /// later queues here. Never parks, and `queue` must not wait.
+    pub async fn queue_absent<T>(
+        &self,
+        group_ids: &[String],
+        queue: impl FnOnce(Vec<String>) -> T,
+    ) -> T {
+        let groups = self.groups.lock().await;
+        let absent = group_ids
+            .iter()
+            .filter(|group_id| !groups.contains_key(group_id.as_bytes()))
+            .cloned()
+            .collect();
+        let queued = queue(absent);
+        drop(groups);
+        queued
+    }
+
     /// Joins `request`'s member, parking until the group's join barrier completes.
     ///
     /// While a deletion of the group's offsets runs, answers `COORDINATOR_LOAD_IN_PROGRESS`,

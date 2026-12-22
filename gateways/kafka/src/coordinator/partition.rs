@@ -54,7 +54,7 @@ use crate::protocol::api::{
 const TAIL_WAIT: Duration = Duration::from_millis(500);
 
 /// How long a caller waits for its append to be read back, unless it gives a deadline.
-const APPEND_TIMEOUT: Duration = Duration::from_secs(10);
+pub const APPEND_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long a load reads on to its own claim after the reply of the append.
 const CLAIM_TIMEOUT: Duration = Duration::from_secs(15);
@@ -620,6 +620,25 @@ impl PartitionLog {
             return Ok(None);
         }
         self.encode(bodies, Some(flight)).map(Some)
+    }
+
+    /// Encodes the removal of the stored state of `group_ids`, or `None` for no group.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::encode`].
+    pub fn encode_removals(&self, group_ids: Vec<String>) -> Result<Option<EncodedAppend>, i16> {
+        if group_ids.is_empty() {
+            return Ok(None);
+        }
+        let removals = group_ids
+            .into_iter()
+            .map(|group_id| Body::Group {
+                group_id,
+                snapshot: None,
+            })
+            .collect();
+        self.encode(removals, None).map(Some)
     }
 
     /// The records of the commits that change what the log holds, and their offsets counted in
