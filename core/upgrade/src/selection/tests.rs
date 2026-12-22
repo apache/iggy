@@ -245,6 +245,84 @@ fn given_a_newer_or_conflicting_selector_when_reconciling_should_refuse_without_
 }
 
 #[test]
+fn given_a_lower_slot_behind_and_a_higher_slot_ahead_when_reconciling_should_refuse_without_writing_any_slot()
+ {
+    let fixture = Fixture::new();
+    let older = fixture.selection(1, Digest::of(b"source"));
+    let newer = fixture.selection(2, Digest::of(b"target"));
+    let _: Reconciliation =
+        reconcile(Some(&newer), &fixture.directories(), &mut FileSelectors).expect("epoch 2");
+
+    // Tear slot 0's selector so it reads as absent while slots 1 and 2 hold epoch 2.
+    let slot0_path = selector_path(&fixture.directories()[&NodeSlot(0)]);
+    let torn = b"torn-selector-bytes";
+    fs::write(&slot0_path, torn).expect("tear slot 0");
+    let mut io = FaultyIo::healthy();
+
+    let refused = reconcile(Some(&older), &fixture.directories(), &mut io);
+
+    assert!(
+        matches!(
+            refused,
+            Err(SelectionError::Contradiction(
+                Contradiction::NewerSelector {
+                    slot: NodeSlot(1),
+                    found: 2,
+                    recorded: 1,
+                }
+            ))
+        ),
+        "{refused:?}"
+    );
+    assert!(
+        io.mutations.is_empty(),
+        "refused reconcile mutated selectors: {:?}",
+        io.mutations
+    );
+    assert_eq!(fs::read(&slot0_path).expect("slot 0 bytes"), torn);
+    assert!(check(Some(&older), NodeSlot(0), older.build, &mut FileSelectors).is_err());
+
+    // Also cover a lower slot behind and a higher slot conflicting on the same epoch.
+    let conflict_fixture = Fixture::new();
+    let first = conflict_fixture.selection(2, Digest::of(b"first"));
+    let second = conflict_fixture.selection(2, Digest::of(b"second"));
+    let _: Reconciliation = reconcile(
+        Some(&first),
+        &conflict_fixture.directories(),
+        &mut FileSelectors,
+    )
+    .expect("first epoch 2");
+    let conflict_slot0 = selector_path(&conflict_fixture.directories()[&NodeSlot(0)]);
+    fs::remove_file(&conflict_slot0).expect("remove slot 0");
+    let mut conflict_io = FaultyIo::healthy();
+
+    let conflict = reconcile(
+        Some(&second),
+        &conflict_fixture.directories(),
+        &mut conflict_io,
+    );
+
+    assert!(
+        matches!(
+            conflict,
+            Err(SelectionError::Contradiction(
+                Contradiction::ConflictingSelector {
+                    slot: NodeSlot(1),
+                    epoch: 2,
+                }
+            ))
+        ),
+        "{conflict:?}"
+    );
+    assert!(
+        conflict_io.mutations.is_empty(),
+        "conflicting reconcile mutated selectors: {:?}",
+        conflict_io.mutations
+    );
+    assert!(!conflict_slot0.exists());
+}
+
+#[test]
 fn given_a_torn_or_older_selector_when_reconciling_should_replace_it() {
     let fixture = Fixture::new();
     let older = fixture.selection(1, Digest::of(b"source"));
