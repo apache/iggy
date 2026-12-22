@@ -441,6 +441,47 @@ async fn given_a_resent_capture_when_refused_by_a_catalog_change_should_keep_the
 }
 
 #[tokio::test]
+async fn given_a_recorded_cancel_that_raced_a_grant_when_resuming_should_not_stop_with_grant_requested()
+ {
+    let directory = tempdir().expect("directory");
+    let mut journal = accepted(directory.path());
+    // The grant commits on the source, but the reply is lost and the supervisor
+    // dies before recording the outcome.
+    let mut world = Fake {
+        lose_reply: Some(Effect::Grant),
+        ..Fake::default()
+    };
+    assert!(matches!(
+        drive(&mut journal, &mut world, false).await,
+        Err(MigrationError::Pending)
+    ));
+    // A cancel is then recorded while the source is unreachable.
+    let generation = journal.state().open_plan().expect("plan").generation;
+    let _sequence = journal
+        .append(JournalEntry::CancelRequested { generation })
+        .expect("cancel");
+    // The first resume reads the committed grant. It must continue the plan
+    // instead of stopping with GrantRequested.
+    let mut resume = Fake {
+        source_only: true,
+        committed: Some(true),
+        ..Fake::default()
+    };
+    let result = resume_source(
+        directory.path(),
+        Digest::of(b"source"),
+        &Action::Resume,
+        &mut journal,
+        &mut resume,
+    )
+    .await;
+    assert!(matches!(result, Ok(None)), "unexpected resume outcome");
+    let plan = journal.state().open_plan().expect("plan stays open");
+    assert!(plan.granted());
+    assert!(!plan.cancel_requested);
+}
+
+#[tokio::test]
 async fn given_a_crash_during_reservation_when_aborting_should_never_begin_capture() {
     let directory = tempdir().expect("directory");
     let mut journal = accepted(directory.path());
@@ -570,6 +611,10 @@ fn accepted(directory: &Path) -> Journal {
 }
 
 #[derive(Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent fault switches for the test double"
+)]
 struct Fake {
     reservations: usize,
     captures: usize,
@@ -591,6 +636,7 @@ struct Fake {
     committed: Option<bool>,
     lose_reply: Option<Effect>,
     hang: Option<Effect>,
+    source_only: bool,
 }
 
 impl Fake {
@@ -612,6 +658,10 @@ impl Fake {
 }
 
 impl World for Fake {
+    fn source_only(&self) -> bool {
+        self.source_only
+    }
+
     async fn capture_revision(&mut self, _plan: &Plan) -> Result<u64> {
         yield_now().await;
         Ok(self.revision)

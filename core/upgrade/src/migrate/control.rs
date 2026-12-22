@@ -722,7 +722,7 @@ async fn resume_source(
     source_input: Digest,
     action: &Action,
     journal: &mut Journal,
-    world: &mut live::Deployments<'_>,
+    world: &mut impl World,
 ) -> Result<Option<Terminal>> {
     if matches!(action, Action::DiscardRevocation) {
         if let Some(open) = journal.state().open_plan() {
@@ -761,7 +761,7 @@ async fn resume_source(
                 if let Some(plan) = journal.state().latest_plan()
                     && revocation_pending(journal.directory(), plan)?
                 {
-                    world.revoke_target(plan).await?;
+                    world.deliver_revocation(plan).await?;
                 }
                 terminal(journal).map(Some)
             } else {
@@ -778,8 +778,8 @@ async fn resume_source(
             if plan.plan.source_input != source_input {
                 return Err(MigrationError::InputChanged(source_path.to_owned()));
             }
-            Box::pin(drive(journal, world, abort)).await?;
-            if abort {
+            Box::pin(drive(journal, world, matches!(action, Action::Abort))).await?;
+            if abort && journal.state().open_plan().is_none() {
                 return terminal(journal).map(Some);
             }
         }
