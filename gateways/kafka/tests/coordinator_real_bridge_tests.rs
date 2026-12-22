@@ -35,6 +35,8 @@ mod codec;
 mod gateways;
 #[path = "common/iggy_server.rs"]
 mod iggy_server;
+#[path = "common/poll_relay.rs"]
+mod poll_relay;
 #[path = "common/tcp.rs"]
 mod tcp;
 #[path = "common/wire.rs"]
@@ -50,6 +52,7 @@ use iggy::prelude::{
     Partitioning, Permissions, PollOptions, PollingStrategy, StreamClient, StreamCreateOptions,
     TopicClient, TopicCreateOptions, UserClient, UserCreateOptions, UserStatus,
 };
+use iggy_binary_protocol::codes::SYNC_CONSUMER_GROUP_CODE;
 use kafka_protocol::messages::create_topics_request::CreatableTopic;
 use kafka_protocol::messages::join_group_request::JoinGroupRequestProtocol;
 use kafka_protocol::messages::metadata_request::MetadataRequestTopic;
@@ -60,8 +63,8 @@ use kafka_protocol::messages::offset_fetch_request::OffsetFetchRequestTopic;
 use kafka_protocol::messages::{
     CreateTopicsRequest, CreateTopicsResponse, DescribeGroupsRequest, DescribeGroupsResponse,
     GroupId, JoinGroupRequest, JoinGroupResponse, LeaveGroupRequest, LeaveGroupResponse,
-    MetadataRequest, MetadataResponse, OffsetCommitRequest, OffsetCommitResponse,
-    OffsetFetchRequest, OffsetFetchResponse, TopicName,
+    ListGroupsRequest, ListGroupsResponse, MetadataRequest, MetadataResponse, OffsetCommitRequest,
+    OffsetCommitResponse, OffsetFetchRequest, OffsetFetchResponse, TopicName,
 };
 use kafka_protocol::protocol::StrBytes;
 use secrecy::SecretString;
@@ -83,19 +86,24 @@ use iggy_gateway_kafka::listener::{ListenerConfig, SecurityProtocol, parse_broke
 use iggy_gateway_kafka::protocol::acl::PrincipalPermissions;
 use iggy_gateway_kafka::protocol::api::{
     API_KEY_CREATE_TOPICS, API_KEY_DESCRIBE_GROUPS, API_KEY_JOIN_GROUP, API_KEY_LEAVE_GROUP,
-    API_KEY_METADATA, API_KEY_OFFSET_COMMIT, API_KEY_OFFSET_FETCH, ConnectionState,
-    ERROR_COORDINATOR_LOAD_IN_PROGRESS, ERROR_GROUP_AUTHORIZATION_FAILED, ERROR_NONE,
-    ERROR_NOT_CONTROLLER, ERROR_NOT_COORDINATOR, GatewayState, handle_connection_request,
+    API_KEY_LIST_GROUPS, API_KEY_METADATA, API_KEY_OFFSET_COMMIT, API_KEY_OFFSET_FETCH,
+    ConnectionState, ERROR_COORDINATOR_LOAD_IN_PROGRESS, ERROR_GROUP_AUTHORIZATION_FAILED,
+    ERROR_NONE, ERROR_NOT_CONTROLLER, ERROR_NOT_COORDINATOR, GatewayState,
+    handle_connection_request,
 };
 use iggy_gateway_kafka::server::{BoundListener, bind_listener};
 use iggy_gateway_kafka::{CoordinatorLog, GatewayConfig, KafkaGateway};
 
 use gateways::{
     Gateway, SETTLE, TOPIC, agreed_coordinator, call, commit, connect, coordinators, create_topic,
-    eventually, fetch, gateway_config, gateway_of, heartbeat, join_and_sync, start_gateway,
-    start_gateways,
+    eventually, fetch, gateway_config, gateway_of, heartbeat, join_and_sync, join_and_sync_for,
+    listed, start_gateway, start_gateways,
 };
 use iggy_server::{TestServer, raw_client};
+use poll_relay::PollRelay;
+
+/// Every partition of the coordinator log, for a relay to hold the polls of.
+const LOG_PARTITIONS: &[u32] = &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
 
 #[tokio::test(flavor = "multi_thread")]
 #[serial]
@@ -207,30 +215,7 @@ async fn given_a_newer_claim_in_the_log_when_the_coordinator_reads_it_should_sto
     agreed_coordinator(&[gateway], group).await;
     let (member_id, generation) = join_and_sync(gateway.addr, group).await;
 
-    // Another gateway's claim, numbered above any this one made.
-    let client = raw_client(&server).await;
-    let claim = Record {
-        claim: 1_000_000,
-        checkpoint: u64::MAX,
-        body: Body::Claim { node_id: 9 },
-    }
-    .encode()
-    .expect("a claim encodes");
-    let mut messages = vec![
-        IggyMessage::builder()
-            .payload(claim)
-            .build()
-            .expect("a message"),
-    ];
-    client
-        .send_messages(
-            &Identifier::named(&cluster_id_stream("kafka")).expect("stream name"),
-            &Identifier::named(COORDINATOR_LOG_TOPIC).expect("topic name"),
-            &Partitioning::partition_id(partition_of_group(group)),
-            &mut messages,
-        )
-        .await
-        .expect("append the claim");
+    claim_elsewhere(&server, group).await;
 
     eventually(SETTLE, "the coordinator to stop", || async {
         let code = heartbeat(gateway.addr, group, &member_id, generation).await;
@@ -258,6 +243,176 @@ async fn given_a_newer_claim_in_the_log_when_the_coordinator_reads_it_should_sto
         .await
     };
     assert_eq!(code, ERROR_NONE);
+
+    for gateway in gateways {
+        gateway.stop().await;
+    }
+}
+
+/// The connection that reads the log can hang while the others work. The gateway then does not
+/// see that another one took a group over, and that one ends the session of a member that does not
+/// come to it.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn given_log_reads_that_hang_when_another_gateway_claims_a_group_should_refuse_its_member() {
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let server = TestServer::spawn(data_dir.path()).await;
+    let relay = PollRelay::start(&server, LOG_PARTITIONS).await;
+    let gateways = start_gateways(&[relay.config(&server)]).await;
+    let gateway = &gateways[0];
+    let session = Duration::from_secs(6);
+    agreed_coordinator(&[gateway], "short").await;
+    agreed_coordinator(&[gateway], "long").await;
+    let (short_id, short_generation) = join_and_sync_for(gateway.addr, "short", 6_000).await;
+    let (long_id, long_generation) = join_and_sync(gateway.addr, "long").await;
+
+    relay.stall(true);
+    let stalled = Instant::now();
+    // The relay passed the reads that wait in Iggy now, and they end within half a second.
+    sleep(Duration::from_secs(1)).await;
+    claim_elsewhere(&server, "short").await;
+    let claimed = Instant::now();
+    assert_eq!(
+        heartbeat(gateway.addr, "short", &short_id, short_generation).await,
+        ERROR_NONE,
+        "the gateway does not see the claim"
+    );
+
+    let refusal = eventually(session, "a refusal of the short session", || async {
+        let code = heartbeat(gateway.addr, "short", &short_id, short_generation).await;
+        (code != ERROR_NONE).then_some(code)
+    })
+    .await;
+    assert_eq!(refusal, ERROR_NOT_COORDINATOR);
+    assert!(
+        claimed.elapsed() < session * 2 / 3,
+        "the member needs time to find the other gateway before its session there ends"
+    );
+    assert_eq!(
+        leave(gateway.addr, "long", &long_id).await,
+        ERROR_NOT_COORDINATOR,
+        "a gateway that took the group over would keep the member"
+    );
+    assert_eq!(
+        heartbeat(gateway.addr, "long", &long_id, long_generation).await,
+        ERROR_NONE,
+        "a longer session leaves its member more time, and the leave did not remove it"
+    );
+
+    eventually(SETTLE, "the gateway to give its partitions up", || async {
+        let code = heartbeat(gateway.addr, "long", &long_id, long_generation).await;
+        (code != ERROR_NONE).then_some(())
+    })
+    .await;
+    assert!(
+        stalled.elapsed() < Duration::from_secs(12),
+        "10 s after the last read of the log, not after its first error"
+    );
+
+    relay.stall(false);
+    for gateway in gateways {
+        gateway.stop().await;
+    }
+}
+
+/// The reads that wait for a record can hang while Iggy answers where the log ends. That shows the
+/// gateway for each heartbeat that no other one took the group over.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn given_log_reads_that_hang_when_iggy_shows_no_other_claim_should_keep_the_member() {
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let server = TestServer::spawn(data_dir.path()).await;
+    let relay = PollRelay::start(&server, LOG_PARTITIONS).await;
+    let gateways = start_gateways(&[relay.config(&server)]).await;
+    let gateway = &gateways[0];
+    agreed_coordinator(&[gateway], "orders").await;
+    let (member_id, generation) = join_and_sync_for(gateway.addr, "orders", 6_000).await;
+
+    relay.stall_waits(true);
+    let stalled = Instant::now();
+    while stalled.elapsed() < Duration::from_secs(12) {
+        assert_eq!(
+            heartbeat(gateway.addr, "orders", &member_id, generation).await,
+            ERROR_NONE,
+            "after {:?}",
+            stalled.elapsed()
+        );
+        sleep(Duration::from_millis(500)).await;
+    }
+
+    relay.stall_waits(false);
+    for gateway in gateways {
+        gateway.stop().await;
+    }
+}
+
+/// On a slow link to Iggy the reads of the log work, but they show the claim of another gateway
+/// late.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn given_a_slow_link_when_another_gateway_took_a_group_over_should_not_confirm_its_old_offset()
+ {
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let server = TestServer::spawn(data_dir.path()).await;
+    create_topic(server.test_config()).await;
+    let relay = PollRelay::start(&server, LOG_PARTITIONS).await;
+    let takeover = SlowTakeover::start(&server, &relay).await;
+
+    // A commit of the offset that the slow gateway logged would write nothing.
+    let (old, repeated) = tokio::join!(
+        fetch(takeover.slow.addr, &takeover.group),
+        commit_alone(takeover.slow.addr, &takeover.group, 42),
+    );
+    assert_eq!(old.0, ERROR_NOT_COORDINATOR, "{old:?}");
+    assert_eq!(repeated, ERROR_NOT_COORDINATOR);
+    assert_eq!(
+        fetch(takeover.fast.addr, &takeover.group).await,
+        (ERROR_NONE, 99, String::new())
+    );
+
+    takeover.stop(&relay).await;
+}
+
+/// The gateway asks Iggy for its share of the log on a connection of its own, which can be slow
+/// while the others work.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn given_a_share_read_without_an_answer_when_a_partition_stops_should_load_it_again() {
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let server = TestServer::spawn(data_dir.path()).await;
+    let relay = PollRelay::start(&server, &[]).await;
+    let gateways = start_gateways(&[relay.config(&server)]).await;
+    let gateway = &gateways[0];
+    let group = "audit";
+    agreed_coordinator(&[gateway], group).await;
+    let (member_id, generation) = join_and_sync(gateway.addr, group).await;
+    assert_eq!(listed_groups(gateway.addr).await, [group]);
+
+    relay.lose_next(SYNC_CONSUMER_GROUP_CODE);
+    eventually(SETTLE, "a read that gets no answer", || async {
+        relay.lost().then_some(())
+    })
+    .await;
+    claim_elsewhere(&server, group).await;
+    eventually(SETTLE, "the gateway to stop the partition", || async {
+        let code = heartbeat(gateway.addr, group, &member_id, generation).await;
+        (code != ERROR_NONE).then_some(())
+    })
+    .await;
+    assert_eq!(
+        listed_groups(gateway.addr).await,
+        Vec::<String>::new(),
+        "the gateway refuses every call for the group"
+    );
+
+    // The read that got no answer fails after 15 s.
+    let reload = Duration::from_secs(8);
+    eventually(reload, "the gateway to load the group again", || async {
+        let code = heartbeat(gateway.addr, group, &member_id, generation).await;
+        (code == ERROR_NONE).then_some(())
+    })
+    .await;
+    assert_eq!(listed_groups(gateway.addr).await, [group]);
 
     for gateway in gateways {
         gateway.stop().await;
@@ -687,6 +842,88 @@ async fn given_a_partition_that_leaves_the_share_when_no_gateway_claims_it_shoul
     );
 
     gateway.stop().await;
+}
+
+/// The gateway before stops when it reads the claim, which can be long before the reply of the
+/// append comes. Without a reply, the append fails after 15 s.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn given_a_claim_without_a_reply_when_a_gateway_takes_over_should_coordinate_at_once() {
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let server = TestServer::spawn(data_dir.path()).await;
+    create_topic(server.test_config()).await;
+    let relay = PollRelay::start(&server, &[]).await;
+    let sockets = [(); 2].map(|()| bind_listener("127.0.0.1:0").expect("bind ephemeral port"));
+    let addrs = sockets
+        .each_ref()
+        .map(|socket| socket.local_addr().expect("local addr"));
+    let brokers = listed(&addrs);
+    let [first_socket, second_socket] = sockets;
+    let first = start_gateway(
+        server.test_config(),
+        gateway_config(1, brokers.clone()),
+        first_socket,
+        addrs[0],
+    )
+    .await;
+    let groups: Vec<String> = LOG_PARTITIONS
+        .iter()
+        .map(|partition| {
+            (0..1_000)
+                .map(|n| format!("group-{n}"))
+                .find(|group| partition_of_group(group) == *partition)
+                .expect("a group of each partition")
+        })
+        .collect();
+    eventually(SETTLE, "the gateway to coordinate every group", || async {
+        let named = coordinators(first.addr, &groups).await?;
+        named.iter().all(|node| *node == 1).then_some(())
+    })
+    .await;
+    let mut members = Vec::with_capacity(groups.len());
+    for group in &groups {
+        let (member_id, generation) = join_and_sync(first.addr, group).await;
+        members.push((group, member_id, generation));
+    }
+
+    relay.stall_send_replies(true);
+    let second = start_gateway(
+        relay.config(&server),
+        gateway_config(2, brokers),
+        second_socket,
+        addrs[1],
+    )
+    .await;
+    let (group, member_id, generation) =
+        eventually(SETTLE, "a claim to stop the first", || async {
+            for (group, member_id, generation) in &members {
+                if heartbeat(first.addr, group, member_id, *generation).await != ERROR_NONE {
+                    return Some((*group, member_id, *generation));
+                }
+            }
+            None
+        })
+        .await;
+    eventually(
+        Duration::from_secs(5),
+        "the second gateway to coordinate the group",
+        || async {
+            let code = heartbeat(second.addr, group, member_id, generation).await;
+            (code == ERROR_NONE).then_some(())
+        },
+    )
+    .await;
+
+    relay.stall_send_replies(false);
+    assert_eq!(
+        commit(second.addr, group, member_id, generation, 7, "").await,
+        ERROR_NONE,
+        "the append of the claim leaves the partition to the next one"
+    );
+
+    for gateway in [first, second] {
+        gateway.stop().await;
+    }
 }
 
 /// A group without members that commits nothing for the retention loses its offsets in Iggy too,
@@ -1128,6 +1365,101 @@ impl Direct {
             .expect("the check reaches the held step");
         check
     }
+}
+
+/// A gateway on a slow link, right after another one took `group` over and logged offset 99 for
+/// it. The slow one logged 42 before, and did not read the claim of the other one yet.
+struct SlowTakeover {
+    slow: Gateway,
+    fast: Gateway,
+    group: String,
+}
+
+impl SlowTakeover {
+    async fn start(server: &TestServer, relay: &PollRelay) -> Self {
+        let sockets = [(); 2].map(|()| bind_listener("127.0.0.1:0").expect("bind ephemeral port"));
+        let addrs = [0, 1].map(|at: usize| sockets[at].local_addr().expect("local addr"));
+        let [first, second] = sockets;
+        let config = |node_id| gateway_config(node_id, listed(&addrs));
+        let slow = start_gateway(relay.config(server), config(1), first, addrs[0]).await;
+        let groups: Vec<String> = (0..64).map(|n| format!("group-{n}")).collect();
+        eventually(SETTLE, "one gateway to coordinate every group", || async {
+            coordinators(slow.addr, &groups).await.map(drop)
+        })
+        .await;
+        for group in &groups {
+            assert_eq!(commit_alone(slow.addr, group, 42).await, ERROR_NONE);
+        }
+
+        relay.lag(Duration::from_secs(2));
+        let fast = start_gateway(server.test_config(), config(2), second, addrs[1]).await;
+        let group = eventually(SETTLE, "the other gateway to take a group", || async {
+            for group in &groups {
+                if commit_alone(fast.addr, group, 99).await == ERROR_NONE {
+                    return Some(group.clone());
+                }
+            }
+            None
+        })
+        .await;
+        assert_eq!(
+            coordinators(slow.addr, std::slice::from_ref(&group)).await,
+            Some(vec![i32::from(slow.node_id)]),
+            "the slow gateway did not read the claim yet"
+        );
+        Self { slow, fast, group }
+    }
+
+    async fn stop(self, relay: &PollRelay) {
+        relay.lag(Duration::ZERO);
+        self.slow.stop().await;
+        self.fast.stop().await;
+    }
+}
+
+/// The groups that the gateway at `addr` lists.
+async fn listed_groups(addr: std::net::SocketAddr) -> Vec<String> {
+    let request = ListGroupsRequest::default();
+    let response: ListGroupsResponse = call(addr, API_KEY_LIST_GROUPS, 4, &request).await;
+    assert_eq!(response.error_code, ERROR_NONE);
+    response
+        .groups
+        .iter()
+        .map(|group| group.group_id.to_string())
+        .collect()
+}
+
+/// Commits `offset` for `group`, which has no members, at the gateway at `addr`.
+async fn commit_alone(addr: std::net::SocketAddr, group: &str, offset: i64) -> i16 {
+    commit(addr, group, &StrBytes::new(), -1, offset, "").await
+}
+
+/// Appends the claim of another gateway to the log partition of `group`, numbered above every
+/// claim that a gateway of the test makes.
+async fn claim_elsewhere(server: &TestServer, group: &str) {
+    let claim = Record {
+        claim: 1_000_000,
+        checkpoint: u64::MAX,
+        body: Body::Claim { node_id: 9 },
+    }
+    .encode()
+    .expect("a claim encodes");
+    let mut messages = vec![
+        IggyMessage::builder()
+            .payload(claim)
+            .build()
+            .expect("a message"),
+    ];
+    raw_client(server)
+        .await
+        .send_messages(
+            &Identifier::named(&cluster_id_stream("kafka")).expect("stream name"),
+            &Identifier::named(COORDINATOR_LOG_TOPIC).expect("topic name"),
+            &Partitioning::partition_id(partition_of_group(group)),
+            &mut messages,
+        )
+        .await
+        .expect("append the claim");
 }
 
 /// A retention of `retention`, and checks only when a test runs one.

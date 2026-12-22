@@ -268,12 +268,21 @@ pub fn gateway_of(gateways: &[Gateway], node_id: u16) -> &Gateway {
         .expect("a listed gateway")
 }
 
-/// One member joins `group` at `addr` and syncs as its leader. Returns its member id and
-/// generation.
+/// One member with a session of 30 s joins `group` at `addr` and syncs as its leader. Returns its
+/// member id and generation.
 pub async fn join_and_sync(addr: SocketAddr, group: &str) -> (StrBytes, i32) {
+    join_and_sync_for(addr, group, 30_000).await
+}
+
+/// [`join_and_sync`] with a session of `session_timeout_ms`.
+pub async fn join_and_sync_for(
+    addr: SocketAddr,
+    group: &str,
+    session_timeout_ms: i32,
+) -> (StrBytes, i32) {
     let join = JoinGroupRequest::default()
         .with_group_id(GroupId(StrBytes::from_string(group.to_string())))
-        .with_session_timeout_ms(30_000)
+        .with_session_timeout_ms(session_timeout_ms)
         .with_rebalance_timeout_ms(30_000)
         .with_member_id(StrBytes::new())
         .with_protocol_type(StrBytes::from_static_str("consumer"))

@@ -268,6 +268,9 @@ a warning. A gateway with `IGGY_KAFKA_COORDINATOR_LOG=true` does not start. The 
   claim with the highest number owns the partition. The owner restores the groups of the
   partition and announces itself on the topic `coordinator_owners`. Every gateway reads the
   announcements to answer `FindCoordinator` and to name partition leaders.
+- The claim counts as soon as it is in the log. The new owner reads it back while the append still
+  waits for its reply, which can be late on a slow link. So the groups keep a coordinator also
+  then.
 - The owner stores the state of each completed generation when the leader's `SyncGroup` arrives:
   members, subscriptions in the selected protocol, assignments and static instance ids. The group
   stays `CompletingRebalance` until the record is read back, so no member learns its assignment
@@ -281,10 +284,26 @@ a warning. A gateway with `IGGY_KAFKA_COORDINATOR_LOG=true` does not start. The 
   the record, the record does not count, and the owner answers `NOT_COORDINATOR` (16) and stops
   serving the partition. A load skips each record of an older claim that comes after a newer
   claim. So a gateway that lost a partition can still append, but nothing it appends then counts.
-  The owner also follows its partitions with a waiting read (#4629), so another gateway's claim
-  ends its coordination at once, also for heartbeats and offset reads, which write nothing.
-- The owner stops serving a partition in three cases: another gateway claims it, its reads or
-  appends fail, or it cannot read its share for 10 s.
+  The owner also follows its partitions with a waiting read (#4629). So another gateway's claim
+  ends its coordination when it reads the claim, also for heartbeats, which write nothing.
+- An offset read writes nothing either, and on a slow link the owner reads a claim late. So before
+  it answers `OffsetFetch`, it asks Iggy where the partition ends, and reads up to there. It answers
+  `NOT_COORDINATOR` (16) when it finds a newer claim, or when it cannot do that in the request's
+  time. The requests that wait at the same time share one question.
+- The reads of the log can hang while the other calls of a gateway work. The gateway then does not
+  see the claim of another one. So once the last read to the end of the partition started over 2 s
+  ago, a heartbeat asks Iggy the same question, and waits up to half a second for the answer.
+  Without an answer, the heartbeat gets `NOT_COORDINATOR` (16) when that read started over half the
+  member's session ago, or over half its rebalance timeout, whichever is shorter. The new owner
+  starts each session again, and a rebalance there waits for the member that long. So the member has
+  the other half to find it. Some clients rebalance on that code, so a shorter limit would turn a
+  short failover of Iggy into a rebalance.
+- A leave writes nothing either, and the new owner would keep the member and its partitions. So each
+  `LeaveGroup` asks Iggy first. Without an answer within 3 s, it gets `NOT_COORDINATOR` (16), and the
+  member stays.
+- The owner stops serving a partition when another gateway claims it or an append fails. It also
+  stops when it cannot make sure for 10 s that its copy of the partition is complete, or when it
+  cannot read its share for 10 s.
 - While the owner loads a partition, the calls for its groups answer
   `COORDINATOR_LOAD_IN_PROGRESS` (14), and clients retry. `SyncGroup` answers
   `REBALANCE_IN_PROGRESS` (27) instead, as in Kafka, and the member joins again. The Java consumer

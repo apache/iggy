@@ -57,7 +57,7 @@ use crate::bridge::{
     BridgeError, CoordinatorLink, DeletedTopic, IggyBridge, OffsetCalls, OffsetGroupListing,
     TopicShapes,
 };
-use crate::coordinator::partition::{LoadError, PartitionLog, Stop, Stopped, TAIL_WAIT};
+use crate::coordinator::partition::{LoadError, PartitionLog, Stop, Stopped};
 use crate::coordinator::record::{Announcement, Body, CommittedOffset};
 use crate::coordinator::replay::{GroupOffsets, PartitionState, TopicPartition};
 use crate::group::{GroupCoordinator, GroupHome, GroupRemoval, GroupSnapshot};
@@ -86,6 +86,9 @@ const UNREADABLE_BACKOFF: Duration = Duration::from_mins(1);
 /// How often groups whose members are all gone are dropped, and their state removed from the
 /// log.
 const SWEEP_EVERY: Duration = Duration::from_secs(5);
+
+/// How long a read of the announcements waits in Iggy for one to land.
+const ANNOUNCEMENT_WAIT: Duration = Duration::from_secs(5);
 
 /// How often an owner announces its partitions again. Well inside the announcements' retention.
 const ANNOUNCE_EVERY: Duration = Duration::from_mins(10);
@@ -552,8 +555,7 @@ impl Coordination {
     /// # Errors
     ///
     /// The Kafka code for every partition of the commit: `COORDINATOR_LOAD_IN_PROGRESS` when the
-    /// log does not confirm it by `deadline`, else as `Self::serving` and
-    /// `PartitionLog::append_by`.
+    /// log does not confirm it by `deadline`, else as `Self::serving` and `PartitionLog::commit`.
     pub async fn commit_offsets(
         &self,
         group_id: &str,
@@ -562,6 +564,7 @@ impl Coordination {
     ) -> Result<(), i16> {
         let log = self.serving(group_id)?;
         log.commit(
+            &self.link,
             group_id,
             offsets,
             deadline,
@@ -620,15 +623,22 @@ impl Coordination {
     /// or for every partition with `None`. `None` when the log holds none of the group. Leaves
     /// out each offset of an older incarnation of its topic than the change log shows.
     ///
+    /// They count at some time after `since`, when the request arrived: another gateway can hold
+    /// newer ones only if it took the group over later.
+    ///
     /// # Errors
     ///
-    /// The Kafka code that sends the client elsewhere. See `Self::serving`.
+    /// The Kafka code that sends the client elsewhere. See `Self::serving`, and
+    /// `PartitionLog::confirm` for `since` and `deadline`.
     pub async fn offsets(
         &self,
         group_id: &str,
         partitions: Option<&[(&str, &[i32])]>,
+        since: Instant,
+        deadline: Instant,
     ) -> Result<Option<GroupOffsets>, i16> {
         let log = self.serving(group_id)?;
+        log.confirm(&self.link, since, deadline).await?;
         // A newer incarnation that the change log shows proves the older one deleted, however
         // far the change log is behind the log.
         let topics = Arc::clone(&self.topics.borrow());
@@ -664,7 +674,12 @@ impl Coordination {
 
     /// Every group the log holds state or offsets for, in the partitions this gateway serves.
     pub async fn logged_groups(&self) -> BTreeSet<String> {
-        let logs: Vec<Arc<PartitionLog>> = self.served().values().cloned().collect();
+        let logs: Vec<Arc<PartitionLog>> = self
+            .served()
+            .values()
+            .filter(|log| log.is_serving())
+            .cloned()
+            .collect();
         let mut groups = BTreeSet::new();
         for log in logs {
             log.with_state(|state| {
@@ -725,44 +740,55 @@ impl Coordination {
 
     /// Reads this gateway's share of the partitions every [`LEASE_POLL`], and loads or releases
     /// partitions to match it.
+    ///
+    /// Takes a stop first, also while a read runs: until then the stopped partition is not loaded
+    /// again. The next read starts right after it, because the one before does not say who Iggy
+    /// gives the partition to since.
     async fn lease_on(self: Arc<Self>, mut stops: mpsc::UnboundedReceiver<Stopped>) {
         let mut tick = interval(LEASE_POLL);
         tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut last_read = Instant::now();
         loop {
-            tokio::select! {
+            let read = tokio::select! {
+                biased;
                 () = self.leasing.cancelled() => return,
-                Some(stopped) = stops.recv() => self.take_stop(stopped).await,
-                _ = tick.tick() => {
-                    let read = tokio::select! {
-                        () = self.leasing.cancelled() => return,
-                        read = self.link.assignment() => read,
-                    };
-                    match read {
-                        Ok(Some(assigned)) => {
-                            last_read = self.read_lease_now();
-                            self.reconcile(&assigned);
-                        }
-                        Ok(None) => {
-                            last_read = self.read_lease_now();
-                            self.release_all(Stop::Released).await;
-                            if self.leasing.is_cancelled() {
-                                return;
-                            }
-                            warn!("this gateway is no member of the coordinator lease group; joining again");
-                            if let Err(error) = self.link.join_lease().await {
-                                warn!(%error, "could not join the coordinator lease group");
-                            }
-                        }
-                        Err(error) if last_read.elapsed() >= LEASE_TIMEOUT => {
-                            if !self.served().is_empty() {
-                                warn!(%error, "could not read the coordinator lease for {LEASE_TIMEOUT:?}; stopping every coordinator partition");
-                            }
-                            self.release_all(Stop::Released).await;
-                        }
-                        Err(error) => debug!(%error, "could not read the coordinator lease"),
+                Some(stopped) = stops.recv() => {
+                    self.take_stop(stopped).await;
+                    continue;
+                }
+                read = self.link.assignment() => read,
+            };
+            match read {
+                Ok(Some(assigned)) => {
+                    last_read = self.read_lease_now();
+                    self.reconcile(&assigned);
+                }
+                Ok(None) => {
+                    last_read = self.read_lease_now();
+                    self.release_all(Stop::Released).await;
+                    if self.leasing.is_cancelled() {
+                        return;
+                    }
+                    warn!(
+                        "this gateway is no member of the coordinator lease group; joining again"
+                    );
+                    if let Err(error) = self.link.join_lease().await {
+                        warn!(%error, "could not join the coordinator lease group");
                     }
                 }
+                Err(error) if last_read.elapsed() >= LEASE_TIMEOUT => {
+                    if !self.served().is_empty() {
+                        warn!(%error, "could not read the coordinator lease for {LEASE_TIMEOUT:?}; stopping every coordinator partition");
+                    }
+                    self.release_all(Stop::Released).await;
+                }
+                Err(error) => debug!(%error, "could not read the coordinator lease"),
+            }
+            tokio::select! {
+                biased;
+                () = self.leasing.cancelled() => return,
+                Some(stopped) = stops.recv() => self.take_stop(stopped).await,
+                _ = tick.tick() => {}
             }
         }
     }
@@ -1043,11 +1069,11 @@ impl Coordination {
         loop {
             let read = tokio::select! {
                 () = self.cancel.cancelled() => return,
-                read = self.link.read_announcements(next, TAIL_WAIT) => read,
+                read = self.link.read_announcements(next, ANNOUNCEMENT_WAIT) => read,
             };
             match read {
-                Ok(records) => {
-                    for logged in records {
+                Ok(read) => {
+                    for logged in read.records {
                         next = logged.offset + 1;
                         match Announcement::decode(&logged.payload) {
                             Ok(Some(announcement)) => self.take_announcement(announcement),
@@ -1691,6 +1717,15 @@ async fn forget_topic(
 impl GroupHome for Coordination {
     fn serves(&self, group_id: &str) -> Result<(), i16> {
         self.serving(group_id).map(drop)
+    }
+
+    fn confirmed_within(&self, group_id: &str, limit: Duration) -> bool {
+        self.serving(group_id).is_ok_and(|log| log.age() <= limit)
+    }
+
+    async fn confirm(&self, group_id: &str, since: Instant, deadline: Instant) -> Result<(), i16> {
+        let log = self.serving(group_id)?;
+        log.confirm(&self.link, since, deadline).await
     }
 
     async fn store(&self, group_id: &str, snapshot: GroupSnapshot) -> Result<(), i16> {
