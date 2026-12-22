@@ -2036,12 +2036,15 @@ before it has stored the manifest that says so, and the topic object in the buck
 new mode only after the next pass of the metadata leader. A loss of every disk in that window
 can leave a partition with sends past its last rewrite and no flag.
 
-The recovery deletes no long-term segment. The report lists each one above the manifest's floor
-that it did not take, and why. Its objects stay in the bucket until the partition's own long-term
-segments pass its offsets, and the rebuilt cluster deletes them after that, so copy what you need
-before. It never writes over them: when its next segment would get the key of one, it ends that
-segment at another batch. A partition whose only batch above the floor makes that key rewrites
-nothing until the next batch commits.
+The recovery deletes no long-term segment itself, and the report lists each one above the
+manifest's floor that it did not take, and why. How long one stays depends on where its key sits.
+One whose offsets overlap the new floor, with an offset at or below it that no listed segment
+starts or ends at, is dead as soon as the first manifest is stored, and its delete follows about
+an hour later, even when nothing new is written. One whose key a later segment could still take
+stays in the bucket past the new segments, until a merge or a trim moves an endpoint onto it, and
+then it goes the same way. So copy what you need before. The recovery never writes over them: when
+its next segment would get the key of one, it ends that segment at another batch. A partition whose
+only batch above the floor makes that key rewrites nothing until the next batch commits.
 
 The proven messages come back exactly once. The adopted ones are at least once: one can be
 a send that the lost cluster refused and the producer sent again, and a committed batch can
