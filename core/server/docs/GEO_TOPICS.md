@@ -2113,7 +2113,8 @@ one starts from the position its peers hold.
 ### Procedure
 
 1. Stop the lost cluster for good, and revoke its credentials to the bucket. Nothing stops a
-   node of it that still runs from writing.
+   node of it that still runs from writing, except that it never replaces a manifest that the
+   rebuilt cluster stored: it logs the `cluster_uid` that owns the bucket and stores nothing.
 2. Read the lost cluster's `cluster_uid`, the second line of `<prefix>/meta/identity`.
 3. Start the rebuilt cluster on empty disks, with the same `[tiered_storage]` section and the
    same `[geo] origin` as the lost one on every node, and on replica 0 also:

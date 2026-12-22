@@ -139,8 +139,8 @@ mod placed_read;
 mod proven_batch;
 pub use manifest_publish::{
     ExecutorManifestPublisher, MANIFEST_PUT_ATTEMPTS, MANIFEST_REPEAT_AFTER, MANIFEST_RETRY_AFTER,
-    MANIFEST_RETRY_AFTER_MAX, MANIFEST_STORE_INTERVAL, ManifestBase, ManifestPublishOutcome,
-    ManifestPublished, ManifestPublisher, put_manifest,
+    MANIFEST_RETRY_AFTER_MAX, MANIFEST_STORE_INTERVAL, ManifestBase, ManifestPublishError,
+    ManifestPublishOutcome, ManifestPublished, ManifestPublisher, put_manifest,
 };
 pub use origin_recovery::{
     DropReason, DroppedBatch, FRESH_INDEX_FIRST_READ, FreshScan, LeftReason, LeftSegment,

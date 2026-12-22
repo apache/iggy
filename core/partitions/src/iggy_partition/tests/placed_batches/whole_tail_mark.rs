@@ -21,8 +21,8 @@
 use super::*;
 use crate::{MANIFEST_STORE_INTERVAL, ManifestPublishOutcome, ManifestPublisher};
 
-const REFUSED: ManifestPublishOutcome = Ok(Err(iggy_object_store::ObjectStoreError::Unavailable(
-    String::new(),
+const REFUSED: ManifestPublishOutcome = Ok(Err(crate::ManifestPublishError::Store(
+    iggy_object_store::ObjectStoreError::Unavailable(String::new()),
 )));
 
 /// A primary alone in its group that places its batches, holds none, and
@@ -367,9 +367,9 @@ async fn given_a_mark_whose_conditional_puts_fail_when_publishing_should_count_i
     assert!(
         matches!(
             outcome,
-            Ok(Err(
+            Ok(Err(crate::ManifestPublishError::Store(
                 iggy_object_store::ObjectStoreError::PreconditionFailed { .. }
-            ))
+            )))
         ),
         "{outcome:?}"
     );
