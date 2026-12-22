@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use consensus::{Consensus, Pipeline, PipelineEntry, VsrConsensus};
+use message_bus::MessageBus;
 use metadata::stm::cluster::{MovePhase, MoveRecord, node_mask};
 
 /// What a node that the committed assignment no longer names still owes a
@@ -74,28 +76,80 @@ pub fn incoming_copy(record: &MoveRecord, node: u8) -> bool {
     ) && record.target.members.contains(&node)
 }
 
-/// Whether a move left this copy behind: a learner past its staging, or a
-/// voter of the committed configuration at an epoch below it, with or
-/// without the move that passed it.
+/// A mounted copy, as [`left_behind_copy`] judges it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MountedCopy {
+    /// The node that mounts it.
+    pub node: u8,
+    /// The epoch of the configuration it runs.
+    pub epoch: u64,
+    /// Its part in that configuration.
+    pub role: MountedRole,
+}
+
+/// How a mounted copy takes part in its configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MountedRole {
+    /// Copies the group without a vote.
+    Learner,
+    /// A voter that is the primary of its view, or hears it.
+    Voter,
+    /// A voter that recovers, changes its view or votes to leave it. A backup
+    /// that lost its primary stays normal while its vote finds no quorum.
+    VoterWithoutPrimary,
+}
+
+impl<B, P> From<&VsrConsensus<B, P>> for MountedCopy
+where
+    B: MessageBus,
+    P: Pipeline<Entry = PipelineEntry>,
+{
+    fn from(consensus: &VsrConsensus<B, P>) -> Self {
+        let role = if consensus.is_learner() {
+            MountedRole::Learner
+        } else if consensus.is_normal() && !consensus.votes_to_leave_view() {
+            MountedRole::Voter
+        } else {
+            MountedRole::VoterWithoutPrimary
+        };
+        Self {
+            node: consensus.node_id(),
+            epoch: consensus.configuration_epoch(),
+            role,
+        }
+    }
+}
+
+/// Whether a move left this copy behind, so it can only go on in the target.
 ///
-/// A source that keeps all its voters may be the only group with the cut.
-/// Otherwise a target copy holds it, so a stranded learner recovers from the
-/// target.
+/// That is a learner past its staging, a voter of the committed configuration
+/// at an epoch below it, with or without the move that passed it, or a voter
+/// that stays, missed the recorded cut and has no primary left in the source.
+///
+/// A source that keeps no voter may be the only group with the cut, so its
+/// learners wait for it. Otherwise a target copy holds the cut.
 #[must_use]
 pub fn left_behind_copy(
     record: Option<&MoveRecord>,
-    learner: bool,
-    epoch: u64,
+    copy: MountedCopy,
     committed_voter_epoch: Option<u64>,
 ) -> bool {
-    if learner {
-        return record.is_none_or(|record| {
-            record.phase != MovePhase::Staging
-                && record.phase != MovePhase::Cancelling
-                && !(matches!(record.phase, MovePhase::CutCommitted { .. })
-                    && epoch == record.source.epoch
-                    && record.replaces_every_voter())
-        });
+    let below_committed = committed_voter_epoch.is_some_and(|committed| copy.epoch < committed);
+    let recorded_cut = record.filter(|open| {
+        matches!(open.phase, MovePhase::CutCommitted { .. }) && open.source.epoch == copy.epoch
+    });
+    match copy.role {
+        MountedRole::Learner => {
+            let staging = record.is_some_and(|open| {
+                matches!(open.phase, MovePhase::Staging | MovePhase::Cancelling)
+            });
+            let waits_for_source = recorded_cut.is_some_and(MoveRecord::replaces_every_voter);
+            !staging && !waits_for_source
+        }
+        MountedRole::Voter => below_committed,
+        MountedRole::VoterWithoutPrimary => {
+            below_committed
+                || recorded_cut.is_some_and(|open| open.target.members.contains(&copy.node))
+        }
     }
-    committed_voter_epoch.is_some_and(|committed| epoch < committed)
 }

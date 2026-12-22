@@ -24,6 +24,8 @@ const PARTIAL_SEED: u64 = 0x5EED_B080;
 /// Copies of a partition, and how many of them leave. The leaving voters can
 /// commit the cut alone.
 const PARTIAL_MOVES: [(u8, u8); 4] = [(3, 2), (4, 2), (6, 3), (7, 4)];
+/// A move whose leaving voter needs a staying voter to commit the cut.
+const ONE_LEAVES: (u8, u8) = (3, 1);
 /// Enough for a committed cut to reach metadata, and less than a heartbeat timeout.
 const REPORT_STEPS: usize = 200;
 
@@ -136,17 +138,45 @@ fn given_no_cut_when_the_source_store_check_fails_should_hold_the_move_and_repor
 /// from the restarted nodes alone would write over the cut that it never held.
 #[test]
 fn given_a_cut_that_every_target_copy_missed_when_nodes_restart_should_confirm_it() {
-    restart_after_cut(None);
+    restart_after_cut(&PARTIAL_MOVES, None, CutRecord::Journaled);
 }
 
 #[test]
 fn given_a_cut_that_only_one_staying_voter_holds_when_nodes_restart_should_confirm_it() {
-    restart_after_cut(Some(Holder::StayingVoter));
+    restart_after_cut(
+        &PARTIAL_MOVES,
+        Some(Holder::StayingVoter),
+        CutRecord::Journaled,
+    );
+    restart_after_cut(
+        &[ONE_LEAVES],
+        Some(Holder::StayingVoter),
+        CutRecord::Journaled,
+    );
 }
 
 #[test]
 fn given_a_cut_that_only_one_incoming_node_holds_when_nodes_restart_should_confirm_it() {
-    restart_after_cut(Some(Holder::IncomingNode));
+    restart_after_cut(
+        &PARTIAL_MOVES,
+        Some(Holder::IncomingNode),
+        CutRecord::Journaled,
+    );
+}
+
+/// The holder is in the target, so the other staying voters, which mount in
+/// the source again, get no answer from it there.
+#[test]
+fn given_a_cut_that_only_one_staying_voter_holds_when_nodes_restart_without_its_record_should_confirm_it()
+ {
+    restart_after_cut(&PARTIAL_MOVES, Some(Holder::StayingVoter), CutRecord::Lost);
+    restart_after_cut(&[ONE_LEAVES], Some(Holder::StayingVoter), CutRecord::Lost);
+}
+
+#[test]
+fn given_a_cut_that_only_one_incoming_node_holds_when_nodes_restart_without_its_record_should_confirm_it()
+ {
+    restart_after_cut(&PARTIAL_MOVES, Some(Holder::IncomingNode), CutRecord::Lost);
 }
 
 #[test]
@@ -184,13 +214,26 @@ enum Holder {
 #[derive(Debug, Clone, Copy)]
 enum Restarted {
     Target,
+    LeavingVoters,
     EveryNode,
 }
 
-fn restart_after_cut(holder: Option<Holder>) {
-    for (copies, leaving) in PARTIAL_MOVES {
-        for restarted in [Restarted::Target, Restarted::EveryNode] {
-            restart_nodes_after_cut(copies, leaving, holder, restarted);
+/// Whether the restarted nodes replay the record of the cut or see it only
+/// after they mounted their copies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CutRecord {
+    Journaled,
+    Lost,
+}
+
+fn restart_after_cut(moves: &[(u8, u8)], holder: Option<Holder>, record: CutRecord) {
+    for &(copies, leaving) in moves {
+        for restarted in [
+            Restarted::Target,
+            Restarted::LeavingVoters,
+            Restarted::EveryNode,
+        ] {
+            restart_nodes_after_cut(copies, leaving, holder, restarted, record);
         }
     }
 }
@@ -213,8 +256,17 @@ fn partial_move(copies: u8, leaving: u8) -> Moving {
 
 /// Commit the cut while no target copy but `holder` receives it, restart nodes
 /// and finish the move.
-fn restart_nodes_after_cut(copies: u8, leaving: u8, holder: Option<Holder>, restarted: Restarted) {
-    let case = format!("{leaving} of {copies} leave, {holder:?} holds the cut, {restarted:?}");
+fn restart_nodes_after_cut(
+    copies: u8,
+    leaving: u8,
+    holder: Option<Holder>,
+    restarted: Restarted,
+    record: CutRecord,
+) {
+    let case = format!(
+        "{leaving} of {copies} leave, {holder:?} holds the cut, {restarted:?} restart, \
+         its record is {record:?}"
+    );
     let mut moving = partial_move(copies, leaving);
     let operation = moving.admit();
     let holder = holder.and_then(|holder| match holder {
@@ -239,11 +291,8 @@ fn restart_nodes_after_cut(copies: u8, leaving: u8, holder: Option<Holder>, rest
     });
     assert!(isolated, "{case}: never drained: {:?}", moving.states());
 
-    let holding: Vec<u8> = moving.source[..usize::from(leaving)]
-        .iter()
-        .copied()
-        .chain(holder)
-        .collect();
+    let leaving = moving.source[..usize::from(leaving)].to_vec();
+    let holding: Vec<u8> = leaving.iter().copied().chain(holder).collect();
     let committed = (0..MOVE_STEPS).any(|_| {
         moving.sim.step();
         holding
@@ -269,14 +318,26 @@ fn restart_nodes_after_cut(copies: u8, leaving: u8, holder: Option<Holder>, rest
 
     let restarted = match restarted {
         Restarted::Target => moving.target.clone(),
+        Restarted::LeavingVoters => leaving,
         Restarted::EveryNode => (0..moving.sim.replica_count).collect(),
     };
-    moving.persist_applied_metadata(&restarted);
+    if record == CutRecord::Journaled {
+        moving.persist_applied_metadata(&restarted);
+    }
     for &node in &restarted {
         moving.sim.replica_crash(node);
     }
     for &node in &restarted {
         moving.sim.replica_restart(node);
+        if record == CutRecord::Lost {
+            assert_eq!(
+                moving
+                    .applied_record(node, operation)
+                    .map(|record| record.phase),
+                Some(MovePhase::Staging),
+                "{case}: node {node} replayed the record of the cut"
+            );
+        }
     }
     for &node in &missing {
         moving.set_source_drops(node, None);

@@ -250,6 +250,18 @@ fn given_a_cancelling_move_when_its_incoming_node_restarts_should_remount_the_le
         moving.record(movement).phase == MovePhase::Abandoned
     });
     assert!(decided, "{:?}", moving.record(movement));
+    let dropped = (0..REBUILD_STEPS).any(|_| {
+        moving.sim.step();
+        moving.with_copy(incoming, |_| ()).is_none()
+    });
+    assert!(dropped, "node {incoming} keeps its abandoned learner copy");
+    assert!(
+        !moving.sim.replicas[usize::from(incoming)]
+            .partition_superblocks
+            .borrow()
+            .contains_key(&moving.namespace),
+        "a later move would mount the abandoned stores of node {incoming}"
+    );
 }
 
 #[test]

@@ -19,6 +19,7 @@ use crate::bus::SharedSimOutbox;
 use crate::client::SimClient;
 use crate::deps::SimSuperblock;
 use crate::metadata_read_frontier_tests::commit_write;
+use crate::moved_copies::STRANDED_COPY_GRACE_MICROS;
 use crate::packet::{Packet, PacketSimulatorOptions, ProcessId};
 use crate::partition_repair_driver_tests::{prepare_for, sized_cluster};
 use crate::stale_prepare_commit_tests::polled;
@@ -405,9 +406,8 @@ fn keep_learners_past_grace(mut moving: Moving) {
                 moving.sim.replica_crash(node);
                 moving.sim.replica_restart(node);
             }
-            keep_until = Some(
-                now + Duration::from_micros(crate::STRANDED_COPY_GRACE_MICROS) + STRANDED_MARGIN,
-            );
+            keep_until =
+                Some(now + Duration::from_micros(STRANDED_COPY_GRACE_MICROS) + STRANDED_MARGIN);
         }
         if keep_until.is_some_and(|at| now >= at) {
             for (&node, &staged) in incoming.iter().zip(&staged) {
