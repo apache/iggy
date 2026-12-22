@@ -549,3 +549,87 @@ fn given_checkpoint_root_when_simulator_stops_should_retain_its_system_directory
     drop(sim);
     assert!(system_path.exists());
 }
+
+/// A metadata primary learns which voters are up from the readiness
+/// coordinator of its shard, which reports first at the first consensus
+/// tick. An unfenced bootstrap gives replica 0 view 0 at once, so creates can
+/// reach it before that report. They must wait for it rather than place a
+/// partition on a voter that is down.
+#[test]
+fn given_a_crashed_voter_when_creates_arrive_before_the_first_tick_should_refuse_them() {
+    const DOWN: u8 = 2;
+    const STREAM: &str = "early";
+    const TOPIC: &str = "placed";
+    /// Created with no partition, so that adding partitions has a topic.
+    const SPARE: &str = "spare";
+    /// The second of two partitions leads on the least loaded node, which is
+    /// `DOWN` when every node counts as ready.
+    const PARTITIONS: u32 = 2;
+    const FACTOR: Option<u32> = Some(2);
+    let (mut sim, client) = cluster(0x5EED_B009);
+    sim.replica_crash(DOWN);
+
+    let registered = answer_before_any_tick(&mut sim, client.register());
+    client.bind_session(registered.header().commit);
+    for request in [
+        client.create_stream(STREAM),
+        client.create_topic_with_factor(STREAM, SPARE, 0, FACTOR),
+    ] {
+        let reply = answer_before_any_tick(&mut sim, request);
+        assert!(
+            reply.header().has_committed_result(),
+            "creating no partition needs no placement, request {}",
+            reply.header().request
+        );
+    }
+    let answers = [
+        client.create_topic_with_factor(STREAM, TOPIC, PARTITIONS, FACTOR),
+        client.create_partitions(STREAM, SPARE, PARTITIONS),
+    ]
+    .map(|request| {
+        let reply = answer_before_any_tick(&mut sim, request);
+        (
+            iggy_binary_protocol::result_code(reply.body()),
+            reply.header().has_committed_result(),
+        )
+    });
+    let mut on_down = Vec::new();
+    let () = sim.replicas[0].shards[0]
+        .plane
+        .metadata()
+        .mux_stm
+        .streams()
+        .read(|inner| {
+            for (_, stream) in &inner.items {
+                for (_, topic) in &stream.topics {
+                    for partition in &topic.partitions {
+                        let nodes = partition.members.map(|members| members.nodes().to_vec());
+                        on_down.extend(nodes.filter(|nodes| nodes.contains(&DOWN)));
+                    }
+                }
+            }
+        });
+
+    let refused = (Some(IggyError::TransientNotAccepted.as_code()), false);
+    assert_eq!(
+        (answers, on_down),
+        ([refused; 2], Vec::<Vec<u8>>::new()),
+        "the (result code, committed) of the topic create and of the partition create, \
+         then the members of each partition placed on replica {DOWN}"
+    );
+}
+
+/// Send `request` to replica 0 and exchange packets until its reply comes
+/// back, with no consensus tick, so no readiness coordinator runs.
+fn answer_before_any_tick(
+    sim: &mut Simulator,
+    request: Message<RoutedRequestHeader>,
+) -> Message<ReplyHeader> {
+    let (client, id) = (request.header().client, request.header().request);
+    sim.submit_request(client, 0, request.into_generic());
+    (0..SETUP_TOTAL_STEPS)
+        .flat_map(|_| sim.exchange_packets())
+        .map(|(_, reply)| reply)
+        .find(|reply| reply.header().request == id)
+        .unwrap_or_else(|| panic!("no reply to request {id} without a tick"))
+}
