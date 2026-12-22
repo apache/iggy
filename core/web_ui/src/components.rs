@@ -62,9 +62,6 @@ pub struct MetricsState {
     pub latest: Signal<Option<Poll>>,
     pub node: Signal<Option<NodeKey>>,
     pub window: Signal<Window>,
-    /// Whether the default charts were added. Only once, so one that the user
-    /// removes stays away.
-    pub opened: Signal<bool>,
 }
 
 impl MetricsState {
@@ -74,7 +71,6 @@ impl MetricsState {
             latest: Signal::new(None),
             node: Signal::new(None),
             window: Signal::new(Window::default()),
-            opened: Signal::new(false),
         }
     }
 }

@@ -32,8 +32,9 @@ use super::exposition::{Exposition, Family, Reading, SeriesKey};
 pub const MAX_CHARTS: usize = 8;
 /// The longest [`Window`].
 const RETENTION_MS: f64 = 5.0 * MS_PER_MINUTE;
-/// Bounds the history to 32 MiB of readings. A cluster with so many topics
-/// that five minutes do not fit keeps fewer polls.
+/// Bounds the numbers in the history, 32 MiB of them. The columns can reserve
+/// up to twice that while they grow. A cluster with so many topics that five
+/// minutes do not fit keeps fewer polls.
 const MAX_READINGS: usize = 4 * 1024 * 1024;
 /// Two polls make a rate, whatever the refresh interval.
 const MIN_ROUNDS: usize = 2;
@@ -161,13 +162,17 @@ impl Track {
         }
     }
 
-    fn push(&mut self, round: usize, reading: &Reading) {
+    /// Returns how many numbers it added, with those that stand for rounds
+    /// without a reading.
+    fn push(&mut self, round: usize, reading: &Reading) -> usize {
+        let before = self.cells.len();
         let missed = (round - self.first) * self.width() - self.cells.len();
         self.cells.extend(std::iter::repeat_n(f64::NAN, missed));
         match reading {
             Reading::Number(value) => self.cells.push_back(*value),
             Reading::Buckets(buckets) => self.cells.extend(&buckets.cumulative),
         }
+        self.cells.len() - before
     }
 
     /// Drops the rows before `oldest`. `false` when none is left.
@@ -188,11 +193,19 @@ impl Track {
             .is_finite()
             .then(|| self.cells.range(start..start + self.width()).copied())
     }
+
+    /// The reading of `round` when it is a number.
+    fn number(&self, round: usize) -> Option<f64> {
+        self.upper_bounds.is_empty().then_some(())?;
+        self.row(round)?.next()
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct History {
     charts: Vec<Chart>,
+    /// Whether the page added the charts that it opens with.
+    opened: bool,
     rounds: VecDeque<Round>,
     /// The number of the oldest round, counted from the first one ever.
     oldest: usize,
@@ -212,6 +225,19 @@ impl History {
         self.charts.len() >= MAX_CHARTS
     }
 
+    /// Adds the charts that the page opens with. Only once, so one that the
+    /// user removes stays away, but not before there are any, because a poll
+    /// that no node answered has none.
+    pub fn open_with(&mut self, charts: Vec<Chart>) {
+        if self.opened || charts.is_empty() {
+            return;
+        }
+        self.opened = true;
+        for chart in charts {
+            self.add(chart);
+        }
+    }
+
     pub fn add(&mut self, chart: Chart) {
         if !self.is_full() && !self.has_chart(&chart.key) {
             self.charts.push(chart);
@@ -225,6 +251,16 @@ impl History {
     /// A gap is a poll that did not run or that a node did not answer. Hiding
     /// the tab is none by itself, because it can come and go between two polls.
     pub fn record(&mut self, time: PollTime, scrapes: &BTreeMap<NodeKey, Scrape>) {
+        // The clock of the computer can step back. The order of the rounds is
+        // then gone, and all that reads them by time relies on it.
+        if self
+            .rounds
+            .back()
+            .is_some_and(|last| time.ended < last.at_ms)
+        {
+            self.rounds.clear();
+            self.tracks.clear();
+        }
         // The longer interval, because a change of the setting is not a gap.
         let resumed = self.rounds.back().is_some_and(|last| {
             let idle_ms = time.started - last.at_ms;
@@ -250,14 +286,12 @@ impl History {
         self.trim(time.ended - RETENTION_MS, MAX_READINGS);
     }
 
-    /// Returns how many numbers the reading holds.
+    /// Returns how many numbers it stored.
     fn push(&mut self, round: usize, node: NodeKey, key: &SeriesKey, reading: &Reading) -> usize {
         // The key is only cloned for a series that is new.
-        if !self.tracks.contains_key(key) {
-            let _: Option<_> = self.tracks.insert(key.clone(), BTreeMap::new());
-        }
-        let Some(nodes) = self.tracks.get_mut(key) else {
-            return 0;
+        let nodes = match self.tracks.get_mut(key) {
+            Some(nodes) => nodes,
+            None => self.tracks.entry(key.clone()).or_default(),
         };
         let track = nodes
             .entry(node)
@@ -265,8 +299,7 @@ impl History {
         if !track.fits(reading) {
             *track = Track::new(round, reading);
         }
-        track.push(round, reading);
-        track.width()
+        track.push(round, reading)
     }
 
     /// Drops the rounds that no window shows, and the oldest ones over
@@ -314,12 +347,13 @@ impl History {
 
     /// A gauge of one node as it read.
     pub fn values(&self, key: &SeriesKey, node: NodeKey) -> Line {
+        let track = self.tracks.get(key).and_then(|nodes| nodes.get(&node));
         let mut line = Line::with_capacity(self.rounds.len());
         for (number, round) in self.numbered() {
             if round.resumed {
                 line.push((round.at_ms, None));
             }
-            line.push((round.at_ms, self.number(number, key, node)));
+            line.push((round.at_ms, track.and_then(|track| track.number(number))));
         }
         line
     }
@@ -329,22 +363,27 @@ impl History {
     /// touch the rate of another. The line breaks where the set of nodes that
     /// it sums changes, because the step there is not a change of the rate.
     pub fn rate(&self, key: &SeriesKey, nodes: &BTreeSet<NodeKey>) -> Line {
+        let tracks = self.tracks_of(key, nodes);
         let mut line = Line::new();
         let mut summed: Option<BTreeSet<NodeKey>> = None;
         for ((earlier_number, before), (later_number, after)) in self.steps() {
             if after.at_ms - before.at_ms < MIN_RATE_INTERVAL_MS {
                 continue;
             }
-            let rates: BTreeMap<NodeKey, f64> = nodes
+            let rates: BTreeMap<NodeKey, f64> = tracks
                 .iter()
                 .filter(|_| !after.resumed)
-                .filter_map(|node| {
-                    let earlier = self.number(earlier_number, key, *node)?;
-                    let later = self.number(later_number, key, *node)?;
-                    let from_ms = before.answered_ms.get(node)?;
-                    let to_ms = after.answered_ms.get(node)?;
-                    let seconds = (to_ms - from_ms) / MS_PER_SECOND;
-                    (seconds > 0.0).then(|| (*node, increase(earlier, later) / seconds))
+                .filter_map(|(node, track)| {
+                    let earlier = track.number(earlier_number)?;
+                    let later = track.number(later_number)?;
+                    // The nodes answer one after the other, so a slow one can
+                    // bring two answers of the next one close together.
+                    let interval_ms =
+                        after.answered_ms.get(node)? - before.answered_ms.get(node)?;
+                    (interval_ms >= MIN_RATE_INTERVAL_MS).then(|| {
+                        let seconds = interval_ms / MS_PER_SECOND;
+                        (*node, increase(earlier, later) / seconds)
+                    })
                 })
                 .collect();
             if rates.is_empty() {
@@ -369,17 +408,10 @@ impl History {
         key: &SeriesKey,
         nodes: &BTreeSet<NodeKey>,
     ) -> (Vec<f64>, Vec<HeatColumn>) {
-        let tracks: Vec<&Track> = self
-            .tracks
-            .get(key)
-            .into_iter()
-            .flatten()
-            .filter(|(node, _)| nodes.contains(node))
-            .map(|(_, track)| track)
-            .collect();
+        let tracks = self.tracks_of(key, nodes);
         let upper_bounds = tracks
             .first()
-            .map_or_default(|track| track.upper_bounds.clone());
+            .map_or_default(|(_, track)| track.upper_bounds.clone());
         let mut columns = Vec::new();
         for ((earlier_number, before), (later_number, after)) in self.steps() {
             if after.resumed {
@@ -387,9 +419,9 @@ impl History {
             }
             let mut counts: Option<Vec<f64>> = None;
             // Nodes of two builds can have other buckets, which do not add up.
-            for track in tracks
+            for (_, track) in tracks
                 .iter()
-                .filter(|track| track.upper_bounds == upper_bounds)
+                .filter(|(_, track)| track.upper_bounds == upper_bounds)
             {
                 let (Some(earlier), Some(later)) =
                     (track.row(earlier_number), track.row(later_number))
@@ -425,10 +457,14 @@ impl History {
         self.numbered().zip(self.numbered().skip(1))
     }
 
-    fn number(&self, round: usize, key: &SeriesKey, node: NodeKey) -> Option<f64> {
-        let track = self.tracks.get(key)?.get(&node)?;
-        track.upper_bounds.is_empty().then_some(())?;
-        track.row(round)?.next()
+    fn tracks_of(&self, key: &SeriesKey, nodes: &BTreeSet<NodeKey>) -> Vec<(NodeKey, &Track)> {
+        self.tracks
+            .get(key)
+            .into_iter()
+            .flatten()
+            .filter(|(node, _)| nodes.contains(node))
+            .map(|(node, track)| (*node, track))
+            .collect()
     }
 }
 
@@ -482,6 +518,16 @@ mod tests {
         }
     }
 
+    fn chart() -> Chart {
+        Chart {
+            key: series(),
+            family: Family {
+                kind: Kind::Gauge,
+                help: String::new(),
+            },
+        }
+    }
+
     /// A poll that takes no time.
     const fn at(at_ms: f64) -> PollTime {
         PollTime {
@@ -501,7 +547,6 @@ mod tests {
         Reading::Buckets(Buckets {
             upper_bounds: vec![1.0, 2.0, f64::INFINITY],
             cumulative: cumulative.to_vec(),
-            sum: 0.0,
             count: cumulative[2],
         })
     }
@@ -579,6 +624,64 @@ mod tests {
     }
 
     #[test]
+    fn given_two_answers_close_together_when_rating_should_not_show_a_spike() {
+        // Another node held up the first poll, so this one answered late.
+        let mut history = History::default();
+        for (at_ms, answered_ms, value) in [(3_000.0, 2_900.0, 0.0), (6_000.0, 3_100.0, 5.0)] {
+            let scrapes = BTreeMap::from([(FIRST, scrape(answered_ms, Reading::Number(value)))]);
+            history.record(at(at_ms), &scrapes);
+        }
+        assert_eq!(
+            history.rate(&series(), &BTreeSet::from([FIRST])),
+            [(6_000.0, None)]
+        );
+    }
+
+    #[test]
+    fn given_clock_that_steps_back_when_recording_should_start_over_and_keep_the_charts() {
+        for step_ms in [60_000.0, 3_600_000.0] {
+            let mut history = long_history(300, 1_000.0);
+            history.open_with(vec![chart()]);
+            let first = 299_000.0 - step_ms;
+            for at_ms in [first, first + 1_000.0] {
+                let scrapes = BTreeMap::from([(FIRST, scrape(at_ms, Reading::Number(at_ms)))]);
+                history.record(at(at_ms), &scrapes);
+            }
+            assert_eq!(
+                history.values(&series(), FIRST),
+                [
+                    (first, Some(first)),
+                    (first + 1_000.0, Some(first + 1_000.0))
+                ]
+            );
+            assert_eq!(history.charts(), [chart()]);
+        }
+    }
+
+    #[test]
+    fn given_no_chart_yet_when_opening_should_try_again_until_there_is_one() {
+        let mut history = History::default();
+        history.open_with(Vec::new());
+        assert_eq!(history.charts(), []);
+        history.open_with(vec![chart()]);
+        assert_eq!(history.charts(), [chart()]);
+        history.remove(&series());
+        history.open_with(vec![chart()]);
+        assert_eq!(history.charts(), []);
+    }
+
+    #[test]
+    fn given_missed_rounds_when_recording_should_count_them_in_the_budget() {
+        let mut history = long_history(1, 1_000.0);
+        history.record(at(1_000.0), &BTreeMap::new());
+        history.record(at(2_000.0), &BTreeMap::new());
+        let scrapes = BTreeMap::from([(FIRST, scrape(3_000.0, Reading::Number(1.0)))]);
+        history.record(at(3_000.0), &scrapes);
+        let counted: Vec<_> = history.rounds.iter().map(|round| round.readings).collect();
+        assert_eq!(counted, [1, 0, 0, 3]);
+    }
+
+    #[test]
     fn given_missed_answer_when_rating_should_leave_a_gap() {
         let rounds: [&[_]; 4] = [&[(FIRST, 0.0)], &[], &[(FIRST, 100.0)], &[(FIRST, 102.0)]];
         assert_eq!(rate(&rounds, &[FIRST]), [None, None, Some(1.0)]);
@@ -640,7 +743,6 @@ mod tests {
         let other = Reading::Buckets(Buckets {
             upper_bounds: vec![5.0, f64::INFINITY],
             cumulative: vec![1.0, 2.0],
-            sum: 0.0,
             count: 2.0,
         });
         let first = [(FIRST, counted(&[1.0, 3.0, 3.0]))];
@@ -655,17 +757,10 @@ mod tests {
     fn given_series_without_a_chart_when_it_gets_one_should_already_have_its_past() {
         let mut history = history(&[&numbers(&[(FIRST, 1.0)]), &numbers(&[(FIRST, 2.0)])]);
         let past = [(0.0, Some(1.0)), (2_000.0, Some(2.0))];
-        let chart = Chart {
-            key: series(),
-            family: Family {
-                kind: Kind::Gauge,
-                help: String::new(),
-            },
-        };
-        history.add(chart.clone());
+        history.add(chart());
         assert_eq!(history.values(&series(), FIRST), past);
         history.remove(&series());
-        history.add(chart);
+        history.add(chart());
         assert_eq!(history.values(&series(), FIRST), past);
     }
 

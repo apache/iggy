@@ -179,8 +179,9 @@ Enabling an issuer opens an outbound JWKS fetch that is reachable before a token
 |-----|---------|-------------|
 | `enabled` | `true` | Expose Prometheus metrics. |
 | `endpoint` | `"/metrics"` | Metrics path. Must start with `/`. |
+| `topic_gauges` | `true` | On master (edge builds). Export the series for each topic: `topic_size_bytes`, `topic_messages`, `topic_max_size_bytes`, and the `topic_partition_long_term_lag_*` series of geo topics. `false` drops them and keeps the node totals, which makes a scrape cheaper on a node with many topics. |
 
-The metrics route **requires authentication**: a missing or invalid bearer credential is rejected with 401. Any authenticated user may scrape. There's no extra RBAC rule. Scrapers present a JWT or a personal access token as the bearer:
+The metrics route **requires authentication**: a missing or invalid bearer credential is rejected with 401. Any authenticated user may scrape. The series for each topic and those about the server's disk are only in the reply to a user with the `read_servers` or `manage_servers` permission. Scrapers present a JWT or a personal access token as the bearer:
 
 ```yaml
 scrape_configs:
@@ -193,7 +194,7 @@ scrape_configs:
       - targets: ["localhost:3000"]
 ```
 
-While metrics are enabled, `GET /cluster/nodes/{replica_id}/metrics` answers for the node it names, whichever node gets the request. See [Scrape one node of a cluster](/docs/server/monitoring#scrape-one-node-of-a-cluster).
+On master (edge builds), while metrics are enabled, `GET /cluster/nodes/{replica_id}/metrics` answers for the node it names, whichever node gets the request. See [Scrape one node of a cluster](/docs/server/monitoring#scrape-one-node-of-a-cluster).
 
 ### `[http.tls]`
 

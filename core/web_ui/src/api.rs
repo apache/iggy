@@ -332,11 +332,8 @@ impl ApiClient {
     async fn get_text(&self, path: &str) -> Result<String, ApiError> {
         let abort = AbortOnDrop::new();
         let builder = Request::get(&url(path)).abort_signal(abort.signal().as_ref());
-        check_status(self.send(builder).await?)
-            .await?
-            .text()
-            .await
-            .map_err(|error| ApiError::Network(error.to_string()))
+        let body = body(self.send(builder).await?).await?;
+        String::from_utf8(body).map_err(|error| ApiError::Decode(error.to_string()))
     }
 
     async fn delete(&self, path: &str, query: &[(&str, String)]) -> Result<(), ApiError> {
@@ -418,15 +415,20 @@ fn url(path: &str) -> String {
     format!("{base}{path}")
 }
 
-/// Reads the body as bytes, because `Response::json` goes through one JS
-/// string, which browsers cap well below a page of large messages.
 async fn decode<T: DeserializeOwned>(response: Response) -> Result<T, ApiError> {
-    let body = check_status(response)
+    serde_json::from_slice(&body(response).await?)
+        .map_err(|error| ApiError::Decode(error.to_string()))
+}
+
+/// Reads the body as bytes, because `Response::json` and `Response::text` go
+/// through one JS string, which browsers cap well below a page of large
+/// messages.
+async fn body(response: Response) -> Result<Vec<u8>, ApiError> {
+    check_status(response)
         .await?
         .binary()
         .await
-        .map_err(|error| ApiError::Network(error.to_string()))?;
-    serde_json::from_slice(&body).map_err(|error| ApiError::Decode(error.to_string()))
+        .map_err(|error| ApiError::Network(error.to_string()))
 }
 
 async fn check_status(response: Response) -> Result<Response, ApiError> {

@@ -37,7 +37,9 @@ pub struct Poll {
 impl Poll {
     /// Asks every node, one after the other, so the page never has two
     /// requests open. Which node the user looks at does not matter here:
-    /// asking only that one would leave gaps in the others.
+    /// asking only that one would leave gaps in the others. The cluster lists
+    /// its voting nodes to every account, and learners only to those that manage
+    /// it, so a learner is not among them.
     ///
     /// # Errors
     ///
@@ -60,7 +62,7 @@ impl Poll {
                 }
                 Ok(Err(error)) => error.to_string(),
                 Err(ApiError::Unauthorized) => return Err(ApiError::Unauthorized),
-                Err(ApiError::NotFound) => "this node does not serve metrics".to_owned(),
+                Err(ApiError::NotFound) => "no metrics for this node".to_owned(),
                 Err(error) => error.to_string(),
             };
             poll.failures.push((node.name.clone(), failure));
@@ -105,9 +107,15 @@ impl Poll {
 
     /// The series that match `query`, of `node` or of every node without one.
     pub fn search(&self, query: &str, node: Option<NodeKey>) -> BTreeSet<&SeriesKey> {
+        let query = query.to_lowercase();
+        let words: Vec<_> = query.split_whitespace().map(str::to_owned).collect();
         self.of(node)
-            .flat_map(|exposition| exposition.series.keys())
-            .filter(|key| key.matches(query))
+            .flat_map(|exposition| exposition.series.keys().map(move |key| (exposition, key)))
+            .filter(|(exposition, key)| {
+                let family = exposition.families.get(&key.name);
+                key.matches(&words, family.map_or(Kind::Other, |family| family.kind))
+            })
+            .map(|(_, key)| key)
             .collect()
     }
 
@@ -195,6 +203,8 @@ mod tests {
         let same = two_nodes(EXPOSITION);
         assert_eq!(value(&same, "streams", None), "3");
         assert_eq!(value(&same, "polls shard=0", None), "10");
+        assert_eq!(value(&same, "POLLS_total", None), "10");
+        assert_eq!(same.search("  ", None).len(), 2);
         let lagging = two_nodes("# TYPE streams gauge\nstreams 2\n# EOF\n");
         assert_eq!(value(&lagging, "streams", None), "2 to 3");
     }

@@ -34,7 +34,7 @@ const DISK_COUNTER: &str = "disk_allocated_bytes_total ";
 const REQUESTS_COUNTER: &str = "http_requests_total ";
 /// More requests than the test itself sends to any other node.
 const EXTRA_REQUESTS: u64 = 200;
-/// The relay gives up on a node after 3 seconds.
+/// The relay gives up on a node after 5 seconds.
 const DOWN_NODE_BUDGET: Duration = Duration::from_secs(10);
 
 fn node_metrics(replica: usize) -> String {

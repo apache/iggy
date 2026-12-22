@@ -25,7 +25,6 @@ use crate::charts::Unit;
 const END_MARKER: &str = "# EOF";
 const COUNTER_SUFFIX: &str = "_total";
 const BUCKET_SUFFIX: &str = "_bucket";
-const SUM_SUFFIX: &str = "_sum";
 const COUNT_SUFFIX: &str = "_count";
 const BUCKET_LABEL: &str = "le";
 
@@ -75,18 +74,25 @@ impl SeriesKey {
         }
     }
 
-    /// Whether every word of `query` is in the name or in a label, written as
-    /// `name=value` or as the exposition does, with quotes.
-    pub fn matches(&self, query: &str) -> bool {
-        let mut text = self.to_string().to_lowercase();
-        for (name, value) in &self.labels {
-            text.push(' ');
-            text.push_str(&format!("{name}={value}").to_lowercase());
+    /// Whether each of `words`, in lower case, is in the name or in a label,
+    /// written as `name=value` or as the exposition does, with quotes. A
+    /// counter also goes by its full name, which Prometheus and the docs use.
+    pub fn matches(&self, words: &[String], kind: Kind) -> bool {
+        // Every render searches every series, mostly for nothing in particular.
+        if words.is_empty() {
+            return true;
         }
-        query
-            .to_lowercase()
-            .split_whitespace()
-            .all(|word| text.contains(word))
+        let mut text = self.to_string();
+        if kind == Kind::Counter {
+            text.push(' ');
+            text.push_str(&self.name);
+            text.push_str(COUNTER_SUFFIX);
+        }
+        for (name, value) in &self.labels {
+            text.extend([" ", name, "=", value]);
+        }
+        let text = text.to_lowercase();
+        words.iter().all(|word| text.contains(word))
     }
 }
 
@@ -109,7 +115,6 @@ impl fmt::Display for SeriesKey {
 pub struct Buckets {
     pub upper_bounds: Vec<f64>,
     pub cumulative: Vec<f64>,
-    pub sum: f64,
     pub count: f64,
 }
 
@@ -240,7 +245,6 @@ impl Exposition {
                 buckets.upper_bounds.push(bound);
                 buckets.cumulative.push(value);
             }
-            SUM_SUFFIX => buckets.sum = value,
             COUNT_SUFFIX => buckets.count = value,
             _ => {}
         }
@@ -360,7 +364,6 @@ frame_drops_total{shard="1",variant="a",reason="full"} 4
             Reading::Buckets(Buckets {
                 upper_bounds: vec![0.001, 0.002, f64::INFINITY],
                 cumulative: vec![2.0, 5.0, 7.0],
-                sum: 0.5,
                 count: 7.0,
             })
         );
@@ -412,14 +415,31 @@ frame_drops_total{shard="1",variant="a",reason="full"} 4
         assert_eq!(key("streams", &[]).unit(), Unit::Plain);
     }
 
+    fn matches(series: &SeriesKey, query: &str, kind: Kind) -> bool {
+        let words: Vec<_> = query.split(' ').map(str::to_owned).collect();
+        series.matches(&words, kind)
+    }
+
     #[test]
     fn given_words_when_searching_should_match_names_and_labels() {
-        let series = key("frame_drops", &[("reason", "full"), ("shard", "1")]);
-        for query in ["", "FRAME", "drops shard=1", "shard=\"1\" full", "reason"] {
-            assert!(series.matches(query), "{query}");
+        let series = key("Frame_drops", &[("reason", "full"), ("shard", "1")]);
+        for query in ["frame", "drops shard=1", "shard=\"1\" full", "reason"] {
+            assert!(matches(&series, query, Kind::Counter), "{query}");
         }
         for query in ["shard=2", "drops empty"] {
-            assert!(!series.matches(query), "{query}");
+            assert!(!matches(&series, query, Kind::Counter), "{query}");
         }
+        assert!(series.matches(&[], Kind::Counter));
+    }
+
+    #[test]
+    fn given_documented_counter_name_when_searching_should_find_it() {
+        let series = key("http_requests", &[("shard", "0")]);
+        assert!(matches(
+            &series,
+            "http_requests_total shard=0",
+            Kind::Counter
+        ));
+        assert!(!matches(&series, "http_requests_total", Kind::Gauge));
     }
 }

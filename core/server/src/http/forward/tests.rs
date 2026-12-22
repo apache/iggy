@@ -1795,6 +1795,44 @@ async fn given_a_relayed_scrape_when_it_names_another_node_should_not_relay_it_o
     let response = relay_node_metrics(&state, &headers, PEER).await;
 
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(error_code_of(response).await, "node_mismatch");
+}
+
+/// A target with a stalled shard answers once its client count gave up on it.
+#[compio::test]
+async fn given_a_node_with_a_stalled_shard_when_relaying_metrics_should_wait_for_its_answer() {
+    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).expect("bind");
+    let address = listener.local_addr().expect("address");
+    let server = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().expect("client connection");
+        drop(read_request_head(&mut socket));
+        std::thread::sleep(LIST_CLIENTS_GATHER_TIMEOUT + Duration::from_millis(200));
+        socket
+            .write_all(text_reply(StatusCode::OK, "# EOF\n").as_bytes())
+            .expect("reply");
+    });
+    let state = state_with_node_at(PEER, address, None);
+
+    let response = relay_node_metrics(&state, &HeaderMap::new(), PEER).await;
+
+    server.join().expect("the node answered");
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+#[compio::test]
+async fn given_metrics_over_the_body_limit_when_relaying_should_name_the_limit() {
+    let reply = format!(
+        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+        RESPONSE_BODY_LIMIT + 1
+    );
+    let (address, server) = answer_with(vec![reply]);
+    let state = state_with_node_at(PEER, address, None);
+
+    let response = relay_node_metrics(&state, &HeaderMap::new(), PEER).await;
+
+    server.join().expect("the node answered");
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(error_code_of(response).await, "metrics_too_large");
 }
 
 #[compio::test]

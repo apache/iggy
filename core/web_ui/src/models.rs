@@ -24,7 +24,6 @@
 //! into each mirror, so a renamed field fails on the host.
 
 use std::collections::BTreeMap;
-use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
@@ -103,21 +102,6 @@ impl UserStatus {
         }
     }
 }
-
-impl FromStr for UserStatus {
-    type Err = UnknownUserStatus;
-
-    fn from_str(text: &str) -> Result<Self, Self::Err> {
-        Self::ALL
-            .into_iter()
-            .find(|status| status.as_str() == text)
-            .ok_or_else(|| UnknownUserStatus(text.to_owned()))
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("unknown user status {0}")]
-pub struct UnknownUserStatus(String);
 
 #[derive(Debug, Clone, Serialize)]
 pub struct CreateUser {
@@ -868,17 +852,6 @@ mod tests {
         server
             .to_patch()
             .expect("the server accepts the user update the form sends");
-    }
-
-    #[test]
-    fn given_status_name_should_round_trip() {
-        for status in UserStatus::ALL {
-            assert_eq!(status.as_str().parse(), Ok(status));
-        }
-        assert_eq!(
-            "banned".parse::<UserStatus>(),
-            Err(UnknownUserStatus("banned".to_owned()))
-        );
     }
 
     #[test]

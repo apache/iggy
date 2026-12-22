@@ -34,8 +34,9 @@ use crate::metrics::poll::Poll;
 /// Rows of the series table. A server has thousands of series, and the search
 /// narrows them down.
 const MAX_ROWS: usize = 200;
-/// The charts the page opens with: whether each node keeps up, and whether it
-/// has room for more messages. An account that cannot read one goes without.
+/// The charts the page opens with: whether shard 0 of each node keeps up, the
+/// one shard that every node has, and whether the node has room for more
+/// messages. An account that cannot read one goes without.
 const DEFAULT_CHARTS: [(&str, &[(&str, &str)]); 2] = [
     ("pump_tick_lateness_seconds", &[("shard", "0")]),
     ("data_disk_free_bytes", &[]),
@@ -53,7 +54,6 @@ pub fn Metrics() -> Element {
         mut latest,
         node: mut selected,
         mut window,
-        mut opened,
     } = use_context();
     let mut query = use_signal(String::new);
     let mut error = use_signal(|| None::<ApiError>);
@@ -91,12 +91,7 @@ pub fn Metrics() -> Element {
         match answer {
             Ok(poll) => {
                 history.write().record(time, &poll.scrapes);
-                if !*opened.peek() {
-                    opened.set(true);
-                    for chart in default_charts(&poll) {
-                        history.write().add(chart);
-                    }
-                }
+                history.write().open_with(default_charts(&poll));
                 latest.set(Some(poll));
                 error.set(None);
             }
@@ -165,8 +160,8 @@ pub fn Metrics() -> Element {
                             "Reset zoom"
                         }
                     }
-                    if !poll.is_unnamed() {
-                        span { class: "muted", "{poll.scrapes.len()} of {asked} nodes answered" }
+                    if poll.nodes.len() > 1 && !poll.is_unnamed() {
+                        span { class: "muted", "{poll.scrapes.len()} of {asked} voting nodes answered" }
                     }
                 }
                 if !poll.failures.is_empty() {
@@ -176,21 +171,23 @@ pub fn Metrics() -> Element {
                         }
                     }
                 }
-                div { class: "charts",
-                    for chart in charts {
-                        SeriesChart {
-                            key: "{chart.key}",
-                            history,
-                            range,
-                            zoom,
-                            names: history
-                                .read()
-                                .nodes(&chart.key)
-                                .into_iter()
-                                .filter(|key| node.is_none_or(|node| node == *key))
-                                .map(|key| (key, poll.node_name(key)))
-                                .collect::<BTreeMap<_, _>>(),
-                            chart,
+                if let Some(range) = range {
+                    div { class: "charts",
+                        for chart in charts {
+                            SeriesChart {
+                                key: "{chart.key}",
+                                history,
+                                range,
+                                zoom,
+                                names: history
+                                    .read()
+                                    .nodes(&chart.key)
+                                    .into_iter()
+                                    .filter(|key| node.is_none_or(|node| node == *key))
+                                    .map(|key| (key, poll.node_name(key)))
+                                    .collect::<BTreeMap<_, _>>(),
+                                chart,
+                            }
                         }
                     }
                 }
@@ -314,15 +311,13 @@ fn SeriesRow(
 fn SeriesChart(
     chart: Chart,
     history: Signal<History>,
-    /// `None` before the first poll.
-    range: Option<TimeRange>,
+    range: TimeRange,
     zoom: Signal<Zoom>,
     names: BTreeMap<NodeKey, String>,
 ) -> Element {
     let title = chart.key.to_string();
     let summary = chart_summary(chart.family.kind, names.len());
     let label = format!("{title}. {summary}");
-    let range = range.unwrap_or(TimeRange { from: 0.0, to: 0.0 });
     let unit = chart.key.unit();
     let plot = if chart.family.kind == Kind::Histogram {
         let nodes = names.keys().copied().collect();

@@ -82,6 +82,8 @@ Either way, matching JWT key material lets a bearer token minted on one node ver
 
 Forwarded requests dial the primary at its roster or admitted hostname or IP and HTTP port. The follower verifies the caller's bearer locally before forwarding, and the primary re-authenticates the request through its normal stack.
 
+On master (edge builds), a scrape of [one node of the cluster](/docs/server/monitoring#scrape-one-node-of-a-cluster) is forwarded to the node that its path names, primary or not. The same checks apply: the contacted node verifies the bearer first, and the named node authenticates and authorizes the request again.
+
 Partition requests use the current partition route and can be forwarded in one hop to its primary. The contacted node signs the route and request with a relay proof. The destination rejects invalid or stale proofs and authenticates the caller separately. Proofs live for ten seconds, so synchronize node clocks. An uncertain result is returned without treating it as proof that a fresh replay is safe. `ack=none` confirms dispatch only.
 
 When HTTP TLS is enabled, forwarding uses HTTPS and pins the destination certificate to the forwarding node's own HTTP leaf certificate. All nodes therefore need the same HTTP certificate for forwarding. Distinct per-node HTTP certificates fail verification. Replica TLS is configured separately and does not encrypt the HTTP forwarding hop.

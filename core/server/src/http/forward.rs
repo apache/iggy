@@ -79,8 +79,9 @@
 //! - A partition read changes no state, so a transport failure after its send
 //!   is retried too: the resend cannot apply anything twice.
 //! - The target is always resolved from the local roster, by a replica index
-//!   from the local consensus view or from a refusing hop target's newer view,
-//!   never from a response `Location`, and the client follows no redirects.
+//!   from the local consensus view, from a refusing hop target's newer view or,
+//!   for a metrics scrape only, from the path of the request, never from a
+//!   response `Location`, and the client follows no redirects.
 
 use std::cell::{Cell, RefCell};
 use std::fmt;
@@ -117,7 +118,7 @@ use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{CertificateError, DigitallySignedStruct, SignatureScheme};
 use send_wrapper::SendWrapper;
 use serde::Deserialize;
-use server_common::sharding::IggyNamespace;
+use server_common::sharding::{IggyNamespace, LIST_CLIENTS_GATHER_TIMEOUT};
 use shard::PartitionReadReply;
 use tracing::{debug, warn};
 
@@ -202,8 +203,11 @@ const FORWARD_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(35);
 
 /// Bound on a metrics relay to a named node, its address lookup included. Far
 /// below [`FORWARD_ATTEMPT_TIMEOUT`], because a caller that polls every node
-/// must not wait that long on each round for one that is down.
-const NODE_METRICS_TIMEOUT: Duration = Duration::from_secs(3);
+/// must not wait that long on each round for one that is down. Above the time
+/// that the target waits for the client counts of its shards, because with a
+/// stalled shard it only answers after that, and then its metrics matter most.
+const NODE_METRICS_TIMEOUT: Duration =
+    LIST_CLIENTS_GATHER_TIMEOUT.saturating_add(Duration::from_secs(2));
 
 /// Budget of a metadata relay, from its body read across retryable attempts.
 /// Sized to ride out a full view change (detection is up to the heartbeat
@@ -973,7 +977,11 @@ async fn relay_node_metrics(
     replica: u8,
 ) -> Response {
     if request_headers.contains_key(FORWARDED_HEADER) {
-        return node_unreachable();
+        return with_retry_after(error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "node_mismatch",
+            "the address that the cluster has for this node belongs to another node",
+        ));
     }
     let Some(peer) = state.node_http_authority(replica) else {
         return ReadError::NotFound.into_response();
@@ -1003,7 +1011,8 @@ async fn relay_node_metrics(
             &body,
             &url,
             RelayKind::Node,
-            NODE_METRICS_TIMEOUT,
+            // Never reached: the timeout below also covers the address lookup.
+            FORWARD_ATTEMPT_TIMEOUT,
         )
         .await
     };
@@ -1035,7 +1044,7 @@ fn node_unreachable() -> Response {
     with_retry_after(error_response(
         StatusCode::SERVICE_UNAVAILABLE,
         "node_unreachable",
-        "the node did not answer in time",
+        "the node did not answer in time; it is down or slow, or its HTTP certificate differs from this node's",
     ))
 }
 
@@ -1340,7 +1349,7 @@ enum AttemptOutcome {
 }
 
 /// What a relay may retry on besides a failed connect: a reply that proves
-/// nothing was admitted, or a transport failure of a partition read.
+/// nothing was admitted, or a transport failure of a partition or node read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RelayKind {
     /// The target was not the metadata primary: a 307, or a 503 whose op never
@@ -1352,7 +1361,7 @@ enum RelayKind {
     /// also retries a transport failure after its send.
     Partition(PartitionEffect),
     /// A read that only the named node can answer, so no reply sends it to
-    /// another one.
+    /// another one. A transport failure changes nothing on it either.
     Node,
 }
 
@@ -1386,9 +1395,6 @@ async fn attempt(
 }
 
 fn forward_timeout(kind: RelayKind) -> Response {
-    if kind == RelayKind::Node {
-        return node_unreachable();
-    }
     if kind == RelayKind::Partition(PartitionEffect::Read) {
         return with_retry_after(error_response(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1435,7 +1441,7 @@ async fn classify_forwarded_reply(response: cyper::Response, kind: RelayKind) ->
     let declared = response.content_length();
     if declared.is_some_and(|length| length > RESPONSE_BODY_LIMIT as u64) {
         warn!(?declared, "relayed response exceeds the body bound");
-        return AttemptOutcome::Relay(bad_gateway());
+        return AttemptOutcome::Relay(over_body_limit(kind));
     }
     // Streamed with a running cap so a length-less reply is bounded by
     // the limit, not merely by the attempt timeout. The capacity hint is
@@ -1459,7 +1465,7 @@ async fn classify_forwarded_reply(response: cyper::Response, kind: RelayKind) ->
                 received = body.len() + chunk.len(),
                 "relayed response exceeds the body bound"
             );
-            return AttemptOutcome::Relay(bad_gateway());
+            return AttemptOutcome::Relay(over_body_limit(kind));
         }
         body.extend_from_slice(&chunk);
     }
@@ -1581,8 +1587,8 @@ fn forwarded_headers(request_headers: &HeaderMap) -> HeaderMap {
 }
 
 /// Grade a transport-level failure. A connect-phase error - the request was
-/// never written - may retry, and so may any failure of a partition read,
-/// which changes no state. For any other request a later failure (reset
+/// never written - may retry, and so may any failure of a partition or node
+/// read, which changes no state. For any other request a later failure (reset
 /// mid-request, a broken body read) leaves the outcome unknown and must
 /// surface, because the primary may have committed the op and a re-issue
 /// would double-apply it. Such a request on a pooled connection that dies
@@ -1851,6 +1857,19 @@ fn wants_linearizable(query: Option<&str>) -> bool {
             .split('&')
             .any(|pair| pair == "consistency=linearizable")
     })
+}
+
+/// A scrape changes nothing and has no primary, so its answer only names the
+/// limit.
+fn over_body_limit(kind: RelayKind) -> Response {
+    if kind == RelayKind::Node {
+        return error_response(
+            StatusCode::BAD_GATEWAY,
+            "metrics_too_large",
+            "the metrics of the node are over the 64 MiB that a relay carries; scrape the node itself",
+        );
+    }
+    bad_gateway()
 }
 
 fn bad_gateway() -> Response {
