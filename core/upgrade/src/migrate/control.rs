@@ -256,6 +256,12 @@ pub enum MigrationError {
     /// The remote outcome remains unknown and must be reconciled.
     #[error("the cluster has not confirmed the migration step. Resume to reconcile it")]
     Pending,
+    /// The destination primary no longer holds the import close operation, so
+    /// the pending revocation cannot be delivered there.
+    #[error(
+        "the destination primary no longer holds the migration close operation, so the pending revocation cannot be delivered. Run migrate --discard-revocation if it can never be delivered"
+    )]
+    CloseMissing,
     /// The pause deadline cannot bound the write pause.
     #[error(transparent)]
     Deadline(#[from] DeadlineRefusal),

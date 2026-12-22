@@ -102,10 +102,14 @@ pub(super) const fn grant_target_changed(error: &MigrationError) -> bool {
 /// Translate a failed Close-operation lookup during revocation. A not-found
 /// operation is not proof the Close will never commit, so the revocation stays
 /// pending and keeps its signing key for a later resume to deliver, rather than
-/// recording a false delivery; any other error propagates.
+/// recording a false delivery. The not-found case surfaces as a dedicated
+/// halted error naming the missing Close, so an operator can tell it from a
+/// non-primary reply or an unconfirmed abort and knows to run
+/// `migrate --discard-revocation` when the Close can never be delivered; any
+/// other error propagates.
 pub(super) fn close_operation_missing(error: IggyError) -> MigrationError {
     if matches!(error, IggyError::ClusterOperationNotFound) {
-        MigrationError::Pending
+        MigrationError::CloseMissing
     } else {
         error.into()
     }
@@ -1930,11 +1934,10 @@ mod tests {
     }
 
     #[test]
-    fn given_a_missing_close_operation_when_revoking_should_stay_pending_not_delivered() {
-        assert!(matches!(
-            close_operation_missing(IggyError::ClusterOperationNotFound),
-            MigrationError::Pending
-        ));
+    fn given_a_missing_close_operation_when_revoking_should_halt_and_name_discard_revocation() {
+        let missing = close_operation_missing(IggyError::ClusterOperationNotFound);
+        assert!(matches!(missing, MigrationError::CloseMissing));
+        assert!(missing.to_string().contains("migrate --discard-revocation"));
         assert!(matches!(
             close_operation_missing(IggyError::Disconnected),
             MigrationError::Client(IggyError::Disconnected)

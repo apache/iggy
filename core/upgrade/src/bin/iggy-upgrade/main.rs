@@ -362,6 +362,7 @@ impl CommandError {
         if let Self::Migration(error) = self {
             return match error.as_ref() {
                 MigrationError::Pending
+                | MigrationError::CloseMissing
                 | MigrationError::CopyLagging { .. }
                 | MigrationError::PauseBudget { .. } => ExitCode::from(HALTED),
                 MigrationError::Window { .. }
@@ -1704,6 +1705,7 @@ http="http://127.0.0.1:3000"
     fn given_migration_errors_when_exiting_should_distinguish_halt_refusal_and_failure() {
         for (error, code) in [
             (MigrationError::Pending, HALTED),
+            (MigrationError::CloseMissing, HALTED),
             (
                 MigrationError::Window {
                     remaining_seconds: 1,
