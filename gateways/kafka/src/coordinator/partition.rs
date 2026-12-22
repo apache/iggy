@@ -494,13 +494,16 @@ impl PartitionLog {
 
     /// Appends the commits of `group_id` that change what the log holds, as [`Self::append_by`].
     /// A commit equal to the logged one, of an offset with no commit in flight, writes nothing
-    /// until the logged one is [`unchanged_refresh`] old: a load restores the same offset.
+    /// until the logged one is [`unchanged_refresh`] old: a load restores the same offset. When no
+    /// commit writes anything, no record shows that this gateway still owns the partition, so
+    /// [`Self::confirm`] does.
     ///
     /// # Errors
     ///
-    /// As [`Self::append_by`].
+    /// As [`Self::append_by`], and as [`Self::confirm`] when no commit writes anything.
     pub async fn commit(
         &self,
+        link: &CoordinatorLink,
         group_id: &str,
         offsets: Vec<(String, i32, CommittedOffset)>,
         deadline: Instant,
@@ -509,9 +512,10 @@ impl PartitionLog {
         if !self.is_serving() {
             return Err(ERROR_NOT_COORDINATOR);
         }
+        let since = Instant::now();
         let (bodies, flight) = self.changed_commits(group_id, offsets).await;
         if bodies.is_empty() {
-            return Ok(());
+            return self.confirm(link, since, deadline).await;
         }
         self.append_flying(bodies, Some(flight), deadline, late)
             .await

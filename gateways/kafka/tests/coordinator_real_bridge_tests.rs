@@ -312,16 +312,21 @@ async fn given_log_reads_that_hang_when_another_gateway_claims_a_group_should_re
 /// late.
 #[tokio::test(flavor = "multi_thread")]
 #[serial]
-async fn given_a_slow_link_when_another_gateway_took_a_group_over_should_not_answer_its_old_offset()
-{
+async fn given_a_slow_link_when_another_gateway_took_a_group_over_should_not_confirm_its_old_offset()
+ {
     let data_dir = tempfile::tempdir().expect("tempdir");
     let server = TestServer::spawn(data_dir.path()).await;
     create_topic(server.test_config()).await;
     let relay = PollRelay::start(&server, LOG_PARTITIONS).await;
     let takeover = SlowTakeover::start(&server, &relay).await;
 
-    let old = fetch(takeover.slow.addr, &takeover.group).await;
+    // A commit of the offset that the slow gateway logged would write nothing.
+    let (old, repeated) = tokio::join!(
+        fetch(takeover.slow.addr, &takeover.group),
+        commit_alone(takeover.slow.addr, &takeover.group, 42),
+    );
     assert_eq!(old.0, ERROR_NOT_COORDINATOR, "{old:?}");
+    assert_eq!(repeated, ERROR_NOT_COORDINATOR);
     assert_eq!(
         fetch(takeover.fast.addr, &takeover.group).await,
         (ERROR_NONE, 99, String::new())

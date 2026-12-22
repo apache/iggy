@@ -555,8 +555,7 @@ impl Coordination {
     /// # Errors
     ///
     /// The Kafka code for every partition of the commit: `COORDINATOR_LOAD_IN_PROGRESS` when the
-    /// log does not confirm it by `deadline`, else as `Self::serving` and
-    /// `PartitionLog::append_by`.
+    /// log does not confirm it by `deadline`, else as `Self::serving` and `PartitionLog::commit`.
     pub async fn commit_offsets(
         &self,
         group_id: &str,
@@ -565,6 +564,7 @@ impl Coordination {
     ) -> Result<(), i16> {
         let log = self.serving(group_id)?;
         log.commit(
+            &self.link,
             group_id,
             offsets,
             deadline,
