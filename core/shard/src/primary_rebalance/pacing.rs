@@ -39,11 +39,13 @@ use std::collections::VecDeque;
 pub(super) const VOLUNTARY_VIEW_CHANGES_INFLIGHT_MAX: usize =
     crate::PARTITION_VIEW_CHANGES_INFLIGHT_MAX * 3 / 4;
 
-/// Moves of a round that one node takes part in. Every member of a partition
-/// joins the view change of its move, and its shards start few of them per
-/// tick and [`VOLUNTARY_VIEW_CHANGES_INFLIGHT_MAX`] at once, so a larger
-/// share would leave grants that expire unused.
-pub(super) const MEMBER_MOVES_INFLIGHT_MAX: usize = crate::PARTITION_VIEW_CHANGES_INFLIGHT_MAX / 2;
+/// Moves of a round that one node takes part in, for each of its shards that
+/// own partitions. Every member of a partition joins the view change of its
+/// move, and each shard starts few of them per tick and
+/// [`VOLUNTARY_VIEW_CHANGES_INFLIGHT_MAX`] at once, so a larger share would
+/// leave grants that expire unused. The coordinator does not know the shard
+/// count of a peer and takes its own for it.
+pub(super) const MEMBER_MOVES_PER_SHARD_MAX: usize = crate::PARTITION_VIEW_CHANGES_INFLIGHT_MAX / 2;
 
 /// The groups of a shard in view change, as its last partition sweep counted
 /// them plus the primary transfers started since, the transfers started since

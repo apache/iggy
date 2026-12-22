@@ -143,7 +143,7 @@ use grants::{CededView, GrantLog};
 use losses::on_probation;
 use losses::{LostPrimary, record_failed_move};
 pub use outbox::{OutboxUnsent, PartitionStatusOutbox};
-use pacing::MEMBER_MOVES_INFLIGHT_MAX;
+use pacing::MEMBER_MOVES_PER_SHARD_MAX;
 #[cfg(test)]
 use pacing::VOLUNTARY_VIEW_CHANGES_INFLIGHT_MAX;
 pub use pacing::ViewMoves;
@@ -1725,7 +1725,8 @@ where
                     .iter()
                     .map(|(namespace, pending)| (*namespace, pending.plan))
                     .collect(),
-                per_member_max: MEMBER_MOVES_INFLIGHT_MAX,
+                per_member_max: MEMBER_MOVES_PER_SHARD_MAX
+                    * usize::from(self.partition_shards.owner_count()),
             };
             while inflight.moves.len() < REBALANCE_MOVES_INFLIGHT_MAX
                 && let Some(plan) =

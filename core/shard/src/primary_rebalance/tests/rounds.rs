@@ -249,9 +249,9 @@ async fn given_more_moves_than_a_member_takes_part_in_when_some_end_should_plan_
 
     assert_eq!(
         shard.primary_rebalance.borrow().pending.len(),
-        MEMBER_MOVES_INFLIGHT_MAX
+        MEMBER_MOVES_PER_SHARD_MAX
     );
-    assert_eq!(source_probes_sent(&shard), MEMBER_MOVES_INFLIGHT_MAX);
+    assert_eq!(source_probes_sent(&shard), MEMBER_MOVES_PER_SHARD_MAX);
 
     // A report shows the target of each ended move as its primary.
     let ended: Vec<_> = shard
@@ -277,7 +277,7 @@ async fn given_more_moves_than_a_member_takes_part_in_when_some_end_should_plan_
     tick_with_ready_peers(&shard, planned_at + PROBE_INTERVAL).await;
 
     let state = shard.primary_rebalance.borrow();
-    assert_eq!(state.pending.len(), MEMBER_MOVES_INFLIGHT_MAX);
+    assert_eq!(state.pending.len(), MEMBER_MOVES_PER_SHARD_MAX);
     assert!(
         ended
             .iter()
@@ -293,7 +293,7 @@ async fn given_more_moves_than_a_member_takes_part_in_when_some_end_should_plan_
 async fn given_a_member_at_its_move_limit_when_planning_should_still_move_the_partitions_without_it()
  {
     const NODES: u8 = 5;
-    const CROWDED: usize = 4 * MEMBER_MOVES_INFLIGHT_MAX;
+    const CROWDED: usize = 4 * MEMBER_MOVES_PER_SHARD_MAX;
     const APART: usize = 6;
     let (shard, _inbox) = owner_at::<PingPongSuperblock>(None, 0, NODES, 0);
     let metadata = shard.plane.metadata();
@@ -342,8 +342,23 @@ async fn given_a_member_at_its_move_limit_when_planning_should_still_move_the_pa
             .filter(|namespace| namespace.topic_id() == topic)
             .count()
     };
-    assert_eq!(planned(1), MEMBER_MOVES_INFLIGHT_MAX);
+    assert_eq!(planned(1), MEMBER_MOVES_PER_SHARD_MAX);
     assert_eq!(planned(2), APART / 2, "nodes 3 and 4 end in balance");
+}
+
+/// Each shard of a member starts the moves of its own partitions, so a round
+/// grows with the shards that own partitions.
+#[compio::test]
+async fn given_nodes_with_several_shards_when_planning_should_give_each_shard_its_share_of_moves() {
+    const SHARDS: u16 = 4;
+    const MOVES: usize = SHARDS as usize * MEMBER_MOVES_PER_SHARD_MAX;
+    let (mut shard, _inbox) = coordinator_with_primaries_on_source(3 * MOVES + 3);
+    let (senders, _inboxes, _reply_inboxes) = shard_mesh_channels(SHARDS, 1, 1);
+    shard.attach_senders(senders);
+
+    tick_with_ready_peers(&shard, shard.bus.monotonic_now() + STABLE_INTERVAL * 2).await;
+
+    assert_eq!(shard.primary_rebalance.borrow().pending.len(), MOVES);
 }
 
 #[compio::test]
