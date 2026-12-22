@@ -491,7 +491,9 @@ cargo run -p iggy-gateway-kafka
   the controller. When a gateway knows no controller, it also answers 41, and its Metadata and
   DescribeCluster name controller -1. Kafka admin clients then wait and ask again. This is so while
   no gateway owns partition 0, for example when the only gateway that runs starts again after a
-  crash. A gateway that lists no other gateway is always the controller.
+  crash. When the controller is gone and no gateway can load partition 0, another gateway becomes
+  the controller within 25 minutes. It is the one with the lowest node id that owns another
+  partition. A gateway that lists no other gateway is always the controller.
 - The bridge's Iggy user creates the topics `coordinators` and `coordinator_owners` and the Iggy
   consumer group `kafka-gateways` in the stream `<default stream>.meta`, where the cluster id
   lives. It needs `manage_topics` there, or an operator creates the topics first and grants it
@@ -511,7 +513,8 @@ cargo run -p iggy-gateway-kafka
   build, then turn it on with every gateway stopped. Turned on one gateway at a time, a group
   can have two coordinators until the last restart, and its records can be read twice.
 - An older build does not serve a log partition that a newer build wrote. Its groups wait for a
-  gateway of the newer build.
+  gateway of the newer build. If that is partition 0, topic changes wait up to 25 minutes for
+  another controller.
 - To add a gateway, restart the others with an `IGGY_KAFKA_BROKERS` that lists it, then start
   it. A gateway that owns log partitions but is missing from a list leaves their groups without
   a coordinator there: `FindCoordinator` answers `COORDINATOR_NOT_AVAILABLE` (15), and the

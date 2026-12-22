@@ -277,6 +277,14 @@ a warning. A gateway with `IGGY_KAFKA_COORDINATOR_LOG=true` does not start. The 
 - Two gateways that add partitions to one topic at the same time can add them twice. So before the
   controller changes a topic, it reads whether another gateway announced partition 0 since. A
   gateway that knows no controller changes no topic, and names controller -1.
+- An owner repeats its announcements every 10 minutes. When its last one is more than 15 minutes
+  older than the last one of all gateways, the owner is gone. That is at most 25 minutes after it
+  stopped. The other gateways then drop it from Metadata, and `FindCoordinator` answers
+  `COORDINATOR_NOT_AVAILABLE` (15) for its groups. An owner that crashed is replaced long before,
+  except on a partition that no other gateway can load. While no gateway can announce itself, each
+  owner stays.
+- When the owner of partition 0 is gone, the owner with the lowest node id is the controller, until
+  a gateway announces partition 0.
 - The claim counts as soon as it is in the log. The new owner reads it back while the append still
   waits for its reply, which can be late on a slow link. So the groups keep a coordinator also
   then.
@@ -345,7 +353,9 @@ a warning. A gateway with `IGGY_KAFKA_COORDINATOR_LOG=true` does not start. The 
 - Every record starts with a format version, a kind, its claim and the last checkpoint, and a
   claim's body starts with its node id, in every version. So an older gateway still sees a newer
   gateway's claim during a rolling upgrade. Any other record of a newer format stops the load, as
-  in Kafka: the older gateway does not serve that partition. An announcement reads in any version.
+  in Kafka: the older gateway does not serve that partition. When the newer gateway is gone, the
+  groups of the partition wait for one of that version. If it is partition 0, another gateway
+  becomes the controller as above. An announcement reads in any version.
 - The log topic is `persisted`: a claim that a crash of a quorum loses would let two gateways
   own one partition. So each commit and each stored generation also waits for a stable-storage
   write on a quorum. The owner topic is `replicated`. A gateway refuses a log topic that is not

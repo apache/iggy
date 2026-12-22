@@ -188,7 +188,7 @@ pub async fn gateway_without_a_controller(
     })
     .await;
     gateway.stop().await;
-    let holder = LeaseHolder::join(client).await;
+    let holder = LeaseHolder::join(client, PARTITIONS as usize).await;
     let gateway = beside_a_silent_gateway(bridge).await;
     assert_eq!(named_controller(gateway.addr).await, NO_CONTROLLER_ID);
     (gateway, holder)
@@ -201,20 +201,20 @@ pub struct LeaseHolder {
 }
 
 impl LeaseHolder {
-    /// Joins the group as its first member. Such a member keeps the low partitions, so also log
-    /// partition 0, when others join.
-    async fn join(client: IggyClient) -> Self {
+    /// Joins the group, and waits until Iggy gives it `share` partitions. The first member gets all
+    /// of them and keeps the low ones when others join. So it also keeps log partition 0.
+    pub async fn join(client: IggyClient, share: usize) -> Self {
         let [stream, topic, group] = Self::group();
         client
             .join_consumer_group(&stream, &topic, &group)
             .await
             .expect("join the lease group");
-        eventually(SETTLE, "every log partition for the holder", || async {
-            let share = client
+        eventually(SETTLE, "the partitions for the holder", || async {
+            let given = client
                 .sync_consumer_group(&stream, &topic, &group)
                 .await
                 .ok()??;
-            (share.partitions.len() == PARTITIONS as usize).then_some(())
+            (given.partitions.len() == share).then_some(())
         })
         .await;
         Self { client }

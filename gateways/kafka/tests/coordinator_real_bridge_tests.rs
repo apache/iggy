@@ -85,7 +85,7 @@ use iggy_gateway_kafka::bridge::{
     COORDINATOR_LEASE_GROUP, COORDINATOR_LOG_TOPIC, COORDINATOR_OWNER_TOPIC, IggyBridgeConfig,
     OffsetCalls, OffsetWrite, cluster_id_stream,
 };
-use iggy_gateway_kafka::coordinator::record::{Announcement, Body, Record};
+use iggy_gateway_kafka::coordinator::record::{Announcement, Body, FORMAT_VERSION, Record};
 use iggy_gateway_kafka::coordinator::{
     Coordination, CoordinationConfig, ExpiryStep, PARTITIONS, partition_of_group,
 };
@@ -105,8 +105,8 @@ use iggy_gateway_kafka::server::{BoundListener, bind_listener};
 use iggy_gateway_kafka::{CoordinatorLog, GatewayConfig, KafkaGateway};
 
 use gateways::{
-    Gateway, SETTLE, TOPIC, agreed_coordinator, beside_a_silent_gateway, call, commit, connect,
-    coordinators, create_topic, eventually, fetch, gateway_config, gateway_of,
+    Gateway, LeaseHolder, SETTLE, TOPIC, agreed_coordinator, beside_a_silent_gateway, call, commit,
+    connect, coordinators, create_topic, eventually, fetch, gateway_config, gateway_of,
     gateway_without_a_controller, heartbeat, join_and_sync, join_and_sync_for,
     join_and_sync_within, listed, named_controller, start_gateway, start_gateways,
 };
@@ -827,6 +827,161 @@ async fn given_a_controller_partition_without_an_owner_when_asked_should_name_no
     })
     .await;
     assert_eq!(create(addr, "created").await, ERROR_NONE);
+
+    gateway.stop().await;
+}
+
+/// A newer release wrote the log partition of the controller, and the controller is gone. The
+/// gateway that is left cannot load that partition, so it never announces it.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn given_a_controller_that_is_gone_when_no_gateway_loads_its_partition_should_replace_it() {
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let server = TestServer::spawn(data_dir.path()).await;
+    create_topic(server.test_config()).await;
+    let sockets = [(); 2].map(|()| bind_listener("127.0.0.1:0").expect("bind ephemeral port"));
+    let addrs = [0, 1].map(|at: usize| sockets[at].local_addr().expect("local addr"));
+    let [socket, newer_socket] = sockets;
+    let config = |node_id| GatewayConfig {
+        coordination: CoordinationConfig {
+            announce_every: Duration::from_millis(500),
+            owner_lifetime: Duration::from_secs(2),
+            ..CoordinationConfig::default()
+        },
+        ..gateway_config(node_id, listed(&addrs))
+    };
+    let newer = start_gateway(server.test_config(), config(2), newer_socket, addrs[1]).await;
+    eventually(SETTLE, "the first gateway to be the controller", || async {
+        (named_controller(newer.addr).await == 2).then_some(())
+    })
+    .await;
+    let gateway = start_gateway(server.test_config(), config(1), socket, addrs[0]).await;
+    let record = Record {
+        claim: 1,
+        checkpoint: u64::MAX,
+        body: Body::GroupOffsetsDeleted {
+            group_id: "any".to_string(),
+        },
+    };
+    let mut payload = record.encode().expect("a record encodes").to_vec();
+    payload[0] = FORMAT_VERSION + 1;
+    append(&server, COORDINATOR_LOG_TOPIC, 0, payload.into()).await;
+    newer.stop().await;
+
+    eventually(SETTLE, "the gateway to replace the controller", || async {
+        (named_controller(gateway.addr).await == 1).then_some(())
+    })
+    .await;
+    assert_eq!(create(gateway.addr, "created").await, ERROR_NONE);
+    let request = MetadataRequest::default();
+    let metadata: MetadataResponse = call(gateway.addr, API_KEY_METADATA, 9, &request).await;
+    let brokers: Vec<i32> = metadata
+        .brokers
+        .iter()
+        .map(|broker| broker.node_id.0)
+        .collect();
+    assert_eq!(brokers, [1], "the gateway that is gone is no broker");
+
+    gateway.stop().await;
+}
+
+/// Iggy can give a partition to a gateway that cannot load it. Its owner goes on serving it, and
+/// must not count as gone.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn given_an_owner_outside_its_share_when_it_repeats_itself_should_stay_the_coordinator() {
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let server = TestServer::spawn(data_dir.path()).await;
+    create_topic(server.test_config()).await;
+    let sockets = [(); 2].map(|()| bind_listener("127.0.0.1:0").expect("bind ephemeral port"));
+    let addrs = [0, 1].map(|at: usize| sockets[at].local_addr().expect("local addr"));
+    let [owner_socket, other_socket] = sockets;
+    let lifetime = Duration::from_secs(1);
+    let config = |node_id| GatewayConfig {
+        coordination: CoordinationConfig {
+            announce_every: Duration::from_millis(300),
+            owner_lifetime: lifetime,
+            ..CoordinationConfig::default()
+        },
+        ..gateway_config(node_id, listed(&addrs))
+    };
+    let owner = start_gateway(server.test_config(), config(1), owner_socket, addrs[0]).await;
+    let groups: Vec<String> = (0..64).map(|n| format!("group-{n}")).collect();
+    eventually(SETTLE, "the gateway to coordinate every group", || async {
+        let named = coordinators(owner.addr, &groups).await?;
+        named.iter().all(|node| *node == 1).then_some(())
+    })
+    .await;
+    // Takes the upper half of the partitions, and keeps partition 8 when the next member joins.
+    let holder = LeaseHolder::join(raw_client(&server).await, PARTITIONS as usize / 2).await;
+    let other = start_gateway(server.test_config(), config(2), other_socket, addrs[1]).await;
+    let moved = groups
+        .into_iter()
+        .find(|group| partition_of_group(group) == 8)
+        .expect("a group of partition 8");
+    let moved = [moved];
+
+    let until = Instant::now() + 4 * lifetime;
+    while Instant::now() < until {
+        let named = coordinators(other.addr, &moved).await;
+        assert_eq!(named, Some(vec![1]));
+        sleep(Duration::from_millis(50)).await;
+    }
+
+    other.stop().await;
+    owner.stop().await;
+    holder.leave().await;
+}
+
+/// After an outage of Iggy, or a jump of its clock, the last announcement of a live owner can be
+/// too old, and it repeats it only every 10 minutes.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn given_an_owner_that_counts_as_gone_when_it_reads_that_should_announce_itself_at_once() {
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let server = TestServer::spawn(data_dir.path()).await;
+    create_topic(server.test_config()).await;
+    let sockets = [(); 2].map(|()| bind_listener("127.0.0.1:0").expect("bind ephemeral port"));
+    let addrs = [0, 1].map(|at: usize| sockets[at].local_addr().expect("local addr"));
+    let [socket, _silent] = sockets;
+    let lifetime = Duration::from_secs(1);
+    let config = GatewayConfig {
+        coordination: CoordinationConfig {
+            owner_lifetime: lifetime,
+            ..CoordinationConfig::default()
+        },
+        ..gateway_config(1, listed(&addrs))
+    };
+    let gateway = start_gateway(server.test_config(), config, socket, addrs[0]).await;
+    let raw = raw_client(&server).await;
+    let announcements = || async {
+        let stream = Identifier::named(&cluster_id_stream("kafka")).expect("stream name");
+        let topic = Identifier::named(COORDINATOR_OWNER_TOPIC).expect("topic name");
+        let topic = raw.get_topic(&stream, &topic).await.ok()??;
+        u32::try_from(topic.messages_count).ok()
+    };
+    eventually(SETTLE, "an announcement of each partition", || async {
+        (announcements().await? == PARTITIONS).then_some(())
+    })
+    .await;
+
+    // Only another announcement shows how old the ones before are.
+    sleep(2 * lifetime).await;
+    let last = PARTITIONS - 1;
+    let other = Announcement {
+        partition: last,
+        claim: 0,
+        node_id: 2,
+    };
+    append(&server, COORDINATOR_OWNER_TOPIC, 0, other.encode()).await;
+    eventually(SETTLE, "the gateway to repeat its others", || async {
+        (announcements().await? > PARTITIONS + last).then_some(())
+    })
+    .await;
+    eventually(SETTLE, "the gateway to be the controller", || async {
+        (named_controller(gateway.addr).await == 1).then_some(())
+    })
+    .await;
 
     gateway.stop().await;
 }

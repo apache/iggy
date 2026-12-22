@@ -97,7 +97,11 @@ const SWEEP_EVERY: Duration = Duration::from_secs(5);
 const ANNOUNCEMENT_WAIT: Duration = Duration::from_secs(5);
 
 /// How often an owner announces its partitions again. Well inside the announcements' retention.
-const ANNOUNCE_EVERY: Duration = Duration::from_mins(10);
+const DEFAULT_ANNOUNCE_EVERY: Duration = Duration::from_mins(10);
+
+/// How far the last announcement of an owner can be from the last of all gateways before the owner
+/// counts as gone. Leaves an owner time to announce itself again after an outage of Iggy.
+const DEFAULT_OWNER_LIFETIME: Duration = Duration::from_mins(15);
 
 /// The first pause, and the longest, before a failed announcement goes again. Until one lands,
 /// the other gateways send the partition's groups to its last owner.
@@ -155,6 +159,11 @@ pub struct CoordinationConfig {
     /// The groups without members whose state one append removes from the log, at most, so a
     /// cleanup of many groups stays under Iggy's message size.
     pub removals_per_append: usize,
+    /// How often an owner announces its partitions again.
+    pub announce_every: Duration,
+    /// How far the last announcement of an owner can be from the last of all gateways before the
+    /// owner counts as gone. Longer than `announce_every`, and the same on every gateway.
+    pub owner_lifetime: Duration,
 }
 
 impl CoordinationConfig {
@@ -174,6 +183,8 @@ impl Default for CoordinationConfig {
             expiries_per_check: 1_000,
             expiries_per_deletion: 100,
             removals_per_append: DROPS_PER_APPEND,
+            announce_every: DEFAULT_ANNOUNCE_EVERY,
+            owner_lifetime: DEFAULT_OWNER_LIFETIME,
         }
     }
 }
@@ -373,10 +384,11 @@ impl Coordination {
             || config.expiries_per_check == 0
             || config.expiries_per_deletion == 0
             || config.removals_per_append == 0
+            || config.announce_every.is_zero()
         {
             return Err(BridgeError::InvalidConfig(
-                "the offsets retention, the interval of its check, the expiries of a check and \
-                 the removals of an append must be above zero"
+                "the offsets retention, the interval of its check, the expiries of a check, the \
+                 removals of an append and the interval of the announcements must be above zero"
                     .to_string(),
             ));
         }
@@ -411,7 +423,7 @@ impl Coordination {
             served: RwLock::new(HashMap::new()),
             loading: Mutex::new(HashSet::new()),
             rested: Mutex::new(HashMap::new()),
-            owners: RwLock::new(Owners::default()),
+            owners: RwLock::new(Owners::new(config.owner_lifetime)),
             announcements: Mutex::new(HashMap::new()),
             announce: Notify::new(),
             deleted_topics: Mutex::new(VecDeque::new()),
@@ -513,7 +525,8 @@ impl Coordination {
         self.owner_of(partition_of_group(group_id))
     }
 
-    /// The controller: the gateway that announced log partition 0 last, or `None` while unknown.
+    /// The controller: the gateway that announced log partition 0 last, or the one that takes its
+    /// place once it is gone. `None` while unknown.
     #[must_use]
     pub fn controller(&self) -> Option<u16> {
         self.owners().controller(self.node_id, |partition, claim| {
@@ -1018,10 +1031,11 @@ impl Coordination {
     }
 
     /// Sends the queued announcements, and those of every served partition again each
-    /// [`ANNOUNCE_EVERY`]. A send that fails goes again after a pause that doubles up to
+    /// `announce_every`. A send that fails goes again after a pause that doubles up to
     /// [`ANNOUNCE_RETRY_MAX`]. A task of its own, so no send holds up the lease loop.
     async fn announce_on(self: Arc<Self>) {
-        let mut every = interval_at(Instant::now() + ANNOUNCE_EVERY, ANNOUNCE_EVERY);
+        let pause_between = self.config.announce_every;
+        let mut every = interval_at(Instant::now() + pause_between, pause_between);
         every.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut pause = ANNOUNCE_RETRY_FIRST;
         let mut retry = None;
@@ -1091,7 +1105,8 @@ impl Coordination {
             .is_some_and(|log| log.claim == claim && log.is_serving())
     }
 
-    /// Reads each announcement as it lands.
+    /// Reads each announcement as it lands. When one shows that this gateway counts as gone, it
+    /// announces itself again at once.
     async fn follow_owners(self: Arc<Self>) {
         loop {
             let read = tokio::select! {
@@ -1103,6 +1118,13 @@ impl Coordination {
                 tokio::select! {
                     () = self.cancel.cancelled() => return,
                     () = tokio::time::sleep(LEASE_POLL) => {}
+                }
+                continue;
+            }
+            let expired = self.owners().expired(self.node_id);
+            for (partition, claim) in expired {
+                if self.serves_claim(partition, claim) {
+                    self.announce(partition, claim);
                 }
             }
         }
@@ -1121,7 +1143,7 @@ impl Coordination {
                     debug!(%error, "skipping an announcement that does not decode");
                     None
                 });
-                owners.take(logged.offset, announcement);
+                owners.take(logged.offset, logged.timestamp, announcement);
             }
             drop(owners);
             if last {
