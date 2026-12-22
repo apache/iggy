@@ -1142,7 +1142,8 @@ With auto-creation off, the default, nothing changes: a missing topic is answere
   The Java admin client does not retry that code by itself: `kafka-topics.sh` and
   `Admin.createPartitions` report a `TimeoutException`, and the caller must retry.
 - OffsetCommit and OffsetFetch cost one Iggy call per partition, spread over the offset slots. In a
-  cluster, an offset commit client can also open one connection per node for stores.
+  cluster, an offset commit client can also open one connection per node for stores. With the
+  coordinator log, the first commit for a topic also reads the topic from Iggy.
 - Order: with `IGGY_KAFKA_IDEMPOTENT_PRODUCERS` on (the default), an idempotent producer keeps its
   order. The partition refuses a batch that does not follow with 45, and the producer sends it
   again. With the switch off, every producer, the idempotent Java default too, needs
@@ -1195,13 +1196,14 @@ end of the partition and its records to the Fetches that it wakes.
 - Anything else → `UNKNOWN_SERVER_ERROR` (-1)
 
 Fetch folds these into the codes a consumer handles: 7 → 6, 17 → 3, and any other code → -1.
-OffsetCommit and OffsetFetch fold 6, 7 and `RequestTooOld` into `COORDINATOR_LOAD_IN_PROGRESS`
-(14), which the Java client retries in both (`to_offset_error_code`). ListOffsets answers
-`HistoryUnavailable`, `LifecycleBusy` and `ClientShutdown` with 6 and `RequestTooOld` with 7
-instead of -1, because the Java `AdminClient` fails a partition on any non-retriable code
-(`to_list_offsets_error_code`). `HistoryUnavailable` refuses a read routed to an older
-incarnation of the partition, as after a delete and recreate; the retry probes again and answers 3
-if the topic is gone. ListOffsets reads do not get `RequestTooOld` today, so that arm is defensive.
+OffsetCommit and OffsetFetch fold 6, 7, `RequestTooOld` and `HistoryUnavailable` into
+`COORDINATOR_LOAD_IN_PROGRESS` (14), which the Java client retries in both
+(`to_offset_error_code`). ListOffsets answers `HistoryUnavailable`, `LifecycleBusy` and
+`ClientShutdown` with 6 and `RequestTooOld` with 7 instead of -1, because the Java `AdminClient`
+fails a partition on any non-retriable code (`to_list_offsets_error_code`). `HistoryUnavailable`
+refuses a read routed to an older incarnation of the partition, as after a delete and recreate; the
+retry probes again and answers 3 if the topic is gone. ListOffsets reads do not get
+`RequestTooOld` today, so that arm is defensive.
 
 Produce also answers `HistoryUnavailable`, `LifecycleBusy` and `ClientShutdown` with 6 instead of
 -1 (`to_produce_error_code`). The SDK returns them only for a send that wrote nothing. A send that

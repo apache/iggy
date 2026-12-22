@@ -280,10 +280,20 @@ pub async fn join_and_sync_for(
     group: &str,
     session_timeout_ms: i32,
 ) -> (StrBytes, i32) {
+    join_and_sync_within(addr, group, session_timeout_ms, 30_000).await
+}
+
+/// [`join_and_sync_for`] for a member that a later rebalance waits for `rebalance_timeout_ms`.
+pub async fn join_and_sync_within(
+    addr: SocketAddr,
+    group: &str,
+    session_timeout_ms: i32,
+    rebalance_timeout_ms: i32,
+) -> (StrBytes, i32) {
     let join = JoinGroupRequest::default()
         .with_group_id(GroupId(StrBytes::from_string(group.to_string())))
         .with_session_timeout_ms(session_timeout_ms)
-        .with_rebalance_timeout_ms(30_000)
+        .with_rebalance_timeout_ms(rebalance_timeout_ms)
         .with_member_id(StrBytes::new())
         .with_protocol_type(StrBytes::from_static_str("consumer"))
         .with_protocols(vec![
