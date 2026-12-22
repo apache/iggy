@@ -879,6 +879,18 @@ where
         self.poisoned.get().map(|p| p.stage)
     }
 
+    /// Operator-facing description of the poison state, carrying the failing
+    /// stage, WAL path, and original `io::Error`. `None` while healthy.
+    pub fn poison_report(&self) -> Option<String> {
+        let state = self.poisoned.get()?;
+        Some(format!(
+            "\"{}\" on {}: {}",
+            state.stage,
+            self.storage.path().display(),
+            state.source,
+        ))
+    }
+
     /// Build an `io::Error` representing the current poison state. The
     /// caller is expected to have already established that the journal
     /// is poisoned; the embedded `source.kind()` propagates the original
@@ -1153,6 +1165,10 @@ where
 
     fn poison_reason(&self) -> Option<&'static str> {
         Self::poison_reason(self)
+    }
+
+    fn poison_report(&self) -> Option<String> {
+        Self::poison_report(self)
     }
 
     fn snapshot_op(&self) -> u64 {

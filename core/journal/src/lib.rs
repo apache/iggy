@@ -86,6 +86,12 @@ pub trait Journal {
         None
     }
 
+    /// Operator-facing poison details (failing stage, WAL path, and underlying
+    /// I/O error), or `None` while the journal works.
+    fn poison_report(&self) -> Option<String> {
+        self.poison_reason().map(str::to_owned)
+    }
+
     /// Number of entries that can be appended before the journal would need
     /// to evict un-snapshotted slots. Returns `None` for journals that don't persist to disk.
     fn remaining_capacity(&self) -> Option<usize> {
@@ -180,11 +186,11 @@ impl<T: JournalHandle> JournalHandle for Rc<T> {
 /// first. A primary would otherwise keep its backups from electing another while
 /// each write fails, and a backup would vouch for entries that it cannot read.
 pub fn stop_on_poisoned_journal<J: Journal>(journal: &J) {
-    if let Some(stage) = journal.poison_reason() {
+    if let Some(report) = journal.poison_report() {
         fatal(
             FatalReason::MetadataJournalPoisoned,
             &format!(
-                "the metadata WAL is poisoned at \"{stage}\" and accepts no more I/O. This node \
+                "the metadata WAL is poisoned at {report} and accepts no more I/O. This node \
                  stops, and the next start scans the WAL again"
             ),
         );

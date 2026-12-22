@@ -168,6 +168,70 @@ async fn given_a_primary_whose_view_is_not_durable_when_it_prepares_should_hand_
     );
 }
 
+/// Pipelined primary prepares waiting on `journal_gate` when the superblock
+/// persist fails must unwind together without triggering `Overtaken` /
+/// `UnreconcilableLogFrontier`, and the later prepare must stop quietly once
+/// its claim is gone.
+#[compio::test]
+async fn given_pipelined_primary_prepares_when_view_persist_fails_should_unwind_all_without_exiting()
+ {
+    const LED_VIEW: u32 = TRANSFER_RECEIVER.replica_count as u32;
+    let directory = tempfile::tempdir().unwrap();
+    let mut metadata = transfer_receiver(directory.path(), false).await;
+    refuse_the_next_superblock_write(directory.path());
+    let consensus = metadata.consensus.as_mut().unwrap();
+    consensus.set_view(LED_VIEW);
+    consensus.set_log_view(LED_VIEW);
+    let consensus = metadata.consensus.as_ref().unwrap();
+    assert!(consensus.is_primary() && consensus.is_normal());
+    let first = metadata
+        .prepare_request(create_stream_request(
+            1,
+            TRANSFER_RECEIVER_HEAD + 1,
+            "first",
+        ))
+        .expect("CreateStream is client-allowed");
+    let (first_op, first_checksum) = (first.header().op, first.header().checksum);
+    let gate = metadata.hold_journal_writes().await;
+    consensus.pipeline_message(PlaneKind::Metadata, &first);
+    let mut first_replication = std::pin::pin!(metadata.on_replicate(first));
+    assert!(
+        futures::poll!(&mut first_replication).is_pending(),
+        "first pipelined prepare must screen and park on the journal gate"
+    );
+    let second = metadata
+        .prepare_request(create_stream_request(
+            1,
+            TRANSFER_RECEIVER_HEAD + 2,
+            "second",
+        ))
+        .expect("CreateStream is client-allowed");
+    let (second_op, second_checksum) = (second.header().op, second.header().checksum);
+    consensus.pipeline_message(PlaneKind::Metadata, &second);
+    let mut second_replication = std::pin::pin!(metadata.on_replicate(second));
+    assert!(
+        futures::poll!(&mut second_replication).is_pending(),
+        "second pipelined prepare must screen and park behind the first"
+    );
+    assert_eq!(
+        consensus.sequencer().current_sequence(),
+        TRANSFER_RECEIVER_HEAD + 2
+    );
+
+    drop(gate);
+    first_replication.await;
+    second_replication.await;
+
+    let journal = metadata.journal.as_ref().unwrap().handle();
+    assert_eq!(journal.last_op(), Some(TRANSFER_RECEIVER_HEAD));
+    assert_eq!(
+        consensus.sequencer().current_sequence(),
+        TRANSFER_RECEIVER_HEAD
+    );
+    assert!(!consensus.pipeline_holds_entry(first_op, first_checksum));
+    assert!(!consensus.pipeline_holds_entry(second_op, second_checksum));
+}
+
 /// The write of [`transfer_receiver`] used slot A. Refuse the atomic rename
 /// into slot B.
 fn refuse_the_next_superblock_write(data_dir: &Path) {

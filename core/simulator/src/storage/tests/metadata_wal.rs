@@ -217,3 +217,25 @@ async fn assert_ops(journal: &PrepareJournal<SimStorage>, ops: &[u64]) {
         assert!(journal.entry(header).await.is_some(), "op {}", header.op);
     }
 }
+
+#[test]
+fn given_an_existing_file_when_sim_storage_opens_create_new_write_only_should_refuse_and_keep_bytes()
+ {
+    run(async {
+        let storage = metadata_directory().await;
+        let path = Path::new("/metadata/scratch.tmp");
+        let mut existing = storage
+            .open(path, OpenMode::CreateNewWriteOnly)
+            .await
+            .unwrap();
+        existing.write(0, b"existing".to_vec()).await.unwrap();
+
+        let Err(error) = storage.open(path, OpenMode::CreateNewWriteOnly).await else {
+            panic!("O_EXCL must refuse an existing path");
+        };
+
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        let reader = storage.open(path, OpenMode::Read).await.unwrap();
+        assert_eq!(reader.read(0, 8).await.unwrap(), b"existing");
+    });
+}

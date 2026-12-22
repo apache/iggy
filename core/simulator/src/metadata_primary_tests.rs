@@ -238,10 +238,24 @@ fn given_a_new_primary_whose_view_is_not_durable_when_a_client_writes_should_hol
     sim.replicas[usize::from(NEXT_PRIMARY)]
         .superblock
         .set_fail_writes();
+    // Hold `BACKUP -> NEXT_PRIMARY` `StartViewChange` until `NEXT_PRIMARY`
+    // wins view 1 in memory. Otherwise `BACKUP`'s `StartViewChange` can move
+    // `NEXT_PRIMARY` into view 1 before `BACKUP` proves its incarnation, and
+    // the failing superblock would then withhold `NEXT_PRIMARY`'s
+    // `RecoveryChallenge` (as well as its `StartViewChange` retransmits).
+    let _: bool = sim
+        .network
+        .link_filter_mut(ProcessId::Replica(BACKUP), ProcessId::Replica(NEXT_PRIMARY))
+        .remove(Command::StartViewChange);
     sim.replica_crash(FIRST_PRIMARY);
     assert!(step_until_true(&mut sim, ELECTION_STEPS, |sim| {
         normal_primary(sim, NEXT_PRIMARY)
     }));
+    let _: bool = sim
+        .network
+        .link_filter_mut(ProcessId::Replica(BACKUP), ProcessId::Replica(NEXT_PRIMARY))
+        .insert(Command::StartViewChange);
+    assert!(consensus_of(&sim, NEXT_PRIMARY).needs_superblock_persist());
 
     let request = client.create_stream("held").into_generic();
     sim.submit_request(client.client_id(), NEXT_PRIMARY, request.deep_copy());

@@ -405,7 +405,10 @@ impl DurableStorage for SimStorage {
     async fn open(&self, path: &Path, mode: OpenMode) -> io::Result<SimFile> {
         let creates = matches!(
             mode,
-            OpenMode::Create | OpenMode::CreateWriteOnly | OpenMode::CreateOrOpen
+            OpenMode::Create
+                | OpenMode::CreateWriteOnly
+                | OpenMode::CreateNewWriteOnly
+                | OpenMode::CreateOrOpen
         );
         let operation = if creates {
             StorageOperation::Create
@@ -417,6 +420,12 @@ impl DurableStorage for SimStorage {
             let inode = if creates {
                 let (parent, name) = state.parent(path)?;
                 if let Some(&inode) = state.directory(parent)?.get(&name) {
+                    if mode == OpenMode::CreateNewWriteOnly {
+                        return Err(io::Error::new(
+                            io::ErrorKind::AlreadyExists,
+                            format!("{} already exists", path.display()),
+                        ));
+                    }
                     match &mut state.inodes[inode] {
                         Inode::File { buffered, .. } => {
                             if matches!(mode, OpenMode::Create | OpenMode::CreateWriteOnly) {

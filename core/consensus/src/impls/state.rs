@@ -941,6 +941,62 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         PrepareRollback::Unwound
     }
 
+    /// Unwind the pipelined suffix from `header.op` through the current
+    /// sequencer head when a primary prepare stops before its WAL append
+    /// (for example because the superblock does not hold the view state yet).
+    ///
+    /// Safe only when the caller holds the journal gate and no op at or above
+    /// `header.op` has reached the WAL. Every check runs before any mutation;
+    /// only [`PrepareRollback::Unwound`] mutates state.
+    pub fn rollback_pipelined_from(&self, header: &PrepareHeader) -> PrepareRollback {
+        if !self.is_primary() {
+            return PrepareRollback::NotPreAdvanced;
+        }
+        if header.view != self.view.get() || !self.is_normal() {
+            return PrepareRollback::Superseded {
+                view: self.view.get(),
+            };
+        }
+        let sequence = self.sequencer.current_sequence();
+        if sequence < header.op {
+            return PrepareRollback::Overtaken { sequence };
+        }
+        let mut pipeline = self.pipeline.borrow_mut();
+        if sequence
+            .checked_add(1)
+            .is_some_and(|next| pipeline.entry_by_op(next).is_some())
+        {
+            return PrepareRollback::TailMismatch;
+        }
+        let mut ops = Vec::with_capacity(usize::try_from(sequence - header.op + 1).unwrap_or(0));
+        let mut expected_parent = header.parent;
+        for op in header.op..=sequence {
+            let Some(entry) = pipeline.entry_by_op(op) else {
+                return PrepareRollback::TailMismatch;
+            };
+            let entry_header = entry.header;
+            if entry_header.view != header.view || entry_header.parent != expected_parent {
+                return PrepareRollback::TailMismatch;
+            }
+            if op == header.op && entry_header.checksum != header.checksum {
+                return PrepareRollback::TailMismatch;
+            }
+            ops.push((op, entry_header.checksum));
+            expected_parent = entry_header.checksum;
+        }
+        for (op, checksum) in ops.into_iter().rev() {
+            let Some(removed) = pipeline.remove_tail(op, checksum) else {
+                return PrepareRollback::TailMismatch;
+            };
+            drop(removed);
+        }
+        drop(pipeline);
+        self.sequencer.set_sequence(header.op.saturating_sub(1));
+        self.set_last_prepare_checksum(header.parent);
+        self.sync_prepare_timeout();
+        PrepareRollback::Unwound
+    }
+
     /// Push `message` with in-band reply subscriber.
     ///
     /// Like [`Consensus::pipeline_message`], but entry is built via

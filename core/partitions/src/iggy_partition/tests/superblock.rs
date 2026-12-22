@@ -159,6 +159,10 @@ async fn given_a_queued_request_when_the_view_is_not_durable_should_not_promote_
     partition.consensus.set_view(3);
     partition.consensus.set_log_view(3);
     assert!(partition.consensus().is_primary() && partition.consensus().needs_superblock_persist());
+    assert!(
+        !partition.queued_requests_ready(),
+        "the IO lane must not schedule a queue drain while the view is not durable"
+    );
 
     partition.drain_request_queue_into_prepares(1).await;
     assert_eq!(
@@ -168,6 +172,7 @@ async fn given_a_queued_request_when_the_view_is_not_durable_should_not_promote_
     );
 
     assert!(partition.persist_superblock_if_needed().await);
+    assert!(partition.queued_requests_ready());
     partition.drain_request_queue_into_prepares(1).await;
     assert_eq!(partition.consensus().request_queue_len(), 0);
 }

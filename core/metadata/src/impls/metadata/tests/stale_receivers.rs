@@ -210,6 +210,154 @@ async fn given_an_unproven_log_when_an_install_drops_its_suffix_should_record_st
     assert!(!consensus.storage_recovering_needs_persist());
 }
 
+/// An unproven receiver has no history certificate to lower, so blocking the
+/// superblock slot exercises the `storage_recovering_needs_persist()` refusal
+/// on its own.
+#[compio::test]
+async fn given_an_unproven_receiver_with_blocked_superblock_when_an_install_drops_unvouched_ops_should_refuse_and_keep_wal()
+ {
+    let directory = tempfile::tempdir().unwrap();
+    let metadata = transfer_receiver(directory.path(), true).await;
+    let consensus = metadata.consensus.as_ref().unwrap();
+    consensus.restore_history(HistoryRecovery::Unproven, (0, 0), None);
+    assert_eq!(consensus.history_certificate(), None);
+    assert!(!consensus.history_certificate_needs_persist());
+    let blocked_slot = directory
+        .path()
+        .join(crate::impls::METADATA_DIR)
+        .join(journal::superblock::SLOT_FILE_NAMES[1]);
+    std::fs::create_dir(&blocked_slot).unwrap();
+    let table = ClientTable::new(CLIENTS_TABLE_MAX);
+    let mut snapshot = IggySnapshot::create(&TestMux::default(), TRANSFER_FLOOR, 1).unwrap();
+    snapshot.snapshot_mut().client_table = Some(table.to_snapshot());
+
+    let installed = metadata
+        .install_state_transfer(
+            &snapshot.encode().unwrap(),
+            Vec::new(),
+            table,
+            TRANSFER_FLOOR,
+            TRANSFER_FLOOR,
+            ADOPTED_VIEW,
+        )
+        .await;
+
+    assert!(
+        matches!(
+            installed,
+            Err(SnapshotError::HistoryBindingNotDurable {
+                snapshot_seq: TRANSFER_FLOOR
+            })
+        ),
+        "{installed:?}"
+    );
+    assert!(!consensus.history_certificate_needs_persist());
+    assert!(consensus.storage_recovering_needs_persist());
+    assert_eq!(
+        metadata.journal.as_ref().unwrap().handle().last_op(),
+        Some(TRANSFER_RECEIVER_HEAD)
+    );
+}
+
+/// When the suffix above `snapshot_seq` is vouched by the adopted view while
+/// the boundary op itself is not, `wal_truncation` removes only the boundary
+/// (`remove_boundary == true`, `truncate_from > head`). If `snapshot_seq` sits
+/// above `commit_max`, `fence_dropped_entries` must still mark and persist
+/// storage recovery before removing it.
+#[compio::test]
+async fn given_an_unvouched_boundary_under_a_vouched_suffix_when_installing_should_require_storage_recovery()
+ {
+    let directory = tempfile::tempdir().unwrap();
+    let metadata = transfer_receiver(directory.path(), true).await;
+    let consensus = metadata.consensus.as_ref().unwrap();
+    let journal = metadata.journal.as_ref().unwrap().handle();
+    let vouched_headers: Vec<_> = (TRANSFER_FLOOR + 1..=TRANSFER_RECEIVER_HEAD)
+        .rev()
+        .map(|op| *journal.header(usize::try_from(op).unwrap()).unwrap())
+        .collect();
+    consensus.restore_history(HistoryRecovery::Unproven, (0, 0), None);
+    let adopted = consensus::AdoptedView {
+        view: ADOPTED_VIEW,
+        group: server_common::sharding::METADATA_GROUP,
+        partition_incarnation: 0,
+        op_head: TRANSFER_RECEIVER_HEAD,
+        commit_max: 0,
+        headers: vouched_headers,
+    };
+    consensus.restore_adopted_view(Some(&adopted));
+    consensus.resume_adopted_view();
+    assert_eq!(consensus.history_certificate(), None);
+    assert!(!consensus.history_certificate_needs_persist());
+    assert_eq!(consensus.commit_max(), 0);
+
+    // Block slot B first: the refusal must come strictly from
+    // `storage_recovering_needs_persist()` triggered by the boundary check.
+    let blocked_slot = directory
+        .path()
+        .join(crate::impls::METADATA_DIR)
+        .join(journal::superblock::SLOT_FILE_NAMES[1]);
+    std::fs::create_dir(&blocked_slot).unwrap();
+    let table = ClientTable::new(CLIENTS_TABLE_MAX);
+    let mut snapshot = IggySnapshot::create(&TestMux::default(), TRANSFER_FLOOR, 1).unwrap();
+    snapshot.snapshot_mut().client_table = Some(table.to_snapshot());
+    let encoded = snapshot.encode().unwrap();
+
+    let refused = metadata
+        .install_state_transfer(
+            &encoded,
+            Vec::new(),
+            table,
+            TRANSFER_FLOOR,
+            TRANSFER_FLOOR,
+            ADOPTED_VIEW,
+        )
+        .await;
+    assert!(
+        matches!(
+            refused,
+            Err(SnapshotError::HistoryBindingNotDurable {
+                snapshot_seq: TRANSFER_FLOOR
+            })
+        ),
+        "{refused:?}"
+    );
+    assert!(!consensus.history_certificate_needs_persist());
+    assert!(consensus.storage_recovering_needs_persist());
+    assert!(
+        journal
+            .header(usize::try_from(TRANSFER_FLOOR).unwrap())
+            .is_some()
+    );
+
+    // Unblock slot B: install now persists storage recovery, drops only the
+    // unvouched boundary op, and keeps the vouched suffix above it.
+    std::fs::remove_dir(&blocked_slot).unwrap();
+    let table = ClientTable::new(CLIENTS_TABLE_MAX);
+    metadata
+        .install_state_transfer(
+            &encoded,
+            Vec::new(),
+            table,
+            TRANSFER_FLOOR,
+            TRANSFER_FLOOR,
+            ADOPTED_VIEW,
+        )
+        .await
+        .unwrap();
+
+    assert!(consensus.is_storage_recovering());
+    assert!(!consensus.storage_recovering_needs_persist());
+    assert!(
+        journal
+            .header(usize::try_from(TRANSFER_FLOOR).unwrap())
+            .is_none()
+    );
+    assert!(
+        (TRANSFER_FLOOR + 1..=TRANSFER_RECEIVER_HEAD)
+            .all(|op| journal.header(usize::try_from(op).unwrap()).is_some())
+    );
+}
+
 /// Replica `id` in view 0, with the root user and the sessions of both clients.
 async fn replica(directory: &Path, id: u8) -> ReplicaPlane {
     let metadata_dir = directory.join(crate::impls::METADATA_DIR);

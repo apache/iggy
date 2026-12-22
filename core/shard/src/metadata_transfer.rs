@@ -48,7 +48,8 @@ pub struct MetadataTransferSession {
     pub peer: u8,
     /// Serving peer's applied frontier from the accepted descriptor.
     pub commit_op: u64,
-    /// View of the accepted descriptor, in which the peer committed `commit_op`.
+    /// View of the accepted descriptor when the donor answered, at or above the
+    /// view that committed `commit_op`.
     pub donor_view: u32,
     /// Snapshot generation of the ACCEPTED descriptor, the key the decode
     /// budget is charged against.

@@ -359,35 +359,42 @@ impl HistoryRecovery {
         let mut headers = headers.into_iter();
         // A rewrite or refill for a later view runs only once that view is durable,
         // so while it is not, every entry is still this view's history. A primary
-        // of an earlier build could journal its own prepare before that, and the
-        // view and the replica of such an entry name it. A later view alone does
-        // not: a repair installs committed entries of a view not entered here, and
-        // a source entry resent to a target names a view of its own configuration.
+        // of an earlier build could journal its own prepare before that, and only
+        // a view that this member leads matches it. A later view alone does not:
+        // a repair installs committed entries of a view not entered here (including
+        // restamped copies of this replica's own earlier prepares, which keep their
+        // original `header.replica`), and a source entry resent to a target names a
+        // view of its own configuration.
         if state.view == certificate.view {
-            let (recorded_epoch, member) =
-                state
-                    .configuration
-                    .as_deref()
-                    .map_or((0, Some(state.replica_id)), |recorded| {
-                        (
-                            u64::from(recorded.configuration.epoch()),
-                            recorded.configuration.members().member(state.replica_id),
-                        )
-                    });
+            let (recorded_epoch, member, replica_count) = state.configuration.as_deref().map_or(
+                (0, Some(state.replica_id), state.replica_count),
+                |recorded| {
+                    (
+                        u64::from(recorded.configuration.epoch()),
+                        recorded.configuration.members().member(state.replica_id),
+                        recorded.configuration.members().len(),
+                    )
+                },
+            );
             let recorded_view = state.view;
             let checkpoint_op = state.checkpoint_op;
             return Self::Certified {
                 view: certificate.view,
-                truncate_from: member.and_then(|member| {
-                    headers
-                        .find(|header| {
-                            header.view > recorded_view
-                                && header.replica == member
-                                && header.configuration_epoch == recorded_epoch
-                                && header.op > checkpoint_op
-                        })
-                        .map(|header| header.op)
-                }),
+                truncate_from: (replica_count > 0)
+                    .then_some(member)
+                    .flatten()
+                    .and_then(|member| {
+                        let replica_count = u32::from(replica_count);
+                        headers
+                            .find(|header| {
+                                header.view > recorded_view
+                                    && header.replica == member
+                                    && header.view % replica_count == u32::from(member)
+                                    && header.configuration_epoch == recorded_epoch
+                                    && header.op > checkpoint_op
+                            })
+                            .map(|header| header.op)
+                    }),
             };
         }
         let anchored = certificate.op <= state.checkpoint_op;
@@ -1068,6 +1075,7 @@ mod tests {
         const BINDING: u64 = 10;
         const OLD_VIEW: u32 = 5;
         const ADOPTED_VIEW: u32 = 6;
+        const LED_VIEW: u32 = 7;
         // The replica of every record here.
         const OWN: u8 = 1;
         const PEER: u8 = 0;
@@ -1115,25 +1123,31 @@ mod tests {
             decide(Some(same_view.clone()), false),
             certified(OLD_VIEW, None)
         );
-        // Unless this replica prepared an entry of a later view: it led that view
-        // before the record held it.
-        let own_head = || journal_with_head(ADOPTED_VIEW, OWN);
+        // Unless this replica prepared an entry of a later view that it leads:
+        // it led that view before the record held it. A restamped copy of its
+        // own earlier prepare in a peer's view keeps `header.replica == OWN`,
+        // so a view this replica does not lead must stay.
+        let own_led_head = || journal_with_head(LED_VIEW, OWN);
         assert_eq!(
-            HistoryRecovery::new(Some(&same_view), false, own_head()),
+            HistoryRecovery::new(Some(&same_view), false, own_led_head()),
             certified(OLD_VIEW, Some(WAL_HEAD))
         );
-        // A repair installed the entry of a peer, and a checkpoint covers its op.
         assert_eq!(
             HistoryRecovery::new(
                 Some(&same_view),
                 false,
-                journal_with_head(ADOPTED_VIEW, PEER)
+                journal_with_head(ADOPTED_VIEW, OWN)
             ),
+            certified(OLD_VIEW, None)
+        );
+        // A repair installed the entry of a peer, and a checkpoint covers its op.
+        assert_eq!(
+            HistoryRecovery::new(Some(&same_view), false, journal_with_head(LED_VIEW, PEER)),
             certified(OLD_VIEW, None)
         );
         let covered = record(OLD_VIEW, OLD_VIEW, WAL_HEAD, bound(BINDING));
         assert_eq!(
-            HistoryRecovery::new(Some(&covered), false, own_head()),
+            HistoryRecovery::new(Some(&covered), false, own_led_head()),
             certified(OLD_VIEW, None)
         );
         // The later view of an entry from the configuration before says nothing.
@@ -1142,7 +1156,7 @@ mod tests {
             ..same_view
         };
         assert_eq!(
-            HistoryRecovery::new(Some(&entered), false, own_head()),
+            HistoryRecovery::new(Some(&entered), false, own_led_head()),
             certified(OLD_VIEW, None)
         );
         // A later view was recorded, during its view change or after adopting
@@ -1471,30 +1485,34 @@ mod tests {
                 .configuration
                 .epoch(),
         );
-        let headers = |replica: u8| {
+        let headers = |view: u32, replica: u8| {
             (1..=WAL_HEAD).map(move |op| PrepareHeader {
                 op,
                 checksum: u128::from(op),
-                view: if op < WAL_HEAD {
-                    OLD_VIEW
-                } else {
-                    ADOPTED_VIEW
-                },
+                view: if op < WAL_HEAD { OLD_VIEW } else { view },
                 replica,
                 configuration_epoch: epoch,
                 ..PrepareHeader::default()
             })
         };
         assert_eq!(
-            HistoryRecovery::new(Some(&state), false, headers(0)),
+            HistoryRecovery::new(Some(&state), false, headers(ADOPTED_VIEW, 0)),
             HistoryRecovery::Certified {
                 view: OLD_VIEW,
                 truncate_from: Some(WAL_HEAD),
             },
-            "member 0 is node 2 itself"
+            "member 0 is node 2 itself and leads view {ADOPTED_VIEW}"
         );
         assert_eq!(
-            HistoryRecovery::new(Some(&state), false, headers(1)),
+            HistoryRecovery::new(Some(&state), false, headers(ADOPTED_VIEW + 1, 0)),
+            HistoryRecovery::Certified {
+                view: OLD_VIEW,
+                truncate_from: None,
+            },
+            "restamped copy of member 0's prepare in peer-led view must stay"
+        );
+        assert_eq!(
+            HistoryRecovery::new(Some(&state), false, headers(ADOPTED_VIEW, 1)),
             HistoryRecovery::Certified {
                 view: OLD_VIEW,
                 truncate_from: None,
@@ -1502,7 +1520,7 @@ mod tests {
             "member 1 is peer node 5"
         );
         assert_eq!(
-            HistoryRecovery::new(Some(&state), false, headers(2)),
+            HistoryRecovery::new(Some(&state), false, headers(ADOPTED_VIEW, 2)),
             HistoryRecovery::Certified {
                 view: OLD_VIEW,
                 truncate_from: None,

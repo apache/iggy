@@ -62,6 +62,101 @@ async fn given_an_unreadable_committed_body_when_the_walk_drops_it_should_keep_t
     assert_eq!(consensus.history_certificate(), certificate);
 }
 
+/// When an I/O fault spans past `stuck_op` and covers an uncommitted entry,
+/// the single-entry rewrite fails on the read. The fallback must persist
+/// storage recovery and lower the certificate before truncating the suffix,
+/// leaving a WAL that reopens cleanly.
+#[compio::test]
+async fn given_an_unreadable_suffix_past_commit_when_the_walk_drops_it_should_record_storage_recovery_and_truncate()
+ {
+    const UNREADABLE: u64 = 3;
+    const HEAD: u64 = 5;
+    const COMMIT: u64 = 4;
+    const TICKS: usize = 1_000;
+    let directory = tempfile::tempdir().unwrap();
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let path = directory.path().join("metadata.wal");
+    let prepares = metadata_prepares(HEAD, 0);
+    let mut owner = metadata_backup(&bus, &path, &prepares).await;
+    owner.plane.inner_mut().0.superblock = Some(Rc::new(HeldSuperblock {
+        entered: RefCell::new(None),
+        held: RefCell::new(None),
+    }));
+    let offset: u64 = prepares[..usize::try_from(UNREADABLE - 1).unwrap()]
+        .iter()
+        .map(|prepare| u64::from(prepare.header().size))
+        .sum();
+    // Truncating the underlying file makes reads of ops 3, 4, and 5 fail
+    // while their headers remain in the in-memory index.
+    let wal = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    wal.set_len(offset).unwrap();
+    owner.repair_retry_ticks.set(1);
+    let metadata = &owner.plane.inner().0;
+    let consensus = metadata.consensus.as_ref().unwrap();
+    let journal = metadata.journal.as_ref().unwrap();
+    consensus.advance_commit_max(COMMIT);
+
+    for _ in 0..TICKS {
+        owner.tick_metadata().await;
+        if journal.last_op() == Some(UNREADABLE - 1) {
+            break;
+        }
+    }
+
+    assert_eq!(journal.last_op(), Some(UNREADABLE - 1));
+    assert!(consensus.is_storage_recovering());
+    assert!(!consensus.storage_recovering_needs_persist());
+    assert_eq!(
+        consensus.history_certificate().map(|cert| cert.op),
+        Some(UNREADABLE - 1)
+    );
+    let reopened = PrepareJournal::open(&path, 0).await.unwrap();
+    assert_eq!(reopened.last_op(), Some(UNREADABLE - 1));
+}
+
+/// When an I/O fault spans `stuck_op` and another committed entry without
+/// touching anything above `commit_max`, the fallback removes only the
+/// unreadable committed range and keeps the replica trusted.
+#[compio::test]
+async fn given_unreadable_committed_entries_only_when_the_walk_drops_them_should_stay_trusted() {
+    const UNREADABLE: u64 = 3;
+    const HEAD: u64 = 4;
+    const COMMIT: u64 = 4;
+    const TICKS: usize = 1_000;
+    let directory = tempfile::tempdir().unwrap();
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let path = directory.path().join("metadata.wal");
+    let prepares = metadata_prepares(HEAD, 0);
+    let mut owner = metadata_backup(&bus, &path, &prepares).await;
+    owner.plane.inner_mut().0.superblock = Some(Rc::new(HeldSuperblock {
+        entered: RefCell::new(None),
+        held: RefCell::new(None),
+    }));
+    let offset: u64 = prepares[..usize::try_from(UNREADABLE - 1).unwrap()]
+        .iter()
+        .map(|prepare| u64::from(prepare.header().size))
+        .sum();
+    let wal = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    wal.set_len(offset).unwrap();
+    owner.repair_retry_ticks.set(1);
+    let metadata = &owner.plane.inner().0;
+    let consensus = metadata.consensus.as_ref().unwrap();
+    let journal = metadata.journal.as_ref().unwrap();
+    consensus.advance_commit_max(COMMIT);
+
+    for _ in 0..TICKS {
+        owner.tick_metadata().await;
+        if journal.last_op() == Some(UNREADABLE - 1) {
+            break;
+        }
+    }
+
+    assert_eq!(journal.last_op(), Some(UNREADABLE - 1));
+    assert!(!consensus.is_storage_recovering());
+    let reopened = PrepareJournal::open(&path, 0).await.unwrap();
+    assert_eq!(reopened.last_op(), Some(UNREADABLE - 1));
+}
+
 /// The primary counts each `PrepareOk` toward a commit, and the install can still
 /// drop what a transferring replica vouches for.
 #[compio::test]

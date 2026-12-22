@@ -59,6 +59,9 @@ pub enum OpenMode {
     Create,
     /// Create or truncate a file without requiring read permission.
     CreateWriteOnly,
+    /// Create a new file exclusively (`O_EXCL`) without requiring read permission,
+    /// failing with `AlreadyExists` if the path already exists.
+    CreateNewWriteOnly,
     /// Create a file if absent, preserving the inode and bytes if it exists.
     CreateOrOpen,
 }
@@ -367,15 +370,22 @@ impl DurableStorage for DiskStorage {
     async fn open_data(&self, path: &Path, mode: OpenMode) -> io::Result<DataFile> {
         let mut options = OpenOptions::new();
         let _: &mut OpenOptions = options
-            .read(mode != OpenMode::CreateWriteOnly)
+            .read(!matches!(
+                mode,
+                OpenMode::CreateWriteOnly | OpenMode::CreateNewWriteOnly
+            ))
             .write(mode != OpenMode::Read);
-        if matches!(
-            mode,
-            OpenMode::Create | OpenMode::CreateWriteOnly | OpenMode::CreateOrOpen
-        ) {
-            let _: &mut OpenOptions = options
-                .create(true)
-                .truncate(matches!(mode, OpenMode::Create | OpenMode::CreateWriteOnly));
+        match mode {
+            OpenMode::Create | OpenMode::CreateWriteOnly => {
+                let _: &mut OpenOptions = options.create(true).truncate(true);
+            }
+            OpenMode::CreateNewWriteOnly => {
+                let _: &mut OpenOptions = options.create_new(true);
+            }
+            OpenMode::CreateOrOpen => {
+                let _: &mut OpenOptions = options.create(true);
+            }
+            OpenMode::Read | OpenMode::ReadWrite => {}
         }
         let opened = DataFile::open_with(path, options, self.disk_io).await;
         // A failed read fails only its own request. See `NoteDescriptorExhaustion`.
@@ -1203,5 +1213,23 @@ mod tests {
 
         assert_eq!(std::fs::read(&renamed).unwrap(), b"ori");
         assert_eq!(std::fs::read(&original).unwrap(), b"replacement contents");
+    }
+
+    #[compio::test]
+    async fn given_an_existing_file_when_opened_create_new_write_only_should_refuse_and_keep_bytes()
+    {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("scratch.tmp");
+        std::fs::write(&path, b"existing").unwrap();
+
+        let Err(error) = DiskStorage::default()
+            .open(&path, OpenMode::CreateNewWriteOnly)
+            .await
+        else {
+            panic!("O_EXCL must refuse an existing path");
+        };
+
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&path).unwrap(), b"existing");
     }
 }

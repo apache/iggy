@@ -22,10 +22,10 @@ use super::{
 };
 use crate::stm::StateMachine;
 use consensus::{
-    Consensus, ContradictionSource, Pipeline, PipelineEntry, Plane, PlaneIdentity, PlaneKind,
-    PrepareRollback, ReplicaLogContext, RequestLogEvent, Sequencer, SimEventKind, VsrConsensus,
-    ack_preflight, ack_quorum_reached, build_result_rejection_reply, emit_sim_event,
-    fence_old_prepare_by_commit, panic_if_hash_chain_would_break_in_same_view,
+    Consensus, ContradictionSource, FatalReason, Pipeline, PipelineEntry, Plane, PlaneIdentity,
+    PlaneKind, PrepareRollback, ReplicaLogContext, RequestLogEvent, Sequencer, SimEventKind,
+    VsrConsensus, ack_preflight, ack_quorum_reached, build_result_rejection_reply, emit_sim_event,
+    fatal, fence_old_prepare_by_commit, panic_if_hash_chain_would_break_in_same_view,
     pipeline_prepare_common, replicate_preflight, send_eviction_to_client,
     verify_prepare_integrity,
 };
@@ -226,37 +226,6 @@ where
         if view_ended() {
             return;
         }
-        // Backup: gap check against the JOURNAL head, not the sequencer.
-        //
-        // The two frontiers can disagree. The sequencer is pre-advanced on the
-        // primary by `push_prepare_entry` and re-synced on a backup only after a
-        // successful append, so a replica can carry a sequencer one ahead of what
-        // its WAL holds. Gating admission on it then rejects the very prepare that
-        // would heal the log: a backup with `last_op = 44` refused op 45 because
-        // its sequencer said to expect 46. The primary retransmits that op for the
-        // life of the process, every backup logs an out-of-order gap, it never
-        // reaches a commit quorum, and its client is never answered.
-        //
-        // `max(last_op, snapshot_op)`, never `last_op` alone. A state transfer
-        // installs a snapshot that IS ops `..=snapshot_op` applied and truncates the
-        // WAL above that floor rather than refilling below it, so `last_op` reads the
-        // receiver as needing an op the snapshot already contains and no peer will
-        // send again. That drop
-        // never heals: an offer built on a quiet cluster carries `commit_op ==
-        // snapshot_seq`, so the install lands `commit_min == commit_max`, and
-        // `maybe_request_metadata_repair`, the only path that refills the head,
-        // arms on `commit_min < commit_max`. With the other backup down the primary
-        // needs this replica's ack to commit anything, so the plane stops on a
-        // cluster still inside its quorum.
-        //
-        // The journal is the only frontier that answers "what can be appended
-        // next", which is what this check is for, and the hash-chain verification
-        // below is stated against it too. A prepare at or below the head that this
-        // replica already holds was re-acked and returned above. What reaches HERE
-        // is the next op or a gap, and not every gap is fillable: metadata repair
-        // covers only `commit_min + 1 ..= commit_max`, so an interior hole below
-        // the head and a forward gap above `commit_max` both sit outside it.
-        //
         let is_backup = consensus.is_follower();
         match self
             .prepare_slot_for_append(consensus, journal, &header, current_op, is_backup)
@@ -546,6 +515,12 @@ where
                 return SlotPrep::Stop;
             }
         } else {
+            // An earlier pipelined prepare that failed its superblock persist
+            // unwinds the suffix behind it while those tasks wait on
+            // `journal_gate`. Stop quietly if our claim is already gone.
+            if !consensus.pipeline_holds_entry(header.op, header.checksum) {
+                return SlotPrep::Stop;
+            }
             debug_assert_eq!(
                 header.op, current_op,
                 "primary: sequencer pre-advance broken"
@@ -557,8 +532,9 @@ where
         }
         let needs_record = is_backup || superseded || header.view == consensus.view();
         if needs_record && !self.persist_superblock_if_needed(consensus).await {
-            let error = std::io::Error::other("the superblock does not hold the view state");
-            hand_back_failed_append(consensus, header, &error);
+            if !is_backup {
+                hand_back_unpersisted_primary_prepare(consensus, journal.handle(), header);
+            }
             return SlotPrep::Stop;
         }
         if header.view < consensus.view() && consensus.is_normal() {
@@ -577,9 +553,39 @@ where
     }
 
     /// The gap check of a backup in [`Plane::on_replicate`], against the
-    /// journal head (see the comment at the call), or against the head that is
-    /// left once the `superseded` entry at its op is truncated. Counts and logs
-    /// a drop. Returns whether the prepare leaves a gap and must be dropped.
+    /// journal head (or against the head that is left once the `superseded`
+    /// entry at its op is truncated). Counts and logs a drop. Returns whether
+    /// the prepare leaves a gap and must be dropped.
+    ///
+    /// Checks the journal head rather than the sequencer because the two
+    /// frontiers can disagree. The sequencer is pre-advanced on the primary by
+    /// `push_prepare_entry` and re-synced on a backup only after a successful
+    /// append, so a replica can carry a sequencer one ahead of what its WAL
+    /// holds. Gating admission on it then rejects the very prepare that would
+    /// heal the log: a backup with `last_op = 44` refused op 45 because its
+    /// sequencer said to expect 46. The primary retransmits that op for the
+    /// life of the process, every backup logs an out-of-order gap, it never
+    /// reaches a commit quorum, and its client is never answered.
+    ///
+    /// Uses `max(last_op, snapshot_op)`, never `last_op` alone. A state
+    /// transfer installs a snapshot that IS ops `..=snapshot_op` applied and
+    /// truncates the WAL above that floor rather than refilling below it, so
+    /// `last_op` reads the receiver as needing an op the snapshot already
+    /// contains and no peer will send again. That drop never heals: an offer
+    /// built on a quiet cluster carries `commit_op == snapshot_seq`, so the
+    /// install lands `commit_min == commit_max`, and
+    /// `maybe_request_metadata_repair`, the only path that refills the head,
+    /// arms on `commit_min < commit_max`. With the other backup down the
+    /// primary needs this replica's ack to commit anything, so the plane stops
+    /// on a cluster still inside its quorum.
+    ///
+    /// The journal is the only frontier that answers "what can be appended
+    /// next", which is what this check is for, and the hash-chain verification
+    /// is stated against it too. A prepare at or below the head that this
+    /// replica already holds was re-acked and returned above. What reaches here
+    /// is the next op or a gap, and not every gap is fillable: metadata repair
+    /// covers only `commit_min + 1 ..= commit_max`, so an interior hole below
+    /// the head and a forward gap above `commit_max` both sit outside it.
     fn drops_backup_gap(
         &self,
         consensus: &VsrConsensus<B>,
@@ -616,6 +622,74 @@ enum SlotPrep {
     Proceed,
     AlreadyHeld,
     Stop,
+}
+
+/// Hand back the op of a primary prepare whose view state could not be
+/// persisted to the superblock before its WAL append, along with any later
+/// pipelined prepares waiting behind it on `journal_gate`.
+fn hand_back_unpersisted_primary_prepare<B, J>(
+    consensus: &VsrConsensus<B>,
+    journal: &J,
+    header: &PrepareHeader,
+) where
+    B: MessageBus,
+    J: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+{
+    if header.view != consensus.view() || !consensus.is_normal() {
+        return;
+    }
+    if let Some(last_op) = journal.last_op()
+        && last_op >= header.op
+    {
+        fatal_on_unreconcilable_persist_frontier(
+            consensus,
+            header.op,
+            &format!("WAL already reached op {last_op}"),
+        );
+    }
+    let rollback = consensus.rollback_pipelined_from(header);
+    match rollback {
+        PrepareRollback::Unwound | PrepareRollback::NotPreAdvanced => {
+            warn!(
+                target: "iggy.metadata.diag",
+                plane = "metadata",
+                replica_id = consensus.replica(),
+                op = header.op,
+                operation = ?header.operation,
+                rollback = ?rollback,
+                "superblock does not hold view state; handed back pipelined prepare"
+            );
+        }
+        PrepareRollback::Superseded { .. } => {}
+        PrepareRollback::Overtaken { .. } | PrepareRollback::TailMismatch => {
+            fatal_on_unreconcilable_persist_frontier(
+                consensus,
+                header.op,
+                &format!("{rollback:?}"),
+            );
+        }
+    }
+}
+
+/// Stop the process after a superblock persist failed before a primary WAL
+/// append and the claimed frontier could not be unwound safely.
+fn fatal_on_unreconcilable_persist_frontier<B>(
+    consensus: &VsrConsensus<B>,
+    op: u64,
+    detail: &str,
+) -> !
+where
+    B: MessageBus,
+{
+    fatal(
+        FatalReason::UnreconcilableLogFrontier,
+        &format!(
+            "metadata replica {replica} could not persist view state before op {op} and could \
+             not hand the op back ({detail}); the in-memory frontier is ahead of the WAL with \
+             no local path back, so this node stops and recovers its frontier from the log",
+            replica = consensus.replica(),
+        ),
+    );
 }
 
 /// Hand back the op of a prepare whose journal append failed, for

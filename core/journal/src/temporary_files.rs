@@ -52,10 +52,14 @@ impl<S: DurableStorage + Clone + 'static> TmpFileGuard<S> {
                 storage: storage.clone(),
                 cleanup: Some((path.clone(), permit)),
             };
-            let result = match storage.open(&path, OpenMode::CreateWriteOnly).await {
+            let result = match storage.open(&path, OpenMode::CreateNewWriteOnly).await {
                 Ok(file) => Ok((file, guard)),
                 Err(error) => {
-                    guard.cleanup().await;
+                    if error.kind() == io::ErrorKind::AlreadyExists {
+                        guard.defuse();
+                    } else {
+                        guard.cleanup().await;
+                    }
                     Err(error)
                 }
             };

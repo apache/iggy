@@ -55,13 +55,19 @@ async fn given_a_poisoned_metadata_journal_when_a_step_would_act_on_it_should_st
             .stdin(Stdio::null())
             .output()
             .unwrap();
+        let stderr = String::from_utf8_lossy(&child.stderr);
         assert_eq!(
             child.status.code(),
             Some(i32::from(
                 FatalReason::MetadataJournalPoisoned.exit_status()
             )),
-            "{step}: {}",
-            String::from_utf8_lossy(&child.stderr)
+            "{step}: {stderr}"
+        );
+        assert!(
+            stderr.contains("drain: parent dir fsync")
+                && stderr.contains("metadata.wal")
+                && stderr.contains("Permission denied"),
+            "{step}: expected poison stage, WAL path, and io::Error in stderr: {stderr}"
         );
     }
 }
