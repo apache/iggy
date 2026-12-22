@@ -58,6 +58,10 @@ pub enum TransferCancel {
     ViewTruncation,
     /// The grant expired, or the partition no longer matches it.
     NotCurrent,
+    /// The link to the target went down.
+    TargetDown,
+    /// The partition drains for a replica move, or the cut of one is open.
+    MoveDrain,
     /// The I/O work of the partition failed.
     IoFailure,
     /// A state transfer replaces the history of this replica.
@@ -266,7 +270,7 @@ where
     pub fn defer_primary_transfer(&mut self, request: crate::PreparedPrimaryTransfer) -> bool {
         if self.transition.is_some()
             || !self.deferred_views.is_empty()
-            || !self.primary_transfer_is_current(&request)
+            || self.primary_transfer_refusal(&request).is_some()
             // A cut journaled above the commit point was proposed in a
             // drain, which each lane turn checks, so only a grant scans the
             // journal for one.
@@ -318,8 +322,13 @@ where
         )
     }
 
-    fn primary_transfer_is_current(&self, request: &crate::PreparedPrimaryTransfer) -> bool {
-        request.is_active_at(self.consensus.message_bus().monotonic_now())
+    /// Why the partition refuses the transfer of `request` now, `None` while
+    /// it can start.
+    fn primary_transfer_refusal(
+        &self,
+        request: &crate::PreparedPrimaryTransfer,
+    ) -> Option<TransferCancel> {
+        let current = request.is_active_at(self.consensus.message_bus().monotonic_now())
             && request.created_revision == self.created_revision()
             // A grant computed before a move names a view of the old voter set.
             && request.configuration_epoch == self.consensus.configuration_epoch()
@@ -332,9 +341,6 @@ where
                 .members()
                 .member(request.target)
                 .is_some_and(|target| target != self.consensus.primary_index(self.consensus.view()))
-            // A view change aimed at a node that went away holds the group
-            // until its status timeout, so the drain ends at once instead.
-            && self.consensus.message_bus().replica_is_up(request.target)
             && self.consensus.is_normal()
             && !self.consensus.has_ceded_primaryship()
             && !self.consensus.is_transferring()
@@ -342,13 +348,25 @@ where
             && self.fatal.is_none()
             && !self.materialization_missing
             && !self.io_active.is_retiring()
-            && !self.is_shutting_down()
-            // A transfer would end the drain or the cut of a move early, and
-            // the next primary would start the staging of the move again.
-            && self.handover_drain.is_none()
-            && self
+            && !self.is_shutting_down();
+        if !current {
+            return Some(TransferCancel::NotCurrent);
+        }
+        // A view change aimed at a node that went away holds the group until
+        // its status timeout, so the drain ends at once instead.
+        if !self.consensus.message_bus().replica_is_up(request.target) {
+            return Some(TransferCancel::TargetDown);
+        }
+        // A transfer would end the drain or the cut of a move early, and the
+        // next primary would start the staging of the move again.
+        if self.handover_drain.is_some()
+            || self
                 .handover()
-                .is_none_or(|handover| handover.open_cut().is_none())
+                .is_some_and(|handover| handover.open_cut().is_some())
+        {
+            return Some(TransferCancel::MoveDrain);
+        }
+        None
     }
 
     /// Cancels the deferred primary transfer if it is still `request`, so a
@@ -380,7 +398,7 @@ where
             target: "partitions::iggy_partition",
             namespace_raw = self.namespace().inner(),
             created_revision = request.created_revision,
-            view = request.expected_view,
+            previous_view = request.expected_view,
             target = request.target,
             ?cause,
             "cancelled a deferred primary transfer"
@@ -501,9 +519,9 @@ where
         config: &PartitionsConfig,
     ) -> Result<crate::PartitionIoStep, IggyError> {
         if let Some(PendingPartitionTransition::PrimaryTransfer { request, .. }) = &self.transition
-            && !self.primary_transfer_is_current(request)
+            && let Some(cause) = self.primary_transfer_refusal(request)
         {
-            self.cancel_primary_transfer(TransferCancel::NotCurrent);
+            self.cancel_primary_transfer(cause);
         }
         if self.transition.is_none() && !self.deferred_views.is_empty() {
             self.transition = Some(PendingPartitionTransition::View { drain: None });

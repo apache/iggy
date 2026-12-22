@@ -18,6 +18,7 @@
 use super::shedding::{send_to_sleep, set_overloaded};
 use super::*;
 use consensus::Status;
+use server_common::tracing_capture::{logged_events, logged_events_while};
 
 fn ready_partition(replica: u8) -> (IggyPartition<Rc<RecordingBus>>, PrimaryRebalanceHeader) {
     let (shard, _inbox) = owner();
@@ -220,6 +221,16 @@ pub(super) fn insert_led_partition(shard: &TestShard, namespace: IggyNamespace) 
 
 /// A group in normal status in `view`, with its metadata and its route.
 pub(super) fn insert_partition(shard: &TestShard, namespace: IggyNamespace, view: u32) {
+    insert_group(
+        shard,
+        namespace,
+        view,
+        shard.partition_consensus.replica_count,
+    );
+}
+
+/// [`insert_partition`] for a group of `replicas` members.
+fn insert_group(shard: &TestShard, namespace: IggyNamespace, view: u32, replicas: u8) {
     let streams = shard.plane.metadata().mux_stm.streams();
     streams.seed_namespace(namespace, namespace.inner(), 0);
     let created_revision = streams.created_revision_for_namespace(namespace).unwrap();
@@ -230,7 +241,7 @@ pub(super) fn insert_partition(shard: &TestShard, namespace: IggyNamespace, view
     let mut consensus = VsrConsensus::new(
         CLUSTER,
         0,
-        shard.partition_consensus.replica_count,
+        replicas,
         namespace.inner(),
         Rc::clone(&shard.bus),
         LocalPipeline::new(),
@@ -816,6 +827,89 @@ async fn given_a_view_frame_that_cancelled_a_handoff_when_it_still_waits_should_
     shard.tick_primary_handoff();
     let partition = partitions.get_by_ns(&namespace).unwrap();
     assert!(partition.primary_transfer_pending());
+}
+
+/// Only the group that waits for a heartbeat timeout once the node stops is
+/// worth a warning. A partition with one replica has no member to take it.
+#[test]
+fn given_partitions_the_node_still_leads_when_a_shutdown_pass_ends_should_warn_only_of_groups() {
+    for (replicas, warned) in [(1, None), (REPLICAS, Some("1"))] {
+        let (shard, _inbox) = owner();
+        insert_group(&shard, IggyNamespace::new(1, 1, 0), 0, replicas);
+        shard.bus.links_down.set((1 << SOURCE) | (1 << TARGET));
+        shard.begin_primary_handoff();
+
+        let events = logged_events(|| shard.tick_primary_handoff());
+
+        assert!(!shard.primary_handoff_pending());
+        let warning = events
+            .iter()
+            .find(|event| event.level == tracing::Level::WARN);
+        assert_eq!(
+            warning.and_then(|event| event.field("partitions")),
+            warned,
+            "{replicas} replicas"
+        );
+    }
+}
+
+/// The pass keeps a cancelled handoff until its next tick, and a grant of the
+/// coordinator can apply before that.
+#[compio::test]
+async fn given_a_grant_after_a_cancelled_handoff_when_it_applies_should_log_the_coordinator_as_its_origin()
+ {
+    for (granted, origin) in [(false, "shutdown"), (true, "coordinator")] {
+        let (shard, _inbox) = owner();
+        let namespace = IggyNamespace::new(1, 1, 0);
+        insert_led_partition(&shard, namespace);
+        shard.begin_primary_handoff();
+        answer_heartbeats(&shard, &[SOURCE, TARGET], 0);
+        shard.tick_primary_handoff();
+        let mut request = handed_off_transfer(&shard);
+        let partition = shard.plane.partitions().get_mut_by_ns(&namespace).unwrap();
+        assert!(partition.cancel_primary_transfer_of(&request));
+        if granted {
+            request.expires_at += Duration::from_millis(10);
+        }
+
+        // A view change sends votes that this bus does not record.
+        shard.bus.disconnected.set(true);
+        let ((), events) =
+            logged_events_while(shard.apply_primary_transfer(namespace, request)).await;
+
+        let logged: Vec<_> = events
+            .iter()
+            .filter_map(|event| event.field("origin"))
+            .collect();
+        assert_eq!(logged, [origin]);
+    }
+}
+
+/// The log is the only place that shows why a transfer moved no primary.
+#[compio::test]
+async fn given_a_transfer_that_ends_in_its_drain_when_it_is_cancelled_should_log_the_cause() {
+    for cause in ["NotCurrent", "TargetDown", "MoveDrain"] {
+        let (shard, _inbox) = owner();
+        let namespace = IggyNamespace::new(1, 1, 0);
+        insert_led_partition(&shard, namespace);
+        let partitions = shard.plane.partitions();
+        let request = transfer_to_target(&shard, namespace);
+        let partition = partitions.get_mut_by_ns(&namespace).unwrap();
+        assert!(partition.defer_primary_transfer(request));
+        match cause {
+            "NotCurrent" => shard.bus.now.set(Some(request.expires_at)),
+            "TargetDown" => shard.bus.links_down.set(1 << TARGET),
+            _ => partition.begin_handover_drain(request.expires_at),
+        }
+
+        let (_step, events) = logged_events_while(partition.resume_io(partitions.config())).await;
+
+        let logged: Vec<_> = events
+            .iter()
+            .filter_map(|event| event.field("cause"))
+            .collect();
+        assert_eq!(logged, [cause]);
+    }
 }
 
 /// The transfer that the pass in progress asked for first.

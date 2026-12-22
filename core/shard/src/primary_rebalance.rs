@@ -2529,7 +2529,7 @@ where
             previous_view = request.expected_view,
             view = consensus.view(),
             target = request.target,
-            origin = self.primary_transfer_origin(namespace),
+            origin = self.primary_transfer_origin(namespace, &request),
             "moving a partition primary to its target"
         );
         partition.primary_tenure.note_handoff(request.expected_view);

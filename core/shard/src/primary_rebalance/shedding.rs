@@ -78,9 +78,15 @@ where
                 next_pass: now + SHED_PASS_INTERVAL,
             };
         }
-        // Each partition it still leads waits for a heartbeat timeout once
-        // the node stops.
-        let led = self.local_primaries().len();
+        // Each group it still leads waits for a heartbeat timeout once the node
+        // stops. A partition with one replica has no member to take it.
+        let partitions = self.plane.partitions();
+        let led = self
+            .local_primaries()
+            .iter()
+            .filter_map(|namespace| partitions.peek_by_ns(namespace))
+            .filter(|partition| partition.consensus().replica_count() > 1)
+            .count();
         if led > 0 {
             tracing::warn!(
                 shard = self.id,
@@ -174,14 +180,23 @@ where
         };
     }
 
-    /// What asked for the primary transfer of `namespace`, as logs name it.
-    pub(super) fn primary_transfer_origin(&self, namespace: IggyNamespace) -> &'static str {
+    /// What asked for the transfer `request` of the primary of `namespace`, as
+    /// logs name it. The pass keeps a cancelled handoff until its next tick, so
+    /// a grant can apply while the pass still lists the partition.
+    pub(super) fn primary_transfer_origin(
+        &self,
+        namespace: IggyNamespace,
+        request: &PreparedPrimaryTransfer,
+    ) -> &'static str {
         match &*self.primary_handoff.borrow() {
             PrimaryHandoff::Walking {
                 shedding,
                 handed_off,
                 ..
-            } if handed_off.iter().any(|(handed, _)| *handed == namespace) => {
+            } if handed_off
+                .iter()
+                .any(|(handed, asked)| *handed == namespace && asked == request) =>
+            {
                 if *shedding {
                     "overload"
                 } else {
