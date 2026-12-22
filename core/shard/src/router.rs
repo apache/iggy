@@ -729,11 +729,7 @@ where
         self.record_pump_tick(lateness);
         self.tick_metadata().await;
         self.tick_primary_shedding();
-        for request in self.handover_submissions() {
-            let (reply, _unread) = crate::channel(1);
-            self.dispatch_partition_submit(request, reply, None, None)
-                .await;
-        }
+        self.drive_handovers().await;
         if let Some(fault) = self.tick_partitions(namespace_scratch).await {
             return Some(fault);
         }

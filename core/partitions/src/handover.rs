@@ -690,6 +690,22 @@ where
         Some((applied, checksum, view))
     }
 
+    /// Whether a restarted copy would still prove the committed cut. This is
+    /// what an ack of the cut promises, but a copy can apply the cut before
+    /// it acks it.
+    #[must_use]
+    pub fn cut_survives_restart(&self) -> bool {
+        self.wal_keeps_log_view()
+            && self
+                .handover()
+                .and_then(Handover::open_cut)
+                .is_some_and(|cut| {
+                    self.persistence
+                        .as_ref()
+                        .is_none_or(|wal| wal.is_durable_through(cut.op))
+                })
+    }
+
     /// Advance the commit point to `cut_op` unless an op this copy journaled
     /// above it fails to chain down from the cut that metadata recorded, so a
     /// divergent suffix never applies. Holes stay for repair to fill. Returns
@@ -839,23 +855,14 @@ where
             })
     }
 
-    /// Records that learner `node` was served this group's history through `op`.
+    /// Records the applied prefix that learner `node` confirmed.
     pub fn note_staged(&self, node: u8, op: u64) {
         let mut staged = self.staged_learners.borrow_mut();
         let through = staged.get_or_insert_default().entry(node).or_default();
         *through = (*through).max(op);
     }
 
-    /// Records that learner `node` took this group's view. The view carries no
-    /// op, so it is all the committed history only while nothing is committed.
-    pub fn note_view_served(&self, node: u8) {
-        if self.consensus().commit_min() == 0 {
-            self.note_staged(node, 0);
-        }
-    }
-
-    /// Whether learner `node` was served the committed history of this group
-    /// up to at most `lag` ops.
+    /// An empty prefix only confirms an empty group, even within the lag.
     #[must_use]
     pub fn learner_staged(&self, node: u8, lag: u64) -> bool {
         let commit = self.consensus().commit_min();
@@ -863,7 +870,9 @@ where
             .borrow()
             .as_ref()
             .and_then(|staged| staged.get(&node))
-            .is_some_and(|through| through.saturating_add(lag) >= commit)
+            .is_some_and(|through| {
+                commit == 0 || (*through > 0 && through.saturating_add(lag) >= commit)
+            })
     }
 
     /// Forgets the progress of every node `stages` no longer names.
@@ -934,7 +943,11 @@ where
     /// Enter the target of the cut this replica committed, at `target_view`,
     /// the first view of the target that metadata recorded with the cut.
     /// The caller persists the superblock before the replica votes, as for
-    /// any view change.
+    /// any view change. Entry drops what the replica holds for the source:
+    /// the view-change frames that wait for history writes, which count the
+    /// source's views and members, the object store work it began as a
+    /// source primary, whose view can have the number of the target view,
+    /// and the transfers it serves, which name their peers as the source does.
     ///
     /// # Errors
     /// If no cut is open, this replica already left the source, or consensus
@@ -953,6 +966,9 @@ where
         }
         self.consensus_mut()
             .enter_configuration(open.cut.target, target_view)?;
+        self.drop_old_epoch_views();
+        self.drop_tier_work_of_view();
+        self.drop_served_transfers();
         // The open cut seals the group until its confirmation, so the drain is over.
         self.end_handover_drain();
         self.publish_poll_visibility();

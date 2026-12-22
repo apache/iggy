@@ -47,7 +47,8 @@ if [[ "$partition" != storage ]]; then
   revision_edge_11=3d9ba6185679b4a397f06766ff64a4f77d7d7459
   revision_edge_12=c697aabeccc6374d49b39c7afd02d7cac741fc27
   revision_edge_13=96cac3ac56f15bd6c19ac15a1f1b13e8e33f4a82
-  for edge in 11 12 13; do
+  revision_edge_14=787383138138317c2b5e7537185d75ca6f46a849
+  for edge in 11 12 13 14; do
     tag="refs/tags/server-0.10.1-edge.$edge"
     pin="revision_edge_$edge"
     if git -C "$repo" show-ref --verify --quiet "$tag"; then
@@ -326,7 +327,7 @@ run_case() {
       echo "$description reported $link_endpoints of 8 replica-link endpoints" >&2
       exit 1
     fi
-    if [[ "$selector" == "$stopped_voters" || "$selector" == "$protocol_restart" || "$selector" == cluster::partition_move_storage::given_edge_*_wire_*_when_restarting_on_edge_13_wire_20_should_reopen_all_three_disks ]]; then
+    if [[ "$selector" == "$stopped_voters" || "$selector" == "$protocol_restart" || "$selector" == cluster::partition_move_storage::given_edge_*_wire_*_when_restarting_on_edge_*_wire_*_should_reopen_all_three_disks ]]; then
       require_lines "$description" "$log" 1 'three entry nodes recovered the WAL tail'
       require_lines "$description" "$log" 1 'reopened cluster accepted offset 20'
     fi
@@ -438,11 +439,12 @@ if [[ "$partition" != storage ]]; then
   build_historical 17 "$revision_17"
   build_historical 17 "$revision_edge_9" edge9
   build_historical 17 "$revision_edge_10" edge10
-  "$history/edge9/iggy-server" --version | grep -Fqw 0.10.1-edge.9
-  "$history/edge10/iggy-server" --version | grep -Fqw 0.10.1-edge.10
+  grep -Fqw 0.10.1-edge.9 <<<"$("$history/edge9/iggy-server" --version)"
+  grep -Fqw 0.10.1-edge.10 <<<"$("$history/edge10/iggy-server" --version)"
   build_historical 18 "$revision_edge_11" edge11
   build_historical 18 "$revision_edge_12" edge12
   build_historical 19 "$revision_edge_13" edge13
+  build_historical 20 "$revision_edge_14" edge14
 fi
 
 rm -rf -- "$scratch/history-target"
@@ -614,16 +616,17 @@ use_pair 15 16
 candidate_case 'Revision 16 preflight and restart of stopped revision 15 voters' "$stopped_voters" ignored evidence
 use_pair 16 17
 candidate_case 'Revision 17 preflight and restart of stopped revision 16 voters' "$stopped_voters" ignored evidence
-for edge in 4 11 12 13; do
+for edge in 4 11 12 13 14; do
   case "$edge" in
     4) select_build OLD 17 ;;
     11) select_build OLD edge11 18 ;;
     12) select_build OLD edge12 18 ;;
     13) select_build OLD edge13 19 ;;
+    14) select_build OLD edge14 20 ;;
   esac
   select_build NEW candidate
   restart=$(catalog_test "EDGE_${edge}_RESTART_EVIDENCE")
-  candidate_case "Edge.$edge to wire 20 edge.14 stopped restart" "$restart" ignored evidence
+  candidate_case "Edge.$edge to wire 21 edge.15 stopped restart" "$restart" ignored evidence
 done
 use_pair edge9 candidate
 candidate_case 'Candidate preflight and restart of stopped server 0.10.1-edge.9 voters' "$stopped_voters" ignored evidence
@@ -640,8 +643,8 @@ build_rolling_pair
 candidate_case 'Isolated two-build rolling restart and rollback' 'cluster::rolling::given_two_compatible_test_builds_when_rolling_every_order_should_preserve_each_ledger' ignored evidence
 wait_for_cases
 
-if [[ $evidence_cases != 14 ]]; then
-  echo "Incomplete upgrade evidence: $evidence_cases of 14 cases passed" >&2
+if [[ $evidence_cases != 15 ]]; then
+  echo "Incomplete upgrade evidence: $evidence_cases of 15 cases passed" >&2
   exit 1
 fi
-report 'Upgrade evidence passed (14 exact test executions including the wire 18 protocol change and six stopped builds restarting on wire 20).'
+report 'Upgrade evidence passed (15 exact test executions including the wire 18 protocol change and seven stopped builds restarting on wire 21).'
