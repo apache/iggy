@@ -159,6 +159,7 @@ pub enum JoinStep {
 /// What [`finish_replacement`] needs to answer a replaced static member, or to put the member it
 /// replaced back.
 pub struct Replacement {
+    generation_id: i32,
     instance_id: StrBytes,
     old_member_id: StrBytes,
     new_member_id: StrBytes,
@@ -2532,6 +2533,7 @@ fn replace_static(
                 group.mark_synced(&new_member_id);
                 group.bump();
                 let replacement = Replacement {
+                    generation_id: group.generation_id,
                     instance_id,
                     old_member_id: old_member_id.clone(),
                     _waiting: group.waiting(&new_member_id),
@@ -2559,6 +2561,11 @@ fn replace_static(
 /// as Kafka does, and it gets the refusal with no member id. A member that another join of its
 /// instance replaced meanwhile gets `FENCED_INSTANCE_ID`, and one whose instance left gets
 /// `UNKNOWN_MEMBER_ID`. A group that is gone answers the refusal of the store, else `gone`.
+///
+/// Once a rebalance opened during the store, the new member id stays, also after a refusal. The
+/// leader can already assign to it, and the member takes it over when it joins again. While that
+/// rebalance is open, a stored member gets `UNKNOWN_MEMBER_ID` to join again at once. Java clients
+/// before 2.8 throw on `REBALANCE_IN_PROGRESS` in a `JoinGroup` answer.
 pub fn finish_replacement(
     groups: &mut Groups,
     group_id: &StrBytes,
@@ -2577,10 +2584,18 @@ pub fn finish_replacement(
     }
     // As in `finish_store`.
     group.restart_session(&replacement.new_member_id, now);
+    let unchanged =
+        group.phase == Phase::Stable && group.generation_id == replacement.generation_id;
     match stored {
-        Ok(()) => group.replaced_result(&replacement),
+        Ok(()) if unchanged => group.replaced_result(&replacement),
+        Ok(()) if group.phase == Phase::PreparingRebalance => {
+            JoinResult::error(ERROR_UNKNOWN_MEMBER_ID, StrBytes::new())
+        }
+        Ok(()) => group.current_generation_result(&replacement.new_member_id),
         Err(refusal) => {
-            group.undo_replacement(replacement, now);
+            if unchanged {
+                group.undo_replacement(replacement, now);
+            }
             JoinResult::error(refusal, StrBytes::new())
         }
     }

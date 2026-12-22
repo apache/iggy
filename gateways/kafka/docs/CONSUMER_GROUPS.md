@@ -271,8 +271,10 @@ a warning. A gateway with `IGGY_KAFKA_COORDINATOR_LOG=true` does not start. The 
   stays `CompletingRebalance` until the record is read back, so no member learns its assignment
   before it is stored. Kafka does the same. A static member that takes its instance id over in
   `Stable` is stored too, before it learns its new member id, as in Kafka. A failed store puts the
-  old member back. Other joins and leaves between generations are not stored, as in Kafka. A
-  group whose members are all gone leaves the log within 5 s.
+  old member back, except when a rebalance opened during the store. Then the new id stays, because
+  the leader can already assign to it, and the member takes that id over with its next join. Other
+  joins and leaves between generations are not stored, as in Kafka. A group whose members are all
+  gone leaves the log within 5 s.
 - Every write is checked. The owner reads each record it appends. When a newer claim comes before
   the record, the record does not count, and the owner answers `NOT_COORDINATOR` (16) and stops
   serving the partition. A load skips each record of an older claim that comes after a newer

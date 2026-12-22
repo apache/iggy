@@ -1241,12 +1241,13 @@ mod tests {
         }
     }
 
-    /// The sync of `leader` that assigns each of `members` a blob that holds its member id.
-    fn leader_sync(leader: &JoinResult, members: &[&JoinResult]) -> SyncRequest {
+    /// The sync of `leader`, which assigns to each member of its roster.
+    fn leader_sync(leader: &JoinResult) -> SyncRequest {
         SyncRequest {
-            assignments: members
+            assignments: leader
+                .members
                 .iter()
-                .map(|member| (member.member_id.clone(), assignment_of(member)))
+                .map(|member| (member.member_id.clone(), assignment_of(&member.member_id)))
                 .collect(),
             ..follower_sync(leader)
         }
@@ -1264,8 +1265,9 @@ mod tests {
         }
     }
 
-    fn assignment_of(member: &JoinResult) -> Bytes {
-        Bytes::copy_from_slice(member.member_id.as_bytes())
+    /// What [`leader_sync`] assigns to `member_id`.
+    fn assignment_of(member_id: &StrBytes) -> Bytes {
+        Bytes::copy_from_slice(member_id.as_bytes())
     }
 
     /// A commit made outside the group protocol, as admin tools send.
@@ -1420,7 +1422,7 @@ mod tests {
                     .store(false, std::sync::atomic::Ordering::Release);
             }
 
-            let synced = coordinator.sync(leader_sync(&joined, &[&joined])).await;
+            let synced = coordinator.sync(leader_sync(&joined)).await;
 
             assert_eq!(synced.error, ERROR_REBALANCE_IN_PROGRESS);
             assert_eq!(
@@ -1594,11 +1596,11 @@ mod tests {
         stores: &mut mpsc::UnboundedReceiver<HeldStore>,
     ) -> (JoinResult, JoinResult) {
         let (leader, follower) = joined_pair(coordinator).await;
-        let leader_answer = spawn_sync(coordinator, leader_sync(&leader, &[&leader, &follower]));
+        let leader_answer = spawn_sync(coordinator, leader_sync(&leader));
         stores.recv().await.unwrap().send(Ok(())).unwrap();
         assert_eq!(leader_answer.await.unwrap().error, ERROR_NONE);
         let synced = coordinator.sync(follower_sync(&follower)).await;
-        assert_eq!(synced.assignment, assignment_of(&follower));
+        assert_eq!(synced.assignment, assignment_of(&follower.member_id));
         (leader, follower)
     }
 
@@ -1609,7 +1611,7 @@ mod tests {
      {
         let (coordinator, mut stores) = coordinator_with_held_stores();
         let (leader, follower) = joined_pair(&coordinator).await;
-        let leader_answer = spawn_sync(&coordinator, leader_sync(&leader, &[&leader, &follower]));
+        let leader_answer = spawn_sync(&coordinator, leader_sync(&leader));
         let store = stores.recv().await.unwrap();
         let follower_answer = spawn_sync(&coordinator, follower_sync(&follower));
 
@@ -1619,7 +1621,7 @@ mod tests {
         assert_eq!(leader_answer.await.unwrap().error, ERROR_NONE);
         let synced = follower_answer.await.unwrap();
         assert_eq!(synced.error, ERROR_NONE);
-        assert_eq!(synced.assignment, assignment_of(&follower));
+        assert_eq!(synced.assignment, assignment_of(&follower.member_id));
         assert_eq!(heartbeat(&coordinator, &leader).await, ERROR_NONE);
         assert_eq!(heartbeat(&coordinator, &follower).await, ERROR_NONE);
     }
@@ -1630,7 +1632,7 @@ mod tests {
     async fn given_a_refused_store_that_outlasts_the_session_should_keep_the_leader_a_member() {
         let (coordinator, mut stores) = coordinator_with_held_stores();
         let leader = coordinator.join(&join_request("orders")).await;
-        let answer = spawn_sync(&coordinator, leader_sync(&leader, &[&leader]));
+        let answer = spawn_sync(&coordinator, leader_sync(&leader));
         let store = stores.recv().await.unwrap();
 
         tokio::time::sleep(Duration::from_secs(11)).await;
@@ -1664,8 +1666,44 @@ mod tests {
         assert_eq!(returned.error, ERROR_NONE);
         assert_eq!(returned.generation_id, follower.generation_id);
         let synced = coordinator.sync(follower_sync(&returned)).await;
-        assert_eq!(synced.assignment, assignment_of(&follower));
+        assert_eq!(synced.assignment, assignment_of(&follower.member_id));
         assert_eq!(heartbeat(&coordinator, &leader).await, ERROR_NONE);
+    }
+
+    /// The rebalance timeout is shorter than the store takes, so a generation forms with the new
+    /// member id in the leader's roster before the store is refused. The old id must not come back:
+    /// the leader's assignment would find no member, and nobody would consume those partitions.
+    #[tokio::test(start_paused = true)]
+    async fn given_a_generation_formed_before_a_takeover_is_refused_should_assign_to_the_member() {
+        let (coordinator, mut stores) = coordinator_with_held_stores();
+        let (leader, _) = stable_pair(&coordinator, &mut stores).await;
+        let refused = spawn_join(&coordinator, static_join());
+        let takeover = stores.recv().await.unwrap();
+
+        let formed = coordinator.join(&rejoin(&leader)).await;
+        assert_eq!(formed.generation_id, leader.generation_id + 1);
+        takeover.send(Err(ERROR_COORDINATOR_NOT_AVAILABLE)).unwrap();
+        assert_eq!(
+            refused.await.unwrap().error,
+            ERROR_COORDINATOR_NOT_AVAILABLE
+        );
+        let leader_answer = spawn_sync(&coordinator, leader_sync(&formed));
+        stores.recv().await.unwrap().send(Ok(())).unwrap();
+        assert_eq!(leader_answer.await.unwrap().error, ERROR_NONE);
+
+        let returning = spawn_join(&coordinator, static_join());
+        stores.recv().await.unwrap().send(Ok(())).unwrap();
+        let returned = returning.await.unwrap();
+        assert_eq!(returned.error, ERROR_NONE);
+        let synced = coordinator.sync(follower_sync(&returned)).await;
+
+        let assigned = formed
+            .members
+            .iter()
+            .find(|member| member.group_instance_id.is_some())
+            .expect("an absent static member stays in the roster");
+        assert_eq!(synced.error, ERROR_NONE);
+        assert_eq!(synced.assignment, assignment_of(&assigned.member_id));
     }
 
     #[tokio::test]
