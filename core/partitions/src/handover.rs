@@ -31,8 +31,8 @@ use crate::state_machine::{
 use crate::{IggyPartition, SegmentLocation};
 use consensus::le_cursor::LeCursor;
 use consensus::{
-    ConfigurationEpoch, EntryError, GroupConfiguration, LocalPipeline, REPLICAS_MAX, ReplicaSet,
-    Sequencer,
+    ConfigurationEpoch, Consensus, EntryError, GroupConfiguration, LocalPipeline, REPLICAS_MAX,
+    ReplicaSet, Sequencer,
 };
 use iggy_binary_protocol::primitives::cluster::PartitionStoreBlocker;
 use iggy_binary_protocol::{HEADER_SIZE, Operation, PrepareHeader, RoutedRequestHeader};
@@ -757,6 +757,17 @@ where
     #[must_use]
     pub const fn handover_drain_deadline(&self) -> Option<Instant> {
         self.handover_drain
+    }
+
+    /// Whether this primary refuses a transfer of its primary only until its
+    /// move goes on: the drain runs, or the cut is open.
+    #[must_use]
+    pub fn move_refuses_transfer(&self) -> bool {
+        let consensus = self.consensus();
+        consensus.is_primary()
+            && consensus.is_normal()
+            && !consensus.has_ceded_primaryship()
+            && (self.handover_drain.is_some() || self.open_cut().is_some())
     }
 
     /// # Errors

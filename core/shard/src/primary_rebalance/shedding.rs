@@ -281,8 +281,14 @@ where
             };
             // A transfer would end the drain of a move early. A node that
             // leaves still hands the partition off, or it would lead it until
-            // the move ends, which a stalled move never does.
-            if *shedding && self.replicas_move(namespace, partition.created_revision()) {
+            // the move ends, which a stalled move never does. The partition
+            // refuses while it drains or its cut is open, so it waits for that.
+            if *shedding {
+                if self.replicas_move(namespace, partition.created_revision()) {
+                    continue;
+                }
+            } else if partition.move_refuses_transfer() {
+                remaining.push_front(namespace);
                 continue;
             }
             let consensus = partition.consensus();

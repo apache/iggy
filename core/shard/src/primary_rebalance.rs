@@ -302,7 +302,9 @@ pub enum PrimaryHandoff {
         /// ends when the node recovers, and a later pass hands off what the
         /// shard took since.
         shedding: bool,
-        /// A partition still awaiting heartbeat answers goes to the back.
+        /// A partition still awaiting heartbeat answers goes to the back, and
+        /// so does one that a node that leaves cannot hand off before its
+        /// replica move goes on.
         remaining: VecDeque<IggyNamespace>,
         /// Partitions whose handoff started and still needs this node, each
         /// with the transfer it asked for. The pass waits for one until a
