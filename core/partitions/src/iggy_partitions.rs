@@ -2620,10 +2620,16 @@ where
         self.with_partition(namespace, |partition| {
             let consensus = partition.consensus();
             let up_to_offset = partition.nth_oldest_sealed_end_offset(count);
+            // A sealed source handed the partition to its target, and a copy
+            // whose history this fence deleted no longer owns the incarnation
+            // the delete names: either must report itself behind so the resolve
+            // goes to a copy that still owns the history.
             let lagging = !consensus.applied_view_start()
                 || consensus.is_follower()
                 || !consensus.is_normal()
                 || consensus.is_transferring()
+                || partition.sealed_source()
+                || partition.history_deleted()
                 || (up_to_offset.is_none() && consensus.commit_min() < consensus.commit_max());
             (up_to_offset, lagging, partition.created_revision())
         })
