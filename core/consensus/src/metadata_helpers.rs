@@ -479,6 +479,12 @@ where
         && !consensus.has_ceded_primaryship()
         && consensus.is_normal()
         && !consensus.is_transferring()
+        // A primary that voted in a higher view acknowledges nothing in this
+        // one, so admitting a client write here would accept an op it can
+        // never self-ack. Gate on `!acks_fenced()` alone, not the full
+        // `may_acknowledge()`: the latter also demands a history record and
+        // would wrongly refuse a legitimately empty primary.
+        && !consensus.acks_fenced()
 }
 
 /// Build + best-effort send `Eviction`. `SendError` dropped: eviction is
@@ -1178,6 +1184,42 @@ mod tests {
         recovering.set_state_transfer_stage(crate::StateTransferStage::Idle);
         recovering.advance_commit_max(5);
         assert!(!is_caught_up_primary_except_barrier(&recovering));
+    }
+
+    // Defense in depth: a primary that reached this view carrying a vote in a
+    // higher one acknowledges nothing here, so the admission gates must refuse
+    // it however it became primary. An unfenced primary of equal standing
+    // still admits.
+    #[test]
+    fn given_fenced_primary_when_checking_admission_gates_should_refuse() {
+        let fenced = VsrConsensus::new(1, 0, 3, 0, ClientSpyBus::new(), LocalPipeline::new());
+        fenced.init();
+        assert!(fenced.is_primary());
+        assert!(fenced.is_normal());
+        assert!(!fenced.is_transferring());
+        assert_eq!(fenced.commit_min(), fenced.commit_max());
+        // Not fenced yet: every gate opens.
+        assert!(is_caught_up_primary(&fenced));
+        assert!(is_settled_primary(&fenced));
+        assert!(is_caught_up_primary_except_barrier(&fenced));
+
+        fenced.fence_acks_for_tests();
+        assert!(fenced.acks_fenced());
+        // Still a normal, unceded, settled primary, yet it may not acknowledge.
+        assert!(fenced.is_primary());
+        assert!(fenced.is_normal());
+        assert!(!fenced.is_transferring());
+        assert!(!is_caught_up_primary(&fenced));
+        assert!(!is_settled_primary(&fenced));
+        assert!(!is_caught_up_primary_except_barrier(&fenced));
+
+        // A healthy, non-fenced primary of the same standing still admits.
+        let healthy = VsrConsensus::new(1, 0, 3, 0, ClientSpyBus::new(), LocalPipeline::new());
+        healthy.init();
+        assert!(!healthy.acks_fenced());
+        assert!(is_caught_up_primary(&healthy));
+        assert!(is_settled_primary(&healthy));
+        assert!(is_caught_up_primary_except_barrier(&healthy));
     }
 
     #[test]

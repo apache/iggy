@@ -1377,6 +1377,14 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         self.view.get() < self.vote_view.get()
     }
 
+    /// Raise `vote_view` above `view` so [`acks_fenced`](Self::acks_fenced)
+    /// holds without disturbing status, to reach the fenced-primary state a
+    /// sibling module cannot set through the private field.
+    #[cfg(test)]
+    pub(crate) fn fence_acks_for_tests(&self) {
+        self.vote_view.set(self.view.get() + 1);
+    }
+
     /// Members whose registered incarnation changed since the last call.
     pub const fn take_reregistered(&self) -> u32 {
         self.reregistered.replace(0)
