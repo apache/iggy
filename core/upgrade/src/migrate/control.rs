@@ -1493,6 +1493,14 @@ async fn execute_intent(
         Err(MigrationError::CaptureRejected(error))
             if intent.effect == MigrationEffect::Capture =>
         {
+            // A refusal of a re-sent capture is no proof the first copy never
+            // reached the source, unless it is final for this request id and
+            // expected revision. Closing the plan on a non-final refusal could
+            // release both reservations while an earlier copy still commits, so
+            // leave the plan open for the operator to resume.
+            if uncertain && !MigrationError::capture_refusal_is_final(&error) {
+                return Err(MigrationError::Client(error));
+            }
             let cancelling = current.cancel_requested;
             let id = current.plan.id;
             let _recorded = journal.append(JournalEntry::MigrationFinished {
@@ -1743,11 +1751,26 @@ impl MigrationError {
                 | IggyError::ClusterMigrationProducerState
                 | IggyError::ClusterMigrationUnsupportedProfile
                 | IggyError::ClusterOperationFinished
+                | IggyError::ClusterMigrated
         ) {
             Self::CaptureRejected(error)
         } else {
             Self::Client(error)
         }
+    }
+
+    /// Whether a capture refusal is final for its request id and expected
+    /// revision, so an earlier copy of the same begin request can never commit.
+    /// A catalog refusal is not final: a client can remove its cause without
+    /// moving the cluster revision that the request names.
+    const fn capture_refusal_is_final(error: &IggyError) -> bool {
+        matches!(
+            error,
+            IggyError::InvalidCommand
+                | IggyError::ClusterRevisionChanged
+                | IggyError::ClusterOperationFinished
+                | IggyError::ClusterMigrated
+        )
     }
 }
 
