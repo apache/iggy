@@ -346,6 +346,8 @@ pub async fn assert_shadow_topic_at_frame_limit(
     let directory = tempfile::tempdir().unwrap();
     let shard = journaled_shard(&SpyBus::default(), directory.path()).await;
     let metadata = shard.plane.metadata();
+    // What the first readiness report of this sole voter says.
+    metadata.observe_replica_readiness(&[true], 0, 0, None);
     for request in [stream, topic] {
         assert_eq!(
             metadata

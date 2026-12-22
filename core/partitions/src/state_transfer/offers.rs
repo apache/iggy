@@ -171,6 +171,14 @@ where
             .any(|tail| tail.lease.is_some())
     }
 
+    /// End the transfers that this replica serves: drop its cached offer and
+    /// the lease of each served repair tail. Each tail names its peer by a
+    /// member index or a learner of the current configuration.
+    pub(crate) fn drop_served_transfers(&self) {
+        self.served_repair_tails.borrow_mut().clear();
+        self.clear_state_transfer_offer_cache();
+    }
+
     /// Ends the lease of every served repair tail that is idle for
     /// `idle_ticks_max` ticks or more at `tick`. The entry stays, so
     /// [`Self::retain_transfer_tail`] refuses a repeat of its nonce.
