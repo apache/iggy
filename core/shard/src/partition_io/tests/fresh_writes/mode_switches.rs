@@ -451,6 +451,10 @@ async fn given_a_partition_that_does_not_place_when_its_backlog_passes_the_limit
         assert!(owner.holds_routed_sends(), "held, not handed over");
         assert_eq!(committed_end(&owner), 1);
         until(&owner, |owner| committed_end(owner) == 2).await;
+        // Released while the backlog still sits between one and two limits, the
+        // send is counted once, on arrival. Rechecking the refusal bound as it
+        // leaves must not record a second delayed send for the same send.
+        assert_eq!(owner.metrics().long_term_backlog_value().1, 1);
         let waited = Duration::from_micros(owner.bus.monotonic_micros() - sent);
         assert!(
             waited >= crate::rewrite_pacing::BACKLOG_DELAY_MIN,
