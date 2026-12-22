@@ -15,7 +15,10 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use journal::partition_journal::PARTITION_WAL_BYTES_MAX;
+
 use super::*;
+use crate::executor::TimerHandle;
 
 #[test]
 fn first_open_recovers_after_each_initialization_fault() {
@@ -84,11 +87,15 @@ fn deleting_and_recreating_a_partition_fences_an_old_writer_completion() {
             .await
             .unwrap();
         storage.sync_directory(Path::new("/")).await.unwrap();
-        let mut reopen = Box::pin(PartitionPersistence::open_with_storage(
+        let clock = TimerHandle::new();
+        let mut reopen = Box::pin(PartitionPersistence::open_with_timer(
             Path::new("/partition/prepares-8"),
             42,
             8,
-            storage.clone(),
+            &storage,
+            PARTITION_WAL_BYTES_MAX,
+            false,
+            |duration| clock.sleep(duration),
         ));
         assert!(
             poll!(&mut reopen).is_pending(),

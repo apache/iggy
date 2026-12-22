@@ -215,7 +215,7 @@ pub fn start(
     serve_peers(
         tiered,
         shard,
-        &(Rc::new(DiskIndexFiles) as Rc<dyn IndexFiles>),
+        &(Rc::new(DiskIndexFiles::default()) as Rc<dyn IndexFiles>),
         peers(config, statuses, auth),
     );
     if shard.id != 0 {
@@ -1372,7 +1372,7 @@ mod tests {
         serve_peers(
             &tiered,
             &shard,
-            &(Rc::new(DiskIndexFiles) as Rc<dyn IndexFiles>),
+            &(Rc::new(DiskIndexFiles::default()) as Rc<dyn IndexFiles>),
             peers(&config, &statuses, &PeerAuth::default()),
         );
         let peers = shard.peer_stores();

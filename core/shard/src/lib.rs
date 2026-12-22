@@ -93,16 +93,18 @@ mod store_view_reads;
 mod test_support;
 pub mod tier_service;
 mod topic_object_checks;
+#[cfg(feature = "simulator")]
+pub mod transfer_history;
 mod upload_pacing;
 
 use bytes::Bytes;
 pub use config::CoordinatorConfig;
+#[cfg(feature = "simulator")]
+use consensus::ReplicaSet;
 use consensus::{
     Consensus, ConsensusClock, DVC_HEADERS_MAX, DvcSuffix, MergedLog, MuxPlane, Pipeline,
     Sequencer, VsrAction, VsrConsensus, dvc_blank,
 };
-#[cfg(feature = "simulator")]
-use consensus::{LocalPipeline, ReplicaSet};
 use futures::FutureExt;
 pub use host::{NoopHost, ShardHost};
 use iggy_binary_protocol::primitives::partition_status::PartitionStatusEntry;
@@ -229,10 +231,8 @@ where
     pub replica_count: u8,
     /// The bus that every group sends on.
     pub bus: B,
-    /// Time source handed to every partition consensus group built from
-    /// this config (`init_partition`, simulator-only). Production groups
-    /// are built by `partition_helpers::build_partition_fresh` on the
-    /// system-clock default instead.
+    /// Time source handed to every simulator partition consensus group.
+    /// Production groups use the system clock.
     pub clock: ConsensusClock,
 }
 
@@ -240,11 +240,13 @@ where
 /// materialisation. Named because both values are `u64`-compatible revision or
 /// view stamps and swapping positional arguments would compile.
 #[cfg(feature = "simulator")]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct PartitionMaterialisation {
     epoch: u64,
     created_view: u32,
     first_initialization: bool,
+    /// Resolved once before the WAL opens, shared by boot and replay.
+    pub runtime: server_common::PartitionRuntimeOptions,
     consumer_offsets_max: usize,
     /// `None` when every node stores the partition.
     members: Option<ReplicaSet>,
@@ -266,11 +268,17 @@ impl PartitionMaterialisation {
     /// `created_view`. `first_initialization` says that this replica builds it
     /// for the first time.
     #[must_use]
-    pub const fn new(epoch: u64, created_view: u32, first_initialization: bool) -> Self {
+    pub const fn new(
+        epoch: u64,
+        created_view: u32,
+        first_initialization: bool,
+        runtime: server_common::PartitionRuntimeOptions,
+    ) -> Self {
         Self {
             epoch,
             created_view,
             first_initialization,
+            runtime,
             consumer_offsets_max: partitions::DEFAULT_CONSUMER_OFFSETS_MAX,
             members: None,
             created_op: 0,
@@ -311,55 +319,6 @@ impl PartitionMaterialisation {
     ) -> Self {
         self.group = Some((configuration, view_floor, learners));
         self
-    }
-
-    fn consensus<B: MessageBus + Clone>(
-        self,
-        config: &PartitionConsensusConfig<B>,
-        namespace: IggyNamespace,
-    ) -> Result<(VsrConsensus<B>, u32, bool), consensus::ConfigurationInstallError> {
-        let bus = config.bus.clone();
-        let clock = config.clock.clone();
-        let group = namespace.inner();
-        let pipeline = LocalPipeline::new();
-        if let Some((configuration, view_floor, learners)) = self.group {
-            let stages = learners.is_some();
-            let constructor = if stages {
-                VsrConsensus::learner
-            } else {
-                VsrConsensus::voter
-            };
-            let vsr = constructor(
-                config.cluster_id,
-                config.self_replica_id,
-                configuration,
-                learners.unwrap_or_default(),
-                group,
-                bus,
-                pipeline,
-                clock,
-            )?;
-            let joins_history = self.first_initialization
-                && (configuration.epoch() != consensus::ConfigurationEpoch::STATIC || stages);
-            Ok((vsr, view_floor.unwrap_or(self.created_view), joins_history))
-        } else {
-            let members = self
-                .members
-                .unwrap_or_else(|| ReplicaSet::all(config.replica_count));
-            Ok((
-                VsrConsensus::with_members(
-                    config.cluster_id,
-                    config.self_replica_id,
-                    members,
-                    group,
-                    bus,
-                    pipeline,
-                    clock,
-                ),
-                self.created_view,
-                false,
-            ))
-        }
     }
 }
 
@@ -2706,6 +2665,9 @@ where
     /// consensus plane so the router can reach the `ConnectionInstaller`
     /// surface without going through consensus.
     pub bus: B,
+
+    #[cfg(feature = "simulator")]
+    transfer_history: std::cell::OnceCell<transfer_history::TransferHistory>,
 
     /// The process embedding this shard: serves client requests, runs
     /// metadata submits, answers the list-clients query. See [`ShardHost`].

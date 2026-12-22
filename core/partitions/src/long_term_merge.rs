@@ -51,9 +51,9 @@
 
 use std::collections::BTreeSet;
 use std::io;
+use std::path::Path;
 use std::rc::Rc;
 
-use compio::io::AsyncWriteAtExt;
 use futures::FutureExt;
 use futures::future::LocalBoxFuture;
 use iggy_binary_protocol::batch::{BATCH_HEADER_SIZE, BatchHeader};
@@ -63,25 +63,24 @@ use iggy_object_store::{
     SegmentObject, TierExecutor, TierJobCancelled, TierJobClass, TierJobRequest, TierScope,
     TierScopeToken,
 };
+use journal::durable_storage::{DurableFile, DurableStorage, OpenMode};
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
 use server_common::disk_io::DiskIo;
 use tracing::{debug, error, warn};
 
-use crate::IggyPartition;
 use crate::iggy_index::IGGY_INDEX_SIZE;
 use crate::long_term::{
     LONG_TERM_REGISTRATION_TTL, LONG_TERM_SEGMENTS_MAX, LongTermLog, ObjectRegistration,
     REPLACE_SOURCES_MAX, concatenated,
 };
 use crate::long_term_delete::LongTermObject;
-use crate::long_term_rewrite::{
-    INDEX_STRIDE_BYTES, LONG_TERM_SEGMENT_BYTES, SegmentIndex, write_file,
-};
+use crate::long_term_rewrite::{INDEX_STRIDE_BYTES, LONG_TERM_SEGMENT_BYTES, SegmentIndex};
 use crate::placed_read::LONG_TERM_INDEX_BYTES;
 use crate::segment_chain::{HashSource, SegmentHasher, SegmentHashes, SegmentRecord};
 use crate::segment_upload::{SegmentUpload, UploadError, upload_segment_under};
 use crate::state_transfer::{ChunkHasher, STAGING_SUFFIX, hash_segment_range};
+use crate::{IggyPartition, WalFile, WalStorage};
 
 /// Bytes below which a long-term segment is small enough to merge: half of
 /// what a segment holds at most, so two of them always fit in one.
@@ -310,6 +309,8 @@ pub struct SegmentMerge {
     pub sources: Vec<ManifestSegment>,
     /// The partition's directory, where the merge writes its files.
     pub partition_dir: String,
+    /// Temporary files use buffered I/O even on a direct partition.
+    pub storage: WalStorage,
     /// The class the merge runs in: [`TierJobClass::Housekeeping`], or
     /// [`TierJobClass::Upload`] for a log near its limit.
     pub class: TierJobClass,
@@ -419,8 +420,8 @@ impl SegmentMerge {
             .store(store, layout, start_offset, &log_path, &index_path)
             .await;
         // Left behind, the files are swept at the next boot.
-        let _: Option<()> = compio::fs::remove_file(&log_path).await.ok();
-        let _: Option<()> = compio::fs::remove_file(&index_path).await.ok();
+        let _: Option<()> = self.storage.remove_file(Path::new(&log_path)).await.ok();
+        let _: Option<()> = self.storage.remove_file(Path::new(&index_path)).await.ok();
         stored
     }
 
@@ -444,7 +445,10 @@ impl SegmentMerge {
                 object,
             })
         };
-        let mut file = compio::fs::File::create(log_path).await?;
+        let storage = &self.storage;
+        let mut file = storage
+            .open(Path::new(log_path), OpenMode::CreateWriteOnly)
+            .await?;
         let mut size = 0u64;
         for source in &self.sources {
             let source_key = key(source.start_offset, source.end_offset, SegmentObject::Log);
@@ -457,7 +461,7 @@ impl SegmentMerge {
         // so it is the one a rewrite of the same offsets builds.
         // A temporary merge file never aliases a partition log.
         let mut walk = LogWalk::new(first_offset);
-        hash_segment_range(log_path, 0, size, &mut walk, None, DiskIo::Buffered).await?;
+        hash_segment_range(log_path, 0, size, &mut walk, None, storage.to_owned()).await?;
         let walked = walk.finish().map_err(malformed)?;
         let merged = concatenated(&self.sources, walked.hashes.blake3)
             .ok_or_else(|| malformed("it has no source"))?;
@@ -468,7 +472,11 @@ impl SegmentMerge {
         {
             return Err(malformed("it is not what its sources add up to"));
         }
-        write_file(index_path, walked.index).await?;
+        let mut index = storage
+            .open(Path::new(index_path), OpenMode::CreateWriteOnly)
+            .await?;
+        index.write(0, walked.index).await?;
+        index.sync_all().await?;
 
         let upload = SegmentUpload {
             disk_io: DiskIo::Buffered,
@@ -491,6 +499,7 @@ impl SegmentMerge {
         };
         upload_segment_under(
             store,
+            storage,
             &upload,
             key(merged.start_offset, merged.end_offset, SegmentObject::Log),
             &key(merged.start_offset, merged.end_offset, SegmentObject::Index),
@@ -509,7 +518,7 @@ async fn copy_source<S: ObjectStore>(
     store: &S,
     key: &str,
     source: &ManifestSegment,
-    file: &mut compio::fs::File,
+    file: &mut WalFile,
     position: u64,
 ) -> Result<(), MergeError> {
     let diverged = || MergeError::SourceDiverged {
@@ -527,10 +536,7 @@ async fn copy_source<S: ObjectStore>(
             return Err(diverged());
         }
         hasher.update(&piece.bytes);
-        let compio::BufResult(written, _) = file
-            .write_all_at(Vec::from(piece.bytes), position + read)
-            .await;
-        written?;
+        file.write(position + read, Vec::from(piece.bytes)).await?;
         read = end;
     }
     let found = hasher.finalize();
@@ -841,10 +847,12 @@ where
             key,
             _scope: scope,
         });
+        let storage = self.storage();
         let merge = SegmentMerge {
             prefix,
             sources,
             partition_dir,
+            storage: storage.buffered_recovery().unwrap_or(storage),
             class: if near_limit {
                 TierJobClass::Upload
             } else {
@@ -1405,6 +1413,7 @@ mod tests {
                 },
                 sources: log(&[3, 4]),
                 partition_dir: directory.path().to_string_lossy().into_owned(),
+                storage: WalStorage::default(),
                 class,
             };
             let outcome = merger.merge(merge, TierScope::new().token()).await;
@@ -1433,7 +1442,10 @@ mod tests {
             .unwrap();
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("copy");
-        let mut file = compio::fs::File::create(&path).await.unwrap();
+        let mut file = WalStorage::default()
+            .open(&path, OpenMode::CreateWriteOnly)
+            .await
+            .unwrap();
         copy_source(&store, "source", source, &mut file, 0).await?;
         Ok(std::fs::read(path).unwrap())
     }

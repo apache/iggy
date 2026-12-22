@@ -26,30 +26,31 @@
 //! - every live replica agrees with every other on each committed metadata op
 //!   they both hold, the real consensus property (see
 //!   [`super::state_checker`]),
-//! - live replicas that committed the same `SendMessages` prepare hold the same
-//!   applied message data for it, which the prepare identity leaves out,
+//! - live replicas hold the same message data across installed segments and
+//!   unflushed journal entries, including every acknowledged send,
 //! - on a serial run, the workload's predicted [`Shadow`] equals the metadata
 //!   committed on the leader, the payoff of the name-keyed shadow,
 //! - every consumer group owner the leader settled on a workload namespace is
 //!   the owner its partition primary installed, and no revocation stays pending
 //!   long past its drain deadline.
 //!
-//! Equality is asserted over the committed PREFIX, not over equal heads: a replica
-//! that missed the last commit broadcast, or rejoined recently, may legitimately
-//! trail. What it may not do is hold different history at an op it did commit.
-//! Requiring equal heads would fail on ordinary lag and say nothing about safety.
+//! While replicas catch up, compare common committed prefixes. At quiescence
+//! require every partition voter to have applied the tail beyond its install.
+//! Metadata loss runs require the same of the metadata voters.
 
+use crate::bus::SharedSimOutbox;
 use crate::client::SimClient;
 use crate::replica::Replica;
 use crate::workload::change_log_oracle::{assert_change_log_projection, assert_change_logs_agree};
-use crate::workload::invariants::Invariants;
+use crate::workload::invariants::{Invariants, transfer_donor};
+use crate::workload::options::RestartLoss;
 use crate::workload::shadow::Shadow;
 use crate::workload::{
     Workload, bind_recovered_client, follow_leader_redirect, recover_evicted_clients, resubmit_due,
     resubmit_due_handshakes, state_checker,
 };
 use crate::{Simulator, rebalancing_timeout_micros};
-use consensus::{Consensus, MetadataHandle, PartitionsHandle, Status};
+use consensus::{Consensus, MetadataHandle, PartitionsHandle, Status, VsrConsensus};
 use iggy_binary_protocol::primitives::partition_history::ConsumerGroupOwner;
 use iggy_binary_protocol::requests::partitions::RetireConsumerGroupOwnersRequest;
 use iggy_binary_protocol::{Operation, WireDecode};
@@ -244,6 +245,15 @@ pub fn quiesce_failure_report(sim: &Simulator, workload: &Workload) -> String {
                 consensus.is_transferring(),
                 consensus.is_primary(),
             );
+            if consensus.is_transferring() {
+                let progress =
+                    sim.replicas[usize::from(replica_idx)].shards[0].metadata_transfer_progress();
+                let _ = write!(
+                    report,
+                    " metadata_transfer(source,target,bytes)={progress:?} eligible_donor={:?}",
+                    transfer_donor(sim, replica_idx, None),
+                );
+            }
             // `commit_min < commit_max` with no session is a backup blocked from
             // arming one; a session whose window the commit point already covers is
             // the stale one holding that gate shut.
@@ -322,6 +332,27 @@ fn write_partition_state(report: &mut String, sim: &Simulator, replica_idx: u8, 
                 .streams()
                 .partition_move(ns)
         );
+        if copy.requires_state_transfer()
+            || group.is_transferring()
+            || copy.transfer_rearm.is_some()
+        {
+            let sessions = sim.transfer_history.partition(ns, replica_idx);
+            let recent = sessions
+                .last()
+                .filter(|session| session.created_revision == copy.created_revision());
+            let _ = write!(
+                report,
+                " source={:?} target={:?} fetched_bytes={} reused_bytes={} spills={} refusal={:?} install={:?} eligible_donor={:?}",
+                recent.map(|session| session.donor),
+                recent.and_then(|session| session.accepted_target),
+                recent.map_or(0, |session| session.fetched_bytes),
+                recent.map_or(0, |session| session.reused_bytes),
+                recent.map_or(0, |session| session.spills),
+                recent.and_then(|session| session.refusal),
+                recent.and_then(|session| session.install),
+                transfer_donor(sim, replica_idx, Some(ns)),
+            );
+        }
     }
 }
 
@@ -365,8 +396,8 @@ fn write_pending_lifecycles(report: &mut String, sim: &Simulator, replica_idx: u
     }
 }
 
-/// Step until every live replica's metadata plane is `Normal` in one shared
-/// view, or `max_ticks` elapses.
+/// Step until both planes have one normal primary per group, all expected
+/// partition voters agree on the applied head, and no transfer remains in flight.
 ///
 /// Needed before [`assert_converged`], which resolves the leader as "the live
 /// replica whose metadata consensus says it is primary". With primaries spared
@@ -402,7 +433,7 @@ pub fn settle_to_stable_view(
         }
         invariants.check(sim, workload);
     }
-    views_are_settled(sim, workload)
+    views_are_settled(sim, workload) && !owner_install_pending(sim, workload)
 }
 
 /// Whether leader metadata holds a pending owner on a workload namespace that is
@@ -463,13 +494,7 @@ fn views_are_settled(sim: &Simulator, workload: &Workload) -> bool {
     if !metadata_view_is_settled(sim) {
         return false;
     }
-    if workload
-        .options
-        .weights
-        .weight(super::Action::ManageCluster)
-        > 0
-        && !assignments_are_settled(sim, workload)
-    {
+    if !assignments_are_settled(sim, workload) {
         return false;
     }
     workload
@@ -480,10 +505,13 @@ fn views_are_settled(sim: &Simulator, workload: &Workload) -> bool {
 }
 
 fn assignments_are_settled(sim: &Simulator, workload: &Workload) -> bool {
-    let Some(leader) = sim.metadata_leader() else {
+    let Some(leader) = sim.metadata_leader().map(usize::from) else {
         return false;
     };
-    let streams = sim.replicas[usize::from(leader)].shards[0]
+    if !metadata_voters_are_caught_up(sim, workload, leader) {
+        return false;
+    }
+    let streams = sim.replicas[leader].shards[0]
         .plane
         .metadata()
         .mux_stm
@@ -491,7 +519,12 @@ fn assignments_are_settled(sim: &Simulator, workload: &Workload) -> bool {
     streams.read(|state| {
         workload.options.namespaces.iter().all(|&namespace| {
             let Some(assignment) = state.committed_partition(namespace) else {
-                return false;
+                // Lifecycle workloads can delete a tracked fixture.
+                return workload
+                    .options
+                    .weights
+                    .weight(super::Action::ManageCluster)
+                    == 0;
             };
             assignment
                 .replica_set(sim.initial_voters)
@@ -518,6 +551,32 @@ fn assignments_are_settled(sim: &Simulator, workload: &Workload) -> bool {
     })
 }
 
+// An install can finish before tail repair. At different applied heads the
+// state comparison would leave a restored voter without a peer.
+fn metadata_voters_are_caught_up(sim: &Simulator, workload: &Workload, leader: usize) -> bool {
+    if !matches!(workload.options.restart_loss, RestartLoss::Metadata(_)) {
+        return true;
+    }
+    let Some(primary) = sim.metadata_consensus(leader) else {
+        return false;
+    };
+    primary.members().nodes().iter().all(|&node| {
+        sim.is_crashed(node)
+            || sim
+                .metadata_consensus(usize::from(node))
+                .is_some_and(|group| {
+                    !group.is_learner() && group.commit_min() == primary.commit_min()
+                })
+    })
+}
+
+pub(super) fn metadata_ready(group: &VsrConsensus<SharedSimOutbox>) -> bool {
+    group.status() == Status::Normal
+        && !group.is_transferring()
+        && !group.is_storage_recovering()
+        && !group.awaits_recovery_view()
+}
+
 /// True when every live replica's metadata consensus is `Normal` in the same
 /// view and exactly one of them claims to be primary.
 fn metadata_view_is_settled(sim: &Simulator) -> bool {
@@ -528,16 +587,11 @@ fn metadata_view_is_settled(sim: &Simulator) -> bool {
         if sim.is_crashed(replica_idx) {
             continue;
         }
-        let Some(consensus) = sim.replicas[usize::from(replica_idx)].shards[0]
-            .plane
-            .metadata()
-            .consensus
-            .as_ref()
-        else {
+        let Some(consensus) = sim.metadata_consensus(usize::from(replica_idx)) else {
             continue;
         };
         live += 1;
-        if consensus.status() != Status::Normal {
+        if !metadata_ready(consensus) {
             return false;
         }
         match view {
@@ -557,10 +611,9 @@ fn metadata_view_is_settled(sim: &Simulator) -> bool {
 /// True when every live replica hosting `ns` has that group `Normal` in one
 /// shared view with exactly one primary.
 ///
-/// A replica not hosting the namespace is skipped rather than counted as
-/// disagreement: a group materialises only on its hash-owning shard, and a group
-/// whose stream the workload deleted is not re-materialised after a restart.
-fn partition_view_is_settled(sim: &Simulator, ns: server_common::sharding::IggyNamespace) -> bool {
+/// [`assignments_are_settled`] checks for missing voters. The workload can
+/// delete a tracked fixture, in which case there are no hosts to compare.
+pub(crate) fn partition_view_is_settled(sim: &Simulator, ns: IggyNamespace) -> bool {
     let mut view = None;
     let mut primaries = 0usize;
     let mut hosts = 0usize;
@@ -568,24 +621,29 @@ fn partition_view_is_settled(sim: &Simulator, ns: server_common::sharding::IggyN
         if sim.is_crashed(replica_idx) {
             continue;
         }
-        let Some(state) = sim.partition_consensus_state(usize::from(replica_idx), ns) else {
+        let Some(group) = sim.partition_consensus_state(usize::from(replica_idx), ns) else {
             continue;
         };
         hosts += 1;
-        if state.status != Status::Normal {
+        if group.status != Status::Normal || group.recovering {
             return false;
         }
+        // A transfer can install its target while the primary has already committed a tail.
+        let observed = (
+            group.created_revision,
+            group.epoch,
+            group.view,
+            group.commit_min,
+        );
         match view {
-            Some(agreed) if agreed != (state.epoch, state.view) => return false,
+            Some(agreed) if agreed != observed => return false,
             Some(_) => {}
-            None => view = Some((state.epoch, state.view)),
+            None => view = Some(observed),
         }
-        if state.is_primary {
+        if group.is_primary {
             primaries += 1;
         }
     }
-    // No live host counts as settled: the offset check has no leader to resolve
-    // either, and skips the namespace for the same reason.
     hosts == 0 || primaries == 1
 }
 
@@ -632,23 +690,12 @@ pub fn assert_converged(sim: &Simulator, workload: &mut Workload) -> Convergence
         panic!("cluster model contradicted at quiesce: {violation} (seed={seed:#x})");
     }
 
-    // Settlement treats "no live replica hosts this group" as settled, so losing
-    // every instance of a LIVE partition reads as converged. The metadata read
-    // separates that from a group whose stream the workload deleted.
+    // A workload can delete a fixture. Only live namespaces need a primary.
     let namespaces_checked = assert_live_namespaces_have_a_primary(sim, workload, leader, seed);
     assert_hosted_incarnations_named(sim, workload, &live, seed);
 
-    // Safety direction: no live replica may have COMMITTED more of a group than
-    // its leader has. A backup may trail (no idle catch-up yet, see module docs),
-    // but a backup committed past the leader is a divergence.
-    //
-    // Measured on the group's consensus `commit_min`, not
-    // `PartitionOffsets::commit_offset`. The latter is the highest durably persisted
-    // message offset, which counts an uncommitted suffix: a backup that persisted op
-    // N while the electing view settled on N-1 is ordinary VSR, not divergence. That
-    // stayed invisible only while primaries were spared, a never-crashed primary
-    // being always furthest ahead; with primary crashes it fires on a correct
-    // cluster.
+    // A backup may have persisted a suffix that its new view never committed.
+    // Compare the consensus commit point so that suffix does not look ahead.
     assert_commits_within_leader(sim, workload, &live, seed);
 
     // Partition-plane twin of the walk above: that one bounds how much each
@@ -659,9 +706,14 @@ pub fn assert_converged(sim: &Simulator, workload: &mut Workload) -> Convergence
         partition_ops_compared,
         "committed partition entries agree across every live replica"
     );
-    let data = state_checker::assert_applied_data_agrees(sim, &workload.options.namespaces, seed);
-    workload.readback.assert_served_committed(sim, seed);
+    let data = workload
+        .readback
+        .assert_committed_data(sim, &workload.options.namespaces, seed);
 
+    assert!(
+        metadata_voters_are_caught_up(sim, workload, leader),
+        "live metadata voters have not applied the same operation at quiesce (seed={seed:#x})"
+    );
     let replicas_compared = assert_committed_metadata_agrees(sim, &live, seed);
     let change_records_compared = assert_change_logs_agree(sim, &live, seed);
     let projection_items_compared = assert_change_log_projection(sim, leader, seed);
@@ -1050,10 +1102,11 @@ fn assert_retired_owners_removed(
             let Some(retired_at) = hosts
                 .iter()
                 .filter(|(_, partition)| partition.consumer_group_retired(group_id))
-                .filter_map(|(_, partition)| {
+                .map(|(_, partition)| {
                     let journal = &partition.log.journal().inner;
+                    let committed = partition.consensus().commit_min();
                     journal
-                        .repair_headers_in(1..=partition.consensus().commit_min())
+                        .repair_headers_in(1..=committed)
                         .into_iter()
                         .find_map(|(op, header)| {
                             if header.operation != Operation::RetireConsumerGroupOwners {
@@ -1067,6 +1120,9 @@ fn assert_retired_owners_removed(
                             .expect("committed retirement catalog decodes");
                             catalog.retires(group_id).then_some(op)
                         })
+                        // An installed catalog proves retirement by its applied head
+                        // even when the transfer discarded the original prepare.
+                        .unwrap_or(committed)
                 })
                 .min()
             else {
@@ -1279,6 +1335,9 @@ fn shadow_metadata(shadow: &Shadow) -> CommittedMetadata {
 }
 
 #[cfg(test)]
+mod transfer_tests;
+
+#[cfg(test)]
 #[expect(
     clippy::let_underscore_untyped,
     reason = "the simulator is test code and stops at the first broken assumption"
@@ -1286,7 +1345,7 @@ fn shadow_metadata(shadow: &Shadow) -> CommittedMetadata {
 mod tests {
     use super::*;
     use crate::packet::PacketSimulatorOptions;
-    use crate::partition_repair_driver_tests::cluster;
+    use crate::partition_repair_driver_tests::{cluster, step_until_true};
     use crate::tests::{commit_sends_everywhere, complete_metadata_op};
     use crate::workload::actions::Action;
     use crate::workload::effect::Effect;
@@ -1303,6 +1362,7 @@ mod tests {
     const CLIENT: u128 = 1;
     const CONSUMER: u32 = 7;
     const OFFSET: u64 = 9;
+    const RECOVERY_STEPS: u32 = 4_000;
     /// Batches the data fixture commits, one message each.
     const SENDS: usize = 3;
     /// First payload byte of a `SendMessages` prepare: past the prepare header,
@@ -1330,6 +1390,9 @@ mod tests {
             },
         );
         sim.init_partition(namespace());
+        assert!(step_until_true(&mut sim, RECOVERY_STEPS, |sim| {
+            (0..3).all(|replica| sim.offsets(replica, namespace()).is_some())
+        }));
         let workload = Workload::new(WorkloadOptions::new(SEED, 3, vec![namespace()]));
         (sim, workload)
     }
@@ -1475,12 +1538,12 @@ mod tests {
         entry[FIRST_PAYLOAD_BYTE] ^= u8::MAX;
         assert_eq!(
             futures::executor::block_on(journal.remove_range(op..=op))
-                .expect("the in-memory journal removes the entry"),
+                .expect("the journal removes the entry"),
             1,
             "the flipped batch must replace a resident entry, not shadow a retained one"
         );
         futures::executor::block_on(journal.append(Owned::copy_from_slice(&entry).into()))
-            .expect("the in-memory journal appends the entry");
+            .expect("the journal appends the entry");
     }
 
     #[test]
@@ -1496,7 +1559,7 @@ mod tests {
     /// The negative control. Every prepare identity and offset still agrees, so
     /// no check but the applied data comparison can fail the run.
     #[test]
-    #[should_panic(expected = "different applied message data")]
+    #[should_panic(expected = "batch does not decode")]
     fn given_a_flipped_payload_byte_on_a_backup_when_converged_should_fail_the_run() {
         let (sim, mut workload) = data_fixture();
         let (primary, backup, _) = replica_roles(&sim);
@@ -1515,15 +1578,17 @@ mod tests {
         let _ = assert_converged(&sim, &mut workload);
     }
 
-    /// A backup restarted from its retained log is compared on the batches it
-    /// rebuilt. The other backup is down at the check, so every comparison
-    /// involves the rebuilt one.
+    /// With the other backup down every comparison involves the restarted copy.
     #[test]
     fn given_a_rebuilt_backup_when_quiesced_should_compare_its_applied_data() {
         let (mut sim, _) = data_fixture();
         let (_, rebuilt, other) = replica_roles(&sim);
         sim.replica_crash(rebuilt);
         sim.replica_restart(rebuilt);
+        assert!(step_until_true(&mut sim, RECOVERY_STEPS, |sim| {
+            sim.offsets(usize::from(rebuilt), namespace()).is_some()
+                && partition_view_is_settled(sim, namespace())
+        }));
         sim.replica_crash(other);
 
         let report = state_checker::assert_applied_data_agrees(&sim, &[namespace()], SEED);
@@ -1610,6 +1675,15 @@ mod tests {
             0
         );
         let (_, backup, _) = replica_roles(&sim);
+        sim.replica_crash(backup);
+        sim.replica_restart_losing_partitions(backup, &[namespace()]);
+        assert!(step_until_true(&mut sim, RECOVERY_STEPS, |sim| {
+            sim.transfer_history
+                .partition_counts(namespace(), backup)
+                .nonempty_completions
+                > 0
+                && partition_view_is_settled(sim, namespace())
+        }));
         let journal = &sim.replicas[usize::from(backup)]
             .partition_shard(namespace())
             .plane
@@ -1619,19 +1693,15 @@ mod tests {
             .log
             .journal()
             .inner;
-        let sends: Vec<_> = journal
-            .repair_headers_in(1..=u64::MAX)
-            .into_iter()
-            .filter_map(|(op, header)| (header.operation == Operation::SendMessages).then_some(op))
-            .collect();
-        assert_ne!(sends, [] as [u64; 0]);
-        for op in sends {
-            futures::executor::block_on(journal.remove_range(op..=op)).unwrap();
-        }
-        workload.readback.assert_served_committed(&sim, SEED);
-        assert!(
-            workload.readback.stats().messages_unverifiable_at_quiesce > 0,
-            "a missing retained journal body must not count as a full comparison"
+        assert!(journal.repair_entry(1).is_none());
+        let report = workload
+            .readback
+            .assert_committed_data(&sim, &[namespace()], SEED);
+        assert!(report.records > 0);
+        assert_eq!(
+            workload.readback.stats().messages_unverifiable_at_quiesce,
+            0,
+            "the installed segment must supply the evicted history"
         );
 
         let polls = workload.readback.stats();
@@ -1663,15 +1733,31 @@ mod tests {
         assert_retired_owners_removed(sim, workload, usize::from(leader), &[0, 1, 2], SEED)
     }
 
+    fn lose_retirement(sim: &mut Simulator, backup: u8, committed: u64) {
+        sim.replica_crash(backup);
+        sim.replica_restart_losing_partitions(backup, &[namespace()]);
+        assert!(step_until_true(sim, RECOVERY_STEPS, |sim| {
+            sim.offsets(usize::from(backup), namespace()).is_some()
+        }));
+        let partition = sim.replicas[usize::from(backup)]
+            .partition_shard(namespace())
+            .plane
+            .partitions()
+            .get_by_ns(&namespace())
+            .expect("the backup reopened its empty partition");
+        partition
+            .consensus()
+            .restore_commit_state(committed, committed);
+    }
+
     #[test]
     fn given_retired_groups_when_each_replica_restarts_should_keep_owners_removed() {
         let (mut sim, workload) = retirement_fixture();
         for replica in 0..sim.replica_count {
             sim.replica_crash(replica);
             sim.replica_restart(replica);
-            assert!((0..5_000).any(|_| {
-                sim.step();
-                sim.metadata_leader().is_some()
+            assert!(step_until_true(&mut sim, RECOVERY_STEPS, |sim| {
+                views_are_settled(sim, &workload)
             }));
             assert_eq!(
                 retired_owners_removed(&sim, &workload),
@@ -1684,7 +1770,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "of a replica that retired consumer group")]
     fn given_backup_at_retirement_op_below_peer_head_when_retirement_is_lost_should_fail() {
-        let (sim, workload) = retirement_fixture();
+        let (mut sim, workload) = retirement_fixture();
         let (_, backup, _) = replica_roles(&sim);
         let partition = sim.replicas[0]
             .partition_shard(namespace())
@@ -1701,30 +1787,8 @@ mod tests {
             .find(|(_, header)| header.operation == Operation::RetireConsumerGroupOwners)
             .map(|(op, _)| op)
             .expect("fixture must commit retirement");
-        for replica in &sim.replicas {
-            let partition = replica
-                .partition_shard(namespace())
-                .plane
-                .partitions()
-                .get_by_ns(&namespace())
-                .unwrap();
-            let later = partition.consensus().commit_min() + 1;
-            partition.consensus().advance_commit_max(later);
-            partition.consensus().advance_commit_min(later);
-        }
-        let replica = &sim.replicas[usize::from(backup)];
-        let partitions = replica.partition_shard(namespace()).plane.partitions();
-        partitions.remove(&namespace());
-        assert!(crate::materialise_partition(
-            replica,
-            namespace(),
-            sim.consumer_offsets_max
-        ));
-        partitions
-            .get_by_ns(&namespace())
-            .unwrap()
-            .consensus()
-            .restore_commit_state(retirement_op, retirement_op);
+        assert!(partition.consensus().commit_min() > retirement_op);
+        lose_retirement(&mut sim, backup, retirement_op);
         retired_owners_removed(&sim, &workload);
     }
 
@@ -1744,8 +1808,8 @@ mod tests {
     #[test]
     #[should_panic(expected = "of a replica that retired consumer group")]
     fn given_a_backup_past_the_retirement_without_it_when_quiesced_should_fail_the_oracle() {
-        let (sim, workload) = retirement_fixture();
-        // Not replica 0, whose view `primary_index` reads.
+        let (mut sim, workload) = retirement_fixture();
+        // Replica 0 supplies the primary's view.
         let (_, first, second) = replica_roles(&sim);
         let backup = if first == 0 { second } else { first };
         let committed = (0..sim.replica_count)
@@ -1753,19 +1817,7 @@ mod tests {
             .map(|state| state.commit_min)
             .max()
             .expect("the group has replicas");
-        let replica = &sim.replicas[usize::from(backup)];
-        let partitions = replica.partition_shard(namespace()).plane.partitions();
-        partitions.remove(&namespace());
-        assert!(crate::materialise_partition(
-            replica,
-            namespace(),
-            sim.consumer_offsets_max
-        ));
-        partitions
-            .get_by_ns(&namespace())
-            .expect("the backup hosts the rebuilt partition")
-            .consensus()
-            .restore_commit_state(committed, committed);
+        lose_retirement(&mut sim, backup, committed);
 
         let _ = retired_owners_removed(&sim, &workload);
     }

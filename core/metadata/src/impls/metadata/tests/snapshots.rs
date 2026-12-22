@@ -1170,7 +1170,7 @@ async fn given_empty_or_populated_state_when_persisting_a_checkpoint_should_writ
             async move {
                 let mut encoder = SegmentEncoder::new(changes, SEGMENT_BYTES_MAX);
                 for path in &chunked_segments {
-                    write_snapshot_file(path, &mut encoder, SnapshotIo::Compio, 1).await?;
+                    write_snapshot_file(path, &mut encoder, &SnapshotIo::Compio, 1).await?;
                 }
                 if encoder.has_file() {
                     return Err(SnapshotError::InvalidState("a segment file is left"));
@@ -1178,7 +1178,7 @@ async fn given_empty_or_populated_state_when_persisting_a_checkpoint_should_writ
                 write_snapshot_file(
                     &chunked_root,
                     one_step_chunks.into_encoder(),
-                    SnapshotIo::Compio,
+                    &SnapshotIo::Compio,
                     1,
                 )
                 .await
@@ -1252,7 +1252,7 @@ fn given_one_byte_chunks_when_writing_a_checkpoint_should_yield_after_every_step
         let mut write = std::pin::pin!(write_snapshot_file(
             &path,
             payload,
-            SnapshotIo::Synchronous,
+            &SnapshotIo::Synchronous,
             1
         ));
         let mut pending_polls = 0;
@@ -1363,7 +1363,7 @@ async fn given_a_snapshot_file_that_fails_to_sync_when_writing_should_not_publis
     let written = write_snapshot_file(
         &path,
         b"payload".to_vec(),
-        SnapshotIo::Compio,
+        &SnapshotIo::Compio,
         SNAPSHOT_CHUNK_BYTES,
     )
     .await;

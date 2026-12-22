@@ -15,33 +15,141 @@
 // specific language governing permissions and limitations
 // under the License.
 
-#[cfg(feature = "simulator")]
-use super::PartitionMaterialisation;
 use super::{IggyShard, read_settings_of, router};
+#[cfg(feature = "simulator")]
+use super::{PartitionConsensusConfig, PartitionMaterialisation};
 
 #[cfg(feature = "simulator")]
 use crate::shards_table::ShardsTable;
 #[cfg(feature = "simulator")]
-use consensus::Sequencer;
+use configs::partition::PartitionConfig;
+#[cfg(feature = "simulator")]
+use consensus::{LocalPipeline, ReplicaSet};
 use consensus::{MetadataHandle, PartitionsHandle, Plane, VsrConsensus};
 use iggy_binary_protocol::{Command, PrepareHeader, PrepareOkHeader, RoutedRequestHeader};
 
 #[cfg(feature = "simulator")]
-use iggy_common::PartitionStats;
+use iggy_common::{IggyError, PartitionStats};
+#[cfg(feature = "simulator")]
+use journal::durable_storage::DurableStorage;
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
 use message_bus::MessageBus;
 use metadata::impls::metadata::StreamsFrontend;
 use metadata::stm::StateMachine;
 use partitions::{IggyPartition, IggyPartitions};
+#[cfg(feature = "simulator")]
+use partitions::{PartitionRecoveryError, WalStorage};
 use server_common::Message;
 use server_common::sharding::IggyNamespace;
 #[cfg(feature = "simulator")]
 use server_common::sharding::LocalIdx;
 #[cfg(feature = "simulator")]
+use std::path::Path;
+#[cfg(feature = "simulator")]
 use std::rc::Rc;
 #[cfg(feature = "simulator")]
 use std::sync::Arc;
+#[cfg(feature = "simulator")]
+use std::time::Duration;
+
+#[cfg(feature = "simulator")]
+impl PartitionMaterialisation {
+    fn restored_consensus<B: MessageBus + Clone>(
+        self,
+        config: &PartitionConsensusConfig<B>,
+        namespace: IggyNamespace,
+        source: PartitionSource,
+        depth: usize,
+        recovered_state: Option<&consensus::VsrState>,
+    ) -> Result<VsrConsensus<B>, consensus::ConfigurationInstallError> {
+        let first_initialization = self.first_initialization;
+        let pipeline = LocalPipeline::with_capacities(depth, depth * 2);
+        let (mut consensus, created_view, joins_history) =
+            self.consensus(config, namespace, pipeline)?;
+        let durable_view = recovered_state
+            .and_then(|state| state.durable_view_for_epoch(consensus.configuration().epoch()));
+        // A recovered copy can stand for election only after the WAL proves its log.
+        let recovered = matches!(source, PartitionSource::Recovered);
+        let fresh = !recovered && first_initialization && !joins_history;
+        consensus.set_recovery_election_allowed(fresh);
+        let restarted = !fresh && consensus.replica_count() > 1;
+        let mut start = consensus::fresh_group_start(restarted, durable_view, created_view);
+        if recovered {
+            // Even a singleton can have a WAL and no recorded view. Its creation
+            // view is a floor and cannot certify the recovered log.
+            start.view_fallback = Some(created_view);
+            start.seed_view = None;
+        }
+        consensus.restore_view(consensus::ViewRestore {
+            durable_view,
+            view_fallback: start.view_fallback,
+            seed_view: start.seed_view,
+        });
+        if consensus.is_learner() {
+            consensus.begin_state_transfer_await();
+        } else {
+            consensus.join(start.join);
+        }
+        Ok(consensus)
+    }
+
+    fn consensus<B: MessageBus + Clone>(
+        self,
+        config: &PartitionConsensusConfig<B>,
+        namespace: IggyNamespace,
+        pipeline: LocalPipeline,
+    ) -> Result<(VsrConsensus<B>, u32, bool), consensus::ConfigurationInstallError> {
+        let bus = config.bus.clone();
+        let clock = config.clock.clone();
+        let group = namespace.inner();
+        if let Some((configuration, view_floor, learners)) = self.group {
+            let stages = learners.is_some();
+            let constructor = if stages {
+                VsrConsensus::learner
+            } else {
+                VsrConsensus::voter
+            };
+            let vsr = constructor(
+                config.cluster_id,
+                config.self_replica_id,
+                configuration,
+                learners.unwrap_or_default(),
+                group,
+                bus,
+                pipeline,
+                clock,
+            )?;
+            let joins_history = self.first_initialization
+                && (configuration.epoch() != consensus::ConfigurationEpoch::STATIC || stages);
+            Ok((vsr, view_floor.unwrap_or(self.created_view), joins_history))
+        } else {
+            let members = self
+                .members
+                .unwrap_or_else(|| ReplicaSet::all(config.replica_count));
+            Ok((
+                VsrConsensus::with_members(
+                    config.cluster_id,
+                    config.self_replica_id,
+                    members,
+                    group,
+                    bus,
+                    pipeline,
+                    clock,
+                ),
+                self.created_view,
+                false,
+            ))
+        }
+    }
+}
+
+#[cfg(feature = "simulator")]
+#[derive(Clone, Copy)]
+enum PartitionSource {
+    Fresh,
+    Recovered,
+}
 
 impl<B, MJ, S, M, T, SB> IggyShard<B, MJ, S, M, T, SB>
 where
@@ -212,18 +320,18 @@ where
                 .is_some_and(VsrConsensus::has_loopback)
     }
 
-    /// The runtime options that `init_partition` gives the partition of
-    /// `namespace`: those of its topic, or the defaults without one.
+    /// WAL preflight and the attached segment writers must use the same
+    /// defaults when the topic supplies no storage policy.
     #[cfg(feature = "simulator")]
     #[must_use]
-    pub fn topic_runtime_options(
+    pub fn file_partition_runtime_options(
         &self,
         namespace: IggyNamespace,
     ) -> server_common::PartitionRuntimeOptions
     where
-        M: metadata::impls::metadata::StreamsFrontend,
+        M: StreamsFrontend,
     {
-        self.plane.metadata().mux_stm.streams().read(|inner| {
+        let mut runtime = self.plane.metadata().mux_stm.streams().read(|inner| {
             let Some(partition) = inner.committed_partition(namespace) else {
                 return server_common::PartitionRuntimeOptions::default();
             };
@@ -232,7 +340,14 @@ where
                 .get(namespace.stream_id())
                 .and_then(|stream| stream.topics.get(namespace.topic_id()))
                 .map_or_default(|topic| inner.partition_runtime(topic, partition))
-        })
+        });
+        let config = self.plane.partitions().config();
+        runtime.topic.segment_size = runtime.topic.segment_size.or(Some(config.segment_size));
+        runtime.topic.preallocate_segments = runtime
+            .topic
+            .preallocate_segments
+            .or(Some(config.preallocate_segments));
+        runtime
     }
 
     /// The durations that the topic of `namespace` sets for itself. All are
@@ -277,131 +392,228 @@ where
         })
     }
 
-    /// Simulator-only: mutates `IggyPartitions` off the pump task, bypassing the
-    /// reconciler's `ReconcileOp::InsertOwned` funnel (production's runtime path;
-    /// bootstrap recovery uses `load_partition`). VSR replica id comes from
-    /// `PartitionConsensusConfig`, not `self.id` (the local shard index).
+    /// Build a simulator copy on an empty partition directory. Run this on the
+    /// replica's bus so the WAL worker can make progress while its opener waits.
+    /// Returns `None` if this shard cannot build the copy. The caller must
+    /// recheck the incarnation before calling [`Self::publish_partition`].
     ///
-    /// `superblock` is this group's durable `(view, log_view)` store. `None` takes
-    /// the storeless branch, where the persist gate marks every view durable
-    /// without writing, leaving the gate, its write-failure fence and view
-    /// recovery unexercised. Passing one in gets the production contract: a
-    /// recorded view is restored before the group joins, and a failed write
-    /// withholds every view-scoped send. `recovered_state` is that store's last
-    /// record, read by the caller because the store's read is async and this is
-    /// not.
-    ///
-    /// `retained` is the log a previous incarnation left behind, standing in for
-    /// the segments a real boot recovers from. `None` is right for a first
-    /// materialisation and wrong for a restart: a rebuilt partition with no data
-    /// reports `commit_offset` 0, which reads as a regression rather than a
-    /// harness that discarded the log.
-    ///
-    /// `persistence` is this group's WAL, reopened by the caller from its
-    /// filesystem model. Its certificate restores `log_view` as boot's does, and
-    /// every acknowledgement and view-scoped send waits for it.
-    ///
-    /// `materialisation` carries the committed `created_revision` and this
-    /// partition's assigned initial view; see `fresh_group_start`.
-    ///
-    /// Once inserted, this also runs the same parked-frame redispatch as
-    /// `ReconcileOp::InsertOwned`. The simulator bypasses the reconciler build,
-    /// but it must not bypass the pump handoff that follows materialisation.
-    // `feature = "simulator"` alone, unlike its neighbours: the body names items
-    // `partitions` gates the same way, and a `test` arm cannot turn those on.
-    // Under `cargo test -p shard` that arm fires from shard's own `cfg(test)`
-    // while `partitions` builds as a plain dependency, so `RetainedPartitionLog`
-    // and `adopt_retained_log` are configured out and the crate does not compile.
-    // The feature forwards to `partitions/simulator` instead.
-    /// The WAL runs on the simulator's filesystem model. The retained log and
-    /// receipts stand in for segment and receipt files, which it does not model.
+    /// # Errors
+    /// Returns the first storage, offset reservation or WAL recovery error.
     ///
     /// # Panics
-    /// When the built-in state machines fail to register on the partition it
-    /// just built, which only a duplicate registration could cause.
+    /// If queue depths or table capacities fall outside the server's allowed
+    /// limits, or the built-in state machines conflict.
     #[cfg(feature = "simulator")]
-    pub fn init_partition(
+    pub async fn build_file_partition(
         &self,
         namespace: IggyNamespace,
-        superblock: Option<Rc<SB>>,
+        superblock: Rc<SB>,
         recovered_state: Option<&consensus::VsrState>,
-        retained: Option<partitions::RetainedPartitionState>,
-        persistence: Rc<partitions::PartitionPersistence>,
         materialisation: PartitionMaterialisation,
-    ) where
-        B: MessageBus + Clone + 'static,
+        storage: WalStorage,
+        limits: &PartitionConfig,
+    ) -> Result<Option<IggyPartition<B, SB>>, PartitionRecoveryError>
+    where
+        B: Clone + 'static,
+    {
+        let created_op = materialisation.created_op;
+        let Some(mut partition) = self.new_simulated_partition(
+            namespace,
+            superblock,
+            recovered_state,
+            materialisation,
+            PartitionSource::Fresh,
+            limits,
+        ) else {
+            return Ok(None);
+        };
+        let consensus = partition.consensus();
+        if consensus.replica_count() == 1
+            && !consensus.is_learner()
+            && !consensus.recovery_election_allowed()
+        {
+            tracing::warn!(
+                namespace_raw = namespace.inner(),
+                "Refusing to restart a singleton partition without its WAL frontier"
+            );
+            return Ok(None);
+        }
+
+        let config = self.plane.partitions().config();
+        let stream_id = namespace.stream_id();
+        let topic_id = namespace.topic_id();
+        let partition_id = namespace.partition_id();
+        let directory = config.get_partition_path(stream_id, topic_id, partition_id);
+        partitions::create_partition_file_hierarchy_with_storage(
+            &storage,
+            stream_id,
+            topic_id,
+            partition_id,
+            config,
+        )
+        .await?;
+        if partition.durability().is_persisted()
+            || partition.consumer_offset_durability().is_persisted()
+        {
+            for path in Path::new(&directory).ancestors() {
+                storage.sync_directory(path).await.map_err(|error| {
+                    tracing::warn!(%error, path = %path.display(), "Cannot sync partition hierarchy");
+                    IggyError::CannotSyncFile
+                })?;
+            }
+        }
+        partitions::write_revision_record_with_storage(
+            &storage,
+            &directory,
+            partitions::CREATED_REVISION_FILE,
+            partition.created_revision(),
+        )
+        .await
+        .map_err(|error| {
+            tracing::warn!(%error, %directory, "Cannot record partition revision");
+            IggyError::CannotSyncFile
+        })?;
+        partition.set_partition_dir(directory);
+        partition.restore_offset_frontier(recovered_state);
+        partitions::configure_consumer_offsets_with_storage(
+            &storage,
+            &mut partition,
+            config,
+            namespace,
+        )
+        .await?;
+        partitions::ensure_initial_segment_with_storage(
+            &storage,
+            &mut partition,
+            config,
+            namespace,
+            true,
+            None,
+        )
+        .await?;
+        if !partition.reserve_offsets_through(0).await {
+            return Err(IggyError::CannotCreatePartition(partition_id, stream_id, topic_id).into());
+        }
+        partition
+            .open_persistence_with_storage(
+                &storage,
+                limits.wal_bytes_max.as_bytes_u64(),
+                Duration::from_micros(limits.wal_group_commit_delay_micros),
+                None,
+            )
+            .await?;
+        partition.start_at_create_op(created_op);
+        Ok(Some(partition))
+    }
+
+    /// Prepare an unpublished copy for boot from its existing files. Resolve
+    /// the group's placement against the recovered WAL before calling this.
+    ///
+    /// # Panics
+    /// As for [`Self::build_file_partition`].
+    #[cfg(feature = "simulator")]
+    pub fn new_file_partition(
+        &self,
+        namespace: IggyNamespace,
+        superblock: Rc<SB>,
+        recovered_state: Option<&consensus::VsrState>,
+        materialisation: PartitionMaterialisation,
+        limits: &PartitionConfig,
+    ) -> Option<IggyPartition<B, SB>>
+    where
+        B: Clone + 'static,
+    {
+        let mut partition = self.new_simulated_partition(
+            namespace,
+            superblock,
+            recovered_state,
+            materialisation,
+            PartitionSource::Recovered,
+            limits,
+        )?;
+        partition.set_partition_dir(self.plane.partitions().config().get_partition_path(
+            namespace.stream_id(),
+            namespace.topic_id(),
+            namespace.partition_id(),
+        ));
+        Some(partition)
+    }
+
+    /// Mount the copy between pump turns after checking it still belongs to
+    /// this replica and the committed partition incarnation.
+    ///
+    /// # Errors
+    /// Returns backpressure if the recovered repair floor exceeds the shard budget.
+    #[cfg(feature = "simulator")]
+    pub fn publish_partition(
+        &self,
+        namespace: IggyNamespace,
+        partition: IggyPartition<B, SB>,
+    ) -> Result<(), IggyError>
+    where
+        B: 'static,
         T: ShardsTable,
-        M: metadata::impls::metadata::StreamsFrontend,
+        M: StreamsFrontend,
+    {
+        let epoch = partition.created_revision();
+        let _: LocalIdx = self.plane.partitions().try_insert(namespace, partition)?;
+        if self.redispatch_parked_frames(namespace, epoch) {
+            // The simulator inserts outside the pump. Wake the redispatch arm
+            // so quiescence does not leave real work staged without a poll source.
+            self.wake_reconcile_apply();
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "simulator")]
+    fn new_simulated_partition(
+        &self,
+        namespace: IggyNamespace,
+        superblock: Rc<SB>,
+        recovered_state: Option<&consensus::VsrState>,
+        materialisation: PartitionMaterialisation,
+        source: PartitionSource,
+        limits: &PartitionConfig,
+    ) -> Option<IggyPartition<B, SB>>
+    where
+        B: Clone + 'static,
     {
         let partitions = self.plane.partitions();
         if partitions.contains(&namespace) {
-            return;
+            return None;
         }
         let PartitionMaterialisation {
             epoch,
-            first_initialization,
+            runtime,
             consumer_offsets_max,
-            created_op,
             ..
         } = materialisation;
-        let Ok((mut built_consensus, created_view, joins_history)) =
-            materialisation.consensus(&self.partition_consensus, namespace)
-        else {
+        let Ok(built_consensus) = materialisation.restored_consensus(
+            &self.partition_consensus,
+            namespace,
+            source,
+            limits.prepare_queue_depth,
+            recovered_state,
+        ) else {
             tracing::warn!(
                 shard = self.id,
                 namespace_raw = namespace.inner(),
                 "The resolved configuration of partition {} does not hold this node.",
                 namespace.inner()
             );
-            return;
+            return None;
         };
-        let members = built_consensus.members();
-        let durable_view = recovered_state.map(|state| (state.view, state.log_view));
-        // The harness's incarnation-qualified store is its initialization ledger.
-        // Recovered metadata can precede the group's first materialization;
-        // missing retained history alone cannot distinguish that from data loss.
-        built_consensus.set_recovery_election_allowed(
-            (first_initialization || retained.is_some()) && !joins_history,
-        );
-        let restarted =
-            (retained.is_some() || !first_initialization || joins_history) && members.len() > 1;
-        let consensus::FreshGroupStart {
-            join,
-            view_fallback,
-            seed_view,
-        } = consensus::fresh_group_start(restarted, durable_view, created_view);
-
-        // Recorded view first, exactly as the two boot paths order it: restoring
-        // after `init` would advertise a view older than the recorded one.
-        built_consensus.restore_view(consensus::ViewRestore {
-            durable_view,
-            view_fallback,
-            seed_view,
-        });
-        if built_consensus.is_learner() {
-            // A learner pulls the history it stages, as `restored_learner` does.
-            built_consensus.begin_state_transfer_await();
-        } else {
-            // A rebuilt replica cannot know the group's `(op, commit)`: the
-            // partition journal is in-memory and segments carry no op numbers.
-            // So in a cluster it joins quorum-invisible and asks the view's
-            // primary rather than resuming as a primary its peers may have
-            // replaced. Plain `init` would set `Status::Normal` and arm the
-            // commit broadcast on whichever replica is primary-by-index, the
-            // split-brain `init_as_backup` exists to prevent.
-            built_consensus.join(join);
-        }
-
         let stats = Arc::new(PartitionStats::default());
-        let mut partition = IggyPartition::with_in_memory_storage(
-            stats,
-            built_consensus,
-            partitions.config().segment_size,
+        let config = partitions.config();
+        let mut partition = IggyPartition::new(stats, built_consensus);
+        partition.set_disk_io(config.disk_io);
+        partition.log.journal().inner.set_ring_caps(
+            limits.evicted_ring_capacity,
+            limits.evicted_ring_bytes_max.as_bytes_u64(),
         );
-        // Simulator partitions have no on-disk segment files, so even single-copy
-        // partitions must keep their committed batches in the in-memory journal
-        // ring for polls and learner pre-copy.
-        partition.log.journal().inner.set_repair_retention(true);
+        partition.set_dedup_clients_max(limits.dedup_clients_max);
+        partition.set_offset_reservation_lease(limits.offset_reservation_lease);
+        partition.set_free_space_reserve(partitions.transfer_space());
         #[expect(
             clippy::expect_used,
             reason = "the partition was built just above and has registered, restored and \
@@ -412,51 +624,13 @@ where
             .register_builtin_state_machines()
             .expect("a fresh partition registers its built-in state machines");
         partition.set_created_revision(epoch);
-        partition.set_runtime_options(self.topic_runtime_options(namespace));
+        partition.set_runtime_options(runtime);
+        if runtime.topic.tiered_storage {
+            partition.enable_tiering(partitions::object_prefix(namespace, epoch));
+        }
         partition.set_consumer_offsets_max(consumer_offsets_max);
-        if let Some(superblock) = superblock {
-            partition.set_superblock(superblock, recovered_state);
-        }
-        // Retained log before the frontier restore, so the restore maxes against
-        // the offsets the log proved rather than the zeroes of an empty one.
-        // `restore_offset_frontier` takes each counter's own max against what is
-        // already loaded, so neither can be lowered here -- but only if the log is
-        // adopted first, or those maxes are taken against the zeroes of a
-        // partition that has not got its offsets back yet.
-        if let Some(state) = retained {
-            let head_op = state.head_op;
-            let applied_op = state.applied_op;
-            let prepare_checksum = state.prepare_checksum;
-            partition.adopt_retained_log(state);
-            let consensus = partition.consensus();
-            consensus.sequencer().set_sequence(head_op);
-            consensus.restore_commit_state(applied_op, applied_op);
-            consensus.set_last_prepare_checksum(prepare_checksum);
-        }
-        // The SAME call the boot paths make, not a copy of it: this restore is
-        // a max against what the segments already proved, and a harness running
-        // a divergent copy of that rule cannot catch a violation of it. Without
-        // the restore at all, a simulator replica rebuilt against a retained
-        // store resumes minting at 0 while its group is at N.
-        partition.restore_offset_frontier(recovered_state);
-        partition.set_disk_io(partitions.config().disk_io);
-        partition.attach_simulated_persistence(persistence);
-        partition.consensus().resume_adopted_view();
-        // Match production's solo reservation handling. A replicated WAL may
-        // retain a suffix the next view discards; anchoring at its dirty offset
-        // would prevent truncation from restoring the earlier append point.
-        if members.len() == 1 && !partition.durability().is_persisted() {
-            partition.reanchor_in_memory_to_mint_frontier(partitions.config().segment_size);
-        }
-        // After the retained log, whose frontier the adoption assigns.
-        partition.start_at_create_op(created_op);
-        let _: LocalIdx = partitions.insert(namespace, partition);
-        if self.redispatch_parked_frames(namespace, epoch) {
-            // This mutation occurs outside the pump, unlike production's
-            // `InsertOwned`. Wake the ranked redispatch arm so quiescence does
-            // not leave real work staged without a poll source.
-            self.wake_reconcile_apply();
-        }
+        partition.set_superblock(superblock, recovered_state);
+        Some(partition)
     }
 
     pub(super) fn partition_incarnation_matches(

@@ -186,7 +186,7 @@ impl DataFile {
         match self {
             Self::Buffered(file) => {
                 let compio::BufResult(result, bytes) =
-                    file.read_exact_at(vec![0; length], offset).await;
+                    file.read_exact_at(Vec::with_capacity(length), offset).await;
                 result?;
                 Ok(bytes)
             }
@@ -255,6 +255,14 @@ impl DataFile {
     /// Returns any failure of the data and file length barrier.
     pub async fn sync(&self) -> io::Result<()> {
         self.file().sync_data().await
+    }
+
+    /// Flush data and all inode metadata.
+    ///
+    /// # Errors
+    /// Returns any synchronization error on the open descriptor.
+    pub async fn sync_all(&self) -> io::Result<()> {
+        self.file().sync_all().await
     }
 
     const fn file(&self) -> &File {

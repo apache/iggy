@@ -1309,6 +1309,10 @@ where
         {
             Ok(outcome) => {
                 consensus.set_state_transfer_stage(consensus::StateTransferStage::Idle);
+                #[cfg(feature = "simulator")]
+                if let Some(history) = self.transfer_history.get() {
+                    history.record_metadata_install(consensus.node_id(), commit_op);
+                }
                 // A completed install: both budgets start fresh for any later
                 // rejoin rather than carrying this one's failures forward.
                 self.note_metadata_transfer_progress();

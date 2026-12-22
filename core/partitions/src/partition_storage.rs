@@ -38,13 +38,12 @@ use crate::{
     ConsumerGroupOffsets, ConsumerOffsets, IggyIndexWriter, IggyPartition, MessagesWriter,
     PartitionsConfig, Segment,
 };
-use compio::fs::{OpenOptions, create_dir_all};
-use compio::io::AsyncWriteAtExt;
 use iggy_common::{ConsumerKind, ConsumerOffset, IggyError};
-use journal::durable_storage::{DiskStorage, DurableStorage};
+use journal::durable_storage::{DiskStorage, DurableFile, DurableStorage, OpenMode};
+use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
 use server_common::SegmentStorage;
-use server_common::disk_io::{DirectFile, DiskIo};
+use server_common::disk_io::DiskIo;
 use server_common::fatal::NoteDescriptorExhaustion;
 use server_common::fs_utils::walk_dir;
 use server_common::sharding::IggyNamespace;
@@ -72,8 +71,33 @@ pub async fn create_partition_file_hierarchy(
     partition_id: usize,
     config: &PartitionsConfig,
 ) -> Result<(), IggyError> {
+    create_partition_file_hierarchy_with_storage(
+        &DiskStorage::default(),
+        stream_id,
+        topic_id,
+        partition_id,
+        config,
+    )
+    .await
+}
+
+/// Create the production partition layout on the filesystem of the WAL.
+///
+/// # Errors
+/// Returns the first directory creation error.
+pub async fn create_partition_file_hierarchy_with_storage(
+    storage: &impl DurableStorage,
+    stream_id: usize,
+    topic_id: usize,
+    partition_id: usize,
+    config: &PartitionsConfig,
+) -> Result<(), IggyError> {
     let partition_path = config.get_partition_path(stream_id, topic_id, partition_id);
-    if !Path::new(&partition_path).exists() && create_dir_all(&partition_path).await.is_err() {
+    if storage
+        .create_directories(Path::new(&partition_path))
+        .await
+        .is_err()
+    {
         return Err(IggyError::CannotCreatePartitionDirectory(
             partition_id,
             stream_id,
@@ -81,12 +105,11 @@ pub async fn create_partition_file_hierarchy(
         ));
     }
 
-    // `create_dir_all` also creates the shared `offsets/` parent.
     for path in [
         config.get_consumer_offsets_path(stream_id, topic_id, partition_id),
         config.get_consumer_group_offsets_path(stream_id, topic_id, partition_id),
     ] {
-        if create_dir_all(&path).await.is_err() {
+        if storage.create_directories(Path::new(&path)).await.is_err() {
             error!(
                 stream_id,
                 topic_id, partition_id, path, "Failed to create offsets directory for partition"
@@ -160,30 +183,35 @@ pub async fn write_revision_record(
     name: &str,
     revision: u64,
 ) -> std::io::Result<()> {
+    write_revision_record_with_storage(&DiskStorage::default(), directory, name, revision).await
+}
+
+/// Publish a checked revision on the same filesystem as its partition.
+///
+/// # Errors
+/// Returns the first storage error.
+pub async fn write_revision_record_with_storage(
+    storage: &impl DurableStorage,
+    directory: &str,
+    name: &str,
+    revision: u64,
+) -> std::io::Result<()> {
     let path = Path::new(directory).join(name);
     let temporary = Path::new(directory).join(format!("{name}.tmp"));
-    let mut file = compio::fs::OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .open(&temporary)
-        .await
-        .note_descriptor_exhaustion(|| format!("opening {}", temporary.display()))?;
+    let mut file = storage.open(&temporary, OpenMode::CreateWriteOnly).await?;
     let value = revision.to_le_bytes();
     let mut record = [0u8; REVISION_LEN + REVISION_CHECKSUM_LEN];
     record[..REVISION_LEN].copy_from_slice(&value);
     record[REVISION_LEN..].copy_from_slice(&crc32c::crc32c(&value).to_le_bytes());
-    file.write_all_at(record, 0).await.0?;
+    file.write(0, record.to_vec()).await?;
     file.sync_all().await?;
-    if let Err(error) = compio::fs::rename(&temporary, path).await {
+    if let Err(error) = storage.rename(&temporary, &path).await {
         // The rename error is the one to return. The next write of the record
         // truncates a temporary left behind.
-        let _: Option<()> = compio::fs::remove_file(&temporary).await.ok();
+        let _: Option<()> = storage.remove_file(&temporary).await.ok();
         return Err(error);
     }
-    DiskStorage::default()
-        .sync_directory(Path::new(directory))
-        .await
+    storage.sync_directory(Path::new(directory)).await
 }
 
 /// Read the revision record `name` in `directory`, `None` when it is absent.
@@ -197,15 +225,38 @@ pub async fn read_revision_record(
     directory: &str,
     name: &str,
 ) -> std::io::Result<Option<RevisionRecord>> {
+    read_revision_record_with_storage(&DiskStorage::default(), directory, name).await
+}
+
+/// Read a revision on the filesystem of the partition being recovered.
+///
+/// # Errors
+/// Returns the storage or format errors of [`read_revision_record`].
+pub async fn read_revision_record_with_storage(
+    storage: &impl DurableStorage,
+    directory: &str,
+    name: &str,
+) -> std::io::Result<Option<RevisionRecord>> {
     let path = Path::new(directory).join(name);
-    let bytes = match compio::fs::read(&path)
+    let file = match storage
+        .open(&path, OpenMode::Read)
         .await
         .note_descriptor_exhaustion(|| format!("reading {}", path.display()))
     {
-        Ok(bytes) => bytes,
+        Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
+    let length = file.length().await?;
+    if length > (REVISION_LEN + REVISION_CHECKSUM_LEN) as u64 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("invalid length of {name} in {directory}"),
+        ));
+    }
+    let bytes = file
+        .read(0, usize::try_from(length).map_err(std::io::Error::other)?)
+        .await?;
     match bytes.split_first_chunk::<REVISION_LEN>() {
         Some((revision, checksum))
             if checksum.is_empty() || *checksum == crc32c::crc32c(revision).to_le_bytes() =>
@@ -233,8 +284,7 @@ pub async fn recover_consumer_offsets<B: MessageBus>(
     config: &PartitionsConfig,
     namespace: IggyNamespace,
 ) -> Result<(), PartitionRecoveryError> {
-    recover_consumer_offsets_with_storage(&DiskStorage::default(), partition, config, namespace)
-        .await
+    recover_consumer_offsets_with_storage(&partition.storage(), partition, config, namespace).await
 }
 
 /// Recover consumer and group offsets from `storage` into a new partition.
@@ -242,7 +292,7 @@ pub async fn recover_consumer_offsets<B: MessageBus>(
 /// Restore the partition's message offset and reservation frontier before
 /// calling this. These values bound which saved consumer positions are plausible.
 ///
-/// Missing directories produce empty maps. Valid records seed the visible
+/// Missing directories are recreated with empty maps. Valid records seed the visible
 /// offsets and their persistence state. Unreadable records and invalid records
 /// whose removal cannot be made durable retain their admission capacity slots.
 /// Offsets beyond the space reserved by the partition are clamped as
@@ -252,15 +302,19 @@ pub async fn recover_consumer_offsets<B: MessageBus>(
 /// # Errors
 /// Returns [`PartitionRecoveryError::ConsumerOffsetsLoad`] if an offset directory cannot
 /// be checked or an existing one cannot be enumerated,
-/// [`PartitionRecoveryError::CreateOffsetsDirectory`] if the external group one
+/// [`PartitionRecoveryError::CreateOffsetsDirectory`] if a missing directory
 /// cannot be created, [`PartitionRecoveryError::Iggy`] if an
 /// unreadable or stale emptied-table marker cannot be removed, and
 /// [`PartitionRecoveryError::ConsumerOffsetClamp`] if a clamp cannot be made durable.
 /// Consumer recovery may already have seeded the partition when group recovery fails,
 /// so callers must discard a failed recovery.
-pub async fn configure_consumer_offsets_with_storage<S: DurableStorage, B: MessageBus>(
+pub async fn configure_consumer_offsets_with_storage<
+    S: DurableStorage,
+    B: MessageBus,
+    SB: SuperblockStore,
+>(
     storage: &S,
-    partition: &mut IggyPartition<B>,
+    partition: &mut IggyPartition<B, SB>,
     config: &PartitionsConfig,
     namespace: IggyNamespace,
 ) -> Result<(), PartitionRecoveryError> {
@@ -279,9 +333,13 @@ pub async fn configure_consumer_offsets_with_storage<S: DurableStorage, B: Messa
 /// The errors of [`configure_consumer_offsets_with_storage`], except the clamp one. Consumer
 /// recovery may already have seeded the partition when group recovery fails, so callers must
 /// discard a failed recovery.
-pub async fn recover_consumer_offsets_with_storage<S: DurableStorage, B: MessageBus>(
+pub async fn recover_consumer_offsets_with_storage<
+    S: DurableStorage,
+    B: MessageBus,
+    SB: SuperblockStore,
+>(
     storage: &S,
-    partition: &mut IggyPartition<B>,
+    partition: &mut IggyPartition<B, SB>,
     config: &PartitionsConfig,
     namespace: IggyNamespace,
 ) -> Result<(), PartitionRecoveryError> {
@@ -294,13 +352,12 @@ pub async fn recover_consumer_offsets_with_storage<S: DurableStorage, B: Message
     let external_group_offsets_path =
         config.get_external_group_offsets_path(stream_id, topic_id, partition_id);
 
-    let recovered_consumers = load_partition_consumer_offsets(
+    let recovered_consumers = load_partition_offsets(
         storage,
+        namespace,
         &consumer_offsets_path,
-        ConsumerKind::Consumer.as_str(),
-        stream_id,
-        topic_id,
-        partition_id,
+        ConsumerKind::Consumer,
+        load_consumer_offsets_with_storage(storage, &consumer_offsets_path),
     )
     .await?;
     let mut consumer_offsets = ConsumerOffsets::new();
@@ -310,13 +367,16 @@ pub async fn recover_consumer_offsets_with_storage<S: DurableStorage, B: Message
             consumer_offsets.insert(offset.consumer_id as usize, offset);
     }
 
-    let recovered_groups = load_partition_group_offsets(
+    let recovered_groups = load_partition_offsets(
         storage,
+        namespace,
         &consumer_group_offsets_path,
         ConsumerKind::ConsumerGroup,
-        stream_id,
-        topic_id,
-        partition_id,
+        load_group_offsets_with_storage(
+            storage,
+            &consumer_group_offsets_path,
+            ConsumerKind::ConsumerGroup,
+        ),
     )
     .await?;
     let mut consumer_group_offsets = ConsumerGroupOffsets::new();
@@ -325,25 +385,19 @@ pub async fn recover_consumer_offsets_with_storage<S: DurableStorage, B: Message
         let _: Option<ConsumerOffset> = consumer_group_offsets.insert(group_id, offset);
     }
 
-    // A partition made before this kind existed has no directory for it. The checkpoint syncs
-    // every offset directory, so it has to exist before the first one.
-    storage
-        .create_directories(Path::new(&external_group_offsets_path))
-        .await
-        .map_err(|source| PartitionRecoveryError::CreateOffsetsDirectory {
-            stream_id,
-            topic_id,
-            partition_id,
-            path: external_group_offsets_path.clone(),
-            source,
-        })?;
-    let recovered_external = load_partition_group_offsets(
+    // Check the external directory before scanning it so an upgrade reports a
+    // conflicting file as a directory creation error.
+    create_offset_directory(storage, namespace, &external_group_offsets_path).await?;
+    let recovered_external = load_partition_offsets(
         storage,
+        namespace,
         &external_group_offsets_path,
         ConsumerKind::ExternalGroup,
-        stream_id,
-        topic_id,
-        partition_id,
+        load_group_offsets_with_storage(
+            storage,
+            &external_group_offsets_path,
+            ConsumerKind::ExternalGroup,
+        ),
     )
     .await?;
     // Never clamped: the value belongs to the external system, and a Kafka commit sits one past
@@ -393,8 +447,8 @@ pub async fn recover_consumer_offsets_with_storage<S: DurableStorage, B: Message
     Ok(())
 }
 
-fn warn_offsets_over_limit<B: MessageBus>(
-    partition: &IggyPartition<B>,
+fn warn_offsets_over_limit<B: MessageBus, SB: SuperblockStore>(
+    partition: &IggyPartition<B, SB>,
     stream_id: usize,
     topic_id: usize,
     partition_id: usize,
@@ -418,9 +472,9 @@ fn warn_offsets_over_limit<B: MessageBus>(
 
 /// Load the emptied-table marker, or remove it when the recovered table is not
 /// empty.
-async fn restore_emptied_marker<S: DurableStorage, B: MessageBus>(
+async fn restore_emptied_marker<S: DurableStorage, B: MessageBus, SB: SuperblockStore>(
     storage: &S,
-    partition: &IggyPartition<B>,
+    partition: &IggyPartition<B, SB>,
 ) -> Result<(), IggyError> {
     let Some(path) = partition.emptied_marker_path() else {
         return Ok(());
@@ -442,8 +496,8 @@ async fn restore_emptied_marker<S: DurableStorage, B: MessageBus>(
 }
 
 /// Seed the durable state of one recovered offset record at the value read from storage.
-fn seed_recovered_offset<B: MessageBus>(
-    partition: &IggyPartition<B>,
+fn seed_recovered_offset<B: MessageBus, SB: SuperblockStore>(
+    partition: &IggyPartition<B, SB>,
     kind: ConsumerKind,
     offset: &ConsumerOffset,
 ) {
@@ -473,16 +527,24 @@ fn seed_recovered_offset<B: MessageBus>(
 /// # Errors
 /// Returns [`PartitionRecoveryError::ConsumerOffsetClamp`] if an offset file cannot be
 /// rewritten or removed, or its directory cannot be synced. Callers must discard the partition.
-pub async fn clamp_consumer_offsets<B: MessageBus>(
-    partition: &IggyPartition<B>,
+pub async fn clamp_consumer_offsets<B: MessageBus, SB: SuperblockStore>(
+    partition: &IggyPartition<B, SB>,
     namespace: IggyNamespace,
 ) -> Result<(), PartitionRecoveryError> {
-    clamp_consumer_offsets_with_storage(&DiskStorage::default(), partition, namespace).await
+    clamp_consumer_offsets_with_storage(&partition.storage(), partition, namespace).await
 }
 
-async fn clamp_consumer_offsets_with_storage<S: DurableStorage, B: MessageBus>(
+/// Clamp recovered offsets on the filesystem that supplied them, after WAL replay.
+///
+/// # Errors
+/// Returns the file and directory errors of [`clamp_consumer_offsets`].
+pub async fn clamp_consumer_offsets_with_storage<
+    S: DurableStorage,
+    B: MessageBus,
+    SB: SuperblockStore,
+>(
     storage: &S,
-    partition: &IggyPartition<B>,
+    partition: &IggyPartition<B, SB>,
     namespace: IggyNamespace,
 ) -> Result<(), PartitionRecoveryError> {
     // Its counters skipped the WAL replay, and its stored offsets guard the
@@ -500,13 +562,20 @@ async fn clamp_consumer_offsets_with_storage<S: DurableStorage, B: MessageBus>(
     // "past the log" the way a torn offset file is. Bounding it by the data head
     // instead walks a committed consumer position BACKWARD across the restart,
     // which is the silent re-read the reservation exists to prevent.
-    // Both frontiers are one past an offset and read 0 while the partition has
-    // minted nothing, which leaves no valid stored offset, 0 included.
-    let offset_frontier = partition.offset_frontier().max(
-        partition
-            .import_fence()
-            .map_or(0, |fence| fence.target.next_offset),
-    );
+    // Each frontier is exclusive. A zero bound rules out even a stored zero.
+    let import_frontier = partition
+        .import_fence()
+        .map_or(0, |fence| fence.target.next_offset);
+    // A shadow can checkpoint its manifest and consumer offsets before the
+    // superblock sync lets it publish the peer log.
+    let peer_frontier = partition
+        .committed_peer_manifest()
+        .and_then(|manifest| manifest.floor)
+        .map_or(0, |floor| floor.saturating_add(1));
+    let offset_frontier = partition
+        .offset_frontier()
+        .max(import_frontier)
+        .max(peer_frontier);
     let offset_space_end = offset_frontier.max(partition.mint_frontier());
     // The target is the committed frontier, which boot restores at the WAL
     // checkpoint, not the replayed tail above it: a view change can still cut
@@ -581,9 +650,9 @@ async fn clamp_consumer_offsets_with_storage<S: DurableStorage, B: MessageBus>(
 
 /// Rewrite the file of one recovered offset past the offset space to `last_offset`, or remove
 /// it when there is none, then publish the result.
-async fn clamp_recovered_offset<S: DurableStorage, B: MessageBus>(
+async fn clamp_recovered_offset<S: DurableStorage, B: MessageBus, SB: SuperblockStore>(
     storage: &S,
-    partition: &IggyPartition<B>,
+    partition: &IggyPartition<B, SB>,
     namespace: IggyNamespace,
     offset: &ConsumerOffset,
     last_offset: Option<u64>,
@@ -627,8 +696,31 @@ async fn clamp_recovered_offset<S: DurableStorage, B: MessageBus>(
 ///
 /// Returns [`PartitionRecoveryError::Iggy`] on segment-storage creation
 /// failure or writer initialisation failure.
-pub async fn ensure_initial_segment<B: MessageBus>(
-    partition: &mut IggyPartition<B>,
+pub async fn ensure_initial_segment<B: MessageBus, SB: SuperblockStore>(
+    partition: &mut IggyPartition<B, SB>,
+    config: &PartitionsConfig,
+    namespace: IggyNamespace,
+    wal_owned_messages: bool,
+    wal_checkpoint_next_offset: Option<u64>,
+) -> Result<(), PartitionRecoveryError> {
+    ensure_initial_segment_with_storage(
+        &partition.storage(),
+        partition,
+        config,
+        namespace,
+        wal_owned_messages,
+        wal_checkpoint_next_offset,
+    )
+    .await
+}
+
+/// Prepare the first writers before the WAL worker starts.
+///
+/// # Errors
+/// As for the partition's initial segment open.
+pub async fn ensure_initial_segment_with_storage<B: MessageBus, SB: SuperblockStore>(
+    backend: &crate::WalStorage,
+    partition: &mut IggyPartition<B, SB>,
     config: &PartitionsConfig,
     namespace: IggyNamespace,
     wal_owned_messages: bool,
@@ -642,6 +734,10 @@ pub async fn ensure_initial_segment<B: MessageBus>(
         }
         return Ok(());
     }
+    // A simulator copy has no legacy segment writer, even before its first checkpoint.
+    #[cfg(feature = "simulator")]
+    let wal_owned_messages =
+        wal_owned_messages || matches!(backend, crate::WalStorage::Injected(_));
     let stream_id = namespace.stream_id();
     let topic_id = namespace.topic_id();
     let partition_id = namespace.partition_id();
@@ -668,7 +764,8 @@ pub async fn ensure_initial_segment<B: MessageBus>(
         .unwrap_or(iggy_common::DEFAULT_PREALLOCATE_SEGMENTS);
     // Recreate stale indexes, but preserve any physical tail retained by the WAL.
     let storage = if wal_owned_messages {
-        SegmentStorage::with_read_only_messages(
+        wal_segment_storage(
+            backend,
             &messages_path,
             &index_path,
             0,
@@ -679,18 +776,11 @@ pub async fn ensure_initial_segment<B: MessageBus>(
     } else {
         SegmentStorage::new(&messages_path, &index_path, 0, 0, false).await
     }
-    .map_err(|source| {
-        error!(
-            stream_id,
-            topic_id,
-            partition_id,
-            error = %source,
-            "failed to create initial segment storage"
-        );
-        source
+    .inspect_err(|source| {
+        error!(stream_id, topic_id, partition_id, error = %source, "failed to create initial segment storage");
     })?;
     if !wal_owned_messages && config.disk_io == DiskIo::Direct && preallocate_segments {
-        reserve_direct_segment(&messages_path, segment_size.as_bytes_u64()).await?;
+        reserve_direct_segment(backend, &messages_path, segment_size.as_bytes_u64()).await?;
     }
     // Share the storage's size counters: they are the write cursors. A private
     // counter would let the append position diverge from the segment
@@ -709,7 +799,7 @@ pub async fn ensure_initial_segment<B: MessageBus>(
                 preallocate_segments.then_some(segment_size),
             )
             .await
-            .map_err(|source| {
+            .inspect_err(|source| {
                 error!(
                     stream_id,
                     topic_id,
@@ -718,7 +808,6 @@ pub async fn ensure_initial_segment<B: MessageBus>(
                     error = %source,
                     "failed to initialize initial messages writer"
                 );
-                source
             })?,
         ))
     };
@@ -727,19 +816,24 @@ pub async fn ensure_initial_segment<B: MessageBus>(
         storage,
         messages_writer,
         Some(Rc::new(
-            IggyIndexWriter::new(&index_path, index_size_counter, persisted, false)
-                .await
-                .map_err(|source| {
-                    error!(
-                        stream_id,
-                        topic_id,
-                        partition_id,
-                        path = %index_path,
-                        error = %source,
-                        "failed to initialize initial sparse index writer"
-                    );
-                    source
-                })?,
+            IggyIndexWriter::new_with_storage(
+                backend,
+                &index_path,
+                index_size_counter,
+                persisted,
+                false,
+            )
+            .await
+            .inspect_err(|source| {
+                error!(
+                    stream_id,
+                    topic_id,
+                    partition_id,
+                    path = %index_path,
+                    error = %source,
+                    "failed to initialize initial sparse index writer"
+                );
+            })?,
         )),
     );
     partition.stats.increment_segments_count(1);
@@ -747,12 +841,87 @@ pub async fn ensure_initial_segment<B: MessageBus>(
     Ok(())
 }
 
+pub async fn wal_segment_storage(
+    storage: &crate::WalStorage,
+    messages_path: &str,
+    index_path: &str,
+    indexes_size: u64,
+    file_exists: bool,
+    preallocate_size: Option<u64>,
+) -> Result<SegmentStorage, IggyError> {
+    let path = Path::new(messages_path);
+    if file_exists && preallocate_size.is_none() {
+        let _: crate::WalFile = storage
+            .open_data(path, OpenMode::Read)
+            .await
+            .note_descriptor_exhaustion(|| format!("opening {messages_path}"))
+            .map_err(|_| IggyError::CannotReadFile)?;
+    } else {
+        let mode = if file_exists {
+            OpenMode::ReadWrite
+        } else {
+            OpenMode::CreateOrOpen
+        };
+        let file = storage
+            .open_data(path, mode)
+            .await
+            .map_err(|_| IggyError::CannotCreateSegmentLogFile(messages_path.to_owned()))?;
+        let reserve = if let Some(size) = preallocate_size
+            && file
+                .length()
+                .await
+                .map_err(|_| IggyError::CannotReadFileMetadata)?
+                == 0
+        {
+            let _: u64 = file.preallocate(path, size).await;
+            true
+        } else {
+            false
+        };
+        if !file_exists || reserve {
+            file.sync_all()
+                .await
+                .map_err(|_| IggyError::CannotSyncFile)?;
+        }
+    }
+    let mode = if file_exists {
+        OpenMode::CreateOrOpen
+    } else {
+        OpenMode::Create
+    };
+    let index = storage
+        .open(Path::new(index_path), mode)
+        .await
+        .map_err(|_| IggyError::CannotReadFile)?;
+    if file_exists {
+        let actual = index
+            .length()
+            .await
+            .map_err(|_| IggyError::CannotReadFileMetadata)?;
+        if actual != indexes_size {
+            return Err(IggyError::SegmentSizeMismatchAtOpen(actual, indexes_size));
+        }
+        index
+            .sync_all()
+            .await
+            .map_err(|_| IggyError::CannotWriteToFile)?;
+    }
+    Ok(SegmentStorage::from_wal_paths(
+        messages_path,
+        index_path,
+        indexes_size,
+    ))
+}
+
 // Before the first checkpoint the WAL has no handle for an empty segment,
 // and direct mode skips the buffered writer that normally reserves its space.
-async fn reserve_direct_segment(path: &str, size: u64) -> Result<(), IggyError> {
-    let mut options = OpenOptions::new();
-    let _: &mut OpenOptions = options.write(true);
-    let file = DirectFile::open(Path::new(path), options)
+async fn reserve_direct_segment(
+    storage: &crate::WalStorage,
+    path: &str,
+    size: u64,
+) -> Result<(), IggyError> {
+    let file = storage
+        .open_data(Path::new(path), OpenMode::WriteOnly)
         .await
         .note_descriptor_exhaustion(|| format!("opening {path}"))
         .map_err(|source| {
@@ -890,6 +1059,29 @@ pub async fn hydrate_partition_log<B: MessageBus>(
     partition_id: usize,
     recovered: RecoveredLog,
 ) -> Result<(), PartitionRecoveryError> {
+    let namespace = IggyNamespace::try_new(stream_id, topic_id, partition_id)
+        .ok_or(IggyError::CannotReadPartitions)?;
+    hydrate_partition_log_with_storage(
+        &partition.storage(),
+        partition,
+        partition_dir,
+        namespace,
+        recovered,
+    )
+    .await
+}
+
+/// Reopen writers on the filesystem used to recover the segment chain.
+///
+/// # Errors
+/// Returns the reopen failures of [`hydrate_partition_log`].
+pub async fn hydrate_partition_log_with_storage<B: MessageBus, SB: SuperblockStore>(
+    backend: &crate::WalStorage,
+    partition: &mut IggyPartition<B, SB>,
+    partition_dir: &str,
+    namespace: IggyNamespace,
+    recovered: RecoveredLog,
+) -> Result<(), PartitionRecoveryError> {
     // The partition's own resolved knobs, not the shard-wide config: a topic
     // created with `persisted` or a per-topic `segment_size` must get them
     // on the writers reopened over its recovered chain too, or a restart would
@@ -902,103 +1094,73 @@ pub async fn hydrate_partition_log<B: MessageBus>(
         .unwrap_or(iggy_common::DEFAULT_PREALLOCATE_SEGMENTS);
     add_recovered_log(partition, partition_dir, recovered)?;
 
-    if let Some(active_index) = partition.log.segments().len().checked_sub(1) {
-        let storage = &partition.log.storages()[active_index];
-        if partition.disk_io() == DiskIo::Direct
-            && storage.messages_size.is_some()
-            && preallocate_segments
-            && let Some(reader) = storage.messages_reader.as_ref()
-        {
-            reserve_direct_segment(&reader.path(), segment_size.as_bytes_u64()).await?;
-        }
-        if (storage.messages_size.is_none() || partition.disk_io() == DiskIo::Direct)
-            && let (Some(index_reader), Some(index_size)) =
-                (&storage.index_reader, &storage.index_size)
-        {
-            partition.log.index_writers_mut()[active_index] = Some(Rc::new(
-                IggyIndexWriter::new(&index_reader.path(), Rc::clone(index_size), persisted, true)
-                    .await?,
-            ));
-            return Ok(());
-        }
-        if let (
-            Some(messages_reader),
-            Some(index_reader),
-            Some(storage_messages_size),
-            Some(storage_index_size),
-        ) = (
-            storage.messages_reader.as_ref(),
-            storage.index_reader.as_ref(),
-            storage.messages_size.as_ref(),
-            storage.index_size.as_ref(),
-        ) {
-            let index_path = index_reader.path();
-            let start_offset = partition.log.segments()[active_index].start_offset;
-            // Share the storage's size counters: they are the write cursors.
-            // A private counter would let the append position diverge from the
-            // segment bookkeeping that index entries and poll bounds rely on.
-            let messages_size_counter = Rc::clone(storage_messages_size);
-            let index_size_counter = Rc::clone(storage_index_size);
-            partition.log.messages_writers_mut()[active_index] = Some(Rc::new(
-                MessagesWriter::new(
-                    &messages_reader.path(),
-                    messages_size_counter,
-                    persisted,
-                    true,
-                    preallocate_segments.then_some(segment_size),
-                )
-                .await
-                .map_err(|source| {
-                    error!(
-                        stream_id,
-                        topic_id,
-                        partition_id,
-                        path = %messages_reader.path(),
-                        error = %source,
-                        "failed to initialize persisted messages writer"
-                    );
-                    hydrate_reopen_error(
-                        source,
-                        partition_dir,
-                        stream_id,
-                        topic_id,
-                        partition_id,
-                        start_offset,
-                    )
-                })?,
-            ));
-            partition.log.index_writers_mut()[active_index] = Some(Rc::new(
-                IggyIndexWriter::new(&index_path, index_size_counter, persisted, true)
-                    .await
-                    .map_err(|source| {
-                        error!(
-                            stream_id,
-                            topic_id,
-                            partition_id,
-                            path = %index_path,
-                            error = %source,
-                            "failed to initialize persisted sparse index writer"
-                        );
-                        hydrate_reopen_error(
-                            source,
-                            partition_dir,
-                            stream_id,
-                            topic_id,
-                            partition_id,
-                            start_offset,
-                        )
-                    })?,
-            ));
-        }
+    let Some(active_index) = partition.log.segments().len().checked_sub(1) else {
+        return Ok(());
+    };
+    let storage = &partition.log.storages()[active_index];
+    #[cfg(feature = "simulator")]
+    if matches!(backend, crate::WalStorage::Injected(_)) && storage.messages_size.is_some() {
+        return Err(IggyError::CannotReadPartitions.into());
+    }
+    if partition.disk_io() == DiskIo::Direct
+        && storage.messages_size.is_some()
+        && preallocate_segments
+        && let Some(reader) = storage.messages_reader.as_ref()
+    {
+        reserve_direct_segment(backend, &reader.path(), segment_size.as_bytes_u64()).await?;
     }
 
+    let (Some(index_reader), Some(index_size)) = (&storage.index_reader, &storage.index_size)
+    else {
+        return Ok(());
+    };
+    let index_path = index_reader.path();
+    // The storage counters are the append cursors shared with poll readers.
+    let index_size = Rc::clone(index_size);
+    let start_offset = partition.log.segments()[active_index].start_offset;
+    let reopen_error = |path: &str, writer: &str, source| {
+        error!(
+            stream_id = namespace.stream_id(),
+            topic_id = namespace.topic_id(),
+            partition_id = namespace.partition_id(),
+            path,
+            error = %source,
+            "failed to initialize persisted {writer} writer"
+        );
+        hydrate_reopen_error(source, partition_dir, namespace, start_offset)
+    };
+    let wal_owned = storage.messages_size.is_none() || partition.disk_io() == DiskIo::Direct;
+    if !wal_owned {
+        let (Some(reader), Some(size)) = (&storage.messages_reader, &storage.messages_size) else {
+            return Ok(());
+        };
+        let path = reader.path();
+        let writer = MessagesWriter::new(
+            &path,
+            Rc::clone(size),
+            persisted,
+            true,
+            preallocate_segments.then_some(segment_size),
+        )
+        .await
+        .map_err(|source| reopen_error(&path, "messages", source))?;
+        partition.log.messages_writers_mut()[active_index] = Some(Rc::new(writer));
+    }
+    let writer =
+        IggyIndexWriter::new_with_storage(backend, &index_path, index_size, persisted, true).await;
+    let writer = if wal_owned {
+        writer?
+    } else {
+        writer.map_err(|source| reopen_error(&index_path, "sparse index", source))?
+    };
+    partition.log.index_writers_mut()[active_index] = Some(Rc::new(writer));
     Ok(())
 }
 
 /// Add the recovered segments, and keep the chain boot recovered beside them,
 /// refusing one that names another partition or incarnation.
-fn add_recovered_log<B: MessageBus>(
-    partition: &mut IggyPartition<B>,
+fn add_recovered_log<B: MessageBus, SB: SuperblockStore>(
+    partition: &mut IggyPartition<B, SB>,
     partition_dir: &str,
     recovered: RecoveredLog,
 ) -> Result<(), PartitionRecoveryError> {
@@ -1036,81 +1198,58 @@ fn add_recovered_log<B: MessageBus>(
         })
 }
 
-async fn load_partition_consumer_offsets<S: DurableStorage>(
-    storage: &S,
-    path: &str,
-    consumer_kind: &'static str,
-    stream_id: usize,
-    topic_id: usize,
-    partition_id: usize,
-) -> Result<RecoveredOffsets<iggy_common::ConsumerOffset>, PartitionRecoveryError> {
-    let loaded = match storage.exists_following_links(Path::new(path)).await {
-        Ok(true) => load_consumer_offsets_with_storage(storage, path).await,
-        Ok(false) => return Ok(RecoveredOffsets::default()),
-        Err(error) => {
-            warn!(path, %error, "failed to check offset directory");
-            Err(IggyError::CannotReadConsumerOffsets(path.to_owned()))
-        }
-    };
-    match loaded {
-        Ok(offsets) => Ok(offsets),
-        Err(IggyError::CannotReadConsumerOffsets(_))
-            if matches!(
-                storage.exists_following_links(Path::new(path)).await,
-                Ok(false)
-            ) =>
-        {
-            Ok(RecoveredOffsets::default())
-        }
-        Err(source) => Err(PartitionRecoveryError::ConsumerOffsetsLoad {
-            consumer_kind,
-            stream_id,
-            topic_id,
-            partition_id,
-            path: path.to_string(),
-            source: Box::new(source),
-        }),
-    }
-}
-
-async fn load_partition_group_offsets<S: DurableStorage>(
-    storage: &S,
+async fn load_partition_offsets<T>(
+    storage: &impl DurableStorage,
+    namespace: IggyNamespace,
     path: &str,
     kind: ConsumerKind,
-    stream_id: usize,
-    topic_id: usize,
-    partition_id: usize,
-) -> Result<
-    RecoveredOffsets<(iggy_common::ConsumerGroupId, iggy_common::ConsumerOffset)>,
-    PartitionRecoveryError,
-> {
-    let loaded = match storage.exists_following_links(Path::new(path)).await {
-        Ok(true) => load_group_offsets_with_storage(storage, path, kind).await,
-        Ok(false) => return Ok(RecoveredOffsets::default()),
-        Err(error) => {
-            warn!(path, %error, "failed to check offset directory");
-            Err(IggyError::CannotReadConsumerOffsets(path.to_owned()))
-        }
+    scan: impl Future<Output = Result<RecoveredOffsets<T>, IggyError>>,
+) -> Result<RecoveredOffsets<T>, PartitionRecoveryError> {
+    let directory = Path::new(path);
+    let load_error = |source| PartitionRecoveryError::ConsumerOffsetsLoad {
+        consumer_kind: kind.as_str(),
+        stream_id: namespace.stream_id(),
+        topic_id: namespace.topic_id(),
+        partition_id: namespace.partition_id(),
+        path: path.to_owned(),
+        source: Box::new(source),
     };
-    match loaded {
-        Ok(offsets) => Ok(offsets),
-        Err(IggyError::CannotReadConsumerOffsets(_))
-            if matches!(
-                storage.exists_following_links(Path::new(path)).await,
-                Ok(false)
-            ) =>
-        {
-            Ok(RecoveredOffsets::default())
+    let exists = storage
+        .exists_following_links(directory)
+        .await
+        .map_err(|error| {
+            warn!(path, %error, "failed to check offset directory");
+            load_error(IggyError::CannotReadConsumerOffsets(path.to_owned()))
+        })?;
+    if exists {
+        match scan.await {
+            Ok(offsets) => return Ok(offsets),
+            Err(IggyError::CannotReadConsumerOffsets(_))
+                if matches!(storage.exists_following_links(directory).await, Ok(false)) => {}
+            Err(source) => return Err(load_error(source)),
         }
-        Err(source) => Err(PartitionRecoveryError::ConsumerOffsetsLoad {
-            consumer_kind: kind.as_str(),
-            stream_id,
-            topic_id,
-            partition_id,
-            path: path.to_string(),
-            source: Box::new(source),
-        }),
     }
+    // Power loss can remove an empty kind directory before the first checkpoint.
+    // That checkpoint syncs every kind and its parent, even without any stores.
+    create_offset_directory(storage, namespace, path).await?;
+    Ok(RecoveredOffsets::default())
+}
+
+async fn create_offset_directory(
+    storage: &impl DurableStorage,
+    namespace: IggyNamespace,
+    path: &str,
+) -> Result<(), PartitionRecoveryError> {
+    storage
+        .create_directories(Path::new(path))
+        .await
+        .map_err(|source| PartitionRecoveryError::CreateOffsetsDirectory {
+            stream_id: namespace.stream_id(),
+            topic_id: namespace.topic_id(),
+            partition_id: namespace.partition_id(),
+            path: path.to_owned(),
+            source,
+        })
 }
 
 /// Routes a hydrate-reopen writer failure. The seed-vs-stat divergence guard
@@ -1131,18 +1270,16 @@ async fn load_partition_group_offsets<S: DurableStorage>(
 fn hydrate_reopen_error(
     source: IggyError,
     partition_dir: &str,
-    stream_id: usize,
-    topic_id: usize,
-    partition_id: usize,
+    namespace: IggyNamespace,
     start_offset: u64,
 ) -> PartitionRecoveryError {
     match source {
         IggyError::SegmentSizeMismatchAtOpen(on_disk_bytes, expected_bytes) => {
             PartitionRecoveryError::Refused {
                 dir: PathBuf::from(partition_dir),
-                stream_id,
-                topic_id,
-                partition_id,
+                stream_id: namespace.stream_id(),
+                topic_id: namespace.topic_id(),
+                partition_id: namespace.partition_id(),
                 reason: PartitionRecoveryRefusal::StorageSizeMismatch {
                     start_offset,
                     on_disk_bytes,
@@ -1157,8 +1294,44 @@ fn hydrate_reopen_error(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use journal::read_only_storage::ReadOnlyStorage;
     use std::fs::Permissions;
     use std::os::unix::fs::PermissionsExt;
+
+    #[compio::test]
+    async fn given_a_replaced_revision_when_recovering_should_use_the_wal_filesystem() {
+        const OLD_REVISION: u64 = 3;
+        const NEW_REVISION: u64 = 7;
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().to_str().unwrap();
+        write_created_revision(directory, OLD_REVISION)
+            .await
+            .unwrap();
+        let storage = ReadOnlyStorage::new(root.path()).unwrap();
+
+        write_revision_record_with_storage(
+            &storage,
+            directory,
+            CREATED_REVISION_FILE,
+            NEW_REVISION,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            read_revision_record_with_storage(&storage, directory, CREATED_REVISION_FILE)
+                .await
+                .unwrap(),
+            Some(RevisionRecord {
+                revision: NEW_REVISION,
+                checked: true,
+            })
+        );
+        assert_eq!(
+            read_created_revision(directory).await.unwrap(),
+            Some(OLD_REVISION)
+        );
+    }
 
     #[compio::test]
     async fn revision_record_rename_failure_removes_the_temporary_file() {

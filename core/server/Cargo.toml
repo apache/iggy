@@ -120,6 +120,7 @@ metadata = { workspace = true, features = ["simulator"] }
 # `extended` adds `MiMalloc::usable_size`, which the buffer test compares with
 # the journal charge. The resolver keeps it out of non-test targets.
 mimalloc = { workspace = true, features = ["extended"] }
+partitions = { workspace = true, features = ["test-fixtures"] }
 proc-macro2 = { workspace = true }
 quote = { workspace = true }
 semver = { workspace = true }

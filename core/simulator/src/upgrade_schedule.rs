@@ -21,7 +21,7 @@ use crate::seeds::SimSeeds;
 use crate::stale_prepare_commit_tests::{isolate, polled};
 use crate::storage::StorageOperation;
 use crate::workload::TransientRejection;
-use crate::{ClusterMode, Simulator, setup_reply_is_transient};
+use crate::{BuildParams, ClusterMode, FileBackedConfig, Simulator, setup_reply_is_transient};
 use bytes::Bytes;
 use consensus::{
     Consensus, GroupRole, MEMBER_LAG_MAX, MetadataHandle, PartitionsHandle, Status, VsrConsensus,
@@ -48,7 +48,6 @@ use rand::RngExt;
 use rand_xoshiro::Xoshiro256PlusPlus;
 use rand_xoshiro::rand_core::SeedableRng;
 use server_common::Message;
-use server_common::send_messages::decode_prepare_slice;
 use server_common::sharding::IggyNamespace;
 use shard::{PROBE_TIMEOUT, PeerReachability};
 use std::cell::RefCell;
@@ -265,9 +264,6 @@ fn check_second_failures(fault: Fault) {
         );
         second_failures += cluster.counts.second_failures_during_recovery;
         second_cuts += cluster.counts.recovery_entries_cut;
-        if fault == Fault::UnsyncedLoss {
-            assert_no_partial_resets(&cluster);
-        }
     }
     if fault != Fault::ProcessTermination {
         assert!(
@@ -388,15 +384,15 @@ fn given_a_lagging_voter_when_the_caught_up_check_is_skipped_should_stall_the_su
 }
 
 #[test]
-fn given_a_checkpoint_covering_every_receipt_when_counting_copies_should_require_wal_evidence() {
+fn given_a_checkpoint_without_its_segments_when_counting_copies_should_reject_missing_payloads() {
     let mut cluster = Cluster::checkpointing(NEGATIVE_SEED, Patience::Settle);
     let namespace = cluster.namespaces[0];
     cluster.await_caught_up(&[], SETTLE_STEPS).unwrap();
     let mut disk = cluster.reopen_disk(0, namespace, 0);
     let receipts = &cluster.ledger.sends[&namespace];
-    assert!(covers_receipts(&disk, receipts, 0));
+    assert!(disk.covers_receipts(receipts, 0));
     disk.checkpoint = receipts.last().unwrap().op;
-    assert!(!covers_receipts(&disk, receipts, 0));
+    assert!(!disk.covers_receipts(receipts, 0));
 }
 
 #[test]
@@ -463,16 +459,16 @@ fn given_paused_backup_syncs_when_acknowledging_a_persisted_send_should_survive_
         });
     assert_eq!(cluster.persisted_copies(namespace), COPIES / 2 + 1);
     for node in 0..NODES {
-        Fault::restart(&mut cluster.sim, node);
+        cluster.sim.replica_restart(node);
     }
     cluster
         .check_every_node()
         .unwrap_or_else(|violation| cluster.fail(&violation));
-    assert_no_persisted_shortfalls(&cluster);
+    cluster.assert_all_committed_disks();
 }
 
 #[test]
-fn given_older_disks_when_counting_persisted_copies_should_ignore_the_retained_log() {
+fn given_older_disks_when_counting_persisted_copies_should_exclude_each_stale_wal() {
     let mut cluster = Cluster::checkpointing(NEGATIVE_SEED, Patience::Settle);
     let namespace = cluster.namespaces[0];
     let earlier: Vec<_> = cluster
@@ -753,7 +749,6 @@ fn assert_coordinated(cluster: &Cluster, fault: Fault) {
     }
     match fault {
         Fault::UnsyncedLoss => {
-            assert_no_partial_resets(cluster);
             assert_eq!(
                 counts.unsynced_sends_lost, UNSYNCED_SENDS,
                 "the power loss must take the unsynced replicated sends: {describe}"
@@ -763,54 +758,6 @@ fn assert_coordinated(cluster: &Cluster, fault: Fault) {
             counts.unsynced_sends_lost, 0,
             "nothing acknowledged may be lost: {describe}"
         ),
-    }
-}
-
-fn covers_receipts(disk: &evidence::Disk, receipts: &[Receipt], floor: u64) -> bool {
-    let mut expected = receipts
-        .iter()
-        .filter(|receipt| receipt.op > disk.checkpoint)
-        .peekable();
-    // In-memory checkpoints contain no materialized messages to compare.
-    if expected.peek().is_none() {
-        return false;
-    }
-    for prepare in disk.prepares.iter().filter(|entry| {
-        entry.header().op > disk.checkpoint && entry.header().operation == Operation::SendMessages
-    }) {
-        let batch = decode_prepare_slice(prepare.as_slice()).expect("valid durable batch");
-        for message in &batch {
-            let offset = batch.header.base_offset + u64::from(message.header.offset_delta);
-            if offset >= floor
-                && let Some(receipt) = expected.next()
-                && (receipt.op != prepare.header().op
-                    || message.payload != receipt.payload.as_bytes()
-                    || offset != receipt.offset)
-            {
-                return false;
-            }
-        }
-    }
-    expected.next().is_none()
-}
-
-fn assert_no_persisted_shortfalls(cluster: &Cluster) {
-    for (node, replica) in cluster.sim.replicas.iter().enumerate() {
-        assert_eq!(
-            replica.persisted_wal_shortfalls.get(),
-            0,
-            "node {node} reopened a persisted partition below the retained applied op"
-        );
-    }
-}
-
-fn assert_no_partial_resets(cluster: &Cluster) {
-    for (node, replica) in cluster.sim.replicas.iter().enumerate() {
-        assert_eq!(
-            replica.partial_wal_resets.get(),
-            0,
-            "node {node} discarded a synced WAL prefix"
-        );
     }
 }
 
@@ -882,12 +829,6 @@ impl Fault {
             Self::ProcessTermination => sim.replica_kill(node),
             Self::PowerLoss | Self::UnsyncedLoss => sim.replica_crash(node),
         }
-    }
-
-    /// Every fault boots through the loss path, so only what the fault keeps
-    /// on disk survives.
-    fn restart(sim: &mut Simulator, node: u8) {
-        sim.replica_restart_losing_unsynced_messages(node);
     }
 }
 
@@ -1168,14 +1109,28 @@ impl Cluster {
         cluster
             .check_every_node()
             .unwrap_or_else(|violation| cluster.fail(&violation));
+        if fault == Fault::UnsyncedLoss {
+            // Leave a durable prefix beneath the unsynced tail on every copy.
+            cluster
+                .send(replicated)
+                .unwrap_or_else(|violation| cluster.fail(&violation));
+            cluster
+                .await_caught_up(&[], SETTLE_STEPS)
+                .unwrap_or_else(|violation| cluster.fail(&violation));
+            for replica in &cluster.sim.replicas {
+                replica.partition_storage.writeback();
+            }
+            assert_eq!(cluster.persisted_copies(replicated), COPIES);
+            cluster
+                .ledger
+                .unsynced_from
+                .insert(replicated, cluster.ledger.sends[&replicated].len());
+        }
         if fault != Fault::PowerLoss {
             for _ in 0..UNSYNCED_SENDS {
                 cluster
                     .send(replicated)
                     .unwrap_or_else(|violation| cluster.fail(&violation));
-            }
-            if fault == Fault::UnsyncedLoss {
-                cluster.ledger.unsynced_from.insert(replicated, 0);
             }
         }
 
@@ -1205,7 +1160,7 @@ impl Cluster {
         }
         for node in 0..NODES {
             cluster.note_restart_floor(node);
-            Fault::restart(&mut cluster.sim, node);
+            cluster.sim.replica_restart(node);
             if COORDINATED_SWEEP.contains(&seed) {
                 cluster.sim.replicas[usize::from(node)]
                     .metadata_journal
@@ -1219,7 +1174,7 @@ impl Cluster {
             .await_caught_up(&[], SETTLE_STEPS)
             .unwrap_or_else(|violation| cluster.fail(&violation));
         if fault != Fault::ProcessTermination {
-            assert_no_persisted_shortfalls(&cluster);
+            cluster.assert_all_committed_disks();
         }
         cluster
     }
@@ -1245,7 +1200,7 @@ impl Cluster {
             .unwrap_or_default();
         for node in 0..NODES {
             let disk = self.reopen_disk(node, namespace, 0);
-            if covers_receipts(&disk, receipts, floor) {
+            if disk.covers_receipts(receipts, floor) {
                 covered += 1;
             }
         }
@@ -1311,7 +1266,7 @@ impl Cluster {
         for _ in 0..down_for {
             self.sim.step();
         }
-        Fault::restart(&mut self.sim, victim);
+        self.sim.replica_restart(victim);
         self.trace(format!(
             "node {victim} failed again {delay} steps into recovery, down {down_for} steps"
         ));
@@ -1356,25 +1311,22 @@ impl Cluster {
         let mut sim = match topology {
             Topology::Checkpointing | Topology::ClusterShell => {
                 let shell = topology == Topology::ClusterShell;
-                let sim = Simulator::build_configured(
-                    crate::BuildParams {
-                        replica_count: usize::from(NODES),
-                        shards_per_replica: if shell { SHELL_SHARDS } else { 1 },
-                        clients,
-                        network_options: network,
-                        shell,
-                        data_dir_root: Some(data.path()),
-                        seed_root: true,
-                        repair_ring_bytes_max: None,
-                        disk_io: server_common::disk_io::DiskIo::Buffered,
-                        fenced_bootstrap: false,
-                    },
-                    if shell {
+                let sim = Simulator::build(BuildParams {
+                    replica_count: usize::from(NODES),
+                    shards_per_replica: if shell { SHELL_SHARDS } else { 1 },
+                    clients,
+                    network_options: network,
+                    shell,
+                    data_dir_root: Some(data.path()),
+                    seed_root: true,
+                    file_backed: FileBackedConfig::default(),
+                    cluster_mode: if shell {
                         ClusterMode::Authenticated
                     } else {
                         ClusterMode::Default
                     },
-                );
+                    fenced_bootstrap: false,
+                });
                 sim.set_metadata_journal_slots(METADATA_JOURNAL_SLOTS);
                 sim
             }
@@ -1634,15 +1586,6 @@ impl Cluster {
         self.check_single_planned_stop()
     }
 
-    /// Restart `node` after a stop that may have taken its unsynced WAL tail.
-    fn restart_after_forced_stop(&mut self, node: u8) -> Result<(), Violation> {
-        self.note_restart_floor(node);
-        self.sim.replica_restart_losing_unsynced_messages(node);
-        self.counts.restarts += 1;
-        self.trace(format!("node {node} restarted after a forced stop"));
-        self.check_single_planned_stop()
-    }
-
     /// Restart `node` with its existing software.
     fn restart(&mut self, node: u8) -> Result<(), Violation> {
         self.note_restart_floor(node);
@@ -1772,13 +1715,24 @@ impl Cluster {
     /// partition consensus at its primary's view, trusts its log, committed
     /// what the primary committed and counts in sync at the primary.
     fn await_caught_up(&mut self, down: &[u8], steps: usize) -> Result<(), Violation> {
-        let namespaces = self.namespaces.clone();
-        let down = down.to_vec();
+        // A newly elected primary may still be committing the recovered WAL
+        // tail even when every replica reports the same commit point.
+        let floors: Vec<_> = self
+            .namespaces
+            .iter()
+            .map(|&namespace| {
+                let floor = self
+                    .required_sends(namespace)
+                    .last()
+                    .map_or(0, |receipt| receipt.op);
+                (namespace, floor)
+            })
+            .collect();
         let caught_up = |sim: &Simulator| {
-            metadata_settled(sim, &down)
-                && namespaces
+            metadata_settled(sim, down)
+                && floors
                     .iter()
-                    .all(|namespace| group_settled(sim, *namespace, &down))
+                    .all(|&(namespace, floor)| group_settled(sim, namespace, down, floor))
         };
         if step_until(&mut self.sim, steps, caught_up) {
             return Ok(());
@@ -1794,7 +1748,7 @@ impl Cluster {
             && self
                 .namespaces
                 .iter()
-                .all(|namespace| group_settled(&self.sim, *namespace, &others))
+                .all(|namespace| group_settled(&self.sim, *namespace, &others, 0))
     }
 
     /// At most one node is down after any planned event.
@@ -1887,25 +1841,30 @@ impl Cluster {
                 .sends
                 .get(&namespace)
                 .map_or(&[][..], Vec::as_slice);
-            check_prefix(node, receipts, &held, self.may_lose_from(namespace))?;
+            let required = if self.ledger.ignore_policies {
+                receipts.len()
+            } else {
+                self.required_sends(namespace).len()
+            };
+            check_prefix(node, receipts, &held, required)?;
         }
         Ok(())
     }
 
-    /// The first acknowledged send of `namespace` that its policy lets a
-    /// power loss take.
-    fn may_lose_from(&self, namespace: IggyNamespace) -> usize {
-        let acknowledged = self.ledger.sends.get(&namespace).map_or(0, Vec::len);
-        if self.ledger.ignore_policies
-            || self.ledger.policies.get(&namespace) == Some(&Durability::Persisted)
-        {
-            return acknowledged;
+    /// The acknowledged prefix the fault must leave intact.
+    fn required_sends(&self, namespace: IggyNamespace) -> &[Receipt] {
+        let receipts = self
+            .ledger
+            .sends
+            .get(&namespace)
+            .map_or(&[][..], Vec::as_slice);
+        if self.ledger.policies.get(&namespace) == Some(&Durability::Persisted) {
+            return receipts;
         }
         self.ledger
             .unsynced_from
             .get(&namespace)
-            .copied()
-            .unwrap_or(acknowledged)
+            .map_or(receipts, |&from| &receipts[..from])
     }
 
     /// Drop from the ledger the unsynced sends a loss took, once every node
@@ -2653,13 +2612,16 @@ fn metadata_settled(sim: &Simulator, down: &[u8]) -> bool {
 /// Whether every member of `namespace` outside `down` runs one view with a
 /// live primary, trusts its log, committed what the primary committed, and
 /// counts in sync at the primary.
-fn group_settled(sim: &Simulator, namespace: IggyNamespace, down: &[u8]) -> bool {
+fn group_settled(sim: &Simulator, namespace: IggyNamespace, down: &[u8], floor: u64) -> bool {
     let Some(primary) = live_partition_primary(sim, namespace) else {
         return false;
     };
     let Some(lead) = sim.partition_consensus_state(usize::from(primary), namespace) else {
         return false;
     };
+    if lead.commit_min < floor || lead.recovering {
+        return false;
+    }
     let in_sync = sim.replicas[usize::from(primary)]
         .partition_shard(namespace)
         .plane
@@ -2680,7 +2642,13 @@ fn group_settled(sim: &Simulator, namespace: IggyNamespace, down: &[u8]) -> bool
                     consensus.status() == Status::Normal
                         && consensus.view() == lead.view
                         && consensus.commit_min() >= lead.commit_min
+                        && consensus.commit_min() == consensus.commit_max()
                         && !consensus.has_untrusted_log()
+                        && !consensus.is_storage_recovering()
+                        && !consensus.is_transferring()
+                        && !partition.requires_state_transfer()
+                        && partition.repair().is_none()
+                        && partition.transfer().is_none()
                 })
     })
 }

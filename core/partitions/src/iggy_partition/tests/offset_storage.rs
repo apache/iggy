@@ -246,12 +246,61 @@ async fn wal_backed_cold_offsets_skip_covered_values_and_write_advances() {
         (115, true)
     );
     assert_eq!(
-        crate::offset_storage::read_offset_max(path, 0)
+        crate::offset_storage::read_offset_max(&partition.storage(), path, 0)
             .await
             .unwrap()
             .offset,
         115
     );
+}
+
+#[cfg(feature = "simulator")]
+#[compio::test]
+async fn given_an_injected_offset_writer_when_writing_again_should_reuse_the_original_inode() {
+    let directory = tempfile::tempdir().unwrap();
+    let storage = crate::WalStorage::Injected(Rc::new(DiskStorage::default()));
+    let mut partition = test_partition();
+    let (persistence, _) = PartitionPersistence::open_with_storage(
+        &directory.path().join("wal"),
+        partition.namespace().inner(),
+        partition.created_revision(),
+        storage,
+    )
+    .await
+    .unwrap();
+    partition.persistence = Some(Rc::clone(&persistence));
+    let path = directory.path().join("offset");
+    let path = path.to_str().unwrap();
+    let retained = directory.path().join("retained");
+    partition
+        .write_consumer_offset(path, 1, true)
+        .await
+        .unwrap();
+    assert_eq!(
+        partition
+            .write_cold_consumer_offset(path, 0, true)
+            .await
+            .unwrap(),
+        (1, false),
+        "a covered commit must return its checked-out writer"
+    );
+
+    // Reopening by name would lose writeback errors on the original writer.
+    std::fs::rename(path, &retained).unwrap();
+    partition
+        .write_consumer_offset(path, 2, true)
+        .await
+        .unwrap();
+
+    assert!(!std::path::Path::new(path).exists());
+    assert_eq!(
+        std::fs::read(retained).unwrap(),
+        crate::offset_storage::encode_offset_record(2)
+    );
+    assert!(matches!(
+        persistence.take_offset_file(path).unwrap().file,
+        crate::WalFile::Injected(_)
+    ));
 }
 
 /// The persisted-offset tracker is cold after a restart; the first

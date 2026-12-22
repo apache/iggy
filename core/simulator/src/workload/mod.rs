@@ -55,12 +55,13 @@ use iggy_common::IggyError;
 use invariants::Invariants;
 use metadata::impls::metadata::StreamsFrontend;
 use metadata::stm::result::result_code_recognized;
-use options::{ActionWeights, WorkloadOptions};
+use options::{ActionWeights, RestartLoss, WorkloadOptions};
 use rand::RngExt;
 use rand_xoshiro::Xoshiro256PlusPlus;
 use rand_xoshiro::rand_core::SeedableRng;
 use readback::PollReadback;
 use server_common::Message;
+use server_common::send_messages::validated_request_size;
 use server_common::sharding::IggyNamespace;
 use shadow::{CapturedOwner, Shadow, ToggleFate};
 use std::collections::{BTreeMap, HashSet};
@@ -476,6 +477,24 @@ impl Workload {
         due
     }
 
+    /// Bytes needed for the largest outstanding send, or zero if none qualify.
+    /// The primary strips routing fields and rejects malformed batches before
+    /// reserving disk space.
+    #[must_use]
+    pub fn required_send_space(&self) -> u64 {
+        let mut largest = 0;
+        for request in self.outstanding.values() {
+            let header = request.message.header();
+            if header.operation == Operation::SendMessages
+                && let Ok(bytes) =
+                    validated_request_size(IggyNamespace::from_raw(header.group), &request.message)
+            {
+                largest = largest.max(bytes as u64);
+            }
+        }
+        largest
+    }
+
     /// Outstanding requests in key order. Diagnostic only: names what a run was
     /// waiting on when it failed to drain, including which op, since some cannot be
     /// answered twice and a resend of those stalls permanently.
@@ -835,7 +854,7 @@ impl Workload {
             );
         }
 
-        self.apply_committed_outcome(key, &entry, namespace, classified, committed_code, header);
+        self.apply_committed_outcome(key, &entry, namespace, classified, committed_code, reply);
     }
 
     /// Settle a reply that carries a nonzero status: a transient refusal keeps the
@@ -959,8 +978,14 @@ impl Workload {
         namespace: IggyNamespace,
         classified: InFlightOutcome,
         committed_code: u32,
-        header: &ReplyHeader,
+        reply: &Message<ReplyHeader>,
     ) {
+        let header = reply.header();
+        if header.operation == Operation::SendMessages
+            && let Some(sent) = self.outstanding.get(&key)
+        {
+            self.readback.note_acknowledged(&sent.message, reply);
+        }
         // Effect-follows-actual: drive the shadow off the committed outcome, never
         // the targeted one. Success mutates; a nonzero code is a committed no-op
         // whose `predicted_effect` is `Effect::None`. Keeps the shadow correct
@@ -1817,12 +1842,14 @@ fn drive_tick(
 /// are zero, so a fault-free run replays bit-identically.
 pub struct FaultInjector {
     prng: Xoshiro256PlusPlus,
+    storage_faults: Xoshiro256PlusPlus,
     /// Tick of each replica's last crash or restart, indexed by replica id.
     /// Compared against the stability windows to decide eligibility.
     last_transition: Vec<u64>,
     now: u64,
     crashes: u64,
     restarts: u64,
+    lossy_restarts: u64,
 }
 
 impl FaultInjector {
@@ -1830,12 +1857,15 @@ impl FaultInjector {
     /// from `seed`. No replica has crashed yet.
     #[must_use]
     pub fn new(seed: u64, replica_count: u8) -> Self {
+        let seeds = SimSeeds::derive(seed);
         Self {
-            prng: Xoshiro256PlusPlus::seed_from_u64(SimSeeds::derive(seed).faults),
+            prng: Xoshiro256PlusPlus::seed_from_u64(seeds.faults),
+            storage_faults: Xoshiro256PlusPlus::seed_from_u64(seeds.storage_faults),
             last_transition: vec![0; usize::from(replica_count)],
             now: 0,
             crashes: 0,
             restarts: 0,
+            lossy_restarts: 0,
         }
     }
 
@@ -1856,6 +1886,12 @@ impl FaultInjector {
     #[must_use]
     pub const fn restarts(&self) -> u64 {
         self.restarts
+    }
+
+    /// Restarts that discarded storage on the selected plane.
+    #[must_use]
+    pub const fn lossy_restarts(&self) -> u64 {
+        self.lossy_restarts
     }
 
     /// Advance one tick and maybe crash or restart one replica.
@@ -1892,7 +1928,19 @@ impl FaultInjector {
             return;
         }
         let revived = eligible[self.prng.random_range(0..eligible.len())];
-        sim.replica_restart(revived);
+        match workload.options.restart_loss {
+            RestartLoss::Partitions(chance) if self.storage_faults.random::<f32>() < chance => {
+                sim.replica_restart_losing_partitions(revived, &workload.options.namespaces);
+                self.lossy_restarts += 1;
+            }
+            RestartLoss::Metadata(chance) if self.storage_faults.random::<f32>() < chance => {
+                sim.replica_restart_losing_metadata(revived);
+                self.lossy_restarts += 1;
+            }
+            RestartLoss::None | RestartLoss::Partitions(_) | RestartLoss::Metadata(_) => {
+                sim.replica_restart(revived);
+            }
+        }
         self.last_transition[usize::from(revived)] = self.now;
         self.restarts += 1;
     }
@@ -1902,10 +1950,8 @@ impl FaultInjector {
     /// least `min_survivors` live.
     ///
     /// Primaries are excluded unless `spare_primary` is off. The exclusion set comes
-    /// from `Simulator::primary_index`, which reads `partitions()`, so it names
-    /// partition-plane primaries; the metadata primary is spared only by co-location,
-    /// every group starting at view 0 with `primary = view % replica_count`. Once
-    /// views diverge across planes it can be crashed even with this on.
+    /// from the partition plane. A metadata loss run also spares the metadata
+    /// primary, since the two planes can be in different views.
     fn maybe_crash(&mut self, sim: &mut Simulator, workload: &Workload) {
         if workload.options.crash_per_tick_ratio <= 0.0 {
             return;
@@ -1920,22 +1966,27 @@ impl FaultInjector {
         if roll >= workload.options.crash_per_tick_ratio {
             return;
         }
-        let primaries: HashSet<u8> = if workload.options.spare_primary {
-            workload
-                .options
-                .namespaces
-                .iter()
-                .filter_map(|ns| sim.primary_index(*ns))
-                .collect()
-        } else {
-            HashSet::new()
-        };
+        let mut primaries = HashSet::new();
+        if workload.options.spare_primary {
+            primaries.extend(
+                workload
+                    .options
+                    .namespaces
+                    .iter()
+                    .filter_map(|ns| sim.primary_index(*ns)),
+            );
+            if matches!(workload.options.restart_loss, RestartLoss::Metadata(_)) {
+                primaries.extend(sim.metadata_leader());
+            }
+        }
         let eligible: Vec<u8> = live
-            .into_iter()
+            .iter()
+            .copied()
             .filter(|replica_idx| !primaries.contains(replica_idx))
             .filter(|replica_idx| {
                 self.stable_for(*replica_idx) >= workload.options.restart_stability_ticks
             })
+            .filter(|&replica| Self::preserves_history(sim, &workload.options, &live, replica))
             .collect();
         if eligible.is_empty() {
             return;
@@ -1944,6 +1995,56 @@ impl FaultInjector {
         sim.replica_crash(victim);
         self.last_transition[usize::from(victim)] = self.now;
         self.crashes += 1;
+    }
+
+    // A restarted process may still be awaiting its first transfer. Counting
+    // it toward the survivor floor can erase the last quorum of intact copies.
+    fn preserves_history(
+        sim: &Simulator,
+        options: &WorkloadOptions,
+        live: &[u8],
+        victim: u8,
+    ) -> bool {
+        let survivors = || live.iter().copied().filter(|&node| node != victim);
+        let minimum = usize::from(options.min_survivors);
+        match options.restart_loss {
+            RestartLoss::None => true,
+            RestartLoss::Partitions(_) => {
+                let Some(metadata) = sim.latest_metadata() else {
+                    return false;
+                };
+                metadata.mux_stm.streams().read(|state| {
+                    options.namespaces.iter().all(|&namespace| {
+                        let Some(assignment) = state.committed_partition(namespace) else {
+                            // A deleted fixture has no group to protect until it is recreated.
+                            return true;
+                        };
+                        let voters = assignment.replica_set(sim.initial_voters);
+                        survivors()
+                            .filter(|&node| voters.member(node).is_some())
+                            .filter_map(|node| {
+                                sim.partition_consensus_state(usize::from(node), namespace)
+                            })
+                            .filter(|copy| {
+                                copy.ready_voter
+                                    && copy.created_revision == assignment.created_revision
+                                    && copy.epoch == assignment.configuration_epoch
+                            })
+                            .count()
+                            >= minimum
+                    })
+                })
+            }
+            RestartLoss::Metadata(_) => {
+                survivors()
+                    .filter(|&node| {
+                        sim.metadata_consensus(usize::from(node))
+                            .is_some_and(oracle::metadata_ready)
+                    })
+                    .count()
+                    >= minimum
+            }
+        }
     }
 
     /// Ticks since this replica last changed state. A replica that never

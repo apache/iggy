@@ -17,7 +17,7 @@
 
 use super::*;
 use bytes::Bytes;
-use server_common::disk_io::{BLOCK_SIZE, direct_test_supported};
+use server_common::disk_io::{BLOCK_SIZE, DataFile, direct_test_supported};
 use server_common::send_messages::{
     IggyMessage, IggyMessageHeader, IggyMessages, SendMessagesOwned, calculate_batch_checksum,
 };
@@ -397,12 +397,14 @@ async fn given_exhausted_probe_budget_when_classifying_residue_should_refuse() {
     log.extend_from_slice(&GARBAGE);
     let messages_path = tmp.path().join("00000000000000000000.log");
     fs::write(&messages_path, &log).expect("write log fixture");
-    let file = DataFile::open(&messages_path, DiskIo::Buffered)
+    let storage = WalStorage::default();
+    let file = storage
+        .open_data(&messages_path, OpenMode::Read)
         .await
         .expect("open log fixture");
     let partition_path = tmp.path().to_string_lossy().into_owned();
     let identity = PartitionIdentity {
-        disk_io: DiskIo::Buffered,
+        storage: &storage,
         partition_path: &partition_path,
         stream_id: STREAM_ID,
         topic_id: TOPIC_ID,
@@ -459,12 +461,14 @@ async fn given_exhausted_probe_budget_with_no_walked_batch_when_classifying_shou
     let log = GARBAGE.to_vec();
     let messages_path = tmp.path().join("00000000000000000000.log");
     fs::write(&messages_path, &log).expect("write log fixture");
-    let file = DataFile::open(&messages_path, DiskIo::Buffered)
+    let storage = WalStorage::default();
+    let file = storage
+        .open_data(&messages_path, OpenMode::Read)
         .await
         .expect("open log fixture");
     let partition_path = tmp.path().to_string_lossy().into_owned();
     let identity = PartitionIdentity {
-        disk_io: DiskIo::Buffered,
+        storage: &storage,
         partition_path: &partition_path,
         stream_id: STREAM_ID,
         topic_id: TOPIC_ID,

@@ -39,7 +39,7 @@
 //! restart and a state transfer take a segment that starts above the end of
 //! the one before it, and only when that end is just below the gap.
 
-use crate::{IggyPartition, Segment};
+use crate::IggyPartition;
 use iggy_binary_protocol::batch::BatchHeader;
 use iggy_binary_protocol::linked::{self, LinkedStart};
 use iggy_binary_protocol::placement::stored_header;
@@ -49,7 +49,7 @@ use message_bus::{AUTO_COMMIT_CLIENT_ID, MessageBus};
 use server_common::iobuf::Owned;
 use server_common::send_messages::decode_batch_slice;
 use server_common::sharding::IggyNamespace;
-use server_common::{MESSAGE_ALIGN, Message, SegmentStorage};
+use server_common::{MESSAGE_ALIGN, Message};
 
 /// Why a batch read from another cluster cannot be handed to a partition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -433,40 +433,6 @@ where
             LinkedStart::Next => base_offset == next_offset,
             LinkedStart::AfterGap { .. } => base_offset > next_offset,
         }
-    }
-
-    /// Rotate an in-memory log or reuse its empty active segment.
-    /// Only a linked append that skips offsets marks the new segment as a gap.
-    pub(crate) fn start_in_memory_segment(&mut self, start_offset: u64, after_gap: bool) {
-        let active = self.log.active_segment_mut();
-        if active.size.as_bytes_u64() == 0 {
-            active.start_offset = start_offset;
-            active.end_offset = start_offset;
-            active.starts_after_gap = after_gap;
-            return;
-        }
-        active.sealed = true;
-        let mut planted = Segment::new(start_offset, active.max_size);
-        planted.starts_after_gap = after_gap;
-        self.log
-            .add_persisted_segment(planted, SegmentStorage::default(), None, None);
-        self.stats.increment_segments_count(1);
-    }
-
-    /// Whether no file backs this replica's segments, so a segment starts
-    /// above a gap without a rotation job.
-    pub(crate) fn holds_log_in_memory(&self) -> bool {
-        self.partition_dir.is_none()
-            && self.log.index_writers().last().is_none_or(Option::is_none)
-            && self
-                .log
-                .messages_writers()
-                .last()
-                .is_none_or(Option::is_none)
-            && self
-                .persistence
-                .as_ref()
-                .is_none_or(|persistence| persistence.segment_checkpoint().is_none())
     }
 }
 

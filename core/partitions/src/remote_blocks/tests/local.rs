@@ -22,7 +22,7 @@ use std::path::Path;
 
 use iggy_binary_protocol::batch::BATCH_HEADER_SIZE;
 use server_common::SegmentStorage;
-use server_common::disk_io::{DiskIo, direct_test_supported};
+use server_common::disk_io::{DataFile, DiskIo, direct_test_supported};
 use server_common::iobuf::IOV_MAX;
 
 use crate::journal::{PartitionJournal, PartitionJournalMemStorage};
@@ -55,6 +55,7 @@ async fn open_file(
         source().key.prefix,
         segment,
         policy.clone(),
+        &LocalReads::direct(),
     )
 }
 
@@ -244,7 +245,7 @@ async fn given_a_forgotten_block_when_retried_should_retire_only_the_original_fl
     };
     let disk = DataFile::open(&path, DiskIo::Direct).await.unwrap();
     let mut senders = senders.into_iter();
-    let mut pending = Box::pin(flight.fetch_local(LocalSource::Open(disk), &mut senders));
+    let mut pending = Box::pin(flight.fetch_local(LocalSource::Open(disk.into()), &mut senders));
     let key = object.block(0, BLOCK);
     loop {
         assert!(futures::poll!(pending.as_mut()).is_pending());
@@ -426,6 +427,7 @@ async fn one_local_reader_keeps_its_full_window_across_the_next_segment() {
     let file = open_file(&path, &cache, first, &policy).await;
     for (block, window) in (0..).zip([0, 2, 4, 8, 8]) {
         let target = NextSegment::Local {
+            reads: &LocalReads::direct(),
             directory: dir.path().to_str().unwrap(),
             start_offset: 5,
             segment: next,
@@ -655,6 +657,7 @@ async fn remote_readahead_continues_on_disk_and_stops_before_the_active_tail() {
 
     for offset in 0..2 {
         let target = NextSegment::Local {
+            reads: &LocalReads::direct(),
             directory: dir.path().to_str().unwrap(),
             start_offset: 2,
             segment: next,
@@ -815,7 +818,7 @@ async fn polls_share_a_submitted_direct_read_but_do_not_queue_behind_speculation
     };
     let disk = DataFile::open(&path, DiskIo::Direct).await.unwrap();
     let mut senders = std::iter::empty();
-    let mut ahead = Box::pin(flight.fetch_local(LocalSource::Open(disk), &mut senders));
+    let mut ahead = Box::pin(flight.fetch_local(LocalSource::Open(disk.into()), &mut senders));
     let permit = cache.speculative.acquire(2 * BLOCK_SIZE).await;
     assert!(futures::poll!(ahead.as_mut()).is_pending());
     assert_eq!(

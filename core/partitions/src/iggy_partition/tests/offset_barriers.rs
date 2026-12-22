@@ -354,6 +354,7 @@ async fn given_offset_phases_when_barrier_settles_should_publish_ordered_effects
                     if writes_offset {
                         written_offsets.push(
                             crate::offset_storage::read_offset_max(
+                                &partition.storage(),
                                 path.to_str().unwrap(),
                                 u64::MIN,
                             )

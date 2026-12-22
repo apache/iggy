@@ -243,6 +243,26 @@ where
         partition
     }
 
+    /// A fixture for tests that exercise the journal without opening a partition directory.
+    #[cfg(any(test, feature = "test-fixtures"))]
+    #[must_use]
+    pub fn with_in_memory_storage(
+        stats: Arc<PartitionStats>,
+        consensus: VsrConsensus<B>,
+        segment_size: iggy_common::IggyByteSize,
+    ) -> Self {
+        let mut partition = Self::new(stats, consensus);
+        partition.log.add_persisted_segment(
+            crate::Segment::new(0, segment_size),
+            server_common::SegmentStorage::default(),
+            None,
+            None,
+        );
+        partition.set_offset_space_used(false);
+        partition.stats.increment_segments_count(1);
+        partition
+    }
+
     /// Record the metadata incarnation this partition was built for.
     pub fn set_created_revision(&mut self, created_revision: u64) {
         if created_revision != self.created_revision() {

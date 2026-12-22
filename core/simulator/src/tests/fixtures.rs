@@ -16,7 +16,8 @@
 // under the License.
 
 use super::*;
-use crate::partition_repair_driver_tests::step_until_true;
+use crate::partition_repair_driver_tests::{step_until_committed, wait_for_install_on};
+use crate::stale_prepare_commit_tests::polled;
 use iggy_binary_protocol::PrepareProgressHeader;
 
 #[test]
@@ -60,6 +61,11 @@ fn given_partial_delete_when_primary_restarts_and_reply_is_lost_should_resume_th
         response.header().status,
         IggyError::HistoryUnavailable.as_code()
     );
+    let fence = partition_copy(&sim, 0, first);
+    let fence_op = fence.consensus().commit_min();
+    let checksum = fence
+        .wal_checksum(fence_op)
+        .expect("committed delete fence");
     sim.replica_crash(0);
     sim.replica_restart(0);
     let restored = sim.replicas[0].shards[0]
@@ -71,16 +77,19 @@ fn given_partial_delete_when_primary_restarts_and_reply_is_lost_should_resume_th
     assert_eq!(restored.len(), 1);
     assert_eq!(restored[0].context.metadata_op, intent_op);
     assert_eq!(restored[0].context.request, delete.header().request);
-    // The metadata report may need replay; the completed partition fence must survive.
-    assert!(
-        sim.replicas[0]
-            .partition_shard(first)
-            .plane
-            .partitions()
-            .get_by_ns(&first)
-            .unwrap()
-            .history_deleted()
+    // The local WAL survives even when the last prepare needs a new commit proof.
+    assert_eq!(
+        partition_copy(&sim, 0, first).wal_checksum(fence_op),
+        Some(checksum)
     );
+    assert!(step_until_committed(
+        &mut sim,
+        0,
+        first,
+        fence_op,
+        SETUP_TOTAL_STEPS
+    ));
+    assert!(partition_copy(&sim, 0, first).history_deleted());
     assert!(restored[0].partitions[1].partition_op.is_none());
     for replica in 0..sim.replica_count {
         *sim.network
@@ -1111,6 +1120,9 @@ fn given_two_restarts_before_a_recreated_fixture_is_hosted_when_hosted_should_ke
         }),
         "the replica to restart must hold every send first"
     );
+    let copy = partition_copy(&sim, RESTARTED, fixture);
+    let head = copy.consensus().commit_min();
+    let checksum = copy.wal_checksum(head).expect("the last committed send");
 
     // No prepare carries the create's commit point yet, so each replay stops
     // short of it and the replica materializes nothing.
@@ -1131,10 +1143,20 @@ fn given_two_restarts_before_a_recreated_fixture_is_hosted_when_hosted_should_ke
         }),
         "the restarted replica must materialize the recreated incarnation"
     );
+    let copy = partition_copy(&sim, RESTARTED, fixture);
+    assert_eq!(copy.wal_checksum(head), Some(checksum));
+    assert!(!copy.requires_state_transfer());
+    assert!(step_until_committed(
+        &mut sim,
+        RESTARTED,
+        fixture,
+        head,
+        SETUP_TOTAL_STEPS
+    ));
     assert_eq!(
         committed(&sim, usize::from(RESTARTED)),
         committed(&sim, 0),
-        "the second restart dropped the log the first one retained"
+        "the second restart dropped the recreated log"
     );
 }
 
@@ -1203,6 +1225,12 @@ fn given_a_recreated_partition_when_its_store_is_lost_or_rolled_back_should_reco
         }
         *sim.network
             .link_drop_packet_fn(ProcessId::Replica(1), ProcessId::Replica(2)) = None;
+        let installed = wait_for_install_on(&mut sim, namespace, 2);
+        assert_eq!(
+            installed.created_revision,
+            sim.partition_incarnation(0, namespace).unwrap()
+        );
+        assert!(installed.applied_op.is_some_and(|op| op >= 2));
         assert!((0..4000).any(|_| {
             sim.step();
             sim.replicas[2]
@@ -1218,11 +1246,10 @@ fn given_a_recreated_partition_when_its_store_is_lost_or_rolled_back_should_reco
             sim.offsets(2, namespace).unwrap().commit_offset,
             sim.offsets(0, namespace).unwrap().commit_offset
         );
-        for op in 1..=2 {
-            let expected = retained_prepare(&sim, 0, namespace, op);
-            let recovered = retained_prepare(&sim, 2, namespace, op);
-            assert_eq!(recovered.body(), expected.body());
-        }
+        assert_eq!(
+            polled(&mut sim, 2, namespace),
+            [(0, "message-0".to_owned()), (1, "message-1".to_owned())]
+        );
     }
 }
 
@@ -1504,15 +1531,16 @@ fn given_replicas_that_disagree_on_a_deleted_fixture_log_when_the_delete_is_reac
     let mut header: PrepareHeader = bytemuck::checked::pod_read_unaligned(header_bytes);
     header.timestamp += 1;
     header_bytes.copy_from_slice(bytemuck::bytes_of(&header));
-    // Only the evicted ring takes an entry from outside, and resident entries
-    // take precedence over it.
-    journal.clear_all();
+    // Preserve the full prefix so a hole cannot mask the divergent fence.
     journal
-        .restore_checkpoint_prepare(
-            op,
-            server_common::iobuf::Owned::copy_from_slice(&entry).into(),
-            None,
-        )
+        .remove_range(op..=op)
+        .now_or_never()
+        .unwrap()
+        .unwrap();
+    journal
+        .append(server_common::iobuf::Owned::copy_from_slice(&entry).into())
+        .now_or_never()
+        .unwrap()
         .unwrap();
 
     workload.compare_deleted_fixture_logs(&sim);
@@ -1607,19 +1635,13 @@ fn given_a_backup_hosting_an_unnamed_incarnation_when_converged_should_fail_the_
     let named = streams
         .created_revision_for_namespace(fixture)
         .expect("the fixture is in metadata");
-    let created_view = streams
-        .created_view_for_namespace(fixture)
-        .expect("the fixture records its creation view");
-    let shard = replica.partition_shard(fixture);
-    shard.plane.partitions().remove(&fixture);
-    shard.init_partition(
-        fixture,
-        None,
-        None,
-        None,
-        crate::partition_wal::reopen(&replica.partition_storage, fixture, named + 1, None),
-        PartitionMaterialisation::new(named + 1, created_view, true),
-    );
+    replica
+        .partition_shard(fixture)
+        .plane
+        .partitions()
+        .get_mut_by_ns(&fixture)
+        .expect("the backup hosts this partition")
+        .set_created_revision(named + 1);
     assert_eq!(sim.partition_incarnation(FORGED, fixture), Some(named + 1));
 
     let mut workload = crate::workload::Workload::new(

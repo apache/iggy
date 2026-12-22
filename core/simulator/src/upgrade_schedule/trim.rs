@@ -22,6 +22,7 @@ use message_bus::AUTO_COMMIT_CLIENT_ID;
 use partitions::IggyPartition;
 use server_common::Message;
 use server_common::sharding::IggyNamespace;
+use std::path::Path;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -29,6 +30,7 @@ use super::{
     Cluster, Fault, Guards, NODES, ORDERS, Patience, SETTLE_STEPS, Topology,
     live_partition_primary, polled, step_until,
 };
+use crate::metadata_read_frontier_tests::partition_fresh;
 
 #[test]
 fn given_trimmed_partitions_when_rolling_should_keep_only_the_retained_suffix() {
@@ -56,15 +58,35 @@ fn given_a_trimmed_partition_when_every_voter_restarts_should_resume_above_the_t
     for node in 0..NODES {
         Fault::PowerLoss.stop(&mut cluster.sim, node);
     }
+    for replica in &cluster.sim.replicas {
+        let config = replica
+            .partition_shard(namespace)
+            .plane
+            .partitions()
+            .config();
+        let log = config.get_messages_path(
+            namespace.stream_id(),
+            namespace.topic_id(),
+            namespace.partition_id(),
+            0,
+        );
+        assert!(
+            replica
+                .partition_storage
+                .file_bytes(Path::new(&log))
+                .is_none(),
+            "power loss resurrected {log}"
+        );
+    }
     cluster.assert_committed_disks(&committed);
     cluster.assert_persisted_quorum();
     for node in 0..NODES {
-        Fault::restart(&mut cluster.sim, node);
+        cluster.sim.replica_restart(node);
     }
     cluster
         .check_every_node()
         .unwrap_or_else(|violation| cluster.fail(&violation));
-    super::assert_no_persisted_shortfalls(&cluster);
+    cluster.assert_all_committed_disks();
     cluster
         .replay_receipts()
         .unwrap_or_else(|violation| cluster.fail(&violation));
@@ -82,23 +104,19 @@ fn given_a_trimmed_partition_when_one_wal_rolls_back_should_detect_only_that_rep
     let earlier = cluster.sim.replicas[0].partition_storage.fork();
     cluster.trim_prefix(namespace);
     cluster.force_checkpoint();
+    let (op, checksum) = cluster.committed_positions()[&namespace];
     for node in 0..NODES {
         Fault::PowerLoss.stop(&mut cluster.sim, node);
     }
     cluster.sim.replicas[0].partition_storage = earlier;
+    assert_eq!(cluster.replicas_covering(namespace, op, checksum), [1, 2]);
     for node in 0..NODES {
-        Fault::restart(&mut cluster.sim, node);
+        cluster.sim.replica_restart(node);
     }
-    assert!(step_until(&mut cluster.sim, SETTLE_STEPS, |sim| {
-        sim.replicas[0].persisted_wal_shortfalls.get() > 0
-    }));
-    for (node, replica) in cluster.sim.replicas.iter().enumerate() {
-        assert_eq!(
-            replica.persisted_wal_shortfalls.get(),
-            usize::from(node == 0),
-            "voter {node}"
-        );
-    }
+    cluster
+        .await_caught_up(&[], SETTLE_STEPS)
+        .unwrap_or_else(|violation| cluster.fail(&violation));
+    cluster.assert_all_committed_disks();
 }
 
 impl Cluster {
@@ -148,6 +166,12 @@ impl Cluster {
 
     fn roll_segment(&mut self, namespace: IggyNamespace) {
         let leader = live_partition_primary(&self.sim, namespace).expect("a serving primary");
+        assert!(
+            step_until(&mut self.sim, SETTLE_STEPS, |sim| partition_fresh(
+                sim, leader
+            )),
+            "node {leader} did not prove metadata freshness before the roll"
+        );
         let shard = self.sim.replicas[usize::from(leader)].partition_shard(namespace);
         let metadata_op = shard.plane.metadata().applied_frontier().get();
         let incarnation = shard
@@ -183,7 +207,12 @@ impl Cluster {
                         .plane
                         .partitions()
                         .with_partition(&namespace, |partition| {
-                            partition.consensus().commit_min() >= 3
+                            partition
+                                .applied_header(partition.consensus().commit_min())
+                                .is_some_and(|header| {
+                                    header.operation == Operation::RollSegment
+                                        && header.request == metadata_op
+                                })
                         })
                         == Some(true)
                 }

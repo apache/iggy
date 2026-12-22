@@ -29,24 +29,17 @@
 //! on the virtual clock, as the partition reconciler runs them after its
 //! passes.
 
-use std::cell::RefCell;
-use std::collections::BTreeMap;
-use std::io;
 use std::rc::Rc;
 use std::time::{Duration, UNIX_EPOCH};
 
-use bytes::Bytes;
 use clock::Clock;
 use configs::geo::{GeoConfig, GeoPeerConfig};
 use configs::tiered_storage::{TieredStorageBackend, TieredStorageConfig};
 use consensus::MetadataHandle;
-use futures::FutureExt;
-use futures::future::LocalBoxFuture;
 use iggy_binary_protocol::requests::cluster::ReportClusterTransitionRequest;
-use iggy_common::IggyError;
 use iggy_object_store::{KeyLayout, ReadOnlyStore};
 use metadata::impls::metadata::StreamsFrontend;
-use partitions::{IggyIndexReader, IndexFile, IndexFiles};
+use partitions::{DiskIndexFiles, IndexFiles, WalStorage};
 use server::{GeoPasses, NodePlace, ServedPeer, TierHandlers};
 use shard::MetadataSubmit;
 use shard::peers::{PeerIdentity, SharedPeerStatus};
@@ -83,9 +76,6 @@ struct GeoReplica {
     /// What the node knows of each peer, in the order of `SimGeo::peers`.
     /// A restart starts each one unverified, as a rebooted node does.
     peer_statuses: Vec<SharedPeerStatus>,
-    /// The indexes that the polls of the node fetched, which a restart
-    /// keeps, as a disk keeps its files.
-    index_files: Rc<MemoryIndexFiles>,
 }
 
 /// What one shard keeps between steps.
@@ -227,14 +217,21 @@ impl Simulator {
             .iter()
             .map(|_| SharedPeerStatus::default())
             .collect();
-        let index_files: Rc<dyn IndexFiles> = state.index_files.clone();
+        let storage = WalStorage::Injected(Rc::new(self.replicas[index].partition_storage.clone()));
+        let index_files: Rc<dyn IndexFiles> = Rc::new(DiskIndexFiles::new(storage));
         let shards = &self.replicas[index].shards;
         state.shards = shards
             .iter()
             .map(|shard| {
                 let store = geo.bucket.handle(geo.cluster, self.executor.timer());
-                let handlers =
-                    server::serve_tiered_storage(&geo.tiered, store, &geo.layout, shard, replica);
+                let handlers = server::serve_tiered_storage(
+                    &geo.tiered,
+                    store,
+                    &geo.layout,
+                    shard,
+                    replica,
+                    Rc::clone(&index_files),
+                );
                 let peers = geo
                     .peers
                     .iter()
@@ -337,89 +334,5 @@ impl Simulator {
         let now = SimClock::new(self.executor.timer()).realtime();
         let at = UNIX_EPOCH + Duration::from_micros(now.as_micros());
         geo.bucket.claim(&geo.layout, cluster_uid, at);
-    }
-}
-
-/// The index files of one node, in memory. A file is readable once it was
-/// renamed into place, as on a disk whose directory was synced.
-#[derive(Debug, Default)]
-pub struct MemoryIndexFiles {
-    files: Rc<RefCell<BTreeMap<String, Bytes>>>,
-}
-
-/// One file that a fetch writes, kept under its name when it syncs.
-struct MemoryIndexFile {
-    files: Rc<RefCell<BTreeMap<String, Bytes>>>,
-    path: String,
-    bytes: Vec<u8>,
-}
-
-impl IndexFiles for MemoryIndexFiles {
-    fn create<'a>(&'a self, path: &'a str) -> LocalBoxFuture<'a, io::Result<Box<dyn IndexFile>>> {
-        self.files
-            .borrow_mut()
-            .insert(path.to_owned(), Bytes::new());
-        let file = MemoryIndexFile {
-            files: Rc::clone(&self.files),
-            path: path.to_owned(),
-            bytes: Vec::new(),
-        };
-        async move { Ok(Box::new(file) as Box<dyn IndexFile>) }.boxed_local()
-    }
-
-    fn rename<'a>(
-        &'a self,
-        source: &'a str,
-        target: &'a str,
-    ) -> LocalBoxFuture<'a, io::Result<()>> {
-        let mut files = self.files.borrow_mut();
-        let moved = files.remove(source).map(|bytes| {
-            files.insert(target.to_owned(), bytes);
-        });
-        drop(files);
-        async move { moved.ok_or_else(|| io::Error::from(io::ErrorKind::NotFound)) }.boxed_local()
-    }
-
-    fn sync_directory<'a>(&'a self, _directory: &'a str) -> LocalBoxFuture<'a, io::Result<()>> {
-        async { Ok(()) }.boxed_local()
-    }
-
-    fn remove<'a>(&'a self, path: &'a str) -> LocalBoxFuture<'a, io::Result<()>> {
-        let removed = self.files.borrow_mut().remove(path);
-        async move {
-            removed
-                .map(|_| ())
-                .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
-        }
-        .boxed_local()
-    }
-
-    fn open<'a>(&'a self, path: &'a str) -> LocalBoxFuture<'a, Result<IggyIndexReader, IggyError>> {
-        let bytes = self.files.borrow().get(path).cloned();
-        async move {
-            bytes
-                .map(|bytes| IggyIndexReader::from_bytes(path, bytes))
-                .ok_or(IggyError::CannotReadFile)
-        }
-        .boxed_local()
-    }
-}
-
-impl IndexFile for MemoryIndexFile {
-    fn write_at(&mut self, bytes: Bytes, position: u64) -> LocalBoxFuture<'_, io::Result<()>> {
-        let start = usize::try_from(position).expect("an index fits in memory");
-        let end = start + bytes.len();
-        if self.bytes.len() < end {
-            self.bytes.resize(end, 0);
-        }
-        self.bytes[start..end].copy_from_slice(&bytes);
-        async { Ok(()) }.boxed_local()
-    }
-
-    fn sync(&mut self) -> LocalBoxFuture<'_, io::Result<()>> {
-        self.files
-            .borrow_mut()
-            .insert(self.path.clone(), Bytes::copy_from_slice(&self.bytes));
-        async { Ok(()) }.boxed_local()
     }
 }

@@ -32,25 +32,27 @@ use crate::journal::{
     select_batch_slice, unpin_sparse_source,
 };
 use crate::placed_read::PlacedReadPlan;
-use crate::read_runtime::ReadRuntime;
+use crate::read_runtime::{CompioRuntime, ReadRuntime};
 use crate::remote_blocks::{LocalFile, LocalSegment, LocalSegmentId, NextSegment};
 use crate::remote_segments::{
     IndexFetch, IndexFetchFence, ReadPolicy, RemoteRange, RemoteSegments,
 };
-use crate::{Fragment, PollFragments, PollingConsumer};
+use crate::{Fragment, PollFragments, PollingConsumer, WalFile, WalStorage};
 use futures::future::Either;
 use iggy_binary_protocol::batch::{BATCH_HEADER_SIZE, BatchHeader, BatchRef};
 use iggy_binary_protocol::responses::messages::poll_messages::POLL_RESPONSE_HEADER_SIZE;
 use iggy_binary_protocol::{WireError, batch};
 use iggy_common::{ConsumerKind, IggyError};
 use iggy_object_store::{ObjectPrefix, SegmentKey, SegmentObject};
+use journal::durable_storage::{DurableStorage, OpenMode};
 use server_common::MESSAGE_ALIGN;
-use server_common::disk_io::{ByteBudget, BytePermit, DataFile, DiskIo};
+use server_common::disk_io::{ByteBudget, BytePermit, DiskIo};
 use server_common::iobuf::Frozen;
 use server_common::poll::{IMMEDIATE_REPLY_BYTES, PollHistoryId};
 use server_common::send_messages::{BatchIntegrity, COMMAND_HEADER_SIZE, frozen_batch_header};
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -62,6 +64,8 @@ pub const REPLY_COPY_STRIDE: usize = 256 * 1024 + MESSAGE_ALIGN;
 
 /// Keep room for another reader unless the first message alone needs it.
 pub const REPLY_TARGET: usize = IMMEDIATE_REPLY_BYTES / 2;
+
+const DISK_POLL_RETRY_DELAY: Duration = Duration::from_millis(10);
 
 /// Byte cap for materializing a sealed segment's sparse index into its shared
 /// read-state handle. Index density is one entry per flush, never per message:
@@ -110,7 +114,7 @@ pub struct SealedSegmentReadState {
     /// Read-only descriptor; compio `File` clones share the kernel fd, so a hit
     /// avoids the per-poll `openat` (an `io_uring` op prone to io-wq punts) and
     /// preserves kernel readahead. `None` until the first poll opens it.
-    pub(crate) fd: RefCell<Option<DataFile>>,
+    pub(crate) fd: RefCell<Option<WalFile>>,
     pub(crate) identity: Cell<LocalSegmentId>,
     /// Sparse offset/timestamp index reloaded from the `.index` file the
     /// segment dropped at rotation, so a poll resolves the start byte in
@@ -180,11 +184,47 @@ pub struct Continuation {
 
 pub type SealedSegmentHandle = Rc<SealedSegmentReadState>;
 
+/// Local reads keep the partition's filesystem after leaving the pump.
+#[derive(Clone, Default)]
+pub struct LocalReads {
+    pub(crate) storage: WalStorage,
+    pub(crate) disk_io: DiskIo,
+    #[cfg(feature = "simulator")]
+    pub(crate) runtime: Option<Rc<dyn ReadRuntime>>,
+}
+
+impl LocalReads {
+    #[cfg(test)]
+    pub(crate) const fn direct() -> Self {
+        Self {
+            storage: WalStorage::new(DiskIo::Direct),
+            disk_io: DiskIo::Direct,
+            #[cfg(feature = "simulator")]
+            runtime: None,
+        }
+    }
+
+    #[cfg_attr(
+        not(feature = "simulator"),
+        expect(
+            clippy::unused_self,
+            reason = "The simulator carries the partition's clock off the pump."
+        )
+    )]
+    pub(crate) fn runtime(&self) -> &dyn ReadRuntime {
+        #[cfg(feature = "simulator")]
+        if let Some(runtime) = &self.runtime {
+            return runtime.as_ref();
+        }
+        &CompioRuntime
+    }
+}
+
 /// Owned, borrow-free inputs for the disk tier of a poll (see module docs). A
 /// sealed segment reuses its cached [`SealedSegmentReadState`] (read fd + sparse
 /// index). The active segment's resident index covers flushes since boot.
 pub struct DiskReadPlan {
-    pub(crate) disk_io: DiskIo,
+    pub(crate) local: LocalReads,
     pub(crate) cache: Option<Rc<crate::ReadCache>>,
     pub(crate) partition_dir: PartitionDirResolution,
     /// Where remote segments are read from, `None` on a shard without a
@@ -677,7 +717,7 @@ impl PollPlan {
     pub fn read_store_with(&self, settings: impl FnOnce() -> crate::PartitionReadSettings) {
         let policy = match &self.tier {
             PollTier::Disk { disk, .. }
-                if disk.disk_io == DiskIo::Direct || disk.reads_remote() =>
+                if disk.local.disk_io == DiskIo::Direct || disk.reads_remote() =>
             {
                 &disk.read_settings
             }
@@ -736,7 +776,7 @@ impl PollPlan {
     /// Immediate polls report one that no retry reads past, through
     /// [`PollReadResult::permanent_read_failure`], and show any other as empty.
     pub async fn execute(self) -> PollReadResult {
-        self.execute_with_limit(usize::MAX, usize::MAX).await
+        self.execute_read(usize::MAX, usize::MAX, None).await
     }
 
     /// Read the captured snapshot like [`Self::execute`], holding at most
@@ -1380,8 +1420,9 @@ impl DiskReadPlan {
                     .remote
                     .as_deref()
                     .map(|remote| NextSegment::Remote(remote, range)),
-                SegmentSource::Local if self.disk_io == DiskIo::Direct => {
+                SegmentSource::Local if self.local.disk_io == DiskIo::Direct => {
                     Some(NextSegment::Local {
+                        reads: &self.local,
                         directory: partition_dir,
                         start_offset: next.start_offset,
                         segment: next.local(),
@@ -1581,7 +1622,7 @@ impl DiskReadPlan {
         let (Some(permit), SegmentBytes::File(..)) = (permit, source) else {
             return Ok(());
         };
-        if len <= REPLY_COPY_STRIDE || self.disk_io != DiskIo::Direct {
+        if len <= REPLY_COPY_STRIDE || self.local.disk_io != DiskIo::Direct {
             return Ok(());
         }
         let allocation = Frozen::<MESSAGE_ALIGN>::allocation_size(len)
@@ -1625,13 +1666,14 @@ impl DiskReadPlan {
         let local = segment.local();
         match self.resolve_segment_file(segment, &path).await {
             Ok(file) => {
-                let file = match (self.disk_io, self.object_prefix) {
+                let file = match (self.local.disk_io, self.object_prefix) {
                     (DiskIo::Direct, Some(prefix)) => LocalFile::new(
                         file,
                         self.cache.clone(),
                         prefix,
                         local,
                         self.read_settings.clone(),
+                        &self.local,
                     ),
                     _ => LocalFile::uncached(file),
                 };
@@ -1698,7 +1740,8 @@ impl DiskReadPlan {
         };
         match bytes {
             SegmentBytes::File(file, next) => {
-                Self::read_chunk_with_retry(file, len, walk, *next, poll_offset).await
+                self.read_chunk_with_retry(file, len, walk, *next, poll_offset)
+                    .await
             }
             SegmentBytes::Remote {
                 remote,
@@ -1822,7 +1865,7 @@ impl DiskReadPlan {
         &self,
         segment: &DiskSegment,
         path: &str,
-    ) -> Result<DataFile, std::io::ErrorKind> {
+    ) -> Result<WalFile, std::io::ErrorKind> {
         let handle = &segment.read_state;
         // Borrow only to clone the `Option<File>` out, never across the await.
         if let Some(cached) = handle.fd.borrow().clone() {
@@ -1964,7 +2007,7 @@ impl DiskReadPlan {
     ) -> Result<Option<(IggyIndexReader, u64)>, DiskFault> {
         let SegmentSource::Remote(log) = &segment.source else {
             return Ok(self
-                .counted_index(path, IggyIndexReader::new(path).await)
+                .counted_index(path, IggyIndexReader::open(&self.local.storage, path).await)
                 .await
                 .ok());
         };
@@ -2027,10 +2070,15 @@ impl DiskReadPlan {
         &self,
         path: &str,
         missing_is_final: bool,
-    ) -> Result<DataFile, std::io::ErrorKind> {
+    ) -> Result<WalFile, std::io::ErrorKind> {
         let mut last = std::io::ErrorKind::Other;
         for attempt in 0..3u8 {
-            match DataFile::open(path, self.disk_io).await {
+            match self
+                .local
+                .storage
+                .open_data(Path::new(path), OpenMode::Read)
+                .await
+            {
                 Ok(file) => return Ok(file),
                 Err(error) if missing_is_final && error.kind() == std::io::ErrorKind::NotFound => {
                     return Err(error.kind());
@@ -2046,7 +2094,7 @@ impl DiskReadPlan {
                         %error,
                         "disk poll: failed to open segment file"
                     );
-                    compio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    self.local.runtime().sleep(DISK_POLL_RETRY_DELAY).await;
                 }
             }
         }
@@ -2063,6 +2111,7 @@ impl DiskReadPlan {
         )
     )]
     async fn read_chunk_with_retry(
+        &self,
         file: &LocalFile,
         len: usize,
         walk: &mut DiskWalk,
@@ -2084,7 +2133,7 @@ impl DiskReadPlan {
             {
                 Err(DiskFault::Retryable) if retries > 0 => {
                     retries -= 1;
-                    compio::time::sleep(Duration::from_millis(10)).await;
+                    self.local.runtime().sleep(DISK_POLL_RETRY_DELAY).await;
                 }
                 result => return result,
             }

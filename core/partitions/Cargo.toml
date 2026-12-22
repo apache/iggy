@@ -36,14 +36,15 @@ publish = false
 # on the read path.
 poll-diagnostics = []
 
-# The simulator enables the dispatch borrow detector and original-writer sync
-# barriers. In-memory logs skip receipt files, materialization and reclaim.
-# File-backed partitions keep the full checkpoint path under feature unification.
-simulator = []
+# Inject the simulator filesystem and enable dispatch borrow checks.
+simulator = ["journal/simulator"]
+
+# Journal-only partition fixtures shared by shard and server unit tests.
+test-fixtures = []
 
 # Fault injection for the harness (`IggyPartition::inject_commit_failure`):
 # makes a local commit fail the way a full disk does, so the shard sweep's
-# fence path can be driven over an in-memory partition. Requested ONLY by
+# fence path can be driven deterministically. Requested ONLY by
 # `core/simulator`'s dev-dependencies, which the v3 resolver keeps out of any
 # non-test build, so the branch it gates cannot reach a shipped binary the way
 # a `[dependencies]` feature would through unification.

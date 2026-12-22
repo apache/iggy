@@ -45,7 +45,7 @@ use server_common::Message;
 use crate::IggyPartition;
 use crate::iggy_partition::retention_end;
 use crate::long_term::{SEGMENT_PAYLOAD_SIZE, decode_segment, encode_segment};
-use crate::peer_log::{PeerLog, PeerManifestRefusal};
+use crate::peer_log::{self, PeerLog, PeerManifestRefusal};
 use crate::state_machine::{
     Applied, COMMAND_BYTES_MAX, CommandEncodeError, CommandKind, MachineCommand, MachineId,
     MachineRestoreError, PartitionStateMachine,
@@ -380,6 +380,9 @@ impl PartitionStateMachine for PeerManifests {
                 reason: "a peer manifest snapshot lists more segments than the machine holds",
             });
         }
+        peer_log::check_shape(&manifest).map_err(|_| MachineRestoreError {
+            reason: "a peer manifest snapshot must list a contiguous log ending at its floor",
+        })?;
         self.applied = Some(manifest);
         Ok(())
     }
@@ -495,17 +498,16 @@ where
         source.or_else(|| self.committed_peer_manifest())
     }
 
-    /// Bring the peer log to the committed manifest. Every replica runs it
-    /// after the manifest changes, and a partition that starts to follow its
-    /// peer runs it once. The peer log checked the manifest as the machine
-    /// did, so it takes it.
+    /// The machine retains the latest complete manifest while the superblock
+    /// write is pending, so several commits can publish in one step.
     pub(crate) fn follow_committed_peer_manifest(&mut self) {
-        let Some(manifest) = self.committed_peer_manifest().cloned() else {
+        let Some(manifest) = self.committed_peer_manifest() else {
             return;
         };
-        if self.peer_log().is_none() {
+        if self.peer_log().is_none() || !self.peer_manifest_ready(manifest.floor) {
             return;
         }
+        let manifest = manifest.clone();
         match self.apply_peer_manifest(&manifest) {
             Ok(applied) => self
                 .retired_peer_indexes

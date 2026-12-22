@@ -19,7 +19,8 @@
 //! proposes for a fetched manifest, the machine every replica applies them
 //! to, and the peer log that follows the machine.
 
-use super::peer_log::{follower, listed, log_shape, manifest_of, unattached};
+use super::offsets::persisted_offset;
+use super::peer_log::{ORIGIN_ROOT, follower, listed, log_shape, manifest_of, unattached};
 use super::segment_chain::PREFIX;
 use super::*;
 use crate::peer_manifests::{
@@ -27,8 +28,8 @@ use crate::peer_manifests::{
     PeerManifestDelta, PeerManifests, deltas,
 };
 use crate::state_machine::{Applied, MachineCommand, PartitionStateMachine};
-use crate::{PeerManifestRefusal, SegmentLocation};
-use iggy_common::{IggyDuration, IggyExpiry, IggyTimestamp};
+use crate::{PeerLogError, PeerManifestRefusal, SegmentLocation};
+use iggy_common::{IggyDuration, IggyExpiry, IggyTimestamp, PollingStrategy};
 use iggy_object_store::{MemoryStore, ObjectPrefix, PartitionManifest};
 use std::time::Duration;
 
@@ -67,7 +68,11 @@ fn apply(machine: &mut PeerManifests, op: u64, delta: &PeerManifestDelta) -> App
 }
 
 /// Commit `delta` on `partition` as a replica does at commit.
-fn commit(partition: &mut IggyPartition<IggyMessageBus>, op: u64, delta: &PeerManifestDelta) {
+fn commit<SB: SuperblockStore>(
+    partition: &mut IggyPartition<IggyMessageBus, SB>,
+    op: u64,
+    delta: &PeerManifestDelta,
+) {
     let payload = delta.encode();
     let applied = partition
         .state_machines
@@ -241,6 +246,15 @@ fn given_a_committed_manifest_when_snapshotted_should_restore_the_same_manifest(
     assert_eq!(restored.applied(), None);
 }
 
+#[test]
+fn given_a_snapshot_with_an_unlisted_floor_when_restoring_should_refuse_the_manifest() {
+    let mut snapshot = run_of(None, 0, 1);
+    snapshot.floor = Some(snapshot.floor.unwrap() + 1);
+    let mut machine = PeerManifests::default();
+    assert!(machine.restore(&snapshot.encode()).is_err());
+    assert_eq!(machine.applied(), None);
+}
+
 #[compio::test]
 async fn given_committed_deltas_when_a_follower_applies_them_should_bring_its_peer_log_along() {
     let (_directory, mut partition) = follower(Rc::new(MemoryStore::new()));
@@ -290,6 +304,218 @@ async fn given_a_restarted_follower_with_committed_manifests_when_it_follows_aga
         .unwrap();
 
     assert_eq!(log_shape(&restarted), log_shape(&before));
+}
+
+fn shadow_with_store(
+    partition: IggyPartition<IggyMessageBus, RecordingSuperblock>,
+    store: &Rc<RecordingSuperblock>,
+    recovered: Option<&consensus::VsrState>,
+) -> Box<IggyPartition<IggyMessageBus, RecordingSuperblock>> {
+    let mut shadow = Box::new(partition);
+    shadow.register_builtin_state_machines().unwrap();
+    shadow.set_superblock(Rc::clone(store), recovered);
+    shadow.restore_offset_frontier(recovered);
+    shadow.set_io_notifier(
+        Rc::new(|_, _| {}),
+        crate::largest_legal_job_charge().unwrap(),
+    );
+    shadow
+}
+
+#[compio::test]
+async fn given_a_failed_peer_floor_when_manifests_advance_should_publish_only_the_durable_log() {
+    let config = repair_config();
+    let store = Rc::new(RecordingSuperblock::default());
+    let mut shadow = shadow_with_store(solo_recording_partition(), &store, None);
+    shadow.follow_peer_log(ORIGIN_ROOT, PREFIX).unwrap();
+    let first = run_of(None, 0, 1);
+    let second = run_of(None, 0, 2);
+    let last = run_of(None, 0, 3);
+
+    commit(&mut shadow, 1, &deltas(None, &first).unwrap()[0]);
+    store.fail_writes.set(true);
+    let crate::PartitionIoStep::Ready(plan) = shadow.resume_io(&config).await else {
+        panic!("the first committed peer floor requires a superblock write");
+    };
+    execute_partition_io_plan(&mut shadow, &config, plan).await;
+    assert_eq!(store.attempts.get(), 1);
+    assert_eq!(shadow.offset_frontier(), 0);
+    assert_eq!(shadow.peer_log().unwrap().applied(), None);
+    assert_eq!(shadow.committed_peer_manifest(), Some(&first));
+
+    shadow.superblock_retry_after_micros.set(u64::MAX);
+    store.fail_writes.set(false);
+    commit(&mut shadow, 2, &deltas(Some(&first), &second).unwrap()[0]);
+    assert!(matches!(
+        shadow.resume_io(&config).await,
+        crate::PartitionIoStep::Pending
+    ));
+    assert_eq!(store.attempts.get(), 1);
+    shadow.superblock_retry_after_micros.set(0);
+    let crate::PartitionIoStep::Ready(plan) = shadow.resume_io(&config).await else {
+        panic!("the retry must cover both committed floors");
+    };
+    let captured = shadow.capture_io(plan, &config).unwrap().unwrap();
+    commit(&mut shadow, 3, &deltas(Some(&second), &last).unwrap()[0]);
+    let result = captured.job.execute().await;
+    shadow.accept_io(captured.identity, result).unwrap();
+    captured.gate.unwrap().release();
+    assert_eq!(last_recorded_frontier(&store), second.floor.unwrap() + 1);
+    assert_eq!(shadow.offset_frontier(), 0);
+    assert_eq!(shadow.log.segments().len(), 1);
+    assert_eq!(shadow.poll_visibility().1.offset, None);
+
+    settle_partition_io(&mut shadow, &config).await;
+    assert_eq!(store.attempts.get(), 3);
+    assert_eq!(last_recorded_frontier(&store), last.floor.unwrap() + 1);
+    assert_eq!(shadow.poll_visibility().1.offset, last.floor);
+    assert_eq!(shadow.log.segments().len(), last.segments.len() + 1);
+}
+
+#[compio::test]
+async fn given_a_checkpoint_before_the_first_peer_floor_sync_when_restarting_should_keep_consumer_offsets()
+ {
+    const CONSUMER_ID: u32 = 7;
+    const AHEAD_GROUP_ID: u32 = 8;
+    let root = tempfile::tempdir().unwrap();
+    let config = offsets_config(&root);
+    let directory = config.get_partition_path(1, 1, 0);
+    let store = Rc::new(RecordingSuperblock::default());
+    let backup = || {
+        let mut shadow = shadow_with_store(partition_at_view(1, 1), &store, None);
+        shadow.runtime_options.durability = Persisted;
+        shadow.runtime_options.consumer_offset_durability = Persisted;
+        shadow
+    };
+    let manifest = run_of(None, 0, 1);
+    let floor = manifest.floor.unwrap();
+    let mut before = backup();
+    before.set_partition_dir(directory.clone());
+    set_offset_dirs_under(&mut before, Path::new(&directory));
+    before.follow_peer_log(ORIGIN_ROOT, PREFIX).unwrap();
+    commit(&mut before, 1, &deltas(None, &manifest).unwrap()[0]);
+    store.fail_writes.set(true);
+    settle_partition_io(&mut before, &config).await;
+    assert!(store.attempts.get() > 0);
+    assert_eq!(before.offset_frontier(), 0);
+
+    let offsets = [
+        (ConsumerKind::Consumer, floor),
+        (ConsumerKind::ConsumerGroup, floor - 1),
+        (ConsumerKind::ExternalGroup, floor + 1),
+    ];
+    let mut checkpoint = 1;
+    for (kind, offset) in offsets {
+        checkpoint += 1;
+        before.stage_consumer_offset_upsert(checkpoint, kind, CONSUMER_ID, offset, false);
+        before
+            .apply_staged_consumer_offset_commit(checkpoint)
+            .await
+            .unwrap();
+    }
+    before
+        .consensus()
+        .restore_commit_state(checkpoint, checkpoint);
+    let path = before.retry_checkpoint_path(checkpoint).unwrap();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    before.persist_retry_checkpoint(checkpoint).await.unwrap();
+    let past_end = before
+        .persisted_offset_path(ConsumerKind::ConsumerGroup, AHEAD_GROUP_ID)
+        .unwrap();
+    persist_offset(&past_end, floor + 1, true).await.unwrap();
+    assert!(store.writes.borrow().is_empty());
+    drop(before);
+
+    let mut shadow = backup();
+    shadow.set_partition_dir(directory);
+    shadow.restore_retry_checkpoint(checkpoint).await.unwrap();
+    assert_eq!(shadow.committed_peer_manifest(), Some(&manifest));
+    let namespace = shadow.namespace();
+    crate::configure_consumer_offsets_with_storage(
+        &DiskStorage::default(),
+        &mut shadow,
+        &config,
+        namespace,
+    )
+    .await
+    .unwrap();
+    for (kind, offset) in offsets {
+        let retained = shadow.retained_consumer_offsets(kind);
+        assert!(
+            retained.contains(&(CONSUMER_ID, offset)),
+            "{kind}: {retained:?}"
+        );
+        let path = shadow.persisted_offset_path(kind, CONSUMER_ID).unwrap();
+        assert_eq!(persisted_offset(&path), Some(offset), "{kind}");
+    }
+    assert_eq!(persisted_offset(&past_end), Some(floor));
+    shadow
+        .recover_peer_log(ORIGIN_ROOT.to_owned(), PREFIX)
+        .unwrap();
+    assert_eq!(shadow.offset_frontier(), 0);
+    assert_eq!(shadow.mint_frontier(), 0);
+    assert_eq!(shadow.poll_visibility().1.offset, None);
+    assert_eq!(shadow.peer_log().unwrap().applied(), None);
+
+    store.fail_writes.set(false);
+    settle_partition_io(&mut shadow, &config).await;
+    assert_eq!(last_recorded_frontier(&store), floor + 1);
+    assert_eq!(shadow.poll_visibility().1.offset, Some(floor));
+}
+
+#[compio::test]
+async fn given_a_crash_after_the_peer_floor_write_when_replaying_should_withhold_the_partial_prefix()
+ {
+    let config = repair_config();
+    let store = Rc::new(RecordingSuperblock::default());
+    let fetched = run_of(None, 0, 3);
+    let frontier = fetched.floor.unwrap() + 1;
+    let mut before = shadow_with_store(solo_recording_partition(), &store, None);
+    before.follow_peer_log(ORIGIN_ROOT, PREFIX).unwrap();
+    commit(&mut before, 1, &deltas(None, &fetched).unwrap()[0]);
+    let crate::PartitionIoStep::Ready(plan) = before.resume_io(&config).await else {
+        panic!("the peer floor must be written before publication");
+    };
+    let captured = before.capture_io(plan, &config).unwrap().unwrap();
+    drop(captured.job.execute().await);
+    drop(before);
+    let recovered = consensus::VsrState::try_from(store.writes.borrow()[0].as_slice()).unwrap();
+    let mut shadow = shadow_with_store(solo_recording_partition(), &store, Some(&recovered));
+    assert_eq!(shadow.offset_frontier(), frontier);
+    assert_eq!(
+        shadow.follow_peer_log(ORIGIN_ROOT, PREFIX),
+        Err(PeerLogError::HoldsMessages)
+    );
+
+    shadow
+        .recover_peer_log(ORIGIN_ROOT.to_owned(), PREFIX)
+        .unwrap();
+    assert_eq!(shadow.offset_frontier(), frontier);
+    assert_eq!(shadow.mint_frontier(), frontier);
+    let first = run_of(None, 0, 1);
+    commit(&mut shadow, 1, &deltas(None, &first).unwrap()[0]);
+    assert_eq!(shadow.committed_peer_manifest(), Some(&first));
+    assert_eq!(shadow.log.segments().len(), 1);
+    assert_eq!(shadow.offset_frontier(), frontier);
+    assert_eq!(shadow.poll_visibility().1.offset, None);
+    let args = PollingArgs::new(PollingStrategy::first(), 1, false);
+    let plan = shadow.build_poll_plan(PollingConsumer::Consumer(1, 0), &args, false);
+    assert_eq!(plan.commit_offset, frontier - 1);
+    assert!(matches!(
+        shadow.complete_poll(plan.execute_resident()),
+        Err(IggyError::TransientNotAccepted)
+    ));
+
+    let held = shadow.build_poll_plan(PollingConsumer::Consumer(1, 0), &args, false);
+    commit(&mut shadow, 2, &deltas(Some(&first), &fetched).unwrap()[0]);
+    assert!(matches!(
+        shadow.complete_poll(held.execute_resident()),
+        Err(IggyError::TransientNotAccepted)
+    ));
+    assert_eq!(shadow.committed_peer_manifest(), Some(&fetched));
+    assert_eq!(shadow.log.segments().len(), fetched.segments.len() + 1);
+    assert_eq!(shadow.poll_visibility().1.offset, fetched.floor);
+    assert_eq!(store.attempts.get(), 1);
 }
 
 #[compio::test]

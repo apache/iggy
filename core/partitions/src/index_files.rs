@@ -19,16 +19,16 @@
 //! fetched, next to the partition's local files.
 
 use std::io;
+use std::path::Path;
 
 use bytes::Bytes;
-use compio::io::AsyncWriteAtExt;
 use futures::FutureExt;
 use futures::future::LocalBoxFuture;
 use iggy_common::IggyError;
-use server_common::fatal::NoteDescriptorExhaustion;
+use journal::durable_storage::{DurableFile, DurableStorage, OpenMode};
 
 use crate::iggy_index_reader::IggyIndexReader;
-use crate::state_transfer::fsync_dir;
+use crate::{WalFile, WalStorage};
 
 /// The files that hold the fetched indexes of remote segments.
 ///
@@ -62,15 +62,25 @@ pub trait IndexFile {
     fn sync(&mut self) -> LocalBoxFuture<'_, io::Result<()>>;
 }
 
-/// The node's local disk.
-pub struct DiskIndexFiles;
+/// The partition filesystem holding locally cached remote indexes.
+#[derive(Default)]
+pub struct DiskIndexFiles(WalStorage);
+
+impl DiskIndexFiles {
+    /// Keep fetched indexes on the filesystem of the owning partition.
+    #[must_use]
+    pub const fn new(storage: WalStorage) -> Self {
+        Self(storage)
+    }
+}
 
 impl IndexFiles for DiskIndexFiles {
     fn create<'a>(&'a self, path: &'a str) -> LocalBoxFuture<'a, io::Result<Box<dyn IndexFile>>> {
         async move {
-            let file = compio::fs::File::create(path)
-                .await
-                .note_descriptor_exhaustion(|| format!("creating {path}"))?;
+            let file = self
+                .0
+                .open(Path::new(path), OpenMode::CreateWriteOnly)
+                .await?;
             Ok(Box::new(DiskIndexFile(file)) as Box<dyn IndexFile>)
         }
         .boxed_local()
@@ -81,31 +91,29 @@ impl IndexFiles for DiskIndexFiles {
         source: &'a str,
         target: &'a str,
     ) -> LocalBoxFuture<'a, io::Result<()>> {
-        compio::fs::rename(source, target).boxed_local()
+        self.0
+            .rename(Path::new(source), Path::new(target))
+            .boxed_local()
     }
 
     fn sync_directory<'a>(&'a self, directory: &'a str) -> LocalBoxFuture<'a, io::Result<()>> {
-        fsync_dir(directory).boxed_local()
+        self.0.sync_directory(Path::new(directory)).boxed_local()
     }
 
     fn remove<'a>(&'a self, path: &'a str) -> LocalBoxFuture<'a, io::Result<()>> {
-        compio::fs::remove_file(path).boxed_local()
+        self.0.remove_file(Path::new(path)).boxed_local()
     }
 
     fn open<'a>(&'a self, path: &'a str) -> LocalBoxFuture<'a, Result<IggyIndexReader, IggyError>> {
-        IggyIndexReader::new(path).boxed_local()
+        IggyIndexReader::open(&self.0, path).boxed_local()
     }
 }
 
-struct DiskIndexFile(compio::fs::File);
+struct DiskIndexFile(WalFile);
 
 impl IndexFile for DiskIndexFile {
     fn write_at(&mut self, bytes: Bytes, position: u64) -> LocalBoxFuture<'_, io::Result<()>> {
-        async move {
-            let compio::BufResult(written, _) = self.0.write_all_at(bytes, position).await;
-            written
-        }
-        .boxed_local()
+        self.0.write(position, bytes.into()).boxed_local()
     }
 
     fn sync(&mut self) -> LocalBoxFuture<'_, io::Result<()>> {

@@ -1,0 +1,65 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+name: Simulator transfer nightly
+
+on:
+  schedule:
+    - cron: "47 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  campaign:
+    name: simulator-transfer-nightly (${{ matrix.plane }})
+    runs-on: ubuntu-26.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        plane: [partition, metadata]
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - name: Setup Rust
+        uses: ./.github/actions/utils/setup-rust
+        with:
+          read-cache: "false"
+          free-disk-space: "false"
+
+      - name: Build workload-fuzz
+        run: cargo build --locked --profile fuzz -p simulator --bin workload-fuzz
+
+      - name: Run and replay the transfer campaign
+        env:
+          PLANE: ${{ matrix.plane }}
+          SEED_RANGE: 256
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          first=$(( (RUN_NUMBER - 1) * SEED_RANGE + 1 ))
+          last=$(( first + SEED_RANGE - 1 ))
+          scripts/simulator-transfer-campaign.sh "$first" "$last" transfer-campaign
+
+      - name: Keep the results and failed runs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: simulator-${{ matrix.plane }}-transfer-campaign
+          path: transfer-campaign
+          retention-days: 30

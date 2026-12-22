@@ -25,8 +25,6 @@
 //! directory sync makes creation, replacement, or deletion durable. Offset callers
 //! own that directory sync.
 
-use server_common::fatal::NoteDescriptorExhaustion;
-use server_common::{DISK_USAGE, DiskCharge};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap};
 use std::io;
@@ -35,15 +33,16 @@ use std::rc::{Rc, Weak};
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use compio::{
-    fs::{OpenOptions, remove_file, rename},
-    io::{AsyncReadAt, AsyncWriteAtExt},
-};
+use compio::fs::File;
+use compio::io::{AsyncReadAt, AsyncWriteAtExt};
 use iggy_common::{IggyError, calculate_checksum};
 use journal::durable_storage::{DiskStorage, DurableFile, DurableStorage, OpenMode};
-
 #[cfg(unix)]
 use nix::sys::resource::{Resource, getrlimit};
+use server_common::fatal::NoteDescriptorExhaustion;
+use server_common::{DISK_USAGE, DiskCharge};
+
+use crate::{WalFile, WalStorage};
 
 const OFFSET_SIZE: usize = core::mem::size_of::<u64>();
 const CHECKSUM_SIZE: usize = core::mem::size_of::<u64>();
@@ -379,46 +378,58 @@ pub(crate) enum OffsetOpenHint {
 pub async fn persist_offset_retained(
     path: &str,
     offset: u64,
-    existing: Option<compio::fs::File>,
-) -> Result<(io::Result<()>, compio::fs::File), IggyError> {
-    persist_offset_retained_with_hint(path, offset, existing, OffsetOpenHint::OpenFirst).await
+    existing: Option<File>,
+) -> Result<(io::Result<()>, File), IggyError> {
+    let (result, file) = persist_offset_retained_with_hint(
+        &WalStorage::default(),
+        path,
+        offset,
+        existing.map(WalFile::from),
+        OffsetOpenHint::OpenFirst,
+    )
+    .await?;
+    let file = File::try_from(file)
+        .map_err(|_| IggyError::CannotOpenConsumerOffsetsFile(path.to_owned()))?;
+    Ok((result, file))
 }
 
 pub(crate) async fn persist_offset_retained_with_hint(
+    storage: &WalStorage,
     path: &str,
     offset: u64,
-    existing: Option<compio::fs::File>,
+    existing: Option<WalFile>,
     hint: OffsetOpenHint,
-) -> Result<(io::Result<()>, compio::fs::File), IggyError> {
-    let (mut file, _charge) = if let Some(file) = existing {
+) -> Result<(io::Result<()>, WalFile), IggyError> {
+    let (file, _charge) = if let Some(file) = existing {
         (file, None)
     } else {
-        open_offset_file_lazy_dir(path, hint).await?
+        open_offset_file_lazy_dir(storage, path, hint).await?
     };
-    let result = file.write_all_at(encode_offset_record(offset), 0).await.0;
-    Ok((result, file))
+    let record = encode_offset_record(offset);
+    // Keep the fixed-size write allocation-free for buffered disk handles.
+    match File::try_from(file) {
+        Ok(mut file) => Ok((file.write_all_at(record, 0).await.0, file.into())),
+        Err(mut file) => Ok((file.write(0, record.to_vec()).await, file)),
+    }
 }
 
 /// Opens the offset file at `path` for writing without probing its parent
 /// directory first. Partition creation already builds the standard offset
-/// directories, so only `NotFound` triggers `create_parent_dir` and a retry.
+/// directories, so only `NotFound` triggers directory creation and a retry.
 async fn open_offset_file_lazy_dir(
+    storage: &WalStorage,
     path: &str,
     hint: OffsetOpenHint,
-) -> Result<(compio::fs::File, Option<DiskCharge<'static>>), IggyError> {
-    match open_offset_file(path, hint).await {
-        Ok(opened) => Ok(opened),
+) -> Result<(WalFile, Option<DiskCharge<'static>>), IggyError> {
+    match open_offset_file(storage, path, hint).await {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            create_parent_dir(path).await?;
-            open_offset_file(path, hint)
-                .await
-                .note_descriptor_exhaustion(|| format!("opening {path}"))
-                .map_err(|_| IggyError::CannotOpenConsumerOffsetsFile(path.to_owned()))
+            create_parent_dir_with_storage(storage, path).await?;
+            open_offset_file(storage, path, hint).await
         }
-        Err(error) => Err(error)
-            .note_descriptor_exhaustion(|| format!("opening {path}"))
-            .map_err(|_| IggyError::CannotOpenConsumerOffsetsFile(path.to_owned())),
+        opened => opened,
     }
+    .note_descriptor_exhaustion(|| format!("opening {path}"))
+    .map_err(|_| IggyError::CannotOpenConsumerOffsetsFile(path.to_owned()))
 }
 
 /// Opens the offset file at `path` for writing, creating it when absent. Only a
@@ -426,27 +437,23 @@ async fn open_offset_file_lazy_dir(
 /// an existing file already owns one. Hold the charge until that record is
 /// written.
 async fn open_offset_file(
+    storage: &WalStorage,
     path: &str,
     hint: OffsetOpenHint,
-) -> io::Result<(compio::fs::File, Option<DiskCharge<'static>>)> {
+) -> io::Result<(WalFile, Option<DiskCharge<'static>>)> {
+    let path = Path::new(path);
     if matches!(hint, OffsetOpenHint::OpenFirst) {
-        match OpenOptions::new().write(true).open(path).await {
+        match storage.open(path, OpenMode::WriteOnly).await {
             Ok(file) => return Ok((file, None)),
             Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
             Err(_) => {}
         }
     }
-    match OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .await
-    {
+    match storage.open(path, OpenMode::CreateNew).await {
         Ok(file) => Ok((file, Some(DISK_USAGE.charge(OFFSET_FILE_BLOCK_BYTES)))),
         // Created by another writer between the opens, so it already owns its block.
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => OpenOptions::new()
-            .write(true)
-            .open(path)
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => storage
+            .open(path, OpenMode::WriteOnly)
             .await
             .map(|file| (file, None)),
         Err(error) => Err(error),
@@ -471,10 +478,6 @@ async fn write_in_place<S: DurableStorage, const N: usize>(
         .map_err(|_| IggyError::CannotWriteToFile)
 }
 
-async fn create_parent_dir(path: &str) -> Result<(), IggyError> {
-    create_parent_dir_with_storage(&DiskStorage::default(), path).await
-}
-
 async fn create_parent_dir_with_storage<S: DurableStorage>(
     storage: &S,
     path: &str,
@@ -489,29 +492,35 @@ async fn create_parent_dir_with_storage<S: DurableStorage>(
     Ok(())
 }
 
-pub(crate) async fn stage_offset_replacement(path: &str, offset: u64) -> Result<(), IggyError> {
+pub(crate) async fn stage_offset_replacement(
+    storage: &WalStorage,
+    path: &str,
+    offset: u64,
+) -> Result<(), IggyError> {
     // Install can remove old files before publishing replacements. Staging
     // must survive a crash regardless of the normal consumer offset durability policy.
-    write_replacement(
-        &DiskStorage::default(),
-        path,
-        encode_offset_record(offset),
-        true,
-    )
-    .await
-    .map(|_| ())
+    write_replacement(storage, path, encode_offset_record(offset), true)
+        .await
+        .map(|_| ())
 }
 
-pub(crate) async fn commit_offset_replacement(path: &str) -> Result<(), IggyError> {
-    rename(replacement_path(path), path)
+pub(crate) async fn commit_offset_replacement(
+    storage: &WalStorage,
+    path: &str,
+) -> Result<(), IggyError> {
+    storage
+        .rename(Path::new(&replacement_path(path)), Path::new(path))
         .await
         .map_err(|_| IggyError::CannotWriteToFile)
 }
 
-pub(crate) async fn discard_offset_replacement(path: &str) {
+pub(crate) async fn discard_offset_replacement(storage: &WalStorage, path: &str) {
     // A replacement left behind is stale at the next boot, and the boot scan
     // of the offsets directory removes every replacement it finds.
-    let _: Option<()> = remove_file(replacement_path(path)).await.ok();
+    let _: Option<()> = storage
+        .remove_file(Path::new(&replacement_path(path)))
+        .await
+        .ok();
 }
 
 async fn replace_file<S: DurableStorage, const N: usize>(
@@ -616,10 +625,11 @@ pub(crate) struct PersistedOffset {
 /// # Errors
 /// Returns an error if the existing offset cannot be read.
 pub(crate) async fn read_offset_max(
+    storage: &WalStorage,
     path: &str,
     committed_offset: u64,
 ) -> Result<PersistedOffset, IggyError> {
-    let on_disk = match read_offset_record(path).await? {
+    let on_disk = match read_offset_record(storage, path).await? {
         Some(OffsetRecord::Value { offset, .. }) => Some(offset),
         Some(OffsetRecord::Corrupt {
             offset: stored,
@@ -652,14 +662,16 @@ pub(crate) async fn read_offset_max(
 ///
 /// Real I/O errors propagate: unlike a failed checksum, an unreadable file may still
 /// hold an intact cursor, and folding it as absent would rewind the consumer.
-async fn read_offset_record(path: &str) -> Result<Option<OffsetRecord>, IggyError> {
+async fn read_offset_record(
+    storage: &WalStorage,
+    path: &str,
+) -> Result<Option<OffsetRecord>, IggyError> {
     // Absence answered by the open, not a `Path::exists()` probe: that is a BLOCKING
     // stat on the pump before every cold-key commit (see `persist_offset`).
     //
     // Read-only, but one step of a commit write, so it counts like a write open.
-    let file = match OpenOptions::new()
-        .read(true)
-        .open(path)
+    let file = match storage
+        .open(Path::new(path), OpenMode::Read)
         .await
         .note_descriptor_exhaustion(|| format!("opening {path}"))
     {
@@ -667,16 +679,27 @@ async fn read_offset_record(path: &str) -> Result<Option<OffsetRecord>, IggyErro
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(_) => return Err(IggyError::CannotOpenConsumerOffsetsFile(path.to_owned())),
     };
-    // One short read, not `read_exact` twice: `decode_offset_record` classifies any
-    // length, so the returned count separates a legacy 8-byte file from a full
-    // record. `..read` matters: the zero padding would otherwise decode as a
-    // checksum and the legacy file as `Corrupt`.
-    let compio::BufResult(read, buf) = file.read_at(vec![0u8; OFFSET_RECORD_SIZE], 0).await;
-    let read = read.map_err(|_| IggyError::CannotReadConsumerOffsets(path.to_owned()))?;
-    if read == 0 {
-        return Ok(None);
+    let bytes = read_offset_bytes(file)
+        .await
+        .map_err(|_| IggyError::CannotReadConsumerOffsets(path.to_owned()))?;
+    Ok((!bytes.is_empty()).then(|| decode_offset_record(&bytes)))
+}
+
+async fn read_offset_bytes(file: WalFile) -> io::Result<Vec<u8>> {
+    // A legacy offset has no checksum. Decode only bytes present in the file
+    // and keep the single short read on disk.
+    match File::try_from(file) {
+        Ok(file) => {
+            let compio::BufResult(read, mut bytes) =
+                file.read_at(vec![0; OFFSET_RECORD_SIZE], 0).await;
+            bytes.truncate(read?);
+            Ok(bytes)
+        }
+        Err(file) => {
+            let length = usize::try_from(file.length().await?).unwrap_or(OFFSET_RECORD_SIZE);
+            file.read(0, length.min(OFFSET_RECORD_SIZE)).await
+        }
     }
-    Ok(Some(decode_offset_record(&buf[..read])))
 }
 
 /// Unlink a persisted consumer-offset file. A no-op if the file is absent.
@@ -889,9 +912,10 @@ mod tests {
         let path = unique_temp_dir().join("7");
         let path = path.to_str().unwrap();
 
-        let (_file, charge) = open_offset_file(path, OffsetOpenHint::OpenFirst)
-            .await
-            .unwrap();
+        let (_file, charge) =
+            open_offset_file(&WalStorage::default(), path, OffsetOpenHint::OpenFirst)
+                .await
+                .unwrap();
 
         assert!(
             charge.is_some(),
@@ -906,13 +930,16 @@ mod tests {
         std::fs::write(&path, encode_offset_record(114)).unwrap();
         let path = path.to_str().unwrap();
 
-        let (_file, charge) = open_offset_file(path, OffsetOpenHint::OpenFirst)
-            .await
-            .unwrap();
+        let (_file, charge) =
+            open_offset_file(&WalStorage::default(), path, OffsetOpenHint::OpenFirst)
+                .await
+                .unwrap();
 
         assert!(charge.is_none(), "an existing file already owns its block");
         assert_eq!(
-            read_offset_record(path).await.unwrap(),
+            read_offset_record(&WalStorage::default(), path)
+                .await
+                .unwrap(),
             Some(OffsetRecord::Value {
                 offset: 114,
                 checksummed: true,
@@ -931,7 +958,7 @@ mod tests {
         bytes[0] ^= 0x01;
         std::fs::write(&path, &bytes).expect("corrupt the file");
 
-        let result = read_offset_record(&path).await;
+        let result = read_offset_record(&WalStorage::default(), &path).await;
         assert!(
             matches!(result, Ok(Some(OffsetRecord::Corrupt { .. }))),
             "a corrupt cursor must be distinguishable from an absent one, got {result:?}"
@@ -946,7 +973,9 @@ mod tests {
         let path = dir.join("42").to_string_lossy().into_owned();
         std::fs::write(&path, 114u64.to_le_bytes()).expect("write legacy file");
 
-        let read = read_offset_record(&path).await.expect("legacy file");
+        let read = read_offset_record(&WalStorage::default(), &path)
+            .await
+            .expect("legacy file");
         assert_eq!(
             read,
             Some(OffsetRecord::Value {
@@ -963,7 +992,9 @@ mod tests {
         let dir = unique_temp_dir();
         let path = dir.join("42").to_string_lossy().into_owned();
 
-        let read = read_offset_record(&path).await.expect("absent file");
+        let read = read_offset_record(&WalStorage::default(), &path)
+            .await
+            .expect("absent file");
         assert_eq!(read, None);
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -975,7 +1006,9 @@ mod tests {
         let path = dir.join("42").to_string_lossy().into_owned();
 
         persist_offset(&path, 114, false).await.expect("persist");
-        let read = read_offset_record(&path).await.expect("valid file");
+        let read = read_offset_record(&WalStorage::default(), &path)
+            .await
+            .expect("valid file");
         assert_eq!(
             read,
             Some(OffsetRecord::Value {
@@ -1016,7 +1049,7 @@ mod tests {
         let path = dir.join("42").to_string_lossy().into_owned();
         std::fs::write(&path, [0xAB, 0xCD, 0xEF]).expect("write torn file");
 
-        let read = read_offset_record(&path)
+        let read = read_offset_record(&WalStorage::default(), &path)
             .await
             .expect("torn file must not error the commit path");
         assert_eq!(
@@ -1036,7 +1069,7 @@ mod tests {
         let dir = unique_temp_dir();
         let path = dir.to_string_lossy().into_owned();
 
-        let result = read_offset_record(&path).await;
+        let result = read_offset_record(&WalStorage::default(), &path).await;
         assert!(
             matches!(result, Err(IggyError::CannotReadConsumerOffsets(_))),
             "real I/O error must propagate, got {result:?}",
@@ -1051,7 +1084,7 @@ mod tests {
         let path = dir.join("42").to_string_lossy().into_owned();
         std::fs::write(&path, [0xABu8; 5]).expect("write torn file");
 
-        let folded = read_offset_max(&path, 7)
+        let folded = read_offset_max(&WalStorage::default(), &path, 7)
             .await
             .expect("torn file folds as absent");
         assert_eq!(
@@ -1080,7 +1113,7 @@ mod tests {
         bytes[0] ^= 0x01;
         std::fs::write(&path, &bytes).expect("corrupt the file");
 
-        let folded = read_offset_max(&path, 7)
+        let folded = read_offset_max(&WalStorage::default(), &path, 7)
             .await
             .expect("a corrupt file must not fail the commit");
         assert_eq!(
@@ -1103,9 +1136,10 @@ mod tests {
             let path = nested.to_string_lossy().into_owned();
 
             // Missing parent directory: lazy fallback creates parent and writes file.
-            let (result, file) = persist_offset_retained_with_hint(&path, 42, None, hint)
-                .await
-                .expect("lazy directory creation succeeds");
+            let (result, file) =
+                persist_offset_retained_with_hint(&WalStorage::default(), &path, 42, None, hint)
+                    .await
+                    .expect("lazy directory creation succeeds");
             result.expect("first write succeeds");
             drop(file);
             assert_eq!(
@@ -1117,9 +1151,10 @@ mod tests {
             );
 
             // Existing file with no cached handle: reopens and overwrites cleanly.
-            let (result, file) = persist_offset_retained_with_hint(&path, 99, None, hint)
-                .await
-                .expect("reopen existing file succeeds");
+            let (result, file) =
+                persist_offset_retained_with_hint(&WalStorage::default(), &path, 99, None, hint)
+                    .await
+                    .expect("reopen existing file succeeds");
             result.expect("overwrite succeeds");
             drop(file);
             assert_eq!(

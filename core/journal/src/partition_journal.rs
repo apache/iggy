@@ -280,11 +280,7 @@ impl PartitionPrepareJournal {
     /// # Errors
     /// Returns an error if the frontier cannot be read.
     pub async fn published_head(directory: &Path) -> io::Result<Option<u64>> {
-        let (frontier, slots) =
-            Self::open_frontier(&DiskStorage::default(), &directory.join(FRONTIER_FILE_NAME))
-                .await?;
-        let (state, _, _) = Self::read_frontier(frontier.as_ref(), slots).await?;
-        Ok(state.map(|state| state.head))
+        Self::published_head_with_storage(&DiskStorage::default(), directory).await
     }
 
     /// The segment tail in whichever slot of `frontier`, the bytes of a
@@ -327,6 +323,20 @@ impl PartitionPrepareJournal {
 }
 
 impl<S: DurableStorage> PartitionPrepareJournal<S> {
+    /// Read the published head before recovery can create an empty frontier.
+    ///
+    /// # Errors
+    /// Returns an error if the frontier cannot be read.
+    pub async fn published_head_with_storage(
+        storage: &S,
+        directory: &Path,
+    ) -> io::Result<Option<u64>> {
+        let (frontier, slots) =
+            Self::open_frontier(storage, &directory.join(FRONTIER_FILE_NAME)).await?;
+        let (state, _, _) = Self::read_frontier(frontier.as_ref(), slots).await?;
+        Ok(state.map(|state| state.head))
+    }
+
     /// Open and verify the durably published partition history.
     /// The caller must first durably materialize the parent directory.
     ///

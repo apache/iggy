@@ -2,7 +2,7 @@
 
 A deterministic harness that runs an Iggy cluster inside a single thread. The replicas are the real `shard::IggyShard`, running the real message pump, VSR consensus, metadata state machine and partitions. Only the environment under them is swapped: clock, journal storage, superblock, bus and network are in-memory doubles, and every task runs on a cooperative executor whose poll order is drawn from the run's seed.
 
-A run is a pure function of that seed. Failures print it, and `--seed <value>` replays the same task interleaving, the same dropped packets, the same crashes, down to the prepare timestamps recorded in the log. Three production consensus bugs have been found this way, each of them reproducible from one seed and a handful of flags.
+For a fixed configuration, the seed determines the task order, dropped packets, crashes and prepare timestamps. To replay a failure, use the same command with `--seed <value>` from the failed run.
 
 The crate is `publish = false`: a tool to run against the workspace, not a dependency.
 
@@ -35,13 +35,13 @@ Nothing here needs Docker, a server binary, or a network stack. `core/integratio
 | Metadata, partitions | the `metadata` STM, single writer on shard 0 with reader mirrors on the peers; `partitions` on the hash-owning shard |
 | Client requests | real wire messages built by `SimClient`; with `--shell`, the server's `on_client_request` path including login and session binding |
 | Clock | `SimClock` over executor virtual time, epoch pinned at 2026-01-01 |
-| Journal, storage | `SimJournal<MemStorage>`, held by the harness so a WAL outlives the replica that wrote it |
+| Journal, storage | `SimJournal<MemStorage>` for metadata. Each replica has a separate `SimStorage` for partition files. |
 | Superblock | `SimSuperblock`; RAM has no torn writes, so it carries none of `PingPongSuperblock`'s framing or checksums |
 | Bus and network | `SimOutbox` per replica, drained into `PacketSimulator` |
 | Scheduling | `DetExecutor`, uniform seeded pick among ready tasks |
-| Snapshots | the real `SnapshotCoordinator` writing real files, only under `Simulator::with_checkpoints` |
+| Snapshots | `SnapshotCoordinator` writes metadata snapshot files on each replica's simulated disk when a checkpoint directory is supplied |
 
-The `simulator` feature on `shard`, `metadata`, `partitions` and `server_common` exposes four seams that only this crate uses: `init_partition` (bypasses the reconciler), `seed_single_partition` (bypasses metadata consensus), `hold_borrow_across_await` (feeds the borrow detector a known-bad case), and a fixed-salt password hash so replicated user metadata replays. None has a production caller, and a `-p iggy-server` build excludes all four.
+The simulator controls placement and runs partition construction and recovery on the replica executor. Each copy opens its files through the same recovery code as the server. It can start serving only after the shard publishes it.
 
 ## Determinism
 
@@ -55,6 +55,7 @@ The `simulator` feature on `shard`, `metadata`, `partitions` and `server_common`
 | `entry_shard` | which shard receives each inbound packet | one draw per delivered packet, the highest-rate stream |
 | `faults` | crash and restart scheduling | both probabilities at zero draws nothing, so a fault-free run replays bit-identically |
 | `swarm` | `--faults swarm`'s parameter draw | correlating the loss probability with the loss events would collapse the explored space to a diagonal |
+| `storage_faults` | partition or metadata file loss on restart | loss decisions use a separate stream from crash and restart decisions |
 
 Children are drawn from a parent PRNG in field order, so fields are appended to `SimSeeds`, never inserted: an insertion moves every child after it and re-locks every seeded baseline.
 
@@ -83,47 +84,73 @@ A resend reuses the original encoded message verbatim. Rebuilding it would draw 
 
 | Check | When | Catches |
 | --- | --- | --- |
-| `workload::invariants` | every tick | `commit_offset` or consensus `view` regressing on a live `(replica, namespace)`, in-flight requests over the per-client bound |
+| `workload::invariants` | every tick | `commit_offset` or consensus `view` regressing on a live `(replica, namespace)`, in-flight requests over the per-client bound, stalled transfers with an available donor, a stalled metadata recovery barrier |
 | `workload::state_checker` | every tick | two replicas holding different history at an op they both committed, both directions of `(commit_a == commit_b) == (checksum_a == checksum_b)`, and a break in the `parent == checksum` hash link |
 | `Simulator::assert_inboxes_drained` | every executor quiescence | a frame sitting in an inbox nobody was woken for, which the next `advance_time` would otherwise drain silently |
 | `workload::oracle` | after the drain | a live replica ahead of the leader, disagreement on any committed op two replicas share, a namespace in committed metadata with no host or more than one primary, and on a serial run a predicted `Shadow` that differs from the metadata committed on the leader |
+| `workload::readback` | after the drain | missing or inconsistent messages, batches and consumer offsets in the applied prefix, including data installed by transfer |
 
-Agreement is asserted over the committed prefix, not over equal heads. A replica that missed the last commit broadcast, or rejoined a moment ago, is allowed to trail; what it may not do is hold different history at an op it did commit.
+During the workload, replicas can lag but must agree on every operation they both committed. After the drain, the fuzzer waits for all live copies of each tracked partition to reach the same commit position (`commit_min`). With metadata loss enabled, all live metadata voters must also reach the same `commit_min` before the final comparison.
 
 The oracle reports what it actually compared (`ops_compared`, `replicas_compared`, `namespaces_checked`) because a check that ran against an empty chain passes silently.
 
 ## Using it from a test
 
+This example runs as an integration test in `core/simulator/tests/`. Use the same `Invariants` instance throughout the run so the checker retains the commit history across phases.
+
 ```rust
-let seed = 0xC0FF_EE00;
-let client_id: u128 = 1;
-let network = PacketSimulatorOptions {
-    node_count: 3,
-    client_count: 1,
-    seed,
-    ..PacketSimulatorOptions::default()
-};
-let mut sim = Simulator::new(3, std::iter::once(client_id), network);
-let client = SimClient::new(client_id);
-let ns = IggyNamespace::new(1, 1, 0);
-sim.init_partition(ns);
-sim.register_client_with_primary(&client);
+use iggy_common::IggyByteSize;
+use server_common::sharding::IggyNamespace;
+use server_common::{MemoryPool, MemoryPoolSettings};
+use simulator::Simulator;
+use simulator::client::SimClient;
+use simulator::packet::PacketSimulatorOptions;
+use simulator::workload::actions::Action;
+use simulator::workload::invariants::Invariants;
+use simulator::workload::options::{ActionWeights, WorkloadOptions};
+use simulator::workload::{self, Workload, oracle};
 
-let mut options = WorkloadOptions::new(seed, 3, vec![ns]);
-options.weights = ActionWeights::new(&[
-    (Action::CreateStream, 50),
-    (Action::DeleteStream, 25),
-    (Action::SendMessages, 25),
-]);
-let mut wl = Workload::new(options);
+#[test]
+fn given_a_mixed_workload_when_it_drains_should_converge() {
+    MemoryPool::init_pool(&MemoryPoolSettings {
+        enabled: false,
+        size: IggyByteSize::from(0u64),
+        bucket_capacity: 1,
+    });
+    let seed = 0xC0FF_EE00;
+    let client_id = 1;
+    let network = PacketSimulatorOptions {
+        node_count: 3,
+        client_count: 1,
+        seed,
+        ..PacketSimulatorOptions::default()
+    };
+    let sim = &mut Simulator::new(3, std::iter::once(client_id), network);
+    let clients = &[SimClient::new(client_id)];
+    let namespace = IggyNamespace::new(1, 1, 0);
+    sim.init_partition(namespace);
+    sim.register_client_with_primary(&clients[0]);
 
-let replies = workload::run(&mut sim, &mut wl, &[client], 2_000, u64::MAX);
-assert!(replies > 0);
-assert!(oracle::drive_to_quiesce(&mut sim, &mut wl, 5_000));
-oracle::assert_converged(&sim, &mut wl);
+    let mut options = WorkloadOptions::new(seed, 3, vec![namespace]);
+    options.weights = ActionWeights::new(&[
+        (Action::CreateStream, 50),
+        (Action::DeleteStream, 25),
+        (Action::SendMessages, 25),
+    ]);
+    let workload = &mut Workload::new(options);
+    let invariants = &mut Invariants::new();
+    let replies = workload::run(sim, workload, clients, 2_000, u64::MAX, invariants);
+    assert!(replies > 0);
+    assert!(oracle::drive_to_quiesce(
+        sim, workload, clients, 5_000, invariants
+    ));
+    assert!(oracle::settle_to_stable_view(
+        sim, workload, 5_000, invariants
+    ));
+    oracle::assert_converged(sim, workload);
+}
 ```
 
-`MemoryPool::init_pool` has to run first with pooling disabled, since `PooledBuffer::from` panics on an uninitialised pool.
 For the dispatch path use `Simulator::with_shards_shell`, where `shell_login` and `seed_stream_topic_partition` replace `register_client_with_primary`. To assert what was injected rather than trusting the probabilities to have fired, pass a caller-owned `FaultInjector` to `run_with_faults`. `replica_crash` and `replica_restart` drive faults directly.
 
 A restart comes back fenced as a server boot does: the metadata plane of a cluster above one replica and every reopened partition of a group above one member vote untrusted until fresh peers bound their view and a view supplies their log, so a restarted voter of three waits for both of its peers.
@@ -133,37 +160,43 @@ A fresh cluster boots unfenced with replica 0 leading view 0, the shape the suit
 ## workload-fuzz
 
 ```text
-workload-fuzz: seed=1 ticks=500 clients=1 replicas=3 plane=Partition faults=None shell=false crash_prob=0 quiesce=true
+workload-fuzz: seed=1 ticks=500 clients=1 replicas=3 plane=Partition faults=None shell=false crash_prob=0 quiesce=true shards_per_replica=1 restart_loss=None
 network: loss=0 replay=0 delay=1..3 partition=None/Symmetric p_partition=0 p_unpartition=0 stability=0/0 clog=0 clog_ticks=0 link_capacity=64
-ran 500 ticks; 50 replies; crashes=0 restarts=0 still down: 0
-coverage: replies_seen=50 replies_unknown=0 committed_rejections=0 samples_none=0 resends=0 denials=2 transients=0 evictions=0
-  SendMessages: 28 commits, 0 denied (last status 0), 0 transient (last code 0)
-  StoreConsumerOffset: 16 commits, 0 denied (last status 0), 0 transient (last code 0)
+ran 500 ticks; 55 replies; crashes=0 restarts=0 still down: 0
+coverage: replies_seen=55 replies_unknown=0 committed_rejections=0 samples_none=0 resends=0 denials=9 transients=0 evictions=0 redirects=0 fixture_replacements_started=0 fixture_replacements_settled=0
+  SendMessages: 30 commits, 0 denied (last status 0), 0 transient (last code 0)
+  StoreConsumerOffset: 12 commits, 7 denied (last status 5009), 0 transient (last code 0)
   DeleteConsumerOffset: 4 commits, 2 denied (last status 3021), 0 transient (last code 0)
-quiesced and converged (leader-relative; entity oracle: held; evictions=0; ops_compared=1 replicas_compared=2 namespaces_checked=1)
-coverage: replies_seen=51 replies_unknown=0 committed_rejections=0 samples_none=0 resends=0 denials=2 transients=0 evictions=0
-commands delivered: Request=52 Prepare=80 PrepareOk=78 Reply=52 Commit=56 RequestPrepares=3 RepairPrepare=4 RepairDone=3
+quiesced and converged (leader-relative; entity oracle: held; evictions=0; ops_compared=1 partition_ops_compared=47 data_namespaces_compared=1 data_records_compared=74 deleted_partition_ops_compared=0 replicas_compared=2 change_records_compared=2 projection_items_compared=1 namespaces_checked=1 owners_compared=0 offsets_compared_with_shadow=0 stale_owner_stores=0 owner_fence_refusals=0)
+coverage: replies_seen=56 replies_unknown=0 committed_rejections=0 samples_none=0 resends=0 denials=9 transients=0 evictions=0 redirects=0 fixture_replacements_started=0 fixture_replacements_settled=0
+  SendMessages: 31 commits, 0 denied (last status 0), 0 transient (last code 0)
+  StoreConsumerOffset: 12 commits, 7 denied (last status 5009), 0 transient (last code 0)
+  DeleteConsumerOffset: 4 commits, 2 denied (last status 3021), 0 transient (last code 0)
+transfers: partition_installed=0 partition_empty=0 metadata_installed=0 lossy_restarts=0
+commands delivered: Request=57 Prepare=109 PrepareOk=80 Reply=57 Commit=61 RequestPrepares=4 RepairPrepare=18 RepairDone=4 PrimaryRebalance=36 CommitReply=61 PrepareProgress=26
 commands never delivered: Ping Pong PingClient PongClient StartViewChange DoViewChange StartView Eviction ...
-executor schedule: 0xad2d2e5c10f72b51
+executor schedule: 0xfafe30b0d4532b5a
 workload-fuzz: OK (seed=1)
 ```
 
-The two banner lines are the run's identity: every network parameter is printed, not the interesting subset, because under `--faults swarm` those values are the run. Coverage prints twice, before the quiesce assert and after the drain, so a failed drain still reports what the run managed to do. The command coverage lines answer "did this path get exercised?" by counting at delivery, so a command listed as delivered was seen on the wire rather than inferred from the source.
+Save the full command and the printed seed. The banner lists the cluster shape and network parameters, but omits storage overrides such as `--segment-size`. Two runs with identical banners can rotate segments at different offsets.
+
+The fuzzer prints coverage before and after the drain, so a failed drain still reports which commands reached a replica. The command counts record deliveries.
 The `executor schedule` line is a rolling hash of every task poll and timer fire, so two runs that print the same line interleaved their tasks the same way.
 
-An invalid network configuration exits 2 before the simulator starts. Every other failure is a panic, and the hook prints `reproduce with --seed N` ahead of it.
+An invalid configuration exits 2. A run that falls short of a coverage gate exits 3. A panic prints `reproduce with --seed N` and exits 101.
 
 ### Flags
 
 | Group | Flags |
 | --- | --- |
-| Shape | `--replicas` (3), `--clients` (1), `--ticks` (10000), `--plane`, `--ack-quorum-ratio` (0.5), `--shell` |
-| Faults | `--faults`, `--crash-prob`, `--restart-prob`, `--crash-primary`, `--min-survivors` (a commit quorum) |
+| Shape | `--replicas` (3), `--shards-per-replica` (1), `--clients` (1), `--ticks` (10000), `--plane`, `--ack-quorum-ratio` (0.5), `--shell` |
+| Faults | `--faults`, `--crash-prob`, `--restart-prob`, `--crash-primary`, `--min-survivors` (a commit quorum), `--partition-loss-prob`, `--metadata-loss-prob` |
 | Network overrides | `--packet-loss-prob`, `--replay-prob`, `--one-way-delay-min`, `--one-way-delay-mean`, `--link-capacity`, `--partition-mode`, `--partition-symmetry`, `--partition-prob`, `--unpartition-prob`, `--partition-stability`, `--unpartition-stability`, `--clog-prob`, `--clog-duration-mean` |
 | Checkpointing | `--journal-slots`, `--data-dir`, `--reuse-data-dir` |
 | Quiesce | `--no-quiesce`, `--heal-before-quiesce` |
 | Tick | `--visit-every-partition` |
-| Gates | `--min-commits` (1), `--min-ops-compared` (1), `--min-data-records-compared` (1), `--require-entity-oracle`, `--require-faults` |
+| Gates | `--min-commits` (1), `--min-ops-compared` (1), `--min-data-records-compared` (1), `--min-transfers-installed` (0), `--min-metadata-transfers-installed` (0), `--require-entity-oracle`, `--require-faults` |
 
 `--plane` picks the op mix: `partition` (writes and consumer offsets), `metadata` (replicated metadata mutations), `mixed` (stream creates over a write-heavy base), `uniform` (every action equally likely, the widest per-tick coverage), `consumer` (writes and offset polls as consumers and as the fixture group while clients join and leave it; requires `--shell`).
 
@@ -177,7 +210,7 @@ A prepare identity does not cover the message batch.
 The quiesce oracle therefore compares the applied batches of committed sends across replicas.
 It reports `data_namespaces_compared` and `data_records_compared`.
 `--min-data-records-compared` sets the minimum number of compared messages for a run that committed a send.
-A run that polls checks each served message against the committed log: when the reply arrives, a live replica of the same partition incarnation must have committed it, unless a replica crashed or restarted while the poll was in flight, and at quiesce every live replica that retains the offset must hold the same message. Lagging replicas may have shorter committed prefixes; reclaimed bytes and incarnations without live hosts are not fully compared.
+When a poll reply arrives, the fuzzer checks whether a live replica of the same partition incarnation committed the returned offsets. A crash or restart during the poll can defer this check. Once the live copies agree on `commit_min`, every copy that retains the offset must hold the same message. The fuzzer cannot compare reclaimed bytes or incarnations with no live hosts.
 It reports `polls_compared`, `messages_compared_at_quiesce`, `messages_unverifiable_at_quiesce`, group polls and owner changes seen by group polls.
 `--min-polls-compared` (1) sets the minimum number of served polls compared on arrival.
 
@@ -185,11 +218,43 @@ It reports `polls_compared`, `messages_compared_at_quiesce`, `messages_unverifia
 
 A shard tick visits only the partitions with due work, and the others sleep until their next timeout. `--visit-every-partition` makes every tick visit all of them. A sleeping partition has nothing to do, so a seed must print the same output with the flag and without it, the `executor schedule` line included. A difference means that a tick skipped a partition with work.
 
+### State transfer
+
+The partition WAL, segments, indexes, offsets and retry checkpoints use the simulated disk. `--partition-loss-prob` controls how often a restart during fault injection loses the fixture partition files. To lose the metadata journal, snapshots and superblock, use `--metadata-loss-prob` with `--journal-slots`. Select one storage plane per run.
+
+When storage loss is enabled, `--min-survivors` counts ready voters in each affected group. A partition copy must match the current creation revision and configuration epoch. A process can run while it still needs a transfer to regain its history. The final healing pass injects no further losses. With `--require-faults`, a positive loss probability requires at least one lossy restart.
+
+On restart, the metadata recovery barrier can cover prepared operations that still need a quorum to commit. The barrier timer resets while such operations are waiting for enough ready voters. An empty pipeline or a committed operation waiting for local application still counts toward the timeout.
+
+`--min-transfers-installed N` counts only completed partition installs with a nonzero committed operation. The fuzzer reports empty partition installs separately. `--min-metadata-transfers-installed N` counts completed nonempty metadata installs. Each gate checks its own plane.
+
+| What to exercise | Flags |
+| --- | --- |
+| Repair floor and memory pressure | `--evicted-ring-capacity`, `--evicted-ring-bytes-max`, `--journal-memory-node-bytes-max`, `--repair-chunk-max`, `--repair-memory-bytes-max` |
+| Segment rotation and flush | `--segment-size`, `--messages-required-to-save`, `--size-of-messages-required-to-save`, `--direct-io` |
+| Receiver admission | `--transfer-slots` |
+| Free space for transfers and sends | `--transfer-space` |
+| WAL checkpoint policy | `--checkpoint-idle-delay`, `--checkpoint-max-delay`, `--wal-reload-node-bytes-max` |
+
+Use bytes or units such as `64KiB` for sizes and durations such as `100ms` for delays. Reducing the ring's byte cap can release bodies to segments while leaving their headers available for repair. To trim the headers too, lower the entry cap and flush frequently.
+
+`--transfer-space` sets the free bytes above each replica's disk reserve. A primary must fit the entire prepared send frame, including its header, in that space. If an outstanding send exceeds the budget and the run requires a drain, the fuzzer exits 2. A transfer can temporarily consume space and release it before the next retry.
+
+The nightly campaigns replay each passing seed and compare coverage, transfer counts, command counts, convergence and the executor schedule. The metadata campaign uses two shards per replica and an 80-slot journal. To run seeds 1 through 16 with four workers, use
+
+```bash
+cargo build --locked --profile fuzz -p simulator --bin workload-fuzz
+scripts/simulator-transfer-campaign.sh 1 16 transfer-campaign 4
+PLANE=metadata scripts/simulator-transfer-campaign.sh 1 16 metadata-campaign 4
+```
+
+The output directory holds `results.txt` and the logs of failed seeds. The campaign fails if a seed failed or if every seed missed a coverage gate.
+
 ### Checkpoints
 
 A checkpoint is forced by the metadata WAL running low on slots, so `--journal-slots N` is what makes one happen. Without it the journal is unbounded and WAL drain, `snapshot_op` movement, `RangeEvicted` and metadata state transfer are all unreachable however hard the cluster is driven. `N` must exceed `SnapshotCoordinator::CHECKPOINT_MARGIN`, or every commit checkpoints and the run measures that rather than the workload.
 
-Snapshots are written to a real directory, per process, whose path is printed. It refuses an existing `--data-dir` unless `--reuse-data-dir` says otherwise, because a restart now recovers from `snapshot.bin` and the directory would be input to the new run.
+Checkpointing runs print the host directory for system files. An existing `--data-dir` requires `--reuse-data-dir`. Each simulated disk holds metadata snapshots across replica restarts. A new process starts with fresh simulated disks even if it reuses the host directory.
 
 ## Reproducing and diagnosing
 
@@ -216,17 +281,20 @@ What the suite pins, by example: `workload_replay_is_deterministic` and `multi_s
 Shell simulations run the production heartbeat verifier on every shard and the production consumer-group liveness loop on shard 0, using the virtual monotonic clock. Crash stops those tasks; restart rebuilds them. Silent or disconnected clients lose their lease through the same ordered cleanup as the server.
 Each simulator owns a temporary system directory for liveness fences, retained across replica restarts and removed when the simulator drops. Checkpoint simulations reuse their configured directory without changing its lifetime.
 
-Constructors: `Simulator::new` (one shard per replica), `with_shards` (metadata on shard 0, partitions hash-assigned across all shards), `with_shards_shell` (the same plus the real dispatch handlers), `with_checkpoints`. Multi-shard and shell-on-multi-shard are library-only; `workload-fuzz` always builds one shard per replica.
+`Simulator::new` creates one shard per replica. `with_shards` runs metadata consensus on shard 0 and assigns partitions by hash. `with_shards_shell` also enables dispatch handlers. `with_checkpoints` enables metadata checkpoints. The fuzzer accepts `--shards-per-replica` with both `--shell` and `--journal-slots`.
+
+`Simulator::with_file_backed_partitions` accepts a `FileBackedConfig` to tune partition storage. Use `with_file_backed_storage` to combine these limits with the dispatch shell or metadata checkpoints.
+
+`storage_faults(replica)` and `metadata_storage_faults(replica)` control the two disks independently. A test can fail an operation, pause it before its effect or completion, or crash after a chosen number of operations. `expect_partition_fault` names the replica, namespace, op and operation that may trigger a hard crash without draining the pump. Any other fatal fence fails the run.
 
 ## Not modelled
 
-- Storage faults, beyond two knobs on the superblock. `SimSuperblock::set_fail_writes` and `set_yield_writes` inject a persistent write fault and an fsync-wide suspension point; `MemStorage` under the journal never fails and never tears a write. Partition superblocks are storeless, which leaves partition view recovery untested.
-- Segment files. Partition messages live in memory; they survive a restart only because the harness carries `RetainedPartitionState` across the rebuild.
-- Physical partition durability. The consensus model uses persisted topic policies and retains the partition journal, committed frontier and retry receipts together across restarts. Storage is ideal: it cannot lose a write or reorder persistence barriers. WAL/checkpoint fault tests and real-server crash tests must prove those physical properties separately.
+- Torn superblock writes. `SimSuperblock` supports injected write failures and delays but has no physical framing.
+- Kernel direct I/O, device write caches and actual filesystem crash guarantees. The simulated disk models persistence barriers. Real-server crash tests cover physical durability.
 - Packet corruption. Packets are delayed, dropped, duplicated, partitioned and clogged, never mangled.
-- Multi-shard metadata. Shard 0 owns the only metadata consensus group.
-- Permanent partition failures and their durable retirement fences. Campaign fault modes do not inject these failures; the fence path requires the production compio runtime and is covered by server tests. A fatal commit bug still fails the simulator.
-- I/O outside checkpoint files: no `io_uring`, no sockets, no wall clock.
+- Multiple metadata consensus groups. Shard 0 owns the only group and the other shards read its mirrors.
+- Production shutdown and durable retirement after a permanent partition failure. Server tests cover that path.
+- Kernel I/O scheduling, sockets and wall clock time.
 
 ## Layout
 
@@ -252,8 +320,7 @@ src/
 ## CI
 
 A change under `core/simulator/**` marks the `rust-simulator` component in `.github/config/components.yml`, which scopes the Rust test tasks to it. The component is split out of `rust-cluster` so simulator-only changes do not trigger the foreign SDK suites.
-One fixed-seed campaign runs in CI: `tests/lifecycle_seeds.rs` runs `workload-fuzz` on the lifecycle and consumer planes through the shell, one test per seed, and fails on any exit other than 0.
-Exit 3 means that a run missed a coverage floor, for example no committed consumer group owner retirement.
-Other `workload-fuzz` runs are driven by hand, and a seed that fails should arrive as a test or as a finding write-up.
+
+`tests/lifecycle_seeds.rs` runs fixed lifecycle and consumer seeds through the shell, replays partition and metadata transfers, and checks that a healthy run with no transfer exits with code 3 when an install is required. The nightly transfer workflow runs 256 seeds per plane and retains the results and failed logs.
 
 Commits touching this crate take the `simulator` scope: `fix(simulator): ...`.

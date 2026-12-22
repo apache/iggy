@@ -27,7 +27,7 @@ use crate::geo_positions::GeoPositions;
 use crate::state_machine::PartitionStateMachine;
 use iggy_binary_protocol::Operation;
 use iggy_binary_protocol::primitives::partition_history::ConsumerGroupOwner;
-use server_common::disk_io::direct_test_supported;
+use server_common::disk_io::{DataFile, direct_test_supported};
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
@@ -60,12 +60,18 @@ async fn given_direct_io_when_reusing_a_staged_link_should_require_exact_length_
         consensus::StateArtifact::for_bytes(consensus::artifact_kind::SEGMENT_LOG, 0, &bytes);
     let mut padded = bytes.clone();
     padded.resize(padded.len().next_multiple_of(BLOCK_SIZE), 0);
-    write_staging_file(&staged, padded, mode).await.unwrap();
+    write_staging_file(&WalStorage::new(mode), &staged, padded, mode)
+        .await
+        .unwrap();
     compio::fs::hard_link(&staged, &live).await.unwrap();
     let name = live.to_str().unwrap();
     let data = DataFile::open(&live, mode).await.unwrap();
     assert_eq!(data.cached_pages().unwrap(), 0);
-    assert!(read_reusable_segment(&staged, &entry, mode).await.is_none());
+    assert!(
+        read_reusable_segment(&staged, &entry, &WalStorage::new(mode))
+            .await
+            .is_none()
+    );
     assert_eq!(
         load_verified_segment_artifact(name, &entry, mode)
             .await
@@ -81,11 +87,11 @@ async fn given_direct_io_when_reusing_a_staged_link_should_require_exact_length_
     );
     assert_eq!(data.cached_pages().unwrap(), 0);
 
-    write_staging_file(&staged, bytes.clone(), mode)
+    write_staging_file(&WalStorage::new(mode), &staged, bytes.clone(), mode)
         .await
         .unwrap();
     assert_eq!(
-        read_reusable_segment(&staged, &entry, mode)
+        read_reusable_segment(&staged, &entry, &WalStorage::new(mode))
             .await
             .unwrap()
             .as_slice(),
@@ -194,7 +200,7 @@ fn given_segment_read_error_when_classifying_should_tell_local_faults_from_stale
 #[compio::test]
 async fn given_transient_offset_io_failure_when_retried_should_succeed_without_exhausting_budget() {
     let attempts = std::cell::Cell::new(0);
-    let result = retry_offset_mutation(|| {
+    let result = retry_offset_mutation(&crate::read_runtime::CompioRuntime, || {
         attempts.set(attempts.get() + 1);
         std::future::ready(if attempts.get() == 1 { Err(()) } else { Ok(7) })
     })
@@ -206,7 +212,7 @@ async fn given_transient_offset_io_failure_when_retried_should_succeed_without_e
 #[compio::test]
 async fn given_persistent_offset_io_failure_when_retried_should_stop_at_attempt_limit() {
     let attempts = std::cell::Cell::new(0);
-    let result = retry_offset_mutation(|| {
+    let result = retry_offset_mutation(&crate::read_runtime::CompioRuntime, || {
         attempts.set(attempts.get() + 1);
         std::future::ready(Err::<(), _>(7))
     })
@@ -1077,12 +1083,20 @@ async fn given_a_chain_when_quarantining_should_move_it_with_the_segment_files()
     for name in ["00000000000000000000.log", CHAIN_FILE] {
         std::fs::write(directory.join(name), name).unwrap();
     }
+    let link = "00000000000000000001.log";
+    let missing = Path::new("missing");
+    std::os::unix::fs::symlink(missing, directory.join(link)).unwrap();
 
     let fenced = quarantine_partition_files(&directory.to_string_lossy(), None)
         .await
         .unwrap();
 
     assert!(!directory.join(CHAIN_FILE).exists());
+    assert!(!directory.join(link).is_symlink());
+    assert_eq!(
+        std::fs::read_link(Path::new(&fenced).join(link)).unwrap(),
+        missing
+    );
     assert_eq!(
         std::fs::read(Path::new(&fenced).join(CHAIN_FILE)).unwrap(),
         CHAIN_FILE.as_bytes()

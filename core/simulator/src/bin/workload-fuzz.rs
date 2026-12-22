@@ -19,15 +19,17 @@
 //!
 //! Drives [`simulator::workload::run_with_faults`] (per-tick invariants plus
 //! crash, restart and network fault injection) for a number of ticks, then
-//! optionally quiesces and asserts the Phase C consensus checks. Everything is a
-//! function of `--seed`, logged at start and on panic so any failure replays
-//! with `--seed <value>`.
+//! optionally quiesces and asserts the Phase C consensus checks. To replay
+//! a failure, keep the same flags and supply the printed seed with `--seed`.
 //!
 //! ```text
 //! workload-fuzz [--seed N] [--ticks N] [--clients N] [--replicas N]
 //!               [--plane partition|metadata|mixed|uniform|lifecycle|consumer]
 //!               [--faults none|light|heavy|swarm] [--no-quiesce]
 //!               [--crash-prob F] [--restart-prob F] [--crash-primary]
+//!               [--partition-loss-prob F] [--evicted-ring-capacity N]
+//!               [--min-transfers-installed N] [--shards-per-replica N]
+//!               [--metadata-loss-prob F] [--min-metadata-transfers-installed N]
 //!               [network overrides: --packet-loss-prob, --replay-prob, --partition-mode,
 //!                --partition-prob, --unpartition-prob, --clog-prob, ...]
 //! workload-fuzz --geo [--seed N] [--ticks N] [--clients N] [--replicas N]
@@ -55,27 +57,26 @@
 //! failed. Only `101` is a bug. A campaign that cannot tell `3` from `101` reports
 //! its own thin seeds as failures, which is what splitting them apart is for.
 
-#![expect(
-    clippy::expect_used,
-    reason = "the simulator is test code and stops at the first broken assumption"
-)]
+use std::num::{NonZeroU64, NonZeroUsize};
 
 use clap::{Parser, ValueEnum};
-use iggy_common::IggyByteSize;
+use configs::partition::PartitionConfig;
+use iggy_common::{IggyByteSize, IggyDuration};
+use server_common::disk_io::DiskIo;
 use server_common::sharding::IggyNamespace;
 use server_common::{MemoryPool, MemoryPoolSettings};
-use simulator::Simulator;
 use simulator::client::SimClient;
 use simulator::geo_fuzz::{self, GeoFaults, GeoFuzzOptions};
 use simulator::geo_world::GeoSeeds;
 use simulator::packet::{COMMAND_LABELS, PacketSimulatorOptions, PartitionMode, PartitionSymmetry};
 use simulator::workload::actions::Action;
 use simulator::workload::invariants::Invariants;
-use simulator::workload::options::{ActionWeights, WorkloadOptions};
+use simulator::workload::options::{ActionWeights, RestartLoss, WorkloadOptions};
 use simulator::workload::{
     FaultInjector, Workload, create_fixture_groups, oracle, restore_fixture_topics,
     run_group_lifecycle, run_with_faults,
 };
+use simulator::{FileBackedConfig, Simulator};
 use strum::IntoEnumIterator;
 
 /// Exit code for a run that proved nothing.
@@ -117,6 +118,9 @@ struct Args {
     clients: u8,
     #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(u8).range(1..))]
     replicas: u8,
+    /// Shards per replica. Metadata consensus runs on shard zero.
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u16).range(1..), conflicts_with = "geo")]
+    shards_per_replica: u16,
     /// Op mix to draw from.
     #[arg(long, value_enum, default_value_t = Plane::Partition)]
     plane: Plane,
@@ -134,6 +138,8 @@ struct Args {
     /// Crash the primary too, putting a view change under live traffic.
     #[arg(long)]
     crash_primary: bool,
+    #[command(flatten)]
+    storage: StorageOptions,
     /// Bound every replica's metadata WAL to this many slots, which is what forces a
     /// checkpoint (`should_checkpoint` gates on remaining capacity). Unbounded by
     /// default, and an unbounded journal never checkpoints, so WAL drain,
@@ -141,12 +147,12 @@ struct Args {
     /// unreachable until this is set.
     #[arg(long, value_parser = parse_journal_slots)]
     journal_slots: Option<usize>,
-    /// Directory the checkpointing run writes its snapshots into, retained for
-    /// diagnosis. Defaults to a fresh per-process directory, whose path is printed.
+    /// Directory for the checkpointing run's system files. Snapshots live on
+    /// the simulated disk. Defaults to a per-process directory, whose path is printed.
     /// Refuses an existing one unless `--reuse-data-dir` says so.
     #[arg(long)]
     data_dir: Option<std::path::PathBuf>,
-    /// Allow `--data-dir` to name a directory that already exists.
+    /// Reuse an existing system directory. Each run starts with fresh simulated disks.
     #[arg(long)]
     reuse_data_dir: bool,
     /// Live replicas the fault injector will not crash below. Defaults to a commit
@@ -191,6 +197,12 @@ struct Args {
     /// Ignored below two live replicas. `0` opts out.
     #[arg(long, default_value_t = 1)]
     min_data_records_compared: usize,
+    /// Require this many completed nonempty partition transfers across all receivers.
+    #[arg(long, default_value_t = 0, conflicts_with = "geo")]
+    min_transfers_installed: u64,
+    /// Require this many completed nonempty metadata transfers across all receivers.
+    #[arg(long, default_value_t = 0, conflicts_with = "geo")]
+    min_metadata_transfers_installed: u64,
     /// Consumer group owners that the owner oracle must compare in a shell run that
     /// joins fixture groups. The restore before the drain commits a join on every
     /// fixture group, so a run below the floor tested no ownership. `0` opts out.
@@ -282,6 +294,128 @@ struct Args {
     /// Partitions of each cluster's geo topic, with `--geo`.
     #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u32).range(1..=8))]
     geo_partitions: u32,
+}
+
+#[derive(clap::Args)]
+#[group(conflicts_with = "geo")]
+struct StorageOptions {
+    /// Chance a fault-injected restart loses its fixture partition files.
+    #[arg(long, default_value_t = 0.0, value_parser = parse_unit_interval)]
+    partition_loss_prob: f32,
+    /// Chance a fault-injected restart loses its metadata files.
+    #[arg(long, default_value_t = 0.0, value_parser = parse_unit_interval, conflicts_with = "partition_loss_prob", requires = "journal_slots")]
+    metadata_loss_prob: f32,
+    /// Model direct I/O for segment and WAL data.
+    #[arg(long)]
+    direct_io: bool,
+    /// Maximum repair entries retained per partition.
+    #[arg(long)]
+    evicted_ring_capacity: Option<usize>,
+    /// Memory for retained batches per partition. Sizes accept bytes or units such as 1MiB.
+    #[arg(long)]
+    evicted_ring_bytes_max: Option<IggyByteSize>,
+    /// Repair ring and pending journal memory shared by a replica's shards.
+    #[arg(long)]
+    journal_memory_node_bytes_max: Option<IggyByteSize>,
+    /// Segment rotation threshold in bytes.
+    #[arg(long)]
+    segment_size: Option<IggyByteSize>,
+    /// Flush after this many pending messages.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    messages_required_to_save: Option<u32>,
+    /// Flush after this many pending bytes.
+    #[arg(long)]
+    size_of_messages_required_to_save: Option<IggyByteSize>,
+    /// Maximum prepares served per repair round.
+    #[arg(long)]
+    repair_chunk_max: Option<NonZeroU64>,
+    /// Memory for unproven repairs and snapshot tails per replica.
+    #[arg(long)]
+    repair_memory_bytes_max: Option<IggyByteSize>,
+    /// Concurrent partition transfers per receiving replica.
+    #[arg(long)]
+    transfer_slots: Option<NonZeroUsize>,
+    /// Bytes above each replica's disk reserve, shared by sends and transfer staging.
+    /// A drain requires enough space for each prepared send frame on its own.
+    #[arg(long)]
+    transfer_space: Option<IggyByteSize>,
+    /// Time after the last operation before an idle partition checkpoints.
+    #[arg(long)]
+    checkpoint_idle_delay: Option<IggyDuration>,
+    /// Maximum time before a continuously busy partition checkpoints.
+    #[arg(long)]
+    checkpoint_max_delay: Option<IggyDuration>,
+    /// WAL bytes above checkpoints per replica.
+    #[arg(long)]
+    wal_reload_node_bytes_max: Option<IggyByteSize>,
+}
+
+impl StorageOptions {
+    const fn restart_loss(&self) -> RestartLoss {
+        if self.partition_loss_prob > 0.0 {
+            RestartLoss::Partitions(self.partition_loss_prob)
+        } else if self.metadata_loss_prob > 0.0 {
+            RestartLoss::Metadata(self.metadata_loss_prob)
+        } else {
+            RestartLoss::None
+        }
+    }
+
+    fn config(&self, shards_per_replica: u16) -> FileBackedConfig {
+        let defaults = FileBackedConfig::default();
+        let partition = defaults.partition;
+        let config = FileBackedConfig {
+            partition: PartitionConfig {
+                disk_io: if self.direct_io {
+                    DiskIo::Direct
+                } else {
+                    partition.disk_io
+                },
+                evicted_ring_capacity: self
+                    .evicted_ring_capacity
+                    .unwrap_or(partition.evicted_ring_capacity),
+                evicted_ring_bytes_max: self
+                    .evicted_ring_bytes_max
+                    .unwrap_or(partition.evicted_ring_bytes_max),
+                journal_memory_node_bytes_max: self
+                    .journal_memory_node_bytes_max
+                    .unwrap_or(partition.journal_memory_node_bytes_max),
+                repair_memory_bytes_max: self
+                    .repair_memory_bytes_max
+                    .unwrap_or(partition.repair_memory_bytes_max),
+                checkpoint_idle_delay: self
+                    .checkpoint_idle_delay
+                    .unwrap_or(partition.checkpoint_idle_delay),
+                checkpoint_max_delay: self
+                    .checkpoint_max_delay
+                    .unwrap_or(partition.checkpoint_max_delay),
+                wal_reload_node_bytes_max: self
+                    .wal_reload_node_bytes_max
+                    .unwrap_or(partition.wal_reload_node_bytes_max),
+                ..partition
+            },
+            segment_size: self.segment_size.unwrap_or(defaults.segment_size),
+            messages_required_to_save: self
+                .messages_required_to_save
+                .unwrap_or(defaults.messages_required_to_save),
+            size_of_messages_required_to_save: self
+                .size_of_messages_required_to_save
+                .unwrap_or(defaults.size_of_messages_required_to_save),
+            repair_chunk_max: self.repair_chunk_max.unwrap_or(defaults.repair_chunk_max),
+            transfer_slots: self.transfer_slots.map(NonZeroUsize::get),
+            transfer_space: self.transfer_space.unwrap_or(defaults.transfer_space),
+        };
+        if config.validate_partition(shards_per_replica).is_err() {
+            std::process::exit(2);
+        }
+        if config.segment_size.as_bytes_u64() == 0
+            || config.size_of_messages_required_to_save.as_bytes_u64() == 0
+        {
+            eprintln!("workload-fuzz: segment size and flush byte threshold must be positive");
+            std::process::exit(2);
+        }
+        config
+    }
 }
 
 /// Named network fault profile: one flag for "how hostile is the network", rather
@@ -484,16 +618,13 @@ fn parse_unit_interval_f64(raw: &str) -> Result<f64, String> {
     }
 }
 
-/// What this run is, on two lines: the cluster and workload shape, then every
-/// network parameter.
-///
-/// Every network field, not the interesting subset. Under [`Faults::Swarm`] these
-/// ARE the run's identity, and a report naming half of them cannot be read against
-/// a failure without re-deriving the rest by hand.
+/// Print the resolved network parameters so a [`Faults::Swarm`] failure
+/// can be diagnosed without repeating the draws. Storage overrides still
+/// require the original command.
 fn print_run_banner(args: &Args, seed: u64, network: &PacketSimulatorOptions) {
     println!(
         "workload-fuzz: seed={seed} ticks={} clients={} replicas={} plane={:?} \
-         faults={:?} shell={} crash_prob={} quiesce={}",
+         faults={:?} shell={} crash_prob={} quiesce={} shards_per_replica={} restart_loss={:?}",
         args.ticks,
         args.clients,
         args.replicas,
@@ -502,6 +633,8 @@ fn print_run_banner(args: &Args, seed: u64, network: &PacketSimulatorOptions) {
         args.shell,
         args.crash_prob,
         !args.no_quiesce,
+        args.shards_per_replica,
+        args.storage.restart_loss(),
     );
     println!(
         "network: loss={} replay={} delay={}..{} partition={:?}/{:?} \
@@ -619,6 +752,17 @@ fn exit_on_unusable_configuration(args: &Args, network: &PacketSimulatorOptions)
     }
 }
 
+fn check_send_space(args: &Args, workload: &Workload) {
+    let Some(space) = args.storage.transfer_space else {
+        return;
+    };
+    let bytes = workload.required_send_space();
+    if bytes > space.as_bytes_u64() {
+        eprintln!("workload-fuzz: --transfer-space {space} cannot fit a {bytes}-byte send frame");
+        std::process::exit(2);
+    }
+}
+
 /// The liveness phase: drain every outstanding request, settle on one view, and
 /// compare the replicas against each other and against the oracle.
 ///
@@ -635,6 +779,9 @@ fn run_quiesce_phase(
     replicas: u8,
     invariants: &mut Invariants,
 ) {
+    // Fixture restoration and the group lifecycle can each generate more sends.
+    check_send_space(args, workload);
+
     // Liveness phase, opt-in: a drain against a handicapped cluster has no
     // verdict, but healing unconditionally resolves the wedges worth reporting.
     // See the flag's own doc.
@@ -652,8 +799,11 @@ fn run_quiesce_phase(
 
     // The oracle requires a host for every fixture namespace still in metadata, so
     // a topic left deleted would make it skip one.
+    let restored =
+        restore_fixture_topics(sim, workload, clients, FIXTURE_RESTORE_TICKS, invariants);
+    check_send_space(args, workload);
     assert!(
-        restore_fixture_topics(sim, workload, clients, FIXTURE_RESTORE_TICKS, invariants),
+        restored,
         "fixture topics or their groups were not restored before the drain\n{}",
         oracle::quiesce_failure_report(sim, workload),
     );
@@ -668,6 +818,7 @@ fn run_quiesce_phase(
     );
     // After the drain, so no client has a request in flight.
     let lifecycle = run_group_lifecycle(sim, workload, clients, invariants);
+    check_send_space(args, workload);
     // Then wait for one agreed view before asserting. `assert_converged` resolves
     // the leader as whichever live replica claims to be primary, so asserting
     // mid-view-change finds none or finds a deposed one, both false failures.
@@ -932,6 +1083,7 @@ fn main() {
     options.client_count = clients;
     options.crash_per_tick_ratio = crash_prob;
     options.restart_per_tick_ratio = args.restart_prob;
+    options.restart_loss = args.storage.restart_loss();
     options.spare_primary = !args.crash_primary;
     if let Some(min_survivors) = args.min_survivors {
         options.min_survivors = min_survivors;
@@ -978,6 +1130,7 @@ fn main() {
         );
     }
     require_polls(&args, &workload);
+    require_transfers(&args, &sim, &injector, seed);
 
     // After the quiesce block, so the drain's own commits count. Rejections are added
     // to the per-action counter, which tracks committed SUCCESSES: a business
@@ -1010,6 +1163,44 @@ fn main() {
     print_command_coverage(&sim);
     println!("executor schedule: {:#018x}", sim.schedule_hash());
     println!("workload-fuzz: OK (seed={seed})");
+}
+
+fn require_transfers(args: &Args, sim: &Simulator, injector: &FaultInjector, seed: u64) {
+    let minimum = args.min_transfers_installed;
+    let counts = sim.transfer_history.partition_totals();
+    let metadata_installs = (0..args.replicas)
+        .map(|node| {
+            sim.transfer_history
+                .metadata_counts(node)
+                .nonempty_completions
+        })
+        .sum::<u64>();
+    println!(
+        "transfers: partition_installed={} partition_empty={} metadata_installed={metadata_installs} lossy_restarts={}",
+        counts.nonempty_completions,
+        counts.empty_offers,
+        injector.lossy_restarts(),
+    );
+    if counts.nonempty_completions < minimum {
+        vacuous(format_args!(
+            "--min-transfers-installed {minimum}: completed {} nonempty partition transfers (seed={seed:#x})",
+            counts.nonempty_completions,
+        ));
+    }
+    if metadata_installs < args.min_metadata_transfers_installed {
+        vacuous(format_args!(
+            "--min-metadata-transfers-installed {}: completed {metadata_installs} nonempty metadata transfers (seed={seed:#x})",
+            args.min_metadata_transfers_installed,
+        ));
+    }
+    if args.require_faults
+        && !matches!(args.storage.restart_loss(), RestartLoss::None)
+        && injector.lossy_restarts() == 0
+    {
+        vacuous(format_args!(
+            "--require-faults: no restart lost storage (seed={seed:#x})"
+        ));
+    }
 }
 
 /// Surface the seed on any panic (invariant or oracle violation) so the run
@@ -1080,40 +1271,29 @@ fn build_cluster(
     network_opts: PacketSimulatorOptions,
 ) -> (Simulator, Vec<SimClient>, IggyNamespace) {
     let client_ids: Vec<u128> = (1..=u128::from(clients)).collect();
-    // A bounded journal is what makes a checkpoint happen, and a checkpoint needs a
-    // data directory for the coordinator to write into. Neither exists on the plain
-    // constructors, which is why an unbounded run never reaches WAL drain,
-    // `RangeEvicted` or metadata state transfer. The directory is leaked
-    // deliberately: it holds the snapshots a failing run is diagnosed from.
-    let mut sim = match args.journal_slots {
-        Some(slots) => {
-            let root = checkpoint_data_dir(args, args_seed);
-            println!(
-                "checkpointing enabled: journal_slots={slots} data_dir={}",
-                root.display()
-            );
-            let sim = Simulator::with_checkpoints(
-                usize::from(replicas),
-                client_ids.iter().copied(),
-                network_opts,
-                args.shell,
-                &root,
-            );
-            sim.set_metadata_journal_slots(slots);
-            sim
-        }
-        None if args.shell => Simulator::with_shards_shell(
-            usize::from(replicas),
-            1,
-            client_ids.iter().copied(),
-            network_opts,
-        ),
-        None => Simulator::new(
-            usize::from(replicas),
-            client_ids.iter().copied(),
-            network_opts,
-        ),
-    };
+    let partition_config = args.storage.config(args.shards_per_replica);
+    // A configured data directory enables the snapshot coordinator. A bounded
+    // journal forces checkpoints so a lagging replica can miss the repair window.
+    let root = args.journal_slots.map(|slots| {
+        let root = checkpoint_data_dir(args, args_seed);
+        println!(
+            "checkpointing enabled: journal_slots={slots} data_dir={}",
+            root.display()
+        );
+        root
+    });
+    let mut sim = Simulator::with_file_backed_storage(
+        usize::from(replicas),
+        args.shards_per_replica,
+        client_ids.iter().copied(),
+        network_opts,
+        args.shell,
+        root.as_deref(),
+        partition_config,
+    );
+    if let Some(slots) = args.journal_slots {
+        sim.set_metadata_journal_slots(slots);
+    }
     let sim_clients: Vec<SimClient> = client_ids.iter().map(|&id| SimClient::new(id)).collect();
 
     let ns = IggyNamespace::new(1, 1, 0);
@@ -1134,11 +1314,7 @@ fn build_cluster(
     (sim, sim_clients, ns)
 }
 
-/// Where a checkpointing run keeps its snapshots.
-///
-/// Per-process, not per-seed: a restart now recovers from `snapshot.bin`, so a
-/// directory an earlier run left is INPUT to this one and seeded naming would let a
-/// run silently boot off its predecessor's state while reporting only the seed.
+/// A replay must start with a fresh system directory, even with the same seed.
 fn checkpoint_data_dir(args: &Args, seed: u64) -> std::path::PathBuf {
     let root = args.data_dir.as_ref().map_or_else(
         || {
@@ -1148,16 +1324,20 @@ fn checkpoint_data_dir(args: &Args, seed: u64) -> std::path::PathBuf {
             ))
         },
         |explicit| {
-            assert!(
-                args.reuse_data_dir || !explicit.exists(),
-                "--data-dir {} already exists; the run would boot off what it holds. \
-                 Remove it, name another, or pass --reuse-data-dir.",
-                explicit.display(),
-            );
+            if !args.reuse_data_dir && explicit.exists() {
+                eprintln!(
+                    "workload-fuzz: --data-dir {} already exists. Choose a new directory or pass --reuse-data-dir.",
+                    explicit.display(),
+                );
+                std::process::exit(2);
+            }
             explicit.clone()
         },
     );
-    std::fs::create_dir_all(&root).expect("fuzz data directory must be creatable");
+    if let Err(error) = std::fs::create_dir_all(&root) {
+        eprintln!("workload-fuzz: cannot create {}: {error}", root.display());
+        std::process::exit(2);
+    }
     root
 }
 

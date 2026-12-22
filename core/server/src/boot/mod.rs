@@ -510,9 +510,8 @@ pub fn bootstrap(
     // any shard's bus reads the same atomic slots that the owning
     // shard's installer / disconnect path writes.
     let owner_table = replica_owner_table(&config, total_shards)?;
-    let owning_shards = partition_shards.owner_count();
-    check_repair_ring_share(&config.partition, owning_shards)?;
-    check_wal_reload_share(&config.partition, owning_shards)?;
+    check_partition_budgets(&config.partition, partition_shards.owner_count())
+        .map_err(ServerError::Config)?;
     // Single-shot bundle handoff (see `MetadataHandoff`): shard 0 sends
     // one cloned `ServerMetadataBundle` per peer; each peer drains
     // exactly one. Bounded to the peer count so shard 0's broadcast
@@ -2471,12 +2470,13 @@ const fn partition_frames_cross_shard_zero(
         && links < total_shards
 }
 
-/// Every shard that owns partitions sheds its repair rings against an equal
-/// share of the node budget, so their count decides what the budget is worth.
-fn check_repair_ring_share(
+/// # Errors
+/// Reject a budget that leaves a partition owner with no bytes for repair
+/// rings or forces it to checkpoint after every operation.
+pub fn check_partition_budgets(
     config: &PartitionConfig,
     owning_shards: u16,
-) -> Result<(), ServerError> {
+) -> Result<(), configs::ConfigurationError> {
     let share = config.journal_memory_shard_bytes_max(owning_shards);
     let ring = config.evicted_ring_bytes_max.as_bytes_u64();
     if share == 0 {
@@ -2484,9 +2484,7 @@ fn check_repair_ring_share(
             "partition.journal_memory_node_bytes_max ({}) leaves no bytes for each of {owning_shards} partition shards",
             config.journal_memory_node_bytes_max
         );
-        return Err(ServerError::Config(
-            configs::ConfigurationError::InvalidConfigurationValue,
-        ));
+        return Err(configs::ConfigurationError::InvalidConfigurationValue);
     }
     if share < ring {
         warn!(
@@ -2498,24 +2496,16 @@ fn check_repair_ring_share(
             "each of {owning_shards} partition shards gets {share} bytes of partition.journal_memory_node_bytes_max"
         );
     }
-    Ok(())
-}
-
-/// A share of nothing queues a checkpoint for every op, so the node refuses
-/// to start with it.
-fn check_wal_reload_share(config: &PartitionConfig, owning_shards: u16) -> Result<(), ServerError> {
-    let share = config.wal_reload_shard_bytes_max(owning_shards);
-    if share == 0 {
+    let reload_share = config.wal_reload_shard_bytes_max(owning_shards);
+    if reload_share == 0 {
         error!(
             "partition.wal_reload_node_bytes_max ({}) leaves no bytes for each of {owning_shards} partition shards",
             config.wal_reload_node_bytes_max
         );
-        return Err(ServerError::Config(
-            configs::ConfigurationError::InvalidConfigurationValue,
-        ));
+        return Err(configs::ConfigurationError::InvalidConfigurationValue);
     }
     info!(
-        "each of {owning_shards} partition shards gets {share} bytes of partition.wal_reload_node_bytes_max"
+        "each of {owning_shards} partition shards gets {reload_share} bytes of partition.wal_reload_node_bytes_max"
     );
     Ok(())
 }
@@ -2911,9 +2901,9 @@ mod tests {
             journal_memory_node_bytes_max: iggy_common::IggyByteSize::from(bytes),
             ..PartitionConfig::default()
         };
-        assert!(check_repair_ring_share(&config(u64::from(SHARDS) - 1), SHARDS).is_err());
-        assert!(check_repair_ring_share(&config(u64::from(SHARDS)), SHARDS).is_ok());
-        assert!(check_repair_ring_share(&PartitionConfig::default(), SHARDS).is_ok());
+        assert!(check_partition_budgets(&config(u64::from(SHARDS) - 1), SHARDS).is_err());
+        assert!(check_partition_budgets(&config(u64::from(SHARDS)), SHARDS).is_ok());
+        assert!(check_partition_budgets(&PartitionConfig::default(), SHARDS).is_ok());
     }
 
     #[test]
@@ -2923,9 +2913,9 @@ mod tests {
             wal_reload_node_bytes_max: iggy_common::IggyByteSize::from(bytes),
             ..PartitionConfig::default()
         };
-        assert!(check_wal_reload_share(&config(u64::from(SHARDS) - 1), SHARDS).is_err());
-        assert!(check_wal_reload_share(&config(u64::from(SHARDS)), SHARDS).is_ok());
-        assert!(check_wal_reload_share(&PartitionConfig::default(), SHARDS).is_ok());
+        assert!(check_partition_budgets(&config(u64::from(SHARDS) - 1), SHARDS).is_err());
+        assert!(check_partition_budgets(&config(u64::from(SHARDS)), SHARDS).is_ok());
+        assert!(check_partition_budgets(&PartitionConfig::default(), SHARDS).is_ok());
     }
 
     #[test]

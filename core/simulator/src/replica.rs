@@ -20,35 +20,38 @@ use crate::client::SIM_STREAM_KEK;
 use crate::deps::SimSuperblock;
 use crate::deps::{MemStorage, SimJournal, SimMuxStateMachine, SimSnapshot};
 use crate::disk_incarnation;
+use crate::file_backed::ReplicaLimits;
+use crate::storage::SimStorage;
 use configs::server::PersonalAccessTokenConfig;
 use configs::server::ServerConfig;
 use consensus::{
-    ClientTable, ConsensusClock, GroupConfiguration, HistoryRecovery, Learner, LearnerSet,
-    LocalPipeline, MetadataBootstrap, MetadataRestore, ReplicaSet, Sequencer, VsrConsensus,
-    VsrState,
+    ClientTable, ConsensusClock, GroupConfiguration, HistoryRecovery, JoinMode, Learner,
+    LearnerSet, LocalPipeline, MetadataBootstrap, MetadataRestore, ReplicaSet, Sequencer,
+    VsrConsensus, VsrState,
 };
 use futures::FutureExt;
+use futures::executor::block_on;
+use iggy_common::ServerKeyContext;
 use iggy_common::variadic;
-use iggy_common::{IggyByteSize, ServerKeyContext};
 use journal::Journal;
+use journal::durable_storage::DurableStorage;
 use message_bus::MessageBus;
 use metadata::change_log::{ChangeLog, MetadataChangeLog};
 use metadata::impls::metadata::IggySnapshot;
 use metadata::impls::metadata::StreamsFrontend;
-use metadata::impls::recovery::{remove_unlisted_segment_files, verify_checkpoint_pairing};
+use metadata::impls::recovery::{
+    remove_unlisted_segment_files_with_storage, verify_checkpoint_pairing,
+};
 use metadata::stm::LeftRightFactory;
 use metadata::stm::mux::WithFactory;
 use metadata::stm::snapshot::RestoreSnapshot;
 use metadata::stm::stream::{Streams, StreamsInner};
 use metadata::stm::user::{Users, UsersInner};
 use metadata::{AppliedFrontier, IggyMetadata, apply_committed_prepare};
-use partitions::{IggyPartitions, PartitionPathLayout, PartitionsConfig, RepairRingBudget};
 use server::boot::ServerHost;
 use server::metadata_bootstrap::METADATA_BOOTSTRAP_FILE;
-use server::shell::ShellShardHandle;
 use server_common::crypto;
-use server_common::disk_io::DiskIo;
-use server_common::sharding::{METADATA_GROUP, ShardId};
+use server_common::sharding::METADATA_GROUP;
 use shard::ShardHost;
 use shard::shards_table::PapayaShardsTable;
 use std::cell::RefCell;
@@ -115,11 +118,14 @@ pub const SIM_INBOX_CAPACITY: usize = 8192;
 /// # Panics
 /// If the lookup of `snapshot.bin` fails, or if it exists but cannot be read or
 /// decoded.
-fn load_local_checkpoint(data_dir: &std::path::Path) -> Option<(IggySnapshot, u128)> {
+fn load_local_checkpoint(
+    data_dir: &std::path::Path,
+    storage: &SimStorage,
+) -> Option<(IggySnapshot, u128)> {
     let path = data_dir
         .join(metadata::impls::METADATA_DIR)
         .join(metadata::impls::SNAPSHOT_FILE_NAME);
-    let exists = path.try_exists().unwrap_or_else(|error| {
+    let exists = block_on(storage.exists(&path)).unwrap_or_else(|error| {
         panic!(
             "metadata checkpoint at {} cannot be looked up: {error}",
             path.display(),
@@ -128,12 +134,13 @@ fn load_local_checkpoint(data_dir: &std::path::Path) -> Option<(IggySnapshot, u1
     if !exists {
         return None;
     }
-    let loaded = IggySnapshot::load(&path).unwrap_or_else(|error| {
-        panic!(
-            "metadata checkpoint at {} exists but does not load: {error}",
-            path.display(),
-        )
-    });
+    let loaded =
+        block_on(IggySnapshot::load_with_storage(&path, storage)).unwrap_or_else(|error| {
+            panic!(
+                "metadata checkpoint at {} exists but does not load: {error}",
+                path.display(),
+            )
+        });
     Some(loaded)
 }
 
@@ -165,6 +172,7 @@ pub struct ShardParams<'a> {
     pub incarnation: u128,
     pub fence_storage: bool,
     pub data_dir: Option<std::path::PathBuf>,
+    pub metadata_storage: &'a SimStorage,
     pub system_path: &'a std::path::Path,
     pub seed_namespaces: &'a [(
         server_common::sharding::IggyNamespace,
@@ -172,8 +180,7 @@ pub struct ShardParams<'a> {
         iggy_common::Durability,
     )],
     pub applied_frontier: Arc<AppliedFrontier>,
-    pub repair_ring_bytes_max: Option<usize>,
-    pub disk_io: DiskIo,
+    pub file_limits: &'a ReplicaLimits<'a>,
 }
 
 /// Build one shard of a sim replica around the real inter-shard mesh.
@@ -196,10 +203,6 @@ pub struct ShardParams<'a> {
 /// streams, rather than a stale per-shard copy. `reader_bundle` is `None`
 /// for shard 0 and `Some` for every peer; the return bundle is `Some` only
 /// for shard 0.
-///
-/// `repair_ring_bytes_max` is the repair ring budget of the shard, which the
-/// server bootstrap always sets. `None` leaves the rings to their
-/// per-partition caps.
 ///
 /// `fence_storage` boots a multi-voter metadata replica as a server boot does:
 /// a probing backup that fences its storage until fresh peers bound its view.
@@ -231,11 +234,11 @@ pub fn new_shard(
         incarnation,
         fence_storage,
         data_dir,
+        metadata_storage,
         system_path,
         seed_namespaces,
         applied_frontier,
-        repair_ring_bytes_max,
-        disk_io,
+        file_limits,
     }: ShardParams<'_>,
 ) -> (
     Rc<Replica>,
@@ -257,34 +260,21 @@ pub fn new_shard(
         incarnation,
         fence_storage,
         data_dir,
+        metadata_storage,
         system_path,
         seed_namespaces,
         applied_frontier,
     });
-    let partitions = new_partitions(shard_idx, repair_ring_bytes_max, disk_io);
-
     // The host's handlers upgrade this weak self-reference per frame; it
     // stays `None` until the shard is built and downgraded into it below.
-    let shard_handle: ShellShardHandle<
-        SharedSimOutbox,
-        Rc<SimJournal<MemStorage>>,
-        SimSnapshot,
-        SimSuperblock,
-    > = Rc::new(RefCell::new(None));
-    let mut config = ServerConfig {
-        path: system_path.to_string_lossy().into_owned(),
-        ..ServerConfig::default()
-    };
-    if cluster_mode == ClusterMode::Authenticated {
-        config.cluster.enabled = true;
-        config.cluster.auth.enabled = true;
-    }
-    let config = Arc::new(config);
-    let host = ServerHost::new(
-        &SharedSimOutbox(Rc::clone(bus)),
-        &shard_handle,
-        Arc::clone(&config),
-    );
+    let shard_handle = Rc::new(RefCell::new(None));
+    let outbox = SharedSimOutbox(Rc::clone(bus));
+    let config = shard_config(system_path, cluster_mode, file_limits);
+    let total = metadata.mux_stm.streams().partition_count();
+    let partitions = file_limits.partitions(shard_idx, total, &config.tiered_storage);
+    partitions.set_read_runtime(Rc::new(outbox.clone()));
+    let shards_table = PapayaShardsTable::with_capacity(total);
+    let host = ServerHost::new(&outbox, &shard_handle, Arc::clone(&config));
     let sessions = Rc::clone(host.sessions());
     let liveness = Rc::clone(host.consumer_group_liveness());
     let host: Rc<dyn ShardHost> = Rc::new(host);
@@ -292,20 +282,20 @@ pub fn new_shard(
     let shard = Rc::new(
         shard::IggyShard::new(
             shard::ShardIdentity::new(shard_idx, name),
-            SharedSimOutbox(Rc::clone(bus)),
+            outbox.clone(),
             host,
             metadata,
             partitions,
             senders,
             inbox,
             reply_inbox,
-            ServerConfig::default().sharding.poll_completion_capacity,
+            config.sharding.poll_completion_capacity,
             None,
-            PapayaShardsTable::new(),
+            shards_table,
             shard::PartitionConsensusConfig::with_clock(
                 CLUSTER_ID,
                 shard::ReplicaTopology::new(replica_id, replica_count),
-                SharedSimOutbox(Rc::clone(bus)),
+                outbox,
                 clock,
             ),
             None,
@@ -314,6 +304,7 @@ pub fn new_shard(
         )
         .expect("sim mesh senders are built in canonical order"),
     );
+    file_limits.configure_shard(&shard);
 
     // The host needs the finished shard for internal completion submissions.
     *shard_handle.borrow_mut() = Some(Rc::downgrade(&shard));
@@ -348,6 +339,23 @@ pub fn new_shard(
     (shard, metadata_bundle, stop_txs)
 }
 
+fn shard_config(
+    system_path: &std::path::Path,
+    cluster_mode: ClusterMode,
+    file_limits: &ReplicaLimits<'_>,
+) -> Arc<ServerConfig> {
+    let mut config = ServerConfig {
+        path: system_path.to_string_lossy().into_owned(),
+        ..ServerConfig::default()
+    };
+    if cluster_mode == ClusterMode::Authenticated {
+        config.cluster.enabled = true;
+        config.cluster.auth.enabled = true;
+    }
+    config.partition.clone_from(&file_limits.config.partition);
+    Arc::new(config)
+}
+
 /// The metadata half of [`ShardParams`], in its field order: what
 /// [`build_metadata`] builds the metadata plane of one shard from.
 struct MetadataParams<'a> {
@@ -365,6 +373,7 @@ struct MetadataParams<'a> {
     incarnation: u128,
     fence_storage: bool,
     data_dir: Option<std::path::PathBuf>,
+    metadata_storage: &'a SimStorage,
     system_path: &'a std::path::Path,
     seed_namespaces: &'a [(
         server_common::sharding::IggyNamespace,
@@ -407,6 +416,7 @@ fn build_metadata(
         incarnation,
         fence_storage,
         data_dir,
+        metadata_storage,
         system_path,
         seed_namespaces,
         applied_frontier,
@@ -433,6 +443,7 @@ fn build_metadata(
         solo,
         metadata_journal.as_ref(),
         data_dir.as_deref().filter(|_| shard_idx == 0),
+        &metadata_storage.for_lifecycle(),
     );
     let has_checkpoint = recovered.local_checkpoint.is_some();
 
@@ -488,7 +499,7 @@ fn build_metadata(
         metadata = metadata.with_change_log(MetadataChangeLog::from_factory(factory));
     }
     if let Some(coordinator) = metadata.coordinator.as_mut() {
-        coordinator.use_synchronous_io();
+        coordinator.use_storage(metadata_storage.clone());
     }
     metadata.verify_checkpoints();
     // Default-config PAT cap, so the sim admits exactly what a
@@ -560,6 +571,7 @@ fn recover_metadata(
     solo: bool,
     metadata_journal: Option<&Rc<SimJournal<MemStorage>>>,
     data_dir: Option<&std::path::Path>,
+    storage: &SimStorage,
 ) -> RecoveredMetadata {
     // Before anything reads the WAL, as production's `metadata::recover` does.
     let history = HistoryRecovery::new(recovered_state, solo, |op| {
@@ -592,7 +604,7 @@ fn recover_metadata(
     // Read before the state machine is built: it REPLACES the seeded default rather
     // than layering onto it, so without it a checkpointed replica recovers an empty
     // baseline and loses every op the drain reclaimed.
-    let local_checkpoint = data_dir.and_then(load_local_checkpoint);
+    let local_checkpoint = data_dir.and_then(|dir| load_local_checkpoint(dir, storage));
     // Off by one from the journal's watermark, deliberately: a checkpoint at op N
     // drains `0..=N - 1` and retains N's header for view-change merging, so replaying
     // from the journal floor would re-apply N on top of a snapshot that has it.
@@ -617,12 +629,13 @@ fn recover_metadata(
         .unwrap_or_else(|error| {
             panic!("metadata checkpoint does not pair with the superblock: {error}")
         });
-        remove_unlisted_segment_files(
+        block_on(remove_unlisted_segment_files_with_storage(
             &metadata_dir,
             local_checkpoint
                 .as_ref()
                 .map_or_default(|(snapshot, _)| snapshot.segments()),
-        )
+            storage,
+        ))
         .expect("the metadata directory of a simulator replica is readable");
     }
 
@@ -801,8 +814,9 @@ fn restore_recovered_consensus(
             || recovered_state.is_some()
             || recovered.local_checkpoint.is_some())
     {
-        consensus.init_as_backup();
-        consensus.begin_view_probe();
+        consensus.join(JoinMode::ProbeAsBackup {
+            await_state_transfer: true,
+        });
     } else {
         consensus.init();
     }
@@ -930,42 +944,13 @@ fn replay_committed_metadata(
     }
 }
 
-/// The partitions plane of one shard, with the repair ring budget that the
-/// server bootstrap sets when `repair_ring_bytes_max` is `Some`.
-///
-/// # Panics
-/// If the simulator key-encryption key is not valid.
-fn new_partitions(
-    shard_idx: u16,
-    repair_ring_bytes_max: Option<usize>,
-    disk_io: DiskIo,
-) -> IggyPartitions<SharedSimOutbox, SimSuperblock> {
-    let partitions_config = PartitionsConfig {
-        messages_required_to_save: 1000,
-        size_of_messages_required_to_save: IggyByteSize::from(4 * 1024 * 1024),
-        disk_io,
-        validate_checksum: true,
-        segment_size: IggyByteSize::from(iggy_common::DEFAULT_SEGMENT_SIZE),
-        preallocate_segments: false,
-        // Opens the fixed wrap set keyed creates carry, so metadata admits them.
-        // Partitions stay plaintext: the simulator never resolves an encryptor.
-        key_context: Arc::new(
-            ServerKeyContext::from_config(SIM_STREAM_KEK, &[], false)
-                .expect("the simulator key-encryption key is valid"),
-        ),
-        path_layout: PartitionPathLayout::default(),
-    };
-
-    // Shard id is the NODE-LOCAL shard index, never the replica id: the
-    // router stamps `target_shard` with the mesh index and
-    // `accept_frame_for_self` drops any frame whose stamp differs from
-    // `IggyShard::id`. Replica identity lives in `name` and in the VSR
-    // ids carried by `PartitionConsensusConfig`.
-    let partitions = IggyPartitions::new(ShardId::new(shard_idx), partitions_config);
-    match repair_ring_bytes_max {
-        Some(bytes_max) => partitions.with_repair_rings(Rc::new(RepairRingBudget::new(bytes_max))),
-        None => partitions,
-    }
+// Keyed creates carry the simulator's fixed wrap set. The simulator never
+// resolves an encryptor for individual streams.
+pub fn key_context() -> Arc<ServerKeyContext> {
+    Arc::new(
+        ServerKeyContext::from_config(SIM_STREAM_KEK, &[], false)
+            .expect("the simulator key-encryption key is valid"),
+    )
 }
 
 pub fn read_bootstrap(directory: &std::path::Path, node: u8) -> Option<MetadataBootstrap> {

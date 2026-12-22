@@ -65,6 +65,10 @@ where
         let Some(reused) = reused else {
             return false;
         };
+        #[cfg(feature = "simulator")]
+        if let Some(mut record) = self.transfer_record(partition) {
+            record.reused_bytes += reused.adopted_len + reused.linked_len;
+        }
         if reused.adopted > 0 {
             tracing::info!(
                 target: "shard",

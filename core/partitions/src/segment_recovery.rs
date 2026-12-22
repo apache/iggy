@@ -31,27 +31,26 @@
 use crate::chain_rebuild::{ChainLost, ChainLostReason};
 use crate::iggy_index::IGGY_INDEX_SIZE;
 use crate::io::ReadWindow;
+use crate::read_runtime::yield_between_chunks;
 use crate::segment::SegmentLocation;
-use crate::segment_anchor::ANCHOR_EXTENSION;
+use crate::segment_anchor::{ANCHOR_EXTENSION, read_anchor_with_storage};
 use crate::segment_chain::{
-    Chain, ChainError, ChainRecord, ObjectPrefix, SegmentRecord, chain_path, read_chain,
-    truncate_chain,
+    Chain, ChainError, ChainRecord, ObjectPrefix, SegmentRecord, chain_path,
+    read_chain_with_storage, truncate_chain_with_storage,
 };
 use crate::state_transfer::{STAGING_SUFFIX, segment_dir_entries};
-use crate::{IggyIndex, IggyIndexReader, PartitionsConfig, Segment};
+use crate::{IggyIndex, PartitionsConfig, Segment, WalFile, WalStorage};
 
-use compio::fs;
-use compio::io::AsyncWriteAtExt;
 use iggy_binary_protocol::linked::LinkedStart;
 use iggy_binary_protocol::placement::{self, PLACED_BATCH_SIZE, PlacedBatch};
 use iggy_common::{IggyByteSize, IggyError, MAX_MESSAGE_SIZE_UPPER_BYTES, PartitionStats};
-use journal::durable_storage::DurableStorage;
+use journal::durable_storage::{DurableFile, DurableStorage, OpenMode};
 use journal::read_only_storage::ReadOnlyStorage;
-use server_common::disk_io::{DataFile, DiskIo};
+use server_common::disk_io::DiskIo;
 use server_common::fatal::NoteDescriptorExhaustion;
 use server_common::send_messages::{BatchHeader, COMMAND_HEADER_SIZE, decode_batch_slice};
 use server_common::sharding::IggyNamespace;
-use server_common::{DISK_USAGE, SegmentStorage, yield_to_reactor};
+use server_common::{DISK_USAGE, SegmentStorage};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -62,7 +61,7 @@ mod index_anchor;
 mod inspection;
 
 use file_scanner::{FileScanner, ProbeOutcome, push_index_entry};
-use index_anchor::{find_provable_index_anchor, index_is_consistent};
+use index_anchor::{find_provable_index_anchor, index_is_consistent, load_index_anchors};
 pub use inspection::{SegmentInspection, SegmentInspectionError, SegmentRepair, inspect_segments};
 
 const LOG_EXTENSION: &str = "log";
@@ -812,6 +811,31 @@ pub async fn load_persisted_segments_with_checkpoint(
     stats: &PartitionStats,
     checkpoint: Option<journal::partition_journal::SegmentPosition>,
 ) -> Result<RecoveredLog, PartitionRecoveryError> {
+    load_persisted_segments_with_storage(
+        &WalStorage::new(config.disk_io),
+        config,
+        namespace,
+        segment_size,
+        durable_segments,
+        stats,
+        checkpoint,
+    )
+    .await
+}
+
+/// Recover a local log on the same filesystem as its WAL.
+///
+/// # Errors
+/// As [`load_persisted_segments_with_checkpoint`].
+pub async fn load_persisted_segments_with_storage(
+    storage: &WalStorage,
+    config: &PartitionsConfig,
+    namespace: IggyNamespace,
+    segment_size: IggyByteSize,
+    durable_segments: bool,
+    stats: &PartitionStats,
+    checkpoint: Option<journal::partition_journal::SegmentPosition>,
+) -> Result<RecoveredLog, PartitionRecoveryError> {
     load_segments(
         config,
         namespace,
@@ -819,7 +843,10 @@ pub async fn load_persisted_segments_with_checkpoint(
         durable_segments,
         stats,
         checkpoint,
-        SegmentFiles::Logs,
+        RecoverySource {
+            storage,
+            files: SegmentFiles::Logs,
+        },
     )
     .await
 }
@@ -851,7 +878,10 @@ pub async fn load_tiered_segments(
         durable_segments,
         stats,
         checkpoint,
-        SegmentFiles::TieredLogs,
+        RecoverySource {
+            storage: &WalStorage::new(config.disk_io),
+            files: SegmentFiles::TieredLogs,
+        },
     )
     .await
 }
@@ -870,12 +900,28 @@ pub async fn holds_neither_chain_nor_log(
     config: &PartitionsConfig,
     namespace: IggyNamespace,
 ) -> Result<bool, PartitionRecoveryError> {
+    holds_neither_chain_nor_log_with_storage(&WalStorage::new(config.disk_io), config, namespace)
+        .await
+}
+
+/// Check the partition files before its WAL can recreate a missing log.
+///
+/// # Errors
+/// As [`holds_neither_chain_nor_log`].
+pub async fn holds_neither_chain_nor_log_with_storage(
+    storage: &WalStorage,
+    config: &PartitionsConfig,
+    namespace: IggyNamespace,
+) -> Result<bool, PartitionRecoveryError> {
     let partition_path = config.get_partition_path(
         namespace.stream_id(),
         namespace.topic_id(),
         namespace.partition_id(),
     );
-    match fs::metadata(chain_path(&partition_path)).await {
+    match storage
+        .metadata(Path::new(&chain_path(&partition_path)))
+        .await
+    {
         Ok(_) => return Ok(false),
         Err(source) if source.kind() == io::ErrorKind::NotFound => {}
         Err(source) => {
@@ -883,7 +929,7 @@ pub async fn holds_neither_chain_nor_log(
             return Err(IggyError::CannotReadFileMetadata.into());
         }
     }
-    let entries = match segment_dir_entries(&partition_path).await {
+    let entries = match segment_dir_entries(storage, &partition_path).await {
         Ok(entries) => entries,
         Err(source) if source.kind() == io::ErrorKind::NotFound => return Ok(true),
         Err(source) => {
@@ -945,7 +991,10 @@ pub async fn load_long_term_segments(
         durable_segments,
         stats,
         checkpoint,
-        SegmentFiles::EitherShape,
+        RecoverySource {
+            storage: &WalStorage::new(config.disk_io),
+            files: SegmentFiles::EitherShape,
+        },
     )
     .await
 }
@@ -963,14 +1012,26 @@ pub enum SegmentFiles {
     EitherShape,
 }
 
-async fn load_segments(
+/// The filesystem and log layout of the recovering partition.
+pub struct RecoverySource<'a> {
+    /// The WAL and the segment files must be read from the same storage.
+    pub storage: &'a WalStorage,
+    /// The layout selected by the topic runtime options.
+    pub files: SegmentFiles,
+}
+
+/// Load a partition's segments and any chain from the WAL's filesystem.
+///
+/// # Errors
+/// As [`load_persisted_segments_with_checkpoint`].
+pub async fn load_segments(
     config: &PartitionsConfig,
     namespace: IggyNamespace,
     segment_size: IggyByteSize,
     durable_segments: bool,
     stats: &PartitionStats,
     checkpoint: Option<journal::partition_journal::SegmentPosition>,
-    files: SegmentFiles,
+    RecoverySource { storage, files }: RecoverySource<'_>,
 ) -> Result<RecoveredLog, PartitionRecoveryError> {
     let either_shape = files == SegmentFiles::EitherShape;
     let stream_id = namespace.stream_id();
@@ -978,7 +1039,7 @@ async fn load_segments(
     let partition_id = namespace.partition_id();
     let partition_path = config.get_partition_path(stream_id, topic_id, partition_id);
     let identity = PartitionIdentity {
-        disk_io: config.disk_io,
+        storage,
         partition_path: &partition_path,
         stream_id,
         topic_id,
@@ -1005,7 +1066,7 @@ async fn load_segments(
     // Pass C: the chain is accepted; make disk match the bounds and open
     // storage over them.
     if let Some(chain) = chain.as_mut().filter(|chain| chain.torn_tail) {
-        truncate_chain(identity.partition_path, chain.valid_len)
+        truncate_chain_with_storage(storage, identity.partition_path, chain.valid_len)
             .await
             .map_err(|source| {
                 error!(
@@ -1060,13 +1121,8 @@ async fn plan_segments(
         mut start_offsets,
         stems_without_log,
         swept,
-    } = sweep_scratch_files_and_collect_offsets(
-        identity.partition_path,
-        &remote,
-        keep_front_stems,
-        load.overlay,
-    )
-    .await?;
+    } = sweep_scratch_files_and_collect_offsets(identity, &remote, keep_front_stems, load.overlay)
+        .await?;
     start_offsets.sort_unstable();
     let tiered = tiered_prefix(identity, &remote, &start_offsets, checkpoint)?;
     if let Some(checkpoint) = checkpoint {
@@ -1163,7 +1219,7 @@ async fn plan_local_segment(
     };
     let index_path = format!("{}/{start_offset:0>20}.index", identity.partition_path);
 
-    let raw_messages_size = file_len(&messages_path).await?;
+    let raw_messages_size = file_len(identity.storage, &messages_path).await?;
     let checkpoint_segment =
         checkpoint.is_some_and(|checkpoint| checkpoint.start_offset == start_offset);
     let messages_size = checkpoint
@@ -1330,7 +1386,7 @@ async fn plan_walked_segment(
     // a long chain never holds more than one rebuilt index in memory.
     let rebuilt_index_staging = match bounds.rebuilt_index {
         Some(entries) if load.overlay.is_none() => {
-            Some(stage_rebuilt_index(&index_path, entries).await?)
+            Some(stage_rebuilt_index(identity.storage, &index_path, entries).await?)
         }
         Some(_) => Some(format!("{index_path}{STAGING_SUFFIX}")),
         None => None,
@@ -1378,7 +1434,7 @@ async fn open_planned_segment(
     } = identity;
     let messages_size = plan.segment.size.as_bytes_u64();
     if plan.segment.location == SegmentLocation::Remote {
-        let index_path = index_kept(&plan.index_path)
+        let index_path = index_kept(identity.storage, &plan.index_path)
             .await?
             .then_some(plan.index_path.as_str());
         count_recovered_segment(stats, &plan.segment);
@@ -1415,69 +1471,59 @@ async fn open_planned_segment(
         checkpoint.is_some_and(|checkpoint| checkpoint.start_offset == plan.segment.start_offset);
     if !checkpoint_segment {
         truncate_to(
-            &plan.messages_path,
+            identity.storage,
+            SegmentFile::Log(&plan.messages_path),
             messages_size,
             RewriteCause::Damage,
-            identity.disk_io,
         )
         .await?;
     }
     if let Some(staging_path) = &plan.rebuilt_index_staging {
-        install_rebuilt_index(staging_path, &plan.index_path, identity.partition_path).await?;
+        install_rebuilt_index(identity, staging_path, &plan.index_path).await?;
     } else {
         let cause = if checkpoint_segment {
             RewriteCause::Checkpoint
         } else {
             RewriteCause::Damage
         };
-        truncate_to(&plan.index_path, plan.index_size, cause, DiskIo::Buffered).await?;
+        truncate_to(
+            identity.storage,
+            SegmentFile::Index(&plan.index_path),
+            plan.index_size,
+            cause,
+        )
+        .await?;
     }
 
-    let mut storage = if checkpoint.is_some() {
-        SegmentStorage::with_read_only_messages(
-            &plan.messages_path,
-            &plan.index_path,
-            plan.index_size,
-            true,
-            None,
-        )
+    let mut storage = plan
+        .open_local_storage(identity.storage, checkpoint.is_some())
         .await
-    } else {
-        SegmentStorage::new(
-            &plan.messages_path,
-            &plan.index_path,
-            messages_size,
-            plan.index_size,
-            true,
-        )
-        .await
-    }
-    .map_err(|source| {
-        error!(
-            stream_id,
-            topic_id,
-            partition_id,
-            path = %plan.messages_path,
-            error = %source,
-            "failed to open persisted segment storage during recovery"
-        );
-        // The seed-vs-stat guard refusing the open is a post-condition
-        // assertion on the truncation this pass just performed: it can
-        // only fire if the filesystem lied about a length or a change
-        // broke the truncate-then-open contract. Kept as defense-in-depth
-        // and routed as a structural refusal (fence one partition, not
-        // the node) because a retried boot cannot help. Everything else
-        // here is transient I/O and stays node-fatal.
-        match source {
-            IggyError::SegmentSizeMismatchAtOpen(on_disk_bytes, expected_bytes) => identity
-                .refusal(PartitionRecoveryRefusal::StorageSizeMismatch {
-                    start_offset: plan.segment.start_offset,
-                    on_disk_bytes,
-                    expected_bytes,
-                }),
-            transient => transient.into(),
-        }
-    })?;
+        .map_err(|source| {
+            error!(
+                stream_id,
+                topic_id,
+                partition_id,
+                path = %plan.messages_path,
+                error = %source,
+                "failed to open persisted segment storage during recovery"
+            );
+            // The seed-vs-stat guard refusing the open is a post-condition
+            // assertion on the truncation this pass just performed: it can
+            // only fire if the filesystem lied about a length or a change
+            // broke the truncate-then-open contract. Kept as defense-in-depth
+            // and routed as a structural refusal (fence one partition, not
+            // the node) because a retried boot cannot help. Everything else
+            // here is transient I/O and stays node-fatal.
+            match source {
+                IggyError::SegmentSizeMismatchAtOpen(on_disk_bytes, expected_bytes) => identity
+                    .refusal(PartitionRecoveryRefusal::StorageSizeMismatch {
+                        start_offset: plan.segment.start_offset,
+                        on_disk_bytes,
+                        expected_bytes,
+                    }),
+                transient => transient.into(),
+            }
+        })?;
     // Only the tail takes writes, as after a rotation.
     if plan.segment.sealed {
         storage.seal();
@@ -1517,7 +1563,7 @@ fn count_recovered_segment(stats: &PartitionStats, segment: &Segment) {
 async fn read_partition_chain(
     identity: PartitionIdentity<'_>,
 ) -> Result<Option<Chain>, PartitionRecoveryError> {
-    let chain = match read_chain(identity.partition_path).await {
+    let chain = match read_chain_with_storage(identity.storage, identity.partition_path).await {
         Ok(chain) => chain,
         Err(ChainError::Header) => {
             return Err(
@@ -1607,8 +1653,11 @@ fn tiered_prefix(
 }
 
 /// Whether a tiered segment kept its `.index`.
-async fn index_kept(index_path: &str) -> Result<bool, PartitionRecoveryError> {
-    match fs::metadata(index_path).await {
+async fn index_kept(
+    storage: &WalStorage,
+    index_path: &str,
+) -> Result<bool, PartitionRecoveryError> {
+    match storage.metadata(Path::new(index_path)).await {
         Ok(_) => Ok(true),
         Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(source) => {
@@ -1622,7 +1671,7 @@ async fn index_kept(index_path: &str) -> Result<bool, PartitionRecoveryError> {
 /// logs and refusal construction.
 #[derive(Clone, Copy)]
 struct PartitionIdentity<'load> {
-    disk_io: DiskIo,
+    storage: &'load WalStorage,
     partition_path: &'load str,
     stream_id: usize,
     topic_id: usize,
@@ -1662,6 +1711,35 @@ struct PlannedSegment {
 }
 
 impl PlannedSegment {
+    async fn open_local_storage(
+        &self,
+        storage: &WalStorage,
+        wal_owned: bool,
+    ) -> Result<SegmentStorage, IggyError> {
+        #[cfg(feature = "simulator")]
+        let wal_owned = wal_owned || matches!(storage, WalStorage::Injected(_));
+        if wal_owned {
+            crate::partition_storage::wal_segment_storage(
+                storage,
+                &self.messages_path,
+                &self.index_path,
+                self.index_size,
+                true,
+                None,
+            )
+            .await
+        } else {
+            SegmentStorage::new(
+                &self.messages_path,
+                &self.index_path,
+                self.segment.size.as_bytes_u64(),
+                self.index_size,
+                true,
+            )
+            .await
+        }
+    }
+
     /// A segment whose `.log` left the disk, bounded by its chain record.
     fn tiered(
         config: &PartitionsConfig,
@@ -1887,17 +1965,18 @@ async fn ensure_contiguous_chain(
         // opens no file at all, and the ones that do are already walking this
         // pair. An unreadable anchor is unknown, not absent, and treating it as
         // absent would refuse a healthy chain for as long as the fault lasts.
-        let read = crate::segment_anchor::read_anchor(identity.partition_path, next.start_offset)
-            .await
-            .map_err(|error| {
-                error!(
-                    partition_path = identity.partition_path,
-                    start_offset = next.start_offset,
-                    %error,
-                    "failed to read a segment anchor during recovery"
-                );
-                PartitionRecoveryError::from(IggyError::CannotReadFile)
-            })?;
+        let read =
+            read_anchor_with_storage(identity.storage, identity.partition_path, next.start_offset)
+                .await
+                .map_err(|error| {
+                    error!(
+                        partition_path = identity.partition_path,
+                        start_offset = next.start_offset,
+                        %error,
+                        "failed to read a segment anchor during recovery"
+                    );
+                    PartitionRecoveryError::from(IggyError::CannotReadFile)
+                })?;
         let anchored = previous.end_offset < next.start_offset
             && read.is_some_and(|anchor| {
                 anchor.covers(
@@ -1951,11 +2030,25 @@ pub async fn read_gap_start(
     segment: &Segment,
     disk_io: DiskIo,
 ) -> io::Result<Option<u64>> {
+    read_gap_start_with_storage(&WalStorage::new(disk_io), messages_path, segment).await
+}
+
+/// Inspect the first batch of a local segment when rebuilding a missing chain.
+///
+/// # Errors
+/// As [`read_gap_start`].
+pub async fn read_gap_start_with_storage(
+    storage: &WalStorage,
+    messages_path: &str,
+    segment: &Segment,
+) -> io::Result<Option<u64>> {
     let size = segment.size.as_bytes_u64();
     if size < COMMAND_HEADER_SIZE as u64 {
         return Ok(None);
     }
-    let file = DataFile::open(messages_path, disk_io).await?;
+    let file = storage
+        .open_data(Path::new(messages_path), OpenMode::Read)
+        .await?;
     let header = file.read_range(0, COMMAND_HEADER_SIZE).await?;
     let Some(header) = BatchHeader::decode(&header).ok().filter(|header| {
         header.base_offset == segment.start_offset
@@ -2059,11 +2152,12 @@ async fn first_batch_gap_start(
 /// when there is no `.log`, stays, and its start offset comes back beside
 /// them: without a chain it is the only trace of an evicted segment.
 async fn sweep_scratch_files_and_collect_offsets(
-    partition_path: &str,
+    identity: PartitionIdentity<'_>,
     remote: &BTreeMap<u64, SegmentRecord>,
     keep_front_stems: bool,
     overlay: Option<(&ReadOnlyStorage, &Path)>,
 ) -> Result<SweptDirectory, PartitionRecoveryError> {
+    let partition_path = identity.partition_path;
     // The recovery opens are read-only, but a failed one fails the partition
     // load, which stops the server at boot, so they count like write opens.
     let listed = match overlay {
@@ -2073,7 +2167,7 @@ async fn sweep_scratch_files_and_collect_offsets(
                 .map(|entry| Path::new(partition_path).join(entry.name))
                 .collect()
         }),
-        None => segment_dir_entries(partition_path).await,
+        None => segment_dir_entries(identity.storage, partition_path).await,
     };
     let entries =
         match listed.note_descriptor_exhaustion(|| format!("listing directory {partition_path}")) {
@@ -2139,7 +2233,7 @@ async fn sweep_scratch_files_and_collect_offsets(
         !remote.contains_key(&start_offset)
     }));
     for path in swept.iter().filter(|_| overlay.is_none()) {
-        if let Err(error) = fs::remove_file(path).await {
+        if let Err(error) = identity.storage.remove_file(path).await {
             warn!(
                 partition_path,
                 path = %path.display(),
@@ -2174,9 +2268,9 @@ struct SweptDirectory {
 /// `EIO` into 0 would route a healthy segment into recover-as-empty, fencing
 /// it out of service (worst route: an index stat error floors a healthy
 /// sealed index to a 0-byte target while its entries still load).
-async fn file_len(path: &str) -> Result<u64, PartitionRecoveryError> {
-    match fs::metadata(path).await {
-        Ok(metadata) => Ok(metadata.len()),
+async fn file_len(storage: &WalStorage, path: &str) -> Result<u64, PartitionRecoveryError> {
+    match storage.metadata(Path::new(path)).await {
+        Ok(metadata) => Ok(metadata.length),
         Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(0),
         Err(source) => {
             error!(
@@ -2198,6 +2292,27 @@ enum RewriteCause {
     /// The checkpoint segment's index is derived data that every boot replaces,
     /// because the WAL owns the bytes past the checkpoint.
     Checkpoint,
+}
+
+/// Body files follow the WAL's I/O mode. Sparse indexes stay buffered.
+enum SegmentFile<'a> {
+    Log(&'a str),
+    Index(&'a str),
+}
+
+impl SegmentFile<'_> {
+    const fn path(&self) -> &str {
+        match self {
+            Self::Log(path) | Self::Index(path) => path,
+        }
+    }
+
+    async fn open(&self, storage: &WalStorage, mode: OpenMode) -> io::Result<WalFile> {
+        match self {
+            Self::Log(path) => storage.open_data(Path::new(path), mode).await,
+            Self::Index(path) => storage.open(Path::new(path), mode).await,
+        }
+    }
 }
 
 /// Physically truncates a segment file to its recovered byte length, so disk
@@ -2222,12 +2337,13 @@ enum RewriteCause {
 /// re-present the torn tail on the next boot, which only walks and truncates
 /// again (idempotent), but the sync keeps the common case deterministic.
 async fn truncate_to(
-    path: &str,
+    storage: &WalStorage,
+    target: SegmentFile<'_>,
     target_size: u64,
     cause: RewriteCause,
-    disk_io: DiskIo,
 ) -> Result<(), PartitionRecoveryError> {
-    let current_size = file_len(path).await?;
+    let path = target.path();
+    let current_size = file_len(storage, path).await?;
     if current_size == target_size {
         return Ok(());
     }
@@ -2261,11 +2377,9 @@ async fn truncate_to(
              replay indexes them again"
         ),
     }
-    let mut options = fs::OpenOptions::new();
-    let _: &mut fs::OpenOptions = options.write(true);
-    let file = DataFile::open_with(path, options, disk_io)
+    let file = target
+        .open(storage, OpenMode::WriteOnly)
         .await
-        .note_descriptor_exhaustion(|| format!("opening {path}"))
         .map_err(|source| {
             error!(
                 path,
@@ -2283,7 +2397,7 @@ async fn truncate_to(
         );
         PartitionRecoveryError::from(IggyError::CannotWriteToFile)
     })?;
-    if let DataFile::Buffered(file) = file {
+    if !file.is_direct() {
         file.sync_all().await.map_err(|source| {
             error!(
                 path,
@@ -2309,18 +2423,15 @@ async fn truncate_to(
 /// boot sweep unlinks orphaned `*.staging` files, so a crash anywhere before
 /// the rename costs nothing.
 async fn stage_rebuilt_index(
+    storage: &WalStorage,
     index_path: &str,
     entries: Vec<u8>,
 ) -> Result<String, PartitionRecoveryError> {
     let staging_path = format!("{index_path}{STAGING_SUFFIX}");
     let staged_bytes = entries.len() as u64;
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(&staging_path)
+    let mut file = storage
+        .open(Path::new(&staging_path), OpenMode::CreateWriteOnly)
         .await
-        .note_descriptor_exhaustion(|| format!("opening {staging_path}"))
         .map_err(|source| {
             error!(
                 path = %staging_path,
@@ -2330,7 +2441,7 @@ async fn stage_rebuilt_index(
             PartitionRecoveryError::from(IggyError::CannotWriteToFile)
         })?;
     let charge = DISK_USAGE.charge(staged_bytes);
-    let (result, _) = file.write_all_at(entries, 0).await.into();
+    let result = file.write(0, entries).await;
     drop(charge);
     result.map_err(|source| {
         error!(
@@ -2356,11 +2467,13 @@ async fn stage_rebuilt_index(
 /// whole entry (whose walk re-runs the rebuild) or the complete rebuilt one,
 /// never a mix of pages from both.
 async fn install_rebuilt_index(
+    identity: PartitionIdentity<'_>,
     staging_path: &str,
     index_path: &str,
-    partition_path: &str,
 ) -> Result<(), PartitionRecoveryError> {
-    fs::rename(staging_path, index_path)
+    identity
+        .storage
+        .rename(Path::new(staging_path), Path::new(index_path))
         .await
         .map_err(|source| {
             error!(
@@ -2371,25 +2484,22 @@ async fn install_rebuilt_index(
             );
             PartitionRecoveryError::from(IggyError::CannotWriteToFile)
         })?;
-    fsync_dir(partition_path).await
+    fsync_dir(identity.storage, identity.partition_path).await
 }
 
 /// Makes renames and new files in `dir` durable.
-async fn fsync_dir(dir: &str) -> Result<(), PartitionRecoveryError> {
-    let synced = async {
-        let handle = fs::File::open(dir)
-            .await
-            .note_descriptor_exhaustion(|| format!("opening directory {dir}"))?;
-        handle.sync_all().await
-    };
-    synced.await.map_err(|source| {
-        error!(
-            dir,
-            error = %source,
-            "failed to fsync a directory during recovery"
-        );
-        PartitionRecoveryError::from(IggyError::CannotSyncFile)
-    })
+async fn fsync_dir(storage: &WalStorage, dir: &str) -> Result<(), PartitionRecoveryError> {
+    storage
+        .sync_directory(Path::new(dir))
+        .await
+        .map_err(|source| {
+            error!(
+                dir,
+                error = %source,
+                "failed to fsync a directory during recovery"
+            );
+            PartitionRecoveryError::from(IggyError::CannotSyncFile)
+        })
 }
 
 /// Moves a segment pair that recovery proved unreadable into a fresh
@@ -2409,8 +2519,9 @@ async fn fence_unrecoverable_segment_files(
     index_path: &str,
     start_offset: u64,
 ) -> Result<(), PartitionRecoveryError> {
-    let log_bytes = file_len(messages_path).await?;
-    let index_bytes = file_len(index_path).await?;
+    let storage = identity.storage;
+    let log_bytes = file_len(storage, messages_path).await?;
+    let index_bytes = file_len(storage, index_path).await?;
     if log_bytes == 0 && index_bytes == 0 {
         return Ok(());
     }
@@ -2420,7 +2531,7 @@ async fn fence_unrecoverable_segment_files(
         // `create_dir`, not `create_dir_all`: success is the claim on this
         // suffix, and merging into an existing fence would mix evidence from
         // two incidents.
-        match fs::create_dir(&candidate).await {
+        match storage.create_directory(Path::new(&candidate)).await {
             Ok(()) => {
                 fenced_dir = Some(candidate);
                 break;
@@ -2445,19 +2556,19 @@ async fn fence_unrecoverable_segment_files(
     };
     let fenced_log = fenced_target(&fenced_dir, messages_path)?;
     let fenced_index = fenced_target(&fenced_dir, index_path)?;
-    rename_into_fence(messages_path, &fenced_log).await?;
-    rename_into_fence(index_path, &fenced_index).await?;
-    seed_empty_file(index_path).await?;
-    seed_empty_file(messages_path).await?;
+    rename_into_fence(storage, messages_path, &fenced_log).await?;
+    rename_into_fence(storage, index_path, &fenced_index).await?;
+    seed_empty_file(storage, SegmentFile::Index(index_path)).await?;
+    seed_empty_file(storage, SegmentFile::Log(messages_path)).await?;
     // The fence directory's new dirents, the partition directory's renames
     // plus fresh files, and the parent's new fence-directory dirent.
-    fsync_dir(&fenced_dir).await?;
-    fsync_dir(identity.partition_path).await?;
+    fsync_dir(storage, &fenced_dir).await?;
+    fsync_dir(storage, identity.partition_path).await?;
     if let Some(parent) = Path::new(identity.partition_path)
         .parent()
         .and_then(Path::to_str)
     {
-        fsync_dir(parent).await?;
+        fsync_dir(storage, parent).await?;
     }
     warn!(
         stream_id = identity.stream_id,
@@ -2490,8 +2601,12 @@ fn fenced_target(fenced_dir: &str, source_path: &str) -> Result<PathBuf, Partiti
     )
 }
 
-async fn rename_into_fence(source_path: &str, target: &Path) -> Result<(), PartitionRecoveryError> {
-    match fs::rename(source_path, target).await {
+async fn rename_into_fence(
+    storage: &WalStorage,
+    source_path: &str,
+    target: &Path,
+) -> Result<(), PartitionRecoveryError> {
+    match storage.rename(Path::new(source_path), target).await {
         Ok(()) => Ok(()),
         // A missing index beside a present log has nothing to move.
         Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -2507,11 +2622,13 @@ async fn rename_into_fence(source_path: &str, target: &Path) -> Result<(), Parti
     }
 }
 
-async fn seed_empty_file(path: &str) -> Result<(), PartitionRecoveryError> {
+async fn seed_empty_file(
+    storage: &WalStorage,
+    target: SegmentFile<'_>,
+) -> Result<(), PartitionRecoveryError> {
+    let path = target.path();
     let seeded = async {
-        let file = fs::File::create(path)
-            .await
-            .note_descriptor_exhaustion(|| format!("creating {path}"))?;
+        let file = target.open(storage, OpenMode::CreateWriteOnly).await?;
         file.sync_all().await
     };
     seeded.await.map_err(|source| {
@@ -2522,77 +2639,6 @@ async fn seed_empty_file(path: &str) -> Result<(), PartitionRecoveryError> {
         );
         PartitionRecoveryError::from(IggyError::CannotWriteToFile)
     })
-}
-
-/// Index anchors for one segment: `(entry_count, first, last)`.
-///
-/// A `.log` with NO `.index` beside it reads exactly like a 0-byte one, and
-/// both belong on the index-less walk. It is an ordinary shape:
-/// `SegmentStorage::new` creates the log before the index, so a crash or a
-/// failed open between the two leaves precisely that pair, as does any
-/// operator restore that drops an index. The reader's open is bare
-/// `read(true)` and folds ENOENT into `CannotReadFile`, which propagates as a
-/// plain `PartitionRecoveryError::Iggy` -- not a `Refused` the caller
-/// can fence -- so it would abort the whole boot for a segment the walk
-/// rebuilds. Stat through the `NotFound`-lenient [`file_len`] first; every
-/// other stat failure still fails stop there.
-async fn load_index_anchors(
-    identity: PartitionIdentity<'_>,
-    index_path: &str,
-) -> Result<(u64, Option<IggyIndex>, Option<IggyIndex>), PartitionRecoveryError> {
-    if file_len(index_path).await? == 0 {
-        return Ok((0, None, None));
-    }
-    // Opened here, not by `IggyIndexReader::new`, which drops the `io::Error`.
-    let file = compio::fs::File::open(index_path)
-        .await
-        .note_descriptor_exhaustion(|| format!("opening {index_path}"))
-        .map_err(|source| {
-            error!(
-                stream_id = identity.stream_id,
-                topic_id = identity.topic_id,
-                partition_id = identity.partition_id,
-                path = %index_path,
-                error = %source,
-                "failed to open sparse index during recovery"
-            );
-            PartitionRecoveryError::from(IggyError::CannotReadFile)
-        })?;
-    let reader = IggyIndexReader::from_file(index_path, file);
-    let entry_count = reader.entry_count().await.map_err(|source| {
-        error!(
-            stream_id = identity.stream_id,
-            topic_id = identity.topic_id,
-            partition_id = identity.partition_id,
-            path = %index_path,
-            error = %source,
-            "failed to size sparse index during recovery"
-        );
-        source
-    })?;
-    let first = reader.load_first().await.map_err(|source| {
-        error!(
-            stream_id = identity.stream_id,
-            topic_id = identity.topic_id,
-            partition_id = identity.partition_id,
-            path = %index_path,
-            error = %source,
-            "failed to read first sparse index entry during recovery"
-        );
-        source
-    })?;
-    let last = reader.load_last().await.map_err(|source| {
-        error!(
-            stream_id = identity.stream_id,
-            topic_id = identity.topic_id,
-            partition_id = identity.partition_id,
-            path = %index_path,
-            error = %source,
-            "failed to read last sparse index entry during recovery"
-        );
-        source
-    })?;
-    Ok((entry_count, first, last))
 }
 
 /// Derives a segment's readable bounds. `None` when the log holds no whole
@@ -3063,7 +3109,7 @@ async fn recover_by_walking_log(
         walked.record(header.message_count);
         position = extent;
         if scanner.take_refilled() {
-            yield_to_reactor().await;
+            yield_between_chunks().await;
         }
     }
     refuse_if_survivor_past_damage(
@@ -3208,7 +3254,7 @@ async fn recover_placed_by_walking_log(
         walked.record(header.message_count);
         position += PLACED_BATCH_SIZE as u64;
         if scanner.take_refilled() {
-            yield_to_reactor().await;
+            yield_between_chunks().await;
         }
     }
     let mut survivor = position.saturating_add(PLACED_BATCH_SIZE as u64);
@@ -3227,7 +3273,7 @@ async fn recover_placed_by_walking_log(
         }
         survivor += PLACED_BATCH_SIZE as u64;
         if scanner.take_refilled() {
-            yield_to_reactor().await;
+            yield_between_chunks().await;
         }
     }
     let Some(start_timestamp) = start_timestamp else {
@@ -3356,7 +3402,7 @@ async fn walk_chain_from_anchor(
         walked.record(header.message_count);
         position = extent;
         if scanner.take_refilled() {
-            yield_to_reactor().await;
+            yield_between_chunks().await;
         }
     }
     Ok(AnchoredWalk {
@@ -3376,8 +3422,10 @@ async fn walk_chain_from_anchor(
 async fn open_messages_file(
     identity: PartitionIdentity<'_>,
     messages_path: &str,
-) -> Result<DataFile, PartitionRecoveryError> {
-    DataFile::open(messages_path, identity.disk_io)
+) -> Result<WalFile, PartitionRecoveryError> {
+    identity
+        .storage
+        .open_data(Path::new(messages_path), OpenMode::Read)
         .await
         .note_descriptor_exhaustion(|| format!("opening {messages_path}"))
         .map_err(|source| {

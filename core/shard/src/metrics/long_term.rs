@@ -263,7 +263,7 @@ impl ShardMetrics {
 
     /// Snapshot of `partition_frames_incarnation_mismatch_total` for one
     /// command, 0 when none was dropped. Test-only accessor.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "simulator"))]
     #[must_use]
     pub fn partition_incarnation_mismatch_value(&self, frame: Command) -> u64 {
         self.partition_frames_incarnation_mismatch_total

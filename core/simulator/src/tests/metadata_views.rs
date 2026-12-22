@@ -16,7 +16,9 @@
 // under the License.
 
 use super::*;
-use crate::partition_repair_driver_tests::{deliver_recovery_probe, hook_link, register_boot};
+use crate::partition_repair_driver_tests::{
+    deliver_recovery_probe, hook_link, register_boot, step_until_committed,
+};
 use crate::replica::SimMetadata;
 use crate::unservable_op_view_change_tests::set_link_drops;
 use crate::view_change_data_loss_tests::registered_clients;
@@ -345,6 +347,7 @@ fn given_simulator_poll_when_replica_send_stalls_should_reply_and_resume_replica
 
 #[test]
 fn given_small_offset_limit_when_using_quorum_should_bound_every_replica() {
+    const RECOVERY_STEPS: u32 = 800;
     let replica_count = 3u8;
     let namespace = IggyNamespace::new(1, 1, 0);
     let (mut sim, client) = cluster(0xC0FF_EE01);
@@ -414,22 +417,32 @@ fn given_small_offset_limit_when_using_quorum_should_bound_every_replica() {
     }
 
     sim.replica_restart(0);
-    let recovered = sim
-        .partition_consumer_offset_counts(0, namespace, ConsumerKind::Consumer)
-        .expect("restarted replica rematerialises the partition");
-    assert_eq!(recovered.0, 2, "restart must retain durable offset keys");
-    for _ in 0..200 {
-        sim.step();
-    }
-    for replica_id in 0..sim.replicas.len() {
+    // The last prepare advertises the previous commit. The recovered primary
+    // learns that its replacement committed from the surviving voters.
+    assert!(step_until_committed(
+        &mut sim,
+        0,
+        namespace,
+        replacement.header().op,
+        RECOVERY_STEPS,
+    ));
+    for replica_id in 0..replica_count {
         let counts = sim
-            .partition_consumer_offset_counts(replica_id, namespace, ConsumerKind::Consumer)
+            .partition_consumer_offset_counts(
+                usize::from(replica_id),
+                namespace,
+                ConsumerKind::Consumer,
+            )
             .expect("partition remains materialised after rejoin");
-        assert!(
-            counts.0 <= 2,
-            "replica {replica_id} durable count {counts:?}"
+        assert_eq!(
+            counts.0, 2,
+            "replica {replica_id} must retain both durable keys"
         );
         assert!(counts.1 <= 4, "replica {replica_id} map count {counts:?}");
+        let mut offsets = partition_copy(&sim, replica_id, namespace)
+            .retained_consumer_offsets(ConsumerKind::Consumer);
+        offsets.sort_unstable();
+        assert_eq!(offsets, [(2, 0), (3, 0)], "replica {replica_id}");
     }
 }
 
@@ -1305,7 +1318,7 @@ fn given_a_repair_window_below_the_proof_op_when_the_session_closes_should_arm_t
     for peer in [PRIMARY, 1] {
         hook_link(&mut sim, peer, BACKUP, starve_backup);
     }
-    deliver_start_views(&mut sim, BACKUP, [first_head, raised_head]);
+    raise_head_during_repair(&mut sim, BACKUP, first_head, raised_head);
     let (status, view, unproven, _, commit_max) = consensus_at(&sim, BACKUP);
     assert_eq!((status, view, unproven), (Status::Normal, 0, true));
     assert_eq!(commit_max, head);
@@ -1346,10 +1359,10 @@ fn starve_backup(packet: &packet::Packet) -> bool {
 
 /// Delivers `start_views` to the metadata plane of `replica`, in order, on the
 /// simulator executor.
-fn deliver_start_views(
+fn deliver_start_views<const N: usize>(
     sim: &mut Simulator,
     replica: u8,
-    start_views: [Message<StartViewHeader>; 2],
+    start_views: [Message<StartViewHeader>; N],
 ) {
     let backup = Rc::clone(&sim.replicas[usize::from(replica)].shards[0]);
     complete_now(sim, async move {
@@ -1357,6 +1370,35 @@ fn deliver_start_views(
             backup.on_message(MessageBag::StartView(start_view)).await;
         }
     });
+}
+
+fn raise_head_during_repair(
+    sim: &mut Simulator,
+    backup: u8,
+    first_head: Message<StartViewHeader>,
+    raised_head: Message<StartViewHeader>,
+) {
+    let primary = first_head.header().replica;
+    let window = (first_head.header().op, primary);
+    assert_eq!(
+        sim.replicas[usize::from(primary)]
+            .metadata_journal
+            .snapshot_op(),
+        0
+    );
+    deliver_start_views(sim, backup, [first_head]);
+
+    // The restarted voter asks for a snapshot before repairing from the WAL.
+    // Raise the head only once the primary refused and the short window exists.
+    assert!(
+        step_until_true(sim, SETUP_TOTAL_STEPS, |sim| {
+            sim.network.delivered_any(Command::StateTransferTarget)
+                && sim.replicas[usize::from(backup)].shards[0].metadata_repair_window()
+                    == Some(window)
+        }),
+        "no journal repair at {window:?} after the snapshot refusal"
+    );
+    deliver_start_views(sim, backup, [raised_head]);
 }
 
 /// The test above without a lag below the frontier. A lost quorum leaves
@@ -1445,7 +1487,7 @@ fn given_a_proof_op_above_a_caught_up_commit_point_when_a_voter_is_missing_shoul
     let [first_head, raised_head] =
         answer_recovery_probe(&sim, BACKUP, &[PRIMARY, DOWN], [first_head, raised_head]);
     sim.replica_crash(DOWN);
-    deliver_start_views(&mut sim, BACKUP, [first_head, raised_head]);
+    raise_head_during_repair(&mut sim, BACKUP, first_head, raised_head);
     assert_eq!(
         consensus_at(&sim, BACKUP),
         (Status::Normal, 0, true, base, base)

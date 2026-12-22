@@ -15,8 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! The clock, the timer and the task spawner of the reads that wait on the
-//! object store.
+//! Timers and task scheduling for partition I/O.
 
 use std::future::Future;
 use std::pin::pin;
@@ -25,9 +24,19 @@ use std::time::{Duration, Instant};
 use futures::FutureExt;
 use futures::future::{self, Either, LocalBoxFuture};
 use message_bus::MessageBus;
+#[cfg(not(feature = "simulator"))]
+pub use server_common::yield_to_reactor as yield_between_chunks;
 
-/// The clock, the timer and the task spawner that reads of the object store
-/// run on.
+#[cfg(feature = "simulator")]
+pub async fn yield_between_chunks() {
+    if compio::runtime::Runtime::try_current().is_some() {
+        server_common::yield_to_reactor().await;
+    } else {
+        tokio::task::yield_now().await;
+    }
+}
+
+/// The clock, timer and task spawner shared by local and remote reads.
 ///
 /// A shard gives its bus, so that a read keeps to the clock that set the
 /// deadline of its poll, and the simulator runs the read in virtual time.
@@ -71,8 +80,7 @@ impl<B: MessageBus> ReadRuntime for B {
     }
 }
 
-/// The compio runtime and the system clock, for a store that no shard gave a
-/// runtime.
+/// The compio runtime and the system clock for I/O without an injected runtime.
 pub struct CompioRuntime;
 
 impl ReadRuntime for CompioRuntime {

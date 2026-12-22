@@ -167,6 +167,36 @@ async fn given_a_fenced_direct_partition_when_opening_should_enable_only_an_empt
 }
 
 #[compio::test]
+async fn given_fenced_buffered_storage_when_opening_should_enable_the_wal_if_it_owns_the_empty_segment()
+ {
+    for (wal_owned, expected) in [(true, Some(0)), (false, None)] {
+        let root = tempfile::tempdir().unwrap();
+        let config = offsets_config(&root);
+        let mut partition = Box::new(partition_at_view(0, 0));
+        let namespace = partition.namespace();
+        let directory = config.get_partition_path(
+            namespace.stream_id(),
+            namespace.topic_id(),
+            namespace.partition_id(),
+        );
+        std::fs::create_dir_all(&directory).unwrap();
+        partition.set_partition_dir(directory);
+        partition.log.retire_front().unwrap();
+        crate::ensure_initial_segment(&mut partition, &config, namespace, wal_owned, None)
+            .await
+            .unwrap();
+        partition.consensus.set_recovery_election_allowed(false);
+        partition.open_persistence().await.unwrap();
+        assert!(partition.requires_state_transfer());
+        let wal = partition.persistence.as_ref().unwrap();
+        assert_eq!(
+            wal.segment_checkpoint().map(|position| position.length),
+            expected
+        );
+    }
+}
+
+#[compio::test]
 async fn recovered_empty_wal_reopens_elections_but_new_missing_history_stays_fenced() {
     let intact = tempfile::tempdir().unwrap();
     let mut partition = Box::new(partition_at_view(0, 0));
@@ -1461,7 +1491,7 @@ async fn receipt_publication_failure_preserves_the_paired_wal_frontier() {
     let temporary = directory
         .path()
         .join(format!("prepares-0/receipts-{}.checkpoint.tmp", header.op));
-    std::fs::create_dir(temporary).unwrap();
+    std::fs::create_dir(&temporary).unwrap();
     persistence.request_checkpoint();
     partition.checkpoint_persistence(&repair_config()).await;
     assert!(
@@ -1475,6 +1505,10 @@ async fn receipt_publication_failure_preserves_the_paired_wal_frontier() {
     );
     assert_eq!(persistence.head(), header.op);
     assert_eq!(std::fs::read(&frontier).unwrap(), before);
+    assert!(
+        !temporary.with_extension("spill.staging").exists(),
+        "failed receipt publication left a scratch file that recovery cannot reclaim"
+    );
     assert!(
         !directory
             .path()

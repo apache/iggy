@@ -682,10 +682,14 @@ async fn given_old_offsets_when_install_replaces_them_should_keep_cleanup_keys_a
     );
     for id in 0..INCOMING_OFFSETS {
         assert_eq!(
-            crate::offset_storage::read_offset_max(&format!("{consumers}/{id}"), 0)
-                .await
-                .unwrap()
-                .offset,
+            crate::offset_storage::read_offset_max(
+                &partition.storage(),
+                &format!("{consumers}/{id}"),
+                0
+            )
+            .await
+            .unwrap()
+            .offset,
             4
         );
     }

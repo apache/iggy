@@ -57,6 +57,8 @@ pub struct SimSeeds {
     /// correlating the loss probability with the loss events would collapse what the
     /// swarm explores to a diagonal of the parameter space.
     pub swarm: u64,
+    /// Partition or metadata file loss on restart, independent of the crash schedule.
+    pub storage_faults: u64,
 }
 
 impl SimSeeds {
@@ -74,6 +76,7 @@ impl SimSeeds {
             entry_shard: parent.random(),
             faults: parent.random(),
             swarm: parent.random(),
+            storage_faults: parent.random(),
         }
     }
 }
@@ -96,6 +99,7 @@ mod tests {
             seeds.entry_shard,
             seeds.faults,
             seeds.swarm,
+            seeds.storage_faults,
         ];
         let unique: HashSet<u64> = all.iter().copied().collect();
         assert_eq!(unique.len(), all.len(), "two streams share a seed: {all:?}");

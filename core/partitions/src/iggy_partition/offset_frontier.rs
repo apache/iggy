@@ -18,19 +18,12 @@
 #[cfg(any(test, feature = "simulator"))]
 use super::PendingPartitionTransition;
 use super::{IggyPartition, OffsetSpace, SuperblockIntent, materialization_batch_meta};
-#[cfg(feature = "simulator")]
-use crate::persistence::PartitionPersistence;
-
-#[cfg(any(test, feature = "simulator"))]
-use crate::types::FatalCommit;
-#[cfg(any(test, feature = "simulator"))]
-use consensus::Sequencer;
 use consensus::{PartitionDiagEvent, PlaneKind, ReplicaLogContext, emit_partition_diag};
 use iggy_binary_protocol::placement::stored_header;
 use iggy_binary_protocol::{Operation, ReplyHeader, RoutedRequestHeader};
-use iggy_common::IggyError;
 #[cfg(any(test, feature = "simulator"))]
-use iggy_common::{ConsumerGroupId, ConsumerKind, ConsumerOffset, IggyByteSize};
+use iggy_common::ConsumerKind;
+use iggy_common::IggyError;
 use journal::superblock::{
     SUPERBLOCK_RETRY_BACKOFF_BASE_MICROS, SUPERBLOCK_RETRY_BACKOFF_MAX_MICROS,
     SUPERBLOCK_RETRY_BACKOFF_MAX_SHIFT, SuperblockStore,
@@ -39,9 +32,6 @@ use message_bus::MessageBus;
 use server_common::Message;
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
-
-#[cfg(any(test, feature = "simulator"))]
-use tracing::error;
 
 impl<B, SB> IggyPartition<B, SB>
 where
@@ -116,12 +106,41 @@ where
         if self.superblock_write_is_backed_off() && !intent.final_write() {
             return crate::PartitionIoVerdict::Failed;
         }
+        self.queue_superblock_intent(intent);
+        crate::PartitionIoVerdict::Pending
+    }
+
+    /// A peer manifest can commit before a checkpoint or a later prepare
+    /// records its commit. Persist its floor before exposing the new log.
+    /// During replay, never publish a prefix below the last durable floor.
+    pub(crate) fn peer_manifest_ready(&self, floor: Option<u64>) -> bool {
+        let frontier = floor.map_or(0, |offset| offset.saturating_add(1));
+        if frontier
+            < self
+                .offset_frontier()
+                .max(self.durable_offset_frontier.get())
+        {
+            return false;
+        }
+        if self.superblock.is_none() || self.durable_offset_frontier.get() >= frontier {
+            return true;
+        }
+        // A committed command has no caller to retry it. Merge the advance
+        // even during backoff. The I/O lane observes the retry deadline.
+        self.queue_superblock_intent(SuperblockIntent::Advance {
+            frontier,
+            reserved: 0,
+        });
+        false
+    }
+
+    fn queue_superblock_intent(&self, intent: SuperblockIntent) {
         if self
             .superblock_running
             .get()
             .is_some_and(|(running, _)| running == intent)
         {
-            return crate::PartitionIoVerdict::Pending;
+            return;
         }
         let pending = match (self.superblock_intent.get(), intent) {
             (
@@ -137,13 +156,12 @@ where
             (Some(pending), _)
                 if pending != intent && (pending.final_write() || !intent.final_write()) =>
             {
-                return crate::PartitionIoVerdict::Pending;
+                return;
             }
             _ => intent,
         };
         self.superblock_intent.set(Some(pending));
         self.notify_io();
-        crate::PartitionIoVerdict::Pending
     }
 
     pub(super) async fn complete_superblock_intent(&self, intent: SuperblockIntent) -> bool {
@@ -431,9 +449,7 @@ where
         }
     }
 
-    /// Mark this partition's files lost, as boot does when it finds the
-    /// on-disk `materialization_missing` record, which in-memory storage has no
-    /// directory to hold.
+    /// Enter the same recovery state as boot finding the missing marker.
     #[cfg(feature = "fault-injection")]
     pub fn force_requires_state_transfer_for_test(&mut self) {
         self.materialization_missing = true;
@@ -452,209 +468,9 @@ where
                 .is_none_or(|persistence| persistence.is_quiescent())
     }
 
-    /// Capture the ideal-storage simulator's durable state at process loss, or
-    /// when its node unmounts it.
-    #[cfg(any(test, feature = "simulator"))]
-    pub fn take_retained_state(&mut self) -> crate::RetainedPartitionState {
-        crate::RetainedPartitionState {
-            head_op: self.consensus().sequencer().current_sequence(),
-            applied_op: self.consensus().commit_min(),
-            prepare_checksum: self.consensus().last_prepare_checksum(),
-            retry_capacity: self
-                .dedup
-                .capacity_committed()
-                .then_some(self.dedup.capacity()),
-            retry_protection: self.dedup.watermarks_sorted(),
-            required_metadata_frontier: self.required_metadata_frontier,
-            retirement_paid_through: self.retirement_paid_through,
-            consumer_offsets: self.retained_consumer_offsets(ConsumerKind::Consumer),
-            consumer_group_offsets: self.retained_consumer_offsets(ConsumerKind::ConsumerGroup),
-            external_group_offsets: self.retained_consumer_offsets(ConsumerKind::ExternalGroup),
-            emptied_at: self.durable_consumer_offsets.emptied_at(),
-            consumer_group_owners: std::mem::take(&mut self.consumer_group_owners),
-            history_transition: self.history_transition,
-            owner_retirement: self.owner_retirement.take(),
-            producers: std::mem::take(&mut self.producers),
-            machines: self
-                .state_machines
-                .holds_state()
-                .then(|| self.state_machines.capture(self.consensus().commit_min())),
-            durable_offset: self.offset.load(Ordering::Acquire),
-            write_offset: self.dirty_offset.load(Ordering::Relaxed),
-            offset_space: self.offset_space,
-            log: std::mem::take(&mut self.log),
-        }
-    }
-
-    /// Restore an ideal-storage image of the previous partition incarnation.
-    /// Retained logs and receipts model consensus recovery, not filesystem barriers.
-    ///
-    /// `durable_offset` and `write_offset` are what the caller recovered, as
-    /// `segment_recovery` derives them from segments. Applied as a MAX against
-    /// whatever the superblock frontier already proved, for the same reason
-    /// [`Self::restore_offset_frontier`] maxes: a recovered value behind the
-    /// frontier must not lower it.
-    ///
-    /// # Panics
-    /// If the retained image contains inconsistent retry protection.
-    #[cfg(any(test, feature = "simulator"))]
-    #[expect(
-        clippy::expect_used,
-        reason = "a retained image whose retry protection `install_watermarks` refuses is a \
-                  harness bug, and the `# Panics` section names it"
-    )]
-    pub fn adopt_retained_log(&mut self, state: crate::RetainedPartitionState) {
-        self.invalidate_poll_history();
-        let crate::RetainedPartitionState {
-            log,
-            head_op: _,
-            applied_op: _,
-            prepare_checksum: _,
-            retry_capacity,
-            retry_protection,
-            required_metadata_frontier,
-            retirement_paid_through,
-            durable_offset,
-            write_offset,
-            offset_space,
-            consumer_offsets,
-            consumer_group_offsets,
-            external_group_offsets,
-            emptied_at,
-            consumer_group_owners,
-            history_transition,
-            owner_retirement,
-            producers,
-            machines,
-        } = state;
-        // A restart that registers other machines than the process before it
-        // is refused the way a boot refuses a checkpoint of them.
-        if let Some(machines) = &machines
-            && let Err(error) = self.restore_machines(Some(machines), machines.op())
-        {
-            error!(target: "partitions::iggy_partition",
-                namespace_raw = self.namespace().inner(),
-                op = machines.op(),
-                %error,
-                "cannot restore the retained state machines"
-            );
-            self.fatal = Some(FatalCommit {
-                namespace_raw: self.namespace().inner(),
-                op: machines.op(),
-                operation: None,
-            });
-        }
-        self.log = log;
-        self.consumer_group_owners = consumer_group_owners;
-        self.history_transition = history_transition;
-        self.owner_retirement = owner_retirement;
-        self.install_producers(producers);
-        if let Some(capacity) = retry_capacity {
-            self.dedup
-                .install_watermarks(capacity, retry_protection)
-                .expect("retained simulator protection is valid");
-        } else {
-            assert!(
-                retry_protection.is_empty(),
-                "uncommitted capacity cannot protect requests"
-            );
-        }
-        self.required_metadata_frontier = required_metadata_frontier;
-        self.retirement_paid_through = retirement_paid_through;
-        for (consumer_id, offset) in consumer_offsets {
-            let _: Option<ConsumerOffset> = self.consumer_offsets.borrow_mut().insert(
-                consumer_id as usize,
-                ConsumerOffset::new(ConsumerKind::Consumer, consumer_id, offset, String::new()),
-            );
-            let _: bool = self.durable_consumer_offsets.record_explicit(
-                ConsumerKind::Consumer,
-                consumer_id,
-                offset,
-                offset,
-            );
-        }
-        for (group_id, offset) in consumer_group_offsets {
-            let _: Option<ConsumerOffset> = self.consumer_group_offsets.borrow_mut().insert(
-                ConsumerGroupId(group_id as usize),
-                ConsumerOffset::new(ConsumerKind::ConsumerGroup, group_id, offset, String::new()),
-            );
-            let _: bool = self.durable_consumer_offsets.record_explicit(
-                ConsumerKind::ConsumerGroup,
-                group_id,
-                offset,
-                offset,
-            );
-        }
-        for (group_id, offset) in external_group_offsets {
-            let _: bool = self.durable_consumer_offsets.record_explicit(
-                ConsumerKind::ExternalGroup,
-                group_id,
-                offset,
-                offset,
-            );
-        }
-        self.durable_consumer_offsets.set_emptied_at(emptied_at);
-        // Zero counters can describe an empty partition or its first batch.
-        // Preserve both bits so an uncommitted first batch does not become a
-        // committed offset that view truncation is forbidden to discard.
-        if !offset_space.append_live {
-            return;
-        }
-        let durable = durable_offset.max(self.offset.load(Ordering::Acquire));
-        let dirty = write_offset
-            .max(durable)
-            .max(self.dirty_offset.load(Ordering::Relaxed));
-        self.offset.store(durable, Ordering::Release);
-        self.publish_poll_visibility();
-        self.dirty_offset.store(dirty, Ordering::Relaxed);
-        self.offset_space = offset_space;
-        self.recovered_durable_offset = offset_space.committed_seeded.then_some(durable);
-    }
-
-    /// Attach the WAL the simulator reopened from its filesystem model, as
-    /// [`Self::open_persistence_with_recovered`] attaches one after segment
-    /// recovery. The adopted log stands in for the replayed prepares, so it must
-    /// hold exactly what the WAL holds above the applied prefix.
-    #[cfg(feature = "simulator")]
-    pub fn attach_simulated_persistence(&mut self, persistence: Rc<PartitionPersistence>) {
-        // New empty WALs carry view zero; positive certificates belong to recovered history.
-        let empty_wal = self.recovered_log_view.is_none()
-            && persistence.head() == 0
-            && matches!(persistence.certified_log_view(), None | Some(0));
-        // As the open path fences the missing history of a barred member.
-        if empty_wal
-            && (self.consensus.replica_count() > 1 || self.consensus.is_learner())
-            && !self.consensus.recovery_election_allowed()
-        {
-            self.materialization_missing = true;
-            self.ensure_materialization_recovery();
-        } else if empty_wal {
-            let _: bool = persistence.certify_log_view(self.consensus.log_view(), 0, 0);
-        }
-        self.restore_recovered_log_view(&persistence, !empty_wal);
-        if !self.materialization_missing && persistence.recovered_frontier() {
-            self.consensus.set_recovery_election_allowed(true);
-        }
-        self.log.journal_mut().inner.track_replay(&persistence, &[]);
-        self.persistence = Some(persistence);
-        self.report_wal_backlog_to_reserve();
-        self.start_persistence();
-    }
-
-    /// Stand in for a transfer from a source that journals every op of this
-    /// incarnation, which in-memory storage cannot serve. No-op unless the
-    /// materialization is missing.
-    #[cfg(feature = "simulator")]
-    pub fn install_simulated_transfer_at_op_zero(&mut self) {
-        if self.materialization_missing {
-            self.install_history_at_op_zero();
-        }
-    }
-
     /// Take the empty log as the whole history once every voter reported no
     /// record of this group. The fence goes first, so a restart reads the same
     /// answer. No-op unless the materialization is missing.
-    ///
     pub fn install_empty_history(&mut self) {
         if self.materialization_missing && self.consensus.roster_holds_no_history() {
             self.install_history_at_op_zero();
@@ -683,67 +499,6 @@ where
     #[must_use]
     pub fn retained_consumer_offsets(&self, kind: ConsumerKind) -> Vec<(u32, u64)> {
         self.durable_consumer_offsets.committed_entries(kind)
-    }
-
-    /// The in-memory half of [`Self::reanchor_to_offset_frontier`], for a
-    /// simulator partition rebuilt over a restored offset counter.
-    ///
-    /// The production re-anchor cannot be reused here: it creates and unlinks
-    /// real segment files, and an in-memory partition carries no
-    /// `partition_dir`, so it would write a chain to whatever path the config
-    /// resolves. What it does to the chain's SHAPE is the part the simulator
-    /// needs, and this makes exactly the same two decisions on the same two
-    /// conditions.
-    ///
-    /// Without it a restored replica keeps a single segment named at 0 while the
-    /// counter resumes a lease block above it, and the next mint lands INSIDE
-    /// that segment. Production can never reach that shape -- boot plants at the
-    /// append point -- so the harness both diverges from what it is modelling and
-    /// cannot expose the chain refusal a real node would hit on the boot after.
-    #[cfg(any(test, feature = "simulator"))]
-    pub fn reanchor_in_memory_to_mint_frontier(&mut self, segment_size: IggyByteSize) {
-        let frontier = self.mint_frontier();
-        if frontier == 0 {
-            return;
-        }
-        // Empty tails named below the append point claim a range they do not
-        // hold. No files to unlink, so the retire is the whole job.
-        while let Some(segment) = self.log.segments().last() {
-            if segment.size.as_bytes_u64() > 0 || segment.start_offset >= frontier {
-                break;
-            }
-            if self.log.retire_back().is_none() {
-                break;
-            }
-            let _: u32 = self.stats.decrement_segments_count(1);
-        }
-        let tail = self
-            .log
-            .segments()
-            .last()
-            .map(|segment| (segment.end_offset, segment.size.as_bytes_u64()));
-        let plant = match tail {
-            // An emptied chain: plant at the append point, the same as boot's
-            // `None` arm. Nothing precedes it, so there is no gap to record.
-            None => true,
-            // A SIZED tail below the append point gets sealed and planted past.
-            // An empty one either just went or is already named at the frontier
-            // and can take the appends as it stands.
-            Some((sealed_end, size)) if size > 0 && sealed_end.saturating_add(1) < frontier => {
-                self.log.active_segment_mut().sealed = true;
-                true
-            }
-            Some(_) => false,
-        };
-        if plant {
-            self.log.add_persisted_segment(
-                crate::Segment::new(frontier, segment_size),
-                server_common::SegmentStorage::default(),
-                None,
-                None,
-            );
-            self.stats.increment_segments_count(1);
-        }
     }
 
     /// Copy this incarnation's offset counter into the shared
@@ -1093,11 +848,6 @@ where
 
     /// Fail the next local commit of a committed `SendMessages` op the way a
     /// full disk fails it, fencing the partition.
-    ///
-    /// The commit path's own fence is covered by a `/dev/full` writer in this
-    /// crate's tests, but the shard sweep that must OBSERVE the fence runs over
-    /// in-memory partitions in the simulator, where no device can be made to
-    /// fail.
     #[cfg(any(test, feature = "fault-injection"))]
     pub const fn inject_commit_failure(&mut self) {
         self.injected_commit_failure = true;

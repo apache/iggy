@@ -275,6 +275,7 @@ async fn given_a_torn_tail_when_appending_at_the_valid_length_should_overwrite_i
 async fn given_a_log_already_unlinked_when_the_directory_cannot_be_synced_should_fail_the_eviction()
 {
     let directory = tempfile::tempdir().unwrap();
+    let storage = crate::WalStorage::default();
     let evict = |messages_path: std::path::PathBuf| EvictionJob {
         start_offset: 0,
         append: None,
@@ -282,15 +283,15 @@ async fn given_a_log_already_unlinked_when_the_directory_cannot_be_synced_should
     };
 
     let unsynced = evict(directory.path().join("missing").join("0.log"))
-        .execute()
+        .execute(&storage)
         .await;
     assert_eq!(unsynced.outcome, Err(EvictionFailure::Sync));
 
     let log = directory.path().join("0.log");
     std::fs::write(&log, b"log").unwrap();
-    assert_eq!(evict(log.clone()).execute().await.outcome, Ok(()));
+    assert_eq!(evict(log.clone()).execute(&storage).await.outcome, Ok(()));
     assert!(!log.exists());
-    assert_eq!(evict(log).execute().await.outcome, Ok(()));
+    assert_eq!(evict(log).execute(&storage).await.outcome, Ok(()));
 }
 
 #[compio::test]

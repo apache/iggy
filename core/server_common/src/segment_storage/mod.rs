@@ -22,12 +22,9 @@ use crate::fatal::NoteDescriptorExhaustion;
 use compio::fs::OpenOptions;
 use err_trail::ErrContext;
 use iggy_common::IggyError;
-use std::path::Path;
 use std::rc::Rc;
 use std::sync::atomic::AtomicU64;
 use tracing::{error, trace};
-
-use crate::fs_utils::preallocate_file;
 
 pub use index_reader::IndexReader;
 pub use messages_reader::MessagesReader;
@@ -59,61 +56,15 @@ pub struct SegmentStorage {
 }
 
 impl SegmentStorage {
-    /// The WAL owns message writes; this storage exposes only their committed prefix.
-    ///
-    /// # Errors
-    /// Returns [`IggyError::CannotReadFile`] or
-    /// [`IggyError::CannotCreateSegmentLogFile`] if the messages file cannot be
-    /// opened, [`IggyError::CannotReadFileMetadata`] or
-    /// [`IggyError::CannotSyncFile`] if its preparation fails, and the errors
-    /// of [`Self::new`] for the index file.
-    pub async fn with_read_only_messages(
-        messages_path: &str,
-        index_path: &str,
-        indexes_size: u64,
-        file_exists: bool,
-        preallocate_size: Option<u64>,
-    ) -> Result<Self, IggyError> {
-        let messages_reader = if file_exists && preallocate_size.is_none() {
-            MessagesReader::new(messages_path).await?
-        } else {
-            let messages_file = compio::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(!file_exists)
-                .truncate(false)
-                .open(messages_path)
-                .await
-                .note_descriptor_exhaustion(|| format!("opening {messages_path}"))
-                .map_err(|_| IggyError::CannotCreateSegmentLogFile(messages_path.to_owned()))?;
-            let changed = if let Some(size) = preallocate_size
-                && messages_file
-                    .metadata()
-                    .await
-                    .map_err(|_| IggyError::CannotReadFileMetadata)?
-                    .len()
-                    == 0
-            {
-                let _: u64 = preallocate_file(&messages_file, Path::new(messages_path), size).await;
-                true
-            } else {
-                !file_exists
-            };
-            if changed {
-                messages_file
-                    .sync_all()
-                    .await
-                    .map_err(|_| IggyError::CannotSyncFile)?;
-            }
-            MessagesReader::from_validated_path(messages_path)
-        };
-        prepare_for_writes(index_path, "index", indexes_size, file_exists).await?;
-        Ok(Self {
+    /// Both paths were validated by the partition opener. The WAL owns the body.
+    #[must_use]
+    pub fn from_wal_paths(messages_path: &str, index_path: &str, indexes_size: u64) -> Self {
+        Self {
             messages_size: None,
-            messages_reader: Some(Rc::new(messages_reader)),
+            messages_reader: Some(Rc::new(MessagesReader::from_validated_path(messages_path))),
             index_size: Some(Rc::new(AtomicU64::new(indexes_size))),
             index_reader: Some(Rc::new(IndexReader::from_validated_path(index_path))),
-        })
+        }
     }
 
     /// The files of a segment that this storage appends to. A new file is

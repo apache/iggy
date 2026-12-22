@@ -15,18 +15,16 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use bytes::Bytes;
 use consensus::{MetadataHandle, Status};
-use iggy_binary_protocol::{Operation, ReplyHeader, result_code};
+use iggy_binary_protocol::{Operation, result_code};
 use iggy_common::Durability;
 use journal::Journal;
 use metadata::impls::metadata::StreamsFrontend;
-use server_common::Message;
 use server_common::sharding::IggyNamespace;
 
 use crate::Simulator;
-use crate::client::SimClient;
-use crate::partition_repair_driver_tests::sized_cluster;
+use crate::partition_repair_driver_tests::{partition_copy, send_messages_to, sized_cluster};
+use crate::stale_prepare_commit_tests::polled;
 use crate::storage::Crash;
 use crate::tests::submit_and_wait_for_reply;
 
@@ -65,12 +63,10 @@ fn given_an_unsynced_prepare_when_restarting_should_repair_after_power_loss_and_
     );
 }
 
-/// Background writeback put the first sends of a `replicated` partition on
-/// disk and the power loss took the rest, so the WAL holds part of the
-/// applied prefix. This harness lacks replay of an interior prefix. Only
-/// eventual recovery is asserted here. It cannot certify local prefix survival.
 #[test]
-fn given_a_partial_wal_without_replay_when_the_simulator_restarts_should_converge_with_the_peers() {
+fn given_a_partially_written_back_wal_when_a_backup_loses_power_should_replay_the_prefix_and_repair_the_tail()
+ {
+    const WRITTEN_BACK_SENDS: usize = 2;
     let (mut sim, client) = sized_cluster(PREFIX_SEED, VOTERS, 1);
     let namespace = IggyNamespace::new(1, 1, 0);
     sim.set_partition_durability(namespace, Durability::Replicated);
@@ -81,29 +77,42 @@ fn given_a_partial_wal_without_replay_when_the_simulator_restarts_should_converg
         .find(|node| *node != primary)
         .expect("three voters have a backup");
 
-    let mut committed_op = 0;
-    let payloads: [&'static [u8]; 4] = [b"first", b"second", b"third", b"fourth"];
+    let payloads = ["first", "second", "third", "fourth"];
+    let mut sends = Vec::with_capacity(payloads.len());
     for (index, payload) in payloads.into_iter().enumerate() {
-        let reply = send(&mut sim, &client, primary, namespace, payload);
+        sim.discover_partition_contexts(&client);
+        let reply = send_messages_to(&mut sim, &client, primary, namespace, payload.as_bytes());
+        assert_eq!(reply.header().operation, Operation::SendMessages);
         assert_eq!(reply.header().status, 0, "send {index} is acknowledged");
-        committed_op = reply.header().commit;
+        let op = reply.header().op;
         for _ in 0..WRITE_STEPS {
             sim.step();
         }
-        if index == 1 {
+        let checksum = partition_copy(&sim, backup, namespace)
+            .wal_checksum(op)
+            .expect("the backup accepted the send before losing power");
+        sends.push((op, checksum));
+        if sends.len() == WRITTEN_BACK_SENDS {
             sim.replicas[usize::from(backup)]
                 .partition_storage
                 .writeback();
         }
     }
-    let before = sim.offsets(usize::from(primary), namespace);
+    let committed_op = sends.last().unwrap().0;
+    let before = sim.offsets(usize::from(primary), namespace).unwrap();
 
     sim.replica_crash(backup);
-    sim.replica_restart_losing_unsynced_messages(backup);
-    assert_eq!(
-        sim.replicas[usize::from(backup)].partial_wal_resets.get(),
-        1
-    );
+    sim.replica_restart(backup);
+    // No network step has run, so only the local WAL can supply the prefix.
+    let recovered = partition_copy(&sim, backup, namespace);
+    assert!(!recovered.requires_state_transfer());
+    for (index, (op, checksum)) in sends.into_iter().enumerate() {
+        assert_eq!(
+            recovered.wal_checksum(op),
+            (index < WRITTEN_BACK_SENDS).then_some(checksum),
+            "unexpected local WAL contents at op {op}"
+        );
+    }
     assert!(
         (0..SETTLE_STEPS).any(|_| {
             sim.step();
@@ -117,10 +126,12 @@ fn given_a_partial_wal_without_replay_when_the_simulator_restarts_should_converg
     for node in 0..VOTERS {
         assert_eq!(
             sim.offsets(usize::from(node), namespace),
-            before,
+            Some(before),
             "node {node} holds other offsets than the primary did"
         );
     }
+    let expected: Vec<_> = (0_u64..).zip(payloads.map(str::to_owned)).collect();
+    assert_eq!(polled(&mut sim, backup, namespace), expected);
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -205,24 +216,6 @@ fn settled_partition_primary(sim: &mut Simulator, namespace: IggyNamespace) -> u
             })
         })
         .expect("the partition elects a primary")
-}
-
-fn send(
-    sim: &mut Simulator,
-    client: &SimClient,
-    primary: u8,
-    namespace: IggyNamespace,
-    payload: &'static [u8],
-) -> Message<ReplyHeader> {
-    sim.discover_partition_contexts(client);
-    let reply = submit_and_wait_for_reply(
-        sim,
-        client.client_id(),
-        primary,
-        client.send_messages(namespace, &[Bytes::from_static(payload)]),
-    );
-    assert_eq!(reply.header().operation, Operation::SendMessages);
-    reply
 }
 
 fn holds_stream(sim: &Simulator, node: u8) -> bool {
