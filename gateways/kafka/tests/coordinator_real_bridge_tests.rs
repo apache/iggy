@@ -49,10 +49,14 @@ use std::time::Duration;
 use bytes::Bytes;
 use iggy::prelude::{
     Consumer, ConsumerGroupClient, GlobalPermissions, Identifier, IggyMessage, MessageClient,
-    Partitioning, Permissions, PollOptions, PollingStrategy, StreamClient, StreamCreateOptions,
-    TopicClient, TopicCreateOptions, UserClient, UserCreateOptions, UserStatus,
+    PartitionClient, Partitioning, Permissions, PollOptions, PollingStrategy, StreamClient,
+    StreamCreateOptions, TopicClient, TopicCreateOptions, UserClient, UserCreateOptions,
+    UserStatus,
 };
-use iggy_binary_protocol::codes::{GET_METADATA_CHANGES_CODE, SYNC_CONSUMER_GROUP_CODE};
+use iggy_binary_protocol::codes::{
+    GET_METADATA_CHANGES_CODE, GET_TOPIC_CODE, SYNC_CONSUMER_GROUP_CODE,
+};
+use kafka_protocol::messages::create_partitions_request::CreatePartitionsTopic;
 use kafka_protocol::messages::create_topics_request::CreatableTopic;
 use kafka_protocol::messages::join_group_request::JoinGroupRequestProtocol;
 use kafka_protocol::messages::metadata_request::MetadataRequestTopic;
@@ -64,11 +68,13 @@ use kafka_protocol::messages::offset_delete_request::{
 };
 use kafka_protocol::messages::offset_fetch_request::OffsetFetchRequestTopic;
 use kafka_protocol::messages::{
-    CreateTopicsRequest, CreateTopicsResponse, DeleteGroupsRequest, DeleteGroupsResponse,
-    DescribeGroupsRequest, DescribeGroupsResponse, GroupId, JoinGroupRequest, JoinGroupResponse,
-    LeaveGroupRequest, LeaveGroupResponse, ListGroupsRequest, ListGroupsResponse, MetadataRequest,
-    MetadataResponse, OffsetCommitRequest, OffsetCommitResponse, OffsetDeleteRequest,
-    OffsetDeleteResponse, OffsetFetchRequest, OffsetFetchResponse, TopicName,
+    CreatePartitionsRequest, CreatePartitionsResponse, CreateTopicsRequest, CreateTopicsResponse,
+    DeleteGroupsRequest, DeleteGroupsResponse, DeleteTopicsRequest, DeleteTopicsResponse,
+    DescribeClusterRequest, DescribeClusterResponse, DescribeGroupsRequest, DescribeGroupsResponse,
+    GroupId, JoinGroupRequest, JoinGroupResponse, LeaveGroupRequest, LeaveGroupResponse,
+    ListGroupsRequest, ListGroupsResponse, MetadataRequest, MetadataResponse, OffsetCommitRequest,
+    OffsetCommitResponse, OffsetDeleteRequest, OffsetDeleteResponse, OffsetFetchRequest,
+    OffsetFetchResponse, SyncGroupRequest, SyncGroupResponse, TopicName,
 };
 use kafka_protocol::protocol::StrBytes;
 use secrecy::SecretString;
@@ -79,10 +85,10 @@ use tokio_util::sync::CancellationToken;
 
 use iggy_gateway_kafka::auth::{AuthenticatedPrincipal, UserKey};
 use iggy_gateway_kafka::bridge::{
-    COORDINATOR_LEASE_GROUP, COORDINATOR_LOG_TOPIC, IggyBridgeConfig, OffsetCalls, OffsetWrite,
-    cluster_id_stream,
+    COORDINATOR_LEASE_GROUP, COORDINATOR_LOG_TOPIC, COORDINATOR_OWNER_TOPIC, IggyBridgeConfig,
+    OffsetCalls, OffsetWrite, cluster_id_stream,
 };
-use iggy_gateway_kafka::coordinator::record::{Body, Record};
+use iggy_gateway_kafka::coordinator::record::{Announcement, Body, FORMAT_VERSION, Record};
 use iggy_gateway_kafka::coordinator::{
     Coordination, CoordinationConfig, ExpiryStep, PARTITIONS, partition_of_group,
 };
@@ -90,20 +96,23 @@ use iggy_gateway_kafka::group::{GroupCoordinator, GroupCoordinatorConfig, GroupH
 use iggy_gateway_kafka::listener::{ListenerConfig, SecurityProtocol, parse_brokers};
 use iggy_gateway_kafka::protocol::acl::PrincipalPermissions;
 use iggy_gateway_kafka::protocol::api::{
-    API_KEY_CREATE_TOPICS, API_KEY_DELETE_GROUPS, API_KEY_DESCRIBE_GROUPS, API_KEY_JOIN_GROUP,
-    API_KEY_LEAVE_GROUP, API_KEY_LIST_GROUPS, API_KEY_METADATA, API_KEY_OFFSET_COMMIT,
-    API_KEY_OFFSET_DELETE, API_KEY_OFFSET_FETCH, ConnectionState,
-    ERROR_COORDINATOR_LOAD_IN_PROGRESS, ERROR_GROUP_AUTHORIZATION_FAILED, ERROR_NONE,
-    ERROR_NOT_CONTROLLER, ERROR_NOT_COORDINATOR, ERROR_UNKNOWN_MEMBER_ID,
-    ERROR_UNKNOWN_TOPIC_OR_PARTITION, GatewayState, handle_connection_request,
+    API_KEY_CREATE_PARTITIONS, API_KEY_CREATE_TOPICS, API_KEY_DELETE_GROUPS, API_KEY_DELETE_TOPICS,
+    API_KEY_DESCRIBE_CLUSTER, API_KEY_DESCRIBE_GROUPS, API_KEY_JOIN_GROUP, API_KEY_LEAVE_GROUP,
+    API_KEY_LIST_GROUPS, API_KEY_METADATA, API_KEY_OFFSET_COMMIT, API_KEY_OFFSET_DELETE,
+    API_KEY_OFFSET_FETCH, API_KEY_SYNC_GROUP, ConnectionState, ERROR_COORDINATOR_LOAD_IN_PROGRESS,
+    ERROR_GROUP_AUTHORIZATION_FAILED, ERROR_NONE, ERROR_NOT_CONTROLLER, ERROR_NOT_COORDINATOR,
+    ERROR_UNKNOWN_MEMBER_ID, ERROR_UNKNOWN_TOPIC_OR_PARTITION, GatewayState, NO_CONTROLLER_ID,
+    handle_connection_request,
 };
 use iggy_gateway_kafka::server::{BoundListener, bind_listener};
 use iggy_gateway_kafka::{CoordinatorLog, GatewayConfig, KafkaGateway};
 
 use gateways::{
-    Gateway, SETTLE, TOPIC, agreed_coordinator, call, commit, connect, coordinators, create_topic,
-    eventually, fetch, gateway_config, gateway_of, heartbeat, join_and_sync, join_and_sync_for,
-    join_and_sync_within, listed, start_gateway, start_gateways,
+    Gateway, LeaseHolder, SETTLE, TOPIC, agreed_coordinator, beside_a_silent_gateway,
+    beside_a_silent_gateway_after, call, commit, connect, coordinators, create_topic, eventually,
+    fetch, gateway_config, gateway_of, gateway_without_a_controller, heartbeat, join_and_sync,
+    join_and_sync_for, join_and_sync_within, listed, named_controller, start_gateway,
+    start_gateways,
 };
 use iggy_server::{TestServer, raw_client};
 use poll_relay::PollRelay;
@@ -698,21 +707,12 @@ async fn given_two_gateways_when_creating_a_topic_should_refuse_it_off_the_contr
     let controller = eventually(SETTLE, "agreement on the controller", || async {
         let mut named = BTreeSet::new();
         for gateway in &gateways {
-            let response: MetadataResponse = call(
-                gateway.addr,
-                API_KEY_METADATA,
-                9,
-                &MetadataRequest::default(),
-            )
-            .await;
-            named.insert(response.controller_id.0);
+            named.insert(named_controller(gateway.addr).await);
         }
         let node = *named.first()?;
-        (named.len() == 1
-            && coordinators(gateways[0].addr, &["any".to_string()])
-                .await
-                .is_some())
-        .then(|| u16::try_from(node).expect("a node id"))
+        (named.len() == 1)
+            .then(|| u16::try_from(node).ok())
+            .flatten()
     })
     .await;
     let other = gateways
@@ -720,26 +720,363 @@ async fn given_two_gateways_when_creating_a_topic_should_refuse_it_off_the_contr
         .find(|gateway| gateway.node_id != controller)
         .expect("a gateway that is not the controller");
 
-    let request = CreateTopicsRequest::default().with_topics(vec![
-        CreatableTopic::default()
-            .with_name(TopicName(StrBytes::from_static_str("created")))
-            .with_num_partitions(1)
-            .with_replication_factor(1),
-    ]);
-    let refused: CreateTopicsResponse = call(other.addr, API_KEY_CREATE_TOPICS, 5, &request).await;
-    assert_eq!(refused.topics[0].error_code, ERROR_NOT_CONTROLLER);
-    let created: CreateTopicsResponse = call(
-        gateway_of(&gateways, controller).addr,
-        API_KEY_CREATE_TOPICS,
-        5,
-        &request,
-    )
-    .await;
-    assert_eq!(created.topics[0].error_code, ERROR_NONE);
+    assert_eq!(create(other.addr, "created").await, ERROR_NOT_CONTROLLER);
+    assert_eq!(
+        create(gateway_of(&gateways, controller).addr, "created").await,
+        ERROR_NONE
+    );
 
     for gateway in gateways {
         gateway.stop().await;
     }
+}
+
+/// A gateway reads who owns the log before it serves its first client. So it has no first moment
+/// in which it takes itself for the controller.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn given_a_gateway_that_starts_when_adding_partitions_should_refuse_beside_the_controller() {
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let server = TestServer::spawn(data_dir.path()).await;
+    create_topic(server.test_config()).await;
+    let sockets = [(); 2].map(|()| bind_listener("127.0.0.1:0").expect("bind ephemeral port"));
+    let addrs = [0, 1].map(|at: usize| sockets[at].local_addr().expect("local addr"));
+    let [first, second] = sockets;
+    let config = |node_id| gateway_config(node_id, listed(&addrs));
+    let controller = start_gateway(server.test_config(), config(1), first, addrs[0]).await;
+    eventually(SETTLE, "the first gateway to be the controller", || async {
+        adds_partitions(controller.addr).await.then_some(())
+    })
+    .await;
+
+    let started = start_gateway(server.test_config(), config(2), second, addrs[1]).await;
+    let until = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < until {
+        if adds_partitions(started.addr).await {
+            assert!(
+                !adds_partitions(controller.addr).await,
+                "both gateways act as the controller"
+            );
+        }
+        sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        adds_partitions(controller.addr).await,
+        "the first gateway keeps log partition 0"
+    );
+
+    started.stop().await;
+    controller.stop().await;
+}
+
+/// On a slow link a gateway reads late that another one took its place as the controller. If it went
+/// by what it read, both would change topics meanwhile.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn given_a_next_controller_that_this_one_has_not_read_when_adding_partitions_should_refuse() {
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let server = TestServer::spawn(data_dir.path()).await;
+    create_topic(server.test_config()).await;
+    let relay = PollRelay::start(&server, &[]).await;
+    let gateway = beside_a_silent_gateway(relay.config(&server)).await;
+    eventually(SETTLE, "the gateway to be the controller", || async {
+        adds_partitions(gateway.addr).await.then_some(())
+    })
+    .await;
+
+    relay.lag(Duration::from_secs(2));
+    let next = Announcement {
+        partition: 0,
+        claim: 1_000_000,
+        node_id: 2,
+    };
+    append(&server, COORDINATOR_OWNER_TOPIC, 0, next.encode()).await;
+    assert!(!adds_partitions(gateway.addr).await);
+
+    relay.lag(Duration::ZERO);
+    gateway.stop().await;
+}
+
+/// Another gateway becomes the controller while the count that this one read is on its way here. It
+/// goes by the same count, so only one of the two can add partitions to it.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn given_a_next_controller_that_went_by_the_same_count_when_adding_partitions_should_refuse()
+{
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let server = TestServer::spawn(data_dir.path()).await;
+    create_topic(server.test_config()).await;
+    let relay = PollRelay::start(&server, &[]).await;
+    let gateway = beside_a_silent_gateway_after(Duration::ZERO, relay.config(&server)).await;
+    let addr = gateway.addr;
+    eventually(SETTLE, "the gateway to add a partition", || async {
+        (grow(addr, 3, false).await == ERROR_NONE).then_some(())
+    })
+    .await;
+
+    relay.stall_read_replies(Some(GET_TOPIC_CODE));
+    let kept = relay.kept();
+    let late = tokio::spawn(async move { grow(addr, 4, false).await });
+    eventually(SETTLE, "Iggy to answer the count", || async {
+        (relay.kept() > kept).then_some(())
+    })
+    .await;
+    let next = Announcement {
+        partition: 0,
+        claim: 1_000_000,
+        node_id: 2,
+    };
+    append(&server, COORDINATOR_OWNER_TOPIC, 0, next.encode()).await;
+    let (raw, stream, topic) = (
+        raw_client(&server).await,
+        Identifier::named("kafka").expect("stream name"),
+        Identifier::named(TOPIC).expect("topic name"),
+    );
+    raw.create_partitions(&stream, &topic, 1)
+        .await
+        .expect("the next controller adds the partition");
+    relay.stall_read_replies(None);
+
+    assert_eq!(late.await.expect("an answer"), ERROR_NOT_CONTROLLER);
+    let grown = raw
+        .get_topic(&stream, &topic)
+        .await
+        .expect("read the topic");
+    assert_eq!(grown.expect("the topic").partitions_count, 4);
+    gateway.stop().await;
+}
+
+/// The controller before it can have begun to add partitions, so a new one does not go by a count
+/// until that ended. The other changes of topics do not wait.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn given_a_new_controller_when_adding_partitions_should_first_wait_for_the_one_before_it() {
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let server = TestServer::spawn(data_dir.path()).await;
+    create_topic(server.test_config()).await;
+    let handover = Duration::from_secs(4);
+    let gateway = beside_a_silent_gateway_after(handover, server.test_config()).await;
+    let addr = gateway.addr;
+    eventually(SETTLE, "the gateway to be the controller", || async {
+        (named_controller(addr).await == 1).then_some(())
+    })
+    .await;
+    let named = Instant::now();
+
+    assert_eq!(grow(addr, 3, false).await, ERROR_NOT_CONTROLLER);
+    assert_eq!(create(addr, "created").await, ERROR_NONE);
+    eventually(SETTLE, "the gateway to add a partition", || async {
+        (grow(addr, 3, false).await == ERROR_NONE).then_some(())
+    })
+    .await;
+    assert!(
+        named.elapsed() > handover / 2,
+        "waited only {:?}",
+        named.elapsed()
+    );
+    gateway.stop().await;
+}
+
+/// A lease member that never claims holds log partition 0, as Iggy holds the partitions of a
+/// gateway that crashed until its session ends.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn given_a_controller_partition_without_an_owner_when_asked_should_name_no_controller() {
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let server = TestServer::spawn(data_dir.path()).await;
+    create_topic(server.test_config()).await;
+    let (gateway, holder) =
+        gateway_without_a_controller(server.test_config(), raw_client(&server).await).await;
+    let addr = gateway.addr;
+
+    let described: DescribeClusterResponse = call(
+        addr,
+        API_KEY_DESCRIBE_CLUSTER,
+        1,
+        &DescribeClusterRequest::default(),
+    )
+    .await;
+    assert_eq!(described.controller_id.0, NO_CONTROLLER_ID);
+    assert!(!adds_partitions(addr).await);
+    assert_eq!(create(addr, "created").await, ERROR_NOT_CONTROLLER);
+    let request = DeleteTopicsRequest::default()
+        .with_topic_names(vec![TopicName(StrBytes::from_static_str(TOPIC))])
+        .with_timeout_ms(30_000);
+    let deleted: DeleteTopicsResponse = call(addr, API_KEY_DELETE_TOPICS, 5, &request).await;
+    assert_eq!(deleted.responses[0].error_code, ERROR_NOT_CONTROLLER);
+
+    holder.leave().await;
+    eventually(SETTLE, "the gateway to become the controller", || async {
+        (named_controller(addr).await == 1).then_some(())
+    })
+    .await;
+    assert_eq!(create(addr, "created").await, ERROR_NONE);
+
+    gateway.stop().await;
+}
+
+/// A newer release wrote the log partition of the controller, and the controller is gone. The
+/// gateway that is left cannot load that partition, so it never announces it.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn given_a_controller_that_is_gone_when_no_gateway_loads_its_partition_should_replace_it() {
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let server = TestServer::spawn(data_dir.path()).await;
+    create_topic(server.test_config()).await;
+    let sockets = [(); 2].map(|()| bind_listener("127.0.0.1:0").expect("bind ephemeral port"));
+    let addrs = [0, 1].map(|at: usize| sockets[at].local_addr().expect("local addr"));
+    let [socket, newer_socket] = sockets;
+    let config = |node_id| GatewayConfig {
+        coordination: CoordinationConfig {
+            announce_every: Duration::from_millis(500),
+            owner_lifetime: Duration::from_secs(2),
+            ..CoordinationConfig::default()
+        },
+        ..gateway_config(node_id, listed(&addrs))
+    };
+    let newer = start_gateway(server.test_config(), config(2), newer_socket, addrs[1]).await;
+    eventually(SETTLE, "the first gateway to be the controller", || async {
+        (named_controller(newer.addr).await == 2).then_some(())
+    })
+    .await;
+    let gateway = start_gateway(server.test_config(), config(1), socket, addrs[0]).await;
+    let record = Record {
+        claim: 1,
+        checkpoint: u64::MAX,
+        body: Body::GroupOffsetsDeleted {
+            group_id: "any".to_string(),
+        },
+    };
+    let mut payload = record.encode().expect("a record encodes").to_vec();
+    payload[0] = FORMAT_VERSION + 1;
+    append(&server, COORDINATOR_LOG_TOPIC, 0, payload.into()).await;
+    newer.stop().await;
+
+    eventually(SETTLE, "the gateway to replace the controller", || async {
+        (named_controller(gateway.addr).await == 1).then_some(())
+    })
+    .await;
+    assert_eq!(create(gateway.addr, "created").await, ERROR_NONE);
+    // It announced each of its partitions at another moment, and stays a broker until the last one
+    // of them is too old.
+    eventually(
+        SETTLE,
+        "the gateway that is gone to be no broker",
+        || async {
+            let request = MetadataRequest::default();
+            let metadata: MetadataResponse =
+                call(gateway.addr, API_KEY_METADATA, 9, &request).await;
+            let brokers = metadata.brokers.iter().map(|broker| broker.node_id.0);
+            brokers.eq([1]).then_some(())
+        },
+    )
+    .await;
+
+    gateway.stop().await;
+}
+
+/// Iggy can give a partition to a gateway that cannot load it. Its owner goes on serving it, and
+/// must not count as gone.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn given_an_owner_outside_its_share_when_it_repeats_itself_should_stay_the_coordinator() {
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let server = TestServer::spawn(data_dir.path()).await;
+    create_topic(server.test_config()).await;
+    let sockets = [(); 2].map(|()| bind_listener("127.0.0.1:0").expect("bind ephemeral port"));
+    let addrs = [0, 1].map(|at: usize| sockets[at].local_addr().expect("local addr"));
+    let [owner_socket, other_socket] = sockets;
+    let lifetime = Duration::from_secs(2);
+    let config = |node_id| GatewayConfig {
+        coordination: CoordinationConfig {
+            announce_every: Duration::from_millis(300),
+            owner_lifetime: lifetime,
+            ..CoordinationConfig::default()
+        },
+        ..gateway_config(node_id, listed(&addrs))
+    };
+    let owner = start_gateway(server.test_config(), config(1), owner_socket, addrs[0]).await;
+    let groups: Vec<String> = (0..64).map(|n| format!("group-{n}")).collect();
+    eventually(SETTLE, "the gateway to coordinate every group", || async {
+        let named = coordinators(owner.addr, &groups).await?;
+        named.iter().all(|node| *node == 1).then_some(())
+    })
+    .await;
+    // Takes the upper half of the partitions, and keeps partition 8 when the next member joins.
+    let holder = LeaseHolder::join(raw_client(&server).await, PARTITIONS as usize / 2).await;
+    let other = start_gateway(server.test_config(), config(2), other_socket, addrs[1]).await;
+    let moved = groups
+        .into_iter()
+        .find(|group| partition_of_group(group) == 8)
+        .expect("a group of partition 8");
+    let moved = [moved];
+
+    let until = Instant::now() + 2 * lifetime;
+    while Instant::now() < until {
+        let named = coordinators(other.addr, &moved).await;
+        assert_eq!(named, Some(vec![1]));
+        sleep(Duration::from_millis(50)).await;
+    }
+
+    other.stop().await;
+    owner.stop().await;
+    holder.leave().await;
+}
+
+/// After an outage of Iggy, or a jump of its clock, the last announcement of a live owner can be
+/// too old, and it repeats it only every 10 minutes.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn given_an_owner_that_counts_as_gone_when_it_reads_that_should_announce_itself_at_once() {
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let server = TestServer::spawn(data_dir.path()).await;
+    create_topic(server.test_config()).await;
+    let sockets = [(); 2].map(|()| bind_listener("127.0.0.1:0").expect("bind ephemeral port"));
+    let addrs = [0, 1].map(|at: usize| sockets[at].local_addr().expect("local addr"));
+    let [socket, _silent] = sockets;
+    let lifetime = Duration::from_secs(1);
+    let config = GatewayConfig {
+        coordination: CoordinationConfig {
+            owner_lifetime: lifetime,
+            ..CoordinationConfig::default()
+        },
+        ..gateway_config(1, listed(&addrs))
+    };
+    let gateway = start_gateway(server.test_config(), config, socket, addrs[0]).await;
+    let raw = raw_client(&server).await;
+    let announcements = || async {
+        let stream = Identifier::named(&cluster_id_stream("kafka")).expect("stream name");
+        let topic = Identifier::named(COORDINATOR_OWNER_TOPIC).expect("topic name");
+        let topic = raw.get_topic(&stream, &topic).await.ok()??;
+        u32::try_from(topic.messages_count).ok()
+    };
+    // More than one for a partition when the last ones take so long that the first ones count as
+    // gone.
+    eventually(SETTLE, "an announcement of each partition", || async {
+        (announcements().await? >= PARTITIONS).then_some(())
+    })
+    .await;
+
+    // Only another announcement shows how old the ones before are.
+    sleep(2 * lifetime).await;
+    let before = announcements().await.expect("read the topic");
+    let last = PARTITIONS - 1;
+    let other = Announcement {
+        partition: last,
+        claim: 0,
+        node_id: 2,
+    };
+    append(&server, COORDINATOR_OWNER_TOPIC, 0, other.encode()).await;
+    eventually(SETTLE, "the gateway to repeat its others", || async {
+        (announcements().await? > before + last).then_some(())
+    })
+    .await;
+    eventually(SETTLE, "the gateway to be the controller", || async {
+        (named_controller(gateway.addr).await == 1).then_some(())
+    })
+    .await;
+
+    gateway.stop().await;
 }
 
 /// Each gateway leads every partition, so a client of a gateway that crashed goes on through
@@ -1186,6 +1523,71 @@ async fn given_a_bridge_user_without_manage_servers_when_the_log_is_on_by_defaul
     assert!(log_topic.is_none(), "the gateway runs without the log");
 
     gateway.stop().await;
+}
+
+/// Without the log, the gateway with the lowest node id coordinates every group. The other one does
+/// not know the members of a group, and took a live group for an empty one.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn given_no_log_when_a_group_request_reaches_another_gateway_should_refuse_it() {
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let server = TestServer::spawn(data_dir.path()).await;
+    create_topic(server.test_config()).await;
+    let sockets = [(); 2].map(|()| bind_listener("127.0.0.1:0").expect("bind ephemeral port"));
+    let addrs = [0, 1].map(|at: usize| sockets[at].local_addr().expect("local addr"));
+    let [socket, other_socket] = sockets;
+    let config = |node_id| GatewayConfig {
+        coordinator_log: CoordinatorLog::Off,
+        ..gateway_config(node_id, listed(&addrs))
+    };
+    let coordinator = start_gateway(server.test_config(), config(1), socket, addrs[0]).await;
+    let other = start_gateway(server.test_config(), config(2), other_socket, addrs[1]).await;
+    let group = "live";
+    let (member_id, generation) = join_and_sync(coordinator.addr, group).await;
+    assert_eq!(
+        commit(coordinator.addr, group, &member_id, generation, 42, "").await,
+        ERROR_NONE
+    );
+
+    let addr = other.addr;
+    let join = JoinGroupRequest::default()
+        .with_group_id(GroupId(StrBytes::from_static_str(group)))
+        .with_session_timeout_ms(30_000)
+        .with_rebalance_timeout_ms(30_000)
+        .with_protocol_type(StrBytes::from_static_str("consumer"));
+    let joined: JoinGroupResponse = call(addr, API_KEY_JOIN_GROUP, 3, &join).await;
+    let sync = SyncGroupRequest::default()
+        .with_group_id(GroupId(StrBytes::from_static_str(group)))
+        .with_generation_id(generation)
+        .with_member_id(member_id.clone());
+    let synced: SyncGroupResponse = call(addr, API_KEY_SYNC_GROUP, 2, &sync).await;
+    let refused = [
+        ("JoinGroup", joined.error_code),
+        ("SyncGroup", synced.error_code),
+        (
+            "Heartbeat",
+            heartbeat(addr, group, &member_id, generation).await,
+        ),
+        ("LeaveGroup", leave(addr, group, &member_id).await),
+        ("OffsetCommit", commit_alone(addr, group, 7).await),
+        ("OffsetFetch", fetch(addr, group).await.0),
+        ("DescribeGroups", describe(addr, group).await),
+        ("OffsetDelete", delete_offset(addr, group).await),
+        ("DeleteGroups", delete_group(addr, group).await),
+    ];
+    for (request, code) in refused {
+        assert_eq!(code, ERROR_NOT_COORDINATOR, "{request}");
+    }
+
+    assert_eq!(
+        heartbeat(coordinator.addr, group, &member_id, generation).await,
+        ERROR_NONE
+    );
+    assert_eq!(fetch(coordinator.addr, group).await.1, 42);
+    assert_eq!(describe(coordinator.addr, group).await, ERROR_NONE);
+
+    other.stop().await;
+    coordinator.stop().await;
 }
 
 /// Iggy can take until the lease group's rebalancing timeout to hand a partition over, and the
@@ -1897,6 +2299,47 @@ impl Direct {
     }
 }
 
+/// The code of the gateway at `addr` when asked to grow [`TOPIC`] to `count` partitions, or only to
+/// check that when `validate_only`.
+async fn grow(addr: std::net::SocketAddr, count: i32, validate_only: bool) -> i16 {
+    let request = CreatePartitionsRequest::default()
+        .with_topics(vec![
+            CreatePartitionsTopic::default()
+                .with_name(TopicName(StrBytes::from_static_str(TOPIC)))
+                .with_count(count)
+                .with_assignments(None),
+        ])
+        .with_timeout_ms(30_000)
+        .with_validate_only(validate_only);
+    let response: CreatePartitionsResponse =
+        call(addr, API_KEY_CREATE_PARTITIONS, 3, &request).await;
+    response.results[0].error_code
+}
+
+/// Whether the gateway at `addr` adds partitions to a topic, as only the controller does. Asks for
+/// a check alone, so the topic stays as it is.
+async fn adds_partitions(addr: std::net::SocketAddr) -> bool {
+    match grow(addr, 3, true).await {
+        ERROR_NONE => true,
+        ERROR_NOT_CONTROLLER => false,
+        code => panic!("a third partition for a topic of two gets code {code}"),
+    }
+}
+
+/// Creates the topic `name` at the gateway at `addr`, and returns the code of the answer.
+async fn create(addr: std::net::SocketAddr, name: &'static str) -> i16 {
+    let request = CreateTopicsRequest::default()
+        .with_topics(vec![
+            CreatableTopic::default()
+                .with_name(TopicName(StrBytes::from_static_str(name)))
+                .with_num_partitions(1)
+                .with_replication_factor(1),
+        ])
+        .with_timeout_ms(30_000);
+    let response: CreateTopicsResponse = call(addr, API_KEY_CREATE_TOPICS, 5, &request).await;
+    response.topics[0].error_code
+}
+
 /// A gateway on a slow link, right after another one took `group` over and logged offset 99 for
 /// it. The slow one logged 42 before, and did not read the claim of the other one yet.
 struct SlowTakeover {
@@ -2065,9 +2508,16 @@ async fn forget_in_log(server: &TestServer, group: &str) {
 
 /// Appends `record` to the log partition of `group` with a plain client.
 async fn append_to_log(server: &TestServer, group: &str, record: &Record) {
+    let payload = record.encode().expect("a record encodes");
+    let partition = partition_of_group(group);
+    append(server, COORDINATOR_LOG_TOPIC, partition, payload).await;
+}
+
+/// Appends `payload` to `partition` of `topic`, one of the coordinator's two, with a plain client.
+async fn append(server: &TestServer, topic: &str, partition: u32, payload: Bytes) {
     let mut messages = vec![
         IggyMessage::builder()
-            .payload(record.encode().expect("a record encodes"))
+            .payload(payload)
             .build()
             .expect("a message"),
     ];
@@ -2075,8 +2525,8 @@ async fn append_to_log(server: &TestServer, group: &str, record: &Record) {
         .await
         .send_messages(
             &Identifier::named(&cluster_id_stream("kafka")).expect("stream name"),
-            &Identifier::named(COORDINATOR_LOG_TOPIC).expect("topic name"),
-            &Partitioning::partition_id(partition_of_group(group)),
+            &Identifier::named(topic).expect("topic name"),
+            &Partitioning::partition_id(partition),
             &mut messages,
         )
         .await
@@ -2103,6 +2553,14 @@ fn expiry_config(retention: Duration) -> CoordinationConfig {
         retention_check: Duration::from_hours(1),
         ..CoordinationConfig::default()
     }
+}
+
+/// The code of `DescribeGroups` at the gateway at `addr` for `group`.
+async fn describe(addr: std::net::SocketAddr, group: &'static str) -> i16 {
+    let request = DescribeGroupsRequest::default()
+        .with_groups(vec![GroupId(StrBytes::from_static_str(group))]);
+    let response: DescribeGroupsResponse = call(addr, API_KEY_DESCRIBE_GROUPS, 5, &request).await;
+    response.groups[0].error_code
 }
 
 /// A bridge config for a new Iggy user that may do all but read Iggy's metadata change log.

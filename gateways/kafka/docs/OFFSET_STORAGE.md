@@ -282,9 +282,9 @@ offsets at the next check. Do not run gateways without the log on a stream whose
 
 Without the coordinator log, offsets are shared, since the key depends only on the Kafka group id.
 Membership is not. With `IGGY_KAFKA_BROKERS`, `FindCoordinator` names one gateway for every group,
-so consumers and admin tools commit through that gateway. The cases below remain for gateways
-without the log and without that list, and for a client that sends group requests to another
-gateway.
+so consumers and admin tools commit through that gateway. The others answer each group and offset
+request with `NOT_COORDINATOR` (16). The cases below remain for gateways without the log and
+without that list.
 
 - Each gateway learns from Iggy's metadata change log which groups hold offsets. A group that one
   gateway creates lists on the others within about a second

@@ -204,9 +204,11 @@ deletion ends before the retry, the retry finds no offsets of the group. Within 
 answers 0, once, as Kafka answers the deletion that the client asked for. A later request answers
 `GROUP_ID_NOT_FOUND` (69).
 
-A gateway does not see the members on another gateway. Through a gateway where a group has no
-members, `DeleteGroups` deletes the group. `OffsetDelete` there also deletes offsets of the topics
-that those members subscribe to. Point admin tools at the gateway that the group's consumers use
+Only the coordinator of a group knows its members, so every other gateway that
+`IGGY_KAFKA_BROKERS` lists answers `NOT_COORDINATOR` (16). Kafka's admin clients ask
+`FindCoordinator` first. Gateways that do not list each other cannot do that. Through one where a
+group has no members, `DeleteGroups` deletes the group. `OffsetDelete` there also deletes offsets of
+the topics that those members subscribe to
 ([`OFFSET_STORAGE.md`](OFFSET_STORAGE.md#more-than-one-gateway)).
 
 `OffsetDelete` reads the topics that the members subscribe to from their metadata for the selected
@@ -272,7 +274,24 @@ a warning. A gateway with `IGGY_KAFKA_COORDINATOR_LOG=true` does not start. The 
   appends a claim, numbered above every claim before it, and reads on to the claim. The first
   claim with the highest number owns the partition. The owner restores the groups of the
   partition and announces itself on the topic `coordinator_owners`. Every gateway reads the
-  announcements to answer `FindCoordinator` and to name partition leaders.
+  announcements to answer `FindCoordinator` and to name the controller, the owner of partition 0.
+  A gateway that starts reads all of them before it serves its first client.
+- Two gateways that add partitions to one topic at the same time can add them twice. So before the
+  controller changes a topic, it reads whether another gateway announced partition 0 since. To add
+  partitions, it reads that again after it read the partition count, right before it writes. A
+  gateway that knows no controller changes no topic, and names controller -1.
+- A new controller adds no partitions for its first 25 seconds, and answers `NOT_CONTROLLER` (41).
+  By then the writes of the controller before it ended, so the partition count that the new one
+  reads has them. The Kafka admin client retries that code for a minute by default. The new
+  controller creates and deletes topics from the start.
+- An owner repeats its announcements every 10 minutes. When its last one is more than 15 minutes
+  older than the last one of all gateways, the owner is gone. That is at most 25 minutes after it
+  stopped. The other gateways then drop it from Metadata, and `FindCoordinator` answers
+  `COORDINATOR_NOT_AVAILABLE` (15) for its groups. An owner that crashed is replaced long before,
+  except on a partition that no other gateway can load. While no gateway can announce itself, each
+  owner stays.
+- When the owner of partition 0 is gone, the owner with the lowest node id is the controller, until
+  a gateway announces partition 0.
 - The claim counts as soon as it is in the log. The new owner reads it back while the append still
   waits for its reply, which can be late on a slow link. So the groups keep a coordinator also
   then.
@@ -341,7 +360,9 @@ a warning. A gateway with `IGGY_KAFKA_COORDINATOR_LOG=true` does not start. The 
 - Every record starts with a format version, a kind, its claim and the last checkpoint, and a
   claim's body starts with its node id, in every version. So an older gateway still sees a newer
   gateway's claim during a rolling upgrade. Any other record of a newer format stops the load, as
-  in Kafka: the older gateway does not serve that partition. An announcement reads in any version.
+  in Kafka: the older gateway does not serve that partition. When the newer gateway is gone, the
+  groups of the partition wait for one of that version. If it is partition 0, another gateway
+  becomes the controller as above. An announcement reads in any version.
 - The log topic is `persisted`: a claim that a crash of a quorum loses would let two gateways
   own one partition. So each commit and each stored generation also waits for a stable-storage
   write on a quorum. The owner topic is `replicated`. A gateway refuses a log topic that is not
@@ -369,7 +390,8 @@ the new primary starts the timeout again.
 With `IGGY_KAFKA_COORDINATOR_LOG=false`, group membership is process memory alone. With
 `IGGY_KAFKA_BROKERS`, every gateway's `FindCoordinator` then names the gateway with the lowest node
 id, so the members of a group meet on that one gateway. The other gateways answer `ListGroups`
-with no groups. While the coordinating gateway is down, the groups wait for it.
+with no groups, and every other group and offset request with `NOT_COORDINATOR` (16). While the
+coordinating gateway is down, the groups wait for it, and no gateway deletes a group.
 
 Without `IGGY_KAFKA_BROKERS`, each gateway names itself as the coordinator. A client that can
 reach two such gateways ends up in two independent groups under one name:

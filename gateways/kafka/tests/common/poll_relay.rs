@@ -55,7 +55,8 @@ const CHUNK: usize = 64 * 1024;
 /// [`Self::stall_sends`] holds, it keeps each send of messages. While [`Self::stall_reads`] holds a
 /// command code, it keeps each read with that code. It sends the kept ones on when their stall ends.
 /// Iggy then answers them late, on the connections they came in on. While
-/// [`Self::stall_send_replies`] holds, the sends pass, but not their replies. While [`Self::pace`]
+/// [`Self::stall_send_replies`] holds, the sends pass, but not their replies, and so do the reads of
+/// one kind while [`Self::stall_read_replies`] holds their command code. While [`Self::pace`]
 /// holds a rate, it passes replies back at that many bytes a second, and while [`Self::lag`] holds
 /// a time, that much later. [`Self::lose_next`] makes it lose one request. It counts the polls and
 /// the topic reads that pass, see [`Self::polls`] and [`Self::topic_reads`].
@@ -101,7 +102,7 @@ impl PollRelay {
                     let (requests, mut replies) = inbound.into_split();
                     let (mut responses, mut writes) = outbound.into_split();
                     let muted = AtomicBool::new(false);
-                    let held = (&muted, stalls.clone());
+                    let held = (&muted, stalls.clone(), &*counted);
                     let stalls = (stalled, stalls);
                     tokio::select! {
                         () = pass_requests(requests, &mut writes, stalls, &muted, &counted) => {}
@@ -159,6 +160,12 @@ impl PollRelay {
         self.stall.send_modify(|stalls| stalls.send_replies = stall);
     }
 
+    /// Starts the stall of the replies to the reads with the command code `code`, or ends it with
+    /// `None`, as [`Self::stall_send_replies`] does for sends.
+    pub fn stall_read_replies(&self, code: Option<u32>) {
+        self.stall.send_modify(|stalls| stalls.read_replies = code);
+    }
+
     /// Passes replies back at `bytes_per_second`, or as they come with `None`.
     pub fn pace(&self, bytes_per_second: Option<u64>) {
         self.pace.send_replace(bytes_per_second);
@@ -192,7 +199,7 @@ impl PollRelay {
         self.counts.polls.load(Ordering::SeqCst)
     }
 
-    /// Requests that a stall kept so far, also those that it sent on since.
+    /// Requests, and chunks of replies, that a stall kept so far, also those that it sent on since.
     pub fn kept(&self) -> usize {
         self.counts.kept.load(Ordering::SeqCst)
     }
@@ -214,6 +221,8 @@ struct Stalls {
     reads: Option<u32>,
     /// The replies on each connection that carries a send of messages.
     send_replies: bool,
+    /// The replies on each connection that carries a read with this command code.
+    read_replies: Option<u32>,
 }
 
 /// Which polls of the stalled partitions the relay keeps.
@@ -235,11 +244,21 @@ impl Stalls {
             || (self.sends && is_send(frame))
             || (self.reads.is_some() && self.reads == request_code(frame))
     }
+
+    /// Whether the replies on the connection of `frame` wait from here on.
+    fn mute(self, frame: &[u8]) -> bool {
+        (self.send_replies && is_send(frame))
+            || (self.read_replies.is_some() && self.read_replies == request_code(frame))
+    }
+
+    const fn mutes_nothing(self) -> bool {
+        !self.send_replies && self.read_replies.is_none()
+    }
 }
 
 /// Passes request frames on until a side closes. Keeps each frame that `stalls` holds for the
 /// `stalled` partitions, and sends the kept ones on, in order, once it no longer does. Sets `muted`
-/// before a send whose reply `stalls` holds. Counts each poll and each topic read in `counts`.
+/// before a request whose reply `stalls` holds. Counts each poll and each topic read in `counts`.
 async fn pass_requests(
     requests: OwnedReadHalf,
     writes: &mut OwnedWriteHalf,
@@ -286,7 +305,7 @@ async fn pass_requests(
             }
         };
         for frame in frames {
-            if is_send(&frame) && stalls.borrow().send_replies {
+            if stalls.borrow().mute(&frame) {
                 muted.store(true, Ordering::SeqCst);
             }
             if writes.write_all(&frame).await.is_err() {
@@ -320,12 +339,12 @@ async fn read_frames(mut requests: OwnedReadHalf, frames: mpsc::Sender<Vec<u8>>)
 }
 
 /// Passes replies back until a side closes, after the time that `lags` holds, at the bytes a second
-/// that `paces` holds, if any. While `muted` is set, waits first until `stalls` lets the replies to
-/// sends go.
+/// that `paces` holds, if any. While `muted` is set, waits first until `stalls` lets every reply go,
+/// and counts what it keeps in `counts`.
 async fn pass_replies(
     responses: &mut OwnedReadHalf,
     replies: &mut OwnedWriteHalf,
-    (muted, mut stalls): (&AtomicBool, watch::Receiver<Stalls>),
+    (muted, mut stalls, counts): (&AtomicBool, watch::Receiver<Stalls>, &Counts),
     paces: watch::Receiver<Option<u64>>,
     lags: watch::Receiver<Duration>,
 ) {
@@ -336,7 +355,8 @@ async fn pass_replies(
             Ok(read) => read,
         };
         if muted.load(Ordering::SeqCst) {
-            if stalls.wait_for(|now| !now.send_replies).await.is_err() {
+            counts.kept.fetch_add(1, Ordering::SeqCst);
+            if stalls.wait_for(|now| now.mutes_nothing()).await.is_err() {
                 return;
             }
             muted.store(false, Ordering::SeqCst);
