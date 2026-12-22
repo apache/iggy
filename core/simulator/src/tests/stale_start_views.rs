@@ -203,7 +203,9 @@ fn given_an_ordered_network_when_an_old_start_view_of_the_bound_view_arrives_sho
 /// A live backup probes behind a newer view: its primary stopped reaching
 /// it, and the heartbeats of a newer primary arrived instead. Then the
 /// `StartView` that opened its own view arrives a second time, with a head
-/// below the stream that the backup acknowledged since.
+/// below the stream that the backup acknowledged since. The backup never
+/// heard that the stream committed, so only its acknowledgement keeps the
+/// stream.
 fn deliver_a_start_view_of_its_own_view_to_a_probing_backup(ordered: bool) {
     const OLD_PRIMARY: u8 = 1;
     const PROBER: u8 = 3;
@@ -226,6 +228,13 @@ fn deliver_a_start_view_of_its_own_view_to_a_probing_backup(ordered: bool) {
         (0..5).all(|replica| normal_in(sim, replica, 1))
     });
 
+    // The backup gets the prepare of the stream and, from here on, nothing
+    // of its primary that names a commit point: no heartbeat and no progress
+    // probe.
+    let (old_primary, prober) = (ProcessId::Replica(OLD_PRIMARY), ProcessId::Replica(PROBER));
+    let inbound = sim.network.link_filter_mut(old_primary, prober);
+    inbound.remove(Command::Commit);
+    inbound.remove(Command::PrepareProgress);
     let reply = submit_and_wait_for_reply(
         &mut sim,
         CLIENT,
@@ -246,7 +255,6 @@ fn deliver_a_start_view_of_its_own_view_to_a_probing_backup(ordered: bool) {
 
     // The old primary keeps only the backup. The others elect a newer view,
     // which the backup hears of through heartbeats alone.
-    let (old_primary, prober) = (ProcessId::Replica(OLD_PRIMARY), ProcessId::Replica(PROBER));
     for other in OTHERS.map(ProcessId::Replica) {
         sim.network.set_link_filter(old_primary, other, false);
         sim.network.set_link_filter(other, old_primary, false);
@@ -274,10 +282,8 @@ fn deliver_a_start_view_of_its_own_view_to_a_probing_backup(ordered: bool) {
                 .is_some_and(consensus::VsrConsensus::has_observed_newer_view)
     });
 
-    // Its primary stops reaching it, so it probes behind the newer view.
-    sim.network
-        .link_filter_mut(old_primary, prober)
-        .remove(Command::Commit);
+    // Its primary does not reach it, so it probes behind the newer view, and
+    // its primary does not answer the probe.
     sim.network
         .link_filter_mut(prober, old_primary)
         .remove(Command::RequestStartView);
@@ -285,6 +291,15 @@ fn deliver_a_start_view_of_its_own_view_to_a_probing_backup(ordered: bool) {
         sim.metadata_consensus(usize::from(PROBER))
             .is_some_and(|consensus| consensus.status() == Status::Recovering)
     });
+    let commit_max = sim
+        .metadata_consensus(usize::from(PROBER))
+        .expect("the backup runs metadata")
+        .commit_max();
+    assert!(
+        commit_max < op,
+        "the backup must not know that op {op} committed, or that alone refuses the old \
+         StartView: commit {commit_max}"
+    );
 
     sim.network.resubmit(stale);
     for _ in 0..LATE_DELIVERY_STEPS {
