@@ -1818,3 +1818,51 @@ fn given_a_retraction_when_all_voters_are_available_should_wait_for_a_report() {
         ))
     );
 }
+
+#[test]
+fn given_a_node_newly_sustained_unreachable_when_reading_status_should_drop_the_cached_blocker() {
+    let mut inner = movable();
+    // Partition 0 moves off node 2 and confirms, so its move now waits for
+    // node 2 to release its copy.
+    reply(&move_partition(&mut inner, 20, 0, &[0, 1, 3], 3));
+    assert_eq!(report(&mut inner, cut(90, 5), 21).code, 0);
+    assert_eq!(report(&mut inner, confirm(91, 0b1011), 22).code, 0);
+    let record = PlacementRecord {
+        operation_id: 30,
+        request_id: 30,
+        static_roster: STATIC_ROSTER,
+        kind: PlacementKind::Evacuate {
+            node: 2,
+            incarnation: StorageIncarnation::from(0x12),
+        },
+        phase: PlacementPhase::Moving,
+        revision: inner.cluster.revision,
+        inflight: BTreeSet::new(),
+        moves_started: 0,
+        moves_completed: 0,
+        moves_abandoned: 0,
+        created_at_us: 0,
+    };
+    inner.cluster.placements.insert(30, record.clone());
+    // One missed probe: node 2 is unreachable but not yet sustained (node 1 is
+    // down too), so moving the next group off node 2 is blocked and the status
+    // caches that blocker.
+    let mut context = context(0b1001);
+    assert_eq!(
+        placement_status(&inner, &record, Some(&context)).1,
+        WireClusterBlocker::FailureBudget
+    );
+    // A second missed probe makes node 2 sustained unreachable, so the plan can
+    // waive the confirmed move's wait and take a step.
+    context.sustained_unreachable = node_mask(&[2]);
+    assert!(matches!(
+        plan(&inner, &record, &context),
+        PlacementPlan::Step(WirePlacementStep::WaiveMoveWait { node: 2, .. })
+    ));
+    assert_eq!(
+        placement_status(&inner, &record, Some(&context)).1,
+        WireClusterBlocker::None,
+        "the status must follow the plan, not the stale blocker cached before the node \
+         became sustained unreachable"
+    );
+}
