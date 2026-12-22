@@ -31,7 +31,7 @@ use crate::long_term::{
 use crate::state_machine::{Applied, MachineCommand};
 use crate::{
     ExecutorLongTermMerger, LONG_TERM_MERGE_MIN_BYTES, LONG_TERM_SEGMENTS_PRESSURE, LongTermMerger,
-    LongTermWriter, MergeError, MergePass, MergeSettled, MergeStart, SegmentMerge,
+    LongTermWriter, MergeError, MergePass, MergeSettled, MergeStart, SegmentMerge, UploadError,
 };
 use iggy_object_store::{
     InlineTierExecutor, ManifestSegment, MemoryStore, ObjectStore, PutBody, PutOptions,
@@ -476,6 +476,48 @@ async fn given_a_trim_under_a_running_merge_when_it_ends_should_retire_its_outpu
         .await
         .unwrap();
     assert_eq!(next.sources, &segments[1..]);
+}
+
+/// The store already holds a different object under the key a merge would
+/// write, as a rewrite that split around a diverged key left behind. The
+/// merge that meets it drops the registration of that key and merges the run
+/// under another one, so the log does not wedge on a divergence it would
+/// retry under the same key forever.
+#[compio::test]
+async fn given_the_merge_output_key_taken_when_merging_should_drop_the_registration_and_merge_under_another_key()
+ {
+    let (_directory, mut partition) = Box::pin(leader_with_log_of(&[1, 1, 1], 3)).await;
+    assert_eq!(partition.segment_merge_reclaim(), Some((2, 0)));
+    let (id, merge, _scope) =
+        begin_applied_merge(&mut partition, MergePass::Scan, AFTER_THE_LOG).unwrap();
+    let taken = (
+        merge.sources.first().unwrap().start_offset,
+        merge.sources.last().unwrap().end_offset,
+    );
+    assert_eq!(taken, (0, 2));
+    assert!(
+        partition
+            .long_term_log()
+            .unwrap()
+            .registration(taken.0, taken.1)
+            .is_some()
+    );
+
+    let outcome = Ok(Err(MergeError::Upload(UploadError::Diverged {
+        key: long_term_key(taken.0, taken.1, SegmentObject::Log),
+    })));
+    assert_eq!(partition.finish_segment_merge(id, outcome), None);
+
+    let (_, next, _scope) = begin_applied_merge(&mut partition, MergePass::Scan, AFTER_THE_LOG + 1)
+        .expect("the run merges under a key the store has not taken");
+    assert_eq!(
+        (
+            next.sources.first().unwrap().start_offset,
+            next.sources.last().unwrap().end_offset,
+        ),
+        (0, 1),
+        "the merge avoids the key the store holds a different object under"
+    );
 }
 
 fn apply(

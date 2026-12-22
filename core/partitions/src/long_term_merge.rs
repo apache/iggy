@@ -682,6 +682,9 @@ struct RunningMerge {
     id: u64,
     /// How many segments it merges.
     sources: usize,
+    /// The first and the last offset of the merged segment, which name its
+    /// object's key.
+    key: (u64, u64),
     /// The scope whose end stops it.
     _scope: TierScope,
 }
@@ -701,6 +704,11 @@ pub struct LongTermMerges {
     /// The first offsets of the segments whose objects were not the bytes
     /// the log committed. No merge of this view reads them again.
     quarantined: BTreeSet<u64>,
+    /// The first and last offsets of the merged segments the store already
+    /// held a different object under, as a rewrite that split around a
+    /// diverged key left behind. No merge of this view writes them again,
+    /// so a divergence is not retried forever under the same key.
+    diverged: BTreeSet<(u64, u64)>,
     /// The first offset of the last merged segment of this view, when it
     /// came out small. Only a shard's scan merges it again, so a run that
     /// grows by a segment at a time is not rewritten once for each. A log
@@ -815,6 +823,12 @@ where
             }
         };
         let sources = run.sources(self.long_term_segments()).to_vec();
+        let key = (
+            run.start_offset,
+            sources
+                .last()
+                .map_or(run.start_offset, |last| last.end_offset),
+        );
         let prefix = crate::object_prefix(self.namespace(), self.created_revision());
         let scope = TierScope::new();
         let token = scope.token();
@@ -824,6 +838,7 @@ where
         lane.running = Some(RunningMerge {
             id,
             sources: sources.len(),
+            key,
             _scope: scope,
         });
         let merge = SegmentMerge {
@@ -890,6 +905,23 @@ where
                     start_offset,
                     "the object of a long-term segment is not what the partition committed, \
                      and the segments around it are no longer merged"
+                );
+                None
+            }
+            Ok(Err(MergeError::Upload(UploadError::Diverged { .. }))) => {
+                // The store already holds a different object under the merged
+                // key, as a rewrite that split around it left behind. Its
+                // registration is dropped so it may expire, and the key is not
+                // merged again in this view, so the log does not wedge on a
+                // divergence it would retry under the same key forever.
+                let _: bool = lane.diverged.insert(running.key);
+                lane.registration = None;
+                warn!(
+                    namespace_raw,
+                    start_offset = running.key.0,
+                    end_offset = running.key.1,
+                    "the store holds a different object under the key of a merged long-term \
+                     segment, and that key is not merged again in this view"
                 );
                 None
             }
@@ -1028,12 +1060,28 @@ where
     /// expired: the log refuses its replace.
     fn best_segment_merge(&self, skipped: impl Fn(&[ManifestSegment]) -> bool) -> Option<MergeRun> {
         let segments = self.long_term_segments();
-        let expired = self.long_term_log().map_or(&[][..], LongTermLog::expired);
+        let expired = self.merge_output_keys_to_skip();
         if self.long_term_log_near_limit() {
-            MergeRun::relieving(segments, expired, skipped)
+            MergeRun::relieving(segments, &expired, skipped)
         } else {
-            MergeRun::best(segments, MergeLimits::NORMAL, expired, skipped)
+            MergeRun::best(segments, MergeLimits::NORMAL, &expired, skipped)
         }
+    }
+
+    /// The merged keys no merge of this view writes under, ascending: the
+    /// log's expired registrations, which take no replace, and the keys the
+    /// store already holds a different object under.
+    fn merge_output_keys_to_skip(&self) -> Vec<(u64, u64)> {
+        let lane = &self.long_term_merges;
+        let expired = self.long_term_log().map_or(&[][..], LongTermLog::expired);
+        let diverged = (lane.view == Some(self.consensus().view()))
+            .then_some(&lane.diverged)
+            .into_iter()
+            .flatten()
+            .copied();
+        let mut keys: BTreeSet<(u64, u64)> = expired.iter().copied().collect();
+        keys.extend(diverged);
+        keys.into_iter().collect()
     }
 
     /// The merge state of the current view. What an earlier view left is
