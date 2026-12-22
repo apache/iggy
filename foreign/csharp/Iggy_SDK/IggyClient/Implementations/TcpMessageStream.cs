@@ -1458,16 +1458,16 @@ public sealed partial class TcpMessageStream : IIggyClient, IPartitionFetchClien
     ///     sign-in and the deadline that the walk started with.
     /// </summary>
     private async Task<IReadOnlyList<T>> ReadWholeListAsync<T>(int code, Identifier[] parents,
-        PageItemReader<T> readItem, CancellationToken token)
+        PageItemReader<T> readItem, CancellationToken token, long? deadline = null)
     {
-        var deadline = Environment.TickCount64 + VsrRequestTimeoutMs;
+        var walkDeadline = deadline ?? Environment.TickCount64 + VsrRequestTimeoutMs;
         var generation = _consensusSession.Generation;
         var items = new List<T>();
         var query = WholeListQuery;
         Page<T> page;
         do
         {
-            page = await ReadPageAsync(code, parents, query, readItem, token, deadline, generation);
+            page = await ReadPageAsync(code, parents, query, readItem, token, walkDeadline, generation);
             if (page.Next is { } next && next.Equals(query.Page.Cursor))
             {
                 throw new MalformedResponseException(

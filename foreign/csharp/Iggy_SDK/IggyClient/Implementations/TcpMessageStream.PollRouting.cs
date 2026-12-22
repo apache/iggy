@@ -992,7 +992,7 @@ public sealed partial class TcpMessageStream
                 await AdmitDeferredAsync(deadline, generation, token);
                 admitted = true;
             }
-            if (await ReplicaForAsync(streamId, topicId, fenced, autoCommit, token) is { } replica)
+            if (await ReplicaForAsync(streamId, topicId, fenced, autoCommit, deadline, token) is { } replica)
             {
                 var replicaLeft = Left();
                 if (await FetchFromReplicaAsync(replica, new TopicKey(streamId, topicId),
@@ -1081,7 +1081,7 @@ public sealed partial class TcpMessageStream
                     primaries[index] = route.Route.PrimaryReplica;
                 });
                 var readers = await ReadNodesAsync(streamId, topicId, [.. targets.Select(partitionOf)], primaries,
-                    token);
+                    deadline, token);
                 return
                 [
                     .. targets.Select((target, index) => (Primary: primaries[index], Reader: readers[index],

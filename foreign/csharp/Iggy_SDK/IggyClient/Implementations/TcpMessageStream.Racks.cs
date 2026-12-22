@@ -38,10 +38,11 @@ public sealed partial class TcpMessageStream
     /// <summary>
     ///     The replica in the rack of the client that reads every target, unless a target reads from its primary or
     ///     has no cached route. A fetch that commits or starts at Next needs the primaries, which alone hold the
-    ///     stored offsets.
+    ///     stored offsets. The rack lookups share the fetch deadline, so a slow lookup never outlasts the fetch.
     /// </summary>
     private async ValueTask<byte?> ReplicaForAsync(Identifier streamId, Identifier topicId,
-        IReadOnlyList<(uint PartitionId, PollingStrategy Strategy)> targets, bool autoCommit, CancellationToken token)
+        IReadOnlyList<(uint PartitionId, PollingStrategy Strategy)> targets, bool autoCommit, long deadline,
+        CancellationToken token)
     {
         if (_configuration.ClientRack is not { } rack || autoCommit
             || targets.Any(target => target.Strategy.Kind == MessagePolling.Next))
@@ -49,7 +50,7 @@ public sealed partial class TcpMessageStream
             return null;
         }
 
-        await RefreshRacksAsync(streamId, topicId, token);
+        await RefreshRacksAsync(streamId, topicId, deadline, token);
         var partitions = targets.Select(target => target.PartitionId).ToArray();
         var nodes = new byte[partitions.Length];
         lock (_pollRoutingGate)
@@ -178,33 +179,29 @@ public sealed partial class TcpMessageStream
 
     /// <summary>The node that reads each partition, whose primaries are <paramref name="primaries" />.</summary>
     private async ValueTask<byte[]> ReadNodesAsync(Identifier streamId, Identifier topicId,
-        IReadOnlyList<uint> partitions, byte[] primaries, CancellationToken token)
+        IReadOnlyList<uint> partitions, byte[] primaries, long deadline, CancellationToken token)
     {
         if (_configuration.ClientRack is not { } rack)
         {
             return primaries;
         }
 
-        await RefreshRacksAsync(streamId, topicId, token);
+        await RefreshRacksAsync(streamId, topicId, deadline, token);
         var readers = (byte[])primaries.Clone();
         _racks.ReadNodes(rack, new TopicKey(streamId, topicId), partitions, readers, Environment.TickCount64);
         return readers;
     }
 
     /// <summary>
-    ///     The partitions of a topic of <paramref name="count" /> that a balanced send prefers: those whose primary,
-    ///     as the client last saw it, is in the rack of the client, and those whose primary it has not seen yet.
-    ///     Empty without a rack, or when no primary it saw is in the rack, so the sends spread over every partition.
+    ///     The partitions of a topic of <paramref name="count" /> that a balanced send to <paramref name="rack" />
+    ///     prefers: those whose primary, as the client last saw it, is in the rack of the client, and those whose
+    ///     primary it has not seen yet. Empty when no primary it saw is in the rack, so the sends spread over every
+    ///     partition. The caller skips the call for a client without a rack.
     /// </summary>
-    private async ValueTask<IReadOnlyList<uint>> BalancedPartitionsAsync(Identifier streamId, Identifier topicId,
-        uint count, CancellationToken token)
+    private async ValueTask<IReadOnlyList<uint>> BalancedPartitionsAsync(string rack, Identifier streamId,
+        Identifier topicId, uint count, long deadline, CancellationToken token)
     {
-        if (_configuration.ClientRack is not { } rack)
-        {
-            return [];
-        }
-
-        await RefreshNodeRacksAsync(token);
+        await RefreshNodeRacksAsync(deadline, token);
         return _racks.BalancedPartitions(rack, new TopicKey(streamId, topicId), count, Environment.TickCount64,
             partition =>
             {
@@ -222,9 +219,10 @@ public sealed partial class TcpMessageStream
     ///     Looks the racks of the nodes and the in-sync replicas of the topic up again once their cache expired. A
     ///     failed lookup leaves them empty until the next expiry, so the reads meanwhile go to the primaries.
     /// </summary>
-    private async ValueTask RefreshRacksAsync(Identifier streamId, Identifier topicId, CancellationToken token)
+    private async ValueTask RefreshRacksAsync(Identifier streamId, Identifier topicId, long deadline,
+        CancellationToken token)
     {
-        await RefreshNodeRacksAsync(token);
+        await RefreshNodeRacksAsync(deadline, token);
         var key = new TopicKey(streamId, topicId);
         if (!_racks.ClaimTopic(key, Environment.TickCount64))
         {
@@ -235,7 +233,7 @@ public sealed partial class TcpMessageStream
         try
         {
             var partitions = await ReadWholeListAsync(CommandCodes.GET_PARTITIONS_CODE, [streamId, topicId],
-                BinaryMapper.MapToPartition, token);
+                BinaryMapper.MapToPartition, token, deadline);
             foreach (var partition in partitions)
             {
                 inSync[partition.Id] = partition.InSyncMembers;
@@ -249,7 +247,7 @@ public sealed partial class TcpMessageStream
         _racks.SetTopic(key, inSync);
     }
 
-    private async ValueTask RefreshNodeRacksAsync(CancellationToken token)
+    private async ValueTask RefreshNodeRacksAsync(long deadline, CancellationToken token)
     {
         if (!_racks.ClaimNodes(Environment.TickCount64))
         {
@@ -260,7 +258,7 @@ public sealed partial class TcpMessageStream
         try
         {
             using var reply = await SendWithResponseAsync(CommandCodes.GET_NODE_RACKS_CODE, Array.Empty<byte>(),
-                token);
+                token, deadline: deadline);
             nodes = BinaryMapper.MapNodeRacks(reply.Memory.Span);
         }
         catch (Exception error) when (error is not OperationCanceledException || !token.IsCancellationRequested)
