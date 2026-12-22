@@ -29,7 +29,6 @@ import org.apache.iggy.message.PollingStrategy;
 import org.apache.iggy.partition.PartitionContext;
 import org.junit.jupiter.api.Test;
 
-import java.lang.reflect.Method;
 import java.math.BigInteger;
 import java.util.List;
 import java.util.Map;
@@ -359,15 +358,79 @@ class OffsetTrackerTest {
         assertThat(tracker.lastStoredOffset(1L)).contains(BigInteger.valueOf(5));
     }
 
-    /** A new method of the transport must reach the wrapped transport, which a default method would skip. */
+    /** Every call that stores nothing reaches the transport with its arguments, and its reply comes back unchanged. */
     @Test
-    void shouldForwardEveryMethodOfTheTransport() throws Exception {
-        Class<?> tracking = trackedTransport.getClass();
-        for (Method method : ReaderTransport.class.getMethods()) {
-            assertThat(tracking.getDeclaredMethod(method.getName(), method.getParameterTypes()))
-                    .as(method.getName())
-                    .isNotNull();
-        }
+    void shouldPassEveryCallThatStoresNothingToTheTransport() throws Exception {
+        transport.lost.add(9L);
+
+        assertThat(trackedTransport.group()).isEqualTo(transport.group());
+        assertThat(trackedTransport.metadataWatermark()).isEqualTo(transport.metadataWatermark());
+        assertThat(trackedTransport.directory()).isEqualTo(transport.directory());
+        assertThat(trackedTransport.cancelledReadsSettled()).isSameAs(transport.settled);
+
+        assertThat(trackedTransport.groups(List.of(1L, 2L)).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS))
+                .containsExactly(List.of(1L, 2L));
+        assertThat(transport.groupings).containsExactly(List.of(1L, 2L));
+
+        CompletableFuture<List<FetchedMessages>> read =
+                trackedTransport.read(FROM_NEXT, 10, false, DeferredPollOptions.defaults());
+        assertThat(read).isSameAs(transport.nextRead().reply());
+        trackedTransport.poll(2L, PollingStrategy.next(), 5, DeferredPollOptions.defaults());
+        assertThat(transport.nextRead().targets()).containsOnlyKeys(2L);
+        trackedTransport.pollContext(3L, PollingStrategy.next(), 5, DeferredPollOptions.defaults());
+        assertThat(transport.nextRead().targets()).containsOnlyKeys(3L);
+        trackedTransport.storedOffset(4L).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        assertThat(transport.lookups).containsExactly(4L);
+
+        trackedTransport.join().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        trackedTransport.leave().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        assertThat(transport.membership).containsExactly("join", "leave");
+        assertThat(trackedTransport.assignment()).isSameAs(transport.assignments.peek());
+
+        trackedTransport.abandon(5L).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        trackedTransport.abandonLost().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        assertThat(transport.abandoned).containsExactly(5L, 9L);
+
+        assertThat(tracker.lastStoredOffset(1L)).isEmpty();
+    }
+
+    /** A read from offset 0 has no offset before it, so the tracked value stays. */
+    @Test
+    void shouldKeepTheOffsetWhenTheNextReadStartsAtZero() throws Exception {
+        trackedTransport
+                .store(1L, BigInteger.valueOf(5), FakeTransport.CONTEXT)
+                .get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        Partition partition = new Partition(1L);
+        partition.baseline = BigInteger.ZERO;
+
+        tracker.forgetBeforeExpected(partition, partition);
+
+        assertThat(tracker.lastStoredOffset(1L)).contains(BigInteger.valueOf(5));
+    }
+
+    @Test
+    void shouldTrackNothingAfterADeleteWithoutATrackedOffset() throws Exception {
+        transport.offsets.put(1L, 4L);
+
+        trackedTransport.delete(1L, FakeTransport.CONTEXT).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+
+        assertThat(transport.deleted).containsExactly(1L);
+        assertThat(tracker.lastStoredOffset(1L)).isEmpty();
+    }
+
+    @Test
+    void shouldForgetOnlyTheOffsetOfTheGivenPartition() throws Exception {
+        trackedTransport
+                .store(1L, BigInteger.valueOf(7), FakeTransport.CONTEXT)
+                .get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        trackedTransport
+                .store(2L, BigInteger.valueOf(3), FakeTransport.CONTEXT)
+                .get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+
+        tracker.forget(1L);
+
+        assertThat(tracker.lastStoredOffset(1L)).isEmpty();
+        assertThat(tracker.lastStoredOffset(2L)).contains(BigInteger.valueOf(3));
     }
 
     /** A lost read records nothing, and a later read from the next offset records its end. */
