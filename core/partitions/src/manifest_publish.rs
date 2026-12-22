@@ -279,7 +279,16 @@ pub async fn put_manifest<S: ObjectStore>(
                             return Ok(ManifestPublished::Deposed { by: stored.writer });
                         }
                         check_owner(store, layout, writer, stored.writer).await?;
-                        if own.as_ref().is_some_and(|own| stored_ahead(&stored, own)) {
+                        // The ahead check holds back only a replica of this
+                        // writer's own cluster that has not caught up. A
+                        // manifest of a retired cluster the successor owns is
+                        // replaced even when it listed past the recovered
+                        // floor, so it never stays visible to peers.
+                        let same_cluster = stored.writer.cluster_uid == 0
+                            || stored.writer.cluster_uid == writer.cluster_uid;
+                        if same_cluster
+                            && own.as_ref().is_some_and(|own| stored_ahead(&stored, own))
+                        {
                             return Err(precondition_failed(key).into());
                         }
                     }
@@ -1323,6 +1332,45 @@ mod tests {
         let (retired, _) = other_manifest(40);
         wire.store
             .put(KEY, PutBody::from_bytes(retired), &PutOptions::default())
+            .await
+            .unwrap();
+
+        let published = put_manifest(
+            (&wire, &layout()),
+            KEY,
+            manifest_of(0, 10),
+            writer(0),
+            ManifestBase::Unread,
+        )
+        .await;
+
+        assert!(
+            matches!(published, Ok(ManifestPublished::Stored { .. })),
+            "{published:?}"
+        );
+        assert_eq!(stored(&wire).await.writer, writer(0));
+    }
+
+    /// The retired cluster trimmed further than the successor that owns the
+    /// bucket now has. The ahead check guards only against a replica of the
+    /// successor's own cluster, so the successor still replaces the retired
+    /// manifest and it does not stay visible to peers.
+    #[compio::test]
+    async fn given_a_manifest_of_another_cluster_ahead_of_the_owner_when_publishing_should_replace_it()
+     {
+        let wire = Wire::default();
+        claim(&wire.store, CLUSTER).await;
+        let mut retired = PartitionManifest::decode(&manifest_of(40, 20)).unwrap();
+        retired.writer = ManifestWriter {
+            cluster_uid: OTHER_CLUSTER,
+            ..writer(40)
+        };
+        wire.store
+            .put(
+                KEY,
+                PutBody::from_bytes(Bytes::from(retired.encode())),
+                &PutOptions::default(),
+            )
             .await
             .unwrap();
 
