@@ -671,3 +671,111 @@ fn given_partition_deletes_and_creates_when_walking_should_yield_ascending_ids()
     assert_eq!(walk(&sparse, Some(2), true), [1, 0]);
     assert_eq!(walk(&sparse, None, true), [4, 3, 1, 0]);
 }
+
+/// Builds a one-partition tree whose only partition has already moved into
+/// configuration epoch 1: it now lives on `members`, that epoch started in
+/// `epoch_view`, and no report of the new epoch has arrived yet.
+fn moved_partition(members: &[u8], epoch_view: u32) -> (Streams, IggyNamespace, u64) {
+    let mut inner = StreamsInner::new();
+    create_stream(&mut inner, "s");
+    let created = CreateTopicWithAssignmentsRequest {
+        request: make_topic_request(0, 1, "t"),
+        derived_options: WireOptions::empty(),
+        partitions: vec![CreatedPartitionAssignment {
+            initial_view: 0,
+            partition_id: 0,
+            consensus_group_id: 1,
+            members: Vec::new(),
+        }],
+        initial_segments_count: 1,
+    };
+    assert_eq!(
+        StateHandler::apply(&created, &mut inner, IggyTimestamp::now()).code,
+        0
+    );
+    {
+        let partition = &mut inner.items.make_mut(0, WITHOUT_OP).unwrap().topics[0].partitions[0];
+        partition.members = Some(consensus::ReplicaSet::new(members).unwrap());
+        partition.configuration_epoch = 1;
+        partition.epoch_view = epoch_view;
+    }
+    let streams: Streams = inner.into();
+    let namespace = IggyNamespace::new(0, 0, 0);
+    let created_revision = streams.created_revision_for_namespace(namespace).unwrap();
+    (streams, namespace, created_revision)
+}
+
+#[test]
+fn given_a_healthy_moved_partition_with_a_pre_move_report_when_counting_should_not_raise_an_alarm()
+{
+    // Moved to nodes 2 and 3 in epoch 1, whose floor view 0 seeds node 2.
+    let (streams, namespace, created_revision) = moved_partition(&[2, 3], 0);
+    // A report left over from before the move, when nodes 0 and 1 held the
+    // partition in epoch 0. Its view names a node that is no longer a member.
+    let stale = PartitionStatusEntry {
+        namespace: namespace.inner(),
+        created_revision,
+        configuration_epoch: 0,
+        view: 0,
+        commit: 0,
+        current_offset: 0,
+        messages_count: 0,
+        size_bytes: 0,
+        segments_count: 1,
+        in_sync_nodes: 0b0011,
+    };
+    streams.record_partition_statuses(&[stale], 9, 5, Instant::now());
+    let counts = full_pass(
+        &streams,
+        &[true, true, true, true, true],
+        Instant::now(),
+        None,
+        &mut PartitionReplicationPass::default(),
+        1,
+    )
+    .0;
+    assert_eq!(
+        counts.under_replicated, 0,
+        "a healthy moved partition is not under-replicated"
+    );
+    assert_eq!(
+        counts.below_write_quorum, 0,
+        "a healthy moved partition can still commit"
+    );
+}
+
+#[test]
+fn given_a_moved_partition_whose_new_primary_is_down_when_counting_should_report_the_write_quorum_loss()
+ {
+    // Moved to nodes 0, 1, 2 and 4 in epoch 1, whose floor view 3 seeds node 4.
+    let (streams, namespace, created_revision) = moved_partition(&[0, 1, 2, 4], 3);
+    // A report from before the move names a live old primary and a healthy set,
+    // which would hide the loss if the gauges trusted an off-epoch report.
+    let stale = PartitionStatusEntry {
+        namespace: namespace.inner(),
+        created_revision,
+        configuration_epoch: 0,
+        view: 0,
+        commit: 0,
+        current_offset: 0,
+        messages_count: 0,
+        size_bytes: 0,
+        segments_count: 1,
+        in_sync_nodes: 0b0111,
+    };
+    streams.record_partition_statuses(&[stale], 9, 5, Instant::now());
+    // Nodes 2 and 4 are down, so only two of the four members are live.
+    let counts = full_pass(
+        &streams,
+        &[true, true, false, true, false],
+        Instant::now(),
+        None,
+        &mut PartitionReplicationPass::default(),
+        1,
+    )
+    .0;
+    assert_eq!(
+        counts.below_write_quorum, 1,
+        "two live members of four cannot form the write quorum"
+    );
+}
