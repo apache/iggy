@@ -28,7 +28,7 @@ use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
 use message_bus::{AUTO_COMMIT_CLIENT_ID, MessageBus};
 use metadata::impls::metadata::StreamsFrontend;
-use metadata::stm::activation::ActivationGroupKey;
+use metadata::stm::activation::{ActivationBinding, ActivationGroupKey};
 use metadata::stm::migration::{
     ExportPhase, FrozenGroup, ImportPhase, LocalUnseal, MigrationOperation, MigrationRole,
 };
@@ -176,6 +176,7 @@ where
                 coordinator.pass = Some((operation.operation_id, sealing, now + REPEAT_INTERVAL));
             }
             let partitions = self.plane.partitions();
+            let own_slot = self.partition_consensus.self_replica_id;
             let slots = partitions.slot_namespaces(coordinator.partition_slot, PARTITION_BATCH);
             let next = coordinator.partition_slot + slots.len();
             coordinator.partition_slot = if next < partitions.slot_count() {
@@ -188,10 +189,7 @@ where
                 .flatten()
                 .filter_map(|namespace| {
                     let (key, group) = frozen_group(operation, namespace)?;
-                    let member = group
-                        .participants
-                        .iter()
-                        .find(|member| member.disk == disk)?;
+                    let member = seal_tick_participant(group, sealing, disk, own_slot)?;
                     let target = MigrationSealTarget {
                         operation_id: operation.operation_id,
                         namespace: key.namespace,
@@ -552,6 +550,26 @@ where
     }
 }
 
+/// Pick the frozen participant this node acts on during the seal tick. A seal
+/// receipt is owned by the disk that froze it, but the unseal after an abort is
+/// ordered by the current partition primary, whose disk can differ from the one
+/// frozen into the group after a replacement, so an unseal is owned by the
+/// replica slot or the partition never unseals.
+fn seal_tick_participant(
+    group: &FrozenGroup,
+    sealing: bool,
+    disk: iggy_common::StorageIncarnation,
+    slot: u8,
+) -> Option<&ActivationBinding> {
+    group.participants.iter().find(|member| {
+        if sealing {
+            member.disk == disk
+        } else {
+            member.slot == slot
+        }
+    })
+}
+
 fn frozen_group(
     operation: &MigrationOperation,
     namespace: IggyNamespace,
@@ -570,4 +588,56 @@ fn frozen_group(
         .next()
         .filter(|(key, _)| key.namespace == namespace.inner())
         .map(|(key, group)| (*key, group))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use metadata::stm::activation::ActivationRole;
+    use std::collections::BTreeMap;
+
+    fn binding(slot: u8, disk: u128) -> ActivationBinding {
+        ActivationBinding {
+            slot,
+            disk: iggy_common::StorageIncarnation::from(disk),
+            role: ActivationRole::Voter,
+        }
+    }
+
+    fn group(participants: Vec<ActivationBinding>) -> FrozenGroup {
+        FrozenGroup {
+            participants,
+            seal: None,
+            sealed_slots: 0,
+            unsealed_op: None,
+            producer_slots: 0,
+            range_conflict_slots: 0,
+            range_conflicts: BTreeMap::new(),
+            unsealed_slots: 0,
+        }
+    }
+
+    #[test]
+    fn given_a_replaced_primary_disk_when_selecting_an_unseal_participant_should_match_the_slot() {
+        // The slot-0 primary froze on disk 10 but now runs on replacement disk 99.
+        let group = group(vec![binding(0, 10), binding(1, 20)]);
+        let live_disk = iggy_common::StorageIncarnation::from(99);
+
+        assert!(
+            seal_tick_participant(&group, true, live_disk, 0).is_none(),
+            "a replaced disk owns no frozen seal receipt"
+        );
+        let member =
+            seal_tick_participant(&group, false, live_disk, 0).expect("slot still participates");
+        assert_eq!(member.slot, 0);
+    }
+
+    #[test]
+    fn given_a_matching_disk_when_selecting_a_seal_participant_should_match_the_disk() {
+        let group = group(vec![binding(0, 10), binding(1, 20)]);
+        let frozen_disk = iggy_common::StorageIncarnation::from(20);
+
+        let member = seal_tick_participant(&group, true, frozen_disk, 7).expect("disk owns");
+        assert_eq!(member.slot, 1);
+    }
 }
