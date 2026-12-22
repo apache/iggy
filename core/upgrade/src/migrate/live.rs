@@ -71,6 +71,10 @@ pub(super) trait World {
         Ok(())
     }
     async fn capture_revision(&mut self, plan: &Plan) -> Result<u64>;
+    /// Deliver a signed destination revocation that is still pending.
+    async fn deliver_revocation(&self, _plan: &Plan) -> Result<()> {
+        Ok(())
+    }
     /// Repeat prefix catch-up and pause estimation before preparing the first seal intent.
     async fn prepare_seal(&mut self, _plan: &Plan) -> Result<()> {
         Ok(())
@@ -129,6 +133,10 @@ impl World for Deployments<'_> {
             .and_then(|side| side.lock.as_mut())
             .ok_or(MigrationError::Missing)?;
         control::release_target(&self.directory, plan, target)
+    }
+
+    async fn deliver_revocation(&self, plan: &Plan) -> Result<()> {
+        self.revoke_target(plan).await
     }
 
     async fn capture_revision(&mut self, plan: &Plan) -> Result<u64> {
