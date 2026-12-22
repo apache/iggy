@@ -546,6 +546,21 @@ impl ProvenRows {
                 }
             }
         }
+        // Two valid proofs can also bind one offset to different batches
+        // without sharing a base offset: an earlier proof reaches above the
+        // base offset of a later one. Record that base offset, the first the
+        // two bind in common, so the walk stops below it.
+        let mut reach: Option<u64> = None;
+        let mut overlaps = Vec::new();
+        for (&base_offset, (proof, _)) in &proven.rows {
+            if reach.is_some_and(|reach| reach > base_offset) {
+                overlaps.push(base_offset);
+            }
+            if let Some(end) = proof.end_offset() {
+                reach = Some(reach.map_or(end, |reach| reach.max(end)));
+            }
+        }
+        proven.conflicts.extend(overlaps);
         proven
     }
 
@@ -556,13 +571,16 @@ impl ProvenRows {
         let mut batches = Vec::new();
         let mut conflict_at = None;
         while let Some((proof, placed)) = self.rows.get(&next) {
-            if self.conflicts.contains(&next) {
-                conflict_at = Some(next);
-                break;
-            }
             let Some(end) = proof.end_offset() else {
                 break;
             };
+            // Stop below the first offset two valid proofs bind to different
+            // batches. The batch that holds it is not proven, so it and the
+            // batches above it are left for the report.
+            if let Some(&offset) = self.conflicts.range(next..end).next() {
+                conflict_at = Some(offset);
+                break;
+            }
             batches.push(*placed);
             next = end;
         }

@@ -320,6 +320,75 @@ fn given_two_different_proofs_of_one_offset_when_planning_should_end_the_proven_
 }
 
 #[test]
+fn given_a_proof_that_overlaps_an_earlier_one_from_inside_it_when_planning_should_end_the_proven_range_below_the_overlap()
+ {
+    let source = three_batches();
+    let first = Object::proving(
+        id(EARLY, 2),
+        vec![
+            proof(&source, 0, 10, NOW + 10),
+            proof(&source, 1, 12, NOW + 12),
+        ],
+    )
+    .index();
+    // A proof of 11..14 overlaps 10..12 at offset 11, which both bind.
+    let diverged = Object::proving(id(EARLY, 3), vec![proof(&source, 1, 11, NOW + 99)]).index();
+
+    let recovery = plan(
+        Some(manifest(9, NOW)),
+        &scan([source, first, diverged]),
+        true,
+    );
+
+    assert_eq!(recovery.conflict_at, Some(11));
+    assert_eq!(recovery.plan.proven_end, 10);
+    assert_eq!(offsets(&recovery), []);
+    assert_eq!(
+        reasons(&recovery),
+        [
+            (10..12, DropReason::ProvenPastGap),
+            (11..14, DropReason::ProvenPastGap),
+            (12..15, DropReason::ProvenPastGap),
+            (15..16, DropReason::ProofsConflict),
+        ]
+    );
+}
+
+#[test]
+fn given_a_proof_that_overlaps_a_later_proven_batch_when_planning_should_take_up_to_it_and_end_below_the_overlap()
+ {
+    let source = three_batches();
+    let first = Object::proving(
+        id(EARLY, 2),
+        vec![
+            proof(&source, 0, 10, NOW + 10),
+            proof(&source, 1, 12, NOW + 12),
+        ],
+    )
+    .index();
+    // A proof of 13..15 overlaps 12..15 at offset 13, which both bind.
+    let diverged = Object::proving(id(EARLY, 3), vec![proof(&source, 0, 13, NOW + 99)]).index();
+
+    let recovery = plan(
+        Some(manifest(9, NOW)),
+        &scan([source, first, diverged]),
+        true,
+    );
+
+    assert_eq!(recovery.conflict_at, Some(13));
+    assert_eq!(recovery.plan.proven_end, 12);
+    assert_eq!(offsets(&recovery), [(10, 2)]);
+    assert_eq!(
+        reasons(&recovery),
+        [
+            (12..15, DropReason::ProvenPastGap),
+            (13..15, DropReason::ProvenPastGap),
+            (15..16, DropReason::ProofsConflict),
+        ]
+    );
+}
+
+#[test]
 fn given_claims_on_one_offset_when_planning_should_keep_the_higher_view_then_the_later_life_then_the_later_object()
  {
     let objects = [
