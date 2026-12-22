@@ -578,3 +578,120 @@ async fn given_an_overdue_probe_when_probing_again_should_withhold_evidence_unti
     assert_eq!(sent(4).0, 2);
     assert!(carries_evidence(4), "the reply restores the evidence");
 }
+
+/// A probe carries the metadata configuration epoch of its primary. A backup
+/// in a newer epoch must not refresh its admission from a primary still in the
+/// old one, or a revoked user keeps writing past the freshness window.
+#[compio::test]
+async fn given_a_metadata_probe_from_another_configuration_epoch_should_not_credit_admission() {
+    let (shard, _inbox) = owner_at::<PingPongSuperblock>(None, 1, 3, 0);
+    let consensus = shard.plane.metadata().consensus.as_ref().unwrap();
+    let frontier = shard.plane.metadata().applied_frontier();
+    let epoch = shard.bus.monotonic_now();
+    let mut probe = probe_header(consensus, 100);
+    probe.replica = 0;
+    probe.quorum_age_ns = 0;
+    probe.configuration_epoch = consensus.configuration_epoch() + 1;
+    let mut previous = probe;
+    previous.nonce -= 1;
+    shard.on_primary_rebalance(previous, Vec::new()).await;
+    shard.on_primary_rebalance(probe, Vec::new()).await;
+    assert!(
+        !frontier.partition_requests_allowed(epoch),
+        "a probe from another configuration epoch gives no freshness credit"
+    );
+
+    probe.configuration_epoch = consensus.configuration_epoch();
+    probe.nonce += 1;
+    let mut matching_previous = probe;
+    matching_previous.nonce -= 1;
+    shard
+        .on_primary_rebalance(matching_previous, Vec::new())
+        .await;
+    shard.on_primary_rebalance(probe, Vec::new()).await;
+    assert!(
+        frontier.partition_requests_allowed(epoch),
+        "the same evidence in this epoch opens admission"
+    );
+}
+
+/// A reply carries the configuration epoch of the probe it answers. A primary
+/// that has entered a new epoch must not credit admission from a voter still
+/// in the old one.
+#[compio::test]
+async fn given_a_metadata_reply_from_another_configuration_epoch_should_not_credit_admission() {
+    let (shard, _inbox) = owner_at::<PingPongSuperblock>(None, 0, REPLICAS, 0);
+    let consensus = shard.plane.metadata().consensus.as_ref().unwrap();
+    let frontier = shard.plane.metadata().applied_frontier();
+    let epoch = shard.bus.monotonic_now();
+    shard.tick_primary_rebalance().await;
+    shard.bus.now.set(Some(epoch + Duration::from_secs(3)));
+    let now = shard.bus.monotonic_now();
+    let mut reply = shard.bus.sent.borrow()[0].1;
+    reply.replica = 1;
+    reply.kind = PrimaryRebalanceKind::MetadataReply;
+    reply.ready = 0;
+    reply.configuration_epoch = consensus.configuration_epoch() + 1;
+    shard.on_primary_rebalance(reply, Vec::new()).await;
+    assert!(
+        !frontier.partition_requests_allowed(now),
+        "a reply from another configuration epoch gives no freshness credit"
+    );
+
+    reply.configuration_epoch = consensus.configuration_epoch();
+    shard.on_primary_rebalance(reply, Vec::new()).await;
+    assert!(
+        frontier.partition_requests_allowed(now),
+        "the same reply in this epoch opens admission"
+    );
+}
+
+/// A backup holds a probe whose commit it has not applied. Once that probe's
+/// evidence outruns the freshness window, a later probe of a higher commit
+/// takes its place instead of being thrown away, so admission reopens the
+/// moment the backup catches up.
+#[compio::test]
+async fn given_an_expired_held_probe_when_a_fresh_probe_arrives_should_credit_the_fresh_evidence() {
+    let (shard, _inbox) = owner_at::<PingPongSuperblock>(None, 1, 3, 0);
+    let consensus = shard.plane.metadata().consensus.as_ref().unwrap();
+    let frontier = shard.plane.metadata().applied_frontier();
+    let epoch = shard.bus.monotonic_now();
+    let mut probe = probe_header(consensus, 100);
+    probe.replica = 0;
+    probe.quorum_age_ns = 0;
+    let mut previous = probe;
+    previous.nonce -= 1;
+    probe.commit = COMMITTED;
+    shard.on_primary_rebalance(previous, Vec::new()).await;
+    shard.on_primary_rebalance(probe, Vec::new()).await;
+
+    // The held probe ages past the window while probes keep arriving for the
+    // commit the backup still cannot apply.
+    let stale = FRESHNESS_WINDOW + Duration::from_secs(1);
+    shard.bus.now.set(Some(epoch + stale));
+    probe.nonce += 1;
+    shard.on_primary_rebalance(probe, Vec::new()).await;
+
+    // The primary commits past it and probes for the new commit with fresh
+    // evidence, which replaces the expired held probe.
+    probe.nonce += 1;
+    probe.commit = COMMITTED + 1;
+    shard.on_primary_rebalance(probe, Vec::new()).await;
+
+    frontier.advance(COMMITTED + 1);
+    shard.tick_primary_rebalance().await;
+
+    let now = epoch + stale;
+    assert!(
+        frontier.partition_requests_allowed(
+            (now + FRESHNESS_WINDOW)
+                .checked_sub(Duration::from_nanos(1))
+                .unwrap()
+        ),
+        "the fresh probe replaces the expired held one and credits admission"
+    );
+    assert!(
+        !frontier.partition_requests_allowed(now + FRESHNESS_WINDOW),
+        "the credit is that of the fresh probe, not the expired held one"
+    );
+}

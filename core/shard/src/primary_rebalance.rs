@@ -2101,6 +2101,13 @@ where
             self.reply_target_challenge(consensus, header).await;
             return;
         }
+        if header.kind == PrimaryRebalanceKind::MetadataProbe
+            && header.configuration_epoch != consensus.configuration_epoch()
+        {
+            // Evidence of touch with the quorum of another configuration epoch
+            // cannot keep this node's admission open across the voter change.
+            return;
+        }
         if header.kind != PrimaryRebalanceKind::MetadataProbe && consensus_ready(consensus) {
             // A probe the inbox refused expires the coordinator's move after
             // `PROBE_TIMEOUT`.
@@ -2184,6 +2191,11 @@ where
         if consensus.is_primary() && consensus_ready(consensus) {
             if metadata_target::is_challenge(header.nonce) {
                 self.record_target_reply(consensus, &header, now);
+                return;
+            }
+            if header.configuration_epoch != consensus.configuration_epoch() {
+                // A reply from another configuration epoch stands for touch
+                // with a quorum this node no longer belongs to.
                 return;
             }
             let (answered, evidence) = {
@@ -2752,13 +2764,23 @@ where
                 let _: bool = self.credit_partition_admission(consensus, now, evidence_age);
             }
             Some(false) => {
+                let freshness_window = self
+                    .plane
+                    .metadata()
+                    .applied_frontier()
+                    .partition_freshness_window();
                 let held = &mut self.primary_rebalance.borrow_mut().held_probe;
                 // The commit of an earlier probe is applied first. A backup
                 // that applies later than the next probe arrives would never
                 // reach the commit of the newest one. A probe of the same
-                // commit takes the place when its evidence is younger.
+                // commit takes the place when its evidence is younger. A held
+                // probe past the freshness window can no longer credit when its
+                // commit lands, so a fresh probe takes the place rather than
+                // wait behind it.
                 if held.is_none_or(|held| {
                     held.view != header.view
+                        || freshness_window
+                            .is_some_and(|window| held.evidence_age_at(now) >= window)
                         || (held.commit == header.commit
                             && evidence_age < held.evidence_age_at(now))
                 }) {
@@ -2793,15 +2815,23 @@ where
         let Some(probe) = self.primary_rebalance.borrow().held_probe else {
             return;
         };
+        let now = self.bus.monotonic_now();
+        let expired = self
+            .plane
+            .metadata()
+            .applied_frontier()
+            .partition_freshness_window()
+            .is_some_and(|window| probe.evidence_age_at(now) >= window);
         let applied = (probe.view == consensus.view())
             .then(|| self.applied_probe_commit(consensus, probe.view, probe.commit))
             .flatten();
-        if applied == Some(false) {
+        // A probe whose evidence outran the window credits nothing once its
+        // commit lands, so drop it rather than wait and block a fresher one.
+        if applied == Some(false) && !expired {
             return;
         }
         self.primary_rebalance.borrow_mut().held_probe = None;
-        if applied == Some(true) {
-            let now = self.bus.monotonic_now();
+        if applied == Some(true) && !expired {
             let _: bool =
                 self.credit_partition_admission(consensus, now, probe.evidence_age_at(now));
         }
