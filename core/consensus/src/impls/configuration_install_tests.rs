@@ -289,6 +289,28 @@ fn given_an_entered_group_when_its_state_is_written_and_its_log_certified_should
 }
 
 #[test]
+fn given_a_replica_that_still_installs_a_transfer_when_entering_the_target_should_wait_for_its_end()
+{
+    let mut consensus = voter(0, &[0, 1, 2]);
+    let target = target_configuration(&[0, 1, 3]);
+    for stage in [
+        StateTransferStage::AwaitingTarget,
+        StateTransferStage::Fetching,
+        StateTransferStage::Installing,
+    ] {
+        consensus.set_state_transfer_stage(stage);
+    }
+    assert_eq!(
+        consensus.enter_configuration(target, 1),
+        Err(EntryError::Installing)
+    );
+
+    consensus.set_state_transfer_stage(StateTransferStage::Idle);
+    consensus.enter_configuration(target, 1).expect("enters");
+    assert_eq!(consensus.configuration(), target);
+}
+
+#[test]
 fn given_a_source_that_committed_its_cut_when_entering_the_target_should_start_every_vote_over() {
     let mut consensus = voter(0, &[0, 1, 2]);
     consensus.set_view(4);

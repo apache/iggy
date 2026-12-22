@@ -26,8 +26,10 @@ use super::{
     ABANDON_MOVE, AppliedAbandon, AppliedCut, CONFIRM_GROUP, CUT_GROUP, GroupAbandon, GroupConfirm,
     GroupCut, HANDOVER_MACHINE, Handover,
 };
-use crate::IggyPartition;
-use crate::iggy_partition::tests::{test_partition_on_shared_bus, test_partition_with_replicas};
+use crate::iggy_partition::tests::{
+    checksummed_segment_prepare, repair_config, test_partition_on_shared_bus,
+    test_partition_with_replicas,
+};
 use crate::state_machine::tests::{commit_all, head, partition_path, refusal};
 use crate::state_machine::{Applied, MachineCommand, PartitionStateMachine};
 use crate::state_transfer::{
@@ -35,15 +37,25 @@ use crate::state_transfer::{
     ConsumerOffsetsWireError,
 };
 use crate::tiered_floor::AdvanceTieredFloor;
-use consensus::{ConfigurationEpoch, GroupConfiguration, ReplicaSet, Sequencer, target_view_after};
-use iggy_binary_protocol::{Operation, PrepareHeader};
-use iggy_common::{IggyError, StorageIncarnation};
+use crate::{
+    IggyPartition, ManifestBase, ManifestPublishOutcome, ManifestPublished, PartitionIoStep,
+};
+use consensus::{
+    ConfigurationEpoch, GroupConfiguration, ReplicaSet, Sequencer, VsrAction, target_view_after,
+};
+use iggy_binary_protocol::{Command, Operation, PrepareHeader, StartViewChangeHeader};
+use iggy_common::{IggyError, IggyTimestamp, StorageIncarnation};
+use iggy_object_store::ManifestWriter;
 use journal::Journal;
 use message_bus::MessageBus;
 use server_common::iobuf::Frozen;
+use server_common::{Message, MessageBag};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 const AUTHORIZED_OP: u64 = 41;
+/// The member of the source `[0, 1, 2]` that the target `[0, 1, 3]` drops.
+const OUTGOING_MEMBER: u8 = 2;
 /// Magic, group, incarnation and op ahead of the offsets artifact in a receipt checkpoint.
 const RETRY_CHECKPOINT_IDENTITY_LEN: usize = 4 + 3 * size_of::<u64>();
 
@@ -423,6 +435,20 @@ fn abandon_of<B: MessageBus>(partition: &IggyPartition<B>) -> GroupAbandon {
     }
 }
 
+fn start_view_change(view: u32, replica: u8) -> MessageBag {
+    MessageBag::StartViewChange(
+        Message::<StartViewChangeHeader>::new(size_of::<StartViewChangeHeader>()).transmute_header(
+            |_, header: &mut StartViewChangeHeader| {
+                header.command = Command::StartViewChange;
+                header.size =
+                    u32::try_from(size_of::<StartViewChangeHeader>()).expect("header size");
+                header.view = view;
+                header.replica = replica;
+            },
+        ),
+    )
+}
+
 fn cut(source: u64, target: u64, nodes: &[u8], designated: u8) -> GroupCut {
     let incarnations: Vec<_> = nodes
         .iter()
@@ -606,6 +632,99 @@ async fn given_a_cut_journaled_in_an_earlier_view_when_entering_at_the_recorded_
 }
 
 #[compio::test]
+async fn given_deferred_source_votes_when_entering_the_target_should_drop_incoming_and_outgoing_votes()
+ {
+    let mut partition = with_handover(test_partition_on_shared_bus(3));
+    let first = cut(0, 1, &[0, 1, 3], 0);
+    partition.begin_handover_drain(Instant::now() + Duration::from_secs(60));
+    let request = partition.cut_request(&first, 1).expect("cut request");
+    Box::pin(partition.on_request(request, None)).await;
+    commit_all(&mut partition).await;
+    let target_view = target_view_after(
+        partition.consensus().view(),
+        first.target.members().nodes(),
+        first.designated_node(),
+    )
+    .expect("target view");
+    // Source view changes can climb past the target's first view before this
+    // copy learns the cut.
+    partition.consensus_mut().set_view(target_view);
+    partition.consensus().set_log_view(target_view);
+    partition.set_io_notifier(
+        Rc::new(|_, _| {}),
+        crate::largest_legal_job_charge().unwrap(),
+    );
+    partition.defer_wire_actions(vec![VsrAction::SendStartViewChange {
+        view: target_view,
+        group: partition.namespace().inner(),
+    }]);
+    partition.defer_view_transition(start_view_change(target_view + 1, OUTGOING_MEMBER));
+
+    partition
+        .enter_cut_target(target_view)
+        .expect("enters the target");
+
+    assert!(
+        !matches!(
+            partition.resume_io(&repair_config()).await,
+            PartitionIoStep::Transition(_) | PartitionIoStep::WireActions(_)
+        ),
+        "a vote of the source group replayed into the target"
+    );
+    assert!(!partition.read_history_is_changing());
+}
+
+#[compio::test]
+async fn given_a_manifest_publish_in_flight_when_entering_the_target_at_its_view_should_drop_it() {
+    let mut partition = with_handover(test_partition_on_shared_bus(3));
+    partition.set_places_batches(true);
+    let first = cut(0, 1, &[0, 1, 3], 0);
+    partition.begin_handover_drain(Instant::now() + Duration::from_secs(60));
+    let request = partition.cut_request(&first, 1).expect("cut request");
+    Box::pin(partition.on_request(request, None)).await;
+    commit_all(&mut partition).await;
+    let target_view = target_view_after(
+        partition.consensus().view(),
+        first.target.members().nodes(),
+        first.designated_node(),
+    )
+    .expect("target view");
+    // A source view change made this copy the source primary in the view that
+    // has the number of the target's first view.
+    partition.consensus_mut().set_view(target_view);
+    let now = IggyTimestamp::now();
+    let (job, ..) = partition
+        .begin_manifest_publish(now)
+        .expect("the source primary publishes");
+
+    partition
+        .enter_cut_target(target_view)
+        .expect("enters the target");
+    assert!(partition.manifest_awaits_first_pass());
+    let deposed: ManifestPublishOutcome = Ok(Ok(ManifestPublished::Deposed {
+        by: ManifestWriter {
+            cluster_uid: 0,
+            configuration_epoch: 0,
+            view: target_view + 1,
+        },
+    }));
+    partition.finish_manifest_publish(job, &deposed, now);
+
+    let (_, manifest, base, _) = partition
+        .begin_manifest_publish(now)
+        .expect("the target primary stores its first manifest");
+    assert_eq!(
+        (manifest.writer.configuration_epoch, manifest.writer.view),
+        (first.target.epoch().into(), target_view)
+    );
+    assert_eq!(
+        base,
+        ManifestBase::Unread,
+        "a new primary reads the store first"
+    );
+}
+
+#[compio::test]
 async fn given_a_learner_journal_when_metadata_names_the_cut_should_advance_the_commit_only_over_a_suffix_chained_to_it()
  {
     let first = cut(0, 1, &[0, 1, 3], 0);
@@ -676,6 +795,32 @@ fn given_a_confirmed_copy_when_its_history_is_quarantined_should_witness_nothing
 }
 
 #[compio::test]
+async fn given_an_applied_cut_when_the_wal_has_not_synced_it_should_not_count_on_it_after_a_restart()
+ {
+    let directory = tempfile::tempdir().expect("directory");
+    let mut copy = test_partition_with_replicas(3);
+    copy.set_partition_dir(partition_path(&directory));
+    copy.open_persistence().await.expect("opens");
+    let mut handover = Handover::default();
+    apply_cut(&mut handover, 1, &cut(0, 1, &[0, 1, 3], 0));
+    copy.register_state_machine(Box::new(handover))
+        .expect("registers");
+    let persistence = Rc::clone(copy.persistence.as_ref().expect("opened"));
+    let prepare = checksummed_segment_prepare(1, 0, 0, b"cut");
+    persistence
+        .append(prepare.into_frozen(), false)
+        .expect("appends");
+    assert!(persistence.start());
+    Rc::clone(&persistence).run().await;
+    assert!(!copy.cut_survives_restart(), "written but not synced");
+
+    persistence.sync();
+    assert!(persistence.start());
+    Rc::clone(&persistence).run().await;
+    assert!(copy.cut_survives_restart());
+}
+
+#[compio::test]
 async fn given_a_staged_learner_when_the_primary_commits_past_it_should_report_it_staged_only_within_the_lag()
  {
     let mut partition = with_handover(test_partition_with_replicas(1));
@@ -713,10 +858,10 @@ async fn given_a_staged_learner_when_the_primary_commits_past_it_should_report_i
 }
 
 #[compio::test]
-async fn given_an_empty_group_when_a_learner_takes_its_view_should_count_it_staged_until_an_op_commits()
+async fn given_an_empty_group_when_a_learner_confirms_it_should_count_it_staged_until_an_op_commits()
  {
     let mut partition = with_handover(test_partition_with_replicas(1));
-    partition.note_view_served(3);
+    partition.note_staged(3, 0);
     assert!(
         partition.learner_staged(3, 0),
         "nothing committed is all the history"
@@ -732,9 +877,10 @@ async fn given_an_empty_group_when_a_learner_takes_its_view_should_count_it_stag
         .expect("advance request");
     Box::pin(partition.on_request(write, None)).await;
     commit_all(&mut partition).await;
-    assert!(!partition.learner_staged(3, 0), "the view holds no op");
-    partition.note_view_served(4);
-    assert!(!partition.learner_staged(4, 0), "the view holds no op");
+    assert!(
+        !partition.learner_staged(3, 1),
+        "an empty prefix holds no op"
+    );
 }
 
 /// Registered the way every builder does it. Boxed: a partition is large.
