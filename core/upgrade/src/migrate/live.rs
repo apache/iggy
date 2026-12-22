@@ -82,6 +82,13 @@ pub(super) trait World {
     async fn perform(&mut self, plan: &Plan, intent: &MigrationIntent) -> Result<Outcome>;
 }
 
+/// Whether a destination check at the grant step proves the destination
+/// changed, as opposed to a transient failure to reach it. Only a real change
+/// withholds the grant; a transient error is retried within the pause budget.
+pub(super) const fn grant_target_changed(error: &MigrationError) -> bool {
+    matches!(error, MigrationError::Changed(_))
+}
+
 pub(super) struct Destination<'a> {
     pub target: &'a Deployment,
     pub settings: &'a Settings,
@@ -799,9 +806,19 @@ impl<'a> Deployments<'a> {
                 if plan.cancel_requested
                     || status.phase != Phase::Sealed
                     || status.manifest != plan.seal()?
-                    || self.prepared_target(plan).await.is_err()
                 {
                     return Ok(Outcome::Withheld);
+                }
+                match self.prepared_target(plan).await {
+                    Ok(_) => {}
+                    Err(error) if grant_target_changed(&error) => {
+                        tracing::warn!(%error, "Withholding the grant: the destination no longer matches the transfer");
+                        return Ok(Outcome::Withheld);
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "The destination is unreachable at the grant step. Resume to retry");
+                        return Err(error);
+                    }
                 }
                 drop(control::signing_key(&self.directory, &plan.plan)?);
                 MigrationDecision::Grant {
@@ -1880,5 +1897,18 @@ mod tests {
         assert!(check_partition_count(2, 1).is_err());
         assert!(check_partition_count(1, 1).is_ok());
         assert!(check_partition_count(0, 0).is_ok());
+    }
+
+    #[test]
+    fn given_a_destination_check_at_grant_should_withhold_only_on_a_real_change() {
+        assert!(grant_target_changed(&MigrationError::Changed("inventory")));
+        assert!(!grant_target_changed(&MigrationError::Unreachable {
+            deployment: PathBuf::from("destination"),
+            reason: "connection reset".into(),
+        }));
+        assert!(!grant_target_changed(&MigrationError::Pending));
+        assert!(!grant_target_changed(&MigrationError::Client(
+            IggyError::ClusterOperationNotFound
+        )));
     }
 }

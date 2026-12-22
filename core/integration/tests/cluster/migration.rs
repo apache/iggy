@@ -527,12 +527,48 @@ async fn verify_interruption(point: MigrationInterruption) {
         .await;
         return;
     }
+    verify_fenced_destination_loss(
+        &mut target,
+        &source_path,
+        &source_client,
+        (&stream, &topic),
+        &key,
+    )
+    .await;
+}
+
+async fn verify_fenced_destination_loss(
+    target: &mut TestHarness,
+    source_path: &Path,
+    source_client: &IggyClient,
+    (stream, topic): (&Identifier, &Identifier),
+    key: &Path,
+) {
     target
         .kill_cluster()
         .expect("stop every destination process");
-    let resumed = migrate::execute(&source_path, Action::Resume).await;
-    assert_eq!(resumed.unwrap(), Terminal::Cancelled);
-    write()
+    // A dropped destination cannot be told apart from a permanent loss on
+    // one attempt, so the grant step reports it unreachable rather than
+    // granting or cancelling. The source primary unfences itself once the
+    // seal pause budget expires, and the resume after that cancels cleanly.
+    let resumed = migrate::execute(source_path, Action::Resume).await;
+    assert!(
+        matches!(resumed, Err(MigrationError::Unreachable { .. })),
+        "a lost destination must not grant or cancel on the first resume: {resumed:?}"
+    );
+    let deadline = Instant::now() + PAUSE_EXPIRY;
+    while probe_write(source_client, stream, topic).await.is_err() {
+        assert!(
+            Instant::now() < deadline,
+            "the source primary kept the pause past its deadline"
+        );
+        sleep(Duration::from_millis(250)).await;
+    }
+    assert_eq!(
+        migrate::execute(source_path, Action::Resume).await.unwrap(),
+        Terminal::Cancelled
+    );
+    probe_write(source_client, stream, topic)
         .await
         .expect("the source resumes after destination loss");
     assert!(!key.exists());
