@@ -242,10 +242,7 @@ public final class TcpConnectionString {
                 }
                 tlsCaFile = value;
             } else if (CLIENT_RACK_OPTION.equals(name)) {
-                if (value.isEmpty()) {
-                    throw invalid("option 'client_rack' must not be empty");
-                }
-                clientRack = value;
+                clientRack = parseClientRack(value);
             } else {
                 // Rejected rather than ignored, so that an option is never silently dropped.
                 throw new IggyInvalidArgumentException("Unsupported option '" + name
@@ -267,6 +264,13 @@ public final class TcpConnectionString {
             throw invalid("option '" + name + "' must be true or false");
         }
         return "true".equals(value);
+    }
+
+    private static String parseClientRack(String value) {
+        if (value.isEmpty()) {
+            throw invalid("option 'client_rack' must not be empty");
+        }
+        return value;
     }
 
     /** Keeps the password out of logs. */

@@ -86,6 +86,7 @@ final class PollRouter {
 
     static final Duration POLL_TIMEOUT = Duration.ofSeconds(30);
     static final int MAX_CONCURRENT_DIALS = 4;
+    static final long RETRY_INTERVAL_MILLIS = 50;
     // Deferred polls and fetches together, as MAX_DEFERRED_REQUESTS in core/sdk/src/driver.rs.
     private static final int MAX_DEFERRED_REQUESTS = 64;
     private static final int MAX_ROUTE_LOOKUPS_IN_FLIGHT = 16;
@@ -96,7 +97,6 @@ final class PollRouter {
 
     private static final int MAX_CONNECTIONS = 256;
     private static final int MAX_PENDING_POLLS = 4096;
-    static final long RETRY_INTERVAL_MILLIS = 50;
     private static final long MAX_RETRY_INTERVAL_MILLIS = 1000;
     private static final long MAX_REDIAL_MILLIS = 2000;
 
