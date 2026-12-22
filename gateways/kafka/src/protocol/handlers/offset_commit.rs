@@ -21,12 +21,15 @@
 //! (`docs/OFFSET_STORAGE.md`). The response has no top-level error, so a group answer goes on
 //! every partition.
 //!
-//! With the coordinator log, each offset is also appended to the log with its metadata, and the
-//! commit counts only once the log holds it. The log answers `OffsetFetch`. A partition that
-//! Iggy's change log shows appends at once with the Iggy store, as Kafka checks a commit against
-//! its metadata and writes once. Any other appends once Iggy stored it, since that store checks
-//! the topic and the partition, and once the change log shows the topic. So each logged offset
-//! names its topic's incarnation, and a late deletion of an older topic of that name leaves it.
+//! With the coordinator log, each offset goes to the log first, with its metadata, and to Iggy once
+//! the log holds it. The log answers `OffsetFetch`, and Iggy answers for a partition that the log
+//! holds nothing of. Only the log tells a gateway that it lost the group, so one that did changes
+//! nothing in Iggy.
+//!
+//! A partition that Iggy's change log shows is logged at once, as Kafka checks a commit against its
+//! metadata. Any other is looked up in Iggy first, and logged once the change log shows the topic.
+//! So each logged offset names its topic's incarnation, and a late deletion of an older topic of
+//! that name leaves it.
 //!
 //! A principal commits only to topics it may read in Iggy (`commit_access`), checked against the
 //! change log's ids before any store. Elsewhere the partition gets `GROUP_AUTHORIZATION_FAILED`
@@ -134,21 +137,18 @@ pub async fn handle(
             if let Some(principal) = principal {
                 log_refusal(principal, &request, &topics);
             }
-            let topics = if let Some(coordination) = coordination {
-                commit_logged(
+            if let Some(coordination) = coordination {
+                let logged = LoggedCommit {
                     bridge,
                     coordination,
-                    &committer,
-                    &request,
-                    &planned,
-                    topics,
-                    &calls,
-                )
-                .await
+                    committer: &committer,
+                    request: &request,
+                    calls: &calls,
+                };
+                logged.run(planned, &mut topics).await;
             } else {
                 store_in_iggy(bridge, &request, &planned, &calls, &mut topics).await;
-                topics
-            };
+            }
             append_to_consumer_offsets(bridge, &request, &topics);
             topics
         }
@@ -332,6 +332,7 @@ fn log_refusal(
 }
 
 /// One requested partition that passed the gateway's own checks.
+#[derive(Clone, Copy)]
 struct Planned<'a> {
     /// Where its code goes: (topic, partition) in the answer.
     at: (usize, usize),
@@ -339,59 +340,100 @@ struct Planned<'a> {
     index: u32,
 }
 
-/// Stores each offset of `plans` in Iggy and appends it to the coordinator log, with its
-/// metadata, as a commit of `committer`. A partition gets the log's code when the append fails,
-/// since the commit counts only in the log.
-async fn commit_logged(
-    bridge: &IggyBridge,
-    coordination: &Coordination,
-    committer: &CommitRequest,
-    request: &OffsetCommitRequest,
-    plans: &[Planned<'_>],
-    mut topics: Vec<OffsetCommitResponseTopic>,
-    calls: &OffsetCalls,
-) -> Vec<OffsetCommitResponseTopic> {
-    let log = |offsets| log_offsets(coordination, committer, offsets, calls);
-    let shapes = request_shapes(request, &bridge.topic_shapes().borrow());
-    let (checked, unchecked): (Vec<&Planned<'_>>, Vec<&Planned<'_>>) =
-        plans.iter().partition(|planned| {
-            shapes[planned.at.0].is_some_and(|shape| planned.index < shape.partitions)
-        });
-    let commit_timestamp_ms = unix_millis();
-    let ((), logged) = tokio::join!(
-        store_in_iggy(bridge, request, plans, calls, &mut topics),
-        log(logged_offsets(
-            request,
-            &checked,
-            &shapes,
-            commit_timestamp_ms
-        )),
-    );
-    if let Err(code) = logged {
-        set_code(&mut topics, &checked, code);
+/// The commits of one request, which go to the coordinator log and then to Iggy.
+struct LoggedCommit<'a> {
+    bridge: &'a IggyBridge,
+    coordination: &'a Coordination,
+    committer: &'a CommitRequest,
+    request: &'a OffsetCommitRequest,
+    calls: &'a OffsetCalls,
+}
+
+impl LoggedCommit<'_> {
+    /// Commits each offset of `plans`, and puts each failure's code in `topics`.
+    async fn run(&self, plans: Vec<Planned<'_>>, topics: &mut [OffsetCommitResponseTopic]) {
+        let shapes = request_shapes(self.request, &self.bridge.topic_shapes().borrow());
+        let (shown, unshown): (Vec<Planned<'_>>, Vec<Planned<'_>>) =
+            plans.into_iter().partition(|planned| {
+                shapes[planned.at.0].is_some_and(|shape| planned.index < shape.partitions)
+            });
+        self.log_then_store(&shown, &shapes, topics).await;
+        if unshown.is_empty() {
+            return;
+        }
+        let found = self.find_in_iggy(unshown, topics).await;
+        // A change log that the bridge lost shows no new topic and reports no deletion, so an
+        // offset then logs without its topic's incarnation.
+        let follows = self.bridge.offset_group_source() == OffsetGroupSource::ChangeLog;
+        let shapes = if follows {
+            let waiting: Vec<usize> = found.iter().map(|planned| planned.at.0).collect();
+            shown_shapes(self.bridge, self.request, &waiting, self.calls.deadline()).await
+        } else {
+            shapes
+        };
+        let (ready, late): (Vec<Planned<'_>>, Vec<Planned<'_>>) = found
+            .into_iter()
+            .partition(|planned| !follows || shapes[planned.at.0].is_some());
+        set_code(topics, &late, ERROR_COORDINATOR_LOAD_IN_PROGRESS);
+        self.log_then_store(&ready, &shapes, topics).await;
     }
-    let stored: Vec<&Planned<'_>> = unchecked
-        .into_iter()
-        .filter(|planned| code_of(&topics, planned) == ERROR_NONE)
-        .collect();
-    // A change log that the bridge lost shows no new topic and reports no deletion, so an offset
-    // then logs without its topic's incarnation.
-    let follows = bridge.offset_group_source() == OffsetGroupSource::ChangeLog;
-    let shapes = if follows && !stored.is_empty() {
-        let waiting: Vec<usize> = stored.iter().map(|planned| planned.at.0).collect();
-        shown_shapes(bridge, request, &waiting, calls.deadline()).await
-    } else {
-        shapes
-    };
-    let (shown, unshown): (Vec<&Planned<'_>>, Vec<&Planned<'_>>) = stored
-        .into_iter()
-        .partition(|planned| !follows || shapes[planned.at.0].is_some());
-    set_code(&mut topics, &unshown, ERROR_COORDINATOR_LOAD_IN_PROGRESS);
-    let offsets = logged_offsets(request, &shown, &shapes, commit_timestamp_ms);
-    if let Err(code) = log(offsets).await {
-        set_code(&mut topics, &shown, code);
+
+    /// Appends each offset of `plans` to the log, with the incarnation of its topic from `shapes`,
+    /// and then stores it in Iggy. When the log refuses them, each gets its code, and Iggy keeps
+    /// what it holds. When Iggy fails, the next commit of the same offset stores it there again.
+    async fn log_then_store(
+        &self,
+        plans: &[Planned<'_>],
+        shapes: &[Option<TopicShape>],
+        topics: &mut [OffsetCommitResponseTopic],
+    ) {
+        if plans.is_empty() {
+            return;
+        }
+        let offsets = logged_offsets(self.request, plans, shapes, unix_millis());
+        // The log stops waiting where the Iggy stores do.
+        let logged = self
+            .coordination
+            .commit_offsets(self.committer, offsets, self.calls.deadline())
+            .await;
+        match logged {
+            Ok(()) => store_in_iggy(self.bridge, self.request, plans, self.calls, topics).await,
+            Err(code) => set_code(topics, plans, code),
+        }
     }
-    topics
+
+    /// The partitions of `plans` that Iggy holds. Each other one gets its code in `topics`.
+    async fn find_in_iggy<'p>(
+        &self,
+        plans: Vec<Planned<'p>>,
+        topics: &mut [OffsetCommitResponseTopic],
+    ) -> Vec<Planned<'p>> {
+        let wanted: BTreeSet<usize> = plans.iter().map(|planned| planned.at.0).collect();
+        let reads = join_all(wanted.iter().map(|topic_at| {
+            let kafka_topic = self.request.topics[*topic_at].name.0.as_str();
+            self.bridge.kafka_topic_partitions(kafka_topic, self.calls)
+        }))
+        .await;
+        let mut counts = vec![Ok(0); self.request.topics.len()];
+        for (topic_at, read) in wanted.into_iter().zip(reads) {
+            counts[topic_at] = match read {
+                Ok(found) => Ok(found.map_or(0, |(_, partitions)| partitions)),
+                Err(error) => Err(error.to_offset_error_code()),
+            };
+        }
+        plans
+            .into_iter()
+            .filter(|planned| {
+                let code = match counts[planned.at.0] {
+                    Ok(count) if planned.index < count => return true,
+                    Ok(_) => ERROR_UNKNOWN_TOPIC_OR_PARTITION,
+                    Err(code) => code,
+                };
+                set_code(topics, &[*planned], code);
+                false
+            })
+            .collect()
+    }
 }
 
 /// The change log's shape of each requested topic, in request order.
@@ -404,8 +446,8 @@ fn request_shapes(request: &OffsetCommitRequest, shown: &TopicShapes) -> Vec<Opt
 }
 
 /// [`request_shapes`] once the change log shows each requested topic at `waiting`, positions in
-/// the request, or at `deadline`. Iggy holds those topics, since it stored their offsets, and the
-/// change log shows a new topic about a second after Iggy creates it.
+/// the request, or at `deadline`. Iggy holds those topics, and the change log shows a new topic
+/// about a second after Iggy creates it.
 async fn shown_shapes(
     bridge: &IggyBridge,
     request: &OffsetCommitRequest,
@@ -422,15 +464,15 @@ async fn shown_shapes(
     }
 }
 
-/// The offset of each of `entries` as the coordinator log keeps it, with the incarnation of its
+/// The offset of each of `plans` as the coordinator log keeps it, with the incarnation of its
 /// topic from `shapes`.
 fn logged_offsets(
     request: &OffsetCommitRequest,
-    entries: &[&Planned<'_>],
+    plans: &[Planned<'_>],
     shapes: &[Option<TopicShape>],
     commit_timestamp_ms: i64,
 ) -> Vec<(String, i32, CommittedOffset)> {
-    entries
+    plans
         .iter()
         .map(|planned| {
             let (topic_at, partition_at) = planned.at;
@@ -556,28 +598,7 @@ async fn store_in_iggy(
     }
 }
 
-/// Appends `offsets` of `committer` to the coordinator log, until the deadline of `calls`, as the
-/// Iggy stores stop there.
-async fn log_offsets(
-    coordination: &Coordination,
-    committer: &CommitRequest,
-    offsets: Vec<(String, i32, CommittedOffset)>,
-    calls: &OffsetCalls,
-) -> core::result::Result<(), i16> {
-    if offsets.is_empty() {
-        return Ok(());
-    }
-    coordination
-        .commit_offsets(committer, offsets, calls.deadline())
-        .await
-}
-
-fn code_of(topics: &[OffsetCommitResponseTopic], planned: &Planned<'_>) -> i16 {
-    let (topic_at, partition_at) = planned.at;
-    topics[topic_at].partitions[partition_at].error_code
-}
-
-fn set_code(topics: &mut [OffsetCommitResponseTopic], plans: &[&Planned<'_>], code: i16) {
+fn set_code(topics: &mut [OffsetCommitResponseTopic], plans: &[Planned<'_>], code: i16) {
     for planned in plans {
         let (topic_at, partition_at) = planned.at;
         topics[topic_at].partitions[partition_at].error_code = code;
@@ -909,9 +930,9 @@ mod tests {
         );
     }
 
-    /// Iggy stored the commit, so it holds the topic, but its change log can show the topic a
-    /// moment later. Logged before then, the offset would name no incarnation, and a late
-    /// deletion of an older topic of that name would remove it.
+    /// Iggy holds the topic, but its change log can show the topic a moment later. Logged before
+    /// then, the offset would name no incarnation, and a late deletion of an older topic of that
+    /// name would remove it.
     #[tokio::test(start_paused = true)]
     async fn given_a_topic_the_change_log_shows_late_should_wait_for_its_incarnation() {
         let bridge = Arc::new(IggyBridge::offline());

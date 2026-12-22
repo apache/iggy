@@ -419,6 +419,81 @@ async fn given_a_share_read_without_an_answer_when_a_partition_stops_should_load
     }
 }
 
+/// Iggy answers `OffsetFetch` for a partition that the log holds no offset of, so a refused commit
+/// must leave nothing there.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn given_a_commit_that_another_claim_refuses_when_fetching_should_answer_no_offset() {
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let server = TestServer::spawn(data_dir.path()).await;
+    create_topic(server.test_config()).await;
+    let relay = PollRelay::start(&server, LOG_PARTITIONS).await;
+    let gateways = start_gateways(&[relay.config(&server)]).await;
+    let addr = gateways[0].addr;
+    let group = "payments";
+    agreed_coordinator(&[&gateways[0]], group).await;
+
+    relay.stall(true);
+    // The relay passed the reads that wait in Iggy now, and they end within half a second.
+    sleep(Duration::from_secs(1)).await;
+    claim_elsewhere(&server, group).await;
+    let refused = tokio::spawn(commit_alone(addr, group, 7));
+    // More time than a store in Iggy takes, which waits for no read of the log.
+    sleep(Duration::from_millis(500)).await;
+    assert!(!refused.is_finished(), "the commit waits for the log");
+    relay.stall(false);
+
+    assert_eq!(
+        refused.await.expect("the commit ends"),
+        ERROR_NOT_COORDINATOR
+    );
+    assert!(
+        !offset_group_exists(&raw_client(&server).await, group).await,
+        "a refused commit stores nothing in Iggy"
+    );
+    let (_, offset, _) = eventually(SETTLE, "the gateway to load the group", || async {
+        let answer = fetch(addr, group).await;
+        (answer.0 == ERROR_NONE).then_some(answer)
+    })
+    .await;
+    assert_eq!(offset, -1);
+
+    for gateway in gateways {
+        gateway.stop().await;
+    }
+}
+
+/// The log takes a commit before Iggy, so Iggy can fail with the offset in the log. The client then
+/// commits the offset again, and the log holds it already.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn given_an_offset_that_only_the_log_holds_when_it_commits_again_should_store_it_in_iggy() {
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let server = TestServer::spawn(data_dir.path()).await;
+    create_topic(server.test_config()).await;
+    let gateways = start_gateways(&[server.test_config()]).await;
+    let addr = gateways[0].addr;
+    let group = "payments";
+    agreed_coordinator(&[&gateways[0]], group).await;
+    let raw = raw_client(&server).await;
+    assert_eq!(commit_alone(addr, group, 7).await, ERROR_NONE);
+    let named = |name: &str| Identifier::named(name).expect("valid Iggy name");
+    raw.delete_consumer_group(
+        &named("kafka"),
+        &named(TOPIC),
+        &named(&format!("kafka.cg.{group}")),
+    )
+    .await
+    .expect("delete the Iggy group");
+
+    assert_eq!(commit_alone(addr, group, 7).await, ERROR_NONE);
+
+    assert!(offset_group_exists(&raw, group).await);
+    for gateway in gateways {
+        gateway.stop().await;
+    }
+}
+
 /// A commit for a topic that the gateway did not hear of yet waits for Iggy's change log. The group
 /// can form its next generation meanwhile.
 #[tokio::test(flavor = "multi_thread")]

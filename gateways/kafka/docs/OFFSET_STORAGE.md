@@ -193,15 +193,18 @@ iggy consumer-group delete <stream> <topic> kafka.cg.<group>
 With the coordinator log ([`CONSUMER_GROUPS.md`](CONSUMER_GROUPS.md#more-than-one-gateway)), the
 log decides each offset:
 
-- The coordinator of the group stores each commit in Iggy as above, and appends it to the log
-  with its metadata, its leader epoch, the commit time and the topic's incarnation. The commit
-  counts only once the log holds it, and answers `COORDINATOR_LOAD_IN_PROGRESS` (14) when the log
-  does not confirm it in the request's time.
-- A partition that Iggy's change log shows goes to Iggy and the log at once, as Kafka checks a
-  commit against its metadata. Any other goes to the log once Iggy stored it, since that store
-  checks the topic and the partition. It also waits until the change log shows the topic, so the
-  log names the topic's incarnation. A commit that the change log does not catch up with in the
-  request's time answers `COORDINATOR_LOAD_IN_PROGRESS` (14).
+- The coordinator of the group appends each commit to the log with its metadata, its leader epoch,
+  the commit time and the topic's incarnation. Then it stores the commit in Iggy as above, and
+  answers the client. So a commit takes as long as both writes. The commit counts only once the
+  log holds it, and answers `COORDINATOR_LOAD_IN_PROGRESS` (14) when the log does not confirm it in
+  the request's time.
+- When the log refuses a commit, Iggy keeps what it holds. When the log holds a commit and Iggy
+  fails, the client gets the error. Its next commit of that offset stores it in Iggy again.
+- A partition that Iggy's change log shows goes to the log at once, as Kafka checks a commit
+  against its metadata. For any other, the gateway first asks Iggy whether the partition exists.
+  Then it waits until the change log shows the topic, so the log names the topic's incarnation. A
+  commit that the change log does not catch up with in the request's time answers
+  `COORDINATOR_LOAD_IN_PROGRESS` (14).
 - The coordinator checks the member and its generation twice: when the commit arrives, and when
   the commit enters the queue of the log. The group cannot change between the second check and the
   queue. So a commit that waited never replaces a commit of a later generation. It answers the
@@ -212,8 +215,9 @@ log decides each offset:
   no other gateway took the group over, as for `OffsetFetch` below. If one did, or if the
   coordinator cannot do that in the request's time, the commit answers `NOT_COORDINATOR` (16).
 - A coordinator that lost the group's log partition can append, but its record does not count,
-  and the commit answers `NOT_COORDINATOR` (16). Its Iggy copy can still land, so the copy can
-  hold an older offset than the log. The log answers `OffsetFetch`.
+  and the commit answers `NOT_COORDINATOR` (16). Nothing goes to Iggy then. A commit that counted
+  before can still be on its way to Iggy. So Iggy can hold an older offset than the log for a
+  while. The log answers `OffsetFetch`.
 - `OffsetFetch` answers each partition the log holds an offset or a deletion for from the log,
   with the commit metadata. Iggy answers the other partitions, which hold offsets from before the
   log. After `DeleteGroups`, the log holds every offset of the group, so Iggy answers none. The
