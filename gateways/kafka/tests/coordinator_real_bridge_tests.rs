@@ -35,6 +35,8 @@ mod codec;
 mod gateways;
 #[path = "common/iggy_server.rs"]
 mod iggy_server;
+#[path = "common/poll_relay.rs"]
+mod poll_relay;
 #[path = "common/tcp.rs"]
 mod tcp;
 #[path = "common/wire.rs"]
@@ -92,10 +94,14 @@ use iggy_gateway_kafka::{CoordinatorLog, GatewayConfig, KafkaGateway};
 
 use gateways::{
     Gateway, SETTLE, TOPIC, agreed_coordinator, call, commit, connect, coordinators, create_topic,
-    eventually, fetch, gateway_config, gateway_of, heartbeat, join_and_sync, start_gateway,
-    start_gateways,
+    eventually, fetch, gateway_config, gateway_of, heartbeat, join_and_sync, join_and_sync_for,
+    start_gateway, start_gateways,
 };
 use iggy_server::{TestServer, raw_client};
+use poll_relay::PollRelay;
+
+/// Every partition of the coordinator log, for a relay to hold the polls of.
+const LOG_PARTITIONS: &[u32] = &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
 
 #[tokio::test(flavor = "multi_thread")]
 #[serial]
@@ -207,30 +213,7 @@ async fn given_a_newer_claim_in_the_log_when_the_coordinator_reads_it_should_sto
     agreed_coordinator(&[gateway], group).await;
     let (member_id, generation) = join_and_sync(gateway.addr, group).await;
 
-    // Another gateway's claim, numbered above any this one made.
-    let client = raw_client(&server).await;
-    let claim = Record {
-        claim: 1_000_000,
-        checkpoint: u64::MAX,
-        body: Body::Claim { node_id: 9 },
-    }
-    .encode()
-    .expect("a claim encodes");
-    let mut messages = vec![
-        IggyMessage::builder()
-            .payload(claim)
-            .build()
-            .expect("a message"),
-    ];
-    client
-        .send_messages(
-            &Identifier::named(&cluster_id_stream("kafka")).expect("stream name"),
-            &Identifier::named(COORDINATOR_LOG_TOPIC).expect("topic name"),
-            &Partitioning::partition_id(partition_of_group(group)),
-            &mut messages,
-        )
-        .await
-        .expect("append the claim");
+    claim_elsewhere(&server, group).await;
 
     eventually(SETTLE, "the coordinator to stop", || async {
         let code = heartbeat(gateway.addr, group, &member_id, generation).await;
@@ -259,6 +242,67 @@ async fn given_a_newer_claim_in_the_log_when_the_coordinator_reads_it_should_sto
     };
     assert_eq!(code, ERROR_NONE);
 
+    for gateway in gateways {
+        gateway.stop().await;
+    }
+}
+
+/// The connection that reads the log can hang while the others work. The gateway then does not
+/// see that another one took a group over, and that one ends the session of a member that does not
+/// come to it.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn given_log_reads_that_hang_when_another_gateway_claims_a_group_should_refuse_its_member() {
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let server = TestServer::spawn(data_dir.path()).await;
+    let relay = PollRelay::start(&server, LOG_PARTITIONS).await;
+    let gateways = start_gateways(&[relay.config(&server)]).await;
+    let gateway = &gateways[0];
+    let session = Duration::from_secs(6);
+    agreed_coordinator(&[gateway], "short").await;
+    agreed_coordinator(&[gateway], "long").await;
+    let (short_id, short_generation) = join_and_sync_for(gateway.addr, "short", 6_000).await;
+    let (long_id, long_generation) = join_and_sync(gateway.addr, "long").await;
+
+    relay.stall(true);
+    let stalled = Instant::now();
+    // The relay passed the reads that wait in Iggy now, and they end within half a second.
+    sleep(Duration::from_secs(1)).await;
+    claim_elsewhere(&server, "short").await;
+    let claimed = Instant::now();
+    assert_eq!(
+        heartbeat(gateway.addr, "short", &short_id, short_generation).await,
+        ERROR_NONE,
+        "the gateway does not see the claim"
+    );
+
+    let refusal = eventually(session, "a refusal of the short session", || async {
+        let code = heartbeat(gateway.addr, "short", &short_id, short_generation).await;
+        (code != ERROR_NONE).then_some(code)
+    })
+    .await;
+    assert_eq!(refusal, ERROR_NOT_COORDINATOR);
+    assert!(
+        claimed.elapsed() < session / 2,
+        "the member needs time to find the other gateway before its session there ends"
+    );
+    assert_eq!(
+        heartbeat(gateway.addr, "long", &long_id, long_generation).await,
+        ERROR_NONE,
+        "a longer session leaves its member more time"
+    );
+
+    eventually(SETTLE, "the gateway to give its partitions up", || async {
+        let code = heartbeat(gateway.addr, "long", &long_id, long_generation).await;
+        (code != ERROR_NONE).then_some(())
+    })
+    .await;
+    assert!(
+        stalled.elapsed() < Duration::from_secs(12),
+        "10 s after the last read of the log, not after its first error"
+    );
+
+    relay.stall(false);
     for gateway in gateways {
         gateway.stop().await;
     }
@@ -1128,6 +1172,34 @@ impl Direct {
             .expect("the check reaches the held step");
         check
     }
+}
+
+/// Appends the claim of another gateway to the log partition of `group`, numbered above every
+/// claim that a gateway of the test makes.
+async fn claim_elsewhere(server: &TestServer, group: &str) {
+    let claim = Record {
+        claim: 1_000_000,
+        checkpoint: u64::MAX,
+        body: Body::Claim { node_id: 9 },
+    }
+    .encode()
+    .expect("a claim encodes");
+    let mut messages = vec![
+        IggyMessage::builder()
+            .payload(claim)
+            .build()
+            .expect("a message"),
+    ];
+    raw_client(server)
+        .await
+        .send_messages(
+            &Identifier::named(&cluster_id_stream("kafka")).expect("stream name"),
+            &Identifier::named(COORDINATOR_LOG_TOPIC).expect("topic name"),
+            &Partitioning::partition_id(partition_of_group(group)),
+            &mut messages,
+        )
+        .await
+        .expect("append the claim");
 }
 
 /// A retention of `retention`, and checks only when a test runs one.

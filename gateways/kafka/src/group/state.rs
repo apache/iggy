@@ -1836,6 +1836,16 @@ pub fn heartbeat_step(
     }
 }
 
+/// The session timeout of `member_id`, or `None` when the group has no such member.
+pub fn session_timeout(
+    groups: &Groups,
+    group_id: &StrBytes,
+    member_id: &StrBytes,
+) -> Option<Duration> {
+    let member = groups.get(group_id)?.members.get(member_id)?;
+    Some(member.session_timeout)
+}
+
 #[cfg(test)]
 pub fn sync_step(
     groups: &mut Groups,

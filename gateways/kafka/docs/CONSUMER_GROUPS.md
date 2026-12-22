@@ -283,8 +283,13 @@ a warning. A gateway with `IGGY_KAFKA_COORDINATOR_LOG=true` does not start. The 
   claim. So a gateway that lost a partition can still append, but nothing it appends then counts.
   The owner also follows its partitions with a waiting read (#4629), so another gateway's claim
   ends its coordination at once, also for heartbeats and offset reads, which write nothing.
-- The owner stops serving a partition in three cases: another gateway claims it, its reads or
-  appends fail, or it cannot read its share for 10 s.
+- The reads of the log can hang while the other calls of a gateway work. The gateway then does not
+  see the claim of another one. So a heartbeat gets `NOT_COORDINATOR` (16) when the last read to the
+  end of the partition started over half the member's session ago. The new owner starts each session
+  again, so the member has the other half to find it.
+- The owner stops serving a partition when another gateway claims it or an append fails. It also
+  stops when no read reaches the end of the partition for 10 s, or when it cannot read its share for
+  10 s.
 - While the owner loads a partition, the calls for its groups answer
   `COORDINATOR_LOAD_IN_PROGRESS` (14), and clients retry. `SyncGroup` answers
   `REBALANCE_IN_PROGRESS` (27) instead, as in Kafka, and the member joins again. The Java consumer

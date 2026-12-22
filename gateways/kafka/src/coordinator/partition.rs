@@ -33,7 +33,7 @@ use bytes::Bytes;
 use iggy::prelude::{IGGY_MESSAGE_HEADER_SIZE, IggyTimestamp, MAX_PAYLOAD_SIZE};
 use thiserror::Error;
 use tokio::sync::{Notify, mpsc, oneshot};
-use tokio::time::{Instant, MissedTickBehavior, interval, timeout, timeout_at};
+use tokio::time::{Instant, MissedTickBehavior, interval, sleep, sleep_until, timeout, timeout_at};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
@@ -46,8 +46,10 @@ use crate::protocol::api::{
     ERROR_COORDINATOR_NOT_AVAILABLE, ERROR_NOT_COORDINATOR, ERROR_UNKNOWN_SERVER_ERROR,
 };
 
-/// How long a read waits in Iggy for a record to land.
-pub const TAIL_WAIT: Duration = Duration::from_secs(5);
+/// How long a read waits in Iggy for a record to land. [`PartitionLog::age`] counts from the start
+/// of a read, so the copy of an idle partition gets up to two waits old. Heartbeats count on it
+/// below half the shortest session, 3 s by default.
+const TAIL_WAIT: Duration = Duration::from_millis(500);
 
 /// How long a caller waits for its append to be read back, unless it gives a deadline.
 const APPEND_TIMEOUT: Duration = Duration::from_secs(10);
@@ -55,9 +57,12 @@ const APPEND_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a load waits to read its own claim back.
 const CLAIM_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// How long reads may fail in a row before the partition is given up. Its writes cannot be
-/// confirmed meanwhile.
-const READ_FAILURE_LIMIT: Duration = Duration::from_secs(10);
+/// The [`PartitionLog::age`] at which the partition is given up: its reads fail, hang or do not
+/// reach the end. Its writes cannot be confirmed meanwhile, and another gateway can own it.
+const MAX_AGE: Duration = Duration::from_secs(10);
+
+/// The pause after a read that failed.
+const READ_RETRY: Duration = Duration::from_millis(200);
 
 /// What one send carries at most, so a burst of small appends shares one send. Iggy's message
 /// size caps it too. A checkpoint builds each send under the state's lock, which the reader and
@@ -185,6 +190,8 @@ pub struct PartitionLog {
     max_send_bytes: u64,
     /// What the log holds, up to the last record read.
     state: tokio::sync::Mutex<PartitionState>,
+    /// When the last read that reached the end of the partition started. See [`Self::age`].
+    read_at: Mutex<Instant>,
     /// The checkpoint field of the next record. Set by the reader when a checkpoint completes.
     checkpoint: AtomicU64,
     appends: mpsc::Sender<Append>,
@@ -201,18 +208,21 @@ pub struct PartitionLog {
 /// A partition that a load claimed, before it is served.
 pub struct Claimed {
     pub state: PartitionState,
-    /// The offset after the claim.
+    /// The offset after the last record read.
     pub next: u64,
     pub claim: u64,
+    /// When the read that ended the load started. It reached the end of the partition.
+    pub read_at: Instant,
 }
 
-/// Reads `partition` from its last checkpoint, then appends a claim and reads on to it.
+/// Reads `partition` from its last checkpoint, then appends a claim and reads on to it, and to the
+/// end of the partition.
 ///
 /// # Errors
 ///
-/// `Ok(None)` when another gateway's claim came first. [`LoadError::Bridge`] when a call to Iggy
-/// fails or the claim does not come back in time. [`LoadError::Unreadable`] when a newer gateway
-/// wrote the partition.
+/// `Ok(None)` when another gateway's claim came first, or a newer one came right after.
+/// [`LoadError::Bridge`] when a call to Iggy fails or the claim does not come back in time.
+/// [`LoadError::Unreadable`] when a newer gateway wrote the partition.
 pub async fn claim(
     link: &CoordinatorLink,
     partition: u32,
@@ -226,7 +236,7 @@ pub async fn claim(
             _ => 0,
         };
         while next <= last.offset {
-            let records = link.read(partition, next, Duration::ZERO).await?;
+            let records = link.read(partition, next, Duration::ZERO).await?.records;
             if records.is_empty() {
                 break;
             }
@@ -250,23 +260,33 @@ pub async fn claim(
     link.append(partition, vec![(id, payload)]).await?;
 
     let deadline = Instant::now() + CLAIM_TIMEOUT;
+    let mut won = false;
     loop {
-        if Instant::now() >= deadline {
+        let read_at = Instant::now();
+        if read_at >= deadline {
             return Err(BridgeError::Timeout.into());
         }
-        for logged in link.read(partition, next, TAIL_WAIT).await? {
+        let read = link.read(partition, next, TAIL_WAIT).await?;
+        for logged in &read.records {
             next = logged.offset + 1;
-            let applied = apply_logged(&mut state, partition, &logged)?;
-            if logged.id != id {
-                continue;
+            let applied = apply_logged(&mut state, partition, logged)?;
+            if logged.id == id {
+                won = applied == Some(Applied::Claimed { claim, node_id });
+                if !won {
+                    return Ok(None);
+                }
             }
-            return Ok(match applied {
-                Some(Applied::Claimed {
-                    claim: won,
-                    node_id: owner,
-                }) if won == claim && owner == node_id => Some(Claimed { state, next, claim }),
-                _ => None,
-            });
+        }
+        if won && state.claim() > claim {
+            return Ok(None);
+        }
+        if won && read.complete {
+            return Ok(Some(Claimed {
+                state,
+                next,
+                claim,
+                read_at,
+            }));
         }
     }
 }
@@ -322,6 +342,7 @@ impl PartitionLog {
             unchanged_refresh: unchanged_refresh(config.retention()),
             max_send_bytes: link.max_send_bytes(),
             state: tokio::sync::Mutex::new(claimed.state),
+            read_at: Mutex::new(claimed.read_at),
             checkpoint: AtomicU64::new(checkpoint),
             appends,
             pending: Mutex::new(HashMap::new()),
@@ -348,6 +369,13 @@ impl PartitionLog {
     /// Whether the partition still serves. False once it stopped for any reason.
     pub fn is_serving(&self) -> bool {
         !self.stop.is_cancelled()
+    }
+
+    /// How old the copy of the log can be: the time since the last read that reached the end of
+    /// the partition started. A claim of another gateway that landed since then can be missing
+    /// here.
+    pub fn age(&self) -> Duration {
+        lock(&self.read_at).elapsed()
     }
 
     /// Stops serving. Every append still waiting gets `NOT_COORDINATOR`.
@@ -557,42 +585,46 @@ impl PartitionLog {
         read(&*self.state.lock().await)
     }
 
-    /// Reads every record as it lands, until the partition stops.
+    /// Reads every record as it lands, until the partition stops. Gives it up once the copy is
+    /// [`MAX_AGE`] old, also while a read hangs.
     async fn read_on(
         self: Arc<Self>,
         link: Arc<CoordinatorLink>,
         mut next: u64,
         stopped: mpsc::UnboundedSender<Stopped>,
     ) {
-        let mut failing_since: Option<Instant> = None;
+        let mut failure: Option<BridgeError> = None;
         let stop = loop {
+            let read_at = Instant::now();
+            let give_up = *lock(&self.read_at) + MAX_AGE;
             let read = tokio::select! {
                 () = self.stop.cancelled() => break None,
+                () = sleep_until(give_up) => {
+                    warn!(partition = self.partition, last_error = ?failure, "no coordinator log read reached the end of the partition for {MAX_AGE:?}; giving the partition up");
+                    break Some(Stop::InDoubt);
+                }
                 read = link.read(self.partition, next, TAIL_WAIT) => read,
             };
-            let records = match read {
-                Ok(records) => {
-                    failing_since = None;
-                    records
-                }
+            let read = match read {
+                Ok(read) => read,
                 Err(error) => {
-                    let since = *failing_since.get_or_insert_with(Instant::now);
-                    if since.elapsed() >= READ_FAILURE_LIMIT {
-                        warn!(partition = self.partition, %error, "coordinator log reads keep failing; giving the partition up");
-                        break Some(Stop::InDoubt);
-                    }
                     debug!(partition = self.partition, %error, "coordinator log read failed; retrying");
+                    failure = Some(error);
                     tokio::select! {
                         () = self.stop.cancelled() => break None,
-                        () = tokio::time::sleep(Duration::from_millis(200)) => continue,
+                        () = sleep(READ_RETRY) => continue,
                     }
                 }
             };
-            if let Some(stop) = self.take_records(&records).await {
+            if let Some(stop) = self.take_records(&read.records).await {
                 break Some(stop);
             }
-            if let Some(last) = records.last() {
+            if let Some(last) = read.records.last() {
                 next = last.offset + 1;
+            }
+            if read.complete {
+                *lock(&self.read_at) = read_at;
+                failure = None;
             }
         };
         // Also after a cancel of the parent token, as in `write_on`.
@@ -1076,6 +1108,7 @@ mod tests {
             unchanged_refresh: UNCHANGED_REFRESH,
             max_send_bytes,
             state: tokio::sync::Mutex::new(PartitionState::default()),
+            read_at: Mutex::new(Instant::now()),
             checkpoint: AtomicU64::new(NO_CHECKPOINT),
             appends,
             pending: Mutex::new(HashMap::new()),

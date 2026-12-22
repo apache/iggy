@@ -210,6 +210,13 @@ pub trait GroupHome: Send + Sync {
     /// The Kafka code above.
     fn serves(&self, group_id: &str) -> Result<(), i16>;
 
+    /// Whether this gateway made sure within `limit` that no other gateway took `group_id` over.
+    /// [`Self::serves`] can still answer `Ok` after another one did, until this gateway learns of
+    /// it.
+    fn confirmed_within(&self, _group_id: &str, _limit: Duration) -> bool {
+        true
+    }
+
     /// Keeps the state of a completed generation, before any member learns its assignment, and
     /// that of a static member's takeover, before the member learns its new id.
     ///
@@ -903,6 +910,10 @@ impl GroupCoordinator {
     }
 
     /// Refreshes a member's session and reports whether it must rejoin. Never parks.
+    ///
+    /// Answers `NOT_COORDINATOR` when the home did not confirm the group within half the member's
+    /// session. A gateway that took the group over started each session again, so the member has
+    /// the other half to find it. The session goes on here, in case no gateway did.
     pub async fn heartbeat(
         &self,
         group_id: &StrBytes,
@@ -914,14 +925,25 @@ impl GroupCoordinator {
             Ok(groups) => groups,
             Err(error) => return error,
         };
-        state::heartbeat_step(
+        let answer = state::heartbeat_step(
             &mut groups,
             group_id,
             generation_id,
             member_id,
             group_instance_id,
             Instant::now(),
-        )
+        );
+        let session = state::session_timeout(&groups, group_id, member_id)
+            .unwrap_or(self.config.min_session_timeout);
+        drop(groups);
+        if self
+            .home
+            .get()
+            .is_some_and(|home| !home.confirmed_within(group_id, session / 2))
+        {
+            return ERROR_NOT_COORDINATOR;
+        }
+        answer
     }
 
     /// Removes `request`'s members and releases whoever is parked on the group. Never parks.
@@ -1605,6 +1627,72 @@ mod tests {
                 )
                 .await,
             ERROR_NONE
+        );
+    }
+
+    /// A home that confirmed its groups `behind` ago, as when its reads of the log hang.
+    #[derive(Default)]
+    struct LaggingHome {
+        behind: std::sync::Mutex<Duration>,
+    }
+
+    #[async_trait]
+    impl GroupHome for LaggingHome {
+        fn serves(&self, _group_id: &str) -> Result<(), i16> {
+            Ok(())
+        }
+
+        fn confirmed_within(&self, _group_id: &str, limit: Duration) -> bool {
+            *self.behind.lock().unwrap() <= limit
+        }
+
+        async fn store(&self, _group_id: &str, _snapshot: GroupSnapshot) -> Result<(), i16> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_a_home_behind_by_over_half_a_session_when_members_heartbeat_should_refuse_them()
+    {
+        let coordinator = coordinator();
+        let home = Arc::new(LaggingHome::default());
+        coordinator.set_home(Arc::clone(&home) as Arc<dyn GroupHome>);
+        let member = coordinator.join(&join_request("orders")).await;
+        assert_eq!(
+            coordinator.sync(leader_sync(&member)).await.error,
+            ERROR_NONE
+        );
+        let stranger = JoinResult {
+            member_id: id("stranger"),
+            ..JoinResult::error(ERROR_NONE, StrBytes::new())
+        };
+
+        *home.behind.lock().unwrap() = Duration::from_secs(5);
+        assert_eq!(heartbeat(&coordinator, &member).await, ERROR_NONE);
+
+        *home.behind.lock().unwrap() = Duration::from_secs(6);
+        for _ in 0..3 {
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            assert_eq!(
+                heartbeat(&coordinator, &member).await,
+                ERROR_NOT_COORDINATOR
+            );
+        }
+        assert_eq!(
+            heartbeat(&coordinator, &stranger).await,
+            ERROR_NOT_COORDINATOR,
+            "the gateway that took the group over can know this member"
+        );
+
+        *home.behind.lock().unwrap() = Duration::ZERO;
+        assert_eq!(
+            heartbeat(&coordinator, &member).await,
+            ERROR_NONE,
+            "the refused heartbeats kept the session of 10 s"
+        );
+        assert_eq!(
+            heartbeat(&coordinator, &stranger).await,
+            ERROR_UNKNOWN_MEMBER_ID
         );
     }
 

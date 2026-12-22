@@ -57,7 +57,7 @@ use crate::bridge::{
     BridgeError, CoordinatorLink, DeletedTopic, IggyBridge, OffsetCalls, OffsetGroupListing,
     TopicShapes,
 };
-use crate::coordinator::partition::{LoadError, PartitionLog, Stop, Stopped, TAIL_WAIT};
+use crate::coordinator::partition::{LoadError, PartitionLog, Stop, Stopped};
 use crate::coordinator::record::{Announcement, Body, CommittedOffset};
 use crate::coordinator::replay::{GroupOffsets, PartitionState, TopicPartition};
 use crate::group::{GroupCoordinator, GroupHome, GroupRemoval, GroupSnapshot};
@@ -86,6 +86,9 @@ const UNREADABLE_BACKOFF: Duration = Duration::from_mins(1);
 /// How often groups whose members are all gone are dropped, and their state removed from the
 /// log.
 const SWEEP_EVERY: Duration = Duration::from_secs(5);
+
+/// How long a read of the announcements waits in Iggy for one to land.
+const ANNOUNCEMENT_WAIT: Duration = Duration::from_secs(5);
 
 /// How often an owner announces its partitions again. Well inside the announcements' retention.
 const ANNOUNCE_EVERY: Duration = Duration::from_mins(10);
@@ -1043,11 +1046,11 @@ impl Coordination {
         loop {
             let read = tokio::select! {
                 () = self.cancel.cancelled() => return,
-                read = self.link.read_announcements(next, TAIL_WAIT) => read,
+                read = self.link.read_announcements(next, ANNOUNCEMENT_WAIT) => read,
             };
             match read {
-                Ok(records) => {
-                    for logged in records {
+                Ok(read) => {
+                    for logged in read.records {
                         next = logged.offset + 1;
                         match Announcement::decode(&logged.payload) {
                             Ok(Some(announcement)) => self.take_announcement(announcement),
@@ -1691,6 +1694,10 @@ async fn forget_topic(
 impl GroupHome for Coordination {
     fn serves(&self, group_id: &str) -> Result<(), i16> {
         self.serving(group_id).map(drop)
+    }
+
+    fn confirmed_within(&self, group_id: &str, limit: Duration) -> bool {
+        self.serving(group_id).is_ok_and(|log| log.age() <= limit)
     }
 
     async fn store(&self, group_id: &str, snapshot: GroupSnapshot) -> Result<(), i16> {

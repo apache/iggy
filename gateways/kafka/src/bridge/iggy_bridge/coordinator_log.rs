@@ -88,6 +88,15 @@ pub struct LoggedRecord {
     pub(crate) payload: Bytes,
 }
 
+/// What one read of a partition returned.
+#[derive(Debug)]
+pub struct LogRead {
+    pub(crate) records: Vec<LoggedRecord>,
+    /// Whether the read reached the end: the partition held no record after these when Iggy
+    /// answered.
+    pub(crate) complete: bool,
+}
+
 /// The call to Iggy that failed while preparing the coordinator log, named in
 /// [`BridgeError::CoordinatorLogCall`] with the permission it takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -484,7 +493,7 @@ impl CoordinatorLink {
         partition: u32,
         from: u64,
         wait: Duration,
-    ) -> Result<Vec<LoggedRecord>, BridgeError> {
+    ) -> Result<LogRead, BridgeError> {
         read_topic(
             &self.reader,
             &self.stream_id,
@@ -550,7 +559,7 @@ impl CoordinatorLink {
         &self,
         from: u64,
         wait: Duration,
-    ) -> Result<Vec<LoggedRecord>, BridgeError> {
+    ) -> Result<LogRead, BridgeError> {
         read_topic(
             &self.reader,
             &self.stream_id,
@@ -584,7 +593,7 @@ async fn read_topic(
     partition: u32,
     from: u64,
     wait: Duration,
-) -> Result<Vec<LoggedRecord>, BridgeError> {
+) -> Result<LogRead, BridgeError> {
     let options = PollOptions {
         count: READ_COUNT,
         max_bytes: READ_BYTES,
@@ -604,11 +613,16 @@ async fn read_topic(
     .await
     .map_err(|_elapsed| BridgeError::Timeout)?
     .map_err(BridgeError::Iggy)?;
-    Ok(polled
+    let end = polled.current_offset;
+    let records: Vec<LoggedRecord> = polled
         .messages
         .into_iter()
         .map(LoggedRecord::from)
-        .collect())
+        .collect();
+    let next = records.last().map_or(from, |last| last.offset + 1);
+    // Iggy names 0 for a partition that holds one record, and also for one that holds none.
+    let complete = next > end || next == 0;
+    Ok(LogRead { records, complete })
 }
 
 impl From<IggyMessage> for LoggedRecord {
