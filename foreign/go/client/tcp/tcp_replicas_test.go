@@ -1291,6 +1291,38 @@ func TestManagedHeartbeatRestartsExhaustedReplicaRetries(t *testing.T) {
 	require.Len(t, registerRequests(server), 1)
 }
 
+// The Go counterpart of the Rust SDK's
+// given_silent_links_when_keepalive_expires_should_rebind_the_same_session.
+// The connection stays open and nothing answers on it, as when the address of
+// a replica went away.
+func TestManagedHeartbeat_RebindsASilentLinkToTheSameSession(t *testing.T) {
+	var silent atomic.Bool
+	released := make(chan struct{})
+	t.Cleanup(func() { close(released) })
+	var server *testListener
+	server = listenVSR(t, nil, func(connection, index int, read request) []byte {
+		if silent.Load() && connection == 0 {
+			<-released
+			return nil
+		}
+		return singleNodeHandler(t, func() string { return server.address() })(connection, index, read)
+	})
+	client := newDialingClient(t, server.address(),
+		WithAutoLogin(NewUsernamePasswordCredentials("iggy", "iggy")),
+		WithHeartbeatInterval(managedLinkHeartbeat))
+	ctx, cancel := context.WithTimeout(context.Background(), managedLinkTestBudget)
+	defer cancel()
+	require.NoError(t, client.Connect(ctx))
+	silent.Store(true)
+
+	require.Eventually(t, func() bool {
+		return server.connections() == 2 && client.links.replica(0) != nil
+	}, managedLinkTestBudget, managedLinkPoll, "the silent link rebinds")
+	require.Equal(t, managedLinkSession, client.session.SessionID())
+	require.Len(t, registerRequests(server), 1)
+	require.NoError(t, client.Ping(ctx))
+}
+
 func TestPublicMultiRequestCallsStopAfterCallerSignIn(t *testing.T) {
 	stream, topic, consumer := groupConsumer(t)
 	message, err := iggcon.NewIggyMessage([]byte("payload"))

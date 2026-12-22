@@ -586,6 +586,14 @@ func (r *replicaLinks) startHeartbeat() {
 					fence := r.client.sessionFence
 					r.client.mtx.Unlock()
 					_, err := r.client.readOnLink(pingCtx, link, command.PingCode, nil, nil)
+					// A failed ping retires the link so that its slot dials again even
+					// when TCP remains open, as the Rust SDK does. A replica that came
+					// back at a new address leaves the old connection open for as long
+					// as TCP retransmits, and nothing sent on it is answered. The pings
+					// of a heartbeat that is stopping fail too, and cost no link.
+					if err != nil && ctx.Err() == nil {
+						link.close(ierror.ErrTransientNotCommitted)
+					}
 					if isSessionError(err) {
 						r.client.recoverSession(fence)
 					}
