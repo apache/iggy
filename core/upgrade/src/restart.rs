@@ -159,6 +159,13 @@ impl crate::journal::PlanPayload for CoordinatedPlan {
     const EXTERNAL_PAYLOADS: bool = true;
     type Effect = CoordinatedEffect;
     type Selection = Selection;
+    fn lost_stop_detail(&self, slot: NodeSlot, disposition: &str) -> Option<String> {
+        (self.kind == CoordinatedKind::Restore).then(|| {
+            format!(
+                "{slot} reported a stop with {disposition} outcome. Confirm the process exited, then resume: the restore installs the backup over this disk."
+            )
+        })
+    }
 }
 
 impl crate::journal::PlanEffect for CoordinatedEffect {
@@ -700,13 +707,11 @@ pub trait RestartExecutor: Send {
     /// Bring every local selector in line with `selection`.
     async fn reconcile(&mut self, selection: &Selection) -> Result<Reconciliation, SelectionError>;
     /// Compare the local selectors and disks with `selection`, or the lack of
-    /// one, without writing anything. The default reports no contradiction.
+    /// one, without writing anything. Reports the first contradiction found.
     async fn inspect_selectors(
         &mut self,
-        _selection: Option<&Selection>,
-    ) -> Result<(), SelectionError> {
-        Ok(())
-    }
+        selection: Option<&Selection>,
+    ) -> Result<(), SelectionError>;
     /// Start `slot` with `build` once its selector and disk match `selection`.
     async fn start(
         &mut self,
@@ -1053,12 +1058,12 @@ impl<E: RestartExecutor> CoordinatedRestart<E> {
                         )?;
                         continue;
                     }
-                    // Read the selectors before the first choice is recorded,
-                    // so a contradiction halts with no selection and a later
-                    // cancel can close the plan instead of reconciling it again.
-                    if self.journal.state().selection.is_none()
-                        && let Err(error) = self.executor.inspect_selectors(Some(&selection)).await
-                    {
+                    // Read the selectors before every choice is recorded, even
+                    // when the journal already holds one, so a contradiction
+                    // halts without appending a selection reconcile would
+                    // reject. A target selection recorded before that check
+                    // would block cancel with CancelAfterSelection.
+                    if let Err(error) = self.executor.inspect_selectors(Some(&selection)).await {
                         self.halt(plan.generation, unresolved_selection(error.to_string()))?;
                         continue;
                     }
@@ -1093,8 +1098,14 @@ impl<E: RestartExecutor> CoordinatedRestart<E> {
                     return Ok(RunOutcome::Completed(report));
                 }
                 Action::ApplyCancel => {
+                    // Reconcile only this plan's own selection. A prior plan's
+                    // selection, left in the journal when this one halted before
+                    // recording its own, is not ours to reconcile, and a
+                    // contradiction in it would halt the cancel for good.
                     if !verified_this_run
-                        && selection.is_some()
+                        && selection
+                            .as_ref()
+                            .is_some_and(|current| current.plan == plan.generation)
                         && !self.reconcile(&plan, selection.as_ref()).await?
                     {
                         continue;
@@ -2001,11 +2012,19 @@ impl<E: RestartExecutor> CoordinatedRestart<E> {
             run.first_stop_checked = true;
         }
         // A restore records its selection only after the swap, so read the
-        // selectors before the first stop to refuse a conflict while every
-        // voter still serves.
-        if effect == IntendedEffect::StopProcess
-            && plan.plan.kind == CoordinatedKind::Restore
-            && Progress::of(plan).stopped.is_empty()
+        // selectors before its first disruption, whether that stops a live
+        // voter or swaps straight into disks that are already down, to refuse a
+        // conflict while every voter still serves. With no voter left to stop,
+        // the plan jumps to RestoreSet, so that step guards the check too.
+        let progress = Progress::of(plan);
+        if plan.plan.kind == CoordinatedKind::Restore
+            && progress.stopped.is_empty()
+            && progress.restored.is_none()
+            && matches!(
+                effect,
+                IntendedEffect::StopProcess
+                    | IntendedEffect::Coordinated(CoordinatedEffect::RestoreSet { .. })
+            )
         {
             let selection = self.journal.state().selection.clone();
             if let Err(error) = self.executor.inspect_selectors(selection.as_ref()).await {

@@ -237,23 +237,40 @@ async fn given_a_first_same_build_restart_when_preflight_or_selection_halts_shou
         "start gate must stay closed while SelectionUnresolved is pending"
     );
 
-    // Resolve selector conflict, clear recovery, and verify gate opens once post-preflight selection is settled.
+    // The read-only selector check now runs before every recorded choice, so
+    // clearing the conflict and resuming does not record the post-preflight
+    // selection on its own: the gate stays closed until the plan runs past it.
     world.state().foreign_selector = None;
     controller.resume().expect("resume after selection");
     assert_eq!(
         start_gate_refusal(controller.journal().state()),
-        None,
-        "start gate should admit target starts once post-preflight selection is settled"
+        Some(StartGateRefusal::RestartInProgress),
+        "start gate stays closed until the post-preflight selection is recorded"
     );
 
-    // Older checkpoints without selected_at_steps still stay closed before StartProcess, and open once StartProcess exists.
+    // Pause on the first start so the post-preflight selection and a StartProcess
+    // step are both recorded. The gate admits the target, and an older checkpoint
+    // without selected_at_steps still admits it through the recorded StartProcess step.
+    let _: bool = world.state().refuse.insert("start 0".to_owned());
+    let paused = controller.run().await.expect("run to the first start");
+    assert!(
+        matches!(&paused, RunOutcome::Halted(recovery) if recovery.cause == RecoveryCause::TargetStartFailed),
+        "{paused:?}"
+    );
+    assert_eq!(
+        start_gate_refusal(controller.journal().state()),
+        None,
+        "start gate admits the target once the post-preflight selection is recorded"
+    );
     let mut legacy = controller.journal().state().clone();
     legacy.plans.last_mut().expect("plan").selected_at_steps = None;
     assert_eq!(
         start_gate_refusal(&legacy),
-        Some(StartGateRefusal::RestartInProgress),
-        "legacy checkpoint without selected_at_steps or StartProcess stays closed"
+        None,
+        "an older checkpoint without selected_at_steps still admits the target through its StartProcess step"
     );
+    let _: bool = world.state().refuse.remove("start 0");
+    controller.resume().expect("resume after the first start");
     let completed = controller.run().await.expect("complete same-build restart");
     assert!(
         matches!(completed, RunOutcome::Completed(_)),

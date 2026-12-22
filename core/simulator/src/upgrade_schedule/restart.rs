@@ -42,7 +42,9 @@ use upgrade::restart::{
     RunOutcome, StartGateRefusal, StartReport, recovery_point, start_gate_refusal,
 };
 use upgrade::rolling::METADATA_NAMESPACE;
-use upgrade::selection::{Reconciliation, RootIdentity, Selection, SelectionEpoch, SelectionError};
+use upgrade::selection::{
+    Contradiction, Reconciliation, RootIdentity, Selection, SelectionEpoch, SelectionError,
+};
 use upgrade::supervisor::{
     ExecutorError, ExecutorRefusal, KernelBoot, ProcessId, ProcessIdentity, StartTicks, StopReport,
 };
@@ -635,6 +637,36 @@ impl RestartExecutor for SimExecutor {
         };
         self.world.leave(crash).await;
         Ok(reconciliation)
+    }
+
+    async fn inspect_selectors(
+        &mut self,
+        selection: Option<&Selection>,
+    ) -> Result<(), SelectionError> {
+        let state = self.world.state();
+        let Some(selection) = selection else {
+            if let Some((&slot, _)) = state.selectors.iter().next() {
+                return Err(Contradiction::SelectorWithoutRecord {
+                    slot,
+                    path: PathBuf::from(format!("node-{}.selector", slot.0)),
+                }
+                .into());
+            }
+            return Ok(());
+        };
+        for slot in selection.slots.keys() {
+            if let Some(found) = state.selectors.get(slot)
+                && found.0 > selection.epoch.0
+            {
+                return Err(Contradiction::NewerSelector {
+                    slot: *slot,
+                    found: found.0,
+                    recorded: selection.epoch.0,
+                }
+                .into());
+            }
+        }
+        Ok(())
     }
 
     async fn start(
