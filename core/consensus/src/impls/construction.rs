@@ -277,7 +277,6 @@ where
             recovered_log_complete,
             rejoined_on_recovered_log,
             probing_acknowledged_log,
-            adopted_below_known_commit,
             untrusted_log,
             untrusted_view_change_timeouts,
             storage_recovering,
@@ -393,8 +392,6 @@ where
             .replace(rejoined_on_recovered_log.into_inner());
         self.probing_acknowledged_log
             .replace(probing_acknowledged_log.into_inner());
-        self.adopted_below_known_commit
-            .replace(adopted_below_known_commit.into_inner());
         self.untrusted_log.replace(untrusted_log.into_inner());
         self.untrusted_view_change_timeouts
             .replace(untrusted_view_change_timeouts.into_inner());
@@ -908,7 +905,6 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             recovered_log_complete: Cell::new(true),
             rejoined_on_recovered_log: Cell::new(false),
             probing_acknowledged_log: Cell::new(false),
-            adopted_below_known_commit: Cell::new(false),
             untrusted_log: Cell::new(false),
             untrusted_view_change_timeouts: Cell::new(0),
             storage_recovering: Cell::new(false),
@@ -1232,9 +1228,9 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     }
 
     /// The members this boot's recovery probe goes to: those it still waits
-    /// for, and every responder while the answers on record do not cover a
-    /// node this node retired and still waits for. A newer answer can name
-    /// that retirement.
+    /// for, and every responder that this node has not retired while the
+    /// answers on record do not cover a node this node retired and still waits
+    /// for. A newer answer can name that retirement.
     #[must_use]
     pub fn recovery_probe_targets(&self) -> u32 {
         let Some(recovery) = self.recovery_view().filter(|view| !view.established) else {
@@ -1242,10 +1238,9 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         };
         let awaited = self.recovery_view_awaited();
         let retired_awaited = self.retired_nodes.get() & self.nodes_of_members(awaited);
-        if recovery.retired_round != recovery.responders
-            || retired_awaited & !recovery.retired_reports != 0
-        {
-            return awaited | recovery.responders;
+        let live = self.unretired_responders(&recovery);
+        if live & !recovery.retired_round != 0 || retired_awaited & !recovery.retired_reports != 0 {
+            return awaited | live;
         }
         awaited
     }
@@ -1313,7 +1308,8 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     /// view that their retirement leaves answered.
     pub fn note_retired_nodes(&self, nodes: u32) {
         let previous = self.retired_nodes.replace(nodes);
-        if previous == nodes {
+        // A learner seats no votes and binds no recovery view.
+        if previous == nodes || self.is_learner() {
             return;
         }
         // `merge_quorums` stops waiting for a retired voter, so a vote it seated
@@ -1435,23 +1431,32 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         }
     }
 
-    /// Every member but this one.
+    /// Every member but this one. A learner holds no member index, so for it
+    /// that is every member.
     pub(super) fn recovery_roster_others(&self) -> u32 {
         let roster = u32::try_from((1u64 << self.replica_count.get()) - 1).unwrap_or(u32::MAX);
-        roster & !(1u32 << self.replica.get())
+        roster & !1u32.checked_shl(u32::from(self.replica.get())).unwrap_or(0)
     }
 
     /// The members that have not answered and that this node and every
     /// responder retired as lost.
     pub(super) fn waived_members(&self, recovery: &RecoveryView) -> u32 {
         // A responder outside the round answered before a retirement it may have
-        // made since, so nothing is waived until it answers again.
-        if recovery.responders == 0 || recovery.retired_round != recovery.responders {
+        // made since, so nothing is waived until it answers again. A responder
+        // that this node retired since then never answers again, and its node
+        // is one of the retired, so the round goes on without it.
+        let live = self.unretired_responders(recovery);
+        if live == 0 || live & !recovery.retired_round != 0 {
             return 0;
         }
         self.members_of_nodes(self.retired_nodes.get() & recovery.retired_reports)
             & self.recovery_roster_others()
             & !recovery.responders
+    }
+
+    /// The responders whose node this node has not retired as lost.
+    fn unretired_responders(&self, recovery: &RecoveryView) -> u32 {
+        recovery.responders & !self.members_of_nodes(self.retired_nodes.get())
     }
 
     /// The members whose node is in the node bitmask `nodes`.
@@ -1624,12 +1629,6 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             .start_view_change_from_all_replicas
             .borrow_mut()
             .remove(usize::from(member));
-    }
-
-    /// See the `adopted_below_known_commit` field.
-    #[must_use]
-    pub const fn adopted_below_known_commit(&self) -> bool {
-        self.adopted_below_known_commit.get()
     }
 
     /// Whether `member` sits on a node this node durably retired as lost.

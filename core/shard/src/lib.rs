@@ -4917,8 +4917,15 @@ where
     B: MessageBus,
     SB: SuperblockStore,
 {
+    let op_head = pending.map_or_else(
+        || partition.consensus().sequencer().current_sequence(),
+        |pending| pending.op_head,
+    );
+    // Nothing is cut for a head below the fence floor: a merged log that ends
+    // there is forfeited when its view would start (`start_pending_view`).
     if !partition.consensus().view_log_unproven()
         || partition.consensus().view_log_repair_op().is_some()
+        || op_head < partition.fence_floor()
     {
         return None;
     }
@@ -4926,12 +4933,6 @@ where
     let committed_floor = partition
         .fence_floor()
         .max(partition.log.journal().inner.evicted_through());
-    let op_head = pending.map_or_else(
-        || partition.consensus().sequencer().current_sequence(),
-        |pending| pending.op_head,
-    );
-    // An adopted head never omits a known commit (`handle_start_view`).
-    debug_assert!(op_head >= partition.fence_floor());
     let above_head = op_head.max(committed_floor).checked_add(1)?;
     partition
         .log

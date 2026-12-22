@@ -411,6 +411,39 @@ fn given_a_newer_answer_that_names_a_retirement_when_every_responder_names_it_sh
     assert!(!prober.awaits_recovery_view());
 }
 
+/// Five voters, and node 4 retired as lost. Nodes 1 and 3 answer, then node 3
+/// dies for good and this node retires it as well, which starts a new round.
+/// Node 3 never answers again, so the round goes on without it. Otherwise
+/// node 4 is never waived and the view never binds.
+#[test]
+fn given_a_responder_retired_after_it_answered_when_the_others_answer_again_should_bind() {
+    const DEAD: u8 = 3;
+    const LOST: u8 = 4;
+    let prober = VsrConsensus::new(1, 0, 5, 0, NoopBus, LocalPipeline::new());
+    prober.set_incarnation(7);
+    prober.require_recovery_view();
+    prober.note_retired_nodes(1 << LOST);
+    for member in [1, DEAD] {
+        prober.record_recovery_view(recovery_reply(member, 1 << LOST));
+    }
+    assert!(prober.awaits_recovery_view());
+
+    prober.note_retired_nodes((1 << LOST) | (1 << DEAD));
+    assert_eq!(
+        prober.recovery_probe_targets(),
+        (1 << 1) | (1 << 2) | (1 << LOST),
+        "node {DEAD} is retired, so it is not asked again"
+    );
+    for member in [1, 2] {
+        prober.record_recovery_view(recovery_reply(member, (1 << LOST) | (1 << DEAD)));
+    }
+
+    assert!(
+        !prober.awaits_recovery_view(),
+        "every voter answered or is retired, and node {LOST} is waived"
+    );
+}
+
 #[test]
 fn given_a_retired_node_a_responder_kept_when_binding_should_wait_for_its_answer() {
     let prober = VsrConsensus::new(1, 0, 3, 0, NoopBus, LocalPipeline::new());

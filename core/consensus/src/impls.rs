@@ -1878,10 +1878,6 @@ where
     /// kept since: every op in it was acknowledged in `log_view`, so a late
     /// `StartView` of that view must not rewind it.
     probing_acknowledged_log: Cell<bool>,
-    /// The last `StartView` this replica adopted ended below a commit it had
-    /// heard of and never held, so the view dropped messages whose offsets the
-    /// primary will not mint again.
-    adopted_below_known_commit: Cell<bool>,
     /// This replica left `Recovering` through the probe-exhaustion election
     /// on a log read back after a restart (see
     /// [`Self::rejoined_on_recovered_log`]) while
@@ -1937,11 +1933,11 @@ where
     /// replica's log, and silently retracting one lets the new primary assemble a
     /// quorum that never simultaneously existed.
     ///
-    /// Tagged by `(op, commit, journal_mutations)`, not by view, because that is
-    /// what the suffix describes: a view advance leaves the log alone so the
-    /// snapshot survives, while anything moving the head, the commit point or the
-    /// journal's contents makes the tag mismatch, which reads as no snapshot at
-    /// all.
+    /// Tagged by `(op, commit, journal_mutations, log_view)`, not by view,
+    /// because that is what the suffix describes: a view advance leaves the log
+    /// alone so the snapshot survives, while anything moving the head, the
+    /// commit point, the journal's contents or the view of the log makes the tag
+    /// mismatch, which reads as no snapshot at all.
     local_dvc_suffix: RefCell<Option<(LocalDvcSuffixTag, DvcSuffix)>>,
 
     /// Counts mutations of the journal this replica's suffix is read from.
@@ -2164,7 +2160,9 @@ struct RecoveryView {
     retired_reports: u32,
     /// The responders whose answers the current round holds. A round restarts
     /// when this node retires a node the round's intersection lacks, or when an
-    /// answer names one. Retirements only grow, so such an answer is newer.
+    /// answer names such a node. That answer is newer than the round, or it
+    /// predates the lift of a retirement, which only makes the round ask its
+    /// responders again.
     retired_round: u32,
     /// Members whose latest reply said they retired this node.
     retired_by: u32,

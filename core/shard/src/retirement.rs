@@ -64,9 +64,10 @@ impl RetirementChanges {
 pub struct RetirementNotes {
     /// Nodes whose refused retirement this shard already logged.
     refusals_logged: u32,
-    /// Nodes whose retirement this boot lifted. A recovery reply that names
-    /// one of them was sent before the lift reached its sender.
-    lifts: u32,
+    /// Nodes that probed this boot with an empty metadata store, retired here
+    /// or not. A recovery reply that names one of them was sent before its
+    /// sender saw that node come back empty.
+    empty_probers: u32,
 }
 
 /// Why a voter does not retire a node another voter asked it to.
@@ -139,24 +140,34 @@ where
         let Some(&sender) = consensus.members().nodes().get(usize::from(header.replica)) else {
             return;
         };
-        if consensus.group() != METADATA_GROUP || consensus.is_learner() || sender == own {
+        if consensus.group() != METADATA_GROUP
+            || consensus.is_learner()
+            || sender == own
+            || header.cluster != consensus.cluster()
+            || header.partition_incarnation != consensus.partition_incarnation()
+        {
             return;
         }
         let retired = self.bus.retired_nodes();
         let pending = self.retirement_changes.get();
         match header.kind {
             PrepareProgressHeader::RECOVERY_PROBE => {
-                if retired & node_bit(sender) != 0
-                    && header.recovery_flags & PrepareProgressHeader::STORAGE_EMPTY != 0
+                let empty = header.recovery_flags & PrepareProgressHeader::STORAGE_EMPTY != 0;
+                if empty {
+                    // Noted even when this node has not retired it: a reply in
+                    // flight from a voter that did can still name it.
+                    let mut notes = self.retirement_notes.get();
+                    notes.empty_probers |= node_bit(sender);
+                    self.retirement_notes.set(notes);
+                }
+                if empty
+                    && retired & node_bit(sender) != 0
                     && pending.restore & node_bit(sender) == 0
                 {
                     self.queue_retirement_changes(RetirementChanges {
                         retire: 0,
                         restore: node_bit(sender),
                     });
-                    let mut notes = self.retirement_notes.get();
-                    notes.lifts |= node_bit(sender);
-                    self.retirement_notes.set(notes);
                     tracing::warn!(
                         shard = self.id,
                         replica = sender,
@@ -197,14 +208,22 @@ where
                     }
                 }
             }
-            PrepareProgressHeader::RECOVERY_REPLY if consensus.awaits_recovery_view() => {
-                // A probe can still ask to retire a lifted node again. A reply
-                // cannot: it answers this boot's probe, which the lift may follow.
+            // Only an answer to this boot's probe, as `handle_storage_view`
+            // records it: a reply to an earlier boot can predate a lift that
+            // this boot no longer remembers.
+            PrepareProgressHeader::RECOVERY_REPLY
+                if consensus.awaits_recovery_view()
+                    && consensus.incarnation() != 0
+                    && header.recovery_challenge() == consensus.incarnation() =>
+            {
+                // A probe can still ask to retire an empty prober again, so a
+                // node that is lost once more can be retired. A reply cannot:
+                // it answers this boot's probe, which the empty probe may follow.
                 let reported = header.retired_nodes
                     & !retired
                     & !pending.retire
                     & !node_bit(own)
-                    & !self.retirement_notes.get().lifts;
+                    & !self.retirement_notes.get().empty_probers;
                 if reported != 0 {
                     self.queue_retirement_changes(RetirementChanges {
                         retire: reported,
@@ -352,6 +371,7 @@ mod tests {
             LocalPipeline::new(),
         );
         consensus.require_recovery_view();
+        consensus.set_incarnation(CHALLENGE);
         shard.bus.set_retired_nodes(1 << LOST);
 
         // Node 2 restarts with an empty metadata store, which lifts its retirement.
@@ -383,6 +403,82 @@ mod tests {
                 .apply(shard.bus.retired_nodes()),
             0,
             "a reply sent before the lift retired node {LOST} again"
+        );
+    }
+
+    /// Node 2 restarts empty before this node retired it, while node 0, which
+    /// did retire it, answers this boot's probe. The answer must not retire
+    /// node 2 here, or this node refuses every later frame of it.
+    #[compio::test]
+    async fn given_an_empty_prober_not_retired_here_when_a_reply_names_it_should_keep_the_node() {
+        const ANSWERING: u8 = 0;
+        const WAITING: u8 = 1;
+        const EMPTY: u8 = 2;
+        let (shard, _inbox) = owner(0);
+        let consensus = VsrConsensus::new(
+            1,
+            WAITING,
+            3,
+            METADATA_GROUP,
+            Rc::clone(&shard.bus),
+            LocalPipeline::new(),
+        );
+        consensus.require_recovery_view();
+        consensus.set_incarnation(CHALLENGE);
+
+        let empty = recovery_frame(
+            PrepareProgressHeader::RECOVERY_PROBE,
+            EMPTY,
+            PrepareProgressHeader::STORAGE_EMPTY,
+            0,
+        );
+        shard.note_retirement_frame(&consensus, empty.header());
+        assert!(shard.take_retirement_changes().is_empty());
+
+        let late = recovery_frame(
+            PrepareProgressHeader::RECOVERY_REPLY,
+            ANSWERING,
+            0,
+            1 << EMPTY,
+        );
+        shard.note_retirement_frame(&consensus, late.header());
+        assert_eq!(
+            shard.take_retirement_changes(),
+            RetirementChanges::default(),
+            "a reply sent before node {EMPTY} came back empty retired it"
+        );
+    }
+
+    /// A reply to the probe of an earlier boot can name a node whose
+    /// retirement that boot lifted, and this boot does not remember the lift.
+    #[compio::test]
+    async fn given_a_reply_to_an_earlier_boot_when_it_names_a_node_should_not_retire_it() {
+        const ANSWERING: u8 = 0;
+        const WAITING: u8 = 1;
+        const LIFTED: u8 = 2;
+        let (shard, _inbox) = owner(0);
+        let consensus = VsrConsensus::new(
+            1,
+            WAITING,
+            3,
+            METADATA_GROUP,
+            Rc::clone(&shard.bus),
+            LocalPipeline::new(),
+        );
+        consensus.require_recovery_view();
+        consensus.set_incarnation(CHALLENGE + 1);
+
+        let late = recovery_frame(
+            PrepareProgressHeader::RECOVERY_REPLY,
+            ANSWERING,
+            0,
+            1 << LIFTED,
+        );
+        shard.note_retirement_frame(&consensus, late.header());
+        assert_eq!(
+            shard.take_retirement_changes(),
+            RetirementChanges::default(),
+            "a reply to the probe of the earlier boot retired node {LIFTED}"
         );
     }
 

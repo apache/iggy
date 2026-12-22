@@ -865,7 +865,7 @@ where
         let header = *request.header();
         let planes = self.plane.inner();
         let namespace = IggyNamespace::from_raw(header.group);
-        let (consensus, actions) = if let Some(consensus) = planes
+        let (consensus, answer) = if let Some(consensus) = planes
             .0
             .consensus
             .as_ref()
@@ -875,11 +875,13 @@ where
                 return;
             }
             refresh_metadata_dvc_suffix(consensus, planes.0.journal.as_ref());
-            let actions = consensus.handle_request_start_view(PlaneKind::Metadata, &header);
-            if actions.is_empty() || !planes.0.persist_superblock_if_needed(consensus).await {
+            let Some(answer) = consensus.learner_start_view(&header) else {
+                return;
+            };
+            if !planes.0.persist_superblock_if_needed(consensus).await {
                 return;
             }
-            (consensus, actions)
+            (consensus, answer)
         } else {
             let Some(partition) = planes.1.0.get_mut_by_ns(&namespace) else {
                 return;
@@ -901,31 +903,29 @@ where
                 return;
             }
             refresh_partition_dvc_suffix(partition);
-            let actions = partition
-                .consensus()
-                .handle_request_start_view(PlaneKind::Partitions, &header);
-            if actions.is_empty() || !partition.persist_superblock_if_needed().await {
+            let Some(answer) = partition.consensus().learner_start_view(&header) else {
+                return;
+            };
+            if !partition.persist_superblock_if_needed().await {
                 return;
             }
-            (partition.consensus(), actions)
+            (partition.consensus(), answer)
         };
-        for action in actions {
-            if let VsrAction::SendStartView {
-                view,
-                op,
-                commit,
-                incarnation,
-                group,
-                suffix,
-                ..
-            } = action
-            {
-                let frame =
-                    start_view_message(consensus, view, op, commit, incarnation, group, &suffix);
-                // A lost `StartView` is not sent again here: the learner asks
-                // again with its next `RequestStartView`.
-                let _: Option<()> = self.bus.send_to_replica(learner, frame).await.ok();
-            }
+        if let VsrAction::SendStartView {
+            view,
+            op,
+            commit,
+            incarnation,
+            group,
+            suffix,
+            ..
+        } = answer
+        {
+            let frame =
+                start_view_message(consensus, view, op, commit, incarnation, group, &suffix);
+            // A lost `StartView` is not sent again here: the learner asks
+            // again with its next `RequestStartView`.
+            let _: Option<()> = self.bus.send_to_replica(learner, frame).await.ok();
         }
     }
 }
