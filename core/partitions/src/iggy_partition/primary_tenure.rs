@@ -19,13 +19,18 @@ use std::cell::Cell;
 
 /// The views in which a replica led its partition, so that it can tell a
 /// primary it handed off from one it lost.
+///
+/// Each view stands beside its configuration epoch, since the next
+/// configuration can lead the same view. The epoch is outside the `Option` to
+/// keep a partition within its size class of the allocator.
 #[derive(Debug, Default)]
 pub struct PrimaryTenure {
     /// The configuration epoch and the view of the last normal view the
     /// replica led.
-    led: Cell<Option<(u64, u32)>>,
-    /// The view the replica asked to hand off in a primary transfer.
-    handed_off: Cell<Option<u32>>,
+    led: Cell<(u64, Option<u32>)>,
+    /// The configuration epoch and the view the replica asked to hand off in
+    /// a primary transfer.
+    handed_off: Cell<(u64, Option<u32>)>,
 }
 
 /// One reading of a replica's consensus state.
@@ -42,9 +47,10 @@ pub struct TenureReading {
 }
 
 impl PrimaryTenure {
-    /// Note that the replica asked to hand off its primary of `view`.
-    pub fn note_handoff(&self, view: u32) {
-        self.handed_off.set(Some(view));
+    /// Note that the replica asked to hand off its primary of `view` in the
+    /// configuration of `configuration_epoch`.
+    pub fn note_handoff(&self, configuration_epoch: u64, view: u32) {
+        self.handed_off.set((configuration_epoch, Some(view)));
     }
 
     /// Record `reading`, and return whether the replica lost its primary: it
@@ -56,17 +62,17 @@ impl PrimaryTenure {
         }
         if reading.leads {
             self.led
-                .set(Some((reading.configuration_epoch, reading.view)));
+                .set((reading.configuration_epoch, Some(reading.view)));
             return false;
         }
-        let Some((epoch, view)) = self.led.get() else {
+        let (epoch, Some(view)) = self.led.get() else {
             return false;
         };
         if reading.view <= view {
             return false;
         }
-        self.led.set(None);
-        let handed_off = self.handed_off.take() == Some(view);
+        self.led.set((epoch, None));
+        let handed_off = self.handed_off.take() == (epoch, Some(view));
         epoch == reading.configuration_epoch && !handed_off
     }
 }
@@ -104,7 +110,7 @@ mod tests {
     fn given_a_primary_that_handed_its_view_off_should_not_count_a_lost_primary() {
         let tenure = PrimaryTenure::default();
         assert!(!tenure.observe(reading(VIEW, true, true)));
-        tenure.note_handoff(VIEW);
+        tenure.note_handoff(EPOCH, VIEW);
 
         assert!(!tenure.observe(reading(VIEW + 1, true, false)));
     }
@@ -112,7 +118,7 @@ mod tests {
     #[test]
     fn given_a_handoff_of_an_older_view_should_still_count_a_lost_primary() {
         let tenure = PrimaryTenure::default();
-        tenure.note_handoff(VIEW - 2);
+        tenure.note_handoff(EPOCH, VIEW - 2);
         assert!(!tenure.observe(reading(VIEW, true, true)));
 
         assert!(tenure.observe(reading(VIEW + 1, true, false)));
@@ -138,6 +144,24 @@ mod tests {
             configuration_epoch: EPOCH + 1,
             ..reading(VIEW + 1, true, false)
         }));
+    }
+
+    /// The replica handed a view off, entered the next configuration before
+    /// that view change settled, and led the same view number there.
+    #[test]
+    fn given_a_handoff_in_an_earlier_configuration_when_the_same_view_is_lost_in_the_next_should_count_a_lost_primary()
+     {
+        let next = |view, leads| TenureReading {
+            configuration_epoch: EPOCH + 1,
+            ..reading(view, true, leads)
+        };
+        let tenure = PrimaryTenure::default();
+        assert!(!tenure.observe(reading(VIEW, true, true)));
+        tenure.note_handoff(EPOCH, VIEW);
+        assert!(!tenure.observe(reading(VIEW + 1, false, false)));
+        assert!(!tenure.observe(next(VIEW, true)));
+
+        assert!(tenure.observe(next(VIEW + 1, false)));
     }
 
     #[test]
