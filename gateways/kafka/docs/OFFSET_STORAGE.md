@@ -220,7 +220,9 @@ log decides each offset:
   That age is an hour, or a quarter of the offsets retention, whichever is less. So a group that
   commits on never expires. When a commit writes no record at all, the coordinator makes sure that
   no other gateway took the group over, as for `OffsetFetch` below. If one did, or if the
-  coordinator cannot do that in the request's time, the commit answers `NOT_COORDINATOR` (16).
+  coordinator cannot do that in the request's time, the commit answers `NOT_COORDINATOR` (16). After
+  that, the coordinator makes the second check of the member here too, because a later generation can
+  have logged the same offset.
 - A coordinator that lost the group's log partition can append, but its record does not count,
   and the commit answers `NOT_COORDINATOR` (16). Nothing goes to Iggy then. A commit that counted
   before can still be on its way to Iggy. So Iggy can hold an older offset than the log for a

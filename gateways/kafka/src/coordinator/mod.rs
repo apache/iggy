@@ -555,7 +555,8 @@ impl Coordination {
     /// committed. So the commit is checked again, under the lock that queues it.
     ///
     /// A commit equal to the logged one writes nothing (`PartitionLog::encode_commit`). Then no
-    /// record shows that this gateway still owns the partition, so `PartitionLog::confirm` does.
+    /// record shows that this gateway still owns the partition, so `PartitionLog::confirm` does. The
+    /// commit is checked again after that, because the next generation can have logged the offset.
     ///
     /// # Errors
     ///
@@ -572,7 +573,8 @@ impl Coordination {
         let log = self.serving(&request.group_id)?;
         let since = Instant::now();
         let Some(encoded) = log.encode_commit(&request.group_id, offsets).await? else {
-            return log.confirm(&self.link, since, deadline).await;
+            log.confirm(&self.link, since, deadline).await?;
+            return self.groups.queue_commit(request, || ()).await;
         };
         // Before the lock, under which nothing waits.
         let place = log.place(deadline, late).await?;

@@ -88,8 +88,8 @@ use iggy_gateway_kafka::protocol::api::{
     API_KEY_CREATE_TOPICS, API_KEY_DESCRIBE_GROUPS, API_KEY_JOIN_GROUP, API_KEY_LEAVE_GROUP,
     API_KEY_LIST_GROUPS, API_KEY_METADATA, API_KEY_OFFSET_COMMIT, API_KEY_OFFSET_FETCH,
     ConnectionState, ERROR_COORDINATOR_LOAD_IN_PROGRESS, ERROR_GROUP_AUTHORIZATION_FAILED,
-    ERROR_NONE, ERROR_NOT_CONTROLLER, ERROR_NOT_COORDINATOR, ERROR_UNKNOWN_MEMBER_ID, GatewayState,
-    handle_connection_request,
+    ERROR_NONE, ERROR_NOT_CONTROLLER, ERROR_NOT_COORDINATOR, ERROR_UNKNOWN_MEMBER_ID,
+    ERROR_UNKNOWN_TOPIC_OR_PARTITION, GatewayState, handle_connection_request,
 };
 use iggy_gateway_kafka::server::{BoundListener, bind_listener};
 use iggy_gateway_kafka::{CoordinatorLog, GatewayConfig, KafkaGateway};
@@ -529,6 +529,81 @@ async fn given_a_commit_that_waits_when_the_next_generation_commits_should_keep_
         "the next generation formed without its member"
     );
     assert_eq!(fetch(addr, group).await, (ERROR_NONE, 200, String::new()));
+
+    for gateway in gateways {
+        gateway.stop().await;
+    }
+}
+
+/// The next generation can commit the offset that the older commit carries. The log then holds it,
+/// and the older commit writes nothing there. It waits for a second topic, which the gateway did not
+/// hear of yet.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn given_a_commit_that_waits_when_the_next_generation_commits_the_same_should_refuse_it() {
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let server = TestServer::spawn(data_dir.path()).await;
+    create_topic(server.test_config()).await;
+    let relay = PollRelay::start(&server, &[]).await;
+    let gateways = start_gateways(&[relay.config(&server)]).await;
+    let addr = gateways[0].addr;
+    let group = "payments";
+    agreed_coordinator(&[&gateways[0]], group).await;
+    let (first, generation) = join_and_sync_within(addr, group, 30_000, 500).await;
+
+    relay.stall_reads(Some(GET_METADATA_CHANGES_CODE));
+    eventually(SETTLE, "a read of the change log that waits", || async {
+        (relay.kept() > 0).then_some(())
+    })
+    .await;
+    let bridge = connect(server.test_config()).await;
+    bridge
+        .create_kafka_topic("unheard", 1)
+        .await
+        .expect("create the second topic");
+    bridge.close().await.expect("close the bridge");
+    let offset_of = |topic, partition_index, offset| {
+        OffsetCommitRequestTopic::default()
+            .with_name(TopicName(StrBytes::from_static_str(topic)))
+            .with_partitions(vec![
+                OffsetCommitRequestPartition::default()
+                    .with_partition_index(partition_index)
+                    .with_committed_offset(offset)
+                    .with_committed_leader_epoch(-1)
+                    .with_committed_metadata(Some(StrBytes::new())),
+            ])
+    };
+    // The second topic has no partition 1, so only the offset of the first one goes to the log.
+    let late = OffsetCommitRequest::default()
+        .with_group_id(GroupId(StrBytes::from_static_str(group)))
+        .with_generation_id_or_member_epoch(generation)
+        .with_member_id(first)
+        .with_topics(vec![offset_of(TOPIC, 0, 100), offset_of("unheard", 1, 1)]);
+    let late = tokio::spawn(async move {
+        let answer: OffsetCommitResponse = call(addr, API_KEY_OFFSET_COMMIT, 7, &late).await;
+        answer
+    });
+    // The first member does not join again, so the next generation forms without it.
+    let (second, next) = join_and_sync_within(addr, group, 30_000, 500).await;
+    assert_eq!(next, generation + 1);
+    assert_eq!(
+        commit(addr, group, &second, next, 100, "").await,
+        ERROR_NONE
+    );
+    assert!(!late.is_finished(), "the commit waits for the change log");
+    relay.stall_reads(None);
+
+    let answer = late.await.expect("the older commit ends");
+    let codes: Vec<i16> = answer
+        .topics
+        .iter()
+        .map(|topic| topic.partitions[0].error_code)
+        .collect();
+    assert_eq!(
+        codes,
+        [ERROR_UNKNOWN_MEMBER_ID, ERROR_UNKNOWN_TOPIC_OR_PARTITION],
+        "the next generation formed without its member"
+    );
 
     for gateway in gateways {
         gateway.stop().await;
