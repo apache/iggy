@@ -2479,6 +2479,22 @@ impl StateHandler for ReportClusterTransitionRequest {
                     .cluster
                     .expire_migration(self, &context, timestamp.as_micros())
             }
+            Self::MigrationRetentionStart {
+                namespace,
+                incarnation,
+                configuration_epoch,
+                node,
+                start_offset,
+            } => {
+                state.retention_starts.record(
+                    namespace,
+                    incarnation,
+                    configuration_epoch,
+                    node,
+                    start_offset,
+                );
+                Ok(())
+            }
             Self::MigrationSealed { .. }
             | Self::MigrationUnsealed { .. }
             | Self::MigrationProducerState { .. } => {

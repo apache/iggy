@@ -1033,7 +1033,8 @@ fn reports_for_itself(report: &ReportClusterTransitionRequest, reporter: u8) -> 
         | ReportClusterTransitionRequest::ActivationCrossed { node, .. }
         | ReportClusterTransitionRequest::MigrationProducerState { node, .. }
         | ReportClusterTransitionRequest::MigrationSealed { node, .. }
-        | ReportClusterTransitionRequest::MigrationUnsealed { node, .. } => node == reporter,
+        | ReportClusterTransitionRequest::MigrationUnsealed { node, .. }
+        | ReportClusterTransitionRequest::MigrationRetentionStart { node, .. } => node == reporter,
         ReportClusterTransitionRequest::Confirmed { acked_nodes, .. } => {
             1u32.checked_shl(u32::from(reporter)) == Some(acked_nodes)
         }

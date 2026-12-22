@@ -30,6 +30,7 @@ use metadata::placement_plan::{PlacementPlan, PlacementWalk, group_movement, pla
 use metadata::stm::cluster::{ClusterState, metadata_target_quorum_check};
 use metadata::stm::placement_operation::PlacementRecord;
 use server_common::Message;
+use server_common::sharding::IggyNamespace;
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 use tracing::{debug, info, trace, warn};
@@ -134,6 +135,52 @@ where
             return;
         }
         self.propose_placement_steps(consensus.node_id(), now);
+    }
+
+    /// Raise the deletion floor of each partition whose voters have all
+    /// reported a retained start above the committed floor, to the prefix
+    /// every voter dropped. Shard 0 of the metadata primary reads the voters'
+    /// reports and commits the floor through the retention truncation path, so
+    /// a migration source that retention trimmed equally on all voters covers
+    /// its promised range. A partition that only some voters trimmed keeps a
+    /// voter unreported, so its floor stays put and the source is still refused.
+    pub(crate) fn tick_retention_floor_commit(&self) {
+        let metadata = self.plane.metadata();
+        let Some(consensus) = metadata.consensus.as_ref() else {
+            return;
+        };
+        if self.id != 0 || !consensus.is_primary() || !consensus_ready(consensus) {
+            return;
+        }
+        let replica_count = consensus.replica_count();
+        let pending: Vec<(IggyNamespace, u64, u64)> = metadata.mux_stm.streams().read(|inner| {
+            inner
+                .retention_starts
+                .reported_incarnations()
+                .filter_map(|(namespace_raw, incarnation)| {
+                    let namespace = IggyNamespace::from_raw(namespace_raw);
+                    let partition = inner.committed_partition(namespace)?;
+                    if partition.created_revision != incarnation {
+                        return None;
+                    }
+                    let members = partition.replica_set(replica_count);
+                    let up_to_offset = inner.retention_starts.ready_watermark(
+                        namespace_raw,
+                        incarnation,
+                        members.nodes(),
+                        partition.deleted_up_to_offset,
+                    )?;
+                    Some((namespace, incarnation, up_to_offset))
+                })
+                .collect()
+        });
+        for (namespace, created_revision, up_to_offset) in pending {
+            self.forward_metadata_submit(MetadataSubmit::RetentionTruncate {
+                namespace,
+                created_revision,
+                up_to_offset,
+            });
+        }
     }
 
     fn propose_placement_steps(&self, node_id: u8, now: Instant) {

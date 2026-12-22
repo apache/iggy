@@ -28,6 +28,7 @@ use crossfire::TrySendError;
 use futures::FutureExt;
 use futures::future::{Fuse, poll_fn};
 use iggy_binary_protocol::primitives::partition_status::PartitionStatusEntry;
+use iggy_binary_protocol::requests::cluster::ReportClusterTransitionRequest;
 use iggy_binary_protocol::{
     Command, CommitEntry, CommitHeader, CommitReplyEntry, CommitReplyHeader, ConsensusError,
     GenericHeader, Operation, PrepareHeader,
@@ -1932,6 +1933,64 @@ where
                 self.request_clean_partition(namespace, now, message_expiry, max_bytes);
             }
         }
+        self.report_retention_start(namespace);
+    }
+
+    /// Report this voter's first retained offset to the metadata primary when
+    /// local retention has trimmed past the committed deletion floor, so the
+    /// primary can raise the floor to the prefix every voter already dropped.
+    /// A migration source that retention trimmed equally on all voters then
+    /// covers its promised range. Nothing is reported until the physical start
+    /// passes the committed floor, and the floor rises only once every voter
+    /// has reported, so a source whose copies diverge is still refused.
+    fn report_retention_start(&self, namespace: IggyNamespace)
+    where
+        M: RestorableMetadataStm,
+    {
+        let Some((node, created_revision, configuration_epoch, start_offset)) = self
+            .plane
+            .partitions()
+            .get_by_ns(&namespace)
+            .and_then(|partition| {
+                let consensus = partition.consensus();
+                (!consensus.is_learner()).then(|| {
+                    (
+                        consensus.node_id(),
+                        partition.created_revision(),
+                        consensus.configuration_epoch(),
+                        partition.migration_start_offset(),
+                    )
+                })
+            })
+        else {
+            return;
+        };
+        let Some((committed_revision, committed_floor)) = self
+            .plane
+            .metadata()
+            .mux_stm
+            .streams()
+            .with_committed_partition(namespace, |partition| {
+                (
+                    partition.created_revision,
+                    partition.migration_start_offset(),
+                )
+            })
+        else {
+            return;
+        };
+        if committed_revision != created_revision || start_offset <= committed_floor {
+            return;
+        }
+        self.forward_metadata_submit(MetadataSubmit::ReportClusterTransition(
+            ReportClusterTransitionRequest::MigrationRetentionStart {
+                namespace: namespace.inner(),
+                incarnation: created_revision,
+                configuration_epoch,
+                node,
+                start_offset,
+            },
+        ));
     }
 
     fn on_evict_partition(

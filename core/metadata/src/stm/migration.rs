@@ -2180,6 +2180,7 @@ impl ClusterState {
                 ),
             ),
             ReportClusterTransitionRequest::MigrationExpired { .. }
+            | ReportClusterTransitionRequest::MigrationRetentionStart { .. }
             | ReportClusterTransitionRequest::BindStaticDisk { .. }
             | ReportClusterTransitionRequest::CutCommitted { .. }
             | ReportClusterTransitionRequest::MoveAbandoned { .. }
