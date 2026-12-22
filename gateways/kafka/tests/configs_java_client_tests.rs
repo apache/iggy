@@ -15,7 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Kafka 4.4 `AdminClient` describe/alter against the gateway, on the host JDK.
+//! Kafka 4.4 `AdminClient` against the gateway, on the host JDK: it describes and alters configs,
+//! and creates a topic once a controller is known.
 //!
 //! The docker `--network host` suite cannot reach a loopback gateway from macOS.
 //! This test publishes nothing into a container: it binds `127.0.0.1` and runs
@@ -26,6 +27,7 @@
     clippy::let_underscore_untyped,
     clippy::panic,
     clippy::shadow_unrelated,
+    clippy::unwrap_used,
     unused_results,
     reason = "test code stops at the first broken assumption, discards the results that it does \
               not assert on and reuses names from one step to the next"
@@ -38,6 +40,7 @@ use std::process::{Command, Output, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use tempfile::TempDir;
 use tokio::sync::broadcast;
 
 use iggy_gateway_kafka::bridge::IggyBridge;
@@ -45,10 +48,19 @@ use iggy_gateway_kafka::listener::{ListenerConfig, SecurityProtocol};
 use iggy_gateway_kafka::server::{BoundListener, bind_listener};
 use iggy_gateway_kafka::{GatewayConfig, KafkaGateway};
 
+#[path = "common/codec.rs"]
+mod codec;
+#[path = "common/gateways.rs"]
+mod gateways;
 #[path = "common/iggy_server.rs"]
 mod iggy_server;
+#[path = "common/tcp.rs"]
+mod tcp;
+#[path = "common/wire.rs"]
+mod wire;
 
-use iggy_server::TestServer;
+use gateways::gateway_without_a_controller;
+use iggy_server::{TestServer, raw_client};
 
 const TOPIC: &str = "orders";
 
@@ -177,6 +189,9 @@ fn ensure_jars(dir: &Path) -> Result<(), String> {
         if path.exists() {
             continue;
         }
+        // Each test runs in a process of its own, and none may read a jar that another one still
+        // downloads.
+        let part = dir.join(format!("{name}.{}", std::process::id()));
         let output = match try_output_bounded(
             Command::new("curl")
                 .args([
@@ -188,24 +203,25 @@ fn ensure_jars(dir: &Path) -> Result<(), String> {
                     "60",
                     "-o",
                 ])
-                .arg(&path)
+                .arg(&part)
                 .arg(url),
             name,
         ) {
             Ok(output) => output,
             Err(error) => {
-                let _ = std::fs::remove_file(&path);
+                let _ = std::fs::remove_file(&part);
                 return Err(error);
             }
         };
         if !output.status.success() {
-            let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_file(&part);
             return Err(format!(
                 "download {url} failed: {}{}",
                 output.status,
                 String::from_utf8_lossy(&output.stderr)
             ));
         }
+        std::fs::rename(&part, &path).map_err(|error| format!("keep {name}: {error}"))?;
     }
     Ok(())
 }
@@ -216,6 +232,39 @@ fn classpath(jars: &Path, classes: &Path) -> String {
         parts.push(jars.join(name).display().to_string());
     }
     parts.join(":")
+}
+
+/// Compiles `tests/java/<class>.java` against the client jars. Returns the directory of the classes
+/// and the class path that runs them, or `None` when the suite cannot run here.
+fn compile(class: &str) -> Option<(TempDir, String)> {
+    if java_missing() {
+        return None;
+    }
+    let jars = jar_dir();
+    if let Err(reason) = ensure_jars(&jars) {
+        skip(&reason);
+        return None;
+    }
+    let classes = tempfile::tempdir().expect("class dir");
+    let classpath = classpath(&jars, classes.path());
+    let source = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("tests/java/{class}.java"));
+    let javac = output_bounded(
+        Command::new("javac")
+            .arg("--release")
+            .arg("17")
+            .arg("-cp")
+            .arg(&classpath)
+            .arg("-d")
+            .arg(classes.path())
+            .arg(&source),
+        "javac",
+    );
+    assert!(
+        javac.status.success(),
+        "javac failed\n{}",
+        String::from_utf8_lossy(&javac.stderr)
+    );
+    Some((classes, classpath))
 }
 
 async fn spawn_gateway(server: &TestServer) -> SocketAddr {
@@ -243,34 +292,9 @@ async fn spawn_gateway(server: &TestServer) -> SocketAddr {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn kafka_4_admin_client_describes_and_alters_topic_configs() {
-    if java_missing() {
+    let Some((_classes, classpath)) = compile("ConfigsProbe") else {
         return;
-    }
-
-    let jars = jar_dir();
-    if let Err(reason) = ensure_jars(&jars)
-        && skip(&reason)
-    {
-        return;
-    }
-    let classes = tempfile::tempdir().expect("class dir");
-    let source = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/java/ConfigsProbe.java");
-    let javac = output_bounded(
-        Command::new("javac")
-            .arg("--release")
-            .arg("17")
-            .arg("-cp")
-            .arg(classpath(&jars, classes.path()))
-            .arg("-d")
-            .arg(classes.path())
-            .arg(&source),
-        "javac",
-    );
-    assert!(
-        javac.status.success(),
-        "javac failed\n{}",
-        String::from_utf8_lossy(&javac.stderr)
-    );
+    };
 
     let data_dir = tempfile::tempdir().expect("tempdir");
     let server = TestServer::spawn(data_dir.path()).await;
@@ -279,7 +303,7 @@ async fn kafka_4_admin_client_describes_and_alters_topic_configs() {
     let output = output_bounded(
         Command::new("java")
             .arg("-cp")
-            .arg(classpath(&jars, classes.path()))
+            .arg(classpath)
             .arg("ConfigsProbe")
             .arg(addr.to_string())
             .arg(TOPIC),
@@ -336,4 +360,47 @@ async fn kafka_4_admin_client_describes_and_alters_topic_configs() {
         text.contains("compacted_retention.ms=-1 replication_factor=1"),
         "{text}"
     );
+}
+
+/// Metadata names controller -1 while none is known. A client that got `NOT_CONTROLLER` alone, with
+/// the gateway that sent it still named as the controller, asks it over and over until it gives up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kafka_4_admin_client_creates_a_topic_once_a_controller_is_known() {
+    let Some((_classes, classpath)) = compile("CreateTopicProbe") else {
+        return;
+    };
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let server = TestServer::spawn(data_dir.path()).await;
+    let (gateway, holder) =
+        gateway_without_a_controller(server.test_config(), raw_client(&server).await).await;
+
+    let bootstrap = gateway.addr.to_string();
+    let client = tokio::task::spawn_blocking(move || {
+        output_bounded(
+            Command::new("java")
+                .arg("-cp")
+                .arg(classpath)
+                .arg("CreateTopicProbe")
+                .arg(bootstrap)
+                .arg("created"),
+            "java CreateTopicProbe",
+        )
+    });
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(
+        !client.is_finished(),
+        "the client waits while no gateway is the controller"
+    );
+    holder.leave().await;
+    let output = client.await.expect("the client thread does not panic");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    println!("{text}");
+    assert!(output.status.success(), "CreateTopicProbe failed\n{text}");
+    assert!(text.contains("CREATED"), "{text}");
+
+    gateway.stop().await;
 }

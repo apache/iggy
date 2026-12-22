@@ -1152,9 +1152,10 @@ impl StreamsInner {
             .placements
             .get(&operation_id)
             .ok_or(ReportClusterTransitionResult::OperationNotFound)?;
+        // A replaced move keeps its slot until a settle frees it, so the new
+        // move needs a slot of its own.
         if placement.phase != PlacementPhase::Moving
-            || (placement.inflight.len() >= MAX_PLACEMENT_MOVES_IN_FLIGHT
-                && !placement.inflight.contains(&move_id))
+            || placement.inflight.len() >= MAX_PLACEMENT_MOVES_IN_FLIGHT
         {
             return Err(refused);
         }
@@ -1274,8 +1275,12 @@ mod tests {
     };
     use crate::stm::result::ApplyReply;
     use crate::stm::store_duties::StoreClaim;
+    use iggy_binary_protocol::WireIdentifier;
     use iggy_binary_protocol::requests::cluster::{
         BindClusterNodeRequest, ReportClusterTransitionRequest,
+    };
+    use iggy_binary_protocol::requests::partitions::{
+        CreatePartitionsRequest, CreatePartitionsWithAssignmentsRequest, CreatedPartitionAssignment,
     };
     use iggy_common::{IggyError, IggyTimestamp};
 
@@ -2379,5 +2384,182 @@ mod tests {
         );
         assert_eq!(inner.partition_transition(namespace, 1), Some(36));
         inner.cluster.validate().expect("valid cluster state");
+    }
+
+    /// The planner settles an abandoned replacement before it replaces it, so
+    /// the new replacement takes the slot that the settle frees.
+    #[test]
+    fn given_four_moves_in_flight_with_an_abandoned_replacement_when_planning_should_settle_before_replacing()
+     {
+        let (mut inner, context) = four_moves_with_an_abandoned_replacement();
+        let plan = |inner: &StreamsInner| {
+            let record = inner.cluster.placement(30).expect("evacuate 3");
+            plan_slice(inner, record, &context, &mut PlacementWalk::default(), 8)
+        };
+
+        let first = plan(&inner);
+        assert_eq!(
+            advance(&mut inner, 38, 30, 36, WirePlacementStep::Settle).code,
+            0
+        );
+        let step = plan(&inner);
+        let PlacementPlan::Step(
+            replace @ WirePlacementStep::ReplaceWaivedTarget { move_id: 32, .. },
+        ) = step
+        else {
+            panic!("expected a replacement of abandoned move 32, got {step:?}");
+        };
+        let replaced = advance(&mut inner, 39, 30, 38, replace).code;
+
+        assert_eq!(
+            (
+                first,
+                replaced,
+                inner
+                    .cluster
+                    .placement(30)
+                    .map(|record| record.inflight.len()),
+                inner
+                    .cluster
+                    .validate()
+                    .err()
+                    .map(|error| format!("{error:?}")),
+            ),
+            (
+                PlacementPlan::Step(WirePlacementStep::Settle),
+                0,
+                Some(MAX_PLACEMENT_MOVES_IN_FLIGHT),
+                None,
+            ),
+            "(first plan, result code of the replacement, moves in flight, why the cluster state \
+             is invalid)"
+        );
+    }
+
+    /// A replacement step that comes before that settle must not push the
+    /// placement past the cap of moves in flight, though the move it replaces
+    /// is one of them. A placement past the cap contradicts itself, so no
+    /// snapshot of the cluster state loads.
+    #[test]
+    fn given_four_moves_in_flight_with_an_abandoned_replacement_when_replacing_it_before_settling_should_refuse()
+     {
+        let (mut inner, _) = four_moves_with_an_abandoned_replacement();
+        let replace = WirePlacementStep::ReplaceWaivedTarget {
+            move_id: 32,
+            from: 3,
+            to: 5,
+            primary: 0,
+        };
+
+        let code = advance(&mut inner, 38, 30, 36, replace).code;
+
+        assert_eq!(
+            (
+                code,
+                inner
+                    .cluster
+                    .placement(30)
+                    .map(|record| record.inflight.len()),
+                inner
+                    .cluster
+                    .validate()
+                    .err()
+                    .map(|error| format!("{error:?}")),
+            ),
+            (
+                u32::from(ReportClusterTransitionResult::PlacementRefused),
+                Some(MAX_PLACEMENT_MOVES_IN_FLIGHT),
+                None,
+            ),
+            "(result code, moves in flight, why the cluster state is invalid)"
+        );
+    }
+
+    /// Evacuation 30 of node 3 on six voters, at revision 36 with four moves
+    /// in flight. Replacement move 32 of waived move 21 lost its target node 4,
+    /// so its source abandoned it, and it waits for a settle. Moves 33 to 35
+    /// started while move 32 staged, and take partitions 2 to 4 from node 3 to
+    /// node 4. Ops from 38 on are free.
+    fn four_moves_with_an_abandoned_replacement() -> (StreamsInner, PlacementContext) {
+        const ADDED: std::ops::Range<usize> = 2..5;
+        let (mut inner, namespace, mut context) = confirmed_move_with_dead_target();
+        add_bound_voter(&mut inner, 17, 5, 0x15, "10.0.0.11");
+        let grow = CreatePartitionsWithAssignmentsRequest {
+            request: CreatePartitionsRequest {
+                stream_id: WireIdentifier::numeric(0),
+                topic_id: WireIdentifier::numeric(0),
+                partitions_count: u32::try_from(ADDED.len()).expect("few partitions"),
+            },
+            partitions: (0..)
+                .zip(ADDED)
+                .map(|(offset, partition_id)| CreatedPartitionAssignment {
+                    partition_id: offset,
+                    consensus_group_id: IggyNamespace::new(0, 0, partition_id).inner(),
+                    initial_view: 0,
+                    members: vec![0, 1, 2],
+                })
+                .collect(),
+        };
+        let grow_context = ApplyContext {
+            metadata_op: 19,
+            ..ApplyContext::default()
+        };
+        assert_eq!(apply_at(&mut inner, &grow, grow_context).code, 0);
+        // Where move 21 put partition 0, members 0, 1 and 3.
+        let with_node_3 = inner.cluster.moves[&21].target.clone();
+        for partition_id in ADDED {
+            let incarnation = partition(&inner, partition_id).created_revision;
+            let namespace = IggyNamespace::new(0, 0, partition_id);
+            inner.reconfigure_partition(namespace, incarnation, &with_node_3, 1, None);
+        }
+
+        let waive = WirePlacementStep::WaiveMoveWait {
+            move_id: 21,
+            node: 3,
+        };
+        assert_eq!(advance(&mut inner, 31, 30, 30, waive).code, 0);
+        let replace = WirePlacementStep::ReplaceWaivedTarget {
+            move_id: 21,
+            from: 3,
+            to: 4,
+            primary: 0,
+        };
+        assert_eq!(advance(&mut inner, 32, 30, 31, replace).code, 0);
+        for (op, partition_id) in (33..).zip(ADDED) {
+            let step = WirePlacementStep::Move {
+                namespace: IggyNamespace::new(0, 0, partition_id).inner(),
+                partition_incarnation: partition(&inner, partition_id).created_revision,
+                from: 3,
+                to: 4,
+                primary: 0,
+            };
+            assert_eq!(advance(&mut inner, op, 30, op - 1, step).code, 0);
+        }
+        context.available = node_mask(&[0, 1, 2, 5]);
+        context.reachable = node_mask(&[0, 1, 2, 5]);
+        context.unreachable = node_mask(&[3, 4]);
+        context.sustained_unreachable = node_mask(&[3, 4]);
+        let cancel = WirePlacementStep::CancelStagedMove {
+            move_id: 32,
+            node: 4,
+        };
+        assert_eq!(advance(&mut inner, 36, 30, 35, cancel).code, 0);
+        let abandoned = ReportClusterTransitionRequest::MoveAbandoned {
+            operation_id: 32,
+            namespace: namespace.inner(),
+            partition_incarnation: 1,
+            source_epoch: 1,
+            abandon_op: 15,
+            abandon_checksum: 99,
+        };
+        assert_eq!(report(&mut inner, abandoned, 37).code, 0);
+        assert_eq!(
+            inner
+                .cluster
+                .placement(30)
+                .map(|record| record.inflight.len()),
+            Some(MAX_PLACEMENT_MOVES_IN_FLIGHT)
+        );
+        (inner, context)
     }
 }
