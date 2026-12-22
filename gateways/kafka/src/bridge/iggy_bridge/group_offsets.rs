@@ -158,8 +158,8 @@ impl IggyBridge {
     ///
     /// Commits on one slot start one at a time, in the order given. A stored offset adds `group`
     /// to [`Self::offset_groups`] at once. Each topic that a commit stored to, or may have, counts
-    /// for [`Self::delete_offset_groups`] once no commit of the request can land, with the numeric
-    /// id of the Iggy group when a commit created it.
+    /// for [`Self::delete_listed_offset_groups`] once no commit of the request can land, with the
+    /// numeric id of the Iggy group when a commit created it.
     ///
     /// # Errors
     ///
@@ -284,21 +284,19 @@ impl IggyBridge {
         self.read_in_slot(slot_of(topic, 0), calls, lookup).await
     }
 
-    /// Deletes the Iggy group that holds the offsets of each Kafka group of `groups`, on every
-    /// Kafka topic: [`Self::list_offset_groups`], then [`Self::delete_listed_offset_groups`].
+    /// The Iggy groups that `DeleteGroups` deletes for `groups`: [`Self::list_offset_groups`] by
+    /// the deadline of `calls`, on every Kafka topic or not at all.
     ///
     /// # Errors
     ///
-    /// The outer error holds for every group, and nothing was deleted: the listing failed, or did
-    /// not end by the deadline of `calls`, or [`IggyError::Unauthorized`] when the bridge user may
-    /// not list the groups of a Kafka topic, or may not read an override topic, which the listing
-    /// then leaves out. A group can hold offsets there. Per group, as
-    /// [`Self::delete_listed_offset_groups`].
-    pub async fn delete_offset_groups(
+    /// The listing failed, or did not end by the deadline. [`IggyError::Unauthorized`] when the
+    /// bridge user may not list the groups of a Kafka topic, or may not read an override topic,
+    /// which the listing then leaves out. A group can hold offsets there.
+    pub(crate) async fn list_groups_to_delete(
         &self,
         groups: &[&str],
         calls: &OffsetCalls,
-    ) -> Result<Vec<Result<bool, BridgeError>>, BridgeError> {
+    ) -> Result<OffsetGroupListing, BridgeError> {
         let listing = timeout_at(calls.deadline, self.list_offset_groups(groups))
             .await
             .map_err(|_elapsed| BridgeError::Timeout)??;
@@ -310,9 +308,12 @@ impl IggyBridge {
             );
             return Err(BridgeError::Iggy(IggyError::Unauthorized));
         }
-        Ok(self
-            .delete_listed_offset_groups(groups, &listing, calls)
-            .await)
+        Ok(listing)
+    }
+
+    /// Whether [`Self::delete_listed_offset_groups`] has an Iggy group of `group` to delete.
+    pub(crate) fn has_group_to_delete(&self, group: &str, listing: &OffsetGroupListing) -> bool {
+        listing.found.contains_key(group) || !self.group_index.stored_topics(group).is_empty()
     }
 
     /// The Iggy groups that hold the offsets of each Kafka group of `group_ids`, on every Kafka

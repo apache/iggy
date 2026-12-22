@@ -150,7 +150,12 @@ gateway stored offsets of the group to. A commit is recent for a minute after it
 commit created the Iggy group, the gateway keeps the numeric id that the create returned, and
 deletes by that id. No read can miss such a group. It answers a repeated group id once. A group that
 only has ids that wait to join loses those ids only after its offsets are gone. So a deletion that
-fails changes nothing, as in Kafka.
+fails keeps them.
+
+With the coordinator log, both APIs delete in the log first, and in Iggy only once the log holds the
+deletion. So a gateway that lost the group to another one deletes nothing, also while it does not
+know that yet ([`OFFSET_STORAGE.md`](OFFSET_STORAGE.md#more-than-one-gateway)). When the log refuses
+an `OffsetDelete`, the whole group gets its code, and the admin client asks the new coordinator.
 
 The gateway deletes an Iggy group by its numeric id, so a delete that lands late cannot hit a newer
 group of the same name. Iggy never gives an id to a second group of the same topic. A topic that is

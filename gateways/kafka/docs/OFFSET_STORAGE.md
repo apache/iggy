@@ -237,7 +237,10 @@ log decides each offset:
   tells the gateway which topics are geo. The log adds its commit metadata and leader epoch where
   it holds the offset that Iggy answers. So a late Iggy write of a coordinator that lost the log
   partition can win on a geo topic, as it can without the log.
-- `DeleteGroups` and `OffsetDelete` delete in Iggy and in the log, while the group's commits wait.
+- `DeleteGroups` and `OffsetDelete` delete in the log first and then in Iggy, while the group's
+  commits wait. When the log refuses a deletion, Iggy keeps the offsets, and the client gets the
+  code of the log, for example `NOT_COORDINATOR` (16). When the log holds a deletion and Iggy
+  fails, the client gets the error. A retry then deletes the rest in Iggy.
 - When Iggy deletes a topic, each owner removes the offsets of that incarnation from the log. A
   topic created again under the name keeps its own, as Kafka keeps offsets by topic id. The
   gateway learns of deletions from Iggy's change log, so the log needs `manage_servers` on the
@@ -257,10 +260,9 @@ log decides each offset:
 - A check that cannot list the Iggy groups deletes nothing and warns once. The next check waits
   twice as long, up to an hour. A group whose deletion keeps failing for a whole retention leaves
   the log, and Iggy keeps its offsets.
-- If the log partition moves to another gateway while a deletion runs, the old owner's append
-  fails, so the new owner's log still holds the group. A late Iggy deletion can still remove a
-  commit the new owner just took. The log keeps answering `OffsetFetch`, and the group's next
-  commit stores it in Iggy again.
+- The log partition can move to another gateway while a deletion runs. An Iggy deletion that ends
+  late can then remove a commit that the new owner just took. The log keeps answering
+  `OffsetFetch`, and the group's next commit stores it in Iggy again.
 - Only the coordinator answers offset requests for a group, so a commit made through another
   gateway answers `NOT_COORDINATOR`, and the client asks the coordinator.
 

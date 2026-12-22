@@ -59,12 +59,16 @@ use kafka_protocol::messages::metadata_request::MetadataRequestTopic;
 use kafka_protocol::messages::offset_commit_request::{
     OffsetCommitRequestPartition, OffsetCommitRequestTopic,
 };
+use kafka_protocol::messages::offset_delete_request::{
+    OffsetDeleteRequestPartition, OffsetDeleteRequestTopic,
+};
 use kafka_protocol::messages::offset_fetch_request::OffsetFetchRequestTopic;
 use kafka_protocol::messages::{
-    CreateTopicsRequest, CreateTopicsResponse, DescribeGroupsRequest, DescribeGroupsResponse,
-    GroupId, JoinGroupRequest, JoinGroupResponse, LeaveGroupRequest, LeaveGroupResponse,
-    ListGroupsRequest, ListGroupsResponse, MetadataRequest, MetadataResponse, OffsetCommitRequest,
-    OffsetCommitResponse, OffsetFetchRequest, OffsetFetchResponse, TopicName,
+    CreateTopicsRequest, CreateTopicsResponse, DeleteGroupsRequest, DeleteGroupsResponse,
+    DescribeGroupsRequest, DescribeGroupsResponse, GroupId, JoinGroupRequest, JoinGroupResponse,
+    LeaveGroupRequest, LeaveGroupResponse, ListGroupsRequest, ListGroupsResponse, MetadataRequest,
+    MetadataResponse, OffsetCommitRequest, OffsetCommitResponse, OffsetDeleteRequest,
+    OffsetDeleteResponse, OffsetFetchRequest, OffsetFetchResponse, TopicName,
 };
 use kafka_protocol::protocol::StrBytes;
 use secrecy::SecretString;
@@ -75,7 +79,8 @@ use tokio_util::sync::CancellationToken;
 
 use iggy_gateway_kafka::auth::{AuthenticatedPrincipal, UserKey};
 use iggy_gateway_kafka::bridge::{
-    COORDINATOR_LEASE_GROUP, COORDINATOR_LOG_TOPIC, IggyBridgeConfig, cluster_id_stream,
+    COORDINATOR_LEASE_GROUP, COORDINATOR_LOG_TOPIC, IggyBridgeConfig, OffsetCalls, OffsetWrite,
+    cluster_id_stream,
 };
 use iggy_gateway_kafka::coordinator::record::{Body, Record};
 use iggy_gateway_kafka::coordinator::{
@@ -85,10 +90,11 @@ use iggy_gateway_kafka::group::{GroupCoordinator, GroupCoordinatorConfig};
 use iggy_gateway_kafka::listener::{ListenerConfig, SecurityProtocol, parse_brokers};
 use iggy_gateway_kafka::protocol::acl::PrincipalPermissions;
 use iggy_gateway_kafka::protocol::api::{
-    API_KEY_CREATE_TOPICS, API_KEY_DESCRIBE_GROUPS, API_KEY_JOIN_GROUP, API_KEY_LEAVE_GROUP,
-    API_KEY_LIST_GROUPS, API_KEY_METADATA, API_KEY_OFFSET_COMMIT, API_KEY_OFFSET_FETCH,
-    ConnectionState, ERROR_COORDINATOR_LOAD_IN_PROGRESS, ERROR_GROUP_AUTHORIZATION_FAILED,
-    ERROR_NONE, ERROR_NOT_CONTROLLER, ERROR_NOT_COORDINATOR, ERROR_UNKNOWN_MEMBER_ID,
+    API_KEY_CREATE_TOPICS, API_KEY_DELETE_GROUPS, API_KEY_DESCRIBE_GROUPS, API_KEY_JOIN_GROUP,
+    API_KEY_LEAVE_GROUP, API_KEY_LIST_GROUPS, API_KEY_METADATA, API_KEY_OFFSET_COMMIT,
+    API_KEY_OFFSET_DELETE, API_KEY_OFFSET_FETCH, ConnectionState,
+    ERROR_COORDINATOR_LOAD_IN_PROGRESS, ERROR_GROUP_AUTHORIZATION_FAILED, ERROR_NONE,
+    ERROR_NOT_CONTROLLER, ERROR_NOT_COORDINATOR, ERROR_UNKNOWN_MEMBER_ID,
     ERROR_UNKNOWN_TOPIC_OR_PARTITION, GatewayState, handle_connection_request,
 };
 use iggy_gateway_kafka::server::{BoundListener, bind_listener};
@@ -457,6 +463,73 @@ async fn given_a_commit_that_another_claim_refuses_when_fetching_should_answer_n
     })
     .await;
     assert_eq!(offset, -1);
+
+    for gateway in gateways {
+        gateway.stop().await;
+    }
+}
+
+/// Iggy alone holds the offsets of these groups, as those from before the log. Another gateway took
+/// the groups over, and the old owner has not read that yet. A deletion that it then refuses must
+/// leave the offsets to the new owner.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn given_a_claim_that_the_old_owner_has_not_read_when_it_deletes_offsets_should_keep_them() {
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let server = TestServer::spawn(data_dir.path()).await;
+    create_topic(server.test_config()).await;
+    let (whole, single) = ("payments", "refunds");
+    assert_ne!(
+        partition_of_group(whole),
+        partition_of_group(single),
+        "each group needs a claim of its own"
+    );
+    for group in [whole, single] {
+        store_in_iggy(&server, group, 0, 7).await;
+    }
+    let relay = PollRelay::start(&server, LOG_PARTITIONS).await;
+    let gateways = start_gateways(&[relay.config(&server)]).await;
+    let addr = gateways[0].addr;
+    for group in [whole, single] {
+        agreed_coordinator(&[&gateways[0]], group).await;
+    }
+
+    relay.stall(true);
+    // The relay passed the reads that wait in Iggy now, and they end within half a second.
+    sleep(Duration::from_secs(1)).await;
+    for group in [whole, single] {
+        claim_elsewhere(&server, group).await;
+    }
+    let group_deletion = tokio::spawn(delete_group(addr, whole));
+    let offset_deletion = tokio::spawn(delete_offset(addr, single));
+    // More time than a deletion in Iggy takes, which waits for no read of the log.
+    sleep(Duration::from_secs(1)).await;
+    assert!(
+        !group_deletion.is_finished() && !offset_deletion.is_finished(),
+        "the deletions wait for the log"
+    );
+    relay.stall(false);
+
+    let refused = (
+        group_deletion.await.expect("DeleteGroups ends"),
+        offset_deletion.await.expect("OffsetDelete ends"),
+    );
+    assert_eq!(refused, (ERROR_NOT_COORDINATOR, ERROR_NOT_COORDINATOR));
+    for group in [whole, single] {
+        let (_, offset, _) = eventually(SETTLE, "the gateway to load the group", || async {
+            let answer = fetch(addr, group).await;
+            (answer.0 == ERROR_NONE).then_some(answer)
+        })
+        .await;
+        assert_eq!(offset, 7, "{group}");
+    }
+
+    assert_eq!(delete_group(addr, whole).await, ERROR_NONE);
+    assert_eq!(delete_offset(addr, single).await, ERROR_NONE);
+    for group in [whole, single] {
+        assert_eq!(fetch(addr, group).await, (ERROR_NONE, -1, String::new()));
+    }
+    assert!(!offset_group_exists(&raw_client(&server).await, whole).await);
 
     for gateway in gateways {
         gateway.stop().await;
@@ -1681,6 +1754,50 @@ async fn listed_groups(addr: std::net::SocketAddr) -> Vec<String> {
 /// Commits `offset` for `group`, which has no members, at the gateway at `addr`.
 async fn commit_alone(addr: std::net::SocketAddr, group: &str, offset: i64) -> i16 {
     commit(addr, group, &StrBytes::new(), -1, offset, "").await
+}
+
+/// Stores `offset` of `group` for `partition` of [`TOPIC`] in Iggy and not in the log, as a gateway
+/// without the log does.
+async fn store_in_iggy(server: &TestServer, group: &str, partition: u32, offset: i64) {
+    let bridge = connect(server.test_config()).await;
+    let topic = bridge.topic_target(TOPIC).expect("the topic");
+    let calls = OffsetCalls::new(Instant::now() + SETTLE);
+    let stored = bridge
+        .commit_group_offsets(
+            group,
+            &[OffsetWrite::new(&topic, partition, offset)],
+            &calls,
+        )
+        .await;
+    assert!(matches!(stored.as_slice(), [Ok(())]), "{stored:?}");
+    bridge.close().await.expect("close the bridge");
+}
+
+/// The code of `DeleteGroups` for `group` at the gateway at `addr`.
+async fn delete_group(addr: std::net::SocketAddr, group: &'static str) -> i16 {
+    let request = DeleteGroupsRequest::default()
+        .with_groups_names(vec![GroupId(StrBytes::from_static_str(group))]);
+    let response: DeleteGroupsResponse = call(addr, API_KEY_DELETE_GROUPS, 2, &request).await;
+    response.results[0].error_code
+}
+
+/// The code of `OffsetDelete` at the gateway at `addr` for the offset that `group` committed: that
+/// of the group, or else that of the partition.
+async fn delete_offset(addr: std::net::SocketAddr, group: &'static str) -> i16 {
+    let request = OffsetDeleteRequest::default()
+        .with_group_id(GroupId(StrBytes::from_static_str(group)))
+        .with_topics(vec![
+            OffsetDeleteRequestTopic::default()
+                .with_name(TopicName(StrBytes::from_static_str(TOPIC)))
+                .with_partitions(vec![
+                    OffsetDeleteRequestPartition::default().with_partition_index(0),
+                ]),
+        ]);
+    let response: OffsetDeleteResponse = call(addr, API_KEY_OFFSET_DELETE, 0, &request).await;
+    match response.error_code {
+        ERROR_NONE => response.topics[0].partitions[0].error_code,
+        code => code,
+    }
 }
 
 /// Appends the claim of another gateway to the log partition of `group`, numbered above every
