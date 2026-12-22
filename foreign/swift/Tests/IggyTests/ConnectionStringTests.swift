@@ -109,11 +109,13 @@ struct ConnectionStringTests {
         }
     }
 
-    @Test func clientRackNamesTheRackAndMustNotBeEmpty() throws {
+    @Test func clientRackNamesTheRackAndMustNotBeBlank() throws {
         #expect(try ClientConfiguration(connectionString: "iggy://user:secret@localhost:8090").clientRack == nil)
         #expect(try ClientConfiguration(connectionString: "iggy://user:secret@localhost:8090?client_rack=zone-a").clientRack == "zone-a")
-        #expect(throws: IggyError(.invalidConnectionString)) {
-            try ClientConfiguration(connectionString: "iggy://user:secret@localhost:8090?client_rack=")
+        for blank in ["", " ", "   "] {
+            #expect(throws: IggyError(.invalidConnectionString), "\(blank)") {
+                try ClientConfiguration(connectionString: "iggy://user:secret@localhost:8090?client_rack=\(blank)")
+            }
         }
     }
 

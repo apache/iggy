@@ -72,9 +72,10 @@ class TcpConnectionStringTest {
         assertThat(parsed.tls()).contains(true);
     }
 
-    @Test
-    void shouldRejectEmptyClientRack() {
-        assertInvalid("iggy://iggy:iggy@localhost:8090?client_rack=", "option 'client_rack' must not be empty");
+    @ParameterizedTest
+    @ValueSource(strings = {"", "   "})
+    void shouldRejectBlankClientRack(String rack) {
+        assertInvalid("iggy://iggy:iggy@localhost:8090?client_rack=" + rack, "option 'client_rack' must not be empty");
     }
 
     @ParameterizedTest

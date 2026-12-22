@@ -71,6 +71,18 @@ private func requests(_ server: FakeVSRServer, _ code: CommandCode) async -> [Fa
     await server.requests.filter { $0.code == code.rawValue }
 }
 
+/// The partition a send names: `[metadata_len:4][stream:6][topic:6][kind:1][length:1][partition:4]`
+/// with numeric ids.
+private func sentPartition(_ request: FakeVSRServer.Request) -> UInt32 {
+    UInt32(littleEndianBytes: request.payload[18..<22])
+}
+
+/// The partition a route lookup names: `[stream:6][topic:6][partition:4]` with
+/// numeric ids.
+private func routedPartition(_ request: FakeVSRServer.Request) -> UInt32 {
+    UInt32(littleEndianBytes: request.payload[12..<16])
+}
+
 /// Whether partition 1 still reads from replica 1, which a pause of the
 /// replica moves to the primary.
 private func readsOnReplica(_ client: IggyClient) -> Bool {
@@ -228,6 +240,52 @@ struct RackAwareTests {
         let state = ConsumerGroupState()
         #expect((0..<4).map { _ in state.nextBalancedPartition(topic, partitionCount: 6, preferred: [1, 4]) } == [1, 4, 1, 4])
         #expect(state.nextBalancedPartition(topic, partitionCount: 6) == 4)
+    }
+
+    /// A send over the coordinator never fills the router's routes, and the
+    /// topic read caches the contexts without the primaries, so a balanced
+    /// send learns the primary of its partition from a route lookup of its
+    /// own, once per partition, and then keeps to the rack.
+    @Test func balancedSendsLearnThePrimariesAndPreferTheRack() async throws {
+        let server = try await FakeVSRServer.started()
+        defer { Task { await server.stop() } }
+        let contexts = (1...3).map { PartitionContext(incarnation: UInt64($0), ownerGeneration: 0, metadataOp: 10) }
+        // Node 0 in zone-b, node 1 in the client's rack. Partitions 0 and 2
+        // have their primary in the rack, partition 1 does not.
+        let primaryOf: @Sendable (UInt32) -> UInt8 = { $0 == 1 ? 0 : 1 }
+        await server.respond { request in
+            switch request.code.flatMap(CommandCode.init(rawValue:)) {
+            case .getTopic:
+                return .ok(FakeVSRServer.topicBody(contexts: contexts))
+            case .getNodeRacks:
+                return .ok(racksBody([(0, "zone-b"), (1, rack)]))
+            case .getPartitionRoute:
+                return .ok(FakeVSRServer.partitionRouteBody(FakeVSRServer.routeContext, primaryReplica: primaryOf(routedPartition(request))))
+            default:
+                return FakeVSRServer.defaultReply(request, address: server.address)
+            }
+        }
+        var configuration = ClientConfiguration(address: server.address, autoLogin: .usernamePassword(username: "iggy", password: "iggy"))
+        configuration.requestTimeout = .seconds(10)
+        configuration.connectTimeout = .seconds(2)
+        configuration.heartbeatInterval = .seconds(60)
+        configuration.clientRack = rack
+        let client = IggyClient(configuration: configuration, connector: NIOConnector(), logger: testLogger)
+        try await client.connect()
+        for index in 0..<12 {
+            try await client.sendBatch(streamID: 1, topicID: 2, messages: [IggyMessage(stringLiteral: "m\(index)")])
+        }
+        let sends = await requests(server, .sendMessages)
+        #expect(sends.count == 12)
+        // The topic read happens once, and each primary is learned once.
+        #expect(await requests(server, .getTopic).count == 1)
+        #expect(Set(await requests(server, .getPartitionRoute).map(routedPartition)) == [0, 1, 2])
+        #expect(await requests(server, .getPartitionRoute).count == 3)
+        // A send still reaches the remote partition while it learns the primaries.
+        #expect(sends.prefix(3).map(sentPartition).contains(1))
+        // Once every primary is known, the balanced sends keep to the rack.
+        #expect(sends.suffix(6).map(sentPartition).allSatisfy { $0 == 0 || $0 == 2 })
+        await client.shutdown()
     }
 
     // MARK: Wire
@@ -511,13 +569,15 @@ struct RackAwareTests {
         await client.shutdown()
     }
 
-    @Test func anEmptyRackFailsTheConnect() async throws {
+    @Test func aBlankRackFailsTheConnect() async throws {
         let cluster = try await RackCluster.started()
         defer { Task { await cluster.stop() } }
-        await expectCode(.invalidConfiguration) { _ = try await cluster.client(rack: "") }
+        for blank in ["", " ", "   "] {
+            await expectCode(.invalidConfiguration) { _ = try await cluster.client(rack: blank) }
+        }
 
         var configuration = ClientConfiguration(address: cluster.coordinator.address, autoLogin: .usernamePassword(username: "iggy", password: "iggy"))
-        configuration.clientRack = ""
+        configuration.clientRack = "   "
         let client = IggyClient(configuration: configuration, connector: NIOConnector(), logger: testLogger)
         await expectCode(.invalidConfiguration) {
             _ = try await client.fetchMessages(streamID: 1, topicID: 2, targets: [(1, .offset(5))], count: 1, autoCommit: false, options: Self.options)

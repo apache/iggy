@@ -127,6 +127,10 @@ func TestParseConnectionString_ClientRackLandsOnTheClientAndMustNotBeEmpty(t *te
 	empty, err := ParseConnectionString("iggy://iggy:secret@localhost:8090?client_rack=")
 	require.ErrorIs(t, err, ierror.ErrInvalidConnectionString)
 	assert.Empty(t, empty)
+
+	blank, err := ParseConnectionString("iggy://iggy:secret@localhost:8090?client_rack=   ")
+	require.ErrorIs(t, err, ierror.ErrInvalidConnectionString)
+	assert.Empty(t, blank)
 }
 
 // TestParseConnectionString_NonZeroDurationOptionsRejectZeroSpellings

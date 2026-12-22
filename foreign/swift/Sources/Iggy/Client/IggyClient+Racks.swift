@@ -124,6 +124,26 @@ extension IggyClient {
         }
     }
 
+    /// With a rack set, learns the primary of `partitionID` from a route
+    /// lookup, so the balanced sends that follow prefer the partitions in the
+    /// rack. A send goes over the coordinator and never fills the router's
+    /// routes, and a cached partition context skips the lookup of the send, so
+    /// the primary is learned here instead, once per partition. Best effort: a
+    /// failed lookup leaves the primary for a later send.
+    func learnSendPrimary(
+        _ key: ConsumerGroupState.TopicKey, partitionID: UInt32, route: PollRouter.RouteKey, lineage: UInt64, deadline: ContinuousClock.Instant
+    ) async {
+        guard clientRack != nil, core.pollRouter.cachedPrimary(route) == nil, !core.racks.knowsPrimary(key, partitionID: partitionID) else {
+            return
+        }
+        do {
+            let looked = try await core.pollRouter.sendContext(route, lineage: lineage, coordinator: core, deadline: deadline)
+            core.racks.learnPrimary(key, partitionID: partitionID, primary: looked.primary)
+        } catch {
+            logger.debug("Failed to learn the primary of partition \(partitionID) in topic \(key.topic) of stream \(key.stream): \(error)")
+        }
+    }
+
     /// Looks the racks of the nodes and the in-sync replicas of the topic up
     /// again once their cache expired. A failed lookup leaves them empty
     /// until the next expiry, so the reads meanwhile go to the primaries.

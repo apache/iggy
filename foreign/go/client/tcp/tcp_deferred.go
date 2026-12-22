@@ -220,6 +220,12 @@ func (c *IggyTcpClient) fetchMessages(ctx context.Context, fetch fetchRequest) (
 		primaryCtx = context.WithValue(ctx, deferredSlotKey{}, struct{}{})
 	}
 	if replica, ok := c.replicaFor(ctx, fetch); ok {
+		// The read from a replica and its fallback to the primary share the
+		// start of one wait budget, so the fallback does not open a second
+		// MaxWait past the first attempt.
+		started := time.Now()
+		ctx := context.WithValue(ctx, deferredStartKey{}, started)
+		primaryCtx = context.WithValue(primaryCtx, deferredStartKey{}, started)
 		c.mtx.Lock()
 		fence := c.sessionFence
 		c.mtx.Unlock()
@@ -266,6 +272,11 @@ type fetchCompletionKey struct{}
 // deferredSlotKey marks the context of a fetch that holds its deferred slot
 // already, so that its call to the primary takes no second one.
 type deferredSlotKey struct{}
+
+// deferredStartKey carries the start of a fetch that first read a replica, so
+// that newDeferredBudget anchors the primary fallback to it and the whole
+// fetch waits at most its MaxWait, not one MaxWait per attempt.
+type deferredStartKey struct{}
 
 type fetchCompletion struct {
 	operationID uint64
@@ -486,8 +497,10 @@ type deferredBudget struct {
 }
 
 // newDeferredBudget reads the budget of a deferred poll or fetch frame that
-// passed partitionQuery. It returns nil for any other request.
-func newDeferredBudget(code command.Code, frame []byte) *deferredBudget {
+// passed partitionQuery. It returns nil for any other request. A fetch that
+// first read a replica shares the start of that attempt through ctx, so its
+// fallback to the primary spends the same budget instead of a second MaxWait.
+func newDeferredBudget(ctx context.Context, code command.Code, frame []byte) *deferredBudget {
 	var waitAt int
 	switch code {
 	case command.PollMessagesDeferredCode:
@@ -505,8 +518,12 @@ func newDeferredBudget(code command.Code, frame []byte) *deferredBudget {
 	if code == command.PollMessagesDeferredCode {
 		timeoutAt = len(frame) - wireDurationSize
 	}
+	started := time.Now()
+	if shared, ok := ctx.Value(deferredStartKey{}).(time.Time); ok {
+		started = shared
+	}
 	budget := &deferredBudget{
-		started:    time.Now(),
+		started:    started,
 		options:    iggcon.DeferredPollOptions{MaxWait: wireDuration(frame[waitAt:]), RequestTimeout: wireDuration(frame[timeoutAt:])},
 		waitAt:     waitAt,
 		timeoutAt:  timeoutAt,

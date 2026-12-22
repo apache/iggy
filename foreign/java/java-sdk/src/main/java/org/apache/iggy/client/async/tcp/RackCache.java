@@ -34,8 +34,9 @@ import java.util.function.LongToIntFunction;
 /**
  * What a client with a rack knows about the racks of a cluster: the rack of each node, the in-sync replicas of each
  * partition that it reads, and the nodes and partitions that read from their primary for a while. Mirrors RackCache in
- * core/sdk/src/driver/racks.rs. Times are {@link System#nanoTime()} values. A caller that holds the monitor of the
- * router takes this monitor after it, never the reverse.
+ * core/sdk/src/driver/racks.rs. Times are {@link System#nanoTime()} values. A thread that holds this monitor takes
+ * the monitor of the router after it, as {@link #balancedPartitions} does through its {@code primaryOf} callback into
+ * {@link PollRouter#cachedPrimary}, never the reverse.
  */
 final class RackCache {
     /** How long the racks of the nodes and the in-sync replicas of a topic stay cached, also after a failed lookup. */

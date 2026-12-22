@@ -142,7 +142,7 @@ func (c *IggyTcpClient) fetchFromReplica(ctx context.Context, fetch fetchRequest
 		return nil, nil, err
 	}
 	frame := append(reserveHeader(nil), fetch.body...)
-	attempt, err := newDeferredBudget(command.FetchMessagesFromReplicaCode, frame).attempt(ctx, frame)
+	attempt, err := newDeferredBudget(ctx, command.FetchMessagesFromReplicaCode, frame).attempt(ctx, frame)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -201,11 +201,25 @@ func (c *IggyTcpClient) replicaFailureOf(ctx context.Context, fence uint64, err 
 	sessionChanged := c.sessionFence != fence
 	c.mtx.Unlock()
 	var detached *detachedLinkError
-	// A call past its deadline ends on the primary path without a request.
-	if sessionChanged || ctx.Err() != nil || isSessionError(err) || errors.As(err, &detached) {
+	// A call past its deadline, or with less than the reply margin left, ends
+	// on the primary path without a request, so the failure says nothing of
+	// the replica.
+	if sessionChanged || replyMarginPassed(ctx) || isSessionError(err) || errors.As(err, &detached) {
 		return replicaFailureFallsBack
 	}
 	return replicaFailurePauses
+}
+
+// replyMarginPassed reports whether the context is done, or its deadline
+// leaves less than the reply margin that a deferred fetch needs. An attempt
+// then stops before it sends a request, as deferredBudget.attempt does, so a
+// failure under it says nothing of the node that received nothing.
+func replyMarginPassed(ctx context.Context) bool {
+	if ctx.Err() != nil {
+		return true
+	}
+	deadline, ok := ctx.Deadline()
+	return ok && !time.Now().Before(deadline.Add(-iggcon.MinDeferredPollReplyMargin))
 }
 
 // clientDown is the error of a client that is shut down or disconnected as a
@@ -250,7 +264,9 @@ func (c *IggyTcpClient) refreshRacks(ctx context.Context, key topicKey) {
 	if !c.racks.claimTopic(key, time.Now()) {
 		return
 	}
-	inSync, err := c.inSyncReplicas(ctx, key)
+	lookup, cancel := c.detachedLookup(ctx)
+	defer cancel()
+	inSync, err := c.inSyncReplicas(lookup, key)
 	if err != nil {
 		c.logger.Debug("Failed to read the in-sync replicas of a topic", slog.Any("error", err))
 	}
@@ -261,7 +277,9 @@ func (c *IggyTcpClient) refreshNodeRacks(ctx context.Context) {
 	if !c.racks.claimNodes(time.Now()) {
 		return
 	}
-	reply, err := c.do(ctx, rawRequest{code: command.GetNodeRacksCode})
+	lookup, cancel := c.detachedLookup(ctx)
+	defer cancel()
+	reply, err := c.do(lookup, rawRequest{code: command.GetNodeRacksCode})
 	var nodes map[uint8]string
 	if err == nil {
 		nodes, err = parseNodeRacks(reply)
@@ -270,6 +288,15 @@ func (c *IggyTcpClient) refreshNodeRacks(ctx context.Context) {
 		c.logger.Debug("Failed to read the racks of the nodes", slog.Any("error", err))
 	}
 	c.racks.setNodes(nodes)
+}
+
+// detachedLookup is the context of a shared rack lookup, detached from the
+// caller. The lookup fills a cache that every read shares, so a cancel of the
+// caller must not store an empty result that all reads then fall back over
+// until the next lookup, racksTTL away. It keeps the values of the call, so
+// the lookup stays in its sign-in, and bounds the lookup on its own.
+func (c *IggyTcpClient) detachedLookup(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), responseReadTimeout)
 }
 
 // inSyncReplicas reads the in-sync replicas of each partition of the topic,

@@ -54,10 +54,12 @@ export const normalizeClientConfig = (
   if (!Number.isSafeInteger(maxPendingOperationBytes) || maxPendingOperationBytes <= 0)
     throw new TypeError('maxPendingOperationBytes must be a positive safe integer');
 
-  // Only an unset rack means none, so an empty one fails rather than pass for no rack.
+  // Only an unset rack means none, so an empty one fails rather than pass for no
+  // rack. The server refuses a rack of only whitespace in cluster.nodes, so it
+  // would never match a node, and it fails here too.
   const clientRack = config.clientRack ?? undefined;
-  if (clientRack !== undefined && (typeof clientRack !== 'string' || clientRack.length === 0))
-    throw new TypeError('clientRack must be a non-empty string');
+  if (clientRack !== undefined && (typeof clientRack !== 'string' || clientRack.trim().length === 0))
+    throw new TypeError('clientRack must be a non-blank string');
 
   if ((config.poolSize?.min ?? 1) > 1 || (config.poolSize?.max ?? 1) > 1)
     throw new TypeError(

@@ -83,7 +83,8 @@ class AsyncIggyTcpClientRackAwareTest {
     // The partition id of a send to a numeric stream and topic, after the metadata length and both identifiers.
     private static final int SEND_PARTITION_OFFSET = 18;
     private static final int NOT_PRIMARY = IggyErrorCode.NOT_PRIMARY.getCode();
-    private static final int SESSION_MISMATCH = IggyErrorCode.SESSION_MISMATCH.getCode();
+    private static final int UNAUTHENTICATED = IggyErrorCode.UNAUTHENTICATED.getCode();
+    private static final int STALE_CLIENT = IggyErrorCode.STALE_CLIENT.getCode();
     // The group consumer, stream and topic of numeric ids that lead a fetch, which its limits follow.
     private static final int FETCH_LIMITS = 19;
     private static final long COUNT = 100;
@@ -143,10 +144,11 @@ class AsyncIggyTcpClientRackAwareTest {
         }
     }
 
+    /** A refused session on the replica says nothing of the replica, so it is not paused and a later read tries it. */
     @Test
-    void shouldFetchFromThePrimaryWithoutPausingTheReplicaAfterASessionError() throws Exception {
+    void shouldFetchFromThePrimaryWithoutPausingTheReplicaAfterASessionRefusal() throws Exception {
         try (Cluster cluster = new Cluster(Map.of(1, List.of(0, 1, 2)))) {
-            cluster.replica = request -> Response.error(OPERATION_NON_REPLICATED, SESSION_MISMATCH);
+            cluster.replica = request -> Response.error(OPERATION_NON_REPLICATED, UNAUTHENTICATED);
             AsyncIggyTcpClient client = cluster.signedIn(RACK);
 
             fetch(client, offsetsOf(1L), false);
@@ -154,6 +156,20 @@ class AsyncIggyTcpClientRackAwareTest {
 
             assertThat(cluster.replicaFetches).hasSize(2);
             assertThat(cluster.primaryFetches).hasSize(2);
+        }
+    }
+
+    /** A stale-client eviction detaches the replica link and says nothing of the replica, so it is not paused. */
+    @Test
+    void shouldFetchFromThePrimaryAfterTheReplicaEvictsAStaleClient() throws Exception {
+        try (Cluster cluster = new Cluster(Map.of(1, List.of(0, 1, 2)))) {
+            cluster.replica = request -> Response.error(OPERATION_NON_REPLICATED, STALE_CLIENT);
+            AsyncIggyTcpClient client = cluster.signedIn(RACK);
+
+            fetch(client, offsetsOf(1L), false);
+
+            assertThat(cluster.replicaFetches).hasSize(1);
+            assertThat(cluster.primaryFetches).hasSize(1);
         }
     }
 

@@ -20,8 +20,8 @@ namespace Apache.Iggy.Vsr;
 /// <summary>
 ///     What a client with a rack knows about the racks of a cluster: the rack of each node, the in-sync replicas of
 ///     each partition it reads, and the nodes and partitions that read from their primary for a while. Mirrors
-///     <c>core/sdk/src/driver/racks.rs</c>. A caller that holds the route cache takes it before this one, never the
-///     reverse.
+///     <c>core/sdk/src/driver/racks.rs</c>. This cache takes its lock before the route cache, never the reverse:
+///     <see cref="BalancedPartitions" /> holds it while its <c>primaryOf</c> callback reads the routes.
 /// </summary>
 internal sealed class RackCache
 {

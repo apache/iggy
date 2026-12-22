@@ -113,9 +113,9 @@ public static class IggyClientFactory
                 "HeartbeatInterval must be between 1 millisecond and about 49 days.");
         }
 
-        if (options.ClientRack is { Length: 0 })
+        if (options.ClientRack is { } clientRack && clientRack.Trim().Length == 0)
         {
-            throw new ArgumentException("ClientRack must not be empty when set.", nameof(options));
+            throw new ArgumentException("ClientRack must not be empty or blank when set.", nameof(options));
         }
     }
 

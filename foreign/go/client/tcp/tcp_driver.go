@@ -56,7 +56,7 @@ func (c *IggyTcpClient) driveWithProtocol(ctx context.Context, code command.Code
 	if err := ctx.Err(); err != nil && !mutation && !progress {
 		return nil, err
 	}
-	budget := newDeferredBudget(code, frame)
+	budget := newDeferredBudget(ctx, code, frame)
 	// A poll or fetch that stores its offset blocks the progress of its
 	// partitions until the caller abandons it when its outcome is unknown.
 	committing := storesOnRead(code, frame[vsr.HeaderSize:])
