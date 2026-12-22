@@ -32,11 +32,15 @@ import (
 	"github.com/klauspost/compress/s2"
 )
 
-func DeserializeLogInResponse(payload []byte) *iggcon.IdentityInfo {
+func DeserializeLogInResponse(payload []byte) (*iggcon.IdentityInfo, error) {
+	const logInResponseSize = 4
+	if len(payload) != logInResponseSize {
+		return nil, fmt.Errorf("%w: login response: expected %d bytes, got %d", ierror.ErrInvalidFormat, logInResponseSize, len(payload))
+	}
 	userId := binary.LittleEndian.Uint32(payload[0:4])
 	return &iggcon.IdentityInfo{
 		UserId: userId,
-	}
+	}, nil
 }
 
 func DeserializeOffset(payload []byte) (*iggcon.ConsumerOffsetInfo, error) {

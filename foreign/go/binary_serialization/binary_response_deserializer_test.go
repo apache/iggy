@@ -446,6 +446,72 @@ func TestMapClientInfo_MapsEachTransportCode(t *testing.T) {
 		})
 	}
 }
+
+func TestDeserializeLogInResponse(t *testing.T) {
+	type testCase struct {
+		name    string
+		payload []byte
+		want    *iggcon.IdentityInfo
+		wantErr error
+	}
+
+	valid := binary.LittleEndian.AppendUint32(nil, 123)
+
+	tests := []testCase{
+		{
+			name:    "valid response",
+			payload: valid,
+			want: &iggcon.IdentityInfo{
+				UserId: 123,
+			},
+			wantErr: nil,
+		},
+		{
+			name:    "nil response",
+			payload: nil,
+			want:    nil,
+			wantErr: ierror.ErrInvalidFormat,
+		},
+		{
+			name:    "empty response",
+			payload: []byte{},
+			want:    nil,
+			wantErr: ierror.ErrInvalidFormat,
+		},
+		{
+			name: "trailing bytes",
+			payload: func() []byte {
+				buf := binary.LittleEndian.AppendUint32(nil, 1)
+				buf = binary.LittleEndian.AppendUint16(buf, 123)
+				return buf
+			}(),
+			want:    nil,
+			wantErr: ierror.ErrInvalidFormat,
+		},
+	}
+
+	for cut := 1; cut < len(valid); cut++ {
+		tests = append(tests, testCase{
+			name:    fmt.Sprintf("truncated to %d bytes", cut),
+			payload: valid[:cut:cut],
+			want:    nil,
+			wantErr: ierror.ErrInvalidFormat,
+		})
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := DeserializeLogInResponse(tt.payload)
+			if !errors.Is(err, tt.wantErr) {
+				t.Errorf("DeserializeLogInResponse(%x) error = %v, want error %v", tt.payload, err, tt.wantErr)
+			}
+			if !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("DeserializeLogInResponse(%x) = %v, want %v", tt.payload, got, tt.want)
+			}
+		})
+	}
+}
+
 func TestDeserializeOffset(t *testing.T) {
 	type testCase struct {
 		name    string
