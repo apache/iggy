@@ -76,7 +76,8 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     /// The primary of a Normal view, unless it ceded at boot
     /// (`init_as_backup`): then it is a backup by role however the view math
     /// reads, so it neither retransmits prepares nor announces commits.
-    pub(crate) fn is_acting_primary(&self) -> bool {
+    #[must_use]
+    pub fn is_acting_primary(&self) -> bool {
         self.is_primary() && self.status.get() == Status::Normal && !self.ceded_primaryship.get()
     }
 

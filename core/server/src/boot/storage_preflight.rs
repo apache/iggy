@@ -71,7 +71,7 @@ async fn inspect_stopped_replica(
         metadata_bootstrap::load(&path, topology.cluster_id, topology.self_replica_id).await?;
     let transition_source = bootstrap.as_ref().map(|record| record.source);
     let recovery_identity = metadata_recovery_identity(&topology, disk, bootstrap)?;
-    let inspection = inspect_recovery::<ServerMuxStateMachine>(
+    let inspection = Box::pin(inspect_recovery::<ServerMuxStateMachine>(
         &path,
         recovery_identity,
         config.metadata.journal_slots,
@@ -80,7 +80,7 @@ async fn inspect_stopped_replica(
             resource: config.metadata.change_log_resource_capacity,
             activity: config.metadata.change_log_activity_capacity,
         },
-    )
+    ))
     .await
     .map_err(ServerError::MetadataRecovery)?;
     check_recovered_roster(&inspection.mux_stm, topology.replica_count)?;

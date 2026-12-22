@@ -17,8 +17,10 @@
 
 use crate::{
     AuthorizedTransition, ConfigurationEpoch, ConfigurationMismatch, GroupAuthority,
-    GroupConfiguration, Learner, REPLICAS_MAX, RecordedConfiguration, ReplicaSet, RestoredRole,
+    GroupConfiguration, HistoryCertificate, Learner, REPLICAS_MAX, RecordedConfiguration,
+    ReplicaSet, RestoredRole, VsrState,
 };
+use iggy_binary_protocol::PrepareHeader;
 use iggy_common::{ReplicaEndpoint, StorageIncarnation, calculate_checksum};
 use serde::{Deserialize, Serialize};
 use server_common::replica_endpoint::{MAX_ENDPOINT_LEN, decode_endpoint, encode_endpoint};
@@ -241,6 +243,80 @@ impl MetadataBootstrap {
                 Some(cut_op)
             }
         }
+    }
+
+    /// The superblock record that this node left unwritten when it stopped right
+    /// after it entered the target, `None` when its disk does not prove the entry.
+    /// `recorded` is the record on disk, `checkpoint` the op and the checksum of
+    /// its snapshot, and `headers` its WAL.
+    ///
+    /// Only the target prepares past the cut, so a snapshot or an entry there
+    /// proves the entry. The views of `recorded` belong to the source. They can be
+    /// above every view of the target, where a log that claims one would outrank
+    /// the logs that hold what the target committed.
+    #[must_use]
+    pub fn interrupted_entry(
+        &self,
+        recorded: Option<&VsrState>,
+        checkpoint: (u64, u128),
+        headers: &[PrepareHeader],
+    ) -> Option<VsrState> {
+        let (cut_op, target_view) = match self.phase {
+            BootstrapPhase::Authorized | BootstrapPhase::Cancelled => return None,
+            BootstrapPhase::Cut {
+                cut_op,
+                target_view,
+                ..
+            }
+            | BootstrapPhase::Confirmed {
+                cut_op,
+                target_view,
+                ..
+            } => (cut_op, target_view),
+        };
+        let (checkpoint_op, checkpoint_checksum) = checkpoint;
+        let target_epoch = u64::from(self.target.epoch());
+        let entered = checkpoint_op > cut_op
+            || headers
+                .iter()
+                .any(|header| header.op > cut_op && header.configuration_epoch == target_epoch);
+        if !entered {
+            return None;
+        }
+        // A WAL that lost the cut proves no log, so it stays without a certificate.
+        let certificate = if checkpoint_op >= cut_op {
+            Some(HistoryCertificate::new(target_view, checkpoint_op, 0))
+        } else {
+            headers
+                .iter()
+                .find(|header| header.op == cut_op)
+                .map(|cut| HistoryCertificate::new(target_view, cut_op, cut.checksum))
+        };
+        Some(
+            VsrState {
+                storage_recovering: recorded.is_some_and(|state| state.storage_recovering),
+                cluster: self.cluster,
+                replica_id: self.node,
+                replica_count: self.target.members().len(),
+                view: target_view,
+                log_view: target_view,
+                commit_max: recorded
+                    .map_or(0, |state| state.commit_max)
+                    .max(cut_op)
+                    .max(checkpoint_op),
+                checkpoint_op,
+                checkpoint_checksum,
+                offset_frontier: 0,
+                offset_reserved: 0,
+                adopted_view: None,
+                configuration: Some(Box::new(RecordedConfiguration {
+                    group: METADATA_GROUP,
+                    partition_incarnation: 0,
+                    configuration: self.target,
+                })),
+            }
+            .with_history_certificate(certificate),
+        )
     }
 
     /// The digest the source's terminal record carries for this target.
@@ -816,6 +892,66 @@ mod tests {
         assert_eq!(
             MetadataBootstrap::decode(&restored.to_bytes()),
             Ok(restored)
+        );
+    }
+
+    #[test]
+    fn given_a_disk_past_the_cut_when_reading_an_interrupted_entry_should_need_proof_of_the_target()
+    {
+        let record = grow_to_7_and_31(cut());
+        let BootstrapPhase::Cut {
+            cut_op,
+            target_view,
+            ..
+        } = record.phase
+        else {
+            unreachable!("cut() is the cut phase");
+        };
+        let entry = |op: u64, epoch: ConfigurationEpoch| PrepareHeader {
+            op,
+            checksum: u128::from(op),
+            configuration_epoch: u64::from(epoch),
+            ..PrepareHeader::default()
+        };
+        let (source, target) = (record.source.epoch(), record.target.epoch());
+        let through_the_cut = [entry(cut_op - 1, source), entry(cut_op, source)];
+        let certificate = |state: Option<VsrState>| {
+            let state = state.expect("the disk proves the entry");
+            assert_eq!((state.view, state.log_view), (target_view, target_view));
+            state.history_certificate()
+        };
+
+        for headers in [
+            through_the_cut.to_vec(),
+            [through_the_cut.as_slice(), &[entry(cut_op + 1, source)]].concat(),
+        ] {
+            assert_eq!(record.interrupted_entry(None, (0, 0), &headers), None);
+        }
+        let past_the_cut = [through_the_cut.as_slice(), &[entry(cut_op + 1, target)]].concat();
+        assert_eq!(
+            certificate(record.interrupted_entry(None, (0, 0), &past_the_cut)),
+            Some(HistoryCertificate::new(
+                target_view,
+                cut_op,
+                u128::from(cut_op)
+            ))
+        );
+        assert_eq!(
+            certificate(record.interrupted_entry(None, (0, 0), &past_the_cut[2..])),
+            None,
+            "a WAL that lost the cut proves no log"
+        );
+        assert_eq!(
+            certificate(record.interrupted_entry(None, (cut_op + 1, 9), &[])),
+            Some(HistoryCertificate::new(target_view, cut_op + 1, 0))
+        );
+        assert_eq!(
+            grow_to_7_and_31(BootstrapPhase::Authorized).interrupted_entry(
+                None,
+                (0, 0),
+                &past_the_cut
+            ),
+            None
         );
     }
 

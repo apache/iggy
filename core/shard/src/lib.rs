@@ -137,7 +137,7 @@ use iggy_binary_protocol::{
 use iggy_common::variadic;
 use iggy_common::{EncryptorKind, IggyError, IggyExpiry, IggyTimestamp, MetadataChangesQuery};
 use journal::superblock::{PingPongSuperblock, SuperblockStore};
-use journal::{Journal, JournalHandle};
+use journal::{Journal, JournalHandle, stop_on_poisoned_journal};
 use message_bus::client_listener::RequestHandler;
 use message_bus::fd_transfer::DupedFd;
 use message_bus::installer::conn_info::{ClientConnMeta, ClientTransportKind};
@@ -2354,36 +2354,6 @@ const STATE_TRANSFER_SERVED_EXPIRY_MULTIPLE: u32 = 3;
 /// that it runs.
 const LOCAL_WORK_WAIT_DIVISOR: u32 = 2;
 
-/// One in-flight metadata state transfer (shard 0 only): a cluster-restart
-/// rejoin replacing its snapshot-shaped state (metadata snapshot + client
-/// table) from the live primary before tail repair.
-#[derive(Debug)]
-struct MetadataTransferSession {
-    nonce: u128,
-    /// Serving primary; also the stall re-request target.
-    peer: u8,
-    /// Serving peer's applied frontier from the accepted descriptor.
-    commit_op: u64,
-    /// Snapshot generation of the ACCEPTED descriptor, the key the decode
-    /// budget is charged against.
-    ///
-    /// Recorded at accept because the install-time scan can fail to find it --
-    /// a manifest whose snapshot entry is absent, or a checksum mismatch on an
-    /// earlier artifact aborting the scan -- and an uncharged failure re-armed
-    /// the same peer forever: an unbounded full-manifest re-pull loop. The
-    /// descriptor cannot be accepted without one, so it is always present here.
-    generation: u64,
-    /// Empty until the `StateTransferTarget` manifest is accepted, then one
-    /// entry per offered artifact, pulled in manifest order.
-    artifacts: Vec<consensus::ArtifactProgress>,
-    /// Whether a descriptor has been accepted (an accepted EMPTY manifest is
-    /// distinguishable from "still waiting").
-    target_accepted: bool,
-    /// Ticks with no frame progress; at the configured repair-retry
-    /// threshold the missing piece is re-requested.
-    idle_ticks: u32,
-}
-
 /// A cached serving-side state-transfer offer (shard 0 of the serving
 /// primary). Keyed by requester replica id so a rebooted requester's fresh
 /// nonce replaces the stale offer; chunks must all come from ONE offer or
@@ -2729,8 +2699,8 @@ where
     metadata_cut_pull: Cell<Option<metadata_cut_repair::CutPull>>,
 
     /// In-flight metadata state transfer (cluster-restart rejoin); tail
-    /// repair takes over at install. See [`MetadataTransferSession`].
-    metadata_transfer: RefCell<Option<MetadataTransferSession>>,
+    /// repair takes over at install.
+    metadata_transfer: RefCell<Option<metadata_transfer::MetadataTransferSession>>,
 
     /// Consecutive ticks the metadata group has been seen gap-stopped
     /// (committed ops it cannot walk to, because the op one past its commit
@@ -3134,7 +3104,7 @@ where
 
     /// Consecutive metadata state-transfer rounds that made no progress.
     ///
-    /// Deliberately NOT on [`MetadataTransferSession`]: three of the four
+    /// Deliberately NOT on the transfer session: three of the four
     /// arming sites mint a fresh session, so a per-session counter bounded
     /// nothing. Held here it survives the abandon -> repair -> re-arm cycle,
     /// and chunk arrival resets it (see
@@ -3751,6 +3721,9 @@ where
     MJ: JournalHandle,
     <MJ as JournalHandle>::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
 {
+    if let Some(journal) = journal {
+        stop_on_poisoned_journal(journal.handle());
+    }
     if !consensus.local_dvc_suffix_stale() {
         return;
     }

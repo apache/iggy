@@ -479,6 +479,8 @@ where
         && !consensus.has_ceded_primaryship()
         && consensus.is_normal()
         && !consensus.is_transferring()
+        // A crash would forget a view that the superblock does not hold yet.
+        && !consensus.needs_superblock_persist()
 }
 
 /// Build + best-effort send `Eviction`. `SendError` dropped: eviction is
@@ -1138,6 +1140,18 @@ mod tests {
         assert_eq!(primary.commit_min(), primary.commit_max());
         assert!(is_caught_up_primary(&primary));
 
+        // A view that the superblock does not hold -> false until it does.
+        let mut unrecorded =
+            VsrConsensus::new(1, 0, 3, 0, ClientSpyBus::new(), LocalPipeline::new());
+        unrecorded.set_view(3);
+        unrecorded.set_log_view(3);
+        unrecorded.init();
+        assert!(unrecorded.is_primary() && unrecorded.is_normal());
+        assert!(!is_caught_up_primary(&unrecorded));
+        assert!(!is_settled_primary(&unrecorded));
+        unrecorded.mark_superblock_durable(3, 3);
+        assert!(is_caught_up_primary(&unrecorded));
+
         // Mid-transfer -> false, even with equal commits.
         primary.begin_state_transfer_await();
         assert!(primary.is_transferring());
@@ -1252,6 +1266,7 @@ mod tests {
             VsrConsensus::new(1, 0, 3, 0, ClientSpyBus::new(), LocalPipeline::new());
         consensus.set_view(VIEW);
         consensus.init();
+        consensus.mark_superblock_durable(VIEW, 0);
         let client_table = fresh_client_table();
         let client_id: u128 = 0xBEEF;
         let registration = synthesize_register_reply(&consensus, client_id, REGISTER_COMMIT);

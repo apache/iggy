@@ -866,11 +866,23 @@ impl SimSuperblock {
         self.latest.borrow().clone()
     }
 
+    /// Replace the latest payload off the executor, as the harness does for a write
+    /// of the server's recovery.
+    pub fn write_sync(&self, payload: Vec<u8>) {
+        *self.latest.borrow_mut() = Some(payload);
+    }
+
     /// Make every subsequent write fail, a persistent write fault, so the durability
     /// gate withholds view-scoped sends. See `Self::fail_writes`.
     #[cfg(test)]
     pub fn set_fail_writes(&self) {
         self.fail_writes.set(true);
+    }
+
+    /// End the fault of [`Self::set_fail_writes`].
+    #[cfg(test)]
+    pub fn clear_fail_writes(&self) {
+        self.fail_writes.set(false);
     }
 
     /// Make every subsequent write suspend once before completing, so tasks that

@@ -1158,7 +1158,11 @@ async fn given_metadata_retransmit_below_adopted_head_when_repairing_should_keep
             header.checksum = header.identity_checksum();
         });
     metadata.on_replicate(retransmit).await;
-    assert_eq!(consensus.sequencer().current_sequence(), LOCAL_HEAD + 1);
+    assert_eq!(
+        metadata.journal.as_ref().unwrap().last_op(),
+        Some(LOCAL_HEAD + 1)
+    );
+    assert_eq!(consensus.sequencer().current_sequence(), HEAD);
     assert_eq!(consensus.commit_min(), 0);
     *owner.metadata_repair.borrow_mut() = None;
     requests.borrow_mut().clear();
@@ -1576,6 +1580,7 @@ async fn given_an_install_that_erased_the_tail_when_the_probe_is_answered_should
     let mut primary = repairing_replica(&bus, namespace, (REPAIR_PRIMARY, 2), PAIR_BACKUP, 0, 0);
     primary.set_repair(None);
     primary.set_partition_dir(directory.path().to_str().unwrap().to_owned());
+    assert!(primary.persist_superblock_if_needed().await);
     let offer = primary
         .state_transfer_offer(partitions.config())
         .await

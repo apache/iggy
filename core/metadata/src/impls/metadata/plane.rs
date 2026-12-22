@@ -17,7 +17,7 @@
 
 use super::{
     CommitWalkStop, IggyMetadata, StreamsFrontend, eviction_reason_for_invalid,
-    fatal_on_unreconcilable_frontier, freeze_client_reply, is_admission_refusal,
+    fatal_on_unreconcilable_frontier, freeze_client_reply, is_admission_refusal, metadata_wal_head,
     require_shard_zero,
 };
 use crate::stm::StateMachine;
@@ -34,7 +34,7 @@ use iggy_binary_protocol::{
 };
 
 use journal::superblock::SuperblockStore;
-use journal::{Journal, JournalHandle};
+use journal::{Journal, JournalHandle, stop_on_poisoned_journal};
 use message_bus::MessageBus;
 use server_common::Message;
 use tracing::{debug, error, warn};
@@ -161,9 +161,7 @@ where
         };
 
         let header = *message.header();
-        let Some((current_op, superseded)) =
-            self.screen_prepare(consensus, journal, &message).await
-        else {
+        let Some(current_op) = self.screen_prepare(consensus, journal, &message).await else {
             return;
         };
 
@@ -228,21 +226,6 @@ where
         if view_ended() {
             return;
         }
-        // Above the commit point, so the current view decides the op.
-        if superseded == Some(true)
-            && let Err(error) = journal.handle().truncate_from(header.op).await
-        {
-            warn!(
-                target: "iggy.metadata.diag",
-                plane = "metadata",
-                replica_id = consensus.replica(),
-                op = header.op,
-                "Cannot drop the older view's prepare at op {}: {error}",
-                header.op
-            );
-            return;
-        }
-
         // Backup: gap check against the JOURNAL head, not the sequencer.
         //
         // The two frontiers can disagree. The sequencer is pre-advanced on the
@@ -273,22 +256,22 @@ where
         // is the next op or a gap, and not every gap is fillable: metadata repair
         // covers only `commit_min + 1 ..= commit_max`, so an interior hole below
         // the head and a forward gap above `commit_max` both sit outside it.
+        //
         let is_backup = consensus.is_follower();
-        if is_backup {
-            if self.drops_backup_gap(consensus, journal, &header, current_op) {
+        match self
+            .prepare_slot_for_append(consensus, journal, &header, current_op, is_backup)
+            .await
+        {
+            SlotPrep::Proceed => {}
+            SlotPrep::AlreadyHeld => {
+                drop(journal_gate);
+                self.replicate(&message).await;
+                self.send_prepare_ok(&header).await;
                 return;
             }
-        } else {
-            debug_assert_eq!(
-                header.op, current_op,
-                "primary: sequencer pre-advance broken"
-            );
+            SlotPrep::Stop => return,
         }
-
-        // A backup journals only in a state the superblock holds, as the repair
-        // ingest does: a restart then finds the entry under a recorded view, and
-        // drops it when that view's log was never proven here.
-        if is_backup && !self.persist_superblock_if_needed(consensus).await {
+        if view_ended() {
             return;
         }
 
@@ -334,8 +317,11 @@ where
         // view was claimed by its primary too, and a view adopted during the
         // append has its own head.
         if is_backup && header.view == consensus.view() {
-            consensus.sequencer().set_sequence(header.op);
-            consensus.set_last_prepare_checksum(header.checksum);
+            // Filling a lower slot must not rewind the announced head or parent.
+            if header.op >= consensus.sequencer().current_sequence() {
+                consensus.sequencer().set_sequence(header.op);
+                consensus.set_last_prepare_checksum(header.checksum);
+            }
             consensus.observe_prepare_timestamp(header.timestamp);
         }
 
@@ -418,15 +404,13 @@ where
     /// integrity of the frame, the replicate preflight, the fence by commit
     /// and the re-ack of a prepare that the journal already holds. Returns
     /// the sequencer op of the preflight when the prepare goes on to the
-    /// append, with whether it supersedes an older view's prepare that the
-    /// journal holds at its op (`None` for an empty slot). `None` when it was
-    /// discarded, ignored or re-acked here.
+    /// append, or `None` when it was discarded, ignored or re-acked here.
     async fn screen_prepare(
         &self,
         consensus: &VsrConsensus<B>,
         journal: &J,
         message: &Message<PrepareHeader>,
-    ) -> Option<(u64, Option<bool>)> {
+    ) -> Option<u64> {
         let header = *message.header();
 
         // Before anything trusts `checksum` as an identity token, and before the WAL
@@ -503,6 +487,7 @@ where
         // backups, which can overflow the primary's inbox -- the very failure
         // this path recovers from. The primary is idempotent on duplicate acks.
         // An older view's prepare at this op is no copy: it is replaced below.
+        stop_on_poisoned_journal(journal.handle());
         #[expect(
             clippy::cast_possible_truncation,
             reason = "`Journal::header` takes the op as a usize, which holds every op on the \
@@ -527,21 +512,88 @@ where
             self.send_prepare_ok(&header).await;
             return None;
         }
-        Some((current_op, superseded))
+        Some(current_op)
+    }
+
+    /// Re-check the resident slot under `journal_gate`, verify the backup gap,
+    /// persist the view or lowered certificate, and truncate any superseded
+    /// older-view suffix before appending.
+    async fn prepare_slot_for_append(
+        &self,
+        consensus: &VsrConsensus<B>,
+        journal: &J,
+        header: &PrepareHeader,
+        current_op: u64,
+        is_backup: bool,
+    ) -> SlotPrep {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "`Journal::header` takes the op as a usize, which holds every op on the \
+                      64-bit targets the server builds for"
+        )]
+        let resident = journal
+            .handle()
+            .header(header.op as usize)
+            .map(|stored| (stored.checksum, stored.view));
+        let superseded = match resident {
+            Some((checksum, _)) if checksum == header.checksum => return SlotPrep::AlreadyHeld,
+            Some((_, view)) if view >= header.view => return SlotPrep::Stop,
+            Some(_) => true,
+            None => false,
+        };
+        if is_backup {
+            if self.drops_backup_gap(consensus, journal, header, current_op, superseded) {
+                return SlotPrep::Stop;
+            }
+        } else {
+            debug_assert_eq!(
+                header.op, current_op,
+                "primary: sequencer pre-advance broken"
+            );
+        }
+        if superseded {
+            let (op, checksum) = metadata_wal_head(journal.handle(), header.op);
+            consensus.lower_history_certificate(header.op, op, checksum);
+        }
+        let needs_record = is_backup || superseded || header.view == consensus.view();
+        if needs_record && !self.persist_superblock_if_needed(consensus).await {
+            let error = std::io::Error::other("the superblock does not hold the view state");
+            hand_back_failed_append(consensus, header, &error);
+            return SlotPrep::Stop;
+        }
+        if header.view < consensus.view() && consensus.is_normal() {
+            return SlotPrep::Stop;
+        }
+        if superseded {
+            match journal.handle().truncate_from(header.op).await {
+                Ok(_) => consensus.note_journal_mutation(),
+                Err(error) => {
+                    hand_back_failed_append(consensus, header, &error);
+                    return SlotPrep::Stop;
+                }
+            }
+        }
+        SlotPrep::Proceed
     }
 
     /// The gap check of a backup in [`Plane::on_replicate`], against the
-    /// journal head (see the comment at the call). Counts and logs a drop.
-    /// Returns whether the prepare leaves a gap and must be dropped.
+    /// journal head (see the comment at the call), or against the head that is
+    /// left once the `superseded` entry at its op is truncated. Counts and logs
+    /// a drop. Returns whether the prepare leaves a gap and must be dropped.
     fn drops_backup_gap(
         &self,
         consensus: &VsrConsensus<B>,
         journal: &J,
         header: &PrepareHeader,
         current_op: u64,
+        superseded: bool,
     ) -> bool {
         let handle = journal.handle();
-        let journal_head = handle.last_op().unwrap_or(0).max(handle.snapshot_op());
+        let journal_head = if superseded {
+            metadata_wal_head(handle, header.op).0
+        } else {
+            handle.last_op().unwrap_or(0).max(handle.snapshot_op())
+        };
         if header.op == journal_head + 1 {
             return false;
         }
@@ -558,6 +610,12 @@ where
             .set(self.prepare_gap_drops.get().saturating_add(1));
         true
     }
+}
+
+enum SlotPrep {
+    Proceed,
+    AlreadyHeld,
+    Stop,
 }
 
 /// Hand back the op of a prepare whose journal append failed, for

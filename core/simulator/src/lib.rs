@@ -2134,6 +2134,17 @@ impl Simulator {
         let recovered_state = superblock
             .read_latest_sync()
             .and_then(|bytes| VsrState::try_from(bytes.as_slice()).ok());
+        let interrupted_entry = replica::interrupted_entry(
+            &self.replicas[idx].system_path,
+            self.replicas[idx].data_dir.as_deref(),
+            replica_index,
+            metadata_journal,
+            recovered_state.as_ref(),
+        );
+        if let Some(entered) = &interrupted_entry {
+            superblock.write_sync(entered.to_bytes());
+        }
+        let recovered_state = interrupted_entry.or(recovered_state);
 
         let consensus_clock = ConsensusClock::new(Rc::new(SimClock::new(self.executor.timer())));
         let outbox = Rc::clone(&self.outboxes[idx]);
@@ -3378,6 +3389,12 @@ mod partition_repair_driver_tests;
 
 #[cfg(test)]
 mod metadata_repair_driver_tests;
+
+#[cfg(test)]
+mod metadata_acked_suffix_tests;
+
+#[cfg(test)]
+mod metadata_primary_tests;
 
 #[cfg(test)]
 mod metadata_read_frontier_tests;

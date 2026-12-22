@@ -101,6 +101,8 @@ pub(crate) struct SimStorage {
     disk_io: DiskIo,
 }
 
+/// Clones share one open file description, as duplicated descriptors do.
+#[derive(Clone)]
 pub(crate) struct SimFile {
     storage: SimStorage,
     direct: bool,
@@ -108,7 +110,7 @@ pub(crate) struct SimFile {
     epoch: u64,
     /// errseq sample taken at open. A writeback failure recorded before this
     /// handle existed is invisible to it, exactly as on Linux.
-    error_seen: Cell<u64>,
+    error_seen: Rc<Cell<u64>>,
 }
 
 #[derive(Clone)]
@@ -305,6 +307,11 @@ impl SimStorage {
     }
 
     #[cfg(test)]
+    pub(crate) fn pause_directory_syncs(&self) {
+        self.state.borrow_mut().paused = Some(StorageOperation::DirectorySync);
+    }
+
+    #[cfg(test)]
     pub(crate) fn resume(&self) {
         let waiters = {
             let mut state = self.state.borrow_mut();
@@ -359,8 +366,8 @@ impl SimStorage {
 
 #[expect(
     clippy::unused_async_trait_impl,
-    reason = "the model applies these operations to its in-memory state at once, and only `open` \
-              and `hard_link` wait, in `wait_for`"
+    reason = "the model applies these operations to its in-memory state at once, and only `open`, \
+              `sync_directory` and `hard_link` wait, in `wait_for`"
 )]
 impl DurableStorage for SimStorage {
     type File = SimFile;
@@ -441,7 +448,7 @@ impl DurableStorage for SimStorage {
             direct: false,
             inode,
             epoch,
-            error_seen: Cell::new(errors),
+            error_seen: Rc::new(Cell::new(errors)),
         })
     }
 
@@ -464,6 +471,7 @@ impl DurableStorage for SimStorage {
     }
 
     async fn sync_directory(&self, path: &Path) -> io::Result<()> {
+        self.wait_for(StorageOperation::DirectorySync).await;
         self.perform(StorageOperation::DirectorySync, |state, _| {
             let inode = state.lookup(path)?;
             match &mut state.inodes[inode] {

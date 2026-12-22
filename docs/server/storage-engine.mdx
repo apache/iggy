@@ -57,6 +57,8 @@ One partition can hold several file descriptors at once. The log can have separa
 
 On Linux the server tries to raise its soft `RLIMIT_NOFILE` to the hard limit at startup. By default, the client connection cap is half the resulting soft limit. Storage can still exhaust the remaining descriptors. If a committed operation cannot be applied, the server can exit with `DescriptorsExhausted`. Preserve the data directory for recovery.
 
+The metadata has its own WAL. If the server cannot finish a rewrite of that file, or cannot remove an entry whose sync failed, it logs the cause and exits with `MetadataJournalPoisoned`, exit status 5. In a cluster, the other nodes elect a new metadata primary. The next start scans the WAL again. Check the storage for errors before you restart the node.
+
 ## Segmented log
 
 <SegmentVisualization />

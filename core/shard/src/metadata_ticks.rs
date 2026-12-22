@@ -31,7 +31,7 @@ use consensus::{
 use iggy_binary_protocol::PrepareHeader;
 
 use journal::superblock::SuperblockStore;
-use journal::{Journal, JournalHandle};
+use journal::{Journal, JournalHandle, stop_on_poisoned_journal};
 use message_bus::MessageBus;
 use metadata::impls::metadata::{StreamsFrontend, metadata_wal_head};
 use metadata::stm::StateMachine;
@@ -203,8 +203,13 @@ where
         }
     }
 
-    /// Drop the WAL entry at `stuck_op` and the suffix above it, so repair can
-    /// refill a header whose body the commit walk cannot read.
+    /// Drop the committed WAL entry at `stuck_op`, so repair can refill a
+    /// header whose body the commit walk cannot read.
+    ///
+    /// Readable entries above `stuck_op` stay, both committed and uncommitted:
+    /// this replica may hold the last surviving copy of one of them, and a
+    /// `DoViewChange` that misses an uncommitted acked op counts toward dropping
+    /// it.
     ///
     /// Nothing else clears it: `on_repair_prepare` returns early for an op
     /// whose header is resident, and the append under it is refused anyway.
@@ -213,8 +218,8 @@ where
     /// holds it and repair can serve it back.
     ///
     /// SERIALIZATION: holds the journal gate, as
-    /// `reconcile_metadata_view_divergence` does, the other shard-side
-    /// `truncate_from` caller. An in-process submit appends on its caller's
+    /// `reconcile_metadata_view_divergence` does, the other shard-side caller
+    /// that removes entries. An in-process submit appends on its caller's
     /// task, so running on the pump does not keep an append off these ops.
     async fn drop_unwalkable_metadata_entry<P>(
         &self,
@@ -259,17 +264,24 @@ where
         {
             return;
         }
-        let (op, checksum) = metadata_wal_head(journal.handle(), stuck_op);
-        consensus.lower_history_certificate(stuck_op, op, checksum);
+        // Bound to an entry that stays, the certificate must stay too. A boot
+        // after a view change truncates every entry above it.
+        if consensus
+            .history_certificate()
+            .is_some_and(|certificate| certificate.op == stuck_op)
+        {
+            let (op, checksum) = metadata_wal_head(journal.handle(), stuck_op);
+            consensus.lower_history_certificate(stuck_op, op, checksum);
+        }
         // The tick persists the lowered binding, and a later walk removes the
         // entry the durable certificate named.
         if consensus.history_certificate_needs_persist() {
             return;
         }
-        // A failed truncation keeps the header. Retrying it every tick only
+        // A failed removal keeps the header. Retrying it every tick only
         // repeats the same storage error.
         self.metadata_walk_stuck_op.set(stuck_op);
-        match journal.handle().truncate_from(stuck_op).await {
+        match journal.handle().remove_range(stuck_op..=stuck_op).await {
             Ok(removed) => {
                 // The snapshot's head and commit point do not move when entries
                 // are removed under them, so without this the next `DoViewChange`
@@ -281,7 +293,7 @@ where
                     stuck_op,
                     removed,
                     "metadata commit walk found a resident header with no body at op {stuck_op}; \
-                     dropped {removed} entries from it so repair can refill the range"
+                     dropped {removed} unreadable entry so repair can refill it"
                 );
             }
             Err(error) => {
@@ -391,6 +403,10 @@ where
                 metadata::stm::snapshot::MetadataSnapshot,
             >,
     {
+        let metadata = self.plane.metadata();
+        if let Some(journal) = &metadata.journal {
+            stop_on_poisoned_journal(journal.handle());
+        }
         // The flag is still set when the previous shard tick ran only the
         // metadata plane. Then no partition tick sent its Commit batch, so
         // this tick sends it first, under the number of the previous tick.
@@ -402,7 +418,6 @@ where
         self.shard_ticks.set(self.shard_ticks.get().wrapping_add(1));
         self.metadata_ticked.set(true);
         self.flush_reply_outbox().await;
-        let metadata = self.plane.metadata();
         let Some(ref consensus) = metadata.consensus else {
             return;
         };

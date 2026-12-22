@@ -164,9 +164,13 @@ async fn given_a_renamed_temporary_when_defused_should_free_the_gate() {
     let directory = tempdir().unwrap();
     let gate = Arc::new(Mutex::new(()));
     let target = directory.path().join("journal.wal");
-    let (file, guard) = TmpFileGuard::create(&directory.path().join("journal.wal.tmp"), &gate)
-        .await
-        .unwrap();
+    let (file, guard) = TmpFileGuard::create(
+        &DiskStorage::default(),
+        &directory.path().join("journal.wal.tmp"),
+        &gate,
+    )
+    .await
+    .unwrap();
     drop(file);
     std::fs::rename(guard.path(), &target).unwrap();
 
@@ -319,11 +323,9 @@ async fn given_a_refill_below_the_head_when_appending_should_keep_the_head() {
     assert_eq!(Journal::last_op(&journal), Some(3));
 }
 
-/// Drain refuses only a pair that its rewrite would newly place side by
-/// side without a chain. Survivors with no chain to break, or that the file
-/// already stores side by side, stay.
+/// A drain keeps every survivor, whether it chains to the one below it or not.
 #[compio::test]
-async fn given_survivors_the_rewrite_cannot_newly_break_when_draining_should_keep_them() {
+async fn given_survivors_with_and_without_a_chain_when_draining_should_keep_them() {
     const BODY: usize = 64;
     let cases = [
         // Unsealed entries carry no chain, and op 2 leaves a gap between the survivors.
@@ -375,4 +377,56 @@ async fn given_a_drain_when_it_ends_above_or_below_the_snapshot_op_should_only_r
     journal.set_snapshot_op(4);
     journal.drain(3..=3).await.unwrap();
     assert_eq!(journal.snapshot_op(), 4);
+}
+
+/// What a view repair leaves in the file before its reconcile: op 2 of the
+/// older view, then the repaired ops, which do not chain to it. The scan
+/// accepts that order, and any rewrite must end in one that it accepts too.
+#[compio::test]
+async fn given_an_older_entry_below_repaired_ones_when_rewriting_should_keep_a_wal_that_boots() {
+    const BODY: usize = 64;
+    let op_1 = make_identity_sealed_prepare(1, BODY, 0);
+    let older_2 = make_identity_sealed_prepare(2, BODY, op_1.header().checksum);
+    let repaired_2 = make_identity_sealed_prepare(2, 2 * BODY, op_1.header().checksum);
+    let op_3 = make_identity_sealed_prepare(3, BODY, repaired_2.header().checksum);
+    let op_4 = make_identity_sealed_prepare(4, BODY, op_3.header().checksum);
+    let op_5 = make_identity_sealed_prepare(5, BODY, op_4.header().checksum);
+    let op_6 = make_identity_sealed_prepare(6, BODY, op_5.header().checksum);
+    // The last removal of each case leaves op 3 first behind op 2, then last.
+    for (earlier_removal, kept) in [
+        (None, vec![&op_1, &older_2, &op_3, &op_4]),
+        (Some(4..=4), vec![&op_1, &older_2, &op_3]),
+    ] {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("journal.wal");
+        let journal = PrepareJournal::open(&path, 0).await.unwrap();
+        for entry in [&op_1, &older_2, &op_5, &op_4, &op_3] {
+            journal.append(entry.deep_copy()).await.unwrap();
+        }
+
+        if let Some(ops) = earlier_removal {
+            journal.remove_range(ops).await.unwrap();
+        }
+        journal.truncate_from(5).await.unwrap();
+
+        let entries: Vec<_> = kept.iter().map(|entry| entry.deep_copy()).collect();
+        assert_live_entries(&journal, &entries).await;
+        drop(journal);
+        let journal = PrepareJournal::open(&path, 0).await.unwrap();
+        assert_live_entries(&journal, &entries).await;
+    }
+
+    // A checkpoint trims the prefix of such a WAL, and appends go on after it.
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("journal.wal");
+    let journal = PrepareJournal::open(&path, 0).await.unwrap();
+    for entry in [&op_1, &older_2, &op_5, &op_4, &op_3] {
+        journal.append(entry.deep_copy()).await.unwrap();
+    }
+    assert_eq!(journal.drain(0..=1).await.unwrap(), 1);
+    journal.append(op_6.deep_copy()).await.unwrap();
+    drop(journal);
+    let journal = PrepareJournal::open(&path, 1).await.unwrap();
+    let entries = [&older_2, &op_3, &op_4, &op_5, &op_6].map(Message::deep_copy);
+    assert_live_entries(&journal, &entries).await;
 }

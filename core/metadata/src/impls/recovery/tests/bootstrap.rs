@@ -267,6 +267,132 @@ async fn given_a_wal_past_the_cut_when_recovering_an_entering_node_should_replay
     }
 }
 
+/// The source changed its view past the view of the target before this node
+/// entered. Its log then has to claim the view of the target, or it outranks
+/// the logs of the other target voters in a view change.
+#[compio::test]
+async fn given_a_target_entry_under_a_source_record_when_recovering_should_finish_the_entry_at_the_target_view()
+ {
+    const CUT_OP: u64 = 2;
+    const TARGET_VIEW: u32 = 5;
+    const SOURCE_VIEW: u32 = 7;
+    for later_view_entry in [false, true] {
+        let (bootstrap, state) = cut_bootstrap();
+        let target = bootstrap.target;
+        let dir = tempdir().expect("directory");
+        let metadata_dir = dir.path().join("metadata");
+        std::fs::create_dir_all(&metadata_dir).expect("metadata directory");
+        let mut cut_checksum = 0;
+        {
+            let journal = PrepareJournal::open(&metadata_dir.join("journal.wal"), 0)
+                .await
+                .expect("journal");
+            let cut = ReportClusterTransitionRequest::MetadataCut {
+                operation_id: 20,
+                source_epoch: 1,
+                target_digest: bootstrap.target_digest(),
+                cut_view: 4,
+            }
+            .to_bytes();
+            let mut prepares = vec![
+                make_prepare(1, 32),
+                make_report_prepare(CUT_OP, 1, &cut),
+                make_prepare_with_commit(3, CUT_OP, 32),
+            ];
+            if later_view_entry {
+                prepares.push(make_prepare_with_commit(4, CUT_OP, 32));
+            }
+            for mut prepare in prepares {
+                let header = bytemuck::checked::from_bytes_mut::<PrepareHeader>(
+                    &mut prepare.as_mut_slice()[..HEADER_SIZE],
+                );
+                (header.view, header.configuration_epoch) = match header.op {
+                    // Resent in the last view of the source.
+                    ..CUT_OP => (SOURCE_VIEW, 1),
+                    CUT_OP => (4, 1),
+                    3 => (TARGET_VIEW, 2),
+                    _ => (TARGET_VIEW + 1, 2),
+                };
+                if header.op == CUT_OP {
+                    cut_checksum = header.checksum;
+                }
+                journal.append(prepare).await.expect("append");
+            }
+            journal.storage_ref().fsync().await.expect("fsync");
+            let superblock = PingPongSuperblock::open(&metadata_dir)
+                .await
+                .expect("superblock");
+            let source_record = VsrState {
+                view: SOURCE_VIEW,
+                log_view: SOURCE_VIEW,
+                commit_max: CUT_OP,
+                ..state
+            }
+            .with_history_certificate(Some(HistoryCertificate::new(
+                SOURCE_VIEW,
+                CUT_OP,
+                cut_checksum,
+            )));
+            superblock
+                .write(&source_record.to_bytes())
+                .await
+                .expect("superblock write");
+        }
+        let identity = MetadataRecoveryIdentity::Bootstrapped(Box::new(BootstrappedIdentity {
+            identity: CLUSTERED,
+            storage: StorageIncarnation::from(100),
+            bootstrap,
+        }));
+        let entered = MetadataRestore::Voter {
+            configuration: target,
+            entry_view: None,
+        };
+
+        let inspection = inspect_recovery::<TestStm>(
+            dir.path(),
+            identity.clone(),
+            journal::prepare_journal::DEFAULT_SLOT_COUNT,
+            CLIENTS_TABLE_MAX,
+            ChangeLogCapacities::default(),
+        )
+        .await
+        .expect("inspection");
+        assert_eq!(inspection.restore, entered);
+        let recovered = recover::<TestStm>(
+            dir.path(),
+            identity,
+            journal::prepare_journal::DEFAULT_SLOT_COUNT,
+            CLIENTS_TABLE_MAX,
+            |_| {},
+            ChangeLogCapacities::default(),
+        )
+        .await
+        .expect("recovery");
+
+        assert_eq!(recovered.restore, entered);
+        assert_eq!(
+            recovered.history,
+            HistoryRecovery::Certified {
+                view: TARGET_VIEW,
+                truncate_from: later_view_entry.then_some(4),
+            }
+        );
+        assert_eq!(recovered.last_journaled_op, Some(3));
+        let durable = decode_superblock(recovered.superblock.read_latest().await, &metadata_dir)
+            .expect("readable superblock")
+            .expect("record");
+        assert_eq!((durable.view, durable.log_view), (TARGET_VIEW, TARGET_VIEW));
+        assert_eq!(
+            durable
+                .configuration
+                .as_ref()
+                .map(|recorded| recorded.configuration),
+            Some(target)
+        );
+        assert_eq!(recovered.recovered_state, Some(durable));
+    }
+}
+
 #[test]
 fn given_an_admitted_learner_when_restoring_should_check_the_group_without_granting_a_vote() {
     let identity = ReplicaIdentity {

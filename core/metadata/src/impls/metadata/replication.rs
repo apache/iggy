@@ -56,7 +56,7 @@ use iggy_common::{
     validate_read_cache, validate_segment_max_age, validate_topic_segment_size,
 };
 use journal::superblock::SuperblockStore;
-use journal::{Journal, JournalHandle};
+use journal::{Journal, JournalHandle, stop_on_poisoned_journal};
 use message_bus::MessageBus;
 use server_common::Message;
 use std::mem::size_of;
@@ -790,9 +790,9 @@ where
         // and acking it would vouch durability for bytes this replica never
         // journaled. Checksum equality withholds the ack; the primary's
         // retransmit re-drives it once the right prepare lands.
-        let journal = self.journal.as_ref().unwrap();
+        let journal = self.journal.as_ref().unwrap().handle();
+        stop_on_poisoned_journal(journal);
         let persisted = journal
-            .handle()
             .header(header.op as usize)
             .is_some_and(|stored| stored.checksum == header.checksum);
         // A withheld ack is driven again by the retransmit of the primary.

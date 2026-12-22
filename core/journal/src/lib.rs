@@ -28,6 +28,7 @@
               `RefCell` and `Rc` state that never crosses threads"
 )]
 
+use server_common::fatal::{FatalReason, fatal};
 use std::io;
 use std::ops::{Deref, RangeInclusive};
 use std::rc::Rc;
@@ -44,6 +45,7 @@ pub mod prepare_journal;
 /// A storage that reads the disk and keeps every change in memory.
 pub mod read_only_storage;
 pub mod superblock;
+mod temporary_files;
 #[cfg(test)]
 mod test_process;
 mod write_back;
@@ -74,6 +76,15 @@ pub trait Journal {
     /// Read back the entry that `header` names, or `None` when the journal
     /// does not hold it or cannot read it.
     fn entry(&self, header: &Self::Header) -> impl Future<Output = Option<Self::Entry>>;
+
+    /// Why the journal refuses all further I/O, or `None` while it works.
+    ///
+    /// [`Self::header`] and [`Self::last_op`] still answer then, from an index
+    /// that no longer matches the disk, so a caller must not vouch for an entry
+    /// from them alone.
+    fn poison_reason(&self) -> Option<&'static str> {
+        None
+    }
 
     /// Number of entries that can be appended before the journal would need
     /// to evict un-snapshotted slots. Returns `None` for journals that don't persist to disk.
@@ -162,6 +173,24 @@ impl<T: JournalHandle> JournalHandle for Rc<T> {
     }
 }
 
+/// Stops the process once the metadata journal has poisoned itself.
+///
+/// The index then no longer matches the file, and only a new scan of the WAL
+/// repairs that. Every step that sends on the word of the index calls this
+/// first. A primary would otherwise keep its backups from electing another while
+/// each write fails, and a backup would vouch for entries that it cannot read.
+pub fn stop_on_poisoned_journal<J: Journal>(journal: &J) {
+    if let Some(stage) = journal.poison_reason() {
+        fatal(
+            FatalReason::MetadataJournalPoisoned,
+            &format!(
+                "the metadata WAL is poisoned at \"{stage}\" and accepts no more I/O. This node \
+                 stops, and the next start scans the WAL again"
+            ),
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::Journal;
@@ -207,5 +236,6 @@ mod tests {
     fn given_a_journal_without_slots_when_asking_for_capacity_should_report_no_bound() {
         assert_eq!(DefaultJournal.slot_count(), None);
         assert_eq!(DefaultJournal.remaining_capacity(), None);
+        assert_eq!(DefaultJournal.poison_reason(), None);
     }
 }
