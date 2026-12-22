@@ -635,10 +635,11 @@ final class FetchMessages {
             } else if (state.signedOut()) {
                 result.completeExceptionally(state.lineageEnded(failure));
             } else if (!result.isDone()) {
-                // A session error, a failure past the deadline and one under a session that changed meanwhile say
-                // nothing of the replica, and the primary path recovers the session or fails as any read does.
+                // A session error, a failure that left less than the reply margin before the deadline, and one
+                // under a session that changed meanwhile say nothing of the replica, and the primary path recovers
+                // the session or fails as any read does.
                 if (!RackRouting.isSessionError(failure)
-                        && deadline - System.nanoTime() > 0
+                        && deadline - System.nanoTime() > DeferredPollOptions.REPLY_MARGIN.toNanos()
                         && racks.sessionGeneration() == generation) {
                     racks.pauseNode(replica, failure);
                 }
