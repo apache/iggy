@@ -1409,6 +1409,32 @@ mod tests {
         assert!(!restores_from(&inner, OURS));
     }
 
+    /// A retried recovery reads the retired cluster's live topics again. If
+    /// the lost cluster tombstoned a topic since an earlier attempt restored
+    /// it, the stream is no longer among the live topics, but metadata still
+    /// holds it. The empty-store check accepts it, so the recovery no longer
+    /// stalls on `NotEmpty`.
+    #[test]
+    fn given_a_restored_stream_absent_from_the_live_topics_when_checking_metadata_should_accept_it()
+    {
+        let mut inner = StreamsInner::new();
+        let now = IggyTimestamp::now();
+        for request in restore_requests(THEIRS) {
+            assert_eq!(request.apply(&mut inner, now).code, 0);
+        }
+        let no_live_topics = std::collections::BTreeMap::new();
+
+        assert_eq!(
+            crate::origin_recovery::foreign_stream(&inner, THEIRS, &no_live_topics),
+            None
+        );
+        // A stream that no attempt of this recovery restored stays foreign.
+        assert_eq!(
+            crate::origin_recovery::foreign_stream(&inner, OURS, &no_live_topics),
+            Some(0)
+        );
+    }
+
     #[test]
     fn given_a_restored_topic_when_it_is_deleted_should_still_name_its_cluster_a_predecessor() {
         let mut inner = StreamsInner::new();

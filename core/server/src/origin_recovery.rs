@@ -347,7 +347,7 @@ impl OriginRecovery {
         let retired = self.retired_cluster_uid;
         let topics = self.live_topics(store, layout).await?;
         let streams = streams_of(&topics);
-        check_metadata_holds_only(shard, &streams)?;
+        check_metadata_holds_only(shard, retired, &streams)?;
         let claimed_at = self.claimed_at(store, layout).await?;
         let scan = scan_fresh_objects(store, layout, retired).await?;
         let links = shard.peer_links();
@@ -1128,18 +1128,40 @@ fn streams_of(topics: &[RetiredTopic]) -> BTreeMap<u64, String> {
 /// restore: its ids or revisions could take the retired cluster's.
 fn check_metadata_holds_only(
     shard: &ServerShard,
+    retired_cluster_uid: u128,
     streams: &BTreeMap<u64, String>,
 ) -> Result<(), OriginRecoveryError> {
-    let foreign = shard.plane.metadata().mux_stm.streams().read(|inner| {
-        inner.items.iter().find_map(|(stream_id, stream)| {
-            let restored = streams
-                .get(&(stream_id as u64))
-                .is_some_and(|name| **name == *stream.name && stream.shadow.is_none());
-            (!restored).then_some(stream_id)
-        })
-    });
+    let foreign = shard
+        .plane
+        .metadata()
+        .mux_stm
+        .streams()
+        .read(|inner| foreign_stream(inner, retired_cluster_uid, streams));
     foreign.map_or(Ok(()), |stream_id| {
         Err(OriginRecoveryError::NotEmpty(stream_id))
+    })
+}
+
+/// The first stream in metadata that neither the retired cluster's live
+/// topics name nor an earlier attempt of this recovery restored, `None` when
+/// every stream belongs to the recovery. A retried recovery reads the live
+/// topics again, so a stream the retired cluster tombstoned since an earlier
+/// attempt restored it is no longer in `streams`; its restored topics still
+/// carry the recovery's mark, so it is not foreign.
+pub fn foreign_stream(
+    inner: &StreamsInner,
+    retired_cluster_uid: u128,
+    streams: &BTreeMap<u64, String>,
+) -> Option<usize> {
+    inner.items.iter().find_map(|(stream_id, stream)| {
+        let restored = streams
+            .get(&(stream_id as u64))
+            .is_some_and(|name| **name == *stream.name && stream.shadow.is_none())
+            || stream
+                .topics
+                .iter()
+                .any(|(_, topic)| topic.recovered_from == Some(retired_cluster_uid));
+        (!restored).then_some(stream_id)
     })
 }
 
