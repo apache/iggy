@@ -38,6 +38,8 @@ const RETENTION_MS: f64 = 5.0 * MS_PER_MINUTE;
 const MAX_READINGS: usize = 4 * 1024 * 1024;
 /// Two polls make a rate, whatever the refresh interval.
 const MIN_ROUNDS: usize = 2;
+/// Two rates make a line.
+const LINE_ROUNDS: usize = 3;
 
 const MS_PER_SECOND: f64 = 1_000.0;
 const MS_PER_MINUTE: f64 = 60.0 * MS_PER_SECOND;
@@ -284,6 +286,18 @@ impl History {
             readings,
         });
         self.trim(time.ended - RETENTION_MS, MAX_READINGS);
+    }
+
+    /// Whether the polls since the start, or since the last gap, are still too
+    /// few for a line, so the next one is worth taking early.
+    pub fn is_warming_up(&self) -> bool {
+        let unbroken = self
+            .rounds
+            .iter()
+            .rev()
+            .position(|round| round.resumed)
+            .map_or(self.rounds.len(), |newer| newer + 1);
+        unbroken < LINE_ROUNDS
     }
 
     /// Returns how many numbers it stored.
@@ -832,6 +846,22 @@ mod tests {
             at_times(&[at(0.0), at(2_000.0), at(6_000.0)]),
             [Some(1.0), Some(1.0), None, Some(1.0)]
         );
+    }
+
+    #[test]
+    fn given_too_few_polls_for_a_line_when_starting_or_resuming_should_warm_up() {
+        let mut history = History::default();
+        let mut warming_up = |at_ms| {
+            history.record(at(at_ms), &BTreeMap::new());
+            history.is_warming_up()
+        };
+        assert_eq!(
+            [0.0, 500.0, 1_000.0].map(&mut warming_up),
+            [true, true, false]
+        );
+        assert!(!warming_up(3_000.0));
+        let after_a_gap = [60_000.0, 60_500.0, 61_000.0];
+        assert_eq!(after_a_gap.map(&mut warming_up), [true, true, false]);
     }
 
     #[test]

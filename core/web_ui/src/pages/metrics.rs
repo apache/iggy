@@ -18,6 +18,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use dioxus::prelude::*;
+use gloo_timers::future::TimeoutFuture;
 
 use crate::api::ApiError;
 use crate::charts::{
@@ -30,6 +31,7 @@ use crate::listener::{page_is_visible, use_page_shown};
 use crate::metrics::exposition::{Family, Kind, SeriesKey};
 use crate::metrics::history::{Chart, History, MAX_CHARTS, NodeKey, PollTime, Window};
 use crate::metrics::poll::Poll;
+use crate::settings::MIN_REFRESH_INTERVAL_MS;
 
 /// Rows of the series table. A server has thousands of series, and the search
 /// narrows them down.
@@ -62,17 +64,18 @@ pub fn Metrics() -> Element {
     // A hidden tab skips its polls. Back in view it makes up for a skipped one
     // at once, and leaves the timer alone when none was due meanwhile.
     let mut skipped = use_signal(|| false);
-    let mut resumed = use_signal(|| 0_u32);
+    // Bumped to poll ahead of the refresh tick.
+    let mut early = use_signal(|| 0_u32);
     use_page_shown(move || {
         if *skipped.peek() {
             skipped.set(false);
-            resumed += 1;
+            early += 1;
         }
     });
 
     let _polling = use_resource(move || async move {
         let client = api.client();
-        let _resumed = resumed();
+        let _early = early();
         let Some(path) = metrics_path() else {
             return;
         };
@@ -99,6 +102,13 @@ pub fn Metrics() -> Element {
                 history.write().record(time, &BTreeMap::new());
                 error.set(Some(failed));
             }
+        }
+        // The first polls come fast, because the charts have nothing to draw
+        // before them. The refresh tick waits while a client is alive.
+        drop(client);
+        if history.peek().is_warming_up() {
+            TimeoutFuture::new(MIN_REFRESH_INTERVAL_MS).await;
+            early += 1;
         }
     });
 
