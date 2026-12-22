@@ -493,11 +493,15 @@ where
             Some((factor, inner.cluster.draining_nodes()))
         });
         let Some((factor, draining)) = committed else {
+            // The topic is not committed. A create of it, or a rename, shadow
+            // restore or other lifecycle intent that could resolve to it, is
+            // about to give it a factor, so refuse transiently until the
+            // pipeline drains and the create reads a settled target.
             let creating_topic = self
                 .pending_placement_headers()?
                 .iter()
                 .any(|header| header.operation == Operation::CreateTopicWithAssignments);
-            return if creating_topic {
+            return if creating_topic || self.pending_topic_lifecycle()? {
                 Err(IggyError::TransientNotAccepted)
             } else {
                 Ok(None)
@@ -525,10 +529,13 @@ where
             .transpose()
     }
 
-    /// Whether the prepare pipeline holds an operation that deletes or
-    /// recreates a topic, so a committed replication factor a create reads may
-    /// be about to change. Refuses transiently on a pipeline gap, as
-    /// [`pending_headers`] does.
+    /// Whether the prepare pipeline holds an operation that deletes a topic,
+    /// renames a topic or stream, or restores a shadow, so a committed
+    /// replication factor a create reads, or the resolution of the create's
+    /// own target, may be about to change. A `CreateTopic` cannot overwrite a
+    /// committed topic, so it is not one of these: the absent-topic branch
+    /// guards against a create of the target on its own. Refuses transiently
+    /// on a pipeline gap, as [`pending_headers`] does.
     fn pending_topic_lifecycle(&self) -> Result<bool, IggyError> {
         let consensus = self
             .consensus
@@ -537,10 +544,12 @@ where
         let headers = pending_headers(consensus, |header| {
             matches!(
                 header.operation,
-                Operation::CreateTopicWithAssignments
-                    | Operation::DeleteTopic
+                Operation::DeleteTopic
                     | Operation::DeleteStream
                     | Operation::CompleteLifecycle
+                    | Operation::UpdateTopicResolved
+                    | Operation::UpdateStreamResolved
+                    | Operation::ShadowTopic
             )
         })?;
         Ok(!headers.is_empty())
