@@ -89,8 +89,14 @@ pub(super) trait World {
 /// Whether a destination check at the grant step proves the destination
 /// changed, as opposed to a transient failure to reach it. Only a real change
 /// withholds the grant; a transient error is retried within the pause budget.
+/// A destination membership or profile change, such as a learner joining or a
+/// voter dropping, surfaces as `InvalidProfile` from the connect check, so it
+/// withholds the grant at once rather than waiting out the pause budget.
 pub(super) const fn grant_target_changed(error: &MigrationError) -> bool {
-    matches!(error, MigrationError::Changed(_))
+    matches!(
+        error,
+        MigrationError::Changed(_) | MigrationError::InvalidProfile(_)
+    )
 }
 
 /// Translate a failed Close-operation lookup during revocation. A not-found
@@ -1910,6 +1916,9 @@ mod tests {
     #[test]
     fn given_a_destination_check_at_grant_should_withhold_only_on_a_real_change() {
         assert!(grant_target_changed(&MigrationError::Changed("inventory")));
+        assert!(grant_target_changed(&MigrationError::InvalidProfile(
+            "a destination voter dropped"
+        )));
         assert!(!grant_target_changed(&MigrationError::Unreachable {
             deployment: PathBuf::from("destination"),
             reason: "connection reset".into(),
