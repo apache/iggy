@@ -298,12 +298,6 @@ where
         let header = message.header();
         let status = if is_auto_commit_client(header.client) {
             RequestStatus::New
-        } else if let Some(pending) = self.consensus.pending_request(header.client) {
-            if pending != (header.session, header.request, header.operation) {
-                return None;
-            }
-            let uncertain = self.denial_of(header, &IggyError::TransientNotCommitted);
-            return self.looks_for_copies_of(message).then_some(uncertain);
         } else {
             self.dedup.check_partition_request(
                 header.client,
@@ -314,7 +308,7 @@ where
             )
         };
         let answer = match status {
-            RequestStatus::New => self.answer_to_batch_copy(message),
+            RequestStatus::New => self.answer_to_uncommitted_copy(message),
             RequestStatus::Duplicate(cached) => (cached.header().partition_incarnation
                 == self.created_revision())
             .then(|| cached.into_message()),
@@ -329,12 +323,34 @@ where
         self.looks_for_copies_of(message).then_some(answer)
     }
 
+    /// The answer to a send without a receipt here, when its request is in
+    /// flight or its batch came with another request.
+    fn answer_to_uncommitted_copy(
+        &self,
+        message: &Message<RoutedRequestHeader>,
+    ) -> Option<Message<ReplyHeader>> {
+        let header = message.header();
+        if !is_auto_commit_client(header.client)
+            && let Some(pending) = self.consensus.pending_request(header.client)
+        {
+            return (pending == (header.session, header.request, header.operation))
+                .then(|| self.denial_of(header, &IggyError::TransientNotCommitted));
+        }
+        self.answer_to_batch_copy(message)
+    }
+
     /// The answer to a batch of an idempotent producer that this partition
-    /// holds from another request.
+    /// holds from another request. A handover or a seal refuses the request
+    /// before the batch is looked up.
     fn answer_to_batch_copy(
         &self,
         message: &Message<RoutedRequestHeader>,
     ) -> Option<Message<ReplyHeader>> {
+        if self.handover_refusal(message).is_some()
+            || self.migration_seal_refusal(message).is_some()
+        {
+            return None;
+        }
         match self.check_producer_batch(message) {
             Ok(ProducerAdmission::Duplicate { base_offset }) => {
                 Some(self.producer_duplicate_reply(message.header(), base_offset))
@@ -364,8 +380,6 @@ where
         session_is_ready
             && !self.refuses_requests()
             && !self.committed_history_pending()
-            && self.handover_refusal(message).is_none()
-            && self.migration_seal_refusal(message).is_none()
             && header.minimum_metadata_op <= header.metadata_watermark
             && self.request_history_available(header)
             && self.pending_history_transition.get().is_none()
