@@ -644,6 +644,9 @@ public sealed class IggyGeoConsumerTests
                     try
                     {
                         await _arrived.WaitAsync(lagged.Token);
+                        // SemaphoreSlim removes a canceled waiter only in a continuation, so a push after the cancel
+                        // can still end the wait. Such a wait ends canceled, and the message stays for the next hold.
+                        lagged.Token.ThrowIfCancellationRequested();
                     }
                     finally
                     {
