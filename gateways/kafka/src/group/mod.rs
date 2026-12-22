@@ -55,6 +55,7 @@ use crate::protocol::api::{
     ERROR_COORDINATOR_LOAD_IN_PROGRESS, ERROR_NONE, ERROR_NOT_COORDINATOR,
     ERROR_REBALANCE_IN_PROGRESS, ERROR_UNKNOWN_MEMBER_ID,
 };
+use crate::protocol::dedup::dedup_first_seen;
 
 /// `DescribeGroups` / `ListGroups` state string for a group with no joined members.
 pub const GROUP_STATE_EMPTY: &str = "Empty";
@@ -931,7 +932,10 @@ impl GroupCoordinator {
         }
     }
 
-    /// Snapshot of each distinct group, in first-seen order. `None` means the group is not here.
+    /// Snapshot of each distinct group, in first-seen order. `Ok(None)` means the group is not
+    /// here. `Err` is the Kafka code of [`Self::serves`] for a group that this gateway did not
+    /// coordinate at the time of the snapshot: such a group is missing here, also when it has
+    /// members.
     ///
     /// Ids are deduped before the lock is taken. Under the lock each remaining group is ticked
     /// once and snapshotted once. A group that does not fit is returned with
@@ -942,15 +946,26 @@ impl GroupCoordinator {
         group_ids: &[StrBytes],
         version: i16,
         max_frame_size: usize,
-    ) -> Vec<Option<GroupDescription>> {
+    ) -> Vec<Result<Option<GroupDescription>, i16>> {
+        let group_ids = dedup_first_seen(group_ids);
         let mut groups = self.groups.lock().await;
-        state::describe_groups(
+        let described = state::describe_groups(
             &mut groups,
-            group_ids,
+            &group_ids,
             version,
             max_frame_size,
             Instant::now(),
-        )
+        );
+        let served: Vec<Result<(), i16>> = group_ids
+            .iter()
+            .map(|group_id| self.serves(group_id))
+            .collect();
+        drop(groups);
+        served
+            .into_iter()
+            .zip(described)
+            .map(|(served, group)| served.map(|()| group))
+            .collect()
     }
 
     /// The commit of `request`, counted until it drops, when `request` may commit offsets for its
