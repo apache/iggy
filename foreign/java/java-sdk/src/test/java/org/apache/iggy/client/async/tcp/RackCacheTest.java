@@ -168,7 +168,8 @@ class RackCacheTest {
         assertThatThrownBy(() -> RackCache.readNodeRacks(nodeRacks(1, "zone-a", 0, "zone-b")))
                 .isInstanceOf(IggyMalformedResponseException.class);
         assertThatThrownBy(() -> RackCache.readNodeRacks(trailing)).isInstanceOf(IggyMalformedResponseException.class);
-        assertThatThrownBy(() -> RackCache.readNodeRacks(Unpooled.buffer().writeByte(1).writeByte(0).writeByte(3)))
+        assertThatThrownBy(() -> RackCache.readNodeRacks(
+                        Unpooled.buffer().writeByte(1).writeByte(0).writeByte(3)))
                 .isInstanceOf(IggyMalformedResponseException.class);
         assertThatThrownBy(() -> RackCache.readNodeRacks(Unpooled.EMPTY_BUFFER))
                 .isInstanceOf(IggyMalformedResponseException.class);

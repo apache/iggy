@@ -174,7 +174,9 @@ final class RackCache {
                 throw new IggyMalformedResponseException("Node racks reply has a node out of order or cut short");
             }
             previous = node;
-            racks.put(node, fields.readCharSequence(length, StandardCharsets.UTF_8).toString());
+            racks.put(
+                    node,
+                    fields.readCharSequence(length, StandardCharsets.UTF_8).toString());
         }
         if (fields.isReadable()) {
             throw new IggyMalformedResponseException(

@@ -412,9 +412,12 @@ class AsyncIggyTcpClientRackAwareTest {
                     leader.getLocalPort(), first.getLocalPort(), second.getLocalPort(), leader.getLocalPort());
             served = List.of(
                     node(leader, metadata, request -> leader(request, inSync)),
-                    node(first, metadata, request -> request.is(FETCH_FROM_REPLICA_CODE, OPERATION_NON_REPLICATED)
-                            ? replicaFetch(request)
-                            : send(request)),
+                    node(
+                            first,
+                            metadata,
+                            request -> request.is(FETCH_FROM_REPLICA_CODE, OPERATION_NON_REPLICATED)
+                                    ? replicaFetch(request)
+                                    : send(request)),
                     node(second, metadata, this::send));
         }
 
@@ -440,8 +443,7 @@ class AsyncIggyTcpClientRackAwareTest {
             }
             if (request.is(GET_NODE_RACKS_CODE, OPERATION_NON_REPLICATED)) {
                 racksLookups.incrementAndGet();
-                return Response.success(
-                        OPERATION_NON_REPLICATED, nodeRacks(0, "zone-b", 1, RACK, 2, "zone-c"));
+                return Response.success(OPERATION_NON_REPLICATED, nodeRacks(0, "zone-b", 1, RACK, 2, "zone-c"));
             }
             if (request.is(GET_PARTITIONS_CODE, OPERATION_NON_REPLICATED)) {
                 partitionsLookups.incrementAndGet();
@@ -463,8 +465,9 @@ class AsyncIggyTcpClientRackAwareTest {
             if (request.operation() != OPERATION_SEND_MESSAGES) {
                 return unexpected(request);
             }
-            sends.add(Integer.toUnsignedLong(
-                    ByteBuffer.wrap(request.body()).order(ByteOrder.LITTLE_ENDIAN).getInt(SEND_PARTITION_OFFSET)));
+            sends.add(Integer.toUnsignedLong(ByteBuffer.wrap(request.body())
+                    .order(ByteOrder.LITTLE_ENDIAN)
+                    .getInt(SEND_PARTITION_OFFSET)));
             return Response.success(OPERATION_SEND_MESSAGES, Unpooled.EMPTY_BUFFER);
         }
 

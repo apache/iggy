@@ -349,11 +349,13 @@ public class MessagesTcpClient implements MessagesClient {
         requireWirePartitionIds(partitions, READINESS_GROUPS);
         ByteBuf topic = toBytes(streamId);
         writeAndRelease(topic, toBytes(topicId));
-        return pollRouter.onClientLoop(pollRouter.racks().readinessGroups(
-                PollRouter.takeBytes(topic),
-                List.copyOf(partitions),
-                pollRouter.operationDeadline(),
-                pollRouter.startCall()));
+        return pollRouter.onClientLoop(pollRouter
+                .racks()
+                .readinessGroups(
+                        PollRouter.takeBytes(topic),
+                        List.copyOf(partitions),
+                        pollRouter.operationDeadline(),
+                        pollRouter.startCall()));
     }
 
     /** Completes once no committing read of this client that was cancelled after its send still waits for its reply. */
@@ -717,8 +719,8 @@ public class MessagesTcpClient implements MessagesClient {
         return count.thenCompose(partitionsCount -> switch (partitioning.kind()) {
             case Balanced -> balancedPartition(streamId, topicId, partitionsCount, deadline, cancellation);
             case MessagesKey ->
-                CompletableFuture.completedFuture(Partitioning.partitionId(
-                        XxHash32.hashUnsigned(partitioning.value()) % partitionsCount));
+                CompletableFuture.completedFuture(
+                        Partitioning.partitionId(XxHash32.hashUnsigned(partitioning.value()) % partitionsCount));
             case PartitionId -> CompletableFuture.completedFuture(partitioning);
         });
     }
