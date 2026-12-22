@@ -719,6 +719,7 @@ impl GroupCoordinator {
                 let now = Instant::now();
                 let step = match parked.as_ref() {
                     None if self.offset_work.deleting(&request.group_id) => {
+                        state::keep_refused_member(&mut groups, request, now);
                         Step::Respond(JoinResult::error(
                             ERROR_COORDINATOR_LOAD_IN_PROGRESS,
                             request.member_id.clone(),
@@ -1859,6 +1860,50 @@ mod tests {
             coordinator.join(&join_request("orders")).await.error,
             ERROR_NONE
         );
+    }
+
+    /// The follower joins again without a pause, but sends no heartbeat, as the Java consumer does.
+    /// A deletion of the offsets of any topic refuses each of those joins.
+    #[tokio::test(start_paused = true)]
+    async fn given_an_offset_deletion_that_outlasts_a_session_should_keep_the_member_that_rejoins()
+    {
+        for restarted in [false, true] {
+            let coordinator = coordinator();
+            let (leader, follower) = joined_pair(&coordinator).await;
+            for sync in [leader_sync(&leader), follower_sync(&follower)] {
+                assert_eq!(coordinator.sync(sync).await.error, ERROR_NONE);
+            }
+            let patient = JoinRequest {
+                rebalance_timeout: Duration::from_mins(1),
+                ..rejoin(&leader)
+            };
+            let leader_answer = spawn_join(&coordinator, patient);
+            tokio::task::yield_now().await;
+            let (_, deletion) = coordinator.offset_deletion(&id("orders")).await;
+
+            let retry = if restarted {
+                static_join()
+            } else {
+                rejoin(&follower)
+            };
+            for _ in 0..4 {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                assert_eq!(
+                    coordinator.join(&retry).await.error,
+                    ERROR_COORDINATOR_LOAD_IN_PROGRESS
+                );
+            }
+            drop(deletion);
+
+            let rejoined = coordinator.join(&retry).await;
+            assert_eq!(rejoined.error, ERROR_NONE);
+            assert_eq!(rejoined.generation_id, follower.generation_id + 1);
+            assert_eq!(
+                leader_answer.await.unwrap().members.len(),
+                2,
+                "one generation takes both members"
+            );
+        }
     }
 
     /// A deletion can list every topic. On an admin client's connection no member waits behind

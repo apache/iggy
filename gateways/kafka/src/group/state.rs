@@ -1742,6 +1742,30 @@ fn rejoin_step(
     }
 }
 
+/// Starts the session again of the member that sent `request`, for a join that the caller refuses
+/// with a code that clients retry. The Java consumer sends no heartbeat while it joins, so its
+/// retries are all that shows it alive.
+pub fn keep_refused_member(groups: &mut Groups, request: &JoinRequest, now: Instant) {
+    if !tick_group(groups, &request.group_id, now) {
+        return;
+    }
+    let Some(group) = groups.get_mut(&request.group_id) else {
+        return;
+    };
+    let instance_id = request.group_instance_id.as_ref();
+    // A static member that restarted has no member id yet, and its instance id names it.
+    let member_id = if request.member_id.is_empty() {
+        instance_id.and_then(|instance_id| group.static_holder(instance_id))
+    } else {
+        Some(&request.member_id)
+    };
+    if let Some(member_id) = member_id.cloned()
+        && group.validate_member(&member_id, instance_id).is_ok()
+    {
+        group.restart_session(&member_id, now);
+    }
+}
+
 /// The waiter is checked against its instance id's holder again, so one whose instance was
 /// taken over while it slept is answered `FENCED_INSTANCE_ID`, as Kafka's `replaceStaticMember`
 /// answers it at once.

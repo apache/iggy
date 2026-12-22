@@ -170,9 +170,10 @@ no requested topic holds then takes the groups of the change log, or waits for a
 whether the group holds offsets on another topic.
 
 While a deletion runs, the group takes no join and no commit. `JoinGroup` and `OffsetCommit` answer
-`COORDINATOR_LOAD_IN_PROGRESS` (14), and clients retry. The deletion waits for each commit that
-passed its check before the deletion began. So a commit lands whole before the deletion or whole
-after it. Also, no member subscribes to a topic between the check of `OffsetDelete` and its
+`COORDINATOR_LOAD_IN_PROGRESS` (14), and clients retry. Each `JoinGroup` that a member retries keeps
+its session, because the Java consumer sends no heartbeat while it joins. The deletion waits for each
+commit that passed its check before the deletion began. So a commit lands whole before the deletion
+or whole after it. Also, no member subscribes to a topic between the check of `OffsetDelete` and its
 deletions. If one of those commits still runs at the deadline of the deletion, the deletion
 answers 14.
 
