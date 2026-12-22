@@ -117,9 +117,11 @@ Revision 17 records the initial segment count when a client creates a topic. Sha
 
 Revision 18 reports partition copy health separately from primary handoff eligibility. A backup can decline handoff under overload or primary probation and still count as in sync. Revision 17 rejects the new flag. [Stop all replicas before upgrading](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-17-to-18).
 
-Revision 20 adds move abandonment, deadline aborts, producer state in import fences and signed preparation, writing metadata snapshot formats 28 through 30. [Stop all replicas before upgrading](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-18-to-20).
+Revision 20 adds move abandonment, deadline aborts, producer state in import fences and signed preparation, writing metadata snapshot formats 28 through 30. [Stop all replicas before upgrading](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-18-to-21).
 
-Revision 21 adds two replicated cleanup steps, which release the donors of an abandoned move whose partition is gone and drop closed voter changes from a full history. [Stop all replicas before upgrading](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-20-to-21).
+Revision 21 changes how a partition move decides that a new copy is ready. The source waits until the receiving node confirms what it stored. [Stop all replicas before upgrading](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-18-to-21).
+
+Revision 22 adds two replicated cleanup steps, which release the donors of an abandoned move whose partition is gone and drop closed voter changes from a full history. [Stop all replicas before upgrading](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-21-to-22).
 
 For a storage marker older than `IGGY-TIERED-SEGMENT-CHAIN-2`, use an offline cutover with logical re-ingestion:
 
@@ -487,9 +489,11 @@ more on each of them, and with a factor equal to the number of racks a rack of
 one node stores every partition. A node that is down is picked only when too few
 are up. The assignment never moves. While a member is down its partitions run
 with fewer copies, and the member catches up from the others when it comes back.
-A new metadata primary refuses creates with `TransientNotAccepted` (58) until
-every node has answered its probe or missed it, so the node whose failure
-started the view is not picked.
+At startup and after a metadata view change, the primary waits for every
+voter to answer its first readiness probe or miss it. The whole report expires
+when the oldest positive answer expires. Until the primary refreshes it,
+`CreateTopic` and `CreatePartitions` can return `TransientNotAccepted` (58)
+even if enough other voters are ready. Retry with backoff.
 
 The metadata primary reports in `/metrics`, on its first shard, the cluster's
 `partitions_under_replicated`, partitions with a member out of sync, and
@@ -1663,7 +1667,7 @@ A peer on another release is admitted only when the release compatibility table 
 
 A node with a row sends the identities of its listed releases in its ReplicaHello and runs the link under the identity of the listed release, so the other node needs no knowledge of the first one.
 
-This checkout accepts client protocols 0.12.3 through 0.12.7 at login. Servers check replica wire revision 21 when connecting to peers. Upgrading from revision 17, 18, 19 or 20 requires a coordinated restart of all voters and learners. Back up all stopped replicas and any object-store roots together before starting revision 21.
+This checkout accepts client protocols 0.12.3 through 0.12.7 at login. Servers check replica wire revision 22 when connecting to peers. Upgrading from revision 17, 18, 19, 20 or 21 requires a coordinated restart of all voters and learners. Back up all stopped replicas and any object-store roots together before starting revision 22.
 
 REST has no version handshake, so a 0.11 HTTP client is not refused at login. A create body that sends an option beside `options`, such as a top-level `message_expiry`, and an update body with a nested member, such as the `{"name": ..., "options": {}}` stream update older SDKs send, are refused with `InvalidCommand` (3), and the error's `field` names the member.
 
@@ -1671,7 +1675,7 @@ Revisions 14 through 18 read metadata snapshot formats 21 through 26. They write
 
 Registration, password changes and client-table receipts use the new replicated layouts. Upgrades from an incompatible storage or snapshot format require fresh storage on every replica.
 
-A revision 4, 5, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 17, 18, 19 or 20 cluster on storage marker `IGGY-TIERED-SEGMENT-CHAIN-2`, `IGGY-REVISION-CHECKSUMS-1` or `IGGY-METADATA-SEGMENTS-1` and a readable snapshot format can reuse its directories in a coordinated restart to revision 21.
+A revision 4, 5, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 17, 18, 19, 20 or 21 cluster on storage marker `IGGY-TIERED-SEGMENT-CHAIN-2`, `IGGY-REVISION-CHECKSUMS-1` or `IGGY-METADATA-SEGMENTS-1` and a readable snapshot format can reuse its directories in a coordinated restart to revision 22.
 
 A build from before `IGGY-METADATA-SEGMENTS-1` then refuses them by marker, a revision 10 build fails when it decodes a format 24 snapshot, a revision 12 build refuses format 25, a revision 13 build refuses format 26, revisions 14 through 18 refuse format 27, and revisions 14 through 19 refuse formats 28 through 30.
 

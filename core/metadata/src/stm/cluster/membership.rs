@@ -212,7 +212,7 @@ impl ClusterState {
             .retain(|_, record| record.operation_id != operation_id);
     }
 
-    /// Legacy pre-revision-21 rule that an authorization applies to a full
+    /// Legacy pre-revision-22 rule that an authorization applies to a full
     /// history, kept strictly for deterministic WAL replay.
     pub(super) fn oldest_prunable_transition_legacy(&self) -> Option<u64> {
         self.metadata_transitions

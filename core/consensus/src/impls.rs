@@ -2018,6 +2018,8 @@ pub enum EntryError {
         /// Head op of the source log.
         op: u64,
     },
+    /// A state transfer still installs the history of this replica.
+    Installing,
     /// The target's first view does not follow the current view.
     View {
         /// Current view of the group.

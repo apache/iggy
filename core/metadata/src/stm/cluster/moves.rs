@@ -301,6 +301,26 @@ impl MoveRecord {
         (node_mask(&self.source.members) | donors) & !node_mask(&self.target.members)
     }
 
+    /// Whether no voter of the source stays in the target.
+    #[must_use]
+    pub fn replaces_every_voter(&self) -> bool {
+        self.leaving_voters() == self.source.members.len()
+    }
+
+    /// Whether the voters that leave can commit the cut while every voter
+    /// that stays misses it.
+    #[must_use]
+    pub fn cut_can_miss_retained_voters(&self) -> bool {
+        !self.replaces_every_voter()
+            && u8::try_from(self.source.members.len())
+                .is_ok_and(|count| self.leaving_voters() >= consensus::quorum_replication(count))
+    }
+
+    /// Older donors have no vote in this source.
+    fn leaving_voters(&self) -> usize {
+        (node_mask(&self.source.members) & !node_mask(&self.target.members)).count_ones() as usize
+    }
+
     /// Whether this move still owns retained donor copies from an earlier
     /// superseded move until a later move supersedes it or targets settle.
     #[must_use]

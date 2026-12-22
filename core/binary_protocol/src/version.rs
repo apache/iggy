@@ -266,14 +266,21 @@ pub const MIGRATION_PROTOCOL: u32 = pack_protocol_version(0, 12, 6);
 /// and signed preparation. Metadata formats 28 through 30 and partition formats
 /// 11 and 12 carry the corresponding recovery state.
 ///
-/// Revision 21 adds transition kind 35, which releases the donors of an abandoned
+/// Revision 21 counts a partition learner as staged only once the learner
+/// confirms its durable applied prefix in a `PrepareProgress` of kind 1 with
+/// `replica = 255`. An earlier learner never sends that frame, so a move to one
+/// would stay in staging, and an earlier source drops it. A
+/// `ReplaceWaivedTarget` step is refused at four moves in flight even when the
+/// move it replaces is one of them, which an earlier build applies.
+///
+/// Revision 22 adds transition kind 35, which releases the donors of an abandoned
 /// move whose partition is gone, and kind 36, which drops a closed metadata voter
 /// change from a full history. The metadata primary proposes both, and older
 /// operations replay with their original results. A learner that restarted on its
 /// disk sets bit 126 of the nonce in its answer to a voter readiness probe, which
-/// a revision 20 primary discards. Revisions 20 and 21 refuse replica links in
+/// a revision 21 primary discards. Revisions 21 and 22 refuse replica links in
 /// both directions.
-pub const REPLICA_WIRE_REVISION: u32 = 21;
+pub const REPLICA_WIRE_REVISION: u32 = 22;
 
 /// The highest mutually supported client version with epoch routing when available.
 #[must_use]
