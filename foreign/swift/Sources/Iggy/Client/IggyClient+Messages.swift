@@ -435,6 +435,11 @@ extension IggyClient {
                 let captured: PartitionContext
                 if let context {
                     captured = context
+                    // A send over the coordinator does not fill the router's
+                    // routes, and the cached context skips the lookup below, so a
+                    // balanced send learns the primary of its partition from a
+                    // lookup of its own, once per partition.
+                    await learnSendPrimary(key, partitionID: partitionID, route: route, lineage: lineage, deadline: deadline)
                 } else {
                     let looked = try await core.pollRouter.sendContext(route, lineage: lineage, coordinator: core, deadline: deadline)
                     captured = looked.context

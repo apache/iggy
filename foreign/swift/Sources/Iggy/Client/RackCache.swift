@@ -132,6 +132,12 @@ final class RackCache: Sendable {
         state.withLockedValue { state in state.topics[key, default: TopicRacks()].sentPrimaries[partitionID] = primary }
     }
 
+    /// Whether a send learned the primary of the partition already, so a later
+    /// send need not look it up again for the balanced sends that follow.
+    func knowsPrimary(_ key: TopicKey, partitionID: UInt32) -> Bool {
+        state.withLockedValue { state in state.topics[key]?.sentPrimaries[partitionID] != nil }
+    }
+
     /// The partitions of a topic of `count` that a balanced send prefers, as
     /// ``balancedPartitions(count:inRack:)`` picks them from the primaries
     /// that `primaryOf` names, or a send learned. Recomputed at most every
