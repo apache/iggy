@@ -143,9 +143,13 @@ struct ObservedView {
 
 /// Everything a rebalance scan reads. `revision` moves with the partition set
 /// and with every lifecycle intent, which hides partitions from the scan.
+/// `cluster_revision` moves when a replica move starts or ends, which the
+/// partition tree marks with a transition the scan skips but `revision` leaves
+/// untouched.
 #[derive(PartialEq, Eq)]
 struct ScanInputs {
     revision: u64,
+    cluster_revision: u64,
     observed_generation: u64,
     replicas: u8,
     eligible: Vec<bool>,
@@ -312,6 +316,11 @@ impl PlacementState {
                 return None;
             }
             self.retire_removed(inner);
+            // A zero budget moves no primary. Returning before the memo keeps a
+            // poisoned `None` out of it and a cached transfer from outliving it.
+            if inflight.per_member_max == 0 {
+                return None;
+            }
             // The memo holds the pick with no move in flight. A round of
             // picks changes `inflight` with each one, so none of them repeats.
             if !inflight.moves.is_empty() {
@@ -319,6 +328,7 @@ impl PlacementState {
             }
             let inputs = ScanInputs {
                 revision: inner.revision,
+                cluster_revision: inner.cluster.revision,
                 observed_generation: self.observed_generation,
                 replicas,
                 eligible: eligible.to_vec(),

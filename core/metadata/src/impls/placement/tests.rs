@@ -492,6 +492,58 @@ fn given_a_partition_whose_replicas_move_when_picking_should_skip_it() {
     assert_ne!(transfer.namespace, moving);
 }
 
+/// A replica move starts without any primary move in flight, so the scan runs
+/// through the memo. The move bumps the cluster revision but not the partition
+/// tree's, so only that tells the memo its moving partition left the picks.
+#[test]
+fn given_a_replica_move_after_a_cached_scan_when_selecting_again_should_skip_the_moving_partition()
+{
+    let (streams, mut placement) = observed_topics(&[0, 0, 0]);
+    let first = placement
+        .primary_rebalance_candidate(&streams, 3, &[true; 3], None, &NO_MOVES)
+        .unwrap();
+    let mut inner = streams.read(Clone::clone);
+    let created_revision = inner
+        .committed_partition(first.namespace)
+        .unwrap()
+        .created_revision;
+    inner.cluster.revision += 1;
+    inner.set_partition_transition(first.namespace, created_revision, Some(100));
+    let moving = Streams::from(inner);
+
+    let next = placement
+        .primary_rebalance_candidate(&moving, 3, &[true; 3], None, &NO_MOVES)
+        .unwrap();
+
+    assert_ne!(
+        next.namespace, first.namespace,
+        "the memo must drop a partition a replica move took out of the picks"
+    );
+}
+
+/// A zero per-member budget moves no primary. It must not store a `None` that a
+/// later positive-budget call reads, nor read a transfer a positive one stored.
+#[test]
+fn given_a_zero_move_budget_when_selecting_should_return_none_without_touching_the_memo() {
+    let (streams, mut placement) = observed_topics(&[0, 0, 0]);
+    let zero = MovesInflight {
+        per_member_max: 0,
+        ..NO_MOVES
+    };
+    assert!(
+        placement
+            .primary_rebalance_candidate(&streams, 3, &[true; 3], None, &zero)
+            .is_none(),
+        "a zero budget moves no primary"
+    );
+    assert!(
+        placement
+            .primary_rebalance_candidate(&streams, 3, &[true; 3], None, &NO_MOVES)
+            .is_some(),
+        "the zero budget must not poison the memo of a positive one"
+    );
+}
+
 #[test]
 fn given_failed_and_returned_replica_when_rebalancing_should_restore_even_ownership() {
     let views = (0..100).map(|topic| topic % 5).collect::<Vec<_>>();
