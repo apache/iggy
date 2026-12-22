@@ -398,14 +398,13 @@ impl OriginRecovery {
             &recoveries,
             &linked,
         );
-        store_report(store, layout, retired, &report).await?;
-        self.fence_record(
+        self.fence_and_report(
             store,
             layout,
             successor_cluster_uid,
             now,
-            &recoveries,
-            &linked,
+            (&recoveries, &linked),
+            &report,
         )
         .await?;
         restore_metadata(shard, retired, &self.origin, &streams, &topics).await?;
@@ -533,6 +532,33 @@ impl OriginRecovery {
                 Err(OriginRecoveryError::InvalidRecord)
             }
         }
+    }
+
+    /// Fence the retired cluster with the create-only record, then store the
+    /// report. The report comes after the record, under a key that names only
+    /// the retired cluster, so a cluster that loses the record race stops at
+    /// [`OriginRecoveryError::RecoveredByAnother`] and never replaces the
+    /// winner's report.
+    async fn fence_and_report<S: ObjectStore>(
+        &self,
+        store: &S,
+        layout: &KeyLayout,
+        successor_cluster_uid: u128,
+        now: IggyTimestamp,
+        plans: (&[PartitionRecovery], &[LinkedRecovery]),
+        report: &RecoveryReport,
+    ) -> Result<(), OriginRecoveryError> {
+        let (recoveries, linked) = plans;
+        self.fence_record(
+            store,
+            layout,
+            successor_cluster_uid,
+            now,
+            recoveries,
+            linked,
+        )
+        .await?;
+        store_report(store, layout, self.retired_cluster_uid, report).await
     }
 
     fn report(

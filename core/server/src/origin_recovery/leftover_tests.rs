@@ -284,3 +284,55 @@ async fn given_a_root_another_cluster_claimed_when_reading_the_claim_should_refu
     assert!(claimed.is_ok());
     assert!(matches!(refused, Err(OriginRecoveryError::ClaimChanged)));
 }
+
+/// The loser of the record race fails at the record and never replaces the
+/// report under the key that names the retired cluster alone.
+#[compio::test]
+async fn given_two_recoveries_racing_the_record_when_one_loses_should_keep_the_winner_report() {
+    let store = MemoryStore::new();
+    let recovery = OriginRecovery {
+        retired_cluster_uid: RETIRED,
+        adopt_unproven: true,
+        accept_link_loss: false,
+        origin: "dc-a".to_owned(),
+    };
+    let winner = SUCCESSOR;
+    let loser = 0x0c0c;
+    let report = |successor: u128| RecoveryReport {
+        retired_cluster_uid: format!("{RETIRED:032x}"),
+        successor_cluster_uid: format!("{successor:032x}"),
+        recovered_at: NOW,
+        adopt_unproven: true,
+        accept_link_loss: false,
+        skipped_objects: Vec::new(),
+        partitions: Vec::new(),
+        linked_partitions: Vec::new(),
+    };
+    let now = IggyTimestamp::from(NOW);
+
+    recovery
+        .fence_and_report(&store, &layout(), winner, now, (&[], &[]), &report(winner))
+        .await
+        .unwrap();
+    let lost = recovery
+        .fence_and_report(&store, &layout(), loser, now, (&[], &[]), &report(loser))
+        .await;
+
+    assert!(
+        matches!(lost, Err(OriginRecoveryError::RecoveredByAnother(uid)) if uid == winner),
+        "{lost:?}"
+    );
+    assert_eq!(
+        stored_report_successor(&store).await,
+        format!("{winner:032x}")
+    );
+}
+
+/// The `successor_cluster_uid` field of the stored `report.json`.
+async fn stored_report_successor(store: &MemoryStore) -> String {
+    let key = layout().recovery_report_key(RETIRED);
+    let size = store.head(&key).await.unwrap().size;
+    let read = store.get_range(&key, 0..size).await.unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&read.bytes).unwrap();
+    value["successor_cluster_uid"].as_str().unwrap().to_owned()
+}
