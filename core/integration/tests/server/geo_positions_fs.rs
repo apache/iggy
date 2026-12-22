@@ -20,12 +20,16 @@
 //! that topic in `dc-b`. Its positions travel through the buckets.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::Permissions;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use iggy::prelude::*;
 use iggy_object_store::{PositionHolder, PositionValue};
 use integration::harness::{
-    GeoCluster, GeoClusterPair, GeoSide, wait_for_consumer_group_assignment,
+    Bucket, GeoCluster, GeoClusterPair, GeoClusterPairBuilder, GeoSide,
+    wait_for_consumer_group_assignment,
 };
 use tokio::time::{Instant, sleep};
 
@@ -368,6 +372,59 @@ async fn given_a_bucket_that_refuses_puts_when_a_group_commits_should_acknowledg
         "the bucket holds the position at the acknowledgement, {:?} after it",
         acknowledged.elapsed()
     );
+}
+
+/// A `geo_tiered` topic holds its newest messages on the disks of `dc-a`
+/// alone until its next rewrite. A group that read them is ahead of what a
+/// recovery brings back, and the rebuilt `dc-a` gives their offsets to other
+/// messages.
+#[tokio::test]
+async fn given_a_group_ahead_of_the_bucket_when_its_datacenter_is_recovered_should_read_every_message_sent_since()
+ {
+    let mut pair = started(
+        GeoClusterPair::builder()
+            .geo_mode(GeoMode::GeoTiered)
+            .extra_env("IGGY_GEO_LONG_TERM_REWRITE_MAX_INTERVAL", "1s"),
+    )
+    .await;
+    let ids = create_and_follow(&pair, 1).await;
+    let client_a = pair.a().root_client().await.expect("a client of dc-a");
+    let client_b = pair.b().root_client().await.expect("a client of dc-b");
+    send(&client_a, 0, 0..10).await;
+    wait_until_shadow_serves(&client_b, ids, 0, 10).await;
+    let refused = RefusedSegments::of(pair.a().bucket()).await;
+    send(&client_a, 0, 10..20).await;
+    let group_b = Group::create(&client_b, ids.shadow()).await;
+    let group_a = Group::join(&client_a, ids.own()).await;
+    assert_eq!(
+        group_a.consume(&client_a, 20).await,
+        (0..20).collect::<Vec<_>>()
+    );
+    group_b.wait_for_offset(&client_b, Some(19)).await;
+    let retired = pair.a().bucket().cluster_uid().await.expect("the claim");
+    let retired = retired.expect("dc-a claimed its bucket");
+    drop(client_a);
+
+    let harness = pair.cluster_mut(GeoSide::A).harness_mut();
+    harness.kill_cluster().expect("dc-a loses its nodes");
+    drop(refused);
+    harness
+        .node_mut(0)
+        .add_env("IGGY_GEO_RECOVER_CLUSTER_UID", format!("{retired:032x}"));
+    harness
+        .restart_node_from_clean_slate(0)
+        .expect("dc-a starts on an empty disk");
+    let client_a = booted_client(pair.a()).await;
+    let group_a = Group::join(&client_a, ids.own()).await;
+    wait_until_serves(&client_a, ids.own(), 0, 10).await;
+    send(&client_a, 0, 20..40).await;
+
+    assert_eq!(
+        group_a.consume(&client_a, 20).await,
+        (10..30).collect::<Vec<_>>(),
+        "the group reads every message since the recovery"
+    );
+    group_b.wait_for_offset(&client_b, Some(29)).await;
 }
 
 #[tokio::test]
@@ -837,8 +894,11 @@ impl Reader {
 }
 
 async fn started_pair(nodes: usize) -> GeoClusterPair {
-    let mut pair = GeoClusterPair::builder()
-        .nodes(nodes)
+    started(GeoClusterPair::builder().nodes(nodes)).await
+}
+
+async fn started(builder: GeoClusterPairBuilder) -> GeoClusterPair {
+    let mut pair = builder
         .extra_env("IGGY_GEO_POSITIONS_PUBLISH_INTERVAL", "250ms")
         .extra_env("IGGY_GEO_POSITIONS_POLL_INTERVAL", "250ms")
         .extra_env("IGGY_SHARDING_RECONCILE_PERIODIC_INTERVAL", "250ms")
@@ -903,8 +963,16 @@ async fn send(client: &IggyClient, partition: u32, indexes: std::ops::Range<u64>
 /// Wait until the shadow in `dc-b` serves the first `count` messages of
 /// `partition`.
 async fn wait_until_shadow_serves(client: &IggyClient, ids: Ids, partition: u32, count: u64) {
+    wait_until_serves(client, ids.shadow(), partition, count).await;
+}
+
+async fn wait_until_serves(
+    client: &IggyClient,
+    (stream, topic): (Identifier, Identifier),
+    partition: u32,
+    count: u64,
+) {
     let deadline = Instant::now() + DEADLINE;
-    let (stream, topic) = ids.shadow();
     loop {
         let served = client
             .poll_messages(
@@ -925,7 +993,7 @@ async fn wait_until_shadow_serves(client: &IggyClient, ids: Ids, partition: u32,
         }
         assert!(
             Instant::now() < deadline,
-            "dc-b never served offset {} of partition {partition}",
+            "the cluster never served offset {} of partition {partition}",
             count - 1
         );
         sleep(RETRY).await;
@@ -1021,6 +1089,46 @@ async fn bucket_offset(cluster: &GeoCluster, partition: u32) -> Option<u64> {
             }
         })
         .max()
+}
+
+/// The segments of the only partition in a bucket, which refuses every new
+/// one while this lives: a directory that nobody may write to.
+struct RefusedSegments {
+    directory: PathBuf,
+}
+
+impl RefusedSegments {
+    async fn of(bucket: &Bucket) -> Self {
+        let manifests = bucket.manifests().await.expect("the bucket reads");
+        let [manifest] = manifests.as_slice() else {
+            panic!("one partition published, not {}", manifests.len());
+        };
+        let prefix = bucket.layout().incarnation_prefix(&manifest.prefix);
+        let directory = bucket.path().join(prefix);
+        std::fs::set_permissions(&directory, Permissions::from_mode(0o555))
+            .expect("make it read-only");
+        Self { directory }
+    }
+}
+
+impl Drop for RefusedSegments {
+    fn drop(&mut self) {
+        let _ = std::fs::set_permissions(&self.directory, Permissions::from_mode(0o755));
+    }
+}
+
+/// A client of `cluster`, once its restarted node takes one.
+async fn booted_client(cluster: &GeoCluster) -> IggyClient {
+    let deadline = Instant::now() + DEADLINE;
+    loop {
+        match cluster.root_client().await {
+            Ok(client) => return client,
+            Err(error) => {
+                assert!(Instant::now() < deadline, "no client got in: {error}");
+                sleep(RETRY).await;
+            }
+        }
+    }
 }
 
 /// Run `call` until it succeeds, as an SDK does for a retryable refusal.

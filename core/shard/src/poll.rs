@@ -1270,7 +1270,10 @@ where
         }: ConsumerOffsetRead,
     ) -> PartitionReadReply {
         let read = PartitionRead::ConsumerOffsetOnPrimary { consumer, metadata };
-        if let Some(error) = self.partition_read_rejection(namespace, &read) {
+        if let Some(error) = self
+            .partition_read_rejection(namespace, &read)
+            .or_else(|| self.geo_read_refusal(namespace, &read))
+        {
             return PartitionReadReply::Rejected(error);
         }
         let Some(consumer) = consumer else {

@@ -51,9 +51,9 @@ use consensus::MetadataHandle;
 use iggy_binary_protocol::PrepareHeader;
 use iggy_common::IggyTimestamp;
 use iggy_object_store::{
-    GeoLog, GeoPosition, IdentityRead, KeyLayout, MAX_POSITIONS_OBJECT_LEN, ObjectStore,
-    ObjectStoreError, PositionHolder, PositionsObject, StoreIdentity, TierExecutor, TierJobClass,
-    TierJobRequest, TierScope, TierScopeToken,
+    GeoLog, GeoPosition, IdentityRead, KeyLayout, MAX_POSITIONS_OBJECT_LEN, ObjectRange,
+    ObjectStore, ObjectStoreError, PositionHolder, PositionsKey, PositionsObject, StoreIdentity,
+    TierExecutor, TierJobClass, TierJobRequest, TierScope, TierScopeToken,
 };
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
@@ -61,7 +61,7 @@ use metadata::impls::metadata::StreamsFrontend;
 use metadata::stm::stream::StreamsInner;
 use server_common::Message;
 use server_common::sharding::IggyNamespace;
-use shard::geo_positions::{GeoPositionSettings, LocalLog, PeerPositions, local_logs};
+use shard::geo_positions::{GeoPositionSettings, LocalLog, PeerPositions, local_logs, outdated};
 use shard::metrics::ShardMetrics;
 use shard::peers::{IdentityBracket, SharedPeerStatus};
 use shard::shards_table::PartitionShards;
@@ -227,7 +227,7 @@ impl PeerPositionLister {
                 } else {
                     pass.objects
                 };
-                read.push((peer_origin, objects, adopted));
+                read.push((peer_origin, objects, adopted, pass.complete));
             }
             let logs = shard
                 .plane
@@ -237,12 +237,13 @@ impl PeerPositionLister {
                 .read(|inner| local_logs(inner, &origin));
             let mut state_ref = state.borrow_mut();
             state_ref.settle(failed, now, interval);
-            for (peer_origin, objects, adopted) in read {
+            for (peer_origin, objects, adopted, complete) in read {
                 if adopted {
                     hand_out(
                         &shard,
                         &peer_origin,
                         &objects,
+                        complete,
                         &logs,
                         place.partition_shards,
                     );
@@ -274,6 +275,9 @@ struct PassRead {
     objects: Objects,
     /// Whether the listing succeeded.
     listed: bool,
+    /// Whether the objects hold what the listing named. When a read failed,
+    /// they hold the last copy of its object, or none.
+    complete: bool,
     /// What the reads of the identity object around the reads of objects
     /// found, `None` when the pass found every object as the last pass left
     /// it, and read none.
@@ -313,6 +317,7 @@ impl<E: TierExecutor + Clone> PeerRead<E> {
                 return PassRead {
                     objects,
                     listed: false,
+                    complete: false,
                     identity: None,
                 };
             }
@@ -332,16 +337,19 @@ impl<E: TierExecutor + Clone> PeerRead<E> {
             return PassRead {
                 objects,
                 listed: true,
+                complete: true,
                 identity: None,
             };
         }
         let before = read_identity(&service, &token, &layout).await;
         let mut kept = Objects::new();
+        let mut complete = true;
         for (key, etag, expected) in keys {
-            if let Some((known, object)) = objects.remove(&key)
-                && known == etag
+            let last = objects.remove(&key);
+            if let Some((known, _)) = &last
+                && *known == etag
             {
-                let _: Option<(String, PositionsObject)> = kept.insert(key, (known, object));
+                kept.extend(last.map(|last| (key, last)));
                 continue;
             }
             let request = TierJobRequest::new(TierJobClass::Housekeeping, token.clone());
@@ -353,13 +361,7 @@ impl<E: TierExecutor + Clone> PeerRead<E> {
                 })
                 .await;
             let decoded = match got {
-                Ok(Ok(range)) if range.size > max_len => Err(format!(
-                    "the object is {} bytes, more than {MAX_POSITIONS_OBJECT_LEN}",
-                    range.size
-                )),
-                Ok(Ok(range)) => PositionsObject::decode_under(&expected, &range.bytes)
-                    .map(|object| (range.etag, object))
-                    .map_err(|error| error.to_string()),
+                Ok(Ok(range)) => decode(&expected, range),
                 Ok(Err(error)) => Err(error.to_string()),
                 Err(cancelled) => Err(cancelled.to_string()),
             };
@@ -378,6 +380,9 @@ impl<E: TierExecutor + Clone> PeerRead<E> {
                         origin,
                         key, error, "reading consumer group positions of a geo peer failed"
                     );
+                    complete = false;
+                    // Its old etag makes the next pass read the object again.
+                    kept.extend(last.map(|last| (key, last)));
                 }
             }
         }
@@ -385,9 +390,26 @@ impl<E: TierExecutor + Clone> PeerRead<E> {
         PassRead {
             objects: kept,
             listed: true,
+            complete,
             identity: Some(IdentityBracket::of(&before, &after)),
         }
     }
+}
+
+/// The positions object that `range` holds, with its etag.
+fn decode(
+    expected: &PositionsKey,
+    range: ObjectRange,
+) -> Result<(String, PositionsObject), String> {
+    if range.size > MAX_POSITIONS_OBJECT_LEN as u64 {
+        return Err(format!(
+            "the object is {} bytes, more than {MAX_POSITIONS_OBJECT_LEN}",
+            range.size
+        ));
+    }
+    PositionsObject::decode_under(expected, &range.bytes)
+        .map(|object| (range.etag, object))
+        .map_err(|error| error.to_string())
 }
 
 /// One read of the peer's identity object, in the class of the pass's other
@@ -455,11 +477,38 @@ fn merged(objects: &Objects) -> HashMap<&GeoLog, BTreeMap<u32, PartitionPosition
     merged
 }
 
+/// The lowest position of each holder that the nodes of a peer publish at
+/// several, by the partition here, see [`outdated`].
+fn outdated_here(
+    objects: &Objects,
+    logs: &[LocalLog],
+) -> BTreeMap<IggyNamespace, PartitionPositions> {
+    logs.iter()
+        .flat_map(|local| {
+            let published = objects
+                .values()
+                .filter(|(_, object)| object.key.log == local.log)
+                .map(|(_, object)| &object.partitions);
+            let mut lowest = outdated(published);
+            local
+                .partitions
+                .iter()
+                .filter_map(move |(partition_id, namespace, _)| {
+                    lowest
+                        .remove(partition_id)
+                        .map(|positions| (*namespace, positions))
+                })
+        })
+        .collect()
+}
+
 /// Hand every shard the positions of `origin` for the partitions it owns.
+/// `complete` says that no object of the peer is missing from `objects`.
 fn hand_out<B, MJ, S, SB>(
     shard: &ShellShard<B, MJ, S, SB>,
     origin: &str,
     objects: &Objects,
+    complete: bool,
     logs: &[LocalLog],
     partition_shards: PartitionShards,
 ) where
@@ -469,6 +518,7 @@ fn hand_out<B, MJ, S, SB>(
     S: 'static,
     SB: SuperblockStore + 'static,
 {
+    let outdated = outdated_here(objects, logs);
     for (owner, partitions) in by_shard(objects, logs, partition_shards)
         .into_iter()
         .enumerate()
@@ -476,12 +526,19 @@ fn hand_out<B, MJ, S, SB>(
         let Ok(owner) = u16::try_from(owner) else {
             continue;
         };
+        let outdated = partitions
+            .iter()
+            .filter_map(|(namespace, _, _)| Some((*namespace, outdated.get(namespace)?.clone())))
+            .collect();
         shard.send_peer_positions(
             owner,
             PeerPositions {
                 origin: origin.to_owned(),
                 partitions,
+                outdated,
+                complete,
                 linked: false,
+                again: false,
             },
         );
     }
@@ -558,8 +615,8 @@ mod tests {
     use std::ops::Range;
 
     use iggy_object_store::{
-        DeleteOutcome, ListPage, ListRequest, MemoryStore, ObjectMeta, ObjectRange, PositionValue,
-        PositionsKey, PutBody, PutOptions, PutOutcome, ReadOnlyStore, RecordingStore, StoreCalls,
+        DeleteOutcome, ListPage, ListRequest, MemoryStore, ObjectMeta, PositionValue, PutBody,
+        PutOptions, PutOutcome, ReadOnlyStore, RecordingStore, StoreCalls,
     };
     use shard::peers::{PeerIdentity, PeerStatus, PeerStore};
     use shard::tier_service::TierServiceConfig;
@@ -578,7 +635,7 @@ mod tests {
 
     /// The peer's store, as a pass reads it: a read of a positions object
     /// first hands the root to [`OTHER_CLUSTER`], or every read of the
-    /// identity object gets no answer.
+    /// identity object or of a positions object gets no answer.
     struct Peer {
         inner: MemoryStore,
         fault: Option<Fault>,
@@ -588,6 +645,7 @@ mod tests {
     enum Fault {
         ClaimedDuringThePass,
         IdentityUnanswered,
+        PositionsUnanswered,
     }
 
     impl ObjectStore for Peer {
@@ -608,6 +666,9 @@ mod tests {
             let identity = key == layout().identity_key();
             match self.fault {
                 Some(Fault::IdentityUnanswered) if identity => {
+                    return Err(ObjectStoreError::Transport("reset".to_owned()));
+                }
+                Some(Fault::PositionsUnanswered) if !identity => {
                     return Err(ObjectStoreError::Transport("reset".to_owned()));
                 }
                 Some(Fault::ClaimedDuringThePass) if !identity => {
@@ -741,6 +802,25 @@ mod tests {
         assert_eq!(read.identity, Some(IdentityBracket::Unread));
         assert!(!read.adopted(peer.shared_status()));
         assert!(!peer.shared_status().take_check_request());
+    }
+
+    /// An object that a pass cannot read keeps the positions of the last pass,
+    /// and the hand-out says that it is not all the peer published.
+    #[compio::test]
+    async fn given_a_read_of_an_object_that_fails_when_reading_positions_should_keep_its_last_ones_as_incomplete()
+     {
+        let (peer, _) = peer(Some(Fault::PositionsUnanswered)).await;
+        let earlier = object(0, 30, 0);
+        let last = Objects::from([(
+            layout().positions_key(&earlier.key),
+            ("earlier".to_owned(), earlier),
+        )]);
+
+        let read = pass(&peer, last.clone()).await;
+
+        assert!(read.adopted(peer.shared_status()));
+        assert!(!read.complete);
+        assert_eq!(read.objects, last);
     }
 
     fn object(replica: u8, offset: u64, reset: u64) -> PositionsObject {

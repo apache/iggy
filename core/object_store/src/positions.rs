@@ -22,7 +22,7 @@
 //! A log is the messages of a geo topic as its origin wrote them, named by
 //! [`GeoLog`]. Each node of each cluster that holds a topic of the log, the
 //! geo topic itself or a shadow topic of it, writes one object for it into
-//! its own store under [`KeyLayout::positions_key`]. Every other cluster
+//! its own store under [`crate::KeyLayout::positions_key`]. Every other cluster
 //! reads those objects and takes, for each holder and partition, the highest
 //! [`GeoPosition`]. A holder is a consumer group, the external offsets of a
 //! consumer group, or a plain consumer, see [`PositionHolder`].
@@ -46,10 +46,6 @@
 //! A reader refuses a magic it does not know.
 
 use std::collections::BTreeMap;
-
-use crate::error::ObjectStoreError;
-use crate::layout::KeyLayout;
-use crate::store::{ObjectStore, PutBody, PutOptions};
 
 const MAGIC: u64 = u64::from_le_bytes(*b"IGGYPOS2");
 const CHECKSUM_LEN: usize = size_of::<u32>();
@@ -383,31 +379,6 @@ impl PositionsObject {
             published_at,
             partitions,
         })
-    }
-
-    /// Store `body`, which [`Self::encode`] made of the object under `key`,
-    /// in the root of `layout`, over any object there.
-    ///
-    /// # Errors
-    /// Any error of the put.
-    pub async fn put_encoded<S: ObjectStore>(
-        store: &S,
-        layout: &KeyLayout,
-        key: &PositionsKey,
-        body: Vec<u8>,
-    ) -> Result<(), ObjectStoreError> {
-        let options = PutOptions {
-            crc32c: Some(crc32c::crc32c(&body)),
-            ..PutOptions::default()
-        };
-        store
-            .put(
-                &layout.positions_key(key),
-                PutBody::from_bytes(body),
-                &options,
-            )
-            .await
-            .map(drop)
     }
 
     /// The object that `bytes`, read under the key of `expected`, holds.

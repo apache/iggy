@@ -38,8 +38,8 @@ use futures::future::LocalBoxFuture;
 use iggy_common::IggyTimestamp;
 use iggy_object_store::{
     KeyLayout, ListRequest, MAX_TOPIC_OBJECT_LEN, ObjectPrefix, ObjectStore, ObjectStoreError,
-    PositionsKey, PositionsObject, TierExecutor, TierJobCancelled, TierJobClass, TierJobRequest,
-    TierScope, TierScopeToken, TopicKey, TopicObject, TopicRead,
+    PositionsKey, TierExecutor, TierJobCancelled, TierJobClass, TierJobRequest, TierScope,
+    TierScopeToken, TopicKey, TopicObject, TopicRead,
 };
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
@@ -48,6 +48,7 @@ use tracing::{debug, warn};
 use crate::IggyPartition;
 use crate::link_recovery::{StoredRecoveryPlan, TailPage};
 use crate::object_delete::{delete_incarnation, delete_objects};
+use crate::positions_publish::{PositionsPut, StoredPositions};
 
 /// How long the primary of a geo topic's partition waits after a read that
 /// did not find the object of a live topic before it reads again.
@@ -114,14 +115,13 @@ pub trait TopicObjects {
         scope: TierScopeToken,
     ) -> LocalBoxFuture<'static, TopicObjectOutcome<Bytes>>;
 
-    /// Store `body`, an encoded [`iggy_object_store::PositionsObject`], under
-    /// `key`, over any object there.
+    /// Store a node's object of positions over the one it stored last, see
+    /// [`PositionsPut::store`].
     fn put_positions(
         &self,
-        key: PositionsKey,
-        body: Vec<u8>,
+        put: PositionsPut,
         scope: TierScopeToken,
-    ) -> LocalBoxFuture<'static, TopicObjectOutcome<()>>;
+    ) -> LocalBoxFuture<'static, TopicObjectOutcome<StoredPositions>>;
 
     /// Delete the positions object under `key`.
     fn delete_positions(
@@ -255,16 +255,15 @@ impl<E: TierExecutor> TopicObjects for ExecutorTopicObjects<E> {
     /// housekeeping class does, nor behind a segment upload.
     fn put_positions(
         &self,
-        key: PositionsKey,
-        body: Vec<u8>,
+        put: PositionsPut,
         scope: TierScopeToken,
-    ) -> LocalBoxFuture<'static, TopicObjectOutcome<()>> {
+    ) -> LocalBoxFuture<'static, TopicObjectOutcome<StoredPositions>> {
         let layout = self.layout.clone();
         let request =
-            TierJobRequest::new(TierJobClass::FreshUpload, scope).with_bytes(body.len() as u64);
+            TierJobRequest::new(TierJobClass::FreshUpload, scope).with_bytes(put.body_len() as u64);
         self.executor
             .submit(request, move |store| async move {
-                PositionsObject::put_encoded(&*store, &layout, &key, body).await
+                put.store(&*store, &layout).await
             })
             .boxed_local()
     }

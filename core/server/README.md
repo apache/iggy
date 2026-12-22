@@ -1553,6 +1553,9 @@ Each shard exports:
 - `geo_positions_commits_confirmed_total` and
   `geo_positions_commits_uncertain_total` count the group offset stores
   answered once their positions were stored, and the ones answered with 57.
+- `geo_positions_commits_refused_total` counts the ones answered with
+  `TooManyConsumerOffsets` (3024), because their partition holds as many
+  positions as it can.
 - `geo_positions_resume_waiting` is 1 while group polls on the shard wait for
   the peers' positions after a start.
 

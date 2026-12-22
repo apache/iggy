@@ -935,6 +935,9 @@ pub struct ShardMetrics {
     /// The ones answered `TransientNotCommitted` instead, as their positions
     /// were not stored in time or their partitions stopped being led here.
     geo_positions_commits_uncertain_total: Counter,
+    /// The ones answered `TooManyConsumerOffsets`, as the position tables of
+    /// their partitions were full.
+    geo_positions_commits_refused_total: Counter,
     /// 1 while the group polls of geo and shadow partitions on this shard
     /// wait for the first positions of every geo peer since the node started.
     geo_positions_resume_waiting: Gauge,
@@ -1193,6 +1196,7 @@ impl ShardMetrics {
             geo_positions_store_failures_total: Counter::default(),
             geo_positions_commits_confirmed_total: Counter::default(),
             geo_positions_commits_uncertain_total: Counter::default(),
+            geo_positions_commits_refused_total: Counter::default(),
             geo_positions_resume_waiting: Gauge::default(),
         }
     }

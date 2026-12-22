@@ -21,6 +21,7 @@
 
 use super::segment_uploads::namespace;
 use super::*;
+use crate::PartitionRead;
 use crate::geo_link_positions::LinkPositions;
 use crate::geo_positions::{GeoPositionSettings, PeerPositions};
 use iggy_common::{GeoMode, IggyError, LINK_GROUP_PREFIX};
@@ -28,6 +29,8 @@ use iggy_object_store::{GeoPosition, PositionHolder, PositionValue};
 use metadata::stm::consumer_group::ConsumerGroup;
 use metadata::stm::shadow::{RetiredOrigin, ShadowTopic};
 use metadata::stm::stamped_slab::WITHOUT_OP;
+use partitions::PollingConsumer;
+use partitions::geo_positions::{ADOPT_GEO_POSITIONS, encode_adoptions};
 
 const ORIGIN: &str = "dc-a";
 const STORE_PEER: &str = "dc-s";
@@ -163,7 +166,9 @@ fn hand_out(
             LOCAL_CREATED_REVISION,
             positions.iter().cloned().collect(),
         )],
+        complete: true,
         linked,
+        ..PeerPositions::default()
     }
 }
 
@@ -201,8 +206,9 @@ async fn given_a_link_hand_out_that_leaves_the_partition_out_when_weighing_shoul
     owner
         .on_peer_positions_listed(PeerPositions {
             origin: ORIGIN.to_owned(),
-            partitions: Vec::new(),
+            complete: true,
             linked: true,
+            ..PeerPositions::default()
         })
         .await;
 
@@ -210,6 +216,103 @@ async fn given_a_link_hand_out_that_leaves_the_partition_out_when_weighing_shoul
         owner.geo_positions_resume_waiting(namespace()),
         "a node of the peer that did not answer leaves the partition unweighed"
     );
+}
+
+#[compio::test]
+async fn given_a_hand_out_that_misses_some_positions_of_the_peer_when_weighing_should_keep_waiting()
+{
+    let owner = link_owner(LINKED);
+
+    owner
+        .on_peer_positions_listed(PeerPositions {
+            complete: false,
+            ..hand_out(ORIGIN, true, &[])
+        })
+        .await;
+    assert!(owner.geo_positions_resume_waiting(namespace()));
+
+    owner
+        .on_peer_positions_listed(hand_out(ORIGIN, true, &[]))
+        .await;
+
+    assert!(!owner.geo_positions_resume_waiting(namespace()));
+}
+
+#[compio::test]
+async fn given_an_adoption_that_was_refused_when_its_reply_came_should_keep_waiting() {
+    let owner = link_owner(LINKED);
+
+    // The test shard has no row of the partition, so it refuses the write.
+    owner
+        .on_peer_positions_listed(hand_out(
+            ORIGIN,
+            true,
+            &[(PositionHolder::Group("billing".to_owned()), at(12))],
+        ))
+        .await;
+    let again = loop {
+        match owner.inbox.try_recv() {
+            Ok(ShardFrame::Lifecycle(LifecycleFrame::PeerPositionsListed(again))) => break again,
+            Ok(_) => {}
+            Err(_) => compio::time::sleep(Duration::from_millis(1)).await,
+        }
+    };
+    assert!(owner.geo_positions_resume_waiting(namespace()));
+
+    owner.on_peer_positions_listed(*again).await;
+
+    assert!(
+        owner.geo_positions_resume_waiting(namespace()),
+        "the position that nobody took still wins"
+    );
+}
+
+#[compio::test]
+async fn given_an_adoption_in_flight_when_its_group_reads_should_wait_for_it() {
+    let owner = link_owner(LINKED);
+    owner
+        .on_peer_positions_listed(hand_out(ORIGIN, true, &[]))
+        .await;
+    let refusal = |group| owner.geo_reader_refusal(namespace(), ConsumerKind::ConsumerGroup, group);
+    assert_eq!(refusal(GROUP), None);
+
+    let adoptions = encode_adoptions(&[(PositionHolder::Group("billing".to_owned()), at(12))]);
+    let requests = owner
+        .plane
+        .partitions()
+        .with_partition(&namespace(), |partition| {
+            partition.geo_position_requests(ADOPT_GEO_POSITIONS, &adoptions, 1)
+        })
+        .unwrap()
+        .unwrap();
+    for request in requests {
+        owner
+            .plane
+            .partitions()
+            .on_request_with_reply(request, None)
+            .await;
+    }
+    let in_flight = owner
+        .plane
+        .partitions()
+        .with_partition(&namespace(), |partition| {
+            partition.geo_adoptions_in_flight().len()
+        });
+    assert_eq!(in_flight, Some(1), "the adoption did not commit yet");
+
+    assert_eq!(refusal(GROUP), Some(IggyError::TransientNotAccepted));
+    assert_eq!(refusal(LINK_GROUP), None, "it moves no other group");
+    let offset_read = PartitionRead::ConsumerOffset {
+        consumer: PollingConsumer::ConsumerGroup(GROUP as usize, 0),
+    };
+    let other_read = PartitionRead::ConsumerOffset {
+        consumer: PollingConsumer::ConsumerGroup(LINK_GROUP as usize, 0),
+    };
+    assert_eq!(
+        owner.geo_read_refusal(namespace(), &offset_read),
+        Some(IggyError::TransientNotAccepted)
+    );
+    assert_eq!(owner.geo_read_refusal(namespace(), &other_read), None);
 }
 
 #[compio::test]
