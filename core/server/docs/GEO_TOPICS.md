@@ -1260,6 +1260,14 @@ both kinds, every read serves them in offset order, and the long-term rewrite ta
 that restarts or a primary that changes during the switch reads the committed mode and goes on
 with it.
 
+After an origin recovery, that wait can be open-ended. The recovery can leave an adopted long-term
+segment under the key the partition's whole tail would take, and the rewrite then stores no segment
+while the only batch above the floor makes that key: it waits for a later batch to end the segment
+past the adopted key, and a partition held behind its whole tail commits none, so its sends go on
+being refused. Switch the topic back to `geo_tiered` to clear it. That mode takes the next send
+whole, without a hold, so the rewrite ends its segment past the adopted key and stores it, and the
+topic can be set to `geo` again.
+
 A switch leaves the durabilities alone: every geo mode is `persisted`, so the topic stays
 `persisted` in both directions. The server refuses a switch into or out of `geo_link`, and any
 change between a geo topic and a normal one.
@@ -2038,13 +2046,15 @@ can leave a partition with sends past its last rewrite and no flag.
 
 The recovery deletes no long-term segment itself, and the report lists each one above the
 manifest's floor that it did not take, and why. How long one stays depends on where its key sits.
-One whose offsets overlap the new floor, with an offset at or below it that no listed segment
-starts or ends at, is dead as soon as the first manifest is stored, and its delete follows about
-an hour later, even when nothing new is written. One whose key a later segment could still take
-stays in the bucket past the new segments, until a merge or a trim moves an endpoint onto it, and
-then it goes the same way. So copy what you need before. The recovery never writes over them: when
-its next segment would get the key of one, it ends that segment at another batch. A partition whose
-only batch above the floor makes that key rewrites nothing until the next batch commits.
+One that the rebuilt cluster's new segments pass with other bounds is dead at once, since the log
+never lists its key again. One whose key a rewrite of the rebuilt cluster registered, because a
+segment it planned would end there, stays until that registration expires, about an hour after the
+rewrite made it, and is dead from then on.
+In both cases the delete follows about an hour after it is dead, with no merge or trim, and the
+segment can be the only copy of what it holds, so copy what you need before. The recovery never
+writes over them: when its next segment would get the key of one, it ends that segment at another
+batch. A partition whose only batch above the floor makes that key rewrites nothing until the next
+batch commits.
 
 The proven messages come back exactly once. The adopted ones are at least once: one can be
 a send that the lost cluster refused and the producer sent again, and a committed batch can
@@ -2273,9 +2283,14 @@ proof names it past a gap), `invalid_proof` (its proof does not match the batch)
 The reasons a long-term segment is left: `incomplete` (the bucket lacks its `.log` or a whole
 `.index`), `past_gap` (an offset before it is not taken), `overlaps` (it starts at or below the
 last offset of the segments taken), `earlier_cluster` (it is no newer than the lost cluster's claim
-of the bucket, so a cluster before it wrote it), `metadata` (its key or size contradicts its
-metadata), `no_checksum`, `gone` (deleted while the recovery ran), and `log_full` (the partition
-holds as many segments as it can).
+of the bucket), `metadata` (its key or size contradicts its metadata), `no_checksum`, `gone`
+(deleted while the recovery ran), and `log_full` (the partition holds as many segments as it can).
+
+An `earlier_cluster` segment is not proof that a cluster before the lost one wrote it. Restoring or
+copying the store identity object moves the claim forward, as the orphan sweep in
+[Tiered storage](../README.md#tiered-storage) notes, so the lost cluster's own segments can carry
+this reason, including the only copy of committed messages. Check such a segment before you discard
+it.
 
 ## Cost
 

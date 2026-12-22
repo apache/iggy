@@ -1392,8 +1392,8 @@ fn log_report(report: &RecoveryReport, key: &str) {
                 reason = left.reason,
                 left_out = partition.segments_left.len(),
                 "the store holds long-term segments that the retired cluster's manifest does not \
-                 list and the recovery does not take; their objects stay, and the report names \
-                 each one"
+                 list and the recovery does not take; the rebuilt cluster deletes them later, so \
+                 copy any you need first; the report names each one"
             );
         }
         if partition.unuploaded_tail_lost {
