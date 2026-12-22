@@ -24,7 +24,8 @@ use super::placed_batches::{
 use super::remote_poll::layout;
 use super::*;
 use crate::long_term::{
-    LONG_TERM_SEGMENTS_MAX, PUBLISH_SEGMENT, PublishSegment, REGISTER_OBJECT, REPLACE_SEGMENTS,
+    EXPIRE_REGISTRATIONS, ExpireRegistrations, LONG_TERM_SEGMENTS_MAX, ObjectRegistration,
+    PUBLISH_SEGMENT, PublishSegment, REGISTER_OBJECT, REPLACE_SEGMENTS, REPLACE_SOURCES_MAX,
     RegisterObject, ReplaceSegments, concatenated,
 };
 use crate::state_machine::{Applied, MachineCommand};
@@ -792,6 +793,58 @@ async fn given_a_log_one_segment_below_the_pressure_threshold_when_merge_passes_
         partition
             .begin_segment_merge(MergePass::Scan, now())
             .is_none()
+    );
+}
+
+/// The registration of the longest merge of a run expired, so the log takes
+/// no replace under its offsets again. The run merges all the same.
+#[compio::test]
+async fn given_an_expired_registration_of_the_longest_merge_when_scanning_should_merge_the_run_under_another_key()
+ {
+    let small = REPLACE_SOURCES_MAX + 76;
+    let (_directory, mut partition) = Box::pin(leader_with_log_of(&vec![1; small], small)).await;
+    let last = REPLACE_SOURCES_MAX as u64 - 1;
+    let longest = ObjectRegistration {
+        start_offset: 0,
+        end_offset: last,
+        registered_at: 1,
+    };
+    assert_eq!(
+        partition.segment_merge_reclaim(),
+        Some((REPLACE_SOURCES_MAX - 1, 0))
+    );
+    let register = RegisterObject(longest).encode();
+    assert_eq!(
+        apply(&mut partition, AFTER_THE_LOG, REGISTER_OBJECT, &register),
+        Applied::Changed
+    );
+    let expire = ExpireRegistrations { before: 2 }.encode();
+    assert_eq!(
+        apply(
+            &mut partition,
+            AFTER_THE_LOG + 1,
+            EXPIRE_REGISTRATIONS,
+            &expire
+        ),
+        Applied::Changed
+    );
+    assert_eq!(
+        partition.long_term_log().unwrap().expired(),
+        [longest.key()]
+    );
+
+    let (id, merge, _scope) =
+        begin_applied_merge(&mut partition, MergePass::Scan, AFTER_THE_LOG + 2)
+            .expect("the run offers a merge that did not expire");
+
+    assert_eq!(
+        merge.sources,
+        &partition.long_term_segments()[..REPLACE_SOURCES_MAX - 1]
+    );
+    store_and_commit(&mut partition, id, &merge.sources, AFTER_THE_LOG + 3);
+    assert_eq!(
+        partition.long_term_segments().len(),
+        small - (REPLACE_SOURCES_MAX - 2)
     );
 }
 
