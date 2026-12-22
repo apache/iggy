@@ -27,9 +27,9 @@ use web_sys::{AbortController, AbortSignal, RequestRedirect};
 use crate::auth::Session;
 use crate::changes::MetadataChanges;
 use crate::models::{
-    CreatePartitions, CreateStream, CreateTopic, CreateUser, DeletePartitions, IdentityInfo,
-    LoginUser, Page, PolledMessages, Stats, Stream, StreamDetails, StreamUpdate, Topic,
-    TopicDetails, TopicUpdate, UserInfo, UserInfoDetails, UserUpdate,
+    ClusterMetadata, CreatePartitions, CreateStream, CreateTopic, CreateUser, DeletePartitions,
+    IdentityInfo, LoginUser, Page, PolledMessages, Stats, Stream, StreamDetails, StreamUpdate,
+    Topic, TopicDetails, TopicUpdate, UserInfo, UserInfoDetails, UserUpdate,
 };
 
 /// Set once at start-up from `config.json`. Unset or empty means the server
@@ -160,6 +160,21 @@ impl ApiClient {
 
     pub async fn stats(&self) -> Result<Stats, ApiError> {
         self.get("/stats", &[]).await
+    }
+
+    pub async fn cluster_metadata(&self) -> Result<ClusterMetadata, ApiError> {
+        self.get("/cluster/metadata", &[]).await
+    }
+
+    /// The metrics of the node that answers, whichever that is.
+    pub async fn metrics(&self, path: &str) -> Result<String, ApiError> {
+        self.get_text(path).await
+    }
+
+    /// The metrics of node `replica_id`, relayed by the node that answers.
+    pub async fn node_metrics(&self, replica_id: u8) -> Result<String, ApiError> {
+        self.get_text(&format!("/cluster/nodes/{replica_id}/metrics"))
+            .await
     }
 
     pub async fn streams(&self) -> Result<Vec<Stream>, ApiError> {
@@ -312,6 +327,16 @@ impl ApiClient {
             .query(query.iter().map(|(key, value)| (*key, value.as_str())))
             .abort_signal(abort.signal().as_ref());
         decode(self.send(builder).await?).await
+    }
+
+    async fn get_text(&self, path: &str) -> Result<String, ApiError> {
+        let abort = AbortOnDrop::new();
+        let builder = Request::get(&url(path)).abort_signal(abort.signal().as_ref());
+        check_status(self.send(builder).await?)
+            .await?
+            .text()
+            .await
+            .map_err(|error| ApiError::Network(error.to_string()))
     }
 
     async fn delete(&self, path: &str, query: &[(&str, String)]) -> Result<(), ApiError> {

@@ -46,6 +46,18 @@ pub struct TokenInfo {
     pub expiry: u64,
 }
 
+/// The nodes of the cluster. A server without a cluster names itself alone.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ClusterMetadata {
+    pub nodes: Vec<ClusterNode>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ClusterNode {
+    pub replica_id: u8,
+    pub name: String,
+}
+
 /// The server's built-in root user always has this ID, and the server refuses
 /// to change its status.
 pub const ROOT_USER_ID: u32 = 0;
@@ -598,6 +610,27 @@ mod tests {
                 }]),
             }]
         );
+    }
+
+    #[test]
+    fn given_server_cluster_metadata_should_decode_its_nodes() {
+        let server = iggy_common::ClusterMetadata {
+            name: "cluster".to_owned(),
+            nodes: vec![iggy_common::ClusterNode {
+                replica_id: 2,
+                name: "iggy-2".to_owned(),
+                ip: "127.0.0.1".to_owned(),
+                endpoints: iggy_common::TransportEndpoints::new(1, 2, 3, 4),
+                role: iggy_common::ClusterNodeRole::Follower,
+                status: iggy_common::ClusterNodeStatus::Healthy,
+            }],
+        };
+        let mirror: ClusterMetadata = decode(&server);
+        let node = ClusterNode {
+            replica_id: 2,
+            name: "iggy-2".to_owned(),
+        };
+        assert_eq!(mirror.nodes, [node]);
     }
 
     #[test]

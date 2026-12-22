@@ -114,7 +114,7 @@ pub fn byte_size(server_text: &str) -> String {
     parse_byte_size(server_text).map_or_else(|| server_text.to_owned(), binary_size)
 }
 
-fn binary_size(bytes: f64) -> String {
+pub fn binary_size(bytes: f64) -> String {
     const UNITS: [&str; 6] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
     let mut amount = bytes;
     let mut unit = 0;

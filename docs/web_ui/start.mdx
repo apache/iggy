@@ -90,6 +90,7 @@ IGGY_WEB_UI_API_URL=http://127.0.0.1:3000 dx serve
 The Web UI provides the following pages and functionality:
 
 - **Overview** - server health and key metrics
+- **Metrics** (on master) - search and chart the server's Prometheus metrics, for one node or the whole cluster
 - **Streams** - list, create, and manage streams
 - **Topics** - create and delete topics, and edit their name and message expiry
 - **Partitions** - view partition details per topic
@@ -101,6 +102,23 @@ The Web UI provides the following pages and functionality:
 - **Settings** - Web UI preferences
 
 Topic updates use the HTTP set/reset contract. Omitted fields keep their current values. See [Topic options](/docs/server/topic-options) for mutable fields and creation-only policies. Some settings require the CLI or HTTP API.
+
+### Metrics page
+
+On master, the Metrics page lists every series that your account can read. Search by name or label, for example `wal shard=0`, and chart up to 8 series. Counters show as rates per second, histograms as heatmaps and gauges as they read. The page opens with `pump_tick_lateness_seconds`, which shows whether a node keeps up, and `data_disk_free_bytes`. Series about topics and the server's disk need the `read_servers` or `manage_servers` permission.
+
+**Overall** asks every node on each refresh. A counter shows the sum and one line per node, and a histogram adds up the nodes. A gauge shows one line per node and no sum, because values such as `streams` or `topics` describe data that every node holds. Pick a node to see it alone. Reading other nodes needs the setup in [Scrape one node of a cluster](/docs/server/monitoring#scrape-one-node-of-a-cluster).
+
+The page keeps the last 5 minutes of every series in the browser's memory, so a chart that you open already has data. Pick **Last minute** or **Last 30 seconds** to look closer, or drag across a chart to zoom all of them to that range. A double click or **Reset zoom** goes back. Click a name in a legend to hide or show its line.
+
+The history starts when you first open the page. It stays while you visit other pages and ends when you reload or sign out. The page only polls while it's open in a visible browser tab, and the charts show a gap for polls it missed. A cluster with very many topics can keep less than 5 minutes.
+
+The UI that the server embeds follows the server's `[http.metrics]` section. The standalone image can't read it, so set these variables when the section differs from the defaults:
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `PUBLIC_IGGY_METRICS_PATH` | `/metrics` | The server's `http.metrics.endpoint`. |
+| `PUBLIC_IGGY_METRICS_ENABLED` | `true` | `false` hides the page. |
 
 The Clients, Logs and terminal routes are placeholders hidden from navigation. The Server settings page displays information, but saving settings is disabled. Editing and deleting existing users, changing their permissions and bulk user actions are also placeholders. See the [roadmap](https://github.com/apache/iggy/tree/server-0.10.0/web#roadmap) for what is planned.
 

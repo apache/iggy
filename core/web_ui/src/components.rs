@@ -22,6 +22,8 @@ use web_sys::wasm_bindgen::JsCast;
 
 use crate::api::{ApiClient, ApiError};
 use crate::auth::Session;
+use crate::metrics::history::{History, NodeKey, Window};
+use crate::metrics::poll::Poll;
 use crate::models::UserInfoDetails;
 use crate::settings::UiSettings;
 use crate::{LOGO_ON_DARK, LOGO_ON_LIGHT, Route};
@@ -44,6 +46,36 @@ impl CurrentUser {
                 .as_ref()
                 .is_none_or(UserInfoDetails::can_read_metadata_changes)
         })
+    }
+}
+
+/// The server's scrape path from the runtime config, `None` when it has
+/// metrics off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MetricsPath(pub Signal<Option<String>>);
+
+/// What the metrics page keeps while the user is on another page. The layout
+/// holds it, so signing out drops what this account could read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MetricsState {
+    pub history: Signal<History>,
+    pub latest: Signal<Option<Poll>>,
+    pub node: Signal<Option<NodeKey>>,
+    pub window: Signal<Window>,
+    /// Whether the default charts were added. Only once, so one that the user
+    /// removes stays away.
+    pub opened: Signal<bool>,
+}
+
+impl MetricsState {
+    pub fn new() -> Self {
+        Self {
+            history: Signal::new(History::default()),
+            latest: Signal::new(None),
+            node: Signal::new(None),
+            window: Signal::new(Window::default()),
+            opened: Signal::new(false),
+        }
     }
 }
 

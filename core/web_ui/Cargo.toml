@@ -40,13 +40,18 @@ thiserror = { workspace = true }
 web-sys = { workspace = true, features = [
     "AbortController",
     "AbortSignal",
+    "CanvasRenderingContext2d",
+    "CssStyleDeclaration",
     "Document",
     "Element",
     "EventTarget",
+    "HtmlCanvasElement",
     "HtmlElement",
+    "MediaQueryList",
     "RequestRedirect",
     "Storage",
     "StorageEvent",
+    "TextMetrics",
 ] }
 
 [dev-dependencies]
