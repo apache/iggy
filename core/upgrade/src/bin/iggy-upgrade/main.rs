@@ -132,7 +132,7 @@ struct MigrateArguments {
     /// Retain the source before a grant, even when the destination is unavailable.
     #[arg(long, conflicts_with = "discard_revocation")]
     abort: bool,
-    /// Discard an undeliverable pending destination revocation after the destination was wiped or rebuilt.
+    /// Discard a pending destination revocation that can never be delivered: the destination was wiped or rebuilt, or its close can no longer be found.
     #[arg(long)]
     discard_revocation: bool,
 }
@@ -483,7 +483,11 @@ async fn run(cli: Cli) -> Result<ExitCode, CommandError> {
             status(&deployment, &StatusArguments::default())
         }
         Command::Resume
-            if migrate::pending(&deployment)? || migrate::stale_signing_key(&deployment)? =>
+            if resume_reconciles_migration(
+                migrate::pending(&deployment)?,
+                migrate::stale_signing_key(&deployment)?,
+                plans_open(&deployment)?,
+            ) =>
         {
             let outcome = migrate::execute(&cli.deployment, Action::Resume).await?;
             let _reported = status(&deployment, &StatusArguments::default())?;
@@ -1301,6 +1305,32 @@ fn coordinated_journal(deployment: &Deployment) -> PathBuf {
     deployment.journal.join(COORDINATED_JOURNAL)
 }
 
+/// Whether a resume reconciles the migration journal rather than a rolling or
+/// coordinated plan. A pending migration always reconciles. A cancelled
+/// migration's leftover signing key diverts the resume only when no rolling or
+/// coordinated plan is open, because locking the migration journal fails
+/// against an open plan and would strand that plan's own resume.
+const fn resume_reconciles_migration(
+    pending: bool,
+    stale_signing_key: bool,
+    plan_open: bool,
+) -> bool {
+    pending || (stale_signing_key && !plan_open)
+}
+
+/// Whether a rolling or coordinated plan is open on this deployment.
+fn plans_open(deployment: &Deployment) -> Result<bool, CommandError> {
+    if ControlJournal::<CoordinatedPlan>::inspect(&coordinated_journal(deployment))?
+        .open_plan()
+        .is_some()
+    {
+        return Ok(true);
+    }
+    Ok(ControlJournal::<RollingPlan>::inspect(&deployment.journal)?
+        .open_plan()
+        .is_some())
+}
+
 /// The one executable every slot runs.
 fn source_executable(deployment: &Deployment) -> Result<PathBuf, CommandError> {
     let mut executables = deployment.slots.iter().map(|slot| &slot.executable);
@@ -1628,6 +1658,19 @@ http="http://127.0.0.1:3000"
         );
         assert!(!migrate::pending(&deployment).unwrap());
         assert_eq!(migration_exit(Terminal::Completed), ExitCode::SUCCESS);
+    }
+
+    #[test]
+    fn given_a_stale_signing_key_when_a_plan_is_open_resume_should_not_reconcile_the_migration() {
+        // A pending migration reconciles the migration journal regardless.
+        assert!(resume_reconciles_migration(true, false, false));
+        assert!(resume_reconciles_migration(true, true, true));
+        // A leftover signing key reconciles only while no plan is open.
+        assert!(resume_reconciles_migration(false, true, false));
+        assert!(!resume_reconciles_migration(false, true, true));
+        // Nothing left to reconcile: a resume handles the open plan instead.
+        assert!(!resume_reconciles_migration(false, false, false));
+        assert!(!resume_reconciles_migration(false, false, true));
     }
 
     #[test]
