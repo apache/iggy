@@ -52,7 +52,8 @@ use crate::group::offset_work::OffsetWork;
 use crate::group::state::{GroupState, JoinStep, Replacement, Step, SyncStep};
 use crate::observability::GroupCensus;
 use crate::protocol::api::{
-    ERROR_COORDINATOR_LOAD_IN_PROGRESS, ERROR_NONE, ERROR_NOT_COORDINATOR, ERROR_UNKNOWN_MEMBER_ID,
+    ERROR_COORDINATOR_LOAD_IN_PROGRESS, ERROR_NONE, ERROR_NOT_COORDINATOR,
+    ERROR_REBALANCE_IN_PROGRESS, ERROR_UNKNOWN_MEMBER_ID,
 };
 
 /// `DescribeGroups` / `ListGroups` state string for a group with no joined members.
@@ -766,7 +767,19 @@ impl GroupCoordinator {
     }
 
     /// Delivers `request`'s member its assignment, parking a follower until the leader syncs.
-    pub async fn sync(&self, mut request: SyncRequest) -> SyncResult {
+    ///
+    /// Answers `REBALANCE_IN_PROGRESS` where the other calls answer `COORDINATOR_LOAD_IN_PROGRESS`,
+    /// as Kafka does. The rebalance is lost while the group loads, so the member must join again.
+    /// The Java consumer does that on the first code, and throws on the second in `SyncGroup`.
+    pub async fn sync(&self, request: SyncRequest) -> SyncResult {
+        let mut answer = self.answer_sync(request).await;
+        if answer.error == ERROR_COORDINATOR_LOAD_IN_PROGRESS {
+            answer.error = ERROR_REBALANCE_IN_PROGRESS;
+        }
+        answer
+    }
+
+    async fn answer_sync(&self, mut request: SyncRequest) -> SyncResult {
         let mut parked = false;
         loop {
             if let Err(error) = self.serves(&request.group_id) {
@@ -1210,6 +1223,33 @@ mod tests {
         }
     }
 
+    /// The sync of `leader` that assigns each of `members` a blob that holds its member id.
+    fn leader_sync(leader: &JoinResult, members: &[&JoinResult]) -> SyncRequest {
+        SyncRequest {
+            assignments: members
+                .iter()
+                .map(|member| (member.member_id.clone(), assignment_of(member)))
+                .collect(),
+            ..follower_sync(leader)
+        }
+    }
+
+    fn follower_sync(follower: &JoinResult) -> SyncRequest {
+        SyncRequest {
+            group_id: id("orders"),
+            generation_id: follower.generation_id,
+            member_id: follower.member_id.clone(),
+            group_instance_id: None,
+            protocol_type: None,
+            protocol_name: None,
+            assignments: Vec::new(),
+        }
+    }
+
+    fn assignment_of(member: &JoinResult) -> Bytes {
+        Bytes::copy_from_slice(member.member_id.as_bytes())
+    }
+
     /// A commit made outside the group protocol, as admin tools send.
     fn standalone_commit(group: &str) -> CommitRequest {
         CommitRequest {
@@ -1290,10 +1330,12 @@ mod tests {
         assert!(coordinator.validate_commit(&commit).await.is_ok());
     }
 
-    /// A home whose partition moves away during a store, as a release does.
+    /// A home whose partition moves away during a store, as a release does. It answers `refusal`
+    /// from then on.
     struct MovingHome {
         groups: GroupCoordinator,
         served: std::sync::atomic::AtomicBool,
+        refusal: i16,
     }
 
     #[async_trait]
@@ -1302,7 +1344,7 @@ mod tests {
             if self.served.load(std::sync::atomic::Ordering::Acquire) {
                 Ok(())
             } else {
-                Err(ERROR_NOT_COORDINATOR)
+                Err(self.refusal)
             }
         }
 
@@ -1322,6 +1364,7 @@ mod tests {
         coordinator.set_home(Arc::new(MovingHome {
             groups: coordinator.clone(),
             served: std::sync::atomic::AtomicBool::new(true),
+            refusal: ERROR_NOT_COORDINATOR,
         }));
         let joined = coordinator.join(&join_request("orders")).await;
         assert_eq!(joined.error, ERROR_NONE);
@@ -1338,6 +1381,36 @@ mod tests {
             })
             .await;
         assert_eq!(synced.error, ERROR_NOT_COORDINATOR);
+    }
+
+    /// The Java consumer throws on `COORDINATOR_LOAD_IN_PROGRESS` in a `SyncGroup` answer. On
+    /// `REBALANCE_IN_PROGRESS` it joins again.
+    #[tokio::test]
+    async fn given_a_group_that_loads_when_a_member_syncs_should_answer_rebalance_in_progress() {
+        for loads_during_the_store in [false, true] {
+            let coordinator = coordinator();
+            let home = Arc::new(MovingHome {
+                groups: coordinator.clone(),
+                served: std::sync::atomic::AtomicBool::new(true),
+                refusal: ERROR_COORDINATOR_LOAD_IN_PROGRESS,
+            });
+            coordinator.set_home(Arc::clone(&home) as Arc<dyn GroupHome>);
+            let joined = coordinator.join(&join_request("orders")).await;
+            assert_eq!(joined.error, ERROR_NONE);
+            if !loads_during_the_store {
+                home.served
+                    .store(false, std::sync::atomic::Ordering::Release);
+            }
+
+            let synced = coordinator.sync(leader_sync(&joined, &[&joined])).await;
+
+            assert_eq!(synced.error, ERROR_REBALANCE_IN_PROGRESS);
+            assert_eq!(
+                coordinator.join(&join_request("orders")).await.error,
+                ERROR_COORDINATOR_LOAD_IN_PROGRESS,
+                "clients retry a join on this code"
+            );
+        }
     }
 
     /// A home that keeps each stored snapshot, and refuses stores once told to.

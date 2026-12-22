@@ -281,6 +281,10 @@ a warning. A gateway with `IGGY_KAFKA_COORDINATOR_LOG=true` does not start. The 
   ends its coordination at once, also for heartbeats and offset reads, which write nothing.
 - The owner stops serving a partition in three cases: another gateway claims it, its reads or
   appends fail, or it cannot read its share for 10 s.
+- While the owner loads a partition, the calls for its groups answer
+  `COORDINATOR_LOAD_IN_PROGRESS` (14), and clients retry. `SyncGroup` answers
+  `REBALANCE_IN_PROGRESS` (27) instead, as in Kafka, and the member joins again. The Java consumer
+  throws an exception when `SyncGroup` answers 14.
 - A new owner restores each group `Stable` in its stored generation, and starts each member's
   session again. A member that heartbeats within its session timeout keeps its assignment, with
   no rebalance.
