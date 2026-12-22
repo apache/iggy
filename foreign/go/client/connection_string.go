@@ -269,7 +269,7 @@ func parseConnectionOptions(optionsString string) (parsedTLS, error) {
 			}
 			parsed.noDelay = value == "true"
 		case "client_rack":
-			if value == "" {
+			if strings.TrimSpace(value) == "" {
 				return parsed, ierror.InvalidConnectionString{}
 			}
 			parsed.clientRack = value

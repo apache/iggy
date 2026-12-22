@@ -28,6 +28,7 @@ import (
 	"net"
 	"os"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -683,9 +684,9 @@ func (c *IggyTcpClient) ConfigErr() error {
 	if c.config.maxPendingOperations <= 0 || c.config.maxPendingBytes <= 0 {
 		return ierror.ErrInvalidConfiguration
 	}
-	// Only a client without the option has no rack, so an empty one is a
+	// Only a client without the option has no rack, so a blank one is a
 	// mistake that would otherwise read every partition from its primary.
-	if c.config.clientRackSet && c.config.clientRack == "" {
+	if c.config.clientRackSet && strings.TrimSpace(c.config.clientRack) == "" {
 		return fmt.Errorf("%w: the client rack is empty", ierror.ErrInvalidConfiguration)
 	}
 	return nil

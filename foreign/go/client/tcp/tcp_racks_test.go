@@ -495,9 +495,11 @@ func TestFetchMessages_ARefusedSectionPausesOnlyItsPartition(t *testing.T) {
 // An empty rack set in code is refused before the client dials, because only
 // a client without the option has no rack.
 func TestConnect_RefusesAnEmptyClientRack(t *testing.T) {
-	client := NewIggyTcpClient(nil, WithServerAddress("invalid"), WithClientRack(""))
-	require.ErrorIs(t, client.Connect(context.Background()), ierror.ErrInvalidConfiguration)
-	require.NoError(t, client.Close())
+	for _, rack := range []string{"", "   "} {
+		client := NewIggyTcpClient(nil, WithServerAddress("invalid"), WithClientRack(rack))
+		require.ErrorIs(t, client.Connect(context.Background()), ierror.ErrInvalidConfiguration)
+		require.NoError(t, client.Close())
+	}
 
 	assert.NoError(t, NewIggyTcpClient(nil, WithClientRack(testRack)).ConfigErr())
 	assert.NoError(t, NewIggyTcpClient(nil).ConfigErr())
