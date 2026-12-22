@@ -789,6 +789,35 @@ fn given_a_partition_that_drains_for_a_move_when_the_node_leaves_should_hand_it_
     assert!(partition.primary_transfer_pending());
 }
 
+/// The view frame that cancelled a transfer waits for the history writes of
+/// the partition, which refuses every transfer until consensus handled it.
+#[compio::test]
+async fn given_a_view_frame_that_cancelled_a_handoff_when_it_still_waits_should_hand_off_after_it()
+{
+    let (shard, _inbox) = owner();
+    let namespace = IggyNamespace::new(1, 1, 0);
+    insert_led_partition(&shard, namespace);
+    shard.begin_primary_handoff();
+    answer_heartbeats(&shard, &[SOURCE, TARGET], 0);
+    shard.tick_primary_handoff();
+    let partitions = shard.plane.partitions();
+    let partition = partitions.get_by_ns(&namespace).unwrap();
+    let vote = vote_of_node_1(namespace.inner(), partition.created_revision(), 2);
+    shard.dispatch_message(vote, None).await;
+    let partition = partitions.get_mut_by_ns(&namespace).unwrap();
+    assert!(!partition.primary_transfer_pending());
+
+    shard.tick_primary_handoff();
+    assert!(shard.primary_handoff_pending(), "the frame still waits");
+
+    // The frame leaves the partition, and consensus did not act on it.
+    let step = partition.resume_io(partitions.config()).await;
+    assert!(matches!(step, partitions::PartitionIoStep::Transition(_)));
+    shard.tick_primary_handoff();
+    let partition = partitions.get_by_ns(&namespace).unwrap();
+    assert!(partition.primary_transfer_pending());
+}
+
 /// The transfer that the pass in progress asked for first.
 fn handed_off_transfer(shard: &TestShard) -> PreparedPrimaryTransfer {
     match &*shard.primary_handoff.borrow() {

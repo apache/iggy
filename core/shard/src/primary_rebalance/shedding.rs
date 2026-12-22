@@ -378,7 +378,13 @@ where
             && consensus.is_primary()
             && consensus.status() == Status::Normal
         {
-            return HandoffWait::Cancelled;
+            // The view frame that cancelled the transfer refuses the next one
+            // too, until consensus handled it.
+            return if partition.read_history_is_changing() {
+                HandoffWait::Waits
+            } else {
+                HandoffWait::Cancelled
+            };
         }
         HandoffWait::Ends
     }
