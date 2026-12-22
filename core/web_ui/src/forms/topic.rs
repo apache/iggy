@@ -18,7 +18,9 @@
 use dioxus::prelude::*;
 
 use crate::Route;
-use crate::components::{ConfirmDelete, DangerZone, FormActions, Modal, focus_on_mount, use_api};
+use crate::components::{
+    ConfirmDelete, DangerZone, Dropdown, FormActions, Modal, focus_on_mount, use_api,
+};
 use crate::format;
 use crate::models::{CreateTopic, ResourceOptions, TopicUpdate};
 
@@ -123,10 +125,12 @@ pub fn NewTopicForm(
                 }
                 label {
                     "Compression"
-                    select {
-                        onchange: move |event| compression.set(event.value()),
-                        option { value: "none", selected: *compression.read() == "none", "None" }
-                        option { value: "gzip", selected: *compression.read() == "gzip", "Gzip" }
+                    Dropdown {
+                        options: [("none", "None"), ("gzip", "Gzip")]
+                            .map(|(value, text)| (value.to_owned(), text.to_owned()))
+                            .to_vec(),
+                        selected: compression(),
+                        on_select: move |next| compression.set(next),
                     }
                 }
                 label {

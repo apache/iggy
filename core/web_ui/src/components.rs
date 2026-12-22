@@ -159,6 +159,46 @@ pub fn Stat(label: String, value: String) -> Element {
     }
 }
 
+/// Picks one of `options`, each a value and its text. The browser only hands
+/// back text, so an option travels as its index and callers never parse one.
+#[component]
+pub fn Dropdown<T: Clone + PartialEq + 'static>(
+    options: Vec<(T, String)>,
+    /// None of the options when the value is not among them.
+    selected: Option<T>,
+    on_select: EventHandler<T>,
+    /// Names the control where no `label` element around it does.
+    aria_label: Option<String>,
+    #[props(default)] disabled: bool,
+) -> Element {
+    let values: Vec<T> = options.iter().map(|(value, _)| value.clone()).collect();
+
+    rsx! {
+        select {
+            aria_label,
+            disabled,
+            onchange: move |event| {
+                if let Some(value) = option_at(&values, &event.value()) {
+                    on_select.call(value.clone());
+                }
+            },
+            for (index, (value, text)) in options.iter().enumerate() {
+                option {
+                    key: "{index}",
+                    value: "{index}",
+                    selected: selected.as_ref() == Some(value),
+                    "{text}"
+                }
+            }
+        }
+    }
+}
+
+/// The option that the browser names by the index [`Dropdown`] gave it.
+fn option_at<'a, T>(values: &'a [T], index: &str) -> Option<&'a T> {
+    values.get(index.parse::<usize>().ok()?)
+}
+
 #[component]
 pub fn Loading() -> Element {
     rsx! {
@@ -391,5 +431,92 @@ pub fn end_session(mut session: Signal<Option<Session>>) {
     let failed = session.write().take();
     if let Some(failed) = failed {
         failed.forget();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    use super::*;
+
+    const SOURCE_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src");
+    /// The file that holds [`Dropdown`].
+    const COMPONENTS_FILE: &str = "components.rs";
+
+    fn rust_files(directory: &Path) -> Vec<PathBuf> {
+        fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .flat_map(|path| {
+                if path.is_dir() {
+                    rust_files(&path)
+                } else {
+                    vec![path]
+                }
+            })
+            .filter(|path| path.extension().is_some_and(|extension| extension == "rs"))
+            .collect()
+    }
+
+    /// How many `select` elements the `rsx!` of `source` renders itself, leaving
+    /// out its tests, which can name one in a string.
+    fn raw_selects(source: &str) -> usize {
+        let code = source.split("\nmod tests {").next().unwrap_or_default();
+        code.lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .flat_map(|line| {
+                line.match_indices("select")
+                    .map(move |found| (line, found.0))
+            })
+            .filter(|(line, start)| {
+                let (before, rest) = line.split_at(*start);
+                let whole_word =
+                    !before.ends_with(|last: char| last.is_alphanumeric() || last == '_');
+                whole_word && rest["select".len()..].trim_start().starts_with('{')
+            })
+            .count()
+    }
+
+    #[test]
+    fn given_every_source_file_when_it_needs_a_dropdown_should_use_the_component() {
+        let files = rust_files(Path::new(SOURCE_DIR));
+        let raw: Vec<_> = files
+            .iter()
+            .map(|path| (path, raw_selects(&fs::read_to_string(path).unwrap())))
+            .filter(|(_, count)| *count > 0)
+            .map(|(path, count)| (path.strip_prefix(SOURCE_DIR).unwrap(), count))
+            .collect();
+        assert_eq!(
+            raw,
+            [(Path::new(COMPONENTS_FILE), 1)],
+            "render a `Dropdown` instead of a `select`"
+        );
+    }
+
+    #[test]
+    fn given_source_when_counting_selects_should_only_count_elements() {
+        assert_eq!(raw_selects("select {\n  div { select{ } }\n}"), 2);
+        assert_eq!(raw_selects("a {}\nmod tests {\n  select {"), 0);
+        for other in [
+            "// select {",
+            "on_select {",
+            "selected {",
+            "select: 1",
+            "select(",
+        ] {
+            assert_eq!(raw_selects(other), 0, "{other}");
+        }
+    }
+
+    #[test]
+    fn given_picked_option_when_reading_its_index_should_return_its_value() {
+        let nodes = [None, Some(0), Some(2)];
+        assert_eq!(option_at(&nodes, "0"), Some(&None));
+        assert_eq!(option_at(&nodes, "2"), Some(&Some(2)));
+        for index in ["3", "-1", "", "Overall"] {
+            assert_eq!(option_at(&nodes, index), None, "{index}");
+        }
     }
 }

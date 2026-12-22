@@ -30,7 +30,7 @@ use crate::changes::{
     MetadataChangeRecord, MetadataChangeStatus, Position, ScanError, Start,
 };
 use crate::components::{
-    Api, CurrentUser, Loading, Modal, PageHeader, RefreshTick, end_session, use_api,
+    Api, CurrentUser, Dropdown, Loading, Modal, PageHeader, RefreshTick, end_session, use_api,
 };
 use crate::format;
 
@@ -68,13 +68,6 @@ enum Order {
 
 impl Order {
     const ALL: [Self; 2] = [Self::NewestFirst, Self::OldestFirst];
-
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::OldestFirst => "oldest",
-            Self::NewestFirst => "newest",
-        }
-    }
 
     const fn label(self) -> &'static str {
         match self {
@@ -376,25 +369,17 @@ fn ChangeLog() -> Element {
                 div { class: "form-row",
                     label {
                         "Order"
-                        select {
+                        Dropdown {
                             aria_label: "Order",
                             disabled: current.loading,
-                            onchange: move |event| {
-                                let next = if event.value() == Order::NewestFirst.as_str() {
-                                    Order::NewestFirst
-                                } else {
-                                    Order::OldestFirst
-                                };
+                            options: Order::ALL
+                                .map(|option| (option, option.label().to_owned()))
+                                .to_vec(),
+                            selected: order(),
+                            on_select: move |next| {
                                 order.set(next);
                                 load();
                             },
-                            for option_order in Order::ALL {
-                                option {
-                                    value: option_order.as_str(),
-                                    selected: option_order == order(),
-                                    "{option_order.label()}"
-                                }
-                            }
                         }
                     }
                     label {

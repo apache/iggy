@@ -21,7 +21,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use dioxus::prelude::*;
 
-use crate::components::Modal;
+use crate::components::{Dropdown, Modal};
 use crate::decode::Decoder;
 use crate::format;
 use crate::models::{IggyMessage, UserHeaders};
@@ -140,21 +140,16 @@ pub fn MessageInspector(message: Rc<IggyMessage>, on_close: EventHandler<()>) ->
                 section { class: "payload",
                     div { class: "payload-toolbar",
                         h3 { "Payload" }
-                        select {
+                        Dropdown {
                             aria_label: "Decoder",
-                            onchange: move |event| {
-                                if let Ok(next) = event.value().parse() {
-                                    decoder.set(next);
-                                    show_all.set(false);
-                                }
+                            options: Decoder::ALL
+                                .map(|option| (option, option.as_str().to_uppercase()))
+                                .to_vec(),
+                            selected: decoder(),
+                            on_select: move |next| {
+                                decoder.set(next);
+                                show_all.set(false);
                             },
-                            for option_decoder in Decoder::ALL {
-                                option {
-                                    value: option_decoder.as_str(),
-                                    selected: option_decoder == decoder(),
-                                    {option_decoder.as_str().to_uppercase()}
-                                }
-                            }
                         }
                     }
                     if let (Some(codec), None) = (&requested_codec, codec_decoder) {

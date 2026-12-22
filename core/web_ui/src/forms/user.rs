@@ -18,7 +18,7 @@
 use dioxus::prelude::*;
 
 use crate::api::{ApiClient, ApiError};
-use crate::components::{FormActions, Modal, focus_on_mount, use_api};
+use crate::components::{Dropdown, FormActions, Modal, focus_on_mount, use_api};
 use crate::models::{CreateUser, ROOT_USER_ID, UserInfo, UserStatus, UserUpdate};
 use crate::permissions::{Listed, PermissionsDraft};
 
@@ -255,19 +255,10 @@ fn StatusSelect(status: Signal<UserStatus>) -> Element {
     rsx! {
         label {
             "Status"
-            select {
-                onchange: move |event| {
-                    if let Ok(next) = event.value().parse() {
-                        status.set(next);
-                    }
-                },
-                for option_status in UserStatus::ALL {
-                    option {
-                        value: option_status.as_str(),
-                        selected: option_status == status(),
-                        "{option_status.label()}"
-                    }
-                }
+            Dropdown {
+                options: UserStatus::ALL.map(|option| (option, option.label().to_owned())).to_vec(),
+                selected: status(),
+                on_select: move |next| status.set(next),
             }
         }
     }
