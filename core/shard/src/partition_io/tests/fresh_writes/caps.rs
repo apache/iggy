@@ -388,7 +388,12 @@ async fn given_a_staged_send_when_its_partition_opens_a_cut_before_the_window_cl
             continue;
         };
         let size = uploader.store().head(&key).await.unwrap().size;
-        let bytes = uploader.store().get_range(&key, 0..size).await.unwrap().bytes;
+        let bytes = uploader
+            .store()
+            .get_range(&key, 0..size)
+            .await
+            .unwrap()
+            .bytes;
         let index = FreshIndex::decode(&bytes, FreshObjectId::from_raw(id)).unwrap();
         namespace_batches += index
             .partition(namespace().inner())
