@@ -74,7 +74,7 @@ use kafka_protocol::protocol::StrBytes;
 use secrecy::SecretString;
 use serial_test::serial;
 use tokio::sync::broadcast;
-use tokio::time::{Instant, sleep, timeout};
+use tokio::time::{Instant, sleep, sleep_until, timeout};
 use tokio_util::sync::CancellationToken;
 
 use iggy_gateway_kafka::auth::{AuthenticatedPrincipal, UserKey};
@@ -107,6 +107,11 @@ use gateways::{
 };
 use iggy_server::{TestServer, raw_client};
 use poll_relay::PollRelay;
+
+/// The longest session that the gateways of the expiry tests allow, and the one their members ask
+/// for. A gateway deletes no expired offsets for that long after it took a partition over.
+const SESSION: Duration = Duration::from_secs(6);
+const SESSION_MS: i32 = 6_000;
 
 /// Every partition of the coordinator log, for a relay to hold the polls of.
 const LOG_PARTITIONS: &[u32] = &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
@@ -1339,15 +1344,7 @@ async fn given_a_group_without_commits_for_the_retention_should_delete_its_offse
     let retention = Duration::from_secs(4);
     let socket = bind_listener("127.0.0.1:0").expect("bind ephemeral port");
     let addr = socket.local_addr().expect("local addr");
-    let brokers = parse_brokers(&format!("1@{addr}")).expect("one listed gateway");
-    let config = GatewayConfig {
-        coordination: CoordinationConfig {
-            offsets_retention: Some(retention),
-            retention_check: Duration::from_millis(200),
-            ..CoordinationConfig::default()
-        },
-        ..gateway_config(1, brokers)
-    };
+    let config = expiring_gateway(retention, addr);
     let gateway = start_gateway(server.test_config(), config, socket, addr).await;
     let outside = StrBytes::default();
     for group in ["idle", "busy"] {
@@ -1459,19 +1456,11 @@ async fn given_a_member_that_leaves_after_the_retention_should_keep_the_offsets_
     let retention = Duration::from_secs(6);
     let socket = bind_listener("127.0.0.1:0").expect("bind ephemeral port");
     let addr = socket.local_addr().expect("local addr");
-    let brokers = parse_brokers(&format!("1@{addr}")).expect("one listed gateway");
-    let config = GatewayConfig {
-        coordination: CoordinationConfig {
-            offsets_retention: Some(retention),
-            retention_check: Duration::from_millis(200),
-            ..CoordinationConfig::default()
-        },
-        ..gateway_config(1, brokers)
-    };
+    let config = expiring_gateway(retention, addr);
     let gateway = start_gateway(server.test_config(), config, socket, addr).await;
     let group = "steady";
     agreed_coordinator(&[&gateway], group).await;
-    let (member_id, generation) = join_and_sync(addr, group).await;
+    let (member_id, generation) = join_and_sync_for(addr, group, SESSION_MS).await;
     assert_eq!(
         commit(addr, group, &member_id, generation, 5, "").await,
         ERROR_NONE
@@ -1514,21 +1503,22 @@ async fn given_a_member_that_leaves_after_the_retention_should_keep_the_offsets_
 }
 
 /// A takeover knows only the members that the log holds. The state of a live group can be missing
-/// there, and its member then joins again.
+/// there, and its member then joins again. That takes a session at most, and the retention can be
+/// shorter.
 #[tokio::test(flavor = "multi_thread")]
 #[serial]
 async fn given_a_live_group_that_the_log_lacks_when_a_gateway_takes_over_should_keep_its_offsets() {
     let data_dir = tempfile::tempdir().expect("tempdir");
     let server = TestServer::spawn(data_dir.path()).await;
     create_topic(server.test_config()).await;
-    let retention = Duration::from_secs(4);
+    let retention = Duration::from_secs(2);
     let (live, dead) = ("live", "dead");
     let gateways = start_gateways(&[server.test_config()]).await;
     let addr = gateways[0].addr;
     for group in [live, dead] {
         agreed_coordinator(&[&gateways[0]], group).await;
     }
-    let (member_id, generation) = join_and_sync(addr, live).await;
+    let (member_id, generation) = join_and_sync_for(addr, live, SESSION_MS).await;
     assert_eq!(
         commit(addr, live, &member_id, generation, 5, "").await,
         ERROR_NONE
@@ -1547,15 +1537,17 @@ async fn given_a_live_group_that_the_log_lacks_when_a_gateway_takes_over_should_
         })
         .await;
     }
+    let taken_over = Instant::now();
+    sleep(retention + Duration::from_millis(200)).await;
     assert!(direct.coordination.expire_now().await);
     assert_eq!(join(&direct.state, live).await, ERROR_NONE);
     assert_eq!(
         committed(&direct.state, live).await,
         5,
-        "the member is back"
+        "the member is back within its session"
     );
 
-    sleep(retention).await;
+    sleep_until(taken_over + SESSION + Duration::from_millis(200)).await;
     assert!(direct.coordination.expire_now().await);
     let raw = raw_client(&server).await;
     assert_eq!(committed(&direct.state, live).await, 5);
@@ -1577,7 +1569,7 @@ async fn given_a_group_that_commits_the_same_offset_past_the_retention_should_ke
     let direct = Direct::start(&server, expiry_config(retention)).await;
     direct.first_commits(&["steady", "quiet"], 5).await;
 
-    let until = Instant::now() + retention + retention / 2;
+    let until = Instant::now() + SESSION + Duration::from_millis(200);
     while Instant::now() < until {
         assert_eq!(direct.commit("steady", 5).await, ERROR_NONE);
         sleep(Duration::from_millis(200)).await;
@@ -1606,7 +1598,7 @@ async fn given_an_expired_group_when_it_commits_or_joins_before_the_fence_should
     let retention = Duration::from_secs(1);
     let direct = Direct::start(&server, expiry_config(retention)).await;
     direct.first_commits(&["committer", "joiner"], 3).await;
-    sleep(retention + Duration::from_millis(200)).await;
+    sleep(SESSION + Duration::from_millis(200)).await;
 
     let hold = direct.coordination.hold_expiry(ExpiryStep::Found).await;
     let check = direct.check_until(ExpiryStep::Found).await;
@@ -1636,7 +1628,7 @@ async fn given_an_expiry_in_flight_when_its_group_commits_or_joins_should_wait_f
     let retention = Duration::from_secs(1);
     let direct = Direct::start(&server, expiry_config(retention)).await;
     direct.first_commits(&["gone"], 3).await;
-    sleep(retention + Duration::from_millis(200)).await;
+    sleep(SESSION + Duration::from_millis(200)).await;
 
     let hold = direct.coordination.hold_expiry(ExpiryStep::Fenced).await;
     let check = direct.check_until(ExpiryStep::Fenced).await;
@@ -1683,7 +1675,7 @@ async fn given_a_deletion_that_only_the_log_holds_when_it_expires_should_delete_
     );
     assert_eq!(stored_in_iggy(&server, whole).await, [Some(5), None]);
     assert_eq!(stored_in_iggy(&server, single).await, [Some(5), Some(8)]);
-    sleep(retention).await;
+    sleep(SESSION + Duration::from_millis(200)).await;
 
     assert!(coordination.expire_now().await);
 
@@ -1692,6 +1684,55 @@ async fn given_a_deletion_that_only_the_log_holds_when_it_expires_should_delete_
     }
     assert!(!offset_group_exists(&raw_client(&server).await, whole).await);
     assert_eq!(stored_in_iggy(&server, single).await, [None, Some(8)]);
+    direct.stop().await;
+}
+
+/// Iggy can refuse a deletion for good. It then still holds the offset, so the log keeps hiding it,
+/// longer than a retention. The other groups expire meanwhile, although one check takes one group.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn given_a_deletion_that_keeps_failing_in_iggy_should_hide_the_offset_and_expire_the_others()
+{
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let server = TestServer::spawn(data_dir.path()).await;
+    create_topic(server.test_config()).await;
+    let (stuck, others) = ("stuck", ["first", "second", "third"]);
+    // An offset from before the log, so the log expires only what it marks as deleted.
+    store_in_iggy(&server, stuck, 1, 8).await;
+    let retention = Duration::from_secs(1);
+    let config = CoordinationConfig {
+        expiries_per_check: 1,
+        ..expiry_config(retention)
+    };
+    let direct = Direct::start(&server, config).await;
+    direct.first_commits(&[stuck], 5).await;
+    direct.first_commits(&others, 5).await;
+    // The second name is no Kafka topic name, so the deletion of both fails before it deletes one.
+    let marked = [TOPIC, "no topic"].map(|topic| (topic.to_string(), 0));
+    assert_eq!(
+        direct
+            .coordination
+            .delete_offsets(stuck, marked.to_vec())
+            .await,
+        Ok(())
+    );
+    sleep(SESSION + Duration::from_millis(200)).await;
+
+    for _ in 0..=others.len() {
+        assert!(direct.coordination.expire_now().await);
+    }
+    let raw = raw_client(&server).await;
+    for group in others {
+        assert!(
+            !offset_group_exists(&raw, group).await,
+            "{group} waits behind the group that fails"
+        );
+    }
+    sleep(retention).await;
+    assert!(direct.coordination.expire_now().await);
+
+    assert_eq!(stored_in_iggy(&server, stuck).await, [Some(5), Some(8)]);
+    assert_eq!(committed(&direct.state, stuck).await, -1);
     direct.stop().await;
 }
 
@@ -1725,7 +1766,7 @@ async fn given_more_expired_groups_than_a_check_takes_should_expire_them_over_se
     };
 
     direct.first_commits(COUNTED, 1).await;
-    sleep(retention + Duration::from_millis(200)).await;
+    sleep(SESSION + Duration::from_millis(200)).await;
     assert!(direct.coordination.expire_now().await);
     assert_eq!(held(COUNTED).await, 2, "one check takes 3 groups");
     assert!(direct.coordination.expire_now().await);
@@ -1804,6 +1845,7 @@ impl Direct {
         let groups = GroupCoordinator::new(
             GroupCoordinatorConfig {
                 initial_rebalance_delay: Duration::ZERO,
+                max_session_timeout: SESSION,
                 ..GroupCoordinatorConfig::default()
             },
             CancellationToken::new(),
@@ -2041,6 +2083,19 @@ async fn append_to_log(server: &TestServer, group: &str, record: &Record) {
         .expect("append the record");
 }
 
+/// The one gateway at `addr`, which looks for offsets older than `retention` all the time.
+fn expiring_gateway(retention: Duration, addr: std::net::SocketAddr) -> GatewayConfig {
+    let brokers = parse_brokers(&format!("1@{addr}")).expect("one listed gateway");
+    let mut config = gateway_config(1, brokers);
+    config.group.max_session_timeout = SESSION;
+    config.coordination = CoordinationConfig {
+        offsets_retention: Some(retention),
+        retention_check: Duration::from_millis(200),
+        ..CoordinationConfig::default()
+    };
+    config
+}
+
 /// A retention of `retention`, and checks only when a test runs one.
 fn expiry_config(retention: Duration) -> CoordinationConfig {
     CoordinationConfig {
@@ -2085,7 +2140,7 @@ async fn without_manage_servers(server: &TestServer) -> IggyBridgeConfig {
 async fn join(state: &GatewayState, group: &str) -> i16 {
     let request = JoinGroupRequest::default()
         .with_group_id(GroupId(StrBytes::from_string(group.to_string())))
-        .with_session_timeout_ms(30_000)
+        .with_session_timeout_ms(SESSION_MS)
         .with_rebalance_timeout_ms(30_000)
         .with_member_id(StrBytes::new())
         .with_protocol_type(StrBytes::from_static_str("consumer"))

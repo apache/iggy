@@ -57,18 +57,15 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use futures::future::join_all;
-use iggy_kafka_wire::consumer_offsets::offset_commit_record;
 use kafka_protocol::messages::offset_delete_response::{
     OffsetDeleteResponsePartition, OffsetDeleteResponseTopic,
 };
 use kafka_protocol::messages::{OffsetDeleteRequest, OffsetDeleteResponse};
-use kafka_protocol::records::Record;
 
 use crate::auth::AuthenticatedPrincipal;
 use crate::bridge::{
     BridgeError, IggyBridge, OffsetCalls, OffsetWrite, ScannedGroups, TopicTarget,
 };
-use crate::coordinator::unix_millis;
 use crate::error::Result;
 use crate::group::{OffsetDeletion, Subscribed, is_valid_group_id};
 use crate::protocol::api::{
@@ -294,22 +291,17 @@ fn append_deletions(bridge: &IggyBridge, group: &str, topics: &[OffsetDeleteResp
     if !bridge.serves_consumer_offsets() {
         return;
     }
-    let timestamp_ms = unix_millis();
-    let records: Vec<Record> = topics
+    let deleted: Vec<(String, i32)> = topics
         .iter()
         .flat_map(|topic| {
             topic
                 .partitions
                 .iter()
                 .filter(|partition| partition.error_code == ERROR_NONE)
-                .map(move |partition| (topic.name.0.as_str(), partition.partition_index))
-        })
-        // Kafka names fit an `int16` length, so each record encodes.
-        .filter_map(|(topic, partition)| {
-            offset_commit_record(group, topic, partition, None, timestamp_ms).ok()
+                .map(|partition| (topic.name.0.to_string(), partition.partition_index))
         })
         .collect();
-    bridge.append_consumer_offsets(records);
+    bridge.append_partition_deletions(group, &deleted);
 }
 
 /// Whether `group`, which has no members here, holds offsets in Iggy. The last scan answers when

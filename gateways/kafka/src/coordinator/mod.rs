@@ -283,7 +283,7 @@ pub struct Coordination {
     /// Held by each deletion of expired offsets, from its fence to its last append. A shutdown waits
     /// for it before it hands the partitions over, so the next owner's log matches Iggy.
     expiring: tokio::sync::Mutex<()>,
-    /// Each expired group whose deletion in Iggy failed, and since when.
+    /// Each expired group whose last deletion in Iggy failed, and when.
     failing: Mutex<HashMap<String, Instant>>,
     holds: ExpiryHolds,
     /// When the lease loop last read this gateway's share of the partitions from Iggy.
@@ -295,12 +295,9 @@ pub struct Coordination {
 struct Expiry {
     log: Arc<PartitionLog>,
     group_id: String,
-    /// Whether the check deletes the offsets in Iggy before the log drops the group. Not once that
-    /// failed for a whole retention.
-    in_iggy: bool,
 }
 
-/// Why an expiry check deleted nothing in Iggy.
+/// Why an expiry check deleted nothing.
 #[derive(Debug, thiserror::Error)]
 enum ListingFailed {
     #[error(transparent)]
@@ -1216,59 +1213,41 @@ impl Coordination {
     /// `expiries_per_check` groups, `expiries_per_deletion` at a time, and lists their Iggy groups
     /// once.
     ///
-    /// A group whose deletion in Iggy failed for a whole retention leaves the log without it, and
-    /// Iggy keeps its offsets, so a deletion that keeps failing does not grow the log.
+    /// The groups whose last deletion in Iggy failed come after the others, so that they hold none
+    /// of them up.
     ///
     /// # Errors
     ///
-    /// [`ListingFailed`] when the Iggy groups cannot all be listed. Nothing is deleted in Iggy
-    /// then, and only the groups that failed for a whole retention leave the log.
+    /// [`ListingFailed`] when the Iggy groups cannot all be listed. Nothing is deleted then.
     async fn expire_offsets(&self) -> Result<(), ListingFailed> {
-        let retention = self.config.retention();
         let mut expired = self.expired_groups().await;
-        let overdue: HashSet<String> = {
-            let mut failing = self.failing();
-            let found: HashSet<&str> = expired
-                .iter()
-                .map(|expiry| expiry.group_id.as_str())
-                .collect();
-            failing.retain(|group_id, _| found.contains(group_id.as_str()));
-            failing
-                .iter()
-                .filter(|(_, since)| since.elapsed() >= retention)
-                .map(|(group_id, _)| group_id.clone())
-                .collect()
-        };
+        self.put_failing_last(&mut expired);
         expired.truncate(self.config.expiries_per_check);
-        for expiry in &mut expired {
-            expiry.in_iggy = !overdue.contains(&expiry.group_id);
+        if expired.is_empty() {
+            return Ok(());
         }
-        let in_iggy: Vec<&str> = expired
+        let groups: Vec<&str> = expired
             .iter()
-            .filter(|expiry| expiry.in_iggy)
             .map(|expiry| expiry.group_id.as_str())
             .collect();
-        let listing = if in_iggy.is_empty() {
-            Ok(OffsetGroupListing::default())
-        } else {
-            self.list_in_iggy(&in_iggy).await
-        };
-        let listing = match listing {
-            Ok(listing) => listing,
-            Err(error) => {
-                let _: usize = self.note_failures(&in_iggy);
-                let out_of_iggy: Vec<Expiry> = expired
-                    .into_iter()
-                    .filter(|expiry| !expiry.in_iggy)
-                    .collect();
-                self.expire_all(&out_of_iggy, &OffsetGroupListing::default())
-                    .await;
-                return Err(error);
-            }
-        };
+        let listing = self.list_in_iggy(&groups).await?;
         self.holds.pass(ExpiryStep::Found).await;
         self.expire_all(&expired, &listing).await;
         Ok(())
+    }
+
+    /// Puts the groups of `expired` whose last deletion in Iggy failed behind the others, the one that
+    /// failed the longest ago first. Forgets the failures of every other group.
+    fn put_failing_last(&self, expired: &mut [Expiry]) {
+        let found: HashSet<&str> = expired
+            .iter()
+            .map(|expiry| expiry.group_id.as_str())
+            .collect();
+        let mut failing = self.failing();
+        failing.retain(|group_id, _| found.contains(group_id.as_str()));
+        // `None` sorts first.
+        expired.sort_by_key(|expiry| failing.get(&expiry.group_id).copied());
+        drop(failing);
     }
 
     /// The groups whose offsets expired on the partitions this gateway serves, except those that
@@ -1276,10 +1255,10 @@ impl Coordination {
     ///
     /// A takeover knows only the members that the log holds, and the log can lack the state of a
     /// live group. Its members learn that from their next request, and join again. That takes one
-    /// session at most, so this waits for the longest, or for the retention when that is shorter.
+    /// session at most, so this waits for the longest, however short the retention is.
     async fn expired_groups(&self) -> Vec<Expiry> {
         let retention = self.config.retention();
-        let returned = self.groups.longest_session().min(retention);
+        let returned = self.groups.longest_session();
         let now = unix_millis();
         let logs: Vec<Arc<PartitionLog>> = self
             .served()
@@ -1295,7 +1274,6 @@ impl Coordination {
             expired.extend(found.into_iter().map(|group_id| Expiry {
                 log: Arc::clone(&log),
                 group_id,
-                in_iggy: true,
             }));
         }
         expired
@@ -1367,11 +1345,7 @@ impl Coordination {
         // The log goes first. It refuses the deletion when another gateway took the partition over,
         // and it answers no offset of the group from here on, whatever Iggy still holds.
         let logged = join_all(still.iter().map(|(expiry, offsets)| {
-            let deletions = if expiry.in_iggy {
-                offsets.deletions(&expiry.group_id)
-            } else {
-                Vec::new()
-            };
+            let deletions = offsets.deletions(&expiry.group_id);
             append_drops(&expiry.log, deletions, "expired offsets")
         }))
         .await;
@@ -1384,43 +1358,38 @@ impl Coordination {
         // deadline, so no commit lands while a deletion can.
         let calls = OffsetCalls::new(deadline).keeping(deletion);
         let failed = self.delete_in_iggy(&still, listing, &calls).await;
-        let mut done = Vec::with_capacity(still.len());
-        let mut kept_in_iggy = 0_usize;
-        for (expiry, _) in still {
-            if failed.contains(expiry.group_id.as_str()) {
-                continue;
-            }
-            kept_in_iggy +=
-                usize::from(!expiry.in_iggy && self.failing().remove(&expiry.group_id).is_some());
-            done.push(expiry);
-        }
-        if kept_in_iggy > 0 {
-            warn!(
-                groups = kept_in_iggy,
-                "the expired offsets of Kafka groups could not be deleted in Iggy for a whole \
-                 retention, so only the coordinator log drops them; Iggy keeps them until \
-                 DeleteGroups deletes the groups"
-            );
-        }
+        let done: Vec<(&Expiry, ExpiredOffsets)> = still
+            .into_iter()
+            .filter(|(expiry, _)| !failed.contains(expiry.group_id.as_str()))
+            .collect();
         // Still fenced by `calls`, so no commit lands before the log forgets the group, and none
-        // queues in `__consumer_offsets` before the group's deletion.
-        let forgotten = join_all(done.iter().map(|expiry| {
+        // queues in `__consumer_offsets` before the deletions there.
+        let forgotten = join_all(done.iter().map(|(expiry, _)| {
             let body = Body::GroupOffsetsExpired {
                 group_id: expiry.group_id.clone(),
             };
             append_drops(&expiry.log, vec![body], "expired groups")
         }))
         .await;
-        let gone = done
-            .iter()
-            .zip(forgotten)
-            .filter(|(_, forgotten)| *forgotten)
-            .map(|(expiry, _)| expiry.group_id.as_str());
+        let mut gone = Vec::with_capacity(done.len());
+        for ((expiry, offsets), dropped) in done.iter().zip(forgotten) {
+            if !dropped {
+                continue;
+            }
+            match offsets {
+                ExpiredOffsets::Group => gone.push(expiry.group_id.as_str()),
+                // The group can hold other offsets in Iggy, so it is not gone.
+                ExpiredOffsets::Marked(partitions) => {
+                    self.bridge
+                        .append_partition_deletions(&expiry.group_id, partitions);
+                }
+            }
+        }
         self.bridge.append_group_deletions(gone);
     }
 
     /// Deletes the offsets of `expired` in Iggy, those of a whole group on each topic `listing`
-    /// found. The groups whose deletion failed, which count as failing from their first failure on.
+    /// found. The groups whose deletion failed.
     async fn delete_in_iggy<'e>(
         &self,
         expired: &[(&'e Expiry, ExpiredOffsets)],
@@ -1429,7 +1398,7 @@ impl Coordination {
     ) -> HashSet<&'e str> {
         let mut groups: Vec<&'e str> = Vec::new();
         let mut marked: Vec<(&'e str, &[TopicPartition])> = Vec::new();
-        for (expiry, offsets) in expired.iter().filter(|(expiry, _)| expiry.in_iggy) {
+        for (expiry, offsets) in expired {
             match offsets {
                 ExpiredOffsets::Group => groups.push(&expiry.group_id),
                 ExpiredOffsets::Marked(partitions) => marked.push((&expiry.group_id, partitions)),
@@ -1522,19 +1491,13 @@ impl Coordination {
         Ok(())
     }
 
-    /// Counts each of `groups` as failing from now, unless it already does. How many did not.
+    /// Notes that the deletion of each of `groups` failed now. How many did not fail the last time.
     fn note_failures(&self, groups: &[&str]) -> usize {
         let now = Instant::now();
         let mut failing = self.failing();
         groups
             .iter()
-            .filter(|group| {
-                if failing.contains_key(**group) {
-                    return false;
-                }
-                let _: Option<Instant> = failing.insert((**group).to_owned(), now);
-                true
-            })
+            .filter(|group| failing.insert((**group).to_owned(), now).is_none())
             .count()
     }
 

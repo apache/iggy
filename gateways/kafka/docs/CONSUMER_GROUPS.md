@@ -334,11 +334,10 @@ a warning. A gateway with `IGGY_KAFKA_COORDINATOR_LOG=true` does not start. The 
   its last member left, whichever is later (`IGGY_KAFKA_OFFSETS_RETENTION_MINUTES`, Kafka's
   `offsets.retention.minutes`). It deletes them in the log first, then in Iggy
   ([`OFFSET_STORAGE.md`](OFFSET_STORAGE.md#more-than-one-gateway)).
-- A new owner deletes no expired offsets for its first 30 minutes, the longest session. A shorter
-  retention shortens that wait. The log can lack the state of a live group, for example a state
-  that no longer fits Iggy's message size. Each live member of such a group gets
-  `UNKNOWN_MEMBER_ID` (25) with its next request and joins again. A group with members keeps its
-  offsets.
+- A new owner deletes no expired offsets for its first 30 minutes, the longest session, however
+  short the retention is. The log can lack the state of a live group, for example a state that no
+  longer fits Iggy's message size. Each live member of such a group gets `UNKNOWN_MEMBER_ID` (25)
+  with its next request and joins again. A group with members keeps its offsets.
 - Every record starts with a format version, a kind, its claim and the last checkpoint, and a
   claim's body starts with its node id, in every version. So an older gateway still sees a newer
   gateway's claim during a rolling upgrade. Any other record of a newer format stops the load, as

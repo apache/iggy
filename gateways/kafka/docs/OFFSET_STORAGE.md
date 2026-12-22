@@ -111,7 +111,8 @@ Burrow and kminion's `offsetsTopic` mode read lag from that topic. With
   value for each of its partitions, as that deletion lands. So a retry that finds the group on
   fewer topics leaves none out. Once the group is gone from Iggy and from the coordinator log, and
   DeleteGroups answers 0 for it, a `GroupMetadataKey` v2 with no value follows. kminion drops the
-  offsets on the first records, and Burrow drops the group only on the last one.
+  offsets on the first records, and Burrow drops the group only on the last one. An expiry that
+  deletes only single partitions appends only their records, because the group can hold more.
 - With the coordinator log, a topic that Iggy deletes appends a record with no value for each
   offset of it that the log held, as Kafka does, so kminion drops their lag. Without the
   coordinator log, the gateway does not know which groups committed to the topic, and appends
@@ -253,20 +254,20 @@ log decides each offset:
   by default, as Kafka's `offsets.retention.minutes`). Kafka counts only from the loss of the last
   member (KIP-211). A group that never had members counts from its last commit in both.
 - It looks for such groups every 10 minutes, and takes at most 1,000 per check, 100 at a time. The
-  rest wait for the next check. The groups that it took over less than 30 minutes ago wait too
-  ([`CONSUMER_GROUPS.md`](CONSUMER_GROUPS.md#more-than-one-gateway)).
+  rest wait for the next check. The groups that it took over less than 30 minutes ago wait too,
+  also with a shorter retention ([`CONSUMER_GROUPS.md`](CONSUMER_GROUPS.md#more-than-one-gateway)).
 - It deletes each group in the log and then in Iggy on every Kafka topic, as `DeleteGroups` does.
   Meanwhile the group's joins and commits answer `COORDINATOR_LOAD_IN_PROGRESS` (14), which
   clients retry. A consumer that comes back later finds no offset and starts at its
   `auto.offset.reset` position, as in Kafka.
 - Each deletion leaves a mark in the log. The mark hides an offset that Iggy still holds, as after a
   deletion that failed there. The next check deletes what the mark hides in Iggy, and only then the
-  log drops the mark. So the offset never comes back. If the log holds only marks of single
-  partitions, the check deletes only their offsets, because Iggy can hold others from before the
-  log.
+  log drops the mark, however often the deletion failed before. So the offset never comes back. If
+  the log holds only marks of single partitions, the check deletes only their offsets, because Iggy
+  can hold others from before the log.
 - A check that cannot list the Iggy groups deletes nothing and warns once. The next check waits
-  twice as long, up to an hour. A group whose deletion keeps failing for a whole retention leaves
-  the log, and Iggy keeps its offsets.
+  twice as long, up to an hour. The groups whose last deletion failed go last in a check, so that
+  they hold no other group up.
 - The log partition can move to another gateway while a deletion runs. An Iggy deletion that ends
   late can then remove a commit that the new owner just took. The log keeps answering
   `OffsetFetch`, and the group's next commit stores it in Iggy again.
