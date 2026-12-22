@@ -728,9 +728,14 @@ public class MessagesTcpClient implements MessagesClient {
     /** The next balanced partition of the topic, among the partitions that the rack of the client prefers. */
     private CompletableFuture<Partitioning> balancedPartition(
             StreamId streamId, TopicId topicId, long partitionsCount, long deadline, CallCancellation cancellation) {
-        ByteBuf topic = toBytes(streamId);
-        writeAndRelease(topic, toBytes(topicId));
-        var preferred = pollRouter.racks().balancedPartitions(PollRouter.takeBytes(topic), partitionsCount, deadline);
+        CompletableFuture<List<Long>> preferred;
+        if (pollRouter.racks().hasRack()) {
+            ByteBuf topic = toBytes(streamId);
+            writeAndRelease(topic, toBytes(topicId));
+            preferred = pollRouter.racks().balancedPartitions(PollRouter.takeBytes(topic), partitionsCount, deadline);
+        } else {
+            preferred = CompletableFuture.completedFuture(List.of());
+        }
         cancellation.track(preferred);
         return preferred.thenApply(partitions -> Partitioning.partitionId(routingState.nextBalancedPartition(
                 ClientRoutingState.topicKey(streamId, topicId), partitionsCount, partitions)));
