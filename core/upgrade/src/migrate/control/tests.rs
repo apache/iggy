@@ -441,6 +441,60 @@ async fn given_a_resent_capture_when_refused_by_a_catalog_change_should_keep_the
 }
 
 #[tokio::test]
+async fn given_a_resent_capture_when_refused_by_an_activation_mismatch_should_release_both_guards()
+{
+    let directory = tempdir().expect("directory");
+    let source = deployment(directory.path(), "source");
+    let target = deployment(directory.path(), "target");
+    let mut journal = accepted(&source.journal.join(DIRECTORY));
+    let plan = journal.state().open_plan().expect("plan");
+    reserve(
+        journal.directory(),
+        plan,
+        &mut lock(&source).expect("lock"),
+        plan.plan.source.uid,
+    )
+    .expect("source");
+    reserve(
+        journal.directory(),
+        plan,
+        &mut lock(&target).expect("lock"),
+        plan.plan.target.uid,
+    )
+    .expect("target");
+    // Dispatch the capture, then lose the reply, so the resume cannot know
+    // whether the first copy reached the source.
+    let mut world = Fake {
+        fail: Some(Effect::Capture),
+        ..Fake::default()
+    };
+    assert!(matches!(
+        drive(&mut journal, &mut world, false).await,
+        Err(MigrationError::Pending)
+    ));
+    drop(journal);
+    let (mut reopened, _) = Journal::open(&source.journal.join(DIRECTORY)).expect("reopen");
+    // The re-sent capture meets an unactivated source. The mismatch names the
+    // captured revision, and reaching the activation level would move it, so
+    // the refusal is final and releases both reservations.
+    let mut resent = Fake {
+        capture_failure: Some(IggyError::ClusterActivationLevelMismatch),
+        ..Fake::default()
+    };
+    assert!(matches!(
+        drive(&mut reopened, &mut resent, false).await,
+        Err(MigrationError::CaptureRejected(error))
+            if error.as_code() == IggyError::ClusterActivationLevelMismatch.as_code()
+    ));
+    assert_eq!(resent.captures, 1);
+    assert!(reopened.state().open_plan().is_none());
+    assert!(reopened.state().latest_plan().expect("plan").not_started());
+    assert_eq!(terminal(&reopened).unwrap(), Terminal::Cancelled);
+    ensure_available(&source).expect("source");
+    ensure_available(&target).expect("target");
+}
+
+#[tokio::test]
 async fn given_a_recorded_cancel_that_raced_a_grant_when_resuming_should_not_stop_with_grant_requested()
  {
     let directory = tempdir().expect("directory");
