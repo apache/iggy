@@ -49,7 +49,7 @@ use tokio::task::{AbortHandle, JoinHandle, JoinSet};
 const SDK_VERSION: &str = env!("IGGY_SDK_VERSION");
 
 /// What this agent implements beyond the methods every agent has.
-const CAPABILITIES: [&str; 12] = [
+const CAPABILITIES: [&str; 13] = [
     "reader",
     "consumer",
     "resolve_operation",
@@ -62,6 +62,7 @@ const CAPABILITIES: [&str; 12] = [
     "cluster_metadata",
     "cluster_scaling",
     "wire_operation_ids",
+    "client_rack",
 ];
 
 /// Serves the protocol on stdin and stdout until stdin closes.
@@ -454,6 +455,7 @@ async fn connect(args: CreateClientArgs) -> Result<IggyClient, IggyError> {
         Transport::Tcp => {
             let config = TcpClientConfig {
                 server_address: args.address,
+                client_rack: args.rack,
                 ..TcpClientConfig::default()
             };
             ClientWrapper::Tcp(TcpClient::create(Arc::new(config))?)
@@ -473,6 +475,7 @@ async fn connect(args: CreateClientArgs) -> Result<IggyClient, IggyError> {
         Transport::Quic => {
             let config = QuicClientConfig {
                 server_address: args.address,
+                client_rack: args.rack,
                 ..QuicClientConfig::default()
             };
             ClientWrapper::Quic(QuicClient::create(Arc::new(config))?)
@@ -480,6 +483,7 @@ async fn connect(args: CreateClientArgs) -> Result<IggyClient, IggyError> {
         Transport::Websocket => {
             let config = WebSocketClientConfig {
                 server_address: args.address,
+                client_rack: args.rack,
                 ..WebSocketClientConfig::default()
             };
             ClientWrapper::WebSocket(WebSocketClient::create(Arc::new(config))?)

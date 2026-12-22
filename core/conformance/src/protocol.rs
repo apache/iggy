@@ -113,6 +113,10 @@ pub struct CreateClientArgs {
     pub address: String,
     /// Signs in after the connect. `None` leaves the client signed out.
     pub login: Option<Credentials>,
+    /// The rack of the client, for a rack-aware reader or balanced send.
+    /// `None` leaves the client without a rack.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rack: Option<String>,
 }
 
 /// One answer line: exactly one of the four answer fields.

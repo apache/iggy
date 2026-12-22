@@ -1,0 +1,147 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# A client that names a rack reads and sends like any other when no node is in
+# its rack, so these run on a single node: the rack path chooses the primary
+# and must neither drop a message nor misroute one. The `client_rack`
+# capability marks an agent that applies the rack to its client.
+schema_version: "1.0"
+description: >-
+  A client with a rack reads its messages through a partition reader and spreads a balanced send
+  across every partition without losing a message.
+
+run_on:
+  - capabilities: [client_rack]
+
+tests:
+  - description: A reader of a client with a rack reads the messages of its partition.
+    run_on:
+      - capabilities: [reader]
+    create_entities:
+      - client: {id: client0, rack: zone-a}
+    operations:
+      - object: client0
+        name: create_stream
+        arguments: {name: rack-read-stream}
+        expect_result: {id: {$$capture: stream_id}, name: rack-read-stream}
+      - object: client0
+        name: create_topic
+        arguments:
+          stream_id: {$$ref: stream_id}
+          name: rack-read-topic
+          partitions_count: 1
+          message_expiry: never
+        expect_result: {id: {$$capture: topic_id}, name: rack-read-topic}
+      - object: client0
+        name: send_messages
+        arguments:
+          stream_id: {$$ref: stream_id}
+          topic_id: {$$ref: topic_id}
+          partitioning: {partition_id: 0}
+          messages:
+            - {payload: rack message 0}
+            - {payload: rack message 1}
+            - {payload: rack message 2}
+      - object: client0
+        name: build_reader
+        arguments:
+          stream_id: {$$ref: stream_id}
+          topic_id: {$$ref: topic_id}
+          partitions: [0]
+          start: {offset: 0}
+          max_wait_ms: 10000
+        save_result_as: reader0
+      - object: reader0
+        name: next
+        within: 2s
+        expect_result:
+          partition_id: 0
+          messages:
+            - {payload: rack message 0}
+            - {payload: rack message 1}
+            - {payload: rack message 2}
+
+  - description: A balanced send of a client with a rack spreads over every partition and loses no message.
+    create_entities:
+      - client: {id: client0, rack: zone-a}
+    operations:
+      - object: client0
+        name: create_stream
+        arguments: {name: rack-send-stream}
+        expect_result: {id: {$$capture: stream_id}, name: rack-send-stream}
+      - object: client0
+        name: create_topic
+        arguments:
+          stream_id: {$$ref: stream_id}
+          name: rack-send-topic
+          partitions_count: 3
+          message_expiry: never
+        expect_result:
+          id: {$$capture: topic_id}
+          name: rack-send-topic
+          partitions_count: 3
+      - object: client0
+        name: send_messages
+        arguments:
+          stream_id: {$$ref: stream_id}
+          topic_id: {$$ref: topic_id}
+          partitioning: balanced
+          messages: [{payload: balanced one}]
+      - object: client0
+        name: send_messages
+        arguments:
+          stream_id: {$$ref: stream_id}
+          topic_id: {$$ref: topic_id}
+          partitioning: balanced
+          messages: [{payload: balanced two}]
+      - object: client0
+        name: send_messages
+        arguments:
+          stream_id: {$$ref: stream_id}
+          topic_id: {$$ref: topic_id}
+          partitioning: balanced
+          messages: [{payload: balanced three}]
+      - object: client0
+        name: poll_messages
+        arguments:
+          stream_id: {$$ref: stream_id}
+          topic_id: {$$ref: topic_id}
+          partition_id: 0
+          consumer: {consumer: 1}
+          strategy: {offset: 0}
+          count: 100
+        expect_result: {partition_id: 0, count: 1}
+      - object: client0
+        name: poll_messages
+        arguments:
+          stream_id: {$$ref: stream_id}
+          topic_id: {$$ref: topic_id}
+          partition_id: 1
+          consumer: {consumer: 1}
+          strategy: {offset: 0}
+          count: 100
+        expect_result: {partition_id: 1, count: 1}
+      - object: client0
+        name: poll_messages
+        arguments:
+          stream_id: {$$ref: stream_id}
+          topic_id: {$$ref: topic_id}
+          partition_id: 2
+          consumer: {consumer: 1}
+          strategy: {offset: 0}
+          count: 100
+        expect_result: {partition_id: 2, count: 1}

@@ -161,6 +161,10 @@ pub(crate) struct ClientSpec {
     /// Routes the client through a fault proxy listener of its own.
     #[serde(default)]
     pub through_proxy: bool,
+    /// The rack of the client, for a rack-aware reader or balanced send.
+    /// Needs the `client_rack` capability.
+    #[serde(default)]
+    pub rack: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

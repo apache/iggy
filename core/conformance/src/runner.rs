@@ -332,12 +332,7 @@ impl Runner {
             admins.push((CLUSTER_ADMIN, cluster.leader.clone()));
         }
         for (entity, address) in &admins {
-            let args = serde_json::to_value(CreateClientArgs {
-                transport: Transport::Tcp,
-                address: address.clone(),
-                login: Some(config.root.clone()),
-            })
-            .map_err(|error| RunError::Admin(error.to_string()))?;
+            let args = admin_client_args(address, &config.root)?;
             let create = Request::Create {
                 kind: EntityKind::Client,
                 entity: (*entity).to_owned(),
@@ -1156,6 +1151,7 @@ impl Runner {
             transport: self.config.transport,
             address,
             login,
+            rack: spec.rack.clone(),
         })
         .map_err(|error| Step::Errored(format!("the create of {}: {error}", spec.id)))?;
         let request = Request::Create {
@@ -1748,6 +1744,18 @@ fn cluster_mutation(name: &str) -> bool {
     Method::from_str(name).is_ok_and(|method| {
         method.capability(EntityKind::Client) == Some("cluster_scaling") && !method.is_read()
     })
+}
+
+/// The create arguments of an admin client: a signed-in TCP client of the
+/// server, without a rack.
+fn admin_client_args(address: &str, root: &Credentials) -> Result<Value, RunError> {
+    serde_json::to_value(CreateClientArgs {
+        transport: Transport::Tcp,
+        address: address.to_owned(),
+        login: Some(root.clone()),
+        rack: None,
+    })
+    .map_err(|error| RunError::Admin(error.to_string()))
 }
 
 fn expected_voters(nodes: &[ClusterNodeResult], cluster: &ClusterAddresses) -> bool {
