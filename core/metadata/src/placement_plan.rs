@@ -921,9 +921,7 @@ fn plan_replacement_recovery(
         inner.cluster.moves.values().find(|movement| {
             movement.waived_target(from) || movement.abandoned_replacement(from)
         })?;
-    if record.inflight.len() >= MAX_PLACEMENT_MOVES_IN_FLIGHT
-        && !record.inflight.contains(&movement.operation_id)
-    {
+    if record.inflight.len() >= MAX_PLACEMENT_MOVES_IN_FLIGHT {
         return Some(PlacementPlan::Blocked(blocked(
             WireClusterBlocker::AwaitingMoves,
             None,
