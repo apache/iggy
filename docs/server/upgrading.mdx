@@ -365,7 +365,7 @@ Rolling upgrades write journal format 3. The supervisor can resume a format 2 ro
 
 A halted plan can leave a maintenance window open. Check `status`, correct the reported cause and use `resume`. If you request `cancel` on a halted rolling plan, the supervisor records the cancellation. Take the recovery action first, then use `resume` to apply the cancellation.
 
-If a stop was forced or the stop reply was lost, preserve the remaining replicas. Inspect the affected disk and make sure that the cluster can repair every copy before resuming. A process exit alone cannot establish that the server shut down gracefully. If a complete journal record is corrupt, `status` reports the last trusted state and the damaged byte position. Later effects are unknown. Preserve the journal and recover it from a verified backup before continuing.
+If a stop was forced or the stop reply was lost, preserve the remaining replicas. Inspect the affected disk and make sure that the cluster can repair every copy before resuming. A restore does not keep that copy: it installs the backup over the stopped disk once it confirms the process exited, so confirm the exit and resume instead of repairing the disk. A process exit alone cannot establish that the server shut down gracefully. If a complete journal record is corrupt, `status` reports the last trusted state and the damaged byte position. Later effects are unknown. Preserve the journal and recover it from a verified backup before continuing.
 
 If the original process exits while a cancelled roll closes an unused window, restore it on its original disk. That exit alone does not authorize the target. If the supervisor confirmed the planned stop and the target then exits, keep the disk available. Use `resume` to retry the selected executable. Stop competing processes that hold the volume first. Preserve a damaged journal and its checkpoints together for recovery. Never truncate a complete record with an invalid checksum.
 
@@ -387,7 +387,7 @@ Use the cause and next action printed by `status` to decide how to recover.
 | `foreign_occupant`, `volume_held` | `remove_foreign_process_then_resume` means identify and stop the reported holder of the data directory. |
 | `executable_changed` | `restore_executable_then_resume` means restore the executable selected by the plan. |
 | `backup_failed`, `rehearsal_failed`, `preflight_refused` | For `fix_then_resume_or_cancel`, correct the reported disk, capacity or configuration issue. Resume the restart or cancel to return to the source before selection. |
-| `selection_unresolved` | For `reconcile_selection_then_resume`, keep all slots stopped, resolve the selector conflict, run `select` and resume. |
+| `selection_unresolved` | For `reconcile_selection_then_resume`, resolve the selector conflict, run `select` and resume. A restart holds every slot stopped for this. A restore checks the selectors before its first stop, so the conflict can halt it while every slot still runs; resolve it and resume, or cancel before the first stop. |
 | `restore_failed` | For `fix_then_resume`, keep the backup, staged and superseded directories intact. Correct the reported problem and run `restore --resume`. |
 | `cluster_unreachable` | `restore_connectivity_then_resume` means restore access to the primary and local HTTP endpoints. |
 
@@ -452,7 +452,7 @@ Before target selection, the supervisor compares each preflight report with the 
 
 Use `IGGY_ENV_PATH` to select an environment file or let the supervisor discover `.env`. If a key appears twice in that file, the first value applies. Resolve substitutions before rehearsal. Declare `IGGY_CONFIG_PATH` in the slot if you use it.
 
-Before switching builds, save the original deployment file, executable, configuration and environment files for each recovery point. Use that saved deployment file for `restore`, even after updating the active deployment to use the target configuration. Restore the original environment settings first. The supervisor checks the backup manifests, disk identities, launch configuration and free space before it stops a running cluster for a restore.
+Before switching builds, save the original deployment file, executable, configuration and environment files for each recovery point. Use that saved deployment file for `restore`, even after updating the active deployment to use the target configuration. Restore the original environment settings first. The supervisor checks the backup manifests, disk identities, launch configuration and free space before it stops a running cluster for a restore. A restore also reads its local selector files and checks the selected set before that first stop, so a selector conflict halts it while every slot still runs, and the halted restore can be cancelled until it records a stop or swap intent.
 
 Pass the configured filesystem root to `--object-store`. The supervisor backs up and restores the cluster prefix under that root. Other clusters can use separate sibling prefixes. A nested foreign claim, a missing prefix or an unrelated root blocks the restart.
 
