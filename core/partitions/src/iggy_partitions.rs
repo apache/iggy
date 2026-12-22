@@ -2622,8 +2622,9 @@ where
             let up_to_offset = partition.nth_oldest_sealed_end_offset(count);
             // A sealed source handed the partition to its target, and a copy
             // whose history this fence deleted no longer owns the incarnation
-            // the delete names: either must report itself behind so the resolve
-            // goes to a copy that still owns the history.
+            // the delete names: each reports itself lagging, which refuses the
+            // delete as transient for the client to retry, with no redirect to
+            // another copy.
             let lagging = !consensus.applied_view_start()
                 || consensus.is_follower()
                 || !consensus.is_normal()
