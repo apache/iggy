@@ -481,6 +481,7 @@ impl<S: ObjectStore> IdentityChecker<S> {
             cluster_uid,
             claim,
             (!self.conditional_writes_checked).then_some(self.node),
+            self.recovery.is_some(),
         );
         compio::time::timeout(self.timeout, run)
             .await
@@ -606,6 +607,7 @@ impl IdentityCheck {
         cluster_uid: u128,
         claim: bool,
         check_writes: Option<u8>,
+        recovering: bool,
     ) -> Self {
         let identity = StoreIdentity { cluster_uid };
         let claimed = if claim {
@@ -628,7 +630,22 @@ impl IdentityCheck {
                 },
                 None => Self::Verified { claimed },
             },
-            Ok(IdentityRead::Found(found)) => Self::Foreign(Some(found.cluster_uid)),
+            // A configured recovery writes its create-only record over this
+            // foreign root next. The claim that would otherwise probe does
+            // not run on a root a topic keeps data under, so probe here: a
+            // store that does not decide conditional puts cannot fence a
+            // second recovery of the retired cluster.
+            Ok(IdentityRead::Found(found)) => match check_writes.filter(|_| recovering) {
+                Some(replica_id) => match check_conditional_writes(store, layout, replica_id).await
+                {
+                    Ok(()) => Self::Foreign(Some(found.cluster_uid)),
+                    Err(error @ ObjectStoreError::Unsupported(_)) => {
+                        Self::NoConditionalWrites(error)
+                    }
+                    Err(error) => Self::failed(error),
+                },
+                None => Self::Foreign(Some(found.cluster_uid)),
+            },
             Ok(IdentityRead::Invalid) => Self::Foreign(None),
             Ok(IdentityRead::Missing) => Self::Missing,
             Err(error) => Self::failed(error),
@@ -825,6 +842,19 @@ mod tests {
             cluster_uid,
             claim,
             Some(0),
+            false,
+        ))
+    }
+
+    /// A check of a replica 0 that a recovery is configured for.
+    fn recovering_check(store: &impl ObjectStore, cluster_uid: u128, claim: bool) -> IdentityCheck {
+        block_on(IdentityCheck::run(
+            store,
+            &layout(),
+            cluster_uid,
+            claim,
+            Some(0),
+            true,
         ))
     }
 
@@ -1196,6 +1226,63 @@ mod tests {
         );
     }
 
+    /// A replica 0 that a recovery is configured for probes conditional
+    /// writes before it recovers a foreign root: a store that ignores the
+    /// condition stops the recovery before it writes its create-only record,
+    /// which the claim that would otherwise probe never reaches on a root a
+    /// topic keeps data under.
+    #[test]
+    fn given_store_that_ignores_creates_when_a_recovery_checks_a_foreign_root_should_refuse_it() {
+        let store = IgnoresCondition(MemoryStore::new());
+        assert!(
+            block_on(
+                StoreIdentity {
+                    cluster_uid: THEIRS
+                }
+                .claim(&store, &layout())
+            )
+            .unwrap()
+        );
+
+        let recovering = recovering_check(&store, OURS, false);
+        let plain = check(&store, OURS, false);
+
+        assert!(
+            matches!(&recovering, IdentityCheck::NoConditionalWrites(_)),
+            "{recovering:?}"
+        );
+        // Without a recovery the foreign root is reported without a probe, so
+        // the check writes nothing over it.
+        assert!(
+            matches!(plain, IdentityCheck::Foreign(Some(THEIRS))),
+            "{plain:?}"
+        );
+    }
+
+    /// On a store that decides the condition, the same recovery check reports
+    /// the foreign root so the recovery runs, and the probe leaves no object.
+    #[test]
+    fn given_store_that_decides_creates_when_a_recovery_checks_a_foreign_root_should_report_it() {
+        let store = MemoryStore::new();
+        assert!(
+            block_on(
+                StoreIdentity {
+                    cluster_uid: THEIRS
+                }
+                .claim(&store, &layout())
+            )
+            .unwrap()
+        );
+
+        let recovering = recovering_check(&store, OURS, false);
+
+        assert!(
+            matches!(recovering, IdentityCheck::Foreign(Some(THEIRS))),
+            "{recovering:?}"
+        );
+        assert_eq!(store.keys(), vec![layout().identity_key()]);
+    }
+
     #[test]
     fn given_no_conditional_writes_when_recording_should_refuse_uploads_and_check_them_again() {
         let mut checker = IdentityChecker::new(
@@ -1296,15 +1383,15 @@ mod tests {
         let shared = FsStore::new(first.path());
 
         assert!(matches!(
-            IdentityCheck::run(&replica_0, &layout(), OURS, true, Some(0)).await,
+            IdentityCheck::run(&replica_0, &layout(), OURS, true, Some(0), false).await,
             IdentityCheck::Verified { claimed: true }
         ));
         assert!(matches!(
-            IdentityCheck::run(&replica_1, &layout(), OURS, false, Some(1)).await,
+            IdentityCheck::run(&replica_1, &layout(), OURS, false, Some(1), false).await,
             IdentityCheck::Missing
         ));
         assert!(matches!(
-            IdentityCheck::run(&shared, &layout(), OURS, false, Some(1)).await,
+            IdentityCheck::run(&shared, &layout(), OURS, false, Some(1), false).await,
             IdentityCheck::Verified { claimed: false }
         ));
     }
