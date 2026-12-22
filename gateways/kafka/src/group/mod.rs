@@ -706,7 +706,8 @@ impl GroupCoordinator {
     ///
     /// While a deletion of the group's offsets runs, answers `COORDINATOR_LOAD_IN_PROGRESS`,
     /// which clients retry. A member that joined then could subscribe to a topic whose offsets
-    /// the deletion removes, and commit offsets that it wipes.
+    /// the deletion removes, and commit offsets that it wipes. A member that joins again with the
+    /// subscription it has cannot, and a rebalance that is open would remove it at the deadline.
     pub async fn join(&self, request: &JoinRequest) -> JoinResult {
         let mut parked: Option<(StrBytes, Waiting)> = None;
         loop {
@@ -718,14 +719,14 @@ impl GroupCoordinator {
             let outcome = {
                 let mut groups = self.groups.lock().await;
                 let now = Instant::now();
+                let refused = parked.is_none()
+                    && self.offset_work.deleting(&request.group_id)
+                    && !state::joins_during_deletion(&mut groups, request, now);
                 let step = match parked.as_ref() {
-                    None if self.offset_work.deleting(&request.group_id) => {
-                        state::keep_refused_member(&mut groups, request, now);
-                        Step::Respond(JoinResult::error(
-                            ERROR_COORDINATOR_LOAD_IN_PROGRESS,
-                            request.member_id.clone(),
-                        ))
-                    }
+                    None if refused => Step::Respond(JoinResult::error(
+                        ERROR_COORDINATOR_LOAD_IN_PROGRESS,
+                        request.member_id.clone(),
+                    )),
                     None => {
                         let store_first = self.home.get().is_some();
                         match state::join_or_store_step(
@@ -1583,8 +1584,16 @@ mod tests {
 
     /// A leader and the static member `i-b`, joined in one generation that the leader did not sync.
     async fn joined_pair(coordinator: &GroupCoordinator) -> (JoinResult, JoinResult) {
+        joined_with(coordinator, static_join()).await
+    }
+
+    /// A leader and the member of `follower`, joined in one generation that the leader did not sync.
+    async fn joined_with(
+        coordinator: &GroupCoordinator,
+        follower: JoinRequest,
+    ) -> (JoinResult, JoinResult) {
         let first = coordinator.join(&join_request("orders")).await;
-        let follower = spawn_join(coordinator, static_join());
+        let follower = spawn_join(coordinator, follower);
         tokio::task::yield_now().await;
         let leader = coordinator.join(&rejoin(&first)).await;
         let follower = follower.await.unwrap();
@@ -1631,14 +1640,15 @@ mod tests {
     }
 
     /// The end of the store wakes the leader first, so a request that is already queued can open the
-    /// next rebalance before the follower runs again.
+    /// next rebalance before the follower runs again. The follower lost its connection and synced
+    /// again on a new one, and nothing tells its first request that the client is gone.
     #[tokio::test]
     async fn given_a_stored_generation_when_the_leader_leaves_first_should_answer_the_follower() {
         let (coordinator, mut stores) = coordinator_with_held_stores();
         let (leader, follower) = joined_pair(&coordinator).await;
         let leader_answer = spawn_sync(&coordinator, leader_sync(&leader));
         let store = stores.recv().await.unwrap();
-        let follower_answer = spawn_sync(&coordinator, follower_sync(&follower));
+        let follower_answers = [(); 2].map(|()| spawn_sync(&coordinator, follower_sync(&follower)));
         tokio::task::yield_now().await;
 
         store.send(Ok(())).unwrap();
@@ -1650,9 +1660,11 @@ mod tests {
 
         assert_eq!(leader_answer.await.unwrap().error, ERROR_NONE);
         assert_eq!(leaving.await.unwrap().members[0].error, ERROR_NONE);
-        let synced = follower_answer.await.unwrap();
-        assert_eq!(synced.error, ERROR_NONE);
-        assert_eq!(synced.assignment, assignment_of(&follower.member_id));
+        for answer in follower_answers {
+            let synced = answer.await.unwrap();
+            assert_eq!(synced.error, ERROR_NONE);
+            assert_eq!(synced.assignment, assignment_of(&follower.member_id));
+        }
         assert_eq!(
             heartbeat(&coordinator, &follower).await,
             ERROR_REBALANCE_IN_PROGRESS
@@ -1863,8 +1875,42 @@ mod tests {
         );
     }
 
+    /// The rebalance opened before the deletion, and it goes on without the members that do not join
+    /// by its deadline.
+    #[tokio::test(start_paused = true)]
+    async fn given_an_offset_deletion_that_outlasts_a_rebalance_should_take_an_unchanged_rejoin() {
+        for restarted in [false, true] {
+            let coordinator = coordinator();
+            let member = if restarted {
+                static_join()
+            } else {
+                join_request("orders")
+            };
+            let (leader, follower) = joined_with(&coordinator, member.clone()).await;
+            for sync in [leader_sync(&leader), follower_sync(&follower)] {
+                assert_eq!(coordinator.sync(sync).await.error, ERROR_NONE);
+            }
+            let leader_answer = spawn_join(&coordinator, rejoin(&leader));
+            tokio::task::yield_now().await;
+            let (_, deletion) = coordinator.offset_deletion(&id("orders")).await;
+
+            let retry = if restarted { member } else { rejoin(&follower) };
+            tokio::time::sleep(Duration::from_secs(9)).await;
+            let rejoined = coordinator.join(&retry).await;
+
+            assert_eq!(rejoined.error, ERROR_NONE);
+            assert_eq!(rejoined.generation_id, follower.generation_id + 1);
+            assert_eq!(
+                leader_answer.await.unwrap().members.len(),
+                2,
+                "one generation takes both members"
+            );
+            drop(deletion);
+        }
+    }
+
     /// The follower joins again without a pause, but sends no heartbeat, as the Java consumer does.
-    /// A deletion of the offsets of any topic refuses each of those joins.
+    /// It subscribes to other topics now, so the deletion refuses each of those joins.
     #[tokio::test(start_paused = true)]
     async fn given_an_offset_deletion_that_outlasts_a_session_should_keep_the_member_that_rejoins()
     {
@@ -1882,10 +1928,15 @@ mod tests {
             tokio::task::yield_now().await;
             let (_, deletion) = coordinator.offset_deletion(&id("orders")).await;
 
-            let retry = if restarted {
+            let unchanged = if restarted {
                 static_join()
             } else {
                 rejoin(&follower)
+            };
+            let topics = Bytes::from_static(b"other topics");
+            let retry = JoinRequest {
+                protocols: vec![(StrBytes::from_static_str("range"), topics)],
+                ..unchanged
             };
             for _ in 0..4 {
                 tokio::time::sleep(Duration::from_secs(3)).await;

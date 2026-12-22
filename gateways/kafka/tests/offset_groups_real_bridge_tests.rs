@@ -1321,8 +1321,11 @@ async fn given_an_offset_deletion_past_a_session_a_member_that_rejoins_should_ke
         "the deletion runs past its deadline"
     );
 
+    // The deletion refuses the join, because it adds the topic whose offsets the deletion removes.
+    let both = subscription(&["audit", "orders"]);
     let rejoin = JoinGroupParams {
         member_id: &member_id,
+        protocols: &[("range", &both)],
         ..first_join
     };
     // Three sessions.

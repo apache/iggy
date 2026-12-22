@@ -169,13 +169,14 @@ topic, which also finds a group that another gateway committed for a moment ago.
 no requested topic holds then takes the groups of the change log, or waits for a scan. They tell
 whether the group holds offsets on another topic.
 
-While a deletion runs, the group takes no join and no commit. `JoinGroup` and `OffsetCommit` answer
-`COORDINATOR_LOAD_IN_PROGRESS` (14), and clients retry. Each `JoinGroup` that a member retries keeps
-its session, because the Java consumer sends no heartbeat while it joins. The deletion waits for each
-commit that passed its check before the deletion began. So a commit lands whole before the deletion
-or whole after it. Also, no member subscribes to a topic between the check of `OffsetDelete` and its
-deletions. If one of those commits still runs at the deadline of the deletion, the deletion
-answers 14.
+While a deletion runs, the group takes no commit, and no join that can add a topic. `JoinGroup` and
+`OffsetCommit` answer `COORDINATOR_LOAD_IN_PROGRESS` (14), and clients retry. Each `JoinGroup` that a
+member retries keeps its session, because the Java consumer sends no heartbeat while it joins. A
+member that joins again with the subscription it has gets in, because an open rebalance removes the
+members that do not join by its deadline. The deletion waits for each commit that passed its check
+before the deletion began. So a commit lands whole before the deletion or whole after it. Also, no
+member subscribes to a topic between the check of `OffsetDelete` and its deletions. If one of those
+commits still runs at the deadline of the deletion, the deletion answers 14.
 
 `DeleteGroups` and `OffsetDelete` give up at 25 seconds on a connection where no member heartbeats,
 as on an admin client's. A deletion can list every topic, which takes longer than the offset

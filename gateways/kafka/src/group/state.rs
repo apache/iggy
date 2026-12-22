@@ -216,8 +216,10 @@ pub struct Member {
     /// completion means a rebalance that starts before the waiter wakes cannot change what the
     /// member is told about the generation it just completed.
     join_response: Option<JoinResult>,
-    /// The same for the member's own parked `SyncGroup`, set when the leader's sync completes the
-    /// generation, and dropped when the next generation forms.
+    /// The answer to each `SyncGroup` of this member that waits, set when the leader's sync
+    /// completes the generation, and dropped when the next generation forms. Never taken: a
+    /// follower that lost its connection syncs again on a new one, and the first request still
+    /// waits here.
     sync_response: Option<SyncResult>,
 }
 
@@ -1745,15 +1747,18 @@ fn rejoin_step(
     }
 }
 
-/// Starts the session again of the member that sent `request`, for a join that the caller refuses
-/// with a code that clients retry. The Java consumer sends no heartbeat while it joins, so its
-/// retries are all that shows it alive.
-pub fn keep_refused_member(groups: &mut Groups, request: &JoinRequest, now: Instant) {
+/// Whether `request` may join while a deletion of the group's offsets runs. Only a member that joins
+/// with the subscription it has may: it adds no topic to those the group subscribes to.
+///
+/// The caller refuses any other join with a code that clients retry. A member that gets it keeps its
+/// session: the Java consumer sends no heartbeat while it joins, so its retries are all that shows
+/// it alive.
+pub fn joins_during_deletion(groups: &mut Groups, request: &JoinRequest, now: Instant) -> bool {
     if !tick_group(groups, &request.group_id, now) {
-        return;
+        return false;
     }
     let Some(group) = groups.get_mut(&request.group_id) else {
-        return;
+        return false;
     };
     let instance_id = request.group_instance_id.as_ref();
     // A static member that restarted has no member id yet, and its instance id names it.
@@ -1762,11 +1767,17 @@ pub fn keep_refused_member(groups: &mut Groups, request: &JoinRequest, now: Inst
     } else {
         Some(&request.member_id)
     };
-    if let Some(member_id) = member_id.cloned()
-        && group.validate_member(&member_id, instance_id).is_ok()
-    {
-        group.restart_session(&member_id, now);
+    let Some(member_id) = member_id.cloned() else {
+        return false;
+    };
+    if group.validate_member(&member_id, instance_id).is_err() {
+        return false;
     }
+    group.restart_session(&member_id, now);
+    group
+        .members
+        .get(&member_id)
+        .is_some_and(|member| member.protocols == request.protocols)
 }
 
 /// The waiter is checked against its instance id's holder again, so one whose instance was
@@ -1995,8 +2006,8 @@ pub fn sync_resume_step(
     }
     if let Some(result) = group
         .members
-        .get_mut(member_id)
-        .and_then(|member| member.sync_response.take())
+        .get(member_id)
+        .and_then(|member| member.sync_response.clone())
     {
         return Step::Respond(result);
     }
