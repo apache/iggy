@@ -211,10 +211,16 @@ pub async fn handle(
         }
     };
 
+    let arrived = Instant::now();
     let queries = GroupQuery::all(api_version, &request);
     let calls = OffsetCalls::new(offset_deadline(state, connection).await);
     // The groups read at once, so a slow group cannot spend the time of the others.
-    let answers = join_all(queries.iter().map(|query| answer(state, query, &calls))).await;
+    let answers = join_all(
+        queries
+            .iter()
+            .map(|query| answer(state, query, &calls, arrived)),
+    )
+    .await;
     respond_or_close(
         encode_response(api_version, &queries, answers),
         "OffsetFetch",
@@ -223,7 +229,12 @@ pub async fn handle(
 
 /// One failed read fails the whole group, so a client never reads a lost answer as "nothing
 /// committed" and resets its position.
-async fn answer(state: &GatewayState, query: &GroupQuery, calls: &OffsetCalls) -> GroupAnswer {
+async fn answer(
+    state: &GatewayState,
+    query: &GroupQuery,
+    calls: &OffsetCalls,
+    arrived: Instant,
+) -> GroupAnswer {
     if !is_valid_group_id(&query.group_id) {
         return GroupAnswer::error(ERROR_INVALID_GROUP_ID);
     }
@@ -239,7 +250,12 @@ async fn answer(state: &GatewayState, query: &GroupQuery, calls: &OffsetCalls) -
                     .collect()
             });
             match coordination
-                .offsets(&query.group_id, requested.as_deref())
+                .offsets(
+                    &query.group_id,
+                    requested.as_deref(),
+                    arrived,
+                    calls.deadline(),
+                )
                 .await
             {
                 Ok(logged) => logged,

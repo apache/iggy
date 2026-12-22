@@ -210,7 +210,9 @@ log decides each offset:
   hold an older offset than the log. The log answers `OffsetFetch`.
 - `OffsetFetch` answers each partition the log holds an offset or a deletion for from the log,
   with the commit metadata. Iggy answers the other partitions, which hold offsets from before the
-  log. After `DeleteGroups`, the log holds every offset of the group, so Iggy answers none.
+  log. After `DeleteGroups`, the log holds every offset of the group, so Iggy answers none. The
+  coordinator first asks Iggy where the log partition ends, which costs one poll. So it never
+  answers an offset older than one that another gateway confirmed before the request.
 - Iggy answers every partition of a geo topic, which a shadow topic reads as, because another
   datacenter can move the group's offsets there and only Iggy holds what it moved. The change log
   tells the gateway which topics are geo. The log adds its commit metadata and leader epoch where

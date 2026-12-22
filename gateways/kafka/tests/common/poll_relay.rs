@@ -16,8 +16,8 @@
 // under the License.
 
 //! A relay between a bridge and a test `iggy-server` that holds back the polls of some partitions,
-//! or every send, as a node does that stops answering, or sends replies slowly, as a slow link
-//! does.
+//! or every send, as a node does that stops answering, or sends replies slowly or late, as a slow
+//! link does.
 
 #![allow(
     dead_code,
@@ -53,12 +53,14 @@ const CHUNK: usize = 64 * 1024;
 /// While [`Self::stall`] holds, it keeps each poll of the stalled partitions, and while
 /// [`Self::stall_sends`] holds, each send of messages. It sends the kept ones on when their stall
 /// ends. Iggy then answers them late, on the connections they came in on. While [`Self::pace`]
-/// holds a rate, it passes replies back at that many bytes a second. It counts the polls and the
-/// topic reads that pass, see [`Self::polls`] and [`Self::topic_reads`].
+/// holds a rate, it passes replies back at that many bytes a second, and while [`Self::lag`] holds
+/// a time, that much later. It counts the polls and the topic reads that pass, see [`Self::polls`]
+/// and [`Self::topic_reads`].
 pub struct PollRelay {
     address: String,
     stall: watch::Sender<Stalls>,
     pace: watch::Sender<Option<u64>>,
+    lag: watch::Sender<Duration>,
     connections: Arc<AtomicUsize>,
     counts: Arc<Counts>,
 }
@@ -78,6 +80,7 @@ impl PollRelay {
         let upstream = server.test_config().address;
         let (stall, stalls) = watch::channel(Stalls::default());
         let (pace, paces) = watch::channel(None);
+        let (lag, lags) = watch::channel(Duration::ZERO);
         let connections = Arc::new(AtomicUsize::new(0));
         let accepted = Arc::clone(&connections);
         let counts = Arc::new(Counts::default());
@@ -86,7 +89,7 @@ impl PollRelay {
             while let Ok((inbound, _)) = listener.accept().await {
                 accepted.fetch_add(1, Ordering::SeqCst);
                 let outbound = TcpStream::connect(&upstream).await.expect("upstream");
-                let (stalls, paces) = (stalls.clone(), paces.clone());
+                let (stalls, paces, lags) = (stalls.clone(), paces.clone(), lags.clone());
                 let counted = Arc::clone(&counted);
                 tokio::spawn(async move {
                     let (requests, mut replies) = inbound.into_split();
@@ -94,7 +97,7 @@ impl PollRelay {
                     let stalls = (stalled, stalls);
                     tokio::select! {
                         () = pass_requests(requests, &mut writes, stalls, &counted) => {}
-                        () = pass_replies(&mut responses, &mut replies, paces) => {}
+                        () = pass_replies(&mut responses, &mut replies, paces, lags) => {}
                     }
                 });
             }
@@ -103,6 +106,7 @@ impl PollRelay {
             address,
             stall,
             pace,
+            lag,
             connections,
             counts,
         }
@@ -130,6 +134,12 @@ impl PollRelay {
     /// Passes replies back at `bytes_per_second`, or as they come with `None`.
     pub fn pace(&self, bytes_per_second: Option<u64>) {
         self.pace.send_replace(bytes_per_second);
+    }
+
+    /// Keeps the replies back for `lag` before it passes them on. The replies that come meanwhile
+    /// on a connection wait their turn, so one takes at most twice that.
+    pub fn lag(&self, lag: Duration) {
+        self.lag.send_replace(lag);
     }
 
     /// Connections opened through the relay so far.
@@ -236,11 +246,13 @@ async fn read_frames(mut requests: OwnedReadHalf, frames: mpsc::Sender<Vec<u8>>)
     }
 }
 
-/// Passes replies back until a side closes, at the bytes a second that `paces` holds, if any.
+/// Passes replies back until a side closes, after the time that `lags` holds, at the bytes a second
+/// that `paces` holds, if any.
 async fn pass_replies(
     responses: &mut OwnedReadHalf,
     replies: &mut OwnedWriteHalf,
     paces: watch::Receiver<Option<u64>>,
+    lags: watch::Receiver<Duration>,
 ) {
     let mut chunk = vec![0; CHUNK];
     loop {
@@ -248,6 +260,10 @@ async fn pass_replies(
             Ok(0) | Err(_) => return,
             Ok(read) => read,
         };
+        let lag = *lags.borrow();
+        if !lag.is_zero() {
+            tokio::time::sleep(lag).await;
+        }
         if replies.write_all(&chunk[..read]).await.is_err() {
             return;
         }

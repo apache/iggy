@@ -505,6 +505,29 @@ impl CoordinatorLink {
         .await
     }
 
+    /// The offset of the last record of `partition`, which holds one. A read from `next`, the
+    /// offset after the last record the caller has, so its answer is empty when none is newer.
+    ///
+    /// # Errors
+    ///
+    /// [`BridgeError`] when the poll fails.
+    pub async fn last_offset(&self, partition: u32, next: u64) -> Result<u64, BridgeError> {
+        let polled = with_request_timeout(self.reader.poll_messages(
+            &self.stream_id,
+            &self.log_topic,
+            partition,
+            &Consumer::default(),
+            &PollingStrategy::offset(next),
+            PollOptions {
+                count: 1,
+                max_bytes: ONE_MESSAGE_MAX_BYTES,
+                ..PollOptions::default()
+            },
+        ))
+        .await?;
+        Ok(polled.current_offset)
+    }
+
     /// The last record of `partition`, if it holds any.
     ///
     /// # Errors

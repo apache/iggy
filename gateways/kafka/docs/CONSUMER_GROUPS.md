@@ -281,8 +281,12 @@ a warning. A gateway with `IGGY_KAFKA_COORDINATOR_LOG=true` does not start. The 
   the record, the record does not count, and the owner answers `NOT_COORDINATOR` (16) and stops
   serving the partition. A load skips each record of an older claim that comes after a newer
   claim. So a gateway that lost a partition can still append, but nothing it appends then counts.
-  The owner also follows its partitions with a waiting read (#4629), so another gateway's claim
-  ends its coordination at once, also for heartbeats and offset reads, which write nothing.
+  The owner also follows its partitions with a waiting read (#4629). So another gateway's claim
+  ends its coordination when it reads the claim, also for heartbeats, which write nothing.
+- An offset read writes nothing either, and on a slow link the owner reads a claim late. So before
+  it answers `OffsetFetch`, it asks Iggy where the partition ends, and reads up to there. It answers
+  `NOT_COORDINATOR` (16) when it finds a newer claim, or when it cannot do that in the request's
+  time. The requests that wait at the same time share one question.
 - The reads of the log can hang while the other calls of a gateway work. The gateway then does not
   see the claim of another one. So a heartbeat gets `NOT_COORDINATOR` (16) when the last read to the
   end of the partition started over half the member's session ago. The new owner starts each session

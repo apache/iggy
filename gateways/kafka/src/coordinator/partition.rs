@@ -190,8 +190,12 @@ pub struct PartitionLog {
     max_send_bytes: u64,
     /// What the log holds, up to the last record read.
     state: tokio::sync::Mutex<PartitionState>,
+    /// The offset after the last record in `state`.
+    next: AtomicU64,
     /// When the last read that reached the end of the partition started. See [`Self::age`].
     read_at: Mutex<Instant>,
+    /// Held by the one [`Self::confirm`] that asks Iggy where the partition ends.
+    confirming: tokio::sync::Mutex<()>,
     /// The checkpoint field of the next record. Set by the reader when a checkpoint completes.
     checkpoint: AtomicU64,
     appends: mpsc::Sender<Append>,
@@ -342,7 +346,9 @@ impl PartitionLog {
             unchanged_refresh: unchanged_refresh(config.retention()),
             max_send_bytes: link.max_send_bytes(),
             state: tokio::sync::Mutex::new(claimed.state),
+            next: AtomicU64::new(claimed.next),
             read_at: Mutex::new(claimed.read_at),
+            confirming: tokio::sync::Mutex::new(()),
             checkpoint: AtomicU64::new(checkpoint),
             appends,
             pending: Mutex::new(HashMap::new()),
@@ -350,11 +356,9 @@ impl PartitionLog {
             read: Notify::new(),
             stop: parent.child_token(),
         });
-        drop(tokio::spawn(Arc::clone(&log).read_on(
-            Arc::clone(&link),
-            claimed.next,
-            stopped.clone(),
-        )));
+        drop(tokio::spawn(
+            Arc::clone(&log).read_on(Arc::clone(&link), stopped.clone()),
+        ));
         drop(tokio::spawn(
             Arc::clone(&log).write_on(link, queue, stopped),
         ));
@@ -376,6 +380,72 @@ impl PartitionLog {
     /// here.
     pub fn age(&self) -> Duration {
         lock(&self.read_at).elapsed()
+    }
+
+    /// Makes sure, by `deadline`, that no other gateway claimed the partition before `since`. The
+    /// state then holds every record that counted at `since`.
+    ///
+    /// A read that started after `since` and reached the end shows it. Else this asks Iggy where
+    /// the partition ends, and waits until the reader is there. The callers that wait meanwhile
+    /// share the next question.
+    ///
+    /// # Errors
+    ///
+    /// `NOT_COORDINATOR` when another gateway claimed the partition, and when nothing shows by
+    /// `deadline` that none did.
+    pub async fn confirm(
+        &self,
+        link: &CoordinatorLink,
+        since: Instant,
+        deadline: Instant,
+    ) -> Result<(), i16> {
+        self.confirm_by(since, deadline, |next| {
+            link.last_offset(self.partition, next)
+        })
+        .await
+    }
+
+    /// [`Self::confirm`] with the question to Iggy: the last offset of the partition, given the
+    /// offset after the last record in the state.
+    async fn confirm_by<F>(
+        &self,
+        since: Instant,
+        deadline: Instant,
+        last_offset: impl FnOnce(u64) -> F,
+    ) -> Result<(), i16>
+    where
+        F: Future<Output = Result<u64, BridgeError>>,
+    {
+        let proof = async {
+            let _turn = self.confirming.lock().await;
+            if *lock(&self.read_at) >= since {
+                return Ok(());
+            }
+            let asked_at = Instant::now();
+            let last = last_offset(self.next.load(Ordering::Acquire)).await?;
+            self.await_offset(last).await;
+            self.note_read(asked_at);
+            Ok::<(), BridgeError>(())
+        };
+        // The reader does not go past another gateway's claim. It stops the partition there.
+        let proven = tokio::select! {
+            () = self.stop.cancelled() => return Err(ERROR_NOT_COORDINATOR),
+            proven = timeout_at(deadline, proof) => proven,
+        };
+        match proven {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => {
+                debug!(partition = self.partition, %error, "could not read where the coordinator log partition ends");
+                Err(ERROR_NOT_COORDINATOR)
+            }
+            Err(_elapsed) => Err(ERROR_NOT_COORDINATOR),
+        }
+    }
+
+    /// Notes that the state held every record of the partition at `read_at` or later.
+    fn note_read(&self, read_at: Instant) {
+        let mut noted = lock(&self.read_at);
+        *noted = (*noted).max(read_at);
     }
 
     /// Stops serving. Every append still waiting gets `NOT_COORDINATOR`.
@@ -590,12 +660,12 @@ impl PartitionLog {
     async fn read_on(
         self: Arc<Self>,
         link: Arc<CoordinatorLink>,
-        mut next: u64,
         stopped: mpsc::UnboundedSender<Stopped>,
     ) {
         let mut failure: Option<BridgeError> = None;
         let stop = loop {
             let read_at = Instant::now();
+            let next = self.next.load(Ordering::Acquire);
             let give_up = *lock(&self.read_at) + MAX_AGE;
             let read = tokio::select! {
                 () = self.stop.cancelled() => break None,
@@ -619,11 +689,8 @@ impl PartitionLog {
             if let Some(stop) = self.take_records(&read.records).await {
                 break Some(stop);
             }
-            if let Some(last) = read.records.last() {
-                next = last.offset + 1;
-            }
             if read.complete {
-                *lock(&self.read_at) = read_at;
+                self.note_read(read_at);
                 failure = None;
             }
         };
@@ -689,6 +756,11 @@ impl PartitionLog {
                     }
                 }
             }
+        }
+        if stop.is_none()
+            && let Some(last) = records.last()
+        {
+            self.next.store(last.offset + 1, Ordering::Release);
         }
         drop(state);
         self.read.notify_waiters();
@@ -861,6 +933,20 @@ impl PartitionLog {
             return Ok(Vec::new());
         }
         self.send(link, batch).await
+    }
+
+    /// Waits until the state holds the record at `offset` and every one before it. Waits without
+    /// end when the partition stops first.
+    async fn await_offset(&self, offset: u64) {
+        loop {
+            let read = self.read.notified();
+            tokio::pin!(read);
+            let _: bool = read.as_mut().enable();
+            if self.next.load(Ordering::Acquire) > offset {
+                return;
+            }
+            read.await;
+        }
     }
 
     /// Waits until the reader has read the records `ids` name, at most [`APPEND_TIMEOUT`].
@@ -1108,7 +1194,9 @@ mod tests {
             unchanged_refresh: UNCHANGED_REFRESH,
             max_send_bytes,
             state: tokio::sync::Mutex::new(PartitionState::default()),
+            next: AtomicU64::new(1),
             read_at: Mutex::new(Instant::now()),
+            confirming: tokio::sync::Mutex::new(()),
             checkpoint: AtomicU64::new(NO_CHECKPOINT),
             appends,
             pending: Mutex::new(HashMap::new()),
@@ -1247,6 +1335,127 @@ mod tests {
             .changed_commits("g", commits(&[(0, 5, 1_000 + refresh)]))
             .await;
         assert_eq!(refreshed.len(), 1, "an hour later it is logged again");
+    }
+
+    /// `body` under the claim `claim`, as the log returns it at `offset`.
+    fn logged(offset: u64, claim: u64, body: Body) -> LoggedRecord {
+        let record = Record {
+            claim,
+            checkpoint: NO_CHECKPOINT,
+            body,
+        };
+        LoggedRecord {
+            offset,
+            id: u128::from(offset),
+            timestamp: 0,
+            payload: record.encode().unwrap(),
+        }
+    }
+
+    /// The one record of the partition is the claim of this gateway, and the reader read it.
+    async fn claimed() -> Arc<PartitionLog> {
+        let (log, _queue) = unserved(MAX_BATCH_BYTES);
+        let claim = logged(0, 1, Body::Claim { node_id: 1 });
+        assert_eq!(log.take_records(&[claim]).await, None);
+        Arc::new(log)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_a_read_since_the_request_when_confirming_should_not_ask_iggy_again() {
+        let log = claimed().await;
+        let asked = AtomicU64::new(0);
+        let last_offset = |next: u64| {
+            asked.fetch_add(1, Ordering::Relaxed);
+            async move { Ok(next - 1) }
+        };
+        sleep(Duration::from_millis(1)).await;
+        let since = Instant::now();
+        let deadline = since + Duration::from_secs(3);
+        sleep(Duration::from_millis(1)).await;
+
+        for _ in 0..2 {
+            let confirmed = log.confirm_by(since, deadline, &last_offset).await;
+            assert_eq!(confirmed, Ok(()));
+        }
+        assert_eq!(
+            asked.load(Ordering::Relaxed),
+            1,
+            "one answer covers every request before the question"
+        );
+
+        sleep(Duration::from_millis(1)).await;
+        let confirmed = log.confirm_by(Instant::now(), deadline, &last_offset).await;
+        assert_eq!(confirmed, Ok(()));
+        assert_eq!(asked.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_a_reader_behind_iggy_when_confirming_should_wait_for_the_records_it_misses() {
+        let log = claimed().await;
+        let confirmed = confirm_up_to(&log, 1).await;
+        assert!(!confirmed.is_finished(), "the state misses offset 1");
+
+        let commit = Body::Offset {
+            group_id: "g".to_string(),
+            topic: "orders".to_string(),
+            partition: 0,
+            committed: Some(committed(9, 0)),
+        };
+        assert_eq!(log.take_records(&[logged(1, 1, commit)]).await, None);
+        assert_eq!(confirmed.await.unwrap(), Ok(()));
+        let state = log.state.lock().await;
+        assert_eq!(state.offsets["g"].entries.len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_a_claim_that_the_reader_missed_when_confirming_should_refuse() {
+        let log = claimed().await;
+        let confirmed = confirm_up_to(&log, 1).await;
+
+        let claim = logged(1, 2, Body::Claim { node_id: 2 });
+        assert_eq!(
+            log.take_records(&[claim]).await,
+            Some(Stop::Claimed { node_id: 2 })
+        );
+        sleep(Duration::from_millis(1)).await;
+        assert!(!confirmed.is_finished(), "the claim confirms nothing");
+        log.stop();
+        assert_eq!(confirmed.await.unwrap(), Err(ERROR_NOT_COORDINATOR));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_no_answer_from_iggy_when_confirming_should_refuse_by_the_deadline() {
+        let log = claimed().await;
+        sleep(Duration::from_millis(1)).await;
+        let since = Instant::now();
+        let deadline = since + Duration::from_secs(3);
+
+        let failed = log.confirm_by(since, deadline, |_| async { Err(BridgeError::Timeout) });
+        assert_eq!(failed.await, Err(ERROR_NOT_COORDINATOR));
+        assert_eq!(Instant::now(), since);
+
+        let silent = log.confirm_by(since, deadline, |_| std::future::pending());
+        assert_eq!(silent.await, Err(ERROR_NOT_COORDINATOR));
+        assert_eq!(Instant::now(), deadline);
+    }
+
+    /// A [`PartitionLog::confirm`] that waits, with an answer from Iggy that `last` is the offset of
+    /// the last record.
+    async fn confirm_up_to(
+        log: &Arc<PartitionLog>,
+        last: u64,
+    ) -> tokio::task::JoinHandle<Result<(), i16>> {
+        sleep(Duration::from_millis(1)).await;
+        let log = Arc::clone(log);
+        let since = Instant::now();
+        let confirmed = tokio::spawn(async move {
+            log.confirm_by(since, since + Duration::from_secs(3), |_| async move {
+                Ok(last)
+            })
+            .await
+        });
+        sleep(Duration::from_millis(1)).await;
+        confirmed
     }
 
     #[test]

@@ -623,15 +623,22 @@ impl Coordination {
     /// or for every partition with `None`. `None` when the log holds none of the group. Leaves
     /// out each offset of an older incarnation of its topic than the change log shows.
     ///
+    /// They count at some time after `since`, when the request arrived: another gateway can hold
+    /// newer ones only if it took the group over later.
+    ///
     /// # Errors
     ///
-    /// The Kafka code that sends the client elsewhere. See `Self::serving`.
+    /// The Kafka code that sends the client elsewhere. See `Self::serving`, and
+    /// `PartitionLog::confirm` for `since` and `deadline`.
     pub async fn offsets(
         &self,
         group_id: &str,
         partitions: Option<&[(&str, &[i32])]>,
+        since: Instant,
+        deadline: Instant,
     ) -> Result<Option<GroupOffsets>, i16> {
         let log = self.serving(group_id)?;
+        log.confirm(&self.link, since, deadline).await?;
         // A newer incarnation that the change log shows proves the older one deleted, however
         // far the change log is behind the log.
         let topics = Arc::clone(&self.topics.borrow());

@@ -95,7 +95,7 @@ use iggy_gateway_kafka::{CoordinatorLog, GatewayConfig, KafkaGateway};
 use gateways::{
     Gateway, SETTLE, TOPIC, agreed_coordinator, call, commit, connect, coordinators, create_topic,
     eventually, fetch, gateway_config, gateway_of, heartbeat, join_and_sync, join_and_sync_for,
-    start_gateway, start_gateways,
+    listed, start_gateway, start_gateways,
 };
 use iggy_server::{TestServer, raw_client};
 use poll_relay::PollRelay;
@@ -306,6 +306,28 @@ async fn given_log_reads_that_hang_when_another_gateway_claims_a_group_should_re
     for gateway in gateways {
         gateway.stop().await;
     }
+}
+
+/// On a slow link to Iggy the reads of the log work, but they show the claim of another gateway
+/// late.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn given_a_slow_link_when_another_gateway_took_a_group_over_should_not_answer_its_old_offset()
+{
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let server = TestServer::spawn(data_dir.path()).await;
+    create_topic(server.test_config()).await;
+    let relay = PollRelay::start(&server, LOG_PARTITIONS).await;
+    let takeover = SlowTakeover::start(&server, &relay).await;
+
+    let old = fetch(takeover.slow.addr, &takeover.group).await;
+    assert_eq!(old.0, ERROR_NOT_COORDINATOR, "{old:?}");
+    assert_eq!(
+        fetch(takeover.fast.addr, &takeover.group).await,
+        (ERROR_NONE, 99, String::new())
+    );
+
+    takeover.stop(&relay).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1172,6 +1194,61 @@ impl Direct {
             .expect("the check reaches the held step");
         check
     }
+}
+
+/// A gateway on a slow link, right after another one took `group` over and logged offset 99 for
+/// it. The slow one logged 42 before, and did not read the claim of the other one yet.
+struct SlowTakeover {
+    slow: Gateway,
+    fast: Gateway,
+    group: String,
+}
+
+impl SlowTakeover {
+    async fn start(server: &TestServer, relay: &PollRelay) -> Self {
+        let sockets = [(); 2].map(|()| bind_listener("127.0.0.1:0").expect("bind ephemeral port"));
+        let addrs = [0, 1].map(|at: usize| sockets[at].local_addr().expect("local addr"));
+        let [first, second] = sockets;
+        let config = |node_id| gateway_config(node_id, listed(&addrs));
+        let slow = start_gateway(relay.config(server), config(1), first, addrs[0]).await;
+        let groups: Vec<String> = (0..64).map(|n| format!("group-{n}")).collect();
+        eventually(SETTLE, "one gateway to coordinate every group", || async {
+            coordinators(slow.addr, &groups).await.map(drop)
+        })
+        .await;
+        for group in &groups {
+            assert_eq!(commit_alone(slow.addr, group, 42).await, ERROR_NONE);
+        }
+
+        relay.lag(Duration::from_secs(2));
+        let fast = start_gateway(server.test_config(), config(2), second, addrs[1]).await;
+        let group = eventually(SETTLE, "the other gateway to take a group", || async {
+            for group in &groups {
+                if commit_alone(fast.addr, group, 99).await == ERROR_NONE {
+                    return Some(group.clone());
+                }
+            }
+            None
+        })
+        .await;
+        assert_eq!(
+            coordinators(slow.addr, std::slice::from_ref(&group)).await,
+            Some(vec![i32::from(slow.node_id)]),
+            "the slow gateway did not read the claim yet"
+        );
+        Self { slow, fast, group }
+    }
+
+    async fn stop(self, relay: &PollRelay) {
+        relay.lag(Duration::ZERO);
+        self.slow.stop().await;
+        self.fast.stop().await;
+    }
+}
+
+/// Commits `offset` for `group`, which has no members, at the gateway at `addr`.
+async fn commit_alone(addr: std::net::SocketAddr, group: &str, offset: i64) -> i16 {
+    commit(addr, group, &StrBytes::new(), -1, offset, "").await
 }
 
 /// Appends the claim of another gateway to the log partition of `group`, numbered above every
