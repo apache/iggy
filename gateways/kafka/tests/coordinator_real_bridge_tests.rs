@@ -86,7 +86,7 @@ use iggy_gateway_kafka::coordinator::record::{Body, Record};
 use iggy_gateway_kafka::coordinator::{
     Coordination, CoordinationConfig, ExpiryStep, PARTITIONS, partition_of_group,
 };
-use iggy_gateway_kafka::group::{GroupCoordinator, GroupCoordinatorConfig};
+use iggy_gateway_kafka::group::{GroupCoordinator, GroupCoordinatorConfig, GroupHome};
 use iggy_gateway_kafka::listener::{ListenerConfig, SecurityProtocol, parse_brokers};
 use iggy_gateway_kafka::protocol::acl::PrincipalPermissions;
 use iggy_gateway_kafka::protocol::api::{
@@ -1513,6 +1513,58 @@ async fn given_a_member_that_leaves_after_the_retention_should_keep_the_offsets_
     gateway.stop().await;
 }
 
+/// A takeover knows only the members that the log holds. The state of a live group can be missing
+/// there, and its member then joins again.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn given_a_live_group_that_the_log_lacks_when_a_gateway_takes_over_should_keep_its_offsets() {
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let server = TestServer::spawn(data_dir.path()).await;
+    create_topic(server.test_config()).await;
+    let retention = Duration::from_secs(4);
+    let (live, dead) = ("live", "dead");
+    let gateways = start_gateways(&[server.test_config()]).await;
+    let addr = gateways[0].addr;
+    for group in [live, dead] {
+        agreed_coordinator(&[&gateways[0]], group).await;
+    }
+    let (member_id, generation) = join_and_sync(addr, live).await;
+    assert_eq!(
+        commit(addr, live, &member_id, generation, 5, "").await,
+        ERROR_NONE
+    );
+    assert_eq!(commit_alone(addr, dead, 5).await, ERROR_NONE);
+    forget_in_log(&server, live).await;
+    sleep(retention + Duration::from_millis(200)).await;
+    for gateway in gateways {
+        gateway.stop().await;
+    }
+
+    let direct = Direct::start(&server, expiry_config(retention)).await;
+    for group in [live, dead] {
+        eventually(SETTLE, "the takeover", || async {
+            direct.coordination.serves(group).ok()
+        })
+        .await;
+    }
+    assert!(direct.coordination.expire_now().await);
+    assert_eq!(join(&direct.state, live).await, ERROR_NONE);
+    assert_eq!(
+        committed(&direct.state, live).await,
+        5,
+        "the member is back"
+    );
+
+    sleep(retention).await;
+    assert!(direct.coordination.expire_now().await);
+    let raw = raw_client(&server).await;
+    assert_eq!(committed(&direct.state, live).await, 5);
+    assert!(offset_group_exists(&raw, live).await);
+    assert_eq!(committed(&direct.state, dead).await, -1);
+    assert!(!offset_group_exists(&raw, dead).await);
+    direct.stop().await;
+}
+
 /// A group that commits on keeps its offsets, also when each commit repeats the last: the log
 /// writes such a commit again a quarter of the retention later, so its commit time stays fresh.
 #[tokio::test(flavor = "multi_thread")]
@@ -1936,12 +1988,44 @@ async fn claim_elsewhere(server: &TestServer, group: &str) {
         claim: 1_000_000,
         checkpoint: u64::MAX,
         body: Body::Claim { node_id: 9 },
-    }
-    .encode()
-    .expect("a claim encodes");
+    };
+    append_to_log(server, group, &claim).await;
+}
+
+/// Removes the stored state of `group` from the log, as its coordinator does once every member
+/// left.
+async fn forget_in_log(server: &TestServer, group: &str) {
+    let polled = raw_client(server)
+        .await
+        .poll_messages(
+            &Identifier::named(&cluster_id_stream("kafka")).expect("stream name"),
+            &Identifier::named(COORDINATOR_LOG_TOPIC).expect("topic name"),
+            partition_of_group(group),
+            &Consumer::default(),
+            &PollingStrategy::last(),
+            PollOptions {
+                count: 1,
+                ..PollOptions::default()
+            },
+        )
+        .await
+        .expect("read the log partition");
+    let last = Record::decode(&polled.messages[0].payload).expect("a record");
+    let removal = Record {
+        body: Body::Group {
+            group_id: group.to_string(),
+            snapshot: None,
+        },
+        ..last
+    };
+    append_to_log(server, group, &removal).await;
+}
+
+/// Appends `record` to the log partition of `group` with a plain client.
+async fn append_to_log(server: &TestServer, group: &str, record: &Record) {
     let mut messages = vec![
         IggyMessage::builder()
-            .payload(claim)
+            .payload(record.encode().expect("a record encodes"))
             .build()
             .expect("a message"),
     ];
@@ -1954,7 +2038,7 @@ async fn claim_elsewhere(server: &TestServer, group: &str) {
             &mut messages,
         )
         .await
-        .expect("append the claim");
+        .expect("append the record");
 }
 
 /// A retention of `retention`, and checks only when a test runs one.

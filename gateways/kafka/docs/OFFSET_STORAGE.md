@@ -253,10 +253,12 @@ log decides each offset:
   by default, as Kafka's `offsets.retention.minutes`). Kafka counts only from the loss of the last
   member (KIP-211). A group that never had members counts from its last commit in both.
 - It looks for such groups every 10 minutes, and takes at most 1,000 per check, 100 at a time. The
-  rest wait for the next check. It deletes each group in the log and then in Iggy on every Kafka
-  topic, as `DeleteGroups` does. Meanwhile the group's joins and commits answer
-  `COORDINATOR_LOAD_IN_PROGRESS` (14), which clients retry. A consumer that comes back later finds
-  no offset and starts at its `auto.offset.reset` position, as in Kafka.
+  rest wait for the next check. The groups that it took over less than 30 minutes ago wait too
+  ([`CONSUMER_GROUPS.md`](CONSUMER_GROUPS.md#more-than-one-gateway)).
+- It deletes each group in the log and then in Iggy on every Kafka topic, as `DeleteGroups` does.
+  Meanwhile the group's joins and commits answer `COORDINATOR_LOAD_IN_PROGRESS` (14), which
+  clients retry. A consumer that comes back later finds no offset and starts at its
+  `auto.offset.reset` position, as in Kafka.
 - Each deletion leaves a mark in the log. The mark hides an offset that Iggy still holds, as after a
   deletion that failed there. The next check deletes what the mark hides in Iggy, and only then the
   log drops the mark. So the offset never comes back. If the log holds only marks of single

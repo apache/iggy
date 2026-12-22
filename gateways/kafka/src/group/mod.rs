@@ -759,6 +759,12 @@ impl GroupCoordinator {
         state::sweep(&mut groups, Instant::now());
     }
 
+    /// The longest session a member may ask for. Each live member sends a request that often.
+    #[must_use]
+    pub const fn longest_session(&self) -> Duration {
+        self.config.max_session_timeout
+    }
+
     /// The ids among `group_ids` that name no group here now.
     pub async fn absent(&self, group_ids: Vec<String>) -> Vec<String> {
         let groups = self.groups.lock().await;

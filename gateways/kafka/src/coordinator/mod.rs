@@ -1225,7 +1225,7 @@ impl Coordination {
     /// then, and only the groups that failed for a whole retention leave the log.
     async fn expire_offsets(&self) -> Result<(), ListingFailed> {
         let retention = self.config.retention();
-        let mut expired = self.expired_groups(millis(retention)).await;
+        let mut expired = self.expired_groups().await;
         let overdue: HashSet<String> = {
             let mut failing = self.failing();
             let found: HashSet<&str> = expired
@@ -1271,19 +1271,26 @@ impl Coordination {
         Ok(())
     }
 
-    /// The groups whose offsets expired on the partitions this gateway serves.
-    async fn expired_groups(&self, retention_ms: i64) -> Vec<Expiry> {
+    /// The groups whose offsets expired on the partitions this gateway serves, except those that
+    /// it took over a moment ago.
+    ///
+    /// A takeover knows only the members that the log holds, and the log can lack the state of a
+    /// live group. Its members learn that from their next request, and join again. That takes one
+    /// session at most, so this waits for the longest, or for the retention when that is shorter.
+    async fn expired_groups(&self) -> Vec<Expiry> {
+        let retention = self.config.retention();
+        let returned = self.groups.longest_session().min(retention);
         let now = unix_millis();
         let logs: Vec<Arc<PartitionLog>> = self
             .served()
             .values()
-            .filter(|log| log.is_serving())
+            .filter(|log| log.is_serving() && log.serving_for() >= returned)
             .cloned()
             .collect();
         let mut expired = Vec::new();
         for log in logs {
             let found = log
-                .with_state(|state| state.expired_groups(retention_ms, now))
+                .with_state(|state| state.expired_groups(millis(retention), now))
                 .await;
             expired.extend(found.into_iter().map(|group_id| Expiry {
                 log: Arc::clone(&log),

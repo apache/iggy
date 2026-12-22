@@ -240,6 +240,8 @@ pub struct PartitionLog {
     state: tokio::sync::Mutex<PartitionState>,
     /// The offset after the last record in `state`.
     next: AtomicU64,
+    /// When this gateway started to serve the partition.
+    serving_since: Instant,
     /// When the last read that reached the end of the partition started. See [`Self::age`].
     read_at: Mutex<Instant>,
     /// Held by the one [`Self::confirm`] that asks Iggy where the partition ends.
@@ -439,6 +441,7 @@ impl PartitionLog {
             max_send_bytes: link.max_send_bytes(),
             state: tokio::sync::Mutex::new(claimed.state),
             next: AtomicU64::new(claimed.next),
+            serving_since: Instant::now(),
             read_at: Mutex::new(claimed.read_at),
             confirming: tokio::sync::Mutex::new(()),
             checkpoint: AtomicU64::new(checkpoint),
@@ -465,6 +468,11 @@ impl PartitionLog {
     /// Whether the partition still serves. False once it stopped for any reason.
     pub fn is_serving(&self) -> bool {
         !self.stop.is_cancelled()
+    }
+
+    /// How long this gateway serves the partition.
+    pub fn serving_for(&self) -> Duration {
+        self.serving_since.elapsed()
     }
 
     /// How old the copy of the log can be: the time since the last read that reached the end of
@@ -1316,6 +1324,7 @@ mod tests {
             max_send_bytes,
             state: tokio::sync::Mutex::new(PartitionState::default()),
             next: AtomicU64::new(1),
+            serving_since: Instant::now(),
             read_at: Mutex::new(Instant::now()),
             confirming: tokio::sync::Mutex::new(()),
             checkpoint: AtomicU64::new(NO_CHECKPOINT),
