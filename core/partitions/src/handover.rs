@@ -656,6 +656,28 @@ where
             })
     }
 
+    /// Whether [`Self::open_cut`] would find a cut, without decoding the one
+    /// it finds or collecting the uncommitted ops it scans. A send asks it on
+    /// every pass, where the allocation of the full scan would show.
+    #[must_use]
+    pub(crate) fn has_open_cut(&self) -> bool {
+        if self
+            .handover()
+            .is_some_and(|handover| handover.open_cut().is_some())
+        {
+            return true;
+        }
+        let matches = |body: &[u8]| {
+            MachineCommand::decode(body).is_ok_and(|command| {
+                command.kind == CUT_GROUP && GroupCut::try_from(command.payload).is_ok()
+            })
+        };
+        self.log
+            .journal()
+            .inner
+            .any_command(self.consensus().commit_min().saturating_add(1), matches)
+    }
+
     /// Return the operation and its authenticated checksum and view across checkpoint installation.
     #[must_use]
     pub fn committed_cut(&self) -> Option<(AppliedCut, u128, u32)> {
