@@ -33,11 +33,12 @@
 //! off at the loss answered no recent probe, and returns as before, and so
 //! does one that goes silent before it answers ready again.
 //!
-//! A node that turns not ready while it answers gets the same return, since
-//! the coordinator moves primaries off it too, and those moves are no loss to
-//! judge. Its report of a handoff can arrive after it answers ready again, so
-//! a loss within a drain and a report cycle of its last answer as not ready
-//! counts as a handoff.
+//! The coordinator moves primaries off a node that answers as not ready too.
+//! Those moves are no loss to judge, but the node gets the same return after
+//! them. One that lost no primary, such as a node that restarted and loads its
+//! copies, returns as before. The report of a handoff can arrive after the
+//! node answers ready again, so a loss within a drain and a report cycle of
+//! its last answer as not ready counts as a handoff.
 //!
 //! A coordinator notes no loss until the reports of its view came round once.
 //! It did not see the grants of the coordinator before it, and may remember
@@ -95,17 +96,6 @@ impl LostPrimary {
     pub(super) fn forget_unsent_probe(&mut self, node: u8, sent_at: Option<Instant>) {
         if self.node == node && self.probed_at == sent_at {
             self.probed_at = None;
-        }
-    }
-}
-
-impl PrimaryRebalance {
-    /// `node` turned not ready while it still answers probes, as a node that
-    /// sheds its load does. It gets one move first once it is ready again, as
-    /// this node does after its own overload.
-    pub(super) fn note_turned_unready(&mut self, node: u8) {
-        if let Some(backoff) = self.backoffs.get_mut(usize::from(node)) {
-            backoff.shed = true;
         }
     }
 }
@@ -182,13 +172,14 @@ where
 {
     /// Shard 0: merge the partition `views` of this node or a peer into the
     /// placement directory. The coordinator first notes each partition whose
-    /// primary left its node in a view change that none of its moves planned.
+    /// primary left its node in a view change that none of its moves planned,
+    /// and each node that lost one to a move while it was not ready.
     pub(crate) fn observe_partition_views(&self, views: &[PartitionPlacementView]) {
-        self.note_unplanned_primary_losses(views);
+        self.note_primary_losses(views);
         self.plane.metadata().observe_partition_views(views);
     }
 
-    fn note_unplanned_primary_losses(&self, views: &[PartitionPlacementView]) {
+    fn note_primary_losses(&self, views: &[PartitionPlacementView]) {
         let metadata = self.plane.metadata();
         let Some(consensus) = metadata.consensus.as_ref() else {
             return;
@@ -201,9 +192,7 @@ where
             return;
         }
         let now = self.bus.monotonic_now();
-        if self.reports_stale_before(&state, now).is_none() {
-            return;
-        }
+        let reports_came_round = self.reports_stale_before(&state, now).is_some();
         let members = consensus.members();
         let own = members.node(consensus.replica());
         for report in views {
@@ -227,9 +216,24 @@ where
                     CededView::from(&moved.plan) == ceded
                         && self.reaches_aimed_view(&moved.plan, report)
                 });
+            if planned {
+                // The coordinator moves primaries off a node that answers as
+                // not ready too, and no loss is judged for those.
+                let turned_unready = own != Some(left)
+                    && members
+                        .member(left)
+                        .and_then(|member| state.peers.get(usize::from(member)))
+                        .is_some_and(|peer| {
+                            peer.handed_off_at(now, || self.handoff_report_grace())
+                        });
+                if turned_unready && let Some(backoff) = state.backoffs.get_mut(usize::from(left)) {
+                    backoff.shed = true;
+                }
+                continue;
+            }
             // A node down or cut off at the loss returns like one that
             // restarted.
-            if planned
+            if !reports_came_round
                 || own == Some(left)
                 || !Peer::live(&state.peers, &members, left, now)
                 || self.partition_primary_node(namespace.inner(), report.view) == Some(left)
@@ -272,15 +276,7 @@ where
             ..
         } = &mut *state;
         grants.expire(now);
-        // The view change of a handoff can come a drain after the last answer
-        // as not ready, and its report a report cycle after that.
-        let shed_grace = SHED_GRANT_TIMEOUT.saturating_add(report_stale_after(
-            self.plane
-                .metadata()
-                .mux_stm
-                .streams()
-                .partition_status_count(),
-        ));
+        let shed_grace = self.handoff_report_grace();
         let mut held_back = BTreeSet::new();
         lost_primaries.retain_mut(|lost| {
             let Some(peer) = members
@@ -292,9 +288,7 @@ where
             if peer.answered_at.is_none_or(|sent| sent <= lost.observed_at) {
                 return lost.awaits_answer(peer, now);
             }
-            let shed = peer.unready_at.is_some_and(|unready| {
-                lost.observed_at.saturating_duration_since(unready) <= shed_grace
-            });
+            let shed = peer.handed_off_at(lost.observed_at, || shed_grace);
             let ready = peer.ready_at.is_some() && !shed;
             if let Some(backoff) = backoffs.get_mut(usize::from(lost.node)) {
                 if ready {
@@ -308,6 +302,19 @@ where
         });
         state.cancel_moves_to(&held_back);
         pace_shed_nodes(state, members, own, now);
+    }
+
+    /// How long after its last answer as not ready a node can still show up as
+    /// having handed a primary off. The view change can come a drain after that
+    /// answer, and its report a report cycle later.
+    fn handoff_report_grace(&self) -> Duration {
+        SHED_GRANT_TIMEOUT.saturating_add(report_stale_after(
+            self.plane
+                .metadata()
+                .mux_stm
+                .streams()
+                .partition_status_count(),
+        ))
     }
 
     /// Judge this node by the latest loss that its shards noted, and note

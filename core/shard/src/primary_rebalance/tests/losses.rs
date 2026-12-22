@@ -699,3 +699,27 @@ async fn given_moves_off_a_node_that_turned_not_ready_when_it_is_ready_again_sho
         "one move first"
     );
 }
+
+/// A node that restarted declines primaries while it loads its copies. It
+/// lost none to a move, so nothing holds up the return of its primaries.
+#[compio::test]
+async fn given_a_node_that_turned_not_ready_and_lost_nothing_when_it_is_ready_again_should_not_pace_its_moves()
+ {
+    const TICK: Duration = Duration::from_millis(10);
+    let (shard, _inbox) = coordinator_with_live_peers();
+    let loading_at = shard.bus.monotonic_now();
+    tick_at(&shard, loading_at).await;
+    answer_outstanding_probe(&shard, false).await;
+
+    let ready_at = loading_at + PROBE_INTERVAL;
+    tick_at(&shard, ready_at).await;
+    answer_outstanding_probe(&shard, true).await;
+    tick_at(&shard, ready_at + TICK).await;
+
+    let state = shard.primary_rebalance.borrow();
+    assert!(state.eligible[usize::from(SOURCE)]);
+    assert_eq!(
+        state.move_allowances(ready_at + TICK)[usize::from(SOURCE)],
+        usize::MAX
+    );
+}

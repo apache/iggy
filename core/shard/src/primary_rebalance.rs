@@ -451,6 +451,13 @@ impl Peer {
         }
     }
 
+    /// Whether the peer handed off a primary whose loss a report showed at
+    /// `observed_at`: it answered as not ready at most `grace` before that.
+    fn handed_off_at(&self, observed_at: Instant, grace: impl FnOnce() -> Duration) -> bool {
+        self.unready_at
+            .is_some_and(|unready| observed_at.saturating_duration_since(unready) <= grace())
+    }
+
     fn observe_transport(&mut self, now: Instant, connected: bool) {
         if connected {
             self.disconnected_since = None;
@@ -2176,7 +2183,6 @@ where
                     && *eligible
                 {
                     *eligible = false;
-                    state.note_turned_unready(header.replica);
                     let known = state.readiness_known;
                     let live = state.live_nodes;
                     self.update_placement_readiness(&mut state, consensus, now, true, known, live);
