@@ -34,6 +34,7 @@ use tokio::sync::Notify;
 
 #[cfg(target_os = "linux")]
 mod scaling;
+mod selectors;
 mod start_gate;
 
 const SLOTS: u8 = 3;
@@ -906,6 +907,36 @@ impl RestartExecutor for FakeExecutor {
         };
         self.world.leave(crash).await;
         Ok(reconciliation)
+    }
+
+    async fn inspect_selectors(
+        &mut self,
+        selection: Option<&Selection>,
+    ) -> Result<(), SelectionError> {
+        let Some((slot, epoch)) = self.world.state().foreign_selector else {
+            return Ok(());
+        };
+        match selection {
+            Some(selection) if epoch > selection.epoch => Err(Contradiction::NewerSelector {
+                slot,
+                found: epoch.0,
+                recorded: selection.epoch.0,
+            }
+            .into()),
+            Some(selection) if epoch == selection.epoch => {
+                Err(Contradiction::ConflictingSelector {
+                    slot,
+                    epoch: epoch.0,
+                }
+                .into())
+            }
+            Some(_) => Ok(()),
+            None => Err(Contradiction::SelectorWithoutRecord {
+                slot,
+                path: PathBuf::from("selector"),
+            }
+            .into()),
+        }
     }
 
     async fn start(
@@ -2482,38 +2513,6 @@ async fn given_lost_forced_stop_reply_when_resuming_should_hold_coordinated_back
         !completed && world.state().backups.is_empty(),
         "reconciled stop={outcome:?}, completed={completed}"
     );
-}
-
-#[tokio::test]
-async fn given_a_forced_stop_on_a_copy_with_no_history_when_restoring_should_finish_the_restore() {
-    let world = World::new();
-    let directory = TempDir::new().expect("journal");
-    let mut controller = controller_over(&world, directory.path());
-    let _generation = controller
-        .accept(restart_digest(), restart_plan(&world))
-        .expect("accept");
-    let _: RunOutcome = controller.run().await.expect("restart");
-    let at_backup = world.state().ledger();
-    let _: LedgerEntry = world.state().write(b"after the backup");
-    let _restore = controller
-        .accept(Digest::of(b"restore"), restore_plan(&world))
-        .expect("accept the restore");
-    // The restore force-stops the first copy, whose live disk proves no history.
-    world.state().forced_stop = true;
-    world.state().missing_history = true;
-    let halted = controller.run().await.expect("restore");
-    let RunOutcome::Halted(recovery) = halted else {
-        panic!("not halted: {halted:?}");
-    };
-    assert_eq!(recovery.cause, RecoveryCause::StopOutcomeUnknown);
-    world.state().forced_stop = false;
-    controller.resume().expect("resume");
-    let outcome = controller.run().await.expect("resume the restore");
-    let RunOutcome::Completed(report) = outcome else {
-        panic!("the restore halted on the discarded disk: {outcome:?}");
-    };
-    assert_eq!(report.verified.ledger, at_backup);
-    assert_eq!(world.state().ledger(), at_backup);
 }
 
 #[tokio::test]

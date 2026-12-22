@@ -1313,6 +1313,19 @@ impl RestartExecutor for LocalRestartExecutor {
         selection::reconcile(Some(selection), &directories, &mut FileSelectors)
     }
 
+    async fn inspect_selectors(
+        &mut self,
+        selection: Option<&Selection>,
+    ) -> Result<(), SelectionError> {
+        let directories = self
+            .settings
+            .launches
+            .iter()
+            .map(|launch| (launch.slot, launch.data_directory.clone()))
+            .collect();
+        selection::inspect(selection, &directories, &mut FileSelectors)
+    }
+
     async fn start(
         &mut self,
         slot: NodeSlot,
