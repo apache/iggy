@@ -248,6 +248,19 @@ impl FetchMessagesRequest {
         reply_limit_of(self.targets.len(), self.max_bytes)
     }
 
+    /// Whether this fetch needs the primary of its targets: it stores an
+    /// offset with `auto_commit` or reads a stored one through a `Next`
+    /// target. Only the primary holds stored offsets, so a backup cannot
+    /// serve such a fetch, and a balanced reader keeps it on the primary.
+    #[must_use]
+    pub fn needs_primary(&self) -> bool {
+        self.auto_commit
+            || self
+                .targets
+                .iter()
+                .any(|target| target.strategy.kind == WirePollingStrategy::next().kind)
+    }
+
     /// Checks for auto-commit or a `Next` target without allocating. The handler
     /// still decodes and validates the full request before serving it.
     #[must_use]

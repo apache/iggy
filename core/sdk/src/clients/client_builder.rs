@@ -257,9 +257,13 @@ impl TcpClientBuilder {
         self
     }
 
-    /// Sets the rack, or zone, of this client. Reads that store no offset go
-    /// to an in-sync replica in this rack, and balanced sends prefer the
-    /// partitions whose primary is in it.
+    /// Sets the rack, or zone, of this client.
+    ///
+    /// A partition reader and a consumer then read from an in-sync replica in
+    /// this rack, and balanced sends prefer the partitions whose primary is in
+    /// it. A plain `poll_messages` call still reads from the primary. The rack
+    /// needs the `read_topic` permission to list the in-sync replicas, so it
+    /// has no effect without it.
     #[must_use]
     pub fn with_client_rack(mut self, client_rack: impl Into<String>) -> Self {
         self.config = self.config.with_client_rack(client_rack);
@@ -365,9 +369,13 @@ impl QuicClientBuilder {
         self
     }
 
-    /// Sets the rack, or zone, of this client. Reads that store no offset go
-    /// to an in-sync replica in this rack, and balanced sends prefer the
-    /// partitions whose primary is in it.
+    /// Sets the rack, or zone, of this client.
+    ///
+    /// A partition reader and a consumer then read from an in-sync replica in
+    /// this rack, and balanced sends prefer the partitions whose primary is in
+    /// it. A plain `poll_messages` call still reads from the primary. The rack
+    /// needs the `read_topic` permission to list the in-sync replicas, so it
+    /// has no effect without it.
     #[must_use]
     pub fn with_client_rack(mut self, client_rack: impl Into<String>) -> Self {
         self.config = self.config.with_client_rack(client_rack);
@@ -524,9 +532,13 @@ impl WebSocketClientBuilder {
         self
     }
 
-    /// Sets the rack, or zone, of this client. Reads that store no offset go
-    /// to an in-sync replica in this rack, and balanced sends prefer the
-    /// partitions whose primary is in it.
+    /// Sets the rack, or zone, of this client.
+    ///
+    /// A partition reader and a consumer then read from an in-sync replica in
+    /// this rack, and balanced sends prefer the partitions whose primary is in
+    /// it. A plain `poll_messages` call still reads from the primary. The rack
+    /// needs the `read_topic` permission to list the in-sync replicas, so it
+    /// has no effect without it.
     #[must_use]
     pub fn with_client_rack(mut self, client_rack: impl Into<String>) -> Self {
         self.config = self.config.with_client_rack(client_rack);

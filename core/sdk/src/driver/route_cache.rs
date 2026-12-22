@@ -473,17 +473,28 @@ impl RouteCache {
         self.streams.get(stream_id)?.get(topic_id)
     }
 
-    /// The primary of the cached route of a partition, also a stale one. A
-    /// read in the rack of the client or a balanced send only takes it as
-    /// a hint: the call itself routes by its own lookup.
+    /// The primary of the cached route of a partition when its lookup or its
+    /// primary's last reply came within `max_age`, else `None`. A read in the
+    /// rack of the client or a balanced send takes it as a hint only, and
+    /// treating an older route as unknown makes a balanced send learn the
+    /// primary again after a failover instead of staying on the first that
+    /// answered. The call itself still routes by its own lookup.
     pub(crate) fn cached_primary(
         &self,
         stream_id: &Identifier,
         topic_id: &Identifier,
         partition_id: u32,
+        max_age: Duration,
     ) -> Option<u8> {
-        self.route_of(stream_id, topic_id, partition_id)
-            .map(|route| route.primary_replica)
+        let entry = self.topic(stream_id, topic_id)?.get(&partition_id)?;
+        let primary = entry.cached.route.primary_replica;
+        let fresh_since = self
+            .answered
+            .get(&primary)
+            .map_or(entry.looked_up_at, |answered| {
+                (*answered).max(entry.looked_up_at)
+            });
+        (fresh_since.elapsed() <= max_age).then_some(primary)
     }
 
     /// The cached route of a partition, also a stale one.

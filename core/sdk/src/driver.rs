@@ -64,7 +64,7 @@ use iggy_common::{
     DiagnosticEvent, FetchedSection, HeaderKind, Identifier, IggyError, OptionKey, Partitioning,
     PartitioningKind, RoutedCount, calculate_32, with_binary_lineage,
 };
-use racks::{RackCache, reads_on_replicas};
+use racks::RackCache;
 use route_cache::RouteCache;
 use std::future::pending;
 use std::ops::ControlFlow;
@@ -192,6 +192,12 @@ impl OperationDriver {
             client_rack,
             ..self
         }
+    }
+
+    /// Whether this client names a rack, so a balanced send prefers the
+    /// partitions whose primary is in it.
+    pub(crate) const fn has_client_rack(&self) -> bool {
+        self.client_rack.is_some()
     }
 
     pub(crate) const fn links(&self) -> &ReplicaLinks {
@@ -482,13 +488,9 @@ impl OperationDriver {
         if let Some(limit) = self.links.reply_body_limit() {
             fit_fetch_reply(&mut request, limit)?;
         }
-        let progress_poll = request.auto_commit
-            || request
-                .targets
-                .iter()
-                .any(|target| target.strategy.kind == WirePollingStrategy::next().kind);
+        let progress_poll = request.needs_primary();
         with_deadline(deadline, async {
-            if reads_on_replicas(&request) {
+            if !request.needs_primary() {
                 self.refresh_racks(&stream_id, &topic_id).await;
             }
             // The choice of the replica follows the wait for the slot, so it
@@ -539,8 +541,11 @@ impl OperationDriver {
 
     /// The one attempt of a read in the rack of the client on `replica`, or
     /// `None` when the primary reads instead. Only a failure that the
-    /// replica can cause pauses it: a refused session, a deadline that left
-    /// no time, or a session that changed meanwhile tells nothing about it.
+    /// replica can cause pauses it: a refused session, or a session that
+    /// changed meanwhile, tells nothing about it, and a read that began with
+    /// less than the reply margin left was never sent. A read that was sent
+    /// and got no reply by its deadline does pause the replica, so a silent
+    /// replica stops taking rack reads.
     async fn read_on_replica(
         &self,
         call: Call,
@@ -548,6 +553,7 @@ impl OperationDriver {
     ) -> Result<Option<CallReply>, IggyError> {
         let session = self.session.epoch();
         let last_attempt = call.attempt_deadline();
+        let started = Instant::now();
         let error = match self.drive_with_retries(call, Attempts::Once).await {
             Ok(reply) => return Ok(Some(reply)),
             Err(failure) => failure.error,
@@ -560,7 +566,7 @@ impl OperationDriver {
         }
         let epoch = self.session.epoch();
         if refuses_session(&error)
-            || Instant::now() >= last_attempt
+            || started >= last_attempt
             || (epoch.fence, epoch.lineage) != (session.fence, session.lineage)
         {
             debug!(
