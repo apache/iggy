@@ -107,9 +107,10 @@ pub(super) enum PeerAnswer {
         end: u64,
         shadow: Option<ShadowPartition>,
     },
-    /// The shadow's first offset past the store's end is `first`, above it,
-    /// so it cannot continue the log, and it holds offsets up to `end`,
-    /// exclusive.
+    /// The shadow holds offsets past the store's end that it cannot continue
+    /// the log with: its first batch is above the store's end, or its copy
+    /// breaks before `first`. It resumes at `first`, above the store's end,
+    /// and holds offsets up to `end`, exclusive.
     Gap { first: u64, end: u64 },
     /// What the peer holds is unknown, for this reason: it could not be
     /// asked, or its answer did not say.
@@ -316,10 +317,22 @@ pub(super) async fn pull<S: ObjectStore>(
 /// on.
 fn answer_of(partition: &FetchedPartition, store_end: u64, shadow: ShadowPartition) -> PeerAnswer {
     if let Err(error) = &partition.status {
+        // The recovery's read is a non-waiting read named by offset, alone
+        // in its request. A section the peer left out of its reply means it
+        // served the read and found no message at the store's end, so the
+        // shadow ends there and holds nothing more. A read its quota refused
+        // fails the single-partition fetch as a whole and never reaches
+        // here, so only a lost section is `NotRead`.
+        if matches!(error, LinkError::NotRead) {
+            return PeerAnswer::Holds {
+                end: store_end,
+                shadow: Some(shadow),
+            };
+        }
         return failed(error, store_end);
     }
     let end = partition.current_offset.saturating_add(1);
-    let Some(first) = partition.batches.first() else {
+    if partition.batches.is_empty() {
         // An empty partition reports its current offset as 0, the same as
         // one that holds offset 0 only.
         let empty = store_end == 0 && partition.current_offset == 0;
@@ -333,12 +346,23 @@ fn answer_of(partition: &FetchedPartition, store_end: u64, shadow: ShadowPartiti
             end: store_end,
             shadow: Some(shadow),
         };
-    };
-    if first.first_offset() != store_end || first.is_head_cut() {
-        return PeerAnswer::Gap {
-            first: first.first_offset(),
-            end: end.max(first.end_offset()),
-        };
+    }
+    // The read gives the shadow's batches from the store's end in order. The
+    // recovery can take them only while they continue the log from the
+    // store's end without a gap. A shadow whose first batch is above the
+    // store's end, or whose copy breaks in the middle, holds offsets the
+    // recovery cannot take as a tail: a restart below them would write other
+    // messages at offsets that shadow already took, so the recovery waits or
+    // the operator accepts the loss, see `choose`.
+    let mut contiguous = store_end;
+    for batch in &partition.batches {
+        if batch.first_offset() != contiguous || batch.is_head_cut() {
+            return PeerAnswer::Gap {
+                first: batch.first_offset(),
+                end: end.max(batch.end_offset()),
+            };
+        }
+        contiguous = batch.end_offset();
     }
     PeerAnswer::Holds {
         end: end.max(store_end),
@@ -347,9 +371,10 @@ fn answer_of(partition: &FetchedPartition, store_end: u64, shadow: ShadowPartiti
 }
 
 /// A shadow that went after the peer named it holds nothing past the
-/// store's end. Any other failure leaves what it holds unknown: a
-/// peer leaves out the section of a partition that cannot serve yet, or
-/// that its read quota refused for now, as [`LinkError::NotRead`].
+/// store's end. Any other failure of the whole read leaves what it holds
+/// unknown. A lost section of the single-partition read is not a failure of
+/// the whole read, so [`answer_of`] takes [`LinkError::NotRead`] as the
+/// shadow ending at the store's end before it calls this.
 fn failed(error: &LinkError, store_end: u64) -> PeerAnswer {
     let holds_nothing = match error {
         LinkError::Rejected(refusal) => matches!(
@@ -387,7 +412,13 @@ fn failed(error: &LinkError, store_end: u64) -> PeerAnswer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use iggy_binary_protocol::batch::{
+        BATCH_HEADER_SIZE, BATCH_MESSAGE_HEADER_SIZE, BatchHeader, calculate_batch_checksum,
+    };
     use iggy_binary_protocol::primitives::partition_history::PartitionContext;
+    use iggy_common::calculate_checksum;
+    use peer_link::FetchedBatch;
+    use server_common::iobuf::Owned;
 
     const STORE_END: u64 = 100;
     const SHADOW: ShadowPartition = ShadowPartition {
@@ -405,6 +436,47 @@ mod tests {
 
     fn no_answer() -> PeerAnswer {
         PeerAnswer::NoAnswer("unreachable".to_owned())
+    }
+
+    /// One whole batch record of `count` messages from `base_offset`.
+    fn whole_batch(base_offset: u64, count: u32) -> FetchedBatch {
+        let mut blob = Vec::new();
+        for delta in 0..count {
+            let payload = format!("message {}", base_offset + u64::from(delta));
+            let mut frame = vec![0_u8; BATCH_MESSAGE_HEADER_SIZE];
+            frame[8..24].copy_from_slice(&u128::from(base_offset + u64::from(delta)).to_le_bytes());
+            frame[24..28].copy_from_slice(&delta.to_le_bytes());
+            frame[28..32].copy_from_slice(&(delta * 10).to_le_bytes());
+            frame[36..40].copy_from_slice(&u32::try_from(payload.len()).unwrap().to_le_bytes());
+            frame.extend_from_slice(payload.as_bytes());
+            let checksum = calculate_checksum(&frame[8..]);
+            frame[..8].copy_from_slice(&checksum.to_le_bytes());
+            blob.extend_from_slice(&frame);
+        }
+        let mut header = BatchHeader::new(0, 1_000, (BATCH_HEADER_SIZE + blob.len()) as u64, count);
+        header.base_offset = base_offset;
+        header.base_timestamp = 5_000;
+        header.batch_checksum = calculate_batch_checksum(&header, &blob);
+        let mut record = vec![0_u8; BATCH_HEADER_SIZE];
+        header.encode_into(&mut record);
+        record.extend_from_slice(&blob);
+        let mut buffer = Owned::zeroed(FetchedBatch::HEADER_ROOM);
+        buffer.extend_from_slice(&record);
+        FetchedBatch::from_buffer(buffer).unwrap()
+    }
+
+    /// A read of a partition that holds `batches` and whose last committed
+    /// offset is `current_offset`.
+    fn read_with(batches: Vec<FetchedBatch>, current_offset: u64) -> FetchedPartition {
+        FetchedPartition {
+            partition_id: 1,
+            status: Ok(()),
+            current_offset,
+            next_offset: current_offset.saturating_add(1),
+            messages_count: 0,
+            context: PartitionContext::default(),
+            batches,
+        }
     }
 
     #[test]
@@ -576,6 +648,61 @@ mod tests {
                 end: 0,
                 shadow: Some(SHADOW)
             }
+        );
+    }
+
+    #[test]
+    fn given_a_lost_section_of_the_recovery_read_when_judging_should_answer_the_shadow_holds_nothing_more()
+     {
+        let read = FetchedPartition {
+            status: Err(LinkError::NotRead),
+            ..read_with(Vec::new(), 0)
+        };
+
+        assert_eq!(
+            answer_of(&read, STORE_END, SHADOW),
+            PeerAnswer::Holds {
+                end: STORE_END,
+                shadow: Some(SHADOW)
+            },
+            "a section the peer left out of a non-waiting offset read holds nothing more"
+        );
+    }
+
+    #[test]
+    fn given_a_shadow_that_continues_the_log_whole_when_judging_should_answer_holds() {
+        let batches = vec![whole_batch(STORE_END, 10), whole_batch(STORE_END + 10, 5)];
+
+        assert_eq!(
+            answer_of(&read_with(batches, STORE_END + 14), STORE_END, SHADOW),
+            holds(STORE_END + 15)
+        );
+    }
+
+    #[test]
+    fn given_a_shadow_whose_copy_breaks_in_the_middle_when_judging_should_answer_with_a_gap() {
+        // The shadow holds 100..110 from the store's end, skips 110..120,
+        // then holds 120..130.
+        let batches = vec![whole_batch(STORE_END, 10), whole_batch(STORE_END + 20, 10)];
+
+        let answer = answer_of(&read_with(batches, STORE_END + 29), STORE_END, SHADOW);
+
+        assert_eq!(
+            answer,
+            PeerAnswer::Gap {
+                first: STORE_END + 20,
+                end: STORE_END + 30
+            }
+        );
+        assert_eq!(
+            choose(std::slice::from_ref(&answer), STORE_END, false),
+            TailChoice::Wait,
+            "the recovery waits for a shadow it cannot take a tail from"
+        );
+        assert_eq!(
+            choose(&[answer], STORE_END, true),
+            TailChoice::AcceptLoss,
+            "the operator accepts the loss and the recovery restarts at the store's end"
         );
     }
 }

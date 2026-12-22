@@ -34,8 +34,9 @@ use tokio::time::{Instant, sleep};
 
 use super::geo_link_flow_fs::{
     DEADLINE, Linked, QUIET_WAIT, RETRY, assert_offsets, assert_same_messages, create_and_follow,
-    geo_link_options, link_pair, pull_labels, read_range, send, serves, sized_message, started,
-    wait_for, wait_for_link_offset, wait_for_series, wait_until_served, with_state,
+    first_held, geo_link_options, link_pair, named, pull_labels, read_range, send, serves,
+    sized_message, started, wait_for, wait_for_link_offset, wait_for_series, wait_until_served,
+    with_state,
 };
 
 /// A segment seals after about ten messages of [`MESSAGE_BYTES`].
@@ -48,6 +49,12 @@ const SENT: u64 = 25;
 const SENT_AFTER: u64 = 5;
 /// Sealed segments that the bucket must hold before `dc-a` loses its disks.
 const UPLOADED_SEGMENTS: usize = 2;
+/// How long a sealed segment stays on `dc-a`'s disk after it reaches the
+/// bucket, for the gap test.
+const LOCAL_RETENTION: Duration = Duration::from_secs(1);
+/// The `message_expiry` of the gap test's topic: short enough that the tail
+/// `dc-b` did not pull expires once the hold of its link group is released.
+const GAP_EXPIRY: Duration = Duration::from_secs(8);
 
 #[tokio::test]
 async fn given_a_geo_link_origin_that_lost_every_disk_when_a_cluster_recovers_it_should_take_the_tail_from_the_peer_byte_for_byte_and_the_peer_should_pull_from_it_once_named()
@@ -89,6 +96,33 @@ async fn given_a_geo_link_origin_that_lost_every_disk_when_a_cluster_recovers_it
         SENT + SENT_AFTER - 1,
     )
     .await;
+}
+
+#[tokio::test]
+async fn given_a_geo_link_origin_with_an_empty_partition_when_a_cluster_recovers_it_should_finish_and_serve_the_written_partition()
+ {
+    let mut pair = started(link_pair()).await;
+    let (linked, written, retired) = sent_and_pulled_with_empty_partition(&pair).await;
+
+    lose_disks(&mut pair);
+    recover_on_empty_disk(&mut pair, retired, &[]);
+    // The recovery finishes only once it settles the empty second partition.
+    // Its shadow on the peer holds nothing past the bucket's end, so the peer
+    // leaves it out of the recovery's read; a recovery that read that as no
+    // answer would ask the peer again every few seconds and never replace the
+    // store identity.
+    let successor = successor_of(pair.a().bucket(), retired).await;
+    assert_ne!(successor, retired);
+
+    let client_a = booted_client(pair.a()).await;
+    wait_until_served(&client_a, linked.own(), 0, SENT - 1).await;
+    let recovered = read_range(&client_a, linked.own(), 0, 0..SENT).await;
+    assert_offsets(&recovered, 0..SENT, "the recovered first partition");
+    assert_same_messages(&written, &recovered, "the recovered first partition");
+    assert!(
+        !serves(&client_a, &linked.own(), 1, 0).await,
+        "the recovered empty partition holds nothing"
+    );
 }
 
 #[tokio::test]
@@ -176,6 +210,138 @@ async fn given_a_recovery_that_cannot_reach_the_peer_when_the_operator_accepts_t
     assert_same_messages(&written, &shadow, "the shadow keeps the lost tail");
 }
 
+#[tokio::test]
+async fn given_a_recovery_whose_peer_copy_has_a_gap_when_the_operator_accepts_the_loss_should_restart_at_the_bucket_end_and_report_the_lost_tail()
+ {
+    let mut pair = started(link_pair()).await;
+    let (linked, retired, gap_from) = sent_pulled_and_gapped(&pair).await;
+
+    lose_disks(&mut pair);
+    recover_on_empty_disk(
+        &mut pair,
+        retired,
+        &[("IGGY_GEO_RECOVER_ACCEPT_LINK_LOSS", "true")],
+    );
+    // The peer's shadow holds the bucket's end and the far tail with a gap
+    // between, so it cannot give a contiguous tail. Without the loss accepted
+    // the recovery waits; with it the recovery restarts at the bucket's end,
+    // rather than failing on the gap and asking the peer again every few
+    // seconds without end.
+    let successor = successor_of(pair.a().bucket(), retired).await;
+    assert_ne!(successor, retired);
+    accept_successor(&mut pair, successor).await;
+
+    let client_a = booted_client(pair.a()).await;
+    let held = wait_for(
+        || current_offset(&client_a, linked),
+        Option::is_some,
+        "the end of the recovered partition",
+    )
+    .await
+    .expect("the recovered partition holds messages");
+    assert!(
+        held < gap_from,
+        "the recovered dc-a holds through {held}, so it restarted at the bucket's end below the \
+         gap at {gap_from} that it could not take"
+    );
+    let recovered = read_range(&client_a, linked.own(), 0, 0..held + 1).await;
+    assert_offsets(&recovered, 0..held + 1, "the recovered dc-a");
+    assert!(
+        !serves(&client_a, &linked.own(), 0, held + 1).await,
+        "the recovered dc-a serves nothing past the bucket's end"
+    );
+
+    // dc-b keeps every offset it pulled, above where the recovered dc-a
+    // restarts, so it reports the origin's lost tail.
+    let labels = pull_labels(pair.a().origin(), linked, 0);
+    wait_for_series(
+        pair.b(),
+        "geo_link_pull_state",
+        &with_state(&labels, "origin_lost_tail"),
+        |state| state == Some(1),
+    )
+    .await;
+}
+
+/// Send to a one-partition `geo_link` topic, let `dc-b` pull past the
+/// bucket's sealed segments, then cut the link and trim `dc-a` past what
+/// `dc-b` pulled. When the link returns `dc-b` skips the trimmed range, so its
+/// shadow holds the bucket's end and the far tail with a gap between. Returns
+/// the topic, the cluster that claimed the bucket, and the first offset of the
+/// gap.
+async fn sent_pulled_and_gapped(pair: &GeoClusterPair) -> (Linked, u128, u64) {
+    let linked = create_and_follow(pair, GeoSide::A, &gap_options()).await;
+    let client_a = pair.a().root_client().await.expect("a client of dc-a");
+    let client_b = pair.b().root_client().await.expect("a client of dc-b");
+    let group = link_group_name(pair.b().origin());
+    let own = linked.own();
+    send_sized(&client_a, own.clone(), 0..SENT).await;
+    wait_for(
+        || async { uploaded_segments(pair.a().bucket()) },
+        |uploaded| *uploaded >= UPLOADED_SEGMENTS,
+        "the sealed segments in the bucket of dc-a",
+    )
+    .await;
+    // dc-b pulls past the bucket's sealed segments, so the gap it will skip
+    // sits above the bucket's end.
+    wait_until_served(&client_b, linked.shadow(), 0, SENT - 1).await;
+    wait_for_link_offset(&client_a, own.clone(), 0, &group, SENT - 1).await;
+    let retired = pair
+        .a()
+        .bucket()
+        .cluster_uid()
+        .await
+        .expect("read the claim")
+        .expect("dc-a claimed its bucket");
+
+    // Cut the link and trim dc-a past what dc-b pulled: once an operator
+    // deletes the hold of its link group, the tail dc-b did not pull expires.
+    let relay = pair.b().link_relay().expect("a link of dc-b");
+    relay.cut();
+    send_sized(&client_a, own.clone(), SENT..3 * SENT).await;
+    let (stream, topic) = own.clone();
+    client_a
+        .delete_consumer_group(&stream, &topic, &named(&group))
+        .await
+        .expect("an operator deletes the link group of dc-b");
+    wait_for(
+        || first_held(&client_a, &own, 0),
+        |first| first.is_some_and(|first| first > SENT),
+        "the first offset dc-a holds once the gap expired",
+    )
+    .await
+    .expect("dc-a trims past the gap");
+
+    // dc-b skips the trimmed range and pulls the far tail, so its shadow now
+    // has a gap between the bucket's end and the far tail.
+    let end = 3 * SENT + SENT_AFTER;
+    send_sized(&client_a, own.clone(), 3 * SENT..end).await;
+    relay.restore();
+    wait_until_served(&client_b, linked.shadow(), 0, end - 1).await;
+    wait_for_series(
+        pair.b(),
+        "geo_link_skipped_offsets_total",
+        &pull_labels(pair.a().origin(), linked, 0),
+        |skipped| skipped.is_some_and(|skipped| skipped > 0),
+    )
+    .await;
+    (linked, retired, SENT)
+}
+
+/// [`geo_link_options`] of one partition whose segments seal within a test,
+/// leave the disk a second after their upload, and whose messages expire so a
+/// released hold lets dc-a trim past what dc-b pulled.
+fn gap_options() -> TopicCreateOptions {
+    TopicCreateOptions {
+        segment_size: Some(IggyByteSize::from(SEGMENT_BYTES)),
+        local_retention_age: Some(IggyExpiry::ExpireDuration(IggyDuration::from(
+            LOCAL_RETENTION,
+        ))),
+        message_expiry: Some(IggyExpiry::ExpireDuration(IggyDuration::from(GAP_EXPIRY))),
+        ..geo_link_options(1)
+    }
+}
+
 /// Create a `geo_link` topic in `dc-a`, send [`SENT`] messages to it, and
 /// wait until the bucket holds [`UPLOADED_SEGMENTS`] sealed segments and
 /// `dc-b` pulled every message. Returns the topic, the messages `dc-a`
@@ -211,6 +377,37 @@ fn small_segments() -> TopicCreateOptions {
         segment_size: Some(IggyByteSize::from(SEGMENT_BYTES)),
         ..geo_link_options(1)
     }
+}
+
+/// Like [`sent_and_pulled`] but the topic has a second partition that stays
+/// empty, so the recovery must settle a partition whose shadow holds nothing.
+async fn sent_and_pulled_with_empty_partition(
+    pair: &GeoClusterPair,
+) -> (Linked, Vec<IggyMessage>, u128) {
+    let options = TopicCreateOptions {
+        segment_size: Some(IggyByteSize::from(SEGMENT_BYTES)),
+        ..geo_link_options(2)
+    };
+    let linked = create_and_follow(pair, GeoSide::A, &options).await;
+    let client_a = pair.a().root_client().await.expect("a client of dc-a");
+    let client_b = pair.b().root_client().await.expect("a client of dc-b");
+    send_sized(&client_a, linked.own(), 0..SENT).await;
+    wait_for(
+        || async { uploaded_segments(pair.a().bucket()) },
+        |uploaded| *uploaded >= UPLOADED_SEGMENTS,
+        "the sealed segments in the bucket of dc-a",
+    )
+    .await;
+    wait_until_served(&client_b, linked.shadow(), 0, SENT - 1).await;
+    let written = read_range(&client_a, linked.own(), 0, 0..SENT).await;
+    let retired = pair
+        .a()
+        .bucket()
+        .cluster_uid()
+        .await
+        .expect("read the claim")
+        .expect("dc-a claimed its bucket");
+    (linked, written, retired)
 }
 
 /// Segments whose log and index the bucket holds.
