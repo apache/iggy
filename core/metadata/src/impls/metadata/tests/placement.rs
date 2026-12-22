@@ -463,6 +463,56 @@ fn given_a_pending_create_topic_when_admitting_create_partitions_should_refuse_t
 }
 
 #[test]
+fn given_a_committed_topic_being_deleted_when_admitting_create_partitions_should_refuse_transiently()
+ {
+    let add_partitions = || {
+        let body = WireCreatePartitionsRequest {
+            stream_id: WireIdentifier::numeric(0),
+            topic_id: WireIdentifier::named("existing").unwrap(),
+            partitions_count: 1,
+        }
+        .to_bytes();
+        pat_request(2, 1, Operation::CreatePartitions, &body)
+    };
+    let with_topic = || {
+        let mut metadata = placement_metadata();
+        metadata.mux_stm = Rc::new(TestMux::new((
+            users_with_topic_manager(),
+            (stream_with_one_partition().into(), ()),
+        )));
+        metadata
+    };
+
+    let metadata = with_topic();
+    assert!(
+        metadata.prepare_request(add_partitions()).is_ok(),
+        "a committed topic that nobody is deleting takes new partitions"
+    );
+
+    // A delete of that same topic is in flight. A recreate with another factor
+    // follows it, so the committed factor is about to change and placing new
+    // partitions against it would commit a factor the topic no longer has.
+    let metadata = with_topic();
+    let delete_body = DeleteTopicRequest {
+        stream_id: WireIdentifier::numeric(0),
+        topic_id: WireIdentifier::named("existing").unwrap(),
+    }
+    .to_bytes();
+    let delete = metadata
+        .prepare_request(pat_request(1, 1, Operation::DeleteTopic, &delete_body))
+        .unwrap();
+    metadata
+        .consensus
+        .as_ref()
+        .unwrap()
+        .pipeline_message(PlaneKind::Metadata, &delete);
+    assert!(matches!(
+        metadata.prepare_request(add_partitions()),
+        Err(IggyError::TransientNotAccepted)
+    ));
+}
+
+#[test]
 fn given_rolled_back_placement_when_admitting_another_batch_should_release_reservations() {
     let metadata = placement_metadata();
     let consensus = metadata.consensus.as_ref().unwrap();

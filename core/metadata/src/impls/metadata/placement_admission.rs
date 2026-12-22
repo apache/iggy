@@ -503,6 +503,13 @@ where
                 Ok(None)
             };
         };
+        // A delete or recreate of the topic waiting in the pipeline is about to
+        // change the factor just read, so placing against it would commit
+        // partitions with a factor the topic no longer has. Refuse transiently
+        // until the pipeline settles.
+        if self.pending_topic_lifecycle()? {
+            return Err(IggyError::TransientNotAccepted);
+        }
         if factor.is_none() && draining != 0 {
             let nodes = self
                 .static_roster
@@ -516,6 +523,27 @@ where
         factor
             .map(|factor| u8::try_from(factor).map_err(|_| IggyError::InvalidReplicationFactor))
             .transpose()
+    }
+
+    /// Whether the prepare pipeline holds an operation that deletes or
+    /// recreates a topic, so a committed replication factor a create reads may
+    /// be about to change. Refuses transiently on a pipeline gap, as
+    /// [`pending_headers`] does.
+    fn pending_topic_lifecycle(&self) -> Result<bool, IggyError> {
+        let consensus = self
+            .consensus
+            .as_ref()
+            .ok_or(IggyError::TransientNotAccepted)?;
+        let headers = pending_headers(consensus, |header| {
+            matches!(
+                header.operation,
+                Operation::CreateTopicWithAssignments
+                    | Operation::DeleteTopic
+                    | Operation::DeleteStream
+                    | Operation::CompleteLifecycle
+            )
+        })?;
+        Ok(!headers.is_empty())
     }
 
     /// Partitions the creates in the prepare pipeline add when they commit.
