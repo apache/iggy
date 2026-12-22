@@ -2485,6 +2485,38 @@ async fn given_lost_forced_stop_reply_when_resuming_should_hold_coordinated_back
 }
 
 #[tokio::test]
+async fn given_a_forced_stop_on_a_copy_with_no_history_when_restoring_should_finish_the_restore() {
+    let world = World::new();
+    let directory = TempDir::new().expect("journal");
+    let mut controller = controller_over(&world, directory.path());
+    let _generation = controller
+        .accept(restart_digest(), restart_plan(&world))
+        .expect("accept");
+    let _: RunOutcome = controller.run().await.expect("restart");
+    let at_backup = world.state().ledger();
+    let _: LedgerEntry = world.state().write(b"after the backup");
+    let _restore = controller
+        .accept(Digest::of(b"restore"), restore_plan(&world))
+        .expect("accept the restore");
+    // The restore force-stops the first copy, whose live disk proves no history.
+    world.state().forced_stop = true;
+    world.state().missing_history = true;
+    let halted = controller.run().await.expect("restore");
+    let RunOutcome::Halted(recovery) = halted else {
+        panic!("not halted: {halted:?}");
+    };
+    assert_eq!(recovery.cause, RecoveryCause::StopOutcomeUnknown);
+    world.state().forced_stop = false;
+    controller.resume().expect("resume");
+    let outcome = controller.run().await.expect("resume the restore");
+    let RunOutcome::Completed(report) = outcome else {
+        panic!("the restore halted on the discarded disk: {outcome:?}");
+    };
+    assert_eq!(report.verified.ledger, at_backup);
+    assert_eq!(world.state().ledger(), at_backup);
+}
+
+#[tokio::test]
 async fn given_missing_duplicate_malformed_contradictory_unknown_or_stale_preflight_evidence_when_restarting_should_refuse_selection()
  {
     for fault in [

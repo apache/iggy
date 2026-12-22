@@ -1107,7 +1107,10 @@ impl<E: RestartExecutor> CoordinatedRestart<E> {
         plan: &PlanState<CoordinatedPlan>,
         cleared: &mut bool,
     ) -> Result<bool, RestartError> {
+        // A restore discards the live disk, so proving its history before the
+        // swap can never pass for a damaged copy and would halt the plan for good.
         if !plan.cancel_requested
+            && plan.plan.kind != CoordinatedKind::Restore
             && let Some(step) = plan.steps.last()
             && let Some(StepOutcome::Stopped { forced, reconciled }) = &step.outcome
             && (*forced != Some(false) || *reconciled)
