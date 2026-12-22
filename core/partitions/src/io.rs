@@ -491,6 +491,21 @@ pub struct PartitionIoPlan {
     pub allocation_charge: usize,
 }
 
+/// What asked for a primary transfer.
+///
+/// A shedding handoff and a coordinator grant can line up on every other field
+/// on a discrete clock, so the origin keeps them apart: shedding recovery then
+/// cancels only its own handoffs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrimaryTransferOrigin {
+    /// A grant from the metadata primary that coordinates the rebalance.
+    Coordinator,
+    /// A handoff this node started because it is overloaded.
+    Overload,
+    /// A handoff this node started because it is leaving.
+    Shutdown,
+}
+
 /// A coordinator grant issued only after fresh target readiness.
 ///
 /// The source node sets the deadline on its own clock when the grant arrives,
@@ -508,6 +523,8 @@ pub struct PreparedPrimaryTransfer {
     pub target: u8,
     /// When the grant ends, on this node's clock.
     pub expires_at: Instant,
+    /// What asked for this transfer, so two that coincide otherwise differ.
+    pub origin: PrimaryTransferOrigin,
 }
 
 impl PreparedPrimaryTransfer {

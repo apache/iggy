@@ -433,6 +433,32 @@ async fn given_a_move_drain_when_a_primary_transfer_is_granted_should_refuse_or_
     assert!(!partition.primary_transfer_pending());
 }
 
+/// The drain must not start for a grant the election would refuse, so the
+/// primary checks the same consensus proofs: a newer view, or a commit still
+/// short of the recovery barrier, each refuse the grant before any drain.
+#[compio::test]
+async fn given_consensus_short_of_a_view_change_when_a_primary_transfer_is_granted_should_refuse_it()
+ {
+    for guard in ["ready", "newer view", "recovery barrier"] {
+        let (mut partition, _) = recording_partition_at(0, 3);
+        match guard {
+            "ready" => {}
+            "newer view" => partition
+                .consensus
+                .observe_newer_view(partition.consensus.view() + 1),
+            "recovery barrier" => partition
+                .consensus
+                .set_recovery_barrier(partition.consensus.commit_max() + 1),
+            _ => unreachable!(),
+        }
+        assert_eq!(
+            partition.defer_primary_transfer(primary_transfer_grant(&partition)),
+            guard == "ready",
+            "{guard}"
+        );
+    }
+}
+
 #[compio::test]
 async fn given_queued_requests_when_primary_transfer_drains_should_refuse_them_and_hand_off() {
     const GROUP_ID: u64 = 8;
@@ -1205,6 +1231,7 @@ async fn given_busy_wal_when_primary_transfer_drains_should_fence_admission_and_
                     expected_view,
                     target: request.target,
                     expires_at,
+                    origin: crate::PrimaryTransferOrigin::Coordinator,
                 })
             );
             assert!(partition.transition.is_none());

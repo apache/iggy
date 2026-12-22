@@ -135,6 +135,12 @@ where
             else {
                 return;
             };
+            // A replica move may have started while the grant waited its turn.
+            // A transfer mid-move would send the move's staging back to the
+            // start, so the grant lapses with the move instead.
+            if self.replicas_move(namespace, request.created_revision) {
+                continue;
+            }
             if self.rebalance_incarnation_current(namespace, request.created_revision)
                 && let Some(partition) = self.plane.partitions().get_mut_by_ns(&namespace)
             {

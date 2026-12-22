@@ -55,7 +55,7 @@ use message_bus::MessageBus;
 use metadata::cluster_evidence::MetadataTargetProbe;
 use metadata::impls::metadata::{MovesInflight, PartitionPrimaryTransfer};
 use metadata::stm::stream::{PartitionReplication, PartitionReplicationPass};
-use partitions::{IggyPartition, PreparedPrimaryTransfer};
+use partitions::{IggyPartition, PreparedPrimaryTransfer, PrimaryTransferOrigin};
 use server_common::Message;
 use server_common::sharding::IggyNamespace;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -321,6 +321,9 @@ pub enum PrimaryHandoff {
         /// The shard tick by which every peer had the time to answer a
         /// heartbeat of each partition.
         answers_due_at: u64,
+        /// When a shutdown pass stops waiting for a partition that a move
+        /// refuses to hand off, so a stalled move cannot keep the node leading.
+        moves_wait_until: Instant,
     },
     /// The pass of a node that leaves visited every partition, and its view
     /// changes ended.
@@ -334,6 +337,9 @@ struct MovedPrimary {
     plan: PartitionPrimaryTransfer,
     granted_at: Instant,
     since: Instant,
+    /// The source answered as not ready when the move was granted, so its loss
+    /// is a handoff on purpose rather than one it meant to keep.
+    source_unready: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -461,6 +467,13 @@ impl Peer {
             .is_some_and(|unready| observed_at.saturating_duration_since(unready) <= grace())
     }
 
+    /// Whether the peer's latest answer to a probe of this view was not ready.
+    /// A ready answer clears `ready_at` from `None` but leaves `unready_at`, so a
+    /// recovered peer is told apart from one still shedding by the ready answer.
+    const fn answered_unready(&self) -> bool {
+        self.unready_at.is_some() && self.ready_at.is_none()
+    }
+
     fn observe_transport(&mut self, now: Instant, connected: bool) {
         if connected {
             self.disconnected_since = None;
@@ -504,6 +517,8 @@ struct PendingMove {
     probe: PrimaryRebalanceHeader,
     phase: MovePhase,
     since: Instant,
+    /// The source answered as not ready when the move reached its grant.
+    source_unready: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -951,6 +966,7 @@ where
             given: Box::new([0; HANDOFF_NODES]),
             leaving: 0,
             answers: HeartbeatAnswers::default(),
+            moves_wait_until: self.bus.monotonic_now() + shedding::SHED_GRANT_TIMEOUT,
         };
         drop(handoff);
 
@@ -1599,6 +1615,7 @@ where
                         plan: pending.plan,
                         granted_at: pending.since,
                         since: now,
+                        source_unready: pending.source_unready,
                     },
                 );
             }
@@ -1760,6 +1777,7 @@ where
                         probe,
                         phase: MovePhase::Capture,
                         since: now,
+                        source_unready: false,
                     },
                 );
                 captures.push(probe);
@@ -2250,8 +2268,11 @@ where
         metadata.mux_stm.streams().with_committed_partition(
             IggyNamespace::from_raw(header.namespace),
             |partition| {
+                // A replica move drains and cuts the source group, so a primary
+                // transfer mid-move would send its staging back to the start.
                 if partition.created_revision != header.created_revision
                     || partition.configuration_epoch != header.configuration_epoch
+                    || partition.transition.is_some()
                 {
                     return None;
                 }
@@ -2342,6 +2363,13 @@ where
                 let _: Option<PendingMove> = state.pending.remove(&namespace);
                 return;
             };
+            // Read the source's readiness here, at the grant, by its live state:
+            // a later loss reads only `unready_at`, which a recovered source
+            // still carries, so it would read as shedding a primary it kept.
+            let source_shed = members
+                .member(source)
+                .and_then(|replica| state.peers.get(usize::from(replica)))
+                .is_some_and(Peer::answered_unready);
             let quorum = quorum_view_change(members.len());
             if members.member(header.replica).is_none()
                 || (header.replica != target
@@ -2372,8 +2400,11 @@ where
             pending.probe.target = pending.plan.target;
             pending.phase = MovePhase::Transfer;
             pending.since = now;
+            pending.source_unready = source_shed;
             let grant = pending.probe;
-            state.grants.record_grant(&grant, &members, now);
+            state
+                .grants
+                .record_grant(&grant, &members, now, source_shed);
             (source, grant)
         };
         let (source, grant) = outgoing;
@@ -2445,6 +2476,7 @@ where
                     expected_view: header.partition_view,
                     target: header.target,
                     expires_at: now + GRANT_TIMEOUT,
+                    origin: PrimaryTransferOrigin::Coordinator,
                 },
             },
         );
@@ -2799,6 +2831,7 @@ pub fn consensus_ready<B: MessageBus>(consensus: &VsrConsensus<B>) -> bool {
     consensus.is_normal()
         && !consensus.has_ceded_primaryship()
         && !consensus.has_observed_newer_view()
+        && !consensus.votes_to_leave_view()
         && !consensus.is_transferring()
         && !consensus.view_log_unproven()
         && consensus.applied_view_start()

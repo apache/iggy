@@ -286,6 +286,7 @@ fn arm<SB: SuperblockStore>(shard: &TestShard<SB>, phase: MovePhase) -> PrimaryR
                 probe,
                 phase,
                 since: Instant::now(),
+                source_unready: false,
             },
         )]),
         ..PrimaryRebalance::default()

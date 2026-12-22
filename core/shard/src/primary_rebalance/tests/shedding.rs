@@ -102,6 +102,34 @@ fn given_a_partition_whose_replicas_move_when_handing_off_should_keep_it_only_wh
     }
 }
 
+/// A grant waits its turn behind others in the queue. A replica move that
+/// starts meanwhile would send the move's staging back to the start, so the
+/// grant lapses with the move rather than cutting it short.
+#[test]
+fn given_a_granted_transfer_when_its_partition_starts_a_replica_move_should_not_begin_it() {
+    let (shard, _inbox) = owner();
+    let namespace = IggyNamespace::new(1, 1, 0);
+    let streams = shard.plane.metadata().mux_stm.streams();
+    streams.seed_namespace_on(
+        namespace,
+        namespace.inner(),
+        0,
+        iggy_common::Durability::Persisted,
+        &[0, SOURCE],
+    );
+    streams.seed_partition_move(namespace, 0b111, &[0, TARGET], 10);
+    insert_led_partition(&shard, namespace);
+
+    let request = transfer_to_target(&shard, namespace);
+    shard.on_granted_transfer(namespace, request);
+
+    assert_eq!(
+        transfers_pending(&shard, &[namespace]),
+        0,
+        "a grant does not cut a replica move short"
+    );
+}
+
 #[test]
 fn given_four_voters_when_shedding_should_require_a_view_change_quorum() {
     const VOTERS: u8 = 4;
@@ -124,6 +152,41 @@ fn given_four_voters_when_shedding_should_require_a_view_change_quorum() {
             "backups {backups:?}"
         );
     }
+}
+
+/// A node that leaves hands its primaries off, but a move that drains without
+/// end would keep one. A deadline bounds that wait so the node still leaves.
+#[test]
+fn given_a_leaving_node_when_a_stalled_move_refuses_a_handoff_should_still_shut_down() {
+    let (shard, _inbox) = owner();
+    let start = shard.bus.monotonic_now();
+    shard.bus.now.set(Some(start));
+    let namespace = IggyNamespace::new(1, 1, 0);
+    insert_led_partition(&shard, namespace);
+    {
+        let partitions = shard.plane.partitions();
+        partitions
+            .get_mut_by_ns(&namespace)
+            .unwrap()
+            .begin_handover_drain(start + Duration::from_secs(600));
+    }
+
+    shard.begin_primary_handoff();
+    shard.tick_primary_handoff();
+    assert!(
+        shard.primary_handoff_pending(),
+        "the move still drains, so the pass waits"
+    );
+
+    shard
+        .bus
+        .now
+        .set(Some(start + SHED_GRANT_TIMEOUT + Duration::from_millis(1)));
+    shard.tick_primary_handoff();
+    assert!(
+        !shard.primary_handoff_pending(),
+        "past the deadline the stalled move no longer holds the leaving node"
+    );
 }
 
 #[test]

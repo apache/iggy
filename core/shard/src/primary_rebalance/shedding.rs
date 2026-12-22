@@ -28,7 +28,7 @@ use iggy_binary_protocol::{CommitReplyEntry, PrepareHeader};
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
 use message_bus::MessageBus;
-use partitions::{IggyPartition, PreparedPrimaryTransfer};
+use partitions::{IggyPartition, PreparedPrimaryTransfer, PrimaryTransferOrigin};
 use server_common::Message;
 use server_common::sharding::IggyNamespace;
 use std::mem;
@@ -177,6 +177,7 @@ where
             given: Box::new([0; HANDOFF_NODES]),
             leaving: 0,
             answers: HeartbeatAnswers::default(),
+            moves_wait_until: now + SHED_GRANT_TIMEOUT,
         };
     }
 
@@ -267,6 +268,7 @@ where
             leaving,
             answers,
             answers_due_at,
+            moves_wait_until,
         } = &mut *handoff
         else {
             return;
@@ -306,7 +308,15 @@ where
                     continue;
                 }
             } else if partition.move_refuses_transfer() {
-                remaining.push_front(namespace);
+                // A sealed source leads this partition no more: the target
+                // serves it from the cut, and this node's move leaves it. A cut
+                // that a move excluding this node never clears is no reason to
+                // wait. Other move refusals clear as the move goes on, but a
+                // deadline bounds that wait so a stalled move cannot keep the
+                // leaving node from shutting down.
+                if !partition.sealed_source() && now < *moves_wait_until {
+                    remaining.push_front(namespace);
+                }
                 continue;
             }
             let consensus = partition.consensus();
@@ -329,18 +339,18 @@ where
             let Some(target) = least_given(consensus, confirmed, given) else {
                 continue;
             };
-            let expires_at = now
-                + if *shedding {
-                    SHED_GRANT_TIMEOUT
-                } else {
-                    GRANT_TIMEOUT
-                };
+            let (expires_at, origin) = if *shedding {
+                (now + SHED_GRANT_TIMEOUT, PrimaryTransferOrigin::Overload)
+            } else {
+                (now + GRANT_TIMEOUT, PrimaryTransferOrigin::Shutdown)
+            };
             let request = PreparedPrimaryTransfer {
                 created_revision: partition.created_revision(),
                 configuration_epoch: consensus.configuration_epoch(),
                 expected_view: consensus.view(),
                 target,
                 expires_at,
+                origin,
             };
             if self.rebalance_incarnation_current(namespace, request.created_revision)
                 && partitions.get_mut_by_ns(&namespace).is_some_and(|source| {
@@ -391,10 +401,15 @@ where
         {
             return HandoffWait::Waits;
         }
-        // A drain that outlasted its grant would outlast the next one too.
+        // A drain that outlasted its grant would outlast the next one too. A
+        // grant whose view or voter set moved since cannot run again, though,
+        // so the pass stops waiting for it rather than handing it off in a view
+        // the grant was never for, which would requeue it without end.
         if now < request.expires_at
             && consensus.is_primary()
             && consensus.status() == Status::Normal
+            && request.expected_view == consensus.view()
+            && request.configuration_epoch == consensus.configuration_epoch()
         {
             // The view frame that cancelled the transfer refuses the next one
             // too, until consensus handled it.
@@ -409,7 +424,7 @@ where
 
     /// Whether metadata moves the replicas of incarnation `created_revision`
     /// of `namespace`.
-    fn replicas_move(&self, namespace: IggyNamespace, created_revision: u64) -> bool {
+    pub(super) fn replicas_move(&self, namespace: IggyNamespace, created_revision: u64) -> bool {
         self.plane.metadata().mux_stm.streams().read(|inner| {
             inner
                 .partition_transition(namespace, created_revision)

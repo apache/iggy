@@ -136,28 +136,42 @@ pub(super) struct GrantLog {
     /// asks for. A transfer that timed out can be granted again before its
     /// first grant expires, to the same target or another.
     ceded: BTreeMap<(CededView, u32), usize>,
-    /// Oldest first, each with the view it asks for.
-    expiry: VecDeque<(Instant, CededView, u32)>,
+    /// The subset of `ceded` whose source answered as not ready when granted,
+    /// so a later loss reads the readiness at the grant rather than a stale one.
+    shed: BTreeMap<(CededView, u32), usize>,
+    /// Oldest first, each with the view it asks for and whether its source shed.
+    expiry: VecDeque<(Instant, CededView, u32, bool)>,
 }
 
 impl GrantLog {
     /// Note `grant`, a `PrimaryTransfer` frame, of a partition with the voters
-    /// `members`. Consensus refuses a transfer with no view to aim at, so such
-    /// a grant explains no view change.
+    /// `members`. `source_shed` records that its source answered as not ready
+    /// when granted. Consensus refuses a transfer with no view to aim at, so
+    /// such a grant explains no view change.
     pub(super) fn record_grant(
         &mut self,
         grant: &PrimaryRebalanceHeader,
         members: &ReplicaSet,
         now: Instant,
+        source_shed: bool,
     ) {
         if let Some(aimed) = aimed_view(members, grant.partition_view, grant.target) {
-            self.record(CededView::from(grant), aimed, now);
+            self.record(CededView::from(grant), aimed, now, source_shed);
         }
     }
 
-    pub(super) fn record(&mut self, ceded: CededView, aimed_view: u32, now: Instant) {
+    pub(super) fn record(
+        &mut self,
+        ceded: CededView,
+        aimed_view: u32,
+        now: Instant,
+        source_shed: bool,
+    ) {
         *self.ceded.entry((ceded, aimed_view)).or_default() += 1;
-        self.expiry.push_back((now, ceded, aimed_view));
+        if source_shed {
+            *self.shed.entry((ceded, aimed_view)).or_default() += 1;
+        }
+        self.expiry.push_back((now, ceded, aimed_view, source_shed));
     }
 
     /// Drop the latest grant of `ceded`, which never reached the source.
@@ -165,19 +179,19 @@ impl GrantLog {
         if let Some(latest) = self
             .expiry
             .iter()
-            .rposition(|(_, grant, _)| *grant == ceded)
-            && let Some((_, _, aimed_view)) = self.expiry.remove(latest)
+            .rposition(|(_, grant, _, _)| *grant == ceded)
+            && let Some((_, _, aimed_view, source_shed)) = self.expiry.remove(latest)
         {
-            self.release(ceded, aimed_view);
+            self.release(ceded, aimed_view, source_shed);
         }
     }
 
     pub(super) fn expire(&mut self, now: Instant) {
-        while let Some(&(granted_at, ceded, aimed_view)) = self.expiry.front()
+        while let Some(&(granted_at, ceded, aimed_view, source_shed)) = self.expiry.front()
             && now.duration_since(granted_at) > GRANT_RETENTION
         {
-            let _: Option<(Instant, CededView, u32)> = self.expiry.pop_front();
-            self.release(ceded, aimed_view);
+            let _: Option<(Instant, CededView, u32, bool)> = self.expiry.pop_front();
+            self.release(ceded, aimed_view, source_shed);
         }
     }
 
@@ -192,17 +206,29 @@ impl GrantLog {
             .is_some()
     }
 
+    /// Whether a grant that [`Self::explains`] the change of `ceded` to `view`
+    /// had a source that answered as not ready when it was granted.
+    pub(super) fn explains_shed(&self, ceded: CededView, view: u32) -> bool {
+        self.shed.range((ceded, 0)..=(ceded, view)).next().is_some()
+    }
+
     #[cfg(test)]
     pub(super) fn contains(&self, ceded: CededView) -> bool {
         self.explains(ceded, u32::MAX)
     }
 
-    fn release(&mut self, ceded: CededView, aimed_view: u32) {
+    fn release(&mut self, ceded: CededView, aimed_view: u32, source_shed: bool) {
         let key = (ceded, aimed_view);
         if let Some(grants) = self.ceded.get_mut(&key) {
             *grants -= 1;
             if *grants == 0 {
                 let _: Option<usize> = self.ceded.remove(&key);
+            }
+        }
+        if source_shed && let Some(grants) = self.shed.get_mut(&key) {
+            *grants -= 1;
+            if *grants == 0 {
+                let _: Option<usize> = self.shed.remove(&key);
             }
         }
     }

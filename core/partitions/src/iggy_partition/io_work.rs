@@ -345,11 +345,32 @@ where
             && !self.consensus.has_ceded_primaryship()
             && !self.consensus.is_transferring()
             && !self.consensus.view_log_unproven()
+            // The same proofs `request_primary_transfer` needs, so the drain
+            // never starts for a grant the election would refuse: a newer view,
+            // an unapplied view start or a commit short of the recovery barrier.
+            && !self.consensus.has_observed_newer_view()
+            && self.consensus.applied_view_start()
+            && self.consensus.commit_max() >= self.consensus.recovery_barrier()
             && self.fatal.is_none()
             && !self.materialization_missing
             && !self.io_active.is_retiring()
             && !self.is_shutting_down();
         if !current {
+            return Some(TransferCancel::NotCurrent);
+        }
+        // The view the transfer would enter must not overflow the view counter.
+        let view = self.consensus.view();
+        let primary = self.consensus.primary_index(view);
+        let view_overflows =
+            self.consensus
+                .members()
+                .member(request.target)
+                .is_some_and(|target| {
+                    let replicas = u32::from(self.consensus.replica_count());
+                    let distance = (u32::from(target) + replicas - u32::from(primary)) % replicas;
+                    view.checked_add(distance).is_none()
+                });
+        if view_overflows {
             return Some(TransferCancel::NotCurrent);
         }
         // A view change aimed at a node that went away holds the group until

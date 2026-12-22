@@ -217,15 +217,17 @@ where
                         && self.reaches_aimed_view(&moved.plan, report)
                 });
             if planned {
-                // The coordinator moves primaries off a node that answers as
-                // not ready too, and no loss is judged for those.
+                // The coordinator moves primaries off a node that answered as
+                // not ready too, and no loss is judged for those. The readiness
+                // is the one recorded at the grant: a report can reach a stale
+                // not-ready answer of a node that has since recovered.
                 let turned_unready = own != Some(left)
-                    && members
-                        .member(left)
-                        .and_then(|member| state.peers.get(usize::from(member)))
-                        .is_some_and(|peer| {
-                            peer.handed_off_at(now, || self.handoff_report_grace())
-                        });
+                    && (state.grants.explains_shed(ceded, report.view)
+                        || state.moves.get(&namespace).is_some_and(|moved| {
+                            moved.source_unready
+                                && CededView::from(&moved.plan) == ceded
+                                && self.reaches_aimed_view(&moved.plan, report)
+                        }));
                 if turned_unready && let Some(backoff) = state.backoffs.get_mut(usize::from(left)) {
                     backoff.shed = true;
                 }

@@ -921,6 +921,7 @@ async fn given_a_failed_move_when_other_moves_to_its_target_wait_should_drop_tho
                     probe: template.1,
                     phase,
                     since: moved_at,
+                    source_unready: false,
                 },
             );
         }
@@ -973,6 +974,7 @@ fn given_moves_to_several_failed_targets_when_they_are_canceled_should_keep_the_
                 probe: template.probe,
                 phase,
                 since: template.since,
+                source_unready: false,
             },
         );
     }
@@ -1046,6 +1048,7 @@ async fn given_a_watched_move_when_the_coordinator_moves_the_partition_again_sho
                 probe: probe_header(metadata.consensus.as_ref().unwrap(), NONCE + 1),
                 phase: MovePhase::Transfer,
                 since: later,
+                source_unready: false,
             },
         );
     }
@@ -1115,6 +1118,7 @@ async fn given_a_watched_move_when_a_later_move_of_the_partition_fails_should_st
                 probe: probe_header(metadata.consensus.as_ref().unwrap(), NONCE + 1),
                 phase,
                 since: planned_at,
+                source_unready: false,
             },
         );
         tick_with_ready_peers(&shard, planned_at).await;

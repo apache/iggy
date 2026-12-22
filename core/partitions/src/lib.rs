@@ -221,7 +221,7 @@ pub use io::{
     PartitionIncarnation, PartitionIoContinuation, PartitionIoIdentity, PartitionIoJob,
     PartitionIoNotifier, PartitionIoPlan, PartitionIoQuiescence, PartitionIoResources,
     PartitionIoResult, PartitionIoStep, PartitionTeardown, PreparedPrimaryTransfer,
-    largest_legal_job_charge,
+    PrimaryTransferOrigin, largest_legal_job_charge,
 };
 pub use journal::{
     BodyPosition, EVICTED_RING_BYTES_MAX, EVICTED_RING_CAPACITY, EvictedHeader, PollWindowMetrics,

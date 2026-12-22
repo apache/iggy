@@ -435,6 +435,7 @@ async fn given_a_round_of_moves_when_they_end_in_one_tick_should_watch_each_part
             plan: earlier,
             granted_at: planned_at,
             since: planned_at,
+            source_unready: false,
         },
     );
     report_moves_done(&shard, &plans);

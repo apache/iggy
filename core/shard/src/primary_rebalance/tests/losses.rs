@@ -142,6 +142,7 @@ async fn given_moves_to_a_node_when_its_lost_primary_holds_it_back_should_drop_t
                     probe,
                     phase,
                     since: answered_at,
+                    source_unready: false,
                 },
             );
         }
@@ -438,6 +439,7 @@ async fn given_a_view_change_that_is_no_unplanned_loss_should_not_note_a_lost_pr
                     CededView::from(&plan),
                     VIEW_OF_NODE_0,
                     now,
+                    false,
                 );
             }
             "watched move" => {
@@ -447,6 +449,7 @@ async fn given_a_view_change_that_is_no_unplanned_loss_should_not_note_a_lost_pr
                         plan,
                         granted_at: now,
                         since: now,
+                        source_unready: false,
                     },
                 );
             }
@@ -507,12 +510,13 @@ async fn given_a_grant_of_another_history_when_a_partition_loses_its_primary_sho
                             plan,
                             granted_at: now,
                             since: now,
+                            source_unready: false,
                         },
                     );
                 } else {
                     state
                         .grants
-                        .record(CededView::from(&plan), VIEW_OF_NODE_0, now);
+                        .record(CededView::from(&plan), VIEW_OF_NODE_0, now, false);
                 }
             }
 
@@ -543,8 +547,8 @@ fn given_a_view_granted_twice_when_a_grant_leaves_the_log_should_keep_the_other(
     let ceded = CededView::from(&plan);
     for forgotten in [false, true] {
         let mut grants = GrantLog::default();
-        grants.record(ceded, PARTITION_VIEW + 1, granted_at);
-        grants.record(ceded, PARTITION_VIEW + 1, granted_again_at);
+        grants.record(ceded, PARTITION_VIEW + 1, granted_at, false);
+        grants.record(ceded, PARTITION_VIEW + 1, granted_again_at, false);
 
         if forgotten {
             grants.forget(ceded);
@@ -594,6 +598,7 @@ async fn grant_move(shard: &TestShard, partition: usize, target: u8) {
             probe,
             phase: MovePhase::Probe,
             since: shard.bus.monotonic_now(),
+            source_unready: false,
         },
     );
     let mut reply = probe;
@@ -697,6 +702,40 @@ async fn given_moves_off_a_node_that_turned_not_ready_when_it_is_ready_again_sho
         state.move_allowances(recovered_at + TICK)[usize::from(SOURCE)],
         1,
         "one move first"
+    );
+}
+
+/// A move off a node answers for load balance, not a shed, once the node is
+/// ready again before the grant. The not-ready answer it has since cleared must
+/// not pace its own moves as though it had shed this primary on purpose.
+#[compio::test]
+async fn given_a_move_off_a_node_that_recovered_before_the_grant_when_it_loses_the_primary_should_not_pace_its_moves()
+ {
+    const TICK: Duration = Duration::from_millis(10);
+    let (shard, _inbox) = coordinator_with_live_peers();
+    let shedding_at = shard.bus.monotonic_now();
+    tick_at(&shard, shedding_at).await;
+    answer_outstanding_probe(&shard, false).await;
+    let recovered_at = shedding_at + PROBE_INTERVAL;
+    tick_at(&shard, recovered_at).await;
+    answer_outstanding_probe(&shard, true).await;
+
+    grant_move(&shard, 0, TARGET).await;
+    report_view(&shard, 0, 0, PARTITION_VIEW + 1);
+    assert_eq!(lost_primaries(&shard), NONE, "the coordinator moved it");
+
+    let settled_at = recovered_at + TICK;
+    tick_at(&shard, settled_at).await;
+
+    let state = shard.primary_rebalance.borrow();
+    assert!(
+        state.eligible[usize::from(SOURCE)],
+        "the source stayed ready"
+    );
+    assert_eq!(
+        state.move_allowances(settled_at)[usize::from(SOURCE)],
+        usize::MAX,
+        "nothing paces the moves of a source that was ready at the grant"
     );
 }
 

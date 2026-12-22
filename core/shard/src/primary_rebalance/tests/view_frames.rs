@@ -37,6 +37,7 @@ fn draining_primary() -> TestShard {
         expected_view: LED_VIEW,
         target: TARGET,
         expires_at: shard.bus.monotonic_now() + GRANT_TIMEOUT,
+        origin: PrimaryTransferOrigin::Coordinator,
     };
     assert!(partition.defer_primary_transfer(request));
     assert!(partition.history_is_busy());
@@ -365,4 +366,31 @@ fn given_a_primary_that_voted_or_ceded_when_a_backup_votes_should_leave_the_vote
             "{state}"
         );
     }
+}
+
+/// A primary that joined a vote to leave its view but still leads it is not
+/// ready to arm the rebalance authority: the next tick would re-arm what the
+/// vote fenced. The fence and the arming path read the same readiness here.
+#[test]
+fn given_a_primary_that_voted_to_leave_its_view_when_checking_readiness_should_not_be_ready() {
+    let states = replica_states();
+    let primary = states
+        .iter()
+        .find(|(state, _)| *state == "primary")
+        .map(|(_, consensus)| consensus)
+        .unwrap();
+    assert!(
+        consensus_ready(primary),
+        "the baseline primary differs from the voted one only in the vote"
+    );
+    let voted = states
+        .iter()
+        .find(|(state, _)| *state == "primary that voted")
+        .map(|(_, consensus)| consensus)
+        .unwrap();
+    assert!(voted.is_normal() && voted.votes_to_leave_view());
+    assert!(
+        !consensus_ready(voted),
+        "a primary that voted to leave its view must not be ready"
+    );
 }

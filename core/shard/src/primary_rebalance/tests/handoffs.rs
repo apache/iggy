@@ -506,6 +506,7 @@ async fn given_grants_up_to_the_inflight_limit_since_the_last_tick_when_the_shar
             expected_view: partition.consensus().view(),
             target: TARGET,
             expires_at: shard.bus.monotonic_now() + GRANT_TIMEOUT,
+            origin: PrimaryTransferOrigin::Coordinator,
         };
         assert!(partition.defer_primary_transfer(request));
     };
@@ -869,7 +870,9 @@ async fn given_a_grant_after_a_cancelled_handoff_when_it_applies_should_log_the_
         let partition = shard.plane.partitions().get_mut_by_ns(&namespace).unwrap();
         assert!(partition.cancel_primary_transfer_of(&request));
         if granted {
-            request.expires_at += Duration::from_millis(10);
+            // A coordinator grant can share the handoff's deadline on a coarse
+            // clock. Its origin, not its deadline, tells the two apart.
+            request.origin = PrimaryTransferOrigin::Coordinator;
         }
 
         // A view change sends votes that this bus does not record.
@@ -1342,6 +1345,7 @@ fn given_a_handoff_in_view_change_when_its_target_goes_away_should_end_the_pass(
         leaving: 0,
         answers: HeartbeatAnswers::default(),
         answers_due_at: 0,
+        moves_wait_until: shard.bus.monotonic_now(),
     };
 
     shard.tick_primary_handoff();
@@ -1368,6 +1372,7 @@ pub(super) fn transfer_to_target(
         expected_view: partition.consensus().view(),
         target: TARGET,
         expires_at: shard.bus.monotonic_now() + GRANT_TIMEOUT,
+        origin: PrimaryTransferOrigin::Coordinator,
     }
 }
 
@@ -1726,6 +1731,7 @@ fn given_busy_source_history_when_capturing_frontier_should_allow_drain_but_not_
         expected_view: PARTITION_VIEW,
         target: TARGET,
         expires_at: Instant::now() + GRANT_TIMEOUT,
+        origin: PrimaryTransferOrigin::Coordinator,
     };
     assert!(partition.defer_primary_transfer(request));
     assert!(partition.history_is_busy());
