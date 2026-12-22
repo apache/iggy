@@ -482,6 +482,52 @@ async fn given_a_recorded_cancel_that_raced_a_grant_when_resuming_should_not_sto
 }
 
 #[tokio::test]
+async fn given_a_delivered_revocation_with_a_leftover_key_when_resuming_should_remove_it() {
+    let directory = tempdir().expect("directory");
+    let source = deployment(directory.path(), "source");
+    let journal_dir = source.journal.join(DIRECTORY);
+    let mut journal = accepted(&journal_dir);
+    let mut world = Fake {
+        fail: Some(Effect::Close),
+        ..Fake::default()
+    };
+    assert!(drive(&mut journal, &mut world, false).await.is_err());
+    drive(&mut journal, &mut world, true).await.expect("abort");
+    let plan = journal.state().latest_plan().expect("plan").clone();
+    assert_eq!(plan.terminal, Some(Terminal::Cancelled));
+    // Simulate a crash right after the revocation turned delivered but before
+    // the signing key was removed.
+    let record = read_revocation(&journal_dir, &plan)
+        .expect("read")
+        .expect("record");
+    save_revocation(
+        &journal_dir,
+        &plan,
+        &Revocation {
+            state: RevocationState::Delivered,
+            ..record
+        },
+    )
+    .expect("deliver");
+    let key = journal_dir.join(format!("{}.key", plan.plan.id));
+    assert!(key.exists());
+    let mut resume = Fake::default();
+    let _outcome = resume_source(
+        directory.path(),
+        Digest::of(b"source"),
+        &Action::Resume,
+        &mut journal,
+        &mut resume,
+    )
+    .await
+    .expect("resume");
+    assert!(
+        !key.exists(),
+        "resume should remove the leftover signing key"
+    );
+}
+
+#[tokio::test]
 async fn given_a_crash_during_reservation_when_aborting_should_never_begin_capture() {
     let directory = tempdir().expect("directory");
     let mut journal = accepted(directory.path());

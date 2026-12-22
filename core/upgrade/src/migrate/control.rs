@@ -758,10 +758,17 @@ async fn resume_source(
     if matches!(action, Action::Abort | Action::Resume) {
         if journal.state().open_plan().is_none() {
             return if matches!(action, Action::Resume) {
-                if let Some(plan) = journal.state().latest_plan()
-                    && revocation_pending(journal.directory(), plan)?
-                {
-                    world.deliver_revocation(plan).await?;
+                if let Some(plan) = journal.state().latest_plan() {
+                    if revocation_pending(journal.directory(), plan)? {
+                        world.deliver_revocation(plan).await?;
+                    } else if plan.terminal == Some(Terminal::Cancelled)
+                        && !revocation_needs_signing_key(journal.directory(), plan)?
+                    {
+                        // A crash can leave the signing key after the revocation
+                        // record turned delivered; the removal is idempotent, so
+                        // repeat it on the next resume.
+                        remove_signing_key(journal.directory(), plan.plan.id)?;
+                    }
                 }
                 terminal(journal).map(Some)
             } else {
@@ -1932,6 +1939,29 @@ pub fn pending(deployment: &Deployment) -> Result<bool> {
     state
         .latest_plan()
         .map_or(Ok(false), |plan| revocation_pending(&directory, plan))
+}
+
+/// Check whether a cancelled plan still holds a signing key a resume should
+/// remove, for example after a crash between the delivered record and the
+/// removal.
+///
+/// # Errors
+/// Returns the first journal, deployment or migration failure.
+pub fn stale_signing_key(deployment: &Deployment) -> Result<bool> {
+    let directory = deployment.journal.join(DIRECTORY);
+    if !directory.try_exists().map_err(io_at(&directory))? {
+        return Ok(false);
+    }
+    let state = Journal::inspect(&directory)?;
+    let Some(plan) = state.latest_plan() else {
+        return Ok(false);
+    };
+    if plan.terminal != Some(Terminal::Cancelled) || revocation_needs_signing_key(&directory, plan)?
+    {
+        return Ok(false);
+    }
+    let key = directory.join(format!("{}.key", plan.plan.id));
+    key.try_exists().map_err(io_at(&key))
 }
 
 #[cfg(test)]
