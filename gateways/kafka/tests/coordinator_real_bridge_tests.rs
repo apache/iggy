@@ -1298,7 +1298,6 @@ async fn given_a_group_without_commits_for_the_retention_should_delete_its_offse
                     commit(addr, "busy", outside, -1, offset, "").await,
                     ERROR_NONE
                 );
-                // Iggy goes first, so the log answers until its own deletion lands.
                 let gone = !offset_group_exists(raw, "idle").await
                     && fetch(addr, "idle").await == (ERROR_NONE, -1, String::new());
                 gone.then_some(offset)
@@ -1526,6 +1525,42 @@ async fn given_an_expiry_in_flight_when_its_group_commits_or_joins_should_wait_f
     assert_eq!(committed(&direct.state, "gone").await, -1);
     assert_eq!(direct.commit("gone", 7).await, ERROR_NONE);
     assert_eq!(committed(&direct.state, "gone").await, 7);
+    direct.stop().await;
+}
+
+/// The log hides an offset that Iggy still holds after its deletion, as when the deletion failed
+/// there. The expiry of the deletion must not bring the offset back, and must leave an offset from
+/// before the log, which the log does not know.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn given_a_deletion_that_only_the_log_holds_when_it_expires_should_delete_the_offset_in_iggy()
+{
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let server = TestServer::spawn(data_dir.path()).await;
+    create_topic(server.test_config()).await;
+    let (whole, single) = ("whole", "single");
+    store_in_iggy(&server, single, 1, 8).await;
+    let retention = Duration::from_secs(1);
+    let direct = Direct::start(&server, expiry_config(retention)).await;
+    direct.first_commits(&[whole, single], 5).await;
+    let coordination = &direct.coordination;
+    assert_eq!(coordination.delete_group(whole).await, Ok(()));
+    let partition = (TOPIC.to_string(), 0);
+    assert_eq!(
+        coordination.delete_offsets(single, vec![partition]).await,
+        Ok(())
+    );
+    assert_eq!(stored_in_iggy(&server, whole).await, [Some(5), None]);
+    assert_eq!(stored_in_iggy(&server, single).await, [Some(5), Some(8)]);
+    sleep(retention).await;
+
+    assert!(coordination.expire_now().await);
+
+    for group in [whole, single] {
+        assert_eq!(committed(&direct.state, group).await, -1, "{group}");
+    }
+    assert!(!offset_group_exists(&raw_client(&server).await, whole).await);
+    assert_eq!(stored_in_iggy(&server, single).await, [None, Some(8)]);
     direct.stop().await;
 }
 
@@ -1771,6 +1806,21 @@ async fn store_in_iggy(server: &TestServer, group: &str, partition: u32, offset:
         .await;
     assert!(matches!(stored.as_slice(), [Ok(())]), "{stored:?}");
     bridge.close().await.expect("close the bridge");
+}
+
+/// The offset of `group` that Iggy holds for each partition of [`TOPIC`].
+async fn stored_in_iggy(server: &TestServer, group: &str) -> Vec<Option<u64>> {
+    let bridge = connect(server.test_config()).await;
+    let topic = bridge.topic_target(TOPIC).expect("the topic");
+    let calls = OffsetCalls::new(Instant::now() + SETTLE);
+    let stored = bridge
+        .fetch_group_offsets(group, &[(&topic, 0), (&topic, 1)], &calls)
+        .await
+        .into_iter()
+        .map(|offset| offset.expect("read the offset"))
+        .collect();
+    bridge.close().await.expect("close the bridge");
+    stored
 }
 
 /// The code of `DeleteGroups` for `group` at the gateway at `addr`.

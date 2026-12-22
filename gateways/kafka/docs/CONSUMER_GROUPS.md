@@ -330,7 +330,7 @@ a warning. A gateway with `IGGY_KAFKA_COORDINATOR_LOG=true` does not start. The 
   That age is an hour, or a quarter of the offsets retention, whichever is less.
 - The owner deletes the offsets of a group without members 7 days after its last commit or after
   its last member left, whichever is later (`IGGY_KAFKA_OFFSETS_RETENTION_MINUTES`, Kafka's
-  `offsets.retention.minutes`). It deletes them in Iggy first, then in the log
+  `offsets.retention.minutes`). It deletes them in the log first, then in Iggy
   ([`OFFSET_STORAGE.md`](OFFSET_STORAGE.md#more-than-one-gateway)).
 - Every record starts with a format version, a kind, its claim and the last checkpoint, and a
   claim's body starts with its node id, in every version. So an older gateway still sees a newer
