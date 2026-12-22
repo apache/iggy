@@ -474,6 +474,24 @@ async fn seal_source(owner: &TestShard) {
     );
 }
 
+/// Commits the delete fence of the fixture group, so this copy no longer
+/// owns the incarnation it served.
+async fn delete_fixture_history(owner: &TestShard) {
+    let partitions = owner.plane.partitions();
+    let config = partitions.config().clone();
+    let partition = partitions
+        .get_mut_by_ns(&namespace())
+        .expect("fixture partition");
+    partition
+        .register_builtin_state_machines()
+        .expect("registers the history transition");
+    delete_history(partition, &config, METADATA_OP + 1).await;
+    assert!(
+        partition.history_deleted(),
+        "the committed fence deletes the history"
+    );
+}
+
 /// A failed install retires the partition for a rebuild, as the transfer
 /// path does, which tombstones it and drops its route.
 fn fence_for_rebuild(owner: &TestShard) {
