@@ -151,7 +151,11 @@ impl Streams {
                                 status.configuration_epoch == partition.configuration_epoch
                             });
                         let unreported_long = report.is_none() && {
-                            let key = (namespace.inner(), partition.created_revision);
+                            let key = (
+                                namespace.inner(),
+                                partition.created_revision,
+                                partition.configuration_epoch,
+                            );
                             let since = pass.unreported.previous.remove(&key).unwrap_or(now);
                             let _: Option<Instant> = pass.unreported.since.insert(key, since);
                             stale_before.is_some_and(|before| since < before)

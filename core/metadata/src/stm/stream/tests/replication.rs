@@ -288,6 +288,9 @@ fn given_partitions_without_reports_when_passes_run_in_chunks_should_keep_each_f
         (
             namespace.inner(),
             streams.created_revision_for_namespace(namespace).unwrap(),
+            streams
+                .with_committed_partition(namespace, |partition| partition.configuration_epoch)
+                .unwrap(),
         )
     };
     let seen = Instant::now();
@@ -777,5 +780,81 @@ fn given_a_moved_partition_whose_new_primary_is_down_when_counting_should_report
     assert_eq!(
         counts.below_write_quorum, 1,
         "two live members of four cannot form the write quorum"
+    );
+}
+
+#[test]
+fn given_an_unreported_partition_that_moves_when_the_next_pass_runs_should_not_inherit_the_prior_epoch_sighting()
+ {
+    let mut inner = StreamsInner::new();
+    create_stream(&mut inner, "s");
+    let created = CreateTopicWithAssignmentsRequest {
+        request: make_topic_request(0, 1, "t"),
+        derived_options: WireOptions::empty(),
+        partitions: vec![CreatedPartitionAssignment {
+            initial_view: 0,
+            partition_id: 0,
+            consensus_group_id: 1,
+            members: Vec::new(),
+        }],
+        initial_segments_count: 1,
+    };
+    assert_eq!(
+        StateHandler::apply(&created, &mut inner, IggyTimestamp::now()).code,
+        0
+    );
+    let namespace = IggyNamespace::new(0, 0, 0);
+    let live = [true, true, true, true];
+    let mut pass = PartitionReplicationPass::default();
+
+    // The partition is first found without a report, in configuration epoch 0.
+    let first_seen = Instant::now();
+    let epoch_zero: Streams = inner.clone().into();
+    assert_eq!(
+        full_pass(&epoch_zero, &live, first_seen, None, &mut pass, 1).0,
+        PartitionReplication::default(),
+        "a first sighting without a report raises nothing yet"
+    );
+    assert_eq!(
+        pass.unreported.since.len(),
+        1,
+        "the epoch-0 sighting is remembered for the next pass"
+    );
+
+    // The partition moves into configuration epoch 1 before the next pass, with
+    // node 0 leading again and still no report of the new epoch.
+    {
+        let partition = &mut inner.items.make_mut(0, WITHOUT_OP).unwrap().topics[0].partitions[0];
+        partition.members = Some(consensus::ReplicaSet::new(&[0, 1]).unwrap());
+        partition.configuration_epoch = 1;
+        partition.epoch_view = 0;
+    }
+    let moved: Streams = inner.into();
+
+    // The cutoff sits after the epoch-0 sighting but before this pass, so an
+    // inherited epoch-0 timestamp would read as long-unreported and alarm.
+    let later = first_seen + Duration::from_secs(10);
+    let counts = full_pass(
+        &moved,
+        &live,
+        later,
+        Some(first_seen + Duration::from_secs(5)),
+        &mut pass,
+        1,
+    )
+    .0;
+    assert_eq!(
+        counts,
+        PartitionReplication::default(),
+        "the moved partition is freshly sighted in its new epoch, not long-unreported"
+    );
+    assert_eq!(
+        pass.unreported.since.get(&(
+            namespace.inner(),
+            moved.created_revision_for_namespace(namespace).unwrap(),
+            1,
+        )),
+        Some(&later),
+        "its first epoch-1 sighting is this pass, not the inherited epoch-0 time"
     );
 }
