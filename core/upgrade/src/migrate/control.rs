@@ -66,8 +66,9 @@ pub enum Action {
     Resume,
     /// Cancel before the grant intent is durable.
     Abort,
-    /// Discard an undeliverable pending destination revocation after the
-    /// destination was wiped or rebuilt.
+    /// Discard a pending destination revocation that can never be delivered,
+    /// for example when the destination was wiped or rebuilt, or its close can
+    /// no longer be found on an otherwise reachable destination.
     DiscardRevocation,
     /// Archive the source disks after verification.
     Retire,
@@ -473,7 +474,7 @@ pub fn summary(deployment: &Deployment) -> Result<Option<String>> {
     let pending = if plan.not_started() && plan.terminal == Some(Terminal::Cancelled) {
         " Capture did not start. Both reservations are released."
     } else if revocation_pending(&path, &plan)? {
-        " Destination revocation pending. Run resume to deliver it, or migrate --discard-revocation if the destination was wiped."
+        " Destination revocation pending. Run resume to deliver it, or migrate --discard-revocation if it can never be delivered, such as a wiped or rebuilt destination or a close that resume can no longer find."
     } else if plan.outstanding_migration().is_some() && plan.migration_prepared {
         " Not sent yet. Run resume to continue it."
     } else if plan.outstanding_migration().is_some() {
@@ -1506,6 +1507,10 @@ async fn execute_intent(
             // release both reservations while an earlier copy still commits, so
             // leave the plan open for the operator to resume.
             if uncertain && !MigrationError::capture_refusal_is_final(&error) {
+                tracing::warn!(
+                    %error,
+                    "Both reservations stay held while this capture is dispatched. migrate --abort cannot release them yet. Clear the refused cause on the source, then resume"
+                );
                 return Err(MigrationError::Client(error));
             }
             let cancelling = current.cancel_requested;
@@ -1758,6 +1763,7 @@ impl MigrationError {
                 | IggyError::ClusterMigrationProducerState
                 | IggyError::ClusterMigrationUnsupportedProfile
                 | IggyError::ClusterOperationFinished
+                | IggyError::ClusterActivationLevelMismatch
                 | IggyError::ClusterMigrated
         ) {
             Self::CaptureRejected(error)
@@ -1769,13 +1775,16 @@ impl MigrationError {
     /// Whether a capture refusal is final for its request id and expected
     /// revision, so an earlier copy of the same begin request can never commit.
     /// A catalog refusal is not final: a client can remove its cause without
-    /// moving the cluster revision that the request names.
+    /// moving the cluster revision that the request names. An activation level
+    /// mismatch is final: reaching the expected level commits a record that
+    /// moves the revision the request names, so the mismatch cannot clear at it.
     const fn capture_refusal_is_final(error: &IggyError) -> bool {
         matches!(
             error,
             IggyError::InvalidCommand
                 | IggyError::ClusterRevisionChanged
                 | IggyError::ClusterOperationFinished
+                | IggyError::ClusterActivationLevelMismatch
                 | IggyError::ClusterMigrated
         )
     }
