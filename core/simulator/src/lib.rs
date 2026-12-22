@@ -47,6 +47,7 @@ mod executor;
 mod geo;
 pub mod geo_fuzz;
 pub mod geo_world;
+mod moved_copies;
 pub mod network;
 pub mod packet;
 mod ready_queue;
@@ -78,7 +79,7 @@ use iggy_common::{Durability, IggyError, StorageIncarnation};
 use message_bus::MessageBus;
 use message_bus::installer::conn_info::{ClientConnMeta, ClientTransportKind};
 use metadata::impls::metadata::StreamsFrontend;
-use metadata::stm::cluster::MoveRecord;
+use moved_copies::{release_moved_copies, reload_stranded_copies};
 use network::Network;
 use packet::{PacketSimulatorOptions, ProcessId};
 use partitions::{
@@ -1180,10 +1181,6 @@ impl Simulator {
     /// # Panics
     /// As [`Self::step`].
     pub fn step_with_senders(&mut self) -> Vec<(u8, Message<ReplyHeader>)> {
-        // Ahead of this step's own traffic, so a driver sees replies in delivery
-        // order rather than the order a handshake happened to interrupt.
-        let mut client_replies = std::mem::take(&mut self.deferred_client_replies);
-
         // Phase 0: Fire the pumps' consensus-tick timers (view change,
         // retransmits) and run them to quiescence. Crashed replicas have no
         // live pump tasks, so they are skipped implicitly.
@@ -1192,6 +1189,16 @@ impl Simulator {
         self.executor.advance_time(CONSENSUS_TICK_INTERVAL);
         self.run_pumps();
         self.persist_retirements();
+        self.exchange_packets()
+    }
+
+    /// Phases 1 to 3 of [`Self::step_with_senders`] without the consensus tick
+    /// of phase 0. The network time advances, but the replica clocks do not,
+    /// so no timer of a pump fires.
+    fn exchange_packets(&mut self) -> Vec<(u8, Message<ReplyHeader>)> {
+        // Ahead of this step's own traffic, so a driver sees replies in delivery
+        // order rather than the order a handshake happened to interrupt.
+        let mut client_replies = std::mem::take(&mut self.deferred_client_replies);
 
         // Phase 1: Deliver ready packets from the network into the shard
         // routers. `dispatch` classifies and enqueues onto the owning
@@ -1673,7 +1680,7 @@ impl Simulator {
                 }
             }
             release_moved_copies(replica, node, &moves, now);
-            rebuild_stranded_copies(replica, self.initial_voters, now);
+            reload_stranded_copies(replica, self.initial_voters, now);
             for ((shard, reports), cleanup) in replica
                 .shards
                 .iter()
@@ -2707,9 +2714,6 @@ const TRANSITION_REPORT_INTERVAL_MICROS: u64 = 500_000;
 /// The report key of a static disk binding, which no operation uses.
 const STATIC_DISK_REPORT: u64 = 0;
 
-/// How long the server reconciler keeps a copy its move left behind.
-const STRANDED_COPY_GRACE_MICROS: u64 = 30_000_000;
-
 /// Whether a report for operation `operation_id` may go out at `now`,
 /// recording it when it may.
 fn transition_report_due(replica: &SimReplica, operation_id: u64, now: u64) -> bool {
@@ -2746,89 +2750,6 @@ fn report_static_disk(replica: &SimReplica, node: u8, nodes: u8, now: u64) {
             incarnation: replica.storage_incarnation.into(),
         },
     ));
-}
-
-/// Drops the copy of every partition whose move confirmed without this
-/// node once every target member witnessed it, and reports the release
-/// until metadata records it.
-fn release_moved_copies(replica: &SimReplica, node: u8, moves: &[MoveRecord], now: u64) {
-    for record in moves {
-        let server::SourceCopyDuty::Release(record) = server::copy_duty(record.clone(), node)
-        else {
-            continue;
-        };
-        drop_partition_copy(replica, IggyNamespace::from_raw(record.namespace));
-        if transition_report_due(replica, record.operation_id, now) {
-            replica.shards[0].forward_metadata_submit(
-                shard::MetadataSubmit::ReportClusterTransition(
-                    record.release_report(node, disk_incarnation(node).into()),
-                ),
-            );
-        }
-    }
-}
-
-/// Rebuilds a copy its move left behind, after the server's grace, so it
-/// comes back as a copy of the target.
-fn rebuild_stranded_copies(replica: &SimReplica, static_nodes: u8, now: u64) {
-    let streams = replica.shards[0].plane.metadata().mux_stm.streams();
-    let mut left_behind = BTreeSet::new();
-    for shard in &replica.shards {
-        let partitions = shard.plane.partitions();
-        left_behind.extend(partitions.namespaces().copied().filter(|namespace| {
-            partitions.peek_by_ns(namespace).is_some_and(|partition| {
-                let consensus = partition.consensus();
-                let committed_voter_epoch = streams
-                    .with_committed_partition(*namespace, |committed| {
-                        committed
-                            .replica_set(static_nodes)
-                            .member(consensus.node_id())
-                            .map(|_| committed.configuration_epoch)
-                    })
-                    .flatten();
-                server::left_behind_copy(
-                    streams.partition_move(*namespace).as_ref(),
-                    consensus.is_learner(),
-                    consensus.configuration_epoch(),
-                    committed_voter_epoch,
-                )
-            })
-        }));
-    }
-    let mut stranded = replica.stranded_copies.borrow_mut();
-    stranded.retain(|namespace, _| left_behind.contains(namespace));
-    for namespace in left_behind {
-        let since = *stranded.entry(namespace).or_insert(now);
-        if now.saturating_sub(since) < STRANDED_COPY_GRACE_MICROS {
-            continue;
-        }
-        stranded.remove(&namespace);
-        drop_partition_copy(replica, namespace);
-        replica.deferred_partitions.borrow_mut().insert(namespace);
-    }
-}
-
-/// Removes this node's copy of `namespace` with its stores, as the server
-/// deletes the partition directory.
-fn drop_partition_copy(replica: &SimReplica, namespace: IggyNamespace) {
-    replica
-        .partition_shard(namespace)
-        .plane
-        .partitions()
-        .remove(&namespace);
-    if let Some((incarnation, _)) = replica
-        .partition_superblocks
-        .borrow_mut()
-        .remove(&namespace)
-    {
-        partition_wal::remove(&replica.partition_storage, namespace, incarnation);
-    }
-    replica.partition_logs.borrow_mut().remove(&namespace);
-    replica
-        .unsynced_partition_logs
-        .borrow_mut()
-        .remove(&namespace);
-    replica.pending_history.borrow_mut().remove(&namespace);
 }
 
 fn materialise_partition(

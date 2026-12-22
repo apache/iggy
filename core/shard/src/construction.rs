@@ -170,8 +170,11 @@ where
                 count: senders.len(),
             })?;
         let nonce_seed = boot_nonce(metadata.consensus.as_ref());
-        // Metadata admits a stream's wrap set with the keys its partitions open.
-        let metadata = metadata.with_stream_key_context(partitions.key_context());
+        // Metadata admits a stream's wrap set with the keys its partitions
+        // open, and places partitions on the readiness this shard reports.
+        let metadata = metadata
+            .with_stream_key_context(partitions.key_context())
+            .with_readiness_coordinator();
         let poll_completions = poll::completion::PollCompletionLane::new(
             poll_completion_capacity,
             &metrics,
@@ -555,8 +558,11 @@ where
             partitions.config().disk_io,
         );
         let nonce_seed = boot_nonce(metadata.consensus.as_ref());
-        // Metadata admits a stream's wrap set with the keys its partitions open.
-        let metadata = metadata.with_stream_key_context(partitions.key_context());
+        // Metadata admits a stream's wrap set with the keys its partitions
+        // open, and places partitions on the readiness this shard reports.
+        let metadata = metadata
+            .with_stream_key_context(partitions.key_context())
+            .with_readiness_coordinator();
         let plane = MuxPlane::new(variadic!(metadata, partitions));
         let ShardIdentity { id, name } = identity;
         let host: Rc<dyn ShardHost> = Rc::new(NoopHost);

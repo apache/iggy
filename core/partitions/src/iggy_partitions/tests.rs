@@ -25,14 +25,15 @@
 
 use super::*;
 
+use crate::handover::GroupCut;
 use crate::journal::{BodyPosition, EvictedHeader, MessageLookup};
 use crate::repair_memory::LOW_WATERMARK_DIVISOR;
 use crate::{DiskSample, FreeSpaceReserve};
 use crate::{RepairRingBudget, Segment};
 use bytes::Bytes;
-use consensus::LocalPipeline;
+use consensus::{ConfigurationEpoch, GroupConfiguration, LocalPipeline, ReplicaSet, Sequencer};
 use iggy_binary_protocol::Operation;
-use iggy_common::{IggyByteSize, PartitionStats, PollingStrategy};
+use iggy_common::{IggyByteSize, PartitionStats, PollingStrategy, StorageIncarnation};
 use journal::Journal as _;
 use message_bus::IggyMessageBus;
 
@@ -48,6 +49,7 @@ use server_common::{
 use std::fmt::Debug;
 use std::ops::RangeInclusive;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id, Record};
 use tracing::{Event, Metadata, Subscriber};
@@ -864,6 +866,87 @@ fn given_commits_waiting_for_the_writer_when_resolving_segment_delete_should_set
             "count {count} resolves to a sealed segment, which the waiting commits cannot change"
         );
     }
+}
+
+/// Commits a cut of `partition` to a new configuration, which seals this copy
+/// as the source of the move.
+async fn seal_as_source(partition: &mut IggyPartition<IggyMessageBus>, config: &PartitionsConfig) {
+    partition
+        .register_builtin_state_machines()
+        .expect("registers the handover");
+    partition.begin_handover_drain(Instant::now() + Duration::from_secs(60));
+    let target = GroupConfiguration::new(
+        ConfigurationEpoch::from(1),
+        ReplicaSet::new(&[0, 1, 3]).expect("members"),
+        &[100, 101, 103].map(StorageIncarnation::from),
+    )
+    .expect("target");
+    let cut = GroupCut {
+        authorized_op: 1,
+        source_epoch: ConfigurationEpoch::STATIC,
+        target,
+        designated: 0,
+    };
+    let request = partition.cut_request(&cut, 2).expect("cut request");
+    Box::pin(partition.on_request(request, None)).await;
+    let op = partition.consensus().sequencer().current_sequence();
+    partition.consensus().advance_commit_max(op);
+    partition.commit_journal(config).await;
+    partition.end_handover_drain();
+    assert!(
+        partition.sealed_source(),
+        "the committed cut seals the source"
+    );
+}
+
+/// A sealed source handed its history to the move target, so resolving a
+/// segment delete on it must report the copy as lagging rather than truncate
+/// against history it no longer owns.
+#[compio::test]
+async fn given_a_sealed_source_when_resolving_segment_delete_should_report_lagging() {
+    const SEALED_END: u64 = 9;
+    let namespace = IggyNamespace::new(1, 1, 0);
+    let segment_size = IggyByteSize::from(1024 * 1024);
+    let config = PartitionsConfig {
+        messages_required_to_save: 1,
+        size_of_messages_required_to_save: segment_size,
+        disk_io: server_common::disk_io::DiskIo::Buffered,
+        validate_checksum: false,
+        segment_size,
+        preallocate_segments: false,
+        key_context: Arc::default(),
+        path_layout: crate::PartitionPathLayout::default(),
+    };
+    let partitions = IggyPartitions::new(ShardId::new(0), config.clone());
+    partitions.insert(namespace, build_replicated_partition(namespace));
+    {
+        let partition = partitions.get_mut_by_ns(&namespace).unwrap();
+        let first = &mut partition.log.segments_mut()[0];
+        first.end_offset = SEALED_END;
+        first.sealed = true;
+        partition.log.add_persisted_segment(
+            Segment::new(SEALED_END + 1, segment_size),
+            SegmentStorage::default(),
+            None,
+            None,
+        );
+    }
+    assert_eq!(
+        partitions
+            .segment_delete_resolution(&namespace, 1)
+            .map(|(up_to_offset, lagging, _)| (up_to_offset, lagging)),
+        Some((Some(SEALED_END), false)),
+        "a converged primary resolves the sealed segment"
+    );
+
+    seal_as_source(partitions.get_mut_by_ns(&namespace).unwrap(), &config).await;
+    assert_eq!(
+        partitions
+            .segment_delete_resolution(&namespace, 1)
+            .map(|(_, lagging, _)| lagging),
+        Some(true),
+        "a sealed source reports itself lagging"
+    );
 }
 
 /// A shard whose repair rings share `bytes_max`, holding a replicated

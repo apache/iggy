@@ -27,8 +27,8 @@ use super::{
     rotate_sweep_to_cursor, spent_repair_ring_transfer_peer, split_local_actions, status_entry,
     superblock_wedged,
 };
-use crate::next_repair_peer;
 use crate::prepare_repair::PreparesRequest;
+use crate::{commit_batch, next_repair_peer};
 
 use crate::shards_table::ShardsTable;
 use crate::vsr_dispatch::{dispatch_partition_journal_actions, dispatch_vsr_actions};
@@ -868,6 +868,13 @@ where
             self.note_primary_lost(namespace, consensus.view());
         }
         self.tick_group_consensus(namespace, partition, sweep).await;
+        // Learners get no prepares. Send each new commit, including the cut,
+        // without waiting for the heartbeat or the next handover pass.
+        if consensus.is_learner() {
+            self.confirm_staged_history(partition).await;
+        } else if !consensus.learners().is_empty() {
+            commit_batch::queue_learner_commit(&self.commit_outbox, consensus);
+        }
         let ControlFlow::Continue(stalled) = self.stalled_repair(namespace, sweep).await else {
             return;
         };

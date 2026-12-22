@@ -680,6 +680,65 @@ async fn install_reconnected_owner(owner: &TestShard) {
     install_group_owner(partition, &config, installation).await;
 }
 
+/// The in-place answer to a partition read that this shard neither holds
+/// nor defers.
+async fn partition_read_reply(owner: &TestShard, read: PartitionRead) -> PartitionReadReply {
+    let (reply, replies) = channel(1);
+    owner
+        .on_partition_read(namespace(), read, reply, None)
+        .await;
+    replies.try_recv().expect("the read answers at once")
+}
+
+/// The reads that carry a partition's read authority without reading its
+/// messages: the gate that stops a stale copy from reading must stop these too.
+const AUTHORITY_READS: [fn() -> PartitionRead; 2] = [
+    || PartitionRead::Primary,
+    || PartitionRead::ResolveSegmentDeleteOffset { count: 1 },
+];
+
+/// A sealed source has handed the partition to its target, so it must not
+/// name itself the primary or resolve a segment delete: both carry read
+/// authority the source no longer holds.
+#[compio::test]
+async fn given_a_sealed_source_when_asked_for_the_primary_or_a_segment_delete_offset_should_refuse()
+{
+    for make in AUTHORITY_READS {
+        let owner = owner(&["first"]).await;
+        seal_source(&owner).await;
+        let read = make();
+        let label = format!("{read:?}");
+        assert!(
+            matches!(
+                partition_read_reply(&owner, read).await,
+                PartitionReadReply::Rejected(IggyError::TransientNotAccepted)
+            ),
+            "a sealed source must refuse {label}"
+        );
+    }
+}
+
+/// A copy whose history this fence deleted no longer owns the incarnation it
+/// served, so a primary lookup and the segment-delete offset must report the
+/// history as gone rather than answer from the stale copy.
+#[compio::test]
+async fn given_deleted_history_when_asked_for_the_primary_or_a_segment_delete_offset_should_refuse()
+{
+    for make in AUTHORITY_READS {
+        let owner = owner(&["first"]).await;
+        delete_fixture_history(&owner).await;
+        let read = make();
+        let label = format!("{read:?}");
+        assert!(
+            matches!(
+                partition_read_reply(&owner, read).await,
+                PartitionReadReply::Rejected(IggyError::HistoryUnavailable)
+            ),
+            "a deleted history must refuse {label}"
+        );
+    }
+}
+
 #[compio::test]
 async fn given_a_parked_poll_when_its_partition_leaves_the_shard_should_answer_once_without_a_maintenance_pass()
  {
