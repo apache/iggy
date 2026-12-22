@@ -195,9 +195,9 @@ internal static class ConnectionString
                     ParseBoolean(name, value);
                     break;
                 case "client_rack":
-                    if (value.Length == 0)
+                    if (value.Trim().Length == 0)
                     {
-                        throw new FormatException($"Option \"{name}\" must not be empty.");
+                        throw new FormatException($"Option \"{name}\" must not be empty or blank.");
                     }
                     clientRack = value;
                     break;
