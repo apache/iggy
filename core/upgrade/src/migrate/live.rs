@@ -89,6 +89,18 @@ pub(super) const fn grant_target_changed(error: &MigrationError) -> bool {
     matches!(error, MigrationError::Changed(_))
 }
 
+/// Translate a failed Close-operation lookup during revocation. A not-found
+/// operation is not proof the Close will never commit, so the revocation stays
+/// pending and keeps its signing key for a later resume to deliver, rather than
+/// recording a false delivery; any other error propagates.
+pub(super) fn close_operation_missing(error: IggyError) -> MigrationError {
+    if matches!(error, IggyError::ClusterOperationNotFound) {
+        MigrationError::Pending
+    } else {
+        error.into()
+    }
+}
+
 pub(super) struct Destination<'a> {
     pub target: &'a Deployment,
     pub settings: &'a Settings,
@@ -361,19 +373,7 @@ impl<'a> Deployments<'a> {
             .await
         {
             Ok(operation) => operation,
-            Err(IggyError::ClusterOperationNotFound) => {
-                control::write_close_revocation(
-                    &self.directory,
-                    plan,
-                    close_request,
-                    None,
-                    RevocationState::Delivered,
-                    None,
-                )?;
-                control::remove_signing_key(&self.directory, plan.plan.id)?;
-                return Ok(());
-            }
-            Err(error) => return Err(error.into()),
+            Err(error) => return Err(close_operation_missing(error)),
         };
         if operation.observation.observer_role != ClusterObserverRole::Primary {
             return Err(MigrationError::Pending);
@@ -1910,5 +1910,17 @@ mod tests {
         assert!(!grant_target_changed(&MigrationError::Client(
             IggyError::ClusterOperationNotFound
         )));
+    }
+
+    #[test]
+    fn given_a_missing_close_operation_when_revoking_should_stay_pending_not_delivered() {
+        assert!(matches!(
+            close_operation_missing(IggyError::ClusterOperationNotFound),
+            MigrationError::Pending
+        ));
+        assert!(matches!(
+            close_operation_missing(IggyError::Disconnected),
+            MigrationError::Client(IggyError::Disconnected)
+        ));
     }
 }
