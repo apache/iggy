@@ -284,6 +284,31 @@ where
             .map(|(_, source)| source.clone())
     }
 
+    /// Whether a peer manifest of `origin` may be committed: refuse and log
+    /// one whose writer is not the followed cluster of `identity`.
+    fn peer_manifest_writer_followed(
+        &self,
+        identity: IdentityBracket,
+        namespace: IggyNamespace,
+        origin: &str,
+        manifest: &PartitionManifest,
+    ) -> bool {
+        if manifest_writer_followed(identity, manifest.writer.cluster_uid) {
+            return true;
+        }
+        self.metrics.record_peer_manifest_refused(origin);
+        tracing::warn!(
+            shard = self.id,
+            namespace_raw = namespace.inner(),
+            origin,
+            followed = ?identity,
+            writer = ?manifest.writer.cluster_uid,
+            "a peer manifest names a writer other than the cluster this node follows; the shadow \
+             partition keeps the log it has"
+        );
+        false
+    }
+
     /// Read `manifests` from the peer's store in the detached tasks of
     /// [`peer_manifest_passes`], and send the results of each task back to
     /// this shard's pump once that task ends.
@@ -371,6 +396,20 @@ where
                     "the identity object of the geo peer did not name the cluster this node reads \
                      before and after the manifest read; the next listing reads it again"
                 );
+                return;
+            }
+            // A node of the retired cluster that still runs can store a
+            // manifest of its own writer after its successor took the store
+            // over. The peer follows the successor now, so adopting the
+            // retired writer's manifest would put the retired cluster's
+            // messages into the shadow at offsets the successor fills with
+            // other messages. Commit only a manifest of the followed cluster.
+            if !self.peer_manifest_writer_followed(
+                finished.identity,
+                finished.namespace,
+                &finished.origin,
+                &manifest,
+            ) {
                 return;
             }
             let Some(partition) = self
@@ -573,4 +612,59 @@ async fn read_peer_manifests(
             identity,
         })
         .collect()
+}
+
+/// Whether a peer manifest whose writer is `writer_cluster_uid` may be
+/// committed under the identity `bracket` that the reads around it found. The
+/// reads name the cluster this node follows; a manifest of another writer is
+/// one a retired cluster stored before, or after a successor took over, and a
+/// shadow that adopts it diverges from the followed cluster's log.
+const fn manifest_writer_followed(bracket: IdentityBracket, writer_cluster_uid: u128) -> bool {
+    // A manifest of a build that recorded no writer reads as cluster_uid 0;
+    // adopt it, so an older-format manifest is still followed.
+    if writer_cluster_uid == 0 {
+        return true;
+    }
+    match bracket {
+        IdentityBracket::Held(cluster_uid) => writer_cluster_uid == cluster_uid,
+        IdentityBracket::Moved | IdentityBracket::Unread => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FOLLOWED: u128 = 0x0a0a;
+    const RETIRED: u128 = 0x0b0b;
+
+    #[test]
+    fn given_a_manifest_of_the_followed_cluster_when_checking_the_writer_should_accept_it() {
+        assert!(manifest_writer_followed(
+            IdentityBracket::Held(FOLLOWED),
+            FOLLOWED
+        ));
+    }
+
+    #[test]
+    fn given_a_manifest_of_another_writer_when_checking_the_writer_should_refuse_it() {
+        // The retired cluster still running stores its own writer after the
+        // successor FOLLOWED took the store over.
+        assert!(!manifest_writer_followed(
+            IdentityBracket::Held(FOLLOWED),
+            RETIRED
+        ));
+    }
+
+    #[test]
+    fn given_an_unheld_identity_when_checking_the_writer_should_refuse_it() {
+        assert!(!manifest_writer_followed(IdentityBracket::Moved, FOLLOWED));
+        assert!(!manifest_writer_followed(IdentityBracket::Unread, FOLLOWED));
+    }
+
+    #[test]
+    fn given_a_manifest_without_a_writer_when_checking_the_writer_should_accept_it() {
+        // An older-format manifest records no writer, which reads as 0.
+        assert!(manifest_writer_followed(IdentityBracket::Held(FOLLOWED), 0));
+    }
 }
