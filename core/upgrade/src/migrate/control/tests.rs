@@ -329,10 +329,15 @@ async fn given_an_archived_decision_when_both_signatures_name_one_disk_should_re
 
 #[tokio::test]
 async fn given_a_denied_capture_when_aborting_should_release_both_guards_without_a_new_capture() {
+    assert!(matches!(
+        MigrationError::from_capture(IggyError::ClusterMigrated),
+        MigrationError::CaptureRejected(_)
+    ));
     for refusal in [
         IggyError::InvalidCommand,
         IggyError::ClusterHistoryFull,
         IggyError::ClusterRevisionChanged,
+        IggyError::ClusterMigrated,
     ] {
         assert_capture_refusal_releases_guards(refusal).await;
     }
@@ -381,6 +386,58 @@ async fn assert_capture_refusal_releases_guards(refusal: IggyError) {
     assert_eq!(world.captures, 1);
     ensure_available(&source).expect("source");
     ensure_available(&target).expect("target");
+}
+
+#[tokio::test]
+async fn given_a_resent_capture_when_refused_by_a_catalog_change_should_keep_the_plan_open() {
+    let directory = tempdir().expect("directory");
+    let source = deployment(directory.path(), "source");
+    let target = deployment(directory.path(), "target");
+    let mut journal = accepted(&source.journal.join(DIRECTORY));
+    let plan = journal.state().open_plan().expect("plan");
+    reserve(
+        journal.directory(),
+        plan,
+        &mut lock(&source).expect("lock"),
+        plan.plan.source.uid,
+    )
+    .expect("source");
+    reserve(
+        journal.directory(),
+        plan,
+        &mut lock(&target).expect("lock"),
+        plan.plan.target.uid,
+    )
+    .expect("target");
+    // Dispatch the capture, then lose the reply, so a resume cannot know whether
+    // the first copy reached the source.
+    let mut world = Fake {
+        fail: Some(Effect::Capture),
+        ..Fake::default()
+    };
+    assert!(matches!(
+        drive(&mut journal, &mut world, false).await,
+        Err(MigrationError::Pending)
+    ));
+    drop(journal);
+    let (mut reopened, _) = Journal::open(&source.journal.join(DIRECTORY)).expect("reopen");
+    // The re-sent capture is refused by a catalog cause a client can undo without
+    // moving the cluster revision, so the refusal is not final for this request.
+    let mut resent = Fake {
+        capture_failure: Some(IggyError::ClusterMigrationUnsupportedProfile),
+        ..Fake::default()
+    };
+    assert!(matches!(
+        drive(&mut reopened, &mut resent, false).await,
+        Err(MigrationError::Client(error))
+            if error.as_code() == IggyError::ClusterMigrationUnsupportedProfile.as_code()
+    ));
+    assert_eq!(resent.captures, 1);
+    // Keep the plan open and both deployments reserved: releasing now could
+    // strand a first copy that still commits.
+    assert!(reopened.state().open_plan().is_some());
+    assert!(ensure_available(&source).is_err());
+    assert!(ensure_available(&target).is_err());
 }
 
 #[tokio::test]
