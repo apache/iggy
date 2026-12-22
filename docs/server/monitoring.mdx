@@ -45,6 +45,7 @@ Two series show whether deferred reads, such as the fetches of the SDK readers, 
 |--------|------|----------------|
 | `deferred_poll_inflight_bytes` | gauge | Bytes that the running deferred reads of the shard reserve |
 | `deferred_poll_read_waits_total` | counter | Deferred reads that waited for room in those bytes |
+| `deferred_poll_replica_reads_total` | counter | Rack-local fetches the shard admitted without needing the partition primary |
 
 Direct I/O and object store reads share one cache per shard. The local counters distinguish reads from disk, cache hits and the first use of data fetched ahead. A request can share a disk read with another poll, so requested bytes and device traffic can differ.
 
