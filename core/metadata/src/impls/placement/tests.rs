@@ -1015,6 +1015,33 @@ fn given_a_full_receiver_and_an_offline_node_when_placing_two_copies_should_use_
 }
 
 #[test]
+fn given_a_topic_without_a_factor_when_too_few_nodes_are_ready_should_refuse() {
+    let mut placement = PlacementState::default();
+    // Node 2 is down and node 0 is draining, so node 1 is the only node that
+    // can both lead and acknowledge a write.
+    placement.observe_replicas(0, &[true, true, false], 0, 0);
+    let mut counts = PlacementCounts::new(3);
+    counts.draining = node_mask(&[0]);
+    assert_eq!(
+        placement.select(&mut counts, 0, None),
+        Err(IggyError::TransientNotAccepted),
+        "an all-nodes topic needs a write quorum of ready or confirmed nodes"
+    );
+}
+
+#[test]
+fn given_a_topic_without_a_factor_when_a_write_quorum_is_ready_should_place_it() {
+    let mut placement = PlacementState::default();
+    placement.observe_replicas(0, &[true, true, false], 0, 0);
+    let mut counts = PlacementCounts::new(3);
+    assert_eq!(
+        placement.select(&mut counts, 0, None),
+        Ok((Vec::new(), 0)),
+        "two ready nodes of three meet the write quorum"
+    );
+}
+
+#[test]
 fn given_imbalance_outside_a_group_when_rebalancing_should_move_only_to_a_member() {
     const NODES: u8 = 5;
     let streams = Streams::default();

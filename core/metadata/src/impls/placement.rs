@@ -413,6 +413,17 @@ impl PlacementState {
             .min_by_key(|node| (load(*node), *node))
             .ok_or(IggyError::TransientNotAccepted)?;
         let Some(factor) = replication_factor else {
+            // An all-nodes topic stores on every node, so its write quorum spans
+            // all of them. The follower loop below never runs for it, so count
+            // the nodes that can acknowledge a write here instead.
+            let acknowledging = (0..nodes)
+                .filter(|&node| {
+                    !drained(node) && (ready(node) || self.followers & node_mask(&[node]) != 0)
+                })
+                .count();
+            if acknowledging < quorum_replication(nodes) {
+                return Err(IggyError::TransientNotAccepted);
+            }
             counts.record(None, u32::from(primary));
             return Ok((Vec::new(), u32::from(primary)));
         };
