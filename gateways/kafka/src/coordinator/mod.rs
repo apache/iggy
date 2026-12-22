@@ -103,6 +103,12 @@ const DEFAULT_ANNOUNCE_EVERY: Duration = Duration::from_mins(10);
 /// counts as gone. Leaves an owner time to announce itself again after an outage of Iggy.
 const DEFAULT_OWNER_LIFETIME: Duration = Duration::from_mins(15);
 
+/// How long a new controller adds no partitions to a topic.
+///
+/// The one before it can have begun to add some just before. By then that ended, so the count that
+/// the new one reads has them. `CreatePartitions` asserts that the limits of its writes fit in it.
+pub const DEFAULT_CONTROLLER_HANDOVER: Duration = Duration::from_secs(25);
+
 /// The first pause, and the longest, before a failed announcement goes again. Until one lands,
 /// the other gateways send the partition's groups to its last owner.
 const ANNOUNCE_RETRY_FIRST: Duration = Duration::from_secs(1);
@@ -164,6 +170,9 @@ pub struct CoordinationConfig {
     /// How far the last announcement of an owner can be from the last of all gateways before the
     /// owner counts as gone. Longer than `announce_every`, and the same on every gateway.
     pub owner_lifetime: Duration,
+    /// How long after it became the controller a gateway adds no partitions to a topic. Only a test
+    /// sets less than [`DEFAULT_CONTROLLER_HANDOVER`].
+    pub controller_handover: Duration,
 }
 
 impl CoordinationConfig {
@@ -185,6 +194,7 @@ impl Default for CoordinationConfig {
             removals_per_append: DROPS_PER_APPEND,
             announce_every: DEFAULT_ANNOUNCE_EVERY,
             owner_lifetime: DEFAULT_OWNER_LIFETIME,
+            controller_handover: DEFAULT_CONTROLLER_HANDOVER,
         }
     }
 }
@@ -537,12 +547,35 @@ impl Coordination {
     /// Whether this gateway is the controller. Another gateway can have announced log partition 0
     /// since the last read here, so this reads the announcements to the end first, by `deadline`.
     pub async fn is_controller(&self, deadline: Instant) -> bool {
+        self.controller_since(deadline).await.is_some()
+    }
+
+    /// Whether this gateway is the controller, and was for `controller_handover` before `read_at`.
+    /// Then the partition count of a topic that it read at `read_at` counts those that a controller
+    /// before it added. Makes sure of that by `deadline`, as [`Self::is_controller`].
+    pub async fn controls_since(&self, read_at: Instant, deadline: Instant) -> bool {
+        self.controller_since(deadline)
+            .await
+            .is_some_and(|since| since + self.config.controller_handover <= read_at)
+    }
+
+    /// When this gateway learned that it is the controller. `None` when it is not, or when the
+    /// announcements do not read to their end by `deadline`.
+    async fn controller_since(&self, deadline: Instant) -> Option<Instant> {
         let read = timeout_at(deadline, self.read_owners(Duration::ZERO)).await;
         if let Err(error) = read.unwrap_or(Err(BridgeError::Timeout)) {
             warn!(%error, "could not read the coordinator announcements; refusing a topic change");
-            return false;
+            return None;
         }
-        self.controller() == Some(self.node_id)
+        let owners = self.owners();
+        let controller = owners.controller(self.node_id, |partition, claim| {
+            self.serves_claim(partition, claim)
+        });
+        if controller == Some(self.node_id) {
+            owners.controller_since()
+        } else {
+            None
+        }
     }
 
     /// Warns, once per gateway, that `node_id` owns partitions but a listener of this gateway does

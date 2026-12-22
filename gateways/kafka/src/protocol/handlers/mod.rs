@@ -66,6 +66,7 @@ use tokio::time::Instant;
 
 use crate::auth::{AuthenticatedPrincipal, TopicReads};
 use crate::bridge::BridgeError;
+use crate::coordinator::Coordination;
 use crate::error::{KafkaProtocolError, Result};
 use crate::protocol::api::{
     API_KEY_ALTER_CONFIGS, API_KEY_API_VERSIONS, API_KEY_CREATE_PARTITIONS, API_KEY_CREATE_TOPICS,
@@ -188,14 +189,9 @@ pub(crate) async fn is_controller(
     brokers: &Brokers,
     deadline: Instant,
 ) -> bool {
-    // Without the coordinator log, or without another gateway in its list, each gateway is its own
-    // controller.
-    let Some(coordination) = &state.coordination else {
+    let Some(coordination) = shared_control(state, brokers) else {
         return true;
     };
-    if brokers.peers.is_empty() {
-        return true;
-    }
     let placement = coordination.placement();
     let Some(controller) = brokers.controller(&placement) else {
         if let Some(unlisted) = placement.controller() {
@@ -204,6 +200,18 @@ pub(crate) async fn is_controller(
         return false;
     };
     controller == brokers.node_id && coordination.is_controller(deadline).await
+}
+
+/// What decides which gateway of `brokers` is the controller. `None` when this one always is:
+/// without the coordinator log, or without another gateway in its list.
+pub(crate) fn shared_control<'a>(
+    state: &'a GatewayState,
+    brokers: &Brokers,
+) -> Option<&'a Arc<Coordination>> {
+    state
+        .coordination
+        .as_ref()
+        .filter(|_| !brokers.peers.is_empty())
 }
 
 /// Whether a request carries a transactional id, which this gateway never serves.

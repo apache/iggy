@@ -494,6 +494,10 @@ cargo run -p iggy-gateway-kafka
   crash. When the controller is gone and no gateway can load partition 0, another gateway becomes
   the controller within 25 minutes. It is the one with the lowest node id that owns another
   partition. A gateway that lists no other gateway is always the controller.
+- A new controller answers `NOT_CONTROLLER` (41) to CreatePartitions for its first 25 seconds, so
+  that it does not add partitions a second time beside the controller before it. This is so after
+  each restart of the controller, and also when the gateways first start. The Java admin client
+  retries for 60 seconds by default. A client that gives up sooner needs a second call.
 - The bridge's Iggy user creates the topics `coordinators` and `coordinator_owners` and the Iggy
   consumer group `kafka-gateways` in the stream `<default stream>.meta`, where the cluster id
   lives. It needs `manage_topics` there, or an operator creates the topics first and grants it

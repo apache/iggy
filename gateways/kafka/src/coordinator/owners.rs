@@ -28,6 +28,8 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
+use tokio::time::Instant;
+
 use crate::coordinator::PARTITIONS;
 use crate::coordinator::record::Announcement;
 
@@ -46,7 +48,13 @@ pub struct Owners {
     last: u64,
     /// How far the last announcement of an owner can be from the last of all gateways.
     lifetime: Duration,
+    /// The controller that every gateway names once it read this far, and when this one did.
+    named: Option<(Named, Instant)>,
 }
+
+/// The node id of the controller, and its claim when it owns log partition 0. A gateway that starts
+/// again, or that takes the partition back, comes with a new claim.
+type Named = (u16, Option<u64>);
 
 #[derive(Debug, Clone, Copy)]
 struct Owner {
@@ -64,6 +72,7 @@ impl Owners {
             first: None,
             last: 0,
             lifetime,
+            named: None,
         }
     }
 
@@ -103,6 +112,10 @@ impl Owners {
                 },
             );
         }
+        let named = self.named_by_all();
+        if self.named.map(|(before, _)| before) != named {
+            self.named = named.map(|named| (named, Instant::now()));
+        }
     }
 
     /// The gateway that owns `partition`, or `None` while unknown or once it is gone.
@@ -116,9 +129,31 @@ impl Owners {
     /// The gateway `own` asks, which serves the partitions and claims that `serves` accepts: it is
     /// not the controller by an announcement from before it lost the partition.
     pub fn controller(&self, own: u16, serves: impl Fn(u32, u64) -> bool) -> Option<u16> {
+        self.controller_among(|partition, owner| {
+            owner.node_id != own || serves(partition, owner.claim)
+        })
+    }
+
+    /// When this gateway read that the controller is the one that every gateway names now. The one
+    /// before it can have found itself the controller for the last time shortly before that, and
+    /// never after it.
+    pub fn controller_since(&self) -> Option<Instant> {
+        self.named.map(|(_, since)| since)
+    }
+
+    fn named_by_all(&self) -> Option<Named> {
+        let node_id = self.controller_among(|_, _| true)?;
+        Some((
+            node_id,
+            self.owner(CONTROLLER_PARTITION).map(|owner| owner.claim),
+        ))
+    }
+
+    /// [`Self::controller`] among the owners that `counts` accepts.
+    fn controller_among(&self, counts: impl Fn(u32, &Owner) -> bool) -> Option<u16> {
         let node_of = |partition: u32| {
             self.owner(partition)
-                .filter(|owner| owner.node_id != own || serves(partition, owner.claim))
+                .filter(|owner| counts(partition, owner))
                 .map(|owner| owner.node_id)
         };
         // The first owner of log partition 0 may still announce itself.
@@ -220,6 +255,40 @@ mod tests {
         assert_eq!(controller(&owners), Some(2));
         assert_eq!(owners.controller(2, |partition, _| partition == 5), Some(2));
         assert_eq!(owners.controller(2, |partition, _| partition == 0), None);
+    }
+
+    /// A gateway adds partitions only once it was the controller for some time. That time starts over
+    /// with each controller, and with the same gateway after a restart.
+    #[tokio::test(start_paused = true)]
+    async fn given_announcements_when_they_name_another_controller_should_tell_since_when() {
+        let mut owners = Owners::new(LIFETIME);
+        assert_eq!(owners.controller_since(), None);
+        take(&mut owners, 0, 3, 1, 2);
+        assert_eq!(owners.controller_since(), None, "no controller yet");
+        // Each partition, claim and node id, and whether they name another controller.
+        let announced = [
+            (1, 0, 1, 1, true),
+            (2, 0, 1, 1, false),
+            (3, 4, 1, 3, false),
+            (4, 0, 2, 1, true),
+            (5, 0, 3, 2, true),
+            (6, 0, 2, 1, false),
+            // Gateway 2 is gone, and gateway 3 takes its place.
+            (22, 4, 1, 3, true),
+            (23, 5, 1, 3, false),
+            (24, 0, 4, 3, true),
+        ];
+        for (minute, partition, claim, node_id, another) in announced {
+            tokio::time::advance(Duration::from_secs(1)).await;
+            let before = owners.controller_since();
+            take(&mut owners, minute, partition, claim, node_id);
+            let since = if another {
+                Some(Instant::now())
+            } else {
+                before
+            };
+            assert_eq!(owners.controller_since(), since, "minute {minute}");
+        }
     }
 
     #[test]

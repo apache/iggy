@@ -56,7 +56,7 @@ use tokio::task::JoinHandle;
 use iggy_gateway_kafka::bridge::{
     COORDINATOR_LEASE_GROUP, COORDINATOR_LOG_TOPIC, IggyBridge, IggyBridgeConfig, cluster_id_stream,
 };
-use iggy_gateway_kafka::coordinator::PARTITIONS;
+use iggy_gateway_kafka::coordinator::{CoordinationConfig, PARTITIONS};
 use iggy_gateway_kafka::group::GroupCoordinatorConfig;
 use iggy_gateway_kafka::listener::{BrokerEntry, ListenerConfig, SecurityProtocol, parse_brokers};
 use iggy_gateway_kafka::protocol::api::{
@@ -169,10 +169,21 @@ pub async fn start_gateway(
 
 /// Gateway 1, which lists a gateway 2 that does not run.
 pub async fn beside_a_silent_gateway(bridge: IggyBridgeConfig) -> Gateway {
+    let handover = CoordinationConfig::default().controller_handover;
+    beside_a_silent_gateway_after(handover, bridge).await
+}
+
+/// [`beside_a_silent_gateway`], which adds partitions once it was the controller for `handover`.
+pub async fn beside_a_silent_gateway_after(
+    handover: Duration,
+    bridge: IggyBridgeConfig,
+) -> Gateway {
     let sockets = [(); 2].map(|()| bind_listener("127.0.0.1:0").expect("bind ephemeral port"));
     let addrs = [0, 1].map(|at: usize| sockets[at].local_addr().expect("local addr"));
     let [socket, _] = sockets;
-    start_gateway(bridge, gateway_config(1, listed(&addrs)), socket, addrs[0]).await
+    let mut config = gateway_config(1, listed(&addrs));
+    config.coordination.controller_handover = handover;
+    start_gateway(bridge, config, socket, addrs[0]).await
 }
 
 /// [`beside_a_silent_gateway`] while the log partition of the controller has no owner, until the

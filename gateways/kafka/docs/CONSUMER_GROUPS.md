@@ -277,8 +277,13 @@ a warning. A gateway with `IGGY_KAFKA_COORDINATOR_LOG=true` does not start. The 
   announcements to answer `FindCoordinator` and to name the controller, the owner of partition 0.
   A gateway that starts reads all of them before it serves its first client.
 - Two gateways that add partitions to one topic at the same time can add them twice. So before the
-  controller changes a topic, it reads whether another gateway announced partition 0 since. A
+  controller changes a topic, it reads whether another gateway announced partition 0 since. To add
+  partitions, it reads that again after it read the partition count, right before it writes. A
   gateway that knows no controller changes no topic, and names controller -1.
+- A new controller adds no partitions for its first 25 seconds, and answers `NOT_CONTROLLER` (41).
+  By then the writes of the controller before it ended, so the partition count that the new one
+  reads has them. The Kafka admin client retries that code for a minute by default. The new
+  controller creates and deletes topics from the start.
 - An owner repeats its announcements every 10 minutes. When its last one is more than 15 minutes
   older than the last one of all gateways, the owner is gone. That is at most 25 minutes after it
   stopped. The other gateways then drop it from Metadata, and `FindCoordinator` answers
