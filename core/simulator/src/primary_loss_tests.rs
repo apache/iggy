@@ -713,7 +713,11 @@ fn given_a_lifted_retirement_when_an_older_recovery_reply_arrives_should_keep_th
             .is_some_and(consensus::VsrConsensus::awaits_recovery_view),
         "node 1 must still wait for its recovery view"
     );
-    *sim.network.link_capture_packet_fn(answering, waiting) = None;
+    // The answers of node 0 from after the lift stay held, so node 1 still
+    // waits for its recovery view when the held answer arrives. Only a reply
+    // to a boot that waits can retire a node.
+    *sim.network.link_capture_packet_fn(answering, waiting) =
+        Some(is_recovery_reply_after_the_lift);
     let _: Vec<Packet> = sim.network.take_captured();
     sim.network.resubmit(stale);
     for _ in 0..LATE_DELIVERY_STEPS {
@@ -724,6 +728,7 @@ fn given_a_lifted_retirement_when_an_older_recovery_reply_arrives_should_keep_th
             "an answer older than the lift retired node 2 again"
         );
     }
+    *sim.network.link_capture_packet_fn(answering, waiting) = None;
 
     step_until(&mut sim, "node 2 never caught up", |sim| {
         metadata_committed(sim, &THREE_MEMBERS, warm_op).then_some(())
@@ -745,6 +750,17 @@ fn is_metadata_recovery_reply(packet: &Packet) -> bool {
             &packet.message.as_slice()[..size_of::<PrepareProgressHeader>()],
         );
         header.kind == PrepareProgressHeader::RECOVERY_REPLY && header.group == METADATA_GROUP
+    }
+}
+
+/// A metadata recovery reply that no longer names node 2 retired, as every
+/// answer sent after the lift.
+fn is_recovery_reply_after_the_lift(packet: &Packet) -> bool {
+    is_metadata_recovery_reply(packet) && {
+        let header: &PrepareProgressHeader = bytemuck::checked::from_bytes(
+            &packet.message.as_slice()[..size_of::<PrepareProgressHeader>()],
+        );
+        header.retired_nodes & 1 << ABSENT == 0
     }
 }
 

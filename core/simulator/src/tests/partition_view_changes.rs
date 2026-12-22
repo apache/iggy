@@ -24,11 +24,16 @@
 use super::*;
 use crate::packet::Packet;
 use iggy_binary_protocol::DoViewChangeHeader;
+use std::collections::BTreeSet;
 
 const SEED: u64 = 0x5EED_0912;
 const CLIENT: u128 = 1;
 /// Sends while the requests of [`CLIENT`] wait.
 const SECOND_CLIENT: u128 = 2;
+/// Sends while the requests of [`CLIENT`] and [`SECOND_CLIENT`] wait.
+const THIRD_CLIENT: u128 = 3;
+/// Sends after the other three, with no request of its own left uncommitted.
+const FOURTH_CLIENT: u128 = 4;
 /// Over twice the idle heartbeat timeout, so a view change or a probe settles.
 const SETTLE_STEPS: usize = 10_000;
 /// Long enough for released frames to arrive and for a view to start.
@@ -48,14 +53,14 @@ fn partition_cluster(replicas: u8, ordered: bool) -> (Simulator, SimClient) {
     });
     let options = packet::PacketSimulatorOptions {
         node_count: replicas,
-        client_count: 2,
+        client_count: 4,
         seed: SEED,
         ordered,
         ..packet::PacketSimulatorOptions::default()
     };
     let mut sim = Simulator::new(
         usize::from(replicas),
-        [CLIENT, SECOND_CLIENT].into_iter(),
+        [CLIENT, SECOND_CLIENT, THIRD_CLIENT, FOURTH_CLIENT].into_iter(),
         options,
     );
     let client = SimClient::new(CLIENT);
@@ -177,10 +182,12 @@ fn hold_until(
 /// Where `held` keeps the `DoViewChange` of view 2 from `voter`.
 fn vote_of(held: &[Packet], voter: u8) -> Option<usize> {
     held.iter().position(|packet| {
-        let header = bytemuck::checked::from_bytes::<DoViewChangeHeader>(
-            &packet.message.as_slice()[..size_of::<DoViewChangeHeader>()],
-        );
-        header.view == 2 && header.replica == voter
+        packet.message.header().command == Command::DoViewChange && {
+            let header = bytemuck::checked::from_bytes::<DoViewChangeHeader>(
+                &packet.message.as_slice()[..size_of::<DoViewChangeHeader>()],
+            );
+            header.view == 2 && header.replica == voter
+        }
     })
 }
 
@@ -207,8 +214,8 @@ fn is_partition_do_view_change(packet: &Packet) -> bool {
 /// its election, and binds its recovery view at view 1. The others time out
 /// the primary of view 1 and start view 3, as replica 2, the candidate of
 /// view 2, never leads. Its empty votes stamp view 3 meanwhile. The answer
-/// of the old primary to its probe, and the votes that name it the
-/// candidate of view 2, reach it only then.
+/// of the old primary to its probe, and the votes of view 2 that name it the
+/// candidate, reach it only then. It must not enter view 2 below its vote.
 fn release_a_lower_view_to_a_barred_replica(ordered: bool) {
     const OLD_PRIMARY: u8 = 1;
     const BARRED: u8 = 2;
@@ -253,22 +260,28 @@ fn release_a_lower_view_to_a_barred_replica(ordered: bool) {
             .remove(Command::Commit);
     }
 
-    // Hold the frames until the voters run view 3.
+    // Hold the frames until the voters run view 3, with the vote of view 2 of
+    // every voter held.
     let is_answer = |packet: &Packet| packet.message.header().command == Command::StartView;
     let held = hold_until(
         &mut sim,
         "the frames never reached replica 2",
         |sim, held| {
-            let answers = held.iter().filter(|packet| is_answer(packet)).count();
             let started = VOTERS.iter().any(|&voter| {
                 group(sim, voter).is_some_and(|group| {
                     group.status == Status::Normal && group.primary && group.view >= 3
                 })
             });
-            started && answers > 0 && held.len() - answers >= VOTERS.len()
+            started
+                && held.iter().any(&is_answer)
+                && VOTERS.iter().all(|&voter| vote_of(held, voter).is_some())
         },
     );
     let (mut answers, votes): (Vec<Packet>, Vec<Packet>) = held.into_iter().partition(is_answer);
+    let votes: Vec<Packet> = VOTERS
+        .iter()
+        .filter_map(|&voter| vote_of(&votes, voter).map(|index| votes[index].clone()))
+        .collect();
     *sim.network.link_capture_packet_fn(old_primary, barred) = None;
     for voter in VOTERS.map(ProcessId::Replica) {
         *sim.network.link_capture_packet_fn(voter, barred) = None;
@@ -298,6 +311,12 @@ fn release_a_lower_view_to_a_barred_replica(ordered: bool) {
     for _ in 0..RELEASE_STEPS {
         sim.step();
         let replica = group(&sim, BARRED).expect("replica 2 hosts the partition");
+        assert_ne!(
+            replica.view,
+            2,
+            "replica 2 voted in view 3 and entered view 2 below it: {}",
+            describe(&sim, BARRED)
+        );
         assert!(
             !(replica.status == Status::Normal && replica.primary && replica.acks_fenced),
             "replica 2 leads view {} while its vote in a higher view fences every PrepareOk \
@@ -324,72 +343,133 @@ fn given_an_ordered_network_when_a_barred_replica_gets_votes_below_its_vote_shou
 /// election is barred and it refuses every `StartView` below view 1.
 #[test]
 fn given_a_barred_replica_whose_durable_view_is_ahead_when_the_group_stays_healthy_should_rejoin() {
+    let _: BTreeSet<u32> = rejoin_a_barred_replica_ahead_of_the_group(1, 2);
+}
+
+/// The same with the roles of replicas 1 and 2 swapped, so the barred
+/// replica would lead its own durable view. A probing replica cannot lead,
+/// so the group goes one view further at once.
+#[test]
+fn given_a_barred_replica_that_would_lead_its_durable_view_when_it_probes_should_skip_that_view() {
+    const BARRED: u8 = 1;
+    let views = rejoin_a_barred_replica_ahead_of_the_group(2, BARRED);
+    assert!(
+        !views.contains(&1),
+        "the group entered view 1, which replica {BARRED} would lead while it probes: {views:?}"
+    );
+}
+
+/// Replica `barred` joins the view change that replica `candidate` starts,
+/// which makes view 1 its durable view, while `candidate` hears its primary
+/// again and stays in view 0. Replica `barred` then restarts without its
+/// partition log, so its election is barred and it refuses every
+/// `StartView` below view 1. Returns the views that the two other replicas
+/// were in until `barred` rejoined.
+fn rejoin_a_barred_replica_ahead_of_the_group(candidate: u8, barred: u8) -> BTreeSet<u32> {
     const PRIMARY: u8 = 0;
-    const CANDIDATE: u8 = 1;
-    const BARRED: u8 = 2;
-    /// Lets the vote of view 1 reach the superblock of replica 2.
+    /// Lets the vote of view 1 reach the superblock of the barred replica.
     const PERSIST_STEPS: usize = 200;
     let (mut sim, client) = partition_cluster(3, false);
     commit_a_message(&mut sim, &client, PRIMARY, 3);
-    let (primary, candidate, barred) = (
+    let (primary_id, candidate_id, barred_id) = (
         ProcessId::Replica(PRIMARY),
-        ProcessId::Replica(CANDIDATE),
-        ProcessId::Replica(BARRED),
+        ProcessId::Replica(candidate),
+        ProcessId::Replica(barred),
     );
-    // Both backups stop hearing the primary, and replica 2 reaches no one.
-    // The slow primary keeps its quorum window open past their timeouts.
-    for backup in [candidate, barred] {
+    // Both backups stop hearing the primary, and the barred replica reaches
+    // no one. The slow primary keeps its quorum window open past their
+    // timeouts.
+    for backup in [candidate_id, barred_id] {
         sim.network
-            .link_filter_mut(primary, backup)
+            .link_filter_mut(primary_id, backup)
             .remove(Command::Commit);
     }
-    for peer in [primary, candidate] {
-        sim.network.set_link_filter(barred, peer, false);
+    for peer in [primary_id, candidate_id] {
+        sim.network.set_link_filter(barred_id, peer, false);
     }
     sim.throttle_replica(PRIMARY, 1, 2);
     step_until(
         &mut sim,
-        "replica 2 never joined the view change of replica 1",
+        &format!("replica {barred} never joined the view change of replica {candidate}"),
         |sim| {
-            group(sim, BARRED)
+            group(sim, barred)
                 .is_some_and(|group| group.status == Status::ViewChange && group.view == 1)
         },
     );
-    sim.network.set_link_filter(primary, candidate, true);
+    sim.network.set_link_filter(primary_id, candidate_id, true);
     sim.unthrottle_replica(PRIMARY);
     for _ in 0..PERSIST_STEPS {
         sim.step();
     }
+    let healthy = [PRIMARY, candidate];
     assert!(
-        [PRIMARY, CANDIDATE].iter().all(|&replica| {
+        healthy.iter().all(|&replica| {
             group(&sim, replica)
                 .is_some_and(|group| group.status == Status::Normal && group.view == 0)
         }),
         "the group must stay in view 0: {:?}",
-        [PRIMARY, CANDIDATE].map(|replica| group(&sim, replica))
+        healthy.map(|replica| group(&sim, replica))
     );
 
     sim.hold_simulated_transfers(true);
-    sim.replica_crash(BARRED);
-    sim.replica_restart_losing_partitions(BARRED, &[namespace()]);
+    sim.replica_crash(barred);
+    sim.replica_restart_losing_partitions(barred, &[namespace()]);
     sim.network.heal();
-    step_until(&mut sim, "replica 2 never bound its recovery view", |sim| {
-        group(sim, BARRED).is_some_and(|group| !group.awaits_recovery_view)
-    });
-    assert!(
-        group(&sim, BARRED).is_some_and(|group| !group.election_allowed && group.view == 1),
-        "replica 2 must wait barred in view 1: {}",
-        describe(&sim, BARRED)
-    );
-    step_until(
+    let mut views = BTreeSet::new();
+    step_watching(
         &mut sim,
-        "replica 2 never adopted a view at or above its own",
-        |sim| group(sim, BARRED).is_some_and(|group| group.log_view >= 1),
+        &format!("replica {barred} never bound its recovery view"),
+        healthy,
+        &mut views,
+        |sim| group(sim, barred).is_some_and(|group| !group.awaits_recovery_view),
+    );
+    assert!(
+        group(&sim, barred).is_some_and(|group| !group.election_allowed && group.view == 1),
+        "replica {barred} must wait barred in view 1: {}",
+        describe(&sim, barred)
+    );
+    step_watching(
+        &mut sim,
+        &format!("replica {barred} never adopted a view at or above its own"),
+        healthy,
+        &mut views,
+        |sim| group(sim, barred).is_some_and(|group| group.log_view >= 1),
     );
     sim.hold_simulated_transfers(false);
-    step_until(&mut sim, "replica 2 never rejoined the group", |sim| {
-        group(sim, BARRED).is_some_and(|group| group.status == Status::Normal && group.view >= 1)
-    });
+    step_watching(
+        &mut sim,
+        &format!("replica {barred} never rejoined the group"),
+        healthy,
+        &mut views,
+        |sim| {
+            group(sim, barred)
+                .is_some_and(|group| group.status == Status::Normal && group.view >= 1)
+        },
+    );
+    views
+}
+
+/// [`step_until`], and add the views of the `watched` replicas at each step
+/// to the set.
+fn step_watching(
+    sim: &mut Simulator,
+    what: &str,
+    watched: [u8; 2],
+    views: &mut BTreeSet<u32>,
+    reached: impl Fn(&Simulator) -> bool,
+) {
+    for _ in 0..SETTLE_STEPS {
+        sim.step();
+        views.extend(
+            watched
+                .iter()
+                .filter_map(|&replica| group(sim, replica).map(|group| group.view)),
+        );
+        if reached(sim) {
+            return;
+        }
+    }
+    panic!("{what}");
 }
 
 /// Op 2 commits with the acks of replicas 0 and 1 alone. Replica 0 restarts
@@ -506,13 +586,15 @@ fn given_a_seated_vote_of_a_retired_voter_when_the_last_vote_arrives_should_keep
     }
 }
 
-/// A primary with one prepare in flight and the sends of other clients
-/// queued behind it loses both backups and steps down into a view probe.
-/// Every waiting client must get its reply then, not after the probe ends.
+/// A primary with a full pipeline of prepares in flight and the sends of two
+/// more clients queued behind them loses both backups and steps down into a
+/// view probe. Every waiting client must get its reply then, not after the
+/// probe ends.
 #[test]
 fn given_a_primary_with_waiting_clients_when_it_steps_down_into_a_probe_should_answer_them() {
-    const CLIENTS: [u128; 3] = [11, 12, 13];
-    /// Delay of each backup ack, so the prepare stays in flight.
+    /// Two more clients than the pipeline holds, so two sends queue.
+    const CLIENT_COUNT: usize = consensus::PIPELINE_PREPARE_QUEUE_MAX + 2;
+    /// Delay of each backup ack, so the prepares stay in flight.
     const SLOW_ACK_TICKS: u64 = 200;
     /// How soon after the step-down every waiting client must be answered.
     const ANSWER_STEPS: usize = 50;
@@ -523,14 +605,15 @@ fn given_a_primary_with_waiting_clients_when_it_steps_down_into_a_probe_should_a
     });
     let options = packet::PacketSimulatorOptions {
         node_count: 3,
-        client_count: 3,
+        client_count: u8::try_from(CLIENT_COUNT).expect("the client count fits u8"),
         seed: SEED,
         ..packet::PacketSimulatorOptions::default()
     };
-    let mut sim = Simulator::with_shards_shell(3, 1, CLIENTS.into_iter(), options);
+    let client_ids = (11..).take(CLIENT_COUNT);
+    let mut sim = Simulator::with_shards_shell(3, 1, client_ids.clone(), options);
     sim.init_partition(namespace());
     sim.seed_stream_topic_partition(namespace());
-    let clients = CLIENTS.map(SimClient::new);
+    let clients: Vec<SimClient> = client_ids.map(SimClient::new).collect();
     for client in &clients {
         sim.shell_login(client);
         sim.discover_partition_contexts(client);
@@ -549,22 +632,36 @@ fn given_a_primary_with_waiting_clients_when_it_steps_down_into_a_probe_should_a
         let _: bool = waiting.insert((client.client_id(), request.header().request));
         sim.submit_request(client.client_id(), 0, request.into_generic());
     }
+    let queued = |sim: &Simulator| {
+        let shard = sim.replicas[0].partition_shard(namespace());
+        shard
+            .plane
+            .partitions()
+            .get_by_ns(&namespace())
+            .map_or(0, |partition| partition.consensus().request_queue_len())
+    };
+    step_until(&mut sim, "no send queued behind the full pipeline", |sim| {
+        queued(sim) == CLIENT_COUNT - consensus::PIPELINE_PREPARE_QUEUE_MAX
+    });
     for backup in [1, 2].map(ProcessId::Replica) {
         sim.network.set_link_filter(primary, backup, false);
         sim.network.set_link_filter(backup, primary, false);
     }
 
     let mut stepped_down = None;
+    let mut statuses = Vec::new();
     for step in 0..SETTLE_STEPS {
         for reply in sim.step() {
-            let _: bool = waiting.remove(&(reply.header().client, reply.header().request));
+            if waiting.remove(&(reply.header().client, reply.header().request)) {
+                statuses.push(reply.header().status);
+            }
         }
         if stepped_down.is_none()
             && group(&sim, 0).is_some_and(|group| group.status == Status::Recovering)
         {
             assert_eq!(
                 waiting.len(),
-                CLIENTS.len(),
+                CLIENT_COUNT,
                 "every client must still wait when the primary steps down"
             );
             stepped_down = Some(step);
@@ -576,9 +673,15 @@ fn given_a_primary_with_waiting_clients_when_it_steps_down_into_a_probe_should_a
     assert!(stepped_down.is_some(), "the primary never stepped down");
     assert!(
         waiting.is_empty(),
-        "{} of {} clients still wait {ANSWER_STEPS} steps after the primary stepped down",
-        waiting.len(),
-        CLIENTS.len()
+        "{} of {CLIENT_COUNT} clients still wait {ANSWER_STEPS} steps after the primary stepped \
+         down",
+        waiting.len()
+    );
+    assert!(
+        statuses
+            .iter()
+            .all(|&status| status == IggyError::TransientNotCommitted.as_code()),
+        "a stepped-down primary owes each waiting client a retry: {statuses:?}"
     );
 }
 
@@ -602,38 +705,47 @@ fn record_ack(packet: &Packet) -> bool {
     false
 }
 
+/// Drop the `PrepareOk` of op 3 in view 0, so that op 3 never commits there.
+fn is_the_first_ack_of_op_3(packet: &Packet) -> bool {
+    packet.message.header().command == Command::PrepareOk && {
+        let header: &PrepareOkHeader = bytemuck::checked::from_bytes(
+            &packet.message.as_slice()[..size_of::<PrepareOkHeader>()],
+        );
+        header.view == 0 && header.op == 3 && header.group != METADATA_GROUP
+    }
+}
+
+/// Whether the partition of `replica` cuts its log on its IO lane while the
+/// view fence holds back its acknowledgements.
+fn cuts_under_the_view_fence(sim: &Simulator, replica: u8) -> bool {
+    let shard = sim.replicas[usize::from(replica)].partition_shard(namespace());
+    shard
+        .plane
+        .partitions()
+        .get_by_ns(&namespace())
+        .is_some_and(|partition| partition.view_truncation_pending() && partition.view_fenced())
+}
+
 /// Replica 2 leads view 2 for a while and journals op 4, which nobody else
-/// gets. Replicas 0 and 1 then start a view on ops 1 to 3 with commit 2,
-/// and replica 2 adopts it. The cut of op 4 runs on its IO lane, and the
-/// adoption that finishes after the cut owes the `PrepareOk` of op 3 at once.
+/// gets. Replicas 0 and 1 then start a view on ops 1 to 3 with commit 2, and
+/// replica 2, which has applied none of them, adopts it. So the view fence
+/// holds the acknowledgements of replica 2 while the cut of op 4 runs on its
+/// IO lane, and the adoption that finishes after the cut owes the
+/// `PrepareOk` of op 3 at once.
 #[test]
 fn given_a_deferred_view_truncation_when_the_adoption_finishes_should_acknowledge_the_kept_op() {
-    /// Shorter than the prepare timeout of the primary, so a resend of op 3
-    /// cannot draw the ack.
+    /// Steps after the adoption for the ack to arrive.
     const ACK_STEPS: usize = 10;
-    let (mut sim, client) = partition_cluster(3, false);
-    let second = SimClient::new(SECOND_CLIENT);
-    sim.register_client_with_primary(&second);
-    commit_a_message(&mut sim, &client, 0, 3);
-    commit_a_message(&mut sim, &client, 0, 3);
-    let [old_primary, candidate, divergent] = [0, 1, 2].map(ProcessId::Replica);
-
-    // Op 3 reaches every replica, and no PrepareOk returns.
-    for backup in [candidate, divergent] {
-        sim.network
-            .link_filter_mut(backup, old_primary)
-            .remove(Command::PrepareOk);
+    let (mut sim, first) = partition_cluster(3, false);
+    let [second, third, fourth] = [SECOND_CLIENT, THIRD_CLIENT, FOURTH_CLIENT].map(SimClient::new);
+    register_on_every_replica(&mut sim, &[&second, &third, &fourth]);
+    for client in [&first, &second, &third, &fourth] {
+        sim.discover_partition_contexts(client);
     }
-    let kept = client.send_messages(namespace(), &[Bytes::from_static(b"kept")]);
-    sim.submit_request(CLIENT, 0, kept.into_generic());
-    step_until(&mut sim, "a backup never journaled op 3", |sim| {
-        [1, 2].into_iter().all(|replica| {
-            sim.partition_journaled_header(replica, namespace(), 3)
-                .is_some()
-        })
-    });
+    let [old_primary, candidate, divergent] = [0, 1, 2].map(ProcessId::Replica);
+    commit_ops_1_and_2_on_replica_0_alone(&mut sim, [&first, &second, &third]);
 
-    lead_view_2_with_an_op_nobody_else_gets(&mut sim, &second);
+    lead_view_2_with_an_op_nobody_else_gets(&mut sim, &fourth);
 
     // Replicas 0 and 1 start a view without replica 2.
     sim.network.set_link_filter(old_primary, candidate, true);
@@ -655,6 +767,16 @@ fn given_a_deferred_view_truncation_when_the_adoption_finishes_should_acknowledg
         .expect("the primary hosts the group")
         .view;
     assert_eq!(group(&sim, primary).map(|group| group.commit), Some(2));
+    assert!(
+        group(&sim, 2).is_some_and(|group| group.commit == 0),
+        "replica 2 must adopt the view with nothing applied, so the view fence covers what it \
+         holds below the commit point: {}",
+        describe(&sim, 2)
+    );
+    let cut = sim
+        .partition_journaled_header(2, namespace(), 4)
+        .expect("replica 2 journaled op 4")
+        .checksum;
 
     // Replica 2 adopts the view and cuts op 4 on its IO lane.
     ACK_VIEW.set(view);
@@ -665,25 +787,121 @@ fn given_a_deferred_view_truncation_when_the_adoption_finishes_should_acknowledg
         sim.network.set_link_filter(peer, divergent, true);
         sim.network.set_link_filter(divergent, peer, true);
     }
-    step_until(&mut sim, "replica 2 never adopted the view", |sim| {
-        group(sim, 2).is_some_and(|group| group.status == Status::Normal && group.view == view)
+    // Nothing else of the primary reaches replica 2, neither a resend of op 3
+    // nor a commit point, so only the adoption can draw the ack.
+    let inbound = sim.network.link_filter_mut(primary, divergent);
+    for command in [Command::Prepare, Command::Commit, Command::PrepareProgress] {
+        inbound.remove(command);
+    }
+    let mut cut_under_fence = false;
+    let adopted = (0..SETTLE_STEPS).any(|_| {
+        sim.step();
+        cut_under_fence |= cuts_under_the_view_fence(&sim, 2);
+        group(&sim, 2).is_some_and(|group| group.status == Status::Normal && group.view == view)
     });
+    assert!(
+        adopted,
+        "replica 2 never adopted the view: {}",
+        describe(&sim, 2)
+    );
     for _ in 0..ACK_STEPS {
         sim.step();
+        cut_under_fence |= cuts_under_the_view_fence(&sim, 2);
     }
     *sim.network.link_drop_packet_fn(divergent, primary) = None;
+    assert!(
+        cut_under_fence,
+        "replica 2 never cut op 4 on its IO lane while the view fence held its acks"
+    );
     let acks = ACKS.with_borrow(Clone::clone);
     assert!(
         acks.contains(&3),
         "replica 2 adopted view {view} after the deferred cut and withheld the PrepareOk of op 3: \
          {acks:?}"
     );
+    assert_ne!(
+        sim.partition_journaled_header(2, namespace(), 4)
+            .map(|header| header.checksum),
+        Some(cut),
+        "replica 2 kept op 4 of view 2, above the head of view {view}"
+    );
+}
+
+/// Register `clients` and step until every replica applied the
+/// registrations. A Commit frame carries the metadata commit point too, so a
+/// test that drops those frames needs the sessions on every replica first.
+fn register_on_every_replica(sim: &mut Simulator, clients: &[&SimClient]) {
+    for client in clients {
+        sim.register_client_with_primary(client);
+    }
+    let registered = sim
+        .metadata_consensus(0)
+        .expect("replica 0 runs metadata")
+        .commit_max();
+    step_until(sim, "a replica never applied the registrations", |sim| {
+        (0..3).all(|replica| {
+            sim.metadata_consensus(replica)
+                .is_some_and(|consensus| consensus.commit_min() >= registered)
+        })
+    });
+}
+
+/// Each client of `clients` sends one op in turn, so ops 1 to 3 leave
+/// replica 0. Ops 1 and 2 commit on replica 0 alone. No commit point of
+/// replica 0 reaches the backups, and ops 2 and 3 leave before op 1 commits,
+/// so every prepare names commit 0. Op 3 reaches every replica, and no
+/// `PrepareOk` of it returns.
+fn commit_ops_1_and_2_on_replica_0_alone(sim: &mut Simulator, clients: [&SimClient; 3]) {
+    /// Holds each backup ack, so ops 2 and 3 leave before op 1 commits.
+    const SLOW_ACK_TICKS: u64 = 100;
+    let old_primary = ProcessId::Replica(0);
+    let backups = [1, 2].map(ProcessId::Replica);
+    for backup in backups {
+        let inbound = sim.network.link_filter_mut(old_primary, backup);
+        inbound.remove(Command::Commit);
+        inbound.remove(Command::PrepareProgress);
+        *sim.network.link_extra_delay(backup, old_primary) = SLOW_ACK_TICKS;
+        *sim.network.link_drop_packet_fn(backup, old_primary) = Some(is_the_first_ack_of_op_3);
+    }
+    let mut committed = Vec::new();
+    for (op, client) in (1..).zip(clients) {
+        let send = client.send_messages(namespace(), &[Bytes::from_static(b"op")]);
+        if op < 3 {
+            committed.push((client.client_id(), send.header().request));
+        }
+        sim.submit_request(client.client_id(), 0, send.into_generic());
+        step_until(sim, &format!("replica 0 never prepared op {op}"), |sim| {
+            sim.partition_journaled_header(0, namespace(), op).is_some()
+        });
+    }
+    for _ in 0..SETTLE_STEPS {
+        for reply in sim.step() {
+            let request = (reply.header().client, reply.header().request);
+            if committed.contains(&request) {
+                assert_eq!(reply.header().status, 0);
+                committed.retain(|pending| *pending != request);
+            }
+        }
+        if committed.is_empty() {
+            break;
+        }
+    }
+    assert!(committed.is_empty(), "ops 1 and 2 never committed");
+    step_until(sim, "a backup never journaled op 3", |sim| {
+        [1, 2].into_iter().all(|replica| {
+            sim.partition_journaled_header(replica, namespace(), 3)
+                .is_some()
+        })
+    });
+    for backup in backups {
+        *sim.network.link_extra_delay(backup, old_primary) = 0;
+    }
 }
 
 /// Replica 0 drops out. Replica 1 never gets the votes of view 1, so replica
 /// 2 leads view 2, where replica 1 acknowledges nothing. Replica 2 then
-/// journals op 4, which reaches nobody else.
-fn lead_view_2_with_an_op_nobody_else_gets(sim: &mut Simulator, second: &SimClient) {
+/// journals op 4 of `client`, which reaches nobody else.
+fn lead_view_2_with_an_op_nobody_else_gets(sim: &mut Simulator, client: &SimClient) {
     let [old_primary, candidate, divergent] = [0, 1, 2].map(ProcessId::Replica);
     for backup in [candidate, divergent] {
         sim.network.set_link_filter(old_primary, backup, false);
@@ -705,9 +923,9 @@ fn lead_view_2_with_an_op_nobody_else_gets(sim: &mut Simulator, second: &SimClie
     sim.network
         .link_filter_mut(divergent, candidate)
         .remove(Command::Prepare);
-    sim.discover_partition_contexts(second);
-    let cut = second.send_messages(namespace(), &[Bytes::from_static(b"cut")]);
-    sim.submit_request(SECOND_CLIENT, 2, cut.into_generic());
+    sim.discover_partition_contexts(client);
+    let cut = client.send_messages(namespace(), &[Bytes::from_static(b"cut")]);
+    sim.submit_request(client.client_id(), 2, cut.into_generic());
     step_until(sim, "replica 2 never journaled op 4", |sim| {
         sim.partition_journaled_header(2, namespace(), 4).is_some()
     });
