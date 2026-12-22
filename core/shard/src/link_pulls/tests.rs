@@ -347,6 +347,43 @@ fn given_a_gap_in_the_middle_when_the_origin_proves_it_gone_should_continue_afte
 }
 
 #[test]
+fn given_a_post_gap_batch_that_did_not_commit_when_read_again_should_report_the_gap_once() {
+    let mut follow = PartitionFollow::new();
+
+    // The origin proved offsets 50..80 gone.
+    let step = read(&mut follow, 50, reply(Vec::new(), 99, 80));
+    assert_eq!(step.skipped(), 30);
+    assert_eq!(follow.fetch_from(50), 80);
+
+    // The batch past the gap is handed over, and the skip is not reported
+    // again now that it stands behind the handover.
+    let step = read(&mut follow, 50, reply(vec![batch(80, 4)], 83, 84));
+    assert_eq!(spans(&step), [(80, 84, HandoverGap::AfterGap { from: 50 })]);
+    assert_eq!(
+        step.skipped(),
+        0,
+        "the gap was reported with the first read"
+    );
+
+    // The partition did not commit the handed over batch, so the shadow
+    // stays at 50 and reads the same batch again.
+    follow.on_not_committed();
+    assert_eq!(
+        follow.fetch_from(50),
+        80,
+        "the next read still resumes past the proven gap"
+    );
+    let step = read(&mut follow, 50, reply(vec![batch(80, 4)], 83, 84));
+
+    assert_eq!(spans(&step), [(80, 84, HandoverGap::AfterGap { from: 50 })]);
+    assert_eq!(
+        step.skipped(),
+        0,
+        "a write that failed does not count the skip a second time"
+    );
+}
+
+#[test]
 fn given_a_reply_whose_first_batch_starts_above_the_read_when_read_should_continue_after_the_gap() {
     let mut follow = PartitionFollow::new();
 
@@ -429,6 +466,30 @@ fn given_a_wait_that_brought_nothing_at_the_shadows_end_when_handled_should_prob
     assert!(step.handovers.is_empty());
     assert_eq!(step.skips, []);
     assert_eq!(step.next, NextRead::Probe);
+}
+
+#[test]
+fn given_a_held_cut_piece_when_a_wait_brought_nothing_should_drop_it_and_probe() {
+    let mut follow = PartitionFollow::new();
+
+    // A read stopped inside the batch 10..13, so the assembler holds its
+    // first piece and the next read goes on from 11.
+    let step = read(&mut follow, 10, reply(vec![piece(10, 0, 1)], 20, 11));
+    assert!(step.handovers.is_empty());
+    assert_eq!(
+        follow.fetch_from(10),
+        11,
+        "the piece of 10.. waits for its rest"
+    );
+
+    // The origin lost the tail it cut: the read from 11 waited its full time
+    // and brought nothing, which the rest of a cut batch never does, so it
+    // is gone. The piece is dropped and the shadow's last offset is probed.
+    let from = follow.fetch_from(10);
+    let step = follow.on_not_read(10, from, true);
+
+    assert_eq!(step.next, NextRead::Probe);
+    assert_eq!(follow.fetch_from(10), 10, "the held cut piece is dropped");
 }
 
 #[test]

@@ -344,11 +344,19 @@ impl PartitionFollow {
             return Step::without_batches(NextRead::Now);
         }
         self.failures = 0;
-        let at_log_end = requested == shadow_next && self.assembler.held().is_none();
-        if waited && at_log_end && shadow_next > 0 {
+        // A read that waited its full time and brought nothing proves the
+        // origin holds no message past where it started. A held piece of a
+        // cut batch would otherwise be completed by the next reply at once,
+        // because the messages after the cut exist; a full wait with none
+        // disproves that, so the origin lost the tail it cut. Drop the piece
+        // and probe the shadow's last offset, as for a read at the log's end.
+        let held_piece = self.assembler.held().is_some();
+        let reached_log_end = held_piece || requested == shadow_next;
+        if waited && reached_log_end && shadow_next > 0 {
             // The origin answers a read past its end as it answers a read at
             // its end, with nothing, so a lost tail looks like a quiet
             // partition until the shadow's last offset is read.
+            let _: Option<FetchedBatch> = self.assembler.reset();
             return Step::without_batches(NextRead::Probe);
         }
         if self.state != Some(PullState::OriginLostTail) {
@@ -541,10 +549,18 @@ impl PartitionFollow {
             skips.report(cursor, proven_to, SkipReason::Gone);
             cursor = proven_to;
         }
-        self.gap = (cursor > log_next).then_some(ProvenGap {
-            from: log_next,
-            to: cursor,
-        });
+        if cursor > log_next {
+            self.gap = Some(ProvenGap {
+                from: log_next,
+                to: cursor,
+            });
+        }
+        // A gap the origin proved and handed over as a skip stays remembered
+        // until the shadow's log passes it, which `resume_at` sees when the
+        // shadow moves past the gap's `from`. A handed over batch that does
+        // not commit leaves the shadow where it was, so the next read resumes
+        // past the gap and does not count the skip a second time. A new gap
+        // after the last handover replaces the old one above.
         skips.step
     }
 }
