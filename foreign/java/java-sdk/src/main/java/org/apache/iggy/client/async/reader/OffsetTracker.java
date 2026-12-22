@@ -49,7 +49,7 @@ import static org.apache.iggy.client.async.reader.ReaderSupport.unwrap;
  * except the lookup of the close, which calls {@link #forget} when the server holds no offset. A seek to offset 0 also
  * calls it, since the server then holds none. Any thread can read the offsets. A batch records nothing when the reader
  * hands it over, because its read already recorded it. So under {@code OnRead} the value can be ahead of the batches
- * handed over, where the Rust SDK records the end of each batch that it hands over.
+ * handed over.
  */
 final class OffsetTracker {
     private final ConcurrentMap<Long, BigInteger> storedOffsets = new ConcurrentHashMap<>();
