@@ -157,7 +157,7 @@ fn given_a_copy_when_its_move_passed_it_by_should_name_it_left_behind() {
 }
 
 #[test]
-fn given_a_cut_when_the_source_can_elect_should_keep_learners_until_confirmation() {
+fn given_a_cut_when_every_voter_leaves_should_keep_learners_until_confirmation() {
     let cut = MovePhase::CutCommitted {
         cut_op: 9,
         cut_checksum: 5,
@@ -168,17 +168,17 @@ fn given_a_cut_when_the_source_can_elect_should_keep_learners_until_confirmation
         !left_behind_copy(Some(&moved([0, 1, 2], [3, 4, 5], cut)), true, 0, None),
         "the sealed source is the only copy of the history the target can reach"
     );
+    let mut partial = moved([0, 1, 2], [2, 3, 4], cut);
     assert!(
-        !left_behind_copy(Some(&moved([0, 1, 2], [2, 3, 4], cut)), true, 0, None),
-        "voters 0 and 1 can commit the cut without retained voter 2"
+        left_behind_copy(Some(&partial), true, 0, None),
+        "a target copy holds a recorded cut, and the source may miss the vote of node 2"
     );
-    let mut replaced = moved([0, 1, 2], [0, 1, 3], cut);
-    replaced
+    partial
         .retained_donors
-        .insert(4, StorageIncarnation::from(104));
+        .insert(5, StorageIncarnation::from(105));
     assert!(
-        left_behind_copy(Some(&replaced), true, 0, None),
-        "an earlier donor cannot vote with node 2"
+        left_behind_copy(Some(&partial), true, 0, None),
+        "an earlier donor is no voter of this source"
     );
     assert!(
         left_behind_copy(

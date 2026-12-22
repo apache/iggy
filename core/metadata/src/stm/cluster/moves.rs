@@ -254,19 +254,24 @@ impl MoveRecord {
         (node_mask(&self.source.members) | donors) & !node_mask(&self.target.members)
     }
 
-    /// Older donors have no vote in this source.
+    /// Whether no voter of the source stays in the target.
     #[must_use]
-    pub fn source_only_voter_count(&self) -> usize {
-        (node_mask(&self.source.members) & !node_mask(&self.target.members)).count_ones() as usize
+    pub fn replaces_every_voter(&self) -> bool {
+        self.leaving_voters() == self.source.members.len()
     }
 
-    /// Can the source still elect a primary to serve a learner after all
-    /// retained voters enter the target?
+    /// Whether the voters that leave can commit the cut while every voter
+    /// that stays misses it.
     #[must_use]
-    pub fn source_can_elect_after_cut(&self) -> bool {
-        u8::try_from(self.source.members.len()).is_ok_and(|count| {
-            self.source_only_voter_count() >= consensus::quorum_view_change(count)
-        })
+    pub fn cut_can_miss_retained_voters(&self) -> bool {
+        !self.replaces_every_voter()
+            && u8::try_from(self.source.members.len())
+                .is_ok_and(|count| self.leaving_voters() >= consensus::quorum_replication(count))
+    }
+
+    /// Older donors have no vote in this source.
+    fn leaving_voters(&self) -> usize {
+        (node_mask(&self.source.members) & !node_mask(&self.target.members)).count_ones() as usize
     }
 
     /// Whether this move still owns retained donor copies from an earlier

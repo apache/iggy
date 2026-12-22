@@ -523,6 +523,12 @@ where
         ) {
             if let Some(report) = cut_report(record, partition) {
                 partition.end_handover_drain();
+                if !target_keeps_cut(record, partition) {
+                    // Writes wait for the report, so the voters that stay must
+                    // not wait for a heartbeat to learn that the cut committed.
+                    partition.consensus().request_eager_commit();
+                    return HandoverAction::Idle;
+                }
                 return report_once(&mut handovers, record, Step::CutReport, now, report);
             }
             if partition.open_cut().is_some() {
@@ -1020,6 +1026,26 @@ where
     )
 }
 
+/// A recorded cut starts the target, so a target copy must keep it across a
+/// restart. An ack from a voter that stays proves that. When the voters that
+/// leave can commit the cut alone, the report waits until a voter that stays
+/// holds the cut on disk or a learner confirms it to the source primary.
+fn target_keeps_cut<B, SB>(record: &MoveRecord, partition: &IggyPartition<B, SB>) -> bool
+where
+    B: MessageBus,
+    SB: SuperblockStore,
+{
+    let consensus = partition.consensus();
+    !record.cut_can_miss_retained_voters()
+        || (record.target.members.contains(&consensus.node_id())
+            && partition.cut_survives_restart())
+        || consensus
+            .learners()
+            .learners()
+            .iter()
+            .any(|learner| partition.learner_staged(learner.node, 0))
+}
+
 /// Each member witnesses only its own copy.
 fn witness_report<B, SB>(
     record: &MoveRecord,
@@ -1482,6 +1508,25 @@ mod tests {
         assert_eq!(
             cut_blocker_with_readiness(&replaced, staged, |node| node == 0),
             None
+        );
+    }
+
+    #[test]
+    fn given_some_voters_leaving_when_they_can_commit_a_cut_alone_should_wait_for_a_target_copy() {
+        let mut waiting = Vec::new();
+        for copies in 1..=5 {
+            for leaving in 0..=copies {
+                let source: Vec<u8> = (0..copies).collect();
+                let target: Vec<u8> = (leaving..leaving + copies).collect();
+                if move_record(&source, &target, leaving).cut_can_miss_retained_voters() {
+                    waiting.push((copies, leaving));
+                }
+            }
+        }
+        assert_eq!(
+            waiting,
+            [(3, 2), (4, 2), (4, 3), (5, 3), (5, 4)],
+            "(copies, copies that leave)"
         );
     }
 

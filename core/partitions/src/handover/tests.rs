@@ -27,7 +27,8 @@ use super::{
     GroupCut, HANDOVER_MACHINE, Handover,
 };
 use crate::iggy_partition::tests::{
-    repair_config, test_partition_on_shared_bus, test_partition_with_replicas,
+    checksummed_segment_prepare, repair_config, test_partition_on_shared_bus,
+    test_partition_with_replicas,
 };
 use crate::state_machine::tests::{commit_all, head, partition_path, refusal};
 use crate::state_machine::{Applied, MachineCommand, PartitionStateMachine};
@@ -791,6 +792,32 @@ fn given_a_confirmed_copy_when_its_history_is_quarantined_should_witness_nothing
 
     partition.begin_quarantine(partition.consensus().commit_min());
     assert_eq!(partition.witnessed_cut(), None);
+}
+
+#[compio::test]
+async fn given_an_applied_cut_when_the_wal_has_not_synced_it_should_not_count_on_it_after_a_restart()
+ {
+    let directory = tempfile::tempdir().expect("directory");
+    let mut copy = test_partition_with_replicas(3);
+    copy.set_partition_dir(partition_path(&directory));
+    copy.open_persistence().await.expect("opens");
+    let mut handover = Handover::default();
+    apply_cut(&mut handover, 1, &cut(0, 1, &[0, 1, 3], 0));
+    copy.register_state_machine(Box::new(handover))
+        .expect("registers");
+    let persistence = Rc::clone(copy.persistence.as_ref().expect("opened"));
+    let prepare = checksummed_segment_prepare(1, 0, 0, b"cut");
+    persistence
+        .append(prepare.into_frozen(), false)
+        .expect("appends");
+    assert!(persistence.start());
+    Rc::clone(&persistence).run().await;
+    assert!(!copy.cut_survives_restart(), "written but not synced");
+
+    persistence.sync();
+    assert!(persistence.start());
+    Rc::clone(&persistence).run().await;
+    assert!(copy.cut_survives_restart());
 }
 
 #[compio::test]

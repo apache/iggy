@@ -690,6 +690,22 @@ where
         Some((applied, checksum, view))
     }
 
+    /// Whether a restarted copy would still prove the committed cut. This is
+    /// what an ack of the cut promises, but a copy can apply the cut before
+    /// it acks it.
+    #[must_use]
+    pub fn cut_survives_restart(&self) -> bool {
+        self.wal_keeps_log_view()
+            && self
+                .handover()
+                .and_then(Handover::open_cut)
+                .is_some_and(|cut| {
+                    self.persistence
+                        .as_ref()
+                        .is_none_or(|wal| wal.is_durable_through(cut.op))
+                })
+    }
+
     /// Advance the commit point to `cut_op` unless an op this copy journaled
     /// above it fails to chain down from the cut that metadata recorded, so a
     /// divergent suffix never applies. Holes stay for repair to fill. Returns

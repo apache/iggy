@@ -78,8 +78,9 @@ pub fn incoming_copy(record: &MoveRecord, node: u8) -> bool {
 /// voter of the committed configuration at an epoch below it, with or
 /// without the move that passed it.
 ///
-/// A sealed source that can still elect may be the only group with the
-/// cut. Otherwise a stranded learner must recover from the target.
+/// A source that keeps all its voters may be the only group with the cut.
+/// Otherwise a target copy holds it, so a stranded learner recovers from the
+/// target.
 #[must_use]
 pub fn left_behind_copy(
     record: Option<&MoveRecord>,
@@ -93,7 +94,7 @@ pub fn left_behind_copy(
                 && record.phase != MovePhase::Cancelling
                 && !(matches!(record.phase, MovePhase::CutCommitted { .. })
                     && epoch == record.source.epoch
-                    && record.source_can_elect_after_cut())
+                    && record.replaces_every_voter())
         });
     }
     committed_voter_epoch.is_some_and(|committed| epoch < committed)

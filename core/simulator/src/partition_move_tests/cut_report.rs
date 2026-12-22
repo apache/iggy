@@ -20,6 +20,12 @@ use iggy_binary_protocol::primitives::cluster::PartitionStoreBlocker;
 
 const STORE_SEED: u64 = 0x5EED_B070;
 const CONTROL_STEPS: usize = 6_000;
+const PARTIAL_SEED: u64 = 0x5EED_B080;
+/// Copies of a partition, and how many of them leave. The leaving voters can
+/// commit the cut alone.
+const PARTIAL_MOVES: [(u8, u8); 4] = [(3, 2), (4, 2), (6, 3), (7, 4)];
+/// Enough for a committed cut to reach metadata, and less than a heartbeat timeout.
+const REPORT_STEPS: usize = 200;
 
 #[test]
 fn given_a_journaled_cut_when_the_source_store_check_fails_before_the_report_should_confirm_without_reopening()
@@ -124,6 +130,176 @@ fn given_no_cut_when_the_source_store_check_fails_should_hold_the_move_and_repor
             "node {node} journaled a cut past a failing store check"
         );
     }
+}
+
+/// Two of four voters commit a cut, and here both leave. A target that starts
+/// from the restarted nodes alone would write over the cut that it never held.
+#[test]
+fn given_a_cut_that_every_target_copy_missed_when_nodes_restart_should_confirm_it() {
+    restart_after_cut(None);
+}
+
+#[test]
+fn given_a_cut_that_only_one_staying_voter_holds_when_nodes_restart_should_confirm_it() {
+    restart_after_cut(Some(Holder::StayingVoter));
+}
+
+#[test]
+fn given_a_cut_that_only_one_incoming_node_holds_when_nodes_restart_should_confirm_it() {
+    restart_after_cut(Some(Holder::IncomingNode));
+}
+
+#[test]
+fn given_the_only_staying_voter_down_when_the_cut_commits_should_confirm_from_the_incoming_nodes() {
+    let mut moving = partial_move(3, 2);
+    let staying = moving.target[0];
+    let operation = moving.admit();
+    let drained = (0..MOVE_STEPS).any(|_| {
+        moving.sim.step();
+        moving.drains(&moving.record(operation))
+    });
+    assert!(drained, "the source never drained: {:?}", moving.states());
+    moving.sim.replica_crash(staying);
+
+    let cut_op = (0..MOVE_STEPS)
+        .find_map(|_| {
+            moving.sim.step();
+            let MovePhase::Confirmed { cut_op, .. } = moving.record(operation).phase else {
+                return None;
+            };
+            Some(cut_op)
+        })
+        .unwrap_or_else(|| panic!("the move waits for node {staying}: {:?}", moving.states()));
+    moving.sim.replica_restart(staying);
+    finish_move(&mut moving, operation, cut_op, "the staying voter returned");
+}
+
+/// The only target copy that receives the cut before the restart.
+#[derive(Debug, Clone, Copy)]
+enum Holder {
+    StayingVoter,
+    IncomingNode,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Restarted {
+    Target,
+    EveryNode,
+}
+
+fn restart_after_cut(holder: Option<Holder>) {
+    for (copies, leaving) in PARTIAL_MOVES {
+        for restarted in [Restarted::Target, Restarted::EveryNode] {
+            restart_nodes_after_cut(copies, leaving, holder, restarted);
+        }
+    }
+}
+
+/// A move whose first `leaving` voters leave. Its first target primary is an
+/// incoming node.
+fn partial_move(copies: u8, leaving: u8) -> Moving {
+    let mut moving = placed_with_copies(
+        PARTIAL_SEED,
+        copies + leaving,
+        copies.into(),
+        &|source, idle| [&source[idle.len()..], idle].concat(),
+    );
+    moving.primary_node = moving.target[usize::from(copies) - 1];
+    for _ in 0..SENDS_BEFORE {
+        moving.send_until_acked();
+    }
+    moving
+}
+
+/// Commit the cut while no target copy but `holder` receives it, restart nodes
+/// and finish the move.
+fn restart_nodes_after_cut(copies: u8, leaving: u8, holder: Option<Holder>, restarted: Restarted) {
+    let case = format!("{leaving} of {copies} leave, {holder:?} holds the cut, {restarted:?}");
+    let mut moving = partial_move(copies, leaving);
+    let operation = moving.admit();
+    let holder = holder.and_then(|holder| match holder {
+        Holder::StayingVoter => moving.target.first().copied(),
+        Holder::IncomingNode => moving.target.last().copied(),
+    });
+    let missing: Vec<u8> = moving
+        .target
+        .iter()
+        .copied()
+        .filter(|node| Some(*node) != holder)
+        .collect();
+    let isolated = (0..MOVE_STEPS).any(|_| {
+        moving.sim.step();
+        let drains = moving.drains(&moving.record(operation));
+        if drains {
+            for &node in &missing {
+                moving.set_source_drops(node, Some(is_moved_group));
+            }
+        }
+        drains
+    });
+    assert!(isolated, "{case}: never drained: {:?}", moving.states());
+
+    let holding: Vec<u8> = moving.source[..usize::from(leaving)]
+        .iter()
+        .copied()
+        .chain(holder)
+        .collect();
+    let committed = (0..MOVE_STEPS).any(|_| {
+        moving.sim.step();
+        holding
+            .iter()
+            .all(|&node| moving.committed_cut(node).is_some())
+    });
+    assert!(committed, "{case}: no cut committed: {:?}", moving.states());
+    let cut_op = moving
+        .committed_cut(holding[0])
+        .expect("a leaving voter holds the cut");
+    for _ in 0..REPORT_STEPS {
+        moving.sim.step();
+    }
+    for &node in &missing {
+        assert_eq!(moving.committed_cut(node), None, "{case}: node {node}");
+    }
+    let phase = moving.record(operation).phase;
+    assert_eq!(
+        matches!(phase, MovePhase::CutCommitted { .. }),
+        holder.is_some(),
+        "{case}: metadata may record only a cut that a target copy holds: {phase:?}"
+    );
+
+    let restarted = match restarted {
+        Restarted::Target => moving.target.clone(),
+        Restarted::EveryNode => (0..moving.sim.replica_count).collect(),
+    };
+    moving.persist_applied_metadata(&restarted);
+    for &node in &restarted {
+        moving.sim.replica_crash(node);
+    }
+    for &node in &restarted {
+        moving.sim.replica_restart(node);
+    }
+    for &node in &missing {
+        moving.set_source_drops(node, None);
+    }
+    finish_move(&mut moving, operation, cut_op, &case);
+}
+
+fn finish_move(moving: &mut Moving, operation: u64, cut_op: u64, case: &str) {
+    let completed = (0..MOVE_STEPS).any(|_| {
+        moving.sim.step();
+        moving.record(operation).phase == MovePhase::Completed
+    });
+    assert!(
+        completed,
+        "{case}: never completed after its cut at {cut_op}: {:?} {:?}",
+        moving.record(operation),
+        moving.states()
+    );
+    for _ in 0..SENDS_AFTER {
+        moving.send_until_acked();
+    }
+    moving.settle(Fault::None);
+    moving.check(Fault::None, cut_op, moving.record(operation).target.epoch);
 }
 
 fn one_copy_replaced(source: &[u8], idle: &[u8]) -> Vec<u8> {

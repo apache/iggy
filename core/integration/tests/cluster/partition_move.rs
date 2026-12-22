@@ -481,6 +481,86 @@ async fn given_replicated_topics_of_one_to_three_copies_when_the_target_primary_
     move_fewer_copies(&harness).await;
 }
 
+/// Two of four voters commit the cut and then leave together, so the target may
+/// start only once a voter that stays holds the cut on disk.
+#[tokio::test]
+async fn given_four_copies_when_the_primary_and_a_backup_leave_together_should_move_and_keep_every_message()
+ {
+    const NODES: u8 = 6;
+    const COPIES: u8 = 4;
+    let mut harness = TestHarness::builder()
+        .cluster_nodes(usize::from(NODES))
+        .server(
+            TestServerConfig::builder()
+                .extra_envs(HashMap::from([(
+                    "IGGY_SHARDING_CPU_ALLOCATION".to_owned(),
+                    "1".to_owned(),
+                )]))
+                .build(),
+        )
+        .build()
+        .expect("six nodes");
+    harness.start().await.expect("start cluster");
+    let client = root_client(&harness, 0).await;
+    let ids = create_topic(
+        &client,
+        STREAM_NAME,
+        TOPIC_NAME,
+        &TopicCreateOptions {
+            partitions_count: Some(1),
+            replication_factor: Some(u32::from(COPIES)),
+            ..TopicCreateOptions::default()
+        },
+    )
+    .await;
+    let stream = Identifier::named(STREAM_NAME).expect("stream name");
+    let topic = Identifier::named(TOPIC_NAME).expect("topic name");
+    send(&client, &stream, &topic, 0, 0..MESSAGES_BEFORE).await;
+
+    let primary = partition_route(&client, &stream, &topic, 0)
+        .await
+        .primary_replica;
+    let mut planned = plan_move(
+        &harness,
+        ids,
+        0,
+        usize::from(COPIES),
+        primary,
+        FirstPrimary::Incoming,
+    );
+    let second_incoming = (0..NODES)
+        .find(|node| *node != planned.outgoing && !planned.target.contains(node))
+        .expect("a second node without a copy");
+    planned.target.remove(&primary);
+    planned.target.insert(second_incoming);
+    planned.request.target_nodes = planned
+        .target
+        .iter()
+        .map(|node| ClusterNodeId::try_from(*node).expect("node id"))
+        .collect();
+
+    let admitted = admit_move(&client, &planned.request).await;
+    await_move(&harness, &planned).await;
+    send(
+        &client,
+        &stream,
+        &topic,
+        0,
+        MESSAGES_BEFORE..MESSAGES_BEFORE + MESSAGES_AFTER,
+    )
+    .await;
+    let reader = root_client(&harness, usize::from(planned.incoming)).await;
+    expect_messages(
+        &reader,
+        &stream,
+        &topic,
+        0,
+        MESSAGES_BEFORE + MESSAGES_AFTER,
+    )
+    .await;
+    expect_single_move(&reader, admitted.operation_id).await;
+}
+
 async fn move_one_copy(
     harness: &mut TestHarness,
     first_primary: FirstPrimary,

@@ -359,82 +359,6 @@ fn given_two_copies_when_the_learner_is_down_across_the_cut_should_confirm_from_
     );
 }
 
-#[test]
-fn given_a_cut_without_a_target_voter_when_the_targets_restart_should_recover_the_cut() {
-    for (copies, replaced) in [(4, 2), (6, 3), (7, 3), (7, 4)] {
-        recover_missed_cut(copies, replaced);
-    }
-}
-
-fn recover_missed_cut(copies: u8, replaced: u8) {
-    let mut moving = placed_with_copies(
-        SHARED_SEED,
-        copies + replaced,
-        copies.into(),
-        &|source, idle| [&source[idle.len()..], idle].concat(),
-    );
-    moving.send_until_acked();
-    let operation = moving.admit();
-    let retained = moving.source[usize::from(replaced)..].to_vec();
-    let mut isolated = false;
-    let record = (0..MOVE_STEPS)
-        .find_map(|_| {
-            moving.sim.step();
-            let record = moving.record(operation);
-            if !isolated && moving.cut_off_learners_at_drain(&record) {
-                for &node in &retained {
-                    moving.set_source_drops(node, Some(is_moved_group));
-                }
-                isolated = true;
-            }
-            (isolated && matches!(record.phase, MovePhase::CutCommitted { .. })).then_some(record)
-        })
-        .expect("source-only voters commit the cut");
-    let targets = moving.target.clone();
-    moving.persist_applied_metadata(&targets);
-    for &node in &targets {
-        assert_eq!(
-            moving.with_copy(node, IggyPartition::committed_cut),
-            Some(None)
-        );
-        moving.sim.replica_crash(node);
-        moving.sim.replica_restart(node);
-        assert_eq!(
-            moving.applied_record(node, operation).unwrap().phase,
-            record.phase
-        );
-    }
-    assert!(
-        (0..SETUP_STEPS).any(|_| {
-            moving.sim.step();
-            targets.iter().all(|node| moving.state(*node).is_some())
-        }),
-        "target members never remounted: {:?}",
-        moving.states()
-    );
-    for node in retained {
-        assert_eq!(
-            moving.state(node).unwrap().2,
-            record.source.epoch,
-            "node {node}"
-        );
-        moving.set_source_drops(node, None);
-    }
-    moving.set_learner_drops(None);
-    assert!(
-        (0..REBUILD_STEPS).any(|_| {
-            moving.sim.step();
-            matches!(
-                moving.record(operation).phase,
-                MovePhase::Confirmed { .. } | MovePhase::Completed
-            )
-        }),
-        "cut recovery stalled with {copies} copies, {replaced} replaced: {:?}",
-        moving.states()
-    );
-    moving.send_until_acked();
-}
-
 /// The simulator does not serve the state transfer a missed cut may need.
 fn keep_learners_past_grace(mut moving: Moving) {
     moving.send_until_acked();
@@ -459,7 +383,9 @@ fn keep_learners_past_grace(mut moving: Moving) {
         let now = moving.sim.executor.timer().monotonic_now();
         if cut_off
             && keep_until.is_none()
-            && let MovePhase::CutCommitted { cut_op, .. } = record.phase
+            && let Some(cut_op) = moving
+                .source_primary(&record)
+                .and_then(|primary| moving.committed_cut(primary))
         {
             staged = incoming
                 .iter()
@@ -1014,13 +940,22 @@ impl Moving {
     /// source to the incoming nodes, so the cut commits while no learner holds
     /// it. `true` once the drops are in place.
     fn cut_off_learners_at_drain(&mut self, record: &MoveRecord) -> bool {
-        let draining = self.source_primary(record).is_some_and(|primary| {
-            self.with_copy(primary, |copy| copy.handover_drain_deadline().is_some()) == Some(true)
-        });
-        if draining {
+        let drains = self.drains(record);
+        if drains {
             self.set_learner_drops(Some(is_moved_group));
         }
-        draining
+        drains
+    }
+
+    fn committed_cut(&self, node: u8) -> Option<u64> {
+        self.with_copy(node, |copy| copy.committed_cut().map(|(cut, ..)| cut.op))
+            .flatten()
+    }
+
+    fn drains(&self, record: &MoveRecord) -> bool {
+        self.source_primary(record).is_some_and(|primary| {
+            self.with_copy(primary, |copy| copy.handover_drain_deadline().is_some()) == Some(true)
+        })
     }
 
     fn set_learner_drops(&mut self, drops: Option<fn(&Packet) -> bool>) {

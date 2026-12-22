@@ -104,7 +104,10 @@ where
     /// Learners confirm only the applied history they can recover after a crash.
     #[must_use]
     pub fn durable_applied_op(&self) -> Option<u64> {
-        if self.requires_state_transfer() || !self.can_report_progress() {
+        if self.requires_state_transfer()
+            || !self.can_report_progress()
+            || !self.wal_keeps_log_view()
+        {
             return None;
         }
         let applied = self.consensus.commit_min();
