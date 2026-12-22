@@ -46,12 +46,13 @@ pub struct GroupPlacement {
     pub(super) staged_cut: Option<StagedCut>,
 }
 
-/// The cut an incoming node must recover before entering the target.
+/// A cut that may have committed without any target voter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct StagedCut {
     pub(super) operation: u64,
     pub(super) op: u64,
     pub(super) checksum: u128,
+    pub(super) source_can_elect: bool,
 }
 
 impl StagedCut {
@@ -114,10 +115,13 @@ impl GroupPlacement {
                     ..
                 },
             )) => (
-                record.source_can_elect_after_cut().then_some(StagedCut {
+                (record.source_only_voter_count()
+                    >= consensus::quorum_replication(committed.members().len()))
+                .then_some(StagedCut {
                     operation: record.operation_id,
                     op: cut_op,
                     checksum: cut_checksum,
+                    source_can_elect: record.source_can_elect_after_cut(),
                 }),
                 Some((
                     AuthorizedTransition {
@@ -193,13 +197,25 @@ impl GroupPlacement {
             transition: self.transition.map(|(transition, _)| transition),
         };
         let restored = authority.restore(node, storage, recorded)?;
-        // Only a source that can still elect can serve a restarted learner.
-        // A recorded target voter may already have voted past the entry view.
-        let role = if self.staged_cut.is_some()
-            && self.stages(node)
+        // A replication quorum can be smaller than an election quorum.
+        // When the source cannot elect alone, it needs retained voters
+        // that missed the cut. Never roll back a recorded target vote.
+        let role = if let Some(cut) = self.staged_cut
+            && let RestoredRole::Voter(configuration) = restored
+            && configuration != self.committed
             && recorded.is_none_or(|record| record.configuration.epoch() <= self.committed.epoch())
         {
-            RestoredRole::Learner(self.committed)
+            match (cut.source_can_elect, self.stages(node)) {
+                (true, true) => RestoredRole::Learner(self.committed),
+                (false, false) => {
+                    self.committed.binds(node, storage)?;
+                    return Ok(ResolvedGroup {
+                        awaiting_cut: true,
+                        ..ResolvedGroup::voter(&self.committed, self.committed_view)
+                    });
+                }
+                _ => restored,
+            }
         } else {
             restored
         };
@@ -222,14 +238,15 @@ impl GroupPlacement {
                     configuration,
                     view_floor: self.committed_view,
                     learners: Some(learners),
+                    awaiting_cut: true,
                 })
             }
             RestoredRole::Retiring => Err(ConfigurationMismatch::LocalNodeMissing { node }),
         }
     }
 
-    /// Once the local WAL reopens, promote a staging learner that already
-    /// holds the staged cut to a voter of the target.
+    /// Once the local WAL reopens, a learner or retained source voter
+    /// that already holds the cut can enter the target.
     #[must_use]
     pub fn recover_group(
         &self,
@@ -238,7 +255,7 @@ impl GroupPlacement {
     ) -> ResolvedGroup {
         if let Some(cut) = self.staged_cut
             && let Some((transition, view)) = self.transition
-            && resolved.learners.is_some()
+            && resolved.awaiting_cut
             && (persistence.checksum(cut.op) == Some(cut.checksum)
                 || persistence.checkpoint_op() > cut.op)
         {
@@ -288,6 +305,7 @@ pub struct ResolvedGroup {
     pub view_floor: Option<u32>,
     /// The learners of the group when this copy stages it as one of them.
     pub learners: Option<LearnerSet>,
+    awaiting_cut: bool,
 }
 
 impl ResolvedGroup {
@@ -296,6 +314,7 @@ impl ResolvedGroup {
             configuration: *configuration,
             view_floor,
             learners: None,
+            awaiting_cut: false,
         }
     }
 }

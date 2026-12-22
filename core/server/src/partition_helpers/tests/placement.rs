@@ -248,6 +248,7 @@ async fn given_a_singleton_cut_when_the_wal_matches_should_restore_the_target_as
             operation: 8,
             op: 1,
             checksum: recorded,
+            source_can_elect: true,
         });
         let resolved = resolve(&placement, REPLICA, incarnation(REPLICA)).unwrap();
         let restored = placement.recover_group(resolved, &persistence);
@@ -326,6 +327,7 @@ fn singleton_move(cut_committed: bool) -> GroupPlacement {
             operation: 8,
             op: 9,
             checksum: 5,
+            source_can_elect: true,
         }),
         committed_view: None,
         transition: Some((

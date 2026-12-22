@@ -254,13 +254,18 @@ impl MoveRecord {
         (node_mask(&self.source.members) | donors) & !node_mask(&self.target.members)
     }
 
-    /// Once the retained voters leave, only voters of this source can
-    /// elect a primary to serve a learner. Older donors have no vote.
+    /// Older donors have no vote in this source.
+    #[must_use]
+    pub fn source_only_voter_count(&self) -> usize {
+        (node_mask(&self.source.members) & !node_mask(&self.target.members)).count_ones() as usize
+    }
+
+    /// Can the source still elect a primary to serve a learner after all
+    /// retained voters enter the target?
     #[must_use]
     pub fn source_can_elect_after_cut(&self) -> bool {
-        let remaining = node_mask(&self.source.members) & !node_mask(&self.target.members);
         u8::try_from(self.source.members.len()).is_ok_and(|count| {
-            remaining.count_ones() as usize >= consensus::quorum_view_change(count)
+            self.source_only_voter_count() >= consensus::quorum_view_change(count)
         })
     }
 
