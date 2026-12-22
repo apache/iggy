@@ -201,6 +201,17 @@ fn given_a_lost_voter_request_when_entering_at_the_durable_cut_should_keep_askin
     );
 }
 
+/// A learner holds no member index, so the nodes it retired feed no vote
+/// and no recovery view.
+#[test]
+fn given_a_learner_when_a_node_is_retired_should_record_it() {
+    let learner = learner();
+
+    learner.note_retired_nodes(1 << 2);
+
+    assert_eq!(learner.retired_nodes(), 1 << 2);
+}
+
 #[test]
 fn given_a_recovering_voter_when_entering_alone_should_prove_storage_at_the_cut() {
     let consensus = voter(0, &[0, 1]);

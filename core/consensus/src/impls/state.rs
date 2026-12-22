@@ -100,6 +100,9 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         if (metadata && !self.pipeline_is_empty())
             || view != expected_view
             || !self.is_acting_primary()
+            // Defence in depth: the vote guards keep a primary out of every
+            // view below its vote view (`joins_view_change_vote`,
+            // `handle_do_view_change`).
             || self.acks_fenced()
             || self.is_transferring()
             || self.view_log_unproven()

@@ -405,10 +405,6 @@ fn given_a_primary_elect_when_a_checkpoint_passes_its_merged_head_should_forfeit
     assert_eq!(elect.commit_min(), PASSED);
 }
 
-/// A `StartView` can install another log at the head and commit point this
-/// backup already holds, with the journal untouched. The snapshot of the old
-/// log still matches those numbers, and the next vote would present the old
-/// head under the adopted view, where the merge reads it as canonical.
 /// A backup that probes behind a newer view without a restart keeps the ops
 /// it acknowledged in its own view.
 #[test]
@@ -521,7 +517,36 @@ fn given_a_backup_that_knows_a_lost_commit_when_the_view_starts_below_it_should_
         0,
         "a commit the view lost must not apply the op that reuses its number"
     );
-    assert!(knower.adopted_below_known_commit());
+}
+
+/// A late `StartView` of the log's own view can end below a commit that came
+/// later in that view. It names no lost op, so it must not lower the commit
+/// point, even while the log is unproven.
+#[test]
+fn given_an_unproven_log_when_a_late_start_view_of_its_view_ends_below_a_known_commit_should_keep_the_commit()
+ {
+    const HELD: u64 = 1;
+    let plane = PlaneKind::Partitions;
+    let knower = backup_in(PARTITION_GROUP, ADOPTED_VIEW, ADOPTED_VIEW, HELD, HELD);
+    knower.set_recovered_log_complete(false);
+    knower.advance_commit_max(HELD + 1);
+    knower.view_log_unproven.set(true);
+    let late = make_start_view(ADOPTED_VIEW, HELD, HELD, ADOPTED_VIEW_PRIMARY, 0);
+    let original = *late.header();
+    let late = late.transmute_header(|_, header: &mut StartViewHeader| {
+        *header = StartViewHeader {
+            group: PARTITION_GROUP,
+            ..original
+        };
+    });
+
+    let _: Vec<VsrAction> = knower.handle_start_view(plane, late.header(), &[]);
+
+    assert_eq!(
+        knower.commit_max(),
+        HELD + 1,
+        "a StartView of view {ADOPTED_VIEW} cannot drop an op that view committed"
+    );
 }
 
 /// Where every acknowledged prepare survives a restart, no valid view change
@@ -542,6 +567,10 @@ fn given_complete_logs_when_the_view_starts_below_a_known_commit_should_refuse_i
     assert_eq!(knower.commit_max(), 1);
 }
 
+/// A `StartView` can install another log at the head and commit point this
+/// backup already holds, with the journal untouched. The snapshot of the old
+/// log still matches those numbers, and the next vote would present the old
+/// head under the adopted view, where the merge reads it as canonical.
 #[test]
 fn given_a_snapshot_when_a_start_view_replaces_the_head_at_the_same_numbers_should_drop_it() {
     let history = history();

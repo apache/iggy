@@ -838,9 +838,6 @@ fn given_barred_replica_when_it_only_hears_a_view_change_should_stay_recovering(
     }
 }
 
-/// A restarted replica still probing may yet elect on its log, which can
-/// hold ops nobody else has. It must not cast an empty vote that would let
-/// the others start a view without that log.
 /// A barred copy whose durable view is one above a healthy group refuses
 /// every `StartView` below that view, so the group comes up to it.
 #[test]
@@ -897,6 +894,9 @@ fn given_a_barred_replica_whose_durable_view_is_ahead_when_the_group_stays_healt
     cluster.assert_settled(COMMITTED);
 }
 
+/// A restarted replica still probing may yet elect on its log, which can
+/// hold ops nobody else has. It must not cast an empty vote that would let
+/// the others start a view without that log.
 #[test]
 fn given_full_restart_when_a_replica_still_probes_should_wait_for_its_log() {
     let plane = PlaneKind::Partitions;

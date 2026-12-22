@@ -303,10 +303,10 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     }
 
     /// This replica's suffix snapshot, or an empty one when none matches the log's
-    /// current head and commit point. Empty nacks nothing and offers no bodies,
-    /// but it does not abstain either. From a canonical sender it lets every
-    /// lower-`log_view` copy of an op count as a nack (`tally_op`), which can
-    /// truncate. So the shard refreshes the snapshot before every vote.
+    /// current head, commit point, journal and log view. Empty nacks nothing and
+    /// offers no bodies, but it does not abstain either. From a canonical sender
+    /// it lets every lower-`log_view` copy of an op count as a nack (`tally_op`),
+    /// which can truncate. So the shard refreshes the snapshot before every vote.
     #[must_use]
     pub fn local_dvc_suffix(&self) -> DvcSuffix {
         let tag = self.local_dvc_suffix_tag();
