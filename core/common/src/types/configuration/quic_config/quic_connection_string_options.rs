@@ -111,9 +111,7 @@ impl QuicConnectionStringOptions {
     pub const fn validate_certificate(&self) -> bool {
         self.validate_certificate
     }
-}
 
-impl QuicConnectionStringOptions {
     /// The rack of the client, key `client_rack`, `None` when not set.
     #[must_use]
     pub fn client_rack(&self) -> Option<&str> {
@@ -330,12 +328,21 @@ mod tests {
     }
 
     #[test]
-    fn given_a_client_rack_when_parsing_should_propagate_it() {
+    fn given_a_client_rack_when_parsing_should_propagate_it_and_refuse_a_blank_one() {
         assert_eq!(QuicClientConfig::default().client_rack, None);
         assert_eq!(
             client_config("client_rack=zone-a").client_rack.as_deref(),
             Some("zone-a")
         );
+        assert!(matches!(
+            parse("client_rack="),
+            Err(IggyError::InvalidConnectionString)
+        ));
+        // The server trims node racks, so a blank rack could match no node.
+        assert!(matches!(
+            parse("client_rack=   "),
+            Err(IggyError::InvalidConnectionString)
+        ));
     }
 
     #[test]

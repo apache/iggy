@@ -417,10 +417,17 @@ pub async fn select_counted_partition<B: BinaryClient>(
     }
     let partition = match partitioning.kind {
         PartitioningKind::Balanced => {
-            let preferred = client.balanced_partitions(stream_id, topic_id, count).await;
-            client
-                .consumer_group_state()
-                .next_balanced_partition_among(stream_id, topic_id, count, &preferred)
+            let preferred = if client.prefers_rack() {
+                Some(client.balanced_partitions(stream_id, topic_id, count).await)
+            } else {
+                None
+            };
+            client.consumer_group_state().next_balanced_partition_among(
+                stream_id,
+                topic_id,
+                count,
+                preferred.as_deref().unwrap_or(&[]),
+            )
         }
         PartitioningKind::MessagesKey => calculate_32(&partitioning.value) % count,
         PartitioningKind::PartitionId => return Err(IggyError::InvalidCommand),

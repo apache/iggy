@@ -93,9 +93,7 @@ impl TcpConnectionStringOptions {
     pub const fn ipc_enabled(&self) -> bool {
         self.ipc_enabled
     }
-}
 
-impl TcpConnectionStringOptions {
     /// The rack of the client, key `client_rack`, `None` when not set.
     #[must_use]
     pub fn client_rack(&self) -> Option<&str> {
@@ -551,6 +549,11 @@ mod tests {
         );
         assert!(matches!(
             client_config("client_rack="),
+            Err(IggyError::InvalidConnectionString)
+        ));
+        // The server trims node racks, so a blank rack could match no node.
+        assert!(matches!(
+            client_config("client_rack=   "),
             Err(IggyError::InvalidConnectionString)
         ));
     }
