@@ -54,7 +54,7 @@ use crate::protocol::api::{
 const TAIL_WAIT: Duration = Duration::from_millis(500);
 
 /// How long a caller waits for its append to be read back, unless it gives a deadline.
-const APPEND_TIMEOUT: Duration = Duration::from_secs(10);
+pub const APPEND_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long a load reads on to its own claim after the reply of the append.
 const CLAIM_TIMEOUT: Duration = Duration::from_secs(15);
@@ -240,6 +240,8 @@ pub struct PartitionLog {
     state: tokio::sync::Mutex<PartitionState>,
     /// The offset after the last record in `state`.
     next: AtomicU64,
+    /// When this gateway started to serve the partition.
+    serving_since: Instant,
     /// When the last read that reached the end of the partition started. See [`Self::age`].
     read_at: Mutex<Instant>,
     /// Held by the one [`Self::confirm`] that asks Iggy where the partition ends.
@@ -439,6 +441,7 @@ impl PartitionLog {
             max_send_bytes: link.max_send_bytes(),
             state: tokio::sync::Mutex::new(claimed.state),
             next: AtomicU64::new(claimed.next),
+            serving_since: Instant::now(),
             read_at: Mutex::new(claimed.read_at),
             confirming: tokio::sync::Mutex::new(()),
             checkpoint: AtomicU64::new(checkpoint),
@@ -465,6 +468,11 @@ impl PartitionLog {
     /// Whether the partition still serves. False once it stopped for any reason.
     pub fn is_serving(&self) -> bool {
         !self.stop.is_cancelled()
+    }
+
+    /// How long this gateway serves the partition.
+    pub fn serving_for(&self) -> Duration {
+        self.serving_since.elapsed()
     }
 
     /// How old the copy of the log can be: the time since the last read that reached the end of
@@ -620,6 +628,25 @@ impl PartitionLog {
             return Ok(None);
         }
         self.encode(bodies, Some(flight)).map(Some)
+    }
+
+    /// Encodes the removal of the stored state of `group_ids`, or `None` for no group.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::encode`].
+    pub fn encode_removals(&self, group_ids: Vec<String>) -> Result<Option<EncodedAppend>, i16> {
+        if group_ids.is_empty() {
+            return Ok(None);
+        }
+        let removals = group_ids
+            .into_iter()
+            .map(|group_id| Body::Group {
+                group_id,
+                snapshot: None,
+            })
+            .collect();
+        self.encode(removals, None).map(Some)
     }
 
     /// The records of the commits that change what the log holds, and their offsets counted in
@@ -1297,6 +1324,7 @@ mod tests {
             max_send_bytes,
             state: tokio::sync::Mutex::new(PartitionState::default()),
             next: AtomicU64::new(1),
+            serving_since: Instant::now(),
             read_at: Mutex::new(Instant::now()),
             confirming: tokio::sync::Mutex::new(()),
             checkpoint: AtomicU64::new(NO_CHECKPOINT),

@@ -150,7 +150,12 @@ gateway stored offsets of the group to. A commit is recent for a minute after it
 commit created the Iggy group, the gateway keeps the numeric id that the create returned, and
 deletes by that id. No read can miss such a group. It answers a repeated group id once. A group that
 only has ids that wait to join loses those ids only after its offsets are gone. So a deletion that
-fails changes nothing, as in Kafka.
+fails keeps them.
+
+With the coordinator log, both APIs delete in the log first, and in Iggy only once the log holds the
+deletion. So a gateway that lost the group to another one deletes nothing, also while it does not
+know that yet ([`OFFSET_STORAGE.md`](OFFSET_STORAGE.md#more-than-one-gateway)). When the log refuses
+an `OffsetDelete`, the whole group gets its code, and the admin client asks the new coordinator.
 
 The gateway deletes an Iggy group by its numeric id, so a delete that lands late cannot hit a newer
 group of the same name. Iggy never gives an id to a second group of the same topic. A topic that is
@@ -278,8 +283,10 @@ a warning. A gateway with `IGGY_KAFKA_COORDINATOR_LOG=true` does not start. The 
   `Stable` is stored too, before it learns its new member id, as in Kafka. A failed store puts the
   old member back, except when a rebalance opened during the store. Then the new id stays, because
   the leader can already assign to it, and the member takes that id over with its next join. Other
-  joins and leaves between generations are not stored, as in Kafka. A group whose members are all
-  gone leaves the log within 5 s.
+  joins and leaves between generations are not stored, as in Kafka.
+- A group whose members are all gone leaves the log within 5 s. The owner looks for its members in
+  the step that queues the removal. So a group that forms again meanwhile stores its state after
+  the removal, and a takeover finds it.
 - Every write is checked. The owner reads each record it appends. When a newer claim comes before
   the record, the record does not count, and the owner answers `NOT_COORDINATOR` (16) and stops
   serving the partition. A load skips each record of an older claim that comes after a newer
@@ -325,8 +332,12 @@ a warning. A gateway with `IGGY_KAFKA_COORDINATOR_LOG=true` does not start. The 
   That age is an hour, or a quarter of the offsets retention, whichever is less.
 - The owner deletes the offsets of a group without members 7 days after its last commit or after
   its last member left, whichever is later (`IGGY_KAFKA_OFFSETS_RETENTION_MINUTES`, Kafka's
-  `offsets.retention.minutes`). It deletes them in Iggy first, then in the log
+  `offsets.retention.minutes`). It deletes them in the log first, then in Iggy
   ([`OFFSET_STORAGE.md`](OFFSET_STORAGE.md#more-than-one-gateway)).
+- A new owner deletes no expired offsets for its first 30 minutes, the longest session, however
+  short the retention is. The log can lack the state of a live group, for example a state that no
+  longer fits Iggy's message size. Each live member of such a group gets `UNKNOWN_MEMBER_ID` (25)
+  with its next request and joins again. A group with members keeps its offsets.
 - Every record starts with a format version, a kind, its claim and the last checkpoint, and a
   claim's body starts with its node id, in every version. So an older gateway still sees a newer
   gateway's claim during a rolling upgrade. Any other record of a newer format stops the load, as

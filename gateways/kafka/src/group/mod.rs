@@ -759,6 +759,12 @@ impl GroupCoordinator {
         state::sweep(&mut groups, Instant::now());
     }
 
+    /// The longest session a member may ask for. Each live member sends a request that often.
+    #[must_use]
+    pub const fn longest_session(&self) -> Duration {
+        self.config.max_session_timeout
+    }
+
     /// The ids among `group_ids` that name no group here now.
     pub async fn absent(&self, group_ids: Vec<String>) -> Vec<String> {
         let groups = self.groups.lock().await;
@@ -766,6 +772,25 @@ impl GroupCoordinator {
             .into_iter()
             .filter(|group_id| !groups.contains_key(group_id.as_bytes()))
             .collect()
+    }
+
+    /// Calls `queue` with the ids among `group_ids` that name no group here now. A group forms
+    /// under the same lock, so what `queue` queues comes before everything that a group formed
+    /// later queues here. Never parks, and `queue` must not wait.
+    pub async fn queue_absent<T>(
+        &self,
+        group_ids: &[String],
+        queue: impl FnOnce(Vec<String>) -> T,
+    ) -> T {
+        let groups = self.groups.lock().await;
+        let absent = group_ids
+            .iter()
+            .filter(|group_id| !groups.contains_key(group_id.as_bytes()))
+            .cloned()
+            .collect();
+        let queued = queue(absent);
+        drop(groups);
+        queued
     }
 
     /// Joins `request`'s member, parking until the group's join barrier completes.
