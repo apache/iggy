@@ -357,14 +357,15 @@ their own. A member id the coordinator does not know is answered with `UNKNOWN_M
 makes the Java and librdkafka clients discard it and join from scratch. Committed offsets are not
 lost, because they live in Iggy.
 
-## Timeouts without a background task
+## Timeouts
 
-There is no timer thread. Every request that touches a group first expires whatever is overdue in
-it (sessions, unclaimed member ids, an elapsed join or sync window), and a parked `JoinGroup` or
-`SyncGroup` handler sleeps until that group's next deadline. The coroutine waiting on a barrier is
-therefore also the timer that fires it.
+Every request that touches a group first expires whatever is overdue in it (sessions, unclaimed
+member ids, an elapsed join or sync window), and a parked `JoinGroup` or `SyncGroup` handler sleeps
+until that group's next deadline. The coroutine waiting on a barrier is therefore also the timer
+that fires it. With the coordinator log, a sweep also does this for every group each `SWEEP_EVERY`
+(5 s). Without the log, no background task does it.
 
-Expiry is judged against the recorded deadline, not against when the sweep happens to run, so a
+Expiry is judged against the recorded deadline, not against when the expiry happens to run, so a
 heartbeat that arrives after its own member's deadline finds the member already gone. A broker
 whose timer thread has not fired yet would still accept it. This is stricter, and deterministic.
 
@@ -372,13 +373,14 @@ A member does not expire while its `JoinGroup` or `SyncGroup` waits for an answe
 connection serves one request at a time, so it cannot send a heartbeat then. That includes the time
 that the coordinator log takes to store a generation or a static member's new id.
 
-What this does not do is evict a member of a group **nobody is talking to**. If the surviving
-members are heartbeating, a dead member is evicted at most one heartbeat interval after its
-deadline, and that same heartbeat returns `REBALANCE_IN_PROGRESS`, so the rebalance starts in the
-same round trip. If *every* member is dead, nobody is evicted until the next request for that
-group, at which point the joiner clears the stale ids and completes immediately. No consumer can
-observe the difference, because there is no consumer. The only cost is stale memory, bounded by
-the caps below.
+If the surviving members are heartbeating, a dead member is evicted at most one heartbeat interval
+after its deadline, and that same heartbeat returns `REBALANCE_IN_PROGRESS`, so the rebalance starts
+in the same round trip. If *every* member is dead, no request names the group. With the coordinator
+log, the sweep then drops the group within 5 s of its last deadline, and removes its stored
+generation from the log. Without the log, nobody is evicted until the next request for that group,
+at which point the joiner clears the stale ids and completes immediately. No consumer can observe
+the difference, because there is no consumer. The only cost is stale memory, bounded by the caps
+below.
 
 ## Generations
 

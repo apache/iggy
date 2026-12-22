@@ -1354,12 +1354,12 @@ pub fn evict(groups: &mut Groups, leaves: impl Fn(&str) -> bool) -> usize {
 
 /// Tick every group and drop the ones that emptied, returning how many were reclaimed.
 ///
-/// A group is only ever ticked by a request naming it, so a group whose consumers all died is
-/// never reclaimed on its own: it holds its slot against `max_groups` and its members against
-/// `max_total_members` forever. Clients that mint a fresh group id per run, which
-/// `kafka-console-consumer` does, then walk the gateway into permanent rejection. This runs only
-/// where a cap is about to reject, so the cost lands on the path that would otherwise wedge and
-/// never on the hot path.
+/// Only the coordinator log sweeps the groups. Without it, a group is only ever ticked by a
+/// request naming it, so a group whose consumers all died is never reclaimed on its own: it holds
+/// its slot against `max_groups` and its members against `max_total_members` forever. Clients that
+/// mint a fresh group id per run, which `kafka-console-consumer` does, then walk the gateway into
+/// permanent rejection. This runs only where a cap is about to reject, so the cost lands on the
+/// path that would otherwise wedge and never on the hot path.
 fn reclaim_expired(groups: &mut Groups, now: Instant, except: &StrBytes) -> usize {
     let before = groups.len();
     // `except` is the group the caller is mid-way through admitting. It is legitimately empty

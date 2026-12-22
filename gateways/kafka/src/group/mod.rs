@@ -623,11 +623,12 @@ impl From<&HeartbeatRequest> for GroupMember {
 
 /// Every consumer group this gateway instance coordinates.
 ///
-/// There is no timer task. A request that touches a group first expires whatever is overdue in
-/// it, and a parked `JoinGroup`/`SyncGroup` waiter sleeps until that group's next deadline, so
-/// the coroutine waiting on a barrier is also the timer that fires it.
+/// A request that touches a group first expires whatever is overdue in it, and a parked
+/// `JoinGroup`/`SyncGroup` waiter sleeps until that group's next deadline, so the coroutine waiting
+/// on a barrier is also the timer that fires it. No timer task runs here. The coordinator log calls
+/// [`Self::sweep`] every few seconds, which also expires the groups that no request names.
 ///
-/// A clone shares the groups, so the coordinator log can restore and evict them.
+/// A clone shares the groups, so the coordinator log can restore, sweep and evict them.
 #[derive(Clone)]
 pub struct GroupCoordinator {
     config: GroupCoordinatorConfig,
