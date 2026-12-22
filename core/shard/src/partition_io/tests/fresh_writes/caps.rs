@@ -342,6 +342,64 @@ async fn given_a_source_that_its_move_sealed_when_a_send_arrives_should_answer_i
     assert_eq!(owner.metrics().fresh_load_value(), (0, 1, 0, 0));
 }
 
+/// A send staged while the partition still took placed sends is not sealed
+/// once it opens a cut: the object would claim its offsets under a view the
+/// cut moved past. Another partition's send shares the window and closes it,
+/// and the object holds that one alone, while the staged send's producer is
+/// answered as not accepted.
+#[compio::test]
+async fn given_a_staged_send_when_its_partition_opens_a_cut_before_the_window_closes_should_deny_it_and_seal_it_into_no_object()
+ {
+    let directory = tempfile::tempdir().unwrap();
+    let owner = Box::pin(placing_owner(directory.path())).await;
+    let other = place_other_partition(&owner);
+    let uploader = TestUploader::new();
+    owner.set_fresh_uploader(Some(uploader.clone()));
+    owner.set_fresh_upload_pace(LONG_INTERVAL, 1);
+
+    let staged = pumped(&owner, async {
+        // Stored at once, so the send after it waits in the next window.
+        let _alone = submit_send(&owner, 1, 100);
+        until(&owner, |owner| committed_sends(owner) == 1).await;
+        let staged = submit_send(&owner, 2, 100);
+        // The cut opens while the staged send waits in the window.
+        seal_source(&owner).await;
+        // Another partition's send shares the window and closes it.
+        let _other = submit_send_to(&owner, other, 3, 100);
+        until(&owner, |owner| committed(owner, other) == 1).await;
+        staged
+    })
+    .await;
+
+    let answer = staged.try_recv().unwrap().unwrap();
+    let answer = answer.try_into_typed::<ReplyHeader>().unwrap();
+    assert_eq!(
+        answer.header().status,
+        IggyError::TransientNotAccepted.as_code()
+    );
+    assert_eq!(
+        committed_sends(&owner),
+        1,
+        "the send staged before the cut never committed"
+    );
+    let mut namespace_batches = 0;
+    for key in uploader.store().keys() {
+        let Some(id) = layout().parse_fresh_key(&key) else {
+            continue;
+        };
+        let size = uploader.store().head(&key).await.unwrap().size;
+        let bytes = uploader.store().get_range(&key, 0..size).await.unwrap().bytes;
+        let index = FreshIndex::decode(&bytes, FreshObjectId::from_raw(id)).unwrap();
+        namespace_batches += index
+            .partition(namespace().inner())
+            .map_or(0, |row| row.batch_count);
+    }
+    assert_eq!(
+        namespace_batches, 1,
+        "only the send before the cut is in an object; the staged one was denied, not sealed"
+    );
+}
+
 /// The sends of a partition that stops taking requests are answered while
 /// their object still uploads, not when the store answers at last.
 #[compio::test]
