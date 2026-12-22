@@ -1628,6 +1628,35 @@ mod tests {
         assert_eq!(heartbeat(&coordinator, &follower).await, ERROR_NONE);
     }
 
+    /// The end of the store wakes the leader first, so a request that is already queued can open the
+    /// next rebalance before the follower runs again.
+    #[tokio::test]
+    async fn given_a_stored_generation_when_the_leader_leaves_first_should_answer_the_follower() {
+        let (coordinator, mut stores) = coordinator_with_held_stores();
+        let (leader, follower) = joined_pair(&coordinator).await;
+        let leader_answer = spawn_sync(&coordinator, leader_sync(&leader));
+        let store = stores.recv().await.unwrap();
+        let follower_answer = spawn_sync(&coordinator, follower_sync(&follower));
+        tokio::task::yield_now().await;
+
+        store.send(Ok(())).unwrap();
+        let leaving = {
+            let coordinator = coordinator.clone();
+            let leave = leave_of(&leader);
+            tokio::spawn(async move { coordinator.leave(&leave).await })
+        };
+
+        assert_eq!(leader_answer.await.unwrap().error, ERROR_NONE);
+        assert_eq!(leaving.await.unwrap().members[0].error, ERROR_NONE);
+        let synced = follower_answer.await.unwrap();
+        assert_eq!(synced.error, ERROR_NONE);
+        assert_eq!(synced.assignment, assignment_of(&follower.member_id));
+        assert_eq!(
+            heartbeat(&coordinator, &follower).await,
+            ERROR_REBALANCE_IN_PROGRESS
+        );
+    }
+
     /// Nothing ticks a group whose only member waits for the store, so its session ends unnoticed.
     /// The end of the store starts it again.
     #[tokio::test(start_paused = true)]

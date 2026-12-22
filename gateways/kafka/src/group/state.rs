@@ -216,6 +216,9 @@ pub struct Member {
     /// completion means a rebalance that starts before the waiter wakes cannot change what the
     /// member is told about the generation it just completed.
     join_response: Option<JoinResult>,
+    /// The same for the member's own parked `SyncGroup`, set when the leader's sync completes the
+    /// generation, and dropped when the next generation forms.
+    sync_response: Option<SyncResult>,
 }
 
 /// Copy what a member keeps out of the request frame.
@@ -246,6 +249,7 @@ impl Member {
             rejoined: true,
             synced: false,
             join_response: None,
+            sync_response: None,
         }
     }
 
@@ -451,6 +455,7 @@ impl GroupState {
                 rejoined: false,
                 synced: true,
                 join_response: None,
+                sync_response: None,
             };
             group.insert_member(str_bytes(&stored.member_id), member);
         }
@@ -951,6 +956,7 @@ impl GroupState {
             member.synced = false;
             member.rejoined = false;
             member.assignment = Bytes::new();
+            member.sync_response = None;
             // An absent member is not parked, so a snapshot would only be served stale later. Its
             // session keeps running from its last heartbeat.
             if absent {
@@ -1114,6 +1120,12 @@ impl GroupState {
         // keeps running toward expiry.
         for member in self.members.values_mut().filter(|member| member.synced) {
             member.session_deadline = now + member.session_timeout;
+            member.sync_response = Some(SyncResult {
+                error: ERROR_NONE,
+                protocol_type: Some(self.protocol_type.clone()),
+                protocol_name: self.protocol_name.clone(),
+                assignment: member.assignment.clone(),
+            });
         }
         self.phase = Phase::Stable;
         self.bump();
@@ -1951,13 +1963,21 @@ pub fn sync_resume_step(
     if let Err(error) = group.validate_member(member_id, group_instance_id) {
         return Step::Respond(SyncResult::error(error));
     }
-    if group.generation_id != generation_id || group.phase == Phase::PreparingRebalance {
+    if group.generation_id != generation_id {
         return Step::Respond(SyncResult::error(ERROR_REBALANCE_IN_PROGRESS));
     }
-    if group.phase == Phase::Stable {
-        return Step::Respond(group.sync_result(member_id));
+    if let Some(result) = group
+        .members
+        .get_mut(member_id)
+        .and_then(|member| member.sync_response.take())
+    {
+        return Step::Respond(result);
     }
-    group.park(member_id, now)
+    match group.phase {
+        Phase::PreparingRebalance => Step::Respond(SyncResult::error(ERROR_REBALANCE_IN_PROGRESS)),
+        Phase::Stable => Step::Respond(group.sync_result(member_id)),
+        Phase::CompletingRebalance => group.park(member_id, now),
+    }
 }
 
 /// Never creates a group, and removes one the leave empties rather than leaving it for

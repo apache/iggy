@@ -396,8 +396,9 @@ client is told `UNKNOWN_MEMBER_ID` before its generation is ever compared.
 A dynamic consumer that closes cleanly sends `LeaveGroup`, and the survivors rebalance on their
 next heartbeat instead of after `session.timeout.ms`. A survivor already parked in `JoinGroup` is
 answered as soon as the leave completes the barrier. One parked in `SyncGroup` is answered
-`REBALANCE_IN_PROGRESS` and rejoins. A request left parked by the leaver itself on another
-connection is answered `UNKNOWN_MEMBER_ID`.
+`REBALANCE_IN_PROGRESS` and rejoins, if the leader did not sync yet. After the leader's
+`SyncGroup`, the parked survivor gets its assignment first, and rejoins after its next heartbeat. A
+request left parked by the leaver itself on another connection is answered `UNKNOWN_MEMBER_ID`.
 
 | Client | Dynamic member on close | Static member on close |
 | --- | --- | --- |

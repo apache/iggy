@@ -447,6 +447,73 @@ fn given_two_parked_sync_waiters_when_both_sessions_pass_should_give_both_their_
     }
 }
 
+/// The leader's sync completes the generation for everyone. A follower that is still parked gets
+/// its part of it, also when another request opens the next rebalance before the follower wakes.
+#[test]
+fn given_a_completed_generation_when_a_rebalance_opens_first_should_answer_the_parked_follower() {
+    #[derive(Debug)]
+    enum Opener {
+        Join,
+        Leave,
+        SessionEnd,
+    }
+    let config = config();
+    for opener in [Opener::Join, Opener::Leave, Opener::SessionEnd] {
+        let mut groups = Groups::new();
+        let now = Instant::now();
+        let leader = member_id_of(&join_step(&mut groups, &config, &request("", &["x"]), now));
+        let follower = member_id_of(&join_step(&mut groups, &config, &request("", &["x"]), now));
+        let other = member_id_of(&join_step(&mut groups, &config, &request("", &["x"]), now));
+        let _ = join_step(&mut groups, &config, &request(leader.as_str(), &["x"]), now);
+        let generation = groups[&group_id()].generation_id;
+        let _parked = sync_step(
+            &mut groups,
+            &config,
+            &sync_request(&follower, generation),
+            now,
+        );
+        let assign = SyncRequest {
+            assignments: vec![(follower.clone(), Bytes::from_static(b"follower"))],
+            ..sync_request(&leader, generation)
+        };
+        let _ = sync_step(&mut groups, &config, &assign, now);
+        let mut resumed_at = now;
+        match opener {
+            Opener::Join => {
+                let _ = join_step(&mut groups, &config, &request("", &["x"]), now);
+            }
+            Opener::Leave => {
+                let _ = leave(&mut groups, &[(other.as_str(), None)], now);
+            }
+            Opener::SessionEnd => resumed_at += Duration::from_secs(11),
+        }
+
+        let resumed = sync_resume_step(
+            &mut groups,
+            &group_id(),
+            &follower,
+            None,
+            generation,
+            resumed_at,
+        );
+
+        assert_eq!(
+            groups[&group_id()].phase,
+            Phase::PreparingRebalance,
+            "{opener:?}"
+        );
+        let Step::Respond(synced) = resumed else {
+            panic!("{opener:?}: the leader's sync answers the parked follower");
+        };
+        assert_eq!(synced.error, ERROR_NONE, "{opener:?}");
+        assert_eq!(
+            synced.assignment,
+            Bytes::from_static(b"follower"),
+            "{opener:?}"
+        );
+    }
+}
+
 /// A member rejoining an open barrier wants the NEXT generation. Handing it the previous
 /// generation's uncollected answer lets it leave while the barrier still counts it.
 #[test]
