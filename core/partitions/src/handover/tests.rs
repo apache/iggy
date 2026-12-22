@@ -508,6 +508,45 @@ async fn given_a_committed_cut_when_the_copy_stays_in_the_source_should_seal_it_
     assert!(partition.sealed_source());
 }
 
+/// The source refuses every send once its cut is journaled, and the target
+/// until its confirmation commits, so neither may let one be stored.
+#[compio::test]
+async fn given_a_cut_when_asked_for_placed_sends_should_take_none_until_the_target_is_confirmed() {
+    let mut partition = with_handover(test_partition_on_shared_bus(1));
+    partition.set_places_batches(true);
+    let first = cut(0, 1, &[0, 1, 3], 0);
+    assert!(partition.takes_placed_sends());
+
+    partition.begin_handover_drain(Instant::now() + Duration::from_secs(60));
+    let request = partition.cut_request(&first, 1).expect("cut request");
+    Box::pin(partition.on_request(request, None)).await;
+    partition.end_handover_drain();
+    assert_eq!(partition.handover().and_then(Handover::open_cut), None);
+    assert!(!partition.takes_placed_sends(), "the cut is journaled");
+
+    commit_all(&mut partition).await;
+    assert!(partition.sealed_source());
+    assert!(!partition.takes_placed_sends(), "the cut committed");
+    assert!(
+        partition.proves_placed_batches(),
+        "the source still proves what it committed"
+    );
+
+    let target_view = target_view_after(
+        partition.consensus().view(),
+        first.target.members().nodes(),
+        first.designated_node(),
+    )
+    .expect("target view");
+    partition
+        .enter_cut_target(target_view)
+        .expect("enters the target");
+    assert!(
+        !partition.takes_placed_sends(),
+        "the target waits for its confirmation"
+    );
+}
+
 #[compio::test]
 async fn given_a_draining_source_when_it_enters_the_target_should_end_the_drain_and_stay_sealed() {
     let mut partition = with_handover(test_partition_on_shared_bus(1));

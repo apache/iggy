@@ -644,10 +644,13 @@ etag, or creates it with `If-None-Match` when none is there. A new primary
 reads the manifest once before its first put. A put that fails its condition
 reads the manifest again: one of a later view of the same cluster means that
 this primary was deposed, and it stores nothing more in its view. One of its
-own or an earlier view, or of another cluster, such as the one that an origin
-recovery retired, is replaced, three puts at most before the publish fails and
-waits for its retry. So the put of a deposed primary that reaches the store
-late never replaces a newer manifest.
+own or an earlier view of the same cluster is replaced. One of another cluster
+lifetime, such as the one that an origin recovery retired, is replaced only
+while the store identity object names this primary's cluster, as it does once
+that cluster took the store over; otherwise the primary leaves it. A replace
+takes three puts at most before the publish fails and waits for its retry. So
+the put of a deposed primary that reaches the store late never replaces a
+newer manifest.
 
 Each replica of a partition of a tiered topic records its segments in the file
 `remote.chain` in the partition's directory, which is the only local record of
