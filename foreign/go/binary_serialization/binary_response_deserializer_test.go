@@ -465,10 +465,10 @@ func TestDeserializeOffset(t *testing.T) {
 
 	tests := []testCase{
 		{
-			name:    "trailing bytes are ignored",
+			name:    "trailing bytes",
 			payload: binary.LittleEndian.AppendUint16(validOffsetPayload(), 123),
-			want:    validOffset,
-			wantErr: nil,
+			want:    nil,
+			wantErr: ierror.ErrInvalidFormat,
 		},
 		{
 			name:    "valid offset",
