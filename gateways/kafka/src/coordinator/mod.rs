@@ -60,7 +60,7 @@ use crate::bridge::{
 use crate::coordinator::partition::{LoadError, PartitionLog, Stop, Stopped};
 use crate::coordinator::record::{Announcement, Body, CommittedOffset};
 use crate::coordinator::replay::{GroupOffsets, PartitionState, TopicPartition};
-use crate::group::{GroupCoordinator, GroupHome, GroupRemoval, GroupSnapshot};
+use crate::group::{CommitRequest, GroupCoordinator, GroupHome, GroupRemoval, GroupSnapshot};
 use crate::observability::CoordinatorCensus;
 use crate::protocol::api::{ERROR_COORDINATOR_LOAD_IN_PROGRESS, ERROR_NOT_COORDINATOR};
 
@@ -548,29 +548,39 @@ impl Coordination {
         }
     }
 
-    /// Appends the offsets of `group_id`, each with its metadata, and waits until they count, at
-    /// most until `deadline`: a heartbeat on the connection waits behind the commit. A commit
-    /// equal to the logged one writes nothing (`PartitionLog::commit`).
+    /// Appends the offsets of the commit `request`, each with its metadata, and waits until they
+    /// count, at most until `deadline`: a heartbeat on the connection waits behind the commit.
+    ///
+    /// The group can form its next generation since the check of the commit, and that one can have
+    /// committed. So the commit is checked again, under the lock that queues it.
+    ///
+    /// A commit equal to the logged one writes nothing (`PartitionLog::encode_commit`). Then no
+    /// record shows that this gateway still owns the partition, so `PartitionLog::confirm` does.
     ///
     /// # Errors
     ///
     /// The Kafka code for every partition of the commit: `COORDINATOR_LOAD_IN_PROGRESS` when the
-    /// log does not confirm it by `deadline`, else as `Self::serving` and `PartitionLog::commit`.
+    /// log does not confirm it by `deadline`, else as `Self::serving`, `PartitionLog::confirm`,
+    /// `PartitionLog::encode_commit` and [`GroupCoordinator::queue_commit`].
     pub async fn commit_offsets(
         &self,
-        group_id: &str,
+        request: &CommitRequest,
         offsets: Vec<(String, i32, CommittedOffset)>,
         deadline: Instant,
     ) -> Result<(), i16> {
-        let log = self.serving(group_id)?;
-        log.commit(
-            &self.link,
-            group_id,
-            offsets,
-            deadline,
-            ERROR_COORDINATOR_LOAD_IN_PROGRESS,
-        )
-        .await
+        let late = ERROR_COORDINATOR_LOAD_IN_PROGRESS;
+        let log = self.serving(&request.group_id)?;
+        let since = Instant::now();
+        let Some(encoded) = log.encode_commit(&request.group_id, offsets).await? else {
+            return log.confirm(&self.link, since, deadline).await;
+        };
+        // Before the lock, under which nothing waits.
+        let place = log.place(deadline, late).await?;
+        let queued = self
+            .groups
+            .queue_commit(request, || place.queue(encoded))
+            .await?;
+        queued.read_back(deadline, late).await.map(drop)
     }
 
     /// Deletes the offsets of `group_id` for each of `keys`.

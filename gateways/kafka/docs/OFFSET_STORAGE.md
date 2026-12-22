@@ -202,6 +202,10 @@ log decides each offset:
   checks the topic and the partition. It also waits until the change log shows the topic, so the
   log names the topic's incarnation. A commit that the change log does not catch up with in the
   request's time answers `COORDINATOR_LOAD_IN_PROGRESS` (14).
+- The coordinator checks the member and its generation twice: when the commit arrives, and when
+  the commit enters the queue of the log. The group cannot change between the second check and the
+  queue. So a commit that waited never replaces a commit of a later generation. It answers the
+  code of the second check, for example `ILLEGAL_GENERATION` (22).
 - A commit equal to the logged one writes no record, until the logged one reaches its refresh age.
   That age is an hour, or a quarter of the offsets retention, whichever is less. So a group that
   commits on never expires. When a commit writes no record at all, the coordinator makes sure that

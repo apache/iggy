@@ -141,6 +141,52 @@ struct Append {
     flight: Option<Flight>,
 }
 
+impl Append {
+    /// Tells the caller that the records are not in the log.
+    fn refuse(self) {
+        // An appender stops waiting at its deadline, and then no one reads the answer.
+        let _: Option<()> = self.done.send(Err(ERROR_NOT_COORDINATOR)).ok();
+    }
+}
+
+/// An append ready for the writer, with the answer that its caller waits for.
+pub struct EncodedAppend {
+    append: Append,
+    queued: QueuedAppend,
+}
+
+/// A place in the queue of the writer.
+pub struct Place<'log>(mpsc::Permit<'log, Append>);
+
+impl Place<'_> {
+    /// Queues `encoded`. Never waits, so a caller can queue under a lock, and the log then keeps
+    /// the order that the lock gives.
+    pub fn queue(self, encoded: EncodedAppend) -> QueuedAppend {
+        self.0.send(encoded.append);
+        encoded.queued
+    }
+}
+
+/// An append in the queue of the writer, which leaves it out when this drops before the send.
+pub struct QueuedAppend(oneshot::Receiver<Result<u64, i16>>);
+
+impl QueuedAppend {
+    /// Waits until the append is read back, at most until `deadline`. Returns the offset of the
+    /// last record.
+    ///
+    /// # Errors
+    ///
+    /// The Kafka code for the caller: `NOT_COORDINATOR` when the partition was lost before the
+    /// records, and `late` when the outcome is not known by `deadline`.
+    pub async fn read_back(self, deadline: Instant, late: i16) -> Result<u64, i16> {
+        match timeout_at(deadline, self.0).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_dropped)) => Err(ERROR_NOT_COORDINATOR),
+            Err(_elapsed) => Err(late),
+        }
+    }
+}
+
 /// An append that was sent, waiting for the reader to reach its last record.
 struct Waiter {
     done: oneshot::Sender<Result<u64, i16>>,
@@ -535,37 +581,45 @@ impl PartitionLog {
         deadline: Instant,
         late: i16,
     ) -> Result<u64, i16> {
-        self.append_flying(bodies, None, deadline, late).await
+        let encoded = self.encode(bodies, None)?;
+        let place = self.place(deadline, late).await?;
+        place.queue(encoded).read_back(deadline, late).await
     }
 
-    /// Appends the commits of `group_id` that change what the log holds, as [`Self::append_by`].
-    /// A commit equal to the logged one, of an offset with no commit in flight, writes nothing
-    /// until the logged one is [`unchanged_refresh`] old: a load restores the same offset. When no
-    /// commit writes anything, no record shows that this gateway still owns the partition, so
-    /// [`Self::confirm`] does.
+    /// Reserves a place in the queue of the writer, at most until `deadline`.
     ///
     /// # Errors
     ///
-    /// As [`Self::append_by`], and as [`Self::confirm`] when no commit writes anything.
-    pub async fn commit(
-        &self,
-        link: &CoordinatorLink,
-        group_id: &str,
-        offsets: Vec<(String, i32, CommittedOffset)>,
-        deadline: Instant,
-        late: i16,
-    ) -> Result<(), i16> {
+    /// The Kafka code for the caller: `NOT_COORDINATOR` when the partition stopped, and `late`
+    /// when the queue has no place by `deadline`.
+    pub async fn place(&self, deadline: Instant, late: i16) -> Result<Place<'_>, i16> {
         if !self.is_serving() {
             return Err(ERROR_NOT_COORDINATOR);
         }
-        let since = Instant::now();
+        match timeout_at(deadline, self.appends.reserve()).await {
+            Ok(Ok(place)) => Ok(Place(place)),
+            Ok(Err(_closed)) => Err(ERROR_NOT_COORDINATOR),
+            Err(_elapsed) => Err(late),
+        }
+    }
+
+    /// Encodes the commits of `group_id` that change what the log holds, or `None` when none does.
+    /// A commit equal to the logged one, of an offset with no commit in flight, writes nothing
+    /// until the logged one is [`unchanged_refresh`] old: a load restores the same offset.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::encode`].
+    pub async fn encode_commit(
+        &self,
+        group_id: &str,
+        offsets: Vec<(String, i32, CommittedOffset)>,
+    ) -> Result<Option<EncodedAppend>, i16> {
         let (bodies, flight) = self.changed_commits(group_id, offsets).await;
         if bodies.is_empty() {
-            return self.confirm(link, since, deadline).await;
+            return Ok(None);
         }
-        self.append_flying(bodies, Some(flight), deadline, late)
-            .await
-            .map(drop)
+        self.encode(bodies, Some(flight)).map(Some)
     }
 
     /// The records of the commits that change what the log holds, and their offsets counted in
@@ -609,16 +663,14 @@ impl PartitionLog {
         (bodies, flight)
     }
 
-    async fn append_flying(
-        &self,
-        bodies: Vec<Body>,
-        flight: Option<Flight>,
-        deadline: Instant,
-        late: i16,
-    ) -> Result<u64, i16> {
-        if !self.is_serving() {
-            return Err(ERROR_NOT_COORDINATOR);
-        }
+    /// Encodes `bodies` as one append under this gateway's claim. The commits of `flight` stay in
+    /// flight until the reader applied the append, or it is dropped.
+    ///
+    /// # Errors
+    ///
+    /// `UNKNOWN_SERVER_ERROR` for a record or an append over Iggy's message size, and for no
+    /// `bodies`.
+    fn encode(&self, bodies: Vec<Body>, flight: Option<Flight>) -> Result<EncodedAppend, i16> {
         let checkpoint = self.checkpoint.load(Ordering::Acquire);
         let max_record = self.max_record_bytes();
         let mut records = Vec::with_capacity(bodies.len());
@@ -681,23 +733,15 @@ impl PartitionLog {
             return Err(ERROR_UNKNOWN_SERVER_ERROR);
         }
         let (done, answer) = oneshot::channel();
-        let append = Append {
-            records,
-            bytes,
-            done,
-            flight,
-        };
-        match timeout_at(deadline, self.appends.send(append)).await {
-            Ok(Ok(())) => {}
-            Ok(Err(_closed)) => return Err(ERROR_NOT_COORDINATOR),
-            Err(_elapsed) => return Err(late),
-        }
-        // A caller that stops waiting drops `answer`, and the writer then leaves its append out.
-        match timeout_at(deadline, answer).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(_dropped)) => Err(ERROR_NOT_COORDINATOR),
-            Err(_elapsed) => Err(late),
-        }
+        Ok(EncodedAppend {
+            append: Append {
+                records,
+                bytes,
+                done,
+                flight,
+            },
+            queued: QueuedAppend(answer),
+        })
     }
 
     /// Runs `read` against the state the log holds up to the last record read.
@@ -873,15 +917,7 @@ impl PartitionLog {
                 break Some(Stop::InDoubt);
             }
         };
-        // Whatever is still queued learns that it was not written.
-        queue.close();
-        let unsent = held
-            .into_iter()
-            .chain(std::iter::from_fn(|| queue.try_recv().ok()));
-        for append in unsent {
-            // An appender stops waiting at its deadline, and then no one reads the answer.
-            let _: Option<()> = append.done.send(Err(ERROR_NOT_COORDINATOR)).ok();
-        }
+        refuse_unsent(held, queue).await;
         // Also after a cancel of the parent token, which stops the partition without a call to
         // `stop`: the appends that wait for the reader get an answer.
         self.stop();
@@ -913,7 +949,7 @@ impl PartitionLog {
             if append.done.is_closed() {
                 continue;
             }
-            // An append always fits a send of its own: `append_by` refuses a larger one.
+            // An append always fits a send of its own: `encode` refuses a larger one.
             if !batch.is_empty()
                 && (records + append.records.len() > MAX_BATCH_RECORDS
                     || bytes + append.bytes > max_bytes)
@@ -1198,6 +1234,18 @@ impl PartitionLog {
     }
 }
 
+/// Refuses every append that the writer did not send: `held`, those in `queue`, and those that take
+/// a place there which they reserved before.
+async fn refuse_unsent(held: Option<Append>, mut queue: mpsc::Receiver<Append>) {
+    queue.close();
+    if let Some(append) = held {
+        append.refuse();
+    }
+    while let Some(append) = queue.recv().await {
+        append.refuse();
+    }
+}
+
 /// How old a logged commit gets before an equal one is logged again: [`UNCHANGED_REFRESH`], or a
 /// quarter of `retention` when that is less. Expiry reads the logged commit time, so a group
 /// that commits on never looks idle for a whole retention.
@@ -1345,6 +1393,34 @@ mod tests {
             "a waiter added after the stop is answered at once"
         );
         assert!(log.pending().is_empty());
+    }
+
+    /// A commit reserves its place first and then waits for the groups lock, so the writer can end
+    /// in between.
+    #[tokio::test(start_paused = true)]
+    async fn given_a_place_reserved_before_the_writer_ended_when_queueing_should_refuse() {
+        let (log, queue) = unserved(MAX_BATCH_BYTES);
+        let deadline = Instant::now() + APPEND_TIMEOUT;
+        let late = ERROR_COORDINATOR_NOT_AVAILABLE;
+        let place = log.place(deadline, late).await.unwrap();
+        let ended = tokio::spawn(refuse_unsent(None, queue));
+        tokio::task::yield_now().await;
+
+        assert_eq!(
+            log.place(deadline, late).await.err(),
+            Some(ERROR_NOT_COORDINATOR),
+            "the writer takes no more appends"
+        );
+        let dropped = Body::Group {
+            group_id: "g".to_string(),
+            snapshot: None,
+        };
+        let queued = place.queue(log.encode(vec![dropped], None).unwrap());
+        assert_eq!(
+            queued.read_back(deadline, late).await,
+            Err(ERROR_NOT_COORDINATOR)
+        );
+        ended.await.unwrap();
     }
 
     /// The Java consumer commits every assigned partition every 5 s, also when its position did

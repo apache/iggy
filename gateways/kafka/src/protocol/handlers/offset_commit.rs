@@ -117,10 +117,8 @@ pub async fn handle(
         }
     };
 
-    let validated = state
-        .groups
-        .validate_commit(&CommitRequest::from(&request))
-        .await;
+    let committer = CommitRequest::from(&request);
+    let validated = state.groups.validate_commit(&committer).await;
     let topics = match (&state.bridge, validated) {
         (Some(bridge), Ok(commit)) => {
             // The commit stays counted until none of its Iggy calls can land, also past the
@@ -137,7 +135,16 @@ pub async fn handle(
                 log_refusal(principal, &request, &topics);
             }
             let topics = if let Some(coordination) = coordination {
-                commit_logged(bridge, coordination, &request, &planned, topics, &calls).await
+                commit_logged(
+                    bridge,
+                    coordination,
+                    &committer,
+                    &request,
+                    &planned,
+                    topics,
+                    &calls,
+                )
+                .await
             } else {
                 store_in_iggy(bridge, &request, &planned, &calls, &mut topics).await;
                 topics
@@ -333,17 +340,18 @@ struct Planned<'a> {
 }
 
 /// Stores each offset of `plans` in Iggy and appends it to the coordinator log, with its
-/// metadata. A partition gets the log's code when the append fails, since the commit counts only
-/// in the log.
+/// metadata, as a commit of `committer`. A partition gets the log's code when the append fails,
+/// since the commit counts only in the log.
 async fn commit_logged(
     bridge: &IggyBridge,
     coordination: &Coordination,
+    committer: &CommitRequest,
     request: &OffsetCommitRequest,
     plans: &[Planned<'_>],
     mut topics: Vec<OffsetCommitResponseTopic>,
     calls: &OffsetCalls,
 ) -> Vec<OffsetCommitResponseTopic> {
-    let group = request.group_id.0.as_str();
+    let log = |offsets| log_offsets(coordination, committer, offsets, calls);
     let shapes = request_shapes(request, &bridge.topic_shapes().borrow());
     let (checked, unchecked): (Vec<&Planned<'_>>, Vec<&Planned<'_>>) =
         plans.iter().partition(|planned| {
@@ -352,12 +360,12 @@ async fn commit_logged(
     let commit_timestamp_ms = unix_millis();
     let ((), logged) = tokio::join!(
         store_in_iggy(bridge, request, plans, calls, &mut topics),
-        log_offsets(
-            coordination,
-            group,
-            logged_offsets(request, &checked, &shapes, commit_timestamp_ms),
-            calls
-        ),
+        log(logged_offsets(
+            request,
+            &checked,
+            &shapes,
+            commit_timestamp_ms
+        )),
     );
     if let Err(code) = logged {
         set_code(&mut topics, &checked, code);
@@ -380,7 +388,7 @@ async fn commit_logged(
         .partition(|planned| !follows || shapes[planned.at.0].is_some());
     set_code(&mut topics, &unshown, ERROR_COORDINATOR_LOAD_IN_PROGRESS);
     let offsets = logged_offsets(request, &shown, &shapes, commit_timestamp_ms);
-    if let Err(code) = log_offsets(coordination, group, offsets, calls).await {
+    if let Err(code) = log(offsets).await {
         set_code(&mut topics, &shown, code);
     }
     topics
@@ -548,11 +556,11 @@ async fn store_in_iggy(
     }
 }
 
-/// Appends `offsets` to the coordinator log, until the deadline of `calls`, as the Iggy stores
-/// stop there.
+/// Appends `offsets` of `committer` to the coordinator log, until the deadline of `calls`, as the
+/// Iggy stores stop there.
 async fn log_offsets(
     coordination: &Coordination,
-    group: &str,
+    committer: &CommitRequest,
     offsets: Vec<(String, i32, CommittedOffset)>,
     calls: &OffsetCalls,
 ) -> core::result::Result<(), i16> {
@@ -560,7 +568,7 @@ async fn log_offsets(
         return Ok(());
     }
     coordination
-        .commit_offsets(group, offsets, calls.deadline())
+        .commit_offsets(committer, offsets, calls.deadline())
         .await
 }
 

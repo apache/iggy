@@ -52,7 +52,7 @@ use iggy::prelude::{
     Partitioning, Permissions, PollOptions, PollingStrategy, StreamClient, StreamCreateOptions,
     TopicClient, TopicCreateOptions, UserClient, UserCreateOptions, UserStatus,
 };
-use iggy_binary_protocol::codes::SYNC_CONSUMER_GROUP_CODE;
+use iggy_binary_protocol::codes::{GET_METADATA_CHANGES_CODE, SYNC_CONSUMER_GROUP_CODE};
 use kafka_protocol::messages::create_topics_request::CreatableTopic;
 use kafka_protocol::messages::join_group_request::JoinGroupRequestProtocol;
 use kafka_protocol::messages::metadata_request::MetadataRequestTopic;
@@ -88,7 +88,7 @@ use iggy_gateway_kafka::protocol::api::{
     API_KEY_CREATE_TOPICS, API_KEY_DESCRIBE_GROUPS, API_KEY_JOIN_GROUP, API_KEY_LEAVE_GROUP,
     API_KEY_LIST_GROUPS, API_KEY_METADATA, API_KEY_OFFSET_COMMIT, API_KEY_OFFSET_FETCH,
     ConnectionState, ERROR_COORDINATOR_LOAD_IN_PROGRESS, ERROR_GROUP_AUTHORIZATION_FAILED,
-    ERROR_NONE, ERROR_NOT_CONTROLLER, ERROR_NOT_COORDINATOR, GatewayState,
+    ERROR_NONE, ERROR_NOT_CONTROLLER, ERROR_NOT_COORDINATOR, ERROR_UNKNOWN_MEMBER_ID, GatewayState,
     handle_connection_request,
 };
 use iggy_gateway_kafka::server::{BoundListener, bind_listener};
@@ -97,7 +97,7 @@ use iggy_gateway_kafka::{CoordinatorLog, GatewayConfig, KafkaGateway};
 use gateways::{
     Gateway, SETTLE, TOPIC, agreed_coordinator, call, commit, connect, coordinators, create_topic,
     eventually, fetch, gateway_config, gateway_of, heartbeat, join_and_sync, join_and_sync_for,
-    listed, start_gateway, start_gateways,
+    join_and_sync_within, listed, start_gateway, start_gateways,
 };
 use iggy_server::{TestServer, raw_client};
 use poll_relay::PollRelay;
@@ -413,6 +413,47 @@ async fn given_a_share_read_without_an_answer_when_a_partition_stops_should_load
     })
     .await;
     assert_eq!(listed_groups(gateway.addr).await, [group]);
+
+    for gateway in gateways {
+        gateway.stop().await;
+    }
+}
+
+/// A commit for a topic that the gateway did not hear of yet waits for Iggy's change log. The group
+/// can form its next generation meanwhile.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn given_a_commit_that_waits_when_the_next_generation_commits_should_keep_the_newer_offset() {
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let server = TestServer::spawn(data_dir.path()).await;
+    let relay = PollRelay::start(&server, &[]).await;
+    let gateways = start_gateways(&[relay.config(&server)]).await;
+    let addr = gateways[0].addr;
+    let group = "payments";
+    agreed_coordinator(&[&gateways[0]], group).await;
+    let (first, generation) = join_and_sync_within(addr, group, 30_000, 500).await;
+
+    relay.stall_reads(Some(GET_METADATA_CHANGES_CODE));
+    eventually(SETTLE, "a read of the change log that waits", || async {
+        (relay.kept() > 0).then_some(())
+    })
+    .await;
+    create_topic(server.test_config()).await;
+    let late = tokio::spawn(async move { commit(addr, group, &first, generation, 100, "").await });
+    // The first member does not join again, so the next generation forms without it.
+    let (second, next) = join_and_sync_within(addr, group, 30_000, 500).await;
+    assert_eq!(next, generation + 1);
+    assert!(!late.is_finished(), "the commit waits for the change log");
+    let newer = tokio::spawn(async move { commit(addr, group, &second, next, 200, "").await });
+    relay.stall_reads(None);
+
+    assert_eq!(newer.await.expect("the newer commit ends"), ERROR_NONE);
+    assert_eq!(
+        late.await.expect("the older commit ends"),
+        ERROR_UNKNOWN_MEMBER_ID,
+        "the next generation formed without its member"
+    );
+    assert_eq!(fetch(addr, group).await, (ERROR_NONE, 200, String::new()));
 
     for gateway in gateways {
         gateway.stop().await;

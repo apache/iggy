@@ -16,8 +16,8 @@
 // under the License.
 
 //! A relay between a bridge and a test `iggy-server` that holds back the polls of some partitions,
-//! or every send, or loses a request, as a node does that stops answering, or sends replies slowly
-//! or late, as a slow link does.
+//! or every send, or the reads of one kind, or loses a request, as a node does that stops
+//! answering, or sends replies slowly or late, as a slow link does.
 
 #![allow(
     dead_code,
@@ -52,8 +52,9 @@ const CHUNK: usize = 64 * 1024;
 ///
 /// While [`Self::stall`] holds, it keeps each poll of the stalled partitions, and while
 /// [`Self::stall_waits`] holds, each of those polls that waits for messages. While
-/// [`Self::stall_sends`] holds, it keeps each send of messages. It sends the kept ones on when their
-/// stall ends. Iggy then answers them late, on the connections they came in on. While
+/// [`Self::stall_sends`] holds, it keeps each send of messages. While [`Self::stall_reads`] holds a
+/// command code, it keeps each read with that code. It sends the kept ones on when their stall ends.
+/// Iggy then answers them late, on the connections they came in on. While
 /// [`Self::stall_send_replies`] holds, the sends pass, but not their replies. While [`Self::pace`]
 /// holds a rate, it passes replies back at that many bytes a second, and while [`Self::lag`] holds
 /// a time, that much later. [`Self::lose_next`] makes it lose one request. It counts the polls and
@@ -72,6 +73,7 @@ pub struct PollRelay {
 struct Counts {
     polls: AtomicUsize,
     topic_reads: AtomicUsize,
+    kept: AtomicUsize,
     /// The command code of the next request to lose, 0 for none.
     lose: AtomicU32,
 }
@@ -145,6 +147,12 @@ impl PollRelay {
         self.stall.send_modify(|stalls| stalls.sends = stall);
     }
 
+    /// Starts the stall of the reads with the command code `code`, or ends it with `None`. Ending it
+    /// sends on every read it kept.
+    pub fn stall_reads(&self, code: Option<u32>) {
+        self.stall.send_modify(|stalls| stalls.reads = code);
+    }
+
     /// Starts or ends the stall of the replies to sends. A connection that carries a send meanwhile
     /// gets none of its replies. Ending the stall passes every reply it kept.
     pub fn stall_send_replies(&self, stall: bool) {
@@ -184,6 +192,11 @@ impl PollRelay {
         self.counts.polls.load(Ordering::SeqCst)
     }
 
+    /// Requests that a stall kept so far, also those that it sent on since.
+    pub fn kept(&self) -> usize {
+        self.counts.kept.load(Ordering::SeqCst)
+    }
+
     /// Reads of a topic, as a probe of the gateway makes, that came through the relay so far.
     pub fn topic_reads(&self) -> usize {
         self.counts.topic_reads.load(Ordering::SeqCst)
@@ -197,6 +210,8 @@ struct Stalls {
     polls: Option<StalledPolls>,
     /// Every send of messages.
     sends: bool,
+    /// The reads with this command code.
+    reads: Option<u32>,
     /// The replies on each connection that carries a send of messages.
     send_replies: bool,
 }
@@ -218,6 +233,7 @@ impl Stalls {
         };
         (polls && polled_partition(frame).is_some_and(|polled| stalled.contains(&polled)))
             || (self.sends && is_send(frame))
+            || (self.reads.is_some() && self.reads == request_code(frame))
     }
 }
 
@@ -252,6 +268,7 @@ async fn pass_requests(
                     continue;
                 }
                 if stalls.borrow().hold(&frame, stalled) {
+                    counts.kept.fetch_add(1, Ordering::SeqCst);
                     kept.push(frame);
                     continue;
                 }

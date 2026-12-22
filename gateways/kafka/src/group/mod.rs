@@ -1063,6 +1063,26 @@ impl GroupCoordinator {
         }
     }
 
+    /// Calls `queue` when `request` may still commit offsets for its group, as
+    /// [`Self::validate_commit`] checks it. The group forms its next generation under the same
+    /// lock, so what `queue` queues comes before everything that generation queues here. Never
+    /// parks, and `queue` must not wait.
+    ///
+    /// # Errors
+    ///
+    /// The Kafka code that refuses the commit now.
+    pub async fn queue_commit<T>(
+        &self,
+        request: &CommitRequest,
+        queue: impl FnOnce() -> T,
+    ) -> Result<T, i16> {
+        let mut groups = self.served_groups(&request.group_id).await?;
+        match state::commit_step(&mut groups, request, Instant::now()) {
+            ERROR_NONE => Ok(queue()),
+            error => Err(error),
+        }
+    }
+
     /// What `DeleteGroups` may do with each group of `group_ids`. One answer per id, in order. The
     /// deletion of the offsets of each group that is not [`GroupRemoval::Live`] runs until the
     /// returned value drops. Keep it until no Iggy call of the deletion can land. Removes no group,
@@ -1216,7 +1236,9 @@ mod tests {
     use tokio::task::JoinHandle;
 
     use super::*;
-    use crate::protocol::api::{ERROR_COORDINATOR_NOT_AVAILABLE, ERROR_MEMBER_ID_REQUIRED};
+    use crate::protocol::api::{
+        ERROR_COORDINATOR_NOT_AVAILABLE, ERROR_ILLEGAL_GENERATION, ERROR_MEMBER_ID_REQUIRED,
+    };
 
     #[test]
     fn given_a_v0_join_when_normalizing_should_use_the_session_timeout_as_rebalance_window() {
@@ -1454,6 +1476,42 @@ mod tests {
             ..standalone_commit("orders")
         };
         assert!(coordinator.validate_commit(&commit).await.is_ok());
+    }
+
+    /// A commit can wait between its check and the log, for example for Iggy's change log.
+    #[tokio::test]
+    async fn given_a_commit_that_waited_when_the_next_generation_formed_should_not_queue_it() {
+        let coordinator = coordinator();
+        let first = coordinator.join(&join_request("orders")).await;
+        assert_eq!(
+            coordinator.sync(leader_sync(&first)).await.error,
+            ERROR_NONE
+        );
+        let old = CommitRequest {
+            generation_id: first.generation_id,
+            member_id: first.member_id.clone(),
+            ..standalone_commit("orders")
+        };
+        assert!(coordinator.validate_commit(&old).await.is_ok());
+
+        let next = coordinator.join(&rejoin(&first)).await;
+        assert_eq!(next.generation_id, first.generation_id + 1);
+        assert_eq!(coordinator.sync(leader_sync(&next)).await.error, ERROR_NONE);
+
+        let mut queued = Vec::new();
+        assert_eq!(
+            coordinator.queue_commit(&old, || queued.push("old")).await,
+            Err(ERROR_ILLEGAL_GENERATION)
+        );
+        let new = CommitRequest {
+            generation_id: next.generation_id,
+            ..old
+        };
+        assert_eq!(
+            coordinator.queue_commit(&new, || queued.push("new")).await,
+            Ok(())
+        );
+        assert_eq!(queued, ["new"]);
     }
 
     /// A home whose partition moves away during a store, as a release does. It answers `refusal`
