@@ -141,6 +141,15 @@ fn given_a_metadata_transition_report_when_relayed_should_stage_only_the_reporte
     };
     assert!(reports_for_itself(&cut, 0));
     assert!(reports_for_itself(&confirmed, 31));
+    for cleanup in [
+        ReportClusterTransitionRequest::AbandonedDonorsReleased { operation_id: 20 },
+        ReportClusterTransitionRequest::MetadataTransitionPruned { operation_id: 20 },
+    ] {
+        assert!(
+            !reports_for_itself(&cleanup, 0),
+            "only the primary itself proposes a cleanup"
+        );
+    }
 }
 
 /// The whole classification in one table: only a successful commit hands

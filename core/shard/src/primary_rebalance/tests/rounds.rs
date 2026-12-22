@@ -940,6 +940,16 @@ async fn given_a_restarted_learner_when_a_target_voter_is_down_should_refuse_a_t
             reply.ready, ready,
             "{target:?} down {links_down:#b} {restarted}"
         );
+        let mut state = learner.primary_rebalance.borrow_mut();
+        let logged = if ready == 1 { 0 } else { links_down };
+        assert_eq!(
+            state.logged_missing_voters, logged,
+            "{target:?} down {links_down:#b} {restarted}"
+        );
+        assert!(!state.should_log_missing_voters(logged), "logged once");
+        assert!(state.should_log_missing_voters(1 << 1), "another voter");
+        assert!(!state.should_log_missing_voters(0), "nothing is missing");
+        assert!(state.should_log_missing_voters(1 << 1), "missing again");
     }
 }
 

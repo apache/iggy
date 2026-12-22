@@ -119,6 +119,8 @@ Revision 18 reports partition copy health separately from primary handoff eligib
 
 Revision 20 adds move abandonment, deadline aborts, producer state in import fences and signed preparation, writing metadata snapshot formats 28 through 30. [Stop all replicas before upgrading](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-18-to-20).
 
+Revision 21 adds two replicated cleanup steps, which release the donors of an abandoned move whose partition is gone and drop closed voter changes from a full history. [Stop all replicas before upgrading](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-20-to-21).
+
 For a storage marker older than `IGGY-TIERED-SEGMENT-CHAIN-2`, use an offline cutover with logical re-ingestion:
 
 1. Stop application writes, consumers that advance offsets, and administrative
@@ -1048,7 +1050,7 @@ The store identity object claims the prefix for one cluster. Before the first cl
 
 If the key already holds an object, the write fails. Each node reads the object back through its own store every minute, or every 5 seconds while the object is missing or the store does not answer. While the object names the node's own cluster, the node runs uploads and object deletes.
 
-While another replica leads metadata, no node claims the prefix. Use `iggy cluster metadata` to check which voter leads. If the owner already claimed the prefix and another node reports it missing, check that both nodes reach the same store and prefix.
+While another voter leads metadata, no node claims the prefix, and each node logs the voter it waits for. Nothing moves the metadata leadership to that voter. `iggy cluster metadata` shows the leader. Restart the leader, and the next voter takes over. Repeat until the voter named in the log leads. If the owner already claimed the prefix and another node reports it missing, check that both nodes reach the same store and prefix.
 
 Each shard exports two gauges for its node:
 
@@ -1658,7 +1660,7 @@ A peer on another release is admitted only when the release compatibility table 
 
 A node with a row sends the identities of its listed releases in its ReplicaHello and runs the link under the identity of the listed release, so the other node needs no knowledge of the first one.
 
-This checkout accepts client protocols 0.12.3 through 0.12.7 at login. Servers check replica wire revision 20 when connecting to peers. Upgrading from revision 17, 18 or 19 requires a coordinated restart of all voters and learners. Back up all stopped replicas and any object-store roots together before starting revision 20.
+This checkout accepts client protocols 0.12.3 through 0.12.7 at login. Servers check replica wire revision 21 when connecting to peers. Upgrading from revision 17, 18, 19 or 20 requires a coordinated restart of all voters and learners. Back up all stopped replicas and any object-store roots together before starting revision 21.
 
 REST has no version handshake, so a 0.11 HTTP client is not refused at login. A create body that sends an option beside `options`, such as a top-level `message_expiry`, and an update body with a nested member, such as the `{"name": ..., "options": {}}` stream update older SDKs send, are refused with `InvalidCommand` (3), and the error's `field` names the member.
 
@@ -1666,7 +1668,7 @@ Revisions 14 through 18 read metadata snapshot formats 21 through 26. They write
 
 Registration, password changes and client-table receipts use the new replicated layouts. Upgrades from an incompatible storage or snapshot format require fresh storage on every replica.
 
-A revision 4, 5, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 17, 18 or 19 cluster on storage marker `IGGY-TIERED-SEGMENT-CHAIN-2`, `IGGY-REVISION-CHECKSUMS-1` or `IGGY-METADATA-SEGMENTS-1` and a readable snapshot format can reuse its directories in a coordinated restart to revision 20.
+A revision 4, 5, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 17, 18, 19 or 20 cluster on storage marker `IGGY-TIERED-SEGMENT-CHAIN-2`, `IGGY-REVISION-CHECKSUMS-1` or `IGGY-METADATA-SEGMENTS-1` and a readable snapshot format can reuse its directories in a coordinated restart to revision 21.
 
 A build from before `IGGY-METADATA-SEGMENTS-1` then refuses them by marker, a revision 10 build fails when it decodes a format 24 snapshot, a revision 12 build refuses format 25, a revision 13 build refuses format 26, revisions 14 through 18 refuse format 27, and revisions 14 through 19 refuse formats 28 through 30.
 

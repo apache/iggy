@@ -45,7 +45,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 /// How often shard 0 moves a transition of the metadata group a step on.
 const DRIVE_INTERVAL: Duration = Duration::from_millis(100);
@@ -53,8 +53,9 @@ const DRIVE_INTERVAL: Duration = Duration::from_millis(100);
 const REPORT_INTERVAL: Duration = Duration::from_secs(1);
 /// How long the source primary waits for the promoted nodes to hold the cut.
 const LEARNER_CUT_WAIT: Duration = Duration::from_secs(10);
-/// How long a node stays unsettled in metadata recovery before probing known
-/// peers over the authenticated join channel for committed removal evidence.
+/// How often an unsettled node probes known peers over the authenticated join
+/// channel for committed removal evidence, and how often a removed voter asks
+/// the target voters it waits for whether they entered.
 const REMOVAL_PROBE_INTERVAL: Duration = Duration::from_secs(1);
 /// Per-peer timeout for an authenticated removal check.
 const REMOVAL_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -81,6 +82,18 @@ pub struct MetadataTransitionDriver {
     occupants: RefCell<Option<Vec<(u8, StorageIncarnation)>>>,
     /// The transition whose cut the source primary waits on, and until when.
     cut_wait: Cell<Option<(u64, Instant)>>,
+    /// The target voters this removed node waits for before it stops.
+    target_wait: RefCell<Option<TargetWait>>,
+}
+
+/// A removed voter that keeps running until enough target voters entered.
+#[derive(Debug, PartialEq, Eq)]
+struct TargetWait {
+    operation_id: u64,
+    /// The voters last logged as awaited.
+    nodes: Vec<u8>,
+    /// When this node last asked them for their epoch.
+    asked_at: Instant,
 }
 
 /// What this node does next for a transition, decided from committed state
@@ -156,6 +169,7 @@ impl MetadataTransitionDriver {
             system_path,
             occupants: RefCell::new(None),
             cut_wait: Cell::new(None),
+            target_wait: RefCell::new(None),
         }
     }
 
@@ -282,18 +296,28 @@ impl MetadataTransitionDriver {
                 if recover_storage {
                     consensus.begin_storage_recovery();
                 }
+                let source = consensus.members();
+                let target = configuration.members();
+                let epoch = consensus.configuration_epoch();
                 self.enter_configuration(metadata, consensus, operation_id, configuration, view)
                     .await;
+                if consensus.configuration_epoch() != epoch && target.member(self.node).is_some() {
+                    // The links to a removed voter close once the target confirms,
+                    // so it hears of this entry now and not at its next question.
+                    let removed: Vec<u8> = source
+                        .nodes()
+                        .iter()
+                        .copied()
+                        .filter(|node| target.member(*node).is_none())
+                        .collect();
+                    shard.announce_metadata_epoch(&removed).await;
+                }
                 false
             }
             MetadataStep::AwaitTarget(nodes) => {
-                tracing::debug!(
-                    operation_id,
-                    node = self.node,
-                    ?nodes,
-                    "Removed voter is waiting for a commit quorum to enter the target metadata group before stopping"
-                );
-                shard.ask_metadata_epoch(&nodes).await;
+                if self.target_ask_due(operation_id, &nodes, now) {
+                    shard.announce_metadata_epoch(&nodes).await;
+                }
                 false
             }
             MetadataStep::Leave => {
@@ -306,6 +330,47 @@ impl MetadataTransitionDriver {
                 true
             }
         }
+    }
+
+    /// Whether to ask the awaited target voters for their epoch now. Logs the
+    /// start of the wait and each change of the voters it waits for.
+    fn target_ask_due(&self, operation_id: u64, nodes: &[u8], now: Instant) -> bool {
+        let mut wait = self.target_wait.borrow_mut();
+        let Some(wait) = wait
+            .as_mut()
+            .filter(|wait| wait.operation_id == operation_id)
+        else {
+            info!(
+                operation_id,
+                node = self.node,
+                ?nodes,
+                "Node {} left the metadata voters in transition {operation_id}. It keeps running until enough of voters {nodes:?} entered the new group to commit without it",
+                self.node
+            );
+            self.last_removal_probe.set(Some(now));
+            self.unsettled_probes.set(0);
+            *wait = Some(TargetWait {
+                operation_id,
+                nodes: nodes.to_vec(),
+                asked_at: now,
+            });
+            return true;
+        };
+        if wait.nodes != nodes {
+            debug!(
+                operation_id,
+                node = self.node,
+                ?nodes,
+                "Removed node {} still waits for voters {nodes:?} to enter the new metadata group",
+                self.node
+            );
+            wait.nodes = nodes.to_vec();
+        }
+        if now.saturating_duration_since(wait.asked_at) < REMOVAL_PROBE_INTERVAL {
+            return false;
+        }
+        wait.asked_at = now;
+        true
     }
 
     fn local_group<B, J, S, M, SB>(
@@ -386,6 +451,8 @@ impl MetadataTransitionDriver {
     /// released, directional consensus links may never connect. Probe known
     /// peers over the authenticated join channel for committed removal evidence
     /// bound to this exact `(cluster, slot, disk)` and fence locally if proven.
+    /// A removed voter that waits for its target asks here too, because the
+    /// target voters close their links to it once they confirmed.
     async fn probe_removal_if_unsettled(
         &self,
         shard: &ServerShard,
@@ -395,7 +462,12 @@ impl MetadataTransitionDriver {
         let Some(consensus) = shard.plane.metadata().consensus.as_ref() else {
             return;
         };
-        if consensus.is_normal() || consensus.is_learner() {
+        let awaited = self
+            .target_wait
+            .borrow()
+            .as_ref()
+            .map(|wait| wait.nodes.clone());
+        if awaited.is_none() && (consensus.is_normal() || consensus.is_learner()) {
             self.last_removal_probe.set(None);
             self.unsettled_probes.set(0);
             return;
@@ -456,7 +528,17 @@ impl MetadataTransitionDriver {
         }
         let probes = self.unsettled_probes.get().saturating_add(1);
         self.unsettled_probes.set(probes);
-        if probes == MISSING_EVIDENCE_PROBES {
+        if probes != MISSING_EVIDENCE_PROBES {
+            return;
+        }
+        if let Some(nodes) = awaited {
+            warn!(
+                node = self.node,
+                ?nodes,
+                "Removed node {} keeps running. After {probes} probes no seed confirmed that enough of voters {nodes:?} entered the new metadata group to commit without it",
+                self.node
+            );
+        } else {
             warn!(
                 node = self.node,
                 storage_incarnation = %self.storage,
@@ -533,7 +615,9 @@ impl MetadataTransitionDriver {
     }
 
     /// Whether `bootstrap` proves that this disk left the metadata group.
-    /// `admitted` tells that this disk joined through an admission.
+    /// `admitted` tells that this disk joined through an admission. A voter that
+    /// waits for its target needs a confirmed change, which a commit quorum of
+    /// the target made after it entered.
     fn verify_removal_bootstrap(&self, bootstrap: &MetadataBootstrap, admitted: bool) -> bool {
         bootstrap.cluster == self.cluster
             && bootstrap.node == self.node
@@ -546,10 +630,11 @@ impl MetadataTransitionDriver {
                         && old.source == bootstrap.source
                         && old.target == bootstrap.target)
             })
-            && matches!(
-                bootstrap.phase,
-                BootstrapPhase::Cut { .. } | BootstrapPhase::Confirmed { .. }
-            )
+            && match bootstrap.phase {
+                BootstrapPhase::Confirmed { .. } => true,
+                BootstrapPhase::Cut { .. } => self.target_wait.borrow().is_none(),
+                BootstrapPhase::Authorized | BootstrapPhase::Cancelled => false,
+            }
             && bootstrap.source.members().member(self.node).is_some()
             && bootstrap.target.members().member(self.node).is_none()
             && if u64::from(bootstrap.source.epoch()) == 0 {
@@ -1298,6 +1383,30 @@ mod tests {
     }
 
     #[test]
+    fn given_a_removed_voter_that_waits_when_driving_should_ask_the_target_voters_once_a_second() {
+        let driver = driver(2, None);
+        let start = Instant::now();
+        let asked = |operation_id, nodes: &[u8], millis| {
+            driver.target_ask_due(operation_id, nodes, start + Duration::from_millis(millis))
+        };
+        assert!(asked(20, &[1, 3], 0), "the first pass asks at once");
+        assert!(!asked(20, &[1, 3], 100));
+        assert!(!asked(20, &[3], 999), "a smaller set waits its turn");
+        assert_eq!(
+            *driver.target_wait.borrow(),
+            Some(TargetWait {
+                operation_id: 20,
+                nodes: vec![3],
+                asked_at: start,
+            })
+        );
+        assert!(asked(20, &[3], 1_000));
+        assert!(!asked(20, &[3], 1_900));
+        assert!(asked(20, &[3], 2_000));
+        assert!(asked(30, &[3], 2_100), "another transition starts anew");
+    }
+
+    #[test]
     fn given_a_removed_voter_when_recovering_should_require_the_exact_disk_and_transition() {
         let mut state = cluster(
             BootstrapPhase::Confirmed {
@@ -1339,6 +1448,30 @@ mod tests {
             !returning.verify_removal_bootstrap(&authorized, false),
             "an uncut transition proves no removal"
         );
+        let waiting = driver(7, None);
+        assert!(waiting.target_ask_due(proof.operation_id, &[0, 31], Instant::now()));
+        let cut = MetadataBootstrap {
+            phase: BootstrapPhase::Cut {
+                cut_op: 40,
+                cut_view: 4,
+                target_view: 5,
+            },
+            ..proof.clone()
+        };
+        let confirmed = MetadataBootstrap {
+            phase: BootstrapPhase::Confirmed {
+                cut_op: 40,
+                target_view: 5,
+                confirm_op: 41,
+            },
+            ..proof.clone()
+        };
+        assert!(returning.verify_removal_bootstrap(&cut, false));
+        assert!(
+            !waiting.verify_removal_bootstrap(&cut, false),
+            "a cut does not prove that the target can commit without the waiting voter"
+        );
+        assert!(waiting.verify_removal_bootstrap(&confirmed, false));
         let mut other_node = proof.clone();
         other_node.node = 0;
         assert!(!returning.verify_removal_bootstrap(&other_node, false));

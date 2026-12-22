@@ -104,14 +104,15 @@ impl<B: MessageBus, MJ, S, M, T, SB: SuperblockStore> IggyShard<B, MJ, S, M, T, 
         });
     }
 
-    /// Ask each of `nodes` for a frame that names its metadata epoch.
-    pub async fn ask_metadata_epoch(&self, nodes: &[u8]) {
+    /// Send each of `nodes` a frame that names the metadata epoch of this node.
+    /// A node in a newer epoch answers with a frame of its own.
+    pub async fn announce_metadata_epoch(&self, nodes: &[u8]) {
         let Some(consensus) = self.plane.metadata().consensus.as_ref() else {
             return;
         };
         for &node in nodes {
             let probe = consensus.storage_view_probe().into_generic().into_frozen();
-            // A lost probe is not sent again here, the next pass asks again.
+            // A lost frame is not sent again here. A removed voter asks again.
             let _: Option<()> = self.bus.send_to_replica(node, probe).await.ok();
         }
     }

@@ -18,10 +18,11 @@
 use super::*;
 use crate::stm::cluster::tests::{
     EXPIRES_US, START_US, admission_request, apply_at, client, learner_fixture, movable,
-    remove_voter, reply, resolved_request,
+    remove_voter, reply, report, resolved_request,
 };
-use crate::stm::cluster::{BootstrapPhase, NodeBinding};
+use crate::stm::cluster::{BootstrapPhase, ClusterHistoryLimit, NodeBinding};
 use crate::stm::store_duties::StoreClaim;
+use crate::stm::store_duties::tests::{dead_heir, inherit_objects};
 use iggy_binary_protocol::requests::cluster::{WirePlacementStep, WireStoreDuty};
 use iggy_binary_protocol::responses::cluster::ManageClusterResponse;
 use iggy_common::StorageIncarnation;
@@ -1029,6 +1030,188 @@ fn given_a_pending_topic_create_when_cutting_a_voter_removal_should_wait_for_the
 }
 
 #[test]
+fn given_a_dead_heir_when_the_primary_releases_it_should_settle_its_objects_once_the_log_is_idle() {
+    let metadata = primary_with_clients(
+        NoopBus,
+        UsersInner::new().into(),
+        dead_heir(),
+        1,
+        [FIRST_CLIENT],
+    );
+    metadata.set_static_roster(3);
+    let consensus = metadata.consensus.as_ref().unwrap();
+    consensus.sequencer().set_sequence(1);
+    consensus.restore_commit_state(1, 1);
+    let release = ReportClusterTransitionRequest::StoreDuty {
+        node: 1,
+        duty: WireStoreDuty::FencedOwnerReleased {
+            successor: Some(2),
+            incarnation: 0x11,
+        },
+    };
+    let pending = build_prepare_message(
+        consensus,
+        &RoutedRequestHeader::default(),
+        Operation::CreateStream,
+        &[],
+    );
+    consensus.sequencer().set_sequence(pending.header().op);
+    consensus.pipeline_message(PlaneKind::Metadata, &pending);
+    assert_eq!(
+        metadata
+            .submit_report_cluster_transition_in_process(&release)
+            .now_or_never(),
+        Some(Err(MetadataSubmitError::NotCaughtUp))
+    );
+    assert_eq!(consensus.pipeline_len(), 1);
+
+    drop_uncommitted_suffix(consensus);
+    let settled = ReportClusterTransitionRequest::StoreDuty {
+        node: 1,
+        duty: WireStoreDuty::ObjectsSettled { successor: Some(2) },
+    };
+    let expected = build_prepare_message(
+        consensus,
+        &RoutedRequestHeader::default(),
+        Operation::ReportClusterTransition,
+        &settled.to_bytes(),
+    );
+    assert_eq!(
+        metadata
+            .submit_report_cluster_transition_in_process(&release)
+            .now_or_never(),
+        None
+    );
+    assert_eq!(consensus.pipeline_len(), 1);
+    let submitted = consensus.with_pipeline(|pipeline| pipeline.head().unwrap().header);
+    assert_eq!(
+        (submitted.operation, submitted.checksum_body),
+        (
+            Operation::ReportClusterTransition,
+            expected.header().checksum_body
+        )
+    );
+}
+
+#[test]
+fn given_a_pending_topic_create_when_admitting_a_voter_removal_should_ask_for_a_retry() {
+    let streams = movable();
+    let removal = voter_removal(streams.cluster.revision, 3);
+    let metadata = primary_with_clients(
+        NoopBus,
+        UsersInner::new().into(),
+        streams,
+        0,
+        [FIRST_CLIENT],
+    );
+    metadata.set_static_roster(3);
+    metadata.mux_stm.users().ensure_root_user("root", "hash");
+    let consensus = metadata.consensus.as_ref().unwrap();
+    consensus.sequencer().set_sequence(1);
+    consensus.restore_commit_state(1, 1);
+    let create = build_prepare_message(
+        consensus,
+        &RoutedRequestHeader::default(),
+        Operation::CreateTopicWithAssignments,
+        &[],
+    );
+    consensus.sequencer().set_sequence(create.header().op);
+    consensus.pipeline_message(PlaneKind::Metadata, &create);
+    let admitted = || {
+        metadata
+            .prepare_request(pat_request(
+                FIRST_CLIENT,
+                1,
+                Operation::ManageCluster,
+                &removal,
+            ))
+            .map(|prepare| prepare.header().operation)
+    };
+
+    assert_eq!(admitted(), Err(IggyError::TransientNotAccepted));
+    drop_uncommitted_suffix(consensus);
+    assert_eq!(admitted(), Ok(Operation::ManageClusterResolved));
+}
+
+#[test]
+fn given_a_voter_that_sweeps_for_another_node_when_admitting_its_removal_should_refuse() {
+    for (inherits, expected) in [
+        (true, Err(IggyError::ClusterStoreObjectsHeld)),
+        (false, Ok(Operation::ManageClusterResolved)),
+    ] {
+        let mut streams = movable();
+        if inherits {
+            inherit_objects(&mut streams);
+        }
+        let removal = voter_removal(streams.cluster.revision, 1);
+        let metadata = primary_with_clients(
+            NoopBus,
+            UsersInner::new().into(),
+            streams,
+            0,
+            [FIRST_CLIENT],
+        );
+        metadata.set_static_roster(3);
+        metadata.mux_stm.users().ensure_root_user("root", "hash");
+
+        let admitted = metadata
+            .prepare_request(pat_request(
+                FIRST_CLIENT,
+                1,
+                Operation::ManageCluster,
+                &removal,
+            ))
+            .map(|prepare| prepare.header().operation);
+
+        assert_eq!(admitted, expected, "inherits objects: {inherits}");
+    }
+}
+
+#[test]
+fn given_a_full_transition_history_when_admitting_a_voter_removal_should_wait_for_its_cleanup() {
+    let _limit = ClusterHistoryLimit::new(1);
+    let mut streams = movable();
+    let _: ManageClusterResponse = reply(&remove_voter(&mut streams, 20, 3, 1));
+    let cancelled = resolved_request(
+        21,
+        streams.cluster.revision,
+        WireClusterAction::CancelOperation { operation_id: 20 },
+    );
+    let _: ManageClusterResponse = reply(&apply_at(&mut streams, &cancelled, client(21)));
+    for (pruned, expected) in [
+        (false, Err(IggyError::TransientNotAccepted)),
+        (true, Ok(Operation::ManageClusterResolved)),
+    ] {
+        let mut streams = streams.clone();
+        if pruned {
+            let cleanup = streams.cluster_cleanup().expect("a record to prune");
+            assert_eq!(report(&mut streams, cleanup, 22).code, 0);
+        }
+        let removal = voter_removal(streams.cluster.revision, 3);
+        let metadata = primary_with_clients(
+            NoopBus,
+            UsersInner::new().into(),
+            streams,
+            0,
+            [FIRST_CLIENT],
+        );
+        metadata.set_static_roster(3);
+        metadata.mux_stm.users().ensure_root_user("root", "hash");
+
+        let admitted = metadata
+            .prepare_request(pat_request(
+                FIRST_CLIENT,
+                1,
+                Operation::ManageCluster,
+                &removal,
+            ))
+            .map(|prepare| prepare.header().operation);
+
+        assert_eq!(admitted, expected, "pruned: {pruned}");
+    }
+}
+
+#[test]
 fn given_a_released_disk_without_a_receipt_when_binding_its_old_slot_should_refuse() {
     for (disk, refused) in [(0x13_u128, true), (0x23, false)] {
         let mut streams = learner_fixture();
@@ -1067,6 +1250,19 @@ fn given_a_released_disk_without_a_receipt_when_binding_its_old_slot_should_refu
         let consensus = metadata.consensus.as_ref().expect("metadata group");
         assert_eq!(consensus.pipeline_len(), usize::from(!refused));
     }
+}
+
+fn voter_removal(expected_revision: u64, node: u8) -> Vec<u8> {
+    ManageClusterRequest {
+        request_id: 40,
+        expected_revision,
+        action: WireClusterAction::RemoveMetadataVoter {
+            node,
+            primary_node: 2,
+        },
+    }
+    .to_bytes()
+    .to_vec()
 }
 
 /// The metadata group of nodes 0 to 2 growing to node 3, which staged.

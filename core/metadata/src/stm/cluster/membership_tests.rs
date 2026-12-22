@@ -490,8 +490,9 @@ fn given_a_reused_slot_when_the_transition_history_fills_should_keep_the_removal
             .metadata_removal_of(3, old_disk)
             .map(|record| record.operation_id)
     };
-    for op in (38..58).step_by(2) {
-        cancelled_promotion(&mut inner, op, &[3]);
+    for op in (38..68).step_by(3) {
+        make_room(&mut inner, op);
+        cancelled_promotion(&mut inner, op + 1, &[3]);
         assert_eq!(removal(&inner), Some(25), "promotion {op}");
         assert!(inner.cluster.metadata_transitions.len() <= 4);
         inner.cluster.validate().expect("valid history");
@@ -510,9 +511,13 @@ fn given_a_history_of_removals_when_it_fills_should_drop_the_oldest_and_keep_the
             bound_learner(&mut inner, op, 3, disk, "10.0.0.33");
             op += 2;
         }
+        make_room(&mut inner, op);
+        op += 1;
         let _promotion = reply(&promote(&mut inner, op, &[3], 0));
         publish(&mut inner, op, &[(3, disk)], 0);
         op += 5;
+        make_room(&mut inner, op);
+        op += 1;
         let _removal = reply(&remove_voter(&mut inner, op, 3, 0));
         publish(&mut inner, op, &[], 0);
         removals.push((StorageIncarnation::from(disk), op));
@@ -547,6 +552,63 @@ fn given_a_history_of_removals_when_it_fills_should_drop_the_oldest_and_keep_the
             Some(removals[3].1)
         ]
     );
+}
+
+#[test]
+fn given_a_full_transition_history_when_replaying_an_authorization_should_drop_the_record_the_old_rule_dropped()
+ {
+    let _limit = ClusterHistoryLimit::new(2);
+    let mut inner = learner_fixture();
+    let _promotion = reply(&promote(&mut inner, 20, &[3], 0));
+    publish(&mut inner, 20, &[(3, 0x13)], 0);
+    cancelled_removal(&mut inner, 25);
+    assert!(inner.cluster.metadata_history_full());
+    assert_eq!(
+        inner.cluster_cleanup(),
+        Some(ReportClusterTransitionRequest::MetadataTransitionPruned { operation_id: 25 }),
+        "the newest cut stays"
+    );
+
+    let mut replayed = inner.clone();
+    let _removal = reply(&remove_voter(&mut replayed, 30, 3, 0));
+    assert_eq!(transitions(&replayed), [25, 30]);
+
+    let revision = inner.cluster.revision;
+    for stale in [20, 26] {
+        let refused = ReportClusterTransitionRequest::MetadataTransitionPruned {
+            operation_id: stale,
+        };
+        assert_ne!(report(&mut inner, refused, 28).code, 0);
+    }
+    make_room(&mut inner, 29);
+    assert_eq!(transitions(&inner), [20]);
+    assert!(!inner.cluster.has_request(25));
+    assert_eq!(inner.cluster.revision, revision);
+    assert_eq!(inner.cluster_cleanup(), None);
+    let _next_removal = reply(&remove_voter(&mut inner, 30, 3, 0));
+    assert_eq!(transitions(&inner), [20, 30]);
+    inner.cluster.validate().expect("valid history");
+}
+
+fn transitions(inner: &StreamsInner) -> Vec<u64> {
+    inner.cluster.metadata_transitions.keys().copied().collect()
+}
+
+/// Apply the step that the metadata primary proposes for a full history.
+fn make_room(inner: &mut StreamsInner, op: u64) {
+    if let Some(step) = inner.cluster_cleanup() {
+        assert_eq!(report(inner, step, op).code, 0);
+    }
+}
+
+fn cancelled_removal(inner: &mut StreamsInner, op: u64) {
+    let _removal = reply(&remove_voter(inner, op, 3, 0));
+    let revision = inner.cluster.revision;
+    let _cancelled = reply(&apply_at(
+        inner,
+        &cancel(u128::from(op + 1), revision, op),
+        client(op + 1),
+    ));
 }
 
 fn cancelled_promotion(inner: &mut StreamsInner, op: u64, nodes: &[u8]) {

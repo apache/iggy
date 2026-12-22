@@ -23,6 +23,7 @@ use crate::{IggyShard, RestorableMetadataStm, ShardsTable};
 use consensus::{
     Consensus, MetadataHandle, ReplicaSet, VsrConsensus, quorum_replication, quorum_view_change,
 };
+use iggy_binary_protocol::primitives::cluster::CLUSTER_NODE_SLOTS;
 use iggy_binary_protocol::{PrepareHeader, PrimaryRebalanceHeader, PrimaryRebalanceKind};
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
@@ -30,6 +31,7 @@ use message_bus::MessageBus;
 use metadata::cluster_evidence::MetadataTargetProbe;
 use metadata::stm::cluster::node_mask;
 use server_common::Message;
+use std::mem;
 use std::time::Instant;
 
 const TARGET_PROBE: u128 = 1 << 127;
@@ -67,6 +69,12 @@ fn can_count_fenced(target: u32, available: u32, voters: &ReplicaSet) -> bool {
 }
 
 impl PrimaryRebalance {
+    /// Whether `missing` differs from the voters last logged as missing. An
+    /// empty set only clears them.
+    pub(super) const fn should_log_missing_voters(&mut self, missing: u32) -> bool {
+        mem::replace(&mut self.logged_missing_voters, missing) != missing && missing != 0
+    }
+
     fn target_peer(&mut self, members: &ReplicaSet, node: u8) -> Option<&mut Peer> {
         if let Some(member) = members.member(node) {
             self.peers.get_mut(usize::from(member))
@@ -99,7 +107,7 @@ where
         let primary = header.replica;
         let target =
             u32::try_from((header.nonce >> MASK_SHIFT) & u128::from(u32::MAX)).unwrap_or_default();
-        let connected = (0..32u8)
+        let connected = (0..CLUSTER_NODE_SLOTS)
             .filter(|node| {
                 target & node_mask(&[*node]) != 0
                     && (*node == consensus.node_id() || self.bus.replica_is_up(*node))
@@ -109,14 +117,20 @@ where
             !consensus.entry_fenced() || can_count_fenced(target, connected, &consensus.members());
         if consensus.entry_fenced() {
             header.nonce |= FENCED_ENTRY;
-            if !entry_ready {
-                let missing = target & !connected;
+            let missing = if entry_ready { 0 } else { target & !connected };
+            if self
+                .primary_rebalance
+                .borrow_mut()
+                .should_log_missing_voters(missing)
+            {
+                let missing_voters: Vec<u8> = (0..CLUSTER_NODE_SLOTS)
+                    .filter(|node| missing & node_mask(&[*node]) != 0)
+                    .collect();
                 tracing::warn!(
                     learner = consensus.node_id(),
-                    missing_voters = missing,
-                    "Fenced learner {} needs voter {} to answer before it can vote in the target group",
-                    consensus.node_id(),
-                    missing.trailing_zeros()
+                    ?missing_voters,
+                    "Fenced learner {} needs voters {missing_voters:?} to answer before it can vote in the target group",
+                    consensus.node_id()
                 );
             }
         }

@@ -42,7 +42,7 @@ use iggy_binary_protocol::{PrepareHeader, WireDecode, WireEncode, WireName};
 use iggy_common::{ClusterOperationState, IggyError, PageQuery, StorageIncarnation};
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
-use metadata::cluster_evidence::{ClusterEvidence, NodeEvidence};
+use metadata::cluster_evidence::{ClusterEvidence, MetadataTargetProbe, NodeEvidence};
 use metadata::impls::metadata::StreamsFrontend;
 use metadata::permissioner::Permissioner;
 use metadata::placement_plan::{
@@ -553,7 +553,8 @@ fn operation_response(
             if context.is_some_and(|snapshot| !snapshot.is_current(inner)) {
                 return Err(IggyError::TransientNotAccepted);
             }
-            placement_operation(record, inner, context, observation, groups)
+            let probe = evidence.metadata_target_probe.as_ref();
+            placement_operation(record, inner, (context, probe), observation, groups)
         }
         SelectedOperation::Metadata(record) => {
             metadata_operation(record, inner, observation, groups, evidence)
@@ -598,11 +599,11 @@ fn move_blocker(movement: &MoveRecord, cluster: &ClusterState) -> WireClusterBlo
 fn placement_operation(
     record: &PlacementRecord,
     inner: &StreamsInner,
-    context: Option<&PlacementContext>,
+    (context, probe): (Option<&PlacementContext>, Option<&MetadataTargetProbe>),
     observation: WireClusterObservation,
     groups: PageResponse<WireOperationGroup>,
 ) -> ClusterOperationResponse {
-    let (status, blocker) = placement_status(inner, record, context);
+    let (status, blocker) = placement_status(inner, record, context, probe);
     ClusterOperationResponse {
         operation_id: record.operation_id,
         request_id: record.request_id,
@@ -2132,7 +2133,7 @@ mod tests {
             now,
         );
         // Voters 2 and 3 are reachable on heartbeats but failed the target probe.
-        evidence.metadata_target_probe = Some(metadata::cluster_evidence::MetadataTargetProbe {
+        evidence.metadata_target_probe = Some(MetadataTargetProbe {
             operation_id: Some(40),
             target_mask: node_mask(&[0, 1, 2, 3]),
             revision: 40,

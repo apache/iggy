@@ -235,6 +235,29 @@ fn given_a_survivor_that_crashes_on_the_cut_when_a_backup_of_two_voters_is_remov
 }
 
 #[test]
+fn given_a_removed_voter_whose_questions_are_lost_when_the_target_confirms_should_still_leave() {
+    let (mut sim, client) = initial_voters(31_009);
+    let removal = remove(&mut sim, &client, 10, 2, 0);
+    wait_for_applied_cut(&mut sim, 2, removal);
+    for voter in [0, 1] {
+        sim.network
+            .set_link_filter(ProcessId::Replica(2), ProcessId::Replica(voter), false);
+    }
+    let confirmed = |sim: &Simulator, node: usize| {
+        streams(sim, node)
+            .cluster_state()
+            .metadata_transitions
+            .get(&removal)
+            .is_some_and(|record| matches!(record.phase, BootstrapPhase::Confirmed { .. }))
+    };
+    wait(&mut sim, |sim| confirmed(sim, 0) || confirmed(sim, 1));
+    split(&mut sim, &[0, 1], &[2], false);
+    wait(&mut sim, |sim| {
+        settled(sim, 1, &[0, 1]) && sim.is_crashed(2)
+    });
+}
+
+#[test]
 fn given_a_voter_that_missed_the_cut_when_the_history_drops_its_transition_should_enter_the_target()
 {
     for evicted in [false, true] {

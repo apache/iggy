@@ -426,9 +426,9 @@ State transfer handles larger gaps. RequestStateTransfer obtains a manifest, the
 
 Server 0.10.0 uses replica wire revision 1, writes metadata snapshot format 15, reads formats 14 and 15, and transfers the client table as `ICT5`. Server 0.10.1-edge.2 builds use revisions 4, 5, 6 and 7. Server 0.10.1-edge.3 builds use revisions 8, 9 and 10. Server 0.10.1-edge.4 builds use revisions 12 through 17. Servers 0.10.1-edge.9 and 0.10.1-edge.10 use revision 17. Server 0.10.1-edge.11 and 0.10.1-edge.12 use revision 18.
 
-Server 0.10.1-edge.13 adds migration support on revision 19. Server 0.10.1-edge.14 uses revision 20. Check the build identity before selecting a restart path.
+Server 0.10.1-edge.13 adds migration support on revision 19. Server 0.10.1-edge.14 uses revision 20, and later builds of the same version use revision 21. Check the build identity before selecting a restart path.
 
-No build uses revision 11. It was reserved for the `geo_link` change, which landed after 12 as revision 13. Revision 20 uses the formats below.
+No build uses revision 11. It was reserved for the `geo_link` change, which landed after 12 as revision 13. Revisions 20 and 21 use the formats below.
 
 | Kind | Artifact | Current format |
 | --- | --- | --- |
@@ -438,6 +438,8 @@ No build uses revision 11. It was reserved for the `geo_link` change, which land
 | 3 | Consumer offsets and partition state | `ICO1` version 9 for ordinary state, 11 with handover state, and 12 after activation. Readers accept 8 through 12 |
 | 4 | Segment chain | The `remote.chain` of a tiered partition, reduced to its trim point and the latest record of every segment, with the offer's `commit_op` as its frontier |
 | 5 | Metadata stream segment | The payload of one segment file that the snapshot lists, with the segment id as its frontier |
+
+Revision 21 adds two `ReportClusterTransition` kinds that the metadata primary proposes. Each body is the kind followed by a u64 `operation_id`. Kind 35 releases the donors that an abandoned move retains for a partition that is gone. Kind 36 drops a closed metadata voter change from a full history. A learner that restarted on its disk also sets bit 126 of the nonce in its `PrimaryRebalance` answer to a voter readiness probe. Revision 20 cannot decode the new kinds. See [Upgrading](/docs/server/upgrading#upgrade-from-replica-wire-revision-20-to-21).
 
 Revision 20 adds move abandonment, deadline aborts, producer state in import fences and signed preparation on top of revision 19 migration records and partition seals. See [Upgrading](/docs/server/upgrading#upgrade-from-replica-wire-revision-18-to-20).
 

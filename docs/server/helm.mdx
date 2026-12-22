@@ -457,6 +457,10 @@ iggy_cluster members
 
 Keep the PVC, join settings and operation ID on subsequent upgrades. Once node 3 is a bound learner, start redistribution. Iggy promotes the learner to a metadata voter before moving partition copies onto it.
 
+The upgrade that removed the Secret reference restarted node 3, so its promotion needs every current voter online. If one is down, the redistribution or replacement is accepted and then waits with the blocker `unavailable_voter`, which names the voter to restore. Bring that voter back and the operation continues.
+
+If the voter is lost, cancel the operation and admit another spare with a new PVC. Keep its join Secret in place, and start the redistribution or replacement before you remove the Secret reference, so the spare does not restart before its promotion. See [Check the next voter group](/docs/clustering/deploy#check-the-next-voter-group).
+
 ```bash
 iggy_cluster redistribute 3
 read -r -p 'Redistribution operation ID: ' redistribution_id
@@ -545,6 +549,10 @@ Check reachability on the metadata primary and verify that a test write and read
 ## Upgrade a cluster to replica wire revision 20
 
 [Revision 20](/docs/server/upgrading#upgrade-from-replica-wire-revision-18-to-20) refuses replica links from revisions 17, 18 and 19. Follow the [coordinated restart for revision 17](#upgrade-a-cluster-to-replica-wire-revision-17) with the revision 20 image.
+
+## Upgrade a cluster to replica wire revision 21
+
+[Revisions 20 and 21](/docs/server/upgrading#upgrade-from-replica-wire-revision-20-to-21) refuse each other's replica links, although both builds report server 0.10.1-edge.14. Follow the [coordinated restart for revision 17](#upgrade-a-cluster-to-replica-wire-revision-17) with the revision 21 image.
 
 ## Kafka gateway
 

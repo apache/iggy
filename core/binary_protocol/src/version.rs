@@ -265,7 +265,15 @@ pub const MIGRATION_PROTOCOL: u32 = pack_protocol_version(0, 12, 6);
 /// Revision 20 adds move abandonment, deadline aborts, producer state in import fences
 /// and signed preparation. Metadata formats 28 through 30 and partition formats
 /// 11 and 12 carry the corresponding recovery state.
-pub const REPLICA_WIRE_REVISION: u32 = 20;
+///
+/// Revision 21 adds transition kind 35, which releases the donors of an abandoned
+/// move whose partition is gone, and kind 36, which drops a closed metadata voter
+/// change from a full history. The metadata primary proposes both, and older
+/// operations replay with their original results. A learner that restarted on its
+/// disk sets bit 126 of the nonce in its answer to a voter readiness probe, which
+/// a revision 20 primary discards. Revisions 20 and 21 refuse replica links in
+/// both directions.
+pub const REPLICA_WIRE_REVISION: u32 = 21;
 
 /// The highest mutually supported client version with epoch routing when available.
 #[must_use]

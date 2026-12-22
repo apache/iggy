@@ -17,11 +17,14 @@
 
 use super::{ClusterState, MAX_CLUSTER_OPERATIONS, MetadataTransitionRecord, MovePhase, node_mask};
 use crate::stm::placement_operation::{PlacementPhase, PlacementRecord};
-use crate::stm::result::ManageClusterResult;
+use crate::stm::result::{ManageClusterResult, ReportClusterTransitionResult};
 use crate::stm::stream::StreamsInner;
 use consensus::BootstrapPhase;
 use iggy_binary_protocol::primitives::cluster::CLUSTER_NODE_SLOTS;
-use iggy_binary_protocol::requests::cluster::{WireClusterAction, WirePromoteMetadataVoters};
+use iggy_binary_protocol::requests::cluster::{
+    ReportClusterTransitionRequest, WireClusterAction, WirePromoteMetadataVoters,
+};
+use iggy_common::IggyError;
 #[cfg(any(test, feature = "simulator"))]
 use std::cell::Cell;
 
@@ -140,7 +143,92 @@ pub(in crate::stm) const fn cluster_history_limit() -> usize {
     MAX_CLUSTER_OPERATIONS
 }
 
+impl StreamsInner {
+    /// The step that the metadata primary proposes to release donors nothing
+    /// can take over, or to make room in a full voter change history.
+    #[must_use]
+    pub fn cluster_cleanup(&self) -> Option<ReportClusterTransitionRequest> {
+        if self.cluster.activation.active().is_some() || self.cluster.metadata_sealed() {
+            return None;
+        }
+        self.abandoned_donor_holder()
+            .map(
+                |operation_id| ReportClusterTransitionRequest::AbandonedDonorsReleased {
+                    operation_id,
+                },
+            )
+            .or_else(|| {
+                self.cluster
+                    .metadata_history_full()
+                    .then(|| self.cluster.oldest_prunable_transition())
+                    .flatten()
+                    .map(
+                        |operation_id| ReportClusterTransitionRequest::MetadataTransitionPruned {
+                            operation_id,
+                        },
+                    )
+            })
+    }
+}
+
 impl ClusterState {
+    /// Whether the next metadata voter change waits until a closed one is dropped.
+    #[must_use]
+    pub fn metadata_history_full(&self) -> bool {
+        self.metadata_transitions.len() >= cluster_history_limit()
+    }
+
+    /// Refuse a new metadata voter change while the history has no room.
+    pub(super) fn admit_metadata_transition(&self) -> Result<(), IggyError> {
+        if !self.metadata_history_full() || self.metadata_transition().is_some() {
+            return Ok(());
+        }
+        Err(if self.oldest_prunable_transition().is_some() {
+            IggyError::TransientNotAccepted
+        } else {
+            IggyError::ClusterHistoryFull
+        })
+    }
+
+    /// Drop the closed voter change `operation_id` from a full history.
+    pub(super) fn prune_metadata_transition(
+        &mut self,
+        operation_id: u64,
+    ) -> Result<(), ReportClusterTransitionResult> {
+        if !self.metadata_transitions.contains_key(&operation_id) {
+            return Err(ReportClusterTransitionResult::OperationNotFound);
+        }
+        if !self.metadata_history_full() || self.oldest_prunable_transition() != Some(operation_id)
+        {
+            return Err(ReportClusterTransitionResult::TransitionOutOfOrder);
+        }
+        self.drop_metadata_transition(operation_id);
+        Ok(())
+    }
+
+    pub(super) fn drop_metadata_transition(&mut self, operation_id: u64) {
+        let _: Option<MetadataTransitionRecord> = self.metadata_transitions.remove(&operation_id);
+        self.requests
+            .retain(|_, record| record.operation_id != operation_id);
+    }
+
+    /// Legacy pre-revision-21 rule that an authorization applies to a full
+    /// history, kept strictly for deterministic WAL replay.
+    pub(super) fn oldest_prunable_transition_legacy(&self) -> Option<u64> {
+        self.metadata_transitions
+            .values()
+            .find(|record| !record.is_open() && !self.holds_current_removal(record))
+            .map(|record| record.operation_id)
+    }
+
+    /// Whether `record` is the removal that keeps a source member of it out.
+    fn holds_current_removal(&self, record: &MetadataTransitionRecord) -> bool {
+        record.source.members.iter().any(|node| {
+            self.removed_metadata_voter(*node)
+                .is_some_and(|removal| removal.operation_id == record.operation_id)
+        })
+    }
+
     /// The closed metadata voter change that a full history drops first. The
     /// newest cut stays, because a voter that catches up by state transfer
     /// enters its configuration from that record. The removal of a disk goes
@@ -157,10 +245,7 @@ impl ClusterState {
             self.metadata_transitions.values().filter(|record| {
                 !record.is_open()
                     && Some(record.operation_id) != newest_cut
-                    && !record.source.members.iter().any(|node| {
-                        self.removed_metadata_voter(*node)
-                            .is_some_and(|removal| removal.operation_id == record.operation_id)
-                    })
+                    && !self.holds_current_removal(record)
             })
         };
         prunable()

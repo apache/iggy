@@ -1056,6 +1056,8 @@ fn reports_for_itself(report: &ReportClusterTransitionRequest, reporter: u8) -> 
                 )
         }
         ReportClusterTransitionRequest::MigrationExpired { .. }
+        | ReportClusterTransitionRequest::AbandonedDonorsReleased { .. }
+        | ReportClusterTransitionRequest::MetadataTransitionPruned { .. }
         | ReportClusterTransitionRequest::AdvancePlacement { .. }
         | ReportClusterTransitionRequest::AuthorizeActivation { .. }
         | ReportClusterTransitionRequest::OrderMetadataActivationBarrier { .. }

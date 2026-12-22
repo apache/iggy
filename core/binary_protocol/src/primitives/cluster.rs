@@ -309,6 +309,10 @@ wire_code_enum! {
         MoveAbandoned = 33,
         /// Abort an undecided export at its original deadline.
         MigrationExpired = 34,
+        /// Release the donors of an abandoned move whose partition is gone.
+        AbandonedDonorsReleased = 35,
+        /// Drop a closed metadata voter change from a full history.
+        MetadataTransitionPruned = 36,
     }
 }
 
@@ -673,7 +677,15 @@ mod tests {
             WireClusterTransitionKind::from_code(34).unwrap(),
             WireClusterTransitionKind::MigrationExpired
         );
-        assert!(WireClusterTransitionKind::from_code(35).is_err());
+        assert_eq!(
+            WireClusterTransitionKind::from_code(35).expect("an abandoned donor release"),
+            WireClusterTransitionKind::AbandonedDonorsReleased
+        );
+        assert_eq!(
+            WireClusterTransitionKind::from_code(36).expect("a pruned voter change"),
+            WireClusterTransitionKind::MetadataTransitionPruned
+        );
+        assert!(WireClusterTransitionKind::from_code(37).is_err());
         assert!(WirePlacementPhase::from_code(0).is_err());
         assert!(WirePlacementPhase::from_code(6).is_err());
         assert!(WireGroupMovePhase::from_code(7).is_err());

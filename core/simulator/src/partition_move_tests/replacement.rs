@@ -77,11 +77,11 @@ fn given_a_replacement_move_when_its_topic_is_deleted_should_let_the_donor_leave
             drive_membership(&moving.sim, node);
         }
 
-        assert!(
+        step_until(&mut moving, |moving| {
             !moving
                 .record(replacement.operation_id)
                 .holds_retained_donors()
-        );
+        });
         step_until(&mut moving, |moving| {
             moving
                 .streams()

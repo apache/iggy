@@ -708,7 +708,7 @@ impl From<StoreDuty> for ManageClusterResult {
     reason = "test code discards the results that it does not assert on and reuses names for \
               each step"
 )]
-mod tests {
+pub(crate) mod tests {
     use super::{AppliedFrontier, StoreClaim, StoreDuty, StoreRelease};
     use crate::placement_plan::{PlacementContext, PlacementPlan, PlacementWalk, plan_slice};
     use crate::stm::cluster::tests::{
@@ -1154,21 +1154,7 @@ mod tests {
     #[test]
     fn given_an_heir_of_settled_objects_when_removing_its_vote_should_first_pass_them_on() {
         let mut inner = with_store_duty(None, None, false);
-        store_on(&mut inner, &[2, 3]);
-        let release = |disk, successor| StoreRelease {
-            incarnation: StorageIncarnation::from(disk),
-            successor,
-        };
-        // Node 0 left the voters and settled its objects on node 1.
-        inner
-            .cluster
-            .store
-            .releases
-            .insert(0, release(0x10, Some(1)));
-        let voters = inner.cluster.metadata_configuration.as_mut();
-        let voters = voters.expect("metadata configuration");
-        voters.members.remove(0);
-        voters.incarnations.remove(0);
+        inherit_objects(&mut inner);
         let removal = |inner: &StreamsInner| {
             resolved_request(
                 20,
@@ -1219,38 +1205,20 @@ mod tests {
             Some(WireStoreDuty::ObjectsSettled { successor: Some(2) })
         );
 
-        inner
-            .cluster
-            .store
-            .releases
-            .insert(1, release(0x11, Some(2)));
+        inner.cluster.store.releases.insert(
+            1,
+            StoreRelease {
+                incarnation: StorageIncarnation::from(0x11),
+                successor: Some(2),
+            },
+        );
         assert!(admitted(&inner).is_ok());
         assert!(matches!(plan(&inner), PlacementPlan::Step(_)));
     }
 
     #[test]
     fn given_a_dead_heir_when_no_store_topics_remain_should_pass_inherited_objects_on() {
-        let mut inner = with_store_duty(
-            Some(StoreClaim {
-                node: 2,
-                incarnation: StorageIncarnation::from(0x12),
-                successor: None,
-                revision: 1,
-            }),
-            Some(1),
-            false,
-        );
-        store_on(&mut inner, &[2, 3]);
-        inner.cluster.store.releases.insert(
-            0,
-            StoreRelease {
-                incarnation: StorageIncarnation::from(0x10),
-                successor: Some(1),
-            },
-        );
-        let voters = inner.cluster.metadata_configuration.as_mut().unwrap();
-        voters.members.remove(0);
-        voters.incarnations.remove(0);
+        let mut inner = dead_heir();
         let unreachable = node_mask(&[1]);
         assert_eq!(inner.cluster.store_duty(1, MOVABLE_ROSTER, &inner), None);
         assert!(inner.cluster.sweeps_for_another(1, MOVABLE_ROSTER));
@@ -1295,6 +1263,36 @@ mod tests {
             None
         );
         assert_eq!(inner.cluster.store.claim.unwrap().node, 2);
+    }
+
+    /// Node 1 leaves while it sweeps the objects of node 0, and node 2 owns
+    /// the store claim.
+    pub fn dead_heir() -> StreamsInner {
+        let claim = StoreClaim {
+            node: 2,
+            incarnation: StorageIncarnation::from(0x12),
+            successor: None,
+            revision: 1,
+        };
+        let mut inner = with_store_duty(Some(claim), Some(1), false);
+        inherit_objects(&mut inner);
+        inner
+    }
+
+    /// Node 0 left the voters and settled its objects on node 1.
+    pub fn inherit_objects(inner: &mut StreamsInner) {
+        store_on(inner, &[2, 3]);
+        inner.cluster.store.releases.insert(
+            0,
+            StoreRelease {
+                incarnation: StorageIncarnation::from(0x10),
+                successor: Some(1),
+            },
+        );
+        let voters = inner.cluster.metadata_configuration.as_mut();
+        let voters = voters.expect("metadata configuration");
+        voters.members.remove(0);
+        voters.incarnations.remove(0);
     }
 
     fn keep_store_data(inner: &mut StreamsInner, tiered: bool) {

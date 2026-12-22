@@ -50,6 +50,8 @@ use std::borrow::Cow;
 ///                         [node:1][disk:16]
 /// MigrationUnsealed: [operation_id:8][namespace:8][incarnation:8][configuration_epoch:8]
 ///                    [node:1][unseal_op:8]
+/// AbandonedDonorsReleased: [operation_id:8]
+/// MetadataTransitionPruned: [operation_id:8]
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReportClusterTransitionRequest {
@@ -300,6 +302,18 @@ pub enum ReportClusterTransitionRequest {
         /// Committed operation of the unseal.
         unseal_op: u64,
     },
+    /// The metadata primary releases the donors of an abandoned move whose
+    /// partition is gone. Never relayed.
+    AbandonedDonorsReleased {
+        /// Abandoned move that retains the donors.
+        operation_id: u64,
+    },
+    /// The metadata primary drops a closed metadata voter change from a full
+    /// history. Never relayed.
+    MetadataTransitionPruned {
+        /// Closed metadata voter change to drop.
+        operation_id: u64,
+    },
 }
 
 /// How a store duty of a node changed.
@@ -437,6 +451,7 @@ const FINISH_ACTIVATION_SIZE: usize = 8;
 const MIGRATION_PRODUCER_STATE_SIZE: usize = 8 * 4 + 1 + 16;
 const MIGRATION_SEALED_SIZE: usize = 8 * 7 + 1 + 16 * 2;
 const MIGRATION_UNSEALED_SIZE: usize = 8 * 5 + 1;
+const CLEANUP_SIZE: usize = 8;
 
 impl ReportClusterTransitionRequest {
     /// Discriminant that precedes the report on the wire.
@@ -468,6 +483,12 @@ impl ReportClusterTransitionRequest {
                 WireClusterTransitionKind::MigrationProducerState
             }
             Self::MigrationUnsealed { .. } => WireClusterTransitionKind::MigrationUnsealed,
+            Self::AbandonedDonorsReleased { .. } => {
+                WireClusterTransitionKind::AbandonedDonorsReleased
+            }
+            Self::MetadataTransitionPruned { .. } => {
+                WireClusterTransitionKind::MetadataTransitionPruned
+            }
         }
     }
 
@@ -542,6 +563,8 @@ impl ReportClusterTransitionRequest {
             | Self::MigrationProducerState { .. }
             | Self::MigrationSealed { .. }
             | Self::MigrationUnsealed { .. }
+            | Self::AbandonedDonorsReleased { .. }
+            | Self::MetadataTransitionPruned { .. }
             | Self::AdvancePlacement { .. } => None,
         }
     }
@@ -595,6 +618,9 @@ impl ReportClusterTransitionRequest {
             Self::MigrationProducerState { .. } => MIGRATION_PRODUCER_STATE_SIZE,
             Self::MigrationSealed { .. } => MIGRATION_SEALED_SIZE,
             Self::MigrationUnsealed { .. } => MIGRATION_UNSEALED_SIZE,
+            Self::AbandonedDonorsReleased { .. } | Self::MetadataTransitionPruned { .. } => {
+                CLEANUP_SIZE
+            }
         }
     }
 }
@@ -874,6 +900,10 @@ impl WireEncode for ReportClusterTransitionRequest {
                 buf.put_u8(node);
                 buf.put_u64_le(unseal_op);
             }
+            Self::AbandonedDonorsReleased { operation_id }
+            | Self::MetadataTransitionPruned { operation_id } => {
+                buf.put_u64_le(operation_id);
+            }
         }
     }
 }
@@ -1103,6 +1133,12 @@ impl WireDecode for ReportClusterTransitionRequest {
                 node: check_node_id(read_u8(buf, at + 32)?, at + 32)?,
                 unseal_op: read_u64_le(buf, at + 33)?,
             },
+            WireClusterTransitionKind::AbandonedDonorsReleased => Self::AbandonedDonorsReleased {
+                operation_id: read_u64_le(buf, at)?,
+            },
+            WireClusterTransitionKind::MetadataTransitionPruned => Self::MetadataTransitionPruned {
+                operation_id: read_u64_le(buf, at)?,
+            },
         };
         if let Self::MigrationSealed {
             start_offset,
@@ -1134,7 +1170,7 @@ mod tests {
         clippy::too_many_lines,
         reason = "fixture array listing every non-activation report variant"
     )]
-    fn reports() -> [ReportClusterTransitionRequest; 20] {
+    fn reports() -> [ReportClusterTransitionRequest; 22] {
         [
             ReportClusterTransitionRequest::BindStaticDisk {
                 slot: 2,
@@ -1263,6 +1299,8 @@ mod tests {
                 node: 1,
                 duty: WireStoreDuty::ReplaceClaimSuccessor,
             },
+            ReportClusterTransitionRequest::AbandonedDonorsReleased { operation_id: 42 },
+            ReportClusterTransitionRequest::MetadataTransitionPruned { operation_id: 43 },
         ]
     }
 
@@ -1452,6 +1490,21 @@ mod tests {
         let mut expected_confirmed = vec![18, 41, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0];
         expected_confirmed.extend_from_slice(&[92, 0, 0, 0, 0, 0, 0, 0]);
         assert_eq!(&confirmed[..], &expected_confirmed[..]);
+    }
+
+    #[test]
+    fn given_a_cleanup_step_when_encoding_should_pin_the_bytes_and_never_pass_as_relayed() {
+        let reports = reports();
+        for (report, expected) in [
+            (reports[20], [35, 42, 0, 0, 0, 0, 0, 0, 0]),
+            (reports[21], [36, 43, 0, 0, 0, 0, 0, 0, 0]),
+        ] {
+            let bytes = report.to_bytes();
+            assert_eq!(bytes.as_ref(), expected);
+            assert!(!ReportClusterTransitionRequest::is_encoded_size(
+                bytes.len()
+            ));
+        }
     }
 
     #[test]

@@ -318,7 +318,7 @@ pub struct EvictionContext {
     pub cluster: u128,
     /// View in which the replica evicts.
     pub view: u32,
-    /// Member index of the evicting replica.
+    /// Member index of the evicting replica, zero for a learner, which has none.
     pub replica: u8,
 }
 
@@ -333,7 +333,11 @@ impl EvictionContext {
         Self {
             cluster: consensus.cluster(),
             view: consensus.view(),
-            replica: consensus.replica(),
+            replica: if consensus.is_learner() {
+                0
+            } else {
+                consensus.replica()
+            },
         }
     }
 }

@@ -18,9 +18,11 @@
 use super::*;
 use crate::test_bus::{NoopBus, advance_and_tick, make_start_view_change};
 use crate::{
-    AuthorizedTransition, ConfigurationEpoch, GroupAuthority, GroupConfiguration, GroupRole,
-    Learner, LearnerSet, LocalPipeline, RestoredRole, VsrState, target_view_after,
+    AuthorizedTransition, ConfigurationEpoch, EvictionContext, GroupAuthority, GroupConfiguration,
+    GroupRole, Learner, LearnerSet, LocalPipeline, RestoredRole, VsrState, build_eviction_message,
+    target_view_after,
 };
+use iggy_binary_protocol::{ConsensusHeader, EvictionReason};
 use iggy_common::StorageIncarnation;
 use server_common::sharding::METADATA_GROUP;
 use std::rc::Rc;
@@ -818,4 +820,21 @@ fn given_a_node_restarted_in_the_target_epoch_when_the_entry_repeats_should_refu
         );
         assert_eq!(restored.view(), entry_view, "an empty vote moves no view");
     }
+}
+
+#[test]
+fn given_a_learner_when_evicting_a_client_should_build_a_valid_frame() {
+    let consensus = learner();
+    let message = build_eviction_message(
+        EvictionContext::from_consensus(&consensus),
+        7,
+        EvictionReason::NoSession,
+    );
+    let header = message.header();
+    assert_eq!(
+        (header.cluster, header.view, header.replica, header.client),
+        (consensus.cluster(), consensus.view(), 0, 7)
+    );
+    assert_eq!(header.reason, EvictionReason::NoSession);
+    assert!(header.validate().is_ok());
 }

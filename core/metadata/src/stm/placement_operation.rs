@@ -1277,7 +1277,7 @@ mod tests {
         START_US, STATIC_ROSTER, admission_request, apply_at, assert_refused, client, endpoint,
         learner_fixture, movable, partition, promote, reply, report, resolved_request,
     };
-    use crate::stm::cluster::{BootstrapPhase, MAX_CLUSTER_OPERATIONS};
+    use crate::stm::cluster::{BootstrapPhase, MAX_CLUSTER_OPERATIONS, MoveRecord};
     use crate::stm::lifecycle::apply_with_lifecycle_completion;
     use crate::stm::result::ApplyReply;
     use crate::stm::store_duties::StoreClaim;
@@ -2391,7 +2391,8 @@ mod tests {
     }
 
     #[test]
-    fn given_a_replacement_move_when_its_partition_is_deleted_should_let_go_of_its_donor() {
+    fn given_a_replacement_move_when_its_partition_is_deleted_should_let_go_of_its_donor_in_a_step()
+    {
         for (abandoned_first, donor_released) in [(false, false), (true, false), (true, true)] {
             let (mut inner, namespace, context) = confirmed_move_with_dead_target();
             let waive = WirePlacementStep::WaiveMoveWait {
@@ -2429,6 +2430,13 @@ mod tests {
                 inner.cluster.validate().expect("a donor that released");
             }
             assert!(inner.cluster.moves[&32].holds_retained_donors());
+            assert_eq!(
+                inner.cluster_cleanup(),
+                None,
+                "the partition is still there"
+            );
+            let before = inner.cluster.moves[&32].clone();
+            let revision = inner.cluster.revision;
 
             let delete = DeleteTopicRequest {
                 stream_id: WireIdentifier::numeric(0),
@@ -2438,10 +2446,33 @@ mod tests {
             let deleted =
                 apply_with_lifecycle_completion(&delete, &mut inner, IggyTimestamp::from(START_US));
             assert_eq!(deleted.code, 0);
+            let (updated_op, revision) = if abandoned_first {
+                (before.updated_op, revision)
+            } else {
+                let deleted_op = inner.apply_context.metadata_op;
+                (deleted_op, deleted_op)
+            };
+            let logged = MoveRecord {
+                phase: MovePhase::Abandoned,
+                updated_op,
+                ..before
+            };
+            assert_eq!(inner.cluster.moves[&32], logged, "a logged delete");
+            assert_eq!(inner.cluster.revision, revision);
 
-            let movement = &inner.cluster.moves[&32];
-            assert_eq!(movement.phase, MovePhase::Abandoned);
-            assert!(!movement.holds_retained_donors());
+            let step = ReportClusterTransitionRequest::AbandonedDonorsReleased { operation_id: 32 };
+            assert_eq!(inner.cluster_cleanup(), Some(step));
+            assert_eq!(report(&mut inner, step, 50).code, 0);
+            assert_eq!(inner.cluster_cleanup(), None);
+            assert_ne!(report(&mut inner, step, 51).code, 0, "released once");
+            let released = MoveRecord {
+                retained_donors: BTreeMap::new(),
+                released_nodes: 0,
+                waived_nodes: 0,
+                updated_op: 50,
+                ..logged
+            };
+            assert_eq!(inner.cluster.moves[&32], released);
             assert!(!inner.cluster.stores_copies(2, STATIC_ROSTER, &inner));
             let record = inner.cluster.placement(30).expect("evacuate 3");
             let plan = plan_slice(&inner, record, &context, &mut PlacementWalk::default(), 8);

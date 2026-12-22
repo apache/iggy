@@ -208,6 +208,8 @@ pub struct PrimaryRebalance {
     next_watch: Instant,
     /// Last completed metadata target voter probe in the current view.
     last_target_probe: Option<MetadataTargetProbe>,
+    /// The voters this fenced learner last logged as missing, a node bitmask.
+    logged_missing_voters: u32,
     /// Per node id. A target ready for a move can still be one that a backup
     /// cannot hear in time, and only a lost view shows it. Moving to it again
     /// at once would repeat the view changes forever.
@@ -884,6 +886,7 @@ impl Default for PrimaryRebalance {
             moves: BTreeMap::new(),
             next_watch: Instant::now(),
             last_target_probe: None,
+            logged_missing_voters: 0,
             backoffs: Vec::new(),
             lost_primaries: Vec::new(),
             grants: GrantLog::default(),

@@ -15,9 +15,10 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use crate::cluster_evidence::MetadataTargetProbe;
 use crate::stm::cluster::{
     BootstrapPhase, MAX_CLUSTER_OPERATIONS, MetadataTransitionRecord, MovePhase, MoveRecord,
-    node_mask,
+    metadata_target_quorum_check, node_mask,
 };
 use crate::stm::placement_operation::{
     GroupPosition, MAX_PLACEMENT_MOVES_IN_FLIGHT, PlacementGroup, PlacementKind, PlacementPhase,
@@ -588,13 +589,17 @@ fn voters_blocker(
     .then(|| blocked(WireClusterBlocker::RackLoss, Some(namespace), Some(node)))
 }
 
-/// The status of `record`. Without a context, as on a node that is not the
-/// metadata primary, the blocker comes from the record alone.
+/// The status of `record`, with what holds it.
+///
+/// Without a context, as on a node that is not the metadata primary, the
+/// blocker comes from the record alone. `probe` is the last readiness probe of
+/// target voters in the current metadata view.
 #[must_use]
 pub fn placement_status(
     inner: &StreamsInner,
     record: &PlacementRecord,
     context: Option<&PlacementContext>,
+    probe: Option<&MetadataTargetProbe>,
 ) -> (WirePlacementStatus, WireClusterBlocker) {
     let voters = inner.cluster.metadata_voters(record.static_roster);
     let (phase, awaiting_voters) = match record.phase {
@@ -642,6 +647,9 @@ pub fn placement_status(
         }
         (_, _, Some(context)) => match status_plan(inner, record, context) {
             PlacementPlan::Blocked(blocker) => Some(blocker),
+            PlacementPlan::Step(WirePlacementStep::MetadataVoters { primary }) => {
+                missing_target_voter(inner, record, primary, context, probe)
+            }
             PlacementPlan::Step(_) | PlacementPlan::Idle | PlacementPlan::Walking => None,
         },
         (_, PlacementPhase::AwaitingMetadataMembership { .. }, None) => Some(blocked(
@@ -683,6 +691,38 @@ pub fn placement_status(
         status,
         blocker.map_or(WireClusterBlocker::None, |blocker| blocker.reason),
     )
+}
+
+/// The voter that keeps the next metadata voter change of `record` from
+/// starting. An unreachable one goes first, because a learner that restarted
+/// on its disk answers only once it hears from the others.
+fn missing_target_voter(
+    inner: &StreamsInner,
+    record: &PlacementRecord,
+    primary: u8,
+    context: &PlacementContext,
+    probe: Option<&MetadataTargetProbe>,
+) -> Option<PlacementBlocker> {
+    let (members, next) = inner
+        .cluster
+        .next_metadata_target_for_placement(record, primary)?;
+    let confirmed = probe
+        .filter(|probe| {
+            probe.operation_id.is_none()
+                && probe.target_mask == node_mask(&members)
+                && probe.revision == inner.cluster.revision
+        })
+        .map_or(context.reachable, |probe| {
+            probe.confirmed_mask & context.reachable
+        });
+    let shortfall = metadata_target_quorum_check(&members, next, confirmed).err()?;
+    let missing = node_mask(&shortfall.missing_members);
+    let node = first_node(missing & !context.reachable).or_else(|| first_node(missing));
+    Some(blocked(
+        WireClusterBlocker::UnavailableVoter,
+        Some(METADATA_GROUP),
+        node,
+    ))
 }
 
 fn status_plan(

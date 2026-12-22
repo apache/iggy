@@ -987,20 +987,15 @@ impl ClusterState {
     }
 
     /// Mark the move in progress `operation_id` abandoned, because its
-    /// partition was deleted. No later move can take over the donors it
-    /// retains, so it lets go of them, also when it was abandoned before.
+    /// partition was deleted. Donors it retains stay until the metadata
+    /// primary proposes their release, so a logged delete replays unchanged.
     pub(crate) fn abandon_move(&mut self, operation_id: u64, metadata_op: u64) {
         if let Some(record) = self
             .moves
             .get_mut(&operation_id)
-            .filter(|record| record.is_active() || record.holds_retained_donors())
+            .filter(|record| record.is_active())
         {
             record.phase = MovePhase::Abandoned;
-            record.retained_donors.clear();
-            // A donor that released or was waived is no member any more.
-            let members = node_mask(&record.source.members) | node_mask(&record.target.members);
-            record.released_nodes &= members;
-            record.waived_nodes &= members;
             record.updated_op = metadata_op;
             self.revision = metadata_op;
         }
@@ -1390,6 +1385,7 @@ impl ClusterState {
                         }
                     }
                 }
+                self.admit_metadata_transition()?;
             }
             WireClusterAction::RemoveMetadataVoter { node, .. } => {
                 if self.is_metadata_voter(*node)
@@ -1397,6 +1393,7 @@ impl ClusterState {
                 {
                     return Err(IggyError::ClusterStoreObjectsHeld);
                 }
+                self.admit_metadata_transition()?;
             }
             WireClusterAction::RedistributeNodes { nodes } => {
                 if node_mask(nodes) & self.retired_static_slots() != 0 {
@@ -1820,11 +1817,9 @@ impl ClusterState {
             })?;
         if self.metadata_transitions.len() >= cluster_history_limit() {
             let oldest = self
-                .oldest_prunable_transition()
+                .oldest_prunable_transition_legacy()
                 .ok_or(ManageClusterResult::HistoryFull)?;
-            let _: Option<MetadataTransitionRecord> = self.metadata_transitions.remove(&oldest);
-            self.requests
-                .retain(|_, record| record.operation_id != oldest);
+            self.drop_metadata_transition(oldest);
         }
         let _: Option<MetadataTransitionRecord> = self.metadata_transitions.insert(
             metadata_op,
@@ -2290,7 +2285,7 @@ impl StateHandler for ReportClusterTransitionRequest {
 
     #[expect(
         clippy::too_many_lines,
-        reason = "one flat dispatch over the 11 report kinds, and each arm makes one call"
+        reason = "one flat dispatch over the report kinds, and each arm makes one call"
     )]
     fn apply(&self, state: &mut StreamsInner, timestamp: IggyTimestamp) -> ApplyReply {
         let context = state.apply_context;
@@ -2510,6 +2505,12 @@ impl StateHandler for ReportClusterTransitionRequest {
                 state
                     .cluster
                     .activation_report(generation, metadata_op, result)
+            }
+            Self::AbandonedDonorsReleased { operation_id } => {
+                state.release_abandoned_donors(operation_id, metadata_op)
+            }
+            Self::MetadataTransitionPruned { operation_id } => {
+                state.cluster.prune_metadata_transition(operation_id)
             }
             Self::MigrationExpired { .. } => {
                 state

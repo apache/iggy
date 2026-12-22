@@ -234,7 +234,9 @@ Make sure the intended first primary can participate. Both the write quorum and 
 
 A spare that has restarted on its disk must hear from every other voter in the new group before it can vote. The primary waits for every target voter to confirm readiness unless the current voters that stay can both commit and elect without the spare. A connected voter that is still catching up cannot count toward that quorum.
 
-For example, if voter 2 is down and spare 3 has restarted, replacing 2 with 3 can fail with `ClusterMetadataQuorumUnavailable` even when 3 is online. The learner logs which voter it needs. Restore the missing voter or admit a fresh spare on a new disk and promote it before its first restart. A partition with three replicas still needs three eligible destinations.
+For example, voter 2 is down and spare 3 has restarted. A direct promotion of 3 fails with `ClusterMetadataQuorumUnavailable` (15047) even when 3 is online. `iggy cluster replace 2 3` and `iggy cluster redistribute 3` are accepted, but they wait before the voter change and no copy moves. Their placement status reports the blocker `unavailable_voter` with the voter to restore, the metadata primary logs the voters that did not confirm, and the learner logs the voters it needs.
+
+Bring the missing voter back, and the operation continues by itself. If that voter is lost, cancel the operation and admit a spare on a new disk. The new spare can vote without the lost voter as long as it does not restart before its promotion. A partition with three replicas still needs three eligible destinations.
 
 | Voters after the next change | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
