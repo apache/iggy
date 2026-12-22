@@ -247,9 +247,12 @@ where
     ///
     /// Each partition goes to the in-sync member that takes it, see
     /// [`HeartbeatAnswers`], and took the fewest so far. A tie goes to the
-    /// member that an election would pick. The pass visits a
-    /// partition once: peers that leave at the same time hand partitions to
-    /// this node, and a second pass would send them around.
+    /// member that an election would pick. The pass takes no partition that
+    /// this node gets after it began: peers that leave at the same time hand
+    /// partitions to this node, and the pass would send them around. It visits
+    /// a partition of its own again while heartbeat answers are due, while a
+    /// replica move refuses the handoff of a node that leaves, and after a
+    /// transfer that was cancelled while this node still leads the partition.
     ///
     /// Each handoff is a view change through the partition I/O lane, so the
     /// limits on heartbeat votes pace the pass.

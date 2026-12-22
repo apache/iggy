@@ -454,6 +454,8 @@ impl Peer {
 
     /// Whether the peer handed off a primary whose loss a report showed at
     /// `observed_at`: it answered as not ready at most `grace` before that.
+    /// `grace` locks the directory that all shards share, so only a peer that
+    /// answered as not ready asks for it.
     fn handed_off_at(&self, observed_at: Instant, grace: impl FnOnce() -> Duration) -> bool {
         self.unready_at
             .is_some_and(|unready| observed_at.saturating_duration_since(unready) <= grace())

@@ -75,9 +75,7 @@ where
 {
     /// Whether the limits admit one more primary transfer now.
     pub(super) fn admits_primary_transfer(&self) -> bool {
-        self.partition_view_moves_inflight
-            .borrow()
-            .admits_transfer()
+        self.partition_view_moves.borrow().admits_transfer()
     }
 
     /// Starts the primary transfer that `defer` asks its partition for, if
@@ -86,7 +84,7 @@ where
         if !self.admits_primary_transfer() || !defer() {
             return false;
         }
-        let mut moves = self.partition_view_moves_inflight.borrow_mut();
+        let mut moves = self.partition_view_moves.borrow_mut();
         moves.inflight += 1;
         moves.started += 1;
         true
@@ -94,7 +92,7 @@ where
 
     /// A partition sweep counted `inflight` groups in view change.
     pub(crate) fn note_swept_view_moves(&self, inflight: usize) {
-        self.partition_view_moves_inflight.borrow_mut().inflight = inflight;
+        self.partition_view_moves.borrow_mut().inflight = inflight;
     }
 }
 
@@ -115,7 +113,7 @@ where
         namespace: IggyNamespace,
         request: PreparedPrimaryTransfer,
     ) {
-        let mut moves = self.partition_view_moves_inflight.borrow_mut();
+        let mut moves = self.partition_view_moves.borrow_mut();
         if moves.granted.len() < REBALANCE_MOVES_INFLIGHT_MAX {
             moves.granted.push_back((namespace, request));
         }
@@ -126,17 +124,14 @@ where
     /// Opens the budget of transfers for this tick, and spends it on the
     /// grants that waited first.
     pub(super) fn begin_primary_transfer_tick(&self) {
-        self.partition_view_moves_inflight.borrow_mut().started = 0;
+        self.partition_view_moves.borrow_mut().started = 0;
         self.start_granted_transfers();
     }
 
     fn start_granted_transfers(&self) {
         while self.admits_primary_transfer() {
-            let Some((namespace, request)) = self
-                .partition_view_moves_inflight
-                .borrow_mut()
-                .granted
-                .pop_front()
+            let Some((namespace, request)) =
+                self.partition_view_moves.borrow_mut().granted.pop_front()
             else {
                 return;
             };

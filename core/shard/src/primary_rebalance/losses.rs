@@ -276,7 +276,6 @@ where
             ..
         } = &mut *state;
         grants.expire(now);
-        let shed_grace = self.handoff_report_grace();
         let mut held_back = BTreeSet::new();
         lost_primaries.retain_mut(|lost| {
             let Some(peer) = members
@@ -288,7 +287,7 @@ where
             if peer.answered_at.is_none_or(|sent| sent <= lost.observed_at) {
                 return lost.awaits_answer(peer, now);
             }
-            let shed = peer.handed_off_at(lost.observed_at, || shed_grace);
+            let shed = peer.handed_off_at(lost.observed_at, || self.handoff_report_grace());
             let ready = peer.ready_at.is_some() && !shed;
             if let Some(backoff) = backoffs.get_mut(usize::from(lost.node)) {
                 if ready {

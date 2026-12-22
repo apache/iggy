@@ -3064,12 +3064,15 @@ where
     /// plane would alias; one sweep stale at worst.
     partition_repairs_inflight: Cell<usize>,
 
-    /// Partitions of this shard whose view change runs or whose primary
-    /// transfer waits for its drain, whoever started it. Republished by every
-    /// partition sweep, which visits each of them, and incremented as a
-    /// handoff or a coordinator grant starts one, for
-    /// [`PARTITION_VIEW_CHANGES_INFLIGHT_MAX`].
-    partition_view_moves_inflight: RefCell<primary_rebalance::ViewMoves>,
+    /// The pace of the view changes of this shard, in three parts. The first
+    /// counts the partitions whose view change runs or whose primary transfer
+    /// waits for its drain, whoever started it, for
+    /// [`PARTITION_VIEW_CHANGES_INFLIGHT_MAX`]. Every partition sweep
+    /// republishes it, and a handoff or a coordinator grant that starts a
+    /// transfer adds one. The second counts the transfers started since the
+    /// last tick, for [`PARTITION_VIEW_CHANGE_VOTES_PER_TICK_MAX`]. The third
+    /// queues the grants that wait for a later tick.
+    partition_view_moves: RefCell<primary_rebalance::ViewMoves>,
 
     /// Live gap debounce in consensus ticks: how long a group holds a hole
     /// before the tick opens a repair session for it. Shared by both planes.
