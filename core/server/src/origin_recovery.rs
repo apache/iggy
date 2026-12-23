@@ -292,7 +292,8 @@ pub struct PartitionReport {
     /// primary takes whole sends before the manifest that says so is
     /// stored, so a loss of every disk right after a switch to
     /// `geo_tiered` that the topic object does not name yet is not
-    /// flagged.
+    /// flagged, nor one after a switch back to `geo` whose marked manifest
+    /// never reached the store.
     pub unuploaded_tail_lost: bool,
 }
 
@@ -1921,7 +1922,11 @@ mod tests {
     /// `geo` after its rewrite published every whole batch, one switched
     /// back before, a `geo` one that stored no manifest, and `geo_tiered`
     /// ones whose manifest without the mark, or none at all, was stored
-    /// before they took a whole send.
+    /// before they took a whole send. The last two are under-reported: one
+    /// switched to `geo_tiered` and back while the put of its marked
+    /// manifest failed, and one that did the same during an outage of the
+    /// whole bucket, so its topic object never named `geo_tiered`. Both
+    /// leave the store as a `geo` topic that never ran `geo_tiered` does.
     #[test]
     fn given_partitions_of_both_modes_when_reporting_should_flag_geo_tiered_ones_and_the_tail_their_manifest_marks()
      {
@@ -1939,6 +1944,8 @@ mod tests {
             (7, TopicGeoMode::Geo, None),
             (8, TopicGeoMode::GeoTiered, Some(false)),
             (9, TopicGeoMode::GeoTiered, None),
+            (10, TopicGeoMode::Geo, Some(false)),
+            (11, TopicGeoMode::Geo, Some(false)),
         ];
         let topics: Vec<RetiredTopic> = cases
             .iter()
@@ -1991,6 +1998,8 @@ mod tests {
                 (7, "geo", false),
                 (8, "geo_tiered", true),
                 (9, "geo_tiered", true),
+                (10, "geo", false),
+                (11, "geo", false),
             ]
         );
     }

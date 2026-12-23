@@ -2039,10 +2039,16 @@ lists hold every such message, in the `geo` mode. So a partition of a `geo` topi
 switched from `geo_tiered` and whose rewrite had not yet stored what it wrote in that mode is
 flagged, and one that never ran `geo_tiered`, or whose rewrite stored all of it, is not.
 
-One case can be under-reported. Right after a switch to `geo_tiered`, the leader takes sends
-before it has stored the manifest that says so, and the topic object in the bucket names the
-new mode only after the next pass of the metadata leader. A loss of every disk in that window
-can leave a partition with sends past its last rewrite and no flag.
+Some cases are under-reported. A switch to `geo_tiered` does not wait for the bucket: the leader
+takes sends before it has stored the manifest that says so, and the topic object in the bucket
+names the new mode only after the next pass of the metadata leader. A loss of every disk before
+both reach the bucket can leave a partition with sends past its last rewrite and no flag. The
+same holds once the topic is switched back to `geo` while the marked manifest has not reached
+the bucket, as when its puts fail: the topic object names `geo` again, the stored manifest
+carries no mark, and the bucket reads as for a topic that never ran `geo_tiered`. During an
+outage of the whole bucket the topic object never names `geo_tiered` either, so the window
+lasts as long as the outage. Treat a partition as flagged when you know that its topic ran
+`geo_tiered` while the bucket failed.
 
 The recovery deletes no long-term segment itself, and the report lists each one above the
 manifest's floor that it did not take, and why. How long one stays depends on where its key sits.
