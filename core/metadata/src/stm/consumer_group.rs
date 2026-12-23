@@ -47,7 +47,7 @@ use iggy_binary_protocol::primitives::metadata_changes::{
 };
 use iggy_binary_protocol::primitives::partition_history::ConsumerGroupOwner;
 use iggy_binary_protocol::requests::consumer_groups::{
-    CreateConsumerGroupRequest, DeleteConsumerGroupRequest,
+    CreateConsumerGroupRequest as WireCreateConsumerGroupRequest, DeleteConsumerGroupRequest,
 };
 use iggy_binary_protocol::requests::partitions::InstallConsumerGroupOwnerRequest;
 use iggy_binary_protocol::requests::partitions::retire_consumer_group_owners::CONSUMER_GROUP_OWNERS_MAX;
@@ -578,101 +578,172 @@ const fn admits_consumer_group(live_groups: usize) -> bool {
     live_groups < CONSUMER_GROUP_OWNERS_MAX as usize
 }
 
+/// Replicated `CreateConsumerGroup`.
+///
+/// A client names the stream, the topic and the group. A peer cluster's link
+/// also names the revision of the topic, see
+/// [`iggy_binary_protocol::requests::consumer_groups::CreateLinkGroupRequest`],
+/// and the apply creates no group on a topic of another revision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreateConsumerGroupRequest {
+    /// The request without the revision.
+    pub request: WireCreateConsumerGroupRequest,
+    /// The incarnation of the topic, which every partition of a geo topic
+    /// carries. `None` creates the group on the topic that has the id now.
+    pub topic_revision: Option<u64>,
+}
+
+impl WireEncode for CreateConsumerGroupRequest {
+    fn encoded_size(&self) -> usize {
+        self.request.encoded_size() + self.topic_revision.map_or(0, |_| size_of::<u64>())
+    }
+
+    fn encode(&self, buf: &mut BytesMut) {
+        self.request.encode(buf);
+        if let Some(topic_revision) = self.topic_revision {
+            buf.put_u64_le(topic_revision);
+        }
+    }
+}
+
+impl WireDecode for CreateConsumerGroupRequest {
+    fn decode(buf: &[u8]) -> Result<(Self, usize), iggy_binary_protocol::WireError> {
+        let (request, mut pos) = WireCreateConsumerGroupRequest::decode(buf)?;
+        // A committed op that fails to decode stops the replica, and a build
+        // without the revision ignores every byte after the name, so a part
+        // of a revision names none.
+        let topic_revision = read_u64_le(buf, pos).ok();
+        if topic_revision.is_some() {
+            pos += size_of::<u64>();
+        }
+        Ok((
+            Self {
+                request,
+                topic_revision,
+            },
+            pos,
+        ))
+    }
+}
+
 impl StateHandler for CreateConsumerGroupRequest {
     type State = StreamsInner;
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "the partition and group counts are bounded by MAX_PARTITIONS and CONSUMER_GROUP_OWNERS_MAX"
-    )]
     fn apply(
         &self,
         state: &mut StreamsInner,
         _timestamp: iggy_common::IggyTimestamp,
     ) -> ApplyReply {
-        // A missing parent is a committed rejection, mirroring `CreateTopic`
-        // on a missing stream. Resolve level by level so the error names the
-        // level that missed.
-        let Some(stream_id) = state.resolve_stream_id(&self.stream_id) else {
-            return ApplyReply::err(CreateConsumerGroupResult::StreamNotFound);
-        };
-        let Some(topic_id) = state.resolve_topic_id(stream_id, &self.topic_id) else {
-            return ApplyReply::err(CreateConsumerGroupResult::TopicNotFound);
-        };
-        if state.lifecycle_blocks_consumer(stream_id, topic_id, None) {
-            return ApplyReply::err(iggy_common::IggyError::LifecycleBusy.as_code());
-        }
+        create_consumer_group(state, &self.request, self.topic_revision)
+    }
+}
 
-        let Some(committed_topic) = state
-            .items
-            .get(stream_id)
-            .and_then(|stream| stream.topics.get(topic_id))
-        else {
-            return ApplyReply::err(CreateConsumerGroupResult::TopicNotFound);
-        };
-        let name: Arc<str> = Arc::from(self.name.as_str());
-        // Per-(stream,topic) name uniqueness. A same-name group already exists:
-        // do NOT supersede it -- removing it would drop a live group along with
-        // its members and their assignments, and the ejected members would
-        // never recover. Leave the existing group untouched, mirroring
-        // `CreateStream`/`CreateTopic` on a duplicate name.
-        if committed_topic.consumer_group_index.contains_key(&name) {
-            return ApplyReply::err(CreateConsumerGroupResult::NameAlreadyExists);
-        }
-        let Ok(group_id) = u32::try_from(committed_topic.next_consumer_group_id) else {
-            return ApplyReply::err(CreateConsumerGroupResult::TooManyConsumerGroups);
-        };
-        if !admits_consumer_group(committed_topic.consumer_groups.len()) {
-            return ApplyReply::err(CreateConsumerGroupResult::TooManyConsumerGroups);
-        }
-        let Some(parent_topic) = state
-            .items
-            .make_mut(stream_id, state.apply_context.metadata_op)
-            .and_then(|stream| stream.topics.get_mut(topic_id))
-        else {
-            return ApplyReply::err(CreateConsumerGroupResult::TopicNotFound);
-        };
-        let id = parent_topic.next_consumer_group_id;
-        parent_topic.next_consumer_group_id += 1;
-        parent_topic.consumer_group_catalog_op = state.apply_context.metadata_op;
-        // The name is free and the id is new, so neither insert replaces an entry.
-        let _: Option<Box<ConsumerGroup>> = parent_topic
-            .consumer_groups
-            .insert(id, Box::new(ConsumerGroup::new(id, name.clone())));
-        let _: Option<u64> = parent_topic.consumer_group_index.insert(name, id);
-        let partitions_count = parent_topic.partitions.len() as u32;
-        let consumer_groups_count = parent_topic.consumer_groups.len() as u32;
-        state.catalog_counts.consumer_groups += 1;
-        let changes = state
-            .topic_key(stream_id, topic_id)
-            .map(|topic| {
-                AppliedChange::new(
-                    &WireMetadataChange::ConsumerGroupCreated(WireConsumerGroupCreatedBody {
-                        topic,
-                        group_id,
-                        name: self.name.clone(),
-                        consumer_groups_count,
-                    }),
-                    change_actor(&state.apply_context),
-                )
-            })
-            .into_iter()
-            .collect();
+impl StateHandler for WireCreateConsumerGroupRequest {
+    type State = StreamsInner;
+    fn apply(
+        &self,
+        state: &mut StreamsInner,
+        _timestamp: iggy_common::IggyTimestamp,
+    ) -> ApplyReply {
+        create_consumer_group(state, self, None)
+    }
+}
 
-        ApplyReply {
-            changes,
-            ..ApplyReply::ok(
-                ConsumerGroupDetailsResponse {
-                    group: ConsumerGroupResponse {
-                        id: group_id,
-                        partitions_count,
-                        members_count: 0,
-                        name: self.name.clone(),
-                    },
-                    members: Vec::new(),
-                }
-                .to_bytes(),
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the partition and group counts are bounded by MAX_PARTITIONS and CONSUMER_GROUP_OWNERS_MAX"
+)]
+fn create_consumer_group(
+    state: &mut StreamsInner,
+    request: &WireCreateConsumerGroupRequest,
+    topic_revision: Option<u64>,
+) -> ApplyReply {
+    // A missing parent is a committed rejection, mirroring `CreateTopic`
+    // on a missing stream. Resolve level by level so the error names the
+    // level that missed.
+    let Some(stream_id) = state.resolve_stream_id(&request.stream_id) else {
+        return ApplyReply::err(CreateConsumerGroupResult::StreamNotFound);
+    };
+    let Some(topic_id) = state.resolve_topic_id(stream_id, &request.topic_id) else {
+        return ApplyReply::err(CreateConsumerGroupResult::TopicNotFound);
+    };
+    let Some(committed_topic) = state
+        .items
+        .get(stream_id)
+        .and_then(|stream| stream.topics.get(topic_id))
+    else {
+        return ApplyReply::err(CreateConsumerGroupResult::TopicNotFound);
+    };
+    // A link names the topic by its id, which a delete and a create can give
+    // to another topic before this applies.
+    if topic_revision.is_some_and(|revision| committed_topic.incarnation() != Some(revision)) {
+        return ApplyReply::err(CreateConsumerGroupResult::HistoryUnavailable);
+    }
+    if state.lifecycle_blocks_consumer(stream_id, topic_id, None) {
+        return ApplyReply::err(iggy_common::IggyError::LifecycleBusy.as_code());
+    }
+    let name: Arc<str> = Arc::from(request.name.as_str());
+    // Per-(stream,topic) name uniqueness. A same-name group already exists:
+    // do NOT supersede it -- removing it would drop a live group along with
+    // its members and their assignments, and the ejected members would
+    // never recover. Leave the existing group untouched, mirroring
+    // `CreateStream`/`CreateTopic` on a duplicate name.
+    if committed_topic.consumer_group_index.contains_key(&name) {
+        return ApplyReply::err(CreateConsumerGroupResult::NameAlreadyExists);
+    }
+    let Ok(group_id) = u32::try_from(committed_topic.next_consumer_group_id) else {
+        return ApplyReply::err(CreateConsumerGroupResult::TooManyConsumerGroups);
+    };
+    if !admits_consumer_group(committed_topic.consumer_groups.len()) {
+        return ApplyReply::err(CreateConsumerGroupResult::TooManyConsumerGroups);
+    }
+    let Some(parent_topic) = state
+        .items
+        .make_mut(stream_id, state.apply_context.metadata_op)
+        .and_then(|stream| stream.topics.get_mut(topic_id))
+    else {
+        return ApplyReply::err(CreateConsumerGroupResult::TopicNotFound);
+    };
+    let id = parent_topic.next_consumer_group_id;
+    parent_topic.next_consumer_group_id += 1;
+    parent_topic.consumer_group_catalog_op = state.apply_context.metadata_op;
+    // The name is free and the id is new, so neither insert replaces an entry.
+    let _: Option<Box<ConsumerGroup>> = parent_topic
+        .consumer_groups
+        .insert(id, Box::new(ConsumerGroup::new(id, name.clone())));
+    let _: Option<u64> = parent_topic.consumer_group_index.insert(name, id);
+    let partitions_count = parent_topic.partitions.len() as u32;
+    let consumer_groups_count = parent_topic.consumer_groups.len() as u32;
+    state.catalog_counts.consumer_groups += 1;
+    let changes = state
+        .topic_key(stream_id, topic_id)
+        .map(|topic| {
+            AppliedChange::new(
+                &WireMetadataChange::ConsumerGroupCreated(WireConsumerGroupCreatedBody {
+                    topic,
+                    group_id,
+                    name: request.name.clone(),
+                    consumer_groups_count,
+                }),
+                change_actor(&state.apply_context),
             )
-        }
+        })
+        .into_iter()
+        .collect();
+
+    ApplyReply {
+        changes,
+        ..ApplyReply::ok(
+            ConsumerGroupDetailsResponse {
+                group: ConsumerGroupResponse {
+                    id: group_id,
+                    partitions_count,
+                    members_count: 0,
+                    name: request.name.clone(),
+                },
+                members: Vec::new(),
+            }
+            .to_bytes(),
+        )
     }
 }
 

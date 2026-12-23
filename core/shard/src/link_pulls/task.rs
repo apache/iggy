@@ -52,7 +52,9 @@ use iggy_binary_protocol::codes::{
     CREATE_CONSUMER_GROUP_CODE, GET_PARTITION_END_CODE, POLL_MESSAGES_CODE,
     STORE_CONSUMER_OFFSET_CODE,
 };
-use iggy_binary_protocol::requests::consumer_groups::CreateConsumerGroupRequest;
+use iggy_binary_protocol::requests::consumer_groups::{
+    CreateConsumerGroupRequest, CreateLinkGroupRequest,
+};
 use iggy_binary_protocol::requests::consumer_offsets::store_consumer_offset::StoreConsumerOffsetRequest;
 use iggy_binary_protocol::requests::messages::poll_messages::PollMessagesRequest;
 use iggy_binary_protocol::requests::partitions::GetPartitionEndRequest;
@@ -1774,8 +1776,8 @@ impl<L: LinkedLogs> TopicPull<L> {
         }
     }
 
-    /// Create this cluster's link group on the origin's topic. The next
-    /// store goes after it.
+    /// Create this cluster's link group on the origin's topic of the
+    /// incarnation that the pull follows. The next store goes after it.
     fn create_group(&mut self) {
         if self.creating_group {
             return;
@@ -1787,10 +1789,13 @@ impl<L: LinkedLogs> TopicPull<L> {
         let links = self.logs.peer_links();
         let origin = self.key.origin.clone();
         let cluster_uid = self.cluster_uid;
-        let request = CreateConsumerGroupRequest {
-            stream_id: self.peer_stream_id(),
-            topic_id: self.peer_topic_id(),
-            name,
+        let request = CreateLinkGroupRequest {
+            group: CreateConsumerGroupRequest {
+                stream_id: self.peer_stream_id(),
+                topic_id: self.peer_topic_id(),
+                name,
+            },
+            topic_revision: self.key.incarnation,
         };
         self.events.push(Box::pin(async move {
             let result = match links.verified(&origin).await {

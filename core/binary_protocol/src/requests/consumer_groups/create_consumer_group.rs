@@ -17,9 +17,9 @@
 
 use crate::WireError;
 use crate::WireIdentifier;
-use crate::codec::{WireDecode, WireEncode};
+use crate::codec::{WireDecode, WireEncode, read_u64_le};
 use crate::primitives::identifier::WireName;
-use bytes::BytesMut;
+use bytes::{BufMut, BytesMut};
 
 /// `CreateConsumerGroup` request.
 ///
@@ -66,9 +66,98 @@ impl WireDecode for CreateConsumerGroupRequest {
     }
 }
 
+/// The `CreateConsumerGroup` request of a peer cluster's link group.
+///
+/// It names the revision that the origin created the topic at, and the
+/// server creates no group on a topic of another revision, as on one
+/// deleted and created again under the same id. A server older than client
+/// protocol 0.12.8 reads it as a [`CreateConsumerGroupRequest`] and leaves
+/// the revision unchecked.
+///
+/// Wire format: `[stream_id][topic_id][name_len:1][name:N][topic_revision:8]`
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreateLinkGroupRequest {
+    /// The stream, the topic and the name of the group.
+    pub group: CreateConsumerGroupRequest,
+    /// The revision that every partition of the topic carries as its
+    /// incarnation.
+    pub topic_revision: u64,
+}
+
+impl WireEncode for CreateLinkGroupRequest {
+    fn encoded_size(&self) -> usize {
+        self.group.encoded_size() + size_of::<u64>()
+    }
+
+    fn encode(&self, buf: &mut BytesMut) {
+        self.group.encode(buf);
+        buf.put_u64_le(self.topic_revision);
+    }
+}
+
+impl WireDecode for CreateLinkGroupRequest {
+    fn decode(buf: &[u8]) -> Result<(Self, usize), WireError> {
+        let (group, group_size) = CreateConsumerGroupRequest::decode(buf)?;
+        let topic_revision = read_u64_le(buf, group_size)?;
+        Ok((
+            Self {
+                group,
+                topic_revision,
+            },
+            group_size + size_of::<u64>(),
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn link_group() -> CreateLinkGroupRequest {
+        CreateLinkGroupRequest {
+            group: CreateConsumerGroupRequest {
+                stream_id: WireIdentifier::numeric(1),
+                topic_id: WireIdentifier::numeric(2),
+                name: WireName::new("grp").unwrap(),
+            },
+            topic_revision: 0x0102_0304_0506_0708,
+        }
+    }
+
+    #[test]
+    fn given_a_link_group_request_when_encoded_should_append_the_revision_after_the_name() {
+        let bytes = link_group().to_bytes();
+
+        assert_eq!(
+            &bytes[..],
+            &[
+                1, 4, 1, 0, 0, 0, 1, 4, 2, 0, 0, 0, 3, b'g', b'r', b'p', 8, 7, 6, 5, 4, 3, 2, 1
+            ]
+        );
+        let (decoded, consumed) = CreateLinkGroupRequest::decode(&bytes).unwrap();
+        assert_eq!(consumed, bytes.len());
+        assert_eq!(decoded, link_group());
+    }
+
+    #[test]
+    fn given_a_link_group_request_when_an_older_server_decodes_it_should_read_the_group_alone() {
+        let bytes = link_group().to_bytes();
+
+        let (decoded, _) = CreateConsumerGroupRequest::decode(&bytes).unwrap();
+
+        assert_eq!(decoded, link_group().group);
+    }
+
+    #[test]
+    fn given_a_link_group_request_without_the_whole_revision_when_decoded_should_fail() {
+        let bytes = link_group().to_bytes();
+        for end in 0..bytes.len() {
+            assert!(
+                CreateLinkGroupRequest::decode(&bytes[..end]).is_err(),
+                "expected error for truncation at byte {end}"
+            );
+        }
+    }
 
     #[test]
     fn roundtrip() {

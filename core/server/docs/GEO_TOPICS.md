@@ -1138,7 +1138,11 @@ not in the `geo_link_pulled_*` counters.
 
 Every `[geo] link_position_interval` at most, the link stores on the origin how far each shadow
 partition committed, as the offset of the external group `__link_<origin>` of the origin's
-topic, with the `[geo] origin` of the pulling cluster. It creates the group when it is missing.
+topic, with the `[geo] origin` of the pulling cluster. It creates the group when it is missing,
+naming the incarnation of the topic that it pulls. An origin on client protocol 0.12.8 or later
+creates no group on a topic that took the id of a deleted one in between. It refuses the request
+with `HistoryUnavailable`, as it fences the reads of the link on that topic. An older origin
+ignores the incarnation.
 A position that did not move is stored again every 30 s, so a store that reached the origin
 late cannot keep the group below the shadow's position.
 

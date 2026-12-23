@@ -383,6 +383,14 @@ State 2 carries one page: the partitions from `from_partition_id` on, up to 4 Mi
 [stream_id: Identifier][topic_id: Identifier][name_len: u8][name: N]
 ```
 
+A cluster that pulls a `geo_link` topic over a geo link creates its group `__link_<origin>` on the origin with a body that ends with the revision at which the origin created the topic:
+
+```text
+[stream_id: Identifier][topic_id: Identifier][name_len: u8][name: N][topic_revision: u64]
+```
+
+The revision is the incarnation that every partition of the topic carries, which each read of the link pins too. The server creates the group only when the topic of that id has this incarnation, and otherwise commits `HistoryUnavailable` (87), as for a topic that was deleted and created again under the same id in between. A body that ends with fewer than 8 bytes after the name names no revision. A server older than client protocol 0.12.8 ignores the revision and creates the group on the topic that has the id.
+
 **Delete consumer group. Code: 603.**
 
 ```text

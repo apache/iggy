@@ -39,6 +39,7 @@ use crate::stm::snapshot::MetadataSnapshot;
 use crate::stm::stamped_slab::WITHOUT_OP;
 use iggy_binary_protocol::codec::WireDecode;
 use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssignment;
+use iggy_binary_protocol::requests::consumer_groups::CreateConsumerGroupRequest;
 use iggy_binary_protocol::requests::partitions::{
     CreatePartitionsRequest, CreatePartitionsRequest as WireCreatePartitionsRequest,
     CreatePartitionsWithAssignmentsRequest, InstallConsumerGroupOwnerRequest,
