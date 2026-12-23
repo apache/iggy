@@ -23,6 +23,7 @@ use std::collections::HashMap;
 use std::env;
 use std::fmt::Write as _;
 use std::fs;
+use std::ops::Range;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -686,7 +687,7 @@ async fn given_different_retention_starts_when_sealing_should_not_strand_the_sou
     let (target, target_path) = deployment(path, "target").await;
     let source_client = activated_client(&source).await;
     let _target_client = activated_client(&target).await;
-    let (stream, topic, starts) = expire_leading_segments(&source, &source_client, |starts| {
+    let (stream, topic, starts) = expire_leading_segments(&source, &source_client, 2, |starts| {
         starts[0].is_some_and(|start| start > 0)
     })
     .await;
@@ -701,6 +702,26 @@ async fn given_different_retention_starts_when_sealing_should_not_strand_the_sou
 
 #[tokio::test]
 async fn given_equal_retention_starts_when_migrating_should_import_the_retained_suffix() {
+    migrate_expired_source(2, 21..22).await;
+}
+
+#[tokio::test]
+async fn given_a_source_whose_every_message_expired_when_migrating_should_continue_at_its_next_offset()
+ {
+    migrate_expired_source(2, 21..21).await;
+}
+
+#[tokio::test]
+async fn given_a_source_that_expired_only_its_first_message_when_migrating_should_continue_after_it()
+ {
+    migrate_expired_source(0, 1..1).await;
+}
+
+/// Migrate a source whose three voters expired every message that
+/// [`expire_leading_segments`] sent with `large_batches`, after `suffix` was
+/// sent to it, and check that the destination takes the next message at
+/// the offset after it.
+async fn migrate_expired_source(large_batches: usize, suffix: Range<u32>) {
     let directory = tempfile::tempdir().expect("deployment directory");
     let path = directory.path();
     fs::write(path.join("password"), DEFAULT_ROOT_PASSWORD).expect("password");
@@ -712,9 +733,15 @@ async fn given_equal_retention_starts_when_migrating_should_import_the_retained_
     let target_client = activated_client(&target).await;
     // Each voter trims at its own pace, so the first offsets they keep
     // settle only once every message expired.
+    let first_kept = Some(u64::from(suffix.start));
     let (stream, topic, _) =
-        expire_leading_segments(&source, &source_client, |starts| *starts == [Some(21); 3]).await;
-    send(&source_client, &stream, &topic, 0, 21..22).await;
+        expire_leading_segments(&source, &source_client, large_batches, |starts| {
+            *starts == [first_kept; 3]
+        })
+        .await;
+    if !suffix.is_empty() {
+        send(&source_client, &stream, &topic, 0, suffix.clone()).await;
+    }
     let config = migration_settings(path, &target_path);
 
     // The floor rises on a cleaner pass after the trim, so an export that
@@ -733,22 +760,31 @@ async fn given_equal_retention_starts_when_migrating_should_import_the_retained_
             }
         }
     }
-    send(&target_client, &stream, &topic, 0, 22..23).await;
+    send(
+        &target_client,
+        &stream,
+        &topic,
+        0,
+        suffix.end..suffix.end + 1,
+    )
+    .await;
     let imported = target_client
         .get_topic(&stream, &topic)
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(imported.partitions[0].current_offset, 22);
+    assert_eq!(imported.partitions[0].current_offset, u64::from(suffix.end));
 }
 
-/// Fill one partition of a three-replica topic past its first segment, then
-/// expire its messages until the first offsets the nodes keep pass `trimmed`
-/// and turn retention off again, as a migration requires. Returns the first
-/// offsets once retention is off.
+/// Send one small message and then `large_batches` batches of about one
+/// segment each to one partition of a three-replica topic, expire its
+/// messages until the first offsets the nodes keep pass `trimmed` and turn
+/// retention off again, as a migration requires. Returns the first offsets
+/// once retention is off.
 async fn expire_leading_segments(
     source: &TestHarness,
     client: &IggyClient,
+    large_batches: usize,
     trimmed: impl Fn(&[Option<u64>; 3]) -> bool,
 ) -> (Identifier, Identifier, [Option<u64>; 3]) {
     let (stream_id, topic_id) = create_topic(
@@ -770,7 +806,7 @@ async fn expire_leading_segments(
     let topic = Identifier::named("paid").expect("topic");
 
     send(client, &stream, &topic, 0, 0..1).await;
-    for _ in 0..2 {
+    for _ in 0..large_batches {
         let mut batch = (0..10)
             .map(|_| IggyMessage::from_str(&"A".repeat(105_000)).unwrap())
             .collect::<Vec<_>>();
