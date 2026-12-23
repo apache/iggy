@@ -1527,12 +1527,13 @@ where
                 consensus.members(),
             )
         };
-        if let Some((nonce, peer, artifact, offset, len)) = request {
+        if let Some((nonce, peer, artifact, offset, len)) = request
+            && let Some(node) = consensus_ids.2.node(peer)
+        {
             self.send_request_state_chunk(StateChunkRequest {
                 cluster: consensus_ids.0,
                 self_id: consensus_ids.1,
-                members: consensus_ids.2,
-                target: peer,
+                node,
                 nonce,
                 namespace,
                 partition_incarnation: partition.created_revision(),

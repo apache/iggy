@@ -210,7 +210,9 @@ pub struct PrimaryRebalance {
     /// once per probe interval instead of on every tick.
     next_watch: Instant,
     /// Last completed metadata target voter probe in the current view.
-    last_target_probe: Option<MetadataTargetProbe>,
+    target_probes: Vec<MetadataTargetProbe>,
+    /// The voters this fenced learner last logged as missing, a node bitmask.
+    logged_missing_voters: u32,
     /// Per node id. A target ready for a move can still be one that a backup
     /// cannot hear in time, and only a lost view shows it. Moving to it again
     /// at once would repeat the view changes forever.
@@ -887,7 +889,8 @@ impl Default for PrimaryRebalance {
             admission_opened: None,
             moves: BTreeMap::new(),
             next_watch: Instant::now(),
-            last_target_probe: None,
+            target_probes: Vec::new(),
+            logged_missing_voters: 0,
             backoffs: Vec::new(),
             lost_primaries: Vec::new(),
             grants: GrantLog::default(),
@@ -1885,18 +1888,6 @@ where
             .filter(|peer| peer.sustained_unreachable)
             .filter_map(|peer| 1_u32.checked_shl(u32::from(peer.node)))
             .fold(0, |mask, bit| mask | bit)
-    }
-
-    /// Last completed metadata target voter probe on shard 0 in the current view.
-    #[must_use]
-    pub fn last_metadata_target_probe(&self) -> Option<MetadataTargetProbe> {
-        let consensus = self.plane.metadata().consensus.as_ref()?;
-        let state = self.primary_rebalance.borrow();
-        (self.id == 0
-            && state.view == Some(consensus.view())
-            && state.installed_at == consensus.installed_at())
-        .then_some(state.last_target_probe)
-        .flatten()
     }
 
     /// What shard 0 of the metadata primary observes of every node of the

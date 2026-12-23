@@ -961,6 +961,7 @@ mod tests {
             endpoint: "127.0.0.1:18072".parse().unwrap(),
             directory_revision: 9,
             voters: Vec::new(),
+            disk_minted: true,
         };
         let learner = resolve_tcp_topology(&config, Some(2), Some(admission.clone()))
             .expect("an admitted node boots");
