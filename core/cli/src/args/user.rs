@@ -126,12 +126,12 @@ pub enum UserAction {
     /// reads the current permissions of the user, removes the given ones and sends
     /// the full set back. All other permissions of the user are kept.
     ///
-    /// A stream ID on its own (-s 1) removes the stream with its topics, and a
-    /// topic ID without permissions (-s 1#2) removes only the topic. A stream or
-    /// topic left with no permissions is removed.
+    /// A stream ID on its own (-s 1) removes all permissions of the user for the
+    /// stream and its topics, and a topic ID without permissions (-s 1#2) removes
+    /// only those for the topic.
     ///
     /// Examples:
-    ///  iggy user revoke reader -g r_top
+    ///  iggy user revoke reader -g r_str
     ///  iggy user revoke 2 -s 1:s_msg
     ///  iggy user revoke sender -s 3#2
     ///  iggy user revoke sender -s 3
@@ -402,8 +402,8 @@ pub struct UserRevokeArgs {
     ///
     /// Same format as --stream-permissions of user permissions,
     /// for example 1:p_msg or 3#1:s_msg. A stream ID on its own (1)
-    /// removes the stream with its topics, and a topic ID without
-    /// permissions (1#2) removes only the topic.
+    /// removes all permissions for the stream and its topics, and a
+    /// topic ID without permissions (1#2) only those for the topic.
     #[clap(short, long, verbatim_doc_comment)]
     #[arg(value_parser = clap::value_parser!(StreamPermissionsArg))]
     pub(crate) stream_permissions: Option<Vec<StreamPermissionsArg>>,

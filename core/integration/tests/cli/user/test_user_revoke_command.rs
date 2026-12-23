@@ -105,8 +105,13 @@ impl IggyCmdTestCase for TestUserRevokeCmd {
             TestUserId::Named => self.username.clone(),
             TestUserId::Numeric => format!("{}", self.user_id.unwrap()),
         };
+        let result = if self.current_permissions == self.permissions.expected_permissions {
+            "unchanged"
+        } else {
+            "updated"
+        };
         let message = format!(
-            "Executing revoke permissions from user with ID: {user_id}\nPermissions for user with ID: {user_id} updated\n"
+            "Executing revoke permissions from user with ID: {user_id}\nPermissions for user with ID: {user_id} {result}\n"
         );
 
         command_state.success().stdout(diff(message));
@@ -221,6 +226,21 @@ pub async fn should_be_successful() {
             TestUserId::Numeric,
         ))
         .await;
+    let unchanged = Some(Permissions {
+        global: GlobalPermissions {
+            read_streams: true,
+            ..Default::default()
+        },
+        streams: None,
+    });
+    iggy_cmd_test
+        .execute_test(TestUserRevokeCmd::new(
+            String::from("unchanged"),
+            unchanged.clone(),
+            PermissionsTestArgs::new(None, vec![String::from("7:s_msg")], unchanged),
+            TestUserId::Named,
+        ))
+        .await;
 }
 
 #[tokio::test]
@@ -238,12 +258,12 @@ The user ID can be specified as either a username or an ID. The command
 reads the current permissions of the user, removes the given ones and sends
 the full set back. All other permissions of the user are kept.
 
-A stream ID on its own (-s 1) removes the stream with its topics, and a
-topic ID without permissions (-s 1#2) removes only the topic. A stream or
-topic left with no permissions is removed.
+A stream ID on its own (-s 1) removes all permissions of the user for the
+stream and its topics, and a topic ID without permissions (-s 1#2) removes
+only those for the topic.
 
 Examples:
- iggy user revoke reader -g r_top
+ iggy user revoke reader -g r_str
  iggy user revoke 2 -s 1:s_msg
  iggy user revoke sender -s 3#2
  iggy user revoke sender -s 3
@@ -268,8 +288,8 @@ Options:
 {CLAP_INDENT}
           Same format as --stream-permissions of user permissions,
           for example 1:p_msg or 3#1:s_msg. A stream ID on its own (1)
-          removes the stream with its topics, and a topic ID without
-          permissions (1#2) removes only the topic.
+          removes all permissions for the stream and its topics, and a
+          topic ID without permissions (1#2) only those for the topic.
 
   -h, --help
           Print help (see a summary with '-h')

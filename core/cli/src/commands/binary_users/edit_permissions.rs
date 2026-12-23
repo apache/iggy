@@ -96,8 +96,15 @@ impl CliCommand for EditPermissionsCmd {
             bail!("User with ID: {} was not found", self.user_id);
         };
 
+        let permissions = self.apply(user.permissions.clone());
+        let result = if permissions == user.permissions {
+            "unchanged"
+        } else {
+            "updated"
+        };
+
         client
-            .update_permissions(&self.user_id, self.apply(user.permissions))
+            .update_permissions(&self.user_id, permissions)
             .await
             .with_context(|| {
                 format!(
@@ -107,7 +114,7 @@ impl CliCommand for EditPermissionsCmd {
             })?;
 
         event!(target: PRINT_TARGET, Level::INFO,
-            "Permissions for user with ID: {} updated",
+            "Permissions for user with ID: {} {result}",
             self.user_id
         );
 
@@ -201,6 +208,10 @@ fn revoke(
 
             if let Some(current_topics) = current.topics.as_mut() {
                 for (topic_id, topic) in stream.topics.iter().flatten() {
+                    if *topic == TopicPermissions::default() {
+                        let _: Option<TopicPermissions> = current_topics.remove(topic_id);
+                        continue;
+                    }
                     let Some(current_topic) = current_topics.get_mut(topic_id) else {
                         continue;
                     };
@@ -208,12 +219,8 @@ fn revoke(
                     current_topic.read_topic &= !topic.read_topic;
                     current_topic.poll_messages &= !topic.poll_messages;
                     current_topic.send_messages &= !topic.send_messages;
-                    if *topic == TopicPermissions::default()
-                        || *current_topic == TopicPermissions::default()
-                    {
-                        let _: Option<TopicPermissions> = current_topics.remove(topic_id);
-                    }
                 }
+                current_topics.retain(|_, topic| *topic != TopicPermissions::default());
                 if current_topics.is_empty() {
                     current.topics = None;
                 }
@@ -408,6 +415,18 @@ mod tests {
         let current = permissions(true, &[(1, stream(true, &[(2, send_topic())]))]);
 
         let revoked = revoke(current, None, &[(1, stream(true, &[(2, send_topic())]))]);
+
+        assert_eq!(revoked, Some(permissions(true, &[])));
+    }
+
+    #[test]
+    fn given_empty_topic_entry_when_revoking_last_permission_should_drop_stream() {
+        let current = permissions(
+            true,
+            &[(1, stream(true, &[(2, TopicPermissions::default())]))],
+        );
+
+        let revoked = revoke(current, None, &[(1, stream(true, &[]))]);
 
         assert_eq!(revoked, Some(permissions(true, &[])));
     }

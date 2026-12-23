@@ -22,6 +22,7 @@ use super::constants::{
 };
 use crate::args::permissions::topic::TopicPermissionsArg;
 use iggy::prelude::{StreamPermissions, TopicPermissions};
+use std::collections::BTreeSet;
 use std::str::FromStr;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -156,6 +157,12 @@ impl FromStr for StreamPermissionsArg {
                 },
             );
 
+        if parts.next().is_some() {
+            return Err(format!(
+                "Unexpected \":\" after permissions for stream ID: {stream_id}"
+            ));
+        }
+
         let (topic_permissions, topic_errors): (Vec<TopicPermissionsArg>, Option<String>) = {
             let (permissions, errors): (Vec<_>, Vec<_>) = p
                 .map(str::parse::<TopicPermissionsArg>)
@@ -181,6 +188,17 @@ impl FromStr for StreamPermissionsArg {
             (Some(e), None) => return Err(e),
             (None, Some(f)) => return Err(f),
             (None, None) => (),
+        }
+
+        let mut topic_ids = BTreeSet::new();
+        if let Some(topic) = topic_permissions
+            .iter()
+            .find(|topic| !topic_ids.insert(topic.topic_id))
+        {
+            return Err(format!(
+                "Repeated topic ID: {} in stream ID: {stream_id}",
+                topic.topic_id
+            ));
         }
 
         Ok(Self::new(stream_id, stream_permissions, topic_permissions))
@@ -634,6 +652,26 @@ mod tests {
         assert_eq!(
             multiple_wrong_topics.unwrap_err(),
             "Unknown permission \"r_tox\" for topic ID: 7; Unknown permissions \"w_top\", \"s_top\" for topic ID: 5"
+        );
+    }
+
+    #[test]
+    fn should_not_deserialize_repeated_topic_or_extra_permissions() {
+        assert_eq!(
+            StreamPermissionsArg::from_str("1#2:p_msg#3:s_msg#2:s_msg").unwrap_err(),
+            "Repeated topic ID: 2 in stream ID: 1"
+        );
+        assert_eq!(
+            StreamPermissionsArg::from_str("1:p_msg:s_msg").unwrap_err(),
+            "Unexpected \":\" after permissions for stream ID: 1"
+        );
+        assert_eq!(
+            StreamPermissionsArg::from_str("1#2:p_msg:s_msg").unwrap_err(),
+            "Unexpected \":\" after permissions for topic ID: 2"
+        );
+        assert_eq!(
+            StreamGrantArg::from_str("1#2:p_msg#2:s_msg").unwrap_err(),
+            "Repeated topic ID: 2 in stream ID: 1"
         );
     }
 

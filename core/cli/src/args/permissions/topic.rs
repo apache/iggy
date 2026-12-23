@@ -128,6 +128,12 @@ impl FromStr for TopicPermissionsArg {
             None => vec![],
         };
 
+        if parts.next().is_some() {
+            return Err(format!(
+                "Unexpected \":\" after permissions for topic ID: {topic_id}"
+            ));
+        }
+
         Ok(Self::new(topic_id, permissions))
     }
 }
