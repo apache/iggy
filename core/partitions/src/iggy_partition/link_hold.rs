@@ -125,8 +125,13 @@ pub struct HoldEffect {
     pub kept_bytes: u64,
     /// Whether retention removes, or removed before, messages above the
     /// hold's position, which the cap alone lets it do. It stays so until
-    /// the position passes the gap.
+    /// the position passes the gap, except for a hold at
+    /// [`LINK_NOTHING_PULLED`], see [`Self::pulled_nothing`].
     pub released: bool,
+    /// Whether the hold's peer pulled nothing yet. Its hold starts at
+    /// offset 0, so once a released segment left, the segments no longer
+    /// tell its loss from what the origin removed before the peer linked.
+    pub pulled_nothing: bool,
 }
 
 /// The end that retention removes through when the positions `holds` hold
@@ -180,6 +185,7 @@ pub fn held_retention(
             HoldEffect {
                 kept_bytes,
                 released: end.is_some_and(|end| end >= kept) || removed_before,
+                pulled_nothing: position == LINK_NOTHING_PULLED,
             }
         })
         .collect();

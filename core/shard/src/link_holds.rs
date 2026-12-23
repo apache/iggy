@@ -34,7 +34,9 @@ use journal::{Journal, JournalHandle};
 use message_bus::MessageBus;
 use metadata::impls::metadata::StreamsFrontend;
 use metadata::stm::stream::GeoLinkHolder;
-use partitions::{HeldRetention, IggyPartition, LinkHold, LinkHoldCap, partition_size_budget};
+use partitions::{
+    HeldRetention, HoldEffect, IggyPartition, LinkHold, LinkHoldCap, partition_size_budget,
+};
 use server_common::Message;
 use server_common::sharding::IggyNamespace;
 use tracing::{error, warn};
@@ -66,6 +68,10 @@ pub(crate) struct LinkHolds {
 struct ReportedHolds {
     origins: Vec<String>,
     released: bool,
+    /// The origins whose hold was released while their peer had pulled
+    /// nothing, and which still pulled nothing. Only this report remembers
+    /// their loss, see [`HoldEffect::pulled_nothing`].
+    released_unpulled: Vec<String>,
 }
 
 impl<B, MJ, S, M, T, SB> IggyShard<B, MJ, S, M, T, SB>
@@ -111,12 +117,18 @@ where
                 .set_geo_link_hold_bytes(&hold_label(namespace, &holder.origin), hold.kept_bytes);
         }
         entry.origins = holders.iter().map(|holder| holder.origin.clone()).collect();
-        let released = retention.released();
+        let released_holders: Vec<(&GeoLinkHolder, &HoldEffect)> = holders
+            .iter()
+            .zip(&retention.holds)
+            .filter(|(holder, hold)| {
+                hold.released
+                    || (hold.pulled_nothing && entry.released_unpulled.contains(&holder.origin))
+            })
+            .collect();
+        let released = !released_holders.is_empty();
         if released && !entry.released {
-            let origins: Vec<&str> = holders
+            let origins: Vec<&str> = released_holders
                 .iter()
-                .zip(&retention.holds)
-                .filter(|(_, hold)| hold.released)
                 .map(|(holder, _)| holder.origin.as_str())
                 .collect();
             let cap = self.link_hold_settings().cap;
@@ -135,6 +147,11 @@ where
                  messages when it pulls again"
             );
         }
+        entry.released_unpulled = released_holders
+            .iter()
+            .filter(|(_, hold)| hold.pulled_nothing)
+            .map(|(holder, _)| holder.origin.clone())
+            .collect();
         entry.released = released;
     }
 
@@ -277,8 +294,6 @@ fn hold_label(namespace: IggyNamespace, origin: &str) -> LinkHoldLabel {
 
 #[cfg(test)]
 mod tests {
-    use partitions::HoldEffect;
-
     use super::*;
     use crate::partition_placement_tests::owner;
 
@@ -293,6 +308,15 @@ mod tests {
         HoldEffect {
             kept_bytes,
             released,
+            pulled_nothing: false,
+        }
+    }
+
+    /// The hold of a peer that pulled nothing yet.
+    fn empty_hold(released: bool) -> HoldEffect {
+        HoldEffect {
+            pulled_nothing: true,
+            ..hold(0, released)
         }
     }
 
@@ -327,5 +351,47 @@ mod tests {
         shard.report_link_holds(namespace, &both[..1], None);
         assert_eq!(gauge("dc-b"), None);
         assert!(shard.link_holds.reported.borrow().is_empty());
+    }
+
+    #[test]
+    fn given_a_released_hold_of_a_peer_that_pulled_nothing_when_the_released_segments_left_should_not_warn_again()
+     {
+        let (shard, _inbox) = owner(0);
+        let namespace = IggyNamespace::new(1, 2, 3);
+        let released = || shard.link_holds.reported.borrow()[&namespace].released;
+        let peers = [holder(4, "dc-b"), holder(5, "dc-c")];
+        let judged = |end, holds| HeldRetention { end, holds };
+
+        shard.report_link_holds(
+            namespace,
+            &peers,
+            Some(&judged(Some(9), vec![empty_hold(true), empty_hold(true)])),
+        );
+        assert!(released());
+
+        shard.report_link_holds(
+            namespace,
+            &peers,
+            Some(&judged(None, vec![empty_hold(false), empty_hold(false)])),
+        );
+        assert!(
+            released(),
+            "the peers still lack what the cap released, so a later release warns no more"
+        );
+
+        // dc-b pulled on past the gap, and dc-c still lacks it.
+        shard.report_link_holds(
+            namespace,
+            &peers,
+            Some(&judged(None, vec![hold(0, false), empty_hold(false)])),
+        );
+        assert!(released());
+
+        shard.report_link_holds(
+            namespace,
+            &peers,
+            Some(&judged(None, vec![hold(0, false), hold(0, false)])),
+        );
+        assert!(!released(), "both peers passed the gap");
     }
 }

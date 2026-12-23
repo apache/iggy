@@ -103,6 +103,7 @@ fn given_a_hold_within_the_age_cap_should_keep_everything_it_holds() {
         [HoldEffect {
             kept_bytes: 3 * SEGMENT_BYTES,
             released: false,
+            pulled_nothing: false,
         }]
     );
 }
@@ -118,6 +119,7 @@ fn given_a_hold_past_the_age_cap_should_release_to_the_end_of_the_widened_expiry
         [HoldEffect {
             kept_bytes: 2 * SEGMENT_BYTES,
             released: true,
+            pulled_nothing: false,
         }]
     );
     assert!(retention.released());
@@ -159,6 +161,7 @@ fn given_a_hold_past_the_size_cap_should_release_to_the_end_of_the_widened_budge
         [HoldEffect {
             kept_bytes: SEGMENT_BYTES,
             released: true,
+            pulled_nothing: false,
         }]
     );
 }
@@ -224,10 +227,12 @@ fn given_several_holds_should_keep_each_one_what_it_alone_holds() {
             HoldEffect {
                 kept_bytes: 2 * SEGMENT_BYTES,
                 released: true,
+                pulled_nothing: false,
             },
             HoldEffect {
                 kept_bytes: SEGMENT_BYTES,
                 released: false,
+                pulled_nothing: false,
             },
             HoldEffect::default(),
         ]
@@ -266,6 +271,7 @@ fn given_a_hold_below_the_first_offset_held_should_stay_released_until_it_passes
         [HoldEffect {
             kept_bytes: SEGMENT_BYTES,
             released: true,
+            pulled_nothing: false,
         }]
     );
 
@@ -289,6 +295,7 @@ fn given_a_peer_that_pulled_nothing_yet_within_the_cap_should_keep_the_whole_par
         [HoldEffect {
             kept_bytes: 3 * SEGMENT_BYTES,
             released: false,
+            pulled_nothing: true,
         }]
     );
 }
@@ -310,10 +317,12 @@ fn given_a_peer_that_pulled_nothing_yet_past_the_cap_should_release_what_the_cap
             HoldEffect {
                 kept_bytes: 2 * SEGMENT_BYTES,
                 released: true,
+                pulled_nothing: true,
             },
             HoldEffect {
                 kept_bytes: SEGMENT_BYTES,
                 released: false,
+                pulled_nothing: false,
             },
         ]
     );
@@ -339,6 +348,7 @@ fn given_a_peer_that_pulled_nothing_yet_of_a_partition_trimmed_before_should_hol
         [HoldEffect {
             kept_bytes: SEGMENT_BYTES,
             released: false,
+            pulled_nothing: true,
         }],
         "the peer starts where the origin holds its first message"
     );
