@@ -202,13 +202,7 @@ where
         entered.configuration_epoch_durable.set(installed);
         entered.view_durable.set(0);
         entered.log_view_durable.set(0);
-        entered.retired_nodes.set(self.retired_nodes.get());
-        // The probe in the target epoch speaks for this boot too: it still asks
-        // to retire the lost nodes, and still says the store began empty.
-        entered
-            .retirement_requests
-            .set(self.retirement_requests.get());
-        entered.storage_empty.set(self.storage_empty.get());
+        self.carry_retirements(&entered);
         *entered.loopback_notifier.get_mut() = self.loopback_notifier.borrow_mut().take();
         *entered.loopback_queue.get_mut() = std::mem::take(&mut *self.loopback_queue.borrow_mut());
         *entered.installed.get_mut() = Some(Box::new(InstalledConfiguration {
@@ -223,6 +217,17 @@ where
         entered.view_start_head.set(op);
         self.adopt(entered);
         Ok(())
+    }
+
+    /// Copy what this boot knows about retirements into `entered`. The probe in
+    /// the target epoch speaks for this boot too: it still asks to retire the
+    /// lost nodes, and still says the store began empty.
+    fn carry_retirements(&self, entered: &Self) {
+        entered.retired_nodes.set(self.retired_nodes.get());
+        entered
+            .retirement_requests
+            .set(self.retirement_requests.get());
+        entered.storage_empty.set(self.storage_empty.get());
     }
 
     /// Take every value of `entered`, a group built from this one, in place,
@@ -847,6 +852,10 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         Ok(consensus)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one struct literal that names every field of `VsrConsensus`"
+    )]
     fn with_member_index(
         cluster: u128,
         replica: u8,
