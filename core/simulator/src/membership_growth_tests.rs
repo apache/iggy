@@ -16,7 +16,7 @@
 // under the License.
 
 use crate::client::SimClient;
-use crate::metadata_read_frontier_tests::commit_write;
+use crate::metadata_read_frontier_tests::{commit_write, partition_fresh, ticks_in};
 use crate::packet::PacketSimulatorOptions;
 use crate::replica::read_bootstrap;
 use crate::workload::ops::manage_cluster::{self, admission};
@@ -340,6 +340,99 @@ fn given_an_unstaged_promotion_when_cancellation_commits_should_keep_the_source_
     }
 }
 
+/// Each node enters a new metadata group when its own driver finds it, so the
+/// nodes that stay enter one after another. One that enters after the primary
+/// probed it in the new group must not wait out the probe timeout before it
+/// admits partition requests again.
+#[test]
+fn given_four_voters_when_one_is_removed_should_keep_each_voter_that_stays_closed_no_longer_than_a_probe_interval()
+ {
+    let closed = remove_a_voter(24606);
+    for (node, closed) in (0..).zip(closed) {
+        assert!(
+            closed <= ticks_in(shard::PARTITION_REPORT_INTERVAL),
+            "node {node} refused partition requests for {} ms",
+            closed * shard::CONSENSUS_TICK_INTERVAL.as_millis()
+        );
+    }
+}
+
+/// Remove node 3 of four static voters, each driving its membership 30 ms
+/// after the one before, and return the longest time, in ticks, that each
+/// voter that stays refused partition requests until it entered the new
+/// group and held admission for a while.
+fn remove_a_voter(seed: u64) -> [u128; 3] {
+    let client = SimClient::new(4321);
+    let mut sim = Simulator::new(
+        4,
+        [client.client_id()].into_iter(),
+        PacketSimulatorOptions {
+            node_count: 4,
+            client_count: 1,
+            seed,
+            ..PacketSimulatorOptions::default()
+        },
+    );
+    sim.bind_static_disks();
+    sim.register_client_with_primary(&client);
+    wait(&mut sim, |sim| {
+        (0..4).all(|node| streams(sim, 0).static_binding(node).is_some())
+    });
+    for node in 0..4 {
+        drive_membership(&sim, node);
+        for _ in 0..ticks_in(Duration::from_millis(30)) {
+            sim.step();
+        }
+    }
+    wait(&mut sim, |sim| {
+        (0..4).all(|node| partition_fresh(sim, node))
+    });
+    let _removal = manage(
+        &mut sim,
+        &client,
+        100,
+        WireClusterAction::RemoveMetadataVoter {
+            node: 3,
+            primary_node: 0,
+        },
+    );
+    let entered = |sim: &Simulator| {
+        (0..3).all(|node| {
+            sim.metadata_consensus(node).is_some_and(|group| {
+                group.configuration_epoch() == 1 && group.members().nodes() == [0, 1, 2]
+            })
+        })
+    };
+    assert!(!entered(&sim), "the measure starts before any node enters");
+    let mut closed = [0_u128; 3];
+    let mut longest = [0_u128; 3];
+    let mut settle = ticks_in(Duration::from_secs(6));
+    for _ in 0..ticks_in(Duration::from_secs(60)) {
+        sim.step();
+        for (node, (closed, longest)) in (0..).zip(closed.iter_mut().zip(&mut longest)) {
+            *closed = if partition_fresh(&sim, node) {
+                0
+            } else {
+                *closed + 1
+            };
+            *longest = (*longest).max(*closed);
+        }
+        if entered(&sim) {
+            settle -= 1;
+            if settle == 0 {
+                break;
+            }
+        }
+    }
+    assert_eq!(
+        settle, 0,
+        "the voters that stay never entered the new group"
+    );
+    for node in 0..3 {
+        assert!(partition_fresh(&sim, node), "node {node} ends closed");
+    }
+    longest
+}
 #[test]
 fn given_an_unavailable_member_of_a_two_voter_target_when_cutting_should_keep_the_source_committing()
  {
