@@ -110,13 +110,30 @@ where
         if !(consensus.is_primary() && consensus.is_normal() && !consensus.is_transferring()) {
             return Err(MetadataSubmitError::NotPrimary);
         }
+        if !is_settled_primary(consensus) {
+            return Err(MetadataSubmitError::NotCaughtUp);
+        }
+        let refusal = |error| {
+            if matches!(
+                error,
+                MetadataSubmitError::Unauthenticated
+                    | MetadataSubmitError::ClientIdOwnedByAnotherUser
+            ) && (!consensus.has_quorum_lease()
+                || consensus.has_observed_newer_view()
+                || consensus.is_transferring())
+            {
+                MetadataSubmitError::NotCaughtUp
+            } else {
+                error
+            }
+        };
         if is_caught_up_primary(consensus) {
             if !self.accepts_registration_proof(
                 user_id,
                 &registration.credential,
                 consensus.clock_realtime_micros(),
             ) {
-                return Err(MetadataSubmitError::Unauthenticated);
+                return Err(refusal(MetadataSubmitError::Unauthenticated));
             }
             let table = self.client_table.borrow();
             match table.registered_session(
@@ -131,7 +148,7 @@ where
                         watermark: table.get_watermark(client_id).unwrap_or(0),
                     });
                 }
-                Err(_) => return Err(MetadataSubmitError::ClientIdOwnedByAnotherUser),
+                Err(_) => return Err(refusal(MetadataSubmitError::ClientIdOwnedByAnotherUser)),
                 Ok(None) => {}
             }
             if !consensus.has_retry_capacity(&table, client_id) {
@@ -169,6 +186,7 @@ where
             registration,
             consensus.clock_realtime_micros(),
         )
+        .map_err(refusal)
     }
 
     pub(super) fn accepts_registration_proof(
@@ -384,10 +402,7 @@ where
             (consensus.commit_min()..consensus.commit_max())
                 .all(|previous_op| pipeline.entry_by_op(previous_op + 1).is_some())
         });
-        if consensus.has_ceded_primaryship()
-            || consensus.commit_max() < consensus.recovery_barrier()
-            || !committed_in_pipeline
-        {
+        if !is_settled_primary(consensus) || !committed_in_pipeline {
             return Err(MetadataSubmitError::NotCaughtUp);
         }
 

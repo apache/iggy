@@ -91,6 +91,7 @@ mod reads;
 mod relay_replies;
 mod routing;
 mod segment_deletes;
+mod stale_wait_rechecks;
 mod writes;
 
 /// `request` as a client that has seen the partition create sends it: it
