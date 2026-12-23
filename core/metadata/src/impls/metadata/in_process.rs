@@ -220,7 +220,11 @@ where
         if let PreflightOutcome::Replay(reply) = &outcome
             && let Some(bytes) = reply.as_slice().get(..size_of::<ReplyHeader>())
             && let Ok(header) = bytemuck::checked::try_from_bytes::<ReplyHeader>(bytes)
-            && self.mux_stm.streams().lifecycle_pending(header.op)
+            && self.mux_stm.streams().lifecycle_reply_pending(
+                header.op,
+                request.header().operation,
+                request.body(),
+            )
         {
             return PreflightOutcome::NotReady;
         }
