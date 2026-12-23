@@ -449,6 +449,7 @@ async fn given_a_released_placing_partition_and_an_inherited_namespace_when_swee
             .expect("stream")
             .topics[0];
         topic.resolved.runtime.places_batches = true;
+        topic.partitions[1].configuration_epoch = 2;
         topic.partitions[1].members = Some(ReplicaSet::new(&[2]).expect("moved voters"));
         let incarnation = iggy_common::StorageIncarnation::from(0x11);
         inner.cluster.static_bindings.insert(RETIRED, incarnation);
@@ -524,6 +525,58 @@ async fn given_a_released_placing_partition_and_an_inherited_namespace_when_swee
     .await;
     assert_eq!(fresh_objects(store), [written[0].get()]);
     assert_eq!(owner.metrics().fresh_objects_deleted_value(), 1);
+
+    let mut manifest = PartitionManifest {
+        prefix: partitions::object_prefix(moved, 1),
+        published_at: 1,
+        writer: iggy_object_store::ManifestWriter {
+            cluster_uid: 1,
+            configuration_epoch: 2,
+            view: 0,
+        },
+        floor: Some(0),
+        trim_point: None,
+        segments_keyed_by_both_offsets: true,
+        may_hold_unpublished_whole_batches: false,
+        segments: Vec::new(),
+    };
+    let publisher = ExecutorManifestPublisher::new(executor.clone(), layout());
+    let scope = iggy_object_store::TierScope::new();
+    let publish = |manifest| {
+        publisher.publish_with_frontier(manifest, ManifestBase::Unread, scope.token(), Some(2))
+    };
+    let _: partitions::ManifestPublished = publish(manifest.clone()).await.unwrap().unwrap();
+    let predicted = past_grace(past_grace(now));
+    pumped(&owner, async {
+        for at in [predicted, past_grace(predicted)] {
+            sweep(&owner, at).await;
+            sweep(&owner, at).await;
+            assert_eq!(
+                fresh_objects(store),
+                [written[0].get()],
+                "the predicted offset cannot prove placement"
+            );
+        }
+    })
+    .await;
+    manifest.floor = Some(1);
+    manifest.published_at += 1;
+    let _: partitions::ManifestPublished = publish(manifest).await.unwrap().unwrap();
+    pumped(&owner, async {
+        let published = past_grace(past_grace(predicted));
+        sweep(&owner, published).await;
+        sweep(&owner, published).await;
+        assert_eq!(
+            fresh_objects(store),
+            [written[0].get()],
+            "a poll can still need the old batch"
+        );
+        sweep(&owner, past_grace(published)).await;
+        sweep(&owner, past_grace(published)).await;
+    })
+    .await;
+    assert_eq!(fresh_objects(store), Vec::<u128>::new());
+    assert_eq!(owner.metrics().fresh_objects_deleted_value(), 2);
 }
 
 /// A retired node whose objects passed to this one keeps it sweeping until

@@ -733,16 +733,18 @@ async fn given_a_partition_added_to_a_geo_topic_when_its_object_does_not_count_i
 
     assert!(!partition.manifest_awaits_first_pass());
     assert!(partition.begin_manifest_publish(now).is_none());
-    let (id, key, _scope) = partition.begin_topic_object_check(now).unwrap();
-    partition.finish_topic_object_check(id, &counting(key, partition_id), now);
+    let (id, key, _scope) = partition.begin_topic_object_check(now.as_micros()).unwrap();
+    partition.finish_topic_object_check(id, &counting(key, partition_id), now.as_micros());
     assert!(
         partition.begin_manifest_publish(now).is_none(),
         "the object does not count the partition yet"
     );
 
     let later = after(now, TOPIC_OBJECT_RETRY);
-    let (id, key, _scope) = partition.begin_topic_object_check(later).unwrap();
-    partition.finish_topic_object_check(id, &counting(key, partition_id + 1), later);
+    let (id, key, _scope) = partition
+        .begin_topic_object_check(later.as_micros())
+        .unwrap();
+    partition.finish_topic_object_check(id, &counting(key, partition_id + 1), later.as_micros());
     assert!(partition.manifest_awaits_first_pass());
     assert!(partition.begin_manifest_publish(later).is_some());
 }

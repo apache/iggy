@@ -731,7 +731,7 @@ where
             Operation::ShadowTopic => {
                 let request = ShadowTopicRequest::decode_from(body)
                     .expect("shadow topic prepare must decode");
-                let partitions = match &request {
+                let partitions = match request.operation() {
                     ShadowTopicRequest::AdoptTopic { create, .. }
                     | ShadowTopicRequest::RestoreTopic { create, .. } => &create.partitions,
                     ShadowTopicRequest::AddPartitions { create, .. }
@@ -747,7 +747,8 @@ where
                     | ShadowTopicRequest::SetGeoMode { .. }
                     | ShadowTopicRequest::StartTiering { .. }
                     | ShadowTopicRequest::ProveTopics { .. }
-                    | ShadowTopicRequest::FinishRecovery { .. } => return,
+                    | ShadowTopicRequest::FinishRecovery { .. }
+                    | ShadowTopicRequest::LegacyUnchecked(_) => return,
                 };
                 if let Some(highest_consensus_group_id) = partitions
                     .iter()
