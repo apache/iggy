@@ -23,7 +23,7 @@
 
 use super::*;
 use crate::packet::Packet;
-use iggy_binary_protocol::DoViewChangeHeader;
+use iggy_binary_protocol::{DoViewChangeHeader, StartViewChangeHeader};
 use std::collections::BTreeSet;
 
 const SEED: u64 = 0x5EED_0912;
@@ -105,6 +105,7 @@ struct Group {
     view: u32,
     log_view: u32,
     primary: bool,
+    votes_to_leave_view: bool,
     acks_fenced: bool,
     awaits_recovery_view: bool,
     election_allowed: bool,
@@ -120,6 +121,7 @@ fn group(sim: &Simulator, replica: u8) -> Option<Group> {
         view: consensus.view(),
         log_view: consensus.log_view(),
         primary: consensus.is_primary(),
+        votes_to_leave_view: consensus.votes_to_leave_view(),
         acks_fenced: consensus.acks_fenced(),
         awaits_recovery_view: consensus.awaits_recovery_view(),
         election_allowed: consensus.recovery_election_allowed(),
@@ -204,6 +206,15 @@ fn is_partition_do_view_change(packet: &Packet) -> bool {
     packet.message.header().command == Command::DoViewChange
         && bytemuck::checked::from_bytes::<DoViewChangeHeader>(
             &packet.message.as_slice()[..size_of::<DoViewChangeHeader>()],
+        )
+        .group
+            != METADATA_GROUP
+}
+
+fn is_partition_start_view_change(packet: &Packet) -> bool {
+    packet.message.header().command == Command::StartViewChange
+        && bytemuck::checked::from_bytes::<StartViewChangeHeader>(
+            &packet.message.as_slice()[..size_of::<StartViewChangeHeader>()],
         )
         .group
             != METADATA_GROUP
@@ -376,18 +387,40 @@ fn rejoin_a_barred_replica_ahead_of_the_group(candidate: u8, barred: u8) -> BTre
         ProcessId::Replica(candidate),
         ProcessId::Replica(barred),
     );
-    // Both backups stop hearing the primary, and the barred replica reaches
-    // no one. The slow primary keeps its quorum window open past their
-    // timeouts.
-    for backup in [candidate_id, barred_id] {
-        sim.network
-            .link_filter_mut(primary_id, backup)
-            .remove(Command::Commit);
-    }
+    // The backups stop hearing the primary one after the other, so the other
+    // one always answers its heartbeats and keeps its quorum window open. The
+    // vote of the candidate is held until the barred replica votes too.
+    sim.network
+        .link_filter_mut(primary_id, candidate_id)
+        .remove(Command::Commit);
+    *sim.network.link_capture_packet_fn(candidate_id, barred_id) =
+        Some(is_partition_start_view_change);
+    let mut votes = hold_until(
+        &mut sim,
+        &format!("replica {candidate} never voted for view 1"),
+        |_, held| !held.is_empty(),
+    );
+    *sim.network.link_capture_packet_fn(candidate_id, barred_id) = None;
+    sim.network.set_link_filter(primary_id, candidate_id, true);
+    step_until(
+        &mut sim,
+        &format!("replica {candidate} never heard its primary again"),
+        |sim| group(sim, candidate).is_some_and(|group| !group.votes_to_leave_view),
+    );
+
+    // The barred replica now reaches no one, so only it learns of the votes.
+    sim.network
+        .link_filter_mut(primary_id, barred_id)
+        .remove(Command::Commit);
     for peer in [primary_id, candidate_id] {
         sim.network.set_link_filter(barred_id, peer, false);
     }
-    sim.throttle_replica(PRIMARY, 1, 2);
+    step_until(
+        &mut sim,
+        &format!("replica {barred} never voted for view 1"),
+        |sim| group(sim, barred).is_some_and(|group| group.votes_to_leave_view),
+    );
+    sim.network.resubmit(votes.swap_remove(0));
     step_until(
         &mut sim,
         &format!("replica {barred} never joined the view change of replica {candidate}"),
@@ -396,8 +429,6 @@ fn rejoin_a_barred_replica_ahead_of_the_group(candidate: u8, barred: u8) -> BTre
                 .is_some_and(|group| group.status == Status::ViewChange && group.view == 1)
         },
     );
-    sim.network.set_link_filter(primary_id, candidate_id, true);
-    sim.unthrottle_replica(PRIMARY);
     for _ in 0..PERSIST_STEPS {
         sim.step();
     }
