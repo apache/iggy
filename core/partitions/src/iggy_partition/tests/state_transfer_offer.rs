@@ -16,6 +16,7 @@
 // under the License.
 
 use super::*;
+use iggy_binary_protocol::StartViewChangeHeader;
 
 /// An offer whose frontier sits below this replica's own offset counter is
 /// refused: installing it would rewind the counter, and the next replicated
@@ -776,6 +777,50 @@ async fn given_message_less_primary_when_offer_requested_should_serve_its_commit
 
     assert_holds_message_less_state(&receiver, &origin, &transition);
     assert_eq!(receiver.created_revision(), incarnation);
+}
+
+/// A fence stops a primary's own acknowledgements in its view, not what it
+/// committed. A backup below the WAL floor catches up only through this
+/// offer, and only its acknowledgements let the fenced primary commit.
+#[compio::test]
+async fn given_a_fenced_primary_when_offer_requested_should_serve_its_committed_state() {
+    let (_origin_directory, mut origin, _) = message_less_origin().await;
+    fence_by_an_empty_vote(origin.consensus());
+    assert!(origin.consensus().is_primary());
+
+    assert!(origin.serves_state_transfer());
+    let offer = origin.state_transfer_offer(&repair_config()).await.unwrap();
+    assert_eq!(offer.commit_op, origin.consensus().commit_min());
+}
+
+/// Fence `consensus` as a replica whose recovered log is untrusted gets
+/// fenced: while it recovers it casts the empty vote of the next view, which
+/// it does not lead, and it is back in normal status in its own view.
+fn fence_by_an_empty_vote<B: MessageBus>(consensus: &VsrConsensus<B>) {
+    let next_view = consensus.view() + 1;
+    let log_complete = consensus.recovered_log_complete();
+    let election_allowed = consensus.recovery_election_allowed();
+    consensus.set_recovered_log_complete(false);
+    consensus.set_recovery_election_allowed(false);
+    consensus.begin_view_probe();
+    let vote = Message::<StartViewChangeHeader>::new(size_of::<StartViewChangeHeader>())
+        .transmute_header(|_, header: &mut StartViewChangeHeader| {
+            header.command = Command::StartViewChange;
+            header.cluster = consensus.cluster();
+            header.group = consensus.group();
+            header.view = next_view;
+            header.replica = consensus.primary_index(next_view);
+            header.size = u32::try_from(size_of::<StartViewChangeHeader>()).unwrap();
+        });
+    let actions = consensus.handle_start_view_change(PlaneKind::Partitions, vote.header());
+    assert!(matches!(
+        actions.as_slice(),
+        [consensus::VsrAction::SendDoViewChange { .. }]
+    ));
+    consensus.set_recovered_log_complete(log_complete);
+    consensus.set_recovery_election_allowed(election_allowed);
+    consensus.init();
+    assert!(consensus.acks_fenced());
 }
 
 /// A replica that never took a message and lags past every op its peers
