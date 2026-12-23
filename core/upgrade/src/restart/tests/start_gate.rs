@@ -69,8 +69,7 @@ async fn given_preflight_evidence_bound_to_another_image_executable_or_frontier_
         }
     }
     cases.push(("another executable", executable));
-    let mut duplicate = completed;
-    let preflighted = duplicate
+    let preflighted = completed
         .steps
         .iter()
         .find(|step| {
@@ -83,8 +82,26 @@ async fn given_preflight_evidence_bound_to_another_image_executable_or_frontier_
         })
         .cloned()
         .expect("a preflight step");
-    duplicate.steps.push(preflighted);
-    cases.push(("a duplicate slot report", duplicate));
+    let mut repeated = completed.clone();
+    repeated.steps.push(preflighted.clone());
+    assert!(
+        preflight::refusal(&repeated).is_none(),
+        "a repeated report of a slot replaces the older one"
+    );
+    let mut conflicting = completed;
+    let mut later = preflighted;
+    let disk = format!(
+        "\"disk\":\"{}\"",
+        u128::from(later.intent.target.slot.0) + 1
+    );
+    if let Some(StepOutcome::Coordinated(CoordinatedOutcome::Preflighted { report, .. })) =
+        &mut later.outcome
+    {
+        assert!(report.contains(&disk), "{report}");
+        *report = report.replace(&disk, "\"disk\":\"9\"");
+    }
+    conflicting.steps.push(later);
+    cases.push(("a newer slot report for another disk", conflicting));
     for (case, plan) in cases {
         assert!(
             matches!(

@@ -749,6 +749,8 @@ struct RunState {
     reconciled: bool,
     retried: BTreeSet<NodeSlot>,
     first_stop_checked: bool,
+    preflighted: BTreeSet<NodeSlot>,
+    verified: bool,
 }
 
 #[derive(Debug, Default)]
@@ -1026,7 +1028,6 @@ impl<E: RestartExecutor> CoordinatedRestart<E> {
     pub async fn run(&mut self) -> Result<RunOutcome, RestartError> {
         let mut cleared = false;
         let mut run = RunState::default();
-        let mut verified_this_run = false;
         loop {
             let state = self.journal.state();
             let plan = state.open_plan().ok_or(RestartError::NoOpenPlan)?.clone();
@@ -1037,12 +1038,12 @@ impl<E: RestartExecutor> CoordinatedRestart<E> {
                 continue;
             }
             if let Some(intent) = plan.outstanding().cloned() {
-                verified_this_run = self.continue_step(&plan, &intent, &mut run).await?;
+                run.verified = self.continue_step(&plan, &intent, &mut run).await?;
                 continue;
             }
             let selection = self.journal.state().selection.clone();
             let assessed = self.journal.state().assessment;
-            match self.next_action(&plan, selection.as_ref(), assessed, verified_this_run)? {
+            match self.next_action(&plan, selection.as_ref(), assessed, &run)? {
                 Action::Select(selection) => {
                     if !plan.cancel_requested
                         && let Some(backup) = Progress::of(&plan).backup
@@ -1102,7 +1103,7 @@ impl<E: RestartExecutor> CoordinatedRestart<E> {
                     // selection, left in the journal when this one halted before
                     // recording its own, is not ours to reconcile, and a
                     // contradiction in it would halt the cancel for good.
-                    if !verified_this_run
+                    if !run.verified
                         && selection
                             .as_ref()
                             .is_some_and(|current| current.plan == plan.generation)
@@ -1211,6 +1212,9 @@ impl<E: RestartExecutor> CoordinatedRestart<E> {
             .open_plan()
             .and_then(|current| current.steps.last())
             .and_then(|step| step.outcome.as_ref());
+        if let Some(StepOutcome::Coordinated(CoordinatedOutcome::Preflighted { .. })) = outcome {
+            let _: bool = run.preflighted.insert(intent.target.slot);
+        }
         if let Some(StepOutcome::Coordinated(CoordinatedOutcome::Exited { slot, .. })) = outcome
             && !run.retried.insert(*slot)
         {
@@ -1240,7 +1244,7 @@ impl<E: RestartExecutor> CoordinatedRestart<E> {
         plan: &PlanState<CoordinatedPlan>,
         selection: Option<&Selection>,
         assessed: Option<Digest>,
-        verified_this_run: bool,
+        run: &RunState,
     ) -> Result<Action, RestartError> {
         let progress = Progress::of(plan);
         let coordinated = &plan.plan;
@@ -1258,7 +1262,7 @@ impl<E: RestartExecutor> CoordinatedRestart<E> {
                 selection,
                 &baseline,
                 lowest,
-                verified_this_run,
+                run.verified,
             ));
         }
         if coordinated.kind == CoordinatedKind::Restart
@@ -1293,14 +1297,7 @@ impl<E: RestartExecutor> CoordinatedRestart<E> {
                 if let Some(action) = self.reassess(plan, backup, rehearsal, assessed)? {
                     return Ok(action);
                 }
-                if let Some(slot) = coordinated
-                    .slots
-                    .keys()
-                    .find(|slot| !progress.preflighted.contains(slot))
-                {
-                    return Ok(Action::preflight(*slot, coordinated.target.digest));
-                }
-                if let Some(action) = preflight::refusal(plan) {
+                if let Some(action) = preflight::next(plan, &progress, &run.preflighted) {
                     return Ok(action);
                 }
                 planned_selection(plan, selection, BuildChoice::Target)
@@ -1333,7 +1330,7 @@ impl<E: RestartExecutor> CoordinatedRestart<E> {
         {
             return Ok(Action::start(*slot, coordinated.target.digest));
         }
-        Ok(if verified_this_run {
+        Ok(if run.verified {
             Action::Finish
         } else {
             set_step(CoordinatedEffect::VerifySet {

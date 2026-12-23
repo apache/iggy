@@ -97,6 +97,28 @@ fn read_evidence(report: &str, slot: NodeSlot, target: &ReleaseKey) -> Result<Ev
     Ok(evidence)
 }
 
+/// The next preflight of a restart, or its halt on refused evidence.
+///
+/// A resume clears only the halt, and the refused reports can predate the
+/// operator's fix, so refused evidence halts the plan only once this run
+/// collected a report for every slot.
+pub(super) fn next(
+    plan: &PlanState<CoordinatedPlan>,
+    progress: &Progress<'_>,
+    preflighted_this_run: &BTreeSet<NodeSlot>,
+) -> Option<Action> {
+    let executable = plan.plan.target.digest;
+    let unreported = |reported: &BTreeSet<NodeSlot>| {
+        plan.plan
+            .slots
+            .keys()
+            .find(|slot| !reported.contains(slot))
+            .map(|slot| Action::preflight(*slot, executable))
+    };
+    unreported(&progress.preflighted)
+        .or_else(|| refusal(plan).map(|halt| unreported(preflighted_this_run).unwrap_or(halt)))
+}
+
 pub(super) fn refusal(plan: &PlanState<CoordinatedPlan>) -> Option<Action> {
     validate(plan).err().map(|detail| {
         Action::Halt(set_halt(
@@ -160,16 +182,20 @@ fn validate(plan: &PlanState<CoordinatedPlan>) -> Result<(), String> {
         );
     }
     let digest = plan.plan.target.digest;
-    let mut verified = BTreeMap::new();
+    // A preflight repeated after a resume replaces the report of its slot.
+    let newest: BTreeMap<_, _> = plan
+        .steps
+        .iter()
+        .filter_map(|step| match &step.outcome {
+            Some(StepOutcome::Coordinated(CoordinatedOutcome::Preflighted { report, binding })) => {
+                Some((step.intent.target.slot, (step, report, binding)))
+            }
+            _ => None,
+        })
+        .collect();
     let mut highest = 0;
     let mut histories: BTreeMap<GroupNamespace, Vec<(NodeSlot, u64, u64)>> = BTreeMap::new();
-    for step in &plan.steps {
-        let Some(StepOutcome::Coordinated(CoordinatedOutcome::Preflighted { report, binding })) =
-            &step.outcome
-        else {
-            continue;
-        };
-        let slot = step.intent.target.slot;
+    for (&slot, &(step, report, binding)) in &newest {
         if step.intent.effect
             != IntendedEffect::Coordinated(CoordinatedEffect::PreflightVolume {
                 executable: digest,
@@ -183,14 +209,12 @@ fn validate(plan: &PlanState<CoordinatedPlan>) -> Result<(), String> {
         let evidence = read_evidence(report, slot, target)?;
         highest = highest.max(evidence.applied);
         let root = &plan.plan.slots.get(&slot).ok_or("unexpected slot")?.root;
-        if evidence.disk != root.disk.0.to_string()
-            || verified.insert(slot, evidence.applied).is_some()
-        {
+        if evidence.disk != root.disk.0.to_string() {
             return Err(format!("{slot} supplied conflicting preflight evidence"));
         }
         collect_slot_copies(slot, evidence, &inputs.observation, &mut histories)?;
     }
-    if verified.len() != plan.plan.slots.len() {
+    if newest.len() != plan.plan.slots.len() {
         return Err("missing stopped disk evidence".to_owned());
     }
     if highest < frontier.0 {

@@ -32,6 +32,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use tempfile::TempDir;
 use tokio::sync::Notify;
 
+mod preflight_resume;
 #[cfg(target_os = "linux")]
 mod scaling;
 mod selectors;
