@@ -446,7 +446,7 @@ mod tests {
     }
 
     #[test]
-    fn given_removed_id_flags_when_creating_stream_or_topic_should_reject_them() {
+    fn should_reject_removed_stream_and_topic_id_flags() {
         for args in [
             vec!["iggy", "stream", "create", "-s", "1", "prod"],
             vec!["iggy", "stream", "create", "--stream-id", "1", "prod"],
@@ -467,6 +467,15 @@ mod tests {
         ] {
             let error = IggyConsoleArgs::try_parse_from(&args).unwrap_err();
             assert_eq!(error.kind(), ErrorKind::UnknownArgument, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn should_reject_grant_and_revoke_without_permissions() {
+        for action in ["grant", "revoke"] {
+            let error =
+                IggyConsoleArgs::try_parse_from(["iggy", "user", action, "reader"]).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::MissingRequiredArgument, "{action}");
         }
     }
 }

@@ -355,6 +355,10 @@ mod tests {
             multiple_wrong.unwrap_err(),
             "Unknown permissions \"reed_topic\", \"sent_messages\" for topic ID: 56"
         );
+        assert_eq!(
+            TopicPermissionsArg::from_str("2:p_msg:s_msg").unwrap_err(),
+            "Unexpected \":\" after permissions for topic ID: 2"
+        );
     }
 
     #[test]

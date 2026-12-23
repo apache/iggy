@@ -15,15 +15,16 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use crate::commands::cli_command::{CliCommand, PRINT_TARGET};
+use std::collections::BTreeMap;
+
 use anyhow::{Context, bail};
 use async_trait::async_trait;
-use iggy_common::Client;
 use iggy_common::{
-    GlobalPermissions, Identifier, Permissions, StreamPermissions, TopicPermissions,
+    Client, GlobalPermissions, Identifier, Permissions, StreamPermissions, TopicPermissions,
 };
-use std::collections::BTreeMap;
 use tracing::{Level, event};
+
+use crate::commands::cli_command::{CliCommand, PRINT_TARGET};
 
 /// Whether `EditPermissionsCmd` adds or removes the given permissions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -309,6 +310,23 @@ mod tests {
                     (4, stream(false, &[(1, poll_send_topic())])),
                 ]
             )
+        );
+    }
+
+    #[test]
+    fn given_same_stream_twice_when_granting_should_add_both() {
+        let granted = grant(
+            permissions(true, &[]),
+            None,
+            &[
+                (1, stream(true, &[])),
+                (1, stream(false, &[(2, send_topic())])),
+            ],
+        );
+
+        assert_eq!(
+            granted,
+            permissions(true, &[(1, stream(true, &[(2, send_topic())]))])
         );
     }
 

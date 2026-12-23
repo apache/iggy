@@ -15,22 +15,22 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use std::collections::BTreeMap;
+
+use assert_cmd::assert::Assert;
+use async_trait::async_trait;
+use iggy::prelude::{
+    Client, GlobalPermissions, Permissions, StreamPermissions, TopicPermissions, UserCreateOptions,
+    UserId, UserStatus,
+};
+use predicates::str::diff;
+use serial_test::parallel;
+
 use crate::cli::common::{
     CLAP_INDENT, IggyCmdCommand, IggyCmdTest, IggyCmdTestCase, TestHelpCmd, TestUserId,
     USAGE_PREFIX,
 };
 use crate::cli::user::common::{PermissionsTestArgs, create_grant_targets};
-use assert_cmd::assert::Assert;
-use async_trait::async_trait;
-use iggy::prelude::Client;
-use iggy::prelude::Permissions;
-use iggy::prelude::UserCreateOptions;
-use iggy::prelude::UserId;
-use iggy::prelude::UserStatus;
-use iggy::prelude::{GlobalPermissions, StreamPermissions, TopicPermissions};
-use predicates::str::diff;
-use serial_test::parallel;
-use std::collections::BTreeMap;
 
 struct TestUserRevokeCmd {
     username: String,
@@ -131,13 +131,6 @@ impl IggyCmdTestCase for TestUserRevokeCmd {
     }
 }
 
-fn send_topic() -> TopicPermissions {
-    TopicPermissions {
-        send_messages: true,
-        ..Default::default()
-    }
-}
-
 #[tokio::test]
 #[parallel]
 pub async fn should_be_successful() {
@@ -177,6 +170,7 @@ pub async fn should_be_successful() {
                         4usize,
                         StreamPermissions {
                             read_stream: true,
+                            topics: Some(BTreeMap::from([(1usize, send_topic())])),
                             ..Default::default()
                         },
                     ),
@@ -321,4 +315,11 @@ Options:
 ",
             ),
         ));
+}
+
+fn send_topic() -> TopicPermissions {
+    TopicPermissions {
+        send_messages: true,
+        ..Default::default()
+    }
 }

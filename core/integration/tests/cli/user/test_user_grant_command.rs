@@ -15,22 +15,22 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use std::collections::BTreeMap;
+
+use assert_cmd::assert::Assert;
+use async_trait::async_trait;
+use iggy::prelude::{
+    Client, GlobalPermissions, Permissions, StreamPermissions, TopicPermissions, UserCreateOptions,
+    UserId, UserStatus,
+};
+use predicates::str::{contains, diff};
+use serial_test::parallel;
+
 use crate::cli::common::{
     CLAP_INDENT, IggyCmdCommand, IggyCmdTest, IggyCmdTestCase, TestHelpCmd, TestUserId,
     USAGE_PREFIX,
 };
 use crate::cli::user::common::{PermissionsTestArgs, create_grant_targets};
-use assert_cmd::assert::Assert;
-use async_trait::async_trait;
-use iggy::prelude::Client;
-use iggy::prelude::Permissions;
-use iggy::prelude::UserCreateOptions;
-use iggy::prelude::UserId;
-use iggy::prelude::UserStatus;
-use iggy::prelude::{GlobalPermissions, StreamPermissions, TopicPermissions};
-use predicates::str::{contains, diff};
-use serial_test::parallel;
-use std::collections::BTreeMap;
 
 struct TestUserGrantCmd {
     username: String,
@@ -137,8 +137,13 @@ impl IggyCmdTestCase for TestUserGrantCmd {
             TestUserId::Named => self.username.clone(),
             TestUserId::Numeric => format!("{}", self.user_id.unwrap()),
         };
+        let result = if self.current_permissions == self.permissions.expected_permissions {
+            "unchanged"
+        } else {
+            "updated"
+        };
         let message = format!(
-            "Executing grant permissions to user with ID: {user_id}\nPermissions for user with ID: {user_id} updated\n"
+            "Executing grant permissions to user with ID: {user_id}\nPermissions for user with ID: {user_id} {result}\n"
         );
 
         command_state.success().stdout(diff(message));
@@ -233,6 +238,21 @@ pub async fn should_be_successful() {
                 }),
             ),
             TestUserId::Numeric,
+        ))
+        .await;
+    let unchanged = Some(Permissions {
+        global: GlobalPermissions {
+            read_streams: true,
+            ..Default::default()
+        },
+        streams: None,
+    });
+    iggy_cmd_test
+        .execute_test(TestUserGrantCmd::new(
+            String::from("alreadygranted"),
+            unchanged.clone(),
+            PermissionsTestArgs::new(Some(String::from("r_str")), vec![], unchanged),
+            TestUserId::Named,
         ))
         .await;
 }
