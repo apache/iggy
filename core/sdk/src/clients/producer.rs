@@ -1380,8 +1380,8 @@ fn log_reserve_resend(
 ///   stored, and replays a write with an unknown outcome until a replay proves its commit or the
 ///   server refuses the replay for good. Its partition stays busy meanwhile, so the later sends
 ///   of that partition keep their order. Once the retries end, the sends that wait in a partition
-///   whose write was refused fail with the same cause, and the ones behind a write that is still
-///   uncertain fail with `LaneBlocked(op)`. None of them was sent.
+///   whose write was refused fail with `TransientNotAccepted`, and the ones behind a write that is
+///   still uncertain fail with `LaneBlocked(op)`. None of them was sent.
 ///
 /// # Idempotent sends
 ///

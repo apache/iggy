@@ -451,27 +451,37 @@ async fn given_a_number_as_a_name_when_its_topic_has_waiting_batches_should_shar
     assert_eq!(cluster.count(GET_PARTITION_EPOCH_ROUTE_CODE), 0);
 }
 
+/// The batch behind was never sent, so it fails with `TransientNotAccepted` whatever refused the
+/// first one.
 #[tokio::test(start_paused = true)]
 async fn given_ended_write_retries_when_a_server_refused_a_topic_should_not_ask_again_under_another_name()
  {
-    let refused = IggyError::TransientNotAccepted;
-    let replies = (0..1000).map(|_| Reply::error(503, &refused)).collect();
-    let server = ScriptedServer::start(replies).await;
-    let producer = background_producer(IggyRwLock::new(ClientWrapper::Http(server.client())));
-    let [first, second] = ["1", "01"].map(|name| Arc::new(Identifier::named(name).unwrap()));
-    let _waiting = producer.core.topic_order(&first, &first).await.unwrap();
-    producer.core.end_write_retries();
-    assert_eq!(
-        cause_of(write_unrouted_to(&producer, &first, &first).await),
-        refused
-    );
-    assert!(!server.requests().is_empty());
-    tokio::time::sleep(OPERATION_TIMEOUT).await;
+    for (status, refused) in [
+        (503, IggyError::TransientNotAccepted),
+        (507, IggyError::FreeSpaceReserveReached),
+    ] {
+        let replies = (0..1000).map(|_| Reply::error(status, &refused)).collect();
+        let server = ScriptedServer::start(replies).await;
+        let producer = background_producer(IggyRwLock::new(ClientWrapper::Http(server.client())));
+        let [first, second] = ["1", "01"].map(|name| Arc::new(Identifier::named(name).unwrap()));
+        let _waiting = producer.core.topic_order(&first, &first).await.unwrap();
+        producer.core.end_write_retries();
+        assert_eq!(
+            cause_of(write_unrouted_to(&producer, &first, &first).await),
+            refused
+        );
+        assert!(!server.requests().is_empty(), "{refused:?}");
+        tokio::time::sleep(OPERATION_TIMEOUT).await;
 
-    let behind = write_unrouted_to(&producer, &second, &second).await;
+        let behind = write_unrouted_to(&producer, &second, &second).await;
 
-    assert_eq!(cause_of(behind), refused);
-    assert!(server.requests().is_empty());
+        assert_eq!(
+            cause_of(behind),
+            IggyError::TransientNotAccepted,
+            "{refused:?}"
+        );
+        assert!(server.requests().is_empty(), "{refused:?}");
+    }
 }
 
 #[tokio::test(start_paused = true)]
