@@ -510,12 +510,29 @@ impl ProvenRows {
             named: HashSet::new(),
             invalid: Vec::new(),
         };
+        // How far a valid proof that starts at or below the floor reaches
+        // above it. Its published part came back from the manifest, so it
+        // installs no batch, but the offsets above the floor it binds still
+        // conflict with a later proof that binds one of them differently.
+        let mut floor_reach: Option<u64> = None;
         for (index, row) in scan.rows_of(namespace, created_revision) {
             for proof in index.proofs_of(row) {
                 let _: bool = proven.named.insert((proof.object_id, proof.position));
-                // Published offsets come back from the manifest, and a proof
-                // that reaches below the floor names no batch above it.
+                // Published offsets come back from the manifest, so a proof
+                // that starts below the floor installs nothing above it, but
+                // one that crosses the floor still binds the offsets above it.
                 if proof.base_offset < published_end {
+                    if let Some(end) = proof.end_offset().filter(|end| *end > published_end) {
+                        let valid = scan
+                            .indexes
+                            .get(&proof.object_id)
+                            .and_then(|source| ProvenBatch::find(proof, row, source).ok())
+                            .and_then(|found| PlacedBatch::try_from(found).ok())
+                            .is_some();
+                        if valid {
+                            floor_reach = Some(floor_reach.map_or(end, |reach| reach.max(end)));
+                        }
+                    }
                     continue;
                 }
                 let rebuilt = scan
@@ -549,8 +566,9 @@ impl ProvenRows {
         // Two valid proofs can also bind one offset to different batches
         // without sharing a base offset: an earlier proof reaches above the
         // base offset of a later one. Record that base offset, the first the
-        // two bind in common, so the walk stops below it.
-        let mut reach: Option<u64> = None;
+        // two bind in common, so the walk stops below it. A proof that crosses
+        // the floor reaches above every row, so it seeds the earliest reach.
+        let mut reach: Option<u64> = floor_reach;
         let mut overlaps = Vec::new();
         for (&base_offset, (proof, _)) in &proven.rows {
             if reach.is_some_and(|reach| reach > base_offset) {
@@ -583,6 +601,13 @@ impl ProvenRows {
             }
             batches.push(*placed);
             next = end;
+        }
+        // A gap, or the end of the proofs, can stop the walk below a conflict
+        // the collected set still holds. Report the earliest conflict at or
+        // above where the walk stopped, so recovery blocks adoption below it
+        // even though no proven batch reached it.
+        if conflict_at.is_none() {
+            conflict_at = self.conflicts.range(next..).next().copied();
         }
         let past_gap = self
             .rows
