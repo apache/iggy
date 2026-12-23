@@ -144,7 +144,7 @@ async fn given_bytes_in_memory_when_written_one_byte_a_chunk_should_write_the_li
     let written = write_snapshot_file(
         &path,
         checkpoint.payloads[0].as_slice(),
-        SnapshotIo::Compio,
+        &SnapshotIo::Compio,
         1,
     )
     .await
@@ -204,7 +204,7 @@ async fn given_inputs_of_several_chunks_when_merging_should_write_the_same_outpu
                 &mut merge,
                 &file,
                 &segment,
-                SnapshotIo::Synchronous,
+                &SnapshotIo::Synchronous,
                 OPAQUE_STEP_BYTES,
             ))
             .await;
@@ -243,7 +243,7 @@ async fn given_a_file_of_removed_streams_when_merging_should_yield_inside_its_in
         &mut merge,
         &file,
         &segment,
-        SnapshotIo::Synchronous,
+        &SnapshotIo::Synchronous,
         OPAQUE_STEP_BYTES,
     ))
     .await;
@@ -290,7 +290,7 @@ async fn given_only_removed_streams_when_writing_their_segment_file_should_yield
     let (written, yields) = counting_yields(write_snapshot_file(
         &path,
         &mut encoder,
-        SnapshotIo::Synchronous,
+        &SnapshotIo::Synchronous,
         OPAQUE_STEP_BYTES,
     ))
     .await;
@@ -322,7 +322,7 @@ async fn given_only_removed_streams_when_writing_their_segment_file_should_yield
     let written = write_snapshot_file(
         &compio_path,
         &mut removed_only(),
-        SnapshotIo::Compio,
+        &SnapshotIo::Compio,
         OPAQUE_STEP_BYTES,
     )
     .await

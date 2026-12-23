@@ -631,21 +631,19 @@ async fn given_a_segment_that_lost_its_tail_below_a_marked_one_when_the_partitio
     assert!(is_hole(&booted, 1, 40), "{:?}", booted.err());
 }
 
-/// Install what `origin` offers on a linked replica with files under `root`.
-async fn installed_receiver(
+async fn transfer_to_receiver(
     origin: &mut IggyPartition<IggyMessageBus>,
-    root: &Path,
-) -> (PartitionsConfig, IggyPartition<IggyMessageBus>) {
+    config: &PartitionsConfig,
+    receiver: &mut IggyPartition<IggyMessageBus>,
+) {
     let offer = Box::pin(serve_offer(origin)).await;
-    let (config, mut receiver) = Box::pin(linked_primary_on_disk(root)).await;
-    Box::pin(install_offer_with_reuse(&mut receiver, &offer)).await;
+    Box::pin(install_offer_with_reuse(receiver, &offer)).await;
     let directory = config.get_partition_path(NAMESPACE.0, NAMESPACE.1, NAMESPACE.2);
     assert_eq!(
         segment_file_bytes(Path::new(&directory)),
         offered_segment_bytes(&offer)
     );
     assert_eq!(receiver.consensus.commit_min(), offer.commit_op);
-    (config, receiver)
 }
 
 #[compio::test]
@@ -658,7 +656,8 @@ async fn given_a_linked_log_with_a_gap_when_its_state_is_transferred_should_inst
     assert_eq!(segment_bounds(&origin), [(0, 2, true), (40, 42, false)]);
     let root = tempfile::tempdir().unwrap();
 
-    let (config, mut receiver) = Box::pin(installed_receiver(&mut origin, root.path())).await;
+    let (config, mut receiver) = Box::pin(linked_primary_on_disk(root.path())).await;
+    Box::pin(transfer_to_receiver(&mut origin, &config, &mut receiver)).await;
 
     assert_eq!(
         segment_bounds(&receiver)
@@ -692,7 +691,8 @@ async fn given_a_linked_log_without_a_gap_when_its_state_is_transferred_should_i
     Box::pin(commit_linked(&mut origin, &origin_config, &batches)).await;
     let root = tempfile::tempdir().unwrap();
 
-    let (config, mut receiver) = Box::pin(installed_receiver(&mut origin, root.path())).await;
+    let (config, mut receiver) = Box::pin(linked_primary_on_disk(root.path())).await;
+    Box::pin(transfer_to_receiver(&mut origin, &config, &mut receiver)).await;
 
     assert_eq!(receiver.linked_next_offset(), 5);
     let (last, count, bytes) = polled(&mut receiver, PollingStrategy::offset(0), 100).await;

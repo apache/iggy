@@ -656,7 +656,7 @@ where
             layout,
             service: TierService::new(store, bus, config),
             status,
-            index_files: Rc::new(DiskIndexFiles),
+            index_files: Rc::new(DiskIndexFiles::default()),
             keep_copy: false,
             copy_source: None,
         }

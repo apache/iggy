@@ -53,13 +53,14 @@ use futures::{FutureExt, StreamExt};
 use iggy_object_store::{
     AHEAD_SHARE, Admission, ByteCache, Lookup, ObjectPrefix, ObjectRange, SegmentKey, SegmentObject,
 };
-use server_common::disk_io::{BLOCK_SIZE, ByteBudget, BytePermit, DataFile};
+use server_common::disk_io::{BLOCK_SIZE, ByteBudget, BytePermit};
 use server_common::iobuf::{Frozen, Owned};
 use server_common::sharding::IggyNamespace;
 use tracing::{error, info};
 
-use crate::poll_plan::{DiskFault, extend_reply};
-use crate::read_runtime::{CompioRuntime, ReadRuntime};
+use crate::WalFile;
+use crate::poll_plan::{DiskFault, LocalReads, extend_reply};
+use crate::read_runtime::ReadRuntime;
 use crate::remote_segments::{RemoteObjects, RemoteRange, RemoteSegments, fault};
 use crate::rewrite_share::RewriteShare;
 
@@ -965,7 +966,7 @@ impl RemoteBlocks {
             .blocks(reading, object, transport, &range, next, poll_offset)
             .await?
             .ok_or(DiskFault::Retryable)?;
-        // Only direct reads run on compio. A remote read can use virtual time.
+        // A remote read can use virtual time without a compio reactor.
         assemble(
             &held.blocks,
             held.first,
@@ -1330,6 +1331,7 @@ impl RemoteBlocks {
 pub enum NextSegment<'a> {
     Remote(&'a RemoteSegments, &'a RemoteRange),
     Local {
+        reads: &'a LocalReads,
         directory: &'a str,
         start_offset: u64,
         segment: LocalSegment,
@@ -1339,8 +1341,8 @@ pub enum NextSegment<'a> {
 #[derive(Clone, Copy)]
 enum BlockSource<'a> {
     Remote(&'a RemoteBlocks, &'a dyn Fn() -> String),
-    Local(&'a DataFile),
-    NextLocal(&'a str, u64),
+    Local(&'a WalFile, &'a dyn ReadRuntime),
+    NextLocal(&'a LocalReads, &'a str, u64),
 }
 
 impl BlockSource<'_> {
@@ -1349,7 +1351,7 @@ impl BlockSource<'_> {
     const fn ahead_service(self) -> StoreSlot {
         match self {
             Self::Remote(blocks, _) => blocks.ahead_service,
-            Self::Local(_) | Self::NextLocal(..) => OWN_STORE,
+            Self::Local(..) | Self::NextLocal(..) => OWN_STORE,
         }
     }
 }
@@ -1551,7 +1553,7 @@ impl ReadCache {
         {
             let now = match source {
                 BlockSource::Remote(remote, _) => Some(remote.runtime.now()),
-                BlockSource::Local(_) | BlockSource::NextLocal(..) => None,
+                BlockSource::Local(..) | BlockSource::NextLocal(..) => None,
             };
             let fetching = self.fetching.borrow();
             let mut ahead = self.fetching_ahead.borrow_mut();
@@ -1630,13 +1632,14 @@ impl ReadCache {
         };
         match next {
             NextSegment::Local {
+                reads,
                 directory,
                 start_offset,
                 segment,
             } => {
                 continue_into(
                     segment.object(),
-                    BlockSource::NextLocal(directory, start_offset),
+                    BlockSource::NextLocal(reads, directory, start_offset),
                 );
             }
             NextSegment::Remote(remote, range) => {
@@ -1765,15 +1768,19 @@ impl ReadCache {
                 let timer = Rc::clone(&blocks.runtime);
                 (&*blocks.runtime, Either::Left((objects, key_of(), timer)))
             }
-            BlockSource::Local(file) => (
-                &CompioRuntime,
+            BlockSource::Local(file, runtime) => (
+                runtime,
                 Either::Right(local::LocalSource::Open(file.clone())),
             ),
-            BlockSource::NextLocal(directory, offset) => {
+            BlockSource::NextLocal(reads, directory, offset) => {
                 let path = format!("{directory}/{offset:0>20}.log");
+                #[cfg(feature = "simulator")]
+                let storage = reads.storage.clone();
+                #[cfg(not(feature = "simulator"))]
+                let storage = reads.storage;
                 (
-                    &CompioRuntime,
-                    Either::Right(local::LocalSource::Next(path)),
+                    reads.runtime(),
+                    Either::Right(local::LocalSource::Next(path, storage)),
                 )
             }
         };

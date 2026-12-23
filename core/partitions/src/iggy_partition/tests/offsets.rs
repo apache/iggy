@@ -625,7 +625,7 @@ fn group_offset(partition: &IggyPartition<RecordingBus>, group_id: usize) -> Opt
 }
 
 /// The offset a consumer offset file holds, `None` when the file is absent.
-fn persisted_offset(path: &str) -> Option<u64> {
+pub(super) fn persisted_offset(path: &str) -> Option<u64> {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,

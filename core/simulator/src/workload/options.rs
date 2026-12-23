@@ -228,6 +228,17 @@ impl Default for ActionWeights {
     }
 }
 
+/// Fault-injected restarts can lose one storage plane with the given probability.
+#[derive(Debug, Clone, Copy)]
+pub enum RestartLoss {
+    /// Keep all durable state.
+    None,
+    /// Remove the fixture partition files.
+    Partitions(f32),
+    /// Remove the metadata journal, snapshots and superblock.
+    Metadata(f32),
+}
+
 /// Workload generator knobs. Same `seed` reproduces the same action /
 /// payload sequence bit-for-bit.
 #[derive(Debug, Clone)]
@@ -267,6 +278,8 @@ pub struct WorkloadOptions {
     /// Probability per tick that the driver restarts one crashed replica.
     /// Meaningless without `crash_per_tick_ratio`, since nothing is ever down.
     pub restart_per_tick_ratio: f32,
+    /// Storage loss on a restart during fault injection.
+    pub restart_loss: RestartLoss,
     /// Ticks a replica must stay down before it may be restarted. Keeps a crash
     /// long enough to actually matter: a replica restarted the tick after it
     /// crashed never falls behind, so nothing needs repairing.
@@ -282,8 +295,8 @@ pub struct WorkloadOptions {
     /// and stranded the client's only in-flight slot. With resending in place,
     /// `false` puts a view change under live traffic.
     pub spare_primary: bool,
-    /// Floor on live replicas the driver will not crash below, preserving a
-    /// commit quorum. Defaults to `replica_count / 2 + 1`.
+    /// Floor on live replicas, defaulting to a commit quorum. With storage
+    /// loss enabled the floor counts ready copies of each affected group.
     pub min_survivors: u8,
     /// Ticks a request may stay outstanding before the client resends it.
     ///
@@ -314,6 +327,7 @@ impl WorkloadOptions {
             max_offset: 1_000_000,
             crash_per_tick_ratio: 0.0,
             restart_per_tick_ratio: 0.0,
+            restart_loss: RestartLoss::None,
             crash_stability_ticks: DEFAULT_CRASH_STABILITY_TICKS,
             restart_stability_ticks: DEFAULT_RESTART_STABILITY_TICKS,
             spare_primary: true,

@@ -170,7 +170,9 @@ where
                 MaterializationStep::Pending => return Ok(false),
                 MaterializationStep::Ready => {
                     if let Some(job) = self.capture_materialization(config)? {
-                        let result = job.execute().await;
+                        let result = job
+                            .execute_with_storage(&self.storage(), self.consensus().message_bus())
+                            .await;
                         self.accept_materialization_phase(result)?;
                     }
                 }
@@ -271,10 +273,6 @@ where
         if let Some(start_offset) =
             self.next_batch_starts_after_gap(inspected.next_entry, inspected.prefix_len)?
         {
-            if self.holds_log_in_memory() {
-                self.start_in_memory_segment(start_offset, true);
-                return Ok(MaterializationStep::Progress);
-            }
             self.materialization
                 .as_mut()
                 .expect("materialization exists")
@@ -330,7 +328,6 @@ where
     )]
     fn materialize_roll(&mut self) -> Result<MaterializationStep, IggyError> {
         let segment = self.log.active_segment();
-        let in_memory = self.holds_log_in_memory();
         let segment_is_empty = segment.size.as_bytes_u64() == 0;
         let next_offset = segment
             .end_offset
@@ -347,10 +344,6 @@ where
             // empty segment, so materialization keeps the same layout.
             return Ok(MaterializationStep::Progress);
         }
-        if in_memory {
-            self.start_in_memory_segment(next_offset, false);
-            return Ok(MaterializationStep::Progress);
-        }
         pending.phase = MaterializationPhase::Rotate {
             start_offset: next_offset,
             after_gap: false,
@@ -358,9 +351,7 @@ where
         Ok(MaterializationStep::Ready)
     }
 
-    /// Plans the chunk that starts at `next_entry`. A chunk with no index is
-    /// skipped. One that no open writer or segment checkpoint holds is accepted
-    /// in place. Any other is staged as saves of at most `io_bytes_max` bytes.
+    /// Stages a chunk in pieces that fit the partition I/O budget.
     #[expect(
         clippy::expect_used,
         reason = "`drive_materialization`, the only caller, found `materialization` present, and \
@@ -372,6 +363,7 @@ where
         prefix_len: usize,
     ) -> Result<MaterializationStep, IggyError> {
         let chunk = self.plan_materialization_chunk(next_entry, prefix_len, None)?;
+        #[cfg(any(test, feature = "test-fixtures"))]
         if chunk.index.is_some()
             && self.log.index_writers().last().is_none_or(Option::is_none)
             && self
@@ -824,9 +816,7 @@ where
         chunk: MaterializationChunk,
     ) -> Result<(), IggyError> {
         let index = chunk.index.ok_or(IggyError::CannotWriteToFile)?;
-        if let Some(persistence) = &self.persistence
-            && !self.holds_log_in_memory()
-        {
+        if let Some(persistence) = &self.persistence {
             persistence.mark_segment_dirty(self.log.active_segment().start_offset);
         }
         self.log.ensure_indexes();
@@ -923,7 +913,13 @@ where
                         }
                     };
                     if let Some(job) = job
-                        && let Err(error) = self.accept_commit_phase(job.execute().await)
+                        && let Err(error) = self.accept_commit_phase(
+                            job.execute_with_storage(
+                                &self.storage(),
+                                self.consensus().message_bus(),
+                            )
+                            .await,
+                        )
                     {
                         self.fail_pending_commit(&error);
                         return;

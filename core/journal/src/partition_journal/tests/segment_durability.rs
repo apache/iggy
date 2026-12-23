@@ -220,12 +220,14 @@ async fn given_started_write_backs_when_a_view_change_drops_the_tail_should_move
 {
     let partition = tempdir().unwrap();
     let mut journal = write_back_journal(partition.path()).await;
-    let mut parent = 0;
-    for first_op in [1, WRITE_BACK_BATCH + 1] {
-        parent = append_batch_until_written_back(&mut journal, first_op, parent).await;
-    }
+    let parent = append_batch(&mut journal, 1, 0).await;
+    append_batch(&mut journal, WRITE_BACK_BATCH + 1, parent).await;
+    // A competing journal can release the write-back slot between the two files.
+    start_write_back_until(&mut journal, |journal| {
+        journal.write_back.started_through() > 0 && journal.segment_write_back() > 0
+    })
+    .await;
     let started = journal.segment_write_back();
-    assert!(journal.write_back.started_through() > 0);
 
     journal.truncate_from(WRITE_BACK_BATCH + 1).await.unwrap();
     assert_eq!(journal.write_back.started_through(), 0);

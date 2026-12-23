@@ -307,7 +307,14 @@ pub fn start(
     // `preflight` and `probe` refused the boot already when these fail.
     let backend = store(config, node_store).ok().flatten()?;
     let layout = layout(config).ok()?;
-    let handlers = serve(config, backend, &layout, shard, replica_id);
+    let handlers = serve(
+        config,
+        backend,
+        &layout,
+        shard,
+        replica_id,
+        Rc::new(partitions::DiskIndexFiles::default()),
+    );
     // The check gets a store of its own, outside the service, so no queued
     // job and no retry delays what it finds.
     let checker = if shard.id == 0 {
@@ -363,6 +370,7 @@ pub fn serve<S, B, MJ, SS, SB>(
     layout: &KeyLayout,
     shard: &ShellShard<B, MJ, SS, SB>,
     replica_id: u8,
+    index_files: Rc<dyn partitions::IndexFiles>,
 ) -> TierHandlers
 where
     S: ObjectStore + 'static,
@@ -409,6 +417,7 @@ where
     shard.plane.partitions().set_read_cache(Rc::clone(&cache));
     shard.plane.partitions().set_remote_segments(Rc::new(
         RemoteSegments::cached(service.clone(), layout.clone(), &cache)
+            .with_index_files(index_files)
             .with_runtime(Rc::new(shard.bus.clone())),
     ));
     shard.set_peer_copy_store(Rc::new(ExecutorPeerCopyStore::new(

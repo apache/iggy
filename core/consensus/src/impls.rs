@@ -2320,21 +2320,17 @@ pub struct FreshGroupStart {
     pub seed_view: Option<u32>,
 }
 
-/// Decide how a group being materialised should join, and the floor and seed
-/// it feeds into the [`VsrConsensus::restore_view`] ladder.
+/// Choose the join mode and supply the floor and seed for
+/// [`VsrConsensus::restore_view`].
 ///
-/// One function because there are two materialisation paths and they must not
-/// drift: `build_partition_fresh` on the server, and the simulator's
-/// `init_partition`, which cannot call it (that builder does real filesystem
-/// work, and the simulator runs on in-memory storage). Both previously decided
-/// this for themselves, which is how the simulator came to exercise neither
-/// the seed nor the split it closes.
+/// The server and simulator set `restarted` when a voter must probe as
+/// a backup. For a group with multiple replicas, the
+/// simulator's `PartitionMaterialisation::restored_consensus` sets it if
+/// the copy recovered its log, completed an earlier initialization or joins
+/// an existing history.
 ///
-/// `restarted` is the caller's own evidence of a prior life, since the two
-/// paths read it differently: a partition directory already on disk for the
-/// server, a retained in-memory log for the simulator. `created_view` is the
-/// view the metadata plane created the group in; see
-/// [`VsrRestore::seed_view`].
+/// `created_view` is the view in which the metadata plane created the
+/// group. See [`VsrRestore::seed_view`].
 #[must_use]
 pub const fn fresh_group_start(
     restarted: bool,

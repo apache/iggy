@@ -345,20 +345,9 @@ pub fn validate_recorded_group(
         })
 }
 
-/// Views are ordered only within the configuration epoch that recorded them.
 pub(super) fn durable_view_for_epoch(
     recovered_state: Option<&VsrState>,
     resolved_epoch: ConfigurationEpoch,
 ) -> Option<(u32, u32)> {
-    recovered_state
-        .filter(|state| {
-            state
-                .configuration
-                .as_deref()
-                .map_or(ConfigurationEpoch::STATIC, |recorded| {
-                    recorded.configuration.epoch()
-                })
-                == resolved_epoch
-        })
-        .map(|state| (state.view, state.log_view))
+    recovered_state.and_then(|state| state.durable_view_for_epoch(resolved_epoch))
 }

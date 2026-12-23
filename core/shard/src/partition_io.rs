@@ -408,7 +408,7 @@ impl<SB: SuperblockStore> PartitionIoLane<SB> {
         &self,
         index: usize,
         captured: CapturedPartitionIo<SB>,
-        bus: &impl MessageBus,
+        bus: &(impl MessageBus + Clone + 'static),
     ) where
         SB: 'static,
     {
@@ -423,6 +423,7 @@ impl<SB: SuperblockStore> PartitionIoLane<SB> {
                 .expect("reserved partition I/O slot"),
         );
         let CapturedPartitionIo {
+            storage,
             identity,
             job,
             gate,
@@ -444,6 +445,7 @@ impl<SB: SuperblockStore> PartitionIoLane<SB> {
         let counters = Rc::clone(&self.counters);
         #[cfg(test)]
         let execution_gate = self.execution_gate.borrow_mut().take();
+        let runtime = bus.clone();
         bus.spawn(async move {
             #[cfg(test)]
             if let Some(execution_gate) = execution_gate {
@@ -451,7 +453,7 @@ impl<SB: SuperblockStore> PartitionIoLane<SB> {
                     .await
                     .expect("test releases captured file job");
             }
-            let result = job.execute().await;
+            let result = job.execute_with_storage(&storage, &runtime).await;
             if slot.state.get() == SlotState::Interrupted {
                 return;
             }
@@ -670,7 +672,10 @@ where
     }
 
     /// Bounded completion and continuation service after each ordinary pump event.
-    pub(crate) async fn service_partition_io(&self) {
+    pub(crate) async fn service_partition_io(&self)
+    where
+        B: Clone,
+    {
         if let Some(token) = self.partition_io.try_recv() {
             self.accept_partition_io_completion(token);
             self.cooperate().await;
@@ -829,7 +834,10 @@ where
         incarnation: PartitionIncarnation,
         partition: &mut IggyPartition<B, SB>,
         plan: PartitionIoPlan,
-    ) -> ControlFlow<()> {
+    ) -> ControlFlow<()>
+    where
+        B: Clone,
+    {
         let Some(index) =
             self.partition_io
                 .try_reserve(namespace, incarnation, plan.allocation_charge)

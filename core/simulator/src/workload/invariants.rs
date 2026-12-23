@@ -23,22 +23,20 @@
 //! trace and the determinism baseline (`workload_replay_is_deterministic`)
 //! unchanged.
 
+use crate::bus::SharedSimOutbox;
 use crate::workload::change_log_oracle::check_change_log_head;
+use crate::workload::oracle::metadata_ready;
 use crate::workload::state_checker::StateChecker;
 use crate::workload::{CLIENT_REQUEST_QUEUE_MAX, Workload};
 use crate::{CommitHoldKind, CommitPrefixHole, Simulator};
-use consensus::{Consensus, PartitionsHandle};
+use consensus::{Consensus, PartitionsHandle, VsrConsensus};
+use journal::Journal;
 use partitions::Partition;
 use server_common::sharding::IggyNamespace;
 use shard::metrics::frame_drop_reason;
 use std::collections::HashMap;
 
-/// Ticks a `Normal` metadata primary may sit behind its own recovery barrier
-/// before the run is called wedged.
-///
-/// A primary below the barrier admits nothing. Transient while a resumed primary
-/// re-pipelines its suffix, a handful of round trips, so two orders of magnitude
-/// of slack: only a barrier nothing will ever lower trips it.
+/// Consecutive ticks a metadata primary could make progress on its barrier.
 const RECOVERY_BARRIER_WEDGE_TICKS: u32 = 2_000;
 
 /// Frame-drop reasons that name a bug rather than a fault. Crashes produce
@@ -62,12 +60,16 @@ const COMMIT_PREFIX_HOLE_WEDGE_TICKS: u32 = 2_000;
 /// a run on the window in between.
 const COMMIT_PREFIX_APPLIED_HEAD_TICKS: u32 = 2_000;
 
+/// One full quiescence budget with a reachable donor, including retries.
+const TRANSFER_WEDGE_TICKS: u32 = 50_000;
+
 /// Per-(replica, namespace) high-water marks carried across ticks so each new
 /// reading can be compared against the last.
 #[derive(Debug, Default)]
 pub struct Invariants {
     commit_offset: HashMap<(u8, IggyNamespace), (u64, u64)>,
     rebuilding: std::collections::HashSet<(u8, IggyNamespace)>,
+    transfer_ticks: HashMap<(u8, Option<IggyNamespace>), u32>,
     view: HashMap<(u8, IggyNamespace), (u64, u32)>,
     /// Metadata incarnation each replica ran under at the last check, so a
     /// restart is told apart from a live regression of `view`.
@@ -76,8 +78,7 @@ pub struct Invariants {
     /// recreated topic keeps its namespaces and starts their offsets and views
     /// afresh, so a new incarnation resets them.
     incarnation: HashMap<(u8, IggyNamespace), u64>,
-    /// Consecutive ticks a replica has been a `Normal` metadata primary still
-    /// gated by its recovery barrier. Reset as soon as any of that stops holding.
+    /// Consecutive ticks behind a recovery barrier with no external blocker.
     barrier_gated_ticks: HashMap<u8, u32>,
     /// Consecutive ticks a plane's commit walk has held below a committable
     /// pipeline head, keyed by replica and namespace (`None` = metadata), paired
@@ -116,14 +117,11 @@ impl Invariants {
     /// - partition commits agree within each fixture incarnation, including
     ///   history witnessed before a peer replaced that incarnation.
     ///
-    /// Crashed replicas are skipped and their last-seen marks retained.
-    /// `Simulator::retain_partition_logs` carries each partition's log so a
-    /// rebuilt partition recovers its offsets instead of reporting zero. Without
-    /// that the check trips on a discarded log and calls it a regression. A
-    /// restart recovers the view its superblock recorded, which the WAL gate can
-    /// hold below the view the replica entered, so across a restart only the
-    /// views it sent in bound the recovered one. A replica hosting a new
-    /// incarnation of a namespace starts its marks again.
+    /// Keep a crashed copy's marks until boot recovery or transfer catches up.
+    /// Bound transfer waits while a reachable donor can serve. The WAL
+    /// gate can leave the superblock below the view the replica entered, so
+    /// across restarts only the views it sent in bound its recovered view.
+    /// A new partition incarnation starts its marks again.
     ///
     /// # Panics
     /// On any regression or in-flight overflow. The workload seed is in the
@@ -134,11 +132,21 @@ impl Invariants {
         for replica_idx in 0..sim.replica_count {
             if sim.is_crashed(replica_idx) {
                 self.barrier_gated_ticks.remove(&replica_idx);
+                self.transfer_ticks
+                    .retain(|(node, _), _| *node != replica_idx);
                 self.commit_hole_ticks
                     .retain(|(replica, _), _| *replica != replica_idx);
                 continue;
             }
             self.check_recovery_barrier(sim, seed, replica_idx);
+            self.check_transfer_wait(
+                sim,
+                seed,
+                replica_idx,
+                None,
+                sim.metadata_consensus(usize::from(replica_idx))
+                    .is_some_and(Consensus::is_transferring),
+            );
             check_applied_log_contradictions(sim, seed, replica_idx);
             check_change_log_head(sim, replica_idx, &mut self.change_log_heads, seed);
             let incarnation = sim.replicas[usize::from(replica_idx)].metadata_incarnation;
@@ -191,15 +199,18 @@ impl Invariants {
     ) {
         let shard = sim.replicas[usize::from(replica_idx)].partition_shard(ns);
         let Some(partition) = shard.plane.partitions().peek_by_ns(&ns) else {
+            self.transfer_ticks.remove(&(replica_idx, Some(ns)));
             return;
         };
         let group = partition.consensus();
         let key = (replica_idx, ns);
         let applied = group.commit_min();
-        if partition.requires_state_transfer()
-            || group.is_storage_recovering()
+        let transferring = partition.requires_state_transfer()
             || group.is_transferring()
-        {
+            || partition.transfer().is_some()
+            || partition.transfer_rearm.is_some();
+        self.check_transfer_wait(sim, seed, replica_idx, Some(ns), transferring);
+        if transferring || group.is_storage_recovering() {
             let _new = self.rebuilding.insert(key);
         } else if !group.is_learner() {
             let current = partition.offsets().commit_offset;
@@ -234,6 +245,30 @@ impl Invariants {
         }
     }
 
+    fn check_transfer_wait(
+        &mut self,
+        sim: &Simulator,
+        seed: u64,
+        receiver: u8,
+        namespace: Option<IggyNamespace>,
+        waiting: bool,
+    ) {
+        let key = (receiver, namespace);
+        let Some(donor) = waiting
+            .then(|| transfer_donor(sim, receiver, namespace))
+            .flatten()
+        else {
+            self.transfer_ticks.remove(&key);
+            return;
+        };
+        let ticks = self.transfer_ticks.entry(key).or_default();
+        *ticks += 1;
+        assert!(
+            *ticks < TRANSFER_WEDGE_TICKS,
+            "replica {receiver} transfer for {namespace:?} stalled for {ticks} ticks with reachable donor {donor} (seed={seed:#x})"
+        );
+    }
+
     /// Drop the marks of `(replica_idx, ns)` when it hosts another incarnation than
     /// the one they were taken on.
     fn reset_on_new_incarnation(&mut self, sim: &Simulator, replica_idx: u8, ns: IggyNamespace) {
@@ -250,6 +285,7 @@ impl Invariants {
             let _retired = self.rebuilding.remove(&key);
             self.view.remove(&key);
             self.commit_hole_ticks.remove(&(replica_idx, Some(ns)));
+            self.transfer_ticks.remove(&(replica_idx, Some(ns)));
         }
     }
 
@@ -261,7 +297,8 @@ impl Invariants {
     ///
     /// # Panics
     /// When a `Normal` metadata primary sits below its barrier for
-    /// [`RECOVERY_BARRIER_WEDGE_TICKS`] consecutive ticks.
+    /// [`RECOVERY_BARRIER_WEDGE_TICKS`] consecutive ticks with a ready quorum,
+    /// or without any prepare left to commit.
     fn check_recovery_barrier(&mut self, sim: &Simulator, seed: u64, replica_idx: u8) {
         let Some(consensus) = sim.metadata_consensus(usize::from(replica_idx)) else {
             return;
@@ -282,7 +319,14 @@ impl Invariants {
             && consensus.recovery_barrier() > 0
             && (consensus.commit_max() < consensus.recovery_barrier()
                 || consensus.commit_min() < consensus.recovery_barrier());
-        if !gated {
+        // A recovered suffix still needs a quorum to commit. An empty pipeline
+        // or a barrier waiting only on local apply has no such excuse.
+        let waiting_for_quorum = gated
+            && consensus.pipeline_head_header().is_some_and(|head| {
+                head.op > consensus.commit_max() && head.op <= consensus.recovery_barrier()
+            })
+            && !metadata_quorum_ready(sim, consensus);
+        if !gated || waiting_for_quorum {
             self.barrier_gated_ticks.remove(&replica_idx);
             return;
         }
@@ -377,6 +421,68 @@ impl Invariants {
     }
 }
 
+fn metadata_quorum_ready(sim: &Simulator, primary: &VsrConsensus<SharedSimOutbox>) -> bool {
+    primary
+        .members()
+        .nodes()
+        .iter()
+        .filter(|&&node| {
+            node < sim.replica_count
+                && !sim.is_crashed(node)
+                && !sim.executor.replica_paused(node)
+                && sim
+                    .metadata_consensus(usize::from(node))
+                    .is_some_and(|peer| {
+                        !peer.is_learner()
+                            && peer.view() == primary.view()
+                            && peer.configuration_epoch() == primary.configuration_epoch()
+                            && metadata_ready(peer)
+                    })
+        })
+        .count()
+        >= primary.quorum_replication()
+}
+
+pub(super) fn transfer_donor(
+    sim: &Simulator,
+    receiver: u8,
+    namespace: Option<IggyNamespace>,
+) -> Option<u8> {
+    let reachable = |&donor: &u8| {
+        donor != receiver
+            && !sim.is_crashed(donor)
+            && !sim.executor.replica_paused(donor)
+            && !sim.executor.replica_paused(receiver)
+            && sim.network.transfer_route_open(receiver, donor)
+    };
+    let Some(namespace) = namespace else {
+        return sim.metadata_leader().filter(reachable).filter(|&leader| {
+            sim.replicas[usize::from(leader)]
+                .metadata_journal
+                .snapshot_op()
+                > 0
+        });
+    };
+    let destination = sim.replicas[usize::from(receiver)]
+        .partition_shard(namespace)
+        .plane
+        .partitions()
+        .peek_by_ns(&namespace)?;
+    (0..sim.replica_count).filter(reachable).find(|&node| {
+        sim.replicas[usize::from(node)]
+            .partition_shard(namespace)
+            .plane
+            .partitions()
+            .peek_by_ns(&namespace)
+            .is_some_and(|copy| {
+                copy.created_revision() == destination.created_revision()
+                    && copy.consensus().configuration_epoch()
+                        == destination.consensus().configuration_epoch()
+                    && copy.can_offer_state_transfer()
+            })
+    })
+}
+
 /// Panic if a replica refused a log that names a different prepare at an op it
 /// applied (`VsrConsensus::contradicts_applied_log`).
 ///
@@ -431,6 +537,10 @@ fn assert_no_regression(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::packet::ProcessId;
+    use crate::partition_repair_driver_tests::{file_cluster, step_until_true};
+    use crate::tests::commit_sends_everywhere;
+    use crate::{FileBackedConfig, SETUP_TOTAL_STEPS};
 
     fn ns() -> IggyNamespace {
         IggyNamespace::new(1, 1, 0)
@@ -446,5 +556,95 @@ mod tests {
     #[should_panic(expected = "commit_offset regressed")]
     fn assert_no_regression_rejects_backward() {
         assert_no_regression(0xDEAD_BEEF, "commit_offset", 0, ns(), 10, 5);
+    }
+
+    #[test]
+    fn given_a_prepared_suffix_when_a_quorum_is_recovering_should_restart_the_barrier_timer() {
+        const SEED: u64 = 5;
+        const PRIMARY: u8 = 0;
+        let (mut sim, client) = file_cluster(SEED, 3, ns(), false, FileBackedConfig::default());
+        let request = client.create_stream("barrier");
+        sim.submit_request(client.client_id(), PRIMARY, request.into_generic());
+        assert!(step_until_true(&mut sim, SETUP_TOTAL_STEPS, |sim| {
+            sim.metadata_consensus(usize::from(PRIMARY))
+                .unwrap()
+                .pipeline_head_header()
+                .is_some()
+        }));
+        let leader = sim.metadata_consensus(usize::from(PRIMARY)).unwrap();
+        let head = leader.pipeline_head_header().unwrap().op;
+        assert!(head > leader.commit_max());
+        leader.set_recovery_barrier(head);
+        let mut invariants = Invariants::new();
+        invariants.check_recovery_barrier(&sim, SEED, PRIMARY);
+        assert_eq!(invariants.barrier_gated_ticks[&PRIMARY], 1);
+        sim.executor.set_replica_paused(1, true);
+        sim.replica_crash(2);
+        invariants.check_recovery_barrier(&sim, SEED, PRIMARY);
+        assert!(!invariants.barrier_gated_ticks.contains_key(&PRIMARY));
+        sim.replica_restart(2);
+        invariants.check_recovery_barrier(&sim, SEED, PRIMARY);
+        assert!(!invariants.barrier_gated_ticks.contains_key(&PRIMARY));
+        sim.executor.set_replica_paused(1, false);
+        invariants.check_recovery_barrier(&sim, SEED, PRIMARY);
+        assert_eq!(invariants.barrier_gated_ticks[&PRIMARY], 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "Normal metadata primary gated by its recovery barrier")]
+    fn given_an_empty_pipeline_when_a_quorum_is_down_should_still_flag_an_unreachable_barrier() {
+        const SEED: u64 = 5;
+        const PRIMARY: u8 = 0;
+        let (mut sim, _) = file_cluster(SEED, 3, ns(), false, FileBackedConfig::default());
+        sim.replica_crash(1);
+        sim.replica_crash(2);
+        let leader = sim.metadata_consensus(usize::from(PRIMARY)).unwrap();
+        assert!(leader.pipeline_head_header().is_none());
+        leader.set_recovery_barrier(leader.commit_max() + 1);
+        let mut invariants = Invariants::new();
+        invariants
+            .barrier_gated_ticks
+            .insert(PRIMARY, RECOVERY_BARRIER_WEDGE_TICKS - 1);
+        invariants.check_recovery_barrier(&sim, SEED, PRIMARY);
+    }
+
+    #[test]
+    #[should_panic(expected = "ticks with reachable donor")]
+    fn given_a_stalled_copy_when_the_donor_is_reachable_should_bound_the_wait() {
+        const SEED: u64 = 0x5EED_06A2;
+        const RECEIVER: u8 = 2;
+        const SETUP_TICKS: u32 = 4_000;
+        let namespace = ns();
+        let (mut sim, client) =
+            file_cluster(SEED, 3, namespace, false, FileBackedConfig::default());
+        commit_sends_everywhere(&mut sim, &client, namespace, 1);
+        assert!(step_until_true(&mut sim, SETUP_TICKS, |sim| {
+            transfer_donor(sim, RECEIVER, Some(namespace)).is_some()
+        }));
+        sim.replicas[usize::from(RECEIVER)]
+            .partition_shard(namespace)
+            .plane
+            .partitions()
+            .get_mut_by_ns(&namespace)
+            .unwrap()
+            .force_requires_state_transfer_for_test();
+        let key = (RECEIVER, Some(namespace));
+        let mut invariants = Invariants::new();
+        for node in 0..RECEIVER {
+            sim.network.set_link_filter(
+                ProcessId::Replica(node),
+                ProcessId::Replica(RECEIVER),
+                false,
+            );
+        }
+        invariants.check_partition_progress(&sim, SEED, RECEIVER, namespace);
+        assert!(!invariants.transfer_ticks.contains_key(&key));
+        sim.network.heal();
+        invariants.check_partition_progress(&sim, SEED, RECEIVER, namespace);
+        assert_eq!(invariants.transfer_ticks[&key], 1);
+        invariants
+            .transfer_ticks
+            .insert(key, TRANSFER_WEDGE_TICKS - 1);
+        invariants.check_partition_progress(&sim, SEED, RECEIVER, namespace);
     }
 }

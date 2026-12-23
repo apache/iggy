@@ -16,8 +16,10 @@
 // under the License.
 
 use super::*;
+use crate::partition_repair_driver_tests::step_until_true;
 use iggy_binary_protocol::primitives::cluster::PartitionStoreBlocker;
 use server_common::tracing_capture::{LoggedEvent, logged_events};
+use std::cell::RefCell;
 use tracing::Level;
 
 const STORE_SEED: u64 = 0x5EED_B070;
@@ -34,13 +36,126 @@ const REPORT_STEPS: usize = 200;
 /// warns.
 const UNHELD_CUT_STEPS: usize = 2_000;
 
+thread_local! {
+    static PREFIX_REPORT: RefCell<Option<Packet>> = const { RefCell::new(None) };
+    static CUT: Cell<Option<u64>> = const { Cell::new(None) };
+    static REPORTS: Cell<usize> = const { Cell::new(0) };
+}
+
+#[test]
+fn given_a_delayed_learner_report_when_the_cut_commits_should_wait_for_the_applied_prefix() {
+    // Together with REPLY_STEPS these waits fit inside the primary's cut timeout.
+    const TRANSFER_STEPS: u32 = 200;
+
+    let mut moving = placed(SHARED_SEED, 4, &one_copy_replaced);
+    moving.send_stored_prefix();
+    let primary = moving.source[0];
+    let learner = moving.incoming()[0];
+    moving.primary_node = primary;
+    set_link_drops(&mut moving.sim, learner, primary, Some(intercept_report));
+    let operation = moving.admit();
+    let record = moving.record(operation);
+    assert_eq!(moving.source_primary(&record), Some(primary));
+    assert!(moving.target.contains(&primary));
+    assert!((0..SETUP_STEPS).any(|_| {
+        moving.sim.step();
+        moving.with_copy(primary, |copy| copy.handover_drain_deadline().is_some()) == Some(true)
+    }));
+    moving.assert_learner_installed(learner, record.source.epoch);
+    let delayed = PREFIX_REPORT.take().expect("post-install confirmation");
+
+    // Hold back the cut while a duplicate of the earlier confirmation arrives.
+    for &source in &moving.source {
+        set_link_drops(&mut moving.sim, source, learner, Some(withhold_cut));
+    }
+    let cut = (0..SETUP_STEPS)
+        .find_map(|_| {
+            moving.sim.step();
+            let MovePhase::CutCommitted { cut_op, .. } = moving.record(operation).phase else {
+                return None;
+            };
+            Some(cut_op)
+        })
+        .expect("committed cut");
+    CUT.set(Some(cut));
+    moving
+        .sim
+        .network
+        .submit_link(delayed.from, delayed.to, delayed.message, delayed.link);
+    assert!(
+        step_until_true(&mut moving.sim, TRANSFER_STEPS, |_| {
+            DONATED_CUT.get() && PREFIX_REPORT.with_borrow(Option::is_some)
+        }),
+        "expected the earlier confirmation and a repair of the cut"
+    );
+    assert_eq!(
+        moving.with_copy(learner, |copy| copy.consensus().commit_min()),
+        Some(cut - 1)
+    );
+    assert_eq!(
+        moving.with_copy(primary, |copy| copy.learner_staged(learner, 0)),
+        Some(false),
+        "sending the cut cannot acknowledge it"
+    );
+    assert_eq!(moving.source_primary(&record), Some(primary));
+
+    // Let partition repair run but delay the learner's metadata update.
+    for &source in &moving.source {
+        set_link_drops(&mut moving.sim, source, learner, Some(withhold_metadata));
+    }
+    assert!(
+        step_until_true(&mut moving.sim, TRANSFER_STEPS, |_| REPORTS.get() == 1),
+        "no report after applying the cut"
+    );
+    assert_eq!(
+        moving.with_copy(learner, |copy| copy.consensus().commit_min()),
+        Some(cut)
+    );
+    assert_eq!(moving.source_primary(&record), Some(primary));
+    assert!(
+        step_until_true(&mut moving.sim, TRANSFER_STEPS, |_| REPORTS.get() >= 2),
+        "the learner must repeat the lost cut report"
+    );
+    for &source in &moving.source {
+        set_link_drops(&mut moving.sim, source, learner, None);
+    }
+    assert!(
+        (0..REPLY_STEPS).any(|_| {
+            moving.sim.step();
+            moving.record(operation).phase == MovePhase::Completed
+        }),
+        "the move must complete before the learner wait expires: {:?}",
+        moving.states()
+    );
+}
+
+fn intercept_report(packet: &Packet) -> bool {
+    let Some(applied) = learner_progress(packet) else {
+        return false;
+    };
+    if CUT.get() == Some(applied) {
+        REPORTS.set(REPORTS.get() + 1);
+        return REPORTS.get() == 1;
+    }
+    PREFIX_REPORT.set(Some(packet.clone()));
+    false
+}
+
+fn withhold_cut(packet: &Packet) -> bool {
+    withhold_metadata(packet)
+        || observe_donated_cut(packet)
+        || packet.message.header().command == Command::RepairPrepare
+}
+
+fn withhold_metadata(packet: &Packet) -> bool {
+    packet.message.header().command != Command::Commit && !is_moved_group(packet)
+}
+
 #[test]
 fn given_a_journaled_cut_when_the_source_store_check_fails_before_the_report_should_confirm_without_reopening()
  {
     let mut moving = placed(STORE_SEED, 4, &one_copy_replaced);
-    for _ in 0..SENDS_BEFORE {
-        moving.send_until_acked();
-    }
+    moving.send_stored_prefix();
     let operation_id = moving.admit();
     let mut failing = false;
     let mut cut_op = None;
@@ -107,9 +222,7 @@ fn given_a_journaled_cut_when_the_source_store_check_fails_before_the_report_sho
 #[test]
 fn given_no_cut_when_the_source_store_check_fails_should_hold_the_move_and_report_the_blocker() {
     let mut moving = placed(STORE_SEED, 4, &one_copy_replaced);
-    for _ in 0..SENDS_BEFORE {
-        moving.send_until_acked();
-    }
+    moving.send_stored_prefix();
     let operation_id = moving.admit();
     fail_store_checks(&moving, true);
     let reported = (0..CONTROL_STEPS).any(|_| {
@@ -210,9 +323,7 @@ fn given_the_only_staying_voter_down_when_the_cut_commits_should_confirm_from_th
 }
 
 /// Metadata shows this move in staging without a cut, so the log must name the
-/// nodes that can end the wait. Here the staying voter ends it. After a wait
-/// this long an incoming node needs a state transfer, which no simulated
-/// partition serves.
+/// nodes that can end the wait. Here the staying voter ends it.
 #[test]
 fn given_a_cut_that_every_target_copy_missed_when_the_wait_lasts_should_warn_once_and_name_the_target_nodes()
  {
@@ -306,9 +417,7 @@ fn partial_move(copies: u8, leaving: u8) -> Moving {
         &|source, idle| [&source[idle.len()..], idle].concat(),
     );
     moving.primary_node = moving.target[usize::from(copies) - 1];
-    for _ in 0..SENDS_BEFORE {
-        moving.send_until_acked();
-    }
+    moving.send_stored_prefix();
     moving
 }
 

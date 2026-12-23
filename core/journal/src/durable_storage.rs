@@ -34,19 +34,27 @@ use server_common::yield_to_reactor;
 use std::ffi::OsString;
 use std::io;
 use std::ops::Range;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
-use std::time::Duration;
 use tokio::sync::{Semaphore, mpsc};
 use tracing::warn;
 
 const FILE_DIRECTORY_BUFFER: usize = 64;
+const LINUX_PATH_MAX: usize = 4096;
+/// Count the worker's next path as well as a full channel of names or paths.
+pub const DIRECTORY_SCAN_BUFFER_BYTES: usize =
+    (FILE_DIRECTORY_BUFFER + 1) * (LINUX_PATH_MAX + size_of::<io::Result<Option<StorageEntry>>>());
 pub(crate) const DIRECT_BYTES_PER_TURN: usize = 1024 * 1024;
 static FILE_DIRECTORY_READERS: Semaphore = Semaphore::const_new(4);
 
-/// Paths to regular files from one directory scan, followed by any scan error.
+/// Entries from one directory scan, followed by any scan error.
 /// Dropping the stream may cancel enumeration without waiting for its worker.
-pub type RegularFiles = Pin<Box<dyn Stream<Item = io::Result<PathBuf>>>>;
+pub type DirectoryScan<T> = Pin<Box<dyn Stream<Item = io::Result<T>>>>;
+
+/// Paths returned by [`DurableStorage::regular_files`].
+pub type RegularFiles = DirectoryScan<PathBuf>;
 
 /// How [`DurableStorage::open`] opens a file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,6 +63,10 @@ pub enum OpenMode {
     Read,
     /// Open an existing file for reading and writing.
     ReadWrite,
+    /// Open an existing file without requiring read permission.
+    WriteOnly,
+    /// Claim a new write-only file. An existing name must never be truncated.
+    CreateNew,
     /// Create the file, or truncate it to zero length if it exists.
     Create,
     /// Create or truncate a file without requiring read permission.
@@ -69,6 +81,22 @@ pub struct StorageEntry {
     pub name: OsString,
     /// Whether the entry is a directory.
     pub directory: bool,
+}
+
+/// A path lookup captured before a possible rename or unlink.
+pub struct FileMetadata {
+    /// Logical length in bytes.
+    pub length: u64,
+    /// Device and inode, when the backend can prove file identity.
+    pub identity: Option<(u64, u64)>,
+}
+
+impl FileMetadata {
+    /// True only when both lookups identify the same inode.
+    #[must_use]
+    pub fn same_file(&self, other: &Self) -> bool {
+        self.identity.is_some() && self.identity == other.identity
+    }
 }
 
 /// Filesystem operations whose completion and persistence order affect recovery.
@@ -110,18 +138,27 @@ pub trait DurableStorage {
         Ok(None)
     }
 
-    /// Timer bounding a wait. The future must not resolve before `duration`
-    /// has elapsed, and one that never resolves disables the timeout. The
-    /// default needs a compio runtime and panics outside one. Only the
-    /// writer-lease drain wait on partition WAL reopen uses it, so overriding
-    /// it does not make other partition WAL timers executor-agnostic.
-    fn sleep(&self, duration: Duration) -> impl Future<Output = ()> {
-        compio::runtime::time::sleep(duration)
-    }
-
     /// # Errors
     /// Returns the underlying filesystem error.
     fn open(&self, path: &Path, mode: OpenMode) -> impl Future<Output = io::Result<Self::File>>;
+    /// # Errors
+    /// Returns an error when the named file cannot be inspected.
+    fn metadata(&self, path: &Path) -> impl Future<Output = io::Result<FileMetadata>> {
+        async move {
+            let file = self.open(path, OpenMode::Read).await?;
+            Ok(FileMetadata {
+                length: file.length().await?,
+                identity: None,
+            })
+        }
+    }
+    /// Claim a single directory without creating missing ancestors.
+    ///
+    /// # Errors
+    /// Returns `AlreadyExists` if the name is taken.
+    fn create_directory(&self, _path: &Path) -> impl Future<Output = io::Result<()>> {
+        async { Err(io::ErrorKind::Unsupported.into()) }
+    }
     /// # Errors
     /// Returns the underlying filesystem error.
     fn create_directories(&self, path: &Path) -> impl Future<Output = io::Result<()>>;
@@ -151,6 +188,22 @@ pub trait DurableStorage {
     /// # Errors
     /// Returns an error for unreadable directories or unsupported file types.
     fn entries(&self, path: &Path) -> impl Future<Output = io::Result<Vec<StorageEntry>>>;
+    /// List names for rename or unlink, including symbolic links without following them.
+    /// A non-directory entry need not be a regular file. Use the strict listing
+    /// before opening an entry for its contents.
+    ///
+    /// # Errors
+    /// Returns or yields an error if the directory cannot be read in full.
+    fn entries_with_links(
+        &self,
+        path: &Path,
+    ) -> impl Future<Output = io::Result<DirectoryScan<StorageEntry>>> {
+        async move {
+            let entries = self.entries(path).await?;
+            Ok(Box::pin(stream::iter(entries.into_iter().map(Ok))) as DirectoryScan<StorageEntry>)
+        }
+    }
+
     /// Enumerate regular files without including directories.
     ///
     /// Disk scans report unreadable entries, skip unsupported file types, and bound
@@ -311,6 +364,14 @@ pub trait DurableFile {
     /// # Errors
     /// Returns an error unless prior writes and the file length are durable.
     fn sync(&self) -> impl Future<Output = io::Result<()>>;
+
+    /// Flush file metadata too, including directory entries on a held directory handle.
+    ///
+    /// # Errors
+    /// Returns any synchronization error on this handle.
+    fn sync_all(&self) -> impl Future<Output = io::Result<()>> {
+        self.sync()
+    }
 }
 
 /// `path` made absolute, with `.` and `..` resolved without touching the disk.
@@ -336,9 +397,15 @@ pub(crate) fn normalized(path: &Path) -> io::Result<PathBuf> {
 }
 
 /// [`DurableStorage`] on the local filesystem through compio.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct DiskStorage {
     disk_io: DiskIo,
+}
+
+impl From<DiskIo> for DiskStorage {
+    fn from(mode: DiskIo) -> Self {
+        Self::new(mode)
+    }
 }
 
 impl DiskStorage {
@@ -367,7 +434,11 @@ impl DurableStorage for DiskStorage {
     async fn open_data(&self, path: &Path, mode: OpenMode) -> io::Result<DataFile> {
         let mut options = OpenOptions::new();
         let _: &mut OpenOptions = options
-            .read(mode != OpenMode::CreateWriteOnly)
+            .read(!matches!(
+                mode,
+                OpenMode::CreateWriteOnly | OpenMode::WriteOnly | OpenMode::CreateNew
+            ))
+            .create_new(mode == OpenMode::CreateNew)
             .write(mode != OpenMode::Read);
         if matches!(
             mode,
@@ -384,6 +455,22 @@ impl DurableStorage for DiskStorage {
             return opened;
         }
         opened.note_descriptor_exhaustion(|| format!("opening {}", path.display()))
+    }
+
+    async fn metadata(&self, path: &Path) -> io::Result<FileMetadata> {
+        let metadata = compio::fs::metadata(path).await?;
+        #[cfg(unix)]
+        let identity = Some((metadata.dev(), metadata.ino()));
+        #[cfg(not(unix))]
+        let identity = None;
+        Ok(FileMetadata {
+            length: metadata.len(),
+            identity,
+        })
+    }
+
+    async fn create_directory(&self, path: &Path) -> io::Result<()> {
+        compio::fs::create_dir(path).await
     }
 
     async fn create_directories(&self, path: &Path) -> io::Result<()> {
@@ -427,68 +514,21 @@ impl DurableStorage for DiskStorage {
     }
 
     async fn entries(&self, path: &Path) -> io::Result<Vec<StorageEntry>> {
-        // getdents has no io_uring operation, and shard fallback pools are disabled.
-        let path = path.to_path_buf();
-        run_blocking("iggy-directory-scan", move || directory_entries(&path)).await
+        directory_entries(path).await
+    }
+
+    async fn entries_with_links(&self, path: &Path) -> io::Result<DirectoryScan<StorageEntry>> {
+        scan_directory(path, |entry, kind| {
+            Some(StorageEntry {
+                name: entry.file_name(),
+                directory: kind.is_dir(),
+            })
+        })
+        .await
     }
 
     async fn regular_files(&self, path: &Path) -> io::Result<RegularFiles> {
-        // Compio has no asynchronous directory iterator and the shard's blocking
-        // pool is disabled. The worker owns the permit so cancellation cannot
-        // exceed the concurrency bound.
-        let permit = FILE_DIRECTORY_READERS
-            .acquire()
-            .await
-            .map_err(io::Error::other)?;
-        let (sender, receiver) = mpsc::channel(FILE_DIRECTORY_BUFFER);
-        let directory = path.to_path_buf();
-        let worker = std::thread::Builder::new()
-            .name("iggy-file-scan".to_owned())
-            .spawn(move || {
-                let _permit = permit;
-                let result = (|| {
-                    let mut scan_error = None;
-                    for entry in std::fs::read_dir(&directory)? {
-                        let entry = match entry {
-                            Ok(entry) => entry,
-                            Err(error) => {
-                                warn!(path = %directory.display(), %error, "failed to read directory entry");
-                                let _: &mut io::Error = scan_error.get_or_insert(error);
-                                continue;
-                            }
-                        };
-                        let is_file = match entry.file_type() {
-                            Ok(file_type) => file_type.is_file(),
-                            Err(error) => {
-                                warn!(path = %directory.display(), %error, "failed to read entry type");
-                                let _: &mut io::Error = scan_error.get_or_insert(error);
-                                continue;
-                            }
-                        };
-                        if is_file && sender.blocking_send(Ok(Some(entry.path()))).is_err() {
-                            return Ok(());
-                        }
-                    }
-                    scan_error.map_or(Ok(()), Err)
-                })();
-                // Explicit completion distinguishes an empty directory from an
-                // interrupted worker. Closed receivers abandon enumeration.
-                let _: Option<()> = sender.blocking_send(result.map(|()| None)).ok();
-            })?;
-        // The worker reports through the channel, so it runs detached.
-        drop(worker);
-        Ok(Box::pin(stream::unfold(
-            Some(receiver),
-            |receiver| async move {
-                let mut receiver = receiver?;
-                match receiver.recv().await {
-                    Some(Ok(Some(file_path))) => Some((Ok(file_path), Some(receiver))),
-                    Some(Ok(None)) => None,
-                    Some(Err(error)) => Some((Err(error), None)),
-                    None => Some((Err(io::Error::other("directory reader stopped")), None)),
-                }
-            },
-        )))
+        scan_directory(path, |entry, kind| kind.is_file().then(|| entry.path())).await
     }
 
     async fn remove_tree(&self, path: &Path) -> io::Result<()> {
@@ -629,6 +669,10 @@ impl DurableFile for DataFile {
             Self::Direct(file) => file.truncate_sealed(length).await,
             Self::Buffered(_) => Err(io::ErrorKind::InvalidInput.into()),
         }
+    }
+
+    async fn sync_all(&self) -> io::Result<()> {
+        self.sync_all().await
     }
 
     async fn sync(&self) -> io::Result<()> {
@@ -793,28 +837,101 @@ impl DurableFile for File {
         truncate_file(self, length).await
     }
 
+    async fn sync_all(&self) -> io::Result<()> {
+        self.sync_all().await
+    }
+
     async fn sync(&self) -> io::Result<()> {
         self.sync_data().await
     }
 }
 
-fn directory_entries(path: &Path) -> io::Result<Vec<StorageEntry>> {
-    std::fs::read_dir(path)?
-        .map(|entry| {
-            let entry = entry?;
-            let kind = entry.file_type()?;
-            if !(kind.is_file() || kind.is_dir()) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("unexpected storage file type at {}", entry.path().display()),
-                ));
+async fn scan_directory<T: Send + 'static>(
+    path: &Path,
+    select: fn(std::fs::DirEntry, std::fs::FileType) -> Option<T>,
+) -> io::Result<DirectoryScan<T>> {
+    // Compio has no asynchronous directory iterator and the shard's blocking
+    // pool is disabled. The worker owns the permit so cancellation cannot
+    // exceed the concurrency bound.
+    let permit = FILE_DIRECTORY_READERS
+        .acquire()
+        .await
+        .map_err(io::Error::other)?;
+    let (sender, receiver) = mpsc::channel(FILE_DIRECTORY_BUFFER);
+    let directory = path.to_path_buf();
+    let worker = std::thread::Builder::new()
+        .name("iggy-file-scan".to_owned())
+        .spawn(move || {
+            let _permit = permit;
+            let result = (|| {
+                let mut scan_error = None;
+                for entry in std::fs::read_dir(&directory)? {
+                    let entry = match entry {
+                        Ok(entry) => entry,
+                        Err(error) => {
+                            warn!(path = %directory.display(), %error, "failed to read directory entry");
+                            let _: &mut io::Error = scan_error.get_or_insert(error);
+                            continue;
+                        }
+                    };
+                    let kind = match entry.file_type() {
+                        Ok(file_type) => file_type,
+                        Err(error) => {
+                            warn!(path = %directory.display(), %error, "failed to read entry type");
+                            let _: &mut io::Error = scan_error.get_or_insert(error);
+                            continue;
+                        }
+                    };
+                    if let Some(item) = select(entry, kind)
+                        && sender.blocking_send(Ok(Some(item))).is_err()
+                    {
+                        return Ok(());
+                    }
+                }
+                scan_error.map_or(Ok(()), Err)
+            })();
+            // Explicit completion distinguishes an empty directory from an
+            // interrupted worker. Closed receivers abandon enumeration.
+            let _: Option<()> = sender.blocking_send(result.map(|()| None)).ok();
+        })?;
+    // The worker reports through the channel, so it runs detached.
+    drop(worker);
+    Ok(Box::pin(stream::unfold(
+        Some(receiver),
+        |receiver| async move {
+            let mut receiver = receiver?;
+            match receiver.recv().await {
+                Some(Ok(Some(item))) => Some((Ok(item), Some(receiver))),
+                Some(Ok(None)) => None,
+                Some(Err(error)) => Some((Err(error), None)),
+                None => Some((Err(io::Error::other("directory reader stopped")), None)),
             }
-            Ok(StorageEntry {
-                name: entry.file_name(),
-                directory: kind.is_dir(),
+        },
+    )))
+}
+
+async fn directory_entries(path: &Path) -> io::Result<Vec<StorageEntry>> {
+    // getdents has no io_uring operation, and shard fallback pools are disabled.
+    let path = path.to_path_buf();
+    run_blocking("iggy-directory-scan", move || {
+        std::fs::read_dir(path)?
+            .map(|entry| {
+                let entry = entry?;
+                let kind = entry.file_type()?;
+                if !kind.is_file() && !kind.is_dir() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("unexpected storage file type at {}", entry.path().display()),
+                    ));
+                }
+                Ok(StorageEntry {
+                    name: entry.file_name(),
+                    directory: kind.is_dir(),
+                })
             })
-        })
-        .collect()
+            .collect()
+    })
+    .await
 }
 
 #[cfg(test)]
@@ -825,7 +942,8 @@ fn directory_entries(path: &Path) -> io::Result<Vec<StorageEntry>> {
 )]
 mod tests {
     use super::{
-        DiskStorage, DurableStorage, FILE_DIRECTORY_BUFFER, OpenMode, StorageEntry, run_blocking,
+        DiskStorage, DurableFile, DurableStorage, FILE_DIRECTORY_BUFFER, OpenMode, StorageEntry,
+        run_blocking,
     };
     use futures::TryStreamExt;
     use futures::channel::oneshot;
@@ -890,6 +1008,58 @@ mod tests {
         );
     }
 
+    #[compio::test]
+    async fn given_a_linked_staging_name_when_claiming_it_should_keep_the_live_segment() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = DiskStorage::default();
+        let live = directory.path().join("live.log");
+        let staging = directory.path().join("staging.log");
+        let payload = b"segment";
+        std::fs::write(&live, payload).unwrap();
+        storage.hard_link(&live, &staging).await.unwrap();
+
+        let original = storage.metadata(&live).await.unwrap();
+        assert_eq!(
+            original.same_file(&storage.metadata(&staging).await.unwrap()),
+            cfg!(unix)
+        );
+        let error = storage
+            .open(&staging, OpenMode::CreateNew)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&live).unwrap(), payload);
+
+        storage.remove_file(&staging).await.unwrap();
+        let mut file = storage.open(&staging, OpenMode::CreateNew).await.unwrap();
+        file.write(0, payload.to_vec()).await.unwrap();
+        assert!(!original.same_file(&storage.metadata(&staging).await.unwrap()));
+        let unknown = DefaultStorage.metadata(&live).await.unwrap();
+        assert!(!unknown.same_file(&unknown));
+    }
+
+    #[compio::test]
+    async fn given_quarantine_when_claiming_a_directory_should_require_a_parent_and_free_name() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("quarantine");
+        let storage = DiskStorage::default();
+        let missing_parent = storage
+            .create_directory(&path.join("nested"))
+            .await
+            .unwrap_err();
+        assert_eq!(missing_parent.kind(), io::ErrorKind::NotFound);
+        storage.create_directory(&path).await.unwrap();
+        let taken = storage.create_directory(&path).await.unwrap_err();
+        assert_eq!(taken.kind(), io::ErrorKind::AlreadyExists);
+
+        let held = storage.open(&path, OpenMode::Read).await.unwrap();
+        storage
+            .rename(&path, &directory.path().join("moved"))
+            .await
+            .unwrap();
+        DurableFile::sync_all(&held).await.unwrap();
+    }
+
     /// Two spellings of one directory must resolve to one writer.
     #[test]
     fn given_relative_and_dotted_paths_when_resolving_a_writer_should_return_the_absolute_path() {
@@ -923,15 +1093,18 @@ mod tests {
         }
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("file");
-        std::fs::write(&path, []).unwrap();
+        let payload = b"segment";
+        std::fs::write(&path, payload).unwrap();
         let (soft_limit, hard_limit) = getrlimit(Resource::RLIMIT_NOFILE).unwrap();
         setrlimit(Resource::RLIMIT_NOFILE, STANDARD_STREAMS, hard_limit).unwrap();
+        let metadata = DiskStorage::default().metadata(&path).await;
         let mut outcomes = Vec::new();
         for mode in [OpenMode::Read, OpenMode::ReadWrite] {
             let error = DiskStorage::default().open(&path, mode).await.unwrap_err();
             outcomes.push((error.raw_os_error(), descriptors_exhausted()));
         }
         setrlimit(Resource::RLIMIT_NOFILE, soft_limit, hard_limit).unwrap();
+        assert_eq!(metadata.unwrap().length, payload.len() as u64);
         let exhausted = Some(Errno::EMFILE as i32);
         assert_eq!(outcomes, [(exhausted, false), (exhausted, true)]);
     }
@@ -1116,6 +1289,19 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(paths.len(), entry_count);
+    }
+
+    #[compio::test]
+    async fn given_a_missing_directory_when_scanning_links_should_report_the_scan_error() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut entries = DiskStorage::default()
+            .entries_with_links(&directory.path().join("missing"))
+            .await
+            .unwrap();
+        let Err(error) = entries.try_next().await else {
+            panic!("a failed scan must not look like an empty directory");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
     }
 
     #[compio::test]

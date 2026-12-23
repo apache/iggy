@@ -428,7 +428,7 @@ impl RemoteSegments {
             objects,
             layout,
             runtime: Rc::new(CompioRuntime),
-            index_files: Rc::new(DiskIndexFiles),
+            index_files: Rc::new(DiskIndexFiles::default()),
             index_get_timeout: INDEX_GET_TIMEOUT,
             blocks: None,
         }

@@ -24,14 +24,15 @@ use std::task::{Poll, Waker};
 use std::time::{Duration, Instant};
 
 use compio::buf::{self, IntoInner};
-use compio::fs::File;
 use compio::io::AsyncReadAtExt;
 use consensus::{StateArtifactHasher, VsrState};
 use futures::{StreamExt, TryStreamExt};
 use iggy_binary_protocol::PrepareHeader;
 use iggy_common::MAX_MESSAGE_SIZE_UPPER_BYTES;
-use iggy_common::{ConsumerKind, IggyByteSize, IggyError};
-use journal::durable_storage::{DiskStorage, DurableStorage};
+use iggy_common::{ConsumerKind, Durability, IggyByteSize, IggyError};
+use journal::durable_storage::{
+    DIRECTORY_SCAN_BUFFER_BYTES, DurableFile, DurableStorage, OpenMode,
+};
 use journal::local_gate::OwnedLocalGateGuard;
 use journal::superblock::{PingPongSuperblock, SuperblockStore};
 use server_common::SegmentStorage;
@@ -45,11 +46,15 @@ use tracing::warn;
 
 use crate::iggy_index::IGGY_INDEX_SIZE;
 use crate::offset_storage::{
-    OffsetFilePermit, OffsetOpenHint, PersistedOffset, delete_persisted_offset,
-    delete_persisted_offset_with_storage, persist_emptied_marker_with_storage, persist_offset,
-    persist_offset_retained_with_hint, read_offset_max,
+    OffsetFilePermit, OffsetOpenHint, PersistedOffset, delete_persisted_offset_with_storage,
+    persist_emptied_marker_with_storage, persist_offset_retained_with_hint,
+    persist_offset_with_storage, read_offset_max,
 };
-use crate::{IggyIndexWriter, MessagesWriter, Segment};
+use crate::state_transfer::{
+    quarantine_materialization, reclaim_retry_checkpoint_files, remove_if_present,
+    write_retry_checkpoint,
+};
+use crate::{IggyIndexWriter, MessagesWriter, Segment, WalFile, WalStorage};
 
 // Slot cells, Rc headers, the executor task header and completion token storage.
 const IO_CONTROL_ALLOCATION_RESERVE: usize = 4096;
@@ -78,6 +83,24 @@ impl ReadWindow {
     pub(crate) fn clear(&mut self) {
         self.buffered.clear();
         self.direct = None;
+    }
+
+    pub(crate) async fn read_segment(
+        &mut self,
+        file: &crate::WalFile,
+        position: u64,
+        length: usize,
+    ) -> std::io::Result<()> {
+        #[cfg(feature = "simulator")]
+        let file = match file {
+            crate::WalFile::Disk(file) => file,
+            crate::WalFile::Injected(_) => {
+                self.clear();
+                self.direct = Some(file.read_range(position, length).await?);
+                return Ok(());
+            }
+        };
+        self.read(file, position, length).await
     }
 
     pub(crate) async fn read(
@@ -134,6 +157,17 @@ pub struct MaterializationIoResult {
     pub(crate) digest: Option<Box<crate::segment_chain::SegmentDigest>>,
 }
 
+/// The durability policy for one retired segment.
+pub enum SegmentCleanup {
+    /// Persist the optional trim point first, then sync the directory even if an unlink failed.
+    Retention(Option<Box<crate::segment_chain::ChainAppend>>),
+    /// Fail the install on any unlink error other than a missing file.
+    Install {
+        /// A durable backup permits the sweep to sync all removals together.
+        has_backup: bool,
+    },
+}
+
 /// File work that an owner captured for the partition's I/O lane. It runs
 /// without the partition, see [`Self::execute`].
 pub enum PartitionIoJob<SB = PingPongSuperblock> {
@@ -157,10 +191,8 @@ pub enum PartitionIoJob<SB = PingPongSuperblock> {
         namespace: IggyNamespace,
         /// The segment's files, `None` for one it does not have.
         paths: [Option<String>; 3],
-        /// Whether a failed unlink fails the job. Otherwise it is only logged.
-        strict: bool,
-        /// The trim point that must be durable before anything is unlinked.
-        trim: Option<Box<crate::segment_chain::ChainAppend>>,
+        /// The owner that must recover these removals after a crash.
+        cleanup: SegmentCleanup,
     },
     /// Evict one sealed segment, see [`crate::segment_chain::EvictionJob`].
     EvictSegment(Box<crate::segment_chain::EvictionJob>),
@@ -318,6 +350,8 @@ pub struct PartitionIoIdentity {
 /// A job that an owner captured, with what the lane needs to run and settle
 /// it.
 pub struct CapturedPartitionIo<SB> {
+    /// Keep detached I/O on the same filesystem as its partition's WAL.
+    pub storage: WalStorage,
     /// Names the job and the continuation that accepts its result.
     pub identity: PartitionIoIdentity,
     /// The work the lane runs, without the partition.
@@ -346,7 +380,7 @@ pub struct PartitionIoQuiescence {
 pub struct PartitionTeardown {
     pub(crate) io: Rc<PartitionIoQuiescence>,
     pub(crate) persistence: Option<Rc<crate::PartitionPersistence>>,
-    pub(crate) offset_files: Rc<crate::offset_storage::RetainedOffsetFiles<compio::fs::File>>,
+    pub(crate) offset_files: Rc<crate::offset_storage::RetainedOffsetFiles<WalFile>>,
 }
 
 impl PartitionIoQuiescence {
@@ -572,9 +606,9 @@ pub struct PartitionIoResources<SB> {
     superblock: Option<Rc<SB>>,
     messages: Option<Rc<MessagesWriter>>,
     indexes: Option<Rc<IggyIndexWriter>>,
-    file: Option<File>,
+    file: Option<WalFile>,
     permit: Option<Rc<OffsetFilePermit>>,
-    offset_files: Vec<(Option<File>, Option<Rc<OffsetFilePermit>>)>,
+    offset_files: Vec<(Option<WalFile>, Option<Rc<OffsetFilePermit>>)>,
     buffers: Vec<Frozen<4096>>,
 }
 
@@ -640,19 +674,15 @@ impl RetiredSegmentFiles {
     /// Unlink the files and make that durable. Boot refuses an empty segment
     /// with another one after it, so the names must be gone before the
     /// planted segment can be read as part of the log.
-    async fn remove(&self) -> Result<(), IggyError> {
+    async fn remove(&self, storage: &WalStorage) -> Result<(), IggyError> {
         for path in self.paths.iter().flatten() {
-            match compio::fs::remove_file(path).await {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => {
-                    warn!(path, %error, "cannot unlink an empty segment below a gap");
-                    return Err(IggyError::CannotDeleteFile);
-                }
+            if let Err(error) = remove_if_present(storage, Path::new(path)).await {
+                warn!(path, %error, "cannot unlink an empty segment below a gap");
+                return Err(IggyError::CannotDeleteFile);
             }
         }
         if let Some(directory) = &self.directory {
-            crate::state_transfer::fsync_dir(directory)
+            storage.sync_directory(Path::new(directory))
                 .await
                 .map_err(|error| {
                     warn!(directory, %error, "cannot sync the unlink of an empty segment below a gap");
@@ -689,18 +719,10 @@ pub enum TransferFileJob {
     Rename {
         from: std::path::PathBuf,
         to: String,
-        directory: Option<File>,
+        directory: Option<WalFile>,
     },
     IndexDirectory(String),
-    OpenSegment {
-        directory: String,
-        meta: crate::state_transfer::StagedSegmentMeta,
-        segment_size: IggyByteSize,
-        persisted: bool,
-        preallocate: bool,
-        bodies: bool,
-        active: bool,
-    },
+    OpenSegment(OpenSegmentJob),
     CommitOffsets(Vec<String>),
     EmptiedMarker {
         path: String,
@@ -717,9 +739,19 @@ pub enum TransferFileJob {
     },
 }
 
+pub struct OpenSegmentJob {
+    pub(crate) directory: String,
+    pub(crate) meta: crate::state_transfer::StagedSegmentMeta,
+    pub(crate) segment_size: IggyByteSize,
+    pub(crate) durability: Durability,
+    pub(crate) preallocate: bool,
+    pub(crate) bodies: bool,
+    pub(crate) active: bool,
+}
+
 pub enum TransferFileResult {
     Finished(Result<(), crate::state_transfer::PartitionInstallError>),
-    Directory(std::io::Result<File>),
+    Directory(std::io::Result<WalFile>),
     Opened(Result<InstalledSegment, crate::state_transfer::PartitionInstallError>),
     Converged {
         segment: Result<InstalledSegment, IggyError>,
@@ -752,7 +784,7 @@ pub struct OffsetIoJob {
     pub(crate) persisted: bool,
     pub(crate) open_hint: OffsetOpenHint,
     pub(crate) owner: OffsetFileOwner,
-    pub(crate) file: Option<File>,
+    pub(crate) file: Option<WalFile>,
     pub(crate) permit: Option<Rc<OffsetFilePermit>>,
     /// The emptied-table marker this store removes before it writes.
     pub(crate) retired_marker: Option<String>,
@@ -761,7 +793,7 @@ pub struct OffsetIoJob {
 pub struct OffsetIoResult {
     pub(crate) path: String,
     pub(crate) owner: OffsetFileOwner,
-    pub(crate) file: Option<File>,
+    pub(crate) file: Option<WalFile>,
     pub(crate) permit: Option<Rc<OffsetFilePermit>>,
     pub(crate) outcome: Result<PersistedOffset, IggyError>,
     pub(crate) write_error: Option<std::io::Error>,
@@ -949,21 +981,37 @@ impl<SB: SuperblockStore> PartitionIoJob<SB> {
     /// Run the job. It reads and changes only files and what it owns, never
     /// the partition.
     pub async fn execute(self) -> PartitionIoResult {
+        self.execute_with_storage(&WalStorage::default(), &crate::read_runtime::CompioRuntime)
+            .await
+    }
+
+    /// The caller supplies the same storage and timer that drive the partition.
+    pub async fn execute_with_storage(
+        self,
+        storage: &WalStorage,
+        runtime: &dyn crate::ReadRuntime,
+    ) -> PartitionIoResult {
         match self {
             Self::Materialize(job) => PartitionIoResult::Materialize(job.execute().await),
-            Self::OffsetWrite(job) => PartitionIoResult::OffsetWrite(job.execute().await),
-            Self::OffsetBatch(jobs) => PartitionIoResult::OffsetBatch(
-                futures::future::join_all(jobs.into_iter().map(OffsetIoJob::execute)).await,
-            ),
-            Self::OffsetDelete(job) => PartitionIoResult::OffsetDelete(job.execute().await),
-            Self::OffsetDirectories(job) => {
-                PartitionIoResult::OffsetDirectories(job.execute().await)
+            Self::OffsetWrite(job) => {
+                PartitionIoResult::OffsetWrite(job.execute_with_storage(storage).await)
             }
-            Self::SegmentDirectory(path) => PartitionIoResult::SegmentDirectory(
-                DiskStorage::default()
-                    .sync_directory(Path::new(&path))
-                    .await,
+            Self::OffsetBatch(jobs) => PartitionIoResult::OffsetBatch(
+                futures::future::join_all(
+                    jobs.into_iter()
+                        .map(|job| job.execute_with_storage(storage)),
+                )
+                .await,
             ),
+            Self::OffsetDelete(job) => {
+                PartitionIoResult::OffsetDelete(job.execute_with_storage(storage).await)
+            }
+            Self::OffsetDirectories(job) => {
+                PartitionIoResult::OffsetDirectories(job.execute_with_storage(storage).await)
+            }
+            Self::SegmentDirectory(path) => {
+                PartitionIoResult::SegmentDirectory(storage.sync_directory(Path::new(&path)).await)
+            }
             Self::IndexSync(writer) => {
                 let outcome = writer.fsync().await;
                 PartitionIoResult::IndexSync { writer, outcome }
@@ -971,81 +1019,75 @@ impl<SB: SuperblockStore> PartitionIoJob<SB> {
             Self::RemoveSegment {
                 namespace,
                 paths,
-                strict,
-                trim,
+                cleanup,
             } => {
                 // Boxed so the rarely taken append does not grow every job's future.
-                if let Some(trim) = &trim
-                    && let Err(error) = Box::pin(trim.execute()).await
+                if let SegmentCleanup::Retention(Some(trim)) = &cleanup
+                    && let Err(error) = Box::pin(trim.execute(storage)).await
                 {
                     warn!(namespace_raw = namespace.inner(), path = trim.path, %error, "cannot append the trim point before retention unlinks a segment");
                     return PartitionIoResult::SegmentRemoved(Err(IggyError::CannotWriteToFile));
                 }
                 let mut outcome = Ok(());
-                for path in paths.into_iter().flatten() {
-                    match compio::fs::remove_file(&path).await {
-                        Ok(()) => {}
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(error) => {
-                            warn!(namespace_raw = namespace.inner(), %path, %error, "failed to unlink segment file during cleanup");
-                            if strict {
-                                outcome = Err(IggyError::CannotDeleteFile);
-                            }
+                for path in paths.iter().flatten() {
+                    if let Err(error) = remove_if_present(storage, Path::new(path)).await {
+                        warn!(namespace_raw = namespace.inner(), %path, %error, "failed to unlink segment file during cleanup");
+                        if matches!(cleanup, SegmentCleanup::Install { .. }) {
+                            outcome = Err(IggyError::CannotDeleteFile);
                         }
                     }
+                }
+                // With a durable backup the install sweep syncs all removals
+                // together before the first index rename.
+                if !matches!(cleanup, SegmentCleanup::Install { has_backup: true })
+                    && let Some(directory) = paths
+                        .iter()
+                        .flatten()
+                        .next()
+                        .and_then(|path| Path::new(path).parent())
+                    && let Err(error) = storage.sync_directory(directory).await
+                {
+                    warn!(namespace_raw = namespace.inner(), path = %directory.display(), %error, "cannot sync segment cleanup");
+                    return PartitionIoResult::SegmentRemoved(Err(IggyError::CannotSyncFile));
                 }
                 PartitionIoResult::SegmentRemoved(outcome)
             }
             Self::EvictSegment(job) => {
-                PartitionIoResult::SegmentEvicted(Box::pin(job.execute()).await)
+                PartitionIoResult::SegmentEvicted(Box::pin(job.execute(storage)).await)
             }
-            Self::Tiering(job) => PartitionIoResult::Tiering(Box::pin(job.execute()).await),
-            Self::EmptySegment(job) => PartitionIoResult::EmptySegment(job.execute().await),
+            Self::Tiering(job) => PartitionIoResult::Tiering(Box::pin(job.execute(storage)).await),
+            Self::EmptySegment(job) => {
+                PartitionIoResult::EmptySegment(job.execute_with_storage(storage).await)
+            }
             Self::OffsetCleanup {
                 directory,
                 known,
                 retained,
             } => PartitionIoResult::OffsetCleanup(
-                remove_offset_files(&DiskStorage::default(), &directory, known, &retained).await,
+                remove_offset_files(storage, &directory, known, &retained).await,
             ),
             Self::RetryCheckpoint { path, bytes } => PartitionIoResult::RetryCheckpoint(
-                crate::state_transfer::write_retry_checkpoint(&path, bytes).await,
+                write_retry_checkpoint(storage, &path, bytes).await,
             ),
             Self::ReclaimRetryCheckpoints {
                 current,
                 keep_current,
             } => PartitionIoResult::ReclaimRetryCheckpoints(
-                crate::state_transfer::reclaim_retry_checkpoint_files(&current, keep_current).await,
+                reclaim_retry_checkpoint_files(storage, &current, keep_current).await,
             ),
             Self::Quarantine {
                 directory,
                 revision,
                 replicated,
-            } => {
-                let outcome = async {
-                    if replicated {
-                        crate::state_transfer::mark_materialization_missing(&directory, revision)
-                            .await?;
-                    }
-                    // The drain phase settled every WAL and offset writer, and a
-                    // reload would reject canonical transfers against the divergent
-                    // prepare history and consumer offsets left in place.
-                    let fenced = crate::state_transfer::quarantine_partition_files(
-                        &directory,
-                        replicated.then_some(revision),
-                    )
-                    .await?;
-                    crate::state_transfer::quarantine_offsets(&directory, &fenced).await?;
-                    Ok(fenced)
-                }
-                .await;
-                PartitionIoResult::Quarantine(outcome)
-            }
+            } => PartitionIoResult::Quarantine(
+                quarantine_materialization(storage, &directory, replicated.then_some(revision))
+                    .await,
+            ),
             Self::Superblock(job) => PartitionIoResult::Superblock(job.execute().await),
-            Self::Transfer(job) => PartitionIoResult::Transfer(job.execute().await),
+            Self::Transfer(job) => PartitionIoResult::Transfer(job.execute(storage, runtime).await),
             Self::Rotate { target, job } => PartitionIoResult::Rotate {
                 target,
-                outcome: job.execute().await,
+                outcome: job.execute_with_storage(storage).await,
             },
         }
     }
@@ -1118,14 +1160,8 @@ pub fn file_phase_charge<'path, SB: SuperblockStore>(
     paths
         .checked_add(buffers)?
         .checked_add(DIRECTORY_ITERATION_SCRATCH_MAX)?
+        .checked_add(DIRECTORY_SCAN_BUFFER_BYTES)?
         .checked_add(execution_allocation_charge::<SB>()?)
-}
-
-async fn remove_if_present(path: &str) -> std::io::Result<()> {
-    match compio::fs::remove_file(path).await {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        outcome => outcome,
-    }
 }
 
 fn execution_allocation_charge<SB: SuperblockStore>() -> Option<usize> {
@@ -1233,55 +1269,40 @@ impl OffsetCleanupIoResult {
 }
 
 impl TransferFileJob {
-    async fn execute(self) -> TransferFileResult {
+    async fn execute(
+        self,
+        storage: &WalStorage,
+        runtime: &dyn crate::ReadRuntime,
+    ) -> TransferFileResult {
         match self {
             Self::StageOffsets(writes) => TransferFileResult::Finished(
-                crate::state_transfer::stage_offset_writes(&writes).await,
+                crate::state_transfer::stage_offset_writes(storage, runtime, &writes).await,
             ),
             Self::DiscardOffsets(writes) => {
-                crate::state_transfer::discard_offset_writes(&writes).await;
+                crate::state_transfer::discard_offset_writes(storage, &writes).await;
                 TransferFileResult::Finished(Ok(()))
             }
             Self::Backup {
                 directory,
                 begin,
                 synced_files,
-            } => Self::backup(directory, begin, synced_files).await,
+            } => Self::backup(storage, directory, begin, synced_files).await,
             Self::Sweep {
                 directory,
                 keep,
                 bodies,
                 chain,
-            } => Self::sweep(directory, keep, bodies, chain).await,
+            } => Self::sweep(storage, directory, keep, bodies, chain).await,
             Self::Rename {
                 from,
                 to,
                 directory,
-            } => Self::rename(from, to, directory).await,
-            Self::IndexDirectory(path) => Self::sync_index_directory(path).await,
-            Self::OpenSegment {
-                directory,
-                meta,
-                segment_size,
-                persisted,
-                preallocate,
-                bodies,
-                active,
-            } => {
-                Self::open_segment(
-                    directory,
-                    meta,
-                    segment_size,
-                    persisted,
-                    preallocate,
-                    bodies,
-                    active,
-                )
-                .await
-            }
-            Self::CommitOffsets(paths) => Self::commit_offsets(paths).await,
+            } => Self::rename(storage, from, to, directory).await,
+            Self::IndexDirectory(path) => Self::sync_index_directory(storage, path).await,
+            Self::OpenSegment(job) => Self::open_segment(storage, job).await,
+            Self::CommitOffsets(paths) => Self::commit_offsets(storage, paths).await,
             Self::EmptiedMarker { path, emptied_at } => TransferFileResult::Finished(
-                persist_emptied_marker_with_storage(&DiskStorage::default(), &path, emptied_at)
+                persist_emptied_marker_with_storage(storage, &path, emptied_at)
                     .await
                     .map_err(|source| {
                         crate::state_transfer::PartitionInstallError::OffsetPersistence {
@@ -1291,7 +1312,7 @@ impl TransferFileJob {
                     }),
             ),
             Self::ClearMissing(path) => TransferFileResult::Finished(
-                crate::state_transfer::clear_materialization_missing(&path)
+                crate::state_transfer::clear_missing_with_storage(storage, &path)
                     .await
                     .map_err(
                         |source| crate::state_transfer::PartitionInstallError::SwapIo {
@@ -1310,15 +1331,19 @@ impl TransferFileJob {
                 let mut stranded = None;
                 let mut released =
                     Vec::with_capacity(stranded_offsets.iter().map(HashSet::len).sum());
-                let outcome = Self::converge(
-                    &directory,
-                    offset_directories,
-                    emptied_marker.as_deref(),
-                    &mut stranded_offsets,
-                    &mut stranded,
-                    &mut released,
-                    segment,
-                )
+                let outcome = async {
+                    Self::clear_offsets(
+                        storage,
+                        runtime,
+                        offset_directories,
+                        emptied_marker.as_deref(),
+                        &mut stranded_offsets,
+                        &mut stranded,
+                        &mut released,
+                    )
+                    .await?;
+                    Self::converge(storage, &directory, segment).await
+                }
                 .await;
                 TransferFileResult::Converged {
                     segment: outcome,
@@ -1330,15 +1355,20 @@ impl TransferFileJob {
     }
 
     async fn backup(
+        storage: &WalStorage,
         directory: String,
         begin: bool,
         synced_files: std::collections::BTreeSet<std::path::PathBuf>,
     ) -> TransferFileResult {
         let path = std::path::Path::new(&directory);
         let outcome = if begin {
-            crate::install_backup::begin(path, &synced_files).await
+            crate::install_backup::begin_with_storage(path, &synced_files, storage)
+                .await
+                .note_descriptor_exhaustion(|| format!("starting an install in {directory}"))
         } else {
-            crate::install_backup::finish(path).await
+            crate::install_backup::finish_with_storage(path, storage)
+                .await
+                .note_descriptor_exhaustion(|| format!("finishing an install in {directory}"))
         };
         TransferFileResult::Finished(outcome.map_err(|source| {
             crate::state_transfer::PartitionInstallError::SwapIo {
@@ -1349,26 +1379,36 @@ impl TransferFileJob {
     }
 
     async fn sweep(
+        storage: &WalStorage,
         directory: String,
         keep: Vec<std::path::PathBuf>,
         bodies: bool,
         chain: Option<Vec<u8>>,
     ) -> TransferFileResult {
-        crate::state_transfer::sweep_staging_except(&directory, keep.into_iter().collect()).await;
+        crate::state_transfer::sweep_staging_except(
+            storage,
+            &directory,
+            keep.into_iter().collect(),
+        )
+        .await;
         let outcome = async {
             if bodies {
-                crate::state_transfer::remove_public_segment_files(&directory).await?;
+                crate::state_transfer::remove_public_segment_files(storage, &directory).await?;
             }
             // The chain describes the segments the install replaces.
             match chain {
                 Some(bytes) => {
-                    crate::segment_chain::replace_chain(&directory, bytes).await?;
+                    crate::segment_chain::replace_chain(storage, &directory, bytes).await?;
                 }
                 None => {
-                    remove_if_present(&crate::segment_chain::chain_path(&directory)).await?;
+                    remove_if_present(
+                        storage,
+                        Path::new(&crate::segment_chain::chain_path(&directory)),
+                    )
+                    .await?;
                 }
             }
-            crate::state_transfer::fsync_dir(&directory).await
+            storage.sync_directory(Path::new(&directory)).await
         }
         .await;
         TransferFileResult::Finished(outcome.map_err(|source| {
@@ -1380,12 +1420,13 @@ impl TransferFileJob {
     }
 
     async fn rename(
+        storage: &WalStorage,
         from: std::path::PathBuf,
         to: String,
-        directory: Option<File>,
+        directory: Option<WalFile>,
     ) -> TransferFileResult {
         let outcome = async {
-            compio::fs::rename(from, &to).await?;
+            storage.rename(&from, Path::new(&to)).await?;
             if let Some(directory) = directory {
                 directory.sync_all().await?;
             }
@@ -1397,9 +1438,10 @@ impl TransferFileJob {
         }))
     }
 
-    async fn sync_index_directory(path: String) -> TransferFileResult {
+    async fn sync_index_directory(storage: &WalStorage, path: String) -> TransferFileResult {
         let outcome = async {
-            let directory = File::open(&path)
+            let directory = storage
+                .open(Path::new(&path), OpenMode::Read)
                 .await
                 .note_descriptor_exhaustion(|| format!("opening directory {path}"))?;
             directory.sync_all().await?;
@@ -1409,33 +1451,32 @@ impl TransferFileJob {
         TransferFileResult::Directory(outcome)
     }
 
-    #[expect(
-        clippy::fn_params_excessive_bools,
-        reason = "the four flags are the fields of `TransferFileJob::OpenSegment`, which its one \
-                  builder in the install sets independently"
-    )]
-    async fn open_segment(
-        directory: String,
-        meta: crate::state_transfer::StagedSegmentMeta,
-        segment_size: IggyByteSize,
-        persisted: bool,
-        preallocate: bool,
-        bodies: bool,
-        active: bool,
-    ) -> TransferFileResult {
+    async fn open_segment(backend: &WalStorage, job: OpenSegmentJob) -> TransferFileResult {
+        let OpenSegmentJob {
+            directory,
+            meta,
+            segment_size,
+            durability,
+            preallocate,
+            bodies,
+            active,
+        } = job;
+        let persisted = durability.is_persisted();
         let log_path = format!("{directory}/{:020}.log", meta.start_offset);
         let index_path = format!("{directory}/{:020}.index", meta.start_offset);
         let outcome = async {
             let open = || async {
                 if bodies {
-                    let actual = compio::fs::metadata(&log_path)
+                    let actual = backend
+                        .metadata(Path::new(&log_path))
                         .await
                         .map_err(|_| IggyError::CannotReadFileMetadata)?
-                        .len();
+                        .length;
                     if actual != meta.size {
                         return Err(IggyError::SegmentSizeMismatchAtOpen(actual, meta.size));
                     }
-                    SegmentStorage::with_read_only_messages(
+                    crate::partition_storage::wal_segment_storage(
+                        backend,
                         &log_path,
                         &index_path,
                         meta.index_size,
@@ -1463,15 +1504,9 @@ impl TransferFileJob {
                     .messages_size
                     .clone()
                     .ok_or(IggyError::CannotReadFile)?;
+                let reserve = preallocate.then_some(segment_size);
                 Some(Rc::new(
-                    MessagesWriter::new(
-                        &log_path,
-                        counter,
-                        persisted,
-                        true,
-                        preallocate.then_some(segment_size),
-                    )
-                    .await?,
+                    MessagesWriter::new(&log_path, counter, persisted, true, reserve).await?,
                 ))
             } else {
                 None
@@ -1482,7 +1517,14 @@ impl TransferFileJob {
                     .clone()
                     .ok_or(IggyError::CannotReadFile)?;
                 Some(Rc::new(
-                    IggyIndexWriter::new(&index_path, counter, persisted, true).await?,
+                    IggyIndexWriter::new_with_storage(
+                        backend,
+                        &index_path,
+                        counter,
+                        persisted,
+                        true,
+                    )
+                    .await?,
                 ))
             } else {
                 None
@@ -1513,9 +1555,9 @@ impl TransferFileJob {
         }))
     }
 
-    async fn commit_offsets(paths: Vec<String>) -> TransferFileResult {
+    async fn commit_offsets(storage: &WalStorage, paths: Vec<String>) -> TransferFileResult {
         let results = futures::future::join_all(paths.into_iter().map(|path| async move {
-            crate::offset_storage::commit_offset_replacement(&path)
+            crate::offset_storage::commit_offset_replacement(storage, &path)
                 .await
                 .map_err(
                     |source| crate::state_transfer::PartitionInstallError::OffsetPersistence {
@@ -1528,25 +1570,24 @@ impl TransferFileJob {
         TransferFileResult::Finished(results.into_iter().try_for_each(std::convert::identity))
     }
 
-    async fn converge(
-        directory: &str,
+    async fn clear_offsets(
+        storage: &WalStorage,
+        runtime: &dyn crate::ReadRuntime,
         offset_directories: [Option<String>; ConsumerKind::COUNT],
         emptied_marker: Option<&str>,
         stranded_offsets: &mut [HashSet<u32>; ConsumerKind::COUNT],
         stranded: &mut Option<(ConsumerKind, u32)>,
         released: &mut Vec<(ConsumerKind, u32)>,
-        segment: SegmentIoJob,
-    ) -> Result<InstalledSegment, IggyError> {
+    ) -> Result<(), IggyError> {
         // First, because convergence discards the history the marker
         // describes, and an emptied table must not keep it.
         if let Some(marker) = emptied_marker {
-            persist_emptied_marker_with_storage(&DiskStorage::default(), marker, 0).await?;
+            persist_emptied_marker_with_storage(storage, marker, 0).await?;
         }
         for (kind, offset_directory) in offset_directories.into_iter().enumerate() {
             let Some(offset_directory) = offset_directory else {
                 continue;
             };
-            let storage = DiskStorage::default();
             let entries =
                 futures::stream::once(storage.regular_files(Path::new(&offset_directory)))
                     .try_flatten();
@@ -1563,10 +1604,11 @@ impl TransferFileJob {
                     continue;
                 };
                 if let Some(id) = crate::state_transfer::numeric_offset_id(path) {
-                    if let Err(error) = crate::state_transfer::retry_offset_mutation(|| {
-                        crate::offset_storage::delete_persisted_offset(path)
-                    })
-                    .await
+                    if let Err(error) =
+                        crate::state_transfer::retry_offset_mutation(runtime, || {
+                            delete_persisted_offset_with_storage(storage, path)
+                        })
+                        .await
                     {
                         *stranded = Some((ConsumerKind::ALL[kind], id));
                         return Err(error);
@@ -1580,50 +1622,57 @@ impl TransferFileJob {
                     .is_some_and(|name| {
                         crate::offset_storage::offset_replacement_id(name).is_some()
                     })
-                    && let Err(error) = compio::fs::remove_file(path).await
+                    && let Err(error) = storage.remove_file(Path::new(path)).await
                 {
                     warn!(%path, %error, "cannot remove abandoned offset replacement during convergence");
                 }
             }
-            match crate::state_transfer::fsync_dir(&offset_directory).await {
+            match storage.sync_directory(Path::new(&offset_directory)).await {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(_) => return Err(IggyError::CannotSyncFile),
             }
         }
-        // TODO: Bound off-shard segment enumeration while preserving symlink cleanup.
-        for entry in std::fs::read_dir(directory).map_err(|_| IggyError::CannotReadPartitions)? {
-            let entry = entry.map_err(|_| IggyError::CannotReadPartitions)?;
-            let path = entry.path();
-            if path.to_str().is_some_and(|path| {
-                [
-                    ".log",
-                    ".index",
-                    crate::state_transfer::STAGING_SUFFIX,
-                    crate::segment_anchor::ANCHOR_SUFFIX,
-                    crate::segment_chain::CHAIN_FILE,
-                ]
-                .iter()
-                .any(|suffix| path.ends_with(suffix))
-            }) {
-                match compio::fs::remove_file(path).await {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(_) => return Err(IggyError::CannotDeleteFile),
-                }
+        Ok(())
+    }
+
+    async fn converge(
+        storage: &WalStorage,
+        directory: &str,
+        segment: SegmentIoJob,
+    ) -> Result<InstalledSegment, IggyError> {
+        let directory = Path::new(directory);
+        let mut entries = storage
+            .entries_with_links(directory)
+            .await
+            .map_err(|_| IggyError::CannotReadPartitions)?;
+        while let Some(entry) = entries
+            .try_next()
+            .await
+            .map_err(|_| IggyError::CannotReadPartitions)?
+        {
+            let path = directory.join(entry.name);
+            if crate::state_transfer::is_partition_artifact(&path) {
+                remove_if_present(storage, &path)
+                    .await
+                    .map_err(|_| IggyError::CannotDeleteFile)?;
             }
         }
-        crate::state_transfer::fsync_dir(directory)
+        storage
+            .sync_directory(directory)
             .await
             .map_err(|_| IggyError::CannotSyncFile)?;
-        segment.execute().await
+        segment.execute_with_storage(storage).await
     }
 }
 
 impl SegmentIoJob {
-    pub(crate) async fn execute(self) -> Result<InstalledSegment, IggyError> {
+    pub(crate) async fn execute_with_storage(
+        self,
+        backend: &WalStorage,
+    ) -> Result<InstalledSegment, IggyError> {
         if let Some(append) = &self.chain_append {
-            append.execute().await.map_err(|error| {
+            append.execute(backend).await.map_err(|error| {
                 warn!(path = append.path, %error, "cannot append the sealed segment's chain record");
                 IggyError::CannotWriteToFile
             })?;
@@ -1632,7 +1681,7 @@ impl SegmentIoJob {
             writer.fsync().await?;
         }
         if let Some(retired) = &self.retired {
-            retired.remove().await?;
+            retired.remove(backend).await?;
         }
         let Self {
             messages_path,
@@ -1645,7 +1694,8 @@ impl SegmentIoJob {
             ..
         } = self;
         let storage = if segment_bodies {
-            SegmentStorage::with_read_only_messages(
+            crate::partition_storage::wal_segment_storage(
+                backend,
                 &messages_path,
                 &index_path,
                 0,
@@ -1681,9 +1731,15 @@ impl SegmentIoJob {
             .clone()
             .ok_or_else(|| IggyError::CannotCreateSegmentIndexFile(index_path.clone()))?;
         let index_writer = Rc::new(
-            IggyIndexWriter::new(&index_path, index_size_bytes, persisted, false)
-                .await
-                .map_err(|_| IggyError::CannotCreateSegmentIndexFile(index_path))?,
+            IggyIndexWriter::new_with_storage(
+                backend,
+                &index_path,
+                index_size_bytes,
+                persisted,
+                false,
+            )
+            .await
+            .map_err(|_| IggyError::CannotCreateSegmentIndexFile(index_path))?,
         );
         Ok(InstalledSegment {
             segment: Segment::new(start_offset, segment_size),
@@ -1705,15 +1761,15 @@ impl<SB: SuperblockStore> SuperblockIoJob<SB> {
 }
 
 impl OffsetIoJob {
-    pub(crate) async fn execute(mut self) -> OffsetIoResult {
+    pub(crate) async fn execute_with_storage(mut self, storage: &WalStorage) -> OffsetIoResult {
         let value = async {
             // A lost store file must not leave an older marker claiming the
             // table is empty. Keep marker removal strict before writing it.
             if let Some(marker) = &self.retired_marker {
-                persist_emptied_marker_with_storage(&DiskStorage::default(), marker, 0).await?;
+                persist_emptied_marker_with_storage(storage, marker, 0).await?;
             }
             if self.fold_max {
-                read_offset_max(&self.path, self.offset).await
+                read_offset_max(storage, &self.path, self.offset).await
             } else {
                 Ok(PersistedOffset {
                     offset: self.offset,
@@ -1727,6 +1783,7 @@ impl OffsetIoJob {
             Ok(value) if value.written => match self.owner {
                 OffsetFileOwner::Wal | OffsetFileOwner::Workerless => {
                     match persist_offset_retained_with_hint(
+                        storage,
                         &self.path,
                         value.offset,
                         self.file.take(),
@@ -1740,7 +1797,7 @@ impl OffsetIoJob {
                             {
                                 // Checkpoint cannot retain this inode when the handle budget is full.
                                 match result {
-                                    Ok(()) => file.sync_data().await,
+                                    Ok(()) => DurableFile::sync(&file).await,
                                     Err(error) => Err(error),
                                 }
                             } else {
@@ -1756,7 +1813,7 @@ impl OffsetIoJob {
                     }
                 }
                 OffsetFileOwner::Uncached => {
-                    persist_offset(&self.path, value.offset, self.persisted)
+                    persist_offset_with_storage(storage, &self.path, value.offset, self.persisted)
                         .await
                         .map(|()| value)
                 }
@@ -1775,14 +1832,16 @@ impl OffsetIoJob {
 }
 
 impl OffsetDeleteIoJob {
-    pub(crate) async fn execute(self) -> Result<bool, IggyError> {
-        let removed = delete_persisted_offset(&self.path).await?;
+    pub(crate) async fn execute_with_storage(
+        self,
+        storage: &WalStorage,
+    ) -> Result<bool, IggyError> {
+        let removed = delete_persisted_offset_with_storage(storage, &self.path).await?;
         // A missing marker after restart loses empty-table transfer proof, not
         // the committed delete. Replay may find the key already absent and
         // cannot be relied on to recreate the marker.
         if let Some((marker, op)) = &self.emptied_marker
-            && let Err(error) =
-                persist_emptied_marker_with_storage(&DiskStorage::default(), marker, *op).await
+            && let Err(error) = persist_emptied_marker_with_storage(storage, marker, *op).await
         {
             warn!(%marker, op, %error, "could not persist emptied offset table marker");
         }
@@ -1791,7 +1850,10 @@ impl OffsetDeleteIoJob {
 }
 
 impl OffsetDirectoriesIoJob {
-    pub(crate) async fn execute(self) -> OffsetDirectoriesIoResult {
+    pub(crate) async fn execute_with_storage(
+        self,
+        storage: &WalStorage,
+    ) -> OffsetDirectoriesIoResult {
         let mut result = OffsetDirectoriesIoResult {
             attempted: self.attempted,
             synced: [false; ConsumerKind::COUNT],
@@ -1810,7 +1872,7 @@ impl OffsetDirectoriesIoJob {
             let Some(path) = path else {
                 continue;
             };
-            match crate::state_transfer::fsync_dir(path).await {
+            match storage.sync_directory(Path::new(path)).await {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => {
@@ -1834,7 +1896,7 @@ impl OffsetDirectoriesIoJob {
             if parents[..index].contains(&Some(parent)) {
                 continue;
             }
-            let synced = match crate::state_transfer::fsync_dir(parent).await {
+            let synced = match storage.sync_directory(Path::new(parent)).await {
                 Ok(()) => true,
                 Err(error) => {
                     warn!(%error, path = parent, "consumer offset parent directory sync failed");
@@ -1855,7 +1917,7 @@ impl OffsetDirectoriesIoJob {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use journal::durable_storage::{OpenMode, RegularFiles, StorageEntry};
+    use journal::durable_storage::{DiskStorage, RegularFiles, StorageEntry};
     use server_common::iobuf::Owned;
 
     struct FailedOffsetScan;
@@ -1922,7 +1984,10 @@ mod tests {
             emptied_marker: Some((marker.to_str().unwrap().to_owned(), 9)),
         };
 
-        assert_eq!(job.execute().await, Ok(true));
+        assert_eq!(
+            job.execute_with_storage(&WalStorage::default()).await,
+            Ok(true)
+        );
         assert!(!offset.exists());
         assert!(marker.is_dir());
     }
@@ -1947,7 +2012,9 @@ mod tests {
         };
 
         assert_eq!(
-            job.execute().await.outcome,
+            job.execute_with_storage(&WalStorage::default())
+                .await
+                .outcome,
             Err(IggyError::CannotDeleteConsumerOffsetFile(marker_path))
         );
         assert!(!offset.exists());
@@ -1967,7 +2034,7 @@ mod tests {
         };
 
         assert_eq!(
-            job.execute().await,
+            job.execute_with_storage(&WalStorage::default()).await,
             Err(IggyError::CannotDeleteConsumerOffsetFile(path))
         );
         assert!(offset.is_dir());
@@ -2063,7 +2130,7 @@ mod tests {
                 retired: None,
             },
         }
-        .execute()
+        .execute(&WalStorage::default(), &crate::read_runtime::CompioRuntime)
         .await;
         let TransferFileResult::Converged {
             segment,

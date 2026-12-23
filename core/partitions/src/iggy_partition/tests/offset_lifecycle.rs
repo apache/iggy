@@ -563,7 +563,7 @@ async fn given_in_flight_sealed_poll_when_state_is_installed_should_wipe_its_rea
         remote: None,
         object_prefix: None,
         index_fetches: IndexFetchFence::detached(),
-        disk_io: server_common::disk_io::DiskIo::Buffered,
+        local: crate::poll_plan::LocalReads::default(),
         cache: None,
         next_segment: None,
         cut: false,

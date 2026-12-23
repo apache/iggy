@@ -15,22 +15,25 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Poll readback oracle.
+//! Check data acknowledged by sends and returned by polls.
 //!
 //! Every message a poll serves must be committed: when the reply arrives, some
 //! live replica of the same partition incarnation must hold a committed prefix
 //! that covers it, and at quiesce the committed log must hold the same message at
 //! the same offset. Two polls that read one offset of one incarnation must agree.
 
+mod files;
+
 use std::collections::BTreeMap;
-use std::collections::btree_map::Entry;
 use std::hash::{DefaultHasher, Hasher};
 
+use bytes::Buf;
 use consensus::PartitionsHandle;
-use iggy_binary_protocol::Operation;
-use iggy_binary_protocol::responses::messages::PollMessagesResponse;
+use iggy_binary_protocol::responses::messages::{PollMessagesResponse, SendMessagesResponse};
+use iggy_binary_protocol::{Operation, ReplyHeader, RoutedRequestHeader, WireDecode};
 use partitions::IggyPartition;
-use server_common::send_messages::decode_prepare_slice_trusted;
+use server_common::Message;
+use server_common::send_messages::{BatchRef, decode_batch_slice, decode_prepare_slice};
 use server_common::sharding::IggyNamespace;
 
 use crate::Simulator;
@@ -38,6 +41,14 @@ use crate::bus::SharedSimOutbox;
 use crate::deps::SimSuperblock;
 
 type SimPartition = IggyPartition<SharedSimOutbox, SimSuperblock>;
+
+/// A successful send can omit the confirmation. The simulator still supplies
+/// a unique message id, so that acknowledgement remains checkable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Confirmation {
+    Offset(u64),
+    MessageId(u128),
+}
 
 /// One message as a poll or the committed log holds it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,11 +109,17 @@ pub struct PollStats {
     pub owner_changes: u64,
 }
 
-/// Served messages, keyed by partition incarnation and offset, and the checks
-/// that they were committed.
+/// The client's observations survive independently of all replicas.
+#[derive(Debug, Default)]
+struct Observations {
+    served: BTreeMap<u64, Served>,
+    acknowledged: BTreeMap<Confirmation, Served>,
+}
+
+/// Served and acknowledged messages, keyed by partition incarnation.
 #[derive(Debug, Default)]
 pub struct PollReadback {
-    observed: BTreeMap<(IggyNamespace, u64, u64), Served>,
+    observations: BTreeMap<(IggyNamespace, u64), Observations>,
     pending: Vec<PendingPoll>,
     /// Epoch each in-flight poll was built in, by `(client, request)`.
     built: BTreeMap<(u128, u64), u64>,
@@ -134,6 +151,41 @@ impl PollReadback {
         if liveness != self.liveness {
             self.liveness = liveness;
             self.epoch += 1;
+        }
+    }
+
+    pub(super) fn note_acknowledged(
+        &mut self,
+        request: &Message<RoutedRequestHeader>,
+        reply: &Message<ReplyHeader>,
+    ) {
+        let base = if reply.body().is_empty() {
+            None
+        } else {
+            SendMessagesResponse::decode_from(reply.body())
+                .expect("a successful send reply must decode")
+                .confirmations
+                .first()
+                .map(|entry| entry.base_offset)
+        };
+        let namespace = IggyNamespace::from_raw(request.header().group);
+        let mut body = request.body();
+        let metadata_len = body.get_u32_le() as usize;
+        let batch =
+            decode_batch_slice(&body[metadata_len..]).expect("the client sent a valid batch");
+        let key = (namespace, reply.header().partition_incarnation);
+        let observations = self.observations.entry(key).or_default();
+        for message in &batch {
+            let confirmation = base.map_or(Confirmation::MessageId(message.header.id), |base| {
+                Confirmation::Offset(base + u64::from(message.header.offset_delta))
+            });
+            let sent = Served::new(message.header.id, message.payload);
+            if let Some(previous) = observations.acknowledged.insert(confirmation, sent) {
+                assert_eq!(
+                    sent, previous,
+                    "different sends acknowledged at {key:?} {confirmation:?}"
+                );
+            }
         }
     }
 
@@ -193,18 +245,17 @@ impl PollReadback {
                 message.offset, key.0, key.1,
             );
             let served = Served::new(message.id, message.payload);
-            match self.observed.entry((namespace, incarnation, next)) {
-                Entry::Vacant(slot) => {
-                    slot.insert(served);
-                }
-                Entry::Occupied(slot) => assert_eq!(
-                    *slot.get(),
-                    served,
+            let observations = self
+                .observations
+                .entry((namespace, incarnation))
+                .or_default();
+            if let Some(previous) = observations.served.insert(next, served) {
+                assert_eq!(
+                    previous, served,
                     "two polls of {namespace:?} incarnation {incarnation} disagree on offset \
                      {next} (client={}, request={}, seed={seed:#x})",
-                    key.0,
-                    key.1,
-                ),
+                    key.0, key.1,
+                );
             }
             next += 1;
         }
@@ -253,7 +304,6 @@ impl PollReadback {
         self.observe_liveness(sim);
         for poll in std::mem::take(&mut self.pending) {
             let mut covered = false;
-            let mut unknown = false;
             for replica_idx in 0..sim.replica_count {
                 if sim.is_crashed(replica_idx) {
                     continue;
@@ -262,17 +312,14 @@ impl PollReadback {
                 else {
                     continue;
                 };
-                match committed_end(partition) {
-                    Some(end) => covered |= end >= poll.end,
-                    None => unknown = true,
-                }
+                covered |= partition.offset_frontier() >= poll.end;
             }
             if covered {
                 self.stats.polls_compared += 1;
                 continue;
             }
             assert!(
-                unknown || poll.epoch != self.epoch,
+                poll.epoch != self.epoch,
                 "a poll of {:?} incarnation {} served offsets below {} that no live replica \
                  has committed (client={}, request={}, seed={seed:#x})",
                 poll.namespace,
@@ -285,33 +332,44 @@ impl PollReadback {
         }
     }
 
-    /// Compare every served message with the committed log of each live replica
-    /// that retains it in the journal or repair ring, after the drain. Missing
-    /// historical bytes are counted as unverifiable; lagging replicas may have
-    /// shorter committed prefixes.
+    /// Compare acknowledged sends and served messages with every live copy of
+    /// their partition incarnation after the drain. Segment files supply the
+    /// installed prefix and the journal supplies the unflushed tail.
     ///
     /// # Panics
-    /// If a replica committed different content at a served offset, or every live
-    /// replica of the incarnation committed less than a served offset.
+    /// If a replica lost an acknowledged message, committed different content
+    /// at a served offset, or no live copy committed that offset.
     pub fn assert_served_committed(&mut self, sim: &Simulator, seed: u64) {
-        self.check_served(sim, seed);
-        let mut logs: BTreeMap<(u8, IggyNamespace), Option<CommittedLog>> = BTreeMap::new();
-        for (&(namespace, incarnation, offset), served) in &self.observed {
-            let mut hosts = 0;
-            let mut found = false;
-            let mut short = 0;
-            let mut unavailable = false;
-            for replica_idx in 0..sim.replica_count {
-                if sim.is_crashed(replica_idx) {
-                    continue;
-                }
-                let log = logs
-                    .entry((replica_idx, namespace))
-                    .or_insert_with(|| CommittedLog::read(sim, replica_idx, namespace, seed));
-                let Some(log) = log.as_ref().filter(|log| log.incarnation == incarnation) else {
-                    continue;
+        self.assert_committed_data(sim, &[], seed);
+    }
+}
+
+impl Observations {
+    fn assert_committed(
+        &self,
+        namespace: IggyNamespace,
+        incarnation: u64,
+        logs: &[(u8, CommittedLog)],
+        stats: &mut PollStats,
+        seed: u64,
+    ) {
+        for (&confirmation, sent) in &self.acknowledged {
+            for (replica, log) in logs {
+                let committed = match confirmation {
+                    Confirmation::Offset(offset) => log.messages.get(&offset),
+                    Confirmation::MessageId(id) => log.messages.values().find(|msg| msg.id == id),
                 };
-                hosts += 1;
+                assert_eq!(
+                    committed,
+                    Some(sent),
+                    "replica {replica} lost acknowledged data at {namespace:?} incarnation {incarnation} {confirmation:?} (seed={seed:#x})"
+                );
+            }
+        }
+        for (&offset, served) in &self.served {
+            let mut matches = 0;
+            let mut short = 0;
+            for (replica_idx, log) in logs {
                 if let Some(committed) = log.messages.get(&offset) {
                     assert_eq!(
                         committed, served,
@@ -319,24 +377,21 @@ impl PollReadback {
                          {namespace:?} incarnation {incarnation} than a poll served \
                          (seed={seed:#x})",
                     );
-                    found = true;
-                } else {
-                    unavailable = true;
-                    if log.complete && log.end <= offset {
-                        short += 1;
-                    }
+                    matches += 1;
+                } else if log.end <= offset {
+                    short += 1;
                 }
             }
             assert!(
-                hosts == 0 || short < hosts,
+                logs.is_empty() || short < logs.len(),
                 "a poll served offset {offset} of {namespace:?} incarnation {incarnation}, \
                  but no live replica committed it (seed={seed:#x})",
             );
-            if found {
-                self.stats.messages_compared_at_quiesce += 1;
+            if matches > 0 {
+                stats.messages_compared_at_quiesce += 1;
             }
-            if hosts == 0 || unavailable {
-                self.stats.messages_unverifiable_at_quiesce += 1;
+            if logs.is_empty() || matches < logs.len() {
+                stats.messages_unverifiable_at_quiesce += 1;
             }
         }
     }
@@ -357,28 +412,14 @@ fn hosted(
         .filter(|partition| partition.created_revision() == incarnation)
 }
 
-/// One past the last offset of the newest committed send, `Some(0)` when nothing
-/// was sent, or `None` when the journal no longer holds a committed op it needs.
-fn committed_end(partition: &SimPartition) -> Option<u64> {
-    let journal = &partition.log.journal().inner;
-    for op in (1..=partition.consensus().commit_min()).rev() {
-        if journal.repair_header(op)?.operation != Operation::SendMessages {
-            continue;
-        }
-        let entry = journal.repair_entry(op)?;
-        let batch = decode_prepare_slice_trusted(entry.as_slice()).ok()?;
-        return Some(batch.header.base_offset + u64::from(batch.header.message_count));
-    }
-    Some(0)
-}
-
 /// The committed messages one replica holds for a namespace.
 struct CommittedLog {
     incarnation: u64,
+    applied_op: u64,
     messages: BTreeMap<u64, Served>,
+    batches: BTreeMap<u64, u64>,
     /// One past the highest committed offset.
     end: u64,
-    complete: bool,
 }
 
 impl CommittedLog {
@@ -389,36 +430,61 @@ impl CommittedLog {
             .partitions()
             .peek_by_ns(&namespace)?;
         let journal = &partition.log.journal().inner;
-        let mut messages = BTreeMap::new();
-        let mut end = 0;
-        let mut retained = 0;
-        let mut complete = true;
-        for (op, header) in journal.repair_headers_in(1..=partition.consensus().commit_min()) {
-            retained += 1;
+        let mut log = Self {
+            incarnation: partition.created_revision(),
+            applied_op: partition.consensus().commit_min(),
+            messages: BTreeMap::new(),
+            batches: BTreeMap::new(),
+            end: 0,
+        };
+        log.read_segments(sim, replica_idx, namespace, partition, seed);
+        for (op, header) in journal.repair_headers_in(1..=log.applied_op) {
             if header.operation != Operation::SendMessages {
                 continue;
             }
             let Some(entry) = journal.repair_entry(op) else {
-                complete = false;
                 continue;
             };
-            let batch = decode_prepare_slice_trusted(entry.as_slice()).unwrap_or_else(|error| {
+            let batch = decode_prepare_slice(entry.as_slice()).unwrap_or_else(|error| {
                 panic!(
                     "replica {replica_idx} holds committed op {op} of {namespace:?} whose batch \
                      does not decode: {error:?} (seed={seed:#x})"
                 )
             });
-            for message in &batch {
-                let offset = batch.header.base_offset + u64::from(message.header.offset_delta);
-                messages.insert(offset, Served::new(message.header.id, message.payload));
-                end = end.max(offset + 1);
-            }
+            log.record_batch(&batch, replica_idx, namespace, seed);
         }
-        Some(Self {
-            incarnation: partition.created_revision(),
-            messages,
-            end,
-            complete: complete && retained == partition.consensus().commit_min(),
-        })
+        assert_eq!(
+            log.end,
+            partition.offset_frontier(),
+            "replica {replica_idx} data differs from its applied offset frontier at {namespace:?} (seed={seed:#x})"
+        );
+        Some(log)
+    }
+
+    fn record_batch(
+        &mut self,
+        batch: &BatchRef<'_>,
+        replica: u8,
+        namespace: IggyNamespace,
+        seed: u64,
+    ) {
+        let base = batch.header.base_offset;
+        if let Some(digest) = self.batches.insert(base, batch.header.batch_checksum) {
+            assert_eq!(
+                digest, batch.header.batch_checksum,
+                "replica {replica} journal and segment disagree at {namespace:?} offset {base} (seed={seed:#x})"
+            );
+        }
+        for message in batch {
+            let offset = base + u64::from(message.header.offset_delta);
+            let value = Served::new(message.header.id, message.payload);
+            if let Some(previous) = self.messages.insert(offset, value) {
+                assert_eq!(
+                    value, previous,
+                    "replica {replica} holds different data at {namespace:?} offset {offset} (seed={seed:#x})"
+                );
+            }
+            self.end = self.end.max(offset + 1);
+        }
     }
 }

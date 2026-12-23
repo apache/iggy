@@ -840,6 +840,9 @@ pub struct SimSnapshot {}
 #[derive(Debug, Default)]
 pub struct SimSuperblock {
     latest: RefCell<Option<Vec<u8>>>,
+    /// The partition initialization record survives loss of its WAL directory.
+    /// A crash can leave an allocated store before the first build completes.
+    pub(crate) partition_initialized: Cell<bool>,
     /// Fault injection: when set, every [`SuperblockStore::write`] errors and
     /// persists nothing, so `persist_superblock_if_needed` returns `false` and the
     /// shard withholds the view-scoped send. Proves the split-brain gate, that a

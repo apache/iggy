@@ -31,9 +31,9 @@ use iggy_binary_protocol::{
 };
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
+use partitions::WalStorage;
 use partitions::state_transfer::{PartitionStateTransferOffer, TransferPeer};
 use partitions::{IggyPartition, PartitionsConfig};
-use server_common::disk_io::DiskIo;
 use server_common::sharding::{IggyNamespace, PartitionLocation};
 use server_common::{Message, MessageBag};
 use std::rc::Rc;
@@ -451,6 +451,10 @@ where
                         .remove(&header.group);
                 }
                 let transient = reason.transient();
+                #[cfg(feature = "simulator")]
+                if let Some(history) = self.transfer_history.get() {
+                    history.refused(partition.consensus(), requester, header.nonce, &reason);
+                }
                 tracing::info!(
                     target: "shard",
                     shard = self.id,
@@ -669,7 +673,7 @@ where
                                 entry,
                                 cache_whole,
                                 len,
-                                partition.disk_io(),
+                                partition.storage(),
                             ),
                         );
                         return;
@@ -1145,12 +1149,12 @@ async fn read_partition_chunk(
     entry: consensus::StateArtifact,
     cache_whole: bool,
     len: usize,
-    disk_io: DiskIo,
+    storage: WalStorage,
 ) -> LandedRead {
     let load = if cache_whole {
-        partitions::state_transfer::load_verified_segment_artifact(&log_path, &entry, disk_io).await
+        partitions::state_transfer::load_verified_segment_artifact(&log_path, &entry, storage).await
     } else {
-        partitions::state_transfer::load_segment_chunk(&log_path, header.offset, len, disk_io).await
+        partitions::state_transfer::load_segment_chunk(&log_path, header.offset, len, storage).await
     };
     LandedRead::Chunk {
         header,

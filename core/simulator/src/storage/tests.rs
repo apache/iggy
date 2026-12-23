@@ -21,7 +21,8 @@
 )]
 
 use super::{
-    Crash, DurableFile, DurableStorage, FaultMode, OpenMode, SimStorage, StorageOperation, TearUnit,
+    Crash, DurableFile, DurableStorage, FaultMode, OpenMode, SimStorage, StorageOperation,
+    StoragePhase, TearUnit,
 };
 use crate::packet::PacketSimulatorOptions;
 use consensus::MetadataHandle;
@@ -52,10 +53,12 @@ use twox_hash::XxHash3_64;
 
 mod barriers;
 mod checkpoints;
+mod controls;
 mod direct;
 mod owned_segments;
 mod recovery;
 mod sealed_segments;
+mod transfer;
 mod wal_faults;
 
 const DIRECTORY: &str = "/partition";

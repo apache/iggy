@@ -420,6 +420,62 @@ pub(super) async fn until_gated(gated: &Gated, poll: &mut InFlight) {
 }
 
 #[compio::test]
+async fn given_a_shadow_with_a_remote_prefix_when_it_installs_a_manifest_should_serve_every_segment()
+ {
+    let bucket = tempfile::tempdir().unwrap();
+    let store = Rc::new(FsStore::new(bucket.path()));
+    let (_origin_dir, mut origin, manifest) = Box::pin(origin_in(&store)).await;
+    let first = first_segment_only(&manifest);
+    let (_donor_dir, mut donor) = follower(store.clone());
+    let (receiver_dir, mut receiver) = follower(store);
+    set_offset_dirs_under(&mut receiver, receiver_dir.path());
+    for partition in [&mut donor, &mut receiver] {
+        partition.register_builtin_state_machines().unwrap();
+        for request in partition.peer_manifest_requests(&first, 1).unwrap() {
+            Box::pin(partition.on_request(request, None)).await;
+        }
+        crate::state_machine::tests::commit_all(partition).await;
+        assert_eq!(partition.committed_peer_manifest(), Some(&first));
+    }
+
+    for request in donor.peer_manifest_requests(&manifest, 2).unwrap() {
+        Box::pin(donor.on_request(request, None)).await;
+    }
+    crate::state_machine::tests::commit_all(&mut donor).await;
+    let offer = Box::pin(donor.state_transfer_offer(&repair_config()))
+        .await
+        .unwrap();
+    assert!(offer.segments.is_empty() && offer.chain.is_none());
+    let count = u32::try_from(ORIGIN_FLOOR + 1).unwrap();
+    let expected = Box::pin(polled(&mut origin, PollingStrategy::first(), count)).await;
+    assert_eq!(expected.1, count);
+
+    // The first install extends the receiver's manifest. The second keeps it.
+    for _ in 0..2 {
+        Box::pin(install_offer_with_reuse(&mut receiver, &offer)).await;
+        assert_eq!(receiver.committed_peer_manifest(), Some(&manifest));
+        assert_eq!(log_shape(&receiver), log_shape(&donor));
+        assert_eq!(receiver.poll_visibility().1, donor.poll_visibility().1);
+        assert_eq!(
+            receiver.stats.segments_count_inconsistent(),
+            donor.stats.segments_count_inconsistent()
+        );
+        assert_eq!(
+            receiver.stats.messages_count_inconsistent(),
+            donor.stats.messages_count_inconsistent()
+        );
+        assert_eq!(
+            receiver.stats.size_bytes_inconsistent(),
+            donor.stats.size_bytes_inconsistent()
+        );
+        assert_eq!(
+            Box::pin(polled(&mut receiver, PollingStrategy::first(), count)).await,
+            expected
+        );
+    }
+}
+
+#[compio::test]
 async fn given_an_origins_manifest_in_an_fs_store_when_a_follower_polls_should_return_the_origins_messages_at_the_same_offsets()
  {
     let bucket = tempfile::tempdir().unwrap();
@@ -680,7 +736,7 @@ async fn given_a_read_of_a_segment_a_trim_dropped_when_completing_should_refuse_
         Box::pin(polled(&mut follower, PollingStrategy::offset(0), 10)).await,
         new_front
     );
-    Box::pin(trimmed.remove_retired_indexes(&crate::DiskIndexFiles)).await;
+    Box::pin(trimmed.remove_retired_indexes(&crate::DiskIndexFiles::default())).await;
     assert!(!directory.path().join(format!("{:020}.index", 0)).exists());
 }
 
@@ -959,6 +1015,10 @@ async fn given_a_partition_with_a_log_of_its_own_when_following_a_peer_should_re
         Err(PeerLogError::HoldsMessages)
     );
     assert_eq!(
+        written.recover_peer_log(ORIGIN_ROOT.to_owned(), PREFIX),
+        Err(PeerLogError::HoldsMessages)
+    );
+    assert_eq!(
         follower.follow_peer_log(ORIGIN_ROOT, PREFIX),
         Err(PeerLogError::Following)
     );
@@ -969,6 +1029,21 @@ async fn given_a_partition_with_a_log_of_its_own_when_following_a_peer_should_re
         Err(PeerLogError::PlacesBatches)
     );
     assert!(tiered.peer_log().is_none() && written.peer_log().is_none());
+}
+
+#[compio::test]
+async fn given_an_uncommitted_send_when_recovering_a_shadow_should_refuse_and_keep_the_prepare() {
+    let mut partition = test_partition();
+    journal_send_batch(&mut partition, 1).await;
+    let header = partition.log.journal().inner.header_by_op(1).unwrap();
+    assert_eq!(partition.consensus().commit_min(), 0);
+
+    assert_eq!(
+        partition.recover_peer_log(ORIGIN_ROOT.to_owned(), PREFIX),
+        Err(PeerLogError::HoldsMessages)
+    );
+    assert!(partition.holds_prepare(&header));
+    assert!(partition.peer_log().is_none());
 }
 
 #[compio::test]

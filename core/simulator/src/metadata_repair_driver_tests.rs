@@ -1698,9 +1698,11 @@ fn given_a_transfer_peer_that_stays_checkpointing_when_the_budget_is_spent_shoul
         .refuse_state_transfer_offers();
 
     sim.replica_restart(LAGGING);
-    sim.metadata_consensus(usize::from(LAGGING))
-        .expect("shard 0 owns metadata consensus")
-        .begin_state_transfer_await();
+    assert!(
+        sim.metadata_consensus(usize::from(LAGGING))
+            .expect("shard 0 owns metadata consensus")
+            .is_transferring()
+    );
     // The transfer stall shares this interval; shortened as in the rotation run.
     sim.replicas[LAGGING as usize].shards[0].set_repair_retry_ticks(ROTATE_RETRY_TICKS);
     *sim.network

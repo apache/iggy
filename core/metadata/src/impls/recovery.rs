@@ -42,12 +42,15 @@ use iggy_binary_protocol::requests::system::FinalizeSessionRequest;
 use iggy_binary_protocol::requests::users::login_register::RegisterRequest;
 use iggy_common::{IggyError, IggyTimestamp, StorageIncarnation};
 use journal::Journal as _;
+#[cfg(feature = "simulator")]
+use journal::durable_storage::DurableStorage;
 use journal::prepare_journal::{JournalError, PrepareJournal};
 use journal::superblock::{
     PingPongSuperblock, SLOT_FILE_NAMES, SuperblockContents, SuperblockStore,
 };
 use server_common::Message;
 use server_common::sharding::METADATA_GROUP;
+use std::ffi::OsString;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -1866,28 +1869,60 @@ pub fn remove_unlisted_segment_files(
     // the root that was loaded, so that root must be durable first.
     std::fs::File::open(metadata_dir)?.sync_all()?;
     for path in unlisted_segment_files(metadata_dir, listed)? {
-        match std::fs::remove_file(&path) {
-            Ok(()) => {
-                tracing::info!(path = %path.display(), "an unlisted segment file was removed");
-            }
-            Err(error) => {
-                tracing::warn!(path = %path.display(), %error, "an unlisted segment file was not removed");
-            }
-        }
+        report_removal(&path, std::fs::remove_file(&path));
     }
     // No second directory sync: a power loss can bring back a removed file, and
     // the next boot removes it again.
     Ok(())
 }
 
+/// Sweep the recovered replica directory after persisting its root rename.
+///
+/// # Errors
+/// As [`remove_unlisted_segment_files`].
+#[cfg(feature = "simulator")]
+pub async fn remove_unlisted_segment_files_with_storage(
+    metadata_dir: &Path,
+    listed: &[StreamSegmentRef],
+    storage: &impl DurableStorage,
+) -> std::io::Result<()> {
+    storage.sync_directory(metadata_dir).await?;
+    let entries = storage.entries(metadata_dir).await?;
+    let names = entries.into_iter().map(|entry| Ok(entry.name));
+    for path in unlisted_segment_paths(metadata_dir, listed, names)? {
+        report_removal(&path, storage.remove_file(&path).await);
+    }
+    Ok(())
+}
+
+fn report_removal(path: &Path, result: std::io::Result<()>) {
+    match result {
+        Ok(()) => {
+            tracing::info!(path = %path.display(), "an unlisted segment file was removed");
+        }
+        Err(error) => {
+            tracing::warn!(path = %path.display(), %error, "an unlisted segment file was not removed");
+        }
+    }
+}
+
 fn unlisted_segment_files(
     metadata_dir: &Path,
     listed: &[StreamSegmentRef],
 ) -> std::io::Result<Vec<PathBuf>> {
+    let names = std::fs::read_dir(metadata_dir)?.map(|entry| Ok(entry?.file_name()));
+    unlisted_segment_paths(metadata_dir, listed, names)
+}
+
+fn unlisted_segment_paths(
+    metadata_dir: &Path,
+    listed: &[StreamSegmentRef],
+    names: impl Iterator<Item = std::io::Result<OsString>>,
+) -> std::io::Result<Vec<PathBuf>> {
     let mut paths = Vec::new();
     let listed: AHashSet<String> = listed.iter().map(StreamSegmentRef::file_name).collect();
-    for entry in std::fs::read_dir(metadata_dir)? {
-        let name = entry?.file_name();
+    for name in names {
+        let name = name?;
         let Some(name) = name.to_str() else {
             continue;
         };

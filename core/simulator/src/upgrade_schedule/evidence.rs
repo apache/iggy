@@ -17,21 +17,24 @@
 
 use super::{
     COPIES, Cluster, KIND_CONSUMER, Ledger, NEGATIVE_SEED, NODES, ORDERS, OffsetKey, Patience,
-    SETTLE_STEPS, Violation, check_prefix, live_partition_primary,
+    Receipt, SETTLE_STEPS, Violation, check_prefix, live_partition_primary,
 };
+use consensus::PartitionsHandle;
 use futures::executor::block_on;
 use iggy_binary_protocol::requests::consumer_offsets::{
     StoreConsumerOffsetRequest, split_prepared_offset,
 };
 use iggy_binary_protocol::{Operation, PrepareHeader, WireDecode, WireIdentifier};
-use partitions::PartitionPersistence;
+use iggy_common::PartitionStats;
 use partitions::migration_import::ImportFenceTarget;
 use partitions::state_machine::MachineCommand;
+use partitions::{PartitionPersistence, WalStorage, load_persisted_segments_with_storage};
 use server_common::Message;
-use server_common::send_messages::decode_prepare_slice;
+use server_common::send_messages::{decode_batch_slice, decode_prepare_slice};
 use server_common::sharding::IggyNamespace;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 impl Ledger {
     pub(super) fn check_streams(
@@ -185,12 +188,50 @@ fn given_unaccounted_committed_data_when_reopening_should_refuse_an_extra_send_a
 
 pub(super) struct Disk {
     pub(super) checkpoint: u64,
+    checkpoint_sends: Vec<(u64, String)>,
     head: u64,
     commit_checksum: Option<u128>,
     pub(super) prepares: Vec<Message<PrepareHeader>>,
 }
 
 impl Disk {
+    pub(super) fn covers_receipts(&self, receipts: &[Receipt], floor: u64) -> bool {
+        if receipts.is_empty() {
+            return false;
+        }
+        let start = receipts.partition_point(|receipt| receipt.op <= self.checkpoint);
+        let mut checkpointed = self
+            .checkpoint_sends
+            .iter()
+            .filter(|(offset, _)| *offset >= floor);
+        if !receipts[..start].iter().all(|receipt| {
+            checkpointed.next().is_some_and(|(offset, payload)| {
+                *offset == receipt.offset && payload == &receipt.payload
+            })
+        }) {
+            return false;
+        }
+        let mut expected = receipts[start..].iter();
+        for prepare in self.prepares.iter().filter(|entry| {
+            entry.header().op > self.checkpoint
+                && entry.header().operation == Operation::SendMessages
+        }) {
+            let batch = decode_prepare_slice(prepare.as_slice()).expect("valid durable batch");
+            for message in &batch {
+                let offset = batch.header.base_offset + u64::from(message.header.offset_delta);
+                if offset >= floor
+                    && let Some(receipt) = expected.next()
+                    && (receipt.op != prepare.header().op
+                        || message.payload != receipt.payload.as_bytes()
+                        || offset != receipt.offset)
+                {
+                    return false;
+                }
+            }
+        }
+        expected.next().is_none()
+    }
+
     pub(super) fn matches_fence(
         &self,
         op: u64,
@@ -238,21 +279,88 @@ impl Cluster {
         let replica = &self.sim.replicas[usize::from(node)];
         let incarnation = replica.partition_superblocks.borrow()[&namespace].0;
         let group = namespace.inner();
-        let directory = PathBuf::from(format!(
-            "/partition-{group}-{incarnation}/prepares-{incarnation}"
-        ));
+        let directory = PathBuf::from(replica.partition_path(namespace))
+            .join(format!("prepares-{incarnation}"));
+        let disk = replica.partition_storage.fork();
         let (wal, prepares) = block_on(PartitionPersistence::open_with_storage(
             &directory,
             group,
             incarnation,
-            replica.partition_storage.fork(),
+            disk.clone(),
         ))
         .expect("reopen partition storage");
+        let mut checkpoint_sends = Vec::new();
+        if let Some(position) = wal.segment_checkpoint().filter(|_| wal.checkpoint_op() > 0) {
+            let config = replica
+                .partition_shard(namespace)
+                .plane
+                .partitions()
+                .config();
+            let recovered = block_on(load_persisted_segments_with_storage(
+                &WalStorage::Injected(Rc::new(disk.clone())),
+                config,
+                namespace,
+                config.segment_size,
+                true,
+                &PartitionStats::default(),
+                Some(position),
+            ))
+            .expect("recover the checkpointed segment prefix");
+            for recovered in recovered.segments {
+                let size = usize::try_from(recovered.segment.size.as_bytes_u64()).unwrap();
+                if size == 0 {
+                    continue;
+                }
+                let path = recovered
+                    .storage
+                    .segment_and_index_paths()
+                    .0
+                    .expect("messages path");
+                let bytes = disk.file_bytes(Path::new(&path)).expect("checkpointed log");
+                let mut remaining = &bytes[..size];
+                while !remaining.is_empty() {
+                    let batch = decode_batch_slice(remaining).expect("durable batch");
+                    for message in &batch {
+                        let offset =
+                            batch.header.base_offset + u64::from(message.header.offset_delta);
+                        let payload =
+                            String::from_utf8(message.payload.to_vec()).expect("generated payload");
+                        checkpoint_sends.push((offset, payload));
+                    }
+                    remaining = &remaining[batch.header.total_size()..];
+                }
+            }
+        }
         Disk {
+            checkpoint_sends,
             checkpoint: wal.checkpoint_op(),
             head: wal.head(),
             commit_checksum: wal.checksum(committed),
             prepares,
+        }
+    }
+
+    pub(super) fn replicas_covering(
+        &self,
+        namespace: IggyNamespace,
+        op: u64,
+        checksum: u128,
+    ) -> Vec<u8> {
+        (0..NODES)
+            .filter(|&node| {
+                let disk = self.reopen_disk(node, namespace, op);
+                disk.head >= op && disk.commit_checksum == Some(checksum)
+            })
+            .collect()
+    }
+
+    pub(super) fn assert_all_committed_disks(&self) {
+        for (namespace, (op, checksum)) in self.committed_positions() {
+            assert_eq!(
+                self.replicas_covering(namespace, op, checksum),
+                (0..NODES).collect::<Vec<_>>(),
+                "WAL missing committed op {op} for {namespace:?}"
+            );
         }
     }
 
@@ -282,7 +390,6 @@ impl Cluster {
         disk: &Disk,
         committed: u64,
     ) -> Result<(), Violation> {
-        let mut sends = Vec::new();
         let mut offsets = BTreeMap::<OffsetKey, u64>::new();
         let receipts = &self.ledger.sends[&namespace];
         let floor = self
@@ -291,6 +398,12 @@ impl Cluster {
             .get(&namespace)
             .copied()
             .unwrap_or_default();
+        let mut sends: Vec<_> = disk
+            .checkpoint_sends
+            .iter()
+            .filter(|(offset, _)| *offset >= floor)
+            .cloned()
+            .collect();
         for prepare in &disk.prepares {
             let header = prepare.header();
             if header.op <= disk.checkpoint || header.op > committed {
@@ -323,9 +436,7 @@ impl Cluster {
                 }
             }
         }
-        let start = receipts.partition_point(|receipt| receipt.op <= disk.checkpoint);
-        let expected = &receipts[start..];
-        check_prefix(node, expected, &sends, expected.len())?;
+        check_prefix(node, receipts, &sends, receipts.len())?;
         for (&key, &observed) in &offsets {
             let Some(history) = self.ledger.stores.get(&key) else {
                 return Err(Violation::UnaccountedOffset {
@@ -367,10 +478,10 @@ fn given_group_and_external_stores_when_power_fails_should_recover_the_latest_co
     }
     cluster.assert_committed_disks(&committed);
     for node in 0..NODES {
-        cluster.sim.replica_restart_losing_unsynced_messages(node);
+        cluster.sim.replica_restart(node);
     }
     cluster.check_every_node().unwrap();
-    super::assert_no_persisted_shortfalls(&cluster);
+    cluster.assert_all_committed_disks();
 }
 
 #[test]

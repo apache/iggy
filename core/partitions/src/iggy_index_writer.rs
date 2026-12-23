@@ -15,21 +15,27 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use compio::fs::{File, OpenOptions};
-use compio::io::AsyncWriteAtExt;
-use iggy_common::IggyError;
-use server_common::DISK_USAGE;
-use server_common::fatal::NoteDescriptorExhaustion;
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+use compio::io::AsyncWriteAtExt;
+use iggy_common::IggyError;
+#[cfg(feature = "simulator")]
+use journal::durable_storage::DurableFile;
+use journal::durable_storage::{DurableStorage, OpenMode};
+use server_common::DISK_USAGE;
+use server_common::disk_io::DataFile;
 use tracing::{error, trace};
+
+use crate::{WalFile, WalStorage};
 
 /// Writes the sparse index entries of one segment to its `.index` file and
 /// tracks the bytes it holds.
 #[derive(Debug)]
 pub struct IggyIndexWriter {
     file_path: String,
-    file: File,
+    file: WalFile,
     index_size_bytes: Rc<AtomicU64>,
     fsync: bool,
 }
@@ -47,12 +53,31 @@ impl IggyIndexWriter {
         fsync: bool,
         file_exists: bool,
     ) -> Result<Self, IggyError> {
-        let file = OpenOptions::new()
-            .write(true)
-            .create(!file_exists)
-            .open(file_path)
+        Self::new_with_storage(
+            &WalStorage::default(),
+            file_path,
+            index_size_bytes,
+            fsync,
+            file_exists,
+        )
+        .await
+    }
+
+    pub(crate) async fn new_with_storage(
+        storage: &WalStorage,
+        file_path: &str,
+        index_size_bytes: Rc<AtomicU64>,
+        fsync: bool,
+        file_exists: bool,
+    ) -> Result<Self, IggyError> {
+        let mode = if file_exists {
+            OpenMode::WriteOnly
+        } else {
+            OpenMode::CreateOrOpen
+        };
+        let file = storage
+            .open(Path::new(file_path), mode)
             .await
-            .note_descriptor_exhaustion(|| format!("opening {file_path}"))
             .map_err(|_| IggyError::CannotReadFile)?;
 
         if file_exists {
@@ -61,10 +86,9 @@ impl IggyIndexWriter {
                 .map_err(|_| IggyError::CannotWriteToFile)?;
 
             let actual_index_size = file
-                .metadata()
+                .length()
                 .await
-                .map_err(|_| IggyError::CannotReadFileMetadata)?
-                .len();
+                .map_err(|_| IggyError::CannotReadFileMetadata)?;
 
             // Refusal rationale documented on `IggyError::SegmentSizeMismatchAtOpen`.
             let expected_index_size = index_size_bytes.load(Ordering::Relaxed);
@@ -129,12 +153,9 @@ impl IggyIndexWriter {
         }
 
         let len = indexes.len();
-        let file = &self.file;
         let _charge = DISK_USAGE.charge(len as u64);
-        (&*file)
-            .write_all_at(indexes, position)
+        self.write_at(position, indexes)
             .await
-            .0
             .map_err(|_| IggyError::CannotSaveIndexToSegment)?;
 
         trace!(
@@ -145,6 +166,20 @@ impl IggyIndexWriter {
             "saved sparse index bytes to file"
         );
         Ok(len as u64)
+    }
+
+    async fn write_at(&self, position: u64, indexes: Vec<u8>) -> std::io::Result<()> {
+        let file = &self.file;
+        #[cfg(feature = "simulator")]
+        let file = match file {
+            WalFile::Disk(file) => file,
+            WalFile::Injected(file) => return file.clone_file().write(position, indexes).await,
+        };
+        // Sparse indexes are byte-addressed even when the segment body is direct.
+        let DataFile::Buffered(file) = file else {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        };
+        (&*file).write_all_at(indexes, position).await.0
     }
 
     /// Move the write cursor forward over `bytes` that are now durable. Split
@@ -172,7 +207,7 @@ impl IggyIndexWriter {
     ///
     /// Returns an error if the file cannot be synchronized.
     pub async fn fsync(&self) -> Result<(), IggyError> {
-        self.file.sync_data().await.map_err(|err| {
+        self.file.sync().await.map_err(|err| {
             error!(
                 target: "iggy.partitions.storage",
                 file = self.file_path.as_str(),

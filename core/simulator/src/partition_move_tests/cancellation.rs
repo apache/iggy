@@ -112,9 +112,7 @@ fn given_an_evacuation_whose_copies_moved_when_settling_should_remove_the_node_f
             (moving, placement)
         } else {
             let mut moving = placed(CANCEL_SEED, 4, &|source, _| source.to_vec());
-            for _ in 0..SENDS_BEFORE {
-                moving.send_until_acked();
-            }
+            moving.send_stored_prefix();
             let leaving = moving.source[2];
             let placement = manage(
                 &mut moving.sim,
@@ -153,6 +151,7 @@ fn given_an_evacuation_whose_copies_moved_when_settling_should_remove_the_node_f
             0,
             "replanned {replanned}: node {leaving} still holds a metadata vote"
         );
+        assert_final_members_hold_every_send(&mut moving);
     }
 }
 
@@ -356,6 +355,7 @@ fn given_a_cancel_racing_a_journaled_cut_when_the_source_primary_stops_should_re
         moving.record(movement),
         moving.states()
     );
+    heal(&mut moving);
     moving.sim.replica_restart(victim);
     let completed = (0..MOVE_STEPS).any(|_| {
         moving.sim.step();
@@ -403,6 +403,7 @@ fn given_a_cancel_racing_a_journaled_cut_when_the_source_primary_stops_should_re
         moving.record(movement),
         moving.states()
     );
+    heal(&mut moving);
     moving.sim.replica_restart(victim);
     await_abandoned_copy(&mut moving, movement, victim);
     assert_single_abandonment(&mut moving, movement);
@@ -413,15 +414,11 @@ fn given_a_cancel_racing_a_journaled_cut_when_the_source_primary_stops_should_re
 /// copy cannot stage, so the child move stays in staging.
 fn blocked_child() -> (Moving, u64, u64) {
     let mut moving = placed(CANCEL_SEED, 4, &|source, _| source.to_vec());
-    for _ in 0..SENDS_BEFORE {
-        moving.send_until_acked();
-    }
+    moving.send_stored_prefix();
     let incoming = (0..moving.sim.replica_count)
         .find(|node| !moving.source.contains(node))
         .expect("an idle node");
-    for &node in &moving.source {
-        set_link_drops(&mut moving.sim, node, incoming, Some(is_moved_group));
-    }
+    moving.withhold_segments(&[incoming]);
     let leaving = moving.source[2];
     let placement = manage(
         &mut moving.sim,
@@ -447,6 +444,7 @@ fn blocked_child() -> (Moving, u64, u64) {
     let record = moving.record(child);
     assert_eq!(record.phase, MovePhase::Staging, "{record:?}");
     assert_eq!(record.staged_nodes, 0, "the blocked copy staged");
+    moving.assert_blocked_transfer(incoming);
     assert!(
         moving
             .streams()
@@ -470,9 +468,7 @@ fn cancel_then_stop_source_primary(fault: Fault) -> (Moving, u64, u8) {
         target.sort_unstable();
         target
     });
-    for _ in 0..SENDS_BEFORE {
-        moving.send_until_acked();
-    }
+    moving.send_stored_prefix();
     let movement = moving.admit();
     let mut armed = false;
     for step in 0..MOVE_STEPS {
@@ -509,7 +505,6 @@ fn cancel_then_stop_source_primary(fault: Fault) -> (Moving, u64, u8) {
                 );
             }
             moving.sim.replica_crash(victim);
-            heal(&mut moving);
             return (moving, movement, victim);
         }
         if step % 200 == 0 {
@@ -644,25 +639,17 @@ fn assert_final_members_hold_every_send(moving: &mut Moving) -> Vec<u8> {
         .nodes()
         .to_vec();
     assert_members_serve_every_send(moving, &members);
+    for node in moving.incoming() {
+        moving.assert_learner_installed(node, moving.acks[0].epoch);
+    }
     members
 }
 
-/// A send whose reply never came may also have committed, so only the
-/// acknowledged ones are compared.
 fn assert_members_serve_every_send(moving: &mut Moving, members: &[u8]) {
     moving.target = members.to_vec();
     moving.settle(Fault::None);
-    let acked: Vec<String> = moving.acks.iter().map(|ack| ack.payload.clone()).collect();
     for &node in members {
-        let served: Vec<String> = polled(&mut moving.sim, node, moving.namespace)
-            .into_iter()
-            .map(|(_, payload)| payload)
-            .filter(|payload| acked.contains(payload))
-            .collect();
-        assert_eq!(
-            served, acked,
-            "node {node} lost, reordered or duplicated a send"
-        );
+        moving.assert_serves_acks(node, Fault::None);
     }
 }
 

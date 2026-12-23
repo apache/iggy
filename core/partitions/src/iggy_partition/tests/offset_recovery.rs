@@ -110,6 +110,19 @@ async fn given_layout_without_external_groups_dir_when_checkpointing_after_boot_
     ] {
         std::fs::create_dir_all(dir).unwrap();
     }
+    assert_first_checkpoint_after_boot(&config).await;
+}
+
+#[compio::test]
+async fn given_lost_offset_directories_when_checkpointing_after_boot_should_succeed() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = offsets_config(&directory);
+    // Power loss can preserve the offsets directory before it publishes any children.
+    std::fs::create_dir_all(config.get_offsets_path(1, 1, 0)).unwrap();
+    assert_first_checkpoint_after_boot(&config).await;
+}
+
+async fn assert_first_checkpoint_after_boot(config: &PartitionsConfig) {
     let external_dir = config.get_external_group_offsets_path(1, 1, 0);
     let (mut partition, _) = recording_partition_at(0, 3);
     partition.set_partition_dir(config.get_partition_path(1, 1, 0));
@@ -117,7 +130,7 @@ async fn given_layout_without_external_groups_dir_when_checkpointing_after_boot_
     crate::partition_storage::configure_consumer_offsets_with_storage(
         &DiskStorage::default(),
         &mut partition,
-        &config,
+        config,
         IggyNamespace::new(1, 1, 0),
     )
     .await
@@ -125,7 +138,7 @@ async fn given_layout_without_external_groups_dir_when_checkpointing_after_boot_
     assert!(std::path::Path::new(&external_dir).is_dir());
     partition.open_persistence().await.unwrap();
     partition.log.retire_front().unwrap();
-    partition.install_empty_segment(&config, 0).await.unwrap();
+    partition.install_empty_segment(config, 0).await.unwrap();
     let persistence = Rc::clone(partition.persistence.as_ref().unwrap());
     persistence
         .append(
@@ -138,7 +151,7 @@ async fn given_layout_without_external_groups_dir_when_checkpointing_after_boot_
     partition.consensus.restore_commit_state(1, 1);
 
     persistence.request_checkpoint();
-    partition.checkpoint_persistence(&config).await;
+    partition.checkpoint_persistence(config).await;
     persistence
         .drain_with_timeout(compio::runtime::time::sleep)
         .await

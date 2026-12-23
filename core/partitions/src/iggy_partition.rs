@@ -295,13 +295,12 @@ where
     /// server builder. Disk polls must not derive this from live writers:
     /// sealed segments drop their writer at rotation, so a writer-derived
     /// path transiently disappears and silently hides the disk tier.
-    /// `None` only for in-memory (simulated) partitions.
+    /// Unset until the storage is attached.
     pub(crate) partition_dir: Option<String>,
     segment_names_dirty: Cell<bool>,
     /// This topic's runtime knobs, resolved at topic admission and carried
     /// here by the builder. Every `None` field falls back to the shard-wide
-    /// `PartitionsConfig` value (simulator and tests build partitions with
-    /// no resolved options at all).
+    /// `PartitionsConfig` value.
     pub(crate) runtime_options: TopicRuntimeOptions,
     /// The at-rest encryptor of this partition's stream incarnation, `None`
     /// for a plaintext stream. Set before the partition becomes servable and
@@ -437,7 +436,7 @@ where
     /// Identity shared with pending polls and replaced when their history retires.
     poll_history: PollHistoryId,
     incarnation: crate::PartitionIncarnation,
-    workerless_offset_files: Rc<crate::offset_storage::RetainedOffsetFiles<compio::fs::File>>,
+    workerless_offset_files: Rc<crate::offset_storage::RetainedOffsetFiles<crate::WalFile>>,
     poll_notifier: Option<Rc<dyn Fn()>>,
     /// The node's reserve on the data disk. `None` never refuses.
     free_space_reserve: Option<Arc<crate::FreeSpaceReserve>>,
@@ -480,10 +479,8 @@ where
     retirement_debt: Cell<u64>,
     /// Durable superblock for this partition's consensus group, recording
     /// `(view, log_view)` across a crash so this replica can never
-    /// re-participate in a view older than one it advertised. `None` for
-    /// in-memory / simulated partitions, where the persist gate is a no-op
-    /// and views stay process-lifetime only. Behind `Rc` because the boot
-    /// path opens the store once and hands the same instance here:
+    /// re-participate in a view older than one it advertised. Boot shares
+    /// the same store between readers and writers because
     /// re-opening would fork the ping-pong sequence counter.
     superblock: Option<Rc<SB>>,
     /// Serializes this partition's superblock writes so at most one is in

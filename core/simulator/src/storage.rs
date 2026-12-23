@@ -17,19 +17,22 @@
 
 //! Deterministic filesystem model for persistence ordering and power-loss tests.
 
-use journal::durable_storage::{
-    DurableFile, DurableStorage, OpenMode, StorageEntry, write_positioned,
-};
-use server_common::disk_io::{BLOCK_SIZE, DiskIo, check_extent, covering_extent};
-use server_common::iobuf::{Frozen, Owned};
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, Ref, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::io;
+use std::ops::Range;
 use std::path::{Component, Path};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+
+use futures::channel::oneshot;
+use journal::durable_storage::{
+    DurableFile, DurableStorage, FileMetadata, OpenMode, StorageEntry, write_positioned,
+};
+use partitions::SimulatedWriterProcess;
+use server_common::disk_io::{BLOCK_SIZE, DiskIo, check_extent, covering_extent};
+use server_common::iobuf::{Frozen, Owned};
 
 /// Each `SimStorage` is an independent filesystem, so writer identities must not
 /// collide between instances the way bare paths would.
@@ -37,9 +40,12 @@ static NEXT_FILESYSTEM: AtomicU64 = AtomicU64::new(0);
 /// Granularity of the pages a failed writeback leaves in the cache.
 const CACHE_PAGE_SIZE: usize = 4096;
 
+/// Whether the operating system's file cache survives the crash.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Crash {
+pub enum Crash {
+    /// Abort the process but retain writes in the operating system cache.
     Process,
+    /// Restore only file contents and directory entries covered by a barrier.
     PowerLoss,
 }
 
@@ -76,31 +82,79 @@ pub enum FaultMode {
     },
 }
 
+/// A filesystem operation selected for a pause or one injected fault.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum StorageOperation {
+pub enum StorageOperation {
+    /// Open an existing file or directory.
     Open,
+    /// Open a file in a mode that can create it.
     Create,
+    /// Read a range from an open file.
     Read,
+    /// Write one contiguous or vectored range.
     Write,
+    /// Query file metadata by path or length by handle.
     Length,
+    /// Change the logical file size.
     Truncate,
+    /// Make the file's dirty pages durable.
     FileSync,
+    /// Create a directory or a hierarchy of directories.
     CreateDirectory,
+    /// Make the names in one directory durable.
     DirectorySync,
+    /// Move or atomically replace a directory entry.
     Rename,
+    /// Remove a file name.
     Unlink,
+    /// Add a name for an existing inode.
     Link,
+    /// Probe a path for existence.
     Exists,
+    /// Enumerate a directory's entries.
     List,
+    /// Visit or remove one entry during recursive deletion.
     RemoveTree,
+    /// Discard cached pages after a file barrier.
+    Evict,
+}
+
+/// A completion can be held after another task can already observe the effect.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StoragePhase {
+    /// Stop before the filesystem observes the operation.
+    BeforeEffect,
+    /// Stop after the operation runs but before the task receives its result.
+    BeforeCompletion,
 }
 
 #[derive(Clone, Default)]
 pub(crate) struct SimStorage {
     state: Rc<RefCell<State>>,
+    controls: Rc<RefCell<Controls>>,
     disk_io: DiskIo,
 }
 
+#[derive(Default)]
+struct Controls {
+    fault: Option<(FaultTarget, FaultMode)>,
+    pause: Option<Pause>,
+    cut: Option<(usize, Crash)>,
+}
+
+enum FaultTarget {
+    Skip(usize),
+    Next(StorageOperation),
+}
+
+struct Pause {
+    operation: StorageOperation,
+    phase: StoragePhase,
+    all: bool,
+    waiters: Vec<oneshot::Sender<()>>,
+}
+
+#[derive(Clone)]
 pub(crate) struct SimFile {
     storage: SimStorage,
     direct: bool,
@@ -108,37 +162,48 @@ pub(crate) struct SimFile {
     epoch: u64,
     /// errseq sample taken at open. A writeback failure recorded before this
     /// handle existed is invisible to it, exactly as on Linux.
-    error_seen: Cell<u64>,
+    error_seen: Rc<Cell<u64>>,
 }
 
 #[derive(Clone)]
 enum Inode {
-    File {
-        buffered: Vec<u8>,
-        stable: Vec<u8>,
-    },
+    File(FileData),
     Directory {
         entries: BTreeMap<OsString, usize>,
         stable: BTreeMap<OsString, usize>,
     },
 }
 
+#[derive(Clone, Default)]
+struct FileData {
+    buffered: Vec<u8>,
+    stable: Vec<u8>,
+    /// Sorted, disjoint byte ranges pending writeback.
+    dirty: Vec<Range<usize>>,
+    /// Pages left clean in the cache by a failed writeback. A write to any
+    /// part of one makes the whole page dirty again.
+    unwritten: BTreeSet<usize>,
+}
+
 #[derive(Clone)]
 struct State {
     id: u64,
-    inodes: Vec<Inode>,
+    writers: OnceCell<Rc<SimulatedWriterProcess>>,
+    // Keep identities unique even after the last link to a file disappears.
+    next_inode: usize,
+    inodes: BTreeMap<usize, Inode>,
+    // Each live name, durable name and open file description owns one reference.
+    references: BTreeMap<usize, usize>,
     epoch: u64,
+    #[cfg(test)]
     trace: Vec<StorageOperation>,
+    #[cfg(test)]
     written_bytes: BTreeMap<usize, usize>,
+    #[cfg(test)]
+    flushed_bytes: usize,
     #[cfg(test)]
     direct_write: bool,
     write_errors: BTreeMap<usize, u64>,
-    /// Pages of an inode that a failed writeback left in the cache, clean and
-    /// not on stable storage. A write to one makes it dirty again.
-    unwritten: BTreeMap<usize, BTreeSet<usize>>,
-    fault: Option<(usize, FaultMode)>,
-    paused: Option<StorageOperation>,
-    waiters: Vec<std::task::Waker>,
 }
 
 impl SimStorage {
@@ -149,16 +214,39 @@ impl SimStorage {
         }
     }
 
+    /// The synchronous lifecycle driver cannot park on an event it must release.
+    pub(crate) fn for_lifecycle(&self) -> Self {
+        Self {
+            controls: Rc::default(),
+            ..self.clone()
+        }
+    }
+
+    /// Observe the live bytes without scheduling I/O or advancing a fault plan.
+    /// Release the borrow before the next filesystem mutation.
+    pub(crate) fn borrow_file(&self, path: &Path) -> Option<Ref<'_, [u8]>> {
+        Ref::filter_map(self.state.borrow(), |state| {
+            let inode = state.lookup(path).ok()?;
+            Some(state.file(inode, state.epoch).ok()?.buffered.as_slice())
+        })
+        .ok()
+    }
+
+    pub(crate) fn file_bytes(&self, path: &Path) -> Option<Vec<u8>> {
+        self.borrow_file(path).map(|bytes| bytes.to_vec())
+    }
+
     /// An independent machine image at this failure boundary.
     #[cfg(test)]
     pub(crate) fn fork(&self) -> Self {
         let mut state = self.state.borrow().clone();
-        assert!(state.waiters.is_empty());
         state.id = NEXT_FILESYSTEM.fetch_add(1, Ordering::Relaxed);
+        state.writers = OnceCell::new();
+        state.reopen();
         state.trace.clear();
-        state.fault = None;
         Self {
             state: Rc::new(RefCell::new(state)),
+            controls: Rc::default(),
             disk_io: self.disk_io,
         }
     }
@@ -176,48 +264,79 @@ impl SimStorage {
 
     #[cfg(test)]
     pub(crate) fn clear_trace(&self) {
-        let mut state = self.state.borrow_mut();
-        state.trace.clear();
-        state.fault = None;
+        self.state.borrow_mut().trace.clear();
+        self.controls.borrow_mut().fault = None;
     }
 
-    #[cfg(test)]
+    /// Fail one operation after skipping this many effects, regardless of kind.
     pub(crate) fn fail_at(&self, operation: usize, mode: FaultMode) {
-        let mut state = self.state.borrow_mut();
-        state.trace.clear();
-        state.fault = Some((operation, mode));
+        #[cfg(test)]
+        self.state.borrow_mut().trace.clear();
+        self.controls.borrow_mut().fault = Some((FaultTarget::Skip(operation), mode));
+    }
+
+    pub(crate) fn fail_next(&self, operation: StorageOperation, mode: FaultMode) -> io::Result<()> {
+        if mode == FaultMode::SilentTornWrite && operation != StorageOperation::Write {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "SilentTornWrite requires a Write operation",
+            ));
+        }
+        self.controls.borrow_mut().fault = Some((FaultTarget::Next(operation), mode));
+        Ok(())
+    }
+
+    /// Park the last operation before delivering its completion. Only a
+    /// replica stop can clear a reached cut, including an immediate cut at zero.
+    pub(crate) fn cut_after(&self, operations: usize, crash: Crash) {
+        if self.pending_crash().is_none() {
+            self.controls.borrow_mut().cut = Some((operations, crash));
+        }
+    }
+
+    pub(crate) fn pending_crash(&self) -> Option<Crash> {
+        self.controls
+            .borrow()
+            .cut
+            .and_then(|(left, crash)| (left == 0).then_some(crash))
+    }
+
+    pub(crate) fn cut_armed(&self) -> bool {
+        self.controls.borrow().cut.is_some()
     }
 
     /// A process restart preserves the OS cache. Power loss discards it.
     /// Every restart invalidates open handles owned by the old process.
     pub fn crash(&self, crash: Crash) {
+        *self.controls.borrow_mut() = Controls::default();
         let mut state = self.state.borrow_mut();
         state.epoch += 1;
+        state.writers = OnceCell::new();
         #[cfg(test)]
         {
             state.direct_write = false;
+            state.trace.clear();
         }
         if crash == Crash::PowerLoss {
-            for inode in &mut state.inodes {
+            for inode in state.inodes.values_mut() {
                 match inode {
-                    Inode::File { buffered, stable } => buffered.clone_from(stable),
+                    Inode::File(file) => file.restore(),
                     Inode::Directory { entries, stable } => entries.clone_from(stable),
                 }
             }
-            state.unwritten.clear();
         }
-        state.trace.clear();
-        state.fault = None;
+        state.reopen();
     }
 
     /// Model background writeback without attributing a durability barrier to it.
     #[cfg(test)]
     pub fn writeback(&self) {
         let mut state = self.state.borrow_mut();
-        for inode in 0..state.inodes.len() {
-            match &mut state.inodes[inode] {
-                Inode::File { .. } => state.flush(inode, 0),
-                Inode::Directory { entries, stable } => stable.clone_from(entries),
+        for inode in state.writeback_targets() {
+            match state.inodes.get(&inode) {
+                Some(Inode::File(_)) => state.flush(inode, 0),
+                Some(Inode::Directory { .. }) => state.sync_directory(inode).unwrap(),
+                None => {}
             }
         }
     }
@@ -234,9 +353,8 @@ impl SimStorage {
         assert!(page_size > 0, "page size must be positive");
         let mut state = self.state.borrow_mut();
         let start = first.saturating_mul(page_size);
-        for inode in 0..state.inodes.len() {
-            if matches!(&state.inodes[inode], Inode::File { buffered, .. } if start < buffered.len())
-            {
+        for inode in state.writeback_targets() {
+            if matches!(&state.inodes[&inode], Inode::File(file) if start < file.buffered.len()) {
                 state.flush(inode, start);
             }
         }
@@ -255,11 +373,10 @@ impl SimStorage {
     pub fn fail_writeback(&self, path: &Path) -> io::Result<()> {
         let mut state = self.state.borrow_mut();
         let inode = state.lookup(path)?;
-        match &mut state.inodes[inode] {
-            Inode::File { buffered, stable } => buffered.clone_from(stable),
+        match state.inodes.get_mut(&inode).ok_or_else(missing)? {
+            Inode::File(file) => file.restore(),
             Inode::Directory { .. } => return Err(invalid("writeback failure on a directory")),
         }
-        state.unwritten.remove(&inode);
         *state.write_errors.entry(inode).or_default() += 1;
         Ok(())
     }
@@ -274,21 +391,20 @@ impl SimStorage {
     pub fn fail_writeback_keeping_cache(&self) {
         let mut state = self.state.borrow_mut();
         let state = &mut *state;
-        for (inode, file) in state.inodes.iter().enumerate() {
-            let Inode::File { buffered, stable } = file else {
+        for (&inode, entry) in &mut state.inodes {
+            let Inode::File(file) = entry else {
                 continue;
             };
-            let dirty: BTreeSet<usize> = buffered
-                .chunks(CACHE_PAGE_SIZE)
-                .enumerate()
-                .filter(|(page, bytes)| {
-                    let start = page * CACHE_PAGE_SIZE;
-                    stable.get(start..start + bytes.len()) != Some(*bytes)
-                })
-                .map(|(page, _)| page)
-                .collect();
-            if !dirty.is_empty() {
-                state.unwritten.entry(inode).or_default().extend(dirty);
+            file.dirty.clear();
+            let mut failed = false;
+            for (page, bytes) in file.buffered.chunks(CACHE_PAGE_SIZE).enumerate() {
+                let start = page * CACHE_PAGE_SIZE;
+                if file.stable.get(start..start + bytes.len()) != Some(bytes) {
+                    file.unwritten.insert(page);
+                    failed = true;
+                }
+            }
+            if failed {
                 *state.write_errors.entry(inode).or_default() += 1;
             }
         }
@@ -296,97 +412,126 @@ impl SimStorage {
 
     #[cfg(test)]
     pub(crate) fn pause_writes(&self) {
-        self.state.borrow_mut().paused = Some(StorageOperation::Write);
+        self.pause(StorageOperation::Write, StoragePhase::BeforeEffect, true);
     }
 
     #[cfg(test)]
     pub(crate) fn pause_file_syncs(&self) {
-        self.state.borrow_mut().paused = Some(StorageOperation::FileSync);
+        self.pause(StorageOperation::FileSync, StoragePhase::BeforeEffect, true);
     }
 
-    #[cfg(test)]
+    pub(crate) fn pause_next(&self, operation: StorageOperation, phase: StoragePhase) {
+        self.pause(operation, phase, false);
+    }
+
+    pub(crate) fn is_paused(&self) -> bool {
+        self.controls
+            .borrow()
+            .pause
+            .as_ref()
+            .is_some_and(|pause| pause.waiters.iter().any(|waiter| !waiter.is_canceled()))
+    }
+
     pub(crate) fn resume(&self) {
-        let waiters = {
-            let mut state = self.state.borrow_mut();
-            state.paused = None;
-            std::mem::take(&mut state.waiters)
-        };
-        for waiter in waiters {
-            waiter.wake();
+        let pause = self.controls.borrow_mut().pause.take();
+        if let Some(pause) = pause {
+            for waiter in pause.waiters {
+                let _: Result<(), ()> = waiter.send(());
+            }
         }
     }
 
-    async fn wait_for(&self, operation: StorageOperation) {
-        futures::future::poll_fn(|context| {
-            let mut state = self.state.borrow_mut();
-            if state.paused != Some(operation) {
-                return std::task::Poll::Ready(());
-            }
-            if !state
-                .waiters
-                .iter()
-                .any(|waiter| waiter.will_wake(context.waker()))
-            {
-                state.waiters.push(context.waker().clone());
-            }
-            std::task::Poll::Pending
-        })
-        .await;
+    fn pause(&self, operation: StorageOperation, phase: StoragePhase, all: bool) {
+        self.resume();
+        self.controls.borrow_mut().pause = Some(Pause {
+            operation,
+            phase,
+            all,
+            waiters: Vec::new(),
+        });
     }
 
-    fn perform<T>(
+    async fn wait_for(&self, operation: StorageOperation, phase: StoragePhase) -> io::Result<()> {
+        let wait = self.controls.borrow_mut().pause.as_mut().and_then(|pause| {
+            if pause.operation != operation
+                || pause.phase != phase
+                || (!pause.all && !pause.waiters.is_empty())
+            {
+                return None;
+            }
+            let (sender, receiver) = oneshot::channel();
+            pause.waiters.push(sender);
+            Some(receiver)
+        });
+        if let Some(wait) = wait {
+            wait.await.map_err(|_| io::ErrorKind::Interrupted)?;
+        }
+        if self.pending_crash().is_some() {
+            std::future::pending::<()>().await;
+        }
+        Ok(())
+    }
+
+    async fn perform<T>(
         &self,
         operation: StorageOperation,
         action: impl FnOnce(&mut State, Option<&FaultMode>) -> io::Result<T>,
     ) -> io::Result<T> {
-        let mut state = self.state.borrow_mut();
-        let index = state.trace.len();
-        state.trace.push(operation);
-        let mode = state
-            .fault
-            .take_if(|(at, _)| *at == index)
-            .map(|(_, mode)| mode);
-        if mode == Some(FaultMode::Before) {
-            return Err(io::Error::other("injected storage failure"));
-        }
-        let result = action(&mut state, mode.as_ref())?;
-        if mode.is_some() && mode != Some(FaultMode::SilentTornWrite) {
-            return Err(io::Error::other("injected failure after storage effect"));
-        }
-        Ok(result)
+        self.wait_for(operation, StoragePhase::BeforeEffect).await?;
+        let result = {
+            let mut controls = self.controls.borrow_mut();
+            let mut state = self.state.borrow_mut();
+            #[cfg(test)]
+            state.trace.push(operation);
+            if let Some((remaining, _)) = &mut controls.cut {
+                *remaining -= 1;
+            }
+            let mode = controls
+                .fault
+                .take_if(|(target, _)| match target {
+                    FaultTarget::Next(next) => *next == operation,
+                    FaultTarget::Skip(0) => true,
+                    FaultTarget::Skip(skip) => {
+                        *skip -= 1;
+                        false
+                    }
+                })
+                .map(|(_, mode)| mode);
+            match mode {
+                Some(FaultMode::Before) => Err(io::Error::other("injected storage failure")),
+                None | Some(FaultMode::SilentTornWrite) => action(&mut state, mode.as_ref()),
+                Some(_) => {
+                    let result = action(&mut state, mode.as_ref());
+                    // Dropping an open result releases its inode.
+                    drop(state);
+                    result.and_then(|_| {
+                        Err(io::Error::other("injected failure after storage effect"))
+                    })
+                }
+            }
+        };
+        self.wait_for(operation, StoragePhase::BeforeCompletion)
+            .await?;
+        result
     }
 }
 
-#[expect(
-    clippy::unused_async_trait_impl,
-    reason = "the model applies these operations to its in-memory state at once, and only `open` \
-              and `hard_link` wait, in `wait_for`"
-)]
 impl DurableStorage for SimStorage {
     type File = SimFile;
 
     fn buffered_recovery(&self) -> Option<Self> {
         (self.disk_io == DiskIo::Direct).then(|| Self {
-            state: Rc::clone(&self.state),
             disk_io: DiskIo::Buffered,
+            ..self.clone()
         })
     }
 
     fn writer_identity(&self, path: &Path) -> io::Result<Option<std::path::PathBuf>> {
-        // The epoch is the simulated process incarnation. A lease that a cancelled
-        // writer left interrupted is fenced until the process holding it dies, so
-        // an identity that survived `Crash::Process` could never reopen.
         let state = self.state.borrow();
-        let process = format!("sim-{}-{}", state.id, state.epoch);
-        Ok(Some(
-            std::path::PathBuf::from(process).join(path.strip_prefix("/").unwrap_or(path)),
-        ))
-    }
-
-    // Unit-test storage driven by `block_on` with no virtual timer wired in, so
-    // a writer that never drains hangs the test instead of timing out.
-    fn sleep(&self, _duration: Duration) -> impl Future<Output = ()> {
-        futures::future::pending()
+        let process = state
+            .writers
+            .get_or_init(|| Rc::new(SimulatedWriterProcess::new(state.id, state.epoch)));
+        Ok(Some(process.identity(path)))
     }
 
     async fn open_data(&self, path: &Path, mode: OpenMode) -> io::Result<SimFile> {
@@ -398,22 +543,27 @@ impl DurableStorage for SimStorage {
     async fn open(&self, path: &Path, mode: OpenMode) -> io::Result<SimFile> {
         let creates = matches!(
             mode,
-            OpenMode::Create | OpenMode::CreateWriteOnly | OpenMode::CreateOrOpen
+            OpenMode::Create
+                | OpenMode::CreateWriteOnly
+                | OpenMode::CreateOrOpen
+                | OpenMode::CreateNew
         );
         let operation = if creates {
             StorageOperation::Create
         } else {
             StorageOperation::Open
         };
-        self.wait_for(operation).await;
-        let (inode, epoch, errors) = self.perform(operation, |state, _| {
+        self.perform(operation, |state, _| {
             let inode = if creates {
                 let (parent, name) = state.parent(path)?;
                 if let Some(&inode) = state.directory(parent)?.get(&name) {
-                    match &mut state.inodes[inode] {
-                        Inode::File { buffered, .. } => {
+                    if mode == OpenMode::CreateNew {
+                        return Err(io::ErrorKind::AlreadyExists.into());
+                    }
+                    match state.inodes.get_mut(&inode).ok_or_else(missing)? {
+                        Inode::File(file) => {
                             if matches!(mode, OpenMode::Create | OpenMode::CreateWriteOnly) {
-                                buffered.clear();
+                                file.resize(0);
                             }
                         }
                         Inode::Directory { .. } => {
@@ -422,27 +572,55 @@ impl DurableStorage for SimStorage {
                     }
                     inode
                 } else {
-                    let inode = state.inodes.len();
-                    state.inodes.push(Inode::File {
-                        buffered: Vec::new(),
-                        stable: Vec::new(),
-                    });
+                    let inode = state.allocate(Inode::File(FileData::default()));
                     state.directory_mut(parent)?.insert(name, inode);
                     inode
                 }
             } else {
-                state.lookup(path)?
+                let inode = state.lookup(path)?;
+                if mode == OpenMode::WriteOnly
+                    && matches!(state.inodes[&inode], Inode::Directory { .. })
+                {
+                    return Err(io::ErrorKind::IsADirectory.into());
+                }
+                inode
             };
             let errors = state.write_errors.get(&inode).copied().unwrap_or_default();
-            Ok((inode, state.epoch, errors))
-        })?;
-        Ok(SimFile {
-            storage: self.clone(),
-            direct: false,
-            inode,
-            epoch,
-            error_seen: Cell::new(errors),
+            // An unlink can run while the open completion is held.
+            *state.references.entry(inode).or_default() += 1;
+            Ok(SimFile {
+                storage: self.clone(),
+                direct: false,
+                inode,
+                epoch: state.epoch,
+                error_seen: Rc::new(Cell::new(errors)),
+            })
         })
+        .await
+    }
+
+    async fn metadata(&self, path: &Path) -> io::Result<FileMetadata> {
+        self.perform(StorageOperation::Length, |state, _| {
+            let inode = state.lookup(path)?;
+            Ok(FileMetadata {
+                length: state.file(inode, state.epoch)?.buffered.len() as u64,
+                identity: Some((state.id, inode as u64)),
+            })
+        })
+        .await
+    }
+
+    async fn create_directory(&self, path: &Path) -> io::Result<()> {
+        self.perform(StorageOperation::CreateDirectory, |state, _| {
+            let (parent, name) = state.parent(path)?;
+            if state.directory(parent)?.contains_key(&name) {
+                return Err(io::ErrorKind::AlreadyExists.into());
+            }
+            let inode = state.allocate(Inode::directory());
+            state.directory_mut(parent)?.insert(name, inode);
+            Ok(())
+        })
+        .await
     }
 
     async fn create_directories(&self, path: &Path) -> io::Result<()> {
@@ -452,8 +630,7 @@ impl DurableStorage for SimStorage {
                 parent = if let Some(&inode) = state.directory(parent)?.get(&name) {
                     inode
                 } else {
-                    let inode = state.inodes.len();
-                    state.inodes.push(Inode::directory());
+                    let inode = state.allocate(Inode::directory());
                     state.directory_mut(parent)?.insert(name, inode);
                     inode
                 };
@@ -461,17 +638,15 @@ impl DurableStorage for SimStorage {
             }
             Ok(())
         })
+        .await
     }
 
     async fn sync_directory(&self, path: &Path) -> io::Result<()> {
         self.perform(StorageOperation::DirectorySync, |state, _| {
             let inode = state.lookup(path)?;
-            match &mut state.inodes[inode] {
-                Inode::Directory { entries, stable } => stable.clone_from(entries),
-                Inode::File { .. } => return Err(invalid("directory sync on a file")),
-            }
-            Ok(())
+            state.sync_directory(inode)
         })
+        .await
     }
 
     async fn rename(&self, source: &Path, target: &Path) -> io::Result<()> {
@@ -483,42 +658,47 @@ impl DurableStorage for SimStorage {
                 if inode == target_inode {
                     return Ok(());
                 }
-                match (&state.inodes[inode], &state.inodes[target_inode]) {
+                match (&state.inodes[&inode], &state.inodes[&target_inode]) {
                     (Inode::Directory { .. }, Inode::Directory { entries, .. })
                         if !entries.is_empty() =>
                     {
                         return Err(io::Error::from(io::ErrorKind::DirectoryNotEmpty));
                     }
-                    (Inode::File { .. }, Inode::Directory { .. }) => {
+                    (Inode::File(_), Inode::Directory { .. }) => {
                         return Err(io::Error::from(io::ErrorKind::IsADirectory));
                     }
-                    (Inode::Directory { .. }, Inode::File { .. }) => {
+                    (Inode::Directory { .. }, Inode::File(_)) => {
                         return Err(io::Error::from(io::ErrorKind::NotADirectory));
                     }
                     _ => {}
                 }
             }
             state.directory_mut(parent)?.remove(&name);
-            state
+            if let Some(replaced) = state
                 .directory_mut(target_parent)?
-                .insert(target_name, inode);
+                .insert(target_name, inode)
+            {
+                state.release(replaced);
+            }
             Ok(())
         })
+        .await
     }
 
     async fn remove_file(&self, path: &Path) -> io::Result<()> {
         self.perform(StorageOperation::Unlink, |state, _| {
             let (parent, name) = state.parent(path)?;
-            state
+            let inode = state
                 .directory_mut(parent)?
                 .remove(&name)
                 .ok_or_else(missing)?;
+            state.release(inode);
             Ok(())
         })
+        .await
     }
 
     async fn hard_link(&self, source: &Path, target: &Path) -> io::Result<()> {
-        self.wait_for(StorageOperation::Link).await;
         self.perform(StorageOperation::Link, |state, _| {
             let inode = state.lookup(source)?;
             let (parent, name) = state.parent(target)?;
@@ -526,8 +706,10 @@ impl DurableStorage for SimStorage {
                 return Err(io::Error::from(io::ErrorKind::AlreadyExists));
             }
             state.directory_mut(parent)?.insert(name, inode);
+            *state.references.entry(inode).or_default() += 1;
             Ok(())
         })
+        .await
     }
 
     async fn exists(&self, path: &Path) -> io::Result<bool> {
@@ -538,6 +720,7 @@ impl DurableStorage for SimStorage {
                 Err(error) => Err(error),
             }
         })
+        .await
     }
 
     async fn entries(&self, path: &Path) -> io::Result<Vec<StorageEntry>> {
@@ -548,31 +731,37 @@ impl DurableStorage for SimStorage {
                 .iter()
                 .map(|(name, &child)| StorageEntry {
                     name: name.clone(),
-                    directory: matches!(state.inodes[child], Inode::Directory { .. }),
+                    directory: matches!(state.inodes[&child], Inode::Directory { .. }),
                 })
                 .collect())
         })
+        .await
     }
 
     async fn remove_tree(&self, path: &Path) -> io::Result<()> {
         let mut pending = vec![(path.to_path_buf(), false)];
         while let Some((path, visited)) = pending.pop() {
-            let children = self.perform(StorageOperation::RemoveTree, |state, _| {
-                let inode = match state.lookup(&path) {
-                    Ok(inode) => inode,
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-                    Err(error) => return Err(error),
-                };
-                if !visited
-                    && let Inode::Directory { entries, .. } = &state.inodes[inode]
-                    && !entries.is_empty()
-                {
-                    return Ok(entries.keys().map(|name| path.join(name)).collect());
-                }
-                let (parent, name) = state.parent(&path)?;
-                state.directory_mut(parent)?.remove(&name);
-                Ok(Vec::new())
-            })?;
+            let children = self
+                .perform(StorageOperation::RemoveTree, |state, _| {
+                    let inode = match state.lookup(&path) {
+                        Ok(inode) => inode,
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                            return Ok(Vec::new());
+                        }
+                        Err(error) => return Err(error),
+                    };
+                    if !visited
+                        && let Inode::Directory { entries, .. } = &state.inodes[&inode]
+                        && !entries.is_empty()
+                    {
+                        return Ok(entries.keys().map(|name| path.join(name)).collect());
+                    }
+                    let (parent, name) = state.parent(&path)?;
+                    state.directory_mut(parent)?.remove(&name);
+                    state.release(inode);
+                    Ok(Vec::new())
+                })
+                .await?;
             if !children.is_empty() {
                 pending.push((path, true));
                 pending.extend(children.into_iter().map(|path| (path, false)));
@@ -582,29 +771,31 @@ impl DurableStorage for SimStorage {
     }
 }
 
-#[expect(
-    clippy::unused_async_trait_impl,
-    reason = "the model applies these operations to its in-memory state at once, and only the \
-              writes and `sync` wait, in `wait_for`"
-)]
+impl Drop for SimFile {
+    fn drop(&mut self) {
+        // Clones share a file description and its writeback error cursor.
+        if Rc::strong_count(&self.error_seen) == 1 {
+            let mut state = self.storage.state.borrow_mut();
+            if state.epoch == self.epoch {
+                state.release(self.inode);
+            }
+        }
+    }
+}
+
 impl DurableFile for SimFile {
     fn cached_pages(&self) -> io::Result<u64> {
-        Ok(self
-            .storage
-            .state
-            .borrow()
-            .unwritten
-            .get(&self.inode)
-            .map_or(0, |pages| pages.len() as u64))
+        let state = self.storage.state.borrow();
+        Ok(state.file(self.inode, self.epoch)?.unwritten.len() as u64)
     }
 
     async fn evict_after_sync(&self) -> io::Result<()> {
-        let mut state = self.storage.state.borrow_mut();
-        if let Inode::File { buffered, stable } = &mut state.inodes[self.inode] {
-            buffered.clone_from(stable);
-        }
-        let _: Option<BTreeSet<usize>> = state.unwritten.remove(&self.inode);
-        Ok(())
+        self.storage
+            .perform(StorageOperation::Evict, |state, _| {
+                state.file_mut(self.inode, self.epoch)?.restore();
+                Ok(())
+            })
+            .await
     }
 
     fn is_direct(&self) -> bool {
@@ -615,39 +806,43 @@ impl DurableFile for SimFile {
         if self.direct {
             check_extent(offset, length)?;
         }
-        self.storage.perform(StorageOperation::Read, |state, _| {
-            let buffered = state.file(self.inode, self.epoch)?;
-            let offset = usize::try_from(offset).map_err(|_| invalid("offset overflow"))?;
-            let end = offset
-                .checked_add(length)
-                .ok_or_else(|| invalid("read overflow"))?;
-            let range = if self.direct {
-                offset.min(buffered.len())..end.min(buffered.len())
-            } else {
-                offset..end
-            };
-            let mut bytes = buffered
-                .get(range)
-                .map(Owned::copy_from_slice)
-                .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))?;
-            if self.direct
-                && let Some(pages) = state.unwritten.get(&self.inode)
-                && let Inode::File { stable, .. } = &state.inodes[self.inode]
-            {
-                for page in pages.range(offset / CACHE_PAGE_SIZE..end.div_ceil(CACHE_PAGE_SIZE)) {
-                    let start = (page * CACHE_PAGE_SIZE).max(offset);
-                    let stop = ((page + 1) * CACHE_PAGE_SIZE).min(end).min(buffered.len());
-                    if start < stop {
-                        let target = &mut bytes.as_mut_slice()[start - offset..stop - offset];
-                        target.fill(0);
-                        if let Some(source) = stable.get(start..stop.min(stable.len())) {
-                            target[..source.len()].copy_from_slice(source);
+        self.storage
+            .perform(StorageOperation::Read, |state, _| {
+                let file = state.file(self.inode, self.epoch)?;
+                let buffered = &file.buffered;
+                let offset = usize::try_from(offset).map_err(|_| invalid("offset overflow"))?;
+                let end = offset
+                    .checked_add(length)
+                    .ok_or_else(|| invalid("read overflow"))?;
+                let range = if self.direct {
+                    offset.min(buffered.len())..end.min(buffered.len())
+                } else {
+                    offset..end
+                };
+                let mut bytes = buffered
+                    .get(range)
+                    .map(Owned::copy_from_slice)
+                    .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))?;
+                if self.direct {
+                    let stable = &file.stable;
+                    for page in file
+                        .unwritten
+                        .range(offset / CACHE_PAGE_SIZE..end.div_ceil(CACHE_PAGE_SIZE))
+                    {
+                        let start = (page * CACHE_PAGE_SIZE).max(offset);
+                        let stop = ((page + 1) * CACHE_PAGE_SIZE).min(end).min(buffered.len());
+                        if start < stop {
+                            let target = &mut bytes.as_mut_slice()[start - offset..stop - offset];
+                            target.fill(0);
+                            if let Some(source) = stable.get(start..stop.min(stable.len())) {
+                                target[..source.len()].copy_from_slice(source);
+                            }
                         }
                     }
                 }
-            }
-            Ok(bytes)
-        })
+                Ok(bytes)
+            })
+            .await
     }
 
     async fn read(&self, offset: u64, length: usize) -> io::Result<Vec<u8>> {
@@ -698,29 +893,46 @@ impl DurableFile for SimFile {
     }
 
     async fn length(&self) -> io::Result<u64> {
-        self.storage.perform(StorageOperation::Length, |state, _| {
-            Ok(state.file(self.inode, self.epoch)?.len() as u64)
-        })
+        self.storage
+            .perform(StorageOperation::Length, |state, _| {
+                Ok(state.file(self.inode, self.epoch)?.buffered.len() as u64)
+            })
+            .await
     }
 
     async fn truncate(&self, length: u64) -> io::Result<()> {
         self.storage
             .perform(StorageOperation::Truncate, |state, _| {
                 let length = usize::try_from(length).map_err(|_| invalid("length overflow"))?;
-                state.file_mut(self.inode, self.epoch)?.resize(length, 0);
-                if let Some(pages) = state.unwritten.get_mut(&self.inode) {
-                    pages.retain(|page| page * CACHE_PAGE_SIZE < length);
-                }
+                state.file_mut(self.inode, self.epoch)?.resize(length);
                 Ok(())
-            })?;
+            })
+            .await?;
         if self.direct {
             self.sync().await?;
         }
         Ok(())
     }
 
+    async fn sync_all(&self) -> io::Result<()> {
+        if matches!(
+            self.storage.state.borrow().inodes.get(&self.inode),
+            Some(Inode::Directory { .. })
+        ) {
+            self.storage
+                .perform(StorageOperation::DirectorySync, |state, _| {
+                    if self.epoch != state.epoch {
+                        return Err(invalid("stale directory handle"));
+                    }
+                    state.sync_directory(self.inode)
+                })
+                .await
+        } else {
+            self.sync().await
+        }
+    }
+
     async fn sync(&self) -> io::Result<()> {
-        self.storage.wait_for(StorageOperation::FileSync).await;
         self.storage
             .perform(StorageOperation::FileSync, |state, _| {
                 state.file(self.inode, self.epoch)?;
@@ -738,6 +950,7 @@ impl DurableFile for SimFile {
                 state.flush(self.inode, 0);
                 Ok(())
             })
+            .await
     }
 }
 
@@ -755,38 +968,35 @@ impl SimFile {
         if self.direct {
             check_extent(offset, length)?;
         }
-        self.storage.wait_for(StorageOperation::Write).await;
         self.storage
             .perform(StorageOperation::Write, |state, mode| {
                 let torn = matches!(
                     mode,
                     Some(FaultMode::TornWrite | FaultMode::SilentTornWrite)
                 );
-                let buffered = state.file_mut(self.inode, self.epoch)?;
+                let file = state.file_mut(self.inode, self.epoch)?;
                 let offset = usize::try_from(offset).map_err(|_| invalid("offset overflow"))?;
                 let length = if torn { length / 2 } else { length };
                 let end = offset
                     .checked_add(length)
                     .ok_or_else(|| invalid("write overflow"))?;
-                if end > buffered.len() {
-                    buffered.resize(end, 0);
+                if end > file.buffered.len() {
+                    file.resize(end);
                 }
                 let mut position = offset;
                 for chunk in chunks {
                     let written = chunk.len().min(end - position);
-                    buffered[position..position + written].copy_from_slice(&chunk[..written]);
+                    file.buffered[position..position + written].copy_from_slice(&chunk[..written]);
                     position += written;
                     if position == end {
                         break;
                     }
                 }
+                file.mark_written(offset..end);
                 if let Some(FaultMode::TornUnits { unit, keep }) = mode {
                     let unit = match unit {
                         TearUnit::Block => BLOCK_SIZE,
                         TearUnit::Sector => 512,
-                    };
-                    let Inode::File { buffered, stable } = &mut state.inodes[self.inode] else {
-                        return Err(invalid("write to directory"));
                     };
                     for &index in keep {
                         let begin = index
@@ -795,25 +1005,20 @@ impl SimFile {
                             .ok_or_else(|| invalid("torn unit outside write"))?
                             + offset;
                         let limit = (begin + unit).min(end);
-                        if stable.len() < limit {
-                            stable.resize(limit, 0);
+                        if file.stable.len() < limit {
+                            file.stable.resize(limit, 0);
                         }
-                        stable[begin..limit].copy_from_slice(&buffered[begin..limit]);
+                        file.stable[begin..limit].copy_from_slice(&file.buffered[begin..limit]);
                     }
                 }
-                *state.written_bytes.entry(self.inode).or_default() += length;
                 #[cfg(test)]
                 {
+                    *state.written_bytes.entry(self.inode).or_default() += length;
                     state.direct_write |= self.direct && length > 0;
-                }
-                let written = offset / CACHE_PAGE_SIZE..end.div_ceil(CACHE_PAGE_SIZE);
-                if end > offset
-                    && let Some(pages) = state.unwritten.get_mut(&self.inode)
-                {
-                    pages.retain(|page| !written.contains(page));
                 }
                 Ok(())
             })
+            .await
     }
 }
 
@@ -821,37 +1026,110 @@ impl Default for State {
     fn default() -> Self {
         Self {
             id: NEXT_FILESYSTEM.fetch_add(1, Ordering::Relaxed),
-            inodes: vec![Inode::directory()],
+            writers: OnceCell::new(),
+            next_inode: 1,
+            inodes: BTreeMap::from([(0, Inode::directory())]),
+            references: BTreeMap::from([(0, 1)]),
             epoch: 0,
+            #[cfg(test)]
             trace: Vec::new(),
+            #[cfg(test)]
             written_bytes: BTreeMap::new(),
+            #[cfg(test)]
+            flushed_bytes: 0,
             #[cfg(test)]
             direct_write: false,
             write_errors: BTreeMap::new(),
-            unwritten: BTreeMap::new(),
-            fault: None,
-            paused: None,
-            waiters: Vec::new(),
         }
     }
 }
 
 impl State {
-    /// Write the cached bytes of a file to stable storage from `start` on,
-    /// apart from the pages a failed writeback left clean.
-    fn flush(&mut self, inode: usize, start: usize) {
-        let Inode::File { buffered, stable } = &mut self.inodes[inode] else {
+    // A directory sync can release an inode later in the same pass.
+    #[cfg(test)]
+    fn writeback_targets(&self) -> Vec<usize> {
+        self.inodes.keys().copied().collect()
+    }
+
+    fn allocate(&mut self, data: Inode) -> usize {
+        let inode = self.next_inode;
+        self.next_inode += 1;
+        self.inodes.insert(inode, data);
+        self.references.insert(inode, 1);
+        inode
+    }
+
+    fn release(&mut self, inode: usize) {
+        let refs = self.references.get_mut(&inode).expect("live inode");
+        *refs -= 1;
+        if *refs != 0 {
             return;
-        };
-        stable.resize(buffered.len(), 0);
-        let unwritten = self.unwritten.get(&inode);
-        for (page, bytes) in buffered.chunks(CACHE_PAGE_SIZE).enumerate() {
-            let begin = (page * CACHE_PAGE_SIZE).max(start);
-            let end = page * CACHE_PAGE_SIZE + bytes.len();
-            if begin < end && unwritten.is_none_or(|pages| !pages.contains(&page)) {
-                stable[begin..end].copy_from_slice(&buffered[begin..end]);
+        }
+        self.references.remove(&inode);
+        self.write_errors.remove(&inode);
+        #[cfg(test)]
+        self.written_bytes.remove(&inode);
+        if let Some(Inode::Directory { entries, stable }) = self.inodes.remove(&inode) {
+            for child in entries.into_values().chain(stable.into_values()) {
+                self.release(child);
             }
         }
+    }
+
+    // Neither a fork nor a restart inherits open file descriptions.
+    fn reopen(&mut self) {
+        self.references.clear();
+        let mut pending = vec![0];
+        while let Some(inode) = pending.pop() {
+            let refs = self.references.entry(inode).or_default();
+            *refs += 1;
+            if *refs == 1
+                && let Inode::Directory { entries, stable } = &self.inodes[&inode]
+            {
+                pending.extend(entries.values().chain(stable.values()).copied());
+            }
+        }
+        self.inodes
+            .retain(|inode, _| self.references.contains_key(inode));
+        self.write_errors
+            .retain(|inode, _| self.references.contains_key(inode));
+        #[cfg(test)]
+        self.written_bytes
+            .retain(|inode, _| self.references.contains_key(inode));
+    }
+
+    fn sync_directory(&mut self, inode: usize) -> io::Result<()> {
+        let Some(Inode::Directory { entries, stable }) = self.inodes.get_mut(&inode) else {
+            return Err(invalid("directory sync on a file"));
+        };
+        for &child in entries.values() {
+            *self.references.entry(child).or_default() += 1;
+        }
+        let old = std::mem::replace(stable, entries.clone());
+        for child in old.into_values() {
+            self.release(child);
+        }
+        Ok(())
+    }
+
+    /// A partial writeback leaves the prefix dirty for the next barrier.
+    fn flush(&mut self, inode: usize, start: usize) {
+        let Some(Inode::File(file)) = self.inodes.get_mut(&inode) else {
+            return;
+        };
+        file.stable.resize(file.buffered.len(), 0);
+        file.dirty.retain_mut(|range| {
+            let begin = range.start.max(start);
+            if begin < range.end {
+                file.stable[begin..range.end].copy_from_slice(&file.buffered[begin..range.end]);
+                #[cfg(test)]
+                {
+                    self.flushed_bytes += range.end - begin;
+                }
+            }
+            range.end = range.end.min(start);
+            range.start < range.end
+        });
     }
 
     fn lookup(&self, path: &Path) -> io::Result<usize> {
@@ -873,37 +1151,92 @@ impl State {
     }
 
     fn directory(&self, inode: usize) -> io::Result<&BTreeMap<OsString, usize>> {
-        match &self.inodes[inode] {
+        match &self.inodes[&inode] {
             Inode::Directory { entries, .. } => Ok(entries),
-            Inode::File { .. } => Err(invalid("not a directory")),
+            Inode::File(_) => Err(invalid("not a directory")),
         }
     }
 
     fn directory_mut(&mut self, inode: usize) -> io::Result<&mut BTreeMap<OsString, usize>> {
-        match &mut self.inodes[inode] {
+        match self.inodes.get_mut(&inode).ok_or_else(missing)? {
             Inode::Directory { entries, .. } => Ok(entries),
-            Inode::File { .. } => Err(invalid("not a directory")),
+            Inode::File(_) => Err(invalid("not a directory")),
         }
     }
 
-    fn file(&self, inode: usize, epoch: u64) -> io::Result<&Vec<u8>> {
+    fn file(&self, inode: usize, epoch: u64) -> io::Result<&FileData> {
         if epoch != self.epoch {
             return Err(invalid("stale process file handle"));
         }
-        match &self.inodes[inode] {
-            Inode::File { buffered, .. } => Ok(buffered),
+        match &self.inodes[&inode] {
+            Inode::File(file) => Ok(file),
             Inode::Directory { .. } => Err(invalid("not a file")),
         }
     }
 
-    fn file_mut(&mut self, inode: usize, epoch: u64) -> io::Result<&mut Vec<u8>> {
+    fn file_mut(&mut self, inode: usize, epoch: u64) -> io::Result<&mut FileData> {
         if epoch != self.epoch {
             return Err(invalid("stale process file handle"));
         }
-        match &mut self.inodes[inode] {
-            Inode::File { buffered, .. } => Ok(buffered),
+        match self.inodes.get_mut(&inode).ok_or_else(missing)? {
+            Inode::File(file) => Ok(file),
             Inode::Directory { .. } => Err(invalid("not a file")),
         }
+    }
+}
+
+impl FileData {
+    fn restore(&mut self) {
+        self.buffered.clone_from(&self.stable);
+        self.dirty.clear();
+        self.unwritten.clear();
+    }
+
+    fn resize(&mut self, length: usize) {
+        let old = self.buffered.len();
+        self.buffered.resize(length, 0);
+        if length < old {
+            self.unwritten
+                .retain(|page| page * CACHE_PAGE_SIZE < length);
+            self.dirty.retain_mut(|range| {
+                range.end = range.end.min(length);
+                range.start < range.end
+            });
+        } else if old < self.stable.len() {
+            // Growth after an unsynced truncate must zero the old contents.
+            // Extending a file does not redirty a failed page at its old end.
+            let start = if self.unwritten.contains(&(old / CACHE_PAGE_SIZE)) {
+                old.next_multiple_of(CACHE_PAGE_SIZE)
+            } else {
+                old
+            };
+            self.mark_dirty(start..length.min(self.stable.len()));
+        }
+    }
+
+    fn mark_written(&mut self, mut range: Range<usize>) {
+        if !range.is_empty() && !self.unwritten.is_empty() {
+            let pages = range.start / CACHE_PAGE_SIZE..range.end.div_ceil(CACHE_PAGE_SIZE);
+            for page in self.unwritten.extract_if(pages, |_| true) {
+                range.start = range.start.min(page * CACHE_PAGE_SIZE);
+                let end = ((page + 1) * CACHE_PAGE_SIZE).min(self.buffered.len());
+                range.end = range.end.max(end);
+            }
+        }
+        self.mark_dirty(range);
+    }
+
+    fn mark_dirty(&mut self, mut range: Range<usize>) {
+        if range.is_empty() {
+            return;
+        }
+        let first = self.dirty.partition_point(|entry| entry.end < range.start);
+        let end = self.dirty.partition_point(|entry| entry.start <= range.end);
+        if first < end {
+            range.start = range.start.min(self.dirty[first].start);
+            range.end = range.end.max(self.dirty[end - 1].end);
+        }
+        self.dirty.splice(first..end, [range]);
     }
 }
 

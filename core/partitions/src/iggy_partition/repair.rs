@@ -29,6 +29,7 @@ use iggy_binary_protocol::placement;
 use iggy_binary_protocol::{Operation, PrepareHeader, RoutedRequestHeader};
 use iggy_common::{ConsumerKind, IggyByteSize, IggyError};
 use journal::Journal;
+use journal::durable_storage::DurableStorage;
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
 use server_common::Message;
@@ -38,6 +39,7 @@ use server_common::send_messages::{
 };
 use server_common::sharding::IggyNamespace;
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use tracing::{error, warn};
@@ -142,8 +144,11 @@ where
         // fsyncs no directory of its own, so a swallowed error here is the whole
         // promise gone.
         if retired > 0
-            && let Some(partition_dir) = self.partition_dir.clone()
-            && let Err(error) = crate::state_transfer::fsync_dir(&partition_dir).await
+            && let Some(partition_dir) = self.partition_dir.as_deref()
+            && let Err(error) = self
+                .storage()
+                .sync_directory(Path::new(partition_dir))
+                .await
         {
             error!(
                 target: "iggy.partitions.diag",
@@ -188,6 +193,7 @@ where
         namespace: IggyNamespace,
     ) -> Result<usize, IggyError> {
         let mut retired = 0usize;
+        let backend = self.storage();
         while let Some(tail) = self.log.segments().last() {
             if tail.size.as_bytes_u64() > 0 || tail.start_offset >= frontier {
                 break;
@@ -201,27 +207,21 @@ where
                 .chain(index_path)
                 .chain(self.anchor_cleanup_path(segment.start_offset))
             {
-                match compio::fs::remove_file(&path).await {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => {
-                        // Refused, not logged. The segment is already out of the
-                        // in-memory chain, so a file left behind becomes a
-                        // non-tail empty segment as soon as the plant lands --
-                        // `[sized][stale empty][planted]` -- which the next boot
-                        // refuses outright as `EmptyNonTailSegment`. Failing boot
-                        // here says so while the directory is still readable.
-                        error!(
-                            target: "iggy.partitions.diag",
-                            plane = "partitions",
-                            namespace_raw = namespace.inner(),
-                            path = %path,
-                            %error,
-                            "failed to unlink a stale empty segment during the boot \
-                             re-anchor; refusing to plant beside it"
-                        );
-                        return Err(IggyError::CannotDeleteFile);
-                    }
+                if let Err(error) =
+                    crate::state_transfer::remove_if_present(&backend, Path::new(&path)).await
+                {
+                    // Planting beside the stale file would leave an empty
+                    // non-tail segment that the next boot refuses.
+                    error!(
+                        target: "iggy.partitions.diag",
+                        plane = "partitions",
+                        namespace_raw = namespace.inner(),
+                        path = %path,
+                        %error,
+                        "failed to unlink a stale empty segment during the boot \
+                         re-anchor; refusing to plant beside it"
+                    );
+                    return Err(IggyError::CannotDeleteFile);
                 }
             }
             tracing::info!(
@@ -336,7 +336,13 @@ where
             sealed_start,
             sealed_end,
         };
-        if let Err(error) = crate::segment_anchor::write_anchor(&partition_dir, anchor).await {
+        if let Err(error) = crate::segment_anchor::write_anchor_with_storage(
+            &self.storage(),
+            &partition_dir,
+            anchor,
+        )
+        .await
+        {
             error!(
                 target: "iggy.partitions.diag",
                 plane = "partitions",

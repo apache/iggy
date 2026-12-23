@@ -46,15 +46,16 @@ use tracing::{error, info, warn};
 ///
 /// # Errors
 /// What [`verify_listed_once`] and [`fold_segment`] return.
-pub(super) fn fold_segments(
+pub(super) async fn fold_segments(
     root: &Path,
     segments: &[StreamSegmentRef],
+    read: impl AsyncFn(&Path) -> io::Result<Vec<u8>>,
 ) -> Result<(Vec<(usize, StreamSnapshot)>, SegmentCounts), SnapshotError> {
     verify_listed_once(segments)?;
     let mut fold = SegmentFold::default();
     for segment in segments.iter().rev() {
         let path = root.with_file_name(segment.file_name());
-        fold_segment(&mut fold, &path, segment).map_err(|source| {
+        fold_segment(&mut fold, read(&path).await, segment).map_err(|source| {
             SnapshotError::ReferencedSegment {
                 path,
                 source: Box::new(source),
@@ -65,18 +66,17 @@ pub(super) fn fold_segments(
     Ok((fold.finish(), counts))
 }
 
-/// Fold in the file at `path`, which `segment` lists.
+/// Fold in the file that `segment` lists.
 ///
 /// # Errors
 /// [`SnapshotError::Io`] if the file cannot be read, else what
 /// [`listed_segment_payload`] and [`SegmentFold::add`] return.
 fn fold_segment(
     fold: &mut SegmentFold,
-    path: &Path,
+    file: io::Result<Vec<u8>>,
     segment: &StreamSegmentRef,
 ) -> Result<(), SnapshotError> {
-    let file = std::fs::read(path)?;
-    fold.add(listed_segment_payload(&file, segment)?)
+    fold.add(listed_segment_payload(&file?, segment)?)
 }
 
 /// The streams of `payloads`, oldest first, with what the payloads hold. Each
@@ -89,7 +89,7 @@ fn fold_segment(
 pub(super) async fn fold_segment_payloads(
     segments: &[StreamSegmentRef],
     payloads: &[Vec<u8>],
-    io: Option<SnapshotIo>,
+    io: Option<&SnapshotIo>,
 ) -> Result<(Vec<(usize, StreamSnapshot)>, SegmentCounts), SnapshotError> {
     verify_listed_once(segments)?;
     let mut fold = SegmentFold::default();
@@ -142,7 +142,7 @@ pub(super) fn listed_segment_payload<'a>(
 pub(super) async fn listed_segment_payload_in_steps<'a>(
     file: &'a [u8],
     segment: &StreamSegmentRef,
-    io: SnapshotIo,
+    io: &SnapshotIo,
     chunk_bytes: usize,
 ) -> Result<&'a [u8], SnapshotError> {
     verify_segment_len(segment, file.len())?;
@@ -464,7 +464,7 @@ impl<M> SnapshotCoordinator<M> {
         // Not `IggySnapshot::write_durably`: its task under `SNAPSHOT_IO` is
         // there because every root shares one temporary path. A segment has
         // its own id, so its own path.
-        let file = write_snapshot_file(&path, payload, self.io, SNAPSHOT_CHUNK_BYTES).await?;
+        let file = write_snapshot_file(&path, payload, &self.io, SNAPSHOT_CHUNK_BYTES).await?;
         Ok(StreamSegmentRef {
             id,
             run: run.unwrap_or(id),
@@ -487,7 +487,7 @@ impl<M> SnapshotCoordinator<M> {
     ///
     /// # Errors
     /// What [`IggySnapshot::write_durably`] returns, or [`write_snapshot_file`]
-    /// with synchronous I/O. The record does not move then.
+    /// in the simulator. The record does not move then.
     pub(super) async fn write_root(
         &self,
         checkpoint_op: u64,
@@ -507,9 +507,7 @@ impl<M> SnapshotCoordinator<M> {
         let written = match self.io {
             SnapshotIo::Compio => IggySnapshot::write_durably(&path, payload).await,
             #[cfg(feature = "simulator")]
-            SnapshotIo::Synchronous => {
-                write_snapshot_file(&path, payload, self.io, SNAPSHOT_CHUNK_BYTES).await
-            }
+            _ => write_snapshot_file(&path, payload, &self.io, SNAPSHOT_CHUNK_BYTES).await,
         };
         match &written {
             // Also after an earlier write with an unknown end. That write
@@ -684,7 +682,7 @@ impl<M> SnapshotCoordinator<M> {
             }
             let merged = match read {
                 Ok(file) => {
-                    merge_listed_segment(&mut merge, &file, input, self.io, SNAPSHOT_CHUNK_BYTES)
+                    merge_listed_segment(&mut merge, &file, input, &self.io, SNAPSHOT_CHUNK_BYTES)
                         .await
                 }
                 Err(error) => Err(SnapshotError::from(error)),
@@ -757,7 +755,7 @@ pub(super) async fn merge_listed_segment(
     merge: &mut SegmentMerge,
     file: &[u8],
     segment: &StreamSegmentRef,
-    io: SnapshotIo,
+    io: &SnapshotIo,
     chunk_bytes: usize,
 ) -> Result<(), SnapshotError> {
     let payload = listed_segment_payload_in_steps(file, segment, io, chunk_bytes).await?;
@@ -794,8 +792,13 @@ fn merge_read_time(bytes: u64) -> Duration {
     clippy::panic,
     reason = "a checkpoint that does not match its state stops the test or the simulator run"
 )]
-pub(super) fn verify_checkpoint_streams(root: &Path, checkpoint_op: u64, captured: StreamsCapture) {
-    let loaded = match IggySnapshot::load(root) {
+pub(super) async fn verify_checkpoint_streams(
+    root: &Path,
+    checkpoint_op: u64,
+    captured: StreamsCapture,
+    io: &SnapshotIo,
+) {
+    let loaded = match IggySnapshot::load_using(root, async |path| io.read(path).await).await {
         Ok((snapshot, _)) => snapshot.snapshot.streams,
         Err(error) => panic!("the checkpoint at op {checkpoint_op} does not load: {error}"),
     };

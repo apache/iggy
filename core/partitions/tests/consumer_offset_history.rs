@@ -44,7 +44,7 @@ use iggy_binary_protocol::{
     AckLevel, Command, Operation, PrepareOkHeader, ReplyHeader, RoutedRequestHeader, WireConsumer,
     WireEncode, WireIdentifier,
 };
-use iggy_common::{ConsumerKind, IggyByteSize, IggyError, PartitionStats};
+use iggy_common::{ConsumerKind, IggyByteSize, IggyError, PartitionStats, TopicRuntimeOptions};
 use message_bus::{AUTO_COMMIT_CLIENT_ID, IggyMessageBus};
 use partitions::{
     IggyPartition, Partition, PartitionPathLayout, PartitionsConfig, PollingConsumer,
@@ -281,7 +281,9 @@ async fn partition_with_old_record(
         segment_size,
         preallocate_segments: false,
         key_context: Arc::default(),
-        path_layout: PartitionPathLayout::default(),
+        path_layout: PartitionPathLayout {
+            streams_root: directory.path().to_string_lossy().into_owned(),
+        },
     };
     let consensus = VsrConsensus::new(
         1,
@@ -292,12 +294,25 @@ async fn partition_with_old_record(
         LocalPipeline::with_capacities(1, 8),
     );
     consensus.init();
-    let mut partition = IggyPartition::with_in_memory_storage(
-        Arc::new(PartitionStats::default()),
-        consensus,
-        segment_size,
+    let mut partition = IggyPartition::new(Arc::new(PartitionStats::default()), consensus);
+    partition.set_runtime_options(TopicRuntimeOptions {
+        segment_size: Some(segment_size),
+        preallocate_segments: Some(false),
+        ..Default::default()
+    });
+    let namespace = namespace();
+    let (stream, topic, id) = (
+        namespace.stream_id(),
+        namespace.topic_id(),
+        namespace.partition_id(),
     );
-    partition.set_partition_dir(directory.path().to_string_lossy().into_owned());
+    partitions::create_partition_file_hierarchy(stream, topic, id, &config)
+        .await
+        .unwrap();
+    partition.set_partition_dir(config.get_partition_path(stream, topic, id));
+    partitions::ensure_initial_segment(&mut partition, &config, namespace, false, None)
+        .await
+        .unwrap();
     let installation = InstallConsumerGroupOwnerRequest {
         incarnation: partition.created_revision(),
         group_id: u64::from(CONSUMER_ID),

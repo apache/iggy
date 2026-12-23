@@ -116,7 +116,7 @@ use iggy_object_store::{
 };
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
-use message_bus::IggyMessageBus;
+use message_bus::MessageBus;
 use metadata::impls::metadata::StreamsFrontend;
 use metadata::stm::shadow::{
     MAX_PROOFS_PER_REQUEST, ProvenTopic, RetiredOrigin, ShadowReadCache, ShadowReadCacheKeys,
@@ -570,13 +570,13 @@ pub fn peer_log_of(
 
 /// A shadow partition holds no peer messages on disk. Both boot and
 /// reconciliation must attach the peer log before publishing the mount.
-pub fn attach_peer_log(
-    partition: &mut IggyPartition<Rc<IggyMessageBus>>,
+pub fn attach_peer_log<B: MessageBus, SB: SuperblockStore>(
+    partition: &mut IggyPartition<B, SB>,
     namespace: IggyNamespace,
     peer_log: Option<(String, ObjectPrefix)>,
 ) -> bool {
     if let Some((origin, prefix)) = peer_log
-        && let Err(error) = partition.follow_peer_log(origin, prefix)
+        && let Err(error) = partition.recover_peer_log(origin, prefix)
     {
         error!(
             stream_id = namespace.stream_id(),

@@ -711,6 +711,10 @@ fn idle_recovery_run(seed: u64, every_partition: bool) -> (u64, Vec<GroupState>,
     for _ in 0..4 * schedule.idle_timeout_ticks {
         sim.step();
     }
+    for (namespace, expected) in [(namespaces[0], 0), (namespaces[1], 1)] {
+        let counts = sim.transfer_history.partition_counts(namespace, 0);
+        assert_eq!(counts.nonempty_completions, expected, "{namespace:?}");
+    }
     let states = group_states(&sim, 0..REPLICAS, &namespaces);
     (sim.schedule_hash(), states, partition_tick_visits(&sim))
 }

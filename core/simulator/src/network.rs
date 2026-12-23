@@ -136,6 +136,10 @@ impl Network {
         self.simulator.is_link_enabled(from, to)
     }
 
+    pub(crate) fn transfer_route_open(&self, receiver: u8, donor: u8) -> bool {
+        self.simulator.transfer_route_open(receiver, donor)
+    }
+
     /// Start fault injection: see [`PacketSimulator::set_faults`].
     pub fn set_faults(&mut self, options: &PacketSimulatorOptions) {
         self.simulator.set_faults(options);

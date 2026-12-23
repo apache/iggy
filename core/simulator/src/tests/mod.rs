@@ -20,7 +20,9 @@
     reason = "the simulator is test code and stops at the first broken assumption"
 )]
 
-use super::partition_repair_driver_tests::{cluster, is_commit_for, prepare_for, sharded_cluster};
+use super::partition_repair_driver_tests::{
+    cluster, is_commit_for, partition_copy, prepare_for, sharded_cluster, step_until_true,
+};
 use super::*;
 use crate::client::{SIM_ROTATED_WRAP_SET, SIM_STREAM_WRAP_SET, SimClient};
 use crate::workload::state_checker::StateChecker;
@@ -146,7 +148,7 @@ fn consumer_group_disconnect_cluster(
 }
 
 /// `original` creates the group and joins it, and then owns partition 0.
-fn join_disconnect_group(sim: &mut Simulator, original: &SimClient) {
+pub fn join_disconnect_group(sim: &mut Simulator, original: &SimClient) {
     let namespace = IggyNamespace::new(0, 0, 0);
     for request in [
         original.create_consumer_group(DISCONNECT_STREAM, DISCONNECT_TOPIC, DISCONNECT_GROUP),
@@ -297,7 +299,7 @@ fn fenced_bootstrap(seed: u64) -> Simulator {
         seed,
         ..Default::default()
     };
-    Simulator::build_inner(BuildParams {
+    Simulator::build(BuildParams {
         replica_count: 3,
         shards_per_replica: 1,
         clients: std::iter::once(1),
@@ -305,8 +307,8 @@ fn fenced_bootstrap(seed: u64) -> Simulator {
         shell: false,
         data_dir_root: None,
         seed_root: true,
-        repair_ring_bytes_max: None,
-        disk_io: DiskIo::Buffered,
+        file_backed: FileBackedConfig::default(),
+        cluster_mode: ClusterMode::Default,
         fenced_bootstrap: true,
     })
 }
@@ -427,6 +429,18 @@ pub fn complete_metadata_op(
     );
 }
 
+/// Wait for a durable checkpoint on every copy before cutting power.
+pub fn wait_for_checkpoints(sim: &mut Simulator, namespace: IggyNamespace, op: u64) {
+    assert!(
+        step_until_true(sim, SETUP_TOTAL_STEPS, |sim| {
+            (0..sim.replica_count).all(|replica| {
+                partition_copy(sim, replica, namespace).simulated_checkpoint_op() >= op
+            })
+        }),
+        "not every replica checkpointed op {op} before the power loss"
+    );
+}
+
 /// A metadata `DoViewChange` from `replica` whose log ends at `head`, the
 /// only header it carries.
 pub fn metadata_do_view_change(
@@ -469,7 +483,7 @@ pub fn metadata_do_view_change(
 
 /// Runs `future` on the simulator executor. Its output must be ready once
 /// the pumps drain.
-fn complete_now<T: Send + 'static>(
+pub fn complete_now<T: Send + 'static>(
     sim: &mut Simulator,
     future: impl Future<Output = T> + 'static,
 ) -> T {
@@ -686,7 +700,7 @@ fn checkpointing_cluster(
 }
 
 /// A checkpointing cluster with one registered client and nothing else committed.
-fn checkpointing_sim(replicas: u8, seed: u64) -> (Simulator, SimClient, tempfile::TempDir) {
+pub fn checkpointing_sim(replicas: u8, seed: u64) -> (Simulator, SimClient, tempfile::TempDir) {
     server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
         enabled: false,
         size: iggy_common::IggyByteSize::from(0u64),

@@ -21,6 +21,8 @@
 )]
 
 use super::*;
+#[cfg(feature = "simulator")]
+use futures::future::LocalBoxFuture;
 use iggy_binary_protocol::{Command, Operation};
 use journal::DurableAppend;
 use journal::partition_journal::{PARTITION_WAL_CAPACITY_MAX, PREPARE_BYTES_MAX, record_length};
@@ -98,6 +100,34 @@ async fn given_cached_partition_logs_when_switching_to_direct_should_recover_the
     drop(writer);
     let (_, recovered) = PartitionPersistence::open(&directory, 42, 7).await.unwrap();
     assert_eq!(ops(&recovered), [1, 2, 3, 4]);
+}
+
+#[compio::test]
+async fn given_a_queued_write_when_the_owner_clock_reaches_the_deadline_should_time_out_the_drain()
+{
+    let partition = tempdir().unwrap();
+    let (writer, _) = PartitionPersistence::open(&partition.path().join("prepares-7"), 42, 7)
+        .await
+        .unwrap();
+    writer.append(prepare(1, 0).into_frozen(), true).unwrap();
+    assert!(writer.start());
+    let started = Instant::now();
+    let drain = writer.begin_drain(started);
+    let deadline = started + PERSISTENCE_DRAIN_TIMEOUT;
+    assert!(
+        !writer
+            .observe_drain(
+                &drain,
+                deadline.checked_sub(Duration::from_nanos(1)).unwrap()
+            )
+            .unwrap()
+    );
+    assert_eq!(
+        writer.observe_drain(&drain, deadline).unwrap_err().kind(),
+        io::ErrorKind::TimedOut
+    );
+    Rc::clone(&writer).run().await;
+    assert!(writer.observe_drain(&drain, deadline).unwrap());
 }
 
 #[compio::test]
@@ -265,10 +295,12 @@ async fn replacement_waiting_on_a_cancelled_writer_preserves_the_restart_fence()
         replacement.await.is_err(),
         "cancellation must fence an already-waiting replacement"
     );
+    drop(old);
     assert!(
         PartitionPersistence::open(&next_incarnation, 42, 8)
             .await
-            .is_err()
+            .is_err_and(|error| error.to_string().contains("requires process restart")),
+        "dropping the last owner must preserve the restart fence"
     );
 }
 
@@ -395,6 +427,53 @@ async fn run_ahead_stops_at_the_backlog_bound_and_while_a_checkpoint_is_due() {
     );
 }
 
+#[cfg(feature = "simulator")]
+struct CommitClock(Cell<Instant>);
+
+#[cfg(feature = "simulator")]
+impl crate::ReadRuntime for CommitClock {
+    fn now(&self) -> Instant {
+        self.0.get()
+    }
+
+    fn sleep(&self, duration: Duration) -> LocalBoxFuture<'_, ()> {
+        async move { self.0.set(self.now() + duration) }.boxed_local()
+    }
+
+    fn spawn(&self, future: LocalBoxFuture<'static, ()>) {
+        compio::runtime::spawn(future).detach();
+    }
+}
+
+#[cfg(feature = "simulator")]
+#[compio::test]
+async fn given_a_group_delay_when_arrivals_accelerate_should_wait_on_the_owner_clock() {
+    const DELAY: Duration = Duration::from_millis(5);
+    let partition = tempdir().unwrap();
+    let (writer, _) = PartitionPersistence::open(&partition.path().join("prepares-7"), 42, 7)
+        .await
+        .unwrap();
+    let start = Instant::now();
+    let clock = Rc::new(CommitClock(Cell::new(start)));
+    writer.set_group_commit_runtime(clock.clone());
+    writer.set_group_commit_delay(DELAY);
+    let first = prepare(1, 0);
+    let second = prepare(2, first.header().checksum);
+    let third = prepare(3, second.header().checksum);
+    writer.append(first.into_frozen(), true).unwrap();
+    clock.0.set(start + DELAY * 2);
+    writer.append(second.into_frozen(), true).unwrap();
+    assert!(writer.start());
+    Rc::clone(&writer).run().await;
+    assert_eq!(writer.take_metrics().group_commit_waits, 0);
+    writer.append(third.into_frozen(), true).unwrap();
+    assert!(writer.start());
+    Rc::clone(&writer).run().await;
+    assert!(writer.is_durable_through(3));
+    assert_eq!(writer.take_metrics().group_commit_waits, 1);
+    assert_eq!(clock.0.get(), start + DELAY * 3);
+}
+
 /// The barrier is what groups prepares, so a barrier cheaper than the
 /// interval between arrivals leaves every prepare paying its own writes.
 /// The delay restores the grouping without changing what the barrier
@@ -421,6 +500,7 @@ async fn a_group_commit_delay_admits_prepares_that_arrive_during_the_wait() {
         // Collected bytes stay charged against the budget while the writer
         // waits; they left the queue but have not reached the barrier.
         let waiting = persistence.take_metrics();
+        assert_eq!(waiting.group_commit_waits, 1);
         assert_eq!(waiting.queued_bytes, 0);
         assert_eq!(waiting.in_flight_bytes, 2 * 4096);
         persistence.append(third.into_frozen(), true).unwrap();

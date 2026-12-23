@@ -26,22 +26,21 @@ use crate::persistence::{
     FileSyncBarrier, PartitionPersistence, PersistenceCompletion, PersistenceNotifier,
 };
 use crate::producer_state::{ProducerEntry, ProducerTable};
-use crate::segment::{Segment, SegmentLocation};
+use crate::segment::SegmentLocation;
 use crate::types::FatalCommit;
 use consensus::{ClientTable, Consensus, Sequencer, VsrConsensus};
 use iggy_binary_protocol::{Operation, PrepareHeader};
-use iggy_common::{ConsumerKind, IggyByteSize, IggyError, PartitionStats};
+use iggy_common::{ConsumerKind, IggyError};
 use journal::Journal;
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
+use server_common::Message;
 use server_common::disk_io::DiskIo;
 use server_common::iobuf::Frozen;
-use server_common::{Message, SegmentStorage};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::time::Duration;
 use tracing::{error, warn};
 
 impl<B, SB> IggyPartition<B, SB>
@@ -118,30 +117,6 @@ where
         }
     }
 
-    /// A partition with no persistence and one empty in-memory segment of
-    /// `segment_size` bytes that starts at offset 0.
-    #[must_use]
-    pub fn with_in_memory_storage(
-        stats: Arc<PartitionStats>,
-        consensus: VsrConsensus<B>,
-        segment_size: IggyByteSize,
-    ) -> Self {
-        let mut partition = Self::new(stats, consensus);
-        let start_offset = 0;
-        let segment = Segment::new(start_offset, segment_size);
-        let storage = SegmentStorage::default();
-        partition
-            .log
-            .add_persisted_segment(segment, storage, None, None);
-        partition.offset.store(start_offset, Ordering::Release);
-        partition
-            .dirty_offset
-            .store(start_offset, Ordering::Relaxed);
-        partition.set_offset_space_used(false);
-        partition.stats.increment_segments_count(1);
-        partition
-    }
-
     pub(crate) fn set_persistence_notifier(&self, notifier: PersistenceNotifier) {
         if let Some(persistence) = &self.persistence {
             persistence.set_notifier(notifier);
@@ -211,12 +186,13 @@ where
                 self.no_ack.clear();
                 self.workerless_offset_files.clear();
                 if let Some(persistence) = &self.persistence {
+                    let now = self.consensus.message_bus().monotonic_now();
                     if drain.is_none() {
                         persistence.retire();
-                        drain = Some(persistence.begin_drain());
+                        drain = Some(persistence.begin_drain(now));
                     }
                     match persistence
-                        .observe_drain(drain.as_ref().expect("quarantine drain exists"))
+                        .observe_drain(drain.as_ref().expect("quarantine drain exists"), now)
                     {
                         Ok(true) => phase = QuarantinePhase::Frontier,
                         Ok(false) => step = crate::PartitionIoStep::Pending,
@@ -274,7 +250,7 @@ where
     pub async fn open_persistence(&mut self) -> Result<(), IggyError> {
         self.open_persistence_with_capacity(
             journal::partition_journal::PARTITION_WAL_BYTES_MAX,
-            std::time::Duration::ZERO,
+            Duration::ZERO,
         )
         .await
     }
@@ -284,7 +260,7 @@ where
     pub async fn open_persistence_with_capacity(
         &mut self,
         capacity: u64,
-        group_commit_delay: std::time::Duration,
+        group_commit_delay: Duration,
     ) -> Result<(), IggyError> {
         self.open_persistence_with_recovered(capacity, group_commit_delay, None)
             .await
@@ -307,8 +283,56 @@ where
     pub async fn open_persistence_with_recovered(
         &mut self,
         capacity: u64,
-        group_commit_delay: std::time::Duration,
+        group_commit_delay: Duration,
         recovered: Option<(Rc<PartitionPersistence>, Vec<Message<PrepareHeader>>)>,
+    ) -> Result<(), IggyError> {
+        self.open_persistence_on(
+            &crate::WalStorage::new(self.disk_io()),
+            capacity,
+            group_commit_delay,
+            recovered,
+            #[cfg(feature = "simulator")]
+            None,
+        )
+        .await
+    }
+
+    /// Attach the WAL on the storage that supplied the segments and receipts.
+    /// A recovered WAL already had its receipt checkpoint restored before segment recovery.
+    ///
+    /// # Errors
+    /// Returns an error if durable history cannot be opened, migrated or replayed.
+    pub async fn open_persistence_with_storage(
+        &mut self,
+        storage: &crate::WalStorage,
+        capacity: u64,
+        group_commit_delay: Duration,
+        recovered: Option<(Rc<PartitionPersistence>, Vec<Message<PrepareHeader>>)>,
+    ) -> Result<(), IggyError>
+    where
+        B: Clone + 'static,
+    {
+        #[cfg(feature = "simulator")]
+        let runtime = (!group_commit_delay.is_zero())
+            .then(|| Rc::new(self.consensus.message_bus().clone()) as Rc<dyn crate::ReadRuntime>);
+        self.open_persistence_on(
+            storage,
+            capacity,
+            group_commit_delay,
+            recovered,
+            #[cfg(feature = "simulator")]
+            runtime,
+        )
+        .await
+    }
+
+    async fn open_persistence_on(
+        &mut self,
+        storage: &crate::WalStorage,
+        capacity: u64,
+        group_commit_delay: Duration,
+        recovered: Option<(Rc<PartitionPersistence>, Vec<Message<PrepareHeader>>)>,
+        #[cfg(feature = "simulator")] runtime: Option<Rc<dyn crate::ReadRuntime>>,
     ) -> Result<(), IggyError> {
         let partition_directory = self
             .partition_dir
@@ -320,14 +344,15 @@ where
             && (self.consensus.replica_count() > 1 || self.consensus.is_learner())
             && !self.consensus.recovery_election_allowed()
         {
-            PartitionPersistence::fence_missing_history(&directory, self.created_revision())
+            PartitionPersistence::fence_missing_history_with_storage(storage, &directory, self.created_revision())
                 .await
                 .map_err(|error| {
                     warn!(target: "partitions::iggy_partition", %error, "cannot fence missing partition prepare history");
                     IggyError::CannotSyncFile
                 })?;
         }
-        self.materialization_missing = crate::state_transfer::materialization_is_missing(
+        self.materialization_missing = crate::state_transfer::missing_with_storage(
+            storage,
             partition_directory,
             self.created_revision(),
         )
@@ -341,15 +366,16 @@ where
         let (persistence, prepares) = if let Some(recovered) = recovered {
             recovered
         } else {
-            PartitionPersistence::open_with_capacity(
+            PartitionPersistence::open_with_timer(
                 &directory,
                 self.namespace().inner(),
                 self.created_revision(),
-                crate::WalStorage::new(self.disk_io()),
+                storage,
                 capacity,
                 self.runtime_options
                     .preallocate_segments
                     .unwrap_or(iggy_common::DEFAULT_PREALLOCATE_SEGMENTS),
+                |timeout| self.consensus.message_bus().sleep(timeout),
             )
             .await
             .map_err(|error| {
@@ -357,25 +383,20 @@ where
                 IggyError::CannotReadFile
             })?
         };
+        #[cfg(feature = "simulator")]
+        if let Some(runtime) = runtime {
+            persistence.set_group_commit_runtime(runtime);
+        }
         persistence.set_group_commit_delay(group_commit_delay);
         if restore_receipts {
-            self.restore_retry_checkpoint(persistence.checkpoint_op())
+            self.restore_retry_checkpoint_with_storage(storage, persistence.checkpoint_op())
                 .await
                 .map_err(|error| {
                     warn!(target: "partitions::iggy_partition", %error, checkpoint_op = persistence.checkpoint_op(), "cannot restore partition retry protection");
                     IggyError::StateFileCorrupted
                 })?;
         }
-        // An empty roster can clear the fence without installing a transfer.
-        // Its first direct append still needs a WAL-owned segment. Never adopt
-        // existing bodies while their history is unproven.
-        let empty_direct = self.disk_io() == DiskIo::Direct
-            && persistence.head() == 0
-            && matches!(self.log.segments().as_slice(), [segment]
-                if segment.start_offset == 0 && segment.size.as_bytes_u64() == 0);
-        if !self.materialization_missing || empty_direct {
-            self.enable_segment_persistence(&persistence).await?;
-        }
+        self.enable_segment_persistence(&persistence).await?;
         self.restore_certified_log_view(&persistence).await?;
         if !self.materialization_missing && persistence.recovered_frontier() {
             self.consensus.set_recovery_election_allowed(true);
@@ -405,6 +426,19 @@ where
         &self,
         persistence: &Rc<PartitionPersistence>,
     ) -> Result<(), IggyError> {
+        if self.materialization_missing {
+            // An empty roster can clear the fence without an install. If the
+            // segment has no body writer, the WAL must handle the first append.
+            // Never adopt existing bodies while their history is unproven.
+            let wal_owned = self.disk_io() == DiskIo::Direct
+                || (matches!(self.log.messages_writers().as_slice(), [None])
+                    && matches!(self.log.index_writers().as_slice(), [Some(_)]));
+            let initial = matches!(self.log.segments().as_slice(), [segment]
+                if segment.start_offset == 0 && segment.size.as_bytes_u64() == 0);
+            if !wal_owned || persistence.head() != 0 || !initial {
+                return Ok(());
+            }
+        }
         let segment = self.log.active_segment();
         let length = segment.size.as_bytes_u64();
         let initial = journal::partition_journal::SegmentPosition {
@@ -830,30 +864,12 @@ where
             return Ok(None);
         };
         match *checkpoint {
-            // In-memory logs have no receipt files to publish or old files to reclaim.
-            #[cfg(feature = "simulator")]
-            PendingCheckpoint::Receipts(through, _) if self.holds_log_in_memory() => {
-                self.maintenance.checkpoint = Some(PendingCheckpoint::Flush(through));
-                Ok(Some(crate::PartitionIoStep::Progress))
-            }
-            #[cfg(feature = "simulator")]
-            PendingCheckpoint::Reclaim(_) if self.holds_log_in_memory() => {
-                self.maintenance.checkpoint = None;
-                Ok(Some(crate::PartitionIoStep::Progress))
-            }
             PendingCheckpoint::Receipts(..) | PendingCheckpoint::Reclaim(_) => self
                 .io_plan(crate::PartitionIoContinuation::Checkpoint)
                 .map(Some),
             PendingCheckpoint::ReceiptsWriting(_)
             | PendingCheckpoint::Syncing(_)
             | PendingCheckpoint::Reclaiming => Ok(Some(crate::PartitionIoStep::Pending)),
-            #[cfg(feature = "simulator")]
-            PendingCheckpoint::Flush(through) if self.holds_log_in_memory() => {
-                // In-memory logs serve directly from the retained journal. Materializing
-                // without segment writers would discard the only readable message bytes.
-                self.maintenance.checkpoint = Some(PendingCheckpoint::Index(through));
-                Ok(Some(crate::PartitionIoStep::Progress))
-            }
             PendingCheckpoint::Flush(through) => {
                 if !self.begin_materialization(
                     through,
@@ -1453,8 +1469,8 @@ where
     /// peer ever saw, whereas an externalized view must be recoverable.
     ///
     /// `true` when the send may proceed, either because the state is now
-    /// durable or because there was nothing to persist (no store attached --
-    /// in-memory / simulated partitions -- or an unchanged view). `false`
+    /// durable or because there was nothing to persist (no store attached
+    /// or an unchanged view). `false`
     /// while a write is queued, in progress, or failed. Callers retain wire
     /// actions with [`Self::defer_wire_actions`] until persistence completes.
     #[must_use = "the bool is the durability verdict; dropping it silently ignores a failed write"]

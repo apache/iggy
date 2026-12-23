@@ -369,6 +369,8 @@ pub struct PartitionPersistence<S: DurableStorage = crate::WalStorage> {
     lease: Option<Arc<WriterLease>>,
     epoch: Cell<u64>,
     journal: RefCell<Option<Logs<S>>>,
+    #[cfg(feature = "simulator")]
+    storage: S,
     /// The storage to create the state-machine log with when the first
     /// command arrives.
     command_storage: RefCell<Option<S>>,
@@ -415,6 +417,8 @@ pub struct PartitionPersistence<S: DurableStorage = crate::WalStorage> {
     failure_operation: Cell<Operation>,
     notifier: RefCell<Option<PersistenceNotifier>>,
     group_commit_delay: Cell<Duration>,
+    #[cfg(feature = "simulator")]
+    group_commit_runtime: OnceCell<Rc<dyn crate::ReadRuntime>>,
     /// Interval between the two most recent submissions. Decides whether a
     /// group-commit wait would see another prepare before it expires.
     append_gap: Cell<Duration>,
@@ -434,7 +438,6 @@ pub struct PartitionPersistence<S: DurableStorage = crate::WalStorage> {
 pub struct PersistenceDrain {
     instance: u64,
     epoch: u64,
-    // TODO: Use injected monotonic time so owner-observed drains follow simulated time.
     started: Instant,
 }
 
@@ -455,8 +458,60 @@ struct WriterRegistration {
 static WRITERS: LazyLock<Mutex<HashMap<PathBuf, WriterRegistration>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// One simulated process owns its WAL fences until it crashes or the simulation ends.
+#[cfg(feature = "simulator")]
+pub struct SimulatedWriterProcess(PathBuf);
+
+#[cfg(feature = "simulator")]
+impl SimulatedWriterProcess {
+    /// Keep a single owner per filesystem epoch, shared by all its storage handles.
+    #[must_use]
+    pub fn new(filesystem: u64, epoch: u64) -> Self {
+        Self(PathBuf::from(format!("sim-{filesystem}-{epoch}")))
+    }
+
+    /// Scope a partition path to this process for [`DurableStorage::writer_identity`].
+    #[must_use]
+    pub fn identity(&self, path: &Path) -> PathBuf {
+        self.0.join(path.strip_prefix("/").unwrap_or(path))
+    }
+
+    /// Includes interrupted writers whose last lease has already been dropped.
+    #[cfg(feature = "fault-injection")]
+    #[must_use]
+    pub fn registered_for_test(identity: &Path) -> bool {
+        WRITERS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(identity)
+    }
+}
+
+#[cfg(feature = "simulator")]
+impl Drop for SimulatedWriterProcess {
+    fn drop(&mut self) {
+        WRITERS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|key, _| !key.starts_with(&self.0));
+    }
+}
+
 impl WriterLease {
-    async fn acquire<S: DurableStorage>(key: PathBuf, storage: &S) -> io::Result<Arc<Self>> {
+    async fn acquire<F: Future<Output = ()>>(
+        directory: &Path,
+        storage: &impl DurableStorage,
+        sleep: impl Fn(Duration) -> F,
+    ) -> io::Result<Option<Arc<Self>>> {
+        let partition_directory = directory.parent().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "partition WAL has no parent directory",
+            )
+        })?;
+        let Some(key) = storage.writer_identity(partition_directory)? else {
+            return Ok(None);
+        };
         loop {
             let previous = {
                 let mut writers = WRITERS
@@ -493,7 +548,7 @@ impl WriterLease {
                         },
                     );
                     drop(writers);
-                    return Ok(lease);
+                    return Ok(Some(lease));
                 }
             };
             let Some(previous) = previous else { continue };
@@ -520,7 +575,7 @@ impl WriterLease {
                 std::task::Poll::Pending
             })
             .fuse();
-            let expired = storage.sleep(PERSISTENCE_DRAIN_TIMEOUT).fuse();
+            let expired = sleep(PERSISTENCE_DRAIN_TIMEOUT).fuse();
             futures::pin_mut!(drained, expired);
             futures::select_biased! {
                 () = drained => {}
@@ -766,13 +821,37 @@ impl PartitionPersistence {
     /// # Errors
     /// Returns an error if the prior frontier or recovery fence cannot be read or written.
     pub async fn fence_missing_history(directory: &Path, incarnation: u64) -> io::Result<()> {
-        if !PartitionPrepareJournal::has_published_frontier(directory).await? {
+        Self::fence_missing_history_with_storage(
+            &crate::WalStorage::default(),
+            directory,
+            incarnation,
+        )
+        .await
+    }
+
+    /// Check the previous frontier on the same storage as the replacement WAL.
+    ///
+    /// # Errors
+    /// Returns an error if the frontier cannot be read or the fence cannot be persisted.
+    pub async fn fence_missing_history_with_storage(
+        storage: &crate::WalStorage,
+        directory: &Path,
+        incarnation: u64,
+    ) -> io::Result<()> {
+        if PartitionPrepareJournal::published_head_with_storage(storage, directory)
+            .await?
+            .is_none()
+        {
             let partition_directory =
                 directory.parent().and_then(Path::to_str).ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidInput, "invalid partition path")
                 })?;
-            crate::state_transfer::mark_materialization_missing(partition_directory, incarnation)
-                .await?;
+            crate::state_transfer::mark_missing_with_storage(
+                storage,
+                partition_directory,
+                incarnation,
+            )
+            .await?;
         }
         Ok(())
     }
@@ -818,22 +897,37 @@ impl<S: DurableStorage + Clone> PartitionPersistence<S> {
         capacity: u64,
         preallocate_segments: bool,
     ) -> io::Result<(Rc<Self>, Vec<Message<PrepareHeader>>)> {
-        let partition_directory = directory.parent().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "partition WAL has no parent directory",
-            )
-        })?;
-        let lease = if let Some(key) = storage.writer_identity(partition_directory)? {
-            Some(WriterLease::acquire(key, &storage).await?)
-        } else {
-            None
-        };
+        Self::open_with_timer(
+            directory,
+            group,
+            incarnation,
+            &storage,
+            capacity,
+            preallocate_segments,
+            compio::runtime::time::sleep,
+        )
+        .await
+    }
+
+    /// Bounds the previous writer's drain on the caller's clock.
+    ///
+    /// # Errors
+    /// Returns an error if the writer cannot be acquired or the WAL cannot be recovered.
+    pub async fn open_with_timer<F: Future<Output = ()>>(
+        directory: &Path,
+        group: u64,
+        incarnation: u64,
+        storage: &S,
+        capacity: u64,
+        preallocate_segments: bool,
+        sleep: impl Fn(Duration) -> F,
+    ) -> io::Result<(Rc<Self>, Vec<Message<PrepareHeader>>)> {
+        let lease = WriterLease::acquire(directory, storage, sleep).await?;
         let (mut logs, command_storage, recovered_frontier) = Logs::open(
             directory,
             group,
             incarnation,
-            storage,
+            storage.clone(),
             capacity,
             preallocate_segments,
         )
@@ -892,6 +986,8 @@ impl<S: DurableStorage + Clone> PartitionPersistence<S> {
             holds_commands: Cell::new(logs.commands.is_some()),
             command_storage: RefCell::new(command_storage),
             journal: RefCell::new(Some(logs)),
+            #[cfg(feature = "simulator")]
+            storage: storage.clone(),
             queue: RefCell::new(VecDeque::new()),
             offset_files: RetainedOffsetFiles::default(),
             accepted: RefCell::new(accepted),
@@ -906,6 +1002,8 @@ impl<S: DurableStorage + Clone> PartitionPersistence<S> {
             failure_operation: Cell::new(Operation::SendMessages),
             notifier: RefCell::new(None),
             group_commit_delay: Cell::new(Duration::ZERO),
+            #[cfg(feature = "simulator")]
+            group_commit_runtime: OnceCell::new(),
             append_gap: Cell::new(Duration::MAX),
             last_append: Cell::new(None),
             completed_batches: Cell::new(0),
@@ -921,6 +1019,11 @@ impl<S: DurableStorage + Clone> PartitionPersistence<S> {
 }
 
 impl<S: DurableStorage> PartitionPersistence<S> {
+    #[cfg(feature = "simulator")]
+    pub(crate) const fn storage(&self) -> &S {
+        &self.storage
+    }
+
     /// Whether the WAL opened over a verified frontier, which proves that it
     /// survived a prior process.
     #[must_use]
@@ -985,6 +1088,27 @@ impl<S: DurableStorage> PartitionPersistence<S> {
     /// prepares join the group. Zero keeps the writer's barrier-paced grouping.
     pub fn set_group_commit_delay(&self, delay: Duration) {
         self.group_commit_delay.set(delay);
+    }
+
+    #[cfg(feature = "simulator")]
+    pub(crate) fn set_group_commit_runtime(&self, runtime: Rc<dyn crate::ReadRuntime>) {
+        let _: &Rc<dyn crate::ReadRuntime> = self.group_commit_runtime.get_or_init(|| runtime);
+    }
+
+    #[cfg_attr(
+        not(feature = "simulator"),
+        expect(
+            clippy::unused_self,
+            reason = "The simulator uses the WAL owner's clock."
+        )
+    )]
+    fn group_commit_runtime(&self) -> Option<&dyn crate::ReadRuntime> {
+        #[cfg(feature = "simulator")]
+        {
+            self.group_commit_runtime.get().map(AsRef::as_ref)
+        }
+        #[cfg(not(feature = "simulator"))]
+        None
     }
 
     /// Replace the callback the writer calls on progress or failure.
@@ -1187,7 +1311,9 @@ impl<S: DurableStorage> PartitionPersistence<S> {
                 epoch: self.epoch.get(),
             });
         }
-        let now = Instant::now();
+        let now = self
+            .group_commit_runtime()
+            .map_or_else(Instant::now, crate::ReadRuntime::now);
         self.append_gap.set(
             self.last_append
                 .replace(Some(now))
@@ -1243,31 +1369,20 @@ impl<S: DurableStorage> PartitionPersistence<S> {
         }
     }
 
-    /// An injected file has no disk handle to lend, so it is checked out as absent.
     pub(crate) fn checkout_offset_file(
         &self,
         path: &str,
-    ) -> Option<(Option<compio::fs::File>, Rc<OffsetFilePermit>)>
-    where
-        compio::fs::File: TryFrom<S::File>,
-    {
-        self.offset_files.checkout(path).map(|(file, permit)| {
-            (
-                file.and_then(|file| compio::fs::File::try_from(file).ok()),
-                permit,
-            )
-        })
+    ) -> Option<(Option<S::File>, Rc<OffsetFilePermit>)> {
+        self.offset_files.checkout(path)
     }
 
     pub(crate) fn return_offset_file(
         &self,
         path: &str,
-        file: compio::fs::File,
+        file: S::File,
         permit: Rc<OffsetFilePermit>,
-    ) where
-        S::File: From<compio::fs::File>,
-    {
-        self.offset_files.put(path, S::File::from(file), permit);
+    ) {
+        self.offset_files.put(path, file, permit);
     }
 
     /// Stop caching the writer of the offset file at `path`. A cached writer
@@ -1648,12 +1763,12 @@ impl<S: DurableStorage> PartitionPersistence<S> {
         self.queued_bytes.set(0);
     }
 
-    pub(crate) fn begin_drain(&self) -> PersistenceDrain {
+    pub(crate) fn begin_drain(&self, now: Instant) -> PersistenceDrain {
         self.enqueue_paused.set(true);
         PersistenceDrain {
             instance: self.instance,
             epoch: self.epoch.get(),
-            started: Instant::now(),
+            started: now,
         }
     }
 
@@ -1663,7 +1778,7 @@ impl<S: DurableStorage> PartitionPersistence<S> {
 
     /// # Errors
     /// Preserves storage/interruption failures and the original drain deadline.
-    pub(crate) fn observe_drain(&self, drain: &PersistenceDrain) -> io::Result<bool> {
+    pub(crate) fn observe_drain(&self, drain: &PersistenceDrain, now: Instant) -> io::Result<bool> {
         if drain.instance != self.instance || drain.epoch != self.epoch.get() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -1678,7 +1793,7 @@ impl<S: DurableStorage> PartitionPersistence<S> {
                 return Ok(true);
             }
         }
-        if drain.started.elapsed() >= PERSISTENCE_DRAIN_TIMEOUT {
+        if now.saturating_duration_since(drain.started) >= PERSISTENCE_DRAIN_TIMEOUT {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "partition WAL drain timed out",
@@ -2277,7 +2392,11 @@ impl<S: DurableStorage> PartitionPersistence<S> {
         if durable && let Some(delay) = self.group_commit_wait(&batch, &bytes) {
             self.group_commit_waits
                 .set(self.group_commit_waits.get() + 1);
-            compio::runtime::time::sleep(delay).await;
+            if let Some(runtime) = self.group_commit_runtime() {
+                runtime.sleep(delay).await;
+            } else {
+                compio::time::sleep(delay).await;
+            }
             self.collect_queued(journal, &mut batch, &mut bytes, &mut durable, epoch)?;
             self.in_flight_bytes.set(bytes.retained_capacity);
         }

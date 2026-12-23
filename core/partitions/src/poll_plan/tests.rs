@@ -20,6 +20,7 @@ mod direct;
 use super::*;
 use bytes::Bytes;
 use compio::io::AsyncWriteAtExt;
+use server_common::disk_io::DataFile;
 use server_common::iobuf::Owned;
 use server_common::send_messages::{
     IggyMessage, IggyMessageHeader, IggyMessages, SendMessagesOwned,
@@ -149,7 +150,7 @@ fn sizing_plan(bytes_per_message: Option<u32>, widest_batch_bytes: u64) -> DiskR
         remote: None,
         object_prefix: None,
         index_fetches: IndexFetchFence::detached(),
-        disk_io: DiskIo::Buffered,
+        local: LocalReads::default(),
         cache: None,
         next_segment: None,
         cut: false,
@@ -246,14 +247,15 @@ async fn read_accounting_includes_failed_retry_attempts() {
         .unwrap();
     let mut walk = DiskWalk::starting_at(0, 0);
     assert!(matches!(
-        DiskReadPlan::read_chunk_with_retry(
-            &LocalFile::uncached(DataFile::Buffered(file)),
-            64,
-            &mut walk,
-            None,
-            None
-        )
-        .await,
+        sizing_plan(None, 0)
+            .read_chunk_with_retry(
+                &LocalFile::uncached(DataFile::Buffered(file)),
+                64,
+                &mut walk,
+                None,
+                None
+            )
+            .await,
         Err(DiskFault::Retryable)
     ));
     assert_eq!(walk.chunk_reads, 3);
@@ -422,7 +424,7 @@ async fn sealed_offset_cursor_answers_in_interval_polls_without_the_index_file()
         remote: None,
         object_prefix: None,
         index_fetches: IndexFetchFence::detached(),
-        disk_io: DiskIo::Buffered,
+        local: LocalReads::default(),
         cache: None,
         next_segment: None,
         cut: false,
@@ -580,7 +582,7 @@ async fn deferred_disk_result_enforces_byte_limits_and_reports_faults_at_their_o
                     remote: None,
                     object_prefix: None,
                     index_fetches: IndexFetchFence::detached(),
-                    disk_io: DiskIo::Buffered,
+                    local: LocalReads::default(),
                     cache: None,
                     next_segment: None,
                     cut: false,
@@ -719,7 +721,7 @@ async fn a_byte_limited_disk_walk_serves_the_prefix_it_already_read() {
                 remote: None,
                 object_prefix: None,
                 index_fetches: IndexFetchFence::detached(),
-                disk_io: DiskIo::Buffered,
+                local: LocalReads::default(),
                 cache: None,
                 next_segment: None,
                 cut: false,
@@ -993,7 +995,7 @@ fn deferred_disk_poll(directory: &std::path::Path, persisted: usize, count: u32)
                 remote: None,
                 object_prefix: None,
                 index_fetches: IndexFetchFence::detached(),
-                disk_io: DiskIo::Buffered,
+                local: LocalReads::default(),
                 cache: None,
                 next_segment: None,
                 cut: false,

@@ -20,7 +20,7 @@ use super::topology::TcpTopology;
 use crate::partition_helpers::{
     GroupPlacement, StorageDates, decode_partition_superblock, history_record_pending, keeps_chain,
     partition_initialization_path, partition_retirement_fence, prepare_history_missing,
-    read_anchors, validate_recorded_group,
+    read_anchors, segment_files, validate_recorded_group,
 };
 use crate::server_error::{
     PartitionCopy, PartitionRefusal, PartitionRefusals, RefusalReason, ServerError,
@@ -49,8 +49,8 @@ use partitions::state_machine::StateMachines;
 use partitions::state_transfer::materialization_is_missing;
 use partitions::{
     CREATED_REVISION_FILE, ChainLoss, LocalFront, PartitionPathLayout, PartitionPersistence,
-    PartitionRecoveryError, PartitionsConfig, RebuildFailure, RebuildInput, SegmentFiles,
-    SegmentInspection, SegmentInspectionError, StoreViewRequest, chain_loss, inspect_segments,
+    PartitionRecoveryError, PartitionsConfig, RebuildFailure, RebuildInput, SegmentInspection,
+    SegmentInspectionError, StoreViewRequest, WalStorage, chain_loss, inspect_segments,
     install_backup, object_prefix, read_revision_record, read_store_view, rebuild_front,
 };
 use server_common::PartitionRuntimeOptions;
@@ -579,20 +579,13 @@ impl Preflight<'_> {
         } = copy;
         let runtime = &runtime.topic;
         let partitions_config = self.partitions_config(runtime);
-        let files = if runtime.keeps_long_term_log() {
-            SegmentFiles::EitherShape
-        } else if keeps_chain(*runtime) {
-            SegmentFiles::TieredLogs
-        } else {
-            SegmentFiles::Logs
-        };
         let mut segments = inspect_segments(
             &partitions_config,
             *namespace,
             &located.effective.to_string_lossy(),
             runtime.durability.is_persisted(),
             wal.segment_checkpoint,
-            files,
+            segment_files(*runtime),
             &located.storage,
         )
         .await
@@ -752,6 +745,7 @@ impl Preflight<'_> {
             .await
             .map_err(RefusalReason::StoreRead)?;
         let anchors = read_anchors(
+            &WalStorage::new(self.config.partition.disk_io),
             &located.effective.to_string_lossy(),
             &segments.stems_without_log,
             front,

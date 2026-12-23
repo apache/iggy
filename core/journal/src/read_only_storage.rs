@@ -472,8 +472,13 @@ impl DurableStorage for ReadOnlyStorage {
     async fn open(&self, path: &Path, mode: OpenMode) -> io::Result<ReadOnlyFile> {
         let key = self.key(path)?;
         let found = self.find(&key)?;
-        let creates = matches!(mode, OpenMode::Create | OpenMode::CreateWriteOnly)
-            || (mode == OpenMode::CreateOrOpen && matches!(found, Found::Absent));
+        if mode == OpenMode::CreateNew && !matches!(found, Found::Absent) {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        let creates = matches!(
+            mode,
+            OpenMode::Create | OpenMode::CreateWriteOnly | OpenMode::CreateNew
+        ) || (mode == OpenMode::CreateOrOpen && matches!(found, Found::Absent));
         if !creates {
             let inode = self.inode(&key, found)?;
             return self.handle(key, inode).await;
@@ -507,6 +512,15 @@ impl DurableStorage for ReadOnlyStorage {
         self.set(&key, Entry::File(Rc::clone(&inode)));
         self.record(PlannedChange::CreateFile { path: key.clone() });
         self.handle(key, inode).await
+    }
+
+    async fn create_directory(&self, path: &Path) -> io::Result<()> {
+        let key = self.key(path)?;
+        if !matches!(self.find(&key)?, Found::Absent) {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        self.require_parent(&key)?;
+        self.create_directories(path).await
     }
 
     async fn create_directories(&self, path: &Path) -> io::Result<()> {

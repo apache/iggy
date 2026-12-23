@@ -265,6 +265,12 @@ impl DetExecutor {
     /// running against a dead replica. Stale ids (already finished) are
     /// ignored by [`Self::abort`].
     pub fn abort_replica_spawned(&mut self, replica: u8) {
+        // A crash can land after a partition queued its opener but before
+        // the executor assigned a task id.
+        self.spawns
+            .inbox
+            .borrow_mut()
+            .retain(|(owner, _)| *owner != replica);
         if let Some(ids) = self.spawned.remove(&replica) {
             for id in ids {
                 self.abort(id);
@@ -813,6 +819,19 @@ mod tests {
         assert_ne!(
             schedule_hash_with_spawns(0xABCD),
             schedule_hash_with_spawns(0x1234)
+        );
+    }
+
+    #[test]
+    fn given_queued_spawns_when_their_replica_crashes_should_run_only_other_owners() {
+        let mut executor = DetExecutor::new(37);
+        let spawner = executor.spawner();
+        spawner.push(1, Box::pin(async { panic!("ran a dead replica's opener") }));
+        spawner.push(2, Box::pin(async {}));
+        executor.abort_replica_spawned(1);
+        assert_eq!(
+            executor.run_until_stalled(1),
+            RunOutcome::Quiescent { polls: 1 }
         );
     }
 

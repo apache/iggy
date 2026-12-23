@@ -16,6 +16,320 @@
 // under the License.
 
 use super::*;
+use crate::storage::CACHE_PAGE_SIZE;
+use partitions::WalStorage;
+use partitions::segment_chain::{
+    Chain, ChainRecord, HEADER_SIZE, RECORD_SIZE, object_prefix, read_chain_with_storage,
+    write_chain_with_storage,
+};
+
+#[test]
+fn given_repeated_syncs_when_appending_and_overwriting_should_flush_only_dirty_bytes() {
+    const BATCHES: usize = 16;
+    const BATCH_SIZE: usize = CACHE_PAGE_SIZE / 2;
+    const SIZE: usize = BATCHES * BATCH_SIZE;
+    const TAIL: usize = SIZE * 2;
+    block_on(async {
+        let storage = SimStorage::default();
+        let path = Path::new("/segment");
+        let mut file = storage.open(path, OpenMode::Create).await.unwrap();
+        storage.sync_directory(Path::new("/")).await.unwrap();
+        for offset in (0..SIZE).step_by(BATCH_SIZE) {
+            file.write(offset as u64, vec![1; BATCH_SIZE])
+                .await
+                .unwrap();
+            file.sync().await.unwrap();
+        }
+        assert_eq!(storage.state.borrow().flushed_bytes, SIZE);
+        file.write(0, vec![2]).await.unwrap();
+        file.write((SIZE - 1) as u64, vec![3]).await.unwrap();
+        file.write(TAIL as u64, vec![4]).await.unwrap();
+        file.sync().await.unwrap();
+        file.sync().await.unwrap();
+        assert_eq!(storage.state.borrow().flushed_bytes, SIZE + 3);
+
+        storage.crash(Crash::PowerLoss);
+        let mut expected = vec![1; SIZE];
+        expected[0] = 2;
+        expected[SIZE - 1] = 3;
+        expected.resize(TAIL, 0);
+        expected.push(4);
+        assert_eq!(storage.file_bytes(path).unwrap(), expected);
+    });
+}
+
+#[test]
+fn given_a_truncated_file_when_only_the_tail_flushes_should_keep_the_prefix_dirty() {
+    block_on(async {
+        let storage = SimStorage::default();
+        let path = Path::new("/segment");
+        let link = Path::new("/alias");
+        replace(&storage, path, b"0123456789").await.unwrap();
+        storage.hard_link(path, link).await.unwrap();
+        storage.sync_directory(Path::new("/")).await.unwrap();
+        let mut file = storage.open(path, OpenMode::ReadWrite).await.unwrap();
+        file.write(0, b"abcdefghij".to_vec()).await.unwrap();
+        file.truncate(3).await.unwrap();
+        file.write(5, b"xy".to_vec()).await.unwrap();
+        storage.writeback_from_page(2, 2);
+
+        let image = storage.fork();
+        storage.crash(Crash::PowerLoss);
+        assert_eq!(storage.file_bytes(path).unwrap(), b"0123\0xy");
+        image.crash(Crash::Process);
+        let alias = image.open(link, OpenMode::ReadWrite).await.unwrap();
+        alias.sync().await.unwrap();
+        image.crash(Crash::PowerLoss);
+        assert_eq!(image.file_bytes(path).unwrap(), b"abc\0\0xy");
+    });
+}
+
+#[test]
+fn given_failed_cached_writeback_when_rewriting_one_byte_should_flush_only_its_page() {
+    const PAGE: usize = CACHE_PAGE_SIZE;
+    block_on(async {
+        let storage = SimStorage::default();
+        let path = Path::new("/segment");
+        replace(&storage, path, &vec![1; 2 * PAGE]).await.unwrap();
+        let mut file = storage.open(path, OpenMode::ReadWrite).await.unwrap();
+        file.write(0, vec![2; 2 * PAGE]).await.unwrap();
+        storage.fail_writeback_keeping_cache();
+        file.write(PAGE as u64, vec![3]).await.unwrap();
+        assert!(file.sync().await.is_err());
+        file.sync().await.unwrap();
+        storage.crash(Crash::PowerLoss);
+        let bytes = storage.file_bytes(path).unwrap();
+        assert!(bytes[..PAGE].iter().all(|&byte| byte == 1));
+        assert_eq!(bytes[PAGE], 3);
+        assert!(bytes[PAGE + 1..].iter().all(|&byte| byte == 2));
+    });
+}
+
+#[test]
+fn given_repeated_checkpoints_when_replacing_the_root_should_reclaim_obsolete_inodes() {
+    const GENERATIONS: u8 = 32;
+    block_on(async {
+        let storage = SimStorage::default();
+        let root = Path::new("/snapshot");
+        replace(&storage, root, b"old").await.unwrap();
+        let original = storage.metadata(root).await.unwrap();
+        let live_count = storage.state.borrow().inodes.len();
+        storage
+            .fail_next(StorageOperation::DirectorySync, FaultMode::Before)
+            .unwrap();
+        assert!(replace(&storage, root, b"new").await.is_err());
+        let image = storage.fork();
+        image.crash(Crash::PowerLoss);
+        assert_eq!(image.file_bytes(root).unwrap(), b"old");
+        assert_eq!(image.state.borrow().inodes.len(), live_count);
+
+        for generation in 1..=GENERATIONS {
+            replace(&storage, root, &[generation]).await.unwrap();
+            assert_eq!(storage.state.borrow().inodes.len(), live_count);
+            assert!(!original.same_file(&storage.metadata(root).await.unwrap()));
+        }
+        storage.crash(Crash::PowerLoss);
+        assert_eq!(storage.file_bytes(root).unwrap(), [GENERATIONS]);
+    });
+}
+
+#[test]
+fn given_a_detached_tree_when_the_last_reader_closes_should_release_its_inode() {
+    block_on(async {
+        let storage = storage_for_partition().await;
+        let root = Path::new("/");
+        let path = Path::new("/partition/checkpoint");
+        let link = Path::new("/retained");
+        replace(&storage, path, b"old").await.unwrap();
+        storage.hard_link(path, link).await.unwrap();
+        storage.sync_directory(root).await.unwrap();
+        storage.remove_tree(Path::new(DIRECTORY)).await.unwrap();
+        storage.sync_directory(root).await.unwrap();
+        storage.crash(Crash::PowerLoss);
+        assert_eq!(storage.file_bytes(link).unwrap(), b"old");
+
+        storage
+            .fail_next(StorageOperation::Open, FaultMode::After)
+            .unwrap();
+        assert!(storage.open(link, OpenMode::Read).await.is_err());
+        storage.pause_next(StorageOperation::Open, StoragePhase::BeforeCompletion);
+        let mut opening = Box::pin(storage.open(link, OpenMode::Read));
+        assert!(poll!(&mut opening).is_pending());
+        storage.remove_file(link).await.unwrap();
+        storage.sync_directory(root).await.unwrap();
+        storage.resume();
+        let reader = opening.await.unwrap();
+        let other = reader.clone();
+        drop(reader);
+        assert_eq!(other.read(0, 3).await.unwrap(), b"old");
+        assert_eq!(storage.fork().state.borrow().inodes.len(), 1);
+        drop(other);
+        assert_eq!(storage.state.borrow().inodes.len(), 1);
+    });
+}
+
+#[test]
+fn given_a_tiered_chain_when_replacing_it_should_survive_every_power_loss_boundary() {
+    block_on(async {
+        let storage = storage_for_partition().await;
+        let injected = WalStorage::Injected(Rc::new(storage.clone()));
+        let original = Chain {
+            prefix: object_prefix(IggyNamespace::new(0, 0, 42), 7),
+            records: vec![ChainRecord::TrimPoint(4)],
+            valid_len: (HEADER_SIZE + RECORD_SIZE) as u64,
+            torn_tail: false,
+        };
+        write_chain_with_storage(&injected, DIRECTORY, &original)
+            .await
+            .unwrap();
+        let replacement = Chain {
+            records: vec![ChainRecord::TrimPoint(9)],
+            ..original
+        };
+        let success = storage.fork();
+        let injected = WalStorage::Injected(Rc::new(success.clone()));
+        write_chain_with_storage(&injected, DIRECTORY, &replacement)
+            .await
+            .unwrap();
+        let trace = success.trace();
+        assert_eq!(trace.last(), Some(&StorageOperation::DirectorySync));
+        success.crash(Crash::PowerLoss);
+        assert_eq!(
+            read_chain_with_storage(&injected, DIRECTORY)
+                .await
+                .unwrap()
+                .as_ref(),
+            Some(&replacement)
+        );
+
+        for (cut, operation) in trace.iter().enumerate() {
+            for fault in [FaultMode::Before, FaultMode::After, FaultMode::TornWrite] {
+                if fault == FaultMode::TornWrite && *operation != StorageOperation::Write {
+                    continue;
+                }
+                let failed = storage.fork();
+                let injected = WalStorage::Injected(Rc::new(failed.clone()));
+                failed.fail_at(cut, fault.clone());
+                assert!(
+                    write_chain_with_storage(&injected, DIRECTORY, &replacement)
+                        .await
+                        .is_err(),
+                    "ignored {fault:?} at {operation:?}"
+                );
+                failed.crash(Crash::PowerLoss);
+                let expected = if fault == FaultMode::After && cut + 1 == trace.len() {
+                    &replacement
+                } else {
+                    &original
+                };
+                let recovered = read_chain_with_storage(&injected, DIRECTORY).await.unwrap();
+                assert_eq!(
+                    recovered.as_ref(),
+                    Some(expected),
+                    "{fault:?} at {operation:?}"
+                );
+            }
+        }
+    });
+}
+
+#[test]
+fn given_a_linked_segment_when_claiming_the_staging_name_should_keep_the_original_inode() {
+    block_on(async {
+        let storage = SimStorage::default();
+        let injected = WalStorage::Injected(Rc::new(storage.clone()));
+        let live = Path::new("/live.log");
+        let staging = Path::new("/staging.log");
+        let payload = b"segment";
+        let mut writer = injected.open(live, OpenMode::CreateNew).await.unwrap();
+        writer.write(0, payload.to_vec()).await.unwrap();
+        injected.hard_link(live, staging).await.unwrap();
+        let error = injected
+            .open(staging, OpenMode::CreateNew)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+
+        storage.clear_trace();
+        let original = injected.metadata(live).await.unwrap();
+        assert_eq!(storage.trace(), [StorageOperation::Length]);
+        assert_eq!(original.length, payload.len() as u64);
+        assert!(original.same_file(&injected.metadata(staging).await.unwrap()));
+        assert!(!original.same_file(&storage.fork().metadata(live).await.unwrap()));
+
+        injected.remove_file(staging).await.unwrap();
+        injected.open(staging, OpenMode::CreateNew).await.unwrap();
+        assert!(!original.same_file(&injected.metadata(staging).await.unwrap()));
+        let reader = injected.open(live, OpenMode::Read).await.unwrap();
+        assert_eq!(reader.read(0, payload.len()).await.unwrap(), payload);
+    });
+}
+
+#[test]
+fn given_a_renamed_directory_when_syncing_its_handle_should_persist_only_its_entries() {
+    block_on(async {
+        let storage = SimStorage::default();
+        let injected = WalStorage::Injected(Rc::new(storage.clone()));
+        let original = Path::new("/partition");
+        let moved = Path::new("/quarantine");
+        let missing_parent = injected
+            .create_directory(&original.join("nested"))
+            .await
+            .unwrap_err();
+        assert_eq!(missing_parent.kind(), io::ErrorKind::NotFound);
+        injected.create_directory(original).await.unwrap();
+        let taken = injected.create_directory(original).await.unwrap_err();
+        assert_eq!(taken.kind(), io::ErrorKind::AlreadyExists);
+        let invalid_writer = injected
+            .open(original, OpenMode::WriteOnly)
+            .await
+            .unwrap_err();
+        assert_eq!(invalid_writer.kind(), io::ErrorKind::IsADirectory);
+
+        let held = injected.open(original, OpenMode::Read).await.unwrap();
+        injected.rename(original, moved).await.unwrap();
+        injected.create_directory(original).await.unwrap();
+        injected.sync_directory(Path::new("/")).await.unwrap();
+        for directory in [original, moved] {
+            injected
+                .open(&directory.join("segment"), OpenMode::CreateNew)
+                .await
+                .unwrap();
+        }
+        storage.clear_trace();
+        held.sync_all().await.unwrap();
+        assert_eq!(storage.trace(), [StorageOperation::DirectorySync]);
+        storage.crash(Crash::PowerLoss);
+        assert!(held.sync_all().await.is_err());
+        assert!(injected.exists(&moved.join("segment")).await.unwrap());
+        assert!(!injected.exists(&original.join("segment")).await.unwrap());
+    });
+}
+
+#[test]
+fn given_a_failed_writeback_when_evicting_after_sync_should_discard_the_cached_bytes() {
+    block_on(async {
+        let storage = SimStorage::new(DiskIo::Direct);
+        let injected = WalStorage::Injected(Rc::new(storage.clone()));
+        let path = Path::new("/staging.log");
+        let mut writer = injected.open(path, OpenMode::CreateNew).await.unwrap();
+        assert!(!writer.is_direct());
+        let retained = writer.clone();
+        let stable = b"old";
+        let cached = b"new";
+        writer.write(0, stable.to_vec()).await.unwrap();
+        writer.sync().await.unwrap();
+        writer.write(0, cached.to_vec()).await.unwrap();
+        storage.fail_writeback_keeping_cache();
+        assert!(writer.sync().await.is_err());
+        retained.sync().await.unwrap();
+
+        let reader = injected.open(path, OpenMode::Read).await.unwrap();
+        assert_eq!(reader.read(0, cached.len()).await.unwrap(), cached);
+        retained.evict_after_sync().await.unwrap();
+        assert_eq!(reader.read(0, stable.len()).await.unwrap(), stable);
+    });
+}
 
 #[test]
 fn synchronized_corruption_and_shortening_of_owned_segment_blocks_is_refused() {

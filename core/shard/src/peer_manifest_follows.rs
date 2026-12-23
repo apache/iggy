@@ -219,7 +219,7 @@ where
             let retired = partition.take_retired_peer_indexes();
             if !retired.is_empty() {
                 let files = self.peer_stores().get(origin).map_or_else(
-                    || Rc::new(DiskIndexFiles) as Rc<dyn IndexFiles>,
+                    || Rc::new(DiskIndexFiles::default()) as Rc<dyn IndexFiles>,
                     crate::peers::PeerStore::index_files,
                 );
                 self.bus.spawn(async move {

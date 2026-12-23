@@ -42,13 +42,12 @@ use crate::stm::stream::{Streams, StreamsInner, TruncatePartitionRequest};
 use crate::stm::user::{CreatePersonalAccessTokenRequest, Users};
 use crate::stm::{ApplyContext, ConsensusGroupAllocator, StateMachine};
 use bytes::Bytes;
-use compio::BufResult;
-use compio::io::AsyncWriteAtExt;
 use consensus::{
     CLIENTS_TABLE_MAX, ClientTable, ClientTableSnapshot, CommitReply, FatalReason, Pipeline,
     PipelineEntry, PrepareRollback, Sequencer, VsrConsensus, build_reply_message,
     build_reply_message_with, build_result_rejection_reply, fatal,
 };
+use futures::FutureExt;
 use futures::channel::oneshot;
 use futures::lock::Mutex;
 use iggy_binary_protocol::WireIdentifier;
@@ -81,32 +80,35 @@ use iggy_common::{
     OptionsProvenance, OptionsScope, Permissions, ResourceOptions, ServerKeyContext, UserStatus,
     admit, admit_tiered_storage, critical_keys_marker,
 };
+#[cfg(feature = "simulator")]
+use journal::durable_storage::DurableStorage;
 use journal::local_gate::{LocalGate, LocalGateAcquire, OwnedLocalGateGuard};
 use journal::superblock::{
     PingPongSuperblock, SUPERBLOCK_RETRY_BACKOFF_BASE_MICROS, SUPERBLOCK_RETRY_BACKOFF_MAX_MICROS,
     SUPERBLOCK_RETRY_BACKOFF_MAX_SHIFT, SuperblockStore,
 };
+#[cfg(feature = "simulator")]
+use journal::wal_storage::WalStorage;
 use journal::{Journal, JournalHandle};
 use message_bus::{ClientKind, MessageBus};
 use server_common::Message;
-use server_common::fatal::NoteDescriptorExhaustion;
 use server_common::iobuf::Frozen;
 use server_common::sharding::IggyNamespace;
-use server_common::yield_to_reactor;
 use std::cell::{Cell, RefCell};
 
 use iggy_binary_protocol::primitives::cluster::CLUSTER_NODE_SLOTS;
 use segments::fold_segments;
 #[cfg(any(test, feature = "simulator"))]
 use segments::verify_checkpoint_streams;
+#[cfg(feature = "simulator")]
+use snapshot_io::read_snapshot_file;
+use snapshot_io::{SnapshotIo, write_snapshot_file};
 use std::collections::BTreeSet;
 #[cfg(any(test, feature = "simulator"))]
 use std::future::poll_fn;
 use std::hash::Hasher;
 use std::io;
 use std::mem::size_of;
-#[cfg(feature = "simulator")]
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
@@ -123,6 +125,7 @@ mod placement_admission;
 mod plane;
 mod replication;
 mod segments;
+mod snapshot_io;
 mod state_transfer;
 
 // The writer retains this gate after caller cancellation, until the rename is durable.
@@ -531,7 +534,7 @@ impl IggySnapshot {
         compio::runtime::spawn(async move {
             let _permit = permit;
             let result =
-                write_snapshot_file(&path, payload, SnapshotIo::Compio, SNAPSHOT_CHUNK_BYTES)
+                write_snapshot_file(&path, payload, &SnapshotIo::Compio, SNAPSHOT_CHUNK_BYTES)
                     .await;
             if let Err(Err(error)) = sender.send(result) {
                 warn!(path = %path.display(), %error, "snapshot write failed after its caller stopped");
@@ -566,8 +569,29 @@ impl IggySnapshot {
     /// file cannot be read or deserialized. A listed segment file that is
     /// absent or is not the file that the root lists is an error too.
     pub fn load(path: &Path) -> Result<(Self, u128), SnapshotError> {
+        Self::load_using(path, async |file| std::fs::read(file))
+            .now_or_never()
+            .ok_or_else(|| io::Error::other("synchronous snapshot load suspended"))?
+    }
+
+    /// Load the root and every segment it lists from the same replica disk.
+    ///
+    /// # Errors
+    /// As [`Self::load`].
+    #[cfg(feature = "simulator")]
+    pub async fn load_with_storage(
+        path: &Path,
+        storage: &impl DurableStorage,
+    ) -> Result<(Self, u128), SnapshotError> {
+        Self::load_using(path, async |file| read_snapshot_file(storage, file).await).await
+    }
+
+    async fn load_using(
+        path: &Path,
+        read: impl AsyncFn(&Path) -> io::Result<Vec<u8>>,
+    ) -> Result<(Self, u128), SnapshotError> {
         let (mut snapshot, checksum) = {
-            let data = std::fs::read(path)?;
+            let data = read(path).await?;
             let (payload, checksum) = split_trailer(&data)?;
             (MetadataSnapshot::decode_root(payload)?, checksum)
         };
@@ -577,7 +601,7 @@ impl IggySnapshot {
             && !streams.segments.is_empty()
         {
             segments = std::mem::take(&mut streams.segments);
-            (streams.items, segment_counts) = fold_segments(path, &segments)?;
+            (streams.items, segment_counts) = fold_segments(path, &segments, read).await?;
         }
         snapshot.validate()?;
         Ok((
@@ -669,83 +693,6 @@ pub(crate) fn temporary_path(path: &Path) -> PathBuf {
     path.with_extension("bin.tmp")
 }
 
-/// Write `payload` and its integrity trailer to `path` durably: a temporary file,
-/// fsync, rename, then a parent directory fsync. Returns the payload's
-/// [`checkpoint_checksum`] and the length of the file, see [`WrittenFile`].
-///
-/// The payload is encoded, hashed and written in chunks of about `chunk_bytes`,
-/// with a yield after each chunk, so the other tasks of this core run in
-/// between.
-async fn write_snapshot_file(
-    path: &Path,
-    mut payload: impl SnapshotPayload,
-    io: SnapshotIo,
-    chunk_bytes: usize,
-) -> Result<WrittenFile, SnapshotError> {
-    let tmp_path = temporary_path(path);
-    let mut file = io
-        .create(&tmp_path)
-        .await
-        .note_descriptor_exhaustion(|| format!("creating {}", tmp_path.display()))
-        .map_err(persist_failure(PersistStage::Write))?;
-    #[cfg(test)]
-    snapshot_file_boundary(path, CheckpointBoundary::TemporaryCreated)?;
-    let mut hasher = XxHash3_64::new();
-    let mut chunk = Vec::new();
-    let mut offset = 0;
-    loop {
-        let more = payload.fill(&mut chunk, chunk_bytes)?;
-        hasher.write(&chunk);
-        chunk = file
-            .write_all_at(chunk, offset)
-            .await
-            .map_err(persist_failure(PersistStage::Write))?;
-        offset += chunk.len() as u64;
-        chunk.clear();
-        io.yield_between_chunks().await;
-        if !more {
-            break;
-        }
-    }
-    let checksum = u128::from(hasher.finish());
-    // A separate write: appending to a payload handed over whole would copy it.
-    chunk.extend_from_slice(&snapshot_trailer(checksum));
-    let len = offset + chunk.len() as u64;
-    let _: Vec<u8> = file
-        .write_all_at(chunk, offset)
-        .await
-        .map_err(persist_failure(PersistStage::Write))?;
-    #[cfg(test)]
-    snapshot_file_boundary(path, CheckpointBoundary::Written)?;
-    file.sync_all()
-        .await
-        .map_err(persist_failure(PersistStage::Sync))?;
-    #[cfg(test)]
-    snapshot_file_boundary(path, CheckpointBoundary::FileSynced)?;
-    drop(file);
-
-    io.rename(&tmp_path, path)
-        .await
-        .map_err(persist_failure(PersistStage::Rename))?;
-    #[cfg(test)]
-    snapshot_file_boundary(path, CheckpointBoundary::Renamed)?;
-
-    // Fsync the parent directory to ensure the rename is durable.
-    if let Some(parent) = path.parent() {
-        let dir = io
-            .open(parent)
-            .await
-            .note_descriptor_exhaustion(|| format!("opening directory {}", parent.display()))
-            .map_err(persist_failure(PersistStage::DirSync))?;
-        dir.sync_all()
-            .await
-            .map_err(persist_failure(PersistStage::DirSync))?;
-    }
-    #[cfg(test)]
-    snapshot_file_boundary(path, CheckpointBoundary::DirectorySynced)?;
-    Ok(WrittenFile { checksum, len })
-}
-
 /// Whether `error` proves that a write by [`write_snapshot_file`] stopped
 /// ahead of its rename, so the file at its path is the one from before.
 ///
@@ -808,96 +755,6 @@ async fn yield_now() {
         Poll::Pending
     })
     .await;
-}
-
-#[derive(Clone, Copy)]
-enum SnapshotIo {
-    Compio,
-    #[cfg(feature = "simulator")]
-    Synchronous,
-}
-
-enum SnapshotFile {
-    Compio(compio::fs::File),
-    #[cfg(feature = "simulator")]
-    Synchronous(std::fs::File),
-}
-
-impl SnapshotIo {
-    async fn create(self, path: &Path) -> io::Result<SnapshotFile> {
-        match self {
-            Self::Compio => compio::fs::File::create(path)
-                .await
-                .map(SnapshotFile::Compio),
-            #[cfg(feature = "simulator")]
-            Self::Synchronous => std::fs::File::create(path).map(SnapshotFile::Synchronous),
-        }
-    }
-
-    async fn open(self, path: &Path) -> io::Result<SnapshotFile> {
-        match self {
-            Self::Compio => compio::fs::File::open(path).await.map(SnapshotFile::Compio),
-            #[cfg(feature = "simulator")]
-            Self::Synchronous => std::fs::File::open(path).map(SnapshotFile::Synchronous),
-        }
-    }
-
-    async fn read(self, path: &Path) -> io::Result<Vec<u8>> {
-        match self {
-            Self::Compio => compio::fs::read(path).await,
-            #[cfg(feature = "simulator")]
-            Self::Synchronous => std::fs::read(path),
-        }
-    }
-
-    async fn rename(self, source: &Path, target: &Path) -> io::Result<()> {
-        match self {
-            Self::Compio => compio::fs::rename(source, target).await,
-            #[cfg(feature = "simulator")]
-            Self::Synchronous => std::fs::rename(source, target),
-        }
-    }
-
-    async fn remove(self, path: &Path) -> io::Result<()> {
-        match self {
-            Self::Compio => compio::fs::remove_file(path).await,
-            #[cfg(feature = "simulator")]
-            Self::Synchronous => std::fs::remove_file(path),
-        }
-    }
-
-    /// Hand the core back between chunks. On compio a task that wakes itself runs
-    /// again in the same executor pass, before the reactor reaps any I/O, so the
-    /// pump would wait for many chunks. The simulator has no compio timer.
-    async fn yield_between_chunks(self) {
-        match self {
-            Self::Compio => yield_to_reactor().await,
-            #[cfg(feature = "simulator")]
-            Self::Synchronous => yield_now().await,
-        }
-    }
-}
-
-impl SnapshotFile {
-    /// Write all of `buf` at `offset` and hand `buf` back for reuse.
-    async fn write_all_at(&mut self, buf: Vec<u8>, offset: u64) -> io::Result<Vec<u8>> {
-        match self {
-            Self::Compio(file) => {
-                let BufResult(result, buf) = file.write_all_at(buf, offset).await;
-                result.map(|()| buf)
-            }
-            #[cfg(feature = "simulator")]
-            Self::Synchronous(file) => file.write_all_at(&buf, offset).map(|()| buf),
-        }
-    }
-
-    async fn sync_all(&self) -> io::Result<()> {
-        match self {
-            Self::Compio(file) => file.sync_all().await,
-            #[cfg(feature = "simulator")]
-            Self::Synchronous(file) => file.sync_all(),
-        }
-    }
 }
 
 /// Committed ops one [`IggyMetadata::commit_journal`] call applies before
@@ -967,11 +824,11 @@ fn split_trailer(data: &[u8]) -> Result<(&[u8], u128), SnapshotError> {
 
 /// As [`split_trailer`], with the payload hashed `chunk_bytes` at a time and a
 /// yield after each chunk.
-async fn split_trailer_in_steps(
-    data: &[u8],
-    io: SnapshotIo,
+async fn split_trailer_in_steps<'a>(
+    data: &'a [u8],
+    io: &SnapshotIo,
     chunk_bytes: usize,
-) -> Result<(&[u8], u128), SnapshotError> {
+) -> Result<(&'a [u8], u128), SnapshotError> {
     let (payload, expected) = sealed_payload(data)?;
     let mut hasher = XxHash3_64::new();
     // `chunks` panics at a size of 0.
@@ -1268,11 +1125,18 @@ impl<M> SnapshotCoordinator<M> {
         }
     }
 
-    /// Do snapshot I/O with blocking calls, so host completions cannot change the
-    /// deterministic simulator's schedule: the writer suspends only at its own
-    /// yields. Select during replica construction.
+    /// Use one simulated disk for checkpoints, transfer offers and installs.
     #[cfg(feature = "simulator")]
-    pub const fn use_synchronous_io(&mut self) {
+    pub fn use_storage<S>(&mut self, storage: S)
+    where
+        S: DurableStorage + 'static,
+        S::File: Clone + 'static,
+    {
+        self.io = SnapshotIo::Injected(WalStorage::Injected(Rc::new(storage)));
+    }
+
+    #[cfg(all(test, feature = "simulator"))]
+    fn use_synchronous_io(&mut self) {
         self.io = SnapshotIo::Synchronous;
     }
 
@@ -1429,7 +1293,8 @@ impl<M> SnapshotCoordinator<M> {
         }
         #[cfg(any(test, feature = "simulator"))]
         if let (Ok(_), Some(every_stream)) = (&written, every_stream) {
-            verify_checkpoint_streams(&self.snapshot_path(), checkpoint_op, every_stream);
+            verify_checkpoint_streams(&self.snapshot_path(), checkpoint_op, every_stream, &self.io)
+                .await;
         }
         written
     }

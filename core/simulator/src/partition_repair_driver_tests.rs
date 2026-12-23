@@ -27,16 +27,31 @@
 //! so nothing but the level-triggered detector in `tick_partitions` can
 //! close the gap.
 
+mod admission;
+mod interruptions;
+mod lifecycle;
+mod pressure;
+mod reuse;
+mod tiered;
+mod transfer;
+
 use super::*;
-use bytes::Bytes;
+use bytes::{Buf, Bytes};
 use consensus::{Pipeline, PipelineEntry, Sequencer, Status, VsrConsensus};
+use iggy_binary_protocol::batch::BatchProducer;
+use iggy_binary_protocol::responses::messages::SendMessagesResponse;
 use iggy_binary_protocol::{
     ConsensusHeader, PrepareHeader, PrepareProgressHeader, RepairRangeReplyHeader,
-    RequestPreparesHeader, StartViewHeader,
+    RequestPreparesHeader, StartViewHeader, WireDecode,
 };
+use iggy_common::{IggyByteSize, IggyDuration, PollingStrategy};
 use packet::Packet;
 use server_common::MessageBag;
+use server_common::send_messages::decode_batch_slice;
+use shard::transfer_history::{InstallResult, TransferCounts, TransferReason, TransferRecord};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+use storage::StorageOperation;
 
 /// Chain replication runs 0 -> 1 -> 2 and stops before the primary, so
 /// replica 2 forwards to nobody: it is the only replica whose losses do not
@@ -119,6 +134,19 @@ const RING_QUIET_STEPS: usize = 400;
 /// binary run in parallel and would otherwise share one fault. The statics
 /// are still declared in each test, where its fault setup is read.
 macro_rules! withhold_one_prepare {
+    ($namespace:ident, $withheld_op:ident, starve_commit_edge) => {
+        withhold_one_prepare!($namespace, $withheld_op);
+        fn starve_commit_edge(packet: &Packet) -> bool {
+            if withhold_one_prepare(packet) {
+                return true;
+            }
+            let group = $namespace.load(Ordering::Relaxed);
+            if let Some(header) = prepare_for(packet, group) {
+                return header.op == $withheld_op.load(Ordering::Relaxed);
+            }
+            is_commit_for(packet, group)
+        }
+    };
     ($namespace:ident, $withheld_op:ident) => {
         static MIN_WITHHELD_OP: AtomicU64 = AtomicU64::new(0);
         fn arm_withheld_prepare(sim: &Simulator) {
@@ -247,7 +275,9 @@ pub fn cluster(seed: u64) -> (Simulator, SimClient) {
 }
 
 pub fn cluster_with_disk_io(seed: u64, disk_io: DiskIo) -> (Simulator, SimClient) {
-    ring_budget_cluster(seed, CLUSTER_REPLICAS, 1, None, disk_io)
+    let mut config = FileBackedConfig::default();
+    config.partition.disk_io = disk_io;
+    configured_cluster(seed, CLUSTER_REPLICAS, 1, config)
 }
 
 /// [`cluster`] with `shards_per_replica` shards on each replica.
@@ -261,47 +291,42 @@ pub fn sized_cluster(
     replica_count: u8,
     shards_per_replica: u16,
 ) -> (Simulator, SimClient) {
-    ring_budget_cluster(
+    configured_cluster(
         seed,
         replica_count,
         shards_per_replica,
-        None,
-        DiskIo::Buffered,
+        FileBackedConfig::default(),
     )
 }
 
-/// [`sized_cluster`] whose shards each hold their repair rings to
-/// `repair_ring_bytes_max`, or to no budget.
-fn ring_budget_cluster(
-    seed: u64,
-    replica_count: u8,
-    shards_per_replica: u16,
-    repair_ring_bytes_max: Option<usize>,
-    disk_io: DiskIo,
-) -> (Simulator, SimClient) {
+fn cluster_network(seed: u64, replica_count: u8) -> PacketSimulatorOptions {
     server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
         enabled: false,
         size: iggy_common::IggyByteSize::from(0u64),
         bucket_capacity: 1,
     });
-    let network_opts = packet::PacketSimulatorOptions {
+    PacketSimulatorOptions {
         node_count: replica_count,
         client_count: 1,
         seed,
-        ..packet::PacketSimulatorOptions::default()
-    };
-    let sim = Simulator::build_inner(BuildParams {
-        replica_count: replica_count as usize,
+        ..PacketSimulatorOptions::default()
+    }
+}
+
+fn configured_cluster(
+    seed: u64,
+    replica_count: u8,
+    shards_per_replica: u16,
+    config: FileBackedConfig,
+) -> (Simulator, SimClient) {
+    let sim = Simulator::with_file_backed_partitions(
+        usize::from(replica_count),
         shards_per_replica,
-        clients: std::iter::once(CLIENT_ID),
-        network_options: network_opts,
-        shell: false,
-        data_dir_root: None,
-        seed_root: true,
-        repair_ring_bytes_max,
-        disk_io,
-        fenced_bootstrap: false,
-    });
+        std::iter::once(CLIENT_ID),
+        cluster_network(seed, replica_count),
+        false,
+        config,
+    );
     (sim, SimClient::new(CLIENT_ID))
 }
 
@@ -525,10 +550,10 @@ fn given_a_resident_committed_window_when_an_adopted_suffix_is_missing_should_fe
 
 #[test]
 fn given_a_restarted_partition_wal_when_adopting_the_same_view_should_fence_recovered_history() {
-    let (mut sim, client) = cluster(178);
     let namespace = IggyNamespace::new(1, 1, 0);
-    sim.init_partition(namespace);
-    sim.register_client_with_primary(&client);
+    let mut config = FileBackedConfig::default();
+    config.partition.checkpoint_idle_delay = IggyDuration::new(Duration::from_secs(1));
+    let (mut sim, client) = file_cluster(178, CLUSTER_REPLICAS, namespace, false, config);
     let reply = tests::submit_and_wait_for_reply(
         &mut sim,
         CLIENT_ID,
@@ -538,11 +563,10 @@ fn given_a_restarted_partition_wal_when_adopting_the_same_view_should_fence_reco
     assert_eq!(reply.header().status, 0);
     let recovered_op = reply.header().op;
     assert!(
-        (0..DRAIN_STEPS).any(|_| {
-            sim.step();
-            group_state(&sim, LAGGING, namespace).2 == recovered_op
+        step_until_true(&mut sim, SETUP_TOTAL_STEPS, |sim| {
+            partition_copy(sim, LAGGING, namespace).simulated_checkpoint_op() == recovered_op
         }),
-        "replica {LAGGING} must apply op {recovered_op} before restarting"
+        "replica {LAGGING} must checkpoint op {recovered_op} before restarting"
     );
     sim.replica_crash(LAGGING);
     let reply = tests::submit_and_wait_for_reply(
@@ -558,6 +582,7 @@ fn given_a_restarted_partition_wal_when_adopting_the_same_view_should_fence_reco
         "the primary must advance beyond {recovered_op}, got {head}"
     );
     sim.replica_restart(LAGGING);
+    sim.run_pumps();
     let shard = sim.replicas[usize::from(LAGGING)].partition_shard(namespace);
     let partition = shard.plane.partitions().get_by_ns(&namespace).unwrap();
     let view = partition.consensus().log_view();
@@ -696,9 +721,12 @@ fn resident_repair_window(
     resident_ops: usize,
 ) -> Simulator {
     let (mut sim, client) = cluster(0x5EED_0240);
+    // Keep a single commit walk observable without an intervening WAL wakeup.
+    sim.set_partition_durability(namespace, Durability::Replicated);
     sim.init_partition(namespace);
     sim.register_client_with_primary(&client);
-    sim.replica_crash(LAGGING);
+    sim.network.process_disable(ProcessId::Replica(LAGGING));
+    sim.executor.set_replica_paused(LAGGING, true);
     for _ in 0..total_ops {
         let reply = tests::submit_and_wait_for_reply(
             &mut sim,
@@ -710,7 +738,7 @@ fn resident_repair_window(
     }
     assert_eq!(group_state(&sim, 0, namespace).2, total_ops as u64);
 
-    // Replay real prepares without running the crashed backup's pump so its
+    // Replay real prepares without running the paused backup's pump so its
     // resident backlog reaches the commit edge in one bounded walk.
     let shard = sim.replicas[usize::from(LAGGING)].partition_shard(namespace);
     for op in 1..=resident_ops as u64 {
@@ -879,6 +907,326 @@ fn repair_withheld_prepare(disk_io: DiskIo) {
     );
 }
 
+fn lose_copy_with_transfers_blocked(sim: &mut Simulator, namespace: IggyNamespace) {
+    sim.replica_crash(LAGGING);
+    let transfer = Command::RequestStateTransfer
+        | Command::StateTransferTarget
+        | Command::RequestStateChunk
+        | Command::StateChunk;
+    for peer in 0..LAGGING {
+        for (from, to) in [(peer, LAGGING), (LAGGING, peer)] {
+            *sim.network
+                .link_filter_mut(ProcessId::Replica(from), ProcessId::Replica(to)) -= transfer;
+        }
+    }
+    sim.replica_restart_losing_partitions(LAGGING, &[namespace]);
+    if sim.offsets(usize::from(LAGGING), namespace).is_none() {
+        assert!(step_until_true(sim, SETUP_TOTAL_STEPS, |sim| {
+            sim.offsets(usize::from(LAGGING), namespace).is_some()
+        }));
+    }
+}
+
+pub fn partition_copy(
+    sim: &Simulator,
+    replica: u8,
+    namespace: IggyNamespace,
+) -> &IggyPartition<bus::SharedSimOutbox, SimSuperblock> {
+    sim.replicas[usize::from(replica)]
+        .partition_shard(namespace)
+        .plane
+        .partitions()
+        .peek_by_ns(&namespace)
+        .expect("the replica hosts the partition")
+}
+
+fn assert_history_fenced(sim: &mut Simulator, namespace: IggyNamespace) {
+    let requests = sim.network.command_counts()[Command::RequestStateTransfer as usize];
+    for _ in 0..DRAIN_STEPS {
+        assert!(
+            partition_copy(sim, LAGGING, namespace).requires_state_transfer(),
+            "history fence cleared with every transfer frame dropped"
+        );
+        sim.step();
+    }
+    let copy = partition_copy(sim, LAGGING, namespace);
+    assert!(copy.requires_state_transfer());
+    assert!(!copy.consensus().awaits_recovery_view());
+    assert_eq!(
+        sim.network.command_counts()[Command::RequestStateTransfer as usize],
+        requests
+    );
+}
+
+pub fn file_cluster(
+    seed: u64,
+    replicas: u8,
+    namespace: IggyNamespace,
+    shell: bool,
+    config: FileBackedConfig,
+) -> (Simulator, SimClient) {
+    let mut sim = Simulator::with_file_backed_partitions(
+        usize::from(replicas),
+        1,
+        std::iter::once(CLIENT_ID),
+        cluster_network(seed, replicas),
+        shell,
+        config,
+    );
+    sim.init_partition(namespace);
+    assert!(
+        step_until_true(&mut sim, SETUP_TOTAL_STEPS, |sim| {
+            (0..replicas).all(|replica| sim.offsets(usize::from(replica), namespace).is_some())
+        }),
+        "not every replica opened its partition"
+    );
+    let client = SimClient::new(CLIENT_ID);
+    if shell {
+        sim.shell_login(&client);
+    } else {
+        sim.register_client_with_primary(&client);
+    }
+    (sim, client)
+}
+
+#[test]
+fn given_a_primary_retaining_op_one_when_a_copy_loses_its_files_should_wait_for_wire_transfer() {
+    let namespace = IggyNamespace::new(1, 1, 0);
+    let (mut sim, client) = cluster(0x5EED_0235);
+    sim.init_partition(namespace);
+    sim.register_client_with_primary(&client);
+    let sent = send_one(
+        &mut sim,
+        &client,
+        namespace,
+        Bytes::from_static(b"first"),
+        None,
+    );
+    assert_eq!(sent.op, 1);
+    lose_copy_with_transfers_blocked(&mut sim, namespace);
+    assert_history_fenced(&mut sim, namespace);
+    assert!(journal_holds(&sim, 0, namespace, sent.op));
+    assert!(
+        !sim.transfer_history
+            .partition(namespace, LAGGING)
+            .is_empty(),
+        "the receiver never asked for a transfer"
+    );
+    assert_eq!(
+        sim.transfer_history.partition_counts(namespace, LAGGING),
+        TransferCounts::default()
+    );
+
+    sim.network.heal();
+    let installed = wait_for_install(&mut sim, namespace);
+    for frame in [
+        Command::RequestStateTransfer,
+        Command::StateTransferTarget,
+        Command::RequestStateChunk,
+        Command::StateChunk,
+    ] {
+        assert!(sim.network.delivered_any(frame), "no {frame:?} delivered");
+    }
+    assert_eq!(installed.applied_op, Some(sent.op));
+    assert!(!partition_copy(&sim, LAGGING, namespace).requires_state_transfer());
+    assert_receiver_messages(&mut sim, namespace, &[sent]);
+}
+
+#[test]
+fn given_an_empty_pair_when_a_copy_loses_its_files_should_install_zero_over_the_wire() {
+    const BACKUP: u8 = 1;
+    let namespace = IggyNamespace::new(1, 1, 0);
+    let (mut sim, client) = file_cluster(
+        0x5EED_0237,
+        2,
+        namespace,
+        false,
+        FileBackedConfig::default(),
+    );
+    sim.replica_crash(BACKUP);
+    sim.replica_restart_losing_partitions(BACKUP, &[namespace]);
+    assert!(
+        step_until_true(&mut sim, SETUP_TOTAL_STEPS, |sim| {
+            sim.transfer_history
+                .partition_counts(namespace, BACKUP)
+                .empty_offers
+                > 0
+        }),
+        "no empty wire install, sessions {:?}",
+        sim.transfer_history.partition(namespace, BACKUP)
+    );
+    assert_eq!(
+        sim.transfer_history.partition_counts(namespace, BACKUP),
+        TransferCounts {
+            empty_offers: 1,
+            ..TransferCounts::default()
+        }
+    );
+    assert!(sim.network.delivered_any(Command::StateChunk));
+    assert!(!partition_copy(&sim, BACKUP, namespace).requires_state_transfer());
+    let sent = send_one(
+        &mut sim,
+        &client,
+        namespace,
+        Bytes::from_static(b"first"),
+        None,
+    );
+    assert_eq!(sent.offset, 0);
+    assert!(step_until_committed(
+        &mut sim,
+        BACKUP,
+        namespace,
+        sent.op,
+        SETUP_TOTAL_STEPS
+    ));
+}
+
+fn wait_for_install(sim: &mut Simulator, namespace: IggyNamespace) -> TransferRecord {
+    wait_for_install_on(sim, namespace, LAGGING)
+}
+
+pub fn wait_for_install_on(
+    sim: &mut Simulator,
+    namespace: IggyNamespace,
+    receiver: u8,
+) -> TransferRecord {
+    // The install advances commit_min before the shard processes its completion.
+    assert!(
+        step_until_true(sim, SETUP_TOTAL_STEPS, |sim| {
+            sim.transfer_history
+                .partition_counts(namespace, receiver)
+                .nonempty_completions
+                > 0
+        }),
+        "no completed install, sessions {:?}",
+        sim.transfer_history.partition(namespace, receiver)
+    );
+    let sessions = sim.transfer_history.partition(namespace, receiver);
+    assert_eq!(
+        sim.transfer_history.partition_counts(namespace, receiver),
+        TransferCounts {
+            nonempty_completions: 1,
+            ..TransferCounts::default()
+        },
+        "expected one wire install on receiver {receiver}, got {sessions:?}"
+    );
+    let installed = sessions
+        .into_iter()
+        .find(|session| session.install == Some(InstallResult::Installed))
+        .expect("the receiver recorded the completed session");
+    assert!(
+        installed.accepted_target.is_some_and(|target| target > 0),
+        "{installed:?}"
+    );
+    assert_eq!(installed.applied_op, installed.accepted_target);
+    assert!(
+        (installed.spills > 0 || installed.reused_bytes > 0) && installed.fetched_bytes > 0,
+        "{installed:?}"
+    );
+    installed
+}
+
+#[derive(Hash)]
+struct Acknowledged {
+    op: u64,
+    id: u128,
+    offset: u64,
+    receipt: Bytes,
+    payload: Bytes,
+}
+
+fn send_one(
+    sim: &mut Simulator,
+    client: &SimClient,
+    namespace: IggyNamespace,
+    payload: Bytes,
+    producer: Option<BatchProducer>,
+) -> Acknowledged {
+    let batch = std::slice::from_ref(&payload);
+    let request = producer.map_or_else(
+        || client.send_messages(namespace, batch),
+        |producer| client.send_producer_messages(namespace, producer, batch),
+    );
+    let mut body = request.body();
+    let metadata_len = body.get_u32_le() as usize;
+    let id = decode_batch_slice(&body[metadata_len..])
+        .unwrap()
+        .iter()
+        .next()
+        .unwrap()
+        .header
+        .id;
+    let target = sim
+        .primary_index(namespace)
+        .expect("a primary has been elected");
+    let reply = tests::submit_and_wait_for_reply(sim, CLIENT_ID, target, request);
+    assert_eq!(reply.header().status, 0, "send failed");
+    let confirmation = SendMessagesResponse::decode_from(reply.body()).unwrap();
+    let offset = confirmation.confirmations[0].base_offset;
+    Acknowledged {
+        op: reply.header().op,
+        id,
+        offset,
+        receipt: Bytes::copy_from_slice(reply.body()),
+        payload,
+    }
+}
+
+fn assert_receiver_messages(
+    sim: &mut Simulator,
+    namespace: IggyNamespace,
+    expected: &[Acknowledged],
+) {
+    let receiver = usize::from(LAGGING);
+    let mut read = 0;
+    // A poll may stop at a segment boundary. Read past the expected end to catch duplicates.
+    loop {
+        let start = u64::try_from(read).unwrap();
+        let args = PollingArgs::new(
+            PollingStrategy::offset(start),
+            u32::try_from(expected.len() + 1).unwrap(),
+            false,
+        );
+        let poll = sim.poll_messages(receiver, namespace, PollingConsumer::Consumer(0, 0), &args);
+        let fragments =
+            tests::complete_now(sim, poll).expect("the restored replica serves the poll");
+        if fragments.is_empty() {
+            break;
+        }
+        for fragment in &fragments {
+            let mut bytes = fragment.as_slice();
+            while !bytes.is_empty() {
+                let batch =
+                    decode_batch_slice(bytes).expect("a complete batch with valid checksums");
+                for message in &batch {
+                    let offset = batch.header.base_offset + u64::from(message.header.offset_delta);
+                    let sent = expected
+                        .get(read)
+                        .unwrap_or_else(|| panic!("unexpected message at {offset}"));
+                    assert_eq!(
+                        offset,
+                        u64::try_from(read).unwrap(),
+                        "gap in restored messages"
+                    );
+                    assert_eq!(offset, sent.offset, "message at index {read}");
+                    assert_eq!(message.header.id, sent.id, "id at {offset}");
+                    assert!(
+                        message.payload == sent.payload.as_ref(),
+                        "payload at {offset}"
+                    );
+                    read += 1;
+                }
+                bytes = &bytes[batch.header.total_size()..];
+            }
+        }
+        assert!(
+            u64::try_from(read).unwrap() > start,
+            "poll stopped at {start}"
+        );
+    }
+    assert_eq!(read, expected.len(), "restored prefix ended early");
+}
+
 #[test]
 fn given_a_repair_armed_by_the_tick_driver_when_the_range_is_evicted_should_convert_to_state_transfer()
  {
@@ -891,34 +1239,27 @@ fn transfer_after_eviction(disk_io: DiskIo) {
     static GAP_NS: AtomicU64 = AtomicU64::new(0);
     static WITHHELD_OP: AtomicU64 = AtomicU64::new(0);
 
-    withhold_one_prepare!(GAP_NS, WITHHELD_OP);
+    withhold_one_prepare!(GAP_NS, WITHHELD_OP, starve_commit_edge);
 
-    fn starve_commit_edge(packet: &Packet) -> bool {
-        if withhold_one_prepare(packet) {
-            return true;
-        }
-        let group = GAP_NS.load(Ordering::Relaxed);
-        if let Some(header) = prepare_for(packet, group) {
-            return header.op == WITHHELD_OP.load(Ordering::Relaxed);
-        }
-        is_commit_for(packet, group)
-    }
-
-    let (mut sim, client) = cluster_with_disk_io(0x5EED_0233, disk_io);
     let namespace = IggyNamespace::new(1, 1, 0);
-    sim.init_partition(namespace);
-    sim.register_client_with_primary(&client);
+    let mut config = FileBackedConfig {
+        messages_required_to_save: 1,
+        ..FileBackedConfig::default()
+    };
+    config.partition.disk_io = disk_io;
+    config.partition.evicted_ring_capacity = 1;
+    let (mut sim, client) = file_cluster(0x5EED_0233, CLUSTER_REPLICAS, namespace, false, config);
     GAP_NS.store(namespace.inner(), Ordering::Relaxed);
     WITHHELD_OP.store(0, Ordering::Relaxed);
-
-    produce(&mut sim, &client, namespace, WARMUP_SENDS, "warmup");
-    arm_withheld_prepare(&sim);
-
-    *sim.network
-        .link_drop_packet_fn(ProcessId::Replica(0), ProcessId::Replica(LAGGING)) =
-        Some(starve_commit_edge);
-    // Evict before the repair debounce can heal the hole during produce.
-    produce(&mut sim, &client, namespace, STRAND_SENDS, "gap");
+    let mut expected = Vec::new();
+    for index in 0..WARMUP_SENDS + STRAND_SENDS {
+        if index == WARMUP_SENDS {
+            arm_withheld_prepare(&sim);
+            hook_link(&mut sim, 0, LAGGING, starve_commit_edge);
+        }
+        let payload = Bytes::from(format!("batch-{index}"));
+        expected.push(send_one(&mut sim, &client, namespace, payload, None));
+    }
     let withheld = WITHHELD_OP.load(Ordering::Relaxed);
     assert_ne!(
         withheld, 0,
@@ -933,20 +1274,14 @@ fn transfer_after_eviction(disk_io: DiskIo) {
          (walkable to {commit_min} of {commit_max})"
     );
 
-    // Compact the serving side past the gap. This plane's journal is
-    // memory-only, so wiping it IS its retention floor moving: the serve
-    // path reads `repair_retained_from` as `None` and reports eviction from
-    // its own commit frontier, which is exactly what a peer that
-    // checkpointed past the requested window answers.
-    {
-        let primary = sim.replicas[0].partition_shard(namespace);
-        let partition = primary
-            .plane
-            .partitions()
-            .get_by_ns(&namespace)
-            .expect("the primary hosts the group");
-        partition.log.journal().inner.clear_all();
-    }
+    let head = expected.last().unwrap().op;
+    let journal = &partition_copy(&sim, 0, namespace).log.journal().inner;
+    assert!(
+        journal
+            .repair_retained_from()
+            .is_some_and(|floor| floor > withheld)
+    );
+    assert!(journal.repair_entry(head).is_some());
 
     // A reordered RepairDone can precede RangeEvicted, requiring a retry.
     // This budget remains below the heartbeat timeout with the short burst.
@@ -978,53 +1313,29 @@ fn transfer_after_eviction(disk_io: DiskIo) {
         "the tick-armed repair session hit an evicted range but never converted \
          to a state transfer (status {status:?})"
     );
+    let installed = wait_for_install(&mut sim, namespace);
+    assert_eq!(installed.reason, TransferReason::RepairFloor);
+    assert_eq!(installed.applied_op, Some(head));
+    assert_receiver_messages(&mut sim, namespace, &expected);
 }
 
-/// A backup that missed flushed sends repairs them from the repair rings
-/// of its peers while the rings hold them. Once the ring budget of a
-/// shard dropped them, the same lag ends in a state transfer.
-///
-/// The run without a budget is the control: journal repair closes this
-/// gap, so the transfer of the budgeted run is the work of the shed that
-/// every shard runs on its tick.
-///
-/// The simulator serves no partition state transfer, so the budgeted run
-/// ends where the backup asks for one.
 #[test]
-fn given_a_ring_budget_that_dropped_the_missed_ops_when_a_backup_lags_should_convert_to_state_transfer()
- {
-    /// Sends that reach the flush threshold, so each one leaves the
-    /// journal for the repair ring when it commits. The backup misses
-    /// the first one.
+fn given_a_ring_budget_when_the_body_is_released_should_repair_from_the_segment_files() {
     const FLUSHED_SENDS: usize = 3;
-    /// Room for two of the flushed sends, which charge about 56 KiB each:
-    /// the third one makes the shed drop the send that the backup missed.
+    // Room for two flushed batches of about 56 KiB, and all three headers.
     const RING_BUDGET_BYTES: usize = 128 * 1024;
 
     static GAP_NS: AtomicU64 = AtomicU64::new(0);
     static WITHHELD_OP: AtomicU64 = AtomicU64::new(0);
 
-    withhold_one_prepare!(GAP_NS, WITHHELD_OP);
+    withhold_one_prepare!(GAP_NS, WITHHELD_OP, starve_commit_edge);
 
-    fn starve_commit_edge(packet: &Packet) -> bool {
-        if withhold_one_prepare(packet) {
-            return true;
+    for repair_ring_bytes_max in [None, Some(RING_BUDGET_BYTES)] {
+        let mut config = FileBackedConfig::default();
+        if let Some(bytes) = repair_ring_bytes_max {
+            config.partition.journal_memory_node_bytes_max = IggyByteSize::from(bytes as u64);
         }
-        let group = GAP_NS.load(Ordering::Relaxed);
-        if let Some(header) = prepare_for(packet, group) {
-            return header.op == WITHHELD_OP.load(Ordering::Relaxed);
-        }
-        is_commit_for(packet, group)
-    }
-
-    fn lag_behind_flushed_sends(repair_ring_bytes_max: Option<usize>) -> Lag {
-        let (mut sim, client) = ring_budget_cluster(
-            0x5EED_0234,
-            CLUSTER_REPLICAS,
-            1,
-            repair_ring_bytes_max,
-            DiskIo::Buffered,
-        );
+        let (mut sim, client) = configured_cluster(0x5EED_0234, CLUSTER_REPLICAS, 1, config);
         let namespace = IggyNamespace::new(1, 1, 0);
         sim.init_partition(namespace);
         sim.register_client_with_primary(&client);
@@ -1054,65 +1365,199 @@ fn given_a_ring_budget_that_dropped_the_missed_ops_when_a_backup_lags_should_con
             "no partition prepare crossed the primary link, so the fault never armed"
         );
 
-        // Judged with the blockade standing, so only journal repair can
-        // bring the withheld op to the backup.
-        let transferred = step_until_repaired_or_transferring(&mut sim, namespace, withheld);
-        lag_of(&sim, namespace, withheld, transferred)
+        let head = group_state(&sim, 0, namespace).2;
+        assert!(group_state(&sim, LAGGING, namespace).2 < withheld);
+        assert!(!journal_holds(&sim, LAGGING, namespace, withheld));
+        let retention = if repair_ring_bytes_max.is_some() {
+            Retention::Released
+        } else {
+            Retention::Resident
+        };
+        for peer in 0..LAGGING {
+            sim.replicas[usize::from(peer)]
+                .partition_storage
+                .clear_trace();
+        }
+        retention.assert_repair(&mut sim, namespace, withheld);
+        assert!(step_until_committed(
+            &mut sim,
+            LAGGING,
+            namespace,
+            head,
+            SETUP_TOTAL_STEPS
+        ));
+
+        let journal = &partition_copy(&sim, 0, namespace).log.journal().inner;
+        assert!(
+            journal
+                .repair_retained_from()
+                .is_some_and(|from| from <= withheld)
+        );
+        let memory = journal.memory_retained_from().unwrap();
+        if repair_ring_bytes_max.is_some() {
+            let primary = sim.replicas[0].partition_shard(namespace);
+            let shed = primary.metrics().repair_ring_shed_value();
+            assert!(
+                shed.bodies_released > 0 && shed.entries_dropped == 0,
+                "{shed:?}"
+            );
+            assert!(
+                memory > withheld,
+                "the ring still holds the body of op {withheld}"
+            );
+            let usage = shed.usage;
+            assert!(
+                usage.floor_bytes <= usage.charged_bytes
+                    && usage.charged_bytes <= usage.budget_bytes,
+                "the primary's rings exceed the budget: {usage:?}"
+            );
+        } else {
+            assert!(memory <= withheld);
+        }
     }
-
-    let unbudgeted = lag_behind_flushed_sends(None);
-    assert_eq!(
-        unbudgeted.view, 0,
-        "a view change closed the gap, so the control proves nothing about repair"
-    );
-    assert!(
-        !unbudgeted.transferred && unbudgeted.commit_min >= unbudgeted.withheld,
-        "without a ring budget the rings hold op {}, yet the backup did not repair it \
-         (commits through {}, transfer armed: {})",
-        unbudgeted.withheld,
-        unbudgeted.commit_min,
-        unbudgeted.transferred
-    );
-
-    let budgeted = lag_behind_flushed_sends(Some(RING_BUDGET_BYTES));
-    let usage = budgeted.primary_shed.usage;
-    assert!(
-        budgeted.primary_shed.entries_dropped > 0
-            && budgeted
-                .primary_retained_from
-                .is_some_and(|from| from > budgeted.withheld),
-        "the tick did not shed op {} from the primary's ring: {:?}, serves from {:?}",
-        budgeted.withheld,
-        budgeted.primary_shed,
-        budgeted.primary_retained_from
-    );
-    assert!(
-        usage.floor_bytes <= usage.charged_bytes && usage.charged_bytes <= usage.budget_bytes,
-        "the shed left the primary's rings past the budget: {usage:?}"
-    );
-    assert_eq!(
-        budgeted.view, 0,
-        "a view change armed the recovery instead of the repair session"
-    );
-    assert!(
-        budgeted.transferred && budgeted.commit_min < budgeted.withheld,
-        "the backup lags behind op {}, which the budget dropped, but it did not convert \
-         to a state transfer (commits through {}, transfer armed: {})",
-        budgeted.withheld,
-        budgeted.commit_min,
-        budgeted.transferred
-    );
 }
 
-/// Where [`LAGGING`] stands once it committed the op it missed or asked for a
-/// state transfer, and what the primary shed by then.
-struct Lag {
-    withheld: u64,
-    view: u32,
-    commit_min: u64,
-    transferred: bool,
-    primary_shed: partitions::RepairRingShed,
-    primary_retained_from: Option<u64>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Retention {
+    Resident,
+    Released,
+    Evicted,
+}
+
+impl Retention {
+    fn assert_repair(self, sim: &mut Simulator, namespace: IggyNamespace, withheld: u64) {
+        assert!(
+            step_until_committed(sim, LAGGING, namespace, withheld, SETUP_TOTAL_STEPS),
+            "{self:?} gap at {withheld}, receiver {:?}, sessions {:?}",
+            group_state(sim, LAGGING, namespace),
+            sim.transfer_history.partition(namespace, LAGGING)
+        );
+        assert_eq!(
+            group_state(sim, LAGGING, namespace).1,
+            0,
+            "a view change healed the gap"
+        );
+        if self == Self::Evicted {
+            let installed = wait_for_install(sim, namespace);
+            assert_eq!(installed.reason, TransferReason::RepairFloor);
+            assert!(
+                installed.repair_floor.is_some_and(|floor| floor > withheld),
+                "{installed:?}"
+            );
+            assert!(
+                installed
+                    .accepted_target
+                    .is_some_and(|target| target >= withheld)
+            );
+            return;
+        }
+        assert_eq!(
+            sim.transfer_history.partition_counts(namespace, LAGGING),
+            TransferCounts::default()
+        );
+        assert!(
+            sim.transfer_history
+                .partition(namespace, LAGGING)
+                .iter()
+                .all(|session| session.accepted_target.is_none())
+        );
+        if self == Self::Released {
+            assert!(
+                sim.replicas[..usize::from(LAGGING)].iter().any(|peer| {
+                    peer.partition_storage
+                        .trace()
+                        .contains(&StorageOperation::Read)
+                }),
+                "the released body was repaired without a disk read"
+            );
+        }
+    }
+}
+
+#[test]
+fn given_a_live_gap_when_the_body_leaves_memory_should_only_transfer_after_the_header_is_lost() {
+    static GAP_NS: AtomicU64 = AtomicU64::new(0);
+    static WITHHELD_OP: AtomicU64 = AtomicU64::new(0);
+    withhold_one_prepare!(GAP_NS, WITHHELD_OP, starve_commit_edge);
+
+    let namespace = IggyNamespace::new(1, 1, 0);
+    GAP_NS.store(namespace.inner(), Ordering::Relaxed);
+    for retention in [Retention::Resident, Retention::Released, Retention::Evicted] {
+        let mut config = FileBackedConfig {
+            messages_required_to_save: 1,
+            ..FileBackedConfig::default()
+        };
+        config.partition.disk_io = DiskIo::Buffered;
+        match retention {
+            Retention::Resident => {}
+            Retention::Released => {
+                config.partition.evicted_ring_bytes_max = IggyByteSize::from(1u64);
+            }
+            Retention::Evicted => config.partition.evicted_ring_capacity = 1,
+        }
+        let (mut sim, client) =
+            file_cluster(0x5EED_0234, CLUSTER_REPLICAS, namespace, false, config);
+        let mut expected = Vec::new();
+        for index in 0..WARMUP_SENDS {
+            let payload = Bytes::from(format!("warmup-{index}"));
+            expected.push(send_one(&mut sim, &client, namespace, payload, None));
+        }
+        WITHHELD_OP.store(0, Ordering::Relaxed);
+        arm_withheld_prepare(&sim);
+        hook_link(&mut sim, 0, LAGGING, starve_commit_edge);
+        for index in 0..STRAND_SENDS {
+            let payload = Bytes::from(format!("flushed-{index}"));
+            expected.push(send_one(&mut sim, &client, namespace, payload, None));
+        }
+        let withheld = WITHHELD_OP.load(Ordering::Relaxed);
+        assert_eq!(
+            withheld, expected[WARMUP_SENDS].op,
+            "the first flushed send must be withheld"
+        );
+        let (_, _, commit_min, commit_max) = group_state(&sim, LAGGING, namespace);
+        assert!(
+            commit_min < withheld
+                && withheld <= commit_max
+                && !journal_holds(&sim, LAGGING, namespace, withheld),
+            "{retention:?} missing op {withheld} must stop the walk at {commit_min} of {commit_max}"
+        );
+        for peer in 0..LAGGING {
+            let copy = partition_copy(&sim, peer, namespace);
+            let journal = &copy.log.journal().inner;
+            let floor = journal.repair_retained_from().unwrap();
+            let memory = journal.memory_retained_from().unwrap();
+            assert!(
+                match retention {
+                    Retention::Resident => memory <= withheld,
+                    Retention::Released => floor <= withheld && withheld < memory,
+                    Retention::Evicted => floor > withheld,
+                },
+                "{retention:?} gap at {withheld}, repair floor {floor}, memory floor {memory}"
+            );
+            sim.replicas[usize::from(peer)]
+                .partition_storage
+                .clear_trace();
+        }
+        retention.assert_repair(&mut sim, namespace, withheld);
+        *sim.network
+            .link_drop_packet_fn(ProcessId::Replica(0), ProcessId::Replica(LAGGING)) = None;
+        let after = send_one(
+            &mut sim,
+            &client,
+            namespace,
+            Bytes::from_static(b"after-repair"),
+            None,
+        );
+        assert!(step_until_committed(
+            &mut sim,
+            LAGGING,
+            namespace,
+            after.op,
+            SETUP_TOTAL_STEPS
+        ));
+        expected.push(after);
+        assert_receiver_messages(&mut sim, namespace, &expected);
+    }
 }
 
 /// The messages a partition of replica 0 holds before it flushes them.
@@ -1123,43 +1568,6 @@ fn flush_threshold(sim: &Simulator, namespace: IggyNamespace) -> u32 {
         .partitions()
         .config()
         .messages_required_to_save
-}
-
-/// Step until [`LAGGING`] commits `withheld` or arms a state transfer, for at
-/// most [`STRAND_QUIET_STEPS`]. Whether it armed one.
-fn step_until_repaired_or_transferring(
-    sim: &mut Simulator,
-    namespace: IggyNamespace,
-    withheld: u64,
-) -> bool {
-    let mut transferred = false;
-    for _ in 0..STRAND_QUIET_STEPS {
-        sim.step();
-        transferred |= transfer_armed(sim, LAGGING, namespace);
-        let (_, _, commit_min, _) = group_state(sim, LAGGING, namespace);
-        if transferred || commit_min >= withheld {
-            break;
-        }
-    }
-    transferred
-}
-
-/// The [`Lag`] of [`LAGGING`] in `namespace`.
-fn lag_of(sim: &Simulator, namespace: IggyNamespace, withheld: u64, transferred: bool) -> Lag {
-    let (_, view, commit_min, _) = group_state(sim, LAGGING, namespace);
-    let primary = sim.replicas[0].partition_shard(namespace);
-    Lag {
-        withheld,
-        view,
-        commit_min,
-        transferred,
-        primary_shed: primary.metrics().repair_ring_shed_value(),
-        primary_retained_from: primary
-            .plane
-            .partitions()
-            .get_by_ns(&namespace)
-            .and_then(|partition| partition.log.journal().inner.repair_retained_from()),
-    }
 }
 
 /// The rotation used to step back to the primary after each backup, so in a
@@ -1796,7 +2204,7 @@ fn given_buffered_gap_drops_when_the_namespace_is_removed_should_still_count_the
         shard.plane.partitions().tombstone(namespace);
         shard.enqueue_reconcile_op(shard::ReconcileOp::ConfirmRemove { namespace });
     }
-    sim.step();
+    sim.run_pumps();
 
     let shard = sim.replicas[LAGGING as usize].partition_shard(namespace);
     assert!(

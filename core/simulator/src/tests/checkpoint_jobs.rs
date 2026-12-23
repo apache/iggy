@@ -15,7 +15,39 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::path::{Path, PathBuf};
+
+use futures::executor::block_on;
+use journal::durable_storage::DurableStorage;
+use metadata::impls::metadata::IggySnapshot;
+use shard::transfer_history::TransferCounts;
+
 use super::*;
+use crate::partition_repair_driver_tests::step_until_true;
+use crate::storage::{StorageOperation, StoragePhase};
+
+fn metadata_dir(sim: &Simulator, replica: usize) -> PathBuf {
+    sim.replicas[replica]
+        .data_dir
+        .as_ref()
+        .expect("a checkpointing replica has a data directory")
+        .join(metadata::impls::METADATA_DIR)
+}
+
+fn metadata_files(storage: &SimStorage, directory: &Path) -> BTreeMap<String, Vec<u8>> {
+    block_on(storage.entries(directory))
+        .expect("the metadata directory reads")
+        .into_iter()
+        .map(|entry| {
+            let name = entry.name.into_string().expect("a UTF-8 file name");
+            let bytes = storage
+                .file_bytes(&directory.join(&name))
+                .expect("a metadata file reads");
+            (name, bytes)
+        })
+        .collect()
+}
 
 /// The schedule hash, the journal floors, the committed stream names and the
 /// metadata files of each replica, see [`job_checkpoint_run`].
@@ -60,7 +92,7 @@ fn given_half_the_wal_committed_when_checkpoints_run_should_trim_through_the_job
 /// each file in each replica's metadata directory.
 fn job_checkpoint_run(seed: u64) -> JobCheckpointRun {
     const REPLICAS: u8 = 3;
-    let (mut sim, client, root) = checkpointing_sim(REPLICAS, seed);
+    let (mut sim, client, _root) = checkpointing_sim(REPLICAS, seed);
     // Before any op nears the 80-slot margin the helper sets.
     sim.set_metadata_journal_slots(JOB_JOURNAL_SLOTS);
     let mut checker = StateChecker::new();
@@ -101,14 +133,11 @@ fn job_checkpoint_run(seed: u64) -> JobCheckpointRun {
         .iter()
         .enumerate()
         .map(|(replica, replica_floors)| {
-            let directory = root
-                .path()
-                .join(format!("replica-{replica}"))
-                .join(metadata::impls::METADATA_DIR);
-            let (checkpoint, _) = metadata::impls::metadata::IggySnapshot::load(
-                &directory.join(metadata::impls::SNAPSHOT_FILE_NAME),
-            )
-            .expect("each replica checkpointed");
+            let storage = sim.replicas[replica].metadata_storage.for_lifecycle();
+            let directory = metadata_dir(&sim, replica);
+            let root = directory.join(metadata::impls::SNAPSHOT_FILE_NAME);
+            let (checkpoint, _) = block_on(IggySnapshot::load_with_storage(&root, &storage))
+                .expect("each replica checkpointed");
             let runs = checkpoint
                 .segments()
                 .chunk_by(|older, newer| older.run == newer.run)
@@ -119,15 +148,7 @@ fn job_checkpoint_run(seed: u64) -> JobCheckpointRun {
                  no merge",
                 replica_floors.len()
             );
-            std::fs::read_dir(&directory)
-                .expect("the metadata directory reads")
-                .map(|entry| {
-                    let entry = entry.expect("the metadata directory reads");
-                    let name = entry.file_name().into_string().expect("a UTF-8 file name");
-                    let bytes = std::fs::read(entry.path()).expect("a metadata file reads");
-                    (name, bytes)
-                })
-                .collect()
+            metadata_files(&storage, &directory)
         })
         .collect();
     (sim.schedule_hash(), floors, names, files)
@@ -236,23 +257,14 @@ fn given_a_job_waiting_to_trim_when_the_backup_crashes_should_recover_and_rejoin
     );
 }
 
-/// A backup that crashes while files that no root lists are on disk boots
-/// without them.
-///
-/// A checkpoint writes its segment files and its root in one step, so no
-/// step ends between them. Such files sit on disk between steps after the
-/// merge of a checkpoint job: its outputs wait for the next root. The crash
-/// drops the record of them, so only the boot removes them.
+/// A merge writes new segments before the next checkpoint publishes them.
+/// A restart drops the pending merge, so boot must remove its outputs.
 #[test]
 fn given_files_that_no_root_lists_when_the_backup_restarts_should_remove_them() {
     const SEED: u64 = 0xC4E0_0009;
     const BACKUP: u8 = 1;
-    let (mut sim, client, root) = checkpointing_sim(3, SEED);
+    let (mut sim, client, _root) = checkpointing_sim(3, SEED);
     sim.set_metadata_journal_slots(JOB_JOURNAL_SLOTS);
-    let directory = root
-        .path()
-        .join(format!("replica-{BACKUP}"))
-        .join(metadata::impls::METADATA_DIR);
     let mut checker = StateChecker::new();
     let holds_unlisted_files = (0..JOB_STREAMS).any(|sequence| {
         let msg = client.create_stream(&format!("wl-unlisted-{sequence}"));
@@ -261,7 +273,7 @@ fn given_files_that_no_root_lists_when_the_backup_restarts_should_remove_them() 
             sim.step();
             checker.check(&sim, SEED);
         }
-        unlisted_metadata_files(&directory) > 0
+        unlisted_metadata_files(&sim, BACKUP) > 0
     });
     assert!(
         holds_unlisted_files,
@@ -272,28 +284,25 @@ fn given_files_that_no_root_lists_when_the_backup_restarts_should_remove_them() 
     sim.replica_restart(BACKUP);
 
     assert_eq!(
-        unlisted_metadata_files(&directory),
+        unlisted_metadata_files(&sim, BACKUP),
         0,
         "the boot of replica {BACKUP} kept files that its root does not list"
     );
 }
 
-/// The files in the metadata `directory` other than its root and the
-/// segment files that the root lists. The load reads each listed file, so
-/// each of them is in the directory.
-fn unlisted_metadata_files(directory: &std::path::Path) -> usize {
+fn unlisted_metadata_files(sim: &Simulator, replica: u8) -> usize {
+    let index = usize::from(replica);
+    let storage = sim.replicas[index].metadata_storage.for_lifecycle();
+    let directory = metadata_dir(sim, index);
     let root = directory.join(metadata::impls::SNAPSHOT_FILE_NAME);
-    let known = if root.exists() {
-        let (checkpoint, _) = metadata::impls::metadata::IggySnapshot::load(&root)
+    let known = if block_on(storage.exists(&root)).unwrap() {
+        let (checkpoint, _) = block_on(IggySnapshot::load_with_storage(&root, &storage))
             .expect("the root and each file that it lists load");
         checkpoint.segments().len() + 1
     } else {
         0
     };
-    let files = std::fs::read_dir(directory)
-        .expect("the metadata directory reads")
-        .count();
-    files - known
+    block_on(storage.entries(&directory)).unwrap().len() - known
 }
 
 /// A superblock that records a checkpoint while the root is gone is a lost
@@ -304,13 +313,11 @@ fn unlisted_metadata_files(directory: &std::path::Path) -> usize {
 fn given_a_recorded_checkpoint_when_the_replica_restarts_without_its_root_should_refuse_the_boot_and_keep_each_file()
  {
     const LOST_ROOT_REFUSAL: &str = "but the on-disk snapshot is only at op 0";
-    let (mut sim, _client_id, root) = checkpointing_cluster(1, 0xC4E0_000A, "lost-root", 40);
-    let directory = root
-        .path()
-        .join("replica-0")
-        .join(metadata::impls::METADATA_DIR);
+    let (mut sim, _client_id, _root) = checkpointing_cluster(1, 0xC4E0_000A, "lost-root", 40);
+    let directory = metadata_dir(&sim, 0);
     let root_file = directory.join(metadata::impls::SNAPSHOT_FILE_NAME);
-    let (checkpoint, _) = metadata::impls::metadata::IggySnapshot::load(&root_file)
+    let storage = sim.replicas[0].metadata_storage.for_lifecycle();
+    let (checkpoint, _) = block_on(IggySnapshot::load_with_storage(&root_file, &storage))
         .expect("the solo replica checkpointed");
     assert!(
         !checkpoint.segments().is_empty(),
@@ -326,14 +333,9 @@ fn given_a_recorded_checkpoint_when_the_replica_restarts_without_its_root_should
         recorded_checkpoint > 0,
         "the superblock records no checkpoint, so a boot without a root is a fresh one"
     );
-    std::fs::remove_file(&root_file).expect("the root is removed");
-    let files = || -> std::collections::BTreeSet<std::ffi::OsString> {
-        std::fs::read_dir(&directory)
-            .expect("the metadata directory reads")
-            .map(|entry| entry.expect("the directory entry reads").file_name())
-            .collect()
-    };
-    let files_before = files();
+    block_on(storage.remove_file(&root_file)).expect("the root is removed");
+    block_on(storage.sync_directory(&directory)).expect("the lost root survives restart");
+    let files_before = metadata_files(&storage, &directory);
 
     let refusal = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sim.replica_restart(0)))
         .err()
@@ -341,13 +343,15 @@ fn given_a_recorded_checkpoint_when_the_replica_restarts_without_its_root_should
         .unwrap_or_default();
 
     assert_eq!(
-        (refusal.contains(LOST_ROOT_REFUSAL), files()),
+        (
+            refusal.contains(LOST_ROOT_REFUSAL),
+            metadata_files(&storage, &directory)
+        ),
         (true, files_before),
         "(the boot refused the lost root, the files it left), the boot said: {refusal:?}"
     );
 }
 
-/// A solo replica that checkpointed recovers the state the checkpoint absorbed.
 /// A solo replica that checkpointed recovers the state the checkpoint absorbed.
 ///
 /// The case with no second opinion: a clustered replica repairs a botched local
@@ -636,132 +640,226 @@ fn a_live_namespace_with_no_host_fails_convergence() {
     oracle::assert_converged(&sim, &mut workload);
 }
 
-/// A replica that checkpoints serves a real state transfer: the rejoining peer
-/// fetches the snapshot in chunks rather than stalling at the handshake.
-///
-/// Companion to
-/// [`repair_below_the_snapshot_floor_escalates_to_state_transfer`], which stamps a
-/// watermark without snapshot bytes and so reaches only `StateTransferTarget`.
-/// Here the coordinator is armed with a data directory and the journal is bounded,
-/// so the cluster checkpoints for real. Both were needed and neither was present:
-/// no directory meant no `SnapshotCoordinator`, and an unbounded journal never
-/// fired `should_checkpoint`.
+const TRANSFER_RECEIVER: u8 = 2;
+const REJOIN_STEPS: u32 = 8_000;
+
+#[test]
+fn given_a_slow_checkpoint_when_power_fails_before_the_root_should_replay_the_untrimmed_wal() {
+    const BACKUP: u8 = 2;
+    let (mut sim, client, _root) = checkpointing_sim(3, 0xC4E0_000B);
+    sim.set_metadata_journal_slots(JOB_JOURNAL_SLOTS);
+    hold_first_segment(&sim, BACKUP);
+    commit_streams(
+        &mut sim,
+        &client,
+        "interrupted-job",
+        u32::try_from(FIRST_JOB_OP).unwrap(),
+    );
+    assert!(sim.metadata_storage_faults(BACKUP).is_paused());
+    assert_eq!(snapshot_floor(&sim, usize::from(BACKUP)), 0);
+    let before = metadata_commit(&sim, 0);
+    assert!(before >= FIRST_JOB_OP);
+    let request = client.create_stream("wl-during-checkpoint");
+    let reply = submit_and_wait_for_reply(&mut sim, client.client_id(), 0, request);
+    assert_eq!(reply.header().status, 0);
+    assert!(reply.header().op > before);
+
+    cut_before_root(&mut sim, BACKUP);
+    let backup = usize::from(BACKUP);
+    assert!(committed_stream_names(&sim, backup).contains("wl-interrupted-job-0"));
+    assert!(client_watermark(&sim, backup, client.client_id()).is_some());
+    assert!(step_until_true(&mut sim, REJOIN_STEPS, |sim| {
+        metadata_commit(sim, backup) >= reply.header().op
+            && sim.metadata_consensus(backup).unwrap().status() == Status::Normal
+    }));
+    assert_eq!(
+        committed_stream_names(&sim, backup),
+        committed_stream_names(&sim, 0)
+    );
+    assert_eq!(
+        client_watermark(&sim, backup, client.client_id()),
+        client_watermark(&sim, 0, client.client_id())
+    );
+    assert_eq!(
+        sim.transfer_history
+            .metadata_counts(BACKUP)
+            .nonempty_completions,
+        1
+    );
+}
+
 #[test]
 fn checkpointing_cluster_serves_a_chunked_state_transfer() {
-    use iggy_binary_protocol::Command;
-
-    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-        enabled: false,
-        size: iggy_common::IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
-
-    let root = tempfile::tempdir().expect("temp dir for the simulator's snapshots");
-    let replica_count: u8 = 3;
-    let client_id: u128 = 1;
-    let network_opts = packet::PacketSimulatorOptions {
-        node_count: replica_count,
-        client_count: 1,
-        seed: 0xC4E0_0001,
-        ..packet::PacketSimulatorOptions::default()
-    };
-    let mut sim = Simulator::with_checkpoints(
-        usize::from(replica_count),
-        std::iter::once(client_id),
-        network_opts,
-        false,
-        root.path(),
+    let run = checkpoint_transfer_run(false);
+    assert_eq!(
+        checkpoint_transfer_run(false),
+        run,
+        "metadata transfer replay diverged"
     );
-    // Small enough that the ops below cross the margin; the coordinator forces
-    // a checkpoint once free slots fall to its margin (64 by default).
-    sim.set_metadata_journal_slots(80);
+}
 
-    let client = SimClient::new(client_id);
-    sim.register_client_with_primary(&client);
+#[test]
+fn given_a_slow_install_when_power_fails_before_the_root_should_recover_from_a_new_transfer() {
+    let run = checkpoint_transfer_run(true);
+    assert_eq!(
+        checkpoint_transfer_run(true),
+        run,
+        "interrupted transfer replay diverged"
+    );
+}
 
-    let lagging = 2u8;
-    sim.replica_crash(lagging);
-
-    // Commit past the checkpoint margin while the lagging replica is down, so
-    // the survivors checkpoint and compact the prefix it is missing.
-    for sequence in 0..40u32 {
-        let msg = client.create_stream(&format!("wl-checkpoint-{sequence}"));
-        sim.submit_request(client_id, 0, msg.into_generic());
-        for _ in 0..40 {
-            sim.step();
+fn checkpoint_transfer_run(interrupt_install: bool) -> (u64, u64) {
+    const STREAMS: u32 = 40;
+    let (mut sim, client, _root) = checkpointing_sim(3, 0xC4E0_0001);
+    let receiver = usize::from(TRANSFER_RECEIVER);
+    let mut replies = DefaultHasher::new();
+    sim.replica_crash(TRANSFER_RECEIVER);
+    for sequence in 0..STREAMS {
+        let request = client.create_stream(&format!("wl-checkpoint-{sequence}"));
+        sim.submit_request(client.client_id(), 0, request.into_generic());
+        for _ in 0..JOB_STEPS_PER_STREAM {
+            for reply in sim.step() {
+                let header = reply.header();
+                (
+                    header.client,
+                    header.request,
+                    header.op,
+                    header.commit,
+                    header.operation as u8,
+                    header.status,
+                )
+                    .hash(&mut replies);
+            }
         }
     }
 
-    let snapshot = root
-        .path()
-        .join("replica-0")
-        .join(metadata::impls::METADATA_DIR)
-        .join(metadata::impls::SNAPSHOT_FILE_NAME);
+    let floor = snapshot_floor(&sim, 0);
+    let head = metadata_commit(&sim, 0);
+    let names = committed_stream_names(&sim, 0);
+    let watermark = client_watermark(&sim, 0, client.client_id());
+    assert!(watermark.is_some());
+    assert!((0..STREAMS).all(|sequence| names.contains(&format!("wl-checkpoint-{sequence}"))));
+    assert!(floor > 0 && head >= floor);
+    let root = metadata_dir(&sim, 0).join(metadata::impls::SNAPSHOT_FILE_NAME);
+    let disk = sim.replicas[0].metadata_storage.for_lifecycle();
+    let (snapshot, _) = block_on(IggySnapshot::load_with_storage(&root, &disk)).unwrap();
     assert!(
-        snapshot.exists(),
-        "the primary never checkpointed, so there is no snapshot to transfer: \
-         raise the op count or lower the journal slot count"
+        !snapshot.segments().is_empty(),
+        "the donor must offer segment files"
     );
 
-    sim.replica_restart(lagging);
-    for _ in 0..8_000 {
+    sim.replica_restart(TRANSFER_RECEIVER);
+    if interrupt_install {
+        interrupt_metadata_install(&mut sim);
+    }
+    // A restarted metadata voter probes as a backup awaiting a fresh transfer.
+    for completed in 1..=2 {
+        if completed == 2 {
+            reboot_metadata_receiver(&mut sim, client.client_id());
+        }
+        assert!(
+            step_until_true(&mut sim, REJOIN_STEPS, |sim| {
+                let consensus = sim.metadata_consensus(receiver).unwrap();
+                consensus.status() == Status::Normal
+                    && !consensus.is_transferring()
+                    && consensus.commit_min() >= head
+                    && consensus.commit_max() >= consensus.recovery_barrier()
+            }),
+            "receiver failed to recover through {head} in transfer {completed}"
+        );
+        assert_eq!(
+            sim.transfer_history.metadata_counts(TRANSFER_RECEIVER),
+            TransferCounts {
+                nonempty_completions: completed,
+                empty_offers: 0
+            },
+            "expected one completed install for each receiver boot"
+        );
+        assert!(snapshot_floor(&sim, receiver) > 0);
+        let recovered = committed_stream_names(&sim, receiver);
+        let restored = client_watermark(&sim, receiver, client.client_id());
+        assert_eq!(recovered, names, "stream history after install {completed}");
+        assert_eq!(
+            restored, watermark,
+            "client table after install {completed}"
+        );
+        (recovered, restored, metadata_commit(&sim, receiver)).hash(&mut replies);
+    }
+    assert!(sim.network.delivered_any(Command::RequestStateChunk));
+    assert!(sim.network.delivered_any(Command::StateChunk));
+    (sim.schedule_hash(), replies.finish())
+}
+
+fn reboot_metadata_receiver(sim: &mut Simulator, client: u128) {
+    let receiver = usize::from(TRANSFER_RECEIVER);
+    sim.replica_crash(TRANSFER_RECEIVER);
+    let root = metadata_dir(sim, receiver).join(metadata::impls::SNAPSHOT_FILE_NAME);
+    let disk = sim.replicas[receiver].metadata_storage.for_lifecycle();
+    let (loaded, _) = block_on(IggySnapshot::load_with_storage(&root, &disk)).unwrap();
+    let snapshot = loaded.snapshot();
+    let table =
+        consensus::ClientTable::from_snapshot(snapshot.client_table.clone().unwrap()).unwrap();
+
+    // Check local recovery before a donor can repair a bad install.
+    sim.replica_restart(TRANSFER_RECEIVER);
+    let local = committed_stream_names(sim, receiver);
+    let saved = &snapshot.streams.as_ref().unwrap().items;
+    assert!(!saved.is_empty());
+    assert!(saved.iter().all(|(_, stream)| local.contains(&stream.name)));
+    assert!(metadata_commit(sim, receiver) >= snapshot.sequence_number);
+    assert!(
+        client_watermark(sim, receiver, client).unwrap() >= table.get_watermark(client).unwrap()
+    );
+}
+
+fn interrupt_metadata_install(sim: &mut Simulator) {
+    hold_first_segment(sim, TRANSFER_RECEIVER);
+    assert!(step_until_true(sim, REJOIN_STEPS, |sim| sim
+        .metadata_storage_faults(TRANSFER_RECEIVER)
+        .is_paused()));
+    for _ in 0..JOB_STEPS_PER_STREAM {
         sim.step();
     }
-
-    assert!(
-        sim.network.delivered_any(Command::RequestStateChunk),
-        "the rejoining replica never asked for a chunk, so the transfer \
-         stalled at the handshake exactly as it does without a checkpoint"
-    );
-    assert!(
-        sim.network.delivered_any(Command::StateChunk),
-        "no chunk was served: the peer offered a transfer it could not fulfil"
-    );
-
-    // Traffic is not recovery: everything above passes when the chunks arrive and
-    // the install then fails. Each assertion below closes one of those ways.
-    let recovered = &sim.replicas[usize::from(lagging)].shards[0];
-    let consensus = recovered
-        .plane
-        .metadata()
-        .consensus
-        .as_ref()
-        .expect("shard 0 owns metadata consensus");
     assert_eq!(
-        consensus.status(),
-        consensus::Status::Normal,
-        "the rejoining replica never returned to Normal"
+        sim.metadata_consensus(usize::from(TRANSFER_RECEIVER))
+            .unwrap()
+            .state_transfer_stage(),
+        consensus::StateTransferStage::Installing
     );
-    let transferred_floor = snapshot_floor(&sim, 0);
-    assert!(
-        transferred_floor > 0,
-        "the serving peer has no snapshot to transfer"
-    );
-    assert!(
-        consensus.commit_min() >= transferred_floor,
-        "the rejoining replica commits through {} but was served a snapshot \
-         covering {transferred_floor}: the install did not land",
-        consensus.commit_min(),
-    );
-    assert!(
-        consensus.commit_max() >= consensus.recovery_barrier(),
-        "a recovery barrier at {} still gates the rejoining replica (commit_max {})",
-        consensus.recovery_barrier(),
-        consensus.commit_max(),
-    );
+    cut_before_root(sim, TRANSFER_RECEIVER);
+}
 
-    assert_eq!(
-        committed_stream_names(&sim, usize::from(lagging)),
-        committed_stream_names(&sim, 0),
-        "the transfer left the rejoining replica holding different committed \
-         metadata than the peer that served it"
+fn hold_first_segment(sim: &Simulator, replica: u8) {
+    sim.metadata_storage_faults(replica).pause_next(
+        StorageOperation::DirectorySync,
+        StoragePhase::BeforeCompletion,
     );
-    assert_eq!(
-        client_watermark(&sim, usize::from(lagging), client_id),
-        client_watermark(&sim, 0, client_id),
-        "the transferred client table did not install: the session below the \
-         snapshot floor came back without its watermark"
+}
+
+fn cut_before_root(sim: &mut Simulator, replica: u8) {
+    let index = usize::from(replica);
+    let root = metadata_dir(sim, index).join(metadata::impls::SNAPSHOT_FILE_NAME);
+    assert!(
+        sim.replicas[index]
+            .metadata_storage
+            .file_bytes(&root)
+            .is_none()
     );
+    assert_eq!(unlisted_metadata_files(sim, replica), 1);
+
+    // The first segment is durable. Lose power during the next file.
+    let faults = sim.metadata_storage_faults(replica);
+    assert!(faults.is_paused());
+    faults.cut_after(1, Crash::PowerLoss);
+    faults.resume();
+    assert!(step_until_true(sim, REJOIN_STEPS, |sim| sim.is_crashed(replica)));
+    assert_eq!(unlisted_metadata_files(sim, replica), 1);
+    assert_eq!(
+        sim.transfer_history.metadata_counts(replica),
+        TransferCounts::default()
+    );
+    sim.replica_restart(replica);
+    assert_eq!(unlisted_metadata_files(sim, replica), 0);
 }
 
 /// A client that dials a BACKUP still gets a working session, and the login

@@ -73,7 +73,7 @@ async fn given_direct_io_when_inspecting_should_verify_unaligned_batches_without
 async fn given_an_indexed_segment_when_planning_should_reuse_only_a_complete_walk() {
     let fixture = Fixture::new();
     let identity = PartitionIdentity {
-        disk_io: fixture.config.disk_io,
+        storage: &WalStorage::new(fixture.config.disk_io),
         partition_path: &fixture.directory,
         stream_id: STREAM_ID,
         topic_id: TOPIC_ID,

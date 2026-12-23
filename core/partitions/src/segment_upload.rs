@@ -29,6 +29,7 @@
 
 use std::cell::RefCell;
 use std::io;
+use std::path::Path;
 use std::rc::Rc;
 
 use bytes::Bytes;
@@ -40,7 +41,8 @@ use iggy_object_store::{
     PutMode, PutOptions, PutParts, SegmentKey, SegmentMetadata, SegmentObject, TierExecutor,
     TierJobCancelled, TierJobClass, TierJobRequest, TierScopeToken, UserMetadata,
 };
-use server_common::disk_io::{DataFile, DiskIo};
+use journal::durable_storage::{DurableStorage, OpenMode};
+use server_common::disk_io::DiskIo;
 use server_common::send_messages::decode_batch_slice;
 
 use crate::iggy_index::IGGY_INDEX_SIZE;
@@ -49,6 +51,7 @@ use crate::segment_chain::{SegmentHasher, SegmentRecord};
 use crate::segment_recovery::MAX_RECOVERABLE_BATCH_BYTES;
 use crate::segment_verify::{index_divergence, log_divergence};
 use crate::state_transfer::{ChunkHasher, hash_segment_range};
+use crate::{WalFile, WalStorage};
 
 /// Bytes of a file that one piece of a put body holds.
 const UPLOAD_PIECE_LEN: usize = 1 << 20;
@@ -138,6 +141,7 @@ pub trait SegmentUploader {
         &self,
         upload: SegmentUpload,
         scope: TierScopeToken,
+        storage: WalStorage,
     ) -> LocalBoxFuture<'static, UploadOutcome>;
 }
 
@@ -187,6 +191,7 @@ impl<E: TierExecutor> SegmentUploader for ExecutorUploader<E> {
         &self,
         upload: SegmentUpload,
         scope: TierScopeToken,
+        storage: WalStorage,
     ) -> LocalBoxFuture<'static, UploadOutcome> {
         let layout = self.layout.clone();
         let pace = self.pace.clone();
@@ -194,7 +199,7 @@ impl<E: TierExecutor> SegmentUploader for ExecutorUploader<E> {
             TierJobRequest::new(TierJobClass::Upload, scope).with_bytes(upload.record.size);
         self.executor
             .submit(request, move |store| async move {
-                upload_segment_at(&*store, &layout, &upload, pace).await
+                upload_segment_at(&*store, &storage, &layout, &upload, pace).await
             })
             .boxed_local()
     }
@@ -211,11 +216,19 @@ pub async fn upload_segment<S: ObjectStore>(
     layout: &KeyLayout,
     upload: &SegmentUpload,
 ) -> Result<(), UploadError> {
-    upload_segment_at(store, layout, upload, None).await
+    upload_segment_at(
+        store,
+        &WalStorage::new(upload.disk_io),
+        layout,
+        upload,
+        None,
+    )
+    .await
 }
 
 async fn upload_segment_at<S: ObjectStore>(
     store: &S,
+    storage: &WalStorage,
     layout: &KeyLayout,
     upload: &SegmentUpload,
     pace: Option<Rc<dyn UploadPace>>,
@@ -229,6 +242,7 @@ async fn upload_segment_at<S: ObjectStore>(
     };
     upload_segment_under(
         store,
+        storage,
         upload,
         key(SegmentObject::Log),
         &key(SegmentObject::Index),
@@ -251,13 +265,17 @@ async fn upload_segment_at<S: ObjectStore>(
 /// under a key, and the store's own error otherwise.
 pub async fn upload_segment_under<S: ObjectStore>(
     store: &S,
+    storage: &WalStorage,
     upload: &SegmentUpload,
     log_key: String,
     index_key: &str,
     pace: Option<Rc<dyn UploadPace>>,
 ) -> Result<(), UploadError> {
     let record = &upload.record;
-    let index_len = compio::fs::metadata(&upload.index_path).await?.len();
+    let index_len = storage
+        .metadata(Path::new(&upload.index_path))
+        .await?
+        .length;
     let mut index = IndexFileCheck::new(record);
     hash_segment_range(
         &upload.index_path,
@@ -265,7 +283,9 @@ pub async fn upload_segment_under<S: ObjectStore>(
         index_len,
         &mut index,
         None,
-        DiskIo::Buffered,
+        storage
+            .buffered_recovery()
+            .unwrap_or_else(|| storage.to_owned()),
     )
     .await?;
     if index_len == 0 || !index.is_whole() {
@@ -280,13 +300,13 @@ pub async fn upload_segment_under<S: ObjectStore>(
         record,
         LogPut {
             key: log_key,
-            body: checked_log_body(upload, pace, Rc::clone(&failure)),
+            body: checked_log_body(storage, upload, pace, Rc::clone(&failure)),
             // A body streamed from a file cannot be sent again, so it never
             // goes up in parts.
             parts: PutParts::Whole,
         },
         index_key,
-        file_body(&upload.index_path, index_len, DiskIo::Buffered),
+        file_body(storage, &upload.index_path, index_len),
         index.crc32c,
     )
     .await;
@@ -423,11 +443,13 @@ type BodyFailure = Rc<RefCell<Option<UploadError>>>;
 /// bytes it hands over. It ends in an error, after leaving the reason in
 /// `failure`, unless they are the ones its record describes.
 async fn checked_log_body(
+    storage: &WalStorage,
     upload: &SegmentUpload,
     pace: Option<Rc<dyn UploadPace>>,
     failure: BodyFailure,
 ) -> Result<PutBody, ObjectStoreError> {
-    let file = DataFile::open(&upload.log_path, upload.disk_io)
+    let file = storage
+        .open_data(Path::new(&upload.log_path), OpenMode::Read)
         .await
         .map_err(|error| {
             let kind = error.kind();
@@ -472,8 +494,13 @@ async fn checked_log_body(
 }
 
 /// The first `len` bytes of the file at `path` as a put body.
-async fn file_body(path: &str, len: u64, disk_io: DiskIo) -> Result<PutBody, ObjectStoreError> {
-    let file = DataFile::open(path, disk_io)
+async fn file_body(
+    storage: &WalStorage,
+    path: &str,
+    len: u64,
+) -> Result<PutBody, ObjectStoreError> {
+    let file = storage
+        .open(Path::new(path), OpenMode::Read)
         .await
         .map_err(ObjectStoreError::Body)?;
     Ok(PutBody::from_stream(len, pieces(file, len)))
@@ -487,7 +514,7 @@ pub fn memory_body(bytes: &Bytes) -> PutBody {
 }
 
 /// The first `len` bytes of `file`, a piece at a time.
-fn pieces(file: DataFile, len: u64) -> impl Stream<Item = io::Result<Bytes>> + 'static {
+fn pieces(file: WalFile, len: u64) -> impl Stream<Item = io::Result<Bytes>> + 'static {
     futures::stream::try_unfold((file, 0_u64), move |(file, position)| async move {
         if position >= len {
             return Ok(None);
@@ -503,7 +530,7 @@ fn piece_len(left: u64) -> usize {
     usize::try_from(left).map_or(UPLOAD_PIECE_LEN, |left| left.min(UPLOAD_PIECE_LEN))
 }
 
-async fn read_piece(file: &DataFile, position: u64, len: usize) -> io::Result<Bytes> {
+async fn read_piece(file: &WalFile, position: u64, len: usize) -> io::Result<Bytes> {
     Ok(Bytes::from_owner(file.read_range(position, len).await?))
 }
 

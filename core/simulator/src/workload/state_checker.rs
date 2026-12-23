@@ -39,7 +39,7 @@
 //! [`assert_applied_data_agrees`] compares the committed batches themselves.
 
 use crate::Simulator;
-use consensus::PartitionsHandle;
+use consensus::{PartitionsHandle, StateTransferStage};
 use iggy_binary_protocol::primitives::consumer::KIND_CONSUMER_GROUP;
 use iggy_binary_protocol::primitives::partition_history::ConsumerGroupOwner;
 use iggy_binary_protocol::requests::consumer_offsets::{
@@ -51,11 +51,8 @@ use iggy_binary_protocol::requests::partitions::{
 use iggy_binary_protocol::{HEADER_SIZE, Operation, PrepareHeader, WireDecode};
 use journal::Journal;
 use message_bus::is_auto_commit_client;
-use server_common::send_messages::decode_prepare_slice_trusted;
 use server_common::sharding::IggyNamespace;
 use std::collections::BTreeMap;
-use std::collections::btree_map::Entry;
-use std::hash::{DefaultHasher, Hasher};
 
 /// One op of the canonical committed chain.
 #[derive(Debug)]
@@ -190,8 +187,8 @@ impl StateChecker {
     }
 
     /// Compare a live replica's new partition commits, retaining earlier
-    /// incarnations after their journals disappear. Missing headers are allowed
-    /// because the partition repair ring evicts its oldest committed entries.
+    /// incarnations after their journals disappear. Require every committed
+    /// header above the checkpoint and eviction floors.
     ///
     /// # Panics
     /// If one partition incarnation commits different entries at the same op.
@@ -203,14 +200,12 @@ impl StateChecker {
         seed: u64,
     ) {
         let idx = usize::from(replica_idx);
-        let (Some(state), Some(incarnation)) = (
-            sim.partition_consensus_state(idx, namespace),
-            sim.partition_incarnation(idx, namespace),
-        ) else {
+        let Some(state) = sim.partition_consensus_state(idx, namespace) else {
             self.partition_verified_upto
                 .remove(&(replica_idx, namespace));
             return;
         };
+        let incarnation = state.created_revision;
         let replica_incarnation = sim.replicas[idx].metadata_incarnation;
         let previous = self
             .partition_verified_upto
@@ -222,21 +217,29 @@ impl StateChecker {
                 && previous.replica_incarnation == replica_incarnation
                 && previous.committed <= state.commit_min
         });
-        let first = previous
-            .as_ref()
-            .map_or(1, |previous| previous.committed.max(1));
+        let mut witnessed = previous.as_ref().map_or(0, |previous| previous.committed);
         let mut progress = PartitionProgress {
             incarnation,
             replica_incarnation,
             committed: state.commit_min,
             owners: previous.map_or_else(PartitionOwners::default, |previous| previous.owners),
         };
-        let Some(headers) =
-            sim.partition_journaled_headers(idx, namespace, first..=state.commit_min)
-        else {
+        let Some(headers) = committed_partition_headers(
+            sim,
+            idx,
+            namespace,
+            witnessed.max(1),
+            state.commit_min,
+            seed,
+        ) else {
             return;
         };
         for (op, header) in headers {
+            // An install can replace an owner or retire a group inside the unseen prefix.
+            if op > witnessed.saturating_add(1) {
+                progress.owners = PartitionOwners::default();
+            }
+            witnessed = op;
             let identity = header.identity_checksum();
             if header.operation == Operation::RetireConsumerGroupOwners
                 && !self
@@ -286,6 +289,9 @@ impl StateChecker {
                     seed,
                 );
             }
+        }
+        if witnessed < state.commit_min {
+            progress.owners = PartitionOwners::default();
         }
         self.partition_verified_upto
             .insert((replica_idx, namespace), progress);
@@ -569,21 +575,53 @@ pub fn assert_committed_prefixes_agree(sim: &Simulator, seed: u64) -> usize {
     witnesses.values().filter(|&&count| count > 1).count()
 }
 
+/// A flushed prefix can still supply witnesses from the repair ring. Only the
+/// suffix above both the checkpoint and eviction floors must be contiguous.
+fn committed_partition_headers(
+    sim: &Simulator,
+    replica: usize,
+    namespace: IggyNamespace,
+    first: u64,
+    committed: u64,
+    seed: u64,
+) -> Option<BTreeMap<u64, PrepareHeader>> {
+    let partition = sim.replicas[replica]
+        .partition_shard(namespace)
+        .plane
+        .partitions()
+        .peek_by_ns(&namespace)?;
+    let headers = sim.partition_journaled_headers(replica, namespace, first..=committed)?;
+    let floor = partition
+        .simulated_checkpoint_op()
+        .max(partition.log.journal().inner.evicted_through());
+    // The install clears the journal before publishing its new checkpoint.
+    if !partition.requires_state_transfer()
+        && !partition.consensus().is_storage_recovering()
+        && partition.consensus().state_transfer_stage() != StateTransferStage::Installing
+    {
+        let required = first.max(floor.saturating_add(1));
+        if required <= committed {
+            let mut retained = headers.range(required..);
+            for op in required..=committed {
+                assert_eq!(
+                    retained.next().map(|(&op, _)| op),
+                    Some(op),
+                    "replica {replica} is missing committed partition op {op} of {namespace:?} above floor {floor} (seed={seed:#x})"
+                );
+            }
+        }
+    }
+    Some(headers)
+}
+
 /// Assert every live replica's committed partition prefix agrees, op for op.
 ///
 /// Partition-plane counterpart of [`assert_committed_prefixes_agree`]. Unlike the
 /// incremental per-tick check, this rechecks the entire retained prefix.
 ///
-/// Two differences from the metadata twin, both from the partition journal evicting
-/// its committed prefix as it flushes to segments:
-///
-/// * A missing header is ordinary, not a hole, so this compares only the ops two
-///   replicas both still hold. `evict_prefix` moves a flushed entry to the repair
-///   ring rather than dropping it, so that set is the ring plus whatever is still
-///   resident: the recently committed tail, where a bad repair or a mis-decided
-///   view change lands.
-/// * Identity, not the sealed checksum. `restamp_prepare_view` rewrites the view on
-///   retransmit, so `identity_checksum` compares the entry, not the delivery.
+/// A flush moves the prepare to the repair ring, which can still witness
+/// commits below the floor. Use `identity_checksum` because
+/// `restamp_prepare_view` rewrites the view on retransmit.
 ///
 /// Replicas are compared only on one partition incarnation: a recreated topic
 /// keeps its namespaces and starts a new log under them.
@@ -591,7 +629,8 @@ pub fn assert_committed_prefixes_agree(sim: &Simulator, seed: u64) -> usize {
 /// Returns ops witnessed by more than one replica, summed over every namespace.
 ///
 /// # Panics
-/// If two live replicas hold different entries at the same committed partition op.
+/// If two live replicas disagree on a committed op or a header above the
+/// partition floor is missing.
 #[must_use]
 pub fn assert_partition_prefixes_agree(
     sim: &Simulator,
@@ -607,14 +646,12 @@ pub fn assert_partition_prefixes_agree(
                 continue;
             }
             let idx = usize::from(replica_idx);
-            let (Some(state), Some(incarnation)) = (
-                sim.partition_consensus_state(idx, namespace),
-                sim.partition_incarnation(idx, namespace),
-            ) else {
+            let Some(state) = sim.partition_consensus_state(idx, namespace) else {
                 continue;
             };
+            let incarnation = state.created_revision;
             let Some(headers) =
-                sim.partition_journaled_headers(idx, namespace, 1..=state.commit_min)
+                committed_partition_headers(sim, idx, namespace, 1, state.commit_min, seed)
             else {
                 continue;
             };
@@ -649,121 +686,20 @@ pub struct AppliedDataReport {
     pub records: usize,
 }
 
-/// One committed batch as the first replica that holds it applied it.
-struct AppliedBatch {
-    replica: u8,
-    digest: u64,
-    base_offset: u64,
-    messages: u32,
-    witnesses: usize,
-}
-
-/// Assert live replicas that committed the same `SendMessages` prepare hold the
-/// same applied message data.
-///
-/// The data twin of [`assert_partition_prefixes_agree`]. A `SendMessages` prepare
-/// carries a zero `checksum_body`, so its identity leaves the message batch out,
-/// and two replicas can agree on every identity and offset while serving
-/// different messages. This hashes the batch each replica retains for a committed
-/// op, the bytes a poll reads back and a flush writes, and compares the digests.
-///
-/// Keyed by incarnation, op and prepare identity, so only replicas that committed
-/// the exact same prepare in the same history are compared; an identity
-/// divergence is the prefix check's to report. Each replica contributes the ops
-/// up to its own `commit_min` that its journal still retains, so the ops compared
-/// are the ones at or below the common commit point that both replicas hold.
+/// Compare the committed message prefixes of all live replicas of each
+/// incarnation. Installed batches have no prepare identity, so the comparison
+/// uses message offsets across segments and journal entries.
 ///
 /// # Panics
-/// If two live replicas hold different data for one committed prepare, or a
-/// committed batch does not decode.
+/// If replicas disagree on a committed batch or a partition's committed data
+/// or checkpoint files are missing or invalid.
 #[must_use]
 pub fn assert_applied_data_agrees(
     sim: &Simulator,
     namespaces: &[IggyNamespace],
     seed: u64,
 ) -> AppliedDataReport {
-    let mut report = AppliedDataReport::default();
-    for &namespace in namespaces {
-        let mut canonical: BTreeMap<(u64, u64, u128), AppliedBatch> = BTreeMap::new();
-        for replica_idx in 0..sim.replica_count {
-            if sim.is_crashed(replica_idx) {
-                continue;
-            }
-            let Some(partition) = sim.replicas[usize::from(replica_idx)]
-                .partition_shard(namespace)
-                .plane
-                .partitions()
-                .peek_by_ns(&namespace)
-            else {
-                continue;
-            };
-            let incarnation = partition.created_revision();
-            let journal = &partition.log.journal().inner;
-            for (op, header) in journal.repair_headers_in(1..=partition.consensus().commit_min()) {
-                if header.operation != Operation::SendMessages {
-                    continue;
-                }
-                let Some(entry) = journal.repair_entry(op) else {
-                    continue;
-                };
-                let batch = applied_batch(replica_idx, op, entry.as_slice(), seed);
-                match canonical.entry((incarnation, op, header.identity_checksum())) {
-                    Entry::Vacant(slot) => {
-                        slot.insert(batch);
-                    }
-                    Entry::Occupied(mut slot) => {
-                        let expected = slot.get_mut();
-                        assert_eq!(
-                            batch.digest,
-                            expected.digest,
-                            "replicas {replica_idx} and {} committed the same prepare at partition \
-                             op {op} of ns {namespace:?} incarnation {incarnation} but hold \
-                             different applied message data: digest {:#x} vs {:#x}, base offset \
-                             {} vs {}, {} vs {} messages (seed={seed:#x})",
-                            expected.replica,
-                            batch.digest,
-                            expected.digest,
-                            batch.base_offset,
-                            expected.base_offset,
-                            batch.messages,
-                            expected.messages,
-                        );
-                        expected.witnesses += 1;
-                    }
-                }
-            }
-        }
-        let records: usize = canonical
-            .values()
-            .filter(|batch| batch.witnesses > 1)
-            .map(|batch| batch.messages as usize)
-            .sum();
-        if records > 0 {
-            report.namespaces += 1;
-            report.records += records;
-        }
-    }
-    report
-}
-
-/// Digest of the batch body a committed `SendMessages` entry carries, the batch
-/// header included because it holds the stamped offsets and timestamp.
-fn applied_batch(replica: u8, op: u64, entry: &[u8], seed: u64) -> AppliedBatch {
-    let batch = decode_prepare_slice_trusted(entry).unwrap_or_else(|error| {
-        panic!(
-            "replica {replica} holds committed partition op {op} whose batch does not \
-             decode: {error} (seed={seed:#x})"
-        )
-    });
-    let mut hasher = DefaultHasher::new();
-    hasher.write(&entry[HEADER_SIZE..HEADER_SIZE + batch.header.total_size()]);
-    AppliedBatch {
-        replica,
-        digest: hasher.finish(),
-        base_offset: batch.header.base_offset,
-        messages: batch.message_count(),
-        witnesses: 1,
-    }
+    super::readback::PollReadback::default().assert_committed_data(sim, namespaces, seed)
 }
 
 /// Whether a committed op having no journal header is legitimate rather than a
@@ -793,8 +729,11 @@ fn journaled_header(replica: &crate::SimReplica, op: u64) -> Option<PrepareHeade
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::FileBackedConfig;
     use crate::client::SimClient;
     use crate::packet::{Packet, PacketSimulatorOptions, ProcessId};
+    use crate::partition_repair_driver_tests::{file_cluster, partition_copy};
+    use crate::tests::commit_sends_everywhere;
     use crate::workload::Workload;
     use crate::workload::invariants::Invariants;
     use crate::workload::options::WorkloadOptions;
@@ -1126,53 +1065,11 @@ mod tests {
         checker.check(&sim, SEED);
     }
 
-    /// A three-replica cluster with committed partition ops flushed to segments.
-    ///
-    /// The state the partition comparison has to work in: `evict_prefix` clears the
-    /// resident header vec on flush, so a resident-only read sees nothing.
-    fn cluster_with_flushed_partition_ops() -> (Simulator, IggyNamespace) {
-        server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-            enabled: false,
-            size: iggy_common::IggyByteSize::from(0u64),
-            bucket_capacity: 1,
-        });
-        let client_id: u128 = 1;
-        let mut sim = Simulator::new(
-            3,
-            std::iter::once(client_id),
-            PacketSimulatorOptions {
-                node_count: 3,
-                client_count: 1,
-                seed: SEED,
-                ..PacketSimulatorOptions::default()
-            },
-        );
-        let client = SimClient::new(client_id);
+    fn cluster_with_partition_ops(config: FileBackedConfig) -> (Simulator, IggyNamespace) {
+        const SENDS: usize = 6;
         let namespace = IggyNamespace::new(1, 1, 0);
-        sim.init_partition(namespace);
-        sim.register_client_with_primary(&client);
-        for sequence in 0..6u32 {
-            let msg = client.send_messages(
-                namespace,
-                &[bytes::Bytes::from(format!("wl-part-{sequence}"))],
-            );
-            sim.submit_request(client_id, 0, msg.into_generic());
-            for _ in 0..60 {
-                sim.step();
-            }
-        }
-
-        for replica in &sim.replicas {
-            let shard = replica.partition_shard(namespace);
-            let partitions = shard.plane.partitions();
-            let config = partitions.config();
-            let Some(partition) = partitions.get_mut_by_ns(&namespace) else {
-                continue;
-            };
-            futures::executor::block_on(partition.flush_committed_messages(config))
-                .expect("the in-memory flush must succeed");
-        }
-        sim.run_pumps();
+        let (mut sim, client) = file_cluster(SEED, 3, namespace, false, config);
+        commit_sends_everywhere(&mut sim, &client, namespace, SENDS);
         (sim, namespace)
     }
 
@@ -1183,7 +1080,10 @@ mod tests {
     /// quiescence and the check passes over nothing.
     #[test]
     fn a_flushed_partition_prefix_is_still_compared() {
-        let (sim, namespace) = cluster_with_flushed_partition_ops();
+        let (sim, namespace) = cluster_with_partition_ops(FileBackedConfig {
+            messages_required_to_save: 1,
+            ..FileBackedConfig::default()
+        });
 
         let committed = sim
             .partition_consensus_state(1, namespace)
@@ -1231,11 +1131,24 @@ mod tests {
     }
 
     #[test]
+    #[should_panic(expected = "missing committed partition op 2")]
+    fn given_a_header_above_the_floor_when_it_disappears_should_reject_the_hole() {
+        const DAMAGED_OP: u64 = 2;
+        let (sim, namespace) = cluster_with_partition_ops(FileBackedConfig::default());
+        let journal = &partition_copy(&sim, 1, namespace).log.journal().inner;
+        assert_eq!(
+            futures::executor::block_on(journal.remove_range(DAMAGED_OP..=DAMAGED_OP)).unwrap(),
+            1
+        );
+        assert!(assert_partition_prefixes_agree(&sim, &[namespace], SEED) > 0);
+    }
+
+    #[test]
     #[should_panic(expected = "disagree on committed partition op")]
     fn given_a_partition_commit_when_its_replica_disappears_should_still_reject_a_later_divergence()
     {
         const DIVERGED: u8 = 1;
-        let (mut sim, namespace) = cluster_with_flushed_partition_ops();
+        let (mut sim, namespace) = cluster_with_partition_ops(FileBackedConfig::default());
         let workload = Workload::new(WorkloadOptions::new(
             SEED,
             sim.replica_count,
@@ -1261,7 +1174,7 @@ mod tests {
     #[test]
     fn given_two_partition_incarnations_when_their_commits_differ_should_keep_separate_histories() {
         const NEXT: u8 = 1;
-        let (sim, namespace) = cluster_with_flushed_partition_ops();
+        let (sim, namespace) = cluster_with_partition_ops(FileBackedConfig::default());
         let mut checker = StateChecker::new();
         checker.check_partition(&sim, NEXT, namespace, SEED);
         let previous = sim
@@ -1300,7 +1213,7 @@ mod tests {
         const RESTARTED: u8 = 1;
         const RECOVERY_TICKS: usize = 400;
         const DAMAGED_OP: u64 = 1;
-        let (mut sim, namespace) = cluster_with_flushed_partition_ops();
+        let (mut sim, namespace) = cluster_with_partition_ops(FileBackedConfig::default());
         let mut checker = StateChecker::new();
         checker.check_partition(&sim, RESTARTED, namespace, SEED);
         assert!(checker.partition_verified_upto[&(RESTARTED, namespace)].committed > DAMAGED_OP);
@@ -1331,14 +1244,14 @@ mod tests {
         let mut header: PrepareHeader = bytemuck::checked::pod_read_unaligned(header_bytes);
         header.timestamp += 1;
         header_bytes.copy_from_slice(bytemuck::bytes_of(&header));
-        journal.clear_all();
-        journal
-            .restore_checkpoint_prepare(
-                op,
-                server_common::iobuf::Owned::copy_from_slice(&entry).into(),
-                None,
-            )
-            .unwrap();
+        assert_eq!(
+            futures::executor::block_on(journal.remove_range(op..=op)).unwrap(),
+            1
+        );
+        futures::executor::block_on(
+            journal.append(server_common::iobuf::Owned::copy_from_slice(&entry).into()),
+        )
+        .unwrap();
     }
 
     /// An undamaged prefix passes the recheck: the reset must turn a restart into a

@@ -27,7 +27,7 @@ pub(super) fn joining(seed: u64) -> Moving {
     let mut moving = placed_in(sim, client, COPIES, &|source, _| {
         vec![source[0], source[1], 3]
     });
-    moving.send_until_acked();
+    moving.send_stored_prefix();
     let _admission = admit_and_bind(&mut moving.sim, &moving.client, 3);
     moving.sim.start_replica(1, None, false);
     drive_membership(&moving.sim, 3);
@@ -46,6 +46,7 @@ pub(super) fn stage(moving: &mut Moving) -> u64 {
         "the bound learner never staged: {:?}",
         moving.states()
     );
+    moving.assert_learner_installed(3, moving.record(operation).source.epoch);
     for _ in 0..SENDS_AFTER {
         moving.send_until_acked();
         assert_eq!(moving.record(operation).phase, MovePhase::Staging);
@@ -156,7 +157,8 @@ fn given_a_staged_learner_when_it_fails_should_resolve_cancellation_on_the_sourc
         );
         let polled = polled(&mut moving.sim, node, moving.namespace);
         assert_eq!(polled.len(), moving.acks.len());
-        for ((_, payload), ack) in polled.iter().zip(&moving.acks) {
+        for ((offset, payload), ack) in polled.iter().zip(&moving.acks) {
+            assert_eq!(*offset, ack.offset);
             assert_eq!(payload, &ack.payload);
         }
     }
@@ -175,7 +177,7 @@ fn given_seeded_reorders_when_moving_twice_should_preserve_each_acked_prefix() {
             .target
             .rotate_left(usize::try_from(index % 3).expect("rotation"));
         moving.primary_node = moving.target[usize::try_from(index / 2).expect("primary index")];
-        moving.send_until_acked();
+        moving.send_stored_prefix();
         for round in 0..2 {
             if round == 1 {
                 moving.source.clone_from(&moving.target);
