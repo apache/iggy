@@ -333,6 +333,17 @@ pub enum MetadataRecoveryIdentity {
     Bootstrapped(Box<BootstrappedIdentity>),
 }
 
+impl MetadataRecoveryIdentity {
+    /// Whether this node is the only voter. A learner is none.
+    fn is_solo(&self) -> bool {
+        match self {
+            Self::Voter(identity) => identity.is_solo(),
+            Self::AdmittedLearner(..) => false,
+            Self::Bootstrapped(bootstrapped) => bootstrapped.is_solo(),
+        }
+    }
+}
+
 /// The identity of a node whose disk holds a metadata bootstrap record.
 /// `identity.replica_count` counts the voters of the configuration in force.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -343,6 +354,20 @@ pub struct BootstrappedIdentity {
     pub storage: StorageIncarnation,
     /// The bootstrap record on the disk.
     pub bootstrap: MetadataBootstrap,
+}
+
+impl BootstrappedIdentity {
+    /// Whether this node is the only voter in force. A learner beside a single
+    /// voter is not, so what it journaled is not committed by that alone.
+    fn is_solo(&self) -> bool {
+        self.identity.is_solo()
+            && self
+                .bootstrap
+                .in_force()
+                .members()
+                .member(self.identity.replica_id)
+                .is_some()
+    }
 }
 
 impl From<ReplicaIdentity> for MetadataRecoveryIdentity {
@@ -707,11 +732,7 @@ where
     let path = dir.join(METADATA_JOURNAL_FILE);
     let (journal, wal_repair) =
         PrepareJournal::open_read_only(&path, snapshot_op, journal_slots).await?;
-    let solo = match &identity {
-        MetadataRecoveryIdentity::Voter(voter) => voter.is_solo(),
-        MetadataRecoveryIdentity::Bootstrapped(record) => record.identity.is_solo(),
-        MetadataRecoveryIdentity::AdmittedLearner(..) => false,
-    };
+    let solo = identity.is_solo();
     // Recovery truncates entries of a view this replica never proved.
     let truncate_from = match journal_history(&journal, recovered_state.as_ref(), solo) {
         HistoryRecovery::Certified { truncate_from, .. } => truncate_from,
@@ -856,12 +877,7 @@ where
         + Default,
 {
     let recovery_identity = recovery_identity.into();
-    let (identity, learner) = match &recovery_identity {
-        MetadataRecoveryIdentity::Voter(identity) => (*identity, false),
-        MetadataRecoveryIdentity::AdmittedLearner(identity, _) => (*identity, true),
-        MetadataRecoveryIdentity::Bootstrapped(bootstrapped) => (bootstrapped.identity, false),
-    };
-    let solo = identity.is_solo() && !learner;
+    let solo = recovery_identity.is_solo();
     let metadata_dir = data_dir.join(super::METADATA_DIR);
     std::fs::create_dir_all(&metadata_dir)?;
 
@@ -1125,18 +1141,34 @@ fn journal_history(
 
 /// Drop the entry view of `restore` when the disk proves that this node
 /// entered the target of its bootstrap before the restart, for [`recover`].
-/// [`entering_bootstrap`] finds a bootstrap only for a voter with an entry
-/// view.
+/// A learner that the bootstrap does not name then follows the target.
 fn forget_entered_view(
     restore: &mut MetadataRestore,
     recovery_identity: &MetadataRecoveryIdentity,
     snapshot_op: u64,
     headers: &[PrepareHeader],
 ) {
-    let entered = entering_bootstrap(recovery_identity, restore)
-        .is_some_and(|bootstrap| entered_before_restart(bootstrap, snapshot_op, headers));
-    if entered && let MetadataRestore::Voter { entry_view, .. } = restore {
-        *entry_view = None;
+    let MetadataRecoveryIdentity::Bootstrapped(bootstrapped) = recovery_identity else {
+        return;
+    };
+    let bootstrap = &bootstrapped.bootstrap;
+    match restore {
+        MetadataRestore::Voter {
+            entry_view: entry_view @ Some(_),
+            ..
+        } if entered_before_restart(bootstrap, snapshot_op, headers) => *entry_view = None,
+        MetadataRestore::Learner {
+            source, learner, ..
+        } if bootstrap.target.members().member(learner.node).is_none()
+            && entered_before_restart(bootstrap, snapshot_op, headers) =>
+        {
+            *source = bootstrap.target;
+        }
+        MetadataRestore::Voter { .. }
+        | MetadataRestore::Learner { .. }
+        | MetadataRestore::Static
+        | MetadataRestore::Retiring
+        | MetadataRestore::Repair { .. } => {}
     }
 }
 

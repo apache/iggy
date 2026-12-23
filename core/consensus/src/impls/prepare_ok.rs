@@ -271,8 +271,23 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         let Some(node) = self.members.get().node(member) else {
             return Err(SendError::ReplicaNotConnected(member));
         };
+        self.send_to_node(node, message).await
+    }
+
+    /// Send to `node`, a member of this group or a node that serves the history
+    /// of a newer configuration than the one that this replica holds.
+    ///
+    /// # Errors
+    /// The bus error.
+    pub async fn send_to_node(
+        &self,
+        node: u8,
+        message: Frozen<MESSAGE_ALIGN>,
+    ) -> Result<(), SendError> {
         let sent = self.message_bus.send_to_replica(node, message).await;
-        self.record_member_send(member, &sent);
+        if let Some(member) = self.members.get().member(node) {
+            self.record_member_send(member, &sent);
+        }
         sent
     }
 
