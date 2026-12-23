@@ -353,6 +353,32 @@ fn given_unchanged_inputs_when_selecting_again_should_reuse_the_last_scan() {
     );
 }
 
+/// The coordinator reports again for each newer ready answer of a peer. A
+/// scan walks every partition, so a report that moves only the expiry of the
+/// readiness must keep the last scan, and one that changes a flag must not.
+#[test]
+fn given_a_last_scan_when_a_report_moves_only_the_readiness_expiry_should_keep_it() {
+    const NEWER_ANSWER: std::time::Duration = std::time::Duration::from_secs(1);
+    let (streams, mut placement) = observed_topics(&[0, 0, 0]);
+    let expiry = Instant::now();
+    placement.observe_replicas(0, &[true; 3], 0, 0, Some(expiry));
+    assert!(
+        placement
+            .primary_rebalance_candidate(&streams, 3, &[true; 3], None, &NO_MOVES)
+            .is_some()
+    );
+
+    placement.observe_replicas(0, &[true; 3], 0, 0, Some(expiry + NEWER_ANSWER));
+    let kept = placement.last_scan.is_some();
+    placement.observe_replicas(0, &[true, true, false], 0, 0, Some(expiry + NEWER_ANSWER));
+
+    assert_eq!(
+        (kept, placement.last_scan.is_some()),
+        (true, false),
+        "the last scan after a newer expiry, then after a changed flag"
+    );
+}
+
 #[test]
 fn given_a_new_lifecycle_intent_when_selecting_again_should_scan_again() {
     let (streams, mut placement) = observed_topics(&[0, 0, 1, 2]);
@@ -646,7 +672,7 @@ fn given_balanced_or_almost_balanced_primaries_when_selecting_should_not_transfe
 fn given_four_voters_when_a_non_source_is_only_reachable_should_wait_for_a_ready_quorum() {
     let (streams, mut placement) = observed_topics(&[0, 0, 0, 0]);
     let candidate = |placement: &mut PlacementState, ready: &[bool], followers| {
-        placement.observe_replicas(0, ready, followers, 0);
+        placement.observe_replicas(0, ready, followers, 0, None);
         placement.primary_rebalance_candidate(&streams, 4, ready, None, &NO_MOVES)
     };
     assert!(candidate(&mut placement, &[true, true, false, false], node_mask(&[2])).is_none());
@@ -893,9 +919,9 @@ fn given_a_full_receiver_in_an_unused_rack_when_placing_should_prefer_it_over_a_
     placement.set_racks(vec![Some(0), Some(0), Some(1)], Vec::new());
     let select =
         |placement: &PlacementState| placement.select(&mut PlacementCounts::new(3), 0, Some(2));
-    placement.observe_replicas(0, &[true, true, false], node_mask(&[2]), 0);
+    placement.observe_replicas(0, &[true, true, false], node_mask(&[2]), 0, None);
     assert_eq!(select(&placement), Ok((vec![0, 2], 0)));
-    placement.observe_replicas(0, &[true, true, false], 0, 0);
+    placement.observe_replicas(0, &[true, true, false], 0, 0, None);
     assert_eq!(select(&placement), Ok((vec![0, 1], 0)));
 }
 
@@ -905,11 +931,17 @@ fn given_an_unconfirmed_peer_when_placing_should_prefer_a_ready_follower_even_in
     placement.set_racks(vec![Some(0), Some(0), Some(1)], Vec::new());
     let select =
         |placement: &PlacementState| placement.select(&mut PlacementCounts::new(3), 0, Some(2));
-    placement.observe_replicas(0, &[true, true, false], 0, node_mask(&[2]));
+    placement.observe_replicas(0, &[true, true, false], 0, node_mask(&[2]), None);
     assert_eq!(select(&placement), Ok((vec![0, 1], 0)));
-    placement.observe_replicas(0, &[true, false, false], 0, node_mask(&[2]));
+    placement.observe_replicas(0, &[true, false, false], 0, node_mask(&[2]), None);
     assert_eq!(select(&placement), Err(IggyError::TransientNotAccepted));
-    placement.observe_replicas(0, &[false, true, false], node_mask(&[0]), node_mask(&[2]));
+    placement.observe_replicas(
+        0,
+        &[false, true, false],
+        node_mask(&[0]),
+        node_mask(&[2]),
+        None,
+    );
     assert_eq!(select(&placement), Ok((vec![0, 1], 1)));
 }
 
@@ -918,13 +950,13 @@ fn given_two_declining_peers_when_a_write_needs_one_should_wait_for_confirmation
     let mut placement = PlacementState::default();
     placement.set_racks(vec![Some(0), Some(0), Some(1)], Vec::new());
     let mut counts = PlacementCounts::new(3);
-    placement.observe_replicas(0, &[true, false, false], 0, node_mask(&[1, 2]));
+    placement.observe_replicas(0, &[true, false, false], 0, node_mask(&[1, 2]), None);
     assert_eq!(
         placement.select(&mut counts, 0, Some(2)),
         Err(IggyError::TransientNotAccepted)
     );
     assert_eq!(counts.replicas, [0; 3]);
-    placement.observe_replicas(0, &[true, true, false], 0, node_mask(&[2]));
+    placement.observe_replicas(0, &[true, true, false], 0, node_mask(&[2]), None);
     assert_eq!(
         placement.select(&mut counts, 0, Some(2)),
         Ok((vec![0, 1], 0))
@@ -978,7 +1010,7 @@ fn given_factor_outside_the_cluster_when_placing_should_refuse() {
 #[test]
 fn given_a_down_node_when_placing_should_use_it_only_when_too_few_are_up() {
     let mut placement = PlacementState::default();
-    placement.observe_replicas(0, &[true, false, true], 0, 0);
+    placement.observe_replicas(0, &[true, false, true], 0, 0, None);
     for _ in 0..4 {
         let mut counts = PlacementCounts::new(3);
         assert_eq!(
@@ -1001,13 +1033,13 @@ fn given_a_full_receiver_and_an_offline_node_when_placing_two_copies_should_use_
  {
     let mut placement = PlacementState::default();
     let mut counts = PlacementCounts::new(3);
-    placement.observe_replicas(0, &[false, false, true], node_mask(&[1]), 0);
+    placement.observe_replicas(0, &[false, false, true], node_mask(&[1]), 0, None);
     assert_eq!(
         placement.select(&mut counts, 0, Some(2)),
         Ok((vec![1, 2], 1)),
         "only node 2 can lead, but node 1 can acknowledge writes"
     );
-    placement.observe_replicas(0, &[false, false, true], node_mask(&[0]), 0);
+    placement.observe_replicas(0, &[false, false, true], node_mask(&[0]), 0, None);
     assert_eq!(
         placement.select(&mut counts, 0, Some(2)),
         Ok((vec![0, 2], 1))
@@ -1141,7 +1173,7 @@ fn given_a_maintained_node_when_rebalancing_should_hand_off_its_primary_whatever
             view,
         });
         placement.observe(&streams, &views);
-        placement.observe_replicas(0, eligible, followers, 0);
+        placement.observe_replicas(0, eligible, followers, 0, None);
         let draining = placement.committed_counts(&streams, 3).draining;
         let transfer =
             placement.primary_rebalance_candidate(&streams, 3, eligible, None, &NO_MOVES);
@@ -1185,6 +1217,7 @@ fn given_sparse_voters_after_removal_when_creating_a_partition_should_use_only_t
         &[false, true, true, false, false, false, false, false],
         0,
         0,
+        None,
     );
     let mut counts = placement.committed_counts(&streams, 3);
     assert_eq!(
@@ -1234,7 +1267,7 @@ fn given_readiness_absent_or_from_another_view_when_placing_should_refuse_until_
         Ok((vec![0, 1], 0)),
         "without a coordinator every node counts as ready"
     );
-    placement.observe_replicas(1, &[false, true, true], 0, 0);
+    placement.observe_replicas(1, &[false, true, true], 0, 0, None);
     assert_eq!(
         placement.select(&mut counts(), 1, None),
         Ok((Vec::new(), 1))
@@ -1246,18 +1279,18 @@ fn given_readiness_absent_or_from_another_view_when_placing_should_refuse_until_
             "evidence from an older view must not place factor {factor:?}"
         );
     }
-    placement.observe_replicas(2, &[false; 3], 0, 0);
+    placement.observe_replicas(2, &[false; 3], 0, 0, None);
     assert_eq!(
         placement.select(&mut counts(), 2, None),
         Err(IggyError::TransientNotAccepted)
     );
-    placement.observe_replicas(2, &[], 0, 0);
+    placement.observe_replicas(2, &[], 0, 0, None);
     assert_eq!(
         placement.select(&mut counts(), 2, Some(1)),
         Err(IggyError::TransientNotAccepted),
         "cleared evidence must not presume every node ready"
     );
-    placement.observe_replicas(2, &[true, false, true], 0, 0);
+    placement.observe_replicas(2, &[true, false, true], 0, 0, None);
     assert_eq!(
         placement.select(&mut counts(), 2, Some(2)),
         Ok((vec![0, 2], 0))
@@ -1305,7 +1338,7 @@ fn given_ready_members_without_a_cluster_majority_when_rebalancing_should_not_mo
     );
     let ready = [true, true, false, false];
     for (followers, unconfirmed) in [(node_mask(&[2]), 0), (0, node_mask(&[2]))] {
-        placement.observe_replicas(0, &ready, followers, unconfirmed);
+        placement.observe_replicas(0, &ready, followers, unconfirmed, None);
         assert!(
             placement
                 .primary_rebalance_candidate(&streams, NODES, &ready, None, &NO_MOVES)

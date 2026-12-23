@@ -43,17 +43,18 @@ pub struct GroupPlacement {
     pub committed_view: Option<u32>,
     /// The open move, with the first view of its target once its cut committed.
     pub transition: Option<(AuthorizedTransition, Option<u32>)>,
-    pub(super) singleton_cut: Option<SingletonCut>,
+    pub(super) staged_cut: Option<StagedCut>,
 }
 
+/// The cut an incoming node must recover before entering the target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct SingletonCut {
+pub(super) struct StagedCut {
     pub(super) operation: u64,
     pub(super) op: u64,
     pub(super) checksum: u128,
 }
 
-impl SingletonCut {
+impl StagedCut {
     pub(super) fn confirmed_by(self, handover: &Handover, target: &GroupConfiguration) -> bool {
         handover.epoch() == target.epoch()
             && handover.confirmed_cut().is_some_and(|confirmed| {
@@ -70,7 +71,7 @@ impl From<ReplicaSet> for GroupPlacement {
             committed: GroupConfiguration::derived(members),
             committed_view: None,
             transition: None,
-            singleton_cut: None,
+            staged_cut: None,
         }
     }
 }
@@ -91,8 +92,10 @@ impl GroupPlacement {
         } else {
             partition.configuration(nodes)?
         };
-        let (singleton_cut, transition) = match transition.map(|record| (record, record.phase)) {
-            Some((record, MovePhase::Staging)) => (
+        let (staged_cut, transition) = match transition.map(|record| (record, record.phase)) {
+            // A cut can still win the race against a cancel in the source
+            // log, so a cancelling move keeps staging its incoming nodes.
+            Some((record, MovePhase::Staging | MovePhase::Cancelling)) => (
                 None,
                 Some((
                     AuthorizedTransition {
@@ -111,7 +114,7 @@ impl GroupPlacement {
                     ..
                 },
             )) => (
-                (record.target.members.len() == 1).then_some(SingletonCut {
+                record.replaces_every_voter().then_some(StagedCut {
                     operation: record.operation_id,
                     op: cut_op,
                     checksum: cut_checksum,
@@ -124,11 +127,15 @@ impl GroupPlacement {
                     Some(target_view),
                 )),
             ),
-            _ => (None, None),
+            Some((
+                _,
+                MovePhase::Confirmed { .. } | MovePhase::Completed | MovePhase::Abandoned,
+            ))
+            | None => (None, None),
         };
         Ok(Self {
             committed,
-            singleton_cut,
+            staged_cut,
             committed_view: (partition.configuration_epoch != 0).then_some(partition.epoch_view),
             transition,
         })
@@ -136,14 +143,14 @@ impl GroupPlacement {
 
     /// Whether `node` copies the group as a learner of its open move, which
     /// adds `node` to a committed configuration that does not hold it.
-    /// A singleton target keeps its source-epoch learner after the cut until it confirms the new configuration. It has no other target voter to copy from.
+    /// An incoming node needs history even when it rejoins as a target voter
+    /// after the cut.
     #[must_use]
     pub fn stages(&self, node: u8) -> bool {
         self.committed.members().member(node).is_none()
-            && self.transition.is_some_and(|(transition, _)| {
-                (!transition.cut_committed || self.singleton_cut.is_some())
-                    && transition.target.members().member(node).is_some()
-            })
+            && self
+                .transition
+                .is_some_and(|(transition, _)| transition.target.members().member(node).is_some())
     }
 
     /// The number of voters of the committed configuration.
@@ -186,7 +193,12 @@ impl GroupPlacement {
             transition: self.transition.map(|(transition, _)| transition),
         };
         let restored = authority.restore(node, storage, recorded)?;
-        let role = if self.singleton_cut.is_some() && self.stages(node) {
+        // Only a source that keeps all its voters can serve a restarted learner.
+        // A recorded target voter may already have voted past the entry view.
+        let role = if self.staged_cut.is_some()
+            && self.stages(node)
+            && recorded.is_none_or(|record| record.configuration.epoch() <= self.committed.epoch())
+        {
             RestoredRole::Learner(self.committed)
         } else {
             restored
@@ -216,14 +228,15 @@ impl GroupPlacement {
         }
     }
 
-    /// Resolve a singleton move after the local WAL reopens.
+    /// Once the local WAL reopens, promote a staging learner that already
+    /// holds the staged cut to a voter of the target.
     #[must_use]
     pub fn recover_group(
         &self,
         resolved: ResolvedGroup,
         persistence: &PartitionPersistence,
     ) -> ResolvedGroup {
-        if let Some(cut) = self.singleton_cut
+        if let Some(cut) = self.staged_cut
             && let Some((transition, view)) = self.transition
             && resolved.learners.is_some()
             && (persistence.checksum(cut.op) == Some(cut.checksum)
@@ -251,13 +264,14 @@ impl GroupPlacement {
         checkpoint_op: u64,
         handover: Option<&Handover>,
     ) -> bool {
-        let Some(cut) = self.singleton_cut else {
+        let Some(cut) = self.staged_cut else {
             return false;
         };
         let Some((transition, _)) = self.transition else {
             return false;
         };
-        transition.target.members().member(node).is_some()
+        transition.target.members().len() == 1
+            && transition.target.members().member(node).is_some()
             && checkpoint_op > cut.op
             && !handover.is_some_and(|handover| cut.confirmed_by(handover, &transition.target))
     }
@@ -331,9 +345,7 @@ pub fn validate_recorded_group(
         })
 }
 
-/// Carry the durable `(view, log_view)` across boot only when the superblock
-/// already recorded the resolved epoch; an older source-epoch view must not
-/// shadow a lower target view after a configuration cut.
+/// Views are ordered only within the configuration epoch that recorded them.
 pub(super) fn durable_view_for_epoch(
     recovered_state: Option<&VsrState>,
     resolved_epoch: ConfigurationEpoch,
@@ -346,7 +358,7 @@ pub(super) fn durable_view_for_epoch(
                 .map_or(ConfigurationEpoch::STATIC, |recorded| {
                     recorded.configuration.epoch()
                 })
-                >= resolved_epoch
+                == resolved_epoch
         })
         .map(|state| (state.view, state.log_view))
 }

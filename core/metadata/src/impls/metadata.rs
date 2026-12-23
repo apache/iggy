@@ -2466,6 +2466,18 @@ impl<C, J, S, M, SB> IggyMetadata<C, J, S, M, SB> {
         self
     }
 
+    /// Place partitions only on the readiness that a coordinator reports, and
+    /// on no node before its first report. The shard that holds this plane
+    /// runs that coordinator. A plane without one counts every node as ready.
+    #[must_use]
+    pub fn with_readiness_coordinator(mut self) -> Self {
+        // An empty report marks no node ready, so its view does not matter.
+        self.placement
+            .get_mut()
+            .observe_replicas(0, &[], 0, 0, None);
+        self
+    }
+
     /// The node-wide applied frontier, readable on every shard. Reads gate on
     /// it so a client cannot be served state older than a write it already saw
     /// acked, and park on its wait when it is behind.

@@ -22,9 +22,12 @@
 //! a group with members gets `NON_EMPTY_GROUP` (68), and a group that does not exist gets
 //! `GROUP_ID_NOT_FOUND` (69). A group exists here while ids wait to join it, or while it holds
 //! offsets in Iggy. The gateway deletes the Iggy group `kafka.cg.<group>` on every Kafka topic,
-//! and Iggy deletes the offsets with it (`IggyBridge::delete_offset_groups`). The ids that wait to
-//! join a group go only once its offsets did, so a deletion that fails changes nothing, as in
-//! Kafka.
+//! and Iggy deletes the offsets with it (`IggyBridge::delete_listed_offset_groups`). The ids that
+//! wait to join a group go only once its offsets did.
+//!
+//! With the coordinator log, the deletion goes to the log first, and to Iggy once the log holds it.
+//! So a gateway that lost the group to another one, and did not notice yet, deletes nothing. When
+//! Iggy then fails, the group gets the code of the failure, and a retry deletes the rest.
 //!
 //! While the deletion runs, the group takes no join and no commit: both get
 //! `COORDINATOR_LOAD_IN_PROGRESS` (14), which clients retry. The deletion waits for each commit
@@ -54,7 +57,7 @@ use kafka_protocol::messages::{DeleteGroupsRequest, DeleteGroupsResponse, GroupI
 use kafka_protocol::protocol::StrBytes;
 
 use crate::auth::AuthenticatedPrincipal;
-use crate::bridge::{BridgeError, IggyBridge, OffsetCalls};
+use crate::bridge::{BridgeError, IggyBridge, OffsetCalls, OffsetGroupListing};
 use crate::error::Result;
 use crate::group::{GroupRemoval, is_valid_group_id};
 use crate::protocol::api::{
@@ -136,6 +139,13 @@ enum Plan {
     Delete { held: bool },
 }
 
+/// A group whose offsets go.
+struct Doomed<'a> {
+    name: &'a str,
+    /// See [`Plan::Delete`].
+    held: bool,
+}
+
 /// One code per group of `group_ids`, in order.
 async fn delete(
     state: &GatewayState,
@@ -200,9 +210,15 @@ async fn delete(
                 // Each delete keeps the groups fenced until it can no longer land, also past the
                 // deadline, so no commit lands while a delete can still land.
                 let calls = OffsetCalls::new(deadline).keeping(deletion);
-                let found = delete_offsets(bridge, &names, &calls).await;
-                // Still fenced by `calls`, so no commit lands between the two deletions.
-                let found = forget_logged(state, &names, &plans, &deletable, found).await;
+                let doomed: Vec<Doomed<'_>> = names
+                    .iter()
+                    .zip(&deletable)
+                    .map(|(&name, &at)| Doomed {
+                        name,
+                        held: matches!(plans[at], Plan::Delete { held: true }),
+                    })
+                    .collect();
+                let found = delete_offsets(state, bridge, &doomed, &calls).await;
                 // Still fenced by `calls`, so no commit of a group queues in
                 // `__consumer_offsets` before its deletion. Only for a group that answers 0, so
                 // Burrow never drops a group that the log kept.
@@ -243,33 +259,6 @@ const fn deletion_code(plan: Plan, found: core::result::Result<bool, i16>) -> i1
     }
 }
 
-/// Deletes from the coordinator log each group of `names` that Iggy deleted or this coordinator
-/// holds, so the next coordinator does not restore it. A group the log refuses gets its code. The
-/// deletions run at once, so the log writes those of one partition in one send.
-async fn forget_logged(
-    state: &GatewayState,
-    names: &[&str],
-    plans: &[Plan],
-    deletable: &[usize],
-    found: Vec<core::result::Result<bool, i16>>,
-) -> Vec<core::result::Result<bool, i16>> {
-    let Some(coordination) = &state.coordination else {
-        return found;
-    };
-    let deletions = names
-        .iter()
-        .zip(deletable)
-        .zip(found)
-        .map(|((name, &at), found)| async move {
-            let held = matches!(plans[at], Plan::Delete { held: true });
-            match found {
-                Ok(found) if found || held => coordination.delete_group(name).await.map(|()| found),
-                other => other,
-            }
-        });
-    join_all(deletions).await
-}
-
 /// Removes from the coordinator each group of `deletable` that it holds and whose offsets went,
 /// with the ids that wait to join it. `found` has one result per group of `deletable`.
 async fn remove_emptied(
@@ -290,37 +279,66 @@ async fn remove_emptied(
     }
 }
 
-/// Deletes the offsets of each group of `groups` in Iggy. Whether any topic held the group, or
-/// the code of the failure. A listing failure goes on every group.
+/// Deletes the offsets of each group of `groups`, in the coordinator log and then in Iggy. Whether
+/// any topic held the group, or the code of the failure. A listing failure goes on every group.
+///
+/// The log refuses the deletion when another gateway took the group over, and Iggy then still
+/// holds each offset.
 async fn delete_offsets(
+    state: &GatewayState,
     bridge: &IggyBridge,
-    groups: &[&str],
+    groups: &[Doomed<'_>],
     calls: &OffsetCalls,
 ) -> Vec<core::result::Result<bool, i16>> {
-    let results = match bridge.delete_offset_groups(groups, calls).await {
-        Ok(results) => results,
+    let names: Vec<&str> = groups.iter().map(|group| group.name).collect();
+    let listing = match bridge.list_groups_to_delete(&names, calls).await {
+        Ok(listing) => listing,
         Err(error) => {
-            log_refusal(groups.first().copied().unwrap_or_default(), &error);
-            let code = deletion_error_code(&error);
-            return groups.iter().map(|_| Err(code)).collect();
+            log_refusal(names.first().copied().unwrap_or_default(), &error);
+            return vec![Err(deletion_error_code(&error)); groups.len()];
         }
     };
-    let mut logged = false;
-    groups
-        .iter()
-        .zip(results)
-        .map(|(group, result)| {
-            result.map_err(|error| {
-                let code = deletion_error_code(&error);
-                // One line per request, as in `OffsetCommit`.
-                if code == ERROR_UNKNOWN_SERVER_ERROR && !logged {
-                    logged = true;
-                    log_refusal(group, &error);
-                }
-                code
-            })
-        })
-        .collect()
+    let mut found = delete_logged(state, bridge, groups, &listing).await;
+    // The index in `groups` of each group whose deletion the log holds.
+    let logged: Vec<usize> = (0..groups.len()).filter(|&at| found[at].is_ok()).collect();
+    let logged_names: Vec<&str> = logged.iter().map(|&at| names[at]).collect();
+    let results = bridge
+        .delete_listed_offset_groups(&logged_names, &listing, calls)
+        .await;
+    let mut reported = false;
+    for (at, result) in logged.into_iter().zip(results) {
+        found[at] = result.map_err(|error| {
+            let code = deletion_error_code(&error);
+            // One line per request, as in `OffsetCommit`.
+            if code == ERROR_UNKNOWN_SERVER_ERROR && !reported {
+                reported = true;
+                log_refusal(names[at], &error);
+            }
+            code
+        });
+    }
+    found
+}
+
+/// Deletes from the coordinator log each group of `groups` that exists, so neither this coordinator
+/// nor the next one restores it. A group that the log refuses gets its code, any other `Ok(false)`.
+/// The deletions run at once, so the log writes those of one partition in one send.
+async fn delete_logged(
+    state: &GatewayState,
+    bridge: &IggyBridge,
+    groups: &[Doomed<'_>],
+    listing: &OffsetGroupListing,
+) -> Vec<core::result::Result<bool, i16>> {
+    let Some(coordination) = &state.coordination else {
+        return vec![Ok(false); groups.len()];
+    };
+    join_all(groups.iter().map(|group| async move {
+        if group.held || bridge.has_group_to_delete(group.name, listing) {
+            coordination.delete_group(group.name).await?;
+        }
+        Ok(false)
+    }))
+    .await
 }
 
 /// [`BridgeError::to_offset_error_code`], with the group's code where Iggy refused the bridge
