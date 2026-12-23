@@ -30,7 +30,7 @@ use iggy_binary_protocol::batch::{
 };
 use iggy_binary_protocol::responses::messages::poll_messages::PollMessagesResponseHeader;
 use iggy_binary_protocol::responses::partitions::PartitionEndResponse;
-use iggy_common::{GeoMode, ResourceOptions, calculate_checksum};
+use iggy_common::{GeoMode, IggyError, ResourceOptions, calculate_checksum};
 use partitions::{LINK_NOTHING_PULLED, LinkedAppendError};
 use peer_link::{FetchedBatch, FetchedPartition, LinkError};
 use server_common::iobuf::Owned;
@@ -39,7 +39,7 @@ use server_common::sharding::IggyNamespace;
 use super::follow::{
     AfterHandover, NextRead, PartitionFollow, PositionPacer, Probed, Skip, SkipReason, Step,
 };
-use super::task::{named_end, plain_reads_for, probed};
+use super::task::{is_refused_store, named_end, plain_reads_for, probed};
 use super::{Handover, HandoverGap, HandoverStop, LinkedLogView, LinkedLogs, PullState};
 use crate::metrics::{LinkedPartitionLabel, ShardMetrics};
 use crate::partition_placement_tests::{PlacementShard, insert, owner};
@@ -577,6 +577,57 @@ fn given_a_read_that_another_partition_ended_when_handled_should_read_again_with
 }
 
 #[test]
+fn given_an_empty_shadow_read_beside_a_busy_partition_when_it_brought_nothing_should_probe_where_it_starts()
+ {
+    let mut follow = PartitionFollow::new();
+    let from = follow.fetch_from(0);
+
+    let step = follow.on_not_read(0, from, false);
+    assert_eq!(
+        step.next,
+        NextRead::Probe,
+        "the messages of another partition ended the wait"
+    );
+    let emptied = Probed {
+        current_offset: 0,
+        found: false,
+        end: Some(100),
+    };
+    assert_eq!(follow.on_probed(0, 0, emptied), NextRead::Now);
+
+    // The origin then took 100 to 110 and removed 100 to 105 before the
+    // next read reached the partition.
+    let step = read(&mut follow, 0, reply(vec![batch(106, 5)], 110, 111));
+
+    assert_eq!(step.starts_at, Some(100));
+    assert_eq!(
+        step.skips,
+        [Skip {
+            from: 100,
+            to: 106,
+            reason: SkipReason::Gone,
+        }]
+    );
+
+    let mut follow = PartitionFollow::new();
+    let from = follow.fetch_from(0);
+    let _: Step = follow.on_not_read(0, from, false);
+    let holds = Probed {
+        current_offset: 41,
+        found: true,
+        end: None,
+    };
+    assert_eq!(follow.on_probed(0, 0, holds), NextRead::Now);
+    let step = read(&mut follow, 0, reply(vec![batch(40, 2)], 41, 42));
+    assert_eq!(
+        step.starts_at,
+        Some(40),
+        "a probe that found a message leaves the start to the read"
+    );
+    assert_eq!(step.skipped(), 0);
+}
+
+#[test]
 fn given_an_empty_shadow_that_knows_where_it_starts_when_a_wait_brought_nothing_should_read_again_without_a_probe()
  {
     let mut follow = PartitionFollow::new();
@@ -1046,6 +1097,27 @@ fn given_a_stored_offset_that_does_not_move_when_storing_positions_should_store_
         pacer.due(12, again + Duration::from_secs(30), interval),
         Some(11)
     );
+}
+
+#[test]
+fn given_an_answer_that_resets_the_link_session_when_a_store_fails_should_not_take_it_for_a_refusal()
+ {
+    for reset in [
+        IggyError::InvalidSession(100),
+        IggyError::EpochRoutesRequired,
+    ] {
+        assert!(
+            !is_refused_store(&LinkError::Rejected(reset.clone())),
+            "{reset} starts a new session, and the store goes again in it"
+        );
+    }
+    for refusal in [
+        LinkError::Rejected(IggyError::TooManyConsumerOffsets),
+        LinkError::Rejected(IggyError::ConsumerGroupPartitionNotOwned(0, 0)),
+        LinkError::Permission(IggyError::Unauthorized),
+    ] {
+        assert!(is_refused_store(&refusal), "{refusal}");
+    }
 }
 
 #[test]

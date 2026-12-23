@@ -46,7 +46,7 @@ use iggy_binary_protocol::version::{LINK_GENERATION_PROTOCOL, pack_protocol_vers
 use iggy_binary_protocol::{
     PartitionContext, RequestHeader, STATUS_OK, WireDecode, WireEncode, WireName,
 };
-use iggy_common::{Credentials, IggyError};
+use iggy_common::{Credentials, Identifier, IggyError};
 use message_bus::Shutdown;
 use metadata::stm::stream::LinkedShadowSource;
 use peer_link::testing::{Answer, FakePeer, Request, TEST_USER};
@@ -576,6 +576,43 @@ async fn given_an_origin_that_denies_the_store_of_the_position_when_storing_it_s
     );
 }
 
+#[compio::test]
+async fn given_an_origin_that_refuses_to_create_the_link_group_when_storing_the_position_should_store_it_less_often_and_count_the_refusals()
+ {
+    let refused = refused_group_creations(IggyError::Unauthorized).await;
+
+    refused.assert_backed_off();
+    let label = label_of(&refused.shadow.partition);
+    assert!(
+        refused
+            .shadow
+            .metrics
+            .geo_link_refused_position_stores_value(&label)
+            >= (REFUSED_STORES - 1) as u64,
+        "every store that waited for a refused group counts"
+    );
+    assert_eq!(
+        refused.shadow.link_status.get().state,
+        LinkState::Connected,
+        "the pulls go on, so the link is not refused"
+    );
+}
+
+#[compio::test]
+async fn given_an_origin_that_ends_the_session_on_a_store_when_storing_the_position_should_not_count_a_refusal()
+ {
+    let reset = refused_stores(IggyError::InvalidSession(100)).await;
+
+    assert_eq!(
+        reset
+            .shadow
+            .metrics
+            .geo_link_refused_position_stores_value(&label_of(&reset.shadow.partition)),
+        0,
+        "the link stores again in a new session"
+    );
+}
+
 /// The stores of the position that [`refused_stores`] waits for.
 const REFUSED_STORES: usize = 4;
 const REFUSED_POSITION_INTERVAL: Duration = Duration::from_millis(100);
@@ -601,6 +638,23 @@ impl RefusedStores {
 /// Pull a shadow whose origin answers every store of the position with
 /// `refusal`, until it stored [`REFUSED_STORES`] times.
 async fn refused_stores(refusal: IggyError) -> RefusedStores {
+    pull_against_refusals(refusal, IggyError::InvalidCommand).await
+}
+
+/// Pull a shadow whose origin lacks the link group and answers every
+/// creation of it with `refusal`, until it stored [`REFUSED_STORES`] times.
+async fn refused_group_creations(refusal: IggyError) -> RefusedStores {
+    let missing = IggyError::ConsumerGroupNameNotFound(
+        "__link_dc-b".to_owned(),
+        Identifier::numeric(1).unwrap(),
+    );
+    pull_against_refusals(missing, refusal).await
+}
+
+async fn pull_against_refusals(
+    store_refusal: IggyError,
+    group_refusal: IggyError,
+) -> RefusedStores {
     let store_times = Rc::new(RefCell::new(Vec::new()));
     let refused = Rc::clone(&store_times);
     let peer = FakePeer::start(move |request: &Request| match request.code {
@@ -609,7 +663,10 @@ async fn refused_stores(refusal: IggyError) -> RefusedStores {
         FETCH_MESSAGES_CODE => Some(Answer::Silent),
         _ if request.header.operation == Operation::StoreConsumerOffset => {
             refused.borrow_mut().push(Instant::now());
-            Some(Answer::Status(refusal.clone()))
+            Some(Answer::Status(store_refusal.clone()))
+        }
+        _ if request.header.operation == Operation::CreateConsumerGroup => {
+            Some(Answer::Status(group_refusal.clone()))
         }
         _ => None,
     })
@@ -729,6 +786,67 @@ async fn given_a_partition_added_again_while_its_handover_is_out_when_the_old_ha
 /// Long enough for a pull to read and hand over again after a handover
 /// ended.
 const HANDOVER_SETTLES: Duration = Duration::from_millis(200);
+
+#[compio::test]
+async fn given_a_partition_added_again_while_its_pause_runs_when_the_old_pause_ends_should_keep_the_new_one_paused()
+ {
+    // Each read finds the origin's log below the shadow's end, so the
+    // partition pauses after it.
+    let (peer, reads) = origin(|_| section(STATUS_OK, 49, 100, &[])).await;
+    let shadow = Rc::new(shadow_of(&peer));
+    shadow.next.set(100);
+    shadow.committed.set(100);
+    let members = Rc::new(TopicMembers::new(vec![shadow.partition.clone()]));
+    let mut settings = LinkPullSettings::new("dc-b".to_owned());
+    settings.tick = Duration::from_millis(10);
+    settings.reads_in_flight = 1;
+    settings.lost_tail_pause = LOST_TAIL_PAUSE;
+    let pull = TopicPull::new(
+        Rc::clone(&shadow),
+        TopicKey::of(&shadow.partition),
+        Rc::clone(&members),
+        Rc::new(settings),
+        Rc::new(RefCell::new(HashSet::new())),
+    );
+    let (_signal, token) = Shutdown::new();
+    let running = pull.run(token);
+    let read_at_least = |count: usize| {
+        let reads = Rc::clone(&reads);
+        async move {
+            while reads.borrow().len() < count {
+                compio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+    };
+    let steps = async {
+        read_at_least(1).await;
+        compio::time::sleep(LOST_TAIL_PAUSE / 3).await;
+        members.set(vec![LinkedShadowPartition {
+            created_revision: shadow.partition.created_revision + 1,
+            ..shadow.partition.clone()
+        }]);
+        read_at_least(3).await;
+    };
+    futures::pin_mut!(running);
+    let stepped = compio::time::timeout(
+        PULL_LIMIT,
+        futures::future::select(running, Box::pin(steps)),
+    )
+    .await
+    .is_ok_and(|first| matches!(first, futures::future::Either::Right(_)));
+    assert!(stepped, "the new entry read twice");
+
+    let reads = reads.borrow();
+    let paused = reads[2].1.duration_since(reads[1].1);
+    assert!(
+        paused >= LOST_TAIL_PAUSE,
+        "the new entry read again {paused:?} after its first read, when the pause of the old \
+         entry ended"
+    );
+}
+
+/// The pause after a read that finds the origin's log below the shadow's.
+const LOST_TAIL_PAUSE: Duration = Duration::from_millis(450);
 
 /// An origin whose partition 0 holds no message and reports its current
 /// offset as 0, as one restored empty does and as one does whose only

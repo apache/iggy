@@ -373,12 +373,17 @@ impl PartitionFollow {
         }
         self.failures = 0;
         let at_log_end = requested == shadow_next && self.assembler.held().is_none();
-        if waited && at_log_end && (shadow_next > 0 || self.start.is_none()) {
-            // The origin answers a read past its end as it answers a read at
-            // its end, with nothing, so a lost tail looks like a quiet
-            // partition until the shadow's last offset is read. Nor does the
-            // answer say where the log of an origin that holds nothing ends,
-            // which is where an empty shadow starts.
+        // The origin answers a read past its end as it answers a read at its
+        // end, with nothing, so a lost tail looks like a quiet partition
+        // until the shadow's last offset is read. Nor does the answer say
+        // where the log of an origin that holds nothing ends, which is where
+        // an empty shadow starts, also when a busy sibling ended the wait.
+        let probes = if shadow_next == 0 {
+            self.start.is_none()
+        } else {
+            waited
+        };
+        if at_log_end && probes {
             return Step::without_batches(NextRead::Probe);
         }
         if self.state != Some(PullState::OriginLostTail) {
@@ -682,7 +687,10 @@ pub struct PositionPacer {
     storing: bool,
     last_attempt: Option<Instant>,
     refusals: u32,
-    refusal_warned: Option<Instant>,
+    refusal_warning: RefusalWarning,
+    /// The last store found the link group missing, and the link asked the
+    /// origin to create it.
+    awaits_group: bool,
 }
 
 impl PositionPacer {
@@ -713,7 +721,7 @@ impl PositionPacer {
         self.storing = false;
         self.stored = Some(offset);
         self.refusals = 0;
-        self.refusal_warned = None;
+        self.refusal_warning.clear();
     }
 
     pub const fn on_failed(&mut self) {
@@ -721,18 +729,30 @@ impl PositionPacer {
     }
 
     /// The origin refused the store at `now`, and would refuse it again.
-    /// `true` when the link should warn of it: on the first refusal, and
-    /// again once [`REFUSAL_WARNING_INTERVAL`] passed since it last did.
+    /// `true` when the link should warn of it, see [`RefusalWarning`].
     pub fn on_refused(&mut self, now: Instant) -> bool {
         self.storing = false;
         self.refusals = self.refusals.saturating_add(1);
-        let warns = self
-            .refusal_warned
-            .is_none_or(|warned| now.saturating_duration_since(warned) >= REFUSAL_WARNING_INTERVAL);
-        if warns {
-            self.refusal_warned = Some(now);
+        self.refusal_warning.due(now)
+    }
+
+    /// The origin lacked the link group that the store needs, and the link
+    /// asks it to create the group, see [`Self::on_group_answered`].
+    pub const fn on_missing_group(&mut self) {
+        self.storing = false;
+        self.awaits_group = true;
+    }
+
+    /// The origin answered the creation of the link group, refusing it for
+    /// good when `refused`. `true` when a store waited for that group: it
+    /// counts as a refused store then, and the next store waits as after one.
+    pub const fn on_group_answered(&mut self, refused: bool) -> bool {
+        let waited = self.awaits_group;
+        self.awaits_group = false;
+        if waited && refused {
+            self.refusals = self.refusals.saturating_add(1);
         }
-        warns
+        waited && refused
     }
 
     fn refused_wait(&self, interval: Duration) -> Duration {
@@ -750,5 +770,30 @@ impl PositionPacer {
     #[must_use]
     pub const fn stored(&self) -> Option<u64> {
         self.stored
+    }
+}
+
+/// When the link warns of a refusal that repeats: on the first, and again
+/// once [`REFUSAL_WARNING_INTERVAL`] passed since it last did.
+#[derive(Debug, Default)]
+pub struct RefusalWarning {
+    warned: Option<Instant>,
+}
+
+impl RefusalWarning {
+    /// Whether the link warns of a refusal at `now`.
+    pub fn due(&mut self, now: Instant) -> bool {
+        let due = self
+            .warned
+            .is_none_or(|warned| now.saturating_duration_since(warned) >= REFUSAL_WARNING_INTERVAL);
+        if due {
+            self.warned = Some(now);
+        }
+        due
+    }
+
+    /// The origin took the request, so its next refusal warns at once.
+    pub const fn clear(&mut self) {
+        self.warned = None;
     }
 }

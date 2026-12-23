@@ -74,7 +74,8 @@ use tracing::{debug, error, info, warn};
 use super::bucket::{BucketReadError, PeerBucket, SegmentChunk, read_manifest, read_segment};
 use super::catch_up::{CatchUp, CatchUpRead, SegmentRead, behind_by_more_than_a_read};
 use super::follow::{
-    AfterHandover, Handover, NextRead, PartitionFollow, PositionPacer, Probed, PullState, Step,
+    AfterHandover, Handover, NextRead, PartitionFollow, PositionPacer, Probed, PullState,
+    RefusalWarning, Step,
 };
 use super::pipeline::{Answer, ReadPipeline, Taken, continues_at};
 use super::{
@@ -178,8 +179,7 @@ enum Source {
 
 struct Pulled {
     member: LinkedShadowPartition,
-    /// Which entry of the partition this is, so the handovers and commits
-    /// of an entry that a refresh or a stop removed change no later one.
+    /// Which entry of the partition this is, see [`Event`].
     entry: u64,
     label: LinkedPartitionLabel,
     follow: PartitionFollow,
@@ -334,9 +334,14 @@ struct ReadTarget {
     start: FetchStart,
 }
 
+/// Each event of one partition names the entry it belongs to, so that what
+/// an entry that a refresh or a stop removed started changes no later one.
 enum Event {
     Tick,
-    Wake(u32),
+    Wake {
+        partition_id: u32,
+        entry: u64,
+    },
     Routed {
         link: Result<VerifiedLink, LinkUnusable>,
         groups: Vec<Vec<ReadTarget>>,
@@ -349,16 +354,19 @@ enum Event {
     },
     ManifestRead {
         partition_id: u32,
+        entry: u64,
         result: Result<PartitionManifest, BucketReadError>,
     },
     SegmentRead {
         partition_id: u32,
+        entry: u64,
         read: SegmentRead,
         result: Result<SegmentChunk, BucketReadError>,
     },
     /// `None` when the link could not read.
     Probed {
         partition_id: u32,
+        entry: u64,
         offset: u64,
         read: Option<(VerifiedLink, Result<Probed, LinkError>)>,
     },
@@ -377,12 +385,16 @@ enum Event {
     },
     PositionStored {
         partition_id: u32,
+        entry: u64,
         offset: u64,
         result: Result<(), LinkError>,
     },
     /// This replica stopped leading the partition's log before its position
     /// left, so it sent none.
-    PositionDropped(u32),
+    PositionDropped {
+        partition_id: u32,
+        entry: u64,
+    },
     GroupCreated(Result<(), LinkError>),
 }
 
@@ -401,6 +413,8 @@ pub struct TopicPull<L: LinkedLogs> {
     events: FuturesUnordered<LocalBoxFuture<'static, Event>>,
     routing: bool,
     creating_group: bool,
+    /// The warnings of refused creations of the link group.
+    group_refusals: RefusalWarning,
     next_seq: u64,
     next_entry: u64,
     /// The origin refused chained reads: until then each partition has one
@@ -434,6 +448,7 @@ impl<L: LinkedLogs> TopicPull<L> {
             events: FuturesUnordered::new(),
             routing: false,
             creating_group: false,
+            group_refusals: RefusalWarning::default(),
             next_seq: 0,
             next_entry: 0,
             plain_reads_until: None,
@@ -483,7 +498,10 @@ impl<L: LinkedLogs> TopicPull<L> {
                 self.report();
                 self.push_tick();
             }
-            Event::Wake(partition_id) => self.on_wake(partition_id),
+            Event::Wake {
+                partition_id,
+                entry,
+            } => self.on_wake((partition_id, entry)),
             Event::Routed { link, groups } => self.on_routed(link, groups),
             Event::Read {
                 link,
@@ -492,18 +510,21 @@ impl<L: LinkedLogs> TopicPull<L> {
             } => self.on_read(&link, targets, result),
             Event::ManifestRead {
                 partition_id,
+                entry,
                 result,
-            } => self.on_manifest_read(partition_id, result),
+            } => self.on_manifest_read((partition_id, entry), result),
             Event::SegmentRead {
                 partition_id,
+                entry,
                 read,
                 result,
-            } => self.on_segment_read(partition_id, read, result),
+            } => self.on_segment_read((partition_id, entry), read, result),
             Event::Probed {
                 partition_id,
+                entry,
                 offset,
                 read,
-            } => self.on_probed(partition_id, offset, read),
+            } => self.on_probed((partition_id, entry), offset, read),
             Event::HandedOver {
                 partition_id,
                 entry,
@@ -525,26 +546,23 @@ impl<L: LinkedLogs> TopicPull<L> {
             ),
             Event::PositionStored {
                 partition_id,
+                entry,
                 offset,
                 result,
-            } => self.on_position_stored(partition_id, offset, result),
-            Event::PositionDropped(partition_id) => {
-                if let Some(pulled) = self.partitions.get_mut(&partition_id) {
+            } => self.on_position_stored((partition_id, entry), offset, result),
+            Event::PositionDropped {
+                partition_id,
+                entry,
+            } => {
+                if let Some(pulled) = self
+                    .partitions
+                    .get_mut(&partition_id)
+                    .filter(|pulled| pulled.entry == entry)
+                {
                     pulled.pacer.on_failed();
                 }
             }
-            Event::GroupCreated(result) => {
-                self.creating_group = false;
-                if let Err(error) = result {
-                    warn!(
-                        target: "shard",
-                        origin = %self.key.origin,
-                        group = %self.group,
-                        %error,
-                        "the link could not create its group on the origin"
-                    );
-                }
-            }
+            Event::GroupCreated(result) => self.on_group_created(result),
         }
     }
 
@@ -857,6 +875,9 @@ impl<L: LinkedLogs> TopicPull<L> {
     }
 
     fn read_manifest(&self, bucket: &PeerBucket, partition_id: u32) {
+        let Some(entry) = self.entry_of(partition_id) else {
+            return;
+        };
         let read = read_manifest(
             bucket.clone(),
             self.cluster_uid,
@@ -865,12 +886,16 @@ impl<L: LinkedLogs> TopicPull<L> {
         self.events.push(Box::pin(async move {
             Event::ManifestRead {
                 partition_id,
+                entry,
                 result: read.await,
             }
         }));
     }
 
     fn read_segment(&self, bucket: &PeerBucket, partition_id: u32, read: SegmentRead) {
+        let Some(entry) = self.entry_of(partition_id) else {
+            return;
+        };
         let reading = read_segment(
             bucket.clone(),
             self.cluster_uid,
@@ -881,6 +906,7 @@ impl<L: LinkedLogs> TopicPull<L> {
         self.events.push(Box::pin(async move {
             Event::SegmentRead {
                 partition_id,
+                entry,
                 read,
                 result: reading.await,
             }
@@ -889,10 +915,14 @@ impl<L: LinkedLogs> TopicPull<L> {
 
     fn on_manifest_read(
         &mut self,
-        partition_id: u32,
+        (partition_id, entry): (u32, u64),
         result: Result<PartitionManifest, BucketReadError>,
     ) {
-        let Some(pulled) = self.partitions.get_mut(&partition_id) else {
+        let Some(pulled) = self
+            .partitions
+            .get_mut(&partition_id)
+            .filter(|pulled| pulled.entry == entry)
+        else {
             return;
         };
         if pulled.phase != Phase::Reading {
@@ -918,11 +948,15 @@ impl<L: LinkedLogs> TopicPull<L> {
 
     fn on_segment_read(
         &mut self,
-        partition_id: u32,
+        (partition_id, entry): (u32, u64),
         read: SegmentRead,
         result: Result<SegmentChunk, BucketReadError>,
     ) {
-        let Some(pulled) = self.partitions.get_mut(&partition_id) else {
+        let Some(pulled) = self
+            .partitions
+            .get_mut(&partition_id)
+            .filter(|pulled| pulled.entry == entry)
+        else {
             return;
         };
         if pulled.phase != Phase::Reading {
@@ -1315,7 +1349,7 @@ impl<L: LinkedLogs> TopicPull<L> {
                 pulled.phase = Phase::Waiting { room: true };
                 if pulled.commits == 0 {
                     let wait = self.settings.min_backoff;
-                    self.push_wake(partition_id, wait);
+                    self.push_wake((partition_id, entry), wait);
                 }
                 return;
             }
@@ -1362,12 +1396,16 @@ impl<L: LinkedLogs> TopicPull<L> {
             }
         }
         if pulled.phase == (Phase::Waiting { room: true }) && pulled.commits == 0 {
-            self.on_wake(partition_id);
+            self.on_wake((partition_id, entry));
         }
     }
 
-    fn on_wake(&mut self, partition_id: u32) {
-        let Some(pulled) = self.partitions.get_mut(&partition_id) else {
+    fn on_wake(&mut self, (partition_id, entry): (u32, u64)) {
+        let Some(pulled) = self
+            .partitions
+            .get_mut(&partition_id)
+            .filter(|pulled| pulled.entry == entry)
+        else {
             return;
         };
         if !matches!(pulled.phase, Phase::Waiting { .. }) {
@@ -1416,12 +1454,16 @@ impl<L: LinkedLogs> TopicPull<L> {
             }
         };
         pulled.phase = Phase::Waiting { room: false };
-        self.push_wake(partition_id, wait);
+        let entry = pulled.entry;
+        self.push_wake((partition_id, entry), wait);
     }
 
     /// Poll `offset` of a partition, and ask where its log ends when the
     /// poll cannot tell, see [`Probed`].
     fn probe(&self, partition_id: u32, offset: u64) {
+        let Some(entry) = self.entry_of(partition_id) else {
+            return;
+        };
         let target = PartitionTarget {
             key: PartitionKey {
                 stream_id: self.peer_stream_id(),
@@ -1476,6 +1518,7 @@ impl<L: LinkedLogs> TopicPull<L> {
             };
             Event::Probed {
                 partition_id,
+                entry,
                 offset,
                 read,
             }
@@ -1484,11 +1527,15 @@ impl<L: LinkedLogs> TopicPull<L> {
 
     fn on_probed(
         &mut self,
-        partition_id: u32,
+        (partition_id, entry): (u32, u64),
         offset: u64,
         read: Option<(VerifiedLink, Result<Probed, LinkError>)>,
     ) {
-        let Some(pulled) = self.partitions.get_mut(&partition_id) else {
+        let Some(pulled) = self
+            .partitions
+            .get_mut(&partition_id)
+            .filter(|pulled| pulled.entry == entry)
+        else {
             return;
         };
         if pulled.phase != Phase::Reading {
@@ -1543,11 +1590,21 @@ impl<L: LinkedLogs> TopicPull<L> {
         }
     }
 
-    fn push_wake(&self, partition_id: u32, wait: Duration) {
+    fn push_wake(&self, (partition_id, entry): (u32, u64), wait: Duration) {
         self.events.push(Box::pin(async move {
             compio::time::sleep(wait).await;
-            Event::Wake(partition_id)
+            Event::Wake {
+                partition_id,
+                entry,
+            }
         }));
+    }
+
+    /// Which entry of the partition `partition_id` the pull holds now.
+    fn entry_of(&self, partition_id: u32) -> Option<u64> {
+        self.partitions
+            .get(&partition_id)
+            .map(|pulled| pulled.entry)
     }
 
     fn push_tick(&self) {
@@ -1581,14 +1638,14 @@ impl<L: LinkedLogs> TopicPull<L> {
                     .due(committed_next, now, self.settings.position_interval)
             {
                 let member = (pulled.member.namespace, pulled.member.created_revision);
-                stores.push((partition_id, member, offset, generation));
+                stores.push(((partition_id, pulled.entry), member, offset, generation));
             }
         }
         if stores.is_empty() {
             return;
         }
         let links = self.logs.peer_links();
-        for (partition_id, (namespace, created_revision), offset, generation) in stores {
+        for ((partition_id, entry), (namespace, created_revision), offset, generation) in stores {
             let logs = Rc::clone(&self.logs);
             let links = Rc::clone(&links);
             let origin = self.key.origin.clone();
@@ -1624,7 +1681,10 @@ impl<L: LinkedLogs> TopicPull<L> {
                     logs.linked_log(namespace, created_revision),
                     LinkedLogView::Leading { generation: current, .. } if current == generation
                 ) {
-                    return Event::PositionDropped(partition_id);
+                    return Event::PositionDropped {
+                        partition_id,
+                        entry,
+                    };
                 }
                 let result = match verified {
                     Ok(link) if link.cluster_uid() == cluster_uid => link
@@ -1642,6 +1702,7 @@ impl<L: LinkedLogs> TopicPull<L> {
                 };
                 Event::PositionStored {
                     partition_id,
+                    entry,
                     offset,
                     result,
                 }
@@ -1651,17 +1712,21 @@ impl<L: LinkedLogs> TopicPull<L> {
 
     fn on_position_stored(
         &mut self,
-        partition_id: u32,
+        (partition_id, entry): (u32, u64),
         offset: u64,
         result: Result<(), LinkError>,
     ) {
-        let Some(pulled) = self.partitions.get_mut(&partition_id) else {
+        let Some(pulled) = self
+            .partitions
+            .get_mut(&partition_id)
+            .filter(|pulled| pulled.entry == entry)
+        else {
             return;
         };
         match result {
             Ok(()) => pulled.pacer.on_stored(offset),
             Err(error) if is_missing_group(&error) => {
-                pulled.pacer.on_failed();
+                pulled.pacer.on_missing_group();
                 self.create_group();
             }
             Err(error) if is_refused_store(&error) => {
@@ -1751,6 +1816,44 @@ impl<L: LinkedLogs> TopicPull<L> {
             };
             Event::GroupCreated(result)
         }));
+    }
+
+    /// The origin answered the creation of the link group with `result`. A
+    /// refusal counts as a refused store of each partition whose store
+    /// found the group missing, and backs their stores off.
+    fn on_group_created(&mut self, result: Result<(), LinkError>) {
+        self.creating_group = false;
+        let refused = result.as_ref().is_err_and(is_refused_store);
+        for pulled in self.partitions.values_mut() {
+            if pulled.pacer.on_group_answered(refused) {
+                self.metrics
+                    .record_geo_link_refused_position_store(&pulled.label);
+            }
+        }
+        let Err(error) = result else {
+            self.group_refusals.clear();
+            return;
+        };
+        if !refused {
+            warn!(
+                target: "shard",
+                origin = %self.key.origin,
+                group = %self.group,
+                %error,
+                "the link could not create its group on the origin"
+            );
+        } else if self.group_refusals.due(Instant::now()) {
+            warn!(
+                target: "shard",
+                origin = %self.key.origin,
+                group = %self.group,
+                %error,
+                "the origin refuses to create the link group, so it stores no position of the \
+                 linked shadow topic and its retention does not hold what this cluster did not \
+                 pull yet. The pulls go on, and the link stores the positions less often until \
+                 the origin takes them: the error names what to change on the origin"
+            );
+        }
     }
 
     /// Update the lag and state metrics of every partition, and log each
@@ -1845,11 +1948,15 @@ const fn is_refused_generation(error: &LinkError) -> bool {
 
 /// Whether the origin refused a store of the position, or the creation of
 /// the link group, for the request itself, as at its limit of offsets or
-/// for a grant that the link's user lacks, and would refuse it again.
-const fn is_refused_store(error: &LinkError) -> bool {
+/// for a grant that the link's user lacks, and would refuse it again. The
+/// answers on which the link starts a new session are no such refusal.
+pub(super) const fn is_refused_store(error: &LinkError) -> bool {
     matches!(
         error,
         LinkError::Rejected(_) | LinkError::Permission(IggyError::Unauthorized)
+    ) && !matches!(
+        error,
+        LinkError::Rejected(IggyError::InvalidSession(_) | IggyError::EpochRoutesRequired)
     )
 }
 
