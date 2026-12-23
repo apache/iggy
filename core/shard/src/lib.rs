@@ -851,9 +851,11 @@ pub enum PartitionRead {
         /// Oldest sealed segments that the client asked to delete.
         count: u32,
     },
-    /// Whether the replica holds a prepare it has not committed yet, or a
-    /// request queued for its pipeline. The owner answers at once, and a
-    /// node that stores no copy of the partition answers `NotFound`.
+    /// Whether the replica holds a batch of messages that it prepared and
+    /// has not committed yet, or one queued for its pipeline. Only a primary
+    /// fills its pipeline, so a backup answers that it holds none, whatever
+    /// its journal holds past its commit. The owner answers at once, and one
+    /// that holds no built copy of the partition answers `NotFound`.
     Uncommitted,
 }
 
@@ -993,8 +995,8 @@ pub enum PartitionReadReply {
     },
     /// Reply to [`PartitionRead::Uncommitted`].
     Uncommitted {
-        /// Whether the replica holds a prepare it has not committed, or a
-        /// request queued for its pipeline.
+        /// Whether the primary holds a batch of messages that it prepared
+        /// and has not committed, or one queued for its pipeline.
         pending: bool,
         /// The incarnation that answered.
         created_revision: u64,

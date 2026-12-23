@@ -799,18 +799,19 @@ where
         })
     }
 
-    /// The reply to a [`PartitionRead::Uncommitted`]. A primary holds what it
-    /// prepared and has not committed in its pipeline, and what waits for a
-    /// slot there in its request queue.
+    /// The reply to a [`PartitionRead::Uncommitted`]. A primary holds the
+    /// batches it prepared and has not committed in its pipeline, and the
+    /// ones that wait for a slot there in its request queue. The other
+    /// operations of a partition, such as a store of a consumer offset, append no
+    /// message, so consumers of the partition do not hold the answer back.
     fn uncommitted_reply(&self, namespace: IggyNamespace) -> PartitionReadReply {
         self.plane
             .partitions()
-            .with_partition(&namespace, |partition| {
-                let consensus = partition.consensus();
-                PartitionReadReply::Uncommitted {
-                    pending: !consensus.pipeline_is_empty() || consensus.request_queue_len() > 0,
-                    created_revision: partition.created_revision(),
-                }
+            .with_partition(&namespace, |partition| PartitionReadReply::Uncommitted {
+                pending: partition
+                    .consensus()
+                    .with_pipeline(|pipeline| pipeline.holds_operation(Operation::SendMessages)),
+                created_revision: partition.created_revision(),
             })
             .unwrap_or(PartitionReadReply::NotFound)
     }

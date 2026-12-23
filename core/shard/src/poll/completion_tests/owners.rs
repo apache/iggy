@@ -116,6 +116,48 @@ async fn given_a_primary_with_a_batch_it_did_not_commit_when_asked_should_report
 }
 
 #[compio::test]
+async fn given_a_primary_with_a_prepare_that_appends_no_message_when_asked_should_report_no_uncommitted_batch()
+ {
+    let namespace = IggyNamespace::new(0, 0, 0);
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let (mut partition, config) = partition_with_messages(&bus, namespace, &["committed"]).await;
+    let created_revision = partition.created_revision();
+    let installation = InstallConsumerGroupOwnerRequest {
+        incarnation: created_revision,
+        group_id: 3,
+        owner: ConsumerGroupOwner {
+            client_id: 1,
+            session: 1,
+            generation: 1,
+        },
+        metadata_op: 1,
+    };
+    prepare_group_owner(&mut partition, installation).await;
+    assert!(!partition.consensus().pipeline_is_empty());
+    let metadata = PollTestMetadata::new((Users::default(), (StreamsInner::default().into(), ())));
+    let (owner, _inbox) = owner_with_metadata(&bus, config, namespace, metadata);
+    owner.shards_table.insert(
+        namespace,
+        PartitionLocation::new(ShardId::new(0), created_revision),
+    );
+    owner.plane.partitions().insert(namespace, partition);
+
+    let (reply, replies) = channel(1);
+    owner
+        .on_partition_read(namespace, PartitionRead::Uncommitted, reply, None)
+        .await;
+
+    let answer = replies.try_recv().expect("the owner answers at once");
+    assert!(
+        matches!(
+            answer,
+            PartitionReadReply::Uncommitted { pending: false, .. }
+        ),
+        "the prepare installs a group owner and appends no message, got {answer:?}"
+    );
+}
+
+#[compio::test]
 async fn given_deleted_history_when_retirement_read_names_old_incarnation_should_refuse_replacement()
  {
     const ORIGINAL_REVISION: u64 = 7;

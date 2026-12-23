@@ -38,14 +38,16 @@ use server_common::sharding::IggyNamespace;
 use shard::{PartitionRead, PartitionReadReply};
 use tracing::debug;
 
+use crate::namespace::stores_partition;
 use crate::shell::{ShellBus, ShellShard};
 
 /// Answer a `GetShadowPartition` request of the user `user_id`.
 ///
 /// The asker restarts the partition past where the shadow ends, which a read
 /// of the shadow's primary tells it, and a read tells only what committed. So
-/// a node whose copy of the shadow partition holds a batch it did not commit
-/// yet refuses to name the partition: the asker reads at the node that leads
+/// a primary whose copy of the shadow partition holds a batch it did not
+/// commit yet refuses to name the partition, and so does a node that stores
+/// a copy it cannot answer for yet: the asker reads at the node that leads
 /// the shadow partition only once that node named it, see
 /// [`PartitionRead::Uncommitted`].
 ///
@@ -84,25 +86,43 @@ where
         usize::try_from(topic_id).map_err(|_| IggyError::InvalidCommand)?,
         usize::try_from(request.partition_id).map_err(|_| IggyError::InvalidCommand)?,
     );
-    match shard
+    let reply = shard
         .partition_read(namespace, PartitionRead::Uncommitted)
-        .await
-    {
-        // This node stores no copy of the partition, so it never serves the
-        // read of the asker.
-        Some(PartitionReadReply::NotFound) => Ok(response),
+        .await;
+    if names_partition(
+        reply.as_ref(),
+        incarnation,
+        stores_partition(shard, namespace),
+    ) {
+        Ok(response)
+    } else {
+        debug!(
+            namespace_raw = namespace.inner(),
+            "the copy of a shadow partition that a recovery asks about may hold a batch it did not \
+             commit"
+        );
+        Err(IggyError::TransientNotAccepted)
+    }
+}
+
+/// Whether a node whose metadata names the shadow partition at
+/// `incarnation` may name it, given `reply`, the answer of the partition's
+/// owner to [`PartitionRead::Uncommitted`], and whether metadata says the
+/// node `stores` a copy. A node that stores none never serves the read of
+/// the asker. One that stores a copy that is not built yet, or another
+/// incarnation of it, cannot tell what it holds.
+const fn names_partition(
+    reply: Option<&PartitionReadReply>,
+    incarnation: u64,
+    stores: bool,
+) -> bool {
+    match reply {
+        Some(PartitionReadReply::NotFound) => !stores,
         Some(PartitionReadReply::Uncommitted {
-            pending: false,
+            pending,
             created_revision,
-        }) if created_revision == incarnation => Ok(response),
-        _ => {
-            debug!(
-                namespace_raw = namespace.inner(),
-                "the copy of a shadow partition that a recovery asks about may hold a batch it \
-                 did not commit"
-            );
-            Err(IggyError::TransientNotAccepted)
-        }
+        }) => !*pending && *created_revision == incarnation,
+        _ => false,
     }
 }
 
@@ -125,14 +145,15 @@ where
         .mux_stm
         .streams()
         .read(|inner| shadow_partition(inner, request));
-    let Some(ShadowHeld {
+    let Some(held) = held else {
+        return Ok(ShadowPartitionResponse::NotHeld);
+    };
+    let ShadowHeld {
         stream_id,
         topic_id,
         incarnation,
-    }) = held
-    else {
-        return Ok(ShadowPartitionResponse::NotHeld);
-    };
+        ..
+    } = held;
     metadata
         .mux_stm
         .users()
@@ -142,7 +163,7 @@ where
     // bucket, which this node goes on reading until its next check of the
     // root. The link still pulls, and the asker writes nothing before it
     // claims the root.
-    if request.successor_cluster_uid != request.origin_cluster_uid
+    if held.fences_catch_up(request)
         && let Some(peer) = shard.peer_stores().get(&request.origin)
     {
         peer.shared_status()
@@ -167,6 +188,20 @@ pub struct ShadowHeld {
     /// the log of a cluster before the asker's, which no successor proved
     /// or ruled out yet: it can hold the asker's log or another one.
     pub incarnation: Option<u64>,
+    /// The cluster whose log the shadow topic holds.
+    pub log_of: u128,
+}
+
+impl ShadowHeld {
+    /// Whether `request` asks, for a successor of the cluster it names, about
+    /// the log of that cluster that the shadow holds, which stops the bucket
+    /// catch-up of the shadows of that cluster. A request can name any
+    /// successor, so only a cluster whose log a shadow here holds is noted.
+    #[must_use]
+    pub const fn fences_catch_up(&self, request: &GetShadowPartitionRequest) -> bool {
+        let for_a_successor = request.successor_cluster_uid != request.origin_cluster_uid;
+        for_a_successor && self.log_of == request.origin_cluster_uid
+    }
 }
 
 /// The linked shadow topic that holds the partition `request` names, `None`
@@ -202,6 +237,7 @@ pub fn shadow_partition(
             stream_id,
             topic_id,
             incarnation: from_the_cluster.then_some(partition.created_revision),
+            log_of: holds_log_of,
         })
     })
 }
@@ -286,8 +322,73 @@ mod tests {
     fn given_the_shadow_of_the_topic_when_asked_should_answer_its_partition() {
         for cluster_uid in [RETIRED, SUCCESSOR] {
             let inner = catalog(cluster_uid, RECREATED_REVISION, GeoMode::GeoLink);
-            assert_eq!(shadow_partition(&inner, &request()), Some(held()));
+            assert_eq!(
+                shadow_partition(&inner, &request()),
+                Some(ShadowHeld {
+                    log_of: cluster_uid,
+                    ..held()
+                })
+            );
         }
+    }
+
+    #[test]
+    fn given_questions_about_a_shadow_when_noting_them_should_fence_only_for_the_cluster_whose_log_it_holds()
+     {
+        let inner = catalog(RETIRED, RECREATED_REVISION, GeoMode::GeoLink);
+        let made_up = GetShadowPartitionRequest {
+            origin_cluster_uid: 0xEE,
+            successor_cluster_uid: RETIRED,
+            ..request()
+        };
+        let not_recovering = GetShadowPartitionRequest {
+            successor_cluster_uid: RETIRED,
+            ..request()
+        };
+
+        let asked = shadow_partition(&inner, &request()).unwrap();
+        assert!(asked.fences_catch_up(&request()));
+        for request in [made_up, not_recovering] {
+            let held = shadow_partition(&inner, &request).expect("the request names the shadow");
+            assert!(!held.fences_catch_up(&request), "{request:?}");
+        }
+    }
+
+    #[test]
+    fn given_what_the_copy_of_the_partition_says_when_naming_it_should_refuse_while_it_cannot_tell_what_committed()
+     {
+        const REVISION: u64 = SHADOW_PARTITION_REVISION;
+        let reply = |pending, created_revision| PartitionReadReply::Uncommitted {
+            pending,
+            created_revision,
+        };
+        let not_found = PartitionReadReply::NotFound;
+
+        assert!(names_partition(
+            Some(&reply(false, REVISION)),
+            REVISION,
+            true
+        ));
+        assert!(
+            !names_partition(Some(&reply(true, REVISION)), REVISION, true),
+            "a batch waits for its commit"
+        );
+        assert!(
+            !names_partition(Some(&reply(false, REVISION + 1)), REVISION, true),
+            "another incarnation answered"
+        );
+        assert!(
+            names_partition(Some(&not_found), REVISION, false),
+            "the node stores no copy"
+        );
+        assert!(
+            !names_partition(Some(&not_found), REVISION, true),
+            "the node stores a copy it did not build yet"
+        );
+        assert!(
+            !names_partition(None, REVISION, true),
+            "the owner did not answer"
+        );
     }
 
     #[test]
@@ -334,6 +435,7 @@ mod tests {
             stream_id: 1,
             topic_id: 0,
             incarnation: Some(SHADOW_PARTITION_REVISION),
+            log_of: RETIRED,
         }
     }
 

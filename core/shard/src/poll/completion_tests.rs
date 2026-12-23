@@ -87,7 +87,7 @@ use server_common::sharding::{IggyNamespace, PartitionLocation, ShardId};
 use super::test_support::{
     PollTestMetadata, delete_history, grant_quorum_lease, install_group_owner,
     partition_with_messages, partition_with_messages_at_revision, partitions_config,
-    prepare_messages, primary_with_pending_view_write,
+    prepare_group_owner, prepare_messages, primary_with_pending_view_write,
 };
 use crate::commit_batch::encode_commit_batch;
 use crate::metrics::ShardMetrics;
