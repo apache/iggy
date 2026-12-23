@@ -87,8 +87,7 @@ pub struct LinkPositions {
 
 #[derive(Debug, Default)]
 struct Board {
-    /// A round of every log ended since the node started.
-    ready: bool,
+    /// The logs that the last round of every log found held.
     logs: BTreeMap<LinkLog, HeldLog>,
 }
 
@@ -97,9 +96,8 @@ struct HeldLog {
     positions: LogPositions,
     partitions: Vec<GeoPartitionPositions>,
     marker: u64,
-    /// A round since the node started found each replica of the log here
-    /// the primary of a running view or a backup in one, see
-    /// [`LinkPositions::record`].
+    /// A round since the node started read every replica of the log here,
+    /// see [`LinkPositions::record`].
     read: bool,
 }
 
@@ -238,11 +236,12 @@ impl LinkPositions {
     /// last held them: positions only rise, so a peer that reads every node
     /// keeps the new primary's.
     ///
-    /// `unread` names the logs of which a replica here was neither the
+    /// `unread` names the logs that the round did not read every replica of
+    /// here: a shard did not scan the log, the storage was not verified, or
+    /// a replica was not built at the log's revision, or was neither the
     /// primary of a running view nor a backup in one. Such a replica may
-    /// lead its partition once it finds its view, as after a restart, and
-    /// the round did not read it. So a log is answered only after a round
-    /// that did not name it.
+    /// lead its partition later, as after a restart. So a log is answered
+    /// only after a round that did not name it.
     pub fn record(
         &self,
         mut found: BTreeMap<LinkLog, LogPositions>,
@@ -278,7 +277,6 @@ impl LinkPositions {
                 },
             );
         }
-        board.ready = true;
     }
 
     /// The answer to a `GetGeoPositions` request for `link` from a caller
@@ -286,8 +284,9 @@ impl LinkPositions {
     /// from `from_partition_id`, see [`GEO_POSITIONS_PAGE_BYTES`].
     ///
     /// # Errors
-    /// [`LinkPositionsNotReady`] until the first round of every log ended,
-    /// and for a log until a round read it, see [`Self::record`].
+    /// [`LinkPositionsNotReady`] until a round read the log, see
+    /// [`Self::record`]. The node's metadata may hold a log that no round
+    /// found yet, whose replicas here may hold positions.
     pub fn answer(
         &self,
         link: &LinkLog,
@@ -295,21 +294,16 @@ impl LinkPositions {
         from_partition_id: u32,
     ) -> Result<GeoPositionsResponse, LinkPositionsNotReady> {
         let board = self.board.lock().unwrap_or_else(PoisonError::into_inner);
-        if !board.ready || board.logs.get(link).is_some_and(|held| !held.read) {
-            return Err(LinkPositionsNotReady);
-        }
-        let marker = board
-            .logs
-            .get(link)
-            .map_or_else(|| positions_marker(&[]), |held| held.marker);
-        if marker == known_marker {
-            return Ok(GeoPositionsResponse::Unchanged { marker });
-        }
         let held = board
             .logs
             .get(link)
-            .map_or(&[][..], |held| held.partitions.as_slice());
-        let (partitions, next_partition_id) = page(held, from_partition_id);
+            .filter(|held| held.read)
+            .ok_or(LinkPositionsNotReady)?;
+        let marker = held.marker;
+        if marker == known_marker {
+            return Ok(GeoPositionsResponse::Unchanged { marker });
+        }
+        let (partitions, next_partition_id) = page(&held.partitions, from_partition_id);
         drop(board);
         Ok(GeoPositionsResponse::Positions {
             marker,
@@ -594,6 +588,27 @@ mod tests {
     }
 
     #[test]
+    fn given_a_log_held_after_the_last_round_when_answering_should_refuse_it_until_a_round_reads_it()
+     {
+        let board = LinkPositions::default();
+        board.record(
+            BTreeMap::new(),
+            &BTreeSet::from([link(1)]),
+            &BTreeSet::new(),
+        );
+
+        assert_eq!(board.answer(&link(2), 0, 0), Err(LinkPositionsNotReady));
+
+        board.record(
+            BTreeMap::from([(link(2), partition(&[(billing(), at(6))]))]),
+            &BTreeSet::from([link(1), link(2)]),
+            &BTreeSet::new(),
+        );
+        let (_, positions) = positions_of(board.answer(&link(2), 0, 0).unwrap());
+        assert_eq!(positions, partition(&[(billing(), at(6))]));
+    }
+
+    #[test]
     fn given_a_partition_the_node_stopped_leading_when_recording_should_keep_its_last_positions() {
         let board = LinkPositions::default();
         let held = BTreeSet::from([link(1)]);
@@ -619,12 +634,11 @@ mod tests {
             &BTreeSet::new(),
         );
         board.record(BTreeMap::new(), &BTreeSet::new(), &BTreeSet::new());
-        let (_, positions) = positions_of(board.answer(&link(1), 0, 0).unwrap());
-        assert!(positions.is_empty());
+        assert_eq!(board.answer(&link(1), 0, 0), Err(LinkPositionsNotReady));
     }
 
     #[test]
-    fn given_another_cluster_of_the_same_origin_when_answering_should_hand_out_nothing() {
+    fn given_another_cluster_of_the_same_origin_when_answering_should_refuse() {
         let board = LinkPositions::default();
         board.record(
             BTreeMap::from([(link(1), partition(&[(billing(), at(3))]))]),
@@ -635,8 +649,7 @@ mod tests {
             origin_cluster_uid: 0xB,
             ..link(1)
         };
-        let (_, positions) = positions_of(board.answer(&rebuilt, 0, 0).unwrap());
-        assert!(positions.is_empty());
+        assert_eq!(board.answer(&rebuilt, 0, 0), Err(LinkPositionsNotReady));
     }
 
     #[test]

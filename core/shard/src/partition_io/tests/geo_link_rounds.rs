@@ -16,12 +16,12 @@
 // under the License.
 
 //! What a node answers its link peers for the positions of a `geo_link` log
-//! after a start, while its replicas of the log look for their view.
+//! until a round read each of its replicas of the log.
 
 use super::segment_uploads::namespace;
 use super::*;
 use crate::geo_link_positions::{LinkLog, LinkPositions, LinkPositionsNotReady};
-use crate::geo_positions::GeoPositionSettings;
+use crate::geo_positions::{GeoPositionSettings, GeoPositionsReport};
 use consensus::JoinMode;
 use iggy_binary_protocol::responses::consumer_offsets::GeoPositionsResponse;
 use iggy_common::GeoMode;
@@ -49,21 +49,19 @@ fn link() -> LinkLog {
     }
 }
 
-/// A shard that just started, whose replica of the partition [`namespace`]
-/// of a linked shadow topic probes for its view, and whose rounds write
-/// `board`.
-fn restarted_owner(board: &LinkPositions) -> IoTestShard {
+/// A shard whose replica of the partition [`namespace`] of a linked shadow
+/// topic is the primary of a running view, and whose rounds write `board`.
+fn linked_owner(board: &LinkPositions) -> IoTestShard {
     let bus = Rc::new(IggyMessageBus::new(0));
     let (mut owner, _sender) = test_owner(&bus, None);
     owner.plane.inner_mut().0 = linked_shadow_metadata();
-    {
-        let partitions = owner.plane.partitions();
-        let partition = partitions.get_mut_by_ns(&namespace()).unwrap();
-        partition.register_builtin_state_machines().unwrap();
-        partition.consensus().join(JoinMode::ProbeAsBackup {
-            await_state_transfer: false,
-        });
-    }
+    owner
+        .plane
+        .partitions()
+        .get_mut_by_ns(&namespace())
+        .unwrap()
+        .register_builtin_state_machines()
+        .unwrap();
     owner.set_geo_positions(Some(GeoPositionSettings {
         origin: "dc-b".to_owned(),
         peers: Vec::new(),
@@ -73,6 +71,21 @@ fn restarted_owner(board: &LinkPositions) -> IoTestShard {
         link_peers: vec![ORIGIN.to_owned()],
         link_positions: board.clone(),
     }));
+    owner
+}
+
+/// A [`linked_owner`] that just started, whose replica probes for its view.
+fn restarted_owner(board: &LinkPositions) -> IoTestShard {
+    let owner = linked_owner(board);
+    owner
+        .plane
+        .partitions()
+        .get_by_ns(&namespace())
+        .unwrap()
+        .consensus()
+        .join(JoinMode::ProbeAsBackup {
+            await_state_transfer: false,
+        });
     owner
 }
 
@@ -116,6 +129,18 @@ fn linked_shadow_metadata() -> IggyMetadata<
     stream.topics.insert(topic);
     let mut inner = StreamsInner::default();
     inner.items.insert(Arc::new(stream), WITHOUT_OP);
+    metadata_of(inner)
+}
+
+fn metadata_of(
+    inner: StreamsInner,
+) -> IggyMetadata<
+    VsrConsensus<Rc<IggyMessageBus>>,
+    PrepareJournal,
+    (),
+    IoTestMetadata,
+    HeldSuperblock,
+> {
     let metadata = IoTestMetadata::new((Users::default(), (inner.into(), ())));
     IggyMetadata::new(None, None, None, None, metadata, None)
 }
@@ -123,14 +148,41 @@ fn linked_shadow_metadata() -> IggyMetadata<
 /// Run a round of every log at `now` through the frames that the shard's
 /// pump would take.
 async fn run_round(owner: &IoTestShard, now: IggyTimestamp) {
+    let reports = scan_round(owner, now).await;
+    for report in reports {
+        owner.on_geo_positions_reported(report);
+    }
+}
+
+/// Start a round of every log at `now` and let the shard answer it, with
+/// the answers it sent shard 0 left to the caller.
+async fn scan_round(owner: &IoTestShard, now: IggyTimestamp) -> Vec<GeoPositionsReport> {
     owner.start_geo_positions_round(now);
+    let mut reports = Vec::new();
     while let Ok(frame) = owner.inbox.try_recv() {
         if let ShardFrame::Lifecycle(LifecycleFrame::ReportGeoPositions { round, scope }) = frame {
             owner.on_report_geo_positions(round, scope).await;
         } else if let ShardFrame::Lifecycle(LifecycleFrame::GeoPositionsReported(report)) = frame {
-            owner.on_geo_positions_reported(*report);
+            reports.push(*report);
         }
     }
+    reports
+}
+
+/// The partitions of [`link`] that `board` answers with.
+fn answered_partitions(board: &LinkPositions) -> Vec<u32> {
+    let Ok(GeoPositionsResponse::Positions { partitions, .. }) = board.answer(&link(), 0, 0) else {
+        panic!("the board refused the log");
+    };
+    partitions
+        .iter()
+        .map(|partition| partition.partition_id)
+        .collect()
+}
+
+/// The time of the round after the one at `now`, past the publish interval.
+fn next_round(now: IggyTimestamp) -> IggyTimestamp {
+    IggyTimestamp::from(now.as_micros() + 2_000_000)
 }
 
 #[compio::test]
@@ -155,16 +207,100 @@ async fn given_a_replica_restarted_into_its_view_probe_when_a_round_ends_should_
         .unwrap()
         .consensus()
         .join(JoinMode::Init);
-    run_round(&owner, IggyTimestamp::from(started.as_micros() + 2_000_000)).await;
+    run_round(&owner, next_round(started)).await;
 
-    let Ok(GeoPositionsResponse::Positions { partitions, .. }) = board.answer(&link(), 0, 0) else {
-        panic!("a round read the partition that the node leads now");
-    };
+    assert_eq!(answered_partitions(&board), [0]);
+}
+
+#[compio::test]
+async fn given_an_owned_replica_that_is_not_mounted_when_a_round_ends_should_answer_not_ready_until_a_round_reads_it()
+ {
+    for mounted in [None, Some(LOCAL_CREATED_REVISION + 1)] {
+        let board = LinkPositions::default();
+        let owner = linked_owner(&board);
+        let partitions = owner.plane.partitions();
+        let unbuilt = mounted.map_or_else(
+            || partitions.remove(&namespace()),
+            |revision| {
+                partitions
+                    .get_mut_by_ns(&namespace())
+                    .unwrap()
+                    .set_created_revision(revision);
+                None
+            },
+        );
+        let started = IggyTimestamp::now();
+
+        run_round(&owner, started).await;
+
+        assert_eq!(
+            board.answer(&link(), 0, 0),
+            Err(LinkPositionsNotReady),
+            "boot did not mount the replica of the log's revision yet, {mounted:?}"
+        );
+
+        match unbuilt {
+            Some(built) => {
+                partitions.insert(namespace(), built);
+            }
+            None => partitions
+                .get_mut_by_ns(&namespace())
+                .unwrap()
+                .set_created_revision(LOCAL_CREATED_REVISION),
+        }
+        run_round(&owner, next_round(started)).await;
+
+        assert_eq!(answered_partitions(&board), [0], "{mounted:?}");
+    }
+}
+
+#[compio::test]
+async fn given_storage_under_verification_when_a_round_ends_should_answer_not_ready_until_a_round_reads_it()
+ {
+    let board = LinkPositions::default();
+    let owner = linked_owner(&board);
+    let frontier = Arc::clone(owner.plane.metadata().applied_frontier());
+    frontier.begin_storage_verification();
+    let started = IggyTimestamp::now();
+
+    run_round(&owner, started).await;
+
     assert_eq!(
-        partitions
-            .iter()
-            .map(|partition| partition.partition_id)
-            .collect::<Vec<_>>(),
-        [0]
+        board.answer(&link(), 0, 0),
+        Err(LinkPositionsNotReady),
+        "the replica may hold what the cluster lost"
     );
+
+    frontier.finish_storage_verification();
+    run_round(&owner, next_round(started)).await;
+
+    assert_eq!(answered_partitions(&board), [0]);
+}
+
+#[compio::test]
+async fn given_a_linked_topic_applied_while_a_round_runs_when_it_ends_should_answer_not_ready_until_a_round_reads_it()
+ {
+    let board = LinkPositions::default();
+    let mut owner = linked_owner(&board);
+    let linked = std::mem::replace(
+        &mut owner.plane.inner_mut().0,
+        metadata_of(StreamsInner::default()),
+    );
+    let started = IggyTimestamp::now();
+
+    let reports = scan_round(&owner, started).await;
+    owner.plane.inner_mut().0 = linked;
+    for report in reports {
+        owner.on_geo_positions_reported(report);
+    }
+
+    assert_eq!(
+        board.answer(&link(), 0, 0),
+        Err(LinkPositionsNotReady),
+        "the shard did not scan the log"
+    );
+
+    run_round(&owner, next_round(started)).await;
+
+    assert_eq!(answered_partitions(&board), [0]);
 }
