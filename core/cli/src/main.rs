@@ -22,7 +22,6 @@ mod credentials;
 mod error;
 mod logging;
 
-use crate::args::permissions::stream::StreamGrantArg;
 use crate::args::{
     Command, IggyConsoleArgs,
     client::ClientAction,
@@ -30,7 +29,7 @@ use crate::args::{
     connector::{ConnectorAction, ConnectorConfigAction, ConnectorKind},
     consumer_group::ConsumerGroupAction,
     consumer_offset::ConsumerOffsetAction,
-    permissions::PermissionsArgs,
+    permissions::{PermissionsArgs, stream::StreamGrantArg},
     personal_access_token::PersonalAccessTokenAction,
     stream::StreamAction,
     topic::TopicAction,

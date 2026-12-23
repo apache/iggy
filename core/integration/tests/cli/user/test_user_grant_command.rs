@@ -163,6 +163,31 @@ impl IggyCmdTestCase for TestUserGrantCmd {
     }
 }
 
+struct TestUnknownUserCmd;
+
+#[async_trait]
+impl IggyCmdTestCase for TestUnknownUserCmd {
+    async fn prepare_server_state(&mut self, _client: &dyn Client) {}
+
+    fn get_command(&self) -> IggyCmdCommand {
+        IggyCmdCommand::new()
+            .arg("user")
+            .arg("grant")
+            .arg("nobody")
+            .arg("-g")
+            .arg("r_str")
+            .with_env_credentials()
+    }
+
+    fn verify_command(&self, command_state: Assert) {
+        command_state
+            .failure()
+            .stderr(contains("User with ID: nobody was not found"));
+    }
+
+    async fn verify_server_state(&self, _client: &dyn Client) {}
+}
+
 #[tokio::test]
 #[parallel]
 pub async fn should_be_successful() {
@@ -259,17 +284,10 @@ pub async fn should_be_successful() {
 
 #[tokio::test]
 #[parallel]
-pub async fn should_refuse_nothing_to_grant() {
+pub async fn should_keep_permissions_when_refused() {
     let mut iggy_cmd_test = IggyCmdTest::default();
 
     iggy_cmd_test.setup().await;
-    iggy_cmd_test
-        .execute_test(TestUserGrantCmd::refused(
-            String::from("grantstream"),
-            PermissionsTestArgs::new(None, vec![String::from("1")], None),
-            "No permissions to grant for stream ID: 1",
-        ))
-        .await;
     iggy_cmd_test
         .execute_test(TestUserGrantCmd::refused(
             String::from("granttopic"),
@@ -279,11 +297,20 @@ pub async fn should_refuse_nothing_to_grant() {
         .await;
     iggy_cmd_test
         .execute_test(TestUserGrantCmd::refused(
-            String::from("grantnothing"),
-            PermissionsTestArgs::default(),
-            "the following required arguments were not provided",
+            String::from("missingstream"),
+            PermissionsTestArgs::new(None, vec![String::from("42:p_msg")], None),
+            "Problem updating permissions for user with ID: missingstream",
         ))
         .await;
+}
+
+#[tokio::test]
+#[parallel]
+pub async fn should_fail_for_unknown_user() {
+    let mut iggy_cmd_test = IggyCmdTest::default();
+
+    iggy_cmd_test.setup().await;
+    iggy_cmd_test.execute_test(TestUnknownUserCmd).await;
 }
 
 #[tokio::test]

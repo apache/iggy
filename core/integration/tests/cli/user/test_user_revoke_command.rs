@@ -220,6 +220,38 @@ pub async fn should_be_successful() {
             TestUserId::Numeric,
         ))
         .await;
+    iggy_cmd_test
+        .execute_test(TestUserRevokeCmd::new(
+            String::from("repeatedstream"),
+            Some(Permissions {
+                global: GlobalPermissions::default(),
+                streams: Some(BTreeMap::from([(
+                    1usize,
+                    StreamPermissions {
+                        read_stream: true,
+                        poll_messages: true,
+                        send_messages: true,
+                        ..Default::default()
+                    },
+                )])),
+            }),
+            PermissionsTestArgs::new(
+                None,
+                vec![String::from("1:p_msg"), String::from("1:s_msg")],
+                Some(Permissions {
+                    global: GlobalPermissions::default(),
+                    streams: Some(BTreeMap::from([(
+                        1usize,
+                        StreamPermissions {
+                            read_stream: true,
+                            ..Default::default()
+                        },
+                    )])),
+                }),
+            ),
+            TestUserId::Named,
+        ))
+        .await;
     let unchanged = Some(Permissions {
         global: GlobalPermissions {
             read_streams: true,
