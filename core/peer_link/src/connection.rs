@@ -238,9 +238,11 @@ impl Connection {
         let shared = &self.shared;
         let request_id =
             request_id.unwrap_or_else(|| shared.session.borrow_mut().next_request_id());
+        // The client and session of this connection's bind, also after the
+        // link started a new session: the peer matches a cancel to them.
         let mut header = RequestHeader::for_request(
             code,
-            shared.session.borrow().client_id(),
+            shared.bound.client_id,
             request_id,
             shared.bound.session,
             &frame[HEADER_SIZE..],
@@ -340,7 +342,7 @@ impl Shared {
         let request_id = session.next_request_id();
         RequestHeader::for_request(
             PING_CODE,
-            session.client_id(),
+            self.bound.client_id,
             request_id,
             self.bound.session,
             &[],

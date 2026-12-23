@@ -18,12 +18,12 @@
 //! The session of a link whose addresses reach two clusters, against peers
 //! that keep the session rules of the server's client table.
 
-use crate::testing::{Answer, FakePeer, Request, TEST_USER, roster};
+use crate::testing::{Answer, FakePeer, Request, TEST_USER, peer_session, roster};
 use crate::tests::settings;
 use crate::{LinkError, PeerLink};
 use bytes::{BufMut, BytesMut};
 use iggy_binary_protocol::codes::{
-    BIND_SESSION_CODE, GET_CLUSTER_METADATA_CODE, GET_GEO_POSITIONS_CODE,
+    BIND_SESSION_CODE, GET_CLUSTER_METADATA_CODE, GET_GEO_POSITIONS_CODE, PING_CODE,
 };
 use iggy_binary_protocol::consensus::Operation;
 use iggy_binary_protocol::responses::users::login_register::LoginRegisterResponse;
@@ -341,3 +341,121 @@ async fn given_two_clusters_at_other_ops_when_both_nodes_register_at_once_should
 /// Calls to the peer after a split registration: each may find the session
 /// of the other cluster, and one more starts a session of its own.
 const CALLS_TO_REACH_THE_PEER: usize = 4;
+
+/// One cluster of two nodes that share their sessions.
+async fn one_cluster_of_two(
+    sessions: &Rc<RefCell<ClusterSessions>>,
+    second: impl FnMut(&Request) -> Option<Answer> + 'static,
+) -> [FakePeer; 2] {
+    let first = FakePeer::start({
+        let sessions = Rc::clone(sessions);
+        move |request| sessions.borrow_mut().answer("a", request)
+    })
+    .await;
+    let second = FakePeer::start({
+        let sessions = Rc::clone(sessions);
+        let mut second = second;
+        move |request| second(request).or_else(|| sessions.borrow_mut().answer("b", request))
+    })
+    .await;
+    sessions.borrow_mut().roster = vec![first.address, second.address];
+    [first, second]
+}
+
+#[compio::test]
+async fn given_a_reset_session_when_an_old_connection_pings_should_name_the_session_it_bound() {
+    let sessions = Rc::new(RefCell::new(ClusterSessions {
+        next_op: 100,
+        ..ClusterSessions::default()
+    }));
+    let nodes = one_cluster_of_two(&sessions, |_| None).await;
+    let link = PeerLink::new(settings(vec![nodes[0].address])).unwrap();
+    let _: Vec<(SocketAddr, Result<Text, LinkError>)> = link
+        .call_each_node(GET_GEO_POSITIONS_CODE, |_| Text(Vec::new()))
+        .await
+        .unwrap();
+    let bound = link.session().unwrap();
+    sessions.borrow_mut().by_client.clear();
+
+    let refused = link
+        .call_node::<_, Text>(GET_GEO_POSITIONS_CODE, nodes[0].address, &Text(Vec::new()))
+        .await;
+    let pinged_from = nodes[1].with_code(PING_CODE).len();
+    compio::time::sleep(PINGS).await;
+
+    assert!(refused.is_err(), "{refused:?}");
+    assert_eq!(link.session(), None, "the link let go of the ended session");
+    let pings = nodes[1].with_code(PING_CODE).split_off(pinged_from);
+    assert!(!pings.is_empty(), "the old connection kept pinging");
+    for ping in pings {
+        assert_eq!(
+            peer_session(ping.header.client, ping.header.session),
+            bound,
+            "a ping on the old connection names another session than it bound"
+        );
+    }
+}
+
+#[compio::test]
+async fn given_a_reset_session_when_a_call_queued_on_an_old_connection_goes_out_should_name_the_session_it_bound()
+ {
+    let sessions = Rc::new(RefCell::new(ClusterSessions {
+        next_op: 100,
+        ..ClusterSessions::default()
+    }));
+    let nodes = one_cluster_of_two(&sessions, |request| {
+        (request.code == GET_GEO_POSITIONS_CODE && request.payload == b"held")
+            .then_some(Answer::Silent)
+    })
+    .await;
+    let mut link_settings = settings(vec![nodes[0].address]);
+    link_settings.max_in_flight = 1;
+    link_settings.request_timeout = HELD;
+    let link = PeerLink::new(link_settings).unwrap();
+    let _: Vec<(SocketAddr, Result<Text, LinkError>)> = link
+        .call_each_node(GET_GEO_POSITIONS_CODE, |_| Text(Vec::new()))
+        .await
+        .unwrap();
+    let bound = link.session().unwrap();
+
+    let (first, second, empty) = (
+        Text(b"held".to_vec()),
+        Text(b"queued".to_vec()),
+        Text(Vec::new()),
+    );
+    // The queued call takes the old connection while the held one fills
+    // its slot, the session resets, and the queued call goes out once the
+    // held one timed out.
+    let (held, queued, refused) = futures::join!(
+        link.call_node::<_, Text>(GET_GEO_POSITIONS_CODE, nodes[1].address, &first),
+        async {
+            compio::time::sleep(HELD / 3).await;
+            link.call_node::<_, Text>(GET_GEO_POSITIONS_CODE, nodes[1].address, &second)
+                .await
+        },
+        async {
+            compio::time::sleep(HELD * 2 / 3).await;
+            sessions.borrow_mut().by_client.clear();
+            link.call_node::<_, Text>(GET_GEO_POSITIONS_CODE, nodes[0].address, &empty)
+                .await
+        },
+    );
+
+    assert!(held.is_err() && refused.is_err(), "{held:?} {refused:?}");
+    let sent: Vec<Request> = nodes[1]
+        .with_code(GET_GEO_POSITIONS_CODE)
+        .into_iter()
+        .filter(|request| request.payload == b"queued")
+        .collect();
+    assert_eq!(sent.len(), 1, "the queued call went out: {queued:?}");
+    assert_eq!(
+        peer_session(sent[0].header.client, sent[0].header.session),
+        bound,
+        "the queued call names another session than its connection bound"
+    );
+}
+
+/// Several keepalive intervals of [`settings`].
+const PINGS: Duration = Duration::from_millis(350);
+/// How long the peer holds the call that takes the only slot.
+const HELD: Duration = Duration::from_millis(300);
