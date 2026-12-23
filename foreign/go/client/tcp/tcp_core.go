@@ -69,6 +69,7 @@ type IggyTcpClient struct {
 	polls              pollRouter
 	groups             groupAssignmentCache
 	topics             topicCache
+	events             eventBroadcaster
 	// deferred holds one slot for each deferred poll and fetch
 	// in flight.
 	deferred chan struct{}
@@ -630,6 +631,9 @@ func (c *IggyTcpClient) connect(ctx context.Context) error {
 	c.connectionAttempt = nil
 	close(attempt.done)
 	c.connectMu.Unlock()
+	if err == nil {
+		c.events.publish(iggcon.DiagnosticEventConnected)
+	}
 	return err
 }
 
@@ -709,6 +713,11 @@ func (c *IggyTcpClient) Disconnect() error {
 	if attempt != nil {
 		<-attempt.done
 	}
+	select {
+	case <-c.closed:
+	default:
+		c.events.publish(iggcon.DiagnosticEventDisconnected)
+	}
 	return nil
 }
 
@@ -720,7 +729,10 @@ func (c *IggyTcpClient) Close() error {
 	c.closeOnce.Do(func() { close(c.closed) })
 	c.mtx.Unlock()
 	c.commits.Wait()
-	return errors.Join(c.Disconnect(), c.operations.unresolvedFetch())
+	err := errors.Join(c.Disconnect(), c.operations.unresolvedFetch())
+	c.events.publish(iggcon.DiagnosticEventShutdown)
+	c.events.close()
+	return err
 }
 
 // startCommit counts a fetch with auto-commit before it may send. It fails
