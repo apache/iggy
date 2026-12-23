@@ -385,6 +385,41 @@ async fn given_a_topic_that_places_its_batches_when_the_cleaner_passes_should_st
     assert_eq!(deletes(), [(namespace, created_revision, None)]);
 }
 
+/// Retention that an earlier policy left still has to reach the deletion
+/// floor once the topic drops the policy, as a migration requires.
+#[compio::test]
+async fn given_a_topic_without_retention_when_the_cleaner_passes_should_stage_a_pass_that_removes_nothing()
+ {
+    let tmp = TempDir::new().unwrap();
+    let config = test_config(&tmp);
+    let mux = TestMux::default();
+    seed_stream(&mux, 1, "unretained-stream");
+    seed_topic(&mux, 2, 0, "unretained-topic", vec![assignment(0, 1)]);
+    let (shard, lanes) = build_test_shard_with_inbox(0, &config, mux, 16);
+    let ctx = make_ctx(Rc::clone(&shard), Rc::new(config));
+    reconcile_pass(&ctx).await;
+    reconcile_pass(&ctx).await;
+
+    crate::segment_cleaner::stage_owned_partitions(&shard, &mut HashSet::new());
+
+    let mut passes = Vec::new();
+    while let Ok(frame) = lanes.main.try_recv() {
+        if let shard::ShardFrame::Lifecycle(shard::LifecycleFrame::CleanPartition {
+            namespace,
+            message_expiry,
+            max_bytes,
+            ..
+        }) = frame
+        {
+            passes.push((namespace, message_expiry, max_bytes));
+        }
+    }
+    assert_eq!(
+        passes,
+        [(IggyNamespace::new(0, 0, 0), IggyExpiry::NeverExpire, None)]
+    );
+}
+
 /// The segments of a partition that places its batches hold where the
 /// messages are, so the per-replica expiry of those is not its retention:
 /// the cleaner stages the pass over its long-term segments in its place,
