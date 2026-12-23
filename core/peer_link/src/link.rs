@@ -17,7 +17,7 @@
 
 use crate::connection::{Connection, Expect, FetchedSection, Reply};
 use crate::error::LinkError;
-use crate::fetch::{FetchRequest, FetchedPartition};
+use crate::fetch::{FetchRequest, FetchedPartition, ServedPartition};
 use crate::routes::{PartitionKey, PartitionRoute, RouteCache};
 use crate::session::{Bound, PeerSession, Session};
 use crate::settings::PeerLinkSettings;
@@ -587,6 +587,22 @@ impl PeerLink {
     /// partition, also [`LinkError::InvalidRequest`] for limits the peer
     /// would refuse.
     pub async fn fetch(&self, request: &FetchRequest) -> Result<Vec<FetchedPartition>, LinkError> {
+        Ok(self
+            .fetch_served(request)
+            .await?
+            .into_iter()
+            .map(|served| served.partition)
+            .collect())
+    }
+
+    /// [`Self::fetch`], with the node that each partition's read went to.
+    ///
+    /// # Errors
+    /// As [`Self::fetch`].
+    pub async fn fetch_served(
+        &self,
+        request: &FetchRequest,
+    ) -> Result<Vec<ServedPartition>, LinkError> {
         if request.targets.is_empty() {
             return Err(LinkError::InvalidRequest(WireError::Validation(
                 "fetch names no partition".into(),
@@ -620,7 +636,10 @@ impl PeerLink {
             let route = match result {
                 Ok(route) => route,
                 Err(error) => {
-                    partitions.push(Some(FetchedPartition::failed(target.partition_id, error)));
+                    partitions.push(Some(ServedPartition {
+                        partition: FetchedPartition::failed(target.partition_id, error),
+                        node: None,
+                    }));
                     continue;
                 }
             };
@@ -723,6 +742,8 @@ impl PeerLink {
 /// The targets of a fetch that one node serves.
 struct FetchGroup {
     replica: u8,
+    /// The node the read went to, `None` until it is sent.
+    node: Option<SocketAddr>,
     fence: u64,
     /// Where each target sits in the request, with the key of its route.
     members: Vec<(usize, PartitionKey, PartitionRoute)>,
@@ -740,6 +761,7 @@ impl FetchGroup {
     ) -> Self {
         let mut group = Self {
             replica: route.primary_replica,
+            node: None,
             fence,
             members: Vec::with_capacity(capacity),
             targets: Vec::with_capacity(capacity),
@@ -1112,6 +1134,7 @@ impl PeerLink {
         let node = self
             .replica_node(group.replica)
             .ok_or(LinkError::Unreachable)?;
+        group.node = Some(node.address);
         let connection = self.connection(&node).await?;
         if group.fence != connection.bound().fence
             || self
@@ -1152,15 +1175,21 @@ impl PeerLink {
         &self,
         group: &FetchGroup,
         reply: Result<Vec<FetchedSection>, LinkError>,
-        partitions: &mut [Option<FetchedPartition>],
+        partitions: &mut [Option<ServedPartition>],
     ) {
+        let served = |partition| ServedPartition {
+            partition,
+            node: group.node,
+        };
         let mut sections = match reply {
             Ok(sections) => sections,
             Err(error) => {
                 for (index, key, route) in &group.members {
                     self.note_partition_error(key, group.fence, *route, &error);
-                    partitions[*index] =
-                        Some(FetchedPartition::failed(key.partition_id, error.clone()));
+                    partitions[*index] = Some(served(FetchedPartition::failed(
+                        key.partition_id,
+                        error.clone(),
+                    )));
                 }
                 return;
             }
@@ -1187,7 +1216,7 @@ impl PeerLink {
                 }
                 None => FetchedPartition::failed(key.partition_id, LinkError::NotRead),
             };
-            partitions[*index] = Some(partition);
+            partitions[*index] = Some(served(partition));
         }
     }
 

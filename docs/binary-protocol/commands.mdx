@@ -236,6 +236,8 @@ The peer answers for a linked shadow topic whose stream came from `origin_cluste
 
 `stream_id` and `topic_id` are the ids of the shadow topic in the peer, and `incarnation` is the revision the peer created the partition at. The caller reads the partition with them and pins the incarnation, so a shadow that the peer removed and created again in between is refused.
 
+Each node answers for itself, and the caller asks every node. A node whose copy of the shadow partition holds a batch that it prepared and did not commit yet, or a request that waits for its pipeline, refuses with code 58 (`TransientNotAccepted`) until the batch commits or the group drops it. A read tells only what committed, so the caller takes the end that a read of the partition reports only when the node that served that read named the shadow partition before it.
+
 ### Segments
 
 **Delete segments. Code: 503.**

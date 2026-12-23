@@ -63,6 +63,59 @@ async fn given_a_primary_with_a_deferred_view_change_when_reading_should_refuse_
 }
 
 #[compio::test]
+async fn given_a_primary_with_a_batch_it_did_not_commit_when_asked_should_report_it_until_the_commit()
+ {
+    let namespace = IggyNamespace::new(0, 0, 0);
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let (mut partition, config) = partition_with_messages(&bus, namespace, &["committed"]).await;
+    let (op, _reply) = prepare_messages(&mut partition, namespace, &["pending"], (2, 0)).await;
+    let created_revision = partition.created_revision();
+    let metadata = PollTestMetadata::new((Users::default(), (StreamsInner::default().into(), ())));
+    let (owner, _inbox) = owner_with_metadata(&bus, config.clone(), namespace, metadata);
+    owner.shards_table.insert(
+        namespace,
+        PartitionLocation::new(ShardId::new(0), created_revision),
+    );
+    owner.plane.partitions().insert(namespace, partition);
+    let ask = |namespace| {
+        let owner = &owner;
+        async move {
+            let (reply, replies) = channel(1);
+            owner
+                .on_partition_read(namespace, PartitionRead::Uncommitted, reply, None)
+                .await;
+            replies.try_recv().expect("the owner answers at once")
+        }
+    };
+
+    let pending = ask(namespace).await;
+    assert!(
+        matches!(
+            pending,
+            PartitionReadReply::Uncommitted { pending: true, created_revision: revision }
+                if revision == created_revision
+        ),
+        "the batch waits in the pipeline, got {pending:?}"
+    );
+    let partition = owner.plane.partitions().get_mut_by_ns(&namespace).unwrap();
+    partition.consensus().advance_commit_max(op);
+    partition.commit_journal(&config).await;
+    let settled = ask(namespace).await;
+    assert!(
+        matches!(
+            settled,
+            PartitionReadReply::Uncommitted { pending: false, .. }
+        ),
+        "the batch committed, got {settled:?}"
+    );
+    let absent = ask(IggyNamespace::new(0, 0, 1)).await;
+    assert!(
+        matches!(absent, PartitionReadReply::NotFound),
+        "no copy of the partition here, got {absent:?}"
+    );
+}
+
+#[compio::test]
 async fn given_deleted_history_when_retirement_read_names_old_incarnation_should_refuse_replacement()
  {
     const ORIGINAL_REVISION: u64 = 7;

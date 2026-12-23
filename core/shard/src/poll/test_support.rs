@@ -29,7 +29,8 @@ use iggy_binary_protocol::requests::partitions::{
     InstallConsumerGroupOwnerRequest, TransitionPartitionHistoryRequest,
 };
 use iggy_binary_protocol::{
-    AckLevel, Command, Operation, RoutedRequestHeader, WireConsumer, WireEncode, WireIdentifier,
+    AckLevel, Command, Operation, ReplyHeader, RoutedRequestHeader, WireConsumer, WireEncode,
+    WireIdentifier,
 };
 use iggy_common::{IggyByteSize, PartitionStats, variadic};
 use message_bus::MessageBus;
@@ -39,6 +40,7 @@ use metadata::stm::user::Users;
 use partitions::{
     IggyPartition, Partition, PartitionPathLayout, PartitionsConfig, PollingConsumer,
 };
+use server_common::Message;
 use server_common::send_messages::{
     IggyMessage, IggyMessageHeader, IggyMessages, SendMessagesOwned,
 };
@@ -164,6 +166,29 @@ pub(super) async fn commit_messages<B: MessageBus + Clone>(
     payloads: &[&str],
     (request, metadata_watermark): (u64, u64),
 ) {
+    let (op, append_result) = prepare_messages(
+        partition,
+        namespace,
+        payloads,
+        (request, metadata_watermark),
+    )
+    .await;
+    partition.consensus().advance_commit_max(op);
+    partition.commit_journal(config).await;
+    assert!(
+        matches!(append_result.now_or_never(), Some(Ok(_))),
+        "fixture append was committed"
+    );
+}
+
+/// The prepare of [`commit_messages`] without its commit: the batch waits in
+/// the pipeline of the primary. Returns its op and the receiver of its reply.
+pub(super) async fn prepare_messages<B: MessageBus + Clone>(
+    partition: &mut IggyPartition<B>,
+    namespace: IggyNamespace,
+    payloads: &[&str],
+    (request, metadata_watermark): (u64, u64),
+) -> (u64, consensus::Receiver<Message<ReplyHeader>>) {
     assert!(!payloads.is_empty(), "fixture requires messages");
     let mut messages = IggyMessages::with_capacity(payloads.len());
     for (index, payload) in payloads.iter().enumerate() {
@@ -199,12 +224,7 @@ pub(super) async fn commit_messages<B: MessageBus + Clone>(
         op,
         "fixture append was prepared"
     );
-    partition.consensus().advance_commit_max(op);
-    partition.commit_journal(config).await;
-    assert!(
-        matches!(append_result.now_or_never(), Some(Ok(_))),
-        "fixture append was committed"
-    );
+    (op, append_result)
 }
 
 /// The client of a [`store_consumer_offset`] of a standalone consumer, apart

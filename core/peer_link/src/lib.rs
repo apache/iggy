@@ -54,7 +54,9 @@ mod tests;
 
 pub use assemble::{AssembleError, BatchAssembler};
 pub use error::{LinkError, SettingsError};
-pub use fetch::{FetchRequest, FetchStart, FetchTarget, FetchedBatch, FetchedPartition};
+pub use fetch::{
+    FetchRequest, FetchStart, FetchTarget, FetchedBatch, FetchedPartition, ServedPartition,
+};
 pub use link::{PartitionTarget, PeerLink, PeerNode, ReplySource};
 pub use routes::{PartitionKey, PartitionRoute};
 pub use session::PeerSession;

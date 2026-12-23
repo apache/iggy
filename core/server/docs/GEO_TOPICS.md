@@ -2125,6 +2125,13 @@ For each partition of each `geo_link` topic that the lost cluster held:
   peer again before it stores its record. A shadow that now ends past the cutover, as one does
   when batches on their way at the first question commit later, or a peer that no longer
   answers, stops the attempt, and the next check plans the partition again.
+- **A read of a shadow tells only what it committed.** A node whose copy of the shadow partition
+  holds a batch that it prepared and did not commit yet does not name the partition, and the
+  recovery takes where a shadow ends only from a read at a node that named it. So a shadow
+  whose primary holds such batches gives no answer until they commit or its group drops them,
+  as when its backups answer heartbeats and withhold their acknowledgements. A batch that
+  commits later is never past the cutover, and the recovery waits meanwhile as for a peer it
+  cannot reach.
 - **Until every peer answers**, the recovery waits. A peer that cannot be reached, or whose
   shadow partition cannot serve the read yet, may hold the longest tail, and a partition that
   restarts below what a shadow holds writes other messages at offsets that shadow already

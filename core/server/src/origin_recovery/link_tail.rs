@@ -39,6 +39,11 @@
 //! that cluster for a while, see [`shard::peers::RECOVERY_PROBE_FENCE`]. The
 //! recovery asks again before it stores its record, see [`confirms`]: a
 //! shadow that moved past the cutover since stops the attempt.
+//!
+//! A read tells only what the shadow committed, and a batch its primary
+//! prepared can commit after the recovery. A node whose copy holds such a
+//! batch does not name the shadow, so the recovery takes the end of a read
+//! only from a node that named it, see [`answer_of_served`].
 
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -53,6 +58,7 @@ use iggy_object_store::{KeyLayout, ObjectStore, ObjectStoreError};
 use partitions::{TailPage, TailPageWriter};
 use peer_link::{
     BatchAssembler, FetchRequest, FetchStart, FetchTarget, FetchedPartition, LinkError,
+    ServedPartition,
 };
 use shard::peer_links::PeerLinks;
 
@@ -195,15 +201,18 @@ pub(super) async fn probe(links: &PeerLinks, origin: &str, target: &TailTarget) 
         Ok(verified) => verified,
         Err(unusable) => return PeerAnswer::NoAnswer(unusable.to_string()),
     };
-    let held = match verified
+    let replies = match verified
         .link()
         .call_each_node(GET_SHADOW_PARTITION_CODE, |_| target.shadow.clone())
         .await
     {
-        Ok(replies) => held_of(replies),
-        Err(error) => Err(error.into()),
+        Ok(replies) => replies,
+        Err(error) => {
+            links.note_failure(origin, &error);
+            return PeerAnswer::NoAnswer(error.to_string());
+        }
     };
-    let answer = match held {
+    let answer = match held_of(&replies) {
         Ok(ShadowPartitionResponse::NotHeld) => PeerAnswer::Holds {
             end: target.store_end,
             shadow: None,
@@ -219,10 +228,10 @@ pub(super) async fn probe(links: &PeerLinks, origin: &str, target: &TailTarget) 
                 incarnation,
             };
             let request = target.request(shadow, target.store_end, READ_BYTES);
-            match verified.link().fetch(&request).await {
+            match verified.link().fetch_served(&request).await {
                 Ok(partitions) => partitions.first().map_or_else(
                     || PeerAnswer::NoAnswer("the peer answered for no partition".to_owned()),
-                    |partition| answer_of(partition, target.store_end, shadow),
+                    |read| answer_of_served(&replies, read, target.store_end, shadow),
                 ),
                 Err(error) => {
                     links.note_failure(origin, &error);
@@ -243,6 +252,10 @@ pub(super) async fn probe(links: &PeerLinks, origin: &str, target: &TailTarget) 
     }
 }
 
+/// What one node of a peer answered to the question where it holds a
+/// shadow, by the node's client address.
+type NodeReply = (SocketAddr, Result<ShadowPartitionResponse, LinkError>);
+
 /// Why the nodes of a peer did not say where it holds a shadow.
 #[derive(Debug, thiserror::Error)]
 enum HeldError {
@@ -261,9 +274,7 @@ enum HeldError {
 /// [`HeldError::Disagree`] when two nodes name different shadows, else the
 /// error of a node that refused the question, or of one that could not be
 /// reached, when no node holds the shadow.
-fn held_of(
-    replies: Vec<(SocketAddr, Result<ShadowPartitionResponse, LinkError>)>,
-) -> Result<ShadowPartitionResponse, HeldError> {
+fn held_of(replies: &[NodeReply]) -> Result<ShadowPartitionResponse, HeldError> {
     let mut held = None;
     let mut not_held = false;
     let mut unreached = None;
@@ -271,18 +282,18 @@ fn held_of(
     for (_, reply) in replies {
         match reply {
             Ok(response @ ShadowPartitionResponse::Held { .. }) => {
-                if held.is_some_and(|known| known != response) {
+                if held.is_some_and(|known| known != *response) {
                     return Err(HeldError::Disagree);
                 }
-                held = Some(response);
+                held = Some(*response);
             }
             Ok(ShadowPartitionResponse::NotHeld) => not_held = true,
             Err(
                 error @ (LinkError::Unreachable | LinkError::ConnectionLost | LinkError::Timeout),
             ) => {
-                unreached = unreached.or(Some(error));
+                unreached = unreached.or_else(|| Some(error.clone()));
             }
-            Err(error) => refused = refused.or(Some(error)),
+            Err(error) => refused = refused.or_else(|| Some(error.clone())),
         }
     }
     if let Some(held) = held {
@@ -389,6 +400,36 @@ pub(super) async fn pull<S: ObjectStore>(
     pages.finish(store, layout).await.map_err(PullError::Store)
 }
 
+/// What `read`, a read of `shadow` from `store_end` on, says of it, given
+/// `replies`, what each node of the peer answered before to where it holds
+/// the shadow.
+///
+/// A read tells where the shadow ends only when the node that served it
+/// named the shadow first. A node refuses to name it while its copy holds a
+/// batch that it prepared and did not commit, and the read of a primary
+/// that holds one reports only what committed, below a batch that can
+/// commit after the recovery.
+fn answer_of_served(
+    replies: &[NodeReply],
+    read: &ServedPartition,
+    store_end: u64,
+    shadow: ShadowPartition,
+) -> PeerAnswer {
+    let named = read.node.is_some_and(|node| {
+        replies.iter().any(|(address, reply)| {
+            *address == node && matches!(reply, Ok(ShadowPartitionResponse::Held { .. }))
+        })
+    });
+    if read.partition.status.is_ok() && !named {
+        return PeerAnswer::NoAnswer(
+            "the node that served the read of the shadow did not name it, so it may hold batches \
+             it did not commit"
+                .to_owned(),
+        );
+    }
+    answer_of(&read.partition, store_end, shadow)
+}
+
 /// What the read of one partition of `shadow` says of it from `store_end`
 /// on.
 fn answer_of(partition: &FetchedPartition, store_end: u64, shadow: ShadowPartition) -> PeerAnswer {
@@ -464,7 +505,10 @@ fn failed(error: &LinkError, store_end: u64) -> PeerAnswer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use iggy_binary_protocol::batch::{BATCH_HEADER_SIZE, BATCH_MESSAGE_HEADER_SIZE, BatchHeader};
     use iggy_binary_protocol::primitives::partition_history::PartitionContext;
+    use peer_link::FetchedBatch;
+    use server_common::iobuf::Owned;
 
     const STORE_END: u64 = 100;
     const SHADOW: ShadowPartition = ShadowPartition {
@@ -656,6 +700,80 @@ mod tests {
         );
     }
 
+    /// One batch record of `count` messages from `base_offset`, with the
+    /// layout a read returns and no checksum.
+    fn batch(base_offset: u64, count: u32) -> FetchedBatch {
+        let mut blob = Vec::new();
+        for delta in 0..count {
+            let mut frame = vec![0_u8; BATCH_MESSAGE_HEADER_SIZE];
+            frame[8..24].copy_from_slice(&u128::from(base_offset + u64::from(delta)).to_le_bytes());
+            frame[24..28].copy_from_slice(&delta.to_le_bytes());
+            frame[36..40].copy_from_slice(&1_u32.to_le_bytes());
+            frame.push(b'm');
+            blob.extend_from_slice(&frame);
+        }
+        let mut header = BatchHeader::new(
+            1,
+            1_000,
+            u64::try_from(BATCH_HEADER_SIZE + blob.len()).unwrap(),
+            count,
+        );
+        header.base_offset = base_offset;
+        let mut record = vec![0_u8; BATCH_HEADER_SIZE];
+        header.encode_into(&mut record);
+        record.extend_from_slice(&blob);
+        let mut buffer = Owned::zeroed(FetchedBatch::HEADER_ROOM);
+        buffer.extend_from_slice(&record);
+        FetchedBatch::from_buffer(buffer).unwrap()
+    }
+
+    #[test]
+    fn given_a_read_at_a_node_that_did_not_name_the_shadow_when_judging_should_wait_for_what_it_did_not_commit()
+     {
+        // The primary of the shadow committed up to 110 and holds the
+        // batches from 110 up to 120 prepared. It refuses to say where it
+        // holds the shadow while they wait, and a backup names it.
+        let held = ShadowPartitionResponse::Held {
+            stream_id: SHADOW.stream_id,
+            topic_id: SHADOW.topic_id,
+            incarnation: SHADOW.incarnation,
+        };
+        let primary = SocketAddr::from(([127, 0, 0, 1], 1));
+        let backup = SocketAddr::from(([127, 0, 0, 1], 2));
+        let replies = [
+            (
+                primary,
+                Err(LinkError::Transient(IggyError::TransientNotAccepted)),
+            ),
+            (backup, Ok(held)),
+        ];
+        let read = |node| ServedPartition {
+            partition: FetchedPartition {
+                partition_id: 1,
+                status: Ok(()),
+                current_offset: 109,
+                next_offset: 110,
+                messages_count: 10,
+                context: PartitionContext::default(),
+                batches: vec![batch(STORE_END, 10)],
+            },
+            node: Some(node),
+        };
+
+        let at_primary = answer_of_served(&replies, &read(primary), STORE_END, SHADOW);
+        assert!(
+            matches!(at_primary, PeerAnswer::NoAnswer(_)),
+            "{at_primary:?}"
+        );
+        assert_eq!(choose(&[at_primary], STORE_END, false), TailChoice::Wait);
+
+        let named = [(primary, Ok(held)), (backup, Ok(held))];
+        assert_eq!(
+            answer_of_served(&named, &read(primary), STORE_END, SHADOW),
+            holds(110)
+        );
+    }
+
     #[test]
     fn given_answers_after_the_tail_was_taken_when_confirming_should_refuse_a_shadow_past_the_cutover()
      {
@@ -683,26 +801,26 @@ mod tests {
         let node = |port: u16| SocketAddr::from(([127, 0, 0, 1], port));
         let refused = || Err(LinkError::Transient(IggyError::TransientNotAccepted));
 
-        let lagging = held_of(vec![
+        let lagging = held_of(&[
             (node(1), Ok(ShadowPartitionResponse::NotHeld)),
             (node(2), refused()),
             (node(3), Ok(held)),
         ]);
-        let held_nowhere = held_of(vec![
+        let held_nowhere = held_of(&[
             (node(1), Ok(ShadowPartitionResponse::NotHeld)),
             (node(2), Err(LinkError::Unreachable)),
         ]);
-        let unsure = held_of(vec![
+        let unsure = held_of(&[
             (node(1), Ok(ShadowPartitionResponse::NotHeld)),
             (node(2), refused()),
         ]);
-        let unreached = held_of(vec![(node(1), Err(LinkError::Timeout))]);
+        let unreached = held_of(&[(node(1), Err(LinkError::Timeout))]);
         let other = ShadowPartitionResponse::Held {
             stream_id: 4,
             topic_id: 2,
             incarnation: 4,
         };
-        let disagree = held_of(vec![(node(1), Ok(held)), (node(2), Ok(other))]);
+        let disagree = held_of(&[(node(1), Ok(held)), (node(2), Ok(other))]);
 
         assert_eq!(lagging.unwrap(), held);
         assert_eq!(held_nowhere.unwrap(), ShadowPartitionResponse::NotHeld);

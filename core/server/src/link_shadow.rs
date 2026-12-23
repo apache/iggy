@@ -34,16 +34,29 @@ use journal::{Journal, JournalHandle};
 use metadata::impls::metadata::StreamsFrontend;
 use metadata::stm::stream::StreamsInner;
 use server_common::Message;
+use server_common::sharding::IggyNamespace;
+use shard::{PartitionRead, PartitionReadReply};
+use tracing::debug;
 
 use crate::shell::{ShellBus, ShellShard};
 
 /// Answer a `GetShadowPartition` request of the user `user_id`.
 ///
+/// The asker restarts the partition past where the shadow ends, which a read
+/// of the shadow's primary tells it, and a read tells only what committed. So
+/// a node whose copy of the shadow partition holds a batch it did not commit
+/// yet refuses to name the partition: the asker reads at the node that leads
+/// the shadow partition only once that node named it, see
+/// [`PartitionRead::Uncommitted`].
+///
 /// # Errors
 /// [`IggyError::InvalidCommand`] for a body that does not decode,
-/// [`IggyError::Unauthenticated`] without a user, and
-/// [`IggyError::Unauthorized`] when the user may not poll the shadow topic.
-pub fn build_shadow_partition_response<B, MJ, S, SB>(
+/// [`IggyError::Unauthenticated`] without a user,
+/// [`IggyError::Unauthorized`] when the user may not poll the shadow topic,
+/// and [`IggyError::TransientNotAccepted`] while this node cannot tell yet
+/// whether the shadow holds the asker's log, or while its copy of the
+/// partition holds a batch it did not commit.
+pub async fn build_shadow_partition_response<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     body: &[u8],
     user_id: Option<u32>,
@@ -57,12 +70,61 @@ where
 {
     let request =
         GetShadowPartitionRequest::decode_from(body).map_err(|_| IggyError::InvalidCommand)?;
+    let response = shadow_partition_response(shard, &request, user_id)?;
+    let ShadowPartitionResponse::Held {
+        stream_id,
+        topic_id,
+        incarnation,
+    } = response
+    else {
+        return Ok(response);
+    };
+    let namespace = IggyNamespace::new(
+        usize::try_from(stream_id).map_err(|_| IggyError::InvalidCommand)?,
+        usize::try_from(topic_id).map_err(|_| IggyError::InvalidCommand)?,
+        usize::try_from(request.partition_id).map_err(|_| IggyError::InvalidCommand)?,
+    );
+    match shard
+        .partition_read(namespace, PartitionRead::Uncommitted)
+        .await
+    {
+        // This node stores no copy of the partition, so it never serves the
+        // read of the asker.
+        Some(PartitionReadReply::NotFound) => Ok(response),
+        Some(PartitionReadReply::Uncommitted {
+            pending: false,
+            created_revision,
+        }) if created_revision == incarnation => Ok(response),
+        _ => {
+            debug!(
+                namespace_raw = namespace.inner(),
+                "the copy of a shadow partition that a recovery asks about may hold a batch it \
+                 did not commit"
+            );
+            Err(IggyError::TransientNotAccepted)
+        }
+    }
+}
+
+/// What metadata answers to `request`, with the probe of the asker noted.
+fn shadow_partition_response<B, MJ, S, SB>(
+    shard: &Rc<ShellShard<B, MJ, S, SB>>,
+    request: &GetShadowPartitionRequest,
+    user_id: Option<u32>,
+) -> Result<ShadowPartitionResponse, IggyError>
+where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
     let user_id = user_id.ok_or(IggyError::Unauthenticated)?;
     let metadata = shard.plane.metadata();
     let held = metadata
         .mux_stm
         .streams()
-        .read(|inner| shadow_partition(inner, &request));
+        .read(|inner| shadow_partition(inner, request));
     let Some(ShadowHeld {
         stream_id,
         topic_id,

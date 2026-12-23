@@ -851,6 +851,10 @@ pub enum PartitionRead {
         /// Oldest sealed segments that the client asked to delete.
         count: u32,
     },
+    /// Whether the replica holds a prepare it has not committed yet, or a
+    /// request queued for its pipeline. The owner answers at once, and a
+    /// node that stores no copy of the partition answers `NotFound`.
+    Uncommitted,
 }
 
 /// The group whose external offset an [`PartitionRead::ExternalGroupOffsetOnPrimary`] returns.
@@ -862,62 +866,6 @@ pub enum ExternalGroupRead {
     /// shadow topic, a position that another datacenter published for its
     /// external offsets answers it.
     Missing(String),
-}
-
-impl PartitionRead {
-    pub(crate) const fn requires_primary(&self) -> bool {
-        matches!(
-            self,
-            Self::PollOnPrimary { .. }
-                | Self::UnboundPollOnPrimary { .. }
-                | Self::ConsumerOffsetOnPrimary { .. }
-                | Self::ExternalGroupOffsetOnPrimary { .. }
-                | Self::ResolveSegmentDeleteOffset { .. }
-        )
-    }
-
-    /// The consumer whose messages the read polls, `None` for any other
-    /// read.
-    #[must_use]
-    pub(crate) const fn polling_consumer(&self) -> Option<PollingConsumer> {
-        match self {
-            Self::PollOnPrimary { consumer, .. }
-            | Self::UnboundPollOnPrimary { consumer, .. }
-            | Self::Poll { consumer, .. } => Some(*consumer),
-            Self::Primary
-            | Self::PrimaryNow
-            | Self::DeferredPoll(_)
-            | Self::SessionsRetired { .. }
-            | Self::RetirementDebt { .. }
-            | Self::ConsumerOffset { .. }
-            | Self::ConsumerOffsetOnPrimary { .. }
-            | Self::ConsumerOffsetsOnPrimary { .. }
-            | Self::ExternalGroupOffsetOnPrimary { .. }
-            | Self::GroupOffsetState { .. }
-            | Self::ResolveSegmentDeleteOffset { .. } => None,
-        }
-    }
-
-    /// Whether the read returns polled messages or a stored consumer offset.
-    #[must_use]
-    pub(crate) const fn reads_messages_or_offset(&self) -> bool {
-        match self {
-            Self::DeferredPoll(_)
-            | Self::ConsumerOffset { .. }
-            | Self::ConsumerOffsetOnPrimary { .. }
-            | Self::ConsumerOffsetsOnPrimary { .. }
-            | Self::ExternalGroupOffsetOnPrimary { .. }
-            | Self::PollOnPrimary { .. }
-            | Self::UnboundPollOnPrimary { .. }
-            | Self::Poll { .. } => true,
-            Self::Primary
-            | Self::PrimaryNow
-            | Self::SessionsRetired { .. }
-            | Self::RetirementDebt { .. }
-            | Self::GroupOffsetState { .. }
-            | Self::ResolveSegmentDeleteOffset { .. } => false,
-        }
-    }
 }
 
 /// The limits of a hold that a read carries to its owner, see
@@ -1040,6 +988,14 @@ pub enum PartitionReadReply {
         up_to_offset: Option<u64>,
         /// Whether the answer is transient, see above.
         lagging: bool,
+        /// The incarnation that answered.
+        created_revision: u64,
+    },
+    /// Reply to [`PartitionRead::Uncommitted`].
+    Uncommitted {
+        /// Whether the replica holds a prepare it has not committed, or a
+        /// request queued for its pipeline.
+        pending: bool,
         /// The incarnation that answered.
         created_revision: u64,
     },
