@@ -37,8 +37,9 @@
 //!    with its plan, one partition after the other, so it holds one page of
 //!    one tail at a time. A plan that an earlier attempt stored for the same
 //!    segments and cutover is taken as it is. Then it stores each other
-//!    plan, the report of what it took and dropped, and the
-//!    [`RecoveryRecord`] that retires the cluster with a cutover per
+//!    plan, asks every peer of each `geo_link` partition again where its
+//!    shadow ends, and stores the report of what it took and dropped and
+//!    the [`RecoveryRecord`] that retires the cluster with a cutover per
 //!    partition. No node reads a plan before that record names this
 //!    cluster.
 //! 3. Restores the streams and geo topics into metadata, at their ids and
@@ -58,7 +59,7 @@
 //! cluster, and a restore commits as a no-op.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use configs::geo::GeoConfig;
 use consensus::MetadataHandle;
@@ -91,14 +92,24 @@ use partitions::{
 };
 use serde::Serialize;
 use shard::peer_links::PeerLinks;
+use shard::peers::RECOVERY_PROBE_FENCE;
 use tracing::{info, warn};
 
 use crate::shell::ServerShard;
-use link_tail::{PeerAnswer, PullError, TailChoice, TailTarget};
+use link_tail::{Confirmation, PeerAnswer, PullError, TailChoice, TailTarget};
 
+#[cfg(test)]
+mod confirm_tests;
 #[cfg(test)]
 mod leftover_tests;
 mod link_tail;
+
+/// The longest that the pass which asks every peer again before the record
+/// may take. A question stops the bucket catch-up of a peer's shadows of the
+/// retired cluster for [`RECOVERY_PROBE_FENCE`], and what is left of that
+/// covers the record, the restore of metadata, the claim of the root and
+/// the peer's next check of the root after the claim, a minute at most.
+const ASK_AGAIN_MAX: Duration = RECOVERY_PROBE_FENCE.saturating_sub(Duration::from_mins(3));
 
 /// What `[geo]` asks of a recovery.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -144,6 +155,13 @@ pub enum OriginRecoveryError {
         cutover: u64,
         peers: String,
     },
+    #[error(
+        "the recovery took {took:?} to ask the linked peers again, more than the {max:?} that \
+         leaves it time to claim the root before a peer's shadows catch up from the bucket \
+         again. The recovery plans the partitions again at the next check",
+        max = ASK_AGAIN_MAX
+    )]
+    LinkFenceLapsed { took: Duration },
     #[error("the geo_link partition {prefix:?} cannot be planned: {reason}")]
     LinkPlan {
         prefix: ObjectPrefix,
@@ -422,26 +440,17 @@ impl OriginRecovery {
                 delete_plan(store, layout, successor_cluster_uid, &recovery.plan.prefix).await?;
             }
         }
-        for partition in &linked {
-            self.confirm_linked(&links, partition).await?;
-        }
-        let report = self.report(
-            successor_cluster_uid,
-            now,
-            &scan,
-            &topics,
-            &recoveries,
-            &linked,
-        );
-        self.fence_and_report(
-            store,
-            layout,
-            successor_cluster_uid,
-            now,
-            (&recoveries, &linked),
-            &report,
-        )
-        .await?;
+        let report = self
+            .confirm_and_fence(
+                (store, layout),
+                (successor_cluster_uid, now),
+                (&scan, &topics),
+                (&recoveries, &mut linked),
+                async |origin: &str, target: &TailTarget| {
+                    ask_peer((&links, layout), origin, target).await
+                },
+            )
+            .await?;
         restore_metadata(shard, retired, &self.origin, &streams, &topics).await?;
         StoreIdentity {
             cluster_uid: successor_cluster_uid,
@@ -734,15 +743,7 @@ impl OriginRecovery {
         };
         let mut peers = Vec::with_capacity(origins.len());
         for origin in origins {
-            let answer = if links.is_configured(origin) {
-                link_tail::probe(links, origin, &target).await
-            } else {
-                PeerAnswer::NoAnswer(
-                    "the store records that it pulled the topic, and this cluster has no link \
-                     settings for it"
-                        .to_owned(),
-                )
-            };
+            let answer = ask_peer((links, layout), origin, &target).await;
             peers.push((origin.clone(), answer));
         }
         let answers: Vec<PeerAnswer> = peers.iter().map(|(_, answer)| answer.clone()).collect();
@@ -866,31 +867,70 @@ impl OriginRecovery {
         })
     }
 
-    /// Ask each peer of `linked` again where its shadow ends, now that the
-    /// tail is taken. A shadow can take batches that were on their way when
-    /// the probe asked, and a partition that restarts below what a shadow
-    /// holds writes other messages at offsets that shadow took.
+    /// Ask each peer of every partition of `linked` again, through `ask`,
+    /// where its shadow ends, see [`Self::confirm_linked`], then fence the
+    /// retired cluster with the record and store the report.
+    ///
+    /// A question stops a peer's bucket catch-up for
+    /// [`RECOVERY_PROBE_FENCE`], and every partition is asked again within
+    /// this pass, so each shadow stays where the pass found it until the
+    /// fence of its peer, renewed by the question, lapses. The pass must
+    /// leave time for the record, the restore and the claim.
+    ///
+    /// # Errors
+    /// [`OriginRecoveryError::LinkTailMoved`] and
+    /// [`OriginRecoveryError::LinkFenceLapsed`] before the record is stored.
+    /// The next attempt plans the partitions again.
+    async fn confirm_and_fence<S: ObjectStore>(
+        &self,
+        (store, layout): (&S, &KeyLayout),
+        (successor_cluster_uid, now): (u128, IggyTimestamp),
+        (scan, topics): (&FreshScan, &[RetiredTopic]),
+        (recoveries, linked): (&[PartitionRecovery], &mut [LinkedRecovery]),
+        mut ask: impl AsyncFnMut(&str, &TailTarget) -> PeerAnswer,
+    ) -> Result<RecoveryReport, OriginRecoveryError> {
+        let asked_again_at = Instant::now();
+        for partition in linked.iter_mut() {
+            self.confirm_linked(partition, &mut ask).await?;
+        }
+        asked_again_in_time(asked_again_at.elapsed())?;
+        let report = self.report(successor_cluster_uid, now, scan, topics, recoveries, linked);
+        self.fence_and_report(
+            store,
+            layout,
+            successor_cluster_uid,
+            now,
+            (recoveries, linked),
+            &report,
+        )
+        .await?;
+        Ok(report)
+    }
+
+    /// Ask each peer of `linked` again, through `ask`, where its shadow
+    /// ends, now that the tail is taken. A shadow can take batches that were
+    /// on their way when the probe asked, and a partition that restarts below
+    /// what a shadow holds writes other messages at offsets that shadow took.
+    /// A loss that the operator accepts now and that the probe did not see
+    /// is reported as accepted.
     ///
     /// # Errors
     /// [`OriginRecoveryError::LinkTailMoved`] when a shadow ends past the
-    /// cutover now, or a peer gives no answer and the operator does not
-    /// accept the link loss. The next attempt plans the partition again.
+    /// cutover now, or a peer may hold offsets past it whose loss the
+    /// operator does not accept, see [`link_tail::confirmation`].
     async fn confirm_linked(
         &self,
-        links: &PeerLinks,
-        linked: &LinkedRecovery,
+        linked: &mut LinkedRecovery,
+        ask: &mut impl AsyncFnMut(&str, &TailTarget) -> PeerAnswer,
     ) -> Result<(), OriginRecoveryError> {
         let cutover = linked.plan.cutover();
         let mut moved = Vec::new();
         for (origin, _) in &linked.peers {
-            // A peer without link settings gave no answer to the first probe
-            // either, and only an accepted link loss let the recovery go on.
-            if !links.is_configured(origin) {
-                continue;
-            }
-            let answer = link_tail::probe(links, origin, &linked.target).await;
-            if !link_tail::confirms(&answer, cutover, self.accept_link_loss) {
-                moved.push((origin.clone(), answer));
+            let answer = ask(origin.as_str(), &linked.target).await;
+            match link_tail::confirmation(&answer, cutover, self.accept_link_loss) {
+                Confirmation::Holds => {}
+                Confirmation::LossAccepted => linked.link_loss_accepted = true,
+                Confirmation::Moved => moved.push((origin.clone(), answer)),
             }
         }
         if moved.is_empty() {
@@ -902,6 +942,40 @@ impl OriginRecovery {
                 peers: describe_peers(&moved),
             })
         }
+    }
+}
+
+/// Ask the peer `origin` where its shadow of `target` ends. A peer that the
+/// store records as a puller of the topic, and that this cluster has no link
+/// settings for, gives no answer.
+async fn ask_peer(
+    (links, layout): (&PeerLinks, &KeyLayout),
+    origin: &str,
+    target: &TailTarget,
+) -> PeerAnswer {
+    if links.is_configured(origin) {
+        return link_tail::probe(links, origin, target).await;
+    }
+    let topic = TopicKey {
+        stream_id: target.shadow.stream_id,
+        topic_id: target.shadow.topic_id,
+        created_revision: target.shadow.created_revision,
+    };
+    PeerAnswer::NoAnswer(format!(
+        "the store records under {} that it pulled the topic, and this cluster has no link \
+         settings for it. Add them, or delete that object once the peer holds no shadow of the \
+         topic",
+        layout.puller_key(&topic, origin)
+    ))
+}
+
+/// Whether the pass that asked every peer again before the record, which
+/// took `took`, leaves time to claim the root, see [`ASK_AGAIN_MAX`].
+fn asked_again_in_time(took: Duration) -> Result<(), OriginRecoveryError> {
+    if took > ASK_AGAIN_MAX {
+        Err(OriginRecoveryError::LinkFenceLapsed { took })
+    } else {
+        Ok(())
     }
 }
 

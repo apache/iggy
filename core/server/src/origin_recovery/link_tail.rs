@@ -37,7 +37,7 @@
 //! Every node of a peer hears the question, and a node that reads the
 //! retired cluster's bucket takes nothing more from it into the shadows of
 //! that cluster for a while, see [`shard::peers::RECOVERY_PROBE_FENCE`]. The
-//! recovery asks again before it stores its record, see [`confirms`]: a
+//! recovery asks again before it stores its record, see [`confirmation`]: a
 //! shadow that moved past the cutover since stops the attempt.
 //!
 //! A read tells only what the shadow committed, and a batch its primary
@@ -184,13 +184,38 @@ pub(super) fn choose(answers: &[PeerAnswer], store_end: u64, accept_link_loss: b
     }
 }
 
-/// Whether `answer`, a peer's answer after the tail was taken, still allows
-/// the partition to restart at `cutover`: its shadow holds nothing past it,
-/// or it gave no answer and the operator accepts the loss of what it holds.
-pub(super) const fn confirms(answer: &PeerAnswer, cutover: u64, accept_link_loss: bool) -> bool {
-    match answer {
-        PeerAnswer::Holds { end, .. } | PeerAnswer::Gap { end, .. } => *end <= cutover,
-        PeerAnswer::NoAnswer(_) => accept_link_loss,
+/// What a peer's answer after the tail was taken says of the cutover.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Confirmation {
+    /// The shadow holds nothing past the cutover.
+    Holds,
+    /// The peer gave no answer, or its shadow cannot continue the log and
+    /// goes on past the cutover, and the operator accepts the loss of what
+    /// it holds.
+    LossAccepted,
+    /// The shadow continues the log past the cutover, or it may hold
+    /// offsets past it whose loss the operator does not accept.
+    Moved,
+}
+
+/// What `answer`, a peer's answer after the tail was taken, says of a
+/// partition that restarts at `cutover`. It accepts what [`choose`] went on
+/// with, so the same answers again confirm the same cutover.
+pub(super) const fn confirmation(
+    answer: &PeerAnswer,
+    cutover: u64,
+    accept_link_loss: bool,
+) -> Confirmation {
+    let settled = match answer {
+        PeerAnswer::Holds { end, .. } if *end > cutover => return Confirmation::Moved,
+        PeerAnswer::Holds { .. } => true,
+        PeerAnswer::Gap { end, .. } => *end <= cutover,
+        PeerAnswer::NoAnswer(_) => false,
+    };
+    match (settled, accept_link_loss) {
+        (true, _) => Confirmation::Holds,
+        (false, true) => Confirmation::LossAccepted,
+        (false, false) => Confirmation::Moved,
     }
 }
 
@@ -267,8 +292,10 @@ enum HeldError {
 
 /// Where the nodes of a peer hold the shadow of a partition, from the reply
 /// of each. A node that holds it answers for the peer, so a node whose
-/// metadata lags cannot hide it. The peer holds none only when no node
-/// refused the question and one node at least says so.
+/// metadata lags cannot hide it from a node that answers. The peer holds
+/// none when no node refused the question and one node at least says so,
+/// also when the others could not be reached: a node that lags then hides
+/// a shadow that only the unreached nodes name.
 ///
 /// # Errors
 /// [`HeldError::Disagree`] when two nodes name different shadows, else the
@@ -778,16 +805,61 @@ mod tests {
     fn given_answers_after_the_tail_was_taken_when_confirming_should_refuse_a_shadow_past_the_cutover()
      {
         let cutover = 150;
+        let gap = |end| PeerAnswer::Gap { first: 120, end };
         for accept_link_loss in [false, true] {
-            assert!(confirms(&holds(cutover), cutover, accept_link_loss));
-            assert!(confirms(&holds(STORE_END), cutover, accept_link_loss));
-            assert!(!confirms(&holds(cutover + 1), cutover, accept_link_loss));
-            let gap = |end| PeerAnswer::Gap { first: 120, end };
-            assert!(confirms(&gap(cutover), cutover, accept_link_loss));
-            assert!(!confirms(&gap(cutover + 1), cutover, accept_link_loss));
+            for settled in [holds(cutover), holds(STORE_END), gap(cutover)] {
+                assert_eq!(
+                    confirmation(&settled, cutover, accept_link_loss),
+                    Confirmation::Holds,
+                    "{settled:?}"
+                );
+            }
+            assert_eq!(
+                confirmation(&holds(cutover + 1), cutover, accept_link_loss),
+                Confirmation::Moved
+            );
         }
-        assert!(!confirms(&no_answer(), cutover, false));
-        assert!(confirms(&no_answer(), cutover, true));
+        for unsettled in [gap(cutover + 1), no_answer()] {
+            assert_eq!(
+                confirmation(&unsettled, cutover, false),
+                Confirmation::Moved,
+                "{unsettled:?}"
+            );
+            assert_eq!(
+                confirmation(&unsettled, cutover, true),
+                Confirmation::LossAccepted,
+                "{unsettled:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn given_the_answers_that_a_choice_went_on_with_when_the_peers_give_them_again_should_confirm_its_cutover()
+     {
+        let gap_past_the_tail = PeerAnswer::Gap {
+            first: 130,
+            end: 160,
+        };
+        for (answers, accept_link_loss) in [
+            (vec![holds(120), holds(STORE_END)], false),
+            (vec![holds(120), gap_past_the_tail.clone()], true),
+            (vec![holds(120), no_answer()], true),
+            (vec![holds(STORE_END), gap_past_the_tail.clone()], true),
+            (vec![no_answer(), gap_past_the_tail], true),
+        ] {
+            let cutover = match choose(&answers, STORE_END, accept_link_loss) {
+                TailChoice::Pull { end, .. } => end,
+                TailChoice::Nothing | TailChoice::AcceptLoss => STORE_END,
+                TailChoice::Wait => panic!("the choice of {answers:?} waits"),
+            };
+            for answer in &answers {
+                assert_ne!(
+                    confirmation(answer, cutover, accept_link_loss),
+                    Confirmation::Moved,
+                    "{answer:?} of {answers:?} at the cutover {cutover}"
+                );
+            }
+        }
     }
 
     #[test]
