@@ -23,7 +23,9 @@
 //! prefix and at the origin's offsets. Such a partition takes no send and
 //! keeps no chain. It uploads, evicts, retains and deletes nothing: only a
 //! newer manifest adds segments at the end of its log, drops them from the
-//! front, or lists one segment in the place of several.
+//! front, or lists one segment in the place of several. Only a committed
+//! rewind drops segments from the end, when the origin's successor took
+//! over its store in an origin recovery, see [`crate::peer_manifests`].
 //!
 //! An origin that places its batches merges small segments into one, which
 //! holds the bytes of its sources back to back under a key of its own. The
@@ -104,6 +106,9 @@ pub struct PeerManifestApplied {
     /// Segments that left the log because a listed one holds their offsets.
     /// The listed one may hold offsets past theirs too.
     pub replaced: usize,
+    /// Segments dropped from the end of the log, see
+    /// [`IggyPartition::rebase_peer_log`].
+    pub dropped: usize,
     retired_indexes: Vec<String>,
 }
 
@@ -223,6 +228,9 @@ pub enum PeerManifestRefusal {
         /// How they disagree.
         contradiction: PeerManifestContradiction,
     },
+    /// A rewind that does more than drop segments from the end of the log.
+    #[error("the manifest does more than drop segments from the end of the log")]
+    NotARewind,
 }
 
 /// How a manifest that is not older than the applied one disagrees with the
@@ -333,6 +341,69 @@ impl PeerLog {
     /// The refusal the apply would return.
     pub(crate) fn check(&self, manifest: &PartitionManifest) -> Result<(), PeerManifestRefusal> {
         self.change(manifest).map(|_| ())
+    }
+
+    /// Whether `manifest` only drops segments from the end of the log: it
+    /// keeps the trim point, lists the first segments of the log as they
+    /// are, and fewer of them.
+    ///
+    /// # Errors
+    /// [`PeerManifestRefusal::NotARewind`] for any other manifest, and the
+    /// refusals of another incarnation or of segments that are no run of
+    /// offsets.
+    pub(crate) fn check_rewind(
+        &self,
+        manifest: &PartitionManifest,
+    ) -> Result<(), PeerManifestRefusal> {
+        if manifest.prefix != self.prefix {
+            return Err(PeerManifestRefusal::OtherIncarnation {
+                expected: self.prefix,
+                found: manifest.prefix,
+            });
+        }
+        check_shape(manifest)?;
+        let drops_from_the_end = self
+            .applied
+            .is_some_and(|applied| applied.trim_point == manifest.trim_point)
+            && manifest.segments_keyed_by_both_offsets == self.keyed_by_both_offsets
+            && manifest.segments.len() < self.segments.len()
+            && self
+                .segments
+                .iter()
+                .zip(&manifest.segments)
+                .all(|(held, listed)| held == listed);
+        if drops_from_the_end {
+            Ok(())
+        } else {
+            Err(PeerManifestRefusal::NotARewind)
+        }
+    }
+
+    /// Whether the log can be brought to `manifest` by
+    /// [`IggyPartition::rebase_peer_log`]: of the same incarnation, a run of
+    /// offsets, and trimmed no less than the log, since the segments that
+    /// the log trimmed are gone.
+    fn check_rebase(&self, manifest: &PartitionManifest) -> Result<(), PeerManifestRefusal> {
+        if manifest.prefix != self.prefix {
+            return Err(PeerManifestRefusal::OtherIncarnation {
+                expected: self.prefix,
+                found: manifest.prefix,
+            });
+        }
+        check_shape(manifest)?;
+        match self.applied {
+            Some(applied) if manifest.trim_point < applied.trim_point => {
+                Err(PeerManifestRefusal::GoesBack {
+                    floor: manifest.floor,
+                    trim_point: manifest.trim_point,
+                    segments: manifest.segments.len(),
+                    applied_floor: applied.floor,
+                    applied_trim_point: applied.trim_point,
+                    applied_segments: self.segments.len(),
+                })
+            }
+            _ => Ok(()),
+        }
     }
 
     /// The name of the peer whose store holds the log.
@@ -783,28 +854,8 @@ where
             .last()
             .is_none_or(|tail| tail.start_offset != next_offset);
         if !added.is_empty() || tail_moves {
-            let tail = self.log.retire_back();
-            debug_assert!(
-                tail.as_ref()
-                    .is_none_or(|(tail, _)| !tail.sealed && tail.size.as_bytes_u64() == 0),
-                "the last segment of a peer log is its empty tail"
-            );
-            let max_size = self.effective_segment_size();
-            for listed in added {
-                self.log.add_persisted_segment(
-                    remote_segment(listed, max_size),
-                    SegmentStorage::without_messages(None),
-                    None,
-                    None,
-                );
-                self.stats.increment_size_bytes(listed.size);
-                self.stats
-                    .increment_messages_count(listed.end_offset - listed.start_offset + 1);
-                self.stats.increment_segments_count(1);
-                self.committed_bytes = self.committed_bytes.saturating_add(listed.size);
-                peer.segments.push_back(*listed);
-                outcome.appended += 1;
-            }
+            self.retire_peer_tail();
+            self.append_peer_segments(&mut peer, added, &mut outcome);
             self.plant_peer_tail(next_offset);
         }
         // An older publish can land after a newer one, as the put of a
@@ -827,6 +878,155 @@ where
         self.publish_current_offset();
         self.publish_poll_visibility();
         Ok(outcome)
+    }
+
+    /// Bring the log to `manifest`, which [`Self::apply_peer_manifest`]
+    /// refuses: drop the segments it trimmed, keep the first segments of the
+    /// log that it lists as they are, drop the rest from the end, and add
+    /// the segments it lists after the kept ones. A committed manifest that
+    /// rewinds the log to the successor of the cluster that wrote it, or one
+    /// that a state transfer carries past such a rewind, lists fewer or
+    /// other segments there, see [`crate::peer_manifests`].
+    ///
+    /// The offsets past the kept segments can name other messages from here
+    /// on, so the polls planned before it are refused and retried, and the
+    /// counts lose what the dropped segments held.
+    ///
+    /// # Errors
+    /// [`PeerManifestRefusal::NotFollowing`], a manifest of another
+    /// incarnation or whose segments are no run of offsets, and a trim point
+    /// below the log's, whose segments are gone.
+    pub(crate) fn rebase_peer_log(
+        &mut self,
+        manifest: &PartitionManifest,
+    ) -> Result<PeerManifestApplied, PeerManifestRefusal> {
+        let index_dir = self.fetched_index_dir();
+        let mut peer = self
+            .peer_log
+            .take()
+            .ok_or(PeerManifestRefusal::NotFollowing)?;
+        if let Err(refusal) = peer.check_rebase(manifest) {
+            self.peer_log = Some(peer);
+            return Err(refusal);
+        }
+        let mut outcome = PeerManifestApplied::default();
+        while peer
+            .segments
+            .front()
+            .is_some_and(|segment| Some(segment.end_offset) <= manifest.trim_point)
+        {
+            let _: Option<ManifestSegment> = peer.segments.pop_front();
+            let Some((segment, _)) = self.log.retire_front() else {
+                break;
+            };
+            self.retire_peer_segment(
+                &segment,
+                peer.keyed_by_both_offsets,
+                index_dir.as_deref(),
+                &mut outcome,
+            );
+        }
+        // A segment keeps its key, so none stays under another key scheme.
+        let kept = if peer.keyed_by_both_offsets == manifest.segments_keyed_by_both_offsets {
+            peer.segments
+                .iter()
+                .zip(&manifest.segments)
+                .take_while(|(held, listed)| held == listed)
+                .count()
+        } else {
+            0
+        };
+        self.retire_peer_tail();
+        while peer.segments.len() > kept {
+            let _: Option<ManifestSegment> = peer.segments.pop_back();
+            let Some((segment, _)) = self.log.retire_back() else {
+                break;
+            };
+            self.drop_peer_segment(
+                &segment,
+                peer.keyed_by_both_offsets,
+                index_dir.as_deref(),
+                &mut outcome,
+            );
+        }
+        if peer.segments.is_empty() {
+            peer.keyed_by_both_offsets = manifest.segments_keyed_by_both_offsets;
+        }
+        self.append_peer_segments(&mut peer, &manifest.segments[kept..], &mut outcome);
+        let next_offset = manifest.floor.map_or(0, |floor| floor.saturating_add(1));
+        self.plant_peer_tail(next_offset);
+        let published_at = peer.applied.map_or(manifest.published_at, |applied| {
+            applied.published_at.max(manifest.published_at)
+        });
+        peer.applied = Some(AppliedManifest {
+            published_at,
+            floor: manifest.floor,
+            trim_point: manifest.trim_point,
+        });
+        self.peer_log = Some(peer);
+        let floor = manifest.floor.unwrap_or(0);
+        self.offset.store(floor, Ordering::Release);
+        self.dirty_offset.store(floor, Ordering::Relaxed);
+        self.offset_space.append_live = manifest.floor.is_some();
+        self.offset_space.committed_seeded = manifest.floor.is_some();
+        self.invalidate_poll_history();
+        self.publish_current_offset();
+        Ok(outcome)
+    }
+
+    /// Take the empty tail off the end of the log, before segments are added
+    /// or dropped there.
+    fn retire_peer_tail(&mut self) {
+        let tail = self.log.retire_back();
+        debug_assert!(
+            tail.as_ref()
+                .is_none_or(|(tail, _)| !tail.sealed && tail.size.as_bytes_u64() == 0),
+            "the last segment of a peer log is its empty tail"
+        );
+    }
+
+    /// Add `added` after the last remote segment of the log, whose tail was
+    /// taken off.
+    fn append_peer_segments(
+        &mut self,
+        peer: &mut PeerLog,
+        added: &[ManifestSegment],
+        applied: &mut PeerManifestApplied,
+    ) {
+        let max_size = self.effective_segment_size();
+        for listed in added {
+            self.log.add_persisted_segment(
+                remote_segment(listed, max_size),
+                SegmentStorage::without_messages(None),
+                None,
+                None,
+            );
+            self.stats.increment_size_bytes(listed.size);
+            self.stats
+                .increment_messages_count(listed.end_offset - listed.start_offset + 1);
+            self.stats.increment_segments_count(1);
+            self.committed_bytes = self.committed_bytes.saturating_add(listed.size);
+            peer.segments.push_back(*listed);
+            applied.appended += 1;
+        }
+    }
+
+    /// Forget a segment a rebase dropped from the end of the log, whose polls
+    /// may have put its `.index` in `index_dir`.
+    fn drop_peer_segment(
+        &self,
+        segment: &Segment,
+        keyed_by_both_offsets: bool,
+        index_dir: Option<&str>,
+        applied: &mut PeerManifestApplied,
+    ) {
+        let (_, shortfall) = settle_cleaned_segment(&self.stats, segment);
+        shortfall.report(
+            self.namespace(),
+            Some((segment.start_offset, segment.end_offset)),
+        );
+        applied.retire_index(index_dir, segment, keyed_by_both_offsets);
+        applied.dropped += 1;
     }
 
     /// Forget a segment a trim dropped from the front of the log, whose polls

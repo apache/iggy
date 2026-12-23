@@ -35,6 +35,14 @@
 //! new primary reads every manifest once, and one that the partition already
 //! committed costs no command.
 //!
+//! The committed manifest names the cluster that wrote it. When an origin
+//! recovery retired that cluster and the node reads the peer as its
+//! successor, see [`Succession`], the first manifest of the successor that
+//! the primary reads is committed after a rewind of the log: it drops the
+//! segments that end at or past the published end of the recovery records,
+//! which the retired cluster can have stored after its successor read the
+//! store.
+//!
 //! Once the origin of a shadow partition retired, no listing comes again.
 //! The segment cleaner then stages [`LifecycleFrame::RetainRetiredPeer`],
 //! and the primary commits the committed manifest without the segments that
@@ -46,17 +54,18 @@ use std::rc::Rc;
 
 use consensus::PartitionsHandle;
 use futures::future::join_all;
-use iggy_binary_protocol::PrepareHeader;
+use iggy_binary_protocol::{PrepareHeader, RoutedRequestHeader};
 use iggy_common::{IggyExpiry, IggyTimestamp};
 use iggy_object_store::PartitionManifest;
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
 use message_bus::MessageBus;
-use partitions::{DiskIndexFiles, IndexFiles, RemoteObjects};
+use partitions::peer_manifests::PeerManifestCommitError;
+use partitions::{DiskIndexFiles, IggyPartition, IndexFiles, RemoteObjects};
 use server_common::Message;
 use server_common::sharding::IggyNamespace;
 
-use crate::peers::{IdentityBracket, SharedPeerStatus, read_identity};
+use crate::peers::{IdentityBracket, SharedPeerStatus, Succession, read_identity};
 use crate::shards_table::ShardsTable;
 use crate::{IggyShard, LifecycleFrame, RestorableMetadataStm, ShardFrame, channel};
 
@@ -370,6 +379,113 @@ where
         false
     }
 
+    /// Propose the commands that take `partition` to `manifest`, the read of
+    /// `etag`, and note in `follow` what they lead to. `None` when there is
+    /// nothing to send, otherwise the commands and the manifest they commit
+    /// whole, `None` for commands that stop short of it.
+    fn stage_peer_manifest(
+        &self,
+        follow: &mut Follow,
+        origin: &str,
+        namespace: IggyNamespace,
+        etag: String,
+        partition: &IggyPartition<B, SB>,
+        manifest: PartitionManifest,
+    ) -> Option<(Vec<Message<RoutedRequestHeader>>, Option<PartitionManifest>)> {
+        let first = self.peer_manifest_follows.requests.get().wrapping_add(1);
+        match self.peer_manifest_commands(origin, namespace, partition, &manifest, first) {
+            Ok((requests, None)) if requests.is_empty() => {
+                follow.committed = Some(etag);
+                follow.behind_since = None;
+                None
+            }
+            Ok((requests, refused)) => {
+                self.peer_manifest_follows
+                    .requests
+                    .set(first.wrapping_add(requests.len() as u64));
+                let taken = if let Some(error) = refused {
+                    self.note_peer_manifest_refused(origin, namespace, &etag, &error);
+                    follow.refused = Some(RefusedManifest::command(etag));
+                    None
+                } else {
+                    let taken = manifest.clone();
+                    follow.proposed = Some((etag, manifest));
+                    Some(taken)
+                };
+                Some((requests, taken))
+            }
+            Err(error) => {
+                self.note_peer_manifest_refused(origin, namespace, &etag, &error);
+                follow.refused = Some(RefusedManifest::command(etag));
+                None
+            }
+        }
+    }
+
+    /// The commands that take `partition` to `manifest`, and why the last of
+    /// them stop short of it when they do.
+    ///
+    /// A log that a retired cluster wrote can hold segments that it stored
+    /// after its successor read the store, at offsets where the successor
+    /// holds other messages. The commands drop them first, then follow the
+    /// successor.
+    fn peer_manifest_commands(
+        &self,
+        origin: &str,
+        namespace: IggyNamespace,
+        partition: &IggyPartition<B, SB>,
+        manifest: &PartitionManifest,
+        first: u64,
+    ) -> Result<PeerManifestCommands, PeerManifestCommitError> {
+        let keep_below = self
+            .peer_manifest_source(origin)
+            .and_then(|source| source.status.succession())
+            .and_then(|succession| {
+                retired_log_keeps_below(&succession, partition.committed_peer_manifest()?, manifest)
+            });
+        let Some(keep_below) = keep_below else {
+            return partition
+                .peer_manifest_requests(manifest, first)
+                .map(|requests| (requests, None));
+        };
+        let Some(rewind) = partition.peer_rewind_requests(manifest, keep_below, first)? else {
+            return partition
+                .peer_manifest_requests(manifest, first)
+                .map(|requests| (requests, None));
+        };
+        tracing::warn!(
+            shard = self.id,
+            namespace_raw = namespace.inner(),
+            origin,
+            successor = ?manifest.writer.cluster_uid,
+            keep_below,
+            dropped = rewind.dropped,
+            "the shadow partition holds segments that a cluster which an origin recovery retired \
+             stored past what its successor took; the shadow drops them and follows the successor"
+        );
+        Ok((rewind.requests, rewind.refused))
+    }
+
+    /// Count and log a peer manifest that the shadow partition cannot commit,
+    /// so it keeps the log it has.
+    fn note_peer_manifest_refused(
+        &self,
+        origin: &str,
+        namespace: IggyNamespace,
+        etag: &str,
+        error: &PeerManifestCommitError,
+    ) {
+        self.metrics.record_peer_manifest_refused(origin);
+        tracing::warn!(
+            shard = self.id,
+            namespace_raw = namespace.inner(),
+            origin,
+            etag,
+            %error,
+            "refused a peer manifest; the shadow partition keeps the log it has"
+        );
+    }
+
     /// Read `manifests` from the peer's store in the detached tasks of
     /// [`peer_manifest_passes`], and send the results of each task back to
     /// this shard's pump once that task ends.
@@ -483,39 +599,23 @@ where
             else {
                 return;
             };
-            let first = self.peer_manifest_follows.requests.get().wrapping_add(1);
-            match partition.peer_manifest_requests(&manifest, first) {
-                Ok(requests) if requests.is_empty() => {
-                    follow.committed = Some(finished.etag);
-                    follow.behind_since = None;
-                    return;
-                }
-                Ok(requests) => {
-                    self.peer_manifest_follows
-                        .requests
-                        .set(first.wrapping_add(requests.len() as u64));
-                    let taken = manifest.clone();
-                    follow.proposed = Some((finished.etag, manifest));
-                    (requests, taken)
-                }
-                Err(error) => {
-                    self.metrics.record_peer_manifest_refused(&finished.origin);
-                    tracing::warn!(
-                        shard = self.id,
-                        namespace_raw = finished.namespace.inner(),
-                        origin = finished.origin,
-                        etag = finished.etag,
-                        %error,
-                        "refused a peer manifest; the shadow partition keeps the log it has"
-                    );
-                    follow.refused = Some(RefusedManifest::command(finished.etag));
-                    return;
-                }
-            }
+            let Some(staged) = self.stage_peer_manifest(
+                follow,
+                &finished.origin,
+                finished.namespace,
+                finished.etag,
+                partition,
+                manifest,
+            ) else {
+                return;
+            };
+            staged
         };
         // The copy starts with the commit, so a shadow that serves what its
         // copy holds waits for the copy alone.
-        self.on_peer_manifest_taken(finished.namespace, finished.created_revision, &taken);
+        if let Some(taken) = &taken {
+            self.on_peer_manifest_taken(finished.namespace, finished.created_revision, taken);
+        }
         self.metrics
             .record_peer_manifest_commands(&finished.origin, requests.len());
         for request in requests {
@@ -676,6 +776,33 @@ async fn read_peer_manifests(
         .collect()
 }
 
+/// The commands that move a shadow partition toward a peer manifest, and
+/// why they stop short of it when they do.
+type PeerManifestCommands = (
+    Vec<Message<RoutedRequestHeader>>,
+    Option<PeerManifestCommitError>,
+);
+
+/// Below which offset a shadow partition keeps its `committed` log before it
+/// follows `fetched`: when an origin recovery retired the cluster that wrote
+/// the log and `fetched` is of the successor that `succession` proves, the
+/// lowest published end of the records between the two. `None` for any
+/// other log, and for one whose writer is unknown.
+fn retired_log_keeps_below(
+    succession: &Succession,
+    committed: &PartitionManifest,
+    fetched: &PartitionManifest,
+) -> Option<u64> {
+    let writer = committed.writer.cluster_uid;
+    if writer == 0
+        || writer == fetched.writer.cluster_uid
+        || fetched.writer.cluster_uid != succession.successor()
+    {
+        return None;
+    }
+    succession.keeps_below(writer, &committed.prefix)
+}
+
 /// Whether a peer manifest whose writer is `writer_cluster_uid` may be
 /// committed under the identity `bracket` that the reads around it found. The
 /// reads name the cluster this node follows; a manifest of another writer is
@@ -695,10 +822,124 @@ const fn manifest_writer_followed(bracket: IdentityBracket, writer_cluster_uid: 
 
 #[cfg(test)]
 mod tests {
+    use iggy_object_store::{ManifestWriter, ObjectPrefix, RecoveredCutover, RecoveryRecord};
+
     use super::*;
 
     const FOLLOWED: u128 = 0x0a0a;
     const RETIRED: u128 = 0x0b0b;
+    const BETWEEN: u128 = 0x0c0c;
+
+    const PREFIX: ObjectPrefix = ObjectPrefix {
+        stream_id: 1,
+        topic_id: 2,
+        partition_id: 0,
+        created_revision: 7,
+    };
+
+    fn record(retired: u128, successor: u128, published_end: u64) -> RecoveryRecord {
+        RecoveryRecord {
+            retired_cluster_uid: retired,
+            successor_cluster_uid: successor,
+            recovered_at: 1,
+            adopted_unproven: true,
+            partitions: vec![RecoveredCutover {
+                prefix: PREFIX,
+                published_end,
+                proven_end: published_end,
+                cutover: published_end + 5,
+            }],
+        }
+    }
+
+    fn manifest_of(writer: u128) -> PartitionManifest {
+        PartitionManifest {
+            prefix: PREFIX,
+            published_at: 1,
+            writer: ManifestWriter {
+                cluster_uid: writer,
+                ..ManifestWriter::default()
+            },
+            floor: None,
+            trim_point: None,
+            segments_keyed_by_both_offsets: true,
+            may_hold_unpublished_whole_batches: false,
+            segments: Vec::new(),
+        }
+    }
+
+    /// A log of the retired cluster keeps its segments below the published
+    /// end of its record once the successor's manifest arrives, and below
+    /// the lowest one over every recovery between the two.
+    #[test]
+    fn given_a_log_of_a_retired_writer_when_the_successor_manifest_arrives_should_keep_it_below_the_published_end()
+     {
+        let once = Succession::new(FOLLOWED, [record(RETIRED, FOLLOWED, 20)]);
+        let twice = Succession::new(
+            FOLLOWED,
+            [record(RETIRED, BETWEEN, 20), record(BETWEEN, FOLLOWED, 12)],
+        );
+
+        assert_eq!(
+            retired_log_keeps_below(&once, &manifest_of(RETIRED), &manifest_of(FOLLOWED)),
+            Some(20)
+        );
+        assert_eq!(
+            retired_log_keeps_below(&twice, &manifest_of(RETIRED), &manifest_of(FOLLOWED)),
+            Some(12)
+        );
+        assert_eq!(
+            retired_log_keeps_below(&twice, &manifest_of(BETWEEN), &manifest_of(FOLLOWED)),
+            Some(12)
+        );
+    }
+
+    /// Only a log of a retired writer and a manifest of its successor ask
+    /// for a rewind: a log the successor wrote already, one of an older
+    /// build that names no writer, a manifest of another writer, and a
+    /// partition the successor did not take keep their log.
+    #[test]
+    fn given_any_other_log_or_manifest_when_checking_for_a_rewind_should_keep_the_log() {
+        let succession = Succession::new(FOLLOWED, [record(RETIRED, FOLLOWED, 20)]);
+        let other_partition = PartitionManifest {
+            prefix: ObjectPrefix {
+                partition_id: 1,
+                ..PREFIX
+            },
+            ..manifest_of(RETIRED)
+        };
+
+        for (committed, fetched) in [
+            (manifest_of(FOLLOWED), manifest_of(FOLLOWED)),
+            (manifest_of(0), manifest_of(FOLLOWED)),
+            (manifest_of(RETIRED), manifest_of(RETIRED)),
+            (manifest_of(RETIRED), manifest_of(BETWEEN)),
+            (other_partition, manifest_of(FOLLOWED)),
+        ] {
+            assert_eq!(
+                retired_log_keeps_below(&succession, &committed, &fetched),
+                None,
+                "{:?} then {:?}",
+                committed.writer.cluster_uid,
+                fetched.writer.cluster_uid
+            );
+        }
+    }
+
+    /// Records that do not lead from the writer to the successor, or that
+    /// come back to a cluster, say nothing of the writer's log.
+    #[test]
+    fn given_records_that_do_not_lead_to_the_successor_when_asking_should_answer_nothing() {
+        let elsewhere = Succession::new(FOLLOWED, [record(RETIRED, BETWEEN, 20)]);
+        let around = Succession::new(
+            FOLLOWED,
+            [record(RETIRED, BETWEEN, 20), record(BETWEEN, RETIRED, 10)],
+        );
+
+        assert_eq!(elsewhere.keeps_below(RETIRED, &PREFIX), None);
+        assert_eq!(around.keeps_below(RETIRED, &PREFIX), None);
+        assert_eq!(around.keeps_below(FOLLOWED, &PREFIX), None);
+    }
 
     #[test]
     fn given_a_manifest_of_the_followed_cluster_when_checking_the_writer_should_accept_it() {

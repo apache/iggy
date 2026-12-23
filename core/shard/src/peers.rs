@@ -45,7 +45,13 @@
 //! positions, reads the identity object before and after it, see
 //! [`IdentityBracket`]. A pass that finds another claim than the one the
 //! node reads commits nothing and asks shard 0 to check the peer at once.
+//!
+//! A claim that recovery records prove the successor of an expected cluster
+//! comes with those records, see [`Succession`]. A shadow partition whose
+//! committed log a retired cluster wrote keeps of it only what the records
+//! say the successor took as it was.
 
+use std::collections::BTreeMap;
 use std::ops::Range;
 use std::pin::pin;
 use std::rc::Rc;
@@ -57,8 +63,9 @@ use futures::channel::{mpsc, oneshot};
 use futures::future::{self, Either, LocalBoxFuture};
 use futures::{FutureExt, StreamExt};
 use iggy_object_store::{
-    CopySource, IdentityRead, KeyLayout, MAX_IDENTITY_LEN, ObjectMeta, ObjectRange,
-    ObjectStoreError, ReadOnlyStore, TierExecutor, TierJobClass, TierJobRequest, TierScopeToken,
+    CopySource, IdentityRead, KeyLayout, MAX_IDENTITY_LEN, ObjectMeta, ObjectPrefix, ObjectRange,
+    ObjectStoreError, ReadOnlyStore, RecoveryRecord, TierExecutor, TierJobClass, TierJobRequest,
+    TierScopeToken,
 };
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
@@ -199,6 +206,27 @@ pub struct SharedPeerStatus {
     /// reads, and asks shard 0 to check the peer at once. Shard 0 alone
     /// moves the status, so a pass on any shard sees one writer's view.
     check_requested: Arc<AtomicBool>,
+    /// The records that proved the claim the node reads the peer as, `None`
+    /// while it reads a cluster that committed metadata expects.
+    succession: Arc<Mutex<Option<Arc<Succession>>>>,
+}
+
+/// The recovery records under a peer's root that prove its claim the
+/// successor of a cluster that committed metadata expects of the peer.
+///
+/// Each record retires one cluster that lost every disk and names, per
+/// partition, the published end: up to there the successor took the retired
+/// cluster's segments as they were. The retired cluster can store more
+/// segments after its successor read the store, at offsets where the
+/// successor holds other messages, so a shadow keeps a retired cluster's
+/// segments only below the published end of each record from the one that
+/// retired it to the claim.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Succession {
+    /// The cluster that the records lead to, which claims the root.
+    successor: u128,
+    /// The records that the check read, by the cluster each one retired.
+    records: BTreeMap<u128, RecoveryRecord>,
 }
 
 /// What the two reads of a peer's identity object around one pass found.
@@ -556,6 +584,49 @@ impl PeerStatus {
     }
 }
 
+impl Succession {
+    /// The records `records` that lead to `successor`.
+    #[must_use]
+    pub fn new(successor: u128, records: impl IntoIterator<Item = RecoveryRecord>) -> Self {
+        Self {
+            successor,
+            records: records
+                .into_iter()
+                .map(|record| (record.retired_cluster_uid, record))
+                .collect(),
+        }
+    }
+
+    /// The cluster that the records lead to.
+    #[must_use]
+    pub const fn successor(&self) -> u128 {
+        self.successor
+    }
+
+    /// Below which offset a shadow partition of the incarnation `prefix`
+    /// keeps the segments that the cluster `writer` listed: the lowest
+    /// published end of the records from the one that retired `writer` to
+    /// the successor. `None` when no record retired `writer`, the records
+    /// from it do not lead to the successor, or one of them did not take
+    /// the partition.
+    #[must_use]
+    pub fn keeps_below(&self, writer: u128, prefix: &ObjectPrefix) -> Option<u64> {
+        let mut at = writer;
+        let mut keeps_below = u64::MAX;
+        // Each record names one successor, so a walk that reads more records
+        // than there are came back to one it read.
+        for _ in 0..self.records.len() {
+            let record = self.records.get(&at)?;
+            keeps_below = keeps_below.min(record.cutover(prefix)?.published_end);
+            if record.successor_cluster_uid == self.successor {
+                return Some(keeps_below);
+            }
+            at = record.successor_cluster_uid;
+        }
+        None
+    }
+}
+
 impl IdentityBracket {
     /// The bracket of a pass whose reads of the identity object, before and
     /// after the pass, answered `before` and `after`.
@@ -612,6 +683,26 @@ impl SharedPeerStatus {
     #[must_use]
     pub fn take_check_request(&self) -> bool {
         self.check_requested.swap(false, Ordering::AcqRel)
+    }
+
+    /// The records that proved the claim the node reads the peer as, `None`
+    /// while it reads a cluster that committed metadata expects.
+    #[must_use]
+    pub fn succession(&self) -> Option<Arc<Succession>> {
+        self.succession
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Replace the records of [`Self::succession`]. Shard 0 sets them before
+    /// the status that reads the peer as their successor, so no shard
+    /// commits a manifest of the successor without them.
+    pub fn set_succession(&self, succession: Option<Arc<Succession>>) {
+        *self
+            .succession
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = succession;
     }
 
     /// Whether a pass may commit what it read between the two reads of

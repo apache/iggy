@@ -2207,7 +2207,21 @@ Then it replaces `<prefix>/meta/identity` with the rebuilt cluster's own. A node
 cluster that comes back finds another cluster there at its next check, within a minute, and
 stops writing. A peer that follows the lost cluster's fresh objects takes its batches only
 below each partition's cutover in the record: from there on the partition's log is the
-rebuilt cluster's. A peer whose shadow streams came from the lost cluster follows the record
+rebuilt cluster's.
+
+A peer that follows the partitions' manifests commits only a manifest that the cluster it reads
+the bucket as stored. Until the lost cluster's nodes stop, they can store manifests after the
+rebuilt cluster read the bucket, with segments at offsets where the rebuilt cluster puts other
+messages, and a peer that still reads the bucket as the lost cluster's commits them. Once the
+peer reads the bucket as the rebuilt cluster's, a shadow partition whose log the lost cluster
+wrote keeps of it only the segments that end below the end of F in the record, the segments
+that the rebuilt cluster took as they were. The first manifest of the rebuilt cluster that the
+peer reads drops the rest from the end of the shadow's log, and the shadow then follows the
+rebuilt cluster's manifests. The peer logs a warning that names the partition and how many
+segments it dropped. A consumer of the shadow that read the dropped messages does not see them
+again, and one whose offset passed them skips the rebuilt cluster's messages up to that offset.
+
+A peer whose shadow streams came from the lost cluster follows the record
 from it to the rebuilt cluster, and reads the bucket as that cluster's. It reads no record of a
 bucket whose identity object names a cluster that its shadow streams came from. When the lost
 cluster is the only one that the peer's metadata records of the origin, those shadow streams

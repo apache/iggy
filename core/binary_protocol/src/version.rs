@@ -272,7 +272,16 @@ pub const MIGRATION_PROTOCOL: u32 = pack_protocol_version(0, 12, 6);
 /// would stay in staging, and an earlier source drops it. A
 /// `ReplaceWaivedTarget` step is refused at four moves in flight even when the
 /// move it replaces is one of them, which an earlier build applies.
-pub const REPLICA_WIRE_REVISION: u32 = 21;
+///
+/// Revision 22 lets a `FOLLOW_PEER_MANIFEST` command (kind 7) of a shadow
+/// partition name the cluster that wrote the peer manifest it leads to, in
+/// flag bit 3 and 16 bytes after its header, and drop segments from the end
+/// of the committed manifest, in flag bit 4, once an origin recovery retired
+/// that writer. The committed peer manifest in the partition snapshot then
+/// names that writer, in the `IGGYMAN2` layout it already had. An earlier
+/// build refuses both flags, so its copy of a shadow partition would stop at
+/// the first such command while the others go on.
+pub const REPLICA_WIRE_REVISION: u32 = 22;
 
 /// The highest mutually supported client version with epoch routing when available.
 #[must_use]

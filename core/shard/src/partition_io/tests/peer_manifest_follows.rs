@@ -25,14 +25,16 @@ use super::segment_uploads::{namespace, pumped, until};
 use super::*;
 use crate::ListedPeerManifest;
 use crate::peer_manifest_follows::{MANIFESTS_PER_PASS, PeerManifestSource, peer_manifest_passes};
-use crate::peers::{IdentityBracket, PeerIdentity, PeerStatus, SharedPeerStatus};
+use crate::peers::{IdentityBracket, PeerIdentity, PeerStatus, SharedPeerStatus, Succession};
 use futures::FutureExt;
 use futures::future::LocalBoxFuture;
 use iggy_object_store::{
-    KeyLayout, ManifestSegment, MemoryStore, ObjectPrefix, ObjectRange, ObjectStore,
-    ObjectStoreError, PartitionManifest, PutBody, PutOptions, SEGMENT_HASH_LEN, StoreIdentity,
+    KeyLayout, ManifestSegment, ManifestWriter, MemoryStore, ObjectPrefix, ObjectRange,
+    ObjectStore, ObjectStoreError, PartitionManifest, PutBody, PutOptions, RecoveredCutover,
+    RecoveryRecord, SEGMENT_HASH_LEN, StoreIdentity,
 };
 use partitions::RemoteObjects;
+use std::sync::Arc;
 
 const ORIGIN: &str = "dc-a";
 /// The cluster that the node reads the peer as.
@@ -517,4 +519,155 @@ async fn given_a_partition_that_follows_nothing_when_listed_should_read_nothing(
     assert_eq!(owner.inbox_len(), 0, "no read is on its way");
     assert_eq!(counts(&owner), (0, 0, 0));
     assert_eq!(committed(&owner), None);
+}
+
+/// A manifest of `ranges`, by first and last offset, that `writer` stored.
+fn written(writer: u128, ranges: &[(u64, u64)]) -> PartitionManifest {
+    let segments: Vec<ManifestSegment> = ranges
+        .iter()
+        .map(|&(start_offset, end_offset)| ManifestSegment {
+            start_offset,
+            end_offset,
+            start_timestamp: start_offset,
+            end_timestamp: end_offset,
+            max_timestamp: end_offset,
+            size: (end_offset - start_offset + 1) * 100,
+            crc32c: 0,
+            hash: [u8::try_from(end_offset % 251).unwrap(); SEGMENT_HASH_LEN],
+        })
+        .collect();
+    PartitionManifest {
+        writer: ManifestWriter {
+            cluster_uid: writer,
+            ..ManifestWriter::default()
+        },
+        floor: segments.last().map(|segment| segment.end_offset),
+        segments,
+        ..manifest(0)
+    }
+}
+
+/// The record of the recovery in which [`OTHER_CLUSTER`] took over the
+/// store of [`PEER_CLUSTER`]: it took the peer's segments up to offset 19
+/// as they were, and its own messages start at the cutover 25.
+fn takeover() -> RecoveryRecord {
+    RecoveryRecord {
+        retired_cluster_uid: PEER_CLUSTER,
+        successor_cluster_uid: OTHER_CLUSTER,
+        recovered_at: 1,
+        adopted_unproven: true,
+        partitions: vec![RecoveredCutover {
+            prefix: PEER_PREFIX,
+            published_end: 20,
+            proven_end: 20,
+            cutover: 25,
+        }],
+    }
+}
+
+/// The retired cluster still ran after its successor planned the
+/// partition, stored a manifest past the cutover, and the shadow committed
+/// it. Once the node reads the peer as the successor, with the record that
+/// proves it, the successor's manifest rewinds the shadow to what the
+/// successor took and then commits the successor's log.
+#[compio::test]
+async fn given_a_shadow_of_a_retired_writer_when_the_successor_manifest_is_listed_should_drop_the_retired_tail_and_follow_it()
+ {
+    let (owner, store, status) = follower_through(|store| store as Rc<dyn RemoteObjects>);
+    let retired = written(PEER_CLUSTER, &[(0, 9), (10, 19), (20, 29)]);
+    let successor = written(OTHER_CLUSTER, &[(0, 9), (10, 19), (20, 24), (25, 34)]);
+    publish(&store, &retired).await;
+
+    pumped(&owner, async {
+        owner.send_peer_manifests_listed(
+            0,
+            ORIGIN.to_owned(),
+            IggyTimestamp::now(),
+            listed(&owner, "e1"),
+        );
+        until(&owner, |owner| committed(owner).is_some()).await;
+
+        StoreIdentity {
+            cluster_uid: OTHER_CLUSTER,
+        }
+        .replace(&*store, &peer_layout())
+        .await
+        .unwrap();
+        publish(&store, &successor).await;
+        status.set_succession(Some(Arc::new(Succession::new(OTHER_CLUSTER, [takeover()]))));
+        status.set(PeerStatus {
+            identity: PeerIdentity::Verified {
+                cluster_uid: OTHER_CLUSTER,
+            },
+            ..PeerStatus::default()
+        });
+        owner.send_peer_manifests_listed(
+            0,
+            ORIGIN.to_owned(),
+            IggyTimestamp::now(),
+            listed(&owner, "e2"),
+        );
+        until(&owner, |owner| {
+            committed(owner).as_ref() == Some(&successor)
+        })
+        .await;
+    })
+    .await;
+
+    assert_eq!(counts(&owner).2, 0, "nothing is refused");
+    let partition = owner.plane.partitions().get_by_ns(&namespace()).unwrap();
+    let applied = partition.peer_log().and_then(partitions::PeerLog::applied);
+    assert_eq!(applied.and_then(|applied| applied.floor), Some(34));
+}
+
+/// Without the record, the successor's manifest contradicts the retired
+/// writer's log, and the shadow keeps serving the retired writer's
+/// messages past the cutover.
+#[compio::test]
+async fn given_a_shadow_of_a_retired_writer_without_the_record_when_the_successor_manifest_is_listed_should_refuse_it()
+ {
+    let (owner, store, status) = follower_through(|store| store as Rc<dyn RemoteObjects>);
+    let retired = written(PEER_CLUSTER, &[(0, 9), (10, 19), (20, 29)]);
+    publish(&store, &retired).await;
+
+    pumped(&owner, async {
+        owner.send_peer_manifests_listed(
+            0,
+            ORIGIN.to_owned(),
+            IggyTimestamp::now(),
+            listed(&owner, "e1"),
+        );
+        until(&owner, |owner| committed(owner).is_some()).await;
+
+        StoreIdentity {
+            cluster_uid: OTHER_CLUSTER,
+        }
+        .replace(&*store, &peer_layout())
+        .await
+        .unwrap();
+        publish(
+            &store,
+            &written(OTHER_CLUSTER, &[(0, 9), (10, 19), (20, 24), (25, 34)]),
+        )
+        .await;
+        status.set(PeerStatus {
+            identity: PeerIdentity::Verified {
+                cluster_uid: OTHER_CLUSTER,
+            },
+            ..PeerStatus::default()
+        });
+        owner.send_peer_manifests_listed(
+            0,
+            ORIGIN.to_owned(),
+            IggyTimestamp::now(),
+            listed(&owner, "e2"),
+        );
+        until(&owner, |owner| counts(owner).2 == 1).await;
+    })
+    .await;
+
+    assert_eq!(
+        committed(&owner).map(|committed| committed.floor),
+        Some(Some(29))
+    );
 }
