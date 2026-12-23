@@ -443,6 +443,66 @@ fn given_a_pending_member_when_the_last_member_expires_after_the_join_window_sho
     assert!(groups[&group_id()].pending.contains_key(&pending));
 }
 
+/// A client can lose the answer that hands it an id, and then it never claims the id. The next
+/// member waits for that id as long as a rebalance takes, not until the session of the id ends.
+#[test]
+fn given_an_unclaimed_id_in_a_group_without_members_when_one_joins_should_wait_one_rebalance_timeout()
+ {
+    let config = config();
+    for last_member_leaves in [true, false] {
+        let mut groups = Groups::new();
+        let start = Instant::now();
+        let (leader, follower) = stable_two_members(&mut groups, &config, start);
+        let _ = leave(&mut groups, &[(follower.as_str(), None)], start);
+        let unclaimed = member_id_of(&join_step(
+            &mut groups,
+            &config,
+            &JoinRequest {
+                session_timeout: Duration::from_secs(600),
+                ..pending_request()
+            },
+            start,
+        ));
+        let now = if last_member_leaves {
+            let _ = leave(&mut groups, &[(leader.as_str(), None)], start);
+            start
+        } else {
+            let expired = start + Duration::from_secs(11);
+            assert!(tick_group(&mut groups, &group_id(), expired));
+            expired
+        };
+        let group = &groups[&group_id()];
+        assert!(group.members.is_empty());
+        assert!(group.pending.contains_key(&unclaimed));
+
+        let parked = join_step(&mut groups, &config, &request_with("", &["x"], 10, 20), now);
+        assert!(matches!(parked, Step::Wait { .. }));
+        let joiner = member_id_of(&parked);
+        let before = join_resume_step(
+            &mut groups,
+            &group_id(),
+            &joiner,
+            None,
+            now + Duration::from_secs(19),
+        );
+        assert!(
+            matches!(before, Step::Wait { .. }),
+            "the id can still come back"
+        );
+
+        let answered = join_resume_step(
+            &mut groups,
+            &group_id(),
+            &joiner,
+            None,
+            now + Duration::from_secs(20),
+        );
+
+        assert_eq!(error_of(&answered), ERROR_NONE);
+        assert!(groups[&group_id()].pending.is_empty());
+    }
+}
+
 #[test]
 fn given_a_stable_group_when_only_a_pending_member_leaves_should_wake_waiters() {
     let config = config();

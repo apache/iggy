@@ -111,7 +111,8 @@ pub enum LongTermObject {
     Registered,
     /// Not listed and not registered, and a later command can still list
     /// it. Every object is registered before it is stored, so a listing
-    /// finds none but those stored while it ran. Never deleted.
+    /// finds none but those stored while it ran, and those of a cluster that
+    /// this one recovered. Never deleted.
     Unannounced,
     /// No later state of the log lists it.
     Dead,
@@ -341,7 +342,7 @@ impl LongTermDeletes {
     }
 
     /// Forget what waits and cancel the job in flight.
-    fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) {
         *self = Self {
             jobs: self.jobs,
             ..Self::default()

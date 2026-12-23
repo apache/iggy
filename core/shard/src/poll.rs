@@ -1152,6 +1152,9 @@ where
                 {
                     return Some(IggyError::TransientNotAccepted);
                 }
+                if let Some(error) = Self::authority_lookup_rejection(read, partition) {
+                    return Some(error);
+                }
                 // The merged log of a new view can hold a message append or an
                 // offset store that the old view acknowledged. The new primary
                 // applies it only after the view starts, so until then a poll
@@ -1230,6 +1233,30 @@ where
                 read.requires_primary()
                     .then_some(IggyError::TransientNotAccepted)
             })
+    }
+
+    /// The rejection of a primary lookup or a segment-delete offset lookup,
+    /// which carry the partition's read authority without reading its
+    /// messages so the message-and-offset gate skips them. A sealed source
+    /// handed the partition to its target, and a copy whose history this
+    /// fence deleted no longer owns the old incarnation: neither may name
+    /// itself the primary or resolve a delete against stale history.
+    fn authority_lookup_rejection(
+        read: &PartitionRead,
+        partition: &IggyPartition<B, SB>,
+    ) -> Option<IggyError> {
+        if !matches!(
+            read,
+            PartitionRead::Primary | PartitionRead::ResolveSegmentDeleteOffset { .. }
+        ) {
+            return None;
+        }
+        if partition.sealed_source() {
+            return Some(IggyError::TransientNotAccepted);
+        }
+        partition
+            .history_deleted()
+            .then_some(IggyError::HistoryUnavailable)
     }
 
     /// A [`PartitionRead::ConsumerOffsetOnPrimary`] of a partition that this
