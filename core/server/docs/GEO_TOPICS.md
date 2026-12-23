@@ -1075,15 +1075,19 @@ The gauge `geo_link_pull_state` shows each partition in one state:
   The listing of the peer detaches the old shadow topic and adopts the new one, as
   [Link to a peer](#link-to-a-peer) describes.
 
-An empty shadow partition starts at the first offset that the origin still holds, so a shadow of
-a topic whose retention already removed its first messages starts above zero. When the origin
-removes messages that the shadow did not pull yet, the shadow skips them: it continues at the
-first offset that the origin holds, logs the range, and counts the offsets in
-`geo_link_skipped_offsets_total`. Those offsets never hold a message in the shadow. The first
-batch after the skip starts a new segment and records, under its checksum, the offset where the
-skip starts. A restart, a state transfer and a rebuild of the segment chain take the skip only
-from a segment that ends just below that offset, so a lost segment or a segment that lost its
-last messages stops the partition from loading instead of passing as a skip.
+An empty shadow partition starts at the first offset that the origin held when the link first
+read it, so a shadow of a topic whose retention already removed its first messages starts above
+zero. While the origin's partition holds no message, that first read brings nothing, and the link
+reads offset 0 alone to learn where the origin's log ends, which is where the shadow starts. When
+the origin removes messages that the shadow did not pull yet, also after that first read while the
+shadow is still empty, the shadow skips them: it continues at the first offset that the origin
+holds, logs the range, and counts the offsets in `geo_link_skipped_offsets_total`. Those offsets
+never hold a message in the shadow. The first batch after the skip starts a new segment and
+records, under its checksum, the offset where the skip starts. A restart, a state transfer and a
+rebuild of the segment chain take the skip only from a segment that ends just below that offset,
+so a lost segment or a segment that lost its last messages stops the partition from loading
+instead of passing as a skip. A replica that takes over the pull of a shadow partition that is
+still empty starts where its own first read finds the origin's log.
 
 ##### Catch up from the origin's bucket
 
@@ -1151,7 +1155,11 @@ doubles the wait between its stores with each refusal, up to 30 s.
 
 The origin's retention never removes a message above the lowest offset that such a group
 stored, so a peer that lags or is down holds the origin's retention, beside the consumers of the
-origin itself. A group holds nothing until its first store. Every group whose name starts with
+origin itself. A group holds nothing until its first store. A shadow partition that holds nothing
+yet stores the offset 18446744073709551615, the largest 64-bit value, which stands one below offset
+0, from the first store after it is adopted: it holds every message of the origin's partition, so
+a link that drops before the first pull commits loses nothing within the cap below. Its first
+commit replaces it with the last offset it pulled. Every group whose name starts with
 `__link_` counts as one of these, and the positions that move over the link never carry them. A
 client that joins such a group, or commits through it, stores consumer group offsets, which are
 kept apart from the external offsets and hold nothing.
@@ -1447,9 +1455,10 @@ What differs:
 - The link pulls a new partition as it pulls the others, from the first offset that the origin
   still holds. The consumer positions of the new partition move over the link once both clusters
   hold it.
-- The group `__link_<origin>` holds the origin's retention of a new partition only from the
-  first position that the peer stores there, once the shadow partition committed what it pulled.
-  Until then the retention of the origin does not wait for that peer on the new partition.
+- The group `__link_<origin>` holds the origin's retention of a new partition from the first
+  position that the peer stores there, which it does once the shadow partition is adopted, before
+  it pulled anything. Until then the retention of the origin does not wait for that peer on the
+  new partition.
 
 ### What happens after a create
 

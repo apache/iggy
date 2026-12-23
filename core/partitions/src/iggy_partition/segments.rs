@@ -17,7 +17,7 @@
 
 #[cfg(any(test, feature = "simulator"))]
 use super::SegmentEviction;
-use super::link_hold::{held_retention, link_hold_limit};
+use super::link_hold::{held_retention, kept_from, link_kept_from};
 use super::{
     CleanupShortfall, EvictedCopies, EvictedCopy, HeldRetention, IggyPartition, LinkHold,
     LinkHoldCap, LocalEnvelope, PendingTiering, SEGMENT_REMOVAL_BUDGET_PER_PASS, SegmentRemoval,
@@ -604,13 +604,13 @@ where
         ))
     }
 
-    /// The highest offset that a removal from this partition may reach while
+    /// The lowest offset that a removal from this partition keeps while
     /// `hold` holds it at the offsets its groups stored here. `None` when
     /// none of them stored one. Every replica judges it from its own copy,
     /// primary or not.
     #[must_use]
-    pub fn link_hold_limit(&self, hold: &LinkHold) -> Option<u64> {
-        link_hold_limit(
+    pub fn link_kept_from(&self, hold: &LinkHold) -> Option<u64> {
+        link_kept_from(
             self.log.segments(),
             hold.now,
             hold.message_expiry,
@@ -639,9 +639,12 @@ where
         if !self.state_machines_current() {
             return None;
         }
-        let up_to = self
-            .link_hold_limit(hold)
-            .map_or(watermark, |limit| limit.min(watermark));
+        let up_to = match self.link_kept_from(hold) {
+            None => watermark,
+            // A peer that pulled nothing yet keeps every offset.
+            Some(0) => return None,
+            Some(kept_from) => (kept_from - 1).min(watermark),
+        };
         if self.link_trim_point().is_some_and(|point| point >= up_to) {
             return None;
         }
@@ -673,7 +676,7 @@ where
         };
         let lower = trim.holds.iter().any(|hold| {
             match (hold.offset, self.external_group_offset(hold.group_id)) {
-                (Some(judged), Some(stored)) => stored < judged,
+                (Some(judged), Some(stored)) => kept_from(stored) < kept_from(judged),
                 (None, stored) => stored.is_some(),
                 (Some(_), None) => false,
             }
@@ -934,9 +937,10 @@ where
                 .map_or(up_to_offset, |previous| previous.max(up_to_offset))
         };
         // A removal queued before a peer stored its position reaches past it.
-        let through = self
-            .link_held_through()
-            .map_or(through, |limit| through.min(limit));
+        // One that may reach nothing still goes to the check of each segment.
+        let through = self.link_kept_from_queued().map_or(through, |kept_from| {
+            through.min(kept_from.saturating_sub(1))
+        });
         self.maintenance.retention = Some(through);
         if self.has_io_dispatcher() || self.history_is_busy() {
             self.notify_io();
@@ -998,13 +1002,13 @@ where
         true
     }
 
-    /// How far the hold of the queued removal lets it reach now, `None` for
-    /// no hold.
-    fn link_held_through(&self) -> Option<u64> {
+    /// The lowest offset that the hold of the queued removal keeps now,
+    /// `None` for no hold.
+    fn link_kept_from_queued(&self) -> Option<u64> {
         self.maintenance
             .retention_hold
             .as_ref()
-            .and_then(|hold| self.link_hold_limit(hold))
+            .and_then(|hold| self.link_kept_from(hold))
     }
 
     /// Whether the hold of the queued removal keeps the oldest segment. A
@@ -1017,19 +1021,20 @@ where
             return false;
         };
         // The cap only lets a removal past the lowest hold, so a segment
-        // that ends at or below it is never held.
+        // that ends below what it keeps is never held.
         if self
             .link_hold_offsets(link_hold)
             .flatten()
+            .map(kept_from)
             .min()
-            .is_none_or(|lowest_hold| segment.end_offset <= lowest_hold)
+            .is_none_or(|lowest_kept| segment.end_offset < lowest_kept)
         {
             return false;
         }
-        let Some(limit) = self.link_hold_limit(link_hold) else {
+        let Some(kept_from) = self.link_kept_from(link_hold) else {
             return false;
         };
-        let held = segment.end_offset > limit && !self.holds_a_local_copy(segment);
+        let held = segment.end_offset >= kept_from && !self.holds_a_local_copy(segment);
         if held {
             // Debug, not warn: the same truncation comes back while the
             // hold stands.
@@ -1038,7 +1043,7 @@ where
                 namespace_raw = self.namespace().inner(),
                 start_offset = segment.start_offset,
                 end_offset = segment.end_offset,
-                limit,
+                kept_from,
                 "segment retained: held by the position of a geo_link peer"
             );
         }

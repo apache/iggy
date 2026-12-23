@@ -280,13 +280,14 @@ impl Planned {
         seq: u64,
     ) -> Option<FetchStart> {
         let idle = pulled.pipeline.is_empty();
-        match (next.checked_sub(1), read) {
-            (Some(last), _) if idle && std::mem::take(&mut pulled.probe) => {
+        match read {
+            // The last offset the shadow holds, or offset 0 of an empty one.
+            _ if idle && std::mem::take(&mut pulled.probe) => {
                 pulled.phase = Phase::Reading;
-                self.probes.push((partition_id, last));
+                self.probes.push((partition_id, next.saturating_sub(1)));
                 None
             }
-            (_, CatchUpRead::Segment(read)) => {
+            CatchUpRead::Segment(read) => {
                 // The reads of the link out end first.
                 if idle {
                     // The link reads again from the shadow's end, which the
@@ -299,7 +300,7 @@ impl Planned {
                 }
                 None
             }
-            (_, CatchUpRead::Manifest) => {
+            CatchUpRead::Manifest => {
                 if idle {
                     pulled.phase = Phase::Reading;
                     self.manifests.push(partition_id);
@@ -308,7 +309,7 @@ impl Planned {
                 }
                 None
             }
-            (_, CatchUpRead::Link) => {
+            CatchUpRead::Link => {
                 if idle {
                     Some(pulled.pipeline.start(seq, pulled.follow.fetch_from(next)))
                 } else {

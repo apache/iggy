@@ -26,7 +26,8 @@ use super::{
 };
 use crate::Segment;
 use crate::iggy_partition::link_hold::{
-    HeldRetention, HoldEffect, LinkHold, LinkHoldCap, held_retention, link_hold_limit,
+    HeldRetention, HoldEffect, LINK_NOTHING_PULLED, LinkHold, LinkHoldCap, held_retention,
+    link_kept_from,
 };
 use iggy_common::{ConsumerKind, IggyByteSize, IggyDuration, IggyExpiry, IggyTimestamp};
 use std::time::Duration;
@@ -273,8 +274,79 @@ fn given_a_hold_below_the_first_offset_held_should_stay_released_until_it_passes
 }
 
 #[test]
+fn given_a_peer_that_pulled_nothing_yet_within_the_cap_should_keep_the_whole_partition() {
+    let retention = decide(
+        seconds(50),
+        None,
+        None,
+        &[Some(LINK_NOTHING_PULLED)],
+        age_cap(100),
+    );
+
+    assert_eq!(retention.end, None);
+    assert_eq!(
+        retention.holds,
+        [HoldEffect {
+            kept_bytes: 3 * SEGMENT_BYTES,
+            released: false,
+        }]
+    );
+}
+
+#[test]
+fn given_a_peer_that_pulled_nothing_yet_past_the_cap_should_release_what_the_cap_lets_go() {
+    let retention = decide(
+        seconds(50),
+        None,
+        None,
+        &[Some(LINK_NOTHING_PULLED), Some(25)],
+        age_cap(40),
+    );
+
+    assert_eq!(retention.end, Some(9));
+    assert_eq!(
+        retention.holds,
+        [
+            HoldEffect {
+                kept_bytes: 2 * SEGMENT_BYTES,
+                released: true,
+            },
+            HoldEffect {
+                kept_bytes: SEGMENT_BYTES,
+                released: false,
+            },
+        ]
+    );
+}
+
+#[test]
+fn given_a_peer_that_pulled_nothing_yet_of_a_partition_trimmed_before_should_hold_it_unreleased() {
+    let trimmed = &segments()[2..];
+
+    let retention = held_retention(
+        trimmed,
+        now(),
+        seconds(50),
+        None,
+        None,
+        &[Some(LINK_NOTHING_PULLED)],
+        age_cap(1_000),
+    );
+
+    assert_eq!(retention.end, None);
+    assert_eq!(
+        retention.holds,
+        [HoldEffect {
+            kept_bytes: SEGMENT_BYTES,
+            released: false,
+        }],
+        "the peer starts where the origin holds its first message"
+    );
+}
+
+#[test]
 fn given_a_hold_within_the_cap_when_limiting_a_truncation_should_stop_at_the_hold() {
-    let limit = link_hold_limit(
+    let kept_from = link_kept_from(
         &segments(),
         now(),
         seconds(50),
@@ -283,13 +355,13 @@ fn given_a_hold_within_the_cap_when_limiting_a_truncation_should_stop_at_the_hol
         age_cap(100),
     );
 
-    assert_eq!(limit, Some(5));
+    assert_eq!(kept_from, Some(6));
 }
 
 #[test]
 fn given_a_hold_past_the_cap_when_limiting_a_truncation_should_reach_the_end_of_the_widened_expiry()
 {
-    let limit = link_hold_limit(
+    let kept_from = link_kept_from(
         &segments(),
         now(),
         seconds(50),
@@ -299,17 +371,35 @@ fn given_a_hold_past_the_cap_when_limiting_a_truncation_should_reach_the_end_of_
     );
 
     assert_eq!(
-        limit,
-        Some(9),
+        kept_from,
+        Some(10),
         "the segment 100 s old is past 50 s and 40 s"
     );
+}
+
+#[test]
+fn given_a_peer_that_pulled_nothing_yet_when_limiting_a_truncation_should_keep_what_the_cap_keeps()
+{
+    let kept_from = |cap| {
+        link_kept_from(
+            &segments(),
+            now(),
+            seconds(50),
+            None,
+            [Some(25), Some(LINK_NOTHING_PULLED)],
+            cap,
+        )
+    };
+
+    assert_eq!(kept_from(age_cap(100)), Some(0), "within the cap");
+    assert_eq!(kept_from(age_cap(40)), Some(10), "past the cap");
 }
 
 #[test]
 fn given_no_stored_hold_when_limiting_a_truncation_should_not_limit_it() {
     for holds in [&[][..], &[None]] {
         assert_eq!(
-            link_hold_limit(
+            link_kept_from(
                 &segments(),
                 now(),
                 seconds(50),
@@ -404,6 +494,21 @@ async fn given_external_hold_below_watermark_within_cap_when_truncating_should_k
         starts(&partition),
         [held.0, held.1 + 1],
         "the segment below the hold goes and the held one stays"
+    );
+}
+
+#[compio::test]
+async fn given_a_hold_of_a_peer_that_pulled_nothing_yet_when_truncating_within_the_cap_should_keep_every_segment()
+ {
+    let (_directory, mut partition) =
+        Box::pin(tiered_partition(&segment_records(RECEIVER_OPS), 0)).await;
+    hold_at(&partition, LINK_NOTHING_PULLED);
+
+    Box::pin(truncate(&mut partition, SEALED[1].1, DAY_CAP)).await;
+
+    assert_eq!(
+        starts(&partition),
+        [SEALED[0].0, SEALED[1].0, SEALED[1].1 + 1]
     );
 }
 

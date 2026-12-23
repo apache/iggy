@@ -21,7 +21,7 @@
 
 use std::time::{Duration, Instant};
 
-use partitions::LinkedAppendError;
+use partitions::{LINK_NOTHING_PULLED, LinkedAppendError};
 use peer_link::{BatchAssembler, FetchedBatch, FetchedPartition, LinkError, PeerSession};
 
 use super::HandoverStop;
@@ -97,8 +97,9 @@ pub enum NextRead {
     AfterBackoff,
     /// After the pause of a partition that waits for the origin's log.
     AfterPause,
-    /// At once, a read of the last offset the shadow holds, alone in its
-    /// request and without a wait, see [`Probed`].
+    /// At once, a read of the last offset the shadow holds, or of offset 0
+    /// for an empty shadow, alone in its request and without a wait, see
+    /// [`Probed`].
     Probe,
     /// Never: the partition is fenced.
     Never,
@@ -157,8 +158,9 @@ pub struct Step {
     pub handovers: Vec<Handover>,
     /// Ranges skipped in the middle of the shadow's log, to report.
     pub skips: Vec<Skip>,
-    /// The offset an empty shadow starts at, when the origin no longer holds
-    /// its first offsets. Not a skip: the shadow never held anything.
+    /// The offset an empty shadow starts at, when the origin no longer held
+    /// its first offsets by the first read that found where the origin's log
+    /// starts. Not a skip: the shadow never held anything.
     pub starts_at: Option<u64>,
     pub next: NextRead,
 }
@@ -212,6 +214,10 @@ pub struct PartitionFollow {
     /// scheduled, so the next read waits.
     deferred: bool,
     origin_end: Option<u64>,
+    /// Where an empty shadow starts, once a read or a probe found where the
+    /// origin's log started then. The origin removed what lies below before
+    /// this pull knew of it, and anything it removes from there on is a skip.
+    start: Option<u64>,
 }
 
 impl PartitionFollow {
@@ -226,6 +232,7 @@ impl PartitionFollow {
             denials: 0,
             deferred: false,
             origin_end: None,
+            start: None,
         }
     }
 
@@ -349,10 +356,12 @@ impl PartitionFollow {
         }
         self.failures = 0;
         let at_log_end = requested == shadow_next && self.assembler.held().is_none();
-        if waited && at_log_end && shadow_next > 0 {
+        if waited && at_log_end && (shadow_next > 0 || self.start.is_none()) {
             // The origin answers a read past its end as it answers a read at
             // its end, with nothing, so a lost tail looks like a quiet
-            // partition until the shadow's last offset is read.
+            // partition until the shadow's last offset is read. Nor does the
+            // answer say where the log of an origin that holds nothing ends,
+            // which is where an empty shadow starts.
             return Step::without_batches(NextRead::Probe);
         }
         if self.state != Some(PullState::OriginLostTail) {
@@ -365,6 +374,9 @@ impl PartitionFollow {
     /// offset is now `shadow_next`, found. Only an origin that answered with
     /// no message and a last offset below `probed` lost the tail.
     pub fn on_probed(&mut self, shadow_next: u64, probed: u64, answer: Probed) -> NextRead {
+        if shadow_next == 0 {
+            return self.on_start_probed(probed, answer);
+        }
         if probed.checked_add(1) != Some(shadow_next) {
             // The shadow moved since the probe started.
             return NextRead::Now;
@@ -373,6 +385,29 @@ impl PartitionFollow {
         self.origin_end = Some(answer.current_offset.saturating_add(1));
         if !answer.found && answer.current_offset < probed {
             return self.lost_tail();
+        }
+        self.state = Some(PullState::Pulling);
+        NextRead::Now
+    }
+
+    /// What the probe of offset 0 of an empty shadow found. An origin that
+    /// holds no message ends where its next message goes, so the shadow
+    /// starts there.
+    fn on_start_probed(&mut self, probed: u64, answer: Probed) -> NextRead {
+        if probed != 0 {
+            return NextRead::Now;
+        }
+        self.failures = 0;
+        // An empty partition reports its current offset as 0, the same as
+        // one that holds offset 0 only.
+        let origin_end = if answer.found || answer.current_offset > 0 {
+            answer.current_offset.saturating_add(1)
+        } else {
+            0
+        };
+        self.origin_end = Some(origin_end);
+        if !answer.found {
+            let _: &mut u64 = self.start.get_or_insert(origin_end);
         }
         self.state = Some(PullState::Pulling);
         NextRead::Now
@@ -499,12 +534,18 @@ impl PartitionFollow {
         // a read that did not continue a held piece starts at a gap.
         let reported_to = self.resume_at(shadow_next);
         let mut proven_to = reported_to;
-        if !held_before && requested <= proven_to {
+        let proves = !held_before && requested <= proven_to;
+        if proves {
             proven_to = proven_to.max(lead);
         }
+        let start = match (shadow_next, proves) {
+            (0, true) => *self.start.get_or_insert(proven_to),
+            (0, false) => self.start.unwrap_or(0),
+            _ => 0,
+        };
         let mut skips = Skips {
             reported_to,
-            empty_log: shadow_next == 0,
+            start,
             step: Step::without_batches(NextRead::Now),
         };
         let mut log_next = shadow_next;
@@ -547,7 +588,7 @@ impl PartitionFollow {
                 HandoverGap::Next
             };
             skips.step.handovers.push(Handover { batch, gap });
-            skips.empty_log = false;
+            skips.start = 0;
             log_next = end;
             cursor = end;
         }
@@ -568,8 +609,9 @@ impl PartitionFollow {
 struct Skips {
     /// Offsets below it were reported by an earlier step.
     reported_to: u64,
-    /// The shadow holds nothing and no batch was handed over yet.
-    empty_log: bool,
+    /// Offsets below it are where an empty shadow starts, which no batch
+    /// was handed over before.
+    start: u64,
     step: Step,
 }
 
@@ -580,9 +622,11 @@ impl Skips {
             return;
         }
         self.reported_to = to;
-        if self.empty_log {
-            self.step.starts_at = Some(to);
-        } else {
+        if from < self.start {
+            self.step.starts_at = Some(to.min(self.start));
+        }
+        let from = from.max(self.start);
+        if from < to {
             self.step.skips.push(Skip { from, to, reason });
         }
     }
@@ -600,9 +644,11 @@ const REFUSAL_WARNING_INTERVAL: Duration = Duration::from_secs(300);
 
 /// When the link stores the shadow's committed offset on the origin: once
 /// per `interval` at most, one store at a time, and only when it moved or
-/// when [`POSITION_REFRESH`] passed since the last try. After a store that
-/// the origin refused for its link generation, the wait doubles with each
-/// refusal in a row, up to [`POSITION_REFRESH`].
+/// when [`POSITION_REFRESH`] passed since the last try. A shadow that
+/// committed nothing stores [`LINK_NOTHING_PULLED`], so the origin keeps
+/// what it did not pull yet from the start. After a store that the origin
+/// refused for its link generation, the wait doubles with each refusal in a
+/// row, up to [`POSITION_REFRESH`].
 #[derive(Debug, Default)]
 pub struct PositionPacer {
     stored: Option<u64>,
@@ -617,7 +663,7 @@ impl PositionPacer {
     /// before `committed_next`, or `None`. A `Some` starts a store that
     /// [`Self::on_stored`] or [`Self::on_failed`] ends.
     pub fn due(&mut self, committed_next: u64, now: Instant, interval: Duration) -> Option<u64> {
-        let offset = committed_next.checked_sub(1)?;
+        let offset = committed_next.checked_sub(1).unwrap_or(LINK_NOTHING_PULLED);
         let wait = if self.stored == Some(offset) {
             interval.max(POSITION_REFRESH)
         } else {

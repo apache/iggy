@@ -30,13 +30,13 @@ use iggy_binary_protocol::batch::{
 };
 use iggy_binary_protocol::responses::messages::poll_messages::PollMessagesResponseHeader;
 use iggy_common::{GeoMode, ResourceOptions, calculate_checksum};
-use partitions::LinkedAppendError;
+use partitions::{LINK_NOTHING_PULLED, LinkedAppendError};
 use peer_link::{FetchedBatch, FetchedPartition, LinkError};
 use server_common::iobuf::Owned;
 use server_common::sharding::IggyNamespace;
 
 use super::follow::{
-    AfterHandover, NextRead, PartitionFollow, PositionPacer, Probed, SkipReason, Step,
+    AfterHandover, NextRead, PartitionFollow, PositionPacer, Probed, Skip, SkipReason, Step,
 };
 use super::task::{plain_reads_for, probed};
 use super::{Handover, HandoverGap, HandoverStop, LinkedLogView, LinkedLogs, PullState};
@@ -375,6 +375,87 @@ fn given_an_empty_shadow_when_the_first_reply_starts_above_zero_should_start_at_
 }
 
 #[test]
+fn given_an_empty_shadow_whose_origin_held_nothing_when_the_origin_then_starts_above_zero_should_count_the_skip()
+ {
+    let mut follow = PartitionFollow::new();
+
+    let step = read(&mut follow, 0, failed(LinkError::NotRead));
+    assert_eq!(
+        step.next,
+        NextRead::Probe,
+        "the probe finds where it starts"
+    );
+    let empty = Probed {
+        current_offset: 0,
+        found: false,
+    };
+    assert_eq!(follow.on_probed(0, 0, empty), NextRead::Now);
+
+    // The origin then took 0 to 70 and removed 0 to 65 while the link was
+    // down.
+    let step = read(&mut follow, 0, reply(vec![batch(66, 5)], 70, 71));
+
+    assert_eq!(spans(&step), [(66, 71, HandoverGap::AfterGap { from: 0 })]);
+    assert_eq!(step.starts_at, None);
+    assert_eq!(
+        step.skips,
+        [Skip {
+            from: 0,
+            to: 66,
+            reason: SkipReason::Gone,
+        }]
+    );
+}
+
+#[test]
+fn given_an_empty_shadow_whose_origin_removed_all_it_held_when_it_then_starts_there_should_start_without_a_skip()
+ {
+    let mut follow = PartitionFollow::new();
+    let _: Step = read(&mut follow, 0, failed(LinkError::NotRead));
+    let emptied = Probed {
+        current_offset: 99,
+        found: false,
+    };
+    assert_eq!(follow.on_probed(0, 0, emptied), NextRead::Now);
+    let step = read(&mut follow, 0, failed(LinkError::NotRead));
+    assert_eq!(step.next, NextRead::Now, "one probe finds the start");
+
+    let step = read(&mut follow, 0, reply(vec![batch(100, 5)], 104, 105));
+
+    assert_eq!(
+        spans(&step),
+        [(100, 105, HandoverGap::AfterGap { from: 0 })]
+    );
+    assert_eq!(step.starts_at, Some(100));
+    assert_eq!(step.skipped(), 0);
+}
+
+#[test]
+fn given_an_empty_shadow_that_started_when_a_later_read_proves_more_gone_should_count_the_skip() {
+    let mut follow = PartitionFollow::new();
+    let step = read(&mut follow, 0, reply(Vec::new(), 149, 100));
+    assert_eq!(step.starts_at, Some(100));
+    assert_eq!(follow.on_link_failed(), NextRead::AfterBackoff);
+
+    // The origin removed 100 to 129 before the link came back.
+    let step = read(&mut follow, 0, reply(vec![batch(130, 5)], 134, 135));
+
+    assert_eq!(
+        spans(&step),
+        [(130, 135, HandoverGap::AfterGap { from: 0 })]
+    );
+    assert_eq!(step.starts_at, None, "reported once");
+    assert_eq!(
+        step.skips,
+        [Skip {
+            from: 100,
+            to: 130,
+            reason: SkipReason::Gone,
+        }]
+    );
+}
+
+#[test]
 fn given_a_gap_in_the_middle_when_the_origin_proves_it_gone_should_continue_after_it_and_report_it()
 {
     let mut follow = PartitionFollow::new();
@@ -493,8 +574,10 @@ fn given_a_read_that_another_partition_ended_when_handled_should_read_again_with
 }
 
 #[test]
-fn given_an_empty_shadow_when_a_wait_brought_nothing_should_read_again_without_a_probe() {
+fn given_an_empty_shadow_that_knows_where_it_starts_when_a_wait_brought_nothing_should_read_again_without_a_probe()
+ {
     let mut follow = PartitionFollow::new();
+    let _: Step = read(&mut follow, 0, reply(vec![batch(0, 2)], 1, 2));
 
     let step = read(&mut follow, 0, failed(LinkError::NotRead));
 
@@ -776,7 +859,6 @@ fn given_a_committed_offset_when_storing_positions_should_store_once_per_interva
     let start = Instant::now();
     let mut pacer = PositionPacer::default();
 
-    assert_eq!(pacer.due(0, start, interval), None, "nothing committed");
     assert_eq!(pacer.due(10, start, interval), Some(9));
     assert_eq!(pacer.due(12, start, interval), None, "one store at a time");
     pacer.on_stored(9);
@@ -796,6 +878,26 @@ fn given_a_committed_offset_when_storing_positions_should_store_once_per_interva
     assert_eq!(pacer.due(13, start + interval * 3, interval), Some(12));
     pacer.on_failed();
     assert_eq!(pacer.due(13, start + interval * 4, interval), Some(12));
+}
+
+#[test]
+fn given_an_empty_shadow_when_storing_positions_should_store_that_it_pulled_nothing_yet() {
+    let interval = Duration::from_secs(1);
+    let start = Instant::now();
+    let mut pacer = PositionPacer::default();
+
+    assert_eq!(pacer.due(0, start, interval), Some(LINK_NOTHING_PULLED));
+    pacer.on_stored(LINK_NOTHING_PULLED);
+    assert_eq!(
+        pacer.due(0, start + interval, interval),
+        None,
+        "the position did not move"
+    );
+    assert_eq!(
+        pacer.due(5, start + interval, interval),
+        Some(4),
+        "the first commit moves it"
+    );
 }
 
 #[test]

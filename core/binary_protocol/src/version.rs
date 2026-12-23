@@ -284,7 +284,9 @@ pub const MIGRATION_PROTOCOL: u32 = pack_protocol_version(0, 12, 6);
 /// generation after the offset record, and partition format 13 carries the
 /// generations in a state transfer. Revision 20 cannot apply kind 17,
 /// refuses a snapshot that holds machine 9, refuses a store that names a
-/// generation, applies one without the check and reads no format 13.
+/// generation, applies one without the check and reads no format 13. An
+/// offset of `u64::MAX` that a peer's link group stores holds every offset
+/// of the partition, which revision 20 takes for a hold of nothing.
 pub const REPLICA_WIRE_REVISION: u32 = 21;
 
 /// The highest mutually supported client version with epoch routing when available.
