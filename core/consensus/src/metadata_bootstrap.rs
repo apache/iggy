@@ -413,8 +413,29 @@ impl MetadataBootstrap {
                 recorded: recorded_epoch,
             });
         }
+        let named =
+            |configuration: &GroupConfiguration| configuration.members().member(node).is_some();
+        if !named(&bootstrap.source) && !named(&target) {
+            // A learner that only follows the voters.
+            let followed = if recorded_epoch == target.epoch() {
+                target
+            } else {
+                bootstrap.source
+            };
+            if recorded_epoch == followed.epoch() {
+                followed.matches(recorded.map(|recorded| &recorded.configuration))?;
+            }
+            return Ok(MetadataRestore::Learner {
+                source: followed,
+                learner: Learner {
+                    node,
+                    incarnation: storage,
+                },
+                target_epoch: target.epoch(),
+            });
+        }
         let _: RestoredRole = authority.restore(node, storage, recorded)?;
-        if target.members().member(node).is_none() {
+        if !named(&target) {
             return Ok(MetadataRestore::Retiring);
         }
         target.binds(node, storage)?;
@@ -1045,7 +1066,24 @@ mod tests {
                 }),
                 "a voter that already entered keeps its own view"
             );
-            assert_eq!(restore(4, disk(0x14), None), Ok(MetadataRestore::Retiring));
+            for (superblock, followed) in [
+                (None, record.source),
+                (Some(recorded(&record.source)), record.source),
+                (Some(recorded(&record.target)), record.target),
+            ] {
+                assert_eq!(
+                    restore(4, disk(0x14), superblock),
+                    Ok(MetadataRestore::Learner {
+                        source: followed,
+                        learner: Learner {
+                            node: 4,
+                            incarnation: disk(0x14)
+                        },
+                        target_epoch: record.target.epoch()
+                    }),
+                    "a learner that neither configuration names follows the voters"
+                );
+            }
         }
     }
 

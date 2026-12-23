@@ -327,7 +327,9 @@ where
                 peer = header.replica,
                 "adopted a live view while awaiting transfer; requesting metadata state transfer"
             );
-            self.arm_metadata_transfer(consensus, header.replica).await;
+            if let Some(node) = consensus.members().node(header.replica) {
+                self.arm_metadata_transfer(consensus, node).await;
+            }
             return;
         }
         // Mid-transfer the pre-install STM must not walk: the snapshot
