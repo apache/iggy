@@ -25,7 +25,7 @@ use super::{
     settle_cleaned_segment,
 };
 use crate::PartitionsConfig;
-use crate::link_trim::{LinkTrimHold, TrimLinkedSegments};
+use crate::link_trim::{LinkTrimHold, TRIM_LINKED_SEGMENTS, TrimLinkedSegments};
 use crate::segment::{Segment, SegmentLocation};
 use crate::state_machine::MachineCommand;
 use iggy_binary_protocol::{Operation, PrepareHeader};
@@ -631,21 +631,31 @@ where
     }
 
     /// The trim that the primary commits for a truncation through
-    /// `watermark` that metadata committed: as far as `hold` lets it reach
-    /// over this copy. `None` on any replica but a current primary, and when
-    /// the committed trim reaches as far already.
+    /// `watermark` that metadata committed: to the end of the last sealed
+    /// segment that `hold` lets leave this copy. `None` on any replica but a
+    /// current primary, while a trim waits to commit, and when the committed
+    /// trim reaches as far already.
     #[must_use]
     pub fn link_trim(&self, watermark: u64, hold: &LinkHold) -> Option<TrimLinkedSegments> {
         if !self.state_machines_current() {
             return None;
         }
-        let up_to = match self.link_kept_from(hold) {
+        let limit = match self.link_kept_from(hold) {
             None => watermark,
             // A peer that pulled nothing yet keeps every offset.
             Some(0) => return None,
             Some(kept_from) => (kept_from - 1).min(watermark),
         };
-        if self.link_trim_point().is_some_and(|point| point >= up_to) {
+        let up_to = self
+            .log
+            .segments()
+            .iter()
+            .take_while(|segment| segment.sealed && segment.end_offset <= limit)
+            .last()?
+            .end_offset;
+        if self.link_trim_point().is_some_and(|point| point >= up_to)
+            || self.command_in_flight(TRIM_LINKED_SEGMENTS)
+        {
             return None;
         }
         let holds = hold
@@ -681,24 +691,7 @@ where
                 (Some(_), None) => false,
             }
         });
-        let in_flight = self
-            .pending_consumer_offset_commits
-            .values()
-            .any(|pending| named(pending.kind, pending.consumer_id))
-            || self
-                .no_ack
-                .iter()
-                .any(|pending| named(pending.pending.kind, pending.pending.consumer_id))
-            || self.consensus.with_pipeline(|pipeline| {
-                pipeline.pending_requests().any(|entry| {
-                    let operation = entry.message.header().operation;
-                    matches!(
-                        operation,
-                        Operation::StoreConsumerOffset | Operation::DeleteConsumerOffset
-                    ) && Self::parse_consumer_offset_request(operation, &entry.message)
-                        .is_ok_and(|(kind, consumer_id, _, _)| named(kind, consumer_id))
-                })
-            });
+        let in_flight = self.consumer_offset_op_in_flight(named);
         (lower || in_flight).then_some((
             IggyError::TransientNotAccepted,
             "a hold that the link trim names moved lower or is in flight",
@@ -947,11 +940,14 @@ where
             return SegmentRemoval::default();
         }
         let mut removal = SegmentRemoval::default();
+        let mut stopped = false;
         for _ in 0..SEGMENT_REMOVAL_BUDGET_PER_PASS {
-            if !self.retention_is_ready(up_to_offset) {
+            if !self.retention_is_ready(through) {
+                stopped = true;
                 break;
             }
             let Some(job) = self.capture_segment_removal() else {
+                stopped = true;
                 break;
             };
             let result = job.execute().await;
@@ -960,7 +956,9 @@ where
                 removal.messages += messages;
             }
         }
-        removal.budget_spent = self.retention_is_ready(up_to_offset);
+        // A stop clears the hold that stopped it, so asking again would
+        // pass the segment that it keeps.
+        removal.budget_spent = !stopped && self.retention_is_ready(through);
         self.maintenance.clear_retention();
         self.maintenance.release_if_idle();
         removal
@@ -1020,21 +1018,29 @@ where
         let Some(link_hold) = self.maintenance.retention_hold.as_ref() else {
             return false;
         };
-        // The cap only lets a removal past the lowest hold, so a segment
-        // that ends below what it keeps is never held.
-        if self
-            .link_hold_offsets(link_hold)
-            .flatten()
-            .map(kept_from)
-            .min()
-            .is_none_or(|lowest_kept| segment.end_offset < lowest_kept)
-        {
-            return false;
-        }
-        let Some(kept_from) = self.link_kept_from(link_hold) else {
-            return false;
+        // A later pass names a group newer than the hold, and until then
+        // the group holds everything.
+        let kept_from = if self.stores_external_group_from(link_hold.group_ids_end) {
+            None
+        } else {
+            // The cap only lets a removal past the lowest hold, so a segment
+            // that ends below what it keeps is never held.
+            if self
+                .link_hold_offsets(link_hold)
+                .flatten()
+                .map(kept_from)
+                .min()
+                .is_none_or(|lowest_kept| segment.end_offset < lowest_kept)
+            {
+                return false;
+            }
+            let Some(kept_from) = self.link_kept_from(link_hold) else {
+                return false;
+            };
+            Some(kept_from)
         };
-        let held = segment.end_offset >= kept_from && !self.holds_a_local_copy(segment);
+        let held = kept_from.is_none_or(|kept_from| segment.end_offset >= kept_from)
+            && !self.holds_a_local_copy(segment);
         if held {
             // Debug, not warn: the same truncation comes back while the
             // hold stands.
@@ -1043,7 +1049,7 @@ where
                 namespace_raw = self.namespace().inner(),
                 start_offset = segment.start_offset,
                 end_offset = segment.end_offset,
-                kept_from,
+                ?kept_from,
                 "segment retained: held by the position of a geo_link peer"
             );
         }

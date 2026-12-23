@@ -15,8 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use iggy_common::{ConsumerKind, IggyError, IggyExpiry, IggyTimestamp};
+use iggy_common::{ConsumerKind, IggyByteSize, IggyError, IggyExpiry, IggyTimestamp};
 use message_bus::IggyMessageBus;
+use server_common::SegmentStorage;
 
 use super::{
     LINK_TRIM_MACHINE, LinkTrim, LinkTrimHold, TRIM_LINKED_SEGMENTS, TrimDecodeError,
@@ -25,9 +26,11 @@ use super::{
 use crate::iggy_partition::tests::test_partition_with_replicas;
 use crate::state_machine::tests::{commit_all, refusal};
 use crate::state_machine::{Applied, MachineCommand, PartitionStateMachine};
-use crate::{IggyPartition, LINK_NOTHING_PULLED, LinkHold, LinkHoldCap};
+use crate::{IggyPartition, LINK_NOTHING_PULLED, LinkHold, LinkHoldCap, Segment};
 
 const LINK_GROUP: u32 = 7;
+/// The end offsets of the sealed segments of [`primary`].
+const SEALED_ENDS: [u64; 4] = [0, 3, 5, 9];
 
 fn trim(up_to: u64, held_at: Option<u64>) -> TrimLinkedSegments {
     TrimLinkedSegments {
@@ -50,10 +53,31 @@ fn apply(machine: &mut LinkTrim, op: u64, trim: &TrimLinkedSegments) -> Applied 
     )
 }
 
-/// Registered the way every builder does it. Boxed: a partition is large.
+/// Registered the way every builder does it, with sealed segments that end
+/// at [`SEALED_ENDS`] before the active one. Boxed: a partition is large.
 fn primary() -> Box<IggyPartition<IggyMessageBus>> {
     let mut partition = Box::new(test_partition_with_replicas(1));
     partition.register_builtin_state_machines().unwrap();
+    let mut start_offset = 0;
+    for (index, end_offset) in SEALED_ENDS.into_iter().enumerate() {
+        let mut sealed = Segment::new(start_offset, IggyByteSize::from(0u64));
+        sealed.end_offset = end_offset;
+        sealed.sealed = true;
+        if index == 0 {
+            partition.log.segments_mut()[0] = sealed;
+        } else {
+            partition
+                .log
+                .add_persisted_segment(sealed, SegmentStorage::default(), None, None);
+        }
+        start_offset = end_offset + 1;
+    }
+    partition.log.add_persisted_segment(
+        Segment::new(start_offset, IggyByteSize::from(0u64)),
+        SegmentStorage::default(),
+        None,
+        None,
+    );
     partition
 }
 
@@ -63,6 +87,7 @@ fn hold_of_link_group() -> LinkHold {
         message_expiry: IggyExpiry::NeverExpire,
         max_bytes: None,
         holders: vec![LINK_GROUP],
+        group_ids_end: u64::from(LINK_GROUP) + 1,
         cap: LinkHoldCap::default(),
     }
 }
@@ -233,4 +258,37 @@ async fn given_a_hold_that_moved_back_to_nothing_pulled_when_the_trim_is_admitte
         refusal(&mut partition, request).await,
         IggyError::TransientNotAccepted.as_code()
     );
+}
+
+#[compio::test]
+async fn given_a_hold_inside_a_sealed_segment_when_the_primary_judges_a_trim_should_stop_at_the_segment_before()
+ {
+    let mut partition = primary();
+    store_hold(&partition, 7);
+    let judged = partition.link_trim(9, &hold_of_link_group()).unwrap();
+    assert_eq!(judged, trim(5, Some(7)), "the segment through 9 stays held");
+    let request = partition.trim_linked_segments_request(&judged, 1).unwrap();
+    Box::pin(partition.on_request(request, None)).await;
+    commit_all(&mut partition).await;
+
+    store_hold(&partition, 8);
+
+    assert_eq!(
+        partition.link_trim(9, &hold_of_link_group()),
+        None,
+        "a hold that moves inside the held segment lets no more leave"
+    );
+}
+
+#[compio::test]
+async fn given_a_trim_in_flight_when_the_primary_judges_again_should_wait_for_it() {
+    let mut partition = primary();
+    let judged = partition.link_trim(9, &hold_of_link_group()).unwrap();
+    let request = partition.trim_linked_segments_request(&judged, 1).unwrap();
+    Box::pin(partition.on_request(request, None)).await;
+
+    assert_eq!(partition.link_trim(9, &hold_of_link_group()), None);
+
+    commit_all(&mut partition).await;
+    assert_eq!(partition.link_trim_point(), Some(9));
 }

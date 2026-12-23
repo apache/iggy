@@ -1968,9 +1968,9 @@ where
         M: RestorableMetadataStm,
     {
         // Pump-side enforcement of a committed delete watermark, idempotent
-        // if already trimmed past it. A `geo_link` partition that peers hold
-        // goes no further than the trim its own log committed, which the
-        // primary sends on every pass until it reaches the watermark.
+        // if already trimmed past it. A `geo_link` partition that peers may
+        // hold goes no further than the trim its own log committed, which
+        // the primary sends on every pass until it reaches the watermark.
         let mut link_hold = None;
         if let Some(partition) = self.plane.partitions().get_mut_by_ns(&namespace) {
             // A later pass enforces the watermark once the metadata here

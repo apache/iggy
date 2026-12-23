@@ -177,23 +177,40 @@ pub struct PartitionTarget {
     /// The partition history the request is for. `None` takes the history
     /// the partition has now.
     pub incarnation: Option<u64>,
-    /// The consumer group owner generation, zero without a group.
-    pub owner_generation: u64,
-    /// The link generation that a store of an external group's offset
-    /// names, zero for any other request. It goes out as the owner
-    /// generation only to a node bound at [`LINK_GENERATION_PROTOCOL`] or
-    /// later: an earlier one refuses such a store unless that is zero.
-    pub link_generation: u64,
+    /// What the request names in its owner generation.
+    pub generation: TargetGeneration,
 }
 
-impl PartitionTarget {
+/// The generation that a partition request names in the owner generation
+/// of its header.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TargetGeneration {
+    /// None: the field is zero.
+    #[default]
+    None,
+    /// The owner generation of a consumer group.
+    Owner(u64),
+    /// The link generation that a store of an external group's offset
+    /// names. It goes out only to a node bound at
+    /// [`LINK_GENERATION_PROTOCOL`] or later, and as zero to an earlier one,
+    /// which refuses such a store unless the field is zero.
+    Link(u64),
+}
+
+impl TargetGeneration {
     /// The owner generation that the request carries to a node bound at
     /// `protocol`.
-    const fn owner_generation_at(&self, protocol: u32) -> u64 {
-        if self.link_generation != 0 && protocol & !ROUTES_BY_EPOCH >= LINK_GENERATION_PROTOCOL {
-            self.link_generation
-        } else {
-            self.owner_generation
+    const fn at(self, protocol: u32) -> u64 {
+        match self {
+            Self::None => 0,
+            Self::Owner(generation) => generation,
+            Self::Link(generation) => {
+                if protocol & !ROUTES_BY_EPOCH >= LINK_GENERATION_PROTOCOL {
+                    generation
+                } else {
+                    0
+                }
+            }
         }
     }
 }
@@ -923,7 +940,7 @@ impl PeerLink {
             Ok(connection) => {
                 let context = PartitionContext {
                     incarnation: target.incarnation.unwrap_or(route.incarnation),
-                    owner_generation: target.owner_generation_at(connection.bound().protocol),
+                    owner_generation: target.generation.at(connection.bound().protocol),
                     metadata_op,
                 };
                 self.request_on((&node, &connection), code, context, request, deadline)

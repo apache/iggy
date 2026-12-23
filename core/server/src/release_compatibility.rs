@@ -71,6 +71,7 @@ mod tests {
         checkpoint_written: u8,
         checkpoint_handover: u8,
         checkpoint_activated: u8,
+        checkpoint_linked: u8,
         client_table_magic: [u8; 4],
         state_manifest_magic: [u8; 4],
         state_manifest_entry_len: u8,
@@ -90,6 +91,7 @@ mod tests {
         checkpoint_written: partitions::state_transfer::CONSUMER_OFFSETS_VERSION,
         checkpoint_handover: partitions::state_transfer::CONSUMER_OFFSETS_HANDOVER_VERSION,
         checkpoint_activated: partitions::state_transfer::CONSUMER_OFFSETS_ACTIVATED_VERSION,
+        checkpoint_linked: partitions::state_transfer::CONSUMER_OFFSETS_LINKED_VERSION,
         client_table_magic: consensus::client_table::CLIENT_TABLE_MAGIC,
         state_manifest_magic: consensus::state_manifest::STATE_MANIFEST_MAGIC,
         state_manifest_entry_len: consensus::state_manifest::STATE_MANIFEST_ENTRY_LEN,
@@ -118,6 +120,7 @@ mod tests {
         checkpoint_written: 9,
         checkpoint_handover: 9,
         checkpoint_activated: 9,
+        checkpoint_linked: 9,
         client_table_magic: *b"ICT6",
         state_manifest_magic: *b"ISM1",
         state_manifest_entry_len: 25,
@@ -311,6 +314,7 @@ mod tests {
                 checkpoint_written: 9,
                 checkpoint_handover: 11,
                 checkpoint_activated: 12,
+                checkpoint_linked: 13,
                 client_table_magic: *b"ICT6",
                 state_manifest_magic: *b"ISM1",
                 state_manifest_entry_len: 25,
@@ -446,6 +450,10 @@ mod tests {
             },
             Formats {
                 checkpoint_activated: 10,
+                ..RELEASE_FORMATS
+            },
+            Formats {
+                checkpoint_linked: 10,
                 ..RELEASE_FORMATS
             },
             Formats {

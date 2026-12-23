@@ -93,6 +93,10 @@ pub struct LinkHold {
     pub max_bytes: Option<u64>,
     /// The link groups of the peers, as external group ids.
     pub holders: Vec<u32>,
+    /// One past the highest consumer group id that the metadata had given
+    /// out when the hold was judged. An external group at or above it that
+    /// stores an offset can be the link group of a peer `holders` lacks.
+    pub group_ids_end: u64,
     /// How far past the topic's limits the holds keep.
     pub cap: LinkHoldCap,
 }

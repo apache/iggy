@@ -237,12 +237,41 @@ where
     }
 
     /// Whether an external group whose id is `first_group_id` or higher
-    /// stored an offset here.
+    /// stored an offset here, or has a store of one on its way to commit.
     #[must_use]
     pub fn stores_external_group_from(&self, first_group_id: u64) -> bool {
         self.durable_consumer_offsets
             .with_entries(ConsumerKind::ExternalGroup, |entries| {
                 entries.keys().any(|&id| u64::from(id) >= first_group_id)
+            })
+            || self.consumer_offset_op_in_flight(|kind, consumer_id| {
+                kind == ConsumerKind::ExternalGroup && u64::from(consumer_id) >= first_group_id
+            })
+    }
+
+    /// Whether a store or a delete of an offset that `names` matches is
+    /// staged for its commit, waits in the `no_ack` FIFO or is queued as a
+    /// request.
+    pub(super) fn consumer_offset_op_in_flight(
+        &self,
+        names: impl Fn(ConsumerKind, u32) -> bool,
+    ) -> bool {
+        self.pending_consumer_offset_commits
+            .values()
+            .any(|pending| names(pending.kind, pending.consumer_id))
+            || self
+                .no_ack
+                .iter()
+                .any(|pending| names(pending.pending.kind, pending.pending.consumer_id))
+            || self.consensus.with_pipeline(|pipeline| {
+                pipeline.pending_requests().any(|entry| {
+                    let operation = entry.message.header().operation;
+                    matches!(
+                        operation,
+                        Operation::StoreConsumerOffset | Operation::DeleteConsumerOffset
+                    ) && Self::parse_consumer_offset_request(operation, &entry.message)
+                        .is_ok_and(|(kind, consumer_id, _, _)| names(kind, consumer_id))
+                })
             })
     }
 

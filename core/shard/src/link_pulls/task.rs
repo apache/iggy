@@ -66,7 +66,7 @@ use iggy_object_store::{ObjectPrefix, PartitionManifest};
 use message_bus::ShutdownToken;
 use peer_link::{
     FetchRequest, FetchStart, FetchTarget, FetchedPartition, LinkError, PartitionKey,
-    PartitionTarget, PeerLink,
+    PartitionTarget, PeerLink, TargetGeneration,
 };
 use server_common::sharding::IggyNamespace;
 use tracing::{debug, error, info, warn};
@@ -1471,8 +1471,7 @@ impl<L: LinkedLogs> TopicPull<L> {
                 partition_id,
             },
             incarnation: Some(self.key.incarnation),
-            owner_generation: 0,
-            link_generation: 0,
+            generation: TargetGeneration::None,
         };
         let request = PollMessagesRequest {
             consumer: WireConsumer::consumer(
@@ -1656,11 +1655,10 @@ impl<L: LinkedLogs> TopicPull<L> {
                     partition_id,
                 },
                 incarnation: Some(self.key.incarnation),
-                owner_generation: 0,
                 // The origin refuses a store that names an older generation
                 // than the one that stored the position, so the store of a
                 // primary that a view change deposed cannot move it back.
-                link_generation: generation,
+                generation: TargetGeneration::Link(generation),
             };
             let request = StoreConsumerOffsetRequest {
                 consumer: WireConsumer::external_group(

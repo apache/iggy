@@ -18,8 +18,8 @@
 //! A peer that pulls a `geo_link` topic holds its retention with the offset
 //! it stores under its link group. The primary that judges retention reads
 //! the hold from its own copy, and metadata commits the truncation it asks
-//! for without knowing which view asked. A primary deposed while it stalled,
-//! or one whose request was in flight when the hold first appeared, can so
+//! for without knowing which view asked. The request of a primary that the
+//! backups deposed, or one in flight when the hold first appeared, can so
 //! commit a truncation past the hold. A replica that applied the hold must
 //! still keep what it holds when it enforces that truncation.
 //!
@@ -73,9 +73,6 @@ const MESSAGES: u64 = 3;
 const SETTLE_STEPS: u32 = 5_000;
 /// Well past the idle heartbeat timeout of a partition group.
 const ELECTION_STEPS: u32 = 5_000;
-/// The stalled primary runs its pump on one step in this many, which no
-/// election in these tests outlasts.
-const STALL_EVERY: u64 = 1_000_000;
 const TRANSIENT_RETRIES: usize = 64;
 /// Enforcement passes before the primary's trim commits and every member
 /// removes up to it.
@@ -99,23 +96,20 @@ fn given_deposed_partition_primary_when_its_truncate_commits_after_view_change_s
     let mut origin = LinkOrigin::new(0x11CE_0001);
     origin.send_and_seal();
     let view = origin.view_of(origin.primary);
+    let in_flight = ELECTION_STEPS + SETTLE_STEPS;
 
+    // Cut off from its backups, the primary keeps judging retention until
+    // its quorum lease runs out.
     origin.isolate_primary_from_backups();
-    origin.sim.throttle_replica(origin.primary, 1, STALL_EVERY);
+    origin.retain_in_flight(in_flight);
     let elected = origin.elect_new_primary(view);
     origin.store_hold(elected, 0);
-
-    origin.sim.unthrottle_replica(origin.primary);
-    let deposed = origin
-        .sim
-        .partition_consensus_state(usize::from(origin.primary), origin.namespace)
-        .expect("the deposed primary keeps its copy");
-    assert!(
-        deposed.is_primary && deposed.status == Status::Normal && deposed.view == view,
-        "the stalled primary must resume as the primary of view {view}: {deposed:?}"
+    assert_eq!(
+        origin.watermark(),
+        None,
+        "the truncation must commit after the hold"
     );
-    origin.retain_on(origin.primary);
-    origin.await_watermark(MESSAGES - 1, SETTLE_STEPS);
+    origin.await_watermark(MESSAGES - 1, in_flight + SETTLE_STEPS);
 
     origin.enforce_on_members();
     origin.assert_held_on(elected);
@@ -133,26 +127,9 @@ fn given_truncate_in_flight_when_peer_first_holds_after_view_change_should_keep_
     let mut origin = LinkOrigin::new(0x11CE_0002);
     origin.send_and_seal();
     let view = origin.view_of(origin.primary);
-    let metadata_primary = origin.metadata_primary();
     let in_flight = ELECTION_STEPS + SETTLE_STEPS;
 
-    *origin.sim.network.link_extra_delay(
-        ProcessId::Replica(origin.primary),
-        ProcessId::Replica(metadata_primary),
-    ) = u64::from(in_flight);
-    origin.retain_on(origin.primary);
-    for _ in 0..RETRY_STEPS {
-        origin.sim.step();
-    }
-    *origin.sim.network.link_extra_delay(
-        ProcessId::Replica(origin.primary),
-        ProcessId::Replica(metadata_primary),
-    ) = 0;
-    assert_eq!(
-        origin.watermark(),
-        None,
-        "the truncation must still be in flight"
-    );
+    origin.retain_in_flight(in_flight);
 
     origin.isolate_primary_from_backups();
     let elected = origin.elect_new_primary(view);
@@ -215,12 +192,7 @@ fn given_a_member_whose_metadata_lacks_the_link_group_when_it_enforces_an_earlie
         "member {lagging} applies the truncation"
     );
 
-    for (from, to) in [(lagging, metadata_primary), (metadata_primary, lagging)] {
-        origin
-            .sim
-            .network
-            .set_link_filter(ProcessId::Replica(from), ProcessId::Replica(to), false);
-    }
+    origin.set_metadata_links(lagging, metadata_primary, false);
     let create_group = origin
         .client
         .create_consumer_group(STREAM, TOPIC, &link_group_name(PEER));
@@ -246,12 +218,7 @@ fn given_a_member_whose_metadata_lacks_the_link_group_when_it_enforces_an_earlie
     origin.assert_held_on(primary);
     origin.assert_held_on(lagging);
 
-    for (from, to) in [(lagging, metadata_primary), (metadata_primary, lagging)] {
-        origin
-            .sim
-            .network
-            .set_link_filter(ProcessId::Replica(from), ProcessId::Replica(to), true);
-    }
+    origin.set_metadata_links(lagging, metadata_primary, true);
     assert!(
         step_until_true(&mut origin.sim, ELECTION_STEPS, |sim| link_holders(
             sim, lagging, namespace
@@ -261,6 +228,64 @@ fn given_a_member_whose_metadata_lacks_the_link_group_when_it_enforces_an_earlie
         "member {lagging} catches up with the link group"
     );
     origin.enforce_on_members();
+    origin.assert_held_on(lagging);
+}
+
+#[test]
+fn given_a_member_that_lacks_the_link_group_and_its_hold_when_it_enforces_an_earlier_truncation_should_keep_held_segment()
+ {
+    let mut origin = LinkOrigin::without_link_group(0x11CE_0005);
+    origin.send_and_seal();
+    origin.retain_on(origin.primary);
+    origin.await_watermark(MESSAGES - 1, SETTLE_STEPS);
+    let metadata_primary = origin.metadata_primary();
+    let (primary, namespace) = (origin.primary, origin.namespace);
+    let [lagging, current] = origin.backups;
+    assert!(
+        step_until_true(&mut origin.sim, SETTLE_STEPS, |sim| watermark(
+            sim, lagging, namespace
+        ) == Some(MESSAGES - 1)),
+        "member {lagging} applies the truncation"
+    );
+
+    origin.set_member_links(&[lagging], false);
+    origin.set_metadata_links(lagging, metadata_primary, false);
+    let create_group = origin
+        .client
+        .create_consumer_group(STREAM, TOPIC, &link_group_name(PEER));
+    commit_write(&mut origin.sim, CLIENT_ID, metadata_primary, create_group);
+    assert!(
+        step_until_true(&mut origin.sim, SETTLE_STEPS, |sim| link_holders(
+            sim, primary, namespace
+        )
+        .len()
+            == 1),
+        "the primary applies the link group"
+    );
+    origin.group_id = link_holders(&origin.sim, primary, namespace)[0].group_id;
+    origin.store_hold_on(&[primary, current], 0);
+    assert_eq!(hold(&origin.sim, lagging, namespace, origin.group_id), None);
+    assert!(
+        link_holders(&origin.sim, lagging, namespace).is_empty(),
+        "member {lagging} applied neither the hold nor the link group"
+    );
+
+    origin.enforce_on_members();
+
+    origin.assert_held_on(primary);
+    origin.assert_held_on(current);
+    let kept = segments(&origin.sim, lagging, namespace);
+    assert_eq!(
+        kept.first(),
+        Some(&(0, MESSAGES - 1, true)),
+        "member {lagging} keeps the segment that the others hold: {kept:?}"
+    );
+
+    origin.reconnect_members();
+    origin.set_metadata_links(lagging, metadata_primary, true);
+    origin.await_hold_on(lagging, 0);
+    origin.enforce_on_members();
+    origin.elect(lagging);
     origin.assert_held_on(lagging);
 }
 
@@ -483,6 +508,37 @@ impl LinkOrigin {
         }
     }
 
+    /// Stage a retention pass on the primary and let it run, while the
+    /// truncation it asks for spends `steps` more on its way to the leader
+    /// of the metadata plane.
+    fn retain_in_flight(&mut self, steps: u32) {
+        let (from, to) = (
+            ProcessId::Replica(self.primary),
+            ProcessId::Replica(self.metadata_primary()),
+        );
+        *self.sim.network.link_extra_delay(from, to) = u64::from(steps);
+        self.retain_on(self.primary);
+        for _ in 0..RETRY_STEPS {
+            self.sim.step();
+        }
+        *self.sim.network.link_extra_delay(from, to) = 0;
+        assert_eq!(
+            self.watermark(),
+            None,
+            "the truncation must still be in flight"
+        );
+    }
+
+    fn set_metadata_links(&mut self, replica: u8, metadata_primary: u8, enabled: bool) {
+        for (from, to) in [(replica, metadata_primary), (metadata_primary, replica)] {
+            self.sim.network.set_link_filter(
+                ProcessId::Replica(from),
+                ProcessId::Replica(to),
+                enabled,
+            );
+        }
+    }
+
     /// Let every member reach every other one again.
     fn reconnect_members(&mut self) {
         self.set_member_links(&self.members(), true);
@@ -581,6 +637,12 @@ impl LinkOrigin {
     /// Store `offset` under the link group of [`PEER`] through the primary
     /// and wait for every member to apply it.
     fn store_hold_on_members(&mut self, offset: u64) {
+        self.store_hold_on(&self.members(), offset);
+    }
+
+    /// Store `offset` under the link group of [`PEER`] through the primary
+    /// and wait for each of `members` to apply it.
+    fn store_hold_on(&mut self, members: &[u8], offset: u64) {
         let reply = submit_and_wait_for_reply(
             &mut self.sim,
             CLIENT_ID,
@@ -594,7 +656,7 @@ impl LinkOrigin {
             ),
         );
         assert_eq!(reply.header().status, 0, "the hold commits");
-        for member in self.members() {
+        for &member in members {
             self.await_hold_on(member, offset);
         }
     }
