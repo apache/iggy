@@ -56,7 +56,7 @@
 //! on: a plan is the same plan of the same store, the record names this
 //! cluster, and a restore commits as a no-op.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::SystemTime;
 
 use configs::geo::GeoConfig;
@@ -345,9 +345,16 @@ impl OriginRecovery {
         now: IggyTimestamp,
     ) -> Result<RecoveryReport, OriginRecoveryError> {
         let retired = self.retired_cluster_uid;
-        let topics = self.live_topics(store, layout).await?;
+        // An earlier attempt of this successor may have won the record, which
+        // pins the partitions this recovery keeps. A retry then restores that
+        // set and not whatever the live topics now hold, so a topic the lost
+        // cluster tombstoned or resized since does not shrink the restore.
+        let won = self
+            .won_record(store, layout, successor_cluster_uid)
+            .await?;
+        let topics = self.live_topics(store, layout, won.as_ref()).await?;
         let streams = streams_of(&topics);
-        check_metadata_holds_only(shard, retired, &streams)?;
+        check_metadata_holds_only(shard, retired, &streams, won.as_ref())?;
         let claimed_at = self.claimed_at(store, layout).await?;
         let scan = scan_fresh_objects(store, layout, retired).await?;
         let links = shard.peer_links();
@@ -388,6 +395,13 @@ impl OriginRecovery {
                     .plan
                     .store(store, layout, successor_cluster_uid)
                     .await?;
+            } else {
+                // A retry can re-plan a partition down to nothing, for example
+                // when a late proof disputes its first batch and the cutover
+                // falls to the floor. Delete the plan an earlier attempt
+                // stored, so the reconciler installs no batches the new record
+                // no longer fences.
+                delete_plan(store, layout, successor_cluster_uid, &recovery.plan.prefix).await?;
             }
         }
         let report = self.report(
@@ -453,17 +467,54 @@ impl OriginRecovery {
         .map_err(|error| OriginRecoveryError::Plan { prefix, error })
     }
 
-    /// The retired cluster's live geo topics, in the order of their
-    /// revisions.
+    /// The record an earlier attempt of this successor won, which pins the
+    /// set of partitions this recovery keeps. `None` before any attempt won
+    /// one, or when the store holds bytes that do not decode as the record,
+    /// which [`Self::fence_record`] refuses again below.
+    ///
+    /// # Errors
+    /// [`OriginRecoveryError::RecoveredByAnother`] when the store holds the
+    /// record of another successor.
+    async fn won_record<S: ObjectStore>(
+        &self,
+        store: &S,
+        layout: &KeyLayout,
+        successor_cluster_uid: u128,
+    ) -> Result<Option<RecoveryRecord>, OriginRecoveryError> {
+        match RecoveryRecord::read(store, layout, self.retired_cluster_uid).await? {
+            RecoveryRead::Found(record)
+                if record.successor_cluster_uid == successor_cluster_uid =>
+            {
+                Ok(Some(record))
+            }
+            RecoveryRead::Found(record) => Err(OriginRecoveryError::RecoveredByAnother(
+                record.successor_cluster_uid,
+            )),
+            RecoveryRead::Missing | RecoveryRead::Invalid(_) => Ok(None),
+        }
+    }
+
+    /// The retired cluster's geo topics to restore, in the order of their
+    /// revisions. Without a won record this is the live topics, tombstoned
+    /// ones left out. With one, it is exactly the topics the record pins, at
+    /// the partition counts it names, so a retry keeps what the successor
+    /// committed to even after the lost cluster tombstoned or resized a topic.
     async fn live_topics<S: ObjectStore>(
         &self,
         store: &S,
         layout: &KeyLayout,
+        won: Option<&RecoveryRecord>,
     ) -> Result<Vec<RetiredTopic>, OriginRecoveryError> {
         let mut topics = Vec::new();
-        for topic in read_retired_topics(store, layout, self.retired_cluster_uid).await? {
-            if topic.deleted_at.is_some() {
-                continue;
+        for mut topic in read_retired_topics(store, layout, self.retired_cluster_uid).await? {
+            match won.and_then(|record| recorded_partition_count(record, &topic.key)) {
+                // The record pins the topic at the count it names.
+                Some(count) => topic.partition_count = count,
+                // Without a record, leave a tombstoned topic out. With one,
+                // leave out every topic it does not name, tombstoned or
+                // created since: the successor keeps only what it pinned.
+                None if topic.deleted_at.is_some() || won.is_some() => continue,
+                None => {}
             }
             if topic.origin != self.origin {
                 return Err(OriginRecoveryError::OtherOrigin {
@@ -1124,19 +1175,50 @@ fn streams_of(topics: &[RetiredTopic]) -> BTreeMap<u64, String> {
         .collect()
 }
 
+/// How many partitions the won record names for the topic `key`, `None` when
+/// it names none. The record lists one entry per partition, so the count is
+/// the partition count the record pinned for the topic.
+fn recorded_partition_count(record: &RecoveryRecord, key: &TopicKey) -> Option<u32> {
+    let count = record
+        .partitions
+        .iter()
+        .filter(|cutover| {
+            cutover.prefix.stream_id == key.stream_id
+                && cutover.prefix.topic_id == key.topic_id
+                && cutover.prefix.created_revision == key.created_revision
+        })
+        .count();
+    u32::try_from(count).ok().filter(|count| *count > 0)
+}
+
+/// The stream ids the won record restores, so the empty-store check knows a
+/// restored stream whose topics it has not loaded yet.
+fn restored_stream_ids(won: Option<&RecoveryRecord>) -> BTreeSet<u64> {
+    won.into_iter()
+        .flat_map(|record| {
+            record
+                .partitions
+                .iter()
+                .map(|cutover| cutover.prefix.stream_id)
+        })
+        .collect()
+}
+
 /// Refuse a cluster whose metadata holds a stream that the recovery does not
 /// restore: its ids or revisions could take the retired cluster's.
 fn check_metadata_holds_only(
     shard: &ServerShard,
     retired_cluster_uid: u128,
     streams: &BTreeMap<u64, String>,
+    won: Option<&RecoveryRecord>,
 ) -> Result<(), OriginRecoveryError> {
+    let restored = restored_stream_ids(won);
     let foreign = shard
         .plane
         .metadata()
         .mux_stm
         .streams()
-        .read(|inner| foreign_stream(inner, retired_cluster_uid, streams));
+        .read(|inner| foreign_stream(inner, retired_cluster_uid, streams, &restored));
     foreign.map_or(Ok(()), |stream_id| {
         Err(OriginRecoveryError::NotEmpty(stream_id))
     })
@@ -1146,12 +1228,15 @@ fn check_metadata_holds_only(
 /// topics name nor an earlier attempt of this recovery restored, `None` when
 /// every stream belongs to the recovery. A retried recovery reads the live
 /// topics again, so a stream the retired cluster tombstoned since an earlier
-/// attempt restored it is no longer in `streams`; its restored topics still
-/// carry the recovery's mark, so it is not foreign.
+/// attempt restored it is no longer in `streams`. Its restored topics still
+/// carry the recovery's mark, and a stream whose only topic was tombstoned
+/// before its restore still has its id in the won record's
+/// `restored_stream_ids`, so neither is foreign.
 pub fn foreign_stream(
     inner: &StreamsInner,
     retired_cluster_uid: u128,
     streams: &BTreeMap<u64, String>,
+    restored_stream_ids: &BTreeSet<u64>,
 ) -> Option<usize> {
     inner.items.iter().find_map(|(stream_id, stream)| {
         let restored = streams
@@ -1160,7 +1245,8 @@ pub fn foreign_stream(
             || stream
                 .topics
                 .iter()
-                .any(|(_, topic)| topic.recovered_from == Some(retired_cluster_uid));
+                .any(|(_, topic)| topic.recovered_from == Some(retired_cluster_uid))
+            || (stream.shadow.is_none() && restored_stream_ids.contains(&(stream_id as u64)));
         (!restored).then_some(stream_id)
     })
 }
@@ -1724,6 +1810,69 @@ mod tests {
             streams,
             BTreeMap::from([(3, "orders-renamed".to_owned()), (5, "payments".to_owned())])
         );
+    }
+
+    fn cutover(
+        stream_id: u64,
+        topic_id: u64,
+        revision: u64,
+        partition_id: u64,
+    ) -> RecoveredCutover {
+        RecoveredCutover {
+            prefix: ObjectPrefix {
+                stream_id,
+                topic_id,
+                partition_id,
+                created_revision: revision,
+            },
+            published_end: 0,
+            proven_end: 0,
+            cutover: 0,
+        }
+    }
+
+    fn record(partitions: Vec<RecoveredCutover>) -> RecoveryRecord {
+        RecoveryRecord {
+            retired_cluster_uid: RETIRED,
+            successor_cluster_uid: 0x0b0b,
+            recovered_at: 1,
+            adopted_unproven: false,
+            partitions,
+        }
+    }
+
+    /// A retry pins each topic to the partition count the won record names, so
+    /// a topic the lost cluster tombstoned or resized since does not shrink.
+    #[test]
+    fn given_a_won_record_when_counting_a_topics_partitions_should_match_its_prefixes() {
+        let record = record(vec![
+            cutover(1, 2, 7, 0),
+            cutover(1, 2, 7, 1),
+            cutover(1, 3, 7, 0),
+        ]);
+        let key = |stream_id, topic_id, created_revision| TopicKey {
+            stream_id,
+            topic_id,
+            created_revision,
+        };
+
+        assert_eq!(recorded_partition_count(&record, &key(1, 2, 7)), Some(2));
+        assert_eq!(recorded_partition_count(&record, &key(1, 3, 7)), Some(1));
+        // A different revision under the same ids is another incarnation.
+        assert_eq!(recorded_partition_count(&record, &key(1, 2, 8)), None);
+        assert_eq!(recorded_partition_count(&record, &key(9, 9, 7)), None);
+    }
+
+    #[test]
+    fn given_a_won_record_when_collecting_its_stream_ids_should_list_each_once() {
+        let record = record(vec![
+            cutover(1, 2, 7, 0),
+            cutover(1, 2, 7, 1),
+            cutover(4, 1, 9, 0),
+        ]);
+
+        assert_eq!(restored_stream_ids(Some(&record)), BTreeSet::from([1, 4]));
+        assert_eq!(restored_stream_ids(None), BTreeSet::new());
     }
 
     #[test]
