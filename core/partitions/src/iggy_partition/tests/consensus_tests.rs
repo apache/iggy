@@ -892,6 +892,51 @@ async fn given_unflushed_wal_when_reporting_replication_progress_should_honor_to
 }
 
 #[compio::test]
+async fn given_a_committed_send_the_wal_has_not_synced_when_reporting_replication_progress_should_not_count_it_received()
+ {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut backup, _) = recording_partition_at(1, 3);
+    backup.set_partition_dir(directory.path().to_string_lossy().into_owned());
+    backup.runtime_options.durability = iggy_common::Durability::Persisted;
+    backup.open_persistence().await.unwrap();
+    let prepare = checksummed_segment_prepare(1, 0, 0, b"committed");
+    let header = *prepare.header();
+    backup.consensus().sequencer().set_sequence(header.op);
+    backup
+        .log
+        .journal()
+        .inner
+        .append(prepare.clone().into_frozen())
+        .await
+        .unwrap();
+    assert!(backup.submit_prepare_persistence(prepare.into_frozen(), Operation::SendMessages));
+    backup.consensus().advance_commit_max(header.op);
+    backup.consensus().advance_commit_min(header.op);
+    assert_eq!(
+        backup.replication_progress(),
+        Some(consensus::BackupPrefix {
+            held_op: header.op,
+            received_op: 0,
+        }),
+        "a committed op the WAL has not synced is held but not received"
+    );
+
+    let persistence = Rc::clone(backup.persistence.as_ref().unwrap());
+    persistence
+        .drain_with_timeout(compio::runtime::time::sleep)
+        .await
+        .unwrap();
+    assert!(persistence.is_durable(&header));
+    assert_eq!(
+        backup.replication_progress(),
+        Some(consensus::BackupPrefix {
+            held_op: header.op,
+            received_op: header.op,
+        })
+    );
+}
+
+#[compio::test]
 async fn given_unacked_repair_above_a_wal_hole_when_installing_should_allow_recovery() {
     let directory = tempfile::tempdir().unwrap();
     let (mut backup, _) = recording_partition_at(1, 3);
