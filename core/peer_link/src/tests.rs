@@ -18,7 +18,7 @@
 use crate::testing::{Answer, FakePeer, Request, TEST_PARTITION, TEST_USER, batch_record, roster};
 use crate::{
     BatchAssembler, FetchRequest, FetchStart, FetchTarget, FetchedBatch, LinkError, PartitionKey,
-    PartitionTarget, PeerLink, PeerLinkSettings, PeerTlsSettings,
+    PartitionTarget, PeerLink, PeerLinkSettings, PeerTlsSettings, TargetGeneration,
 };
 use bytes::{BufMut, BytesMut};
 use iggy_binary_protocol::codes::{
@@ -1007,8 +1007,7 @@ async fn given_a_moved_primary_when_it_refuses_once_should_reconfirm_the_same_ep
     let target = PartitionTarget {
         key: partition(0),
         incarnation: None,
-        owner_generation: 0,
-        link_generation: 0,
+        generation: TargetGeneration::None,
     };
     let answer: Text = link
         .call_partition(GET_CONSUMER_OFFSET_CODE, &target, &text("ask"))
@@ -1049,8 +1048,7 @@ async fn given_an_unknown_primary_after_retries_when_the_roster_stalls_should_ke
     let target = PartitionTarget {
         key: partition(0),
         incarnation: None,
-        owner_generation: 0,
-        link_generation: 0,
+        generation: TargetGeneration::None,
     };
     let result = compio::time::timeout(
         Duration::from_millis(1400),
@@ -1091,8 +1089,7 @@ async fn given_a_moved_primary_when_called_should_ask_for_the_route_and_follow_i
     let target = PartitionTarget {
         key: partition(0),
         incarnation: None,
-        owner_generation: 0,
-        link_generation: 0,
+        generation: TargetGeneration::None,
     };
 
     let before: Text = link
@@ -2095,8 +2092,7 @@ async fn given_nodes_bound_at_two_protocols_when_storing_a_link_position_should_
         let target = PartitionTarget {
             key: partition(partition_id),
             incarnation: None,
-            owner_generation: 0,
-            link_generation: GENERATION,
+            generation: TargetGeneration::Link(GENERATION),
         };
         link.send_partition(STORE_CONSUMER_OFFSET_CODE, &target, &text("offset"))
             .await

@@ -36,7 +36,7 @@ use iggy_binary_protocol::{AckLevel, WireConsumer, WireIdentifier};
 use integration::iggy_harness;
 use peer_link::{
     BatchAssembler, FetchRequest, FetchStart, FetchTarget, FetchedBatch, LinkError, PartitionKey,
-    PartitionTarget, PeerLink, PeerLinkSettings,
+    PartitionTarget, PeerLink, PeerLinkSettings, TargetGeneration,
 };
 use secrecy::SecretString;
 use std::future::Future;
@@ -420,8 +420,7 @@ async fn store_and_read_offset(link: &PeerLink, offset: u64) -> u64 {
             partition_id: PARTITION_ID,
         },
         incarnation: None,
-        owner_generation: 0,
-        link_generation: 0,
+        generation: TargetGeneration::None,
     };
     link.send_partition(
         STORE_CONSUMER_OFFSET_CODE,
