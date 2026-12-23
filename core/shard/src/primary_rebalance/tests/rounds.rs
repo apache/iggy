@@ -974,6 +974,66 @@ async fn given_a_missed_round_of_an_old_life_when_the_new_life_misses_its_first_
     );
 }
 
+#[compio::test]
+async fn given_a_voter_that_rebooted_when_the_coordinator_follows_its_new_life_should_drop_it_from_older_reports()
+ {
+    const OWN_LIFE: u128 = 70;
+    const OLD_LIFE: u128 = 71;
+    const NEW_LIFE: u128 = 72;
+    const ALL_COPIES: u32 = 0b111;
+    let (shard, _inbox) = owner();
+    let consensus = shard.plane.metadata().consensus.as_ref().unwrap();
+    consensus.set_incarnation(OWN_LIFE);
+    confirm_life(&shard, SOURCE, OLD_LIFE);
+    let streams = shard.plane.metadata().mux_stm.streams();
+    let namespace = IggyNamespace::new(1, 1, 0);
+    streams.seed_namespace(namespace, namespace.inner(), PARTITION_VIEW);
+    let report = PartitionStatusEntry {
+        namespace: namespace.inner(),
+        created_revision: streams.created_revision_for_namespace(namespace).unwrap(),
+        configuration_epoch: 0,
+        view: PARTITION_VIEW,
+        commit: COMMITTED,
+        current_offset: 0,
+        messages_count: 0,
+        size_bytes: 0,
+        segments_count: 1,
+        in_sync_nodes: ALL_COPIES,
+    };
+    let start = shard.bus.monotonic_now();
+    streams.record_local_partition_statuses(&[report], start);
+    // The probes would carry the report, which the bus does not take.
+    shard.bus.disconnected.set(true);
+    // Readiness narrows the reads too, and these peers never answer.
+    let in_sync = || {
+        streams.set_partition_directory_ready_nodes(u32::MAX);
+        streams.read(|inner| {
+            inner.stats_registry.directory().progress_after(None, 1).0[0]
+                .report
+                .in_sync_nodes
+        })
+    };
+    shard.tick_primary_rebalance().await;
+    assert_eq!(
+        in_sync(),
+        ALL_COPIES,
+        "the first life a coordinator learns is no reboot"
+    );
+
+    confirm_life(&shard, SOURCE, NEW_LIFE);
+    let rebooted = start + Duration::from_millis(600);
+    shard.bus.now.set(Some(rebooted));
+    shard.tick_primary_rebalance().await;
+    assert_eq!(in_sync(), ALL_COPIES & !(1 << SOURCE));
+
+    streams.record_local_partition_statuses(&[report], rebooted + Duration::from_millis(1));
+    assert_eq!(
+        in_sync(),
+        ALL_COPIES,
+        "a report from after the boot counts its copy"
+    );
+}
+
 /// The metadata group confirms boot `life` of `member` through the recovery
 /// challenge a restarted voter answers.
 fn confirm_life(shard: &TestShard, member: u8, life: u128) {

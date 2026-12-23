@@ -116,6 +116,21 @@ where
         }
     }
 
+    /// Note that the metadata group confirmed a new boot of its member
+    /// `member` at `confirmed_at`. Partition reports from until then name the
+    /// copies of the boot before it, which may still be recovering.
+    pub fn observe_peer_boot(&self, member: u8, confirmed_at: Instant) {
+        let node = self
+            .consensus
+            .as_ref()
+            .and_then(|consensus| consensus.members().node(member));
+        if let Some(node) = node {
+            self.mux_stm
+                .streams()
+                .record_partition_directory_boot(node, confirmed_at);
+        }
+    }
+
     /// Whether every member of the cluster can tier topics, as the metadata
     /// primary's probes last found. The verdict holds only within the metadata
     /// view that observed it, so one from before a view change admits nothing.

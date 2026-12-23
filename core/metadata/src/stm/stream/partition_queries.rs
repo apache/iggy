@@ -299,6 +299,17 @@ impl Streams {
         });
     }
 
+    /// Stop counting the copies of `node` in sync on a report received until
+    /// `confirmed_at`, when this node confirmed a new boot of `node`.
+    pub fn record_partition_directory_boot(&self, node: u8, confirmed_at: Instant) {
+        self.inner.read(|inner| {
+            inner
+                .stats_registry
+                .directory()
+                .record_boot(node, confirmed_at);
+        });
+    }
+
     /// The directory's latest report of `namespace`, if it still names the
     /// committed incarnation.
     #[cfg(any(test, feature = "simulator"))]

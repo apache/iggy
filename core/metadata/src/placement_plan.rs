@@ -136,6 +136,7 @@ struct StopKey {
     planned: u32,
     revisions: (u64, u64, u64),
     removals: u64,
+    boots: u64,
     ready_nodes: u32,
     available: u32,
     reachable: u32,
@@ -366,7 +367,7 @@ fn groups_blocker(
     context: &PlacementContext,
 ) -> Option<PlacementBlocker> {
     let directory = inner.stats_registry.directory();
-    let (version, removals, ready_nodes) = directory.stop_version();
+    let (version, removals, boots, ready_nodes) = directory.stop_version();
     let key = StopKey {
         static_roster,
         planned,
@@ -377,6 +378,7 @@ fn groups_blocker(
         ),
         ready_nodes,
         removals,
+        boots,
         available: context.available,
         reachable: context.reachable,
         racks: context.racks.clone(),
@@ -458,7 +460,13 @@ impl StopScan {
             }
             self.after = Some(namespace);
         }
-        if (self.checked, self.key.removals, self.key.ready_nodes) != directory.stop_version() {
+        if (
+            self.checked,
+            self.key.removals,
+            self.key.boots,
+            self.key.ready_nodes,
+        ) != directory.stop_version()
+        {
             return StopVerdict::Reading(self.after.unwrap_or_default());
         }
         StopVerdict::Clear

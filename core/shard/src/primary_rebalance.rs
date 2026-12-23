@@ -429,12 +429,15 @@ impl Peer {
         })
     }
 
-    fn follow_life(&mut self, life: Option<u128>) {
-        if let Some(next) = self.of_life(life) {
-            *self = next;
-        } else if life.is_some() {
-            self.life = life;
-        }
+    /// Follow the boot `life` the group confirmed, returning whether it
+    /// replaced a different one this coordinator knew.
+    fn follow_life(&mut self, life: Option<u128>) -> bool {
+        let Some(next) = self.of_life(life) else {
+            self.life = life.or(self.life);
+            return false;
+        };
+        *self = next;
+        true
     }
 
     fn forget_unsent(&mut self, nonce: u128) {
@@ -1435,7 +1438,9 @@ where
                 self.accepts_primary_placement()
             } else {
                 let peer = &mut state.peers[index];
-                peer.follow_life(consensus.confirmed_peer_incarnation(replica));
+                if peer.follow_life(consensus.confirmed_peer_incarnation(replica)) {
+                    self.plane.metadata().observe_peer_boot(replica, now);
+                }
                 peer.ready_at
                     .is_some_and(|ready| now.duration_since(ready) <= PROBE_TIMEOUT)
             };
