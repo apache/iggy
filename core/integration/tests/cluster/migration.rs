@@ -248,11 +248,16 @@ async fn deployment(path: &Path, name: &str) -> (TestHarness, PathBuf) {
             .node_mut(usize::from(slot))
             .add_env(KEY, key.to_string_lossy().into_owned());
     }
-    if name == "split-retention" {
+    let trimming = match name {
+        "split-retention" => Some(1),
+        "equal-retention" => Some(3),
+        _ => None,
+    };
+    if let Some(trimming) = trimming {
         for node in 0..3 {
             harness.node_mut(node).add_env(
                 "IGGY_DATA_MAINTENANCE_MESSAGES_CLEANER_ENABLED",
-                (node == 0).to_string(),
+                (node < trimming).to_string(),
             );
             harness.node_mut(node).add_env(
                 "IGGY_DATA_MAINTENANCE_MESSAGES_INTERVAL",
@@ -681,8 +686,73 @@ async fn given_different_retention_starts_when_sealing_should_not_strand_the_sou
     let (target, target_path) = deployment(path, "target").await;
     let source_client = activated_client(&source).await;
     let _target_client = activated_client(&target).await;
+    let (stream, topic, starts) = expire_leading_segments(&source, &source_client, |starts| {
+        starts[0].is_some_and(|start| start > 0)
+    })
+    .await;
+    assert_eq!(&starts[1..], &[Some(0), Some(0)]);
+    let config = migration_settings(path, &target_path);
+
+    let attempted = migrate::execute(&source_path, Action::Start(config)).await;
+    assert_eq!(attempted.unwrap(), Terminal::Cancelled);
+    send(&source_client, &stream, &topic, 0, 21..22).await;
+    migrate::ensure_available(&Deployment::load(&source_path).unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn given_equal_retention_starts_when_migrating_should_import_the_retained_suffix() {
+    let directory = tempfile::tempdir().expect("deployment directory");
+    let path = directory.path();
+    fs::write(path.join("password"), DEFAULT_ROOT_PASSWORD).expect("password");
+    fs::set_permissions(path.join("password"), fs::Permissions::from_mode(0o600))
+        .expect("owner-only password");
+    let (source, source_path) = deployment(path, "equal-retention").await;
+    let (target, target_path) = deployment(path, "target").await;
+    let source_client = activated_client(&source).await;
+    let target_client = activated_client(&target).await;
+    // Each voter trims at its own pace, so the first offsets they keep
+    // settle only once every message expired.
+    let (stream, topic, _) =
+        expire_leading_segments(&source, &source_client, |starts| *starts == [Some(21); 3]).await;
+    send(&source_client, &stream, &topic, 0, 21..22).await;
+    let config = migration_settings(path, &target_path);
+
+    // The floor rises on a cleaner pass after the trim, so an export that
+    // starts before it is refused and the operator starts again.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let attempted = migrate::execute(&source_path, Action::Start(config.clone())).await;
+        match attempted.unwrap() {
+            Terminal::Completed => break,
+            Terminal::Cancelled => {
+                assert!(
+                    Instant::now() < deadline,
+                    "the floor never covered the trim"
+                );
+                sleep(Duration::from_millis(500)).await;
+            }
+        }
+    }
+    send(&target_client, &stream, &topic, 0, 22..23).await;
+    let imported = target_client
+        .get_topic(&stream, &topic)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(imported.partitions[0].current_offset, 22);
+}
+
+/// Fill one partition of a three-replica topic past its first segment, then
+/// expire its messages until the first offsets the nodes keep pass `trimmed`
+/// and turn retention off again, as a migration requires. Returns the first
+/// offsets once retention is off.
+async fn expire_leading_segments(
+    source: &TestHarness,
+    client: &IggyClient,
+    trimmed: impl Fn(&[Option<u64>; 3]) -> bool,
+) -> (Identifier, Identifier, [Option<u64>; 3]) {
     let (stream_id, topic_id) = create_topic(
-        &source_client,
+        client,
         "orders",
         "paid",
         &TopicCreateOptions {
@@ -699,12 +769,12 @@ async fn given_different_retention_starts_when_sealing_should_not_strand_the_sou
     let stream = Identifier::named("orders").expect("stream");
     let topic = Identifier::named("paid").expect("topic");
 
-    send(&source_client, &stream, &topic, 0, 0..1).await;
+    send(client, &stream, &topic, 0, 0..1).await;
     for _ in 0..2 {
         let mut batch = (0..10)
             .map(|_| IggyMessage::from_str(&"A".repeat(105_000)).unwrap())
             .collect::<Vec<_>>();
-        source_client
+        client
             .send_messages(&stream, &topic, &Partitioning::partition_id(0), &mut batch)
             .await
             .unwrap();
@@ -732,7 +802,7 @@ async fn given_different_retention_starts_when_sealing_should_not_strand_the_sou
         sleep(Duration::from_millis(100)).await;
     }
     let set_expiry = async |message_expiry| {
-        source_client
+        client
             .update_topic(
                 &stream,
                 &topic,
@@ -749,7 +819,7 @@ async fn given_different_retention_starts_when_sealing_should_not_strand_the_sou
     )))
     .await;
     let deadline = Instant::now() + Duration::from_secs(45);
-    while starts()[0].is_none_or(|start| start == 0) {
+    while !trimmed(&starts()) {
         assert!(
             Instant::now() < deadline,
             "cleaner did not trim {:?}",
@@ -758,12 +828,7 @@ async fn given_different_retention_starts_when_sealing_should_not_strand_the_sou
         sleep(Duration::from_millis(100)).await;
     }
     set_expiry(IggyExpiry::NeverExpire).await;
-    assert_eq!(&starts()[1..], &[Some(0), Some(0)]);
-    eprintln!("retention off, first segment offsets {:?}", starts());
-    let config = migration_settings(path, &target_path);
-
-    let attempted = migrate::execute(&source_path, Action::Start(config)).await;
-    assert_eq!(attempted.unwrap(), Terminal::Cancelled);
-    send(&source_client, &stream, &topic, 0, 21..22).await;
-    migrate::ensure_available(&Deployment::load(&source_path).unwrap()).unwrap();
+    let starts = starts();
+    eprintln!("retention off, first segment offsets {starts:?}");
+    (stream, topic, starts)
 }
