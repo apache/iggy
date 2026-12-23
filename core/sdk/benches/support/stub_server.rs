@@ -19,25 +19,25 @@
 //! counts what it receives. It runs on a thread of its own, so a benchmark does not share its
 //! runtime with it.
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use iggy::prelude::{Client, IggyClient, SendMessagesConfirmationResponse};
 use iggy_binary_protocol::batch::decode_batch_slice;
 use iggy_binary_protocol::codes::{
-    BIND_SESSION_CODE, GET_CLUSTER_METADATA_CODE, GET_PARTITION_EPOCH_ROUTE_CODE, GET_TOPIC_CODE,
-    LOGIN_REGISTER_CODE, SEND_MESSAGES_CODE,
+    BIND_SESSION_CODE, GET_CLUSTER_METADATA_CODE, GET_PARTITION_EPOCH_ROUTE_CODE, GET_STREAM_CODE,
+    GET_TOPIC_CODE, LOGIN_REGISTER_CODE, SEND_MESSAGES_CODE,
 };
 use iggy_binary_protocol::consensus::{HEADER_SIZE, NON_REPLICATED_CODE_RANGE};
 use iggy_binary_protocol::requests::messages::SendMessagesHeader;
 use iggy_binary_protocol::responses::messages::{
     PartitionEpochRouteResponse, SendMessagesResponse,
 };
-use iggy_binary_protocol::responses::streams::get_stream::TopicResponse;
+use iggy_binary_protocol::responses::streams::{GetStreamResponse, StreamResponse, TopicResponse};
 use iggy_binary_protocol::responses::system::{ClusterMetadataResponse, ClusterNodeResponse};
-use iggy_binary_protocol::responses::topics::GetTopicResponse;
+use iggy_binary_protocol::responses::topics::{GetTopicResponse, PartitionResponse};
 use iggy_binary_protocol::responses::users::LoginRegisterResponse;
 use iggy_binary_protocol::{
-    Command, IGGY_PROTOCOL_VERSION, Operation, PrepareHeader, ReplyHeader, RequestHeader,
-    WireDecode, WireEncode, WireName, WireOptions, WirePartitioning,
+    Command, IGGY_PROTOCOL_VERSION, Operation, PartitionContext, PrepareHeader, ReplyHeader,
+    RequestHeader, WireDecode, WireEncode, WireName, WireOptions, WirePartitioning,
 };
 use iggy_common::{ClusterNodeRole, ClusterNodeStatus};
 use std::net::{Ipv4Addr, SocketAddr};
@@ -61,12 +61,14 @@ pub struct Received {
     /// The messages of each partition.
     pub messages: Vec<u64>,
     pub writes: u64,
+    /// The messages of the largest write.
+    pub largest_write: u32,
     /// The requests for the topic or for a partition route.
     pub lookups: u64,
-    /// The batch of each write with its partition, if the server keeps them.
-    batches: Vec<(u32, Bytes)>,
-    expected: u64,
-    keeps_batches: bool,
+    /// The message ids of each partition in the order they arrived, if the server keeps them.
+    pub ids: Option<Vec<Vec<u128>>>,
+    /// The expected messages that did not arrive yet.
+    remaining: u64,
 }
 
 struct State {
@@ -82,19 +84,6 @@ struct State {
 pub struct StubServer {
     state: Arc<State>,
     thread: Option<thread::JoinHandle<()>>,
-}
-
-impl Received {
-    /// The message ids of the kept batches, in the order each partition got them.
-    #[expect(clippy::expect_used, reason = "the client sends valid batches")]
-    pub fn ids(&self) -> Vec<Vec<u128>> {
-        let mut ids = vec![Vec::new(); self.messages.len()];
-        for (partition_id, batch) in &self.batches {
-            let batch = decode_batch_slice(batch).expect("a valid batch");
-            ids[*partition_id as usize].extend(batch.iter().map(|message| message.header.id));
-        }
-        ids
-    }
 }
 
 impl StubServer {
@@ -131,9 +120,7 @@ impl StubServer {
                         accepted = listener.accept() => accepted,
                         () = served.stop.notified() => return,
                     };
-                    let Ok((stream, _)) = accepted else {
-                        return;
-                    };
+                    let (stream, _) = accepted.expect("an accepted connection");
                     stream.set_nodelay(true).expect("a connected socket");
                     let _: tokio::task::JoinHandle<()> =
                         tokio::spawn(Arc::clone(&served).serve(stream));
@@ -158,11 +145,11 @@ impl StubServer {
     }
 
     /// Forgets what it received, and waits for `messages` from now on.
-    pub fn expect(&self, messages: u64, keeps_batches: bool) {
+    pub fn expect(&self, messages: u64, keeps_ids: bool) {
         *self.state.received() = Received {
             messages: vec![0; self.state.partitions as usize],
-            expected: messages,
-            keeps_batches,
+            ids: keeps_ids.then(|| vec![Vec::new(); self.state.partitions as usize]),
+            remaining: messages,
             ..Received::default()
         };
     }
@@ -199,7 +186,7 @@ impl State {
     async fn serve(self: Arc<Self>, stream: TcpStream) {
         let (reader, mut writer) = stream.into_split();
         let mut reader = BufReader::with_capacity(READ_BUFFER, reader);
-        let (replies, ready) = flume::unbounded::<Vec<u8>>();
+        let (replies, ready) = flume::unbounded::<BytesMut>();
         let _: tokio::task::JoinHandle<()> = tokio::spawn(async move {
             while let Ok(reply) = ready.recv_async().await {
                 if writer.write_all(&reply).await.is_err() {
@@ -229,9 +216,10 @@ impl State {
             };
             if code == SEND_MESSAGES_CODE && !self.reply_delay.is_zero() {
                 let replies = replies.clone();
-                let delay = self.reply_delay;
+                // Created here, so the delay does not start only when the task first runs.
+                let delay = tokio::time::sleep(self.reply_delay);
                 let _: tokio::task::JoinHandle<()> = tokio::spawn(async move {
-                    tokio::time::sleep(delay).await;
+                    delay.await;
                     // The client can be gone by now.
                     let _: Option<()> = replies.send(reply).ok();
                 });
@@ -247,7 +235,7 @@ impl State {
         clippy::panic,
         reason = "the client sends valid batches and picks the partition of each"
     )]
-    fn write(&self, request: &RequestHeader, body: &[u8]) -> Vec<u8> {
+    fn write(&self, request: &RequestHeader, body: &[u8]) -> BytesMut {
         let (length, metadata) = body.split_first_chunk().expect("a metadata length");
         let length = u32::from_le_bytes(*length) as usize;
         let metadata =
@@ -263,12 +251,20 @@ impl State {
         let base_offset = *count;
         *count += u64::from(metadata.messages_count);
         received.writes += 1;
-        if received.keeps_batches {
-            let batch = Bytes::copy_from_slice(&body[size_of::<u32>() + length..]);
-            received.batches.push((partition_id, batch));
+        received.largest_write = received.largest_write.max(metadata.messages_count);
+        if let Some(ids) = &mut received.ids {
+            let batch =
+                decode_batch_slice(&body[size_of::<u32>() + length..]).expect("a valid batch");
+            ids[partition_id as usize].extend(batch.iter().map(|message| message.header.id));
         }
-        if received.messages.iter().sum::<u64>() == received.expected {
-            self.complete.notify_one();
+        // A write that arrives twice can exceed what remains. The counts per partition show it.
+        if received.remaining > 0 {
+            received.remaining = received
+                .remaining
+                .saturating_sub(u64::from(metadata.messages_count));
+            if received.remaining == 0 {
+                self.complete.notify_one();
+            }
         }
         drop(received);
         let confirmation = SendMessagesResponse {
@@ -279,7 +275,7 @@ impl State {
                 base_offset,
             }],
         };
-        committed(request, base_offset + 1, &confirmation.to_bytes())
+        committed(request, base_offset + 1, &confirmation)
     }
 
     #[expect(clippy::expect_used, reason = "the names are short")]
@@ -320,25 +316,59 @@ impl State {
                 }
                 .to_bytes()
             }
+            GET_STREAM_CODE => GetStreamResponse {
+                stream: StreamResponse {
+                    id: 1,
+                    created_at: 0,
+                    topics_count: 1,
+                    size_bytes: 0,
+                    messages_count: 0,
+                    name: name(STREAM),
+                    options: WireOptions::empty(),
+                    derived_options: WireOptions::empty(),
+                },
+                topics: vec![self.topic(name(TOPIC))],
+            }
+            .to_bytes(),
             GET_TOPIC_CODE => {
                 self.received().lookups += 1;
                 GetTopicResponse {
-                    topic: TopicResponse {
-                        id: 1,
-                        created_at: 0,
-                        partitions_count: self.partitions,
-                        size_bytes: 0,
-                        messages_count: 0,
-                        name: name(TOPIC),
-                        options: WireOptions::empty(),
-                        derived_options: WireOptions::empty(),
-                    },
-                    partitions: Vec::new(),
+                    topic: self.topic(name(TOPIC)),
+                    partitions: (0..self.partitions)
+                        .map(|id| PartitionResponse {
+                            id,
+                            created_at: 0,
+                            segments_count: 1,
+                            current_offset: 0,
+                            size_bytes: 0,
+                            messages_count: 0,
+                            context: PartitionContext {
+                                incarnation: 1,
+                                owner_generation: 0,
+                                metadata_op: 1,
+                            },
+                            members: vec![0],
+                            in_sync_members: vec![0],
+                        })
+                        .collect(),
                 }
                 .to_bytes()
             }
             // Such as a heartbeat.
             _ => Bytes::new(),
+        }
+    }
+
+    const fn topic(&self, name: WireName) -> TopicResponse {
+        TopicResponse {
+            id: 1,
+            created_at: 0,
+            partitions_count: self.partitions,
+            size_bytes: 0,
+            messages_count: 0,
+            name,
+            options: WireOptions::empty(),
+            derived_options: WireOptions::empty(),
         }
     }
 }
@@ -356,19 +386,21 @@ fn code_of(request: &RequestHeader) -> u32 {
 }
 
 /// The reply to a request that commits nothing.
-fn answer(request: &RequestHeader, body: &[u8]) -> Vec<u8> {
+fn answer(request: &RequestHeader, body: &[u8]) -> BytesMut {
     let header = ReplyHeader {
         command: Command::Reply,
         operation: Operation::NonReplicated,
         request: request.request,
-        size: frame_size(body),
+        size: frame_size(body.len()),
         ..ReplyHeader::default()
     };
-    frame(&header, body)
+    let mut reply = start_frame(&header);
+    reply.extend_from_slice(body);
+    reply
 }
 
 /// The reply to a write that committed at `op`.
-fn committed(request: &RequestHeader, op: u64, body: &[u8]) -> Vec<u8> {
+fn committed(request: &RequestHeader, op: u64, body: &SendMessagesResponse) -> BytesMut {
     let prepare = PrepareHeader {
         operation: request.operation,
         client: request.client,
@@ -378,16 +410,20 @@ fn committed(request: &RequestHeader, op: u64, body: &[u8]) -> Vec<u8> {
         op,
         ..PrepareHeader::default()
     };
-    frame(&ReplyHeader::from_prepare(&prepare, frame_size(body)), body)
+    let header = ReplyHeader::from_prepare(&prepare, frame_size(body.encoded_size()));
+    let mut reply = start_frame(&header);
+    body.encode(&mut reply);
+    reply
 }
 
 #[expect(clippy::expect_used, reason = "the replies are small")]
-fn frame_size(body: &[u8]) -> u32 {
-    u32::try_from(HEADER_SIZE + body.len()).expect("a small reply")
+fn frame_size(body_size: usize) -> u32 {
+    u32::try_from(HEADER_SIZE + body_size).expect("a small reply")
 }
 
-fn frame(header: &ReplyHeader, body: &[u8]) -> Vec<u8> {
-    let mut frame = bytemuck::bytes_of(header).to_vec();
-    frame.extend_from_slice(body);
+/// The header, with room for the body after it.
+fn start_frame(header: &ReplyHeader) -> BytesMut {
+    let mut frame = BytesMut::with_capacity(header.size as usize);
+    frame.extend_from_slice(bytemuck::bytes_of(header));
     frame
 }
