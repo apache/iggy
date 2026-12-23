@@ -63,6 +63,7 @@ fn hold_of_link_group() -> LinkHold {
         message_expiry: IggyExpiry::NeverExpire,
         max_bytes: None,
         holders: vec![LINK_GROUP],
+        group_ids_end: u64::from(LINK_GROUP) + 1,
         cap: LinkHoldCap::default(),
     }
 }

@@ -158,9 +158,10 @@ where
 {
     /// What stops a committed truncation of the partition of `namespace` on
     /// this replica: the positions of the peers that pull its `geo_link`
-    /// topic, as this replica applied them, up to the cap. `None` when no
-    /// peer holds it. The primary that asked for the truncation judged the
-    /// holds from its own copy, which can lack one.
+    /// topic, as this replica applied them, up to the cap. `None` for any
+    /// other topic, and when this node names no peer. A hold without holders
+    /// still removes nothing past the trim that the partition's log
+    /// committed, because this copy can lag a link group and its position.
     pub(crate) fn link_hold(
         &self,
         namespace: IggyNamespace,
@@ -170,11 +171,12 @@ where
         M: StreamsFrontend,
     {
         let settings = self.link_hold_settings();
-        let streams = self.plane.metadata().mux_stm.streams();
-        let holders = streams.geo_link_holders(namespace, &settings.peers);
-        if holders.is_empty() {
+        if settings.peers.is_empty() {
             return None;
         }
+        let streams = self.plane.metadata().mux_stm.streams();
+        let group_ids_end = streams.geo_link_group_ids_end(namespace)?;
+        let holders = streams.geo_link_holders(namespace, &settings.peers);
         let (message_expiry, max_topic_size, partition_count, segment_size) =
             streams.topic_retention_config(namespace.stream_id(), namespace.topic_id())?;
         let max_bytes = partition_size_budget(
@@ -190,6 +192,7 @@ where
             message_expiry,
             max_bytes,
             holders: holders.iter().map(|holder| holder.group_id).collect(),
+            group_ids_end,
             cap: settings.cap,
         })
     }

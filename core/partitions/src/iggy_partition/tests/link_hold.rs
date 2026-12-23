@@ -362,6 +362,7 @@ fn link_hold(partition: &IggyPartition<IggyMessageBus>, cap: LinkHoldCap) -> Lin
         message_expiry: IggyExpiry::ExpireDuration(IggyDuration::from(Duration::from_secs(1))),
         max_bytes: None,
         holders: vec![LINK_GROUP],
+        group_ids_end: u64::from(NEW_GROUP),
         cap,
     }
 }
@@ -502,4 +503,48 @@ async fn given_queued_truncation_without_a_hold_when_a_hold_appears_before_any_t
         [SEALED[0].0, SEALED[1].0, watermark + 1],
         "nothing leaves a held partition before its log commits a trim"
     );
+}
+
+/// The external group of a peer whose link group the metadata created after
+/// the hold of [`link_hold`] was judged.
+const NEW_GROUP: u32 = LINK_GROUP + 1;
+
+#[compio::test]
+async fn given_queued_held_truncation_when_a_group_it_does_not_name_stores_before_io_lane_runs_should_keep_held_segments()
+ {
+    let (_directory, mut partition) =
+        Box::pin(tiered_partition(&segment_records(RECEIVER_OPS), 0)).await;
+    let watermark = SEALED[1].1;
+    let hold = link_hold(&partition, DAY_CAP);
+    Box::pin(partition.remove_held_segments_up_to(watermark, hold)).await;
+    partition.durable_consumer_offsets.record_explicit(
+        ConsumerKind::ExternalGroup,
+        NEW_GROUP,
+        SEALED[0].0,
+        SEALED[0].0,
+    );
+
+    Box::pin(settle_partition_io(&mut partition, &repair_config())).await;
+
+    assert_eq!(
+        starts(&partition),
+        [SEALED[0].0, SEALED[1].0, watermark + 1],
+        "a group newer than the hold can be the link group of a peer"
+    );
+}
+
+#[test]
+fn given_a_staged_store_of_an_external_group_should_count_it_as_stored() {
+    let mut partition = super::test_partition();
+    let first_unknown = u64::from(NEW_GROUP);
+    partition.stage_consumer_offset_upsert(1, ConsumerKind::ConsumerGroup, NEW_GROUP, 0, false);
+    assert!(!partition.stores_external_group_from(first_unknown));
+
+    partition.stage_consumer_offset_upsert(2, ConsumerKind::ExternalGroup, NEW_GROUP, 0, false);
+
+    assert!(
+        partition.stores_external_group_from(first_unknown),
+        "a store that commits later still names the group"
+    );
+    assert!(!partition.stores_external_group_from(first_unknown + 1));
 }

@@ -215,12 +215,7 @@ fn given_a_member_whose_metadata_lacks_the_link_group_when_it_enforces_an_earlie
         "member {lagging} applies the truncation"
     );
 
-    for (from, to) in [(lagging, metadata_primary), (metadata_primary, lagging)] {
-        origin
-            .sim
-            .network
-            .set_link_filter(ProcessId::Replica(from), ProcessId::Replica(to), false);
-    }
+    origin.set_metadata_links(lagging, metadata_primary, false);
     let create_group = origin
         .client
         .create_consumer_group(STREAM, TOPIC, &link_group_name(PEER));
@@ -246,12 +241,7 @@ fn given_a_member_whose_metadata_lacks_the_link_group_when_it_enforces_an_earlie
     origin.assert_held_on(primary);
     origin.assert_held_on(lagging);
 
-    for (from, to) in [(lagging, metadata_primary), (metadata_primary, lagging)] {
-        origin
-            .sim
-            .network
-            .set_link_filter(ProcessId::Replica(from), ProcessId::Replica(to), true);
-    }
+    origin.set_metadata_links(lagging, metadata_primary, true);
     assert!(
         step_until_true(&mut origin.sim, ELECTION_STEPS, |sim| link_holders(
             sim, lagging, namespace
@@ -261,6 +251,64 @@ fn given_a_member_whose_metadata_lacks_the_link_group_when_it_enforces_an_earlie
         "member {lagging} catches up with the link group"
     );
     origin.enforce_on_members();
+    origin.assert_held_on(lagging);
+}
+
+#[test]
+fn given_a_member_that_lacks_the_link_group_and_its_hold_when_it_enforces_an_earlier_truncation_should_keep_held_segment()
+ {
+    let mut origin = LinkOrigin::without_link_group(0x11CE_0005);
+    origin.send_and_seal();
+    origin.retain_on(origin.primary);
+    origin.await_watermark(MESSAGES - 1, SETTLE_STEPS);
+    let metadata_primary = origin.metadata_primary();
+    let (primary, namespace) = (origin.primary, origin.namespace);
+    let [lagging, current] = origin.backups;
+    assert!(
+        step_until_true(&mut origin.sim, SETTLE_STEPS, |sim| watermark(
+            sim, lagging, namespace
+        ) == Some(MESSAGES - 1)),
+        "member {lagging} applies the truncation"
+    );
+
+    origin.set_member_links(&[lagging], false);
+    origin.set_metadata_links(lagging, metadata_primary, false);
+    let create_group = origin
+        .client
+        .create_consumer_group(STREAM, TOPIC, &link_group_name(PEER));
+    commit_write(&mut origin.sim, CLIENT_ID, metadata_primary, create_group);
+    assert!(
+        step_until_true(&mut origin.sim, SETTLE_STEPS, |sim| link_holders(
+            sim, primary, namespace
+        )
+        .len()
+            == 1),
+        "the primary applies the link group"
+    );
+    origin.group_id = link_holders(&origin.sim, primary, namespace)[0].group_id;
+    origin.store_hold_on(&[primary, current], 0);
+    assert_eq!(hold(&origin.sim, lagging, namespace, origin.group_id), None);
+    assert!(
+        link_holders(&origin.sim, lagging, namespace).is_empty(),
+        "member {lagging} applied neither the hold nor the link group"
+    );
+
+    origin.enforce_on_members();
+
+    origin.assert_held_on(primary);
+    origin.assert_held_on(current);
+    let kept = segments(&origin.sim, lagging, namespace);
+    assert_eq!(
+        kept.first(),
+        Some(&(0, MESSAGES - 1, true)),
+        "member {lagging} keeps the segment that the others hold: {kept:?}"
+    );
+
+    origin.reconnect_members();
+    origin.set_metadata_links(lagging, metadata_primary, true);
+    origin.await_hold_on(lagging, 0);
+    origin.enforce_on_members();
+    origin.elect(lagging);
     origin.assert_held_on(lagging);
 }
 
@@ -483,6 +531,16 @@ impl LinkOrigin {
         }
     }
 
+    fn set_metadata_links(&mut self, replica: u8, metadata_primary: u8, enabled: bool) {
+        for (from, to) in [(replica, metadata_primary), (metadata_primary, replica)] {
+            self.sim.network.set_link_filter(
+                ProcessId::Replica(from),
+                ProcessId::Replica(to),
+                enabled,
+            );
+        }
+    }
+
     /// Let every member reach every other one again.
     fn reconnect_members(&mut self) {
         self.set_member_links(&self.members(), true);
@@ -581,6 +639,12 @@ impl LinkOrigin {
     /// Store `offset` under the link group of [`PEER`] through the primary
     /// and wait for every member to apply it.
     fn store_hold_on_members(&mut self, offset: u64) {
+        self.store_hold_on(&self.members(), offset);
+    }
+
+    /// Store `offset` under the link group of [`PEER`] through the primary
+    /// and wait for each of `members` to apply it.
+    fn store_hold_on(&mut self, members: &[u8], offset: u64) {
         let reply = submit_and_wait_for_reply(
             &mut self.sim,
             CLIENT_ID,
@@ -594,7 +658,7 @@ impl LinkOrigin {
             ),
         );
         assert_eq!(reply.header().status, 0, "the hold commits");
-        for member in self.members() {
+        for &member in members {
             self.await_hold_on(member, offset);
         }
     }

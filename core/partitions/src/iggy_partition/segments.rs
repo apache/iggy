@@ -678,24 +678,7 @@ where
                 (Some(_), None) => false,
             }
         });
-        let in_flight = self
-            .pending_consumer_offset_commits
-            .values()
-            .any(|pending| named(pending.kind, pending.consumer_id))
-            || self
-                .no_ack
-                .iter()
-                .any(|pending| named(pending.pending.kind, pending.pending.consumer_id))
-            || self.consensus.with_pipeline(|pipeline| {
-                pipeline.pending_requests().any(|entry| {
-                    let operation = entry.message.header().operation;
-                    matches!(
-                        operation,
-                        Operation::StoreConsumerOffset | Operation::DeleteConsumerOffset
-                    ) && Self::parse_consumer_offset_request(operation, &entry.message)
-                        .is_ok_and(|(kind, consumer_id, _, _)| named(kind, consumer_id))
-                })
-            });
+        let in_flight = self.consumer_offset_op_in_flight(named);
         (lower || in_flight).then_some((
             IggyError::TransientNotAccepted,
             "a hold that the link trim names moved lower or is in flight",
@@ -1016,20 +999,28 @@ where
         let Some(link_hold) = self.maintenance.retention_hold.as_ref() else {
             return false;
         };
-        // The cap only lets a removal past the lowest hold, so a segment
-        // that ends at or below it is never held.
-        if self
-            .link_hold_offsets(link_hold)
-            .flatten()
-            .min()
-            .is_none_or(|lowest_hold| segment.end_offset <= lowest_hold)
-        {
-            return false;
-        }
-        let Some(limit) = self.link_hold_limit(link_hold) else {
-            return false;
+        // A later pass names a group newer than the hold, and until then
+        // the group holds everything.
+        let limit = if self.stores_external_group_from(link_hold.group_ids_end) {
+            None
+        } else {
+            // The cap only lets a removal past the lowest hold, so a segment
+            // that ends at or below it is never held.
+            if self
+                .link_hold_offsets(link_hold)
+                .flatten()
+                .min()
+                .is_none_or(|lowest_hold| segment.end_offset <= lowest_hold)
+            {
+                return false;
+            }
+            let Some(limit) = self.link_hold_limit(link_hold) else {
+                return false;
+            };
+            Some(limit)
         };
-        let held = segment.end_offset > limit && !self.holds_a_local_copy(segment);
+        let held = limit.is_none_or(|limit| segment.end_offset > limit)
+            && !self.holds_a_local_copy(segment);
         if held {
             // Debug, not warn: the same truncation comes back while the
             // hold stands.
@@ -1038,7 +1029,7 @@ where
                 namespace_raw = self.namespace().inner(),
                 start_offset = segment.start_offset,
                 end_offset = segment.end_offset,
-                limit,
+                ?limit,
                 "segment retained: held by the position of a geo_link peer"
             );
         }
