@@ -30,9 +30,15 @@ async fn given_a_replica_fetch_that_needs_stored_offsets_when_served_should_deny
         fixture.target(0, WirePollingStrategy::offset(0)),
         fixture.target(1, WirePollingStrategy::next()),
     ]);
+    // A group read never leaves the primary, which holds the group's ownership.
+    let group = FetchMessagesRequest {
+        consumer: WireConsumer::consumer_group(WireIdentifier::numeric(CONSUMER_ID)),
+        ..fetch_of(vec![fixture.target(0, WirePollingStrategy::offset(0))])
+    };
     for (wire, case) in [
         (committing, "an auto_commit fetch"),
         (next, "a next target"),
+        (group, "a consumer group fetch"),
     ] {
         fixture.bus.client_replies.borrow_mut().clear();
         fixture
