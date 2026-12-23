@@ -236,9 +236,12 @@ where
         let receiver = consensus.pipeline_message_with_subscriber(PlaneKind::Metadata, &prepare);
         // Register and expired-session Logout require the catch-up gate for
         // their epoch checks. Both check-to-dispatch sections are synchronous.
-        // Other submits can pipeline behind the in-flight batch.
+        // Other submits can pipeline behind the in-flight batch. The quorum
+        // window is left out: it can end between the check and this line.
         debug_assert!(
-            prepare.header().operation != Operation::Register || is_caught_up_primary(consensus),
+            prepare.header().operation != Operation::Register
+                || (consensus.commit_min() == consensus.commit_max()
+                    && consensus.commit_max() >= consensus.recovery_barrier()),
             "dispatch_prepare_and_await: register dispatched with the catch-up gate closed"
         );
         // `on_replicate` awaits: a sibling in-process submit may commit
@@ -579,10 +582,10 @@ where
     /// re-runs the same commit path; a still-parked sibling driver loses
     /// the head revalidation and exits clean.
     ///
-    /// Ordering note: register promotion requires the catch-up gate open
-    /// (`register_preflight` drops the entry otherwise), and the gate can
-    /// only be closed here while stranded commits exist — which the commit
-    /// loop applies, reopening the gate, before promotion runs.
+    /// Ordering note: promotion requires the catch-up gate open. Stranded
+    /// commits close it until the commit loop applies them. A lost quorum
+    /// window or an observed newer view closes it too, and the queued requests
+    /// then wait until the gate opens again or a view change cancels them.
     pub async fn resume_stranded_commits(&self) {
         let Some(consensus) = self.consensus.as_ref() else {
             return;
@@ -591,8 +594,10 @@ where
             return;
         }
         let stranded_commits = consensus.commit_min() < consensus.commit_max();
-        let promotable_requests = consensus
-            .with_pipeline(|pipeline| !pipeline.request_queue_is_empty() && !pipeline.is_full());
+        let promotable_requests = is_caught_up_primary(consensus)
+            && consensus.with_pipeline(|pipeline| {
+                !pipeline.request_queue_is_empty() && !pipeline.is_full()
+            });
         if !stranded_commits && !promotable_requests {
             return;
         }
@@ -624,9 +629,12 @@ where
             // and the tick promotes the rest once the trim ended. A request
             // that passes its preflight reaches the gate acquire in
             // `on_replicate` without an await after this test.
+            // A closed catch-up gate ends it too: the preflight would drop the
+            // request instead of keeping it queued.
             if consensus.pipeline_is_full()
                 || self.checkpoint_trim_pending()
                 || self.metadata_cut_seal(consensus).is_some()
+                || !is_caught_up_primary(consensus)
             {
                 break;
             }
