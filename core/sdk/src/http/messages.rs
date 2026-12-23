@@ -1205,6 +1205,24 @@ mod tests {
         }
     }
 
+    /// Error 4109 proves that nothing was stored only with the server's 507, so its body under
+    /// another status keeps the meaning of the status.
+    #[tokio::test(start_paused = true)]
+    async fn given_a_4109_body_under_another_status_when_sending_should_report_the_status() {
+        let server = ScriptedServer::start(vec![
+            Reply::topic(&[(PARTITION_ID, CURRENT)]),
+            Reply::error(401, &IggyError::FreeSpaceReserveReached),
+            Reply::empty(201),
+        ])
+        .await;
+        let client = server.client();
+
+        let sent = send(&client, &Partitioning::partition_id(PARTITION_ID)).await;
+
+        assert_eq!(sent.map(drop), Err(IggyError::Unauthenticated));
+        assert_eq!(lines(&server.requests()), [TOPIC_LINE, SEND_LINE]);
+    }
+
     #[tokio::test]
     async fn given_history_unavailable_when_sending_should_refresh_the_context_and_resend_once() {
         let server = ScriptedServer::start(vec![

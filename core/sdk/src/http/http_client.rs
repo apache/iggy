@@ -1020,11 +1020,11 @@ pub(super) fn refusal_retry_deadline() -> Instant {
 /// refreshes its context once on `HistoryUnavailable`, `LifecycleBusy` is retried,
 /// non-admission and capacity refusals permit a retry without risking duplicate progress, a
 /// poll refused for its byte limit returns `InvalidSizeBytes`, and a topic refused for a factor
-/// above the node count returns `InvalidReplicationFactor`, a read of tiered data that the
-/// object store refused for good returns `TieredReadFailed`, and a send refused below the
-/// free-space reserve returns `FreeSpaceReserveReached`, as over the binary transports. The
+/// above the node count returns `InvalidReplicationFactor`, and a read of tiered data that the
+/// object store refused for good returns `TieredReadFailed`, as over the binary transports. The
 /// cluster membership refusals also preserve their binary error IDs. A recognized ID takes
-/// precedence over HTTP status 401, 403 or 404.
+/// precedence over HTTP status 401, 403 or 404. `FreeSpaceReserveReached` is not one of them,
+/// because only the server's 507 proves that a write stored nothing.
 fn typed_refusal(body: &str) -> Option<IggyError> {
     let id = error_id(body)?;
     [
@@ -1037,7 +1037,6 @@ fn typed_refusal(body: &str) -> Option<IggyError> {
         IggyError::InvalidSizeBytes,
         IggyError::InvalidReplicationFactor,
         IggyError::TieredReadFailed,
-        IggyError::FreeSpaceReserveReached,
         IggyError::ClusterRevisionChanged,
         IggyError::ClusterRequestMismatch,
         IggyError::ClusterOperationActive,
@@ -1383,7 +1382,6 @@ mod tests {
             IggyError::InvalidSizeBytes,
             IggyError::InvalidReplicationFactor,
             IggyError::TieredReadFailed,
-            IggyError::FreeSpaceReserveReached,
             IggyError::ClusterRevisionChanged,
             IggyError::ClusterRequestMismatch,
             IggyError::ClusterOperationActive,
