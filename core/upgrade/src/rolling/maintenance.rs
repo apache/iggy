@@ -16,9 +16,11 @@
 // under the License.
 
 use super::{
-    ClusterControl, ControlError, MembershipRevision, RecoveryCause, RecoveryChoice,
-    RollingController, RollingError, SlotExecutor, StepIntent, StepOutcome, WithheldReason,
+    ClusterControl, ControlError, ExpectedPrior, IntendedEffect, MembershipRevision, OperationId,
+    RecoveryCause, RecoveryChoice, RollingController, RollingError, SlotExecutor, StepIntent,
+    StepOutcome, StepTarget, WithheldReason,
 };
+use iggy::prelude::ClusterOperationState;
 use tokio::time::Instant;
 
 /// The classification of one open dispatch: either the step reached a terminal
@@ -51,6 +53,22 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
         loop {
             let cancelled = self.take_cancel_marker()?;
             let failure = match self.cluster.operation_by_request(intent.request).await {
+                Ok(Some(view))
+                    if view.maintenance
+                        && view.slot == slot
+                        && view.state == ClusterOperationState::Cancelled =>
+                {
+                    // Recording this window as opened would send the slot to a
+                    // stop gate that halts on the cancelled window forever.
+                    return self.withhold(
+                        intent,
+                        WithheldReason::Cancelled,
+                        &format!(
+                            "{} was cancelled outside the plan before its open was recorded",
+                            view.operation
+                        ),
+                    );
+                }
                 Ok(Some(view)) if view.maintenance && view.slot == slot => {
                     return self.finish(
                         intent,
@@ -166,5 +184,30 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
             }
             Err(error) => Ok(OpenProgress::Retry(error.to_string())),
         }
+    }
+
+    /// Record that the server cancelled the slot's window before any stop, so
+    /// the slot is untouched again and the plan opens a new window for it.
+    pub(super) fn forget_cancelled_window(
+        &mut self,
+        operation: OperationId,
+        target: StepTarget,
+        detail: &str,
+    ) -> Result<(), RollingError> {
+        let slot = target.slot;
+        let intent = self.intend(
+            IntendedEffect::CloseMaintenance,
+            ExpectedPrior {
+                operation: Some(operation),
+                ..ExpectedPrior::default()
+            },
+            target,
+        )?;
+        tracing::warn!(
+            slot = slot.0,
+            operation = operation.0,
+            "The maintenance window {operation} on {slot} was cancelled outside the plan before any stop."
+        );
+        self.withhold(&intent, WithheldReason::Cancelled, detail)
     }
 }

@@ -368,6 +368,8 @@ Rolling upgrades write journal format 3. The supervisor can resume a format 2 ro
 
 A halted plan can leave a maintenance window open. Check `status`, correct the reported cause and use `resume`. If you request `cancel` on a halted rolling plan, the supervisor records the cancellation. Take the recovery action first, then use `resume` to apply the cancellation.
 
+If a maintenance window is cancelled through the server API before the supervisor stops its node, the supervisor records the window as closed and opens a new one for that node when the plan continues. Use `cancel` to stop a roll, not a cancellation of its window.
+
 If a stop was forced or the stop reply was lost, preserve the remaining replicas. Inspect the affected disk and make sure that the cluster can repair every copy before resuming. A restore does not keep that copy: it installs the backup over the stopped disk once it confirms the process exited, so confirm the exit and resume instead of repairing the disk. A process exit alone cannot establish that the server shut down gracefully. If a complete journal record is corrupt, `status` reports the last trusted state and the damaged byte position. Later effects are unknown. Preserve the journal and recover it from a verified backup before continuing.
 
 If the original process exits while a cancelled roll closes an unused window, restore it on its original disk. That exit alone does not authorize the target. If the supervisor confirmed the planned stop and the target then exits, keep the disk available. Use `resume` to retry the selected executable. Stop competing processes that hold the volume first. Preserve a damaged journal and its checkpoints together for recovery. Never truncate a complete record with an invalid checksum.

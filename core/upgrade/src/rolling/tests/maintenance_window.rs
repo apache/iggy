@@ -16,6 +16,7 @@
 // under the License.
 
 use super::*;
+use crate::cluster_control::MutationView;
 
 fn open_outcomes(controller: &RollingController<FakeWorld, FakeWorld>) -> Vec<StepOutcome> {
     steps(controller)
@@ -127,4 +128,85 @@ async fn given_a_cancelled_outstanding_open_when_resuming_should_record_it_withh
             ..
         })
     ));
+}
+
+async fn cancel_window(world: &FakeWorld, operation: OperationId) {
+    let revision = MembershipRevision(world.snapshot().revision);
+    let request = RequestKey::generate().expect("request key");
+    let _: MutationView = world
+        .cancel_operation(request, revision, operation)
+        .await
+        .expect("an operator cancels the window");
+}
+
+/// The server committed the open, the supervisor died before journaling it,
+/// and an operator then cancelled the window. A resume must not record that
+/// cancelled window as opened, or the stop gate halts on it on every resume.
+#[tokio::test(start_paused = true)]
+async fn given_an_open_committed_then_cancelled_by_an_operator_when_resuming_should_open_a_new_window()
+ {
+    let world = world(3);
+    let directory = TempDir::new().unwrap();
+    let mut controller = planned(&world, directory.path(), None).await;
+    world.fault(Call::Open, 1, Fault::CrashAfter);
+    tokio::select! {
+        result = controller.drive(false) => panic!("expected crash, got {result:?}"),
+        () = world.crashed() => {}
+    }
+    drop(controller);
+    cancel_window(&world, OperationId(1)).await;
+
+    for attempt in 0..5 {
+        let mut resumed = controller_over(&world, directory.path());
+        let progress = resumed.drive(true).await.unwrap();
+        assert_eq!(progress, RollProgress::Completed, "resume {attempt}");
+    }
+    assert_rolled(&world, &default_order(3));
+    let resumed = controller_over(&world, directory.path());
+    let outcomes = open_outcomes(&resumed);
+    assert!(
+        matches!(
+            outcomes.first(),
+            Some(StepOutcome::Withheld {
+                reason: WithheldReason::Cancelled,
+                ..
+            })
+        ),
+        "{outcomes:?}"
+    );
+    assert!(!outcomes.iter().any(|outcome| matches!(
+        outcome,
+        StepOutcome::MaintenanceOpened {
+            operation: OperationId(1),
+            ..
+        }
+    )));
+}
+
+/// A window cancelled outside the plan after its open was recorded, while the
+/// stop waited on a blocker, must not halt every later resume on that window.
+#[tokio::test(start_paused = true)]
+async fn given_a_recorded_window_cancelled_by_an_operator_when_resuming_should_open_a_new_window() {
+    let world = world(3);
+    let directory = TempDir::new().unwrap();
+    let mut controller = planned(&world, directory.path(), None).await;
+    world.state().blocker = Some(ServerBlocker {
+        kind: ClusterOperationBlocker::UniqueRepairSource,
+        group: Some(4),
+        node: Some(NodeSlot(3)),
+    });
+    let halted = controller.drive(false).await.unwrap();
+    assert!(
+        matches!(&halted, RollProgress::Halted(recovery) if recovery.cause == RecoveryCause::StopNotSafe),
+        "{halted:?}"
+    );
+    cancel_window(&world, OperationId(1)).await;
+    world.state().blocker = None;
+
+    for attempt in 0..3 {
+        let progress = controller.drive(true).await.unwrap();
+        assert_eq!(progress, RollProgress::Completed, "resume {attempt}");
+    }
+    assert_rolled(&world, &default_order(3));
+    assert_eq!(world.snapshot().operations.len(), 4);
 }

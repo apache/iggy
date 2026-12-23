@@ -401,8 +401,8 @@ pub enum WithheldReason {
     StartFailed,
     /// The server refused the request for a reason a retry does not change.
     Refused,
-    /// The plan was cancelled before the effect took place, so the step was
-    /// never dispatched. Distinct from [`Self::Refused`], which the server
+    /// The plan or the step's maintenance window was cancelled before the step
+    /// disrupted the slot. Distinct from [`Self::Refused`], which the server
     /// confirmed, so a cancelled window is not read back as a refusal.
     Cancelled,
 }

@@ -364,6 +364,8 @@ enum Gate {
     Open(Authorization),
     Wait(String),
     Halt(RecoveryCause, RecoveryChoice, String),
+    /// The server cancelled the slot's window outside the plan.
+    WindowCancelled(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -826,6 +828,14 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
                 Gate::Halt(cause, choice, detail) => {
                     return self.halt(Some(slot), cause, choice, detail);
                 }
+                Gate::WindowCancelled(detail) => {
+                    return self.halt(
+                        Some(slot),
+                        RecoveryCause::MaintenanceRefused,
+                        RecoveryChoice::ClearBlockerThenResume,
+                        detail,
+                    );
+                }
             }
         }
     }
@@ -987,6 +997,9 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
                 Gate::Halt(cause, choice, detail) => {
                     return self.halt(Some(slot), cause, choice, detail);
                 }
+                Gate::WindowCancelled(detail) => {
+                    return self.forget_cancelled_window(operation, target, &detail);
+                }
             }
         }
     }
@@ -1016,6 +1029,11 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
             && members.metadata_view == view.metadata_view)
         {
             return Gate::Wait("the metadata primary changed between the reads".to_owned());
+        }
+        if view.state == ClusterOperationState::Cancelled && view.maintenance && view.slot == slot {
+            return Gate::WindowCancelled(format!(
+                "{operation} on {slot} was cancelled outside the plan before any stop"
+            ));
         }
         if view.state != ClusterOperationState::InProgress || !view.maintenance || view.slot != slot
         {
@@ -1206,7 +1224,9 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
                 self.pause().await;
                 return Ok(StepControl::Retry);
             }
-            Gate::Wait(reason) | Gate::Halt(_, _, reason) if !prepared => {
+            Gate::Wait(reason) | Gate::Halt(_, _, reason) | Gate::WindowCancelled(reason)
+                if !prepared =>
+            {
                 self.halt(
                     Some(slot),
                     RecoveryCause::StopOutcomeUnknown,
@@ -1215,7 +1235,7 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
                 )?;
                 return Ok(StepControl::Finished);
             }
-            Gate::Wait(reason) | Gate::Halt(_, _, reason) => {
+            Gate::Wait(reason) | Gate::Halt(_, _, reason) | Gate::WindowCancelled(reason) => {
                 tracing::warn!(
                     slot = slot.0,
                     "The stop of {slot} is revoked before its signal: {reason}."
@@ -2505,6 +2525,17 @@ fn slot_progress(plan: &PlanState<RollingPlan>, slot: NodeSlot) -> SlotProgress 
                 progress.floor = Some((*observer, *applied));
             }
             Some(StepOutcome::MaintenanceClosed { .. }) => progress.phase = Phase::Closed,
+            Some(StepOutcome::Withheld {
+                reason: WithheldReason::Cancelled,
+                ..
+            }) if step.intent.effect == IntendedEffect::CloseMaintenance
+                && progress.phase == Phase::WindowOpen =>
+            {
+                // The server cancelled the window before any stop, so the slot
+                // was never disrupted and needs a new window.
+                progress.phase = Phase::Untouched;
+                progress.operation = None;
+            }
             Some(StepOutcome::Withheld {
                 reason: WithheldReason::StartFailed,
                 ..
