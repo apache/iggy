@@ -279,7 +279,9 @@ pub const MIGRATION_PROTOCOL: u32 = pack_protocol_version(0, 12, 6);
 /// partition's deletion floor to the offset below the lowest start every
 /// voter reports, so a source that retention trimmed equally on all voters
 /// covers its promised range. An earlier build cannot decode the report. It carries no snapshot
-/// state, so metadata and partition transfer formats are unchanged.
+/// state, so metadata and partition transfer formats are unchanged. Revision 22
+/// also refuses to begin an export whose catalog holds a topic with a finite
+/// message expiry or size limit, which an earlier build freezes.
 pub const REPLICA_WIRE_REVISION: u32 = 22;
 
 /// The highest mutually supported client version with epoch routing when available.

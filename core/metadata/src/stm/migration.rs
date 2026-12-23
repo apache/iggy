@@ -41,8 +41,8 @@ use iggy_binary_protocol::responses::cluster::{
 };
 use iggy_binary_protocol::{MAX_PARTITIONS_PER_REQUEST, Operation};
 use iggy_common::{
-    IggyTimestamp, MigrationId, MigrationOpening, MigrationSignature, StorageIncarnation,
-    StreamEncryption,
+    IggyExpiry, IggyTimestamp, MaxTopicSize, MigrationId, MigrationOpening, MigrationSignature,
+    StorageIncarnation, StreamEncryption,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use server_common::sharding::{IggyNamespace, METADATA_GROUP};
@@ -2252,6 +2252,8 @@ impl ClusterState {
                 if topic.partitions.len() > MAX_PARTITIONS_PER_REQUEST as usize
                     || topic.consumer_groups.len() > MAX_IMPORTED_CONSUMER_GROUPS
                     || topic.shadow.is_some()
+                    || matches!(resolved.message_expiry, IggyExpiry::ExpireDuration(_))
+                    || matches!(resolved.max_topic_size, MaxTopicSize::Custom(_))
                     || resolved.tiered_storage
                     || resolved.geo_mode.is_some()
                     || resolved.runtime.geo_topic
