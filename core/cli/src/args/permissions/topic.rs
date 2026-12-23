@@ -90,13 +90,14 @@ impl FromStr for TopicPermissionsArg {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let mut parts = s.split(':');
+        // The server takes a `u32` ID, so a larger one must not reach the cast to it.
         let topic_id = parts
             .next()
             .ok_or_else(|| "Missing topic ID".to_string())
             .and_then(|id| {
-                id.parse()
+                id.parse::<u32>()
                     .map_err(|error| format!("Invalid topic ID - {error}"))
-            })?;
+            })? as usize;
 
         let permissions: Vec<TopicPermission> = match parts.next() {
             Some(permissions_str) => {

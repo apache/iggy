@@ -345,14 +345,27 @@ Options:
   -g, --global-permissions <GLOBAL_PERMISSIONS>
           Global permissions to grant
 {CLAP_INDENT}
-          Same format as --global-permissions of user permissions,
-          for example p_msg,s_msg.
+          Permissions are separated by comma, for example p_msg,s_msg.
+{CLAP_INDENT}
+          Available permissions (long and short versions): manage_servers / m_srv,
+          read_servers / r_srv, manage_users / m_usr, read_users / r_usr,
+          manage_streams / m_str, read_streams / r_str, manage_topics / m_top,
+          read_topics / r_top, poll_messages / p_msg, send_messages / s_msg
 
   -s, --stream-permissions <STREAM_PERMISSIONS>
           Stream permissions to grant, repeatable
 {CLAP_INDENT}
-          Same format as --stream-permissions of user permissions,
-          for example 1:p_msg or 3#1:s_msg. A stream ID on its own (1)
+          Available stream permissions: manage_stream / m_str, read_stream / r_str,
+          manage_topics / m_top, read_topics / r_top, poll_messages / p_msg,
+          send_messages / s_msg
+{CLAP_INDENT}
+          Available topic permissions: manage_topic / m_top, read_topic / r_top,
+          poll_messages / p_msg, send_messages / s_msg
+{CLAP_INDENT}
+          Format: STREAM_ID[:...]#TOPIC_ID[:...], where ... is permissions separated
+          by comma. The topic part is optional and can be repeated.
+{CLAP_INDENT}
+          For example 1:p_msg or 3#1:s_msg. A stream ID on its own (1)
           and a topic ID without permissions (1#2) are rejected.
 
   -h, --help

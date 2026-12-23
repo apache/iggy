@@ -36,7 +36,7 @@ pub enum PermissionsEdit {
 }
 
 /// Reads the permissions of a user, grants or revokes the given ones and
-/// sends the full set back.
+/// sends the full set back if it changed.
 pub struct EditPermissionsCmd {
     edit: PermissionsEdit,
     user_id: Identifier,
@@ -97,22 +97,24 @@ impl CliCommand for EditPermissionsCmd {
             bail!("User with ID: {} was not found", self.user_id);
         };
 
-        let permissions = self.apply(user.permissions.clone());
-        let result = if permissions == user.permissions {
+        // The server can leave empty entries when it removes the grants of a deleted stream or topic.
+        let current = user.permissions.and_then(without_empty_entries);
+        let permissions = self.apply(current.clone());
+        let result = if permissions == current {
             "unchanged"
         } else {
+            // The name could belong to another user by now, so send the ID that was read.
+            client
+                .update_permissions(&Identifier::numeric(user.id)?, permissions)
+                .await
+                .with_context(|| {
+                    format!(
+                        "Problem updating permissions for user with ID: {}",
+                        self.user_id
+                    )
+                })?;
             "updated"
         };
-
-        client
-            .update_permissions(&self.user_id, permissions)
-            .await
-            .with_context(|| {
-                format!(
-                    "Problem updating permissions for user with ID: {}",
-                    self.user_id
-                )
-            })?;
 
         event!(target: PRINT_TARGET, Level::INFO,
             "Permissions for user with ID: {} {result}",
@@ -221,26 +223,31 @@ fn revoke(
                     current_topic.poll_messages &= !topic.poll_messages;
                     current_topic.send_messages &= !topic.send_messages;
                 }
-                current_topics.retain(|_, topic| *topic != TopicPermissions::default());
-                if current_topics.is_empty() {
-                    current.topics = None;
-                }
-            }
-
-            if *current == StreamPermissions::default() {
-                let _: Option<StreamPermissions> = current_streams.remove(stream_id);
             }
         }
-        if current_streams.is_empty() {
+    }
+
+    without_empty_entries(permissions)
+}
+
+/// Drops the streams and topics that have no permissions, `None` when nothing is left.
+fn without_empty_entries(mut permissions: Permissions) -> Option<Permissions> {
+    if let Some(streams) = permissions.streams.as_mut() {
+        for stream in streams.values_mut() {
+            if let Some(topics) = stream.topics.as_mut() {
+                topics.retain(|_, topic| *topic != TopicPermissions::default());
+                if topics.is_empty() {
+                    stream.topics = None;
+                }
+            }
+        }
+        streams.retain(|_, stream| *stream != StreamPermissions::default());
+        if streams.is_empty() {
             permissions.streams = None;
         }
     }
 
-    if permissions == Permissions::default() {
-        None
-    } else {
-        Some(permissions)
-    }
+    (permissions != Permissions::default()).then_some(permissions)
 }
 
 #[cfg(test)]

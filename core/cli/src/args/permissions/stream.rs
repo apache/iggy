@@ -116,13 +116,14 @@ impl FromStr for StreamPermissionsArg {
         };
 
         let mut parts = stream_part.split(':');
+        // The server takes a `u32` ID, so a larger one must not reach the cast to it.
         let stream_id = parts
             .next()
             .ok_or_else(|| "Missing stream ID".to_string())
             .and_then(|id| {
-                id.parse()
+                id.parse::<u32>()
                     .map_err(|error| format!("Invalid stream ID - {error}"))
-            })?;
+            })? as usize;
 
         let (stream_permissions, stream_errors): (Vec<StreamPermission>, Option<String>) =
             parts.next().map_or_else(
@@ -598,6 +599,16 @@ mod tests {
         assert_eq!(
             wrong_id.unwrap_err(),
             "Invalid stream ID - invalid digit found in string"
+        );
+        let too_large_id = StreamPermissionsArg::from_str("4294967297:p_msg");
+        assert_eq!(
+            too_large_id.unwrap_err(),
+            "Invalid stream ID - number too large to fit in target type"
+        );
+        let too_large_topic_id = StreamPermissionsArg::from_str("1#4294967297:p_msg");
+        assert_eq!(
+            too_large_topic_id.unwrap_err(),
+            "Invalid topic ID - number too large to fit in target type"
         );
         let wrong_permission = StreamPermissionsArg::from_str("4:read_topic");
         assert!(wrong_permission.is_err());
