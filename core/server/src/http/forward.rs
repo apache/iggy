@@ -95,7 +95,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::body::{Body, to_bytes};
-use axum::extract::{Path as RoutePath, Request, State};
+use axum::extract::{Request, State};
 use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
@@ -128,10 +128,7 @@ use crate::http::error::{
     CustomError, PartitionWriteError, ReadError, coded_error_response, error_response,
     forward_busy, gateway_timeout_response, relay_refused, with_retry_after,
 };
-use crate::http::extractor::{
-    Identity, VerifiedBearer, bearer_token, credential_key, resolve_credential,
-};
-use crate::http::handlers::get_metrics;
+use crate::http::extractor::{VerifiedBearer, bearer_token, credential_key, resolve_credential};
 use crate::http::peer::{DispatchError, FORWARD_RETRY_INTERVAL, PeerResolver};
 use crate::http::relay_proof::{RELAY_PROOF_LIFETIME, RelayKey, UnprovenRelay, parse_decimal};
 use crate::http::state::{
@@ -948,30 +945,13 @@ pub(in crate::http) async fn answer_metadata_floor(
     })
 }
 
-/// `GET /cluster/nodes/{replica_id}/metrics`: [`get_metrics`] of the node that
-/// the path names, whichever node a load balancer picked. This node answers
-/// for itself and relays the scrape to any other node, which applies the same
-/// permission rule. Mounted with the scrape route, at a fixed path, because
-/// nodes can configure different `http.metrics.endpoint` values.
-pub(in crate::http) async fn get_node_metrics(
-    State(state): State<HttpState>,
-    RoutePath(replica_id): RoutePath<u8>,
-    identity: Identity,
-    headers: HeaderMap,
-) -> Response {
-    if is_local_replica(&state, replica_id) {
-        return get_metrics(State(state), identity).await.into_response();
-    }
-    SendWrapper::new(relay_node_metrics(&state, &headers, replica_id)).await
-}
-
 /// Relay a metrics scrape to node `replica`, which is not this one. The caller
 /// verified the bearer, and the target authenticates and authorizes it again.
 ///
 /// One attempt and one hop: the caller polls, so its next poll is the retry,
 /// and a target that is another node than the roster says refuses instead of
 /// relaying on.
-async fn relay_node_metrics(
+pub(in crate::http) async fn relay_node_metrics(
     state: &HttpInner,
     request_headers: &HeaderMap,
     replica: u8,
@@ -1769,7 +1749,7 @@ async fn partition_primary(
     }
 }
 
-fn is_local_replica(state: &HttpInner, replica: u8) -> bool {
+pub(in crate::http) fn is_local_replica(state: &HttpInner, replica: u8) -> bool {
     state
         .shard
         .plane

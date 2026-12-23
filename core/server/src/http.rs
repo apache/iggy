@@ -18,9 +18,10 @@
 //! Shard-0 HTTP/REST listener. This root binds the listener and assembles the
 //! router; the rest is split across submodules: the `state` bridge and axum
 //! `State`, the bearer `extractor`, the `jwt` issuer and its `jwks` resolver,
-//! the route `handlers`, the `reads` gates, the `submit` write paths, `wire`
-//! request mapping, partition-write `admission`, committed-reply `reply`
-//! decoding, the rejection `error` types, and per-credential `session` state.
+//! the route `handlers`, the `node_metrics` route, the `reads` gates, the
+//! `submit` write paths, `wire` request mapping, partition-write `admission`,
+//! committed-reply `reply` decoding, the rejection `error` types, and
+//! per-credential `session` state.
 
 mod admission;
 mod error;
@@ -30,6 +31,7 @@ mod handlers;
 mod jwks;
 mod jwt;
 mod metrics;
+mod node_metrics;
 mod peer;
 mod reads;
 mod relay_proof;
@@ -443,9 +445,10 @@ fn router(
         .route("/clients", get(get_clients))
         .route("/clients/{client_id}", get(get_client));
     let local = match metrics_endpoint {
-        Some(endpoint) => local
-            .route(endpoint, get(handlers::get_metrics))
-            .route(forward::NODE_METRICS_PATH, get(forward::get_node_metrics)),
+        Some(endpoint) => local.route(endpoint, get(handlers::get_metrics)).route(
+            forward::NODE_METRICS_PATH,
+            get(node_metrics::get_node_metrics),
+        ),
         None => local,
     };
     let router = Router::new()
