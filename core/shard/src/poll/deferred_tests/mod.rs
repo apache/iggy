@@ -27,7 +27,7 @@
 use super::*;
 use crate::poll::completion::PollCompletionLane;
 use crate::poll::test_support::{
-    PollTestMetadata, commit_messages, delete_history, install_group_owner,
+    PollTestMetadata, commit_messages, delete_history, grant_quorum_lease, install_group_owner,
     partition_with_messages, partition_with_messages_at_revision, primary_with_pending_view_write,
     store_consumer_offset,
 };
@@ -471,6 +471,24 @@ async fn seal_source(owner: &TestShard) {
     assert!(
         partition.sealed_source(),
         "the committed cut seals the source"
+    );
+}
+
+/// Commits the delete fence of the fixture group, so this copy no longer
+/// owns the incarnation it served.
+async fn delete_fixture_history(owner: &TestShard) {
+    let partitions = owner.plane.partitions();
+    let config = partitions.config().clone();
+    let partition = partitions
+        .get_mut_by_ns(&namespace())
+        .expect("fixture partition");
+    partition
+        .register_builtin_state_machines()
+        .expect("registers the history transition");
+    delete_history(partition, &config, METADATA_OP + 1).await;
+    assert!(
+        partition.history_deleted(),
+        "the committed fence deletes the history"
     );
 }
 
