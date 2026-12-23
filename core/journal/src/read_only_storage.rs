@@ -472,8 +472,16 @@ impl DurableStorage for ReadOnlyStorage {
     async fn open(&self, path: &Path, mode: OpenMode) -> io::Result<ReadOnlyFile> {
         let key = self.key(path)?;
         let found = self.find(&key)?;
-        let creates = matches!(mode, OpenMode::Create | OpenMode::CreateWriteOnly)
-            || (mode == OpenMode::CreateOrOpen && matches!(found, Found::Absent));
+        if mode == OpenMode::CreateNewWriteOnly && !matches!(found, Found::Absent) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("{} already exists", key.display()),
+            ));
+        }
+        let creates = matches!(
+            mode,
+            OpenMode::Create | OpenMode::CreateWriteOnly | OpenMode::CreateNewWriteOnly
+        ) || (mode == OpenMode::CreateOrOpen && matches!(found, Found::Absent));
         if !creates {
             let inode = self.inode(&key, found)?;
             return self.handle(key, inode).await;
