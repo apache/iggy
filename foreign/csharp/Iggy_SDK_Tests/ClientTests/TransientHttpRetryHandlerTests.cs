@@ -24,9 +24,9 @@ using Apache.Iggy.IggyClient.Implementations;
 namespace Apache.Iggy.Tests.ClientTests;
 
 /// <summary>
-///     A primary below its free-space reserve refuses a send with 507 and error 4109 and stores nothing, so the handler
-///     sends it again, as it does after a 503. A proxy can answer 507 after the server stored the send, so a 507
-///     without that error is not sent again.
+///     A primary below its free-space reserve refuses a send with 507 and error 4109 and commits nothing, so the
+///     handler sends it again, as it does after a 503. A proxy can answer 507 after the server stored the send, so a
+///     507 without that error is not sent again.
 /// </summary>
 public sealed class TransientHttpRetryHandlerTests
 {
@@ -62,6 +62,8 @@ public sealed class TransientHttpRetryHandlerTests
     [InlineData("""{"id":"4109"}""")]
     [InlineData("""{"id":null}""")]
     [InlineData("""{"id":57,"id":4109,"code":"free_space_reserve_reached"}""")]
+    [InlineData("""{"id":4109,"code":"free_space_reserve_reached","code":"free_space_reserve_reached"}""")]
+    [InlineData("""{"id":4109,"code":"4109"}""")]
     [InlineData("""{"id":4109,"code":"other"}""")]
     [InlineData("""{"id":4109}""")]
     public async Task given_a_send_answered_with_a_507_that_is_not_the_servers_should_not_send_it_again(string body)
@@ -127,6 +129,68 @@ public sealed class TransientHttpRetryHandlerTests
         Assert.Equal(1, server.Requests);
     }
 
+    /// <summary>
+    ///     The server's refusal is a short object, so a longer body proves nothing, even one that starts as the
+    ///     refusal.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task given_a_send_answered_with_a_507_whose_body_is_too_long_should_report_an_unknown_outcome(
+        bool announcesLength)
+    {
+        var body = FreeSpaceReserveReached + new string(' ', 4096);
+        var server = new ContentHandler(
+            (HttpStatusCode.InsufficientStorage, () => new BodyContent(body, announcesLength)),
+            (HttpStatusCode.Created, () => null));
+        using var client = new HttpMessageInvoker(new TransientHttpRetryHandler(server));
+
+        await Assert.ThrowsAsync<VsrRequestOutcomeUnknownException>(() =>
+            client.SendAsync(Send(), TestContext.Current.CancellationToken));
+        Assert.Equal(1, server.Requests);
+    }
+
+    [Fact]
+    public async Task given_a_send_answered_with_a_507_whose_body_ends_late_should_report_an_unknown_outcome()
+    {
+        var body = new StalledContent();
+        var server = new ContentHandler(
+            (HttpStatusCode.InsufficientStorage, () => body),
+            (HttpStatusCode.Created, () => null));
+        using var client = new HttpMessageInvoker(new TransientHttpRetryHandler(server));
+        var send = Send();
+        send.Options.Set(TransientHttpRetryHandler.Deadline, Environment.TickCount64 + 200);
+
+        await Assert.ThrowsAsync<VsrRequestOutcomeUnknownException>(() =>
+            client.SendAsync(send, TestContext.Current.CancellationToken)
+                .WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken));
+        Assert.Equal(1, server.Requests);
+        Assert.True(body.Disposed);
+    }
+
+    /// <summary>A canceled caller gets no response, so the handler disposes the one it holds.</summary>
+    [Theory]
+    [InlineData(HttpStatusCode.ServiceUnavailable)]
+    [InlineData(HttpStatusCode.InsufficientStorage)]
+    public async Task given_a_caller_that_cancels_while_a_refusal_is_held_should_dispose_the_refusal(
+        HttpStatusCode status)
+    {
+        var body = new StalledContent();
+        var server = new ContentHandler(
+            (status, () => body),
+            (HttpStatusCode.Created, () => null))
+        { RetryAfter = TimeSpan.FromSeconds(10) };
+        using var client = new HttpMessageInvoker(new TransientHttpRetryHandler(server));
+        using var canceled = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        canceled.CancelAfter(TimeSpan.FromMilliseconds(100));
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            client.SendAsync(Send(), canceled.Token)
+                .WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken));
+        Assert.Equal(1, server.Requests);
+        Assert.True(body.Disposed);
+    }
+
     [Theory]
     [InlineData(HttpStatusCode.ServiceUnavailable)]
     [InlineData(HttpStatusCode.TooManyRequests)]
@@ -152,11 +216,16 @@ public sealed class TransientHttpRetryHandlerTests
         };
     }
 
-    /// <summary>Answers each request with the next scripted status and content, without a Retry-After.</summary>
+    /// <summary>
+    ///     Answers each request with the next scripted status and content, and with <see cref="RetryAfter" /> when it
+    ///     is set.
+    /// </summary>
     private sealed class ContentHandler(params (HttpStatusCode Status, Func<HttpContent?> Content)[] answers)
         : HttpMessageHandler
     {
         internal int Requests { get; private set; }
+
+        internal TimeSpan? RetryAfter { get; init; }
 
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
@@ -167,7 +236,29 @@ public sealed class TransientHttpRetryHandlerTests
                 response.Content = body;
             }
 
+            if (RetryAfter is { } delay)
+            {
+                response.Headers.RetryAfter = new RetryConditionHeaderValue(delay);
+            }
+
             return Task.FromResult(response);
+        }
+    }
+
+    /// <summary>A body that announces its length only when asked to.</summary>
+    private sealed class BodyContent(string body, bool announcesLength) : HttpContent
+    {
+        private readonly byte[] _bytes = Encoding.UTF8.GetBytes(body);
+
+        protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context)
+        {
+            return stream.WriteAsync(_bytes, 0, _bytes.Length);
+        }
+
+        protected override bool TryComputeLength(out long length)
+        {
+            length = _bytes.Length;
+            return announcesLength;
         }
     }
 
@@ -189,6 +280,8 @@ public sealed class TransientHttpRetryHandlerTests
     /// <summary>A body that never arrives.</summary>
     private sealed class StalledContent : HttpContent
     {
+        internal bool Disposed { get; private set; }
+
         protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context)
         {
             return Task.Delay(Timeout.Infinite);
@@ -198,6 +291,12 @@ public sealed class TransientHttpRetryHandlerTests
         {
             length = 0;
             return false;
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            Disposed = true;
+            base.Dispose(disposing);
         }
     }
 

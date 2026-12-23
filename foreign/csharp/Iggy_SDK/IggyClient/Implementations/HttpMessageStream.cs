@@ -325,16 +325,10 @@ public partial class HttpMessageStream : IIggyClient
                     continue;
                 }
                 catch (IggyInvalidStatusCodeException error) when (
-                    response.StatusCode == HttpStatusCode.InsufficientStorage)
+                    response.StatusCode == HttpStatusCode.InsufficientStorage
+                    && error.StatusCode != VsrError.FREE_SPACE_RESERVE_REACHED)
                 {
-                    // Only the server's 4109 proves that a 507 stored nothing. A proxy can answer 507 after the
-                    // server stored the send.
-                    if (TransientHttpRetryHandler.IsFreeSpaceRefusal(
-                            await response.Content.ReadAsByteArrayAsync(token)))
-                    {
-                        throw;
-                    }
-
+                    // A proxy can answer 507 after the server stored the send.
                     throw new VsrRequestOutcomeUnknownException(error);
                 }
             }
@@ -1663,7 +1657,17 @@ public partial class HttpMessageStream : IIggyClient
             // the exception message.
         }
 
-        var error = new IggyInvalidStatusCodeException(errorModel?.Id ?? -1, err, true);
+        var id = errorModel?.Id ?? -1;
+        // Only the server's 507 proves that the partition committed nothing of a write, so a body that names 4109
+        // under another status, or that is not the server's refusal, names no error.
+        if (id == VsrError.FREE_SPACE_RESERVE_REACHED
+            && (response.StatusCode != HttpStatusCode.InsufficientStorage
+                || !TransientHttpRetryHandler.IsFreeSpaceRefusal(Encoding.UTF8.GetBytes(err))))
+        {
+            id = -1;
+        }
+
+        var error = new IggyInvalidStatusCodeException(id, err, true);
         if (error.StatusCode == VsrError.REQUEST_TOO_OLD)
         {
             // The server no longer knows whether the request committed, so a resend could duplicate it.

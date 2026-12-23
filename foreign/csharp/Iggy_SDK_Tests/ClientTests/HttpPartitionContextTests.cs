@@ -67,7 +67,10 @@ public sealed class HttpPartitionContextTests
         Assert.Equal(handler.SendDeadlines[0], handler.SendDeadlines[1]);
     }
 
-    /// <summary>A proxy can answer 507 after the server stored the send, so only error 4109 proves it stored nothing.</summary>
+    /// <summary>
+    ///     A proxy can answer 507 after the server stored the send, so only error 4109 proves that the partition
+    ///     committed nothing.
+    /// </summary>
     [Theory]
     [InlineData("<html><body>507 Insufficient Storage</body></html>")]
     [InlineData("")]
@@ -112,6 +115,29 @@ public sealed class HttpPartitionContextTests
 
         var refusal = await Assert.ThrowsAsync<IggyInvalidStatusCodeException>(() => SendAsync(client));
         Assert.Equal(VsrError.FREE_SPACE_RESERVE_REACHED, refusal.StatusCode);
+    }
+
+    /// <summary>
+    ///     Only the server's 507 proves that the partition committed nothing, so the body of error 4109 under another
+    ///     status names no error.
+    /// </summary>
+    [Theory]
+    [InlineData(HttpStatusCode.Unauthorized)]
+    [InlineData(HttpStatusCode.BadRequest)]
+    [InlineData(HttpStatusCode.InternalServerError)]
+    public async Task given_a_4109_body_under_another_status_when_sending_should_not_report_error_4109(
+        HttpStatusCode status)
+    {
+        var handler = new TopicHandler(Original)
+        {
+            SendRefusal = """{"id":4109,"code":"free_space_reserve_reached","reason":"reserve"}"""
+        };
+        handler.SendStatuses.Enqueue(status);
+        var client = Client(handler);
+
+        var refusal = await Assert.ThrowsAsync<IggyInvalidStatusCodeException>(() => SendAsync(client));
+        Assert.Equal(-1, refusal.StatusCode);
+        Assert.Single(handler.SendBodies);
     }
 
     [Fact]
