@@ -1068,10 +1068,13 @@ The gauge `geo_link_pull_state` shows each partition in one state:
   what the origin wrote at them again. A batch of the origin that starts below the shadow's end
   and reaches past it is skipped, because a partition appends whole batches only, and its
   offsets above the shadow's end count in `geo_link_skipped_offsets_total`.
-- `fenced`: the origin's partition is another incarnation than the one adopted, because the
-  topic was deleted and created again. The link never pulls into that shadow partition again.
-  The listing of the peer detaches the old shadow topic and adopts the new one, as
-  [Link to a peer](#link-to-a-peer) describes.
+- `fenced`: the origin fenced the last read, because its partition is another incarnation than
+  the one the read named. Either the topic was deleted and created again, and the listing of
+  the peer then detaches the old shadow topic and adopts the new one, as
+  [Link to a peer](#link-to-a-peer) describes, or the origin node that served the read does not
+  know the create of the topic yet. The link reads again after the wait above, and the next
+  read that the origin answers ends the state. A read of the old incarnation stays fenced, so
+  the shadow never pulls messages of another history.
 
 An empty shadow partition starts at the first offset that the origin still holds, so a shadow of
 a topic whose retention already removed its first messages starts above zero. When the origin
@@ -2090,12 +2093,16 @@ For each partition of each `geo_link` topic that the lost cluster held:
 - **Until every peer answers**, the recovery waits. A peer that cannot be reached, or whose
   shadow partition cannot serve the read yet, may hold the longest tail, and a partition that
   restarts below what a shadow holds writes other messages at offsets that shadow already
-  took. The same holds for a shadow that starts above the segments' end and goes on past the
-  longest tail. The recovery restores nothing, logs which peers it asked and why each one is
-  not settled, and tries again at the next check, so the topics refuse sends meanwhile. With
+  took. The same holds for a shadow whose copy breaks, so that it gives no tail, and that goes
+  on past the longest tail: one that starts above the segments' end, one with a hole further
+  on, which the pull finds only as it reaches it, or one with a batch that fails its
+  checksums. The recovery restores nothing, logs which peers it asked and why each one is not
+  settled, and tries again at the next check, so the topics refuse sends meanwhile. With
   `recover_accept_link_loss = true` it goes on without those peers: it takes the longest tail
-  of the peers that answered, or none, and every message past it is lost. The report and the
-  log name each peer it went on without. A peer's linked shadow that holds some of the lost
+  of the peers that answered whole, or none, and every message past it is lost. A shadow whose
+  copy breaks gives none of what it holds, not even the part below the break, so the loss
+  runs from the cutover to the end that the shadow holds. The report and the log name each
+  peer it went on without. A peer's linked shadow that holds some of the lost
   messages reports `origin_lost_tail` until the rebuilt partition passes its end, see
   [How the link pulls](#how-the-link-pulls).
 
@@ -2491,7 +2498,7 @@ Each shard exports these for the linked shadow partitions it pulls, with the lab
 | `geo_link_skipped_offsets_total` | counter | Offsets that the shadow partition skipped, because the origin removed them before the link pulled them.                                                                     |
 | `geo_link_pull_state`            | gauge   | 1 for the state of the pull, 0 for the others: `pulling`, `catching_up`, `waiting_for_link`, `origin_lost_tail` or `fenced`. See [How the link pulls](#how-the-link-pulls). |
 
-A partition's series go when this node stops leading its log, except a `fenced` state, which stays.
+A partition's series go when this node stops leading its log.
 
 ### Link holds
 
@@ -2523,8 +2530,8 @@ Alert on these first:
 - `geo_shadow_topics_unlinked` above 0: a peer has `geo_link` topics and no link to pull them.
 - `geo_link_pull_state` other than `pulling` or `catching_up`, or
   `geo_link_time_lag_milliseconds` that keeps growing: a linked shadow topic falls behind its
-  origin, and the origin holds more of its bucket for it. `origin_lost_tail` and `fenced` need an
-  operator.
+  origin, and the origin holds more of its bucket for it. `origin_lost_tail` needs an operator,
+  and so does a `fenced` state that lasts.
 - `geo_link_skipped_offsets_total` that grows: a linked shadow topic lost messages that its
   origin removed before the link pulled them.
 - `geo_link_hold_bytes` that keeps growing on the origin: a peer does not pull, and the origin's
@@ -2566,7 +2573,7 @@ Alert on these first:
 | `[geo] link_hold_max_size`                       | `unlimited` | On the origin: how many bytes more than its share of `max_topic_size` each partition of a `geo_link` topic keeps for the peers. No effect on a topic without a `max_topic_size`.                                                                                                                                                                                                                                                          |
 | `[geo] recover_cluster_uid`                      | empty       | On replica 0: the `cluster_uid` of a cluster that lost every disk, whose geo topics this cluster takes back from its bucket. See [Recover an origin that lost its disks](#recover-an-origin-that-lost-its-disks).                                                                                                                                                                                                                         |
 | `[geo] recover_unproven`                         | `true`      | Whether that recovery also takes the batches no proof names, at the offsets their writer expected. `false` takes back only what the bucket proves.                                                                                                                                                                                                                                                                                        |
-| `[geo] recover_accept_link_loss`                 | `false`     | Whether that recovery goes on with a `geo_link` partition while a linked peer gives no answer, or holds offsets the recovery cannot take. `false` waits for every peer and keeps the topics unwritable meanwhile. `true` takes the longest tail of the peers that answered, and loses what the others hold past it.                                                                                                                       |
+| `[geo] recover_accept_link_loss`                 | `false`     | Whether that recovery goes on with a `geo_link` partition while a linked peer gives no answer, or holds offsets the recovery cannot take, as a shadow whose copy breaks. `false` waits for every peer and keeps the topics unwritable meanwhile. `true` takes the longest tail of the peers that answered whole, and loses what the others hold past it.                                                                                  |
 | `[geo] tombstone_grace`                          | `24 h`      | How long a deleted geo topic keeps its tombstone and its objects in this cluster's bucket, and how long this cluster keeps a detached shadow topic. Make it longer than any peer outage. A geo topic can set its own.                                                                                                                                                                                                                     |
 | `[[geo.peers]] keep_copy`                        | `false`     | Whether this cluster keeps a copy of the segments that this peer publishes in its own bucket, and serves the peer's shadow topics from it while the peer's region is down. See [Keep a copy of a peer](#keep-a-copy-of-a-peer).                                                                                                                                                                                                           |
 | `[[geo.peers]] keep_copy_topics`                 | empty       | The topics of this peer that the copy holds, as `"<stream>/<topic>"` or `"<stream>/*"` with the names the peer gives them. Empty copies every topic. The others are read from the peer's bucket as without `keep_copy`. Needs `keep_copy`. See [Keep a copy of a peer](#keep-a-copy-of-a-peer).                                                                                                                                           |

@@ -44,9 +44,11 @@ use iggy_common::IggyError;
 use iggy_object_store::{KeyLayout, ObjectStore, ObjectStoreError};
 use partitions::{TailPage, TailPageWriter};
 use peer_link::{
-    BatchAssembler, FetchRequest, FetchStart, FetchTarget, FetchedPartition, LinkError,
+    AssembleError, BatchAssembler, FetchRequest, FetchStart, FetchTarget, FetchedPartition,
+    LinkError,
 };
 use shard::peer_links::PeerLinks;
+use tracing::warn;
 
 /// The most bytes of one read of a shadow partition.
 const READ_BYTES: u32 = 4 * 1024 * 1024;
@@ -107,9 +109,10 @@ pub(super) enum PeerAnswer {
         end: u64,
         shadow: Option<ShadowPartition>,
     },
-    /// The shadow's first offset past the store's end is `first`, above it,
-    /// so it cannot continue the log, and it holds offsets up to `end`,
-    /// exclusive.
+    /// The shadow holds offsets past the store's end, up to `end`, exclusive,
+    /// but its copy breaks at the batch that starts at `first`: that batch
+    /// does not go on from the store's end or from the batch before it, or
+    /// cannot be taken. So it gives no tail, not even the part below `first`.
     Gap { first: u64, end: u64 },
     /// What the peer holds is unknown, for this reason: it could not be
     /// asked, or its answer did not say.
@@ -170,6 +173,20 @@ pub(super) fn choose(answers: &[PeerAnswer], store_end: u64, accept_link_loss: b
     }
 }
 
+/// [`choose`] once the pull from the peer at index `peer` of `peers`, which
+/// held up to `end` when the probe asked, found its copy broken at `first`:
+/// that peer holds a gap, see [`PullError::Break`].
+pub(super) fn choose_after_break(
+    peers: &mut [(String, PeerAnswer)],
+    (peer, first, end): (usize, u64, u64),
+    store_end: u64,
+    accept_link_loss: bool,
+) -> TailChoice {
+    peers[peer].1 = PeerAnswer::Gap { first, end };
+    let answers: Vec<PeerAnswer> = peers.iter().map(|(_, answer)| answer.clone()).collect();
+    choose(&answers, store_end, accept_link_loss)
+}
+
 /// Ask the peer `origin` where it holds the shadow of `target`, and where
 /// that shadow ends.
 pub(super) async fn probe(links: &PeerLinks, origin: &str, target: &TailTarget) -> PeerAnswer {
@@ -223,17 +240,23 @@ pub(super) async fn probe(links: &PeerLinks, origin: &str, target: &TailTarget) 
 /// Why a pull gave no tail.
 #[derive(Debug)]
 pub(super) enum PullError {
-    /// The peer gave no tail it can be trusted for.
+    /// The peer gave no tail it can be trusted for now. A later pull may.
     Peer(String),
+    /// The shadow's copy breaks at `first`: the batch there does not go on
+    /// from the store's end or the batch before it, or is not a whole,
+    /// verified batch of the partition. Every pull of the shadow stops there, so the peer gives no
+    /// tail, see [`PeerAnswer::Gap`]. The probe reads only the start of the
+    /// shadow, so only the pull finds a break further on.
+    Break { first: u64 },
     /// A page of the tail could not be stored.
     Store(ObjectStoreError),
 }
 
 /// Read the batches of `shadow`, the shadow of `target` in the peer
 /// `origin`, from the store's end up to `end`, whole and verified, back to
-/// back, and store them
-/// in the pages of `pages`, one page in memory at a time. Returns the pages,
-/// which hold every offset up to `end` at least.
+/// back, and store them in the pages of `pages`, one page in memory at a
+/// time. Returns the pages, which hold every offset up to `end` at least.
+/// A pull that gives no tail deletes the pages it stored.
 ///
 /// # Errors
 /// See [`PullError`]. A shadow that gives less than `end` gives no tail: it
@@ -244,82 +267,138 @@ pub(super) async fn pull<S: ObjectStore>(
     (origin, target): (&str, &TailTarget),
     (end, shadow): (u64, ShadowPartition),
     (store, layout): (&S, &KeyLayout),
-    mut pages: TailPageWriter,
+    pages: TailPageWriter,
 ) -> Result<Vec<TailPage>, PullError> {
     let verified = links
         .verified(origin)
         .await
         .map_err(|unusable| PullError::Peer(unusable.to_string()))?;
-    let mut read_at = target.store_end;
-    let mut assembler = BatchAssembler::new();
-    while pages.next_offset() < end {
-        let request = target.request(shadow, read_at, READ_BYTES);
-        let mut partitions = verified.link().fetch(&request).await.map_err(|error| {
+    let verified = &verified;
+    // Batches that came in another session than the checked one may come
+    // from another cluster, so a read is checked before its batches are
+    // stored.
+    let fetch = move |request: FetchRequest| async move {
+        let partitions = verified.link().fetch(&request).await.map_err(|error| {
             links.note_failure(origin, &error);
             PullError::Peer(error.to_string())
         })?;
-        let partition = partitions
-            .pop()
-            .ok_or_else(|| PullError::Peer("the peer answered for no partition".to_owned()))?;
-        if let Err(error) = &partition.status {
-            return Err(PullError::Peer(error.to_string()));
+        if verified.is_current() {
+            Ok(partitions)
+        } else {
+            Err(PullError::Peer(
+                "the link changed its session during the read".to_owned(),
+            ))
         }
-        let reached_end = partition.reached_end();
-        let read_to = partition.next_offset;
-        let mut whole = Vec::new();
-        assembler
-            .push(partition, &mut whole)
-            .map_err(|error| PullError::Peer(error.to_string()))?;
-        for batch in whole {
-            let next = pages.next_offset();
-            if batch.first_offset() != next || batch.is_head_cut() {
-                return Err(PullError::Peer(format!(
-                    "the peer's batch starts at {}, and the tail goes on at {next}",
-                    batch.first_offset()
-                )));
+    };
+    take_tail(fetch, (target, end, shadow), (store, layout), pages).await
+}
+
+/// [`pull`] with the reads of `fetch`.
+async fn take_tail<S, F, R>(
+    mut fetch: F,
+    (target, end, shadow): (&TailTarget, u64, ShadowPartition),
+    (store, layout): (&S, &KeyLayout),
+    mut pages: TailPageWriter,
+) -> Result<Vec<TailPage>, PullError>
+where
+    S: ObjectStore,
+    F: FnMut(FetchRequest) -> R,
+    R: Future<Output = Result<Vec<FetchedPartition>, PullError>>,
+{
+    let taken = async {
+        let mut read_at = target.store_end;
+        let mut assembler = BatchAssembler::new();
+        while pages.next_offset() < end {
+            let mut partitions = fetch(target.request(shadow, read_at, READ_BYTES)).await?;
+            let partition = partitions
+                .pop()
+                .ok_or_else(|| PullError::Peer("the peer answered for no partition".to_owned()))?;
+            if let Err(error) = &partition.status {
+                return Err(PullError::Peer(error.to_string()));
             }
-            if u64::from(target.shadow.partition_id) != batch.header().partition_id
-                || carries_linked_flags(batch.bytes())
-            {
-                return Err(PullError::Peer(format!(
-                    "the peer's batch at {next} is not one of the partition"
-                )));
+            let reached_end = partition.reached_end();
+            let read_to = partition.next_offset;
+            let mut whole = Vec::new();
+            let held_from = pages.next_offset();
+            assembler
+                .push(partition, &mut whole)
+                .map_err(|error| match error {
+                    // The record after the held one does not go on from it.
+                    // The shadow appends whole batches only, so the rest of a
+                    // cut batch always follows.
+                    AssembleError::Discontinuity { found, .. } => PullError::Break { first: found },
+                    AssembleError::Join(_) => PullError::Break { first: held_from },
+                })?;
+            for batch in whole {
+                let next = pages.next_offset();
+                // Checked first: a damaged header names offsets it never held.
+                if batch.verify().is_err()
+                    || u64::from(target.shadow.partition_id) != batch.header().partition_id
+                    || carries_linked_flags(batch.bytes())
+                {
+                    return Err(PullError::Break { first: next });
+                }
+                if batch.first_offset() != next || batch.is_head_cut() {
+                    return Err(PullError::Break {
+                        first: batch.first_offset(),
+                    });
+                }
+                pages
+                    .push(store, layout, batch.bytes())
+                    .await
+                    .map_err(PullError::Store)?;
             }
-            batch
-                .verify()
-                .map_err(|error| PullError::Peer(error.to_string()))?;
-            pages
-                .push(store, layout, batch.bytes())
-                .await
-                .map_err(PullError::Store)?;
+            if reached_end || read_to <= read_at {
+                break;
+            }
+            read_at = read_to;
         }
-        if reached_end || read_to <= read_at {
-            break;
+        if pages.next_offset() < end {
+            return Err(PullError::Peer(format!(
+                "the peer's shadow gave the tail up to {}, and it held up to {end} when asked",
+                pages.next_offset()
+            )));
         }
-        read_at = read_to;
+        Ok(())
     }
-    if !verified.is_current() {
-        return Err(PullError::Peer(
-            "the link changed its session during the read".to_owned(),
-        ));
+    .await;
+    match taken {
+        Ok(()) => pages.finish(store, layout).await.map_err(PullError::Store),
+        Err(error) => {
+            if let Err(failed) = pages.discard(store, layout).await {
+                warn!(
+                    error = %failed,
+                    "the tail pages of a pull that gave no tail could not all be deleted"
+                );
+            }
+            Err(error)
+        }
     }
-    if pages.next_offset() < end {
-        return Err(PullError::Peer(format!(
-            "the peer's shadow gave the tail up to {}, and it held up to {end} when asked",
-            pages.next_offset()
-        )));
-    }
-    pages.finish(store, layout).await.map_err(PullError::Store)
 }
 
 /// What the read of one partition of `shadow` says of it from `store_end`
-/// on.
+/// on. The read holds at most one [`READ_BYTES`] of the shadow, so a copy
+/// that breaks past it answers [`PeerAnswer::Holds`] here, and the pull
+/// finds the break, see [`PullError::Break`].
 fn answer_of(partition: &FetchedPartition, store_end: u64, shadow: ShadowPartition) -> PeerAnswer {
     if let Err(error) = &partition.status {
+        // The recovery's read is a non-waiting read named by offset, alone
+        // in its request. A peer leaves the section of such a read out of
+        // its reply only when its partition, serving, holds no committed
+        // message at the start, so the shadow ends at the store's end. A
+        // partition that cannot serve answers with an error section, and a
+        // read the quota refused fails the whole request, which the link
+        // gives every partition as a transient error.
+        if matches!(error, LinkError::NotRead) {
+            return PeerAnswer::Holds {
+                end: store_end,
+                shadow: Some(shadow),
+            };
+        }
         return failed(error, store_end);
     }
     let end = partition.current_offset.saturating_add(1);
-    let Some(first) = partition.batches.first() else {
+    if partition.batches.is_empty() {
         // An empty partition reports its current offset as 0, the same as
         // one that holds offset 0 only.
         let empty = store_end == 0 && partition.current_offset == 0;
@@ -333,12 +412,23 @@ fn answer_of(partition: &FetchedPartition, store_end: u64, shadow: ShadowPartiti
             end: store_end,
             shadow: Some(shadow),
         };
-    };
-    if first.first_offset() != store_end || first.is_head_cut() {
-        return PeerAnswer::Gap {
-            first: first.first_offset(),
-            end: end.max(first.end_offset()),
-        };
+    }
+    // The read gives the shadow's batches from the store's end in order. The
+    // recovery can take them only while they continue the log from the
+    // store's end without a gap. A shadow whose first batch is above the
+    // store's end, or whose copy breaks further on, holds offsets the
+    // recovery cannot take as a tail: a restart below them would write other
+    // messages at offsets that shadow already took, so the recovery waits or
+    // the operator accepts the loss, see `choose`.
+    let mut contiguous = store_end;
+    for batch in &partition.batches {
+        if batch.first_offset() != contiguous || batch.is_head_cut() {
+            return PeerAnswer::Gap {
+                first: batch.first_offset(),
+                end: end.max(batch.end_offset()),
+            };
+        }
+        contiguous = batch.end_offset();
     }
     PeerAnswer::Holds {
         end: end.max(store_end),
@@ -347,9 +437,12 @@ fn answer_of(partition: &FetchedPartition, store_end: u64, shadow: ShadowPartiti
 }
 
 /// A shadow that went after the peer named it holds nothing past the
-/// store's end. Any other failure leaves what it holds unknown: a
-/// peer leaves out the section of a partition that cannot serve yet, or
-/// that its read quota refused for now, as [`LinkError::NotRead`].
+/// store's end. Any other failure leaves what it holds unknown: one of the
+/// whole read, as a request the link could not send or the peer refused,
+/// which the link also gives as the status of its partition, or an error
+/// section of the partition. [`answer_of`] takes a lost section,
+/// [`LinkError::NotRead`], as the shadow ending at the store's end before
+/// it calls this.
 fn failed(error: &LinkError, store_end: u64) -> PeerAnswer {
     let holds_nothing = match error {
         LinkError::Rejected(refusal) => matches!(
@@ -387,7 +480,17 @@ fn failed(error: &LinkError, store_end: u64) -> PeerAnswer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures::executor::block_on;
+    use iggy_binary_protocol::batch::{
+        BATCH_HEADER_SIZE, BATCH_MESSAGE_HEADER_SIZE, BatchHeader, calculate_batch_checksum,
+    };
     use iggy_binary_protocol::primitives::partition_history::PartitionContext;
+    use iggy_common::calculate_checksum;
+    use iggy_object_store::{MemoryStore, ObjectPrefix};
+    use peer_link::FetchedBatch;
+    use server_common::iobuf::Owned;
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
 
     const STORE_END: u64 = 100;
     const SHADOW: ShadowPartition = ShadowPartition {
@@ -405,6 +508,123 @@ mod tests {
 
     fn no_answer() -> PeerAnswer {
         PeerAnswer::NoAnswer("unreachable".to_owned())
+    }
+
+    /// The partition whose tail the pulls of these tests take.
+    const PREFIX: ObjectPrefix = ObjectPrefix {
+        stream_id: 1,
+        topic_id: 1,
+        partition_id: 0,
+        created_revision: 9,
+    };
+
+    fn target() -> TailTarget {
+        TailTarget {
+            shadow: GetShadowPartitionRequest {
+                origin: "dc-a".to_owned(),
+                stream_id: PREFIX.stream_id,
+                topic_id: PREFIX.topic_id,
+                created_revision: PREFIX.created_revision,
+                origin_cluster_uid: 0x0a0a,
+                successor_cluster_uid: 0x0b0b,
+                partition_id: 0,
+            },
+            store_end: STORE_END,
+        }
+    }
+
+    /// Pull the tail up to `end` into `store`, each read answered by the
+    /// next of `replies`. Also returns where each read started.
+    fn pull_from(
+        replies: Vec<FetchedPartition>,
+        end: u64,
+        store: &MemoryStore,
+    ) -> (Result<Vec<TailPage>, PullError>, Vec<u64>) {
+        let replies = RefCell::new(VecDeque::from(replies));
+        let starts = RefCell::new(Vec::new());
+        let fetch = |request: FetchRequest| {
+            if let FetchStart::Offset(start) = request.targets[0].start {
+                starts.borrow_mut().push(start);
+            }
+            let reply = replies.borrow_mut().pop_front();
+            async move {
+                reply
+                    .map(|reply| vec![reply])
+                    .ok_or_else(|| PullError::Peer("no reply is left".to_owned()))
+            }
+        };
+        let layout = KeyLayout::new("iggy").unwrap();
+        let pages = TailPageWriter::new((0x0b0b, 0x0c0c), PREFIX, STORE_END);
+        let pulled = block_on(take_tail(
+            fetch,
+            (&target(), end, SHADOW),
+            (store, &layout),
+            pages,
+        ));
+        (pulled, starts.into_inner())
+    }
+
+    /// A read reply that holds `batches` and goes on at `next_offset`, of a
+    /// partition whose last committed offset is `current_offset`.
+    fn reply(
+        batches: Vec<FetchedBatch>,
+        current_offset: u64,
+        next_offset: u64,
+    ) -> FetchedPartition {
+        FetchedPartition {
+            next_offset,
+            ..read_with(batches, current_offset)
+        }
+    }
+
+    /// [`whole_batch`] with a changed byte in its last message.
+    fn damaged_batch(base_offset: u64, count: u32) -> FetchedBatch {
+        let mut buffer = whole_batch(base_offset, count).into_buffer();
+        let bytes = buffer.as_mut_slice();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 1;
+        FetchedBatch::from_buffer(buffer).unwrap()
+    }
+
+    /// One whole batch record of `count` messages from `base_offset`.
+    fn whole_batch(base_offset: u64, count: u32) -> FetchedBatch {
+        let mut blob = Vec::new();
+        for delta in 0..count {
+            let payload = format!("message {}", base_offset + u64::from(delta));
+            let mut frame = vec![0_u8; BATCH_MESSAGE_HEADER_SIZE];
+            frame[8..24].copy_from_slice(&u128::from(base_offset + u64::from(delta)).to_le_bytes());
+            frame[24..28].copy_from_slice(&delta.to_le_bytes());
+            frame[28..32].copy_from_slice(&(delta * 10).to_le_bytes());
+            frame[36..40].copy_from_slice(&u32::try_from(payload.len()).unwrap().to_le_bytes());
+            frame.extend_from_slice(payload.as_bytes());
+            let checksum = calculate_checksum(&frame[8..]);
+            frame[..8].copy_from_slice(&checksum.to_le_bytes());
+            blob.extend_from_slice(&frame);
+        }
+        let mut header = BatchHeader::new(0, 1_000, (BATCH_HEADER_SIZE + blob.len()) as u64, count);
+        header.base_offset = base_offset;
+        header.base_timestamp = 5_000;
+        header.batch_checksum = calculate_batch_checksum(&header, &blob);
+        let mut record = vec![0_u8; BATCH_HEADER_SIZE];
+        header.encode_into(&mut record);
+        record.extend_from_slice(&blob);
+        let mut buffer = Owned::zeroed(FetchedBatch::HEADER_ROOM);
+        buffer.extend_from_slice(&record);
+        FetchedBatch::from_buffer(buffer).unwrap()
+    }
+
+    /// A read of a partition that holds `batches` and whose last committed
+    /// offset is `current_offset`.
+    fn read_with(batches: Vec<FetchedBatch>, current_offset: u64) -> FetchedPartition {
+        FetchedPartition {
+            partition_id: 1,
+            status: Ok(()),
+            current_offset,
+            next_offset: current_offset.saturating_add(1),
+            messages_count: 0,
+            context: PartitionContext::default(),
+            batches,
+        }
     }
 
     #[test]
@@ -577,5 +797,236 @@ mod tests {
                 shadow: Some(SHADOW)
             }
         );
+    }
+
+    #[test]
+    fn given_a_lost_section_of_the_recovery_read_when_judging_should_answer_the_shadow_holds_nothing_more()
+     {
+        let read = FetchedPartition {
+            status: Err(LinkError::NotRead),
+            ..read_with(Vec::new(), 0)
+        };
+
+        assert_eq!(
+            answer_of(&read, STORE_END, SHADOW),
+            PeerAnswer::Holds {
+                end: STORE_END,
+                shadow: Some(SHADOW)
+            },
+            "a section the peer left out of a non-waiting offset read holds nothing more"
+        );
+    }
+
+    #[test]
+    fn given_a_shadow_that_continues_the_log_whole_when_judging_should_answer_holds() {
+        let batches = vec![whole_batch(STORE_END, 10), whole_batch(STORE_END + 10, 5)];
+
+        assert_eq!(
+            answer_of(&read_with(batches, STORE_END + 14), STORE_END, SHADOW),
+            holds(STORE_END + 15)
+        );
+    }
+
+    #[test]
+    fn given_a_shadow_whose_copy_breaks_in_the_middle_when_judging_should_answer_with_a_gap() {
+        // The shadow holds 100..110 from the store's end, skips 110..120,
+        // then holds 120..130.
+        let batches = vec![whole_batch(STORE_END, 10), whole_batch(STORE_END + 20, 10)];
+
+        let answer = answer_of(&read_with(batches, STORE_END + 29), STORE_END, SHADOW);
+
+        assert_eq!(
+            answer,
+            PeerAnswer::Gap {
+                first: STORE_END + 20,
+                end: STORE_END + 30
+            }
+        );
+        assert_eq!(
+            choose(std::slice::from_ref(&answer), STORE_END, false),
+            TailChoice::Wait,
+            "the recovery waits for a shadow it cannot take a tail from"
+        );
+        assert_eq!(
+            choose(&[answer], STORE_END, true),
+            TailChoice::AcceptLoss,
+            "the operator accepts the loss and the recovery restarts at the store's end"
+        );
+    }
+
+    #[test]
+    fn given_a_gap_several_batches_into_the_probe_read_when_judging_should_answer_with_a_gap() {
+        // The shadow continues the log whole for two batches from the store's
+        // end, 100..110 and 110..120, then skips 120..130 and resumes at
+        // 130..140. The gap sits past the first batch, so this pins the scan
+        // over every batch of the probe's read. The pull finds a gap past
+        // that read.
+        let batches = vec![
+            whole_batch(STORE_END, 10),
+            whole_batch(STORE_END + 10, 10),
+            whole_batch(STORE_END + 30, 10),
+        ];
+
+        let answer = answer_of(&read_with(batches, STORE_END + 39), STORE_END, SHADOW);
+
+        assert_eq!(
+            answer,
+            PeerAnswer::Gap {
+                first: STORE_END + 30,
+                end: STORE_END + 40
+            },
+            "a contiguous prefix before the gap is not taken as a tail the recovery can pull"
+        );
+        assert_eq!(
+            choose(std::slice::from_ref(&answer), STORE_END, false),
+            TailChoice::Wait,
+            "without the loss accepted the recovery waits rather than pulling into the gap"
+        );
+        assert_eq!(
+            choose(&[answer], STORE_END, true),
+            TailChoice::AcceptLoss,
+            "with the loss accepted the recovery restarts at the store's end below the gap"
+        );
+    }
+
+    #[test]
+    fn given_a_copy_that_breaks_past_the_first_read_when_pulling_should_hand_back_the_break() {
+        // The probe reads only the first 100..120 of the shadow, which go on
+        // from the store's end, so it judges the shadow whole up to 140.
+        let first_read = || {
+            reply(
+                vec![whole_batch(STORE_END, 10), whole_batch(STORE_END + 10, 10)],
+                STORE_END + 39,
+                STORE_END + 20,
+            )
+        };
+        assert_eq!(
+            answer_of(&first_read(), STORE_END, SHADOW),
+            holds(STORE_END + 40)
+        );
+        for (case, second_read) in [
+            (
+                "at the start of the next read",
+                vec![whole_batch(STORE_END + 30, 10)],
+            ),
+            (
+                "inside the next read",
+                vec![
+                    whole_batch(STORE_END + 20, 5),
+                    whole_batch(STORE_END + 30, 10),
+                ],
+            ),
+        ] {
+            let store = MemoryStore::new();
+
+            let (pulled, starts) = pull_from(
+                vec![
+                    first_read(),
+                    reply(second_read, STORE_END + 39, STORE_END + 40),
+                ],
+                STORE_END + 40,
+                &store,
+            );
+
+            assert!(
+                matches!(pulled, Err(PullError::Break { first }) if first == STORE_END + 30),
+                "{case}: {pulled:?}"
+            );
+            assert_eq!(starts, [STORE_END, STORE_END + 20], "{case}");
+            assert!(store.is_empty(), "{case}: a pull that broke keeps no page");
+        }
+    }
+
+    #[test]
+    fn given_a_damaged_batch_when_pulling_should_hand_back_a_break_where_the_tail_goes_on() {
+        let store = MemoryStore::new();
+
+        let (pulled, _) = pull_from(
+            vec![reply(
+                vec![
+                    whole_batch(STORE_END, 10),
+                    damaged_batch(STORE_END + 10, 10),
+                ],
+                STORE_END + 19,
+                STORE_END + 20,
+            )],
+            STORE_END + 20,
+            &store,
+        );
+
+        assert!(
+            matches!(pulled, Err(PullError::Break { first }) if first == STORE_END + 10),
+            "a damaged batch fails every pull of the shadow alike: {pulled:?}"
+        );
+    }
+
+    #[test]
+    fn given_a_whole_copy_over_several_reads_when_pulling_should_take_it_up_to_the_end() {
+        let store = MemoryStore::new();
+
+        let (pulled, starts) = pull_from(
+            vec![
+                reply(
+                    vec![whole_batch(STORE_END, 10)],
+                    STORE_END + 19,
+                    STORE_END + 10,
+                ),
+                reply(
+                    vec![whole_batch(STORE_END + 10, 10)],
+                    STORE_END + 19,
+                    STORE_END + 20,
+                ),
+            ],
+            STORE_END + 20,
+            &store,
+        );
+
+        let pages = pulled.expect("a whole copy gives the tail");
+        assert_eq!(
+            pages
+                .iter()
+                .map(|page| (page.first_offset, page.end_offset))
+                .collect::<Vec<_>>(),
+            [(STORE_END, STORE_END + 20)]
+        );
+        assert_eq!(starts, [STORE_END, STORE_END + 10]);
+        assert_eq!(store.len(), 1);
+    }
+
+    #[test]
+    fn given_a_pull_that_broke_when_choosing_again_should_take_a_whole_copy_or_wait_unless_the_operator_accepts_the_loss()
+     {
+        let broken = (0, STORE_END + 30, STORE_END + 50);
+        let mut peers = vec![
+            ("dc-b".to_owned(), holds(STORE_END + 50)),
+            ("dc-c".to_owned(), holds(STORE_END + 50)),
+        ];
+        assert_eq!(
+            choose_after_break(&mut peers, broken, STORE_END, false),
+            TailChoice::Pull {
+                peer: 1,
+                end: STORE_END + 50,
+                loss_accepted: false
+            },
+            "a peer that holds as much whole gives the tail"
+        );
+
+        for (accept_link_loss, expected) in
+            [(false, TailChoice::Wait), (true, TailChoice::AcceptLoss)]
+        {
+            let mut only = vec![("dc-b".to_owned(), holds(STORE_END + 50))];
+
+            let choice = choose_after_break(&mut only, broken, STORE_END, accept_link_loss);
+
+            assert_eq!(choice, expected);
+            assert_eq!(
+                only[0].1,
+                PeerAnswer::Gap {
+                    first: STORE_END + 30,
+                    end: STORE_END + 50
+                },
+                "the report names the break"
+            );
+        }
     }
 }

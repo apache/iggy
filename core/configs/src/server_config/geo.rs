@@ -101,9 +101,9 @@ pub struct GeoConfig {
     #[serde(default = "default_recover_unproven")]
     pub recover_unproven: bool,
     /// Whether a recovery takes the `geo_link` topics back while a linked
-    /// peer gives no answer, without what that peer's shadow holds past the
-    /// sealed segments in the store. False, the default, waits for every
-    /// peer and retries.
+    /// peer gives no answer, or holds a shadow whose copy breaks, without
+    /// what that peer's shadow holds past the sealed segments in the store.
+    /// False, the default, waits for every peer and retries.
     #[serde(default)]
     pub recover_accept_link_loss: bool,
     /// How often a node lists the manifests of each peer stream that a

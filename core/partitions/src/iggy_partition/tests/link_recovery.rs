@@ -424,6 +424,22 @@ async fn given_a_batch_that_does_not_continue_the_tail_when_writing_pages_should
     );
 }
 
+#[compio::test]
+async fn given_stored_tail_pages_when_discarded_should_delete_every_one() {
+    let store = MemoryStore::new();
+    let batches: Vec<Vec<u8>> = (0..3).map(|offset| origin_batch(offset, 1)).collect();
+    let mut pages =
+        TailPageWriter::new((SUCCESSOR, ATTEMPT), PREFIX, 0).with_page_bytes(batches[0].len());
+    for batch in &batches {
+        pages.push(&store, &layout(), batch).await.unwrap();
+    }
+    assert_eq!(store.len(), 2, "each full page went to the store");
+
+    pages.discard(&store, &layout()).await.unwrap();
+
+    assert!(store.is_empty(), "{:?}", store.keys());
+}
+
 const RETIRED: u128 = 0x0a0a;
 const SUCCESSOR: u128 = 0x0b0b;
 const ATTEMPT: u128 = 0x0c0c;

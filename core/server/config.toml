@@ -2099,13 +2099,16 @@ handshake_grace = "10 s"
 # messages the store proves committed and drops the rest.
 #recover_unproven = true
 # Whether the recovery takes the geo_link topics back while a linked peer
-# gives no answer. Only the shadow topics of the peers hold the messages a
-# geo_link topic committed past its last sealed segment in the store, and any
-# peer may hold the most. With false, the default, the recovery waits: it
-# restores nothing, retries every 5 s and logs why, until every peer answers.
-# With true it takes the longest tail of the peers that answered, or restarts
-# at the end of the store, and the shadows that hold more report
-# "origin_lost_tail". Set it only once those peers cannot come back.
+# gives no answer, or holds a shadow whose copy breaks, so that it gives no
+# tail. Only the shadow topics of the peers hold the messages a geo_link topic
+# committed past its last sealed segment in the store, and any peer may hold
+# the most. With false, the default, the recovery waits: it restores nothing,
+# retries every 5 s and logs why, until every peer answers with a whole copy.
+# With true it takes the longest tail of the peers that answered whole, or
+# restarts at the end of the store, and the shadows that hold more report
+# "origin_lost_tail". A broken copy gives nothing, so what that peer holds
+# past the cutover is lost. Set it only once those peers cannot come back or
+# their copies cannot be repaired.
 #recover_accept_link_loss = false
 # One table per peer, at most 16. A peer's store is the [tiered_storage] store
 # of the other cluster, with the same keys. The server only reads it: it never
