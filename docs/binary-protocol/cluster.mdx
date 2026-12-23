@@ -441,7 +441,7 @@ No build uses revision 11. It was reserved for the `geo_link` change, which land
 | 4 | Segment chain | The `remote.chain` of a tiered partition, reduced to its trim point and the latest record of every segment, with the offer's `commit_op` as its frontier |
 | 5 | Metadata stream segment | The payload of one segment file that the snapshot lists, with the segment id as its frontier |
 
-Revision 22 keeps the formats of revision 21. A voter reports the first offset it still holds after local retention in a `ReportClusterTransition` of kind 35, `MigrationRetentionStart`. Once every voter of a partition has reported, the metadata primary commits a retention truncation to the lowest reported start. The report carries no snapshot state. Revision 21 cannot decode it. See [Upgrading](/docs/server/upgrading#upgrade-from-replica-wire-revision-18-to-22).
+Revision 22 keeps the formats of revision 21. A voter reports the first offset it still holds after local retention in a `ReportClusterTransition` of kind 35, `RetentionStart`. Once every voter of a partition has reported under its committed configuration, the metadata primary commits a retention truncation up to the offset below the lowest reported start. The report carries no snapshot state. Revision 21 cannot decode it. See [Upgrading](/docs/server/upgrading#upgrade-from-replica-wire-revision-18-to-22).
 
 Revision 21 keeps the formats of revision 20. A node that receives a partition copy now confirms its durable applied prefix to the source, and the source cuts only after that. Earlier builds never send this confirmation. See [Upgrading](/docs/server/upgrading#upgrade-from-replica-wire-revision-18-to-22).
 

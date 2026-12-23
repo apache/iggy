@@ -352,7 +352,7 @@ The pool has 28 buckets with buffer sizes from 4 KiB to 512 MiB.
 
 | Key | Default | Description |
 | --- | ------- | ----------- |
-| `cleaner_enabled` | `true` | Run the segment cleaner. It deletes the oldest **sealed** segments of topics with a finite `message_expiry` or `max_topic_size`, per partition. For local storage, it can trigger sealing of a nonempty active segment once its newest message expires. Stored consumer and consumer-group offsets can hold back deletion. |
+| `cleaner_enabled` | `true` | Run the segment cleaner. It deletes the oldest **sealed** segments of topics with a finite `message_expiry` or `max_topic_size`, per partition. For local storage, it can trigger sealing of a nonempty active segment once its newest message expires. Stored consumer and consumer-group offsets can hold back deletion. Each pass also reports the first offset every partition still holds, including partitions of topics without a retention policy, so the deletion floor rises once all voters trimmed the same prefix. |
 | `interval` | `"1 m"` | Cleaner run interval. |
 
 ### `[heartbeat]`

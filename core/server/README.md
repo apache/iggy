@@ -121,7 +121,7 @@ Revision 20 adds move abandonment, deadline aborts, producer state in import fen
 
 Revision 21 changes how a partition move decides that a new copy is ready. The source waits until the receiving node confirms what it stored. [Stop all replicas before upgrading](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-18-to-22).
 
-Revision 22 lets each voter report the first offset it still holds after local retention. Once every voter of a partition has reported, the metadata primary raises the partition's deletion floor to the lowest of them. Revision 21 cannot decode the report. [Stop all replicas before upgrading](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-18-to-22).
+Revision 22 lets each voter report the first offset it still holds after local retention. Once every voter of a partition has reported, the metadata primary raises the partition's deletion floor to the offset below the lowest of them. Revision 21 cannot decode the report. [Stop all replicas before upgrading](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-18-to-22).
 
 For a storage marker older than `IGGY-TIERED-SEGMENT-CHAIN-2`, use an offline cutover with logical re-ingestion:
 
