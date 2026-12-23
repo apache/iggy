@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use super::handoffs::insert_led_partition;
 use super::shedding::set_overloaded;
 use super::*;
 
@@ -1195,4 +1196,68 @@ async fn given_a_grant_that_cannot_leave_should_forget_it_and_its_move() {
         assert!(state.pending.is_empty(), "{case}");
         assert!(!state.grants.contains(CededView::from(&reply)), "{case}");
     }
+}
+
+/// A replica that voted in a later view acknowledges nothing in its own, so
+/// it answers a target probe as not ready to lead.
+#[compio::test]
+async fn given_a_fenced_replica_when_a_target_probe_arrives_should_not_answer_ready() {
+    let (shard, _inbox) = owner();
+    let namespace = IggyNamespace::new(1, 1, 0);
+    insert_led_partition(&shard, namespace);
+    let consensus = shard.plane.metadata().consensus.as_ref().unwrap();
+    let mut probe = probe_header(consensus, NONCE);
+    probe.kind = PrimaryRebalanceKind::PartitionProbe;
+    probe.replica = TARGET;
+    probe.namespace = namespace.inner();
+    probe.created_revision = shard
+        .plane
+        .partitions()
+        .get_by_ns(&namespace)
+        .unwrap()
+        .created_revision();
+    probe.partition_view = 0;
+    shard.on_local_rebalance(LocalRebalance::Probe(probe)).await;
+    assert_eq!(shard.bus.sent.borrow().last().unwrap().1.ready, 1);
+
+    fence_by_an_empty_vote(
+        shard
+            .plane
+            .partitions()
+            .get_by_ns(&namespace)
+            .unwrap()
+            .consensus(),
+    );
+    shard.on_local_rebalance(LocalRebalance::Probe(probe)).await;
+
+    assert_eq!(shard.bus.sent.borrow().last().unwrap().1.ready, 0);
+}
+
+/// Fence `consensus` as a replica whose recovered log is untrusted gets
+/// fenced: while it recovers it casts the empty vote of the next view, which
+/// node 1 leads, and it is back in normal status in its own view.
+fn fence_by_an_empty_vote<B: MessageBus>(consensus: &VsrConsensus<B>) {
+    let next_view = consensus.view() + 1;
+    assert_eq!(consensus.primary_index(next_view), 1);
+    let log_complete = consensus.recovered_log_complete();
+    let election_allowed = consensus.recovery_election_allowed();
+    consensus.set_recovered_log_complete(false);
+    consensus.set_recovery_election_allowed(false);
+    consensus.begin_view_probe();
+    let MessageBag::StartViewChange(vote) = vote_of_node_1(
+        consensus.group(),
+        consensus.partition_incarnation(),
+        next_view,
+    ) else {
+        unreachable!("vote_of_node_1 builds a StartViewChange");
+    };
+    let actions = consensus.handle_start_view_change(PlaneKind::Partitions, vote.header());
+    assert!(matches!(
+        actions.as_slice(),
+        [consensus::VsrAction::SendDoViewChange { .. }]
+    ));
+    consensus.set_recovered_log_complete(log_complete);
+    consensus.set_recovery_election_allowed(election_allowed);
+    consensus.init();
+    assert!(consensus.acks_fenced());
 }

@@ -2893,9 +2893,11 @@ pub fn consensus_ready<B: MessageBus>(consensus: &VsrConsensus<B>) -> bool {
 }
 
 /// Whether this replica may take the primary of `partition` that `probe`
-/// offers. A replica on `probation` lost a primary it meant to keep, so a
-/// steady window counts only if traffic flowed through it: a partition that
-/// stood idle proves nothing about how the node copes under load.
+/// offers. A replica that voted in a later view acknowledges nothing below
+/// that view, so it takes none. A replica on `probation` lost a primary it
+/// meant to keep, so a steady window counts only if traffic flowed through it:
+/// a partition that stood idle proves nothing about how the node copes under
+/// load.
 fn partition_ready<B: MessageBus, SB: SuperblockStore>(
     partition: &IggyPartition<B, SB>,
     probe: &PrimaryRebalanceHeader,
@@ -2903,6 +2905,7 @@ fn partition_ready<B: MessageBus, SB: SuperblockStore>(
 ) -> bool {
     let consensus = partition.consensus();
     partition_history_ready(partition, probe)
+        && !consensus.acks_fenced()
         && partition.repair().is_none()
         && consensus.commit_min() >= probe.commit
         && consensus.commit_min() == consensus.commit_max()
