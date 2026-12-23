@@ -37,7 +37,7 @@ env:
 jobs:
   build-artifacts:
     name: Build artifacts
-    uses: ./.github/workflows/_build_rust_artifacts.yml
+    uses: $/.github/workflows/_build_rust_artifacts.yml
     with:
       version: edge
       upload_artifacts: true
@@ -50,7 +50,9 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Get server version
         id: meta
@@ -60,7 +62,7 @@ jobs:
           echo "server_version=${server_version}" >> "$GITHUB_OUTPUT"
 
       - name: Download all artifacts
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: rust-artifacts-all
           path: ./artifacts
@@ -75,7 +77,7 @@ jobs:
           fi
 
       - name: Create edge pre-release
-        uses: softprops/action-gh-release@v3.0.5
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5 # zizmor: ignore[superfluous-actions] -- Keep the original release action.
         with:
           tag_name: edge
           name: edge

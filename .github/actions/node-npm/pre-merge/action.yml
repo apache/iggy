@@ -27,19 +27,21 @@ runs:
   using: "composite"
   steps:
     - name: Setup Node.js
-      uses: actions/setup-node@v7
+      uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
       with:
         node-version: "24"
         registry-url: "https://registry.npmjs.org"
         package-manager-cache: false
 
-    - name: Pin npm to 11 to match Dependabot lockfile format
-      run: npm install -g npm@11
+    - name: Install pinned npm 12
+      run: | # zizmor: ignore[github-env] -- Only the locked npm tool under the runner-owned workspace enters PATH.
+        npm ci --prefix .github/tools/npm
+        echo "$GITHUB_WORKSPACE/.github/tools/npm/node_modules/.bin" >> "$GITHUB_PATH"
       shell: bash
 
     - name: Download runtime binaries
       if: inputs.task == 'e2e'
-      uses: ./.github/actions/utils/download-runtime
+      uses: $/.github/actions/utils/download-runtime
 
     - name: Install netcat
       if: inputs.task == 'e2e'
@@ -92,7 +94,7 @@ runs:
     - name: Start Iggy server
       id: iggy
       if: inputs.task == 'e2e'
-      uses: ./.github/actions/utils/server-start
+      uses: $/.github/actions/utils/server-start
       with:
         bin: target/debug/iggy-server
         encryption-enabled: "true"
@@ -109,14 +111,14 @@ runs:
 
     - name: Stop Iggy server
       if: always() && inputs.task == 'e2e'
-      uses: ./.github/actions/utils/server-stop
+      uses: $/.github/actions/utils/server-stop
       with:
         pid-file: ${{ steps.iggy.outputs.pid_file }}
         log-file: ${{ steps.iggy.outputs.log_file }}
 
     - name: Upload server logs
       if: always() && inputs.task == 'e2e'
-      uses: actions/upload-artifact@v7
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         name: iggy-node-server-logs
         path: ${{ steps.iggy.outputs.log_file }}
@@ -125,7 +127,7 @@ runs:
     - name: Start Iggy server (shipped default)
       id: iggy-default
       if: inputs.task == 'e2e'
-      uses: ./.github/actions/utils/server-start
+      uses: $/.github/actions/utils/server-start
       with:
         bin: target/debug/iggy-server
         pid-file: ${{ runner.temp }}/iggy-server-default.pid
@@ -144,7 +146,7 @@ runs:
 
     - name: Stop Iggy server (shipped default)
       if: always() && inputs.task == 'e2e'
-      uses: ./.github/actions/utils/server-stop
+      uses: $/.github/actions/utils/server-stop
       with:
         pid-file: ${{ steps.iggy-default.outputs.pid_file }}
         log-file: ${{ steps.iggy-default.outputs.log_file }}
@@ -155,7 +157,7 @@ runs:
     - name: Start Iggy VSR cluster node 0
       id: iggy-cluster-0
       if: inputs.task == 'e2e'
-      uses: ./.github/actions/utils/server-start
+      uses: $/.github/actions/utils/server-start
       with:
         bin: target/debug/iggy-server
         encryption-enabled: "true"
@@ -171,7 +173,7 @@ runs:
     - name: Start Iggy VSR cluster node 1
       id: iggy-cluster-1
       if: inputs.task == 'e2e'
-      uses: ./.github/actions/utils/server-start
+      uses: $/.github/actions/utils/server-start
       with:
         bin: target/debug/iggy-server
         encryption-enabled: "true"
@@ -196,14 +198,14 @@ runs:
 
     - name: Stop Iggy VSR cluster node 1
       if: always() && inputs.task == 'e2e'
-      uses: ./.github/actions/utils/server-stop
+      uses: $/.github/actions/utils/server-stop
       with:
         pid-file: ${{ steps.iggy-cluster-1.outputs.pid_file }}
         log-file: ${{ steps.iggy-cluster-1.outputs.log_file }}
 
     - name: Stop Iggy VSR cluster node 0
       if: always() && inputs.task == 'e2e'
-      uses: ./.github/actions/utils/server-stop
+      uses: $/.github/actions/utils/server-stop
       with:
         pid-file: ${{ steps.iggy-cluster-0.outputs.pid_file }}
         log-file: ${{ steps.iggy-cluster-0.outputs.log_file }}
@@ -211,7 +213,7 @@ runs:
     - name: Start Iggy server (TLS)
       id: iggy-tls
       if: inputs.task == 'e2e'
-      uses: ./.github/actions/utils/server-start
+      uses: $/.github/actions/utils/server-start
       with:
         bin: target/debug/iggy-server
         encryption-key: "/rvT1xP4V8u1EAhk4xDdqzqM2UOPXyy9XYkl4uRShgE="
@@ -234,7 +236,7 @@ runs:
 
     - name: Stop Iggy server (TLS)
       if: always() && inputs.task == 'e2e'
-      uses: ./.github/actions/utils/server-stop
+      uses: $/.github/actions/utils/server-stop
       with:
         pid-file: ${{ steps.iggy-tls.outputs.pid_file }}
         log-file: ${{ steps.iggy-tls.outputs.log_file }}

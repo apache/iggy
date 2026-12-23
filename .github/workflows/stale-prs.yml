@@ -35,7 +35,7 @@ jobs:
     runs-on: ubuntu-slim
     timeout-minutes: 10
     steps:
-      - uses: actions/stale@v11.0.0
+      - uses: actions/stale@4391f3da665fdf50b6810c1a66712fb9ba21aa93 # v11.0.0
         id: stale
         with:
           days-before-pr-stale: 7
@@ -67,7 +67,7 @@ jobs:
 
       - name: Record the head of each newly stale PR
         if: steps.stale.outputs.staled-issues-prs != '' && steps.stale.outputs.staled-issues-prs != '[]'
-        uses: actions/github-script@v9
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           STALED: ${{ steps.stale.outputs.staled-issues-prs }}
         with:

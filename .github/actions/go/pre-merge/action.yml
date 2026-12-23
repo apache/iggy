@@ -27,7 +27,7 @@ runs:
   using: "composite"
   steps:
     - name: Setup Go
-      uses: ./.github/actions/utils/setup-go
+      uses: $/.github/actions/utils/setup-go
 
     - name: Format Check
       shell: bash
@@ -83,7 +83,7 @@ runs:
 
     - name: Lint
       if: inputs.task == 'lint'
-      uses: golangci/golangci-lint-action@v9
+      uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
       with:
         version: v2.13.2
         working-directory: foreign/go
@@ -92,7 +92,7 @@ runs:
 
     - name: Lint Examples
       if: inputs.task == 'lint' && hashFiles('examples/go/go.mod') != ''
-      uses: golangci/golangci-lint-action@v9
+      uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
       with:
         version: v2.13.2
         working-directory: examples/go
@@ -110,14 +110,14 @@ runs:
 
     - name: Download runtime binaries for e2e
       if: inputs.task == 'e2e'
-      uses: ./.github/actions/utils/download-runtime
+      uses: $/.github/actions/utils/download-runtime
 
     # The Go SDK speaks the VSR wire protocol, so every e2e lane runs against
     # a locally built VSR server rather than a container of the legacy one.
     - name: Start Iggy server (plain)
       id: iggy
       if: inputs.task == 'e2e'
-      uses: ./.github/actions/utils/server-start
+      uses: $/.github/actions/utils/server-start
       with:
         bin: target/debug/iggy-server
         encryption-enabled: "true"
@@ -165,7 +165,7 @@ runs:
 
     - name: Stop Iggy server (plain)
       if: always() && inputs.task == 'e2e'
-      uses: ./.github/actions/utils/server-stop
+      uses: $/.github/actions/utils/server-stop
       with:
         pid-file: ${{ steps.iggy.outputs.pid_file }}
         log-file: ${{ steps.iggy.outputs.log_file }}
@@ -173,7 +173,7 @@ runs:
     - name: Start Iggy server (shipped default)
       id: iggy-default
       if: inputs.task == 'e2e'
-      uses: ./.github/actions/utils/server-start
+      uses: $/.github/actions/utils/server-start
       with:
         bin: target/debug/iggy-server
         replica-id: "0"
@@ -196,7 +196,7 @@ runs:
 
     - name: Stop Iggy server (shipped default)
       if: always() && inputs.task == 'e2e'
-      uses: ./.github/actions/utils/server-stop
+      uses: $/.github/actions/utils/server-stop
       with:
         pid-file: ${{ steps.iggy-default.outputs.pid_file }}
         log-file: ${{ steps.iggy-default.outputs.log_file }}
@@ -204,7 +204,7 @@ runs:
     - name: Start Iggy server (TLS)
       id: iggy-tls
       if: inputs.task == 'e2e'
-      uses: ./.github/actions/utils/server-start
+      uses: $/.github/actions/utils/server-start
       with:
         bin: target/debug/iggy-server
         encryption-enabled: "true"
@@ -232,7 +232,7 @@ runs:
 
     - name: Stop Iggy server (TLS)
       if: always() && inputs.task == 'e2e'
-      uses: ./.github/actions/utils/server-stop
+      uses: $/.github/actions/utils/server-stop
       with:
         pid-file: ${{ steps.iggy-tls.outputs.pid_file }}
         log-file: ${{ steps.iggy-tls.outputs.log_file }}
@@ -244,7 +244,7 @@ runs:
     - name: Start Iggy VSR cluster node 0
       id: iggy-cluster-0
       if: inputs.task == 'e2e'
-      uses: ./.github/actions/utils/server-start
+      uses: $/.github/actions/utils/server-start
       with:
         bin: target/debug/iggy-server
         encryption-enabled: "true"
@@ -260,7 +260,7 @@ runs:
     - name: Start Iggy VSR cluster node 1
       id: iggy-cluster-1
       if: inputs.task == 'e2e'
-      uses: ./.github/actions/utils/server-start
+      uses: $/.github/actions/utils/server-start
       with:
         bin: target/debug/iggy-server
         encryption-enabled: "true"
@@ -287,21 +287,21 @@ runs:
 
     - name: Stop Iggy VSR cluster node 1
       if: always() && inputs.task == 'e2e'
-      uses: ./.github/actions/utils/server-stop
+      uses: $/.github/actions/utils/server-stop
       with:
         pid-file: ${{ steps.iggy-cluster-1.outputs.pid_file }}
         log-file: ${{ steps.iggy-cluster-1.outputs.log_file }}
 
     - name: Stop Iggy VSR cluster node 0
       if: always() && inputs.task == 'e2e'
-      uses: ./.github/actions/utils/server-stop
+      uses: $/.github/actions/utils/server-stop
       with:
         pid-file: ${{ steps.iggy-cluster-0.outputs.pid_file }}
         log-file: ${{ steps.iggy-cluster-0.outputs.log_file }}
 
     - name: Upload e2e server logs
       if: always() && inputs.task == 'e2e'
-      uses: actions/upload-artifact@v7
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         name: iggy-go-e2e-server-logs
         path: |

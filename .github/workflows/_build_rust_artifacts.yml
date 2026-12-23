@@ -83,9 +83,10 @@ jobs:
             -o /tmp/copy-latest-from-master.sh
           chmod +x /tmp/copy-latest-from-master.sh
 
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.commit || github.sha }}
+          persist-credentials: false
 
       - name: Apply latest CI from master
         if: inputs.use_latest_ci
@@ -98,7 +99,7 @@ jobs:
         run: ./scripts/ci/apt-install.sh musl-tools
 
       - name: Setup Rust
-        uses: ./.github/actions/utils/setup-rust
+        uses: ./.github/actions/utils/setup-rust # zizmor: ignore[self-repository] -- use_latest_ci selects actions from the release checkout.
 
       - name: Add Rust target
         run: rustup target add ${{ matrix.target }}
@@ -115,7 +116,7 @@ jobs:
 
       - name: Setup Node.js
         if: hashFiles('web/package.json') != ''
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24"
           package-manager-cache: false
@@ -125,8 +126,12 @@ jobs:
         run: npm --prefix web ci && npm --prefix web run build:static
 
       - name: Build binaries
+        env:
+          BINARIES: ${{ inputs.binaries }}
+          TARGET: ${{ matrix.target }}
+          LIBC: ${{ matrix.libc }}
         run: |
-          binaries="${{ inputs.binaries }}"
+          binaries="$BINARIES"
           bin_flags=()
 
           IFS=',' read -ra bins <<< "$binaries"
@@ -138,7 +143,7 @@ jobs:
 
           # musl builds: allow pkg-config to work in cross-compilation mode
           # (needed for hwlocality-sys vendored build)
-          if [[ "${{ matrix.libc }}" == "musl" ]]; then
+          if [[ "$LIBC" == "musl" ]]; then
             export PKG_CONFIG_ALLOW_CROSS=1
             export PKG_CONFIG_ALL_STATIC=1
             # liblzma-sys links the system liblzma when pkg-config reports 5.8
@@ -147,7 +152,7 @@ jobs:
           fi
 
           # musl builds: use musl-gcc as linker to ensure proper linking against musl libc
-          if [[ "${{ matrix.libc }}" == "musl" ]]; then
+          if [[ "$LIBC" == "musl" ]]; then
             export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc
             export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc
           fi
@@ -156,21 +161,25 @@ jobs:
           # rusty_v8 has no prebuilt static libraries for any musl target, so exclude
           # dashboard crates to prevent cargo feature unification from pulling V8.
           exclude_flags=()
-          if [[ "${{ matrix.libc }}" == "musl" ]]; then
+          if [[ "$LIBC" == "musl" ]]; then
             exclude_flags+=(--workspace --exclude iggy-bench-dashboard-server --exclude bench-dashboard-frontend)
           fi
 
-          cargo build --locked --release --target ${{ matrix.target }} "${bin_flags[@]}" "${exclude_flags[@]}"
+          cargo build --locked --release --target "$TARGET" "${bin_flags[@]}" "${exclude_flags[@]}"
 
       - name: Package binaries
         id: pkg
+        env:
+          TARGET: ${{ matrix.target }}
+          VERSION: ${{ inputs.version }}
+          BINARIES: ${{ inputs.binaries }}
         run: |
-          target="${{ matrix.target }}"
-          version="${{ inputs.version }}"
+          target="$TARGET"
+          version="$VERSION"
           outdir="dist/${target}"
           mkdir -p "${outdir}"
 
-          binaries="${{ inputs.binaries }}"
+          binaries="$BINARIES"
           IFS=',' read -ra bins <<< "$binaries"
           for bin in "${bins[@]}"; do
             bin_name="$(echo "$bin" | xargs)"
@@ -184,7 +193,7 @@ jobs:
 
       - name: Upload artifact
         if: inputs.upload_artifacts
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: binaries-${{ matrix.target }}
           path: ${{ steps.pkg.outputs.tarball }}
@@ -199,9 +208,10 @@ jobs:
     outputs:
       artifact_name: ${{ steps.output.outputs.artifact_name }}
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.commit || github.sha }}
+          persist-credentials: false
 
       - name: Get server version
         id: meta
@@ -210,13 +220,16 @@ jobs:
           echo "server_version=$(scripts/extract-version.sh rust-server)" >> "$GITHUB_OUTPUT"
 
       - name: Download all artifacts
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: "*-unknown-linux-*"
           path: dist
           merge-multiple: true
 
       - name: Generate summary
+        env:
+          STEPS_META_OUTPUTS_SERVER_VERSION: ${{ steps.meta.outputs.server_version }}
+          INPUTS_BINARIES: ${{ inputs.binaries }}
         run: |
           shopt -s nullglob
           tarballs=(dist/*.tar.gz)
@@ -246,12 +259,12 @@ jobs:
 
           {
             echo ""
-            echo "**Server version:** ${{ steps.meta.outputs.server_version }}"
-            echo "**Binaries:** ${{ inputs.binaries }}"
+            echo "**Server version:** ${STEPS_META_OUTPUTS_SERVER_VERSION}"
+            echo "**Binaries:** ${INPUTS_BINARIES}"
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload combined artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rust-artifacts-all
           path: dist

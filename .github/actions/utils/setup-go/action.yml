@@ -43,14 +43,14 @@ runs:
   using: "composite"
   steps:
     - name: Setup Go toolchain
-      uses: actions/setup-go@v7
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
       with:
         go-version: ${{ inputs.go-version }}
         cache: ${{ inputs.read-cache == 'true' }}
 
     - name: Setup additional Go module cache
       if: inputs.read-cache == 'true'
-      uses: actions/cache@v6
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
       with:
         path: |
           ~/go/pkg/mod
@@ -61,7 +61,7 @@ runs:
 
     - name: Setup golangci-lint cache
       if: inputs.read-cache == 'true'
-      uses: actions/cache@v6
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
       with:
         path: ~/.cache/golangci-lint
         key: golangci-lint-${{ runner.os }}-${{ hashFiles('**/go.sum') }}

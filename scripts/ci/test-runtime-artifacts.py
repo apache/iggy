@@ -33,10 +33,10 @@ import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 RESTORE = REPO_ROOT / "scripts/ci/restore-runtime.sh"
-SERVER_START = "./.github/actions/utils/server-start"
-NO_QUORUM_START = "./.github/actions/utils/server-start-no-quorum"
-DOWNLOAD_RUNTIME = "./.github/actions/utils/download-runtime"
-SETUP_RUST = "./.github/actions/utils/setup-rust"
+SERVER_START = "$/.github/actions/utils/server-start"
+NO_QUORUM_START = "$/.github/actions/utils/server-start-no-quorum"
+DOWNLOAD_RUNTIME = "$/.github/actions/utils/download-runtime"
+SETUP_RUST = "$/.github/actions/utils/setup-rust"
 CONFORMANCE_ACTION = REPO_ROOT / ".github/actions/conformance/pre-merge/action.yml"
 REPLAY = REPO_ROOT / "scripts/ci/coverage-replay.sh"
 
@@ -371,12 +371,11 @@ class RuntimeSelection(unittest.TestCase):
         components = yaml.safe_load((REPO_ROOT / ".github/config/components.yml").read_text())
         step = next(step for step in workflow["jobs"]["detect"]["steps"] if step.get("id") == "mk")
         script = step["with"]["script"]
-        script = script.replace("${{ steps.config.outputs.components }}", json.dumps(components))
-        script = script.replace("${{ steps.changed.outputs.all_files || '[]' }}", json.dumps(files))
         context = {"eventName": "pull_request", "payload": {"pull_request": pull_request}}
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "outputs"
-            env = env_without_git(GITHUB_OUTPUT=str(output))
+            env = env_without_git(GITHUB_OUTPUT=str(output), COMPONENTS_JSON=json.dumps(components),
+                                  CHANGED_FILES_JSON=json.dumps(files))
             result = run("node", "-e", f"const context = {json.dumps(context)};\n" + script, cwd=cwd, env=env)
             lines = output.read_text().splitlines() if output.exists() else []
             return result, dict(line.split("=", 1) for line in lines)
@@ -621,12 +620,12 @@ class RuntimeConsumers(unittest.TestCase):
         uses = [step.get("uses") for step in steps]
         runtime = uses.index(DOWNLOAD_RUNTIME)
         corpus = next(index for index, step in enumerate(steps) if "run-conformance-tests.sh" in step.get("run", ""))
-        self.assertLess(uses.index("./.github/actions/utils/setup-rust"), runtime)
+        self.assertLess(uses.index(SETUP_RUST), runtime)
         self.assertLess(runtime, corpus)
 
     def test_every_server_start_follows_a_runtime_download(self):
         # server-start-no-quorum starts the binary that its caller downloads.
-        wrapper = Path(NO_QUORUM_START.removeprefix("./"), "action.yml")
+        wrapper = Path(NO_QUORUM_START.removeprefix("$/"), "action.yml")
         for path, steps in step_lists():
             if path == wrapper:
                 continue
@@ -657,7 +656,7 @@ class RuntimeConsumers(unittest.TestCase):
         # saved cache has that key.
         steps = yaml.safe_load(CONFORMANCE_ACTION.read_text())["runs"]["steps"]
         uses = [step.get("uses") for step in steps]
-        target_dir = [index for index, step in enumerate(steps) if "CARGO_TARGET_DIR=" in (step.get("run") or "")]
+        target_dir = [index for index, step in enumerate(steps) if "CARGO_TARGET_DIR" in step.get("env", {})]
         self.assertTrue(target_dir)
         self.assertLess(uses.index(SETUP_RUST), min(target_dir))
 
@@ -840,23 +839,21 @@ class PublishSelection(unittest.TestCase):
         step = next(step for step in workflow["jobs"]["plan"]["steps"] if step.get("id") == "mk")
         script = step["with"]["script"]
         values = {
-            "steps.cfg.outputs.components_b64": base64.b64encode(json.dumps(self.config).encode()).decode(),
-            "inputs.use_latest_ci": "false",
-            "inputs.publish_crates": ",".join(key for key in self.tags if key.startswith("rust-")),
-            "inputs.publish_dockerhub": docker,
-            "inputs.publish_other": ",".join(key.removeprefix("sdk-") for key in self.tags if key.startswith("sdk-")),
-            "inputs.create_edge_docker_tag": str(automatic).lower(),
-            "inputs.skip_tag_creation": str(skip_tags).lower(),
+            "COMPONENTS_B64": base64.b64encode(json.dumps(self.config).encode()).decode(),
+            "INPUTS_USE_LATEST_CI": "false",
+            "INPUTS_PUBLISH_CRATES": ",".join(key for key in self.tags if key.startswith("rust-")),
+            "INPUTS_PUBLISH_DOCKERHUB": docker,
+            "INPUTS_PUBLISH_OTHER": ",".join(key.removeprefix("sdk-") for key in self.tags if key.startswith("sdk-")),
+            "INPUTS_CREATE_EDGE_DOCKER_TAG": str(automatic).lower(),
+            "INPUTS_SKIP_TAG_CREATION": str(skip_tags).lower(),
         }
-        for expression, value in values.items():
-            script = script.replace("${{ " + expression + " }}", value)
         harness = """
 const outputs = {};
 const core = { setOutput(name, value) { outputs[name] = value; }, info() {}, warning() {} };
 const console = { log() {} };
 """
         return run("node", "-e", harness + script + "\nprocess.stdout.write(JSON.stringify(outputs));",
-                   cwd=self.checkout, env=self.env)
+                   cwd=self.checkout, env=dict(self.env, **values))
 
     def outputs(self, **kwargs):
         result = self.plan(**kwargs)
@@ -941,7 +938,7 @@ class FinalizeStatus(unittest.TestCase):
         # Every expression left in the script only fills the summary table.
         script = re.sub(r"\$\{\{.*?\}\}", "-", step["run"])
         with tempfile.TemporaryDirectory() as directory:
-            env = dict(os.environ, NEEDS_RESULTS=" ".join(results),
+            env = dict(os.environ | dict.fromkeys(step["env"], "-"), NEEDS_RESULTS=" ".join(results),
                        GITHUB_STEP_SUMMARY=str(Path(directory) / "summary"))
             return run("bash", "-c", script, env=env).returncode
 

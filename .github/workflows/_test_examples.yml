@@ -26,7 +26,6 @@ on:
 
 permissions:
   contents: read
-  security-events: write
 
 jobs:
   run:
@@ -38,17 +37,19 @@ jobs:
     timeout-minutes: 60
     steps:
       - name: Checkout code
-        uses: actions/checkout@v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup Rust for examples
         if: contains(fromJSON('["examples-rust","examples-python","examples-php"]'), matrix.task)
-        uses: ./.github/actions/utils/setup-rust
+        uses: $/.github/actions/utils/setup-rust
         with:
           free-disk-space: "false"
 
       - name: Setup Node for examples
         if: matrix.task == 'examples-node'
-        uses: ./.github/actions/utils/setup-node
+        uses: $/.github/actions/utils/setup-node
         with:
           node-version: "24"
           workspace: examples/node
@@ -81,20 +82,20 @@ jobs:
 
       - name: Setup Java for examples
         if: matrix.task == 'examples-java'
-        uses: ./.github/actions/utils/setup-java
+        uses: $/.github/actions/utils/setup-java
         with:
           gradle-cache-disabled: "true"
 
       - name: Setup Go for examples
         if: matrix.task == 'examples-go'
-        uses: ./.github/actions/utils/setup-go
+        uses: $/.github/actions/utils/setup-go
         with:
           download-deps: "false"
 
       - name: Setup Swift for examples
         id: setup-swift
         if: matrix.task == 'examples-swift'
-        uses: ./.github/actions/utils/setup-swift
+        uses: $/.github/actions/utils/setup-swift
         with:
           cache-key: "examples"
           package-path: "examples/swift/getting-started"
@@ -106,7 +107,7 @@ jobs:
 
       - name: Save Swift build directory
         if: matrix.task == 'examples-swift' && steps.setup-swift.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: examples/swift/getting-started/.build
           key: ${{ steps.setup-swift.outputs.cache-key }}
@@ -126,11 +127,11 @@ jobs:
         run: cargo build --locked --examples
 
       - name: Download runtime binaries
-        uses: ./.github/actions/utils/download-runtime
+        uses: $/.github/actions/utils/download-runtime
 
       - name: Setup Python
         if: matrix.task == 'examples-python'
-        uses: actions/setup-python@v7.1.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
 
@@ -197,7 +198,7 @@ jobs:
 
       - name: Upload reports
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.component }}-${{ matrix.task }}-reports-${{ github.run_id }}-${{ github.run_attempt }}
           path: reports/**

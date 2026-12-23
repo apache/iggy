@@ -139,7 +139,7 @@ name: PR Triage Apply
 #   https://securitylab.github.com/resources/github-actions-preventing-pwn-requests/
 
 on:
-  workflow_run:
+  workflow_run: # zizmor: ignore[dangerous-triggers] -- Revalidates artifact IDs through the API; never checks out or executes PR code.
     workflows: ["PR Triage Collect"]
     types: [completed]
   workflow_dispatch:
@@ -149,8 +149,8 @@ on:
         required: true
 
 permissions:
-  pull-requests: write
-  issues: write
+  pull-requests: read
+  issues: read
   contents: read
   # Required for actions/download-artifact@v8 to fetch the triage-event
   # artifact uploaded by the upstream PR Triage Collect run via run-id.
@@ -170,7 +170,7 @@ jobs:
     steps:
       - name: Download triage event artifact
         if: github.event_name == 'workflow_run'
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: triage-event
           run-id: ${{ github.event.workflow_run.id }}
@@ -420,6 +420,10 @@ jobs:
       contents: read
 
   apply:
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
     needs: resolve
     if: needs.resolve.outputs.skip != 'true'
     runs-on: ubuntu-slim
@@ -436,7 +440,7 @@ jobs:
     steps:
       - name: Dispatch
         id: dispatch
-        uses: actions/github-script@v9
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           COMMENT_ID: ${{ needs.resolve.outputs.comment_id }}
           REVIEW_ID: ${{ needs.resolve.outputs.review_id }}
@@ -1426,7 +1430,7 @@ jobs:
         if: steps.dispatch.outputs.opening == 'true'
         env:
           PR_NUMBER: ${{ needs.resolve.outputs.pr_number }}
-        uses: actions/github-script@v9
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           script: |
             // Criteria from https://github.com/apache/arrow-rs/issues/11808
