@@ -58,8 +58,8 @@ use super::{
 };
 use crate::metrics::{LinkedPartitionLabel, ShardMetrics};
 use crate::peer_links::{
-    LinkAddresses, LinkDial, PeerLinkEntry, PeerLinks, ResolverWake, SharedLinkAddresses,
-    SharedLinkStatus,
+    LinkAddresses, LinkDial, LinkState, PeerLinkEntry, PeerLinks, ResolverWake,
+    SharedLinkAddresses, SharedLinkStatus,
 };
 
 const ORIGIN: &str = "dc-a";
@@ -78,6 +78,8 @@ const NEW_NODE: u64 = 2;
 /// leads, whose log takes every handover at once.
 struct Shadow {
     links: Rc<PeerLinks>,
+    /// The status of the link that the node shows for the origin.
+    link_status: SharedLinkStatus,
     metrics: ShardMetrics,
     partition: LinkedShadowPartition,
     next: Cell<u64>,
@@ -283,16 +285,18 @@ fn shadow_at(addresses: SharedLinkAddresses) -> Shadow {
         connect_timeout: Duration::from_secs(2),
         request_timeout: Duration::from_secs(2),
     };
+    let link_status = SharedLinkStatus::configured();
     let entry = PeerLinkEntry {
         origin: ORIGIN.to_owned(),
         dial: Some(dial),
         addresses,
-        status: SharedLinkStatus::configured(),
+        status: link_status.clone(),
         store_status: None,
         accepted_successor: None,
     };
     Shadow {
         links: Rc::new(PeerLinks::new(vec![entry], ShardMetrics::for_shard())),
+        link_status,
         metrics: ShardMetrics::for_shard(),
         partition: LinkedShadowPartition {
             namespace: IggyNamespace::new(1, 1, 0),
@@ -527,8 +531,65 @@ async fn given_an_origin_on_protocol_0_12_7_when_a_leading_replica_stores_its_po
 #[compio::test]
 async fn given_an_origin_that_refuses_the_generation_when_storing_the_position_should_store_it_less_often()
  {
-    const POSITION_INTERVAL: Duration = Duration::from_millis(100);
-    const STORES: usize = 4;
+    let refused = refused_stores(IggyError::ConsumerGroupPartitionNotOwned(0, 0)).await;
+
+    refused.assert_backed_off();
+}
+
+#[compio::test]
+async fn given_an_origin_at_its_offset_limit_when_storing_the_position_should_store_it_less_often_and_count_the_refusals()
+ {
+    let refused = refused_stores(IggyError::TooManyConsumerOffsets).await;
+
+    refused.assert_backed_off();
+    assert_eq!(
+        refused
+            .shadow
+            .metrics
+            .geo_link_refused_position_stores_value(&label_of(&refused.shadow.partition)),
+        REFUSED_STORES as u64,
+        "every refused store counts"
+    );
+}
+
+#[compio::test]
+async fn given_an_origin_that_denies_the_store_of_the_position_when_storing_it_should_store_it_less_often_and_keep_the_link_connected()
+ {
+    let refused = refused_stores(IggyError::Unauthorized).await;
+
+    refused.assert_backed_off();
+    assert_eq!(
+        refused.shadow.link_status.get().state,
+        LinkState::Connected,
+        "the pulls go on, so the link is not refused"
+    );
+}
+
+/// The stores of the position that [`refused_stores`] waits for.
+const REFUSED_STORES: usize = 4;
+const REFUSED_POSITION_INTERVAL: Duration = Duration::from_millis(100);
+
+/// What a pull did while the origin answered each store of its position
+/// with an error.
+struct RefusedStores {
+    shadow: Rc<Shadow>,
+    store_times: Vec<Instant>,
+}
+
+impl RefusedStores {
+    fn assert_backed_off(&self) {
+        let gap = self.store_times[REFUSED_STORES - 1]
+            .duration_since(self.store_times[REFUSED_STORES - 2]);
+        assert!(
+            gap >= REFUSED_POSITION_INTERVAL * 3,
+            "the third retry of a refused store went out {gap:?} after the second"
+        );
+    }
+}
+
+/// Pull a shadow whose origin answers every store of the position with
+/// `refusal`, until it stored [`REFUSED_STORES`] times.
+async fn refused_stores(refusal: IggyError) -> RefusedStores {
     let store_times = Rc::new(RefCell::new(Vec::new()));
     let refused = Rc::clone(&store_times);
     let peer = FakePeer::start(move |request: &Request| match request.code {
@@ -537,9 +598,7 @@ async fn given_an_origin_that_refuses_the_generation_when_storing_the_position_s
         FETCH_MESSAGES_CODE => Some(Answer::Silent),
         _ if request.header.operation == Operation::StoreConsumerOffset => {
             refused.borrow_mut().push(Instant::now());
-            Some(Answer::Status(IggyError::ConsumerGroupPartitionNotOwned(
-                0, 0,
-            )))
+            Some(Answer::Status(refusal.clone()))
         }
         _ => None,
     })
@@ -550,7 +609,7 @@ async fn given_an_origin_that_refuses_the_generation_when_storing_the_position_s
     shadow.generation.set(VIEW_GENERATION);
     let mut settings = LinkPullSettings::new("dc-b".to_owned());
     settings.tick = Duration::from_millis(10);
-    settings.position_interval = POSITION_INTERVAL;
+    settings.position_interval = REFUSED_POSITION_INTERVAL;
     let pull = TopicPull::new(
         Rc::clone(&shadow),
         TopicKey::of(&shadow.partition),
@@ -561,7 +620,7 @@ async fn given_an_origin_that_refuses_the_generation_when_storing_the_position_s
     let (_signal, token) = Shutdown::new();
     let running = pull.run(token);
     let waited = async {
-        while store_times.borrow().len() < STORES {
+        while store_times.borrow().len() < REFUSED_STORES {
             compio::time::sleep(Duration::from_millis(10)).await;
         }
     };
@@ -572,12 +631,13 @@ async fn given_an_origin_that_refuses_the_generation_when_storing_the_position_s
     )
     .await
     .is_ok_and(|first| matches!(first, futures::future::Either::Right(_)));
-    assert!(stored_often, "the pull stored the position {STORES} times");
-
-    let store_times = store_times.borrow();
-    let last_gap = store_times[STORES - 1].duration_since(store_times[STORES - 2]);
     assert!(
-        last_gap >= POSITION_INTERVAL * 3,
-        "the third retry of a refused store went out {last_gap:?} after the second"
+        stored_often,
+        "the pull stored the position {REFUSED_STORES} times"
     );
+    let store_times = store_times.borrow()[..REFUSED_STORES].to_vec();
+    RefusedStores {
+        shadow,
+        store_times,
+    }
 }

@@ -1585,7 +1585,13 @@ impl<L: LinkedLogs> TopicPull<L> {
                         .checked_link()
                         .send_partition(STORE_CONSUMER_OFFSET_CODE, &target, &request)
                         .await
-                        .inspect_err(|error| links.note_failure(&origin, error)),
+                        .inspect_err(|error| {
+                            // A grant that the store lacks says nothing of
+                            // the link, whose pulls go on.
+                            if !is_refused_store(error) {
+                                links.note_failure(&origin, error);
+                            }
+                        }),
                     Ok(_) | Err(_) => Err(LinkError::Unreachable),
                 };
                 Event::PositionStored {
@@ -1608,8 +1614,17 @@ impl<L: LinkedLogs> TopicPull<L> {
         };
         match result {
             Ok(()) => pulled.pacer.on_stored(offset),
-            Err(error) if is_refused_generation(&error) => {
-                if pulled.pacer.on_refused(Instant::now()) {
+            Err(error) if is_missing_group(&error) => {
+                pulled.pacer.on_failed();
+                self.create_group();
+            }
+            Err(error) if is_refused_store(&error) => {
+                self.metrics
+                    .record_geo_link_refused_position_store(&pulled.label);
+                if !pulled.pacer.on_refused(Instant::now()) {
+                    return;
+                }
+                if is_refused_generation(&error) {
                     warn!(
                         target: "shard",
                         origin = %self.key.origin,
@@ -1622,21 +1637,30 @@ impl<L: LinkedLogs> TopicPull<L> {
                          cluster from a backup. The link stores it less often until the position \
                          is reset on the origin: delete the offsets of the link group there"
                     );
+                } else {
+                    warn!(
+                        target: "shard",
+                        origin = %self.key.origin,
+                        group = %self.group,
+                        namespace_raw = pulled.member.namespace.inner(),
+                        offset,
+                        %error,
+                        "the origin refuses to store the position of the linked shadow partition, \
+                         so its retention does not hold what this cluster did not pull yet. The \
+                         pulls go on, and the link stores the position less often until the \
+                         origin takes it: the error names what to change on the origin"
+                    );
                 }
             }
             Err(error) => {
                 pulled.pacer.on_failed();
-                if is_missing_group(&error) {
-                    self.create_group();
-                } else {
-                    debug!(
-                        target: "shard",
-                        origin = %self.key.origin,
-                        namespace_raw = pulled.member.namespace.inner(),
-                        %error,
-                        "the link could not store the position of the linked shadow partition"
-                    );
-                }
+                debug!(
+                    target: "shard",
+                    origin = %self.key.origin,
+                    namespace_raw = pulled.member.namespace.inner(),
+                    %error,
+                    "the link could not store the position of the linked shadow partition"
+                );
             }
         }
     }
@@ -1670,7 +1694,11 @@ impl<L: LinkedLogs> TopicPull<L> {
                         Err(LinkError::Rejected(IggyError::ConsumerGroupNameAlreadyExists(..))) => {
                             Ok(())
                         }
-                        result => result.inspect_err(|error| links.note_failure(&origin, error)),
+                        result => result.inspect_err(|error| {
+                            if !is_refused_store(error) {
+                                links.note_failure(&origin, error);
+                            }
+                        }),
                     }
                 }
                 Ok(_) | Err(_) => Err(LinkError::Unreachable),
@@ -1766,6 +1794,16 @@ const fn is_refused_generation(error: &LinkError) -> bool {
     matches!(
         error,
         LinkError::Rejected(IggyError::ConsumerGroupPartitionNotOwned(..))
+    )
+}
+
+/// Whether the origin refused a store of the position, or the creation of
+/// the link group, for the request itself, as at its limit of offsets or
+/// for a grant that the link's user lacks, and would refuse it again.
+const fn is_refused_store(error: &LinkError) -> bool {
+    matches!(
+        error,
+        LinkError::Rejected(_) | LinkError::Permission(IggyError::Unauthorized)
     )
 }
 

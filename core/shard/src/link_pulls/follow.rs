@@ -639,7 +639,7 @@ impl Skips {
 const POSITION_REFRESH: Duration = Duration::from_secs(30);
 
 /// How often the link warns at most while the origin refuses the stores of
-/// one partition's position for their link generation.
+/// one partition's position.
 const REFUSAL_WARNING_INTERVAL: Duration = Duration::from_secs(300);
 
 /// When the link stores the shadow's committed offset on the origin: once
@@ -647,8 +647,8 @@ const REFUSAL_WARNING_INTERVAL: Duration = Duration::from_secs(300);
 /// when [`POSITION_REFRESH`] passed since the last try. A shadow that
 /// committed nothing stores [`LINK_NOTHING_PULLED`], so the origin keeps
 /// what it did not pull yet from the start. After a store that the origin
-/// refused for its link generation, the wait doubles with each refusal in a
-/// row, up to [`POSITION_REFRESH`].
+/// refused, the wait doubles with each refusal in a row, up to
+/// [`POSITION_REFRESH`].
 #[derive(Debug, Default)]
 pub struct PositionPacer {
     stored: Option<u64>,
@@ -693,7 +693,7 @@ impl PositionPacer {
         self.storing = false;
     }
 
-    /// The origin refused the store for its link generation at `now`.
+    /// The origin refused the store at `now`, and would refuse it again.
     /// `true` when the link should warn of it: on the first refusal, and
     /// again once [`REFUSAL_WARNING_INTERVAL`] passed since it last did.
     pub fn on_refused(&mut self, now: Instant) -> bool {

@@ -55,6 +55,7 @@ pub(super) struct LinkPullMetrics {
     bucket_bytes: Family<LinkedPartitionLabel, Counter>,
     bucket_batches: Family<LinkedPartitionLabel, Counter>,
     skipped_offsets: Family<LinkedPartitionLabel, Counter>,
+    refused_position_stores: Family<LinkedPartitionLabel, Counter>,
     state: Family<LinkedPartitionStateLabel, Gauge>,
 }
 
@@ -96,6 +97,12 @@ impl LinkPullMetrics {
             "Offsets that the linked shadow partition will never hold: the origin removed them \
              before the link pulled them",
             self.skipped_offsets.clone(),
+        );
+        registry.register(
+            "geo_link_refused_position_stores",
+            "Stores of the position of the linked shadow partition that the origin refused, so \
+             that its retention does not hold what the link did not pull yet",
+            self.refused_position_stores.clone(),
         );
         registry.register(
             "geo_link_pull_state",
@@ -164,6 +171,14 @@ impl ShardMetrics {
             .inc_by(offsets);
     }
 
+    pub(crate) fn record_geo_link_refused_position_store(&self, label: &LinkedPartitionLabel) {
+        let _: u64 = self
+            .link_pulls
+            .refused_position_stores
+            .get_or_create(label)
+            .inc();
+    }
+
     pub(crate) fn set_geo_link_pull_state(&self, label: &LinkedPartitionLabel, state: PullState) {
         for known in PullState::ALL {
             let _: i64 = self
@@ -205,6 +220,18 @@ impl ShardMetrics {
     #[must_use]
     pub(crate) fn geo_link_skipped_value(&self, label: &LinkedPartitionLabel) -> u64 {
         self.link_pulls.skipped_offsets.get_or_create(label).get()
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn geo_link_refused_position_stores_value(
+        &self,
+        label: &LinkedPartitionLabel,
+    ) -> u64 {
+        self.link_pulls
+            .refused_position_stores
+            .get_or_create(label)
+            .get()
     }
 }
 
