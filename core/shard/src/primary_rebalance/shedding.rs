@@ -19,8 +19,8 @@
 //! pass that a node that leaves runs, and takes them again once it recovered.
 
 use super::{
-    GRANT_TIMEOUT, HANDOFF_NODES, HeartbeatAnswers, PrimaryHandoff, STATUS_ENTRIES_PER_FRAME,
-    partition_kept_up, partition_log_ready,
+    GRANT_TIMEOUT, HANDOFF_NODES, HeartbeatAnswers, HeartbeatTerm, PrimaryHandoff,
+    STATUS_ENTRIES_PER_FRAME, partition_kept_up, partition_log_ready,
 };
 use crate::{IggyShard, RestorableMetadataStm, ShardsTable};
 use consensus::{MetadataHandle, PartitionsHandle, Status, VsrConsensus};
@@ -320,6 +320,7 @@ where
                 continue;
             }
             let consensus = partition.consensus();
+            answers.follow(namespace, HeartbeatTerm::from(consensus));
             let candidates = self.handoff_candidates(consensus, *leaving);
             let takers = answers.takers(namespace);
             // A member that declines answered, but one may still take the

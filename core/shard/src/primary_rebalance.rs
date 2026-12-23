@@ -137,7 +137,7 @@ mod shedding;
 #[cfg(test)]
 pub mod tests;
 
-use answers::HeartbeatAnswers;
+use answers::{HeartbeatAnswers, HeartbeatTerm};
 use grants::{CededView, GrantLog};
 #[cfg(test)]
 use losses::on_probation;
@@ -1035,7 +1035,7 @@ where
             let entry = &queued.entry;
             answers.note_sent(
                 IggyNamespace::from_raw(entry.group),
-                entry.view,
+                HeartbeatTerm::from(entry),
                 entry.timestamp_monotonic,
             );
         }
@@ -1047,7 +1047,7 @@ where
             answers.note_answer(
                 IggyNamespace::from_raw(entry.group),
                 node,
-                entry.view,
+                HeartbeatTerm::from(entry),
                 entry.timestamp_monotonic,
                 !entry.storage_recovering() && !entry.leaving() && !entry.copy_unavailable(),
             );
