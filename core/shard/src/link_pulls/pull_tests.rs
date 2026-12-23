@@ -27,7 +27,8 @@ use std::time::{Duration, Instant};
 use futures::channel::oneshot;
 use futures::future::LocalBoxFuture;
 use iggy_binary_protocol::codes::{
-    FETCH_MESSAGES_CODE, GET_CLUSTER_IDENTITY_CODE, GET_PARTITION_EPOCH_ROUTE_CODE,
+    FETCH_MESSAGES_CODE, GET_CLUSTER_IDENTITY_CODE, GET_PARTITION_END_CODE,
+    GET_PARTITION_EPOCH_ROUTE_CODE, POLL_MESSAGES_CODE,
 };
 use iggy_binary_protocol::consensus::Operation;
 use iggy_binary_protocol::requests::messages::fetch_messages::FetchMessagesRequest;
@@ -35,6 +36,8 @@ use iggy_binary_protocol::responses::messages::fetch_messages::{
     FetchMessagesResponse, FetchMessagesSection, FetchMessagesSectionHeader,
 };
 use iggy_binary_protocol::responses::messages::partition_route::PartitionEpochRouteResponse;
+use iggy_binary_protocol::responses::messages::poll_messages::PollMessagesResponseHeader;
+use iggy_binary_protocol::responses::partitions::PartitionEndResponse;
 use iggy_binary_protocol::responses::system::get_cluster_identity::{
     ClusterIdentityResponse, PeerIdentityResponse,
 };
@@ -726,3 +729,147 @@ async fn given_a_partition_added_again_while_its_handover_is_out_when_the_old_ha
 /// Long enough for a pull to read and hand over again after a handover
 /// ended.
 const HANDOVER_SETTLES: Duration = Duration::from_millis(200);
+
+/// An origin whose partition 0 holds no message and reports its current
+/// offset as 0, as one restored empty does and as one does whose only
+/// message, offset 0, retention removed. It names `end` as where the log
+/// ends, and refuses to name it as a server older than `GetPartitionEnd`
+/// does when `end` is `None`.
+async fn origin_without_messages(end: Option<u64>) -> FakePeer {
+    FakePeer::start(move |request: &Request| match request.code {
+        GET_CLUSTER_IDENTITY_CODE => Some(Answer::Payload(identity())),
+        GET_PARTITION_EPOCH_ROUTE_CODE => Some(route()),
+        // A read that waited and brought nothing names no section.
+        FETCH_MESSAGES_CODE => Some(Answer::Raw(
+            FetchMessagesResponse {
+                sections: Vec::new(),
+            }
+            .to_bytes()
+            .unwrap()
+            .to_vec(),
+        )),
+        POLL_MESSAGES_CODE => Some(Answer::Payload(
+            PollMessagesResponseHeader {
+                partition_id: 0,
+                current_offset: 0,
+                messages_count: 0,
+                context: incarnation_context(),
+            }
+            .to_le_bytes()
+            .to_vec(),
+        )),
+        GET_PARTITION_END_CODE => end.map(|end| {
+            Answer::Payload(
+                PartitionEndResponse {
+                    partition_id: 0,
+                    end,
+                    context: incarnation_context(),
+                }
+                .to_bytes()
+                .to_vec(),
+            )
+        }),
+        _ => None,
+    })
+    .await
+}
+
+fn incarnation_context() -> PartitionContext {
+    PartitionContext {
+        incarnation: INCARNATION,
+        ..PartitionContext::default()
+    }
+}
+
+/// A shadow that holds offset 0 only, linked to `origin`.
+fn shadow_with_offset_0(origin: &FakePeer) -> Rc<Shadow> {
+    let shadow = shadow_of(origin);
+    shadow.next.set(1);
+    shadow.committed.set(1);
+    Rc::new(shadow)
+}
+
+/// Pull `shadow` until it asked `origin` twice where the log ends, and
+/// return whether its partition showed a lost tail meanwhile.
+async fn pull_until_asked_twice_for_the_end(shadow: &Rc<Shadow>, origin: &FakePeer) -> bool {
+    let label = label_of(&shadow.partition);
+    let lost = Cell::new(false);
+    let asked = async {
+        while origin.with_code(GET_PARTITION_END_CODE).len() < 2 {
+            lost.set(
+                lost.get()
+                    || shadow.metrics.geo_link_pull_state_value(&label)
+                        == Some(PullState::OriginLostTail),
+            );
+            compio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    assert!(
+        pull_while(shadow, asked).await,
+        "the shadow asked the origin where its log ends twice"
+    );
+    lost.get()
+        || shadow.metrics.geo_link_pull_state_value(&label) == Some(PullState::OriginLostTail)
+}
+
+/// Pull `shadow` until its partition shows `state` or [`PULL_LIMIT`]
+/// passes, and return whether it showed it.
+async fn pull_until_state(shadow: &Rc<Shadow>, state: PullState) -> bool {
+    let label = label_of(&shadow.partition);
+    pull_while(shadow, async {
+        while shadow.metrics.geo_link_pull_state_value(&label) != Some(state) {
+            compio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+}
+
+/// Pull `shadow` until `until` ends or [`PULL_LIMIT`] passes, and return
+/// whether `until` ended.
+async fn pull_while(shadow: &Rc<Shadow>, until: impl Future<Output = ()>) -> bool {
+    let mut settings = LinkPullSettings::new("dc-b".to_owned());
+    settings.tick = Duration::from_millis(10);
+    settings.reads_in_flight = 1;
+    settings.min_backoff = MIN_BACKOFF;
+    let pull = TopicPull::new(
+        Rc::clone(shadow),
+        TopicKey::of(&shadow.partition),
+        Rc::new(TopicMembers::new(vec![shadow.partition.clone()])),
+        Rc::new(settings),
+        Rc::new(RefCell::new(HashSet::new())),
+    );
+    let (_signal, token) = Shutdown::new();
+    let running = pull.run(token);
+    futures::pin_mut!(running);
+    compio::time::timeout(
+        PULL_LIMIT,
+        futures::future::select(running, Box::pin(until)),
+    )
+    .await
+    .is_ok_and(|first| matches!(first, futures::future::Either::Right(_)))
+}
+
+#[compio::test]
+async fn given_a_shadow_that_holds_only_offset_0_when_the_origin_comes_back_empty_should_report_the_lost_tail()
+ {
+    let peer = origin_without_messages(Some(0)).await;
+    let shadow = shadow_with_offset_0(&peer);
+
+    assert!(
+        pull_until_state(&shadow, PullState::OriginLostTail).await,
+        "an origin that holds nothing lost the offset 0 that the shadow holds"
+    );
+}
+
+#[compio::test]
+async fn given_a_shadow_that_holds_only_offset_0_when_the_origin_removed_it_should_keep_pulling() {
+    for end in [Some(1), None] {
+        let peer = origin_without_messages(end).await;
+        let shadow = shadow_with_offset_0(&peer);
+
+        assert!(
+            !pull_until_asked_twice_for_the_end(&shadow, &peer).await,
+            "the shadow reported a lost tail of an origin that ends at {end:?}"
+        );
+    }
+}

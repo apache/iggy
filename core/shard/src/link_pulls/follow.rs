@@ -125,12 +125,29 @@ pub enum AfterHandover {
 /// nothing there as for one that cannot serve yet. So a probe tells a lost
 /// tail apart from a refusal for now: the origin's answer proves the one,
 /// and any refusal is an error of the read.
+///
+/// A partition that holds no message reports its last offset as 0, the
+/// same as one whose only message, offset 0, retention removed, so a probe
+/// of offset 0 that finds nothing asks the origin where its log ends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Probed {
     /// The last offset the origin's partition holds.
     pub current_offset: u64,
     /// Whether the poll returned a message.
     pub found: bool,
+    /// The offset that the next message of the origin's partition takes,
+    /// when the origin named it. An origin older than `GetPartitionEnd`
+    /// names none.
+    pub end: Option<u64>,
+}
+
+impl Probed {
+    /// Whether the probe of `probed` must ask the origin where its log
+    /// ends, to tell an origin that holds nothing from one that ends after
+    /// offset 0.
+    pub const fn needs_end(&self, probed: u64) -> bool {
+        probed == 0 && !self.found && self.current_offset == 0
+    }
 }
 
 /// Offsets the shadow will never hold.
@@ -371,8 +388,9 @@ impl PartitionFollow {
     }
 
     /// What the probe of `probed`, the last offset of a shadow whose next
-    /// offset is now `shadow_next`, found. Only an origin that answered with
-    /// no message and a last offset below `probed` lost the tail.
+    /// offset is now `shadow_next`, found. Only an origin whose log ends at
+    /// `probed` or below lost the tail: one that named such an end, or that
+    /// answered with no message and a last offset below `probed`.
     pub fn on_probed(&mut self, shadow_next: u64, probed: u64, answer: Probed) -> NextRead {
         if shadow_next == 0 {
             return self.on_start_probed(probed, answer);
@@ -382,8 +400,15 @@ impl PartitionFollow {
             return NextRead::Now;
         }
         self.failures = 0;
-        self.origin_end = Some(answer.current_offset.saturating_add(1));
-        if !answer.found && answer.current_offset < probed {
+        let origin_end = answer
+            .end
+            .unwrap_or_else(|| answer.current_offset.saturating_add(1));
+        self.origin_end = Some(origin_end);
+        let lost = answer.end.map_or_else(
+            || !answer.found && answer.current_offset < probed,
+            |end| end <= probed,
+        );
+        if lost {
             return self.lost_tail();
         }
         self.state = Some(PullState::Pulling);
@@ -399,12 +424,14 @@ impl PartitionFollow {
         }
         self.failures = 0;
         // An empty partition reports its current offset as 0, the same as
-        // one that holds offset 0 only.
-        let origin_end = if answer.found || answer.current_offset > 0 {
-            answer.current_offset.saturating_add(1)
-        } else {
-            0
-        };
+        // one that holds offset 0 only, unless the origin named its end.
+        let origin_end = answer.end.unwrap_or_else(|| {
+            if answer.found || answer.current_offset > 0 {
+                answer.current_offset.saturating_add(1)
+            } else {
+                0
+            }
+        });
         self.origin_end = Some(origin_end);
         if !answer.found {
             let _: &mut u64 = self.start.get_or_insert(origin_end);

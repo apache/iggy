@@ -74,6 +74,7 @@ export const COMMAND_CODE = {
   DeletePartitions: 403,
   GetPartitions: 404,
   GetShadowPartition: 405,
+  GetPartitionEnd: 406,
   DeleteSegments: 503,
   GetGroup: 600,
   GetGroups: 601,

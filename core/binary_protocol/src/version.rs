@@ -135,7 +135,8 @@ const PATCH_MASK: u32 = COMPONENT_MAX;
 /// incompatible release needs a new minor version for those servers to reject it.
 /// Version 0.12.7 carries signed preparation, expiry and producer history.
 /// Version 0.12.8 carries the link generation in `owner_generation` of a
-/// `StoreConsumerOffset` of an external group.
+/// `StoreConsumerOffset` of an external group, and adds `GetPartitionEnd`
+/// (406), which only a peer cluster's link sends.
 pub const IGGY_PROTOCOL_VERSION: u32 = LINK_GENERATION_PROTOCOL;
 /// First client protocol with signed preparation and per-replica range checks.
 pub const SUPERVISED_MIGRATION_PROTOCOL: u32 = pack_protocol_version(0, 12, 7);

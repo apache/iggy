@@ -426,6 +426,57 @@ async fn given_an_origin_that_lost_the_tail_the_shadow_holds_when_it_returns_sho
     .await;
 }
 
+#[tokio::test]
+async fn given_an_origin_that_lost_the_only_offset_the_shadow_holds_when_it_returns_empty_should_report_it()
+ {
+    let mut pair = started(link_pair()).await;
+    let linked = create_and_follow(&pair, GeoSide::A, &geo_link_options(1)).await;
+    let (client_a, client_b) = clients(&pair).await;
+    drop(client_a);
+    let data_path = pair.a().harness().node(0).data_path();
+    let restore_point = pair.a().harness().test_dir().join("restore_point");
+    pair.cluster_mut(GeoSide::A)
+        .stop()
+        .await
+        .expect("dc-a stops for a copy of its empty disk");
+    copy_dir(&data_path, &restore_point);
+    pair.cluster_mut(GeoSide::A)
+        .start()
+        .await
+        .expect("dc-a returns");
+    let client_a = pair.a().root_client().await.expect("a client of dc-a");
+    send_texts(&client_a, linked.own(), 0, "lost", 0..1, 1).await;
+    wait_until_served(&client_b, linked.shadow(), 0, 0).await;
+    drop(client_a);
+
+    pair.cluster_mut(GeoSide::A)
+        .stop()
+        .await
+        .expect("dc-a stops");
+    fs::remove_dir_all(&data_path).expect("drop the disk of dc-a");
+    copy_dir(&restore_point, &data_path);
+    pair.cluster_mut(GeoSide::A)
+        .start()
+        .await
+        .expect("dc-a returns from the copy of its empty disk");
+
+    let labels = pull_labels(pair.a().origin(), linked, 0);
+    wait_for_series(
+        pair.b(),
+        "geo_link_pull_state",
+        &with_state(&labels, "origin_lost_tail"),
+        |state| state == Some(1),
+    )
+    .await;
+    let client_a = pair.a().root_client().await.expect("a client of dc-a");
+    send_texts(&client_a, linked.own(), 0, "again", 0..3, 1).await;
+    wait_until_served(&client_b, linked.shadow(), 0, 2).await;
+    let shadow = read_range(&client_b, linked.shadow(), 0, 0..3).await;
+    assert_offsets(&shadow, 0..3, "the shadow after its origin passed its end");
+    assert_texts(&shadow[..1], "lost", 0);
+    assert_texts(&shadow[1..], "again", 1);
+}
+
 /// Send [`PRODUCER_BATCH`] messages at a time to partition 0 of `linked`
 /// until `producing` turns false, counting in `sent` what the origin took.
 /// Returns how many messages it sent.

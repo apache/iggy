@@ -1688,6 +1688,7 @@ async fn partition_primary(
         | PartitionReadReply::Poll { .. }
         | PartitionReadReply::ConsumerOffset { .. }
         | PartitionReadReply::ConsumerOffsets(_)
+        | PartitionReadReply::End { .. }
         | PartitionReadReply::GroupOffsetState { .. }
         | PartitionReadReply::SegmentDeleteOffset { .. }
         | PartitionReadReply::NotFound

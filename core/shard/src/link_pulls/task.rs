@@ -49,12 +49,15 @@ use futures::future::LocalBoxFuture;
 use futures::stream::FuturesUnordered;
 use futures::{FutureExt, StreamExt};
 use iggy_binary_protocol::codes::{
-    CREATE_CONSUMER_GROUP_CODE, POLL_MESSAGES_CODE, STORE_CONSUMER_OFFSET_CODE,
+    CREATE_CONSUMER_GROUP_CODE, GET_PARTITION_END_CODE, POLL_MESSAGES_CODE,
+    STORE_CONSUMER_OFFSET_CODE,
 };
 use iggy_binary_protocol::requests::consumer_groups::CreateConsumerGroupRequest;
 use iggy_binary_protocol::requests::consumer_offsets::store_consumer_offset::StoreConsumerOffsetRequest;
 use iggy_binary_protocol::requests::messages::poll_messages::PollMessagesRequest;
+use iggy_binary_protocol::requests::partitions::GetPartitionEndRequest;
 use iggy_binary_protocol::responses::messages::poll_messages::PollMessagesResponseHeader;
+use iggy_binary_protocol::responses::partitions::PartitionEndResponse;
 use iggy_binary_protocol::{
     AckLevel, PartitionContext, WireConsumer, WireIdentifier, WireName, WirePollingStrategy,
 };
@@ -63,7 +66,7 @@ use iggy_object_store::{ObjectPrefix, PartitionManifest};
 use message_bus::ShutdownToken;
 use peer_link::{
     FetchRequest, FetchStart, FetchTarget, FetchedPartition, LinkError, PartitionKey,
-    PartitionTarget,
+    PartitionTarget, PeerLink,
 };
 use server_common::sharding::IggyNamespace;
 use tracing::{debug, error, info, warn};
@@ -1416,7 +1419,8 @@ impl<L: LinkedLogs> TopicPull<L> {
         self.push_wake(partition_id, wait);
     }
 
-    /// Poll `offset` of a partition, see [`Probed`].
+    /// Poll `offset` of a partition, and ask where its log ends when the
+    /// poll cannot tell, see [`Probed`].
     fn probe(&self, partition_id: u32, offset: u64) {
         let target = PartitionTarget {
             key: PartitionKey {
@@ -1439,6 +1443,11 @@ impl<L: LinkedLogs> TopicPull<L> {
             count: 1,
             auto_commit: false,
         };
+        let end_request = GetPartitionEndRequest {
+            stream_id: self.peer_stream_id(),
+            topic_id: self.peer_topic_id(),
+            partition_id,
+        };
         let incarnation = self.key.incarnation;
         let links = self.logs.peer_links();
         let origin = self.key.origin.clone();
@@ -1446,7 +1455,7 @@ impl<L: LinkedLogs> TopicPull<L> {
         self.events.push(Box::pin(async move {
             let read = match links.verified(&origin).await {
                 Ok(link) if link.cluster_uid() == cluster_uid => {
-                    let result = link
+                    let mut result = link
                         .link()
                         .call_partition::<_, PollMessagesResponseHeader>(
                             POLL_MESSAGES_CODE,
@@ -1455,6 +1464,12 @@ impl<L: LinkedLogs> TopicPull<L> {
                         )
                         .await
                         .and_then(|polled| probed(&polled, incarnation));
+                    if let Ok(answer) = &mut result
+                        && answer.needs_end(offset)
+                    {
+                        answer.end =
+                            partition_end(link.link(), &target, &end_request, incarnation).await;
+                    }
                     Some((link, result))
                 }
                 Ok(_) | Err(_) => None,
@@ -1878,7 +1893,44 @@ pub(super) const fn probed(
     Ok(Probed {
         current_offset: polled.current_offset,
         found: polled.messages_count > 0,
+        end: None,
     })
+}
+
+/// Where the log of the origin's partition `target` ends, as `request`
+/// asks it. `None` when the origin does not say: an origin older than
+/// `GetPartitionEnd` refuses the request, and the probe then judges by the
+/// poll alone.
+async fn partition_end(
+    link: &PeerLink,
+    target: &PartitionTarget,
+    request: &GetPartitionEndRequest,
+    incarnation: u64,
+) -> Option<u64> {
+    match link
+        .call_partition::<_, PartitionEndResponse>(GET_PARTITION_END_CODE, target, request)
+        .await
+    {
+        Ok(answer) => named_end(&answer, incarnation),
+        Err(error) => {
+            debug!(
+                partition_id = request.partition_id,
+                %error,
+                "link pull: the origin did not say where the log of a partition ends"
+            );
+            None
+        }
+    }
+}
+
+/// The end that `answer` names, only when the incarnation `incarnation`
+/// gave it.
+pub(super) const fn named_end(answer: &PartitionEndResponse, incarnation: u64) -> Option<u64> {
+    if answer.context.incarnation == incarnation {
+        Some(answer.end)
+    } else {
+        None
+    }
 }
 
 /// A partition that a read named and whose answer is missing.

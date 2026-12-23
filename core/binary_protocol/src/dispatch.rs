@@ -225,6 +225,7 @@ pub const COMMAND_TABLE: &[CommandMeta] = &[
     CommandMeta::non_replicated(ATTEST_MIGRATION_CODE, "cluster.attest_migration"),
     CommandMeta::non_replicated(IMPORT_PARTITION_CODE, "cluster.import_partition"),
     CommandMeta::non_replicated(GET_IPC_KEY_CODE, "ipc.key"),
+    CommandMeta::non_replicated(GET_PARTITION_END_CODE, "partition.end"),
 ];
 
 /// Lookup command metadata by command code.
@@ -310,6 +311,7 @@ pub const fn command_index(code: u32) -> Option<usize> {
         ATTEST_MIGRATION_CODE => 61,
         IMPORT_PARTITION_CODE => 62,
         GET_IPC_KEY_CODE => 63,
+        GET_PARTITION_END_CODE => 64,
         _ => return None,
     };
     Some(idx)

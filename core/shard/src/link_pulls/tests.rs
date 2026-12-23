@@ -29,6 +29,7 @@ use iggy_binary_protocol::batch::{
     BATCH_HEADER_SIZE, BATCH_MESSAGE_HEADER_SIZE, BatchHeader, calculate_batch_checksum,
 };
 use iggy_binary_protocol::responses::messages::poll_messages::PollMessagesResponseHeader;
+use iggy_binary_protocol::responses::partitions::PartitionEndResponse;
 use iggy_common::{GeoMode, ResourceOptions, calculate_checksum};
 use partitions::{LINK_NOTHING_PULLED, LinkedAppendError};
 use peer_link::{FetchedBatch, FetchedPartition, LinkError};
@@ -38,7 +39,7 @@ use server_common::sharding::IggyNamespace;
 use super::follow::{
     AfterHandover, NextRead, PartitionFollow, PositionPacer, Probed, Skip, SkipReason, Step,
 };
-use super::task::{plain_reads_for, probed};
+use super::task::{named_end, plain_reads_for, probed};
 use super::{Handover, HandoverGap, HandoverStop, LinkedLogView, LinkedLogs, PullState};
 use crate::metrics::{LinkedPartitionLabel, ShardMetrics};
 use crate::partition_placement_tests::{PlacementShard, insert, owner};
@@ -388,6 +389,7 @@ fn given_an_empty_shadow_whose_origin_held_nothing_when_the_origin_then_starts_a
     let empty = Probed {
         current_offset: 0,
         found: false,
+        end: None,
     };
     assert_eq!(follow.on_probed(0, 0, empty), NextRead::Now);
 
@@ -415,6 +417,7 @@ fn given_an_empty_shadow_whose_origin_removed_all_it_held_when_it_then_starts_th
     let emptied = Probed {
         current_offset: 99,
         found: false,
+        end: None,
     };
     assert_eq!(follow.on_probed(0, 0, emptied), NextRead::Now);
     let step = read(&mut follow, 0, failed(LinkError::NotRead));
@@ -595,6 +598,7 @@ fn given_a_probe_the_origin_answers_when_handled_should_keep_pulling() {
         Probed {
             current_offset: 99,
             found: true,
+            end: None,
         },
     );
 
@@ -614,6 +618,7 @@ fn given_a_probe_the_origin_answers_below_the_shadows_end_when_handled_should_re
         Probed {
             current_offset: 97,
             found: false,
+            end: None,
         },
     );
 
@@ -630,6 +635,119 @@ fn given_a_probe_the_origin_answers_below_the_shadows_end_when_handled_should_re
 }
 
 #[test]
+fn given_a_shadow_that_holds_only_offset_0_when_the_origin_names_an_end_of_0_should_report_the_lost_tail()
+ {
+    let mut follow = PartitionFollow::new();
+    let nothing = Probed {
+        current_offset: 0,
+        found: false,
+        end: None,
+    };
+    assert!(
+        nothing.needs_end(0),
+        "a poll of offset 0 that found nothing cannot tell an empty origin"
+    );
+    assert!(!nothing.needs_end(1));
+
+    let next = follow.on_probed(
+        1,
+        0,
+        Probed {
+            end: Some(0),
+            ..nothing
+        },
+    );
+
+    assert_eq!(next, NextRead::AfterPause);
+    assert_eq!(follow.state(), PullState::OriginLostTail);
+    assert_eq!(follow.origin_end(), Some(0));
+}
+
+#[test]
+fn given_a_shadow_that_holds_only_offset_0_when_the_origin_removed_it_and_names_its_end_should_keep_pulling()
+ {
+    let mut follow = PartitionFollow::new();
+
+    let next = follow.on_probed(
+        1,
+        0,
+        Probed {
+            current_offset: 0,
+            found: false,
+            end: Some(1),
+        },
+    );
+
+    assert_eq!(next, NextRead::Now);
+    assert_eq!(follow.state(), PullState::Pulling);
+    assert_eq!(follow.origin_end(), Some(1));
+}
+
+#[test]
+fn given_an_origin_that_names_no_end_when_a_shadow_that_holds_only_offset_0_probes_should_keep_pulling()
+ {
+    let mut follow = PartitionFollow::new();
+
+    let next = follow.on_probed(
+        1,
+        0,
+        Probed {
+            current_offset: 0,
+            found: false,
+            end: None,
+        },
+    );
+
+    assert_eq!(next, NextRead::Now);
+    assert_eq!(
+        follow.state(),
+        PullState::Pulling,
+        "without the end, an origin that removed offset 0 answers the same"
+    );
+}
+
+#[test]
+fn given_an_empty_shadow_when_the_origin_names_its_end_should_start_there() {
+    let mut follow = PartitionFollow::new();
+    let _: Step = read(&mut follow, 0, failed(LinkError::NotRead));
+
+    let next = follow.on_probed(
+        0,
+        0,
+        Probed {
+            current_offset: 0,
+            found: false,
+            end: Some(1),
+        },
+    );
+
+    assert_eq!(next, NextRead::Now);
+    assert_eq!(follow.origin_end(), Some(1));
+    let step = read(&mut follow, 0, reply(vec![batch(1, 2)], 2, 3));
+    assert_eq!(step.starts_at, Some(1));
+    assert_eq!(
+        step.skipped(),
+        0,
+        "the origin removed offset 0 before the shadow started, so it is no skip"
+    );
+}
+
+#[test]
+fn given_an_end_of_another_incarnation_when_read_should_name_none() {
+    let answer = PartitionEndResponse {
+        partition_id: 0,
+        end: 7,
+        context: PartitionContext {
+            incarnation: 5,
+            ..PartitionContext::default()
+        },
+    };
+
+    assert_eq!(named_end(&answer, 5), Some(7));
+    assert_eq!(named_end(&answer, 6), None);
+}
+
+#[test]
 fn given_a_shadow_that_moved_while_probing_when_the_probe_returns_should_read_on() {
     let mut follow = PartitionFollow::new();
 
@@ -639,6 +757,7 @@ fn given_a_shadow_that_moved_while_probing_when_the_probe_returns_should_read_on
         Probed {
             current_offset: 97,
             found: false,
+            end: None,
         },
     );
 
@@ -664,6 +783,7 @@ fn given_poll_replies_to_a_probe_when_read_should_prove_a_lost_tail_only_from_th
         Probed {
             current_offset: 97,
             found: false,
+            end: None,
         }
     );
     assert_eq!(
@@ -671,6 +791,7 @@ fn given_poll_replies_to_a_probe_when_read_should_prove_a_lost_tail_only_from_th
         Probed {
             current_offset: 120,
             found: true,
+            end: None,
         }
     );
     // The empty reply of a poll the server could not serve names no

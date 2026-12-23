@@ -236,6 +236,21 @@ The peer answers for a linked shadow topic whose stream came from `origin_cluste
 
 `stream_id` and `topic_id` are the ids of the shadow topic in the peer, and `incarnation` is the revision the peer created the partition at. The caller reads the partition with them and pins the incarnation, so a shadow that the peer removed and created again in between is refused.
 
+**Get partition end. Code: 406.** A cluster that pulls a `geo_link` topic over a geo link sends it to the origin when a `PollMessages` of offset 0 returns no message and a current offset of 0. A partition that holds no message reports its current offset as 0, the same as one whose only message, offset 0, retention removed, and this answer tells the two apart:
+
+```text
+[stream_id: Identifier][topic_id: Identifier][partition_id: u32]
+```
+
+The primary of the partition answers, with the incarnation of the request header pinned as for a poll, and the caller needs `poll_messages` on the topic. The response is 36 bytes:
+
+```text
+[partition_id: u32][end: u64]
+[incarnation: u64][owner_generation: u64][metadata_op: u64]
+```
+
+`end` is the offset that the next message of the partition takes: one past the newest committed message, also after retention removed it, and 0 while no message of the partition ever committed. A server older than this command refuses it with `InvalidCommand` (3), and the caller then judges by the poll alone.
+
 ### Segments
 
 **Delete segments. Code: 503.**

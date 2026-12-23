@@ -72,6 +72,7 @@ const (
 	DeletePartitionsCode       Code = 403
 	GetPartitionsCode          Code = 404
 	GetShadowPartitionCode     Code = 405
+	GetPartitionEndCode        Code = 406
 	DeleteSegmentsCode         Code = 503
 	GetGroupCode               Code = 600
 	GetGroupsCode              Code = 601

@@ -1062,14 +1062,18 @@ The gauge `geo_link_pull_state` shows each partition in one state:
   serving what it holds, and the link reads again after the wait above.
 - `origin_lost_tail`: the origin's partition ends below the shadow's end, so the origin lost
   offsets that the shadow holds. The origin answers a read past its end like a read at its end,
-  with nothing, so the link finds a lost tail by reading the shadow's last offset whenever a
-  read that waited out `link_read_wait` brought nothing. The shadow is never truncated: it pulls
-  nothing, logs it, and checks again after a pause of one second. Each check is a waiting read
-  and then that read of the last offset. It pulls again once the origin's log passes the
-  shadow's end. The offsets in between keep what the shadow pulled before, which can differ from
-  what the origin wrote at them again. A batch of the origin that starts below the shadow's end
-  and reaches past it is skipped, because a partition appends whole batches only, and its
-  offsets above the shadow's end count in `geo_link_skipped_offsets_total`.
+  with nothing, so the link finds a lost tail by reading the shadow's last offset whenever a read
+  that waited out `link_read_wait` brought nothing. A partition that holds no message reports its
+  last offset as 0, the same as one whose only message, offset 0, retention removed. So when that
+  read of offset 0 finds nothing, the link asks the origin where its log ends with
+  `GetPartitionEnd` (406). An origin older than that command refuses it, and against such an
+  origin a shadow that holds only offset 0 does not report the loss. The shadow is never
+  truncated: it pulls nothing, logs it, and checks again after a pause of one second. Each check
+  is a waiting read and then that read of the last offset. It pulls again once the origin's log
+  passes the shadow's end. The offsets in between keep what the shadow pulled before, which can
+  differ from what the origin wrote at them again. A batch of the origin that starts below the
+  shadow's end and reaches past it is skipped, because a partition appends whole batches only, and
+  its offsets above the shadow's end count in `geo_link_skipped_offsets_total`.
 - `fenced`: the origin's partition is another incarnation than the one adopted, because the
   topic was deleted and created again. The link never pulls into that shadow partition again.
   The listing of the peer detaches the old shadow topic and adopts the new one, as
