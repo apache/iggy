@@ -23,9 +23,11 @@ use crate::stm::stream::CommittedRoute;
 use crate::stm::stream::MoveRecord;
 use crate::stm::stream::Partition;
 use crate::stm::stream::{Streams, StreamsInner};
-use iggy_binary_protocol::WireIdentifier;
 use iggy_binary_protocol::responses::consumer_groups::get_consumer_group::{
     ConsumerGroupDetailsResponse, ConsumerGroupMemberResponse,
+};
+use iggy_binary_protocol::{
+    KIND_CONSUMER_GROUP, KIND_EXTERNAL_GROUP, WireConsumer, WireIdentifier,
 };
 use iggy_common::StorageIncarnation;
 use iggy_common::{IggyByteSize, IggyExpiry, MaxTopicSize, is_link_group_name, link_group_origin};
@@ -382,6 +384,19 @@ impl Streams {
         })
     }
 
+    /// Runs `f` on every active partition move under one read guard, borrowing
+    /// each record so a caller that only inspects them does not clone the set.
+    pub fn for_each_active_move<F: FnMut(&MoveRecord)>(&self, mut f: F) {
+        let () = self.read(|inner| {
+            inner
+                .cluster
+                .moves
+                .values()
+                .filter(|record| record.is_active())
+                .for_each(&mut f);
+        });
+    }
+
     /// The disk static node `slot` recorded.
     #[must_use]
     pub fn static_binding(&self, slot: u8) -> Option<StorageIncarnation> {
@@ -562,6 +577,21 @@ impl Streams {
                     .is_some_and(|consumer_group| is_link_group_name(&consumer_group.name)),
             }
         })
+    }
+
+    /// Whether an offset op of `consumer` on the topic `(stream_id, topic_id)`
+    /// names a link group, see [`Self::names_link_group`]. Both group kinds
+    /// count: the external offset holds the topic's retention, and the group's
+    /// own offset belongs to the link as well.
+    #[must_use]
+    pub fn offset_names_link_group(
+        &self,
+        stream_id: usize,
+        topic_id: usize,
+        consumer: &WireConsumer,
+    ) -> bool {
+        matches!(consumer.kind, KIND_CONSUMER_GROUP | KIND_EXTERNAL_GROUP)
+            && self.names_link_group(stream_id, topic_id, &consumer.id)
     }
 
     /// What a tiered topic keeps on local disk: its `local_retention_age`

@@ -1088,8 +1088,7 @@ impl RestartBuild {
                 match edge {
                     11 => 0x3005,
                     12 | 13 => 0x3006,
-                    14 => 0x3007,
-                    15 => 0x3008,
+                    14 | 15 => 0x3007,
                     _ => panic!("unexpected server release {release}"),
                 }
             );

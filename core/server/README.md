@@ -117,7 +117,9 @@ Revision 17 records the initial segment count when a client creates a topic. Sha
 
 Revision 18 reports partition copy health separately from primary handoff eligibility. A backup can decline handoff under overload or primary probation and still count as in sync. Revision 17 rejects the new flag. [Stop all replicas before upgrading](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-17-to-18).
 
-Revision 20 adds move abandonment, deadline aborts, producer state in import fences and signed preparation, writing metadata snapshot formats 28 through 30.
+Revision 20 adds move abandonment, deadline aborts, producer state in import fences and signed preparation, writing metadata snapshot formats 28 through 30. [Stop all replicas before upgrading](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-18-to-21).
+
+Revision 21 changes how a partition move decides that a new copy is ready. The source waits until the receiving node confirms what it stored. [Stop all replicas before upgrading](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-18-to-21).
 
 Revision 21 commits the trim point of a `geo_link` partition that a peer holds in the partition log and keeps the link generation of each stored link position, writing partition checkpoint format 13 while it holds one. [Stop all replicas before upgrading](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-18-to-21).
 
@@ -487,9 +489,11 @@ more on each of them, and with a factor equal to the number of racks a rack of
 one node stores every partition. A node that is down is picked only when too few
 are up. The assignment never moves. While a member is down its partitions run
 with fewer copies, and the member catches up from the others when it comes back.
-A new metadata primary refuses creates with `TransientNotAccepted` (58) until
-every node has answered its probe or missed it, so the node whose failure
-started the view is not picked.
+At startup and after a metadata view change, the primary waits for every
+voter to answer its first readiness probe or miss it. The whole report expires
+when the oldest positive answer expires. Until the primary refreshes it,
+`CreateTopic` and `CreatePartitions` can return `TransientNotAccepted` (58)
+even if enough other voters are ready. Retry with backoff.
 
 The metadata primary reports in `/metrics`, on its first shard, the cluster's
 `partitions_under_replicated`, partitions with a member out of sync, and
@@ -646,10 +650,13 @@ etag, or creates it with `If-None-Match` when none is there. A new primary
 reads the manifest once before its first put. A put that fails its condition
 reads the manifest again: one of a later view of the same cluster means that
 this primary was deposed, and it stores nothing more in its view. One of its
-own or an earlier view, or of another cluster, such as the one that an origin
-recovery retired, is replaced, three puts at most before the publish fails and
-waits for its retry. So the put of a deposed primary that reaches the store
-late never replaces a newer manifest.
+own or an earlier view of the same cluster is replaced. One of another cluster
+lifetime, such as the one that an origin recovery retired, is replaced only
+while the store identity object names this primary's cluster, as it does once
+that cluster took the store over; otherwise the primary leaves it. A replace
+takes three puts at most before the publish fails and waits for its retry. So
+the put of a deposed primary that reaches the store late never replaces a
+newer manifest.
 
 Each replica of a partition of a tiered topic records its segments in the file
 `remote.chain` in the partition's directory, which is the only local record of

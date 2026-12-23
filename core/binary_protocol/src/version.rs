@@ -273,6 +273,13 @@ pub const MIGRATION_PROTOCOL: u32 = pack_protocol_version(0, 12, 6);
 /// and signed preparation. Metadata formats 28 through 30 and partition formats
 /// 11 and 12 carry the corresponding recovery state.
 ///
+/// Revision 21 counts a partition learner as staged only once the learner
+/// confirms its durable applied prefix in a `PrepareProgress` of kind 1 with
+/// `replica = 255`. An earlier learner never sends that frame, so a move to one
+/// would stay in staging, and an earlier source drops it. A
+/// `ReplaceWaivedTarget` step is refused at four moves in flight even when the
+/// move it replaces is one of them, which an earlier build applies.
+///
 /// Revision 21 adds partition command kind 17 for machine 9, which commits
 /// how far a `geo_link` partition that a peer holds may remove segments. The
 /// machine's trim point is part of the partition's state machine snapshot,

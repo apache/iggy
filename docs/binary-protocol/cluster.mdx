@@ -249,7 +249,9 @@ Bit 0 (`STORAGE_RECOVERING`) excludes the sender from handoff. Bit 1 (`ACKS_FENC
 | 208 | 4 | `retired_nodes` |
 | 212 | 44 | `reserved` |
 
-Kinds 0 and 1 carry a replication progress probe and reply. Kinds 2 and 3 carry a storage recovery probe and reply. For storage recovery, `nonce` and `observed_op` contain the low and high halves of the requester's fresh 128-bit challenge. A voter replies with its durable view and sets `ready` when its storage is trusted. The requester counts each other voter once for its own group and partition incarnation.
+Kinds 0 and 1 carry a replication progress probe and reply. During a partition move, a learner also sends kind 1 without a probe to confirm its history to the source primary. It sets `replica = 255`, `ready = 1` and both `held_op` and `received_op` to the last operation it has applied and made durable.
+
+Kinds 2 and 3 carry a storage recovery probe and reply. For storage recovery, `nonce` and `observed_op` contain the low and high halves of the requester's fresh 128-bit challenge. A voter replies with its durable view and sets `ready` when its storage is trusted. The requester counts each other voter once for its own group and partition incarnation.
 
 A mounted sender uses its nonzero boot `incarnation`. A refused copy answers with a stable nonzero incarnation for that copy, its verified durable view (at least the creation view) or the creation view when the record cannot be trusted, `ready = 0` and only bit 1 set. It counts as a responder and may still hold history.
 
@@ -439,7 +441,11 @@ No build uses revision 11. It was reserved for the `geo_link` change, which land
 | 4 | Segment chain | The `remote.chain` of a tiered partition, reduced to its trim point and the latest record of every segment, with the offer's `commit_op` as its frontier |
 | 5 | Metadata stream segment | The payload of one segment file that the snapshot lists, with the segment id as its frontier |
 
-Revision 20 adds move abandonment, deadline aborts, producer state in import fences and signed preparation on top of revision 19 migration records and partition seals. Revision 21 adds the `geo_link` trim point, partition command kind 17 of machine 9, and the link generation of an external group's offset. See [Upgrading](/docs/server/upgrading#upgrade-from-replica-wire-revision-18-to-21).
+Revision 21 keeps the formats of revision 20. A node that receives a partition copy now confirms its durable applied prefix to the source, and the source cuts only after that. Earlier builds never send this confirmation. See [Upgrading](/docs/server/upgrading#upgrade-from-replica-wire-revision-18-to-21).
+
+Revision 20 adds move abandonment, deadline aborts, producer state in import fences and signed preparation on top of revision 19 migration records and partition seals. See [Upgrading](/docs/server/upgrading#upgrade-from-replica-wire-revision-18-to-21).
+
+Revision 21 also adds the `geo_link` trim point, partition command kind 17 of machine 9, and the link generation of an external group's offset. See [Upgrading](/docs/server/upgrading#upgrade-from-replica-wire-revision-18-to-21).
 
 Revision 18 adds bit 3 to the `CommitReplyEntry` flags. Revision 17 rejects that bit. The two revisions keep the same transfer formats and require a [coordinated restart](/docs/server/upgrading#upgrade-from-replica-wire-revision-17-to-18).
 

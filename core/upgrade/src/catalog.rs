@@ -136,14 +136,14 @@ pub fn historical_identities() -> Result<Vec<ReleaseIdentity>, semver::Error> {
             importer: false,
         })
     };
-    let migrating = |server: &str, wire, maximum, activated, migration, checkpoint| {
+    let migrating = |server: &str, wire, maximum, activated, migration, checkpoint_activated| {
         historical(server, wire, maximum, 25, activated, 2).map(|identity| ReleaseIdentity {
             snapshots: SnapshotFormats {
                 migration,
                 ..identity.snapshots
             },
             checkpoints: CheckpointFormats {
-                activated: checkpoint,
+                activated: checkpoint_activated,
                 ..identity.checkpoints
             },
             exporter: true,

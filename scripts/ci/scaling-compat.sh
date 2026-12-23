@@ -327,7 +327,7 @@ run_case() {
       echo "$description reported $link_endpoints of 8 replica-link endpoints" >&2
       exit 1
     fi
-    if [[ "$selector" == "$stopped_voters" || "$selector" == "$protocol_restart" || "$selector" == cluster::partition_move_storage::given_edge_*_wire_*_when_restarting_on_edge_15_wire_21_should_reopen_all_three_disks ]]; then
+    if [[ "$selector" == "$stopped_voters" || "$selector" == "$protocol_restart" || "$selector" == cluster::partition_move_storage::given_edge_*_wire_*_when_restarting_on_edge_*_wire_*_should_reopen_all_three_disks ]]; then
       require_lines "$description" "$log" 1 'three entry nodes recovered the WAL tail'
       require_lines "$description" "$log" 1 'reopened cluster accepted offset 20'
     fi
@@ -439,8 +439,8 @@ if [[ "$partition" != storage ]]; then
   build_historical 17 "$revision_17"
   build_historical 17 "$revision_edge_9" edge9
   build_historical 17 "$revision_edge_10" edge10
-  "$history/edge9/iggy-server" --version | grep -Fqw 0.10.1-edge.9
-  "$history/edge10/iggy-server" --version | grep -Fqw 0.10.1-edge.10
+  grep -Fqw 0.10.1-edge.9 <<<"$("$history/edge9/iggy-server" --version)"
+  grep -Fqw 0.10.1-edge.10 <<<"$("$history/edge10/iggy-server" --version)"
   build_historical 18 "$revision_edge_11" edge11
   build_historical 18 "$revision_edge_12" edge12
   build_historical 19 "$revision_edge_13" edge13

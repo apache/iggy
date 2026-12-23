@@ -19,13 +19,15 @@
 //! the cluster that wrote its store before, the retired one.
 //!
 //! The store keeps three things of the partition: the manifest, which lists
-//! its long-term segments up to the floor F, and the self-describing fresh
-//! objects, whose indexes hold the batches above it. A proof row binds a
-//! batch to the offset and the timestamp it committed at, so the batches
-//! the proofs name from F on without a gap come back exactly, up to P. The
-//! batches no proof names carry only the offsets their writer expected,
-//! their claims. The ones that follow P without a gap come back at those
-//! offsets, up to the cutover Q, unless adoption is off:
+//! its long-term segments, the segments stored after that manifest, see
+//! [`take_leftover_segments`], and the self-describing fresh objects, whose
+//! indexes hold the batches above the segments. The floor F is the last
+//! offset of the segments of both kinds. A proof row binds a batch to the
+//! offset and the timestamp it committed at, so the batches the proofs name
+//! from F on without a gap come back exactly, up to P. The batches no proof
+//! names carry only the offsets their writer expected, their claims. The
+//! ones that follow P without a gap come back at those offsets, up to the
+//! cutover Q, unless adoption is off:
 //!
 //! - Of two claims on one offset, the one of the higher view wins, then
 //!   the one of the later writer life, then the later object of that life.
@@ -76,6 +78,9 @@ use crate::state_transfer::{
     PartitionInstallError, PartitionInstallOutcome, PartitionTransferUnavailable, SpillError,
 };
 use crate::types::PartitionsConfig;
+
+mod leftover_segments;
+pub use leftover_segments::{LeftReason, LeftSegment, PublishedSegments, take_leftover_segments};
 
 /// Bytes of the first read of each fresh object, which holds the whole
 /// index of most objects.
@@ -129,6 +134,10 @@ pub struct PartitionRecovery {
     /// The first offset two valid proofs bind to different batches, when
     /// the proven range ended there.
     pub conflict_at: Option<u64>,
+    /// As [`PublishedSegments::taken_back`].
+    pub taken_back: usize,
+    /// As [`PublishedSegments::left`].
+    pub left: Vec<LeftSegment>,
 }
 
 /// A batch of the retired cluster that the recovery does not take.
@@ -225,7 +234,8 @@ pub struct RecoveryPlan {
     pub retired_cluster_uid: u128,
     /// The partition the plan is for.
     pub prefix: ObjectPrefix,
-    /// The retired cluster's last manifest of the partition.
+    /// The retired cluster's last manifest of the partition, with the
+    /// segments [`take_leftover_segments`] added to it.
     pub manifest: Option<PartitionManifest>,
     /// One past the last offset that a proof names, at a batch boundary.
     pub proven_end: u64,
@@ -389,7 +399,8 @@ impl FreshScan {
     }
 }
 
-/// What the store gives back of the partition `prefix`: see the module docs.
+/// What the store gives back of the partition `prefix`, whose `published`
+/// segments [`take_leftover_segments`] found: see the module docs.
 ///
 /// # Errors
 /// [`RecoveryPlanError::ManifestOfAnotherPartition`] for a manifest of
@@ -399,10 +410,15 @@ impl FreshScan {
 pub fn plan_partition(
     retired_cluster_uid: u128,
     prefix: ObjectPrefix,
-    manifest: Option<PartitionManifest>,
+    published: PublishedSegments,
     scan: &FreshScan,
     adopt_unproven: bool,
 ) -> Result<PartitionRecovery, RecoveryPlanError> {
+    let PublishedSegments {
+        manifest,
+        taken_back,
+        left,
+    } = published;
     if let Some(manifest) = &manifest {
         if manifest.prefix != prefix {
             return Err(RecoveryPlanError::ManifestOfAnotherPartition {
@@ -456,6 +472,8 @@ pub fn plan_partition(
         },
         dropped,
         conflict_at: walk.conflict_at,
+        taken_back,
+        left,
     })
 }
 
