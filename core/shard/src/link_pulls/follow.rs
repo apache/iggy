@@ -309,7 +309,7 @@ impl PartitionFollow {
             if matches!(error, LinkError::NotRead) {
                 return self.on_not_read(shadow_next, requested, true);
             }
-            return self.on_failed(error);
+            return self.on_failed();
         }
         if self.fetch_from(shadow_next) != requested {
             // The shadow moved since the read started, so the reply does not
@@ -434,13 +434,13 @@ impl PartitionFollow {
         }
     }
 
-    fn on_failed(&mut self, error: &LinkError) -> Step {
+    fn on_failed(&mut self) -> Step {
         let _: Option<FetchedBatch> = self.assembler.reset();
-        if matches!(error, LinkError::Fenced) {
-            self.gap = None;
-            self.state = Some(PullState::Fenced);
-            return Step::without_batches(NextRead::Never);
-        }
+        // Any failed read backs off and reads again, a fence included. An
+        // origin node whose metadata still lags the create of a recreated
+        // topic fences a read of the new incarnation, though its history is
+        // only behind, not gone, so one fence cannot stop the pull for good.
+        // The scan stops the pull once the origin drops the member.
         Step::without_batches(self.on_link_failed())
     }
 
