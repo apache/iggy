@@ -51,10 +51,40 @@ pub async fn check_conditional_writes<S: ObjectStore>(
     layout: &KeyLayout,
     replica: u8,
 ) -> Result<(), ObjectStoreError> {
-    let key = layout.probe_key(replica);
-    delete_probe(store, &key).await?;
-    let checked = check_probe_key(store, &key).await;
-    let deleted = delete_probe(store, &key).await;
+    probe_conditional_writes(store, &layout.probe_key(replica)).await
+}
+
+/// Check that `store` decides conditional writes before a recovery by
+/// `successor_cluster_uid` writes its record over a foreign root.
+///
+/// The probe key names the successor, see [`KeyLayout::recovery_probe_key`].
+/// Two successors of one lost cluster both probe as replica 0, so each scopes
+/// its probe and its cleanup to a key of its own and their checks never meet.
+///
+/// # Errors
+/// As [`check_conditional_writes`].
+pub async fn check_conditional_writes_for_recovery<S: ObjectStore>(
+    store: &S,
+    layout: &KeyLayout,
+    successor_cluster_uid: u128,
+    replica: u8,
+) -> Result<(), ObjectStoreError> {
+    probe_conditional_writes(
+        store,
+        &layout.recovery_probe_key(successor_cluster_uid, replica),
+    )
+    .await
+}
+
+/// Run the conditional-write probe under `key`, deleting what a crashed or
+/// timed-out check left behind first and last.
+async fn probe_conditional_writes<S: ObjectStore>(
+    store: &S,
+    key: &str,
+) -> Result<(), ObjectStoreError> {
+    delete_probe(store, key).await?;
+    let checked = check_probe_key(store, key).await;
+    let deleted = delete_probe(store, key).await;
     checked.and(deleted)
 }
 
@@ -300,6 +330,35 @@ mod tests {
         check_conditional_writes(store, &layout(), 0).await.unwrap();
 
         assert_only_identity_of_theirs(store).await;
+    }
+
+    /// Two successors of one lost cluster both probe as replica 0. Each scopes
+    /// its probe to a key of its own, so one's cleanup never deletes the
+    /// other's object and a compliant store never reads as unsupported.
+    #[test]
+    fn given_two_successors_probing_one_root_when_recovering_should_use_distinct_keys() {
+        let store = MemoryStore::new();
+        block_on(async {
+            let _: bool = THEIRS.claim(&store, &layout()).await.unwrap();
+            // The probe of each successor leaves an object under its own key
+            // behind, standing in for a check that crashed mid-probe.
+            let one = layout().recovery_probe_key(0x0b0b, 0);
+            let two = layout().recovery_probe_key(0x0c0c, 0);
+            assert_ne!(one, two);
+            for key in [&one, &two] {
+                let _: Option<String> = put(&store, key, PutMode::IfAbsent).await.unwrap();
+            }
+
+            // Each successor probes without touching the other's object.
+            check_conditional_writes_for_recovery(&store, &layout(), 0x0b0b, 0)
+                .await
+                .unwrap();
+            check_conditional_writes_for_recovery(&store, &layout(), 0x0c0c, 0)
+                .await
+                .unwrap();
+
+            assert_only_identity_of_theirs(&store).await;
+        });
     }
 
     #[test]

@@ -428,6 +428,19 @@ impl KeyLayout {
         format!("{}/{META}/{PROBES}/{replica:02x}", self.root)
     }
 
+    /// The probe key that a recovery by `successor_cluster_uid` uses, see
+    /// [`crate::check_conditional_writes_for_recovery`]. Every successor of a
+    /// lost cluster probes as its own replica 0, so the key names the
+    /// successor as well, and two successors never race on one key. The
+    /// 32-digit cluster uid keeps it apart from the two-digit replica keys.
+    #[must_use]
+    pub fn recovery_probe_key(&self, successor_cluster_uid: u128, replica: u8) -> String {
+        format!(
+            "{}/{META}/{PROBES}/{successor_cluster_uid:032x}-{replica:02x}",
+            self.root
+        )
+    }
+
     /// The key of the fresh object `object_id`: an object that holds the
     /// messages of batches whose partitions commit where they sit in it.
     ///
@@ -1258,6 +1271,20 @@ mod tests {
         assert_eq!(layout.parse_manifest_key(&key), None);
         assert_eq!(layout.parse_fresh_key(&key), None);
         assert_ne!(key, layout.identity_key());
+    }
+
+    #[test]
+    fn given_recovery_probe_keys_when_built_should_be_meta_keys_distinct_per_successor() {
+        let layout = layout();
+        let one = layout.recovery_probe_key(0x0b0b, 0);
+        let two = layout.recovery_probe_key(0x0c0c, 0);
+
+        assert!(validate_key(&one).is_ok(), "{one}");
+        assert!(layout.is_meta_key(&one));
+        assert_eq!(layout.parse_manifest_key(&one), None);
+        // Each successor and the replica-only probe key stand apart.
+        assert_ne!(one, two);
+        assert_ne!(one, layout.probe_key(0));
     }
 
     #[test]
