@@ -77,7 +77,8 @@ use futures::FutureExt;
 use futures::channel::oneshot;
 use futures::stream::{FuturesUnordered, StreamExt};
 use iggy_binary_protocol::codes::{
-    CANCEL_DEFERRED_REQUEST_CODE, FETCH_MESSAGES_CODE, POLL_MESSAGES_DEFERRED_CODE,
+    CANCEL_DEFERRED_REQUEST_CODE, FETCH_MESSAGES_CODE, FETCH_MESSAGES_FROM_REPLICA_CODE,
+    POLL_MESSAGES_DEFERRED_CODE,
 };
 use iggy_binary_protocol::requests::messages::{DeferredPollMessagesRequest, FetchMessagesRequest};
 use iggy_binary_protocol::{
@@ -352,7 +353,9 @@ fn deferred_timeout(code: u32, body: &[u8]) -> Option<Duration> {
                 .request_timeout_us
         }
         // The server decodes the targets anyway, so the transport thread reads only the timers.
-        FETCH_MESSAGES_CODE => FetchMessagesRequest::peek_request_timeout_us(body)?,
+        FETCH_MESSAGES_CODE | FETCH_MESSAGES_FROM_REPLICA_CODE => {
+            FetchMessagesRequest::peek_request_timeout_us(body)?
+        }
         _ => return None,
     };
     Some(Duration::from_micros(micros))
@@ -1519,11 +1522,15 @@ mod tests {
                 fetch(wait_us, request_timeout_us).to_bytes(),
                 without_targets,
             ] {
-                assert_eq!(
-                    deferred_timeout(FETCH_MESSAGES_CODE, &body),
-                    Some(Duration::from_micros(request_timeout_us)),
-                    "wait {wait_us}, timeout {request_timeout_us}"
-                );
+                // A replica fetch carries the same body and must get the same
+                // backstop, so a slow replica read is not reset before it ends.
+                for code in [FETCH_MESSAGES_CODE, FETCH_MESSAGES_FROM_REPLICA_CODE] {
+                    assert_eq!(
+                        deferred_timeout(code, &body),
+                        Some(Duration::from_micros(request_timeout_us)),
+                        "code {code}, wait {wait_us}, timeout {request_timeout_us}"
+                    );
+                }
             }
         }
     }
