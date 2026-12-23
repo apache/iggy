@@ -870,7 +870,8 @@ where
         storage_incarnation: StorageIncarnation,
         certificate: Option<[u8; 32]>,
     ) -> Result<NodeBinding, MetadataSubmitError> {
-        // Apply knows a released disk only by its receipt, which is pruned.
+        // Apply also refuses disks in `released_disks` and `static_bindings`;
+        // this check covers a `Released` admission that kind 37 has not recorded yet.
         let released = self.mux_stm.streams().read(|inner| {
             inner
                 .cluster

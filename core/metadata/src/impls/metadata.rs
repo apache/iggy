@@ -33,9 +33,8 @@ use crate::stm::segment::SEGMENT_FILE_PREFIX;
 use crate::stm::segment::{SegmentCounts, SegmentEncoder, StreamSegmentRef};
 
 use crate::stm::snapshot::{
-    ACTIVATED_SNAPSHOT_FORMAT_VERSION, CaptureEncoder, FillSnapshot,
-    MIGRATION_SNAPSHOT_FORMAT_VERSION, MOVEMENT_SNAPSHOT_FORMAT_VERSION, MetadataCapture,
-    MetadataSnapshot, PersistStage, SNAPSHOT_FORMAT_VERSION, Snapshot, SnapshotError,
+    CaptureEncoder, FillSnapshot, MetadataCapture, MetadataSnapshot, PersistStage,
+    SNAPSHOT_FORMAT_VERSION, Snapshot, SnapshotError, is_current_segment_format,
     peek_sequence_number,
 };
 use crate::stm::stream::{Streams, StreamsInner, TruncatePartitionRequest};
@@ -1359,13 +1358,7 @@ impl<M> SnapshotCoordinator<M> {
         // sound because each replica holds the same streams at one op.
         let floor = (!self.checkpoint_segments.borrow().is_empty()
             && !self.listed_segment_unreadable.get()
-            && matches!(
-                self.checkpoint_format_version.get(),
-                SNAPSHOT_FORMAT_VERSION
-                    | MOVEMENT_SNAPSHOT_FORMAT_VERSION
-                    | ACTIVATED_SNAPSHOT_FORMAT_VERSION
-                    | MIGRATION_SNAPSHOT_FORMAT_VERSION
-            ))
+            && is_current_segment_format(self.checkpoint_format_version.get()))
         .then_some(reference.0);
         let mut capture = (self.capture)(stm, commit_op, created_at, floor)?;
         capture.reference = reference;

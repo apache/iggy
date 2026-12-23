@@ -121,7 +121,7 @@ Revision 20 adds move abandonment, deadline aborts, producer state in import fen
 
 Revision 21 changes how a partition move decides that a new copy is ready. The source waits until the receiving node confirms what it stored. [Stop all replicas before upgrading](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-18-to-21).
 
-Revision 22 adds two replicated cleanup steps, which release the donors of an abandoned move whose partition is gone and drop closed voter changes from a full history. [Stop all replicas before upgrading](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-21-to-22).
+Revision 22 adds four replicated cleanup steps (kinds 35 through 38): releasing the donors of an abandoned move whose partition is gone, dropping closed voter changes from a full history, recording released disks outside the histories under metadata snapshot format 31, and dropping stale store duty releases after a cancelled evacuation. [Stop all replicas before upgrading](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-21-to-22).
 
 For a storage marker older than `IGGY-TIERED-SEGMENT-CHAIN-2`, use an offline cutover with logical re-ingestion:
 

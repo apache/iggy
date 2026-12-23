@@ -279,9 +279,9 @@ pub const MIGRATION_PROTOCOL: u32 = pack_protocol_version(0, 12, 6);
 /// good, and kind 38 drops a store duty release that a cancelled evacuation left
 /// behind. The metadata primary proposes all four, and older operations replay
 /// with their original results. The recorded disks extend the metadata snapshot
-/// only once there is one. A member of the directory can ask a seed for the
-/// current voters with a join request of operation 0, and a seed refuses a
-/// released disk with code 9. A learner that restarted on its disk sets bit 126
+/// under format 31 only once there is one. A member of the directory can ask a
+/// seed for the current voters with a join request of operation 0, and a seed
+/// refuses a released disk with code 9. A learner that restarted on its disk sets bit 126
 /// of the nonce in its answer to a voter readiness probe, which a revision 21
 /// primary discards. Revisions 21 and 22 refuse replica links in both directions.
 pub const REPLICA_WIRE_REVISION: u32 = 22;

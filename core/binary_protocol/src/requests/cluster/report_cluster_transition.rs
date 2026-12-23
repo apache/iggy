@@ -1541,7 +1541,7 @@ mod tests {
     }
 
     #[test]
-    fn given_a_cleanup_step_when_encoding_should_pin_the_bytes_and_never_pass_as_relayed() {
+    fn given_each_cleanup_step_when_encoding_should_pin_the_bytes() {
         let reports = reports();
         for (report, expected) in [
             (reports[20], [35, 42, 0, 0, 0, 0, 0, 0, 0]),
@@ -1552,6 +1552,20 @@ mod tests {
             assert!(!ReportClusterTransitionRequest::is_encoded_size(
                 bytes.len()
             ));
+        }
+
+        for (report, kind, node, incarnation_low) in [
+            (reports[22], 37u8, 31u8, 0x89u8),
+            (reports[23], 38u8, 30u8, 0x8au8),
+        ] {
+            let bytes = report.to_bytes();
+            let mut expected = vec![kind, node, incarnation_low];
+            expected.extend_from_slice(&[0; 15]);
+            assert_eq!(&bytes[..], &expected[..]);
+            assert!(ReportClusterTransitionRequest::is_encoded_size(bytes.len()));
+            let mut invalid_node = bytes.to_vec();
+            invalid_node[1] = 32;
+            assert!(ReportClusterTransitionRequest::decode(&invalid_node).is_err());
         }
     }
 

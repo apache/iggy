@@ -285,7 +285,7 @@ Revision 22 changes how the cluster cleans up its membership records. The metada
 - A disk that an evacuation or a replacement released goes on a list that outlives the operation history, so its old slot never binds it again.
 - A store duty that was passed on for a node whose evacuation was then cancelled returns to the normal rules, so two voters cannot pass the same objects back and forth.
 
-Entries that revision 21 wrote replay with their original results. The client protocol range, storage marker, metadata snapshot format numbers and partition checkpoint formats stay the same. Revision 21 knows neither the new steps nor the list of released disks, and it refuses to read a metadata snapshot that holds the list. A rollback always needs the backup.
+Entries that revision 21 wrote replay with their original results. The client protocol range, storage marker and partition checkpoint formats stay the same. A cluster with a recorded released disk writes metadata snapshot format 31, while a cluster without one keeps formats 25, 28, 29 and 30. Revision 21 reads up to format 30, so it refuses a format 31 snapshot with an unsupported format version error instead of misreading the payload. A rollback always needs the backup.
 
 After the restart, operators see these differences:
 
