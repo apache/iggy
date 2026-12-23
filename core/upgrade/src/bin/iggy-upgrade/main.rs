@@ -1086,6 +1086,9 @@ fn restart_guidance(plan: &PlanState<CoordinatedPlan>, choice: RecoveryChoice) -
         RecoveryChoice::ReconcileSelectionThenResume => {
             "Repair the selector conflict, run select, then run restart --resume.".to_owned()
         }
+        RecoveryChoice::CancelThenReassess => {
+            "Run restart --cancel, then assess again before a new restart.".to_owned()
+        }
         RecoveryChoice::RestoreNodeThenResume
         | RecoveryChoice::RemoveForeignProcessThenResume
         | RecoveryChoice::ReattachDiskThenResume

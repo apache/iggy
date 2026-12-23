@@ -374,6 +374,10 @@ If a stop was forced or the stop reply was lost, preserve the remaining replicas
 
 If the original process exits while a cancelled roll closes an unused window, restore it on its original disk. That exit alone does not authorize the target. If the supervisor confirmed the planned stop and the target then exits, keep the disk available. Use `resume` to retry the selected executable. Stop competing processes that hold the volume first. Preserve a damaged journal and its checkpoints together for recovery. Never truncate a complete record with an invalid checksum.
 
+If a voter was restarted outside the roll, the supervisor cannot stop the new process or start the target over it. It halts with `foreign_occupant` and `cancel_then_reassess` before it opens a window on that voter, or withholds the stop if the window is already open. Do not stop the healthy voter. Use `cancel` and `resume`: the supervisor closes any open window once the restarted source is ready on its disk, without starting the target. The same applies to a stop that the supervisor recorded without sending a signal. Then assess again and start a new roll.
+
+A cancelled roll closes its window even if voters or learners joined or left since the plan was accepted. It still waits until the restarted node caught up and every current voter is ready.
+
 If a server exits after its maintenance window closed, the final check cannot verify its recorded process. Use `cancel` to end the plan, even if every restart was dispatched. Exit code 4 means cancellation. Restore the selected build on the original disk and assess again before another roll.
 
 Use the cause and next action printed by `status` to decide how to recover.
@@ -390,6 +394,7 @@ Use the cause and next action printed by `status` to decide how to recover.
 | `wrong_disk` | `reattach_disk_then_resume` means put the original disk back on its assigned slot. |
 | `target_start_failed` | `repair_forward_or_coordinated_restore` means correct the startup problem on the selected build or restore the complete backup. |
 | `foreign_occupant`, `volume_held` | `remove_foreign_process_then_resume` means identify and stop the reported holder of the data directory. |
+| `foreign_occupant` | `cancel_then_reassess` means the plan cannot continue on the cluster as it is now. Use `cancel` and `resume` to end the plan, then assess again before a new roll. |
 | `executable_changed` | `restore_executable_then_resume` means restore the executable selected by the plan. |
 | `backup_failed`, `rehearsal_failed`, `preflight_refused` | For `fix_then_resume_or_cancel`, correct the reported disk, capacity or configuration issue. Resume the restart or cancel to return to the source before selection. |
 | `selection_unresolved` | For `reconcile_selection_then_resume`, resolve the selector conflict, run `select` and resume. A restart holds every slot stopped for this. A restore checks the selectors before its first stop, so the conflict can halt it while every slot still runs; resolve it and resume, or cancel before the first stop. |

@@ -498,6 +498,9 @@ pub enum RecoveryChoice {
     FixThenResume,
     /// Make the journal and the selectors agree, then resume. Every process stays stopped.
     ReconcileSelectionThenResume,
+    /// The plan cannot continue on the cluster as it is now. Cancel it, then
+    /// assess again and accept a new plan.
+    CancelThenReassess,
 }
 
 /// Every plan the journal keeps and what each one did, folded from the records.

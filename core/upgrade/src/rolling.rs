@@ -17,6 +17,8 @@
 
 mod maintenance;
 mod orphan;
+mod replacement;
+mod roster;
 mod survey;
 use crate::assessment::{Assessment, GroupEvidence, Supervision};
 use crate::cluster_control::{
@@ -39,6 +41,8 @@ use crate::supervisor::{
 };
 use iggy::prelude::ClusterOperationState;
 use orphan::Maintenance;
+use replacement::unsignalled_stop;
+use roster::{closing_roster_gate, closing_unready_voter, roster_gate};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -357,6 +361,7 @@ struct SlotProgress {
     operation: Option<OperationId>,
     started: Option<ProcessIdentity>,
     floor: Option<(NodeSlot, MetadataPosition)>,
+    unsignalled: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -393,6 +398,8 @@ struct Missing {
     other_lost: Option<NodeSlot>,
     wrong_disk: bool,
     retry_after: Duration,
+    /// A halt a gate already chose, kept instead of blaming the slot.
+    halt: Option<(RecoveryCause, RecoveryChoice)>,
 }
 
 impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
@@ -729,6 +736,7 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
             other_lost,
             wrong_disk: false,
             retry_after: self.policy.poll_interval.max(GAUGE_POLL_INTERVAL),
+            halt: None,
         })
     }
 
@@ -788,7 +796,11 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
             if self.supervision != Supervision::ExclusiveLocal {
                 return self.control_required(slot);
             }
-            match self.open_gate(&plan, slot).await {
+            let gate = match self.planned_process_gate(&plan, slot).await? {
+                Some(gate) => gate,
+                None => self.open_gate(&plan, slot).await,
+            };
+            match gate {
                 Gate::Open(authorization) => {
                     if self.take_cancel_marker()? {
                         return Ok(());
@@ -1127,14 +1139,7 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
         loop {
             match self.probe_until(&process, deadline).await {
                 Ok(ProcessState::Exited) => {
-                    if prepared && self.take_cancel_marker()? {
-                        return self.withhold(
-                            intent,
-                            WithheldReason::Cancelled,
-                            "cancelled before stop dispatch was authorized",
-                        );
-                    }
-                    return self.stopped(intent, None);
+                    return self.settle_exit(intent, &process, prepared, deadline).await;
                 }
                 Ok(ProcessState::Running) => {}
                 Err(error) => return self.supervisor_halt(slot, &error),
@@ -1805,6 +1810,9 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
                 missing.reason,
             );
         }
+        if let Some((cause, choice)) = missing.halt {
+            return self.halt(Some(slot), cause, choice, missing.reason);
+        }
         let (cause, subject) = missing
             .other_lost
             .map_or((RecoveryCause::NodeDidNotReturn, slot), |lost| {
@@ -1830,15 +1838,17 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
             other_lost: None,
             wrong_disk: false,
             retry_after: self.policy.poll_interval,
+            halt: None,
         };
         let members = self
             .cluster
             .members()
             .await
             .map_err(|error| missing(error.to_string()))?;
-        if let Some(Gate::Halt(_, _, reason)) = roster_gate(plan, &members) {
+        if let Some(Gate::Halt(cause, choice, reason)) = closing_roster_gate(plan, &members) {
             return Err(Missing {
                 retry_after: Duration::ZERO,
+                halt: Some((cause, choice)),
                 ..missing(reason)
             });
         }
@@ -1854,18 +1864,20 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
                 wrong_disk: true,
                 other_lost: None,
                 retry_after: Duration::ZERO,
+                halt: None,
             });
         }
         if matches!(member.health, NodeHealth::Unreachable | NodeHealth::Unknown) {
             return Err(missing(format!("{slot} is {}", member.health)));
         }
         let retry_after = self.policy.poll_interval.max(GAUGE_POLL_INTERVAL);
-        if let Some(lost) = unready_voter(plan, &members, Some(slot)) {
+        if let Some(lost) = closing_unready_voter(plan, &members, Some(slot)) {
             return Err(Missing {
                 reason: format!("{lost} is not ready"),
                 other_lost: Some(lost),
                 wrong_disk: false,
                 retry_after,
+                halt: None,
             });
         }
         if member.health != NodeHealth::Ready {
@@ -1905,6 +1917,7 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
             other_lost: None,
             wrong_disk: false,
             retry_after,
+            halt: None,
         };
         let observed = self
             .cluster
@@ -2229,7 +2242,7 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
                 return Ok(None);
             };
             if let Some(Gate::Halt(cause, choice, detail)) =
-                roster_gate(plan, &members).or_else(|| disk_gate(plan, &members, slot))
+                closing_roster_gate(plan, &members).or_else(|| disk_gate(plan, &members, slot))
             {
                 self.halt(Some(slot), cause, choice, detail)?;
                 return Ok(None);
@@ -2475,12 +2488,16 @@ impl Authorization {
 fn next_action(plan: &PlanState<RollingPlan>) -> Action {
     let cancel = plan.cancel_requested;
     for slot in &plan.plan.order {
-        match slot_progress(plan, *slot).phase {
+        let progress = slot_progress(plan, *slot);
+        match progress.phase {
             Phase::Closed => {}
             Phase::Untouched if cancel => return Action::Finish,
             Phase::Untouched => return Action::Open(*slot),
             Phase::WindowOpen if cancel => return Action::Close(*slot),
             Phase::WindowOpen => return Action::Stop(*slot),
+            // A cancel never launches the target over a boot the supervisor
+            // did not stop. The close adopts a restored source or halts.
+            Phase::Stopped if cancel && progress.unsignalled => return Action::Close(*slot),
             Phase::Stopped => return Action::Start(*slot),
             Phase::Started => return Action::Rejoin(*slot),
             Phase::Rejoined => return Action::Close(*slot),
@@ -2495,6 +2512,7 @@ fn slot_progress(plan: &PlanState<RollingPlan>, slot: NodeSlot) -> SlotProgress 
         operation: None,
         started: None,
         floor: None,
+        unsignalled: false,
     };
     for step in plan
         .steps
@@ -2508,6 +2526,7 @@ fn slot_progress(plan: &PlanState<RollingPlan>, slot: NodeSlot) -> SlotProgress 
             }
             Some(StepOutcome::Stopped { .. }) => {
                 progress.phase = Phase::Stopped;
+                progress.unsignalled = unsignalled_stop(step);
                 progress.floor = step
                     .intent
                     .expected
@@ -2548,6 +2567,7 @@ fn slot_progress(plan: &PlanState<RollingPlan>, slot: NodeSlot) -> SlotProgress 
                 // The started process exited, so the slot is down again and the next start repairs forward.
                 progress.phase = Phase::Stopped;
                 progress.started = None;
+                progress.unsignalled = false;
             }
             Some(StepOutcome::Withheld { .. } | StepOutcome::Coordinated(_)) | None => {}
         }
@@ -2579,26 +2599,6 @@ fn planned_disk(
         .ok_or(RollingError::IncompleteStep(
             "every planned slot has a disk",
         ))
-}
-
-fn roster_gate(plan: &PlanState<RollingPlan>, members: &MembersView) -> Option<Gate> {
-    let mut active = members
-        .members
-        .iter()
-        .filter(|member| member.role != MemberRole::None);
-    if active.clone().count() != plan.plan.disks.len()
-        || active.any(|member| {
-            !plan.plan.disks.contains_key(&member.slot)
-                || (member.role == MemberRole::Voter) != plan.plan.voters.contains(&member.slot)
-        })
-    {
-        return Some(Gate::Halt(
-            RecoveryCause::MaintenanceRefused,
-            RecoveryChoice::ClearBlockerThenResume,
-            "the voter or learner roster differs from the accepted plan".into(),
-        ));
-    }
-    None
 }
 
 fn disk_gate(plan: &PlanState<RollingPlan>, members: &MembersView, slot: NodeSlot) -> Option<Gate> {
