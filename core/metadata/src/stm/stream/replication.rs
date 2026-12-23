@@ -141,18 +141,27 @@ impl Streams {
                         visits_left -= 1;
                         let members = partition.replica_set(nodes);
                         let namespace = IggyNamespace::new(stream_id, topic_id, partition.id);
-                        let report = directory.expire_and_get(
-                            namespace,
-                            partition.created_revision,
-                            stale_before,
-                        );
+                        // A report of another epoch names a view of another voter
+                        // set, so count the partition as unreported in its epoch
+                        // and let `view_floor()` seed its primary, as
+                        // `partition_route_inputs` does.
+                        let report = directory
+                            .expire_and_get(namespace, partition.created_revision, stale_before)
+                            .filter(|status| {
+                                status.configuration_epoch == partition.configuration_epoch
+                            });
                         let unreported_long = report.is_none() && {
-                            let key = (namespace.inner(), partition.created_revision);
+                            let key = (
+                                namespace.inner(),
+                                partition.created_revision,
+                                partition.configuration_epoch,
+                            );
                             let since = pass.unreported.previous.remove(&key).unwrap_or(now);
                             let _: Option<Instant> = pass.unreported.since.insert(key, since);
                             stale_before.is_some_and(|before| since < before)
                         };
-                        let view = report.map_or(partition.created_view, |status| status.view);
+                        let view =
+                            report.map_or_else(|| partition.view_floor(), |status| status.view);
                         let (holding, quorum) =
                             if partition.primary_node(view, nodes).is_some_and(is_live) {
                                 let in_sync_nodes = match report {

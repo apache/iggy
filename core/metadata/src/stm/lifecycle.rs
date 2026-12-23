@@ -349,6 +349,24 @@ impl Streams {
         self.read(|state| state.lifecycle_intents.contains_key(&metadata_op))
     }
 
+    /// Whether the stored reply to `metadata_op`, a request of `operation`
+    /// with `body`, must wait for a pending delete. A group delete taken over
+    /// by a stream or topic delete has no intent of its own, yet its group
+    /// stays until that delete completes. [`Self::lifecycle_pending`] keeps
+    /// ignoring it, as no completion is due for a taken-over intent.
+    pub fn lifecycle_reply_pending(
+        &self,
+        metadata_op: u64,
+        operation: Operation,
+        body: &[u8],
+    ) -> bool {
+        self.read(|state| {
+            state.lifecycle_intents.contains_key(&metadata_op)
+                || (operation == Operation::DeleteConsumerGroup
+                    && state.group_deletion_taken_over(body))
+        })
+    }
+
     /// Whether any delete still waits for fences.
     pub fn has_pending_lifecycles(&self) -> bool {
         self.read(|state| !state.lifecycle_intents.is_empty())
@@ -469,6 +487,35 @@ impl StreamsInner {
                 let _: bool = self.lifecycle_scopes.remove(&intent.scope());
             }
         }
+    }
+
+    /// Whether the group that `body`, a `DeleteConsumerGroup` request, names
+    /// still exists under a pending delete that takes group deletions over.
+    fn group_deletion_taken_over(&self, body: &[u8]) -> bool {
+        let Ok((request, _)) = DeleteConsumerGroupRequest::decode(body) else {
+            return false;
+        };
+        let Some(stream_id) = self.resolve_stream_id(&request.stream_id) else {
+            return false;
+        };
+        let Some(topic_id) = self.resolve_topic_id(stream_id, &request.topic_id) else {
+            return false;
+        };
+        let group_exists = self
+            .items
+            .get(stream_id)
+            .and_then(|stream| stream.topics.get(topic_id))
+            .and_then(|topic| topic.resolve_group_id(&request.group_id))
+            .is_some();
+        group_exists
+            && self
+                .lifecycle_blockers(stream_id, Some(topic_id))
+                .any(|intent| {
+                    matches!(
+                        intent.action,
+                        LifecycleAction::DeleteStream | LifecycleAction::DeleteTopic
+                    )
+                })
     }
 
     /// Whether a pending intent holds the partition. Its completion counts
@@ -2125,8 +2172,25 @@ mod tests {
             },
         );
         assert_eq!(reply.code, 0);
-        assert!(!streams.lifecycle_pending(INTENT_OP));
+        assert!(
+            !streams.lifecycle_pending(INTENT_OP),
+            "no completion is relayed for a taken-over group deletion"
+        );
         assert!(streams.lifecycle_pending(TOPIC_DELETE_OP));
+        let group_delete = DeleteConsumerGroupRequest {
+            stream_id: WireIdentifier::numeric(0),
+            topic_id: WireIdentifier::numeric(0),
+            group_id: WireIdentifier::numeric(0),
+        }
+        .to_bytes();
+        assert!(
+            streams.lifecycle_reply_pending(
+                INTENT_OP,
+                Operation::DeleteConsumerGroup,
+                &group_delete
+            ),
+            "the group delete's reply waits for the topic delete that took it over"
+        );
 
         for (partition_id, metadata_op) in [(0, TOPIC_DELETE_OP + 1), (1, TOPIC_DELETE_OP + 2)] {
             let reply = apply(
@@ -2147,6 +2211,68 @@ mod tests {
         }
         assert!(!streams.lifecycle_pending(TOPIC_DELETE_OP));
         assert!(streams.read(|inner| inner.items[0].topics.is_empty()));
+        assert!(!streams.lifecycle_reply_pending(
+            INTENT_OP,
+            Operation::DeleteConsumerGroup,
+            &group_delete
+        ));
+    }
+
+    /// Only a stream or topic delete takes a group deletion over. A group
+    /// recreated under the name of a completed deletion does not hold that
+    /// deletion's reply while a partition delete is pending.
+    #[test]
+    fn given_a_recreated_group_when_its_partitions_are_being_deleted_should_not_hold_the_completed_reply()
+     {
+        let streams = pending_owned_group_deletion(INTENT_OP - 1);
+        let group_delete = DeleteConsumerGroupRequest {
+            stream_id: WireIdentifier::numeric(0),
+            topic_id: WireIdentifier::numeric(0),
+            group_id: WireIdentifier::named("group").unwrap(),
+        }
+        .to_bytes();
+        complete(&streams, 0, 3);
+        complete(&streams, 1, 3);
+        assert!(!streams.lifecycle_reply_pending(
+            INTENT_OP,
+            Operation::DeleteConsumerGroup,
+            &group_delete
+        ));
+        let reply = apply(
+            &streams,
+            Operation::CreateConsumerGroup,
+            &CreateConsumerGroupRequest {
+                stream_id: WireIdentifier::numeric(0),
+                topic_id: WireIdentifier::numeric(0),
+                name: WireName::new("group").unwrap(),
+            },
+            ApplyContext {
+                metadata_op: INTENT_OP + 5,
+                ..context()
+            },
+        );
+        assert_eq!(reply.code, 0);
+
+        let reply = apply(
+            &streams,
+            Operation::DeletePartitions,
+            &DeletePartitionsRequest {
+                stream_id: WireIdentifier::numeric(0),
+                topic_id: WireIdentifier::numeric(0),
+                partitions_count: 1,
+            },
+            ApplyContext {
+                metadata_op: INTENT_OP + 10,
+                ..context()
+            },
+        );
+        assert_eq!(reply.code, 0);
+        assert!(streams.lifecycle_pending(INTENT_OP + 10));
+        assert!(!streams.lifecycle_reply_pending(
+            INTENT_OP,
+            Operation::DeleteConsumerGroup,
+            &group_delete
+        ));
     }
 
     #[test]
