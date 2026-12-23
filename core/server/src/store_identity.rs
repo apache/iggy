@@ -70,7 +70,7 @@ use iggy_binary_protocol::requests::cluster::{ReportClusterTransitionRequest, Wi
 use iggy_common::IggyTimestamp;
 use iggy_object_store::{
     ErrorClass, IdentityRead, KeyLayout, ObjectStore, ObjectStoreError, StoreIdentity,
-    check_conditional_writes,
+    check_conditional_writes, check_conditional_writes_for_recovery,
 };
 use journal::superblock::SuperblockStore;
 use metadata::AppliedFrontier;
@@ -149,11 +149,22 @@ enum IdentityCheck {
     /// over it that it must refuse, or refused one that it must take, so it
     /// ignores a condition that writers which can race rely on.
     NoConditionalWrites(ObjectStoreError),
+    /// The object names the cluster `found` that a configured recovery would
+    /// retire, but the conditional-write probe this node runs before the
+    /// recovery writes its record did not pass. The root stays foreign and
+    /// the recovery waits; `error` says why, an [`ObjectStoreError::Unsupported`]
+    /// when the store ignored a condition.
+    ForeignUnprobed {
+        found: u128,
+        error: ObjectStoreError,
+    },
 }
 
 impl IdentityCheck {
-    /// The cluster that a foreign object names, `None` for every other
-    /// result and for bytes that no cluster wrote.
+    /// The cluster that a foreign object names and a recovery may now retire,
+    /// `None` for every other result and for bytes that no cluster wrote. A
+    /// foreign root whose conditional-write probe did not pass is not one the
+    /// recovery may write its record over yet, so it returns `None` too.
     const fn foreign_uid(&self) -> Option<u128> {
         match self {
             Self::Foreign(found) => *found,
@@ -161,7 +172,8 @@ impl IdentityCheck {
             | Self::Missing
             | Self::Unreachable(_)
             | Self::Refused(_)
-            | Self::NoConditionalWrites(_) => None,
+            | Self::NoConditionalWrites(_)
+            | Self::ForeignUnprobed { .. } => None,
         }
     }
 }
@@ -319,11 +331,16 @@ impl<S: ObjectStore> IdentityChecker<S> {
             metadata.is_caught_up_primary(),
             store_data,
         );
-        let mut check = self.check(cluster_uid, claim).await;
         let retired = self
             .recovery
             .as_ref()
             .map(OriginRecovery::retired_cluster_uid);
+        // Only a claimer that is the caught-up primary recovers, so only it
+        // probes a foreign root before writing the record. A node that cannot
+        // recover leaves an unrelated cluster's root unprobed.
+        let may_recover_role = claimer && metadata.is_caught_up_primary();
+        let recover = retired.filter(|_| may_recover_role);
+        let mut check = self.check(cluster_uid, claim, recover).await;
         if may_recover(
             claimer,
             retired,
@@ -331,7 +348,7 @@ impl<S: ObjectStore> IdentityChecker<S> {
             metadata.is_caught_up_primary(),
         ) && self.recover(shard, cluster_uid).await
         {
-            check = self.check(cluster_uid, false).await;
+            check = self.check(cluster_uid, false, None).await;
         }
         // A node told to recover, or one whose metadata holds topics restored
         // from the cluster its store names, checks again soon: replica 0
@@ -474,14 +491,17 @@ impl<S: ObjectStore> IdentityChecker<S> {
     }
 
     /// One attempt of [`IdentityCheck::run`] that waits at most the timeout.
-    async fn check(&self, cluster_uid: u128, claim: bool) -> IdentityCheck {
+    /// `recover` names the cluster a configured recovery would retire, when
+    /// this node may recover it, so the check probes its root before the
+    /// record.
+    async fn check(&self, cluster_uid: u128, claim: bool, recover: Option<u128>) -> IdentityCheck {
         let run = IdentityCheck::run(
             &self.store,
             &self.layout,
             cluster_uid,
             claim,
             (!self.conditional_writes_checked).then_some(self.node),
-            self.recovery.is_some(),
+            recover,
         );
         compio::time::timeout(self.timeout, run)
             .await
@@ -491,6 +511,33 @@ impl<S: ObjectStore> IdentityChecker<S> {
                     self.timeout
                 )))
             })
+    }
+
+    /// The verdict, the verified flag the frontier takes (`None` leaves it as
+    /// it was), and the delay until the next check, for a finished `check`.
+    const fn outcome(check: &IdentityCheck) -> (Verdict, Option<bool>, Duration) {
+        match check {
+            IdentityCheck::Verified { .. } => (Verdict::Verified, Some(true), RECHECK_INTERVAL),
+            IdentityCheck::Missing => (Verdict::Missing, Some(false), RETRY_INTERVAL),
+            IdentityCheck::Foreign(_) => (Verdict::Foreign, Some(false), RECHECK_INTERVAL),
+            // An outage leaves the check as it was.
+            IdentityCheck::Unreachable(_) => (Verdict::Unreachable, None, RETRY_INTERVAL),
+            IdentityCheck::Refused(_) | IdentityCheck::NoConditionalWrites(_) => {
+                (Verdict::Refused, Some(false), RECHECK_INTERVAL)
+            }
+            // The root is foreign, so the node runs no uploads and the fence
+            // against a second recovery stands, but its probe did not pass:
+            // retry soon on an outage, and leave it to an operator otherwise.
+            IdentityCheck::ForeignUnprobed { error, .. } => {
+                let delay = match error.class() {
+                    ErrorClass::Transient => RETRY_INTERVAL,
+                    ErrorClass::NotFound
+                    | ErrorClass::PreconditionFailed
+                    | ErrorClass::Permanent => RECHECK_INTERVAL,
+                };
+                (Verdict::Foreign, Some(false), delay)
+            }
+        }
     }
 
     /// Record what `check` found for `cluster_uid` while a topic kept
@@ -504,16 +551,7 @@ impl<S: ObjectStore> IdentityChecker<S> {
         frontier: &AppliedFrontier,
         metrics: &ShardMetrics,
     ) -> Duration {
-        let (verdict, verified, delay) = match &check {
-            IdentityCheck::Verified { .. } => (Verdict::Verified, Some(true), RECHECK_INTERVAL),
-            IdentityCheck::Missing => (Verdict::Missing, Some(false), RETRY_INTERVAL),
-            IdentityCheck::Foreign(_) => (Verdict::Foreign, Some(false), RECHECK_INTERVAL),
-            // An outage leaves the check as it was.
-            IdentityCheck::Unreachable(_) => (Verdict::Unreachable, None, RETRY_INTERVAL),
-            IdentityCheck::Refused(_) | IdentityCheck::NoConditionalWrites(_) => {
-                (Verdict::Refused, Some(false), RECHECK_INTERVAL)
-            }
-        };
+        let (verdict, verified, delay) = Self::outcome(&check);
         if verdict == Verdict::Verified {
             self.conditional_writes_checked = true;
         }
@@ -591,6 +629,15 @@ impl<S: ObjectStore> IdentityChecker<S> {
                  object and a replace of an object whose etag changed: If-None-Match and \
                  If-Match on s3, ifGenerationMatch on gcs"
             ),
+            IdentityCheck::ForeignUnprobed { found, error } => error!(
+                root,
+                cluster_uid,
+                found = format!("{found:032x}"),
+                %error,
+                "the store identity object names the cluster recover_cluster_uid retires, but the \
+                 conditional-write probe before the recovery writes its record did not pass, so the \
+                 recovery waits. This node uploads, deletes and reads nothing under the root"
+            ),
         }
         delay
     }
@@ -600,14 +647,16 @@ impl IdentityCheck {
     /// Claim the root for `cluster_uid` when `claim` allows it, then read the
     /// identity back. When it names this cluster and `check_writes` names a
     /// replica, also check that the store decides conditional puts, under
-    /// the probe key of that replica.
+    /// the probe key of that replica. When it names the cluster `recover`
+    /// would retire, probe under this successor's recovery key instead,
+    /// before the recovery writes its record.
     async fn run<S: ObjectStore>(
         store: &S,
         layout: &KeyLayout,
         cluster_uid: u128,
         claim: bool,
         check_writes: Option<u8>,
-        recovering: bool,
+        recover: Option<u128>,
     ) -> Self {
         let identity = StoreIdentity { cluster_uid };
         let claimed = if claim {
@@ -631,21 +680,33 @@ impl IdentityCheck {
                 None => Self::Verified { claimed },
             },
             // A configured recovery writes its create-only record over this
-            // foreign root next. The claim that would otherwise probe does
-            // not run on a root a topic keeps data under, so probe here: a
-            // store that does not decide conditional puts cannot fence a
-            // second recovery of the retired cluster.
-            Ok(IdentityRead::Found(found)) => match check_writes.filter(|_| recovering) {
-                Some(replica_id) => match check_conditional_writes(store, layout, replica_id).await
-                {
-                    Ok(()) => Self::Foreign(Some(found.cluster_uid)),
-                    Err(error @ ObjectStoreError::Unsupported(_)) => {
-                        Self::NoConditionalWrites(error)
-                    }
-                    Err(error) => Self::failed(error),
-                },
-                None => Self::Foreign(Some(found.cluster_uid)),
-            },
+            // foreign root next, but only when the root names the cluster it
+            // retires. The claim that would otherwise probe does not run on a
+            // root a topic keeps data under, so probe here, under a key that
+            // names this successor: a store that does not decide conditional
+            // puts cannot fence a second recovery of the retired cluster. A
+            // probe that fails keeps the root foreign and makes the recovery
+            // wait, so the record never goes over an unprobed store.
+            Ok(IdentityRead::Found(found)) => {
+                let probe = check_writes.filter(|_| recover == Some(found.cluster_uid));
+                match probe {
+                    Some(replica_id) => match check_conditional_writes_for_recovery(
+                        store,
+                        layout,
+                        cluster_uid,
+                        replica_id,
+                    )
+                    .await
+                    {
+                        Ok(()) => Self::Foreign(Some(found.cluster_uid)),
+                        Err(error) => Self::ForeignUnprobed {
+                            found: found.cluster_uid,
+                            error,
+                        },
+                    },
+                    None => Self::Foreign(Some(found.cluster_uid)),
+                }
+            }
             Ok(IdentityRead::Invalid) => Self::Foreign(None),
             Ok(IdentityRead::Missing) => Self::Missing,
             Err(error) => Self::failed(error),
@@ -790,6 +851,8 @@ mod tests {
     const OURS: u128 = 0x0123_4567_89ab_cdef_0011_2233_4455_6677;
     const ROSTER: u32 = 0b111;
     const THEIRS: u128 = 7;
+    /// A cluster no configured recovery retires.
+    const UNRELATED: u128 = 9;
 
     fn layout() -> KeyLayout {
         KeyLayout::new("iggy").unwrap()
@@ -842,11 +905,11 @@ mod tests {
             cluster_uid,
             claim,
             Some(0),
-            false,
+            None,
         ))
     }
 
-    /// A check of a replica 0 that a recovery is configured for.
+    /// A check of a replica 0 that a recovery of `THEIRS` is configured for.
     fn recovering_check(store: &impl ObjectStore, cluster_uid: u128, claim: bool) -> IdentityCheck {
         block_on(IdentityCheck::run(
             store,
@@ -854,7 +917,7 @@ mod tests {
             cluster_uid,
             claim,
             Some(0),
-            true,
+            Some(THEIRS),
         ))
     }
 
@@ -1018,7 +1081,7 @@ mod tests {
 
         for claim in [false, true] {
             assert!(matches!(
-                checker.check(OURS, claim).await,
+                checker.check(OURS, claim, None).await,
                 IdentityCheck::Unreachable(ObjectStoreError::Transport(_))
             ));
         }
@@ -1230,7 +1293,8 @@ mod tests {
     /// writes before it recovers a foreign root: a store that ignores the
     /// condition stops the recovery before it writes its create-only record,
     /// which the claim that would otherwise probe never reaches on a root a
-    /// topic keeps data under.
+    /// topic keeps data under. The root stays foreign, so the fence against a
+    /// second recovery stands and the primary creates no shadow stream.
     #[test]
     fn given_store_that_ignores_creates_when_a_recovery_checks_a_foreign_root_should_refuse_it() {
         let store = IgnoresCondition(MemoryStore::new());
@@ -1248,14 +1312,87 @@ mod tests {
         let plain = check(&store, OURS, false);
 
         assert!(
-            matches!(&recovering, IdentityCheck::NoConditionalWrites(_)),
+            matches!(
+                &recovering,
+                IdentityCheck::ForeignUnprobed {
+                    found: THEIRS,
+                    error: ObjectStoreError::Unsupported(_)
+                }
+            ),
             "{recovering:?}"
         );
+        // The probe failure keeps the root foreign, so the recovery does not
+        // run yet.
+        assert_eq!(recovering.foreign_uid(), None);
         // Without a recovery the foreign root is reported without a probe, so
         // the check writes nothing over it.
         assert!(
             matches!(plain, IdentityCheck::Foreign(Some(THEIRS))),
             "{plain:?}"
+        );
+    }
+
+    /// A recovery check preserves foreign ownership when the probe fails, so
+    /// `record` keeps `store_claimed_by_another` set and the primary creates no
+    /// shadow stream over the foreign root.
+    #[test]
+    fn given_a_probe_failure_on_a_foreign_root_when_recording_should_keep_it_claimed_by_another() {
+        let mut checker = IdentityChecker::new(
+            MemoryStore::new(),
+            layout(),
+            0,
+            ROSTER,
+            Duration::from_secs(5),
+            None,
+        );
+        let frontier = AppliedFrontier::new(AppliedFrontier::DEFAULT_READ_BUDGET);
+        let metrics = ShardMetrics::for_shard();
+        let unprobed = || IdentityCheck::ForeignUnprobed {
+            found: THEIRS,
+            error: ObjectStoreError::Unsupported("conditional creates".to_owned()),
+        };
+
+        let delay = checker.record(unprobed(), OURS, false, &frontier, &metrics);
+
+        assert_eq!(delay, RECHECK_INTERVAL);
+        assert!(
+            frontier.store_claimed_by_another(),
+            "a foreign root whose probe failed stays claimed by another cluster"
+        );
+        assert!(!frontier.store_identity_verified());
+        // A transient probe failure retries soon instead.
+        let outage = IdentityCheck::ForeignUnprobed {
+            found: THEIRS,
+            error: ObjectStoreError::Transport("timed out".to_owned()),
+        };
+        assert_eq!(
+            checker.record(outage, OURS, false, &frontier, &metrics),
+            RETRY_INTERVAL
+        );
+        assert!(frontier.store_claimed_by_another());
+    }
+
+    /// A probe on a foreign root runs only when it names the cluster a
+    /// configured recovery would retire, so an unrelated cluster's root costs
+    /// no probe writes.
+    #[test]
+    fn given_an_unrelated_foreign_root_when_a_recovery_checks_should_not_probe_it() {
+        let store = IgnoresCondition(MemoryStore::new());
+        block_on(
+            StoreIdentity {
+                cluster_uid: UNRELATED,
+            }
+            .claim(&store, &layout()),
+        )
+        .unwrap();
+
+        let recovering = recovering_check(&store, OURS, false);
+
+        // The recovery retires THEIRS, so an UNRELATED root is reported foreign
+        // without a probe, even on a store that ignores the condition.
+        assert!(
+            matches!(recovering, IdentityCheck::Foreign(Some(UNRELATED))),
+            "{recovering:?}"
         );
     }
 
@@ -1351,7 +1488,7 @@ mod tests {
                 .count()
         };
 
-        let first = checker.check(OURS, true).await;
+        let first = checker.check(OURS, true, None).await;
         assert!(
             matches!(first, IdentityCheck::Verified { claimed: true }),
             "{first:?}"
@@ -1362,7 +1499,7 @@ mod tests {
             "the claim, the two creates of the check and its two replaces"
         );
         checker.record(first, OURS, false, &frontier, &metrics);
-        let second = checker.check(OURS, false).await;
+        let second = checker.check(OURS, false, None).await;
 
         assert!(
             matches!(second, IdentityCheck::Verified { claimed: false }),
@@ -1383,15 +1520,15 @@ mod tests {
         let shared = FsStore::new(first.path());
 
         assert!(matches!(
-            IdentityCheck::run(&replica_0, &layout(), OURS, true, Some(0), false).await,
+            IdentityCheck::run(&replica_0, &layout(), OURS, true, Some(0), None).await,
             IdentityCheck::Verified { claimed: true }
         ));
         assert!(matches!(
-            IdentityCheck::run(&replica_1, &layout(), OURS, false, Some(1), false).await,
+            IdentityCheck::run(&replica_1, &layout(), OURS, false, Some(1), None).await,
             IdentityCheck::Missing
         ));
         assert!(matches!(
-            IdentityCheck::run(&shared, &layout(), OURS, false, Some(1), false).await,
+            IdentityCheck::run(&shared, &layout(), OURS, false, Some(1), None).await,
             IdentityCheck::Verified { claimed: false }
         ));
     }
@@ -1423,15 +1560,41 @@ mod tests {
             assert_eq!(request.apply(&mut inner, now).code, 0);
         }
         let no_live_topics = std::collections::BTreeMap::new();
+        let no_record = std::collections::BTreeSet::new();
 
         assert_eq!(
-            crate::origin_recovery::foreign_stream(&inner, THEIRS, &no_live_topics),
+            crate::origin_recovery::foreign_stream(&inner, THEIRS, &no_live_topics, &no_record),
             None
         );
         // A stream that no attempt of this recovery restored stays foreign.
         assert_eq!(
-            crate::origin_recovery::foreign_stream(&inner, OURS, &no_live_topics),
+            crate::origin_recovery::foreign_stream(&inner, OURS, &no_live_topics, &no_record),
             Some(0)
+        );
+    }
+
+    /// A stream whose only topic was tombstoned before its `RestoreTopic` ran
+    /// carries no recovery mark, but the won record still names its id. The
+    /// empty-store check accepts it by that id, so the retry no longer stalls.
+    #[test]
+    fn given_an_empty_restored_stream_in_the_record_when_checking_metadata_should_accept_it() {
+        let mut inner = StreamsInner::new();
+        let now = IggyTimestamp::now();
+        let [restore_stream, _restore_topic] = restore_requests(THEIRS);
+        assert_eq!(restore_stream.apply(&mut inner, now).code, 0);
+        let no_live_topics = std::collections::BTreeMap::new();
+        let record = std::collections::BTreeSet::from([0_u64]);
+        let no_record = std::collections::BTreeSet::new();
+
+        // Without the record the empty stream carries no mark, so it is foreign.
+        assert_eq!(
+            crate::origin_recovery::foreign_stream(&inner, THEIRS, &no_live_topics, &no_record),
+            Some(0)
+        );
+        // The record names the stream id, so it is recognized.
+        assert_eq!(
+            crate::origin_recovery::foreign_stream(&inner, THEIRS, &no_live_topics, &record),
+            None
         );
     }
 
@@ -1659,7 +1822,7 @@ mod tests {
         let frontier = AppliedFrontier::new(AppliedFrontier::DEFAULT_READ_BUDGET);
         let metrics = ShardMetrics::for_shard();
 
-        let first = checker.check(OURS, true).await;
+        let first = checker.check(OURS, true, None).await;
         assert!(matches!(first, IdentityCheck::Unreachable(_)), "{first:?}");
         assert_eq!(
             found(&checker.store.inner),
@@ -1670,7 +1833,7 @@ mod tests {
         assert_eq!(delay, RETRY_INTERVAL);
         assert!(!frontier.store_identity_verified());
 
-        let second = checker.check(OURS, true).await;
+        let second = checker.check(OURS, true, None).await;
         assert!(
             matches!(second, IdentityCheck::Verified { claimed: false }),
             "{second:?}"
