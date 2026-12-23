@@ -24,7 +24,7 @@ Helm pulls the latest stable chart by default. To pin a release, add `--version 
 | Component image | Server image | Client protocol |
 | --- | --- | --- |
 | Kafka gateway `0.2.0` | `0.10.0` | `0.12.2` |
-| Kafka gateway `0.2.1-edge.3` from this checkout | `0.10.1-edge.15` from the same checkout | `0.12.8` |
+| Kafka gateway `0.2.1-edge.3` from this checkout | `0.10.1-edge.16` from the same checkout | `0.12.8` |
 | Connectors `0.7.0-edge.1` | `0.10.1-edge.4` with support for protocol `0.12.4` | `0.12.4` |
 
 Development images can change under the same tag. Check the protocol of the exact build before combining images. Server `0.10.0` cannot run the cluster examples below.
@@ -542,9 +542,9 @@ Check reachability on the metadata primary and verify that a test write and read
 
 [Revisions 17 and 18](/docs/server/upgrading#upgrade-from-replica-wire-revision-17-to-18) refuse each other's replica links. Follow the [coordinated restart for revision 17](#upgrade-a-cluster-to-replica-wire-revision-17) with the revision 18 image.
 
-## Upgrade a cluster to replica wire revision 21
+## Upgrade a cluster to replica wire revision 22
 
-[Revision 21](/docs/server/upgrading#upgrade-from-replica-wire-revision-18-to-21) refuses replica links from revisions 17, 18, 19 and 20. Follow the [coordinated restart for revision 17](#upgrade-a-cluster-to-replica-wire-revision-17) with the revision 21 image.
+[Revision 22](/docs/server/upgrading#upgrade-from-replica-wire-revision-18-to-22) refuses replica links from revisions 17, 18, 19, 20 and 21. Follow the [coordinated restart for revision 17](#upgrade-a-cluster-to-replica-wire-revision-17) with the revision 22 image.
 
 ## Kafka gateway
 
