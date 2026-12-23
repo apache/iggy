@@ -307,3 +307,37 @@ async fn given_a_registration_that_lost_its_connection_when_registering_again_sh
         "a cluster may have committed the lost registration"
     );
 }
+
+#[compio::test]
+async fn given_two_clusters_at_other_ops_when_both_nodes_register_at_once_should_reach_the_peer_again()
+ {
+    let clusters = TwoClusters::start(100, 500).await;
+    let link = split_registration(&clusters).await;
+
+    let mut answer = None;
+    for _ in 0..CALLS_TO_REACH_THE_PEER {
+        if let Ok(reached) = link
+            .call_node::<_, Text>(
+                GET_GEO_POSITIONS_CODE,
+                clusters.x.address,
+                &Text(Vec::new()),
+            )
+            .await
+        {
+            answer = Some(reached);
+            break;
+        }
+        compio::time::sleep(RECONNECT_BACKOFF).await;
+    }
+
+    assert_eq!(
+        answer,
+        Some(Text(b"x".to_vec())),
+        "the session is {:?}",
+        link.session()
+    );
+}
+
+/// Calls to the peer after a split registration: each may find the session
+/// of the other cluster, and one more starts a session of its own.
+const CALLS_TO_REACH_THE_PEER: usize = 4;
