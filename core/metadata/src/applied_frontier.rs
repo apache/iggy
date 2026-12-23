@@ -283,6 +283,17 @@ impl AppliedFrontier {
             })
     }
 
+    /// How long ago the last quorum credit ran out. `None` while it lasts,
+    /// on an unarmed frontier, and on one with no credit since it was armed
+    /// or last cleared, which has no end of a credit to count from.
+    #[must_use]
+    pub fn partition_freshness_lapsed_for(&self, now: Instant) -> Option<Duration> {
+        let freshness = self.partition_freshness.as_ref()?;
+        let until = freshness.until_ns.load(Ordering::Acquire);
+        let elapsed = duration_ns(now.saturating_duration_since(freshness.epoch));
+        (until != 0 && until <= elapsed).then(|| Duration::from_nanos(elapsed - until))
+    }
+
     /// Publish only after the metadata represented by the evidence is applied.
     /// Release/Acquire carries that publication to every shard's admission gate.
     /// Older evidence cannot shorten credit across role or view changes.
@@ -560,6 +571,33 @@ mod tests {
         );
         assert!(!frontier.partition_requests_allowed(deadline));
         assert!(!frontier.partition_requests_allowed(deadline + heartbeat));
+    }
+
+    #[test]
+    fn given_quorum_credit_that_ran_out_when_asked_should_count_from_its_end() {
+        let epoch = Instant::now();
+        let frontier =
+            AppliedFrontier::default().with_partition_freshness(epoch, Duration::from_secs(5));
+        assert_eq!(frontier.partition_freshness_lapsed_for(epoch), None);
+
+        frontier.credit_partition_freshness(epoch, Duration::ZERO);
+        let end = epoch + Duration::from_secs(8);
+        assert_eq!(
+            frontier
+                .partition_freshness_lapsed_for(end.checked_sub(Duration::from_nanos(1)).unwrap()),
+            None
+        );
+        assert_eq!(
+            frontier.partition_freshness_lapsed_for(end + Duration::from_secs(2)),
+            Some(Duration::from_secs(2))
+        );
+
+        frontier.clear_partition_freshness();
+        assert_eq!(frontier.partition_freshness_lapsed_for(end), None);
+        assert_eq!(
+            AppliedFrontier::default().partition_freshness_lapsed_for(end),
+            None
+        );
     }
 
     #[test]

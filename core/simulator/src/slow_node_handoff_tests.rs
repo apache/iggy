@@ -42,6 +42,7 @@ use shard::{CONSENSUS_TICK_INTERVAL, MOVE_WATCH_INTERVAL, SHED_PASS_INTERVAL};
 use crate::Simulator;
 use crate::client::SimClient;
 use crate::membership_growth_tests::manage;
+use crate::metadata_read_frontier_tests::commit_write;
 use crate::packet::{Packet, PacketSimulatorOptions, ProcessId};
 use crate::partition_repair_driver_tests::cluster;
 use crate::workload::{
@@ -76,6 +77,14 @@ thread_local! {
     static HELD_PROBE: RefCell<Option<Packet>> = const { RefCell::new(None) };
 }
 
+/// How long a group led on a node whose shard 0 hangs may stay there: the
+/// permission to serve runs out after the busy heartbeat timeout and its
+/// margin, and then the shards hand their groups off.
+const STALLED_SHARD_HANDOFF: Duration = Duration::from_secs(20);
+/// [`STALLED_SHARD_HANDOFF`] for a group whose handoff cannot finish: its
+/// heartbeats stop later, and its backups then wait out their timeout.
+const STALLED_SHARD_FAILOVER: Duration = Duration::from_secs(40);
+
 /// The node that a maintenance window keeps from taking primaries.
 const MAINTAINED: u8 = 1;
 
@@ -109,14 +118,14 @@ impl Run {
     /// `clients` clients, so that every group commits several times a
     /// second.
     fn loaded(clients: u8) -> Self {
-        let sim = simulator(clients);
+        let sim = simulator(clients, 1);
         Self::spread(sim, (1..=u128::from(clients)).map(SimClient::new).collect())
     }
 
-    /// [`Self::new`] with an operator: a client that the workload does not
-    /// drive, which changes the cluster.
-    fn operated() -> (Self, SimClient) {
-        let mut sim = simulator(2);
+    /// [`Self::new`] with `shards` shards on each replica and an operator: a
+    /// client that the workload does not drive, which changes the cluster.
+    fn operated(shards: u16) -> (Self, SimClient) {
+        let mut sim = simulator(2, shards);
         let operator = SimClient::new(2);
         sim.register_client_with_primary(&operator);
         (Self::spread(sim, vec![SimClient::new(1)]), operator)
@@ -266,6 +275,32 @@ impl Run {
         );
     }
 
+    /// Tick until another replica than `replica` leads `group`, at most for
+    /// `limit`.
+    fn until_leader_changes(&mut self, group: usize, replica: u8, limit: Duration) {
+        let changed = (0..ticks(limit)).any(|_| {
+            self.tick();
+            self.led()[group].is_some_and(|leader| leader != replica)
+        });
+        assert!(
+            changed,
+            "replica {replica} still leads group {group} after {limit:?}: {:?}",
+            self.led()
+        );
+    }
+
+    /// Assert that `group` commits on its primary.
+    fn assert_commits(&mut self, group: usize) {
+        let leader = self.led()[group].expect("the group has a primary");
+        let before = self.commits(leader)[group];
+        self.ticks(PROGRESS_TICKS);
+        assert!(
+            self.commits(leader)[group] > before,
+            "group {group} committed nothing in the {PROGRESS_TICKS} ticks after replica \
+             {leader} took it"
+        );
+    }
+
     /// Open a maintenance window on `node` through `operator`.
     fn maintain(&mut self, operator: &SimClient, node: u8) {
         let _operation = manage(
@@ -277,8 +312,9 @@ impl Run {
     }
 }
 
-/// A cluster of [`REPLICAS`] with clients `1..=clients`.
-fn simulator(clients: u8) -> Simulator {
+/// A cluster of [`REPLICAS`] with `shards` shards each and clients
+/// `1..=clients`.
+fn simulator(clients: u8, shards: u16) -> Simulator {
     server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
         enabled: false,
         size: iggy_common::IggyByteSize::from(0u64),
@@ -286,7 +322,7 @@ fn simulator(clients: u8) -> Simulator {
     });
     Simulator::with_shards(
         usize::from(REPLICAS),
-        1,
+        shards,
         1..=u128::from(clients),
         PacketSimulatorOptions {
             node_count: REPLICAS,
@@ -388,7 +424,7 @@ fn given_a_replica_whose_pumps_run_one_tick_in_four_when_it_leads_groups_should_
 fn given_a_node_in_maintenance_when_an_overloaded_node_hands_off_should_give_it_no_group() {
     const SHEDDING: u8 = 0;
     const TAKER: u8 = 2;
-    let (mut run, operator) = Run::operated();
+    let (mut run, operator) = Run::operated(1);
     run.maintain(&operator, MAINTAINED);
     run.until_leads_nothing(MAINTAINED, MEASURE_TICKS);
     assert!(run.led_by(SHEDDING) > 0, "{:?}", run.led());
@@ -413,7 +449,7 @@ fn given_a_node_in_maintenance_when_an_overloaded_node_hands_off_should_give_it_
 /// answers once the window is open. The move must be dropped.
 #[test]
 fn given_a_move_probe_in_flight_when_its_target_enters_maintenance_should_drop_the_move() {
-    let (mut run, operator) = Run::operated();
+    let (mut run, operator) = Run::operated(1);
     run.sim
         .throttle_replica(MAINTAINED, THROTTLE_RUN, THROTTLE_EVERY);
     run.until_leads_nothing(MAINTAINED, handoff_ticks());
@@ -447,6 +483,77 @@ fn given_a_move_probe_in_flight_when_its_target_enters_maintenance_should_drop_t
             run.led()
         );
     }
+}
+
+/// Shard 0 of a node renews the permission of every shard of the node to
+/// serve partitions. While its metadata journal hangs on a sync, the other
+/// shards refuse every request to the groups they lead, and their heartbeats
+/// still keep the backups from electing another primary. They must hand the
+/// groups off.
+#[test]
+fn given_a_node_whose_shard_zero_hangs_when_another_shard_leads_a_group_should_hand_it_off() {
+    let (mut run, operator) = Run::operated(2);
+    let (group, stalled) = hang_shard_zero_of_a_leader(&mut run, &operator);
+    run.until_leader_changes(group, stalled, STALLED_SHARD_HANDOFF);
+    run.assert_commits(group);
+}
+
+/// A shard whose handoff cannot finish stops the heartbeats of the groups
+/// it led since its permission to serve ran out, so that their backups elect
+/// another primary.
+#[test]
+fn given_a_node_whose_shard_zero_hangs_when_its_handoff_cannot_finish_should_let_the_backups_elect_another_primary()
+ {
+    fn drop_view_changes(packet: &Packet) -> bool {
+        matches!(
+            packet.message.header().command,
+            Command::StartViewChange | Command::DoViewChange
+        )
+    }
+    let (mut run, operator) = Run::operated(2);
+    let (group, stalled) = hang_shard_zero_of_a_leader(&mut run, &operator);
+    for peer in (0..run.sim.replica_count).filter(|&peer| peer != stalled) {
+        *run.sim
+            .network
+            .link_drop_packet_fn(ProcessId::Replica(stalled), ProcessId::Replica(peer)) =
+            Some(drop_view_changes as fn(&Packet) -> bool);
+    }
+    run.until_leader_changes(group, stalled, STALLED_SHARD_FAILOVER);
+    run.assert_commits(group);
+}
+
+/// Hang shard 0 of a metadata backup that leads a group on another shard:
+/// its metadata journal holds every sync from a write on. Returns the group
+/// and the replica that leads it.
+fn hang_shard_zero_of_a_leader(run: &mut Run, operator: &SimClient) -> (usize, u8) {
+    let metadata_primary = run
+        .sim
+        .metadata_primary_index()
+        .expect("a metadata primary");
+    let (group, stalled) = (0..GROUPS)
+        .find_map(|group| {
+            let leader = run.led()[group].filter(|leader| *leader != metadata_primary)?;
+            let shard = run.sim.replicas[usize::from(leader)].shards[0]
+                .partition_shards()
+                .shard_for(&run.namespaces[group]);
+            (shard != 0).then_some((group, leader))
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "no metadata backup leads a group on another shard than 0: {:?}",
+                run.led()
+            )
+        });
+    run.sim.replicas[usize::from(stalled)]
+        .metadata_journal
+        .hold_syncs();
+    let _stream = commit_write(
+        &mut run.sim,
+        operator.client_id(),
+        metadata_primary,
+        operator.create_stream("held"),
+    );
+    (group, stalled)
 }
 
 /// The reconnect storm of a failed node slows the others down all at once. A

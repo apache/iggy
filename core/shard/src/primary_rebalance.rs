@@ -139,6 +139,7 @@ mod shedding;
 pub mod tests;
 
 use answers::{HeartbeatAnswers, HeartbeatTerm};
+use declines::ADMISSION_LAPSE_HANDOFF_AFTER;
 pub use declines::PrimaryDeclines;
 use grants::{CededView, GrantLog};
 #[cfg(test)]
@@ -306,9 +307,10 @@ pub enum PrimaryHandoff {
     /// One pass over the partitions the shard held when the node began to
     /// leave, or that it led when an overload began.
     Walking {
-        /// The pass gives up partitions because the node is overloaded. It
-        /// ends when the node recovers, and a later pass hands off what the
-        /// shard took since.
+        /// The pass gives up partitions because the node is overloaded, or
+        /// serves no partition request since its quorum credit stayed out.
+        /// It ends when the node recovers, and a later pass hands off what
+        /// the shard took since.
         shedding: bool,
         /// A partition still awaiting heartbeat answers goes to the back, and
         /// so does one that a node that leaves cannot hand off before its

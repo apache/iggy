@@ -19,8 +19,8 @@
 //! pass that a node that leaves runs, and takes them again once it recovered.
 
 use super::{
-    GRANT_TIMEOUT, HANDOFF_NODES, HeartbeatAnswers, HeartbeatTerm, PrimaryHandoff,
-    STATUS_ENTRIES_PER_FRAME, partition_kept_up, partition_log_ready,
+    ADMISSION_LAPSE_HANDOFF_AFTER, GRANT_TIMEOUT, HANDOFF_NODES, HeartbeatAnswers, HeartbeatTerm,
+    PrimaryHandoff, STATUS_ENTRIES_PER_FRAME, partition_kept_up, partition_log_ready,
 };
 use crate::{IggyShard, RestorableMetadataStm, ShardsTable};
 use consensus::{MetadataHandle, PartitionsHandle, Status, VsrConsensus};
@@ -105,16 +105,18 @@ where
     }
 
     /// Start a pass over the partitions this shard leads while the node is
-    /// overloaded, and stop passing once it recovered. A node that leaves
-    /// keeps its own pass.
+    /// overloaded or its quorum credit stays out, and stop passing once it
+    /// recovered. A node that leaves keeps its own pass.
     pub(crate) fn tick_primary_shedding(&self) {
         let overloaded = self.node_overloaded();
+        let admission_lapsed = self.partition_admission_lapsed(ADMISSION_LAPSE_HANDOFF_AFTER);
+        let sheds = overloaded || admission_lapsed;
         let mut handoff = self.primary_handoff.borrow_mut();
         let now = self.bus.monotonic_now();
         let pass_due = match &mut *handoff {
-            PrimaryHandoff::Off => overloaded,
+            PrimaryHandoff::Off => sheds,
             PrimaryHandoff::Shed { next_pass } => {
-                if !overloaded {
+                if !sheds {
                     *handoff = PrimaryHandoff::Off;
                     return;
                 }
@@ -125,7 +127,7 @@ where
                 handed_off,
                 ..
             } => {
-                if !overloaded {
+                if !sheds {
                     // A drain refuses requests to a partition that this node
                     // can lead again.
                     let handed_off = mem::take(handed_off);
@@ -167,7 +169,10 @@ where
         tracing::info!(
             shard = self.id,
             partitions = led.len(),
-            "began a primary handoff of this shard: the node is overloaded"
+            overloaded,
+            admission_lapsed,
+            "began a primary handoff of this shard: the node is overloaded or serves no \
+             partition request"
         );
         *handoff = PrimaryHandoff::Walking {
             shedding: true,
