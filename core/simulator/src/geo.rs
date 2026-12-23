@@ -49,6 +49,8 @@ use metadata::impls::metadata::StreamsFrontend;
 use partitions::{IggyIndexReader, IndexFile, IndexFiles};
 use server::{GeoPasses, NodePlace, ServedPeer, TierHandlers};
 use shard::MetadataSubmit;
+use shard::geo_link_positions::LinkPositions;
+use shard::geo_positions::GeoPositionSettings;
 use shard::peers::{PeerIdentity, SharedPeerStatus};
 
 use crate::Simulator;
@@ -63,9 +65,22 @@ pub struct SimGeo {
     tiered: TieredStorageConfig,
     layout: KeyLayout,
     peers: Vec<SimPeer>,
+    /// Whether the shards carry the positions of their consumers.
+    positions: bool,
     /// Per replica, the state of each of its shards. Empty for a replica
     /// that was never wired.
     replicas: Vec<GeoReplica>,
+}
+
+/// How the nodes of a cluster exchange the positions of consumers.
+#[derive(Debug, Clone, Copy)]
+pub struct PositionsPace {
+    /// The time between two stores of a node's own positions.
+    pub publish_interval: Duration,
+    /// The time between two listings of a peer's.
+    pub poll_interval: Duration,
+    /// How long reads wait for those of the peers after a start.
+    pub resume_timeout: Duration,
 }
 
 /// A peer of the cluster, and the bucket that its geo topics keep their
@@ -116,6 +131,7 @@ impl SimGeo {
             tiered,
             layout,
             peers: Vec::new(),
+            positions: false,
             replicas: Vec::new(),
         }
     }
@@ -149,10 +165,36 @@ impl SimGeo {
         self
     }
 
+    /// Carry the positions of consumers between the datacenters at `pace`.
+    #[must_use]
+    pub fn with_positions(mut self, pace: PositionsPace) -> Self {
+        self.geo.positions_publish_interval = pace.publish_interval.into();
+        self.geo.positions_poll_interval = pace.poll_interval.into();
+        self.geo.positions_resume_timeout = pace.resume_timeout.into();
+        self.positions = true;
+        self
+    }
+
     #[cfg(test)]
     #[must_use]
     pub(crate) const fn layout(&self) -> &KeyLayout {
         &self.layout
+    }
+}
+
+/// The settings that boot reads from `config`, on a node without links.
+fn position_settings(config: &GeoConfig) -> GeoPositionSettings {
+    GeoPositionSettings {
+        origin: config.origin.clone(),
+        peers: config
+            .store_peers()
+            .map(|(_, peer)| peer.origin.clone())
+            .collect(),
+        publish_interval: config.positions_publish_interval.get_duration(),
+        offset_upload_interval: Some(config.consumer_offset_upload_interval.get_duration()),
+        resume_timeout: config.positions_resume_timeout.get_duration(),
+        link_peers: Vec::new(),
+        link_positions: LinkPositions::default(),
     }
 }
 
@@ -253,6 +295,9 @@ impl Simulator {
                 shard.set_long_term_rewrite_max_interval(
                     geo.geo.long_term_rewrite_max_interval.get_duration(),
                 );
+                if geo.positions {
+                    shard.set_geo_positions(Some(position_settings(&geo.geo)));
+                }
                 GeoShard {
                     handlers,
                     passes: GeoPasses::new(&geo.geo),

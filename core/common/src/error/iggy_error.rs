@@ -704,9 +704,12 @@ pub enum IggyError {
     /// path.
     #[error("Cannot open consumer offsets file for path: {0}")]
     CannotOpenConsumerOffsetsFile(String) = 3023,
-    /// The partition holds the maximum number of consumer offsets, `[partition]
-    /// consumer_offsets_max`, so a new consumer cannot store one.
-    #[error("Consumer offset limit reached for partition, raise [partition] consumer_offsets_max")]
+    /// The partition holds the maximum number of consumer offsets: either
+    /// `[partition] consumer_offsets_max` for local offsets, or the fixed
+    /// 4,096 positions per consumer kind on a geo or shadow partition.
+    #[error(
+        "Consumer offset limit reached for partition (raise [partition] consumer_offsets_max for local offsets; geo and shadow partitions hold at most 4096 positions per consumer kind)"
+    )]
     TooManyConsumerOffsets = 3024,
     /// The server and the Rust SDK do not return it. The code stays assigned,
     /// so that the SDK error tables keep their meaning.

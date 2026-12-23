@@ -659,6 +659,7 @@ impl ShardMetrics {
         let _: u64 = match answer {
             CommitAnswer::Committed => self.geo_positions_commits_confirmed_total.inc(),
             CommitAnswer::Uncertain => self.geo_positions_commits_uncertain_total.inc(),
+            CommitAnswer::Refused => self.geo_positions_commits_refused_total.inc(),
         };
     }
 

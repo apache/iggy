@@ -305,6 +305,8 @@ When an offset is stored, the response body is 20 bytes. When none is stored, a 
 [partition_id: u32][current_offset: u64][stored_offset: u64]
 ```
 
+On a geo or shadow partition, `GetConsumerOffset` returns `TransientNotAccepted` (58) while the partition waits for peers' positions after startup (up to `positions_resume_timeout`). Even after `positions_resume_timeout` expires, `GetConsumerOffset` can still return code 58 while an adopted position for that consumer or group is committing in flight or waiting to bind to the local reader.
+
 **Store consumer offset. Code: 121.**
 
 ```text
@@ -312,12 +314,16 @@ When an offset is stored, the response body is 20 bytes. When none is stored, a 
 [partition_flag: u8][partition_id: u32][offset: u64][ack: u8]
 ```
 
+At the per-partition limit (`[partition] consumer_offsets_max`) or when a geo or shadow partition's fixed 4,096-per-kind position table has no reservable slot, the server returns `TooManyConsumerOffsets` (3024) before admitting the write, so no local offset is stored. On a geo or shadow partition whose reply waits for the bucket upload, if the position table fills before an already-committed offset folds, the server also returns code 3024 after the local commit stands in this cluster.
+
 **Delete consumer offset. Code: 122.**
 
 ```text
 [consumer: Consumer][stream_id: Identifier][topic_id: Identifier]
 [partition_flag: u8][partition_id: u32][ack: u8]
 ```
+
+Without a local durable key, `DeleteConsumerOffset` returns `ConsumerOffsetNotFound` (3021). On a geo or shadow partition, if the consumer holds an offset adopted from another datacenter with no local key yet, `DeleteConsumerOffset` succeeds and commits a reset of that adopted position instead of returning 3021.
 
 The trailing `ack` byte is mandatory on both write commands. A payload without it fails to decode. Ack levels:
 

@@ -145,10 +145,11 @@ pub use manifest_publish::{
 pub use origin_recovery::{
     DropReason, DroppedBatch, FRESH_INDEX_FIRST_READ, FreshScan, LeftReason, LeftSegment,
     PartitionRecovery, PublishedSegments, RECOVERY_PLAN_BATCHES_MAX, RecoveryInstallError,
-    RecoveryPlan, RecoveryPlanError, SkipReason, SkippedObject, plan_partition, scan_fresh_objects,
-    take_leftover_segments,
+    RecoveryPlan, RecoveryPlanError, SkipReason, SkippedObject, plan_partition, read_own_positions,
+    scan_fresh_objects, take_leftover_segments,
 };
 pub use proven_batch::{ProvenBatch, ProvenBatchError};
+mod positions_publish;
 mod topic_object;
 pub use segment_chain::object_prefix;
 pub use segment_upload::{
@@ -181,6 +182,7 @@ pub use long_term_rewrite::{
     SegmentRewrite,
 };
 mod rewrite_share;
+pub use positions_publish::{LogPositions, PositionsPut, StoredPositions};
 pub use rewrite_share::{RewriteBudget, RewriteClock};
 pub use topic_object::{
     ExecutorTopicObjects, TOPIC_OBJECT_RETRY, TopicObjectOutcome, TopicObjects, delete_topic,

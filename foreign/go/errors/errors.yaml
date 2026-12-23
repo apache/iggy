@@ -825,7 +825,7 @@
       type: string
 - name: TooManyConsumerOffsets
   code: 3024
-  format: "consumer offset limit reached for partition, raise [partition] consumer_offsets_max"
+  format: "consumer offset limit reached for partition (raise [partition] consumer_offsets_max for local offsets; geo and shadow partitions hold at most 4096 positions per consumer kind)"
   fields: []
 - name: PartitionIdSpaceExhausted
   code: 3013

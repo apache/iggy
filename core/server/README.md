@@ -874,19 +874,24 @@ to `max_attempts` in all. A create-only put whose body the node holds in
 memory, a fresh object or a long-term segment, is sent again the same way,
 and each of its requests counts, a second attempt too. The shard does not
 upload a fresh object again after these attempts. An
-overwrite, such as a positions object or a topic object, or a replace
-conditional on an etag, such as a manifest, is sent
-again only when its request never left the node, for example when the
+overwrite, such as a topic object, or a conditional replace, such as a
+manifest or a positions object, is sent
+again at the transport layer only when its request never left the node, for example when the
 connection was refused or the name lookup or TLS handshake failed. An attempt
-that may have reached the store can land after a later overwrite of the same
-key and roll it back, so any other failure of an overwrite goes to the caller.
+that may have reached the store can land after a later put of the same
+key and roll it back, so any other failure goes to the caller. Positions
+objects upload with `IfAbsent` when no etag is known yet and `IfMatch` over
+the last stored etag otherwise; after a failed condition, the publisher runs a
+separate read of the object, merges any partitions the node does not lead in
+this round, and retries the conditional put up to three attempts.
 Every attempt of one put carries the same `put-id` entry in the object's user
 metadata. An attempt at a create-only put,
 a fresh object or a long-term segment, is given up when the store takes no
 64 KiB piece of its body for `put_attempt_stall_timeout`, 1 second by default,
 or gives no answer for `put_attempt_answer_timeout`, 5 seconds by default,
 after the last piece. A create that lands late finds the object and stores
-nothing. An attempt at an overwrite, such as a manifest or a positions object,
+nothing. An attempt at an overwrite or conditional replace, such as a manifest
+or a positions object,
 waits `progress_timeout` in both cases instead, because one cut early could
 land after a later put of other bytes. When the store refuses a create-only
 put after an attempt that may have reached it, the shard reads the object's
@@ -1557,6 +1562,9 @@ Each shard exports:
 - `geo_positions_commits_confirmed_total` and
   `geo_positions_commits_uncertain_total` count the group offset stores
   answered once their positions were stored, and the ones answered with 57.
+- `geo_positions_commits_refused_total` counts the ones answered with
+  `TooManyConsumerOffsets` (3024), because their partition holds as many
+  positions as it can.
 - `geo_positions_resume_waiting` is 1 while group polls on the shard wait for
   the peers' positions after a start.
 

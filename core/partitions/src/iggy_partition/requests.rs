@@ -427,6 +427,23 @@ where
         let offset_blocked = consumer_offset.is_some_and(|(kind, id, offset, _)| {
             self.consumer_offset_is_blocked(kind, id, offset, true)
         });
+        if let Some((kind, consumer_id, _, _)) = consumer_offset
+            && ((message.header().operation == Operation::DeleteConsumerOffset
+                && self.geo_delete_blocked_by_adoption(kind, consumer_id))
+                || (message.header().operation == Operation::StoreConsumerOffset
+                    && kind == ConsumerKind::Consumer
+                    && self.geo_plain_consumer_store_blocked(consumer_id)))
+        {
+            Self::send_partition_deny_or_log(
+                consensus,
+                message.header(),
+                IggyError::TransientNotAccepted.as_code(),
+                "geo position change waiting on adoption or bind",
+                reply.take(),
+            )
+            .await;
+            return ControlFlow::Break(());
+        }
         self.refuse_invalid_offset_change(&message, reply, consumer_offset, offset_blocked)
             .await?;
 
@@ -1489,6 +1506,8 @@ where
                 message.header().operation,
                 Operation::StoreConsumerOffset | Operation::DeleteConsumerOffset,
             )
+            && !(message.header().operation == Operation::DeleteConsumerOffset
+                && self.has_geo_delete_effect(kind, consumer_id))
         {
             ControlFlow::Continue(Disposition::NoAck {
                 request_header: Box::new(*message.header()),

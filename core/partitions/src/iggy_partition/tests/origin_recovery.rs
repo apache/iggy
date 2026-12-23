@@ -22,11 +22,15 @@ use super::placed_batches::{
     placed_segment_prepare, placed_segment_size, placing_backup_with_wal, stored_offsets,
 };
 use super::*;
+use crate::geo_positions::GeoEntry;
 use crate::origin_recovery::{RecoveryInstallError, RecoveryPlan};
 use crate::segment_chain::object_prefix;
 use iggy_binary_protocol::batch::{BatchHeader, BatchProducer};
 use iggy_binary_protocol::placement::{PlacedBatch, Placement};
-use iggy_object_store::{ManifestSegment, PartitionManifest, SEGMENT_HASH_LEN};
+use iggy_object_store::{
+    GeoPosition, ManifestSegment, PartitionManifest, PositionHolder, PositionValue,
+    SEGMENT_HASH_LEN,
+};
 
 const NOW: u64 = 1_700_000_000_000_000;
 /// The manifest of the retired cluster lists offsets 0 through 9.
@@ -97,6 +101,7 @@ fn plan_of<B: MessageBus, SB: SuperblockStore>(partition: &IggyPartition<B, SB>)
             recovered_batch(FLOOR + 2, None),
             recovered_batch(FLOOR + 3, BatchProducer::new(42, 1, 0)),
         ],
+        positions: BTreeMap::new(),
     }
 }
 
@@ -330,4 +335,39 @@ async fn reopen(config: &PartitionsConfig, directory: &str) -> IggyPartition<Rec
         crate::largest_legal_job_charge().unwrap(),
     );
     partition
+}
+
+#[compio::test]
+async fn given_a_plan_with_consumer_positions_when_installing_should_hold_them_after_a_restart() {
+    let root = tempfile::tempdir().unwrap();
+    let (config, mut partition) = Box::pin(empty_partition(root.path())).await;
+    let directory = config.get_partition_path(1, 1, 0);
+    let mut plan = plan_of(&partition);
+    let position = GeoPosition {
+        reset: 1,
+        value: PositionValue::Offset(FLOOR + 3),
+    };
+    let holder = PositionHolder::Group("billing".to_owned());
+    plan.positions = BTreeMap::from([(holder.clone(), position)]);
+
+    Box::pin(partition.install_recovery_plan(&config, &plan))
+        .await
+        .unwrap();
+    Box::pin(settle_partition_io(&mut partition, &config)).await;
+    let unbound = GeoEntry {
+        position,
+        bound: None,
+        base: None,
+    };
+    let installed = partition.geo_positions().unwrap().get(&holder).copied();
+    hold_wal_writer(partition.persistence.as_ref().unwrap()).await;
+    drop(partition);
+    let partition = Box::pin(reopen(&config, &directory)).await;
+
+    assert_eq!(installed, Some(unbound));
+    assert_eq!(
+        partition.geo_positions().unwrap().get(&holder),
+        Some(&unbound)
+    );
+    assert_eq!(partition.long_term_floor(), Some(FLOOR));
 }

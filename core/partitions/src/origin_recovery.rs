@@ -45,6 +45,9 @@
 //! Only objects of the self-describing format count. One of the format
 //! before, or of another cluster, is reported and skipped.
 //!
+//! The retired cluster's nodes also left the positions that its consumers
+//! stored. They come back with the plan, see [`RecoveryPlan::positions`].
+//!
 //! The result is a [`RecoveryPlan`] per partition, which the rebuilt cluster
 //! stores before any node builds the partition. Each replica then installs
 //! the same plan into its empty partition, as a state transfer installs
@@ -59,21 +62,28 @@ use consensus::StateArtifact;
 use consensus::state_manifest::artifact_kind;
 use iggy_binary_protocol::batch::{BATCH_HEADER_SIZE, BatchHeader, BatchProducer};
 use iggy_binary_protocol::placement::{PLACED_BATCH_SIZE, PlacedBatch, Placement};
+use iggy_common::ConsumerKind;
 use iggy_object_store::{
     FreshBatchRow, FreshDirectoryRow, FreshIndex, FreshObjectError, FreshObjectId, FreshProofRow,
-    KeyLayout, ListRequest, ManifestError, ObjectPrefix, ObjectStore, ObjectStoreError,
-    PartitionManifest, PutBody, PutMode, PutOptions, UserMetadata,
+    GeoLog, GeoPosition, KeyLayout, ListRequest, ManifestError, ObjectPrefix, ObjectStore,
+    ObjectStoreError, PartitionManifest, PositionHolder, PositionValue, PositionsObject, PutBody,
+    PutMode, PutOptions, UserMetadata,
 };
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
 use server_common::sharding::IggyNamespace;
+use tracing::warn;
 
 use crate::IggyPartition;
+use crate::geo_positions::{
+    GEO_POSITIONS_MACHINE, GEO_POSITIONS_PER_KIND_MAX, GeoPositions, has_ended, offset_kind,
+};
 use crate::long_term::{LONG_TERM_LOG_MACHINE, LongTermLog};
+use crate::positions_publish::LogPositions;
 use crate::producer_state::{ProducerTable, StampedBatch};
 use crate::proven_batch::ProvenBatch;
 use crate::segment_chain::object_prefix;
-use crate::state_machine::{PartitionStateMachine, StateMachineSnapshot};
+use crate::state_machine::{MachineId, PartitionStateMachine, StateMachineSnapshot};
 use crate::state_transfer::{
     PartitionInstallError, PartitionInstallOutcome, PartitionTransferUnavailable, SpillError,
 };
@@ -90,6 +100,9 @@ pub const FRESH_INDEX_FIRST_READ: u64 = 64 * 1024;
 pub const RECOVERY_PLAN_BATCHES_MAX: usize = 4 * 1024 * 1024;
 
 const PLAN_MAGIC: u64 = u64::from_le_bytes(*b"IGGYRPL1");
+/// A plan with consumer positions. One without them keeps the format that
+/// earlier builds read.
+const PLAN_WITH_POSITIONS_MAGIC: u64 = u64::from_le_bytes(*b"IGGYRPL2");
 const PLAN_HEADER_LEN: usize = 8 + 16 + 4 * 8 + 8;
 const PLAN_CHECKSUM_LEN: usize = 4;
 
@@ -138,6 +151,9 @@ pub struct PartitionRecovery {
     pub taken_back: usize,
     /// As [`PublishedSegments::left`].
     pub left: Vec<LeftSegment>,
+    /// How many consumers stored an offset at or past the cutover and go
+    /// back to it.
+    pub positions_moved_back: usize,
 }
 
 /// A batch of the retired cluster that the recovery does not take.
@@ -225,6 +241,10 @@ pub enum RecoveryPlanError {
     /// The proven range ends at this offset, where no batch ends.
     #[error("the plan's proven range ends at {0}, which is not where a batch ends")]
     ProvenEnd(u64),
+    /// The consumer positions do not decode, or one is at or past the
+    /// cutover.
+    #[error("the plan's consumer positions do not decode or pass its cutover")]
+    Positions,
 }
 
 /// What one replica installs into its empty partition: see the module docs.
@@ -242,6 +262,9 @@ pub struct RecoveryPlan {
     /// The batches from the manifest's floor on, proven first, each starting
     /// where the one before it ends.
     pub batches: Vec<PlacedBatch>,
+    /// The positions that consumers of the partition stored in the retired
+    /// cluster, see [`PartitionRecovery::take_positions`].
+    pub positions: BTreeMap<PositionHolder, GeoPosition>,
 }
 
 /// Why a partition does not install a recovery plan.
@@ -323,6 +346,84 @@ pub async fn scan_fresh_objects<S: ObjectStore>(
         continuation = page.next;
         if continuation.is_none() {
             return Ok(scan);
+        }
+    }
+}
+
+/// The positions that the nodes of the cluster `origin` stored of its own logs.
+///
+/// Of each consumer it keeps the highest over the objects under the root of
+/// `layout`. An object that does not decode is left out: no peer reads it
+/// either.
+///
+/// # Errors
+/// The store's error for a listing or a read that failed.
+pub async fn read_own_positions<S: ObjectStore>(
+    store: &S,
+    layout: &KeyLayout,
+    origin: &str,
+) -> Result<BTreeMap<GeoLog, LogPositions>, ObjectStoreError> {
+    let prefix = layout.positions_prefix();
+    let mut logs: BTreeMap<GeoLog, LogPositions> = BTreeMap::new();
+    let mut continuation: Option<String> = None;
+    loop {
+        let request = ListRequest::new(&prefix);
+        let request = continuation
+            .as_deref()
+            .map_or(request, |continuation| request.after(continuation));
+        let page = store.list(&request).await?;
+        for listed in &page.objects {
+            let Some(key) = layout
+                .parse_positions_key(&listed.key)
+                .filter(|key| key.log.origin == origin)
+            else {
+                continue;
+            };
+            let max_len = iggy_object_store::MAX_POSITIONS_OBJECT_LEN as u64;
+            let read = match store.get_range(&listed.key, 0..max_len + 1).await {
+                Ok(read) => read,
+                Err(
+                    ObjectStoreError::NotFound { .. }
+                    | ObjectStoreError::InvalidRange { start: 0, .. },
+                ) => continue,
+                Err(error) => return Err(error),
+            };
+            if read.size > max_len {
+                warn!(
+                    key = listed.key,
+                    size = read.size,
+                    limit = iggy_object_store::MAX_POSITIONS_OBJECT_LEN,
+                    "an object of consumer positions of the retired cluster exceeds the size \
+                     limit, so its consumers start from what the other objects and the peers hold"
+                );
+                continue;
+            }
+            let object = match PositionsObject::decode_under(&key, &read.bytes) {
+                Ok(object) => object,
+                Err(error) => {
+                    warn!(
+                        key = listed.key,
+                        %error,
+                        "an object of consumer positions of the retired cluster does not decode, \
+                         so its consumers start from what the other objects and the peers hold"
+                    );
+                    continue;
+                }
+            };
+            let log = logs.entry(key.log).or_default();
+            for (partition_id, positions) in object.partitions {
+                let partition = log.entry(partition_id).or_default();
+                for (holder, position) in positions {
+                    let _: &mut GeoPosition = partition
+                        .entry(holder)
+                        .and_modify(|held| *held = (*held).max(position))
+                        .or_insert(position);
+                }
+            }
+        }
+        continuation = page.next;
+        if continuation.is_none() {
+            return Ok(logs);
         }
     }
 }
@@ -469,11 +570,13 @@ pub fn plan_partition(
             manifest,
             proven_end,
             batches,
+            positions: BTreeMap::new(),
         },
         dropped,
         conflict_at: walk.conflict_at,
         taken_back,
         left,
+        positions_moved_back: 0,
     })
 }
 
@@ -810,6 +913,31 @@ fn namespace_of(prefix: &ObjectPrefix) -> u64 {
 }
 
 impl PartitionRecovery {
+    /// Give the partition `positions`, those its consumers stored in the
+    /// retired cluster.
+    ///
+    /// The rebuilt partition gives the offsets from the cutover on to other
+    /// messages. So a native consumer or group that stored `cutover` or above
+    /// goes back to the last offset below the cutover, one reset higher, while
+    /// an external group (Kafka, which stores the next offset to read) keeps
+    /// `cutover` itself and moves anything above `cutover` back to `cutover`,
+    /// one reset higher.
+    pub fn take_positions(&mut self, mut positions: BTreeMap<PositionHolder, GeoPosition>) {
+        cap_positions_per_kind(&mut positions);
+        let cutover = self.plan.cutover();
+        self.positions_moved_back = 0;
+        for (holder, position) in &mut positions {
+            if is_past_cutover(holder, *position, cutover) {
+                *position = GeoPosition {
+                    reset: position.reset.saturating_add(1),
+                    value: cutover_value(holder, cutover),
+                };
+                self.positions_moved_back += 1;
+            }
+        }
+        self.plan.positions = positions;
+    }
+
     /// How many of the plan's batches proofs name.
     #[must_use]
     pub fn proven_batches(&self) -> usize {
@@ -853,11 +981,12 @@ impl RecoveryPlan {
         )
     }
 
-    /// Whether the plan gives the partition anything: a segment or a
-    /// batch.
+    /// Whether the plan gives the partition anything: a segment, a batch or
+    /// a consumer position.
     #[must_use]
     pub fn holds_anything(&self) -> bool {
         self.cutover() > 0
+            || !self.positions.is_empty()
             || self
                 .manifest
                 .as_ref()
@@ -868,7 +997,8 @@ impl RecoveryPlan {
     /// topic_id u64 | partition_id u64 | created_revision u64 | proven_end
     /// u64 | manifest length u32 | manifest | batch count u32 | placed
     /// batches | crc32c u32`, little-endian. A manifest length of zero is no
-    /// manifest.
+    /// manifest. A plan with positions starts with `"IGGYRPL2"` and holds
+    /// them after the batches, as [`GeoPositions`] snapshots its entries.
     ///
     /// # Errors
     /// What [`Self::decode`] would refuse of these fields.
@@ -878,15 +1008,26 @@ impl RecoveryPlan {
             .manifest
             .as_ref()
             .map_or_else(Vec::new, PartitionManifest::encode);
+        let positions =
+            (!self.positions.is_empty()).then(|| GeoPositions::unbound(&self.positions));
+        let positions_len = positions
+            .as_ref()
+            .map_or(0, PartitionStateMachine::snapshot_size);
         let mut bytes = Vec::with_capacity(
             PLAN_HEADER_LEN
                 + 4
                 + manifest.len()
                 + 4
                 + self.batches.len() * PLACED_BATCH_SIZE
+                + positions_len
                 + PLAN_CHECKSUM_LEN,
         );
-        bytes.extend_from_slice(&PLAN_MAGIC.to_le_bytes());
+        let magic = if positions.is_none() {
+            PLAN_MAGIC
+        } else {
+            PLAN_WITH_POSITIONS_MAGIC
+        };
+        bytes.extend_from_slice(&magic.to_le_bytes());
         bytes.extend_from_slice(&self.retired_cluster_uid.to_le_bytes());
         for value in [
             self.prefix.stream_id,
@@ -909,6 +1050,9 @@ impl RecoveryPlan {
             bytes.resize(start + PLACED_BATCH_SIZE, 0);
             batch.encode_into(&mut bytes[start..]);
         }
+        if let Some(positions) = positions {
+            positions.snapshot_into(&mut bytes);
+        }
         let checksum = crc32c::crc32c(&bytes);
         bytes.extend_from_slice(&checksum.to_le_bytes());
         Ok(bytes)
@@ -924,7 +1068,7 @@ impl RecoveryPlan {
             .ok_or_else(truncated)?;
         let mut fields = PlanFields(body);
         let magic = fields.u64().ok_or_else(truncated)?;
-        if magic != PLAN_MAGIC {
+        if magic != PLAN_MAGIC && magic != PLAN_WITH_POSITIONS_MAGIC {
             return Err(RecoveryPlanError::UnsupportedVersion(magic));
         }
         let stored = u32::from_le_bytes(*checksum);
@@ -954,7 +1098,12 @@ impl RecoveryPlan {
         }
         let batches_len = count.checked_mul(PLACED_BATCH_SIZE).ok_or_else(truncated)?;
         let batches = fields.take(batches_len).ok_or_else(truncated)?;
-        if !fields.0.is_empty() {
+        let mut positions = GeoPositions::default();
+        if magic == PLAN_WITH_POSITIONS_MAGIC {
+            positions
+                .restore(fields.0)
+                .map_err(|_| RecoveryPlanError::Positions)?;
+        } else if !fields.0.is_empty() {
             return Err(truncated());
         }
         let mut decoded = Vec::with_capacity(count);
@@ -972,6 +1121,11 @@ impl RecoveryPlan {
             manifest,
             proven_end,
             batches: decoded,
+            positions: positions
+                .entries()
+                .iter()
+                .map(|(holder, entry)| (holder.clone(), entry.position))
+                .collect(),
         };
         plan.check()?;
         Ok(plan)
@@ -1083,6 +1237,20 @@ impl RecoveryPlan {
         if !proven_at_boundary {
             return Err(RecoveryPlanError::ProvenEnd(self.proven_end));
         }
+        if self
+            .positions
+            .iter()
+            .any(|(holder, position)| is_past_cutover(holder, *position, next))
+            || ConsumerKind::ALL.into_iter().any(|kind| {
+                self.positions
+                    .keys()
+                    .filter(|holder| offset_kind(holder) == kind)
+                    .count()
+                    > GEO_POSITIONS_PER_KIND_MAX
+            })
+        {
+            return Err(RecoveryPlanError::Positions);
+        }
         Ok(())
     }
 }
@@ -1119,8 +1287,8 @@ where
     /// not yet serve any frame. Every replica installs the same plan, so the
     /// group starts from the same state at op 0: the manifest's segments as
     /// the long-term log, the plan's batches as committed placed batches, the
-    /// producers those batches name, and the next offset at the plan's
-    /// cutover.
+    /// producers those batches name, the consumer positions, and the next
+    /// offset at the plan's cutover.
     ///
     /// # Errors
     /// See [`RecoveryInstallError`].
@@ -1149,7 +1317,7 @@ where
             .offsets_wire_snapshot()
             .map_err(RecoveryInstallError::Snapshot)?;
         offsets.next_offset = plan.cutover();
-        offsets.machines = long_term_snapshot(plan)?;
+        offsets.machines = machines_of(plan)?;
         offsets.producers = producers_of(&plan.batches);
         let mut staged = Vec::new();
         if !plan.batches.is_empty() {
@@ -1178,24 +1346,81 @@ where
 }
 
 /// The machines of a partition whose long-term log lists the plan's
-/// manifest, at op 0. `None` without a segment.
-fn long_term_snapshot(
-    plan: &RecoveryPlan,
-) -> Result<Option<StateMachineSnapshot>, RecoveryInstallError> {
-    let Some(manifest) = plan
+/// manifest and whose consumers have its positions, at op 0. `None` for a
+/// plan with neither.
+fn machines_of(plan: &RecoveryPlan) -> Result<Option<StateMachineSnapshot>, RecoveryInstallError> {
+    let mut long_term = Vec::new();
+    let mut positions = Vec::new();
+    let mut parts: Vec<(MachineId, &[u8])> = Vec::new();
+    if let Some(manifest) = plan
         .manifest
         .as_ref()
         .filter(|manifest| !manifest.segments.is_empty())
-    else {
-        return Ok(None);
-    };
-    let log = LongTermLog::listing(&manifest.segments).ok_or(RecoveryInstallError::LongTermLog)?;
-    let mut state = Vec::new();
-    log.snapshot_into(&mut state);
-    Ok(Some(StateMachineSnapshot::from_parts(
-        0,
-        &[(LONG_TERM_LOG_MACHINE, &state)],
-    )))
+    {
+        LongTermLog::listing(&manifest.segments)
+            .ok_or(RecoveryInstallError::LongTermLog)?
+            .snapshot_into(&mut long_term);
+        parts.push((LONG_TERM_LOG_MACHINE, &long_term));
+    }
+    if !plan.positions.is_empty() {
+        GeoPositions::unbound(&plan.positions).snapshot_into(&mut positions);
+        parts.push((GEO_POSITIONS_MACHINE, &positions));
+    }
+    Ok((!parts.is_empty()).then(|| StateMachineSnapshot::from_parts(0, &parts)))
+}
+
+/// Whether `position` of `holder` is past `cutover`, the partition's next
+/// offset. Native consumers and groups store the last offset they read, so
+/// `cutover` itself names a lost message; external groups (Kafka) store the
+/// next offset to read, so `cutover` is caught up, including 0 on an empty
+/// log.
+const fn is_past_cutover(holder: &PositionHolder, position: GeoPosition, cutover: u64) -> bool {
+    match (holder, position.value) {
+        (PositionHolder::ExternalGroup(_), PositionValue::Offset(stored)) => stored > cutover,
+        (_, PositionValue::Offset(stored)) => stored >= cutover,
+        _ => false,
+    }
+}
+
+/// The position value at `cutover` for `holder` when moving a position back.
+const fn cutover_value(holder: &PositionHolder, cutover: u64) -> PositionValue {
+    match holder {
+        PositionHolder::ExternalGroup(_) => PositionValue::Offset(cutover),
+        PositionHolder::Group(_) | PositionHolder::Consumer(_) => {
+            PositionValue::of_offset(cutover.checked_sub(1))
+        }
+    }
+}
+
+/// Keep at most [`GEO_POSITIONS_PER_KIND_MAX`] holders of each kind when
+/// merging the objects of several nodes of the retired cluster. Ended entries
+/// leave first, then the lowest positions, so live consumers and those past
+/// the cutover stay.
+fn cap_positions_per_kind(positions: &mut BTreeMap<PositionHolder, GeoPosition>) {
+    if positions.len() <= GEO_POSITIONS_PER_KIND_MAX {
+        return;
+    }
+    for kind in ConsumerKind::ALL {
+        let count = positions
+            .keys()
+            .filter(|holder| offset_kind(holder) == kind)
+            .count();
+        if count <= GEO_POSITIONS_PER_KIND_MAX {
+            continue;
+        }
+        let mut by_drop_order: Vec<(bool, GeoPosition, PositionHolder)> = positions
+            .iter()
+            .filter(|(holder, _)| offset_kind(holder) == kind)
+            .map(|(holder, position)| (!has_ended(holder, *position), *position, holder.clone()))
+            .collect();
+        by_drop_order.sort_unstable();
+        for (_, _, holder) in by_drop_order
+            .into_iter()
+            .take(count - GEO_POSITIONS_PER_KIND_MAX)
+        {
+            let _: Option<GeoPosition> = positions.remove(&holder);
+        }
+    }
 }
 
 /// The producer table that committing `batches` in order leaves.

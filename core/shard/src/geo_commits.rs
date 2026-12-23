@@ -70,7 +70,7 @@ use partitions::TopicObjects;
 use server_common::Message;
 use server_common::sharding::IggyNamespace;
 
-use crate::geo_positions::{PartitionPositions, partition_log};
+use crate::geo_positions::{GeoSlotReservation, PartitionPositions, partition_log};
 use crate::shards_table::ShardsTable;
 use crate::{IggyShard, LifecycleFrame, Sender, ShardFrame, TaggedSender};
 
@@ -97,6 +97,9 @@ pub enum CommitAnswer {
     /// `TransientNotCommitted`: the commit stands, and the store may not
     /// hold its position.
     Uncertain,
+    /// `TooManyConsumerOffsets`: the partition's table is full, so the store
+    /// never holds its position. The commit stands in this cluster.
+    Refused,
 }
 
 /// Where a held commit stands, as the shard finds it.
@@ -110,6 +113,8 @@ pub enum CommitCheck {
     GroupGone,
     /// No round stores its log any more: its shadow topic detached.
     LogGone,
+    /// The full table of its partition takes no entry for its reader.
+    NoRoom,
 }
 
 /// The commits whose replies wait for their positions to be stored, by
@@ -264,8 +269,9 @@ impl<R> HeldCommits<R> {
     }
 
     /// Take the commits that wait no longer: those held for `timeout` or
-    /// more, and those that `check` finds not led here, of a deleted group
-    /// or of a log no round stores, with their answers.
+    /// more, and those that `check` finds not led here, of a deleted group,
+    /// of a log no round stores or without room in their partition's table,
+    /// with their answers.
     pub fn expire(
         &mut self,
         now: u64,
@@ -279,6 +285,7 @@ impl<R> HeldCommits<R> {
                 let answer = match check(*namespace, commit.created_revision, commit.reader) {
                     CommitCheck::NotLed => Some(CommitAnswer::Uncertain),
                     CommitCheck::GroupGone | CommitCheck::LogGone => Some(CommitAnswer::Committed),
+                    CommitCheck::NoRoom => Some(CommitAnswer::Refused),
                     CommitCheck::Waiting if now.saturating_sub(commit.since) >= timeout => {
                         Some(CommitAnswer::Uncertain)
                     }
@@ -574,17 +581,22 @@ pub struct HeldReply {
     request: RoutedRequestHeader,
     committed: Message<GenericHeader>,
     reply: SubmitReply,
+    /// Keeps the holder's geo slot reserved until this commit is answered.
+    _slot_reservation: Option<GeoSlotReservation>,
 }
 
 impl HeldReply {
     fn answer(self, answer: CommitAnswer) {
-        let message = match answer {
-            CommitAnswer::Committed => self.committed,
-            CommitAnswer::Uncertain => build_deny_reply_from_request_header(
-                &self.request,
-                IggyError::TransientNotCommitted.as_code(),
-            )
-            .into_generic(),
+        let error = match answer {
+            CommitAnswer::Committed => None,
+            CommitAnswer::Uncertain => Some(IggyError::TransientNotCommitted),
+            CommitAnswer::Refused => Some(IggyError::TooManyConsumerOffsets),
+        };
+        let message = match error {
+            Some(error) => {
+                build_deny_reply_from_request_header(&self.request, error.as_code()).into_generic()
+            }
+            None => self.committed,
         };
         // The only send on this channel of one slot: an error means that the
         // requester stopped waiting.
@@ -609,11 +621,23 @@ pub struct GeoCommitHold {
     created_revision: u64,
     request: RoutedRequestHeader,
     own: TaggedSender,
+    slot_reservation: Option<GeoSlotReservation>,
 }
 
 impl GeoCommitHold {
+    /// Attach the pre-admission geo slot reservation so it stays held until
+    /// this commit is answered.
+    pub(crate) fn with_reservation(mut self, reservation: Option<GeoSlotReservation>) -> Self {
+        self.slot_reservation = reservation;
+        self
+    }
+
+    /// The partition whose log the store commits to.
+    pub(crate) const fn namespace(&self) -> IggyNamespace {
+        self.namespace
+    }
+
     /// The reader whose store the hold waits for.
-    #[cfg(test)]
     pub(crate) const fn reader(&self) -> HeldReader {
         self.reader
     }
@@ -637,6 +661,7 @@ impl GeoCommitHold {
                 request: self.request,
                 committed: committed.into_generic(),
                 reply,
+                _slot_reservation: self.slot_reservation,
             },
         })));
         if self.own.try_send(frame).is_err() {
@@ -745,6 +770,7 @@ where
             created_revision,
             request: *header,
             own: self.senders.get(self.id as usize)?.clone(),
+            slot_reservation: None,
         })
     }
 
@@ -885,14 +911,20 @@ where
                     if !led {
                         return CommitCheck::NotLed;
                     }
-                    *readers
+                    let check = *readers
                         .entry((
                             namespace.stream_id(),
                             namespace.topic_id(),
                             reader.kind.index(),
                             reader.id,
                         ))
-                        .or_insert_with(|| self.geo_commit_check(namespace, reader, origin))
+                        .or_insert_with(|| self.geo_commit_check(namespace, reader, origin));
+                    if check == CommitCheck::Waiting
+                        && self.geo_table_refuses(namespace, reader.kind, reader.id)
+                    {
+                        return CommitCheck::NoRoom;
+                    }
+                    check
                 },
             )
         };
@@ -1153,6 +1185,18 @@ mod tests {
         });
 
         assert_eq!(answers, [("gone", CommitAnswer::Committed)]);
+        assert_eq!(held.len(), 0);
+    }
+
+    #[test]
+    fn given_a_full_table_when_expiring_should_refuse_the_commit_without_the_timeout() {
+        let mut held = held(&[(0, BILLING, 0, "refused")]);
+
+        let answers = held.expire(MS, micros(COMMIT_HOLD_TIMEOUT), |_, _, _| {
+            CommitCheck::NoRoom
+        });
+
+        assert_eq!(answers, [("refused", CommitAnswer::Refused)]);
         assert_eq!(held.len(), 0);
     }
 

@@ -1047,6 +1047,11 @@ impl ShardMetrics {
             self.geo_positions_commits_uncertain_total.clone(),
         );
         registry.register(
+            "geo_positions_commits_refused",
+            "Offset stores of consumers on geo and shadow partitions refused, the position tables of their partitions full",
+            self.geo_positions_commits_refused_total.clone(),
+        );
+        registry.register(
             "geo_positions_resume_waiting",
             "1 while group polls of geo and shadow partitions here wait for every geo peer's positions after a start",
             self.geo_positions_resume_waiting.clone(),

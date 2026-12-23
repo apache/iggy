@@ -61,7 +61,7 @@ use server_common::sharding::IggyNamespace;
 use shard::geo_link_positions::{
     LinkLocalLog, LinkLog, LinkPositions, from_wire, link_logs, topic_link_log,
 };
-use shard::geo_positions::{LogPositions, PeerPositions};
+use shard::geo_positions::{LogPositions, PeerPositions, PeerPositionsSource, outdated};
 use shard::peer_links::{LinkUnusable, VerifiedLink};
 use shard::shards_table::PartitionShards;
 use tracing::{debug, info, warn};
@@ -672,7 +672,7 @@ impl State {
                         metrics.record_peer_position_request(&peer, "link", false);
                     }
                     self.note_other_cluster(&peer, &pass.other_cluster);
-                    hand_out(shard, &peer, &pass.covered, &logs, place.partition_shards);
+                    hand_out(shard, &peer, &pass, &logs, place.partition_shards);
                     let _: Option<NodeAnswers> = self.answers.insert(peer, pass.answers);
                 }
                 Err(error) => {
@@ -730,11 +730,11 @@ impl State {
 }
 
 /// Hand every shard the positions of the peer `origin` for the partitions it
-/// owns of the logs in `covered`.
+/// owns of the logs that `pass` covered.
 fn hand_out<B, MJ, S, SB>(
     shard: &ShellShard<B, MJ, S, SB>,
     origin: &str,
-    covered: &BTreeMap<LinkLog, LogPositions>,
+    pass: &PeerPass,
     logs: &[LinkLocalLog],
     partition_shards: PartitionShards,
 ) where
@@ -746,10 +746,13 @@ fn hand_out<B, MJ, S, SB>(
 {
     type Owned = Vec<(IggyNamespace, u64, BTreeMap<PositionHolder, GeoPosition>)>;
     let mut by_shard: Vec<Owned> = vec![Vec::new(); usize::from(partition_shards.shard_count())];
+    let mut lowest: Vec<BTreeMap<_, _>> = vec![BTreeMap::new(); by_shard.len()];
     for linked in logs {
-        let Some(positions) = covered.get(&linked.link) else {
+        let Some(positions) = pass.covered.get(&linked.link) else {
             continue;
         };
+        let answers = answers_of(&pass.answers, &linked.link).map(|(_, (_, answer))| answer);
+        let mut outdated = outdated(answers);
         for (partition_id, namespace, created_revision) in &linked.local.partitions {
             let owner = partition_shards.shard_for(namespace);
             if let Some(owned) = by_shard.get_mut(usize::from(owner)) {
@@ -759,9 +762,14 @@ fn hand_out<B, MJ, S, SB>(
                     positions.get(partition_id).cloned().unwrap_or_default(),
                 ));
             }
+            if let Some(lowest) = lowest.get_mut(usize::from(owner))
+                && let Some(outdated) = outdated.remove(partition_id)
+            {
+                let _: Option<BTreeMap<_, _>> = lowest.insert(*namespace, outdated);
+            }
         }
     }
-    for (owner, partitions) in by_shard.into_iter().enumerate() {
+    for (owner, (partitions, outdated)) in by_shard.into_iter().zip(lowest).enumerate() {
         let Ok(owner) = u16::try_from(owner) else {
             continue;
         };
@@ -773,7 +781,10 @@ fn hand_out<B, MJ, S, SB>(
             PeerPositions {
                 origin: origin.to_owned(),
                 partitions,
-                linked: true,
+                outdated,
+                complete: true,
+                source: PeerPositionsSource::PeerLink,
+                again: false,
             },
         );
     }

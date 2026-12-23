@@ -827,7 +827,7 @@ struct PendingCommit {
     batch_stats: Vec<Option<CommittedBatchStats>>,
     retirements: Vec<(u64, RetireSessionsRequest)>,
     owner_install: Option<InstallConsumerGroupOwnerRequest>,
-    offset_effects: Vec<ConsumerOffsetEffect>,
+    offset_effects: Vec<(u64, ConsumerOffsetEffect)>,
     offset_batch: Vec<(usize, ConsumerOffsetPlan)>,
     /// The offset table's entry count and emptied-at op once the accepted
     /// effects publish.

@@ -176,10 +176,7 @@ impl IggyBridge {
             Ok(names) => Arc::new(names),
             Err(error) => return refused_all(commits.len(), &error),
         };
-        let storing = commits
-            .iter()
-            .any(|commit| commit.offset >= 0)
-            .then(|| Arc::new(self.group_index.storing(group)));
+        let storing = Arc::new(self.group_index.storing(group));
         // `join_all` polls each call once, in order, before any again, so calls on one slot
         // queue for it in order.
         let results = join_all(commits.iter().map(|&commit| {
@@ -191,8 +188,8 @@ impl IggyBridge {
                 context,
                 ..
             } = commit;
-            let storing = if offset >= 0 { storing.clone() } else { None };
-            let held = storing.clone();
+            let storing = Arc::clone(&storing);
+            let held = (offset >= 0).then(|| Arc::clone(&storing));
             let run = move |client: Arc<IggyClient>| async move {
                 let write = OffsetWrite {
                     topic: &topic,
@@ -202,9 +199,7 @@ impl IggyBridge {
                 };
                 let mut created = None;
                 let written = commit_on(&client, &names, write, |id| created = Some(id)).await;
-                if let Some(storing) = storing
-                    && may_have_stored(&written, created)
-                {
+                if (offset >= 0 && may_have_stored(&written, created)) || created.is_some() {
                     storing.stored(&topic, created);
                 }
                 written
@@ -1258,15 +1253,44 @@ async fn commit_on(
     let (stream_id, topic_id) = (&write.topic.stream_id, &write.topic.topic_id);
     let Ok(offset) = u64::try_from(write.offset) else {
         // A deletion takes the partition of the position, and no offset.
-        let position = Checkpoint::new(write.partition, 0, write.context);
-        return match write_with_recovery(client, deadline, || {
-            client.delete_consumer_position(consumer, stream_id, topic_id, &position)
-        })
-        .await
-        {
-            Err(
-                IggyError::ConsumerOffsetNotFound(_) | IggyError::ConsumerGroupNameNotFound(..),
-            ) => Ok(()),
+        let delete = async |context: PartitionContext| {
+            let position = Checkpoint::new(write.partition, 0, context);
+            write_with_recovery(client, deadline, || {
+                client.delete_consumer_position(consumer, stream_id, topic_id, &position)
+            })
+            .await
+        };
+        return match delete(write.context).await {
+            Err(IggyError::ConsumerOffsetNotFound(_)) => Ok(()),
+            Err(IggyError::ConsumerGroupNameNotFound(..)) => {
+                // On a geo or shadow topic, another datacenter can hold an
+                // adopted offset for the group name without a local Iggy group.
+                let adopted = match with_request_timeout(client.get_consumer_offset(
+                    consumer,
+                    stream_id,
+                    topic_id,
+                    Some(write.partition),
+                ))
+                .await
+                {
+                    Ok(found) => found,
+                    Err(BridgeError::Iggy(IggyError::ConsumerGroupNameNotFound(..))) => None,
+                    Err(error) => return Err(error),
+                };
+                if adopted.is_none() {
+                    return Ok(());
+                }
+                if let Some(id) =
+                    create_offset_group(client, stream_id, topic_id, &names.group).await?
+                {
+                    created(id);
+                }
+                let context = context_with_group(client, write).await?;
+                match delete(context).await {
+                    Err(IggyError::ConsumerOffsetNotFound(_)) => Ok(()),
+                    deleted => landed(deleted),
+                }
+            }
             deleted => landed(deleted),
         };
     };
