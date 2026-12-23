@@ -427,6 +427,123 @@ async fn given_an_unbound_adopted_consumer_offset_when_deleting_it_should_count_
     );
 }
 
+#[compio::test]
+async fn given_a_pending_adoption_when_deleting_the_same_holder_should_return_transient_not_accepted()
+ {
+    let mut primary = Primary::of(3);
+    let consumer = PositionHolder::Consumer(CONSUMER);
+    primary.adopt(&[(consumer.clone(), offset(0, 100))]).await;
+    primary.commit().await;
+    primary.fold(&[]).await;
+    primary.commit().await;
+
+    // Leave a newer peer adoption uncommitted in the journal.
+    primary.adopt(&[(consumer.clone(), offset(1, 200))]).await;
+    primary.delete(ConsumerKind::Consumer, CONSUMER).await;
+
+    assert_eq!(
+        primary.last_status(),
+        IggyError::TransientNotAccepted.as_code()
+    );
+}
+
+#[compio::test]
+async fn given_a_local_store_and_delete_between_folds_when_deleting_should_reset_the_adopted_position()
+ {
+    let mut primary = Primary::of(3);
+    let groups = [billing(false)];
+    primary.adopt(&[(holder(), offset(0, 250))]).await;
+    primary.commit().await;
+    primary.fold(&groups).await;
+    primary.commit().await;
+    install_test_owner(&mut primary.partition, u64::from(GROUP), MEMBER).await;
+
+    // Store and delete locally without folding in between.
+    primary.store(ConsumerKind::ConsumerGroup, GROUP, 260).await;
+    primary.commit().await;
+    primary.delete(ConsumerKind::ConsumerGroup, GROUP).await;
+    primary.commit().await;
+
+    assert_eq!(primary.last_status(), 0);
+    assert_eq!(
+        primary.partition.geo_group_offset(GROUP as usize),
+        None,
+        "the previous adopted offset must not return"
+    );
+    assert_eq!(
+        primary.position(&holder()),
+        GeoPosition {
+            reset: 1,
+            value: PositionValue::Unset
+        }
+    );
+}
+
+#[compio::test]
+async fn given_prepare_queue_depth_one_when_deleting_an_adopted_offset_should_commit_in_one_prepare()
+ {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut partition, replies) =
+        recording_partition_with_pipeline(0, 3, LocalPipeline::with_capacities(1, 1));
+    partition.register_builtin_state_machines().unwrap();
+    set_offset_dirs_under(&mut partition, directory.path());
+    partition.stats.increment_messages_count(LAST_OFFSET + 1);
+    partition.stats.set_current_offset(LAST_OFFSET);
+    let mut primary = Primary {
+        partition,
+        replies,
+        config: repair_config(),
+        requests: 0,
+        _directory: directory,
+    };
+
+    let consumer = PositionHolder::Consumer(CONSUMER);
+    primary.adopt(&[(consumer.clone(), offset(0, 100))]).await;
+    primary.commit().await;
+    let op_before = primary.last_op();
+
+    primary.delete(ConsumerKind::Consumer, CONSUMER).await;
+    primary.commit().await;
+
+    assert_eq!(primary.last_status(), 0);
+    assert_eq!(
+        primary.last_op(),
+        op_before + 1,
+        "reset and client receipt commit in one prepare"
+    );
+    assert_eq!(
+        primary.position(&consumer),
+        GeoPosition {
+            reset: 1,
+            value: PositionValue::Unset
+        }
+    );
+}
+
+#[compio::test]
+async fn given_an_unbound_adopted_plain_consumer_when_storing_before_bind_should_defer() {
+    let mut primary = Primary::of(3);
+    let consumer = PositionHolder::Consumer(CONSUMER);
+    primary.adopt(&[(consumer.clone(), offset(1, 5))]).await;
+    primary.commit().await;
+
+    primary.store(ConsumerKind::Consumer, CONSUMER, 80).await;
+    assert_eq!(
+        primary.last_status(),
+        IggyError::TransientNotAccepted.as_code()
+    );
+
+    primary.fold(&[]).await;
+    primary.commit().await;
+    primary.store(ConsumerKind::Consumer, CONSUMER, 80).await;
+    primary.commit().await;
+    primary.fold(&[]).await;
+    primary.commit().await;
+
+    assert_eq!(primary.last_status(), 0);
+    assert_eq!(primary.position(&consumer), offset(1, 80));
+}
+
 async fn install_unassigned_owner(primary: &mut Primary, group_id: u32) {
     let mut fence = next_test_installation(&primary.partition, u64::from(group_id), 0);
     fence.owner.session = 0;

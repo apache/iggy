@@ -61,7 +61,7 @@ use server_common::sharding::IggyNamespace;
 use shard::geo_link_positions::{
     LinkLocalLog, LinkLog, LinkPositions, from_wire, link_logs, topic_link_log,
 };
-use shard::geo_positions::{LogPositions, PeerPositions, outdated};
+use shard::geo_positions::{LogPositions, PeerPositions, PeerPositionsSource, outdated};
 use shard::peer_links::{LinkUnusable, VerifiedLink};
 use shard::shards_table::PartitionShards;
 use tracing::{debug, info, warn};
@@ -783,7 +783,7 @@ fn hand_out<B, MJ, S, SB>(
                 partitions,
                 outdated,
                 complete: true,
-                linked: true,
+                source: PeerPositionsSource::PeerLink,
                 again: false,
             },
         );

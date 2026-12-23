@@ -704,3 +704,152 @@ fn given_a_former_leader_that_restarted_when_it_stores_again_should_keep_the_pos
         BTreeSet::from([moved.partition_id(), home.partition_id()])
     );
 }
+
+#[test]
+fn given_two_concurrent_new_consumers_for_the_last_slot_when_storing_should_refuse_one_without_local_commit()
+ {
+    let mut origin = Positions::new(2, FAST);
+    let mut almost_full = full_table(at(0, 3));
+    let last_id = u32::try_from(GEO_POSITIONS_PER_KIND_MAX - 1).expect("fits u32");
+    let _: Option<GeoPosition> = almost_full.remove(&consumer(last_id));
+    origin.publish(&almost_full);
+    origin.until("the origin adopts 4095 consumers", |origin| {
+        origin.holders() == GEO_POSITIONS_PER_KIND_MAX - 1
+    });
+
+    let first_client = SimClient::new(CLIENT_ID + 1);
+    let second_client = SimClient::new(CLIENT_ID + 2);
+    for client in [&first_client, &second_client] {
+        origin.world.shell_login(ORIGIN, client);
+        origin.world.sim(ORIGIN).discover_partition_contexts(client);
+    }
+    let first_id = CONSUMER;
+    let second_id = CONSUMER + 1;
+    let first_req = first_client.store_consumer_offset(
+        origin.namespace,
+        KIND_CONSUMER,
+        first_id,
+        10,
+        AckLevel::Quorum,
+    );
+    let second_req = second_client.store_consumer_offset(
+        origin.namespace,
+        KIND_CONSUMER,
+        second_id,
+        20,
+        AckLevel::Quorum,
+    );
+    let first_num = first_req.header().request;
+    let second_num = second_req.header().request;
+    origin.world.sim_mut(ORIGIN).submit_request(
+        first_client.client_id(),
+        0,
+        first_req.into_generic(),
+    );
+    origin.world.sim_mut(ORIGIN).submit_request(
+        second_client.client_id(),
+        0,
+        second_req.into_generic(),
+    );
+
+    let (mut first_status, mut second_status) = (None, None);
+    for _ in 0..ANSWER_STEPS {
+        for reply in &origin.world.step()[ORIGIN] {
+            let header = reply.header();
+            if header.client == first_client.client_id() && header.request == first_num {
+                first_status = Some(header.status);
+            } else if header.client == second_client.client_id() && header.request == second_num {
+                second_status = Some(header.status);
+            }
+        }
+        if first_status.is_some() && second_status.is_some() {
+            break;
+        }
+    }
+
+    let winner_and_loser = match (first_status, second_status) {
+        (Some(0), Some(code)) if code == IggyError::TooManyConsumerOffsets.as_code() => {
+            (first_id, second_id)
+        }
+        (Some(code), Some(0)) if code == IggyError::TooManyConsumerOffsets.as_code() => {
+            (second_id, first_id)
+        }
+        other => panic!("expected one 0 and one 3024, got {other:?}"),
+    };
+    let (winner, loser) = winner_and_loser;
+    assert!(
+        origin.stored(&consumer(winner)).is_some(),
+        "the admitted consumer's position must reach the bucket"
+    );
+    assert_eq!(
+        origin.offset_of(PollingConsumer::Consumer(
+            usize::try_from(loser).expect("fits usize"),
+            0
+        )),
+        None,
+        "the refused consumer must not have committed locally"
+    );
+}
+
+#[test]
+fn given_a_peer_reset_when_storing_before_bind_should_defer_until_bound_and_publish_the_stored_offset()
+ {
+    let mut origin = Positions::new(
+        2,
+        PositionsPace {
+            publish_interval: Duration::from_secs(5),
+            ..FAST
+        },
+    );
+    origin.publish(&Published::from([(consumer(CONSUMER), at(1, 5))]));
+    origin.until("the origin adopts the peer reset", |origin| {
+        origin.position(&consumer(CONSUMER)) == Some(at(1, 5))
+    });
+
+    // First store while unbound is deferred so the first bind does not
+    // acknowledge 80 while publishing 5.
+    let first = origin.store(CONSUMER, 80, AckLevel::Quorum, DEFINITE_STEPS);
+    assert_eq!(first, Some(IggyError::TransientNotAccepted.as_code()));
+
+    // Wait for the triggered bind, then retry the store.
+    origin.steps(50);
+    let retried = origin.store(CONSUMER, 80, AckLevel::Quorum, ANSWER_STEPS);
+    assert_eq!(retried, Some(0));
+    assert_eq!(origin.stored(&consumer(CONSUMER)), Some(at(1, 80)));
+}
+
+#[test]
+fn given_a_restarted_crowded_partition_without_peer_views_when_an_unknown_consumer_stores_should_wait_for_peer_views()
+ {
+    let mut origin = Positions::new(2, FAST);
+    origin.publish(&full_table(DELETED_OFFSET));
+    origin.until("the origin drops consumer 0", |origin| {
+        origin.holders() > GEO_POSITIONS_PER_KIND_MAX / 2 && origin.position(&consumer(0)).is_none()
+    });
+
+    // Make the peer bucket unreadable before restart so the restarted primary
+    // has no complete peer view yet.
+    let (path, _) = origin.object_key(PEER, PEER_NODE);
+    origin.world.bucket(PEER).set_unreadable(Some(path));
+    origin.restart();
+    origin.world.shell_login(ORIGIN, &origin.client);
+
+    // Store consumer 0 with NoAck so it commits locally without waiting for a
+    // bucket reply, then advance past several publish intervals while peer
+    // views are still missing.
+    assert_eq!(origin.store(0, 5, AckLevel::NoAck, ANSWER_STEPS), Some(0));
+    origin.steps(100);
+    assert_eq!(
+        origin.position(&consumer(0)),
+        None,
+        "an unknown holder in a crowded table must not fold at reset 0 before peer views arrive"
+    );
+
+    // Once the peer bucket becomes readable, peer views arrive and consumer 0
+    // folds above the peer's remembered end.
+    origin.world.bucket(PEER).set_unreadable(None);
+    origin.until("consumer 0 folds at reset 1", |origin| {
+        origin.position(&consumer(0)) == Some(at(1, 5))
+    });
+    assert_eq!(origin.offset_of(PollingConsumer::Consumer(0, 0)), Some(5));
+}

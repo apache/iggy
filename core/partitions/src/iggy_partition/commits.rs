@@ -337,7 +337,7 @@ where
             .offset_effects
             .iter()
             .rev()
-            .find(|effect| {
+            .find(|(_, effect)| {
                 effect.pending.kind == offset.kind
                     && effect.pending.consumer_id == offset.consumer_id
             })
@@ -346,7 +346,7 @@ where
                     self.durable_consumer_offsets
                         .get(offset.kind, offset.consumer_id)
                 },
-                |effect| effect.state,
+                |(_, effect)| effect.state,
             );
         let emptied_at = pending.emptied_at.unwrap_or(pending.initial_emptied_at);
         let mut plan = self.plan_consumer_offset_effect(offset, tracked, emptied_at);
@@ -585,7 +585,7 @@ where
         if let Some(emptied_at) = plan.emptied_at {
             pending.emptied_at = Some(emptied_at);
         }
-        pending.offset_effects.push(effect);
+        pending.offset_effects.push((header.op, effect));
         pending.next_entry += 1;
         pending.phase = CommitPhase::Offsets;
         Ok(())
@@ -808,7 +808,7 @@ where
             return None;
         };
 
-        for effect in &pending.offset_effects {
+        for (_, effect) in &pending.offset_effects {
             self.publish_consumer_offset_effect(*effect);
             self.apply_consumer_offset_commit(effect.pending);
         }
@@ -853,13 +853,8 @@ where
             };
             // After the receipt, so a commit that fences never leaves the
             // machines applied past `commit_min`.
-            if header.operation == Operation::StateMachineCommand
-                && !self.apply_committed_command(header)
-            {
+            if !self.apply_post_receipt_state(header, &pending.offset_effects) {
                 return None;
-            }
-            if header.operation == Operation::StateMachineCommand {
-                self.publish_poll_visibility();
             }
             self.consensus.advance_commit_min(header.op);
             self.log.journal().inner.mark_committed(header.op);
@@ -889,6 +884,27 @@ where
             touched.set(None);
         }
         Some(committed)
+    }
+
+    /// Apply state-machine commands and geo position resets after the receipt
+    /// of `header` is retained. Returns `false` when a command fenced the
+    /// partition.
+    fn apply_post_receipt_state(
+        &mut self,
+        header: &PrepareHeader,
+        offset_effects: &[(u64, ConsumerOffsetEffect)],
+    ) -> bool {
+        if header.operation == Operation::StateMachineCommand {
+            if !self.apply_committed_command(header) {
+                return false;
+            }
+            self.publish_poll_visibility();
+        } else if header.operation == Operation::DeleteConsumerOffset
+            && let Some((_, effect)) = offset_effects.iter().find(|(op, _)| *op == header.op)
+        {
+            self.apply_geo_delete(header.op, effect.pending.kind, effect.pending.consumer_id);
+        }
+        true
     }
 
     /// Forgets the sessions that a committed retirement ended, and raises the

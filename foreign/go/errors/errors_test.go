@@ -118,7 +118,7 @@ func TestIggyError_TooManyConsumerOffsets(t *testing.T) {
 	if err.Code() != TooManyConsumerOffsetsCode {
 		t.Errorf("Code() = %v, want %v", err.Code(), TooManyConsumerOffsetsCode)
 	}
-	if err.Error() != "consumer offset limit reached for partition, raise [partition] consumer_offsets_max" {
+	if err.Error() != "consumer offset limit reached for partition (raise [partition] consumer_offsets_max for local offsets; geo and shadow partitions hold at most 4096 positions per consumer kind)" {
 		t.Errorf("Error() = %q", err.Error())
 	}
 	if !errors.Is(err, ErrTooManyConsumerOffsets) {

@@ -878,23 +878,27 @@ where
         M: RestorableMetadataStm,
         T: ShardsTable,
     {
-        if let Some(error) = self.geo_unbound_delete_refusal(&request) {
+        if let Some(error) = self.geo_unbound_write_refusal(&request) {
             let _: bool = Self::answer_partition_submit_deny(request.header(), Some(reply), &error);
             return;
         }
-        let hold = self.geo_commit_hold(&request);
-        if let Some(hold) = &hold
-            && self.geo_table_refuses(hold.namespace(), hold.reader().kind, hold.reader().id)
-        {
-            self.metrics
-                .record_geo_commit_answered(CommitAnswer::Refused);
-            let _: bool = Self::answer_partition_submit_deny(
-                request.header(),
-                Some(reply),
-                &IggyError::TooManyConsumerOffsets,
-            );
-            return;
-        }
+        let hold = match self.geo_commit_hold(&request) {
+            Some(hold) => match self.reserve_geo_position_slot(
+                hold.namespace(),
+                hold.reader().kind,
+                hold.reader().id,
+            ) {
+                Ok(reservation) => Some(hold.with_reservation(reservation)),
+                Err(error) => {
+                    self.metrics
+                        .record_geo_commit_answered(CommitAnswer::Refused);
+                    let _: bool =
+                        Self::answer_partition_submit_deny(request.header(), Some(reply), &error);
+                    return;
+                }
+            },
+            None => None,
+        };
         let sends = request.header().operation == Operation::SendMessages;
         // Counted until its reply settles, so that the shard's rewrites keep
         // to their share while it waits.

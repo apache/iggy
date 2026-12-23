@@ -692,6 +692,57 @@ fn given_more_positions_than_one_table_holds_when_taking_them_should_keep_live_c
     );
 }
 
+#[test]
+fn given_a_kafka_group_at_cutover_or_zero_on_empty_log_when_taking_positions_should_keep_it() {
+    let mut recovery = recovered();
+    let cutover = recovery.plan.cutover();
+    let caught_up = PositionHolder::ExternalGroup("kafka-caught-up".to_owned());
+    let ahead = PositionHolder::ExternalGroup("kafka-ahead".to_owned());
+    recovery.take_positions(BTreeMap::from([
+        (caught_up.clone(), offset(0, cutover)),
+        (ahead.clone(), offset(0, cutover + 5)),
+    ]));
+
+    assert_eq!(recovery.positions_moved_back, 1);
+    assert_eq!(
+        recovery.plan.positions.get(&caught_up),
+        Some(&offset(0, cutover)),
+        "Kafka stores the next offset, so cutover itself is caught up"
+    );
+    assert_eq!(
+        recovery.plan.positions.get(&ahead),
+        Some(&offset(1, cutover)),
+        "a Kafka group past cutover clamps to cutover one reset higher"
+    );
+    assert_eq!(
+        RecoveryPlan::decode(&recovery.plan.encode().unwrap()),
+        Ok(recovery.plan)
+    );
+
+    let mut empty = plan_partition(
+        RETIRED,
+        prefix(),
+        PublishedSegments::default(),
+        &FreshScan::default(),
+        true,
+    )
+    .unwrap();
+    assert_eq!(empty.plan.cutover(), 0);
+    let zero = PositionHolder::ExternalGroup("kafka-empty".to_owned());
+    empty.take_positions(BTreeMap::from([(zero.clone(), offset(0, 0))]));
+
+    assert_eq!(empty.positions_moved_back, 0);
+    assert_eq!(
+        empty.plan.positions.get(&zero),
+        Some(&offset(0, 0)),
+        "offset zero on an empty log stays offset zero for Kafka"
+    );
+    assert_eq!(
+        RecoveryPlan::decode(&empty.plan.encode().unwrap()),
+        Ok(empty.plan)
+    );
+}
+
 fn billing() -> PositionHolder {
     PositionHolder::Group("billing".to_owned())
 }

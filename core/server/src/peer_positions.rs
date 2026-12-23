@@ -57,11 +57,15 @@ use iggy_object_store::{
 };
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
+use message_bus::MessageBus;
 use metadata::impls::metadata::StreamsFrontend;
 use metadata::stm::stream::StreamsInner;
+use partitions::{LogPositions, TopicObjects};
 use server_common::Message;
 use server_common::sharding::IggyNamespace;
-use shard::geo_positions::{GeoPositionSettings, LocalLog, PeerPositions, local_logs, outdated};
+use shard::geo_positions::{
+    GeoPositionSettings, LocalLog, PeerPositions, PeerPositionsSource, local_logs, outdated,
+};
 use shard::metrics::ShardMetrics;
 use shard::peers::{IdentityBracket, SharedPeerStatus};
 use shard::shards_table::PartitionShards;
@@ -91,6 +95,9 @@ struct State {
     backoff: BTreeMap<String, (u32, u64)>,
     /// Per origin, the last object read under each key, with its etag.
     objects: BTreeMap<String, Objects>,
+    /// Last object read under each key in this cluster's own store, with its
+    /// etag.
+    own_objects: Objects,
 }
 
 type Objects = BTreeMap<String, (String, PositionsObject)>;
@@ -128,7 +135,7 @@ impl PeerPositionLister {
     #[must_use]
     pub fn new(config: &GeoConfig) -> Self {
         Self {
-            interval: (config.has_store_peers() && !config.origin.is_empty())
+            interval: (!config.origin.is_empty())
                 .then(|| micros(config.positions_poll_interval.get_duration())),
             origin: config.origin.clone(),
             state: Rc::default(),
@@ -195,67 +202,142 @@ impl PeerPositionLister {
                 status: peer.shared_status().clone(),
             });
         }
-        if reads.is_empty() {
+        let own_topic_objects = shell.topic_objects();
+        if reads.is_empty() && own_topic_objects.is_none() {
             return;
         }
+        let own_cached = std::mem::take(&mut lister_state.own_objects);
+        let own_token = scope.token();
         lister_state.running = Some(scope);
         drop(lister_state);
-        let task_shard = Rc::clone(shell);
-        let state = Rc::clone(&self.state);
-        let origin = self.origin.clone();
         // Through the bus, not the runtime directly: the simulator supplies
         // its own executor.
-        shell.bus.spawn(async move {
-            let shard = task_shard;
-            let mut failed = BTreeMap::new();
-            let mut read = Vec::new();
-            for peer in reads {
-                let peer_origin = peer.origin.clone();
-                let status = peer.status.clone();
-                let pass = peer.read(shard.metrics()).await;
-                let _: Option<bool> = failed.insert(peer_origin.clone(), !pass.listed);
-                let adopted = pass.adopted(&status);
-                let objects = if pass.listed && !adopted {
-                    debug!(
-                        origin = peer_origin,
-                        identity = ?pass.identity,
-                        "the identity object of the geo peer did not name the cluster this node \
-                         reads before and after the positions it read; the next pass reads them \
-                         again"
-                    );
-                    Objects::new()
-                } else {
-                    pass.objects
-                };
-                read.push((peer_origin, objects, adopted, pass.complete));
-            }
-            let logs = shard
-                .plane
-                .metadata()
-                .mux_stm
-                .streams()
-                .read(|inner| local_logs(inner, &origin));
-            let mut state_ref = state.borrow_mut();
-            state_ref.settle(failed, now, interval);
-            for (peer_origin, objects, adopted, complete) in read {
-                if adopted {
-                    hand_out(
-                        &shard,
-                        &peer_origin,
-                        &objects,
-                        complete,
-                        &logs,
-                        place.partition_shards,
-                    );
-                }
-                let _: Option<Objects> = state_ref.objects.insert(peer_origin, objects);
-            }
-        });
+        shell.bus.spawn(run_pass(PassContext {
+            shard: Rc::clone(shell),
+            state: Rc::clone(&self.state),
+            origin: self.origin.clone(),
+            reads,
+            own_topic_objects,
+            own_token,
+            own_cached,
+            now,
+            interval,
+            partition_shards: place.partition_shards,
+        }));
     }
 
     /// Cancel the task in flight.
     pub fn stop(&self) {
         self.state.borrow_mut().running = None;
+    }
+}
+
+/// Inputs moved into the spawned position-listing task.
+struct PassContext<E, B, MJ, S, SB>
+where
+    B: MessageBus,
+    MJ: JournalHandle,
+{
+    shard: Rc<ShellShard<B, MJ, S, SB>>,
+    state: Rc<RefCell<State>>,
+    origin: String,
+    reads: Vec<PeerRead<E>>,
+    own_topic_objects: Option<Rc<dyn TopicObjects>>,
+    own_token: TierScopeToken,
+    own_cached: Objects,
+    now: IggyTimestamp,
+    interval: u64,
+    partition_shards: PartitionShards,
+}
+
+/// Execute one peer and own-store listing pass and hand results to shards.
+async fn run_pass<E, B, MJ, S, SB>(context: PassContext<E, B, MJ, S, SB>)
+where
+    E: TierExecutor + Clone,
+    B: ShellBus + Unpin,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
+    let PassContext {
+        shard,
+        state,
+        origin,
+        reads,
+        own_topic_objects,
+        own_token,
+        own_cached,
+        now,
+        interval,
+        partition_shards,
+    } = context;
+    let mut failed = BTreeMap::new();
+    let mut read = Vec::new();
+    for peer in reads {
+        let peer_origin = peer.origin.clone();
+        let status = peer.status.clone();
+        let pass = peer.read(shard.metrics()).await;
+        let _: Option<bool> = failed.insert(peer_origin.clone(), !pass.listed);
+        let adopted = pass.adopted(&status);
+        let objects = if pass.listed && !adopted {
+            debug!(
+                origin = peer_origin,
+                identity = ?pass.identity,
+                "the identity object of the geo peer did not name the cluster this node \
+                 reads before and after the positions it read; the next pass reads them \
+                 again"
+            );
+            Objects::new()
+        } else {
+            pass.objects
+        };
+        read.push((peer_origin, objects, adopted, pass.complete));
+    }
+    let own_pass = match own_topic_objects {
+        Some(objects) => Some(read_own_store(objects, own_token, own_cached).await),
+        None => None,
+    };
+    let logs = shard
+        .plane
+        .metadata()
+        .mux_stm
+        .streams()
+        .read(|inner| local_logs(inner, &origin));
+    let mut state_ref = state.borrow_mut();
+    state_ref.settle(failed, now, interval);
+    for (peer_origin, objects, adopted, complete) in read {
+        if adopted {
+            hand_out(
+                &shard,
+                &peer_origin,
+                PeerPositionsSource::PeerStore,
+                &objects,
+                complete,
+                &logs,
+                partition_shards,
+            );
+        }
+        let _: Option<Objects> = state_ref.objects.insert(peer_origin, objects);
+    }
+    if let Some((own_objects, listed, complete)) = own_pass {
+        if listed {
+            shard.seed_own_positions(
+                own_objects
+                    .values()
+                    .map(|(etag, object)| (etag.as_str(), object)),
+            );
+            hand_out(
+                &shard,
+                &origin,
+                PeerPositionsSource::OwnStore,
+                &own_objects,
+                complete,
+                &logs,
+                partition_shards,
+            );
+        }
+        state_ref.own_objects = own_objects;
     }
 }
 
@@ -477,19 +559,90 @@ fn merged(objects: &Objects) -> HashMap<&GeoLog, BTreeMap<u32, PartitionPosition
     merged
 }
 
+/// List and read the positions objects in this cluster's own store, reusing
+/// cached objects whose etag did not change. Returns `(objects, listed,
+/// complete)`.
+async fn read_own_store(
+    topic_objects: Rc<dyn TopicObjects>,
+    token: TierScopeToken,
+    mut objects: Objects,
+) -> (Objects, bool, bool) {
+    let keys = match topic_objects.list_positions(token.clone()).await {
+        Ok(Ok(keys)) => keys,
+        Ok(Err(error)) => {
+            debug!(
+                %error,
+                "listing own consumer group positions failed"
+            );
+            return (objects, false, false);
+        }
+        Err(_) => return (objects, false, false),
+    };
+    let changed = keys.len() != objects.len()
+        || keys
+            .iter()
+            .any(|(key, etag, _)| objects.get(key).is_none_or(|(known, _)| known != etag));
+    if !changed {
+        return (objects, true, true);
+    }
+    let mut kept = Objects::new();
+    let mut complete = true;
+    for (key, etag, expected) in keys {
+        let last = objects.remove(&key);
+        if let Some((known, _)) = &last
+            && *known == etag
+        {
+            kept.extend(last.map(|last| (key, last)));
+            continue;
+        }
+        match topic_objects
+            .read_positions(key.clone(), expected, token.clone())
+            .await
+        {
+            Ok(Ok((stored_etag, object))) => {
+                let etag = if stored_etag.is_empty() {
+                    etag
+                } else {
+                    stored_etag
+                };
+                let _: Option<(String, PositionsObject)> = kept.insert(key, (etag, object));
+            }
+            Ok(Err(error)) => {
+                debug!(
+                    key,
+                    %error,
+                    "reading an own consumer positions object failed"
+                );
+                complete = false;
+                kept.extend(last.map(|last| (key, last)));
+            }
+            Err(_) => {
+                complete = false;
+                kept.extend(last.map(|last| (key, last)));
+            }
+        }
+    }
+    (kept, true, complete)
+}
+
 /// The lowest position of each holder that the nodes of a peer publish at
 /// several, by the partition here, see [`outdated`].
 fn outdated_here(
     objects: &Objects,
     logs: &[LocalLog],
 ) -> BTreeMap<IggyNamespace, PartitionPositions> {
+    let mut by_log: HashMap<&GeoLog, Vec<&LogPositions>> = HashMap::new();
+    for (_, object) in objects.values() {
+        by_log
+            .entry(&object.key.log)
+            .or_default()
+            .push(&object.partitions);
+    }
     logs.iter()
         .flat_map(|local| {
-            let published = objects
-                .values()
-                .filter(|(_, object)| object.key.log == local.log)
-                .map(|(_, object)| &object.partitions);
-            let mut lowest = outdated(published);
+            let mut lowest = by_log
+                .get(&local.log)
+                .map_or_else(LogPositions::new, |group| outdated(group.iter().copied()));
             local
                 .partitions
                 .iter()
@@ -507,6 +660,7 @@ fn outdated_here(
 fn hand_out<B, MJ, S, SB>(
     shard: &ShellShard<B, MJ, S, SB>,
     origin: &str,
+    source: PeerPositionsSource,
     objects: &Objects,
     complete: bool,
     logs: &[LocalLog],
@@ -518,7 +672,7 @@ fn hand_out<B, MJ, S, SB>(
     S: 'static,
     SB: SuperblockStore + 'static,
 {
-    let outdated = outdated_here(objects, logs);
+    let mut outdated = outdated_here(objects, logs);
     for (owner, partitions) in by_shard(objects, logs, partition_shards)
         .into_iter()
         .enumerate()
@@ -528,7 +682,7 @@ fn hand_out<B, MJ, S, SB>(
         };
         let outdated = partitions
             .iter()
-            .filter_map(|(namespace, _, _)| Some((*namespace, outdated.get(namespace)?.clone())))
+            .filter_map(|(namespace, _, _)| Some((*namespace, outdated.remove(namespace)?)))
             .collect();
         shard.send_peer_positions(
             owner,
@@ -537,7 +691,7 @@ fn hand_out<B, MJ, S, SB>(
                 partitions,
                 outdated,
                 complete,
-                linked: false,
+                source,
                 again: false,
             },
         );

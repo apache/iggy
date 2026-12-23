@@ -23,8 +23,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use bytes::Bytes;
 use iggy_object_store::{
-    GeoPosition, KeyLayout, ObjectStore, ObjectStoreError, PositionHolder, PositionsKey,
-    PositionsObject, PositionsObjectError, PutBody, PutMode, PutOptions,
+    GeoPosition, KeyLayout, MAX_POSITIONS_OBJECT_LEN, ObjectStore, ObjectStoreError,
+    PositionHolder, PositionsKey, PositionsObject, PositionsObjectError, PutBody, PutMode,
+    PutOptions,
 };
 use tracing::warn;
 
@@ -160,20 +161,46 @@ async fn read_earlier<S: ObjectStore>(
     path: &str,
     key: &PositionsKey,
 ) -> Result<Option<(String, LogPositions)>, ObjectStoreError> {
-    let read = match store.get_range(path, 0..u64::MAX).await {
-        Ok(read) => read,
-        Err(ObjectStoreError::NotFound { .. }) => return Ok(None),
-        // An empty object has no readable range, and only a head gives its
-        // etag.
-        Err(ObjectStoreError::InvalidRange { start: 0, .. }) => {
-            return match store.head(path).await {
-                Ok(head) => Ok(Some((head.etag, LogPositions::new()))),
-                Err(ObjectStoreError::NotFound { .. }) => Ok(None),
-                Err(error) => Err(error),
-            };
+    let max_len = MAX_POSITIONS_OBJECT_LEN as u64;
+    let mut read = None;
+    for _ in 0..2 {
+        match store.get_range(path, 0..max_len + 1).await {
+            Ok(range) => {
+                read = Some(range);
+                break;
+            }
+            Err(ObjectStoreError::NotFound { .. }) => return Ok(None),
+            // An empty object has no readable range, and only a head gives its
+            // etag. If a concurrent put wrote bytes between the GET and the
+            // HEAD, read the object again instead of pairing the new etag with
+            // an empty map.
+            Err(ObjectStoreError::InvalidRange { start: 0, .. }) => {
+                let head = match store.head(path).await {
+                    Ok(head) => head,
+                    Err(ObjectStoreError::NotFound { .. }) => return Ok(None),
+                    Err(error) => return Err(error),
+                };
+                if head.size == 0 {
+                    return Ok(Some((head.etag, LogPositions::new())));
+                }
+            }
+            Err(error) => return Err(error),
         }
-        Err(error) => return Err(error),
+    }
+    let Some(read) = read else {
+        return Err(ObjectStoreError::PreconditionFailed {
+            key: path.to_owned(),
+        });
     };
+    if read.size > max_len {
+        warn!(
+            key = path,
+            size = read.size,
+            limit = MAX_POSITIONS_OBJECT_LEN,
+            "replacing an oversized object of consumer positions"
+        );
+        return Ok(Some((read.etag, LogPositions::new())));
+    }
     match PositionsObject::decode_under(key, &read.bytes) {
         Ok(object) => Ok(Some((read.etag, object.partitions))),
         // A later build wrote it, and this one must not drop what it holds.
@@ -189,9 +216,12 @@ async fn read_earlier<S: ObjectStore>(
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use futures::executor::block_on;
     use iggy_object_store::{
-        GeoLog, MemoryStore, PositionValue, PutOutcome, RecordingStore, StoreCall,
+        DeleteOutcome, GeoLog, ListPage, ListRequest, MemoryStore, ObjectMeta, ObjectRange,
+        PositionValue, PutOutcome, RecordingStore, StoreCall,
     };
 
     use super::*;
@@ -317,6 +347,68 @@ mod tests {
 
         assert_eq!(stored.partitions, positions(&[(0, 7), (2, 14)]));
         assert_eq!(bucket.positions(), positions(&[(0, 7), (2, 14)]));
+    }
+
+    #[test]
+    fn given_a_put_between_get_and_head_when_storing_should_reread_and_keep_other_partitions() {
+        struct RacingEmptyRead {
+            inner: MemoryStore,
+            inject_empty_range: Cell<bool>,
+        }
+
+        impl ObjectStore for RacingEmptyRead {
+            async fn put(
+                &self,
+                key: &str,
+                body: PutBody,
+                options: &PutOptions,
+            ) -> Result<PutOutcome, ObjectStoreError> {
+                self.inner.put(key, body, options).await
+            }
+
+            async fn get_range(
+                &self,
+                key: &str,
+                range: std::ops::Range<u64>,
+            ) -> Result<ObjectRange, ObjectStoreError> {
+                if self.inject_empty_range.replace(false) {
+                    return Err(ObjectStoreError::InvalidRange {
+                        key: key.to_owned(),
+                        start: 0,
+                        end: 0,
+                    });
+                }
+                self.inner.get_range(key, range).await
+            }
+
+            async fn head(&self, key: &str) -> Result<ObjectMeta, ObjectStoreError> {
+                self.inner.head(key).await
+            }
+
+            async fn list(&self, request: &ListRequest<'_>) -> Result<ListPage, ObjectStoreError> {
+                self.inner.list(request).await
+            }
+
+            async fn delete(&self, keys: &[String]) -> Result<DeleteOutcome, ObjectStoreError> {
+                self.inner.delete(keys).await
+            }
+        }
+
+        let layout = KeyLayout::new("iggy").expect("a valid root");
+        let store = RacingEmptyRead {
+            inner: MemoryStore::default(),
+            inject_empty_range: Cell::new(true),
+        };
+        let initial = PositionsPut::new(object(&[(0, 2), (2, 14)]), None).expect("encodes");
+        let _: StoredPositions = block_on(initial.store(&store.inner, &layout)).expect("initial");
+
+        // Second run has no etag, hits PreconditionFailed, first GET simulates
+        // InvalidRange(0, 0), HEAD sees the nonzero object written in between,
+        // and the reread preserves partition 2.
+        let next = PositionsPut::new(object(&[(0, 7)]), None).expect("encodes");
+        let stored = block_on(next.store(&store, &layout)).expect("stores");
+
+        assert_eq!(stored.partitions, positions(&[(0, 7), (2, 14)]));
     }
 
     /// The bucket of one node, which stores the positions of one log.

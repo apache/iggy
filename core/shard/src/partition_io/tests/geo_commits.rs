@@ -297,7 +297,7 @@ fn given_a_shadow_partition_while_the_node_waits_for_its_peers_when_a_plain_cons
         Some(IggyError::TransientNotAccepted)
     );
     assert_eq!(
-        owner.geo_missing_reader_refusal(namespace()),
+        owner.geo_missing_reader_refusal(namespace(), "billing"),
         Some(IggyError::TransientNotAccepted)
     );
 }
@@ -324,5 +324,8 @@ fn given_a_shadow_partition_once_the_wait_ended_when_a_plain_consumer_or_the_gat
         owner.geo_reader_refusal(namespace(), ConsumerKind::ExternalGroup, GROUP),
         None
     );
-    assert_eq!(owner.geo_missing_reader_refusal(namespace()), None);
+    assert_eq!(
+        owner.geo_missing_reader_refusal(namespace(), "billing"),
+        None
+    );
 }

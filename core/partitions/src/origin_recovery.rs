@@ -379,7 +379,8 @@ pub async fn read_own_positions<S: ObjectStore>(
             else {
                 continue;
             };
-            let read = match store.get_range(&listed.key, 0..u64::MAX).await {
+            let max_len = iggy_object_store::MAX_POSITIONS_OBJECT_LEN as u64;
+            let read = match store.get_range(&listed.key, 0..max_len + 1).await {
                 Ok(read) => read,
                 Err(
                     ObjectStoreError::NotFound { .. }
@@ -387,6 +388,16 @@ pub async fn read_own_positions<S: ObjectStore>(
                 ) => continue,
                 Err(error) => return Err(error),
             };
+            if read.size > max_len {
+                warn!(
+                    key = listed.key,
+                    size = read.size,
+                    limit = iggy_object_store::MAX_POSITIONS_OBJECT_LEN,
+                    "an object of consumer positions of the retired cluster exceeds the size \
+                     limit, so its consumers start from what the other objects and the peers hold"
+                );
+                continue;
+            }
             let object = match PositionsObject::decode_under(&key, &read.bytes) {
                 Ok(object) => object,
                 Err(error) => {
@@ -906,18 +917,20 @@ impl PartitionRecovery {
     /// retired cluster.
     ///
     /// The rebuilt partition gives the offsets from the cutover on to other
-    /// messages. So a consumer that stored one of them goes back to the last
-    /// offset below the cutover, one reset higher, which wins over the old
-    /// position at every peer that took it.
+    /// messages. So a native consumer or group that stored `cutover` or above
+    /// goes back to the last offset below the cutover, one reset higher, while
+    /// an external group (Kafka, which stores the next offset to read) keeps
+    /// `cutover` itself and moves anything above `cutover` back to `cutover`,
+    /// one reset higher.
     pub fn take_positions(&mut self, mut positions: BTreeMap<PositionHolder, GeoPosition>) {
         cap_positions_per_kind(&mut positions);
         let cutover = self.plan.cutover();
         self.positions_moved_back = 0;
-        for position in positions.values_mut() {
-            if is_from(*position, cutover) {
+        for (holder, position) in &mut positions {
+            if is_past_cutover(holder, *position, cutover) {
                 *position = GeoPosition {
                     reset: position.reset.saturating_add(1),
-                    value: PositionValue::of_offset(cutover.checked_sub(1)),
+                    value: cutover_value(holder, cutover),
                 };
                 self.positions_moved_back += 1;
             }
@@ -995,15 +1008,21 @@ impl RecoveryPlan {
             .manifest
             .as_ref()
             .map_or_else(Vec::new, PartitionManifest::encode);
+        let positions =
+            (!self.positions.is_empty()).then(|| GeoPositions::unbound(&self.positions));
+        let positions_len = positions
+            .as_ref()
+            .map_or(0, PartitionStateMachine::snapshot_size);
         let mut bytes = Vec::with_capacity(
             PLAN_HEADER_LEN
                 + 4
                 + manifest.len()
                 + 4
                 + self.batches.len() * PLACED_BATCH_SIZE
+                + positions_len
                 + PLAN_CHECKSUM_LEN,
         );
-        let magic = if self.positions.is_empty() {
+        let magic = if positions.is_none() {
             PLAN_MAGIC
         } else {
             PLAN_WITH_POSITIONS_MAGIC
@@ -1031,8 +1050,8 @@ impl RecoveryPlan {
             bytes.resize(start + PLACED_BATCH_SIZE, 0);
             batch.encode_into(&mut bytes[start..]);
         }
-        if !self.positions.is_empty() {
-            GeoPositions::unbound(&self.positions).snapshot_into(&mut bytes);
+        if let Some(positions) = positions {
+            positions.snapshot_into(&mut bytes);
         }
         let checksum = crc32c::crc32c(&bytes);
         bytes.extend_from_slice(&checksum.to_le_bytes());
@@ -1220,8 +1239,8 @@ impl RecoveryPlan {
         }
         if self
             .positions
-            .values()
-            .any(|position| is_from(*position, next))
+            .iter()
+            .any(|(holder, position)| is_past_cutover(holder, *position, next))
             || ConsumerKind::ALL.into_iter().any(|kind| {
                 self.positions
                     .keys()
@@ -1350,9 +1369,27 @@ fn machines_of(plan: &RecoveryPlan) -> Result<Option<StateMachineSnapshot>, Reco
     Ok((!parts.is_empty()).then(|| StateMachineSnapshot::from_parts(0, &parts)))
 }
 
-/// Whether `position` is of the message at `offset` or of a later one.
-const fn is_from(position: GeoPosition, offset: u64) -> bool {
-    matches!(position.value, PositionValue::Offset(stored) if stored >= offset)
+/// Whether `position` of `holder` is past `cutover`, the partition's next
+/// offset. Native consumers and groups store the last offset they read, so
+/// `cutover` itself names a lost message; external groups (Kafka) store the
+/// next offset to read, so `cutover` is caught up, including 0 on an empty
+/// log.
+const fn is_past_cutover(holder: &PositionHolder, position: GeoPosition, cutover: u64) -> bool {
+    match (holder, position.value) {
+        (PositionHolder::ExternalGroup(_), PositionValue::Offset(stored)) => stored > cutover,
+        (_, PositionValue::Offset(stored)) => stored >= cutover,
+        _ => false,
+    }
+}
+
+/// The position value at `cutover` for `holder` when moving a position back.
+const fn cutover_value(holder: &PositionHolder, cutover: u64) -> PositionValue {
+    match holder {
+        PositionHolder::ExternalGroup(_) => PositionValue::Offset(cutover),
+        PositionHolder::Group(_) | PositionHolder::Consumer(_) => {
+            PositionValue::of_offset(cutover.checked_sub(1))
+        }
+    }
 }
 
 /// Keep at most [`GEO_POSITIONS_PER_KIND_MAX`] holders of each kind when

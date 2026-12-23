@@ -23,7 +23,7 @@ use super::segment_uploads::namespace;
 use super::*;
 use crate::PartitionRead;
 use crate::geo_link_positions::LinkPositions;
-use crate::geo_positions::{GeoPositionSettings, PeerPositions};
+use crate::geo_positions::{GeoPositionSettings, PeerPositions, PeerPositionsSource};
 use iggy_common::{GeoMode, IggyError, LINK_GROUP_PREFIX};
 use iggy_object_store::{GeoPosition, PositionHolder, PositionValue};
 use metadata::stm::consumer_group::ConsumerGroup;
@@ -167,7 +167,11 @@ fn hand_out(
             positions.iter().cloned().collect(),
         )],
         complete: true,
-        linked,
+        source: if linked {
+            PeerPositionsSource::PeerLink
+        } else {
+            PeerPositionsSource::PeerStore
+        },
         ..PeerPositions::default()
     }
 }
@@ -187,7 +191,7 @@ async fn given_a_linked_shadow_partition_when_only_the_store_peer_answered_shoul
         "a store gives no positions of a geo_link topic"
     );
     assert_eq!(
-        owner.geo_missing_reader_refusal(namespace()),
+        owner.geo_missing_reader_refusal(namespace(), "billing"),
         Some(IggyError::TransientNotAccepted)
     );
 
@@ -196,7 +200,10 @@ async fn given_a_linked_shadow_partition_when_only_the_store_peer_answered_shoul
         .await;
 
     assert!(!owner.geo_positions_resume_waiting(namespace()));
-    assert_eq!(owner.geo_missing_reader_refusal(namespace()), None);
+    assert_eq!(
+        owner.geo_missing_reader_refusal(namespace(), "billing"),
+        None
+    );
 }
 
 #[compio::test]
@@ -207,7 +214,7 @@ async fn given_a_link_hand_out_that_leaves_the_partition_out_when_weighing_shoul
         .on_peer_positions_listed(PeerPositions {
             origin: ORIGIN.to_owned(),
             complete: true,
-            linked: true,
+            source: PeerPositionsSource::PeerLink,
             ..PeerPositions::default()
         })
         .await;

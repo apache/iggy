@@ -315,6 +315,7 @@ where
         self.drop_transfers_for(namespace.inner());
         self.forget_parked_votes(namespace.inner());
         self.forget_link_holds(namespace);
+        self.forget_geo_positions_partition(namespace);
     }
 
     /// Stage an eviction pass for `namespace` on this shard's pump. A refused

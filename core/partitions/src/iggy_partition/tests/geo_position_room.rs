@@ -232,7 +232,7 @@ fn given_a_former_leader_of_a_peer_with_an_old_position_when_making_room_should_
 }
 
 #[test]
-fn given_a_peer_without_the_holder_when_making_room_should_drop_the_tombstone_only_if_the_peer_is_crowded_or_empty()
+fn given_a_peer_without_the_holder_when_making_room_should_keep_the_tombstone_even_if_crowded_or_empty()
  {
     let mut table = Table::new();
     let jobs = jobs(GEO_POSITIONS_PER_KIND_MAX - 1);
@@ -240,13 +240,20 @@ fn given_a_peer_without_the_holder_when_making_room_should_drop_the_tombstone_on
     table.adopt(&Published::from([(group("billing"), DELETED_GROUP)]));
     let some: Published = jobs.clone().into_iter().take(10).collect();
 
-    for (published, forgotten) in [
-        (&jobs, vec![group("billing")]),
-        (&Published::new(), vec![group("billing")]),
-        (&some, Vec::new()),
-    ] {
-        assert_eq!(table.forgotten(&[&table.view(published)]), forgotten);
+    for published in [&jobs, &Published::new(), &some] {
+        assert_eq!(
+            table.forgotten(&[&table.view(published)]),
+            Vec::<PositionHolder>::new(),
+            "an absent holder never proves the peer applied the reset"
+        );
     }
+
+    let mut confirmed = jobs;
+    let _: Option<GeoPosition> = confirmed.insert(group("billing"), DELETED_GROUP);
+    assert_eq!(
+        table.forgotten(&[&table.view(&confirmed)]),
+        vec![group("billing")]
+    );
 }
 
 #[test]
@@ -368,4 +375,23 @@ fn given_a_returning_consumer_whose_reset_was_adopted_when_making_room_should_no
     assert_eq!(table.forgotten(&[&view]), []);
     table.fold();
     assert_eq!(table.position(&returning), Some(at(1, 5)));
+}
+
+#[test]
+fn given_a_local_former_primary_object_with_an_old_offset_when_making_room_should_keep_the_tombstone()
+ {
+    let mut table = Table::new();
+    let mut own = jobs(GEO_POSITIONS_PER_KIND_MAX - 1);
+    let _: Option<GeoPosition> = own.insert(group("billing"), DELETED_GROUP);
+    table.adopt(&own);
+    let outdated = Published::from([(group("billing"), at(0, 149))]);
+
+    let stale_own = table.partition.geo_own_view(&own, &outdated).unwrap();
+    assert_eq!(table.forgotten(&[&stale_own]), []);
+
+    let superseded_own = table
+        .partition
+        .geo_own_view(&own, &Published::new())
+        .unwrap();
+    assert_eq!(table.forgotten(&[&superseded_own]), [group("billing")]);
 }

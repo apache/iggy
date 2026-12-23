@@ -1715,7 +1715,7 @@ func (e CannotOpenConsumerOffsetsFile) Is(target error) bool {
 type TooManyConsumerOffsets struct{}
 
 func (e TooManyConsumerOffsets) Error() string {
-	return "consumer offset limit reached for partition, raise [partition] consumer_offsets_max"
+	return "consumer offset limit reached for partition (raise [partition] consumer_offsets_max for local offsets; geo and shadow partitions hold at most 4096 positions per consumer kind)"
 }
 func (e TooManyConsumerOffsets) Code() Code { return 3024 }
 func (e TooManyConsumerOffsets) Is(target error) bool {

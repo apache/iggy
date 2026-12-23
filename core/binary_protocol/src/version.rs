@@ -272,7 +272,15 @@ pub const MIGRATION_PROTOCOL: u32 = pack_protocol_version(0, 12, 6);
 /// would stay in staging, and an earlier source drops it. A
 /// `ReplaceWaivedTarget` step is refused at four moves in flight even when the
 /// move it replaces is one of them, which an earlier build applies.
-pub const REPLICA_WIRE_REVISION: u32 = 21;
+///
+/// Revision 22 adds `GeoNote::Forget` to `NOTE_GEO_POSITIONS` for dropping
+/// confirmed dead entries in crowded geo position tables, changes
+/// `GeoPositions::note_local` merge rules on first bind after a peer reset, and
+/// resets adopted positions in `GeoPositions` directly when committing
+/// `DeleteConsumerOffset`. An earlier replica refuses `FORGET` as a no-op and
+/// leaves adopted positions unreset on delete, diverging its `GeoPositions`
+/// state machine.
+pub const REPLICA_WIRE_REVISION: u32 = 22;
 
 /// The highest mutually supported client version with epoch routing when available.
 #[must_use]

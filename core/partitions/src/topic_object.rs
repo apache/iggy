@@ -37,9 +37,9 @@ use futures::FutureExt;
 use futures::future::LocalBoxFuture;
 use iggy_common::IggyTimestamp;
 use iggy_object_store::{
-    KeyLayout, ListRequest, MAX_TOPIC_OBJECT_LEN, ObjectPrefix, ObjectStore, ObjectStoreError,
-    PositionsKey, TierExecutor, TierJobCancelled, TierJobClass, TierJobRequest, TierScope,
-    TierScopeToken, TopicKey, TopicObject, TopicRead,
+    KeyLayout, ListRequest, MAX_POSITIONS_OBJECT_LEN, MAX_TOPIC_OBJECT_LEN, ObjectPrefix,
+    ObjectStore, ObjectStoreError, PositionsKey, PositionsObject, TierExecutor, TierJobCancelled,
+    TierJobClass, TierJobRequest, TierScope, TierScopeToken, TopicKey, TopicObject, TopicRead,
 };
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
@@ -129,6 +129,23 @@ pub trait TopicObjects {
         key: PositionsKey,
         scope: TierScopeToken,
     ) -> LocalBoxFuture<'static, TopicObjectOutcome<()>>;
+
+    /// List every positions object in this cluster's own store, returning
+    /// `(object_key, etag, parsed_key)` for each entry under the positions
+    /// prefix.
+    fn list_positions(
+        &self,
+        scope: TierScopeToken,
+    ) -> LocalBoxFuture<'static, TopicObjectOutcome<Vec<(String, String, PositionsKey)>>>;
+
+    /// Read and decode one positions object from this cluster's own store,
+    /// returning `(etag, object)`.
+    fn read_positions(
+        &self,
+        key: String,
+        expected: PositionsKey,
+        scope: TierScopeToken,
+    ) -> LocalBoxFuture<'static, TopicObjectOutcome<(String, PositionsObject)>>;
 }
 
 /// The jobs on topic objects, through a tier executor.
@@ -283,6 +300,62 @@ impl<E: TierExecutor> TopicObjects for ExecutorTopicObjects<E> {
                     None => Ok(()),
                     Some(failure) => Err(failure.error),
                 }
+            })
+            .boxed_local()
+    }
+
+    fn list_positions(
+        &self,
+        scope: TierScopeToken,
+    ) -> LocalBoxFuture<'static, TopicObjectOutcome<Vec<(String, String, PositionsKey)>>> {
+        let layout = self.layout.clone();
+        let request = TierJobRequest::new(TierJobClass::Housekeeping, scope);
+        self.executor
+            .submit(request, move |store| async move {
+                let prefix = layout.positions_prefix();
+                let mut keys = Vec::new();
+                let mut continuation: Option<String> = None;
+                loop {
+                    let list_request = ListRequest::new(&prefix);
+                    let list_request = continuation
+                        .as_deref()
+                        .map_or(list_request, |continuation| {
+                            list_request.after(continuation)
+                        });
+                    let page = store.list(&list_request).await?;
+                    keys.extend(page.objects.into_iter().filter_map(|listed| {
+                        let expected = layout.parse_positions_key(&listed.key)?;
+                        Some((listed.key, listed.etag, expected))
+                    }));
+                    continuation = page.next;
+                    if continuation.is_none() {
+                        return Ok(keys);
+                    }
+                }
+            })
+            .boxed_local()
+    }
+
+    fn read_positions(
+        &self,
+        key: String,
+        expected: PositionsKey,
+        scope: TierScopeToken,
+    ) -> LocalBoxFuture<'static, TopicObjectOutcome<(String, PositionsObject)>> {
+        let request = TierJobRequest::new(TierJobClass::Housekeeping, scope);
+        self.executor
+            .submit(request, move |store| async move {
+                let max_len = MAX_POSITIONS_OBJECT_LEN as u64;
+                let range = store.get_range(&key, 0..max_len + 1).await?;
+                if range.size > max_len {
+                    return Err(ObjectStoreError::Malformed(format!(
+                        "the positions object is {} bytes, more than {MAX_POSITIONS_OBJECT_LEN}",
+                        range.size
+                    )));
+                }
+                let object = PositionsObject::decode_under(&expected, &range.bytes)
+                    .map_err(|error| ObjectStoreError::Malformed(error.to_string()))?;
+                Ok((range.etag, object))
             })
             .boxed_local()
     }

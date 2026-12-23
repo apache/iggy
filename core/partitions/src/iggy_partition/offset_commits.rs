@@ -677,7 +677,9 @@ where
         kind: ConsumerKind,
         consumer_id: u32,
     ) -> Result<(), IggyError> {
-        if self.durable_consumer_offsets.contains(kind, consumer_id) {
+        if self.durable_consumer_offsets.contains(kind, consumer_id)
+            || self.has_adopted_position_offset(kind, consumer_id)
+        {
             return Ok(());
         }
         // A local-only cursor is not a replicated key. Older replicas reject

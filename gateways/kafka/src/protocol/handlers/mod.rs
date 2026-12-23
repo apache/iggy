@@ -302,7 +302,7 @@ async fn deletion_deadline(state: &GatewayState, connection: &ConnectionState) -
 const fn offset_refusal_cause(error: &BridgeError) -> &'static str {
     match error {
         BridgeError::Iggy(IggyError::TooManyConsumerOffsets) => {
-            "the partition holds partition.consumer_offsets_max keys"
+            "the partition reached its consumer offset limit (partition.consumer_offsets_max for local offsets or the fixed 4,096 per-kind limit on geo and shadow partitions)"
         }
         BridgeError::Iggy(IggyError::InvalidCommand) => {
             "a server without the external group kind answers this"

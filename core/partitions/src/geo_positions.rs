@@ -190,6 +190,9 @@ pub struct GeoPositions {
     /// The holder of the entry bound to each local reader, by the kind of
     /// its offsets and its id.
     bound: HashMap<(ConsumerKind, u32), PositionHolder>,
+    /// Entry counts per [`ConsumerKind`], kept in step with `entries` so
+    /// capacity checks avoid scanning every key.
+    counts: [usize; ConsumerKind::COUNT],
 }
 
 impl GeoEntry {
@@ -254,7 +257,41 @@ impl GeoPositions {
         if let Some(id) = entry.bound {
             let _: Option<PositionHolder> = self.bound.remove(&(offset_kind(holder), id));
         }
-        self.entries.remove(holder).is_some()
+        if self.entries.remove(holder).is_some() {
+            let index = offset_kind(holder).index();
+            self.counts[index] = self.counts[index].saturating_sub(1);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Reset the position of the local reader `id` of `kind` when a committed
+    /// `DeleteConsumerOffset` clears its offset: either an offset taken from
+    /// another datacenter without a local commit, or a local offset whose
+    /// store and delete both landed before a fold.
+    pub fn delete_offset(&mut self, kind: ConsumerKind, id: u32) -> bool {
+        let holder = match self.bound.get(&(kind, id)).cloned() {
+            Some(holder) => holder,
+            None if kind == ConsumerKind::Consumer => PositionHolder::Consumer(id),
+            None => return false,
+        };
+        let Some(entry) = self.entries.get_mut(&holder) else {
+            return false;
+        };
+        if !matches!(entry.position.value, PositionValue::Offset(_)) && entry.base.is_none() {
+            return false;
+        }
+        if matches!(entry.position.value, PositionValue::Offset(_)) {
+            entry.position = GeoPosition {
+                reset: entry.position.reset.saturating_add(1),
+                value: PositionValue::Unset,
+            };
+        }
+        entry.bound = Some(id);
+        entry.base = None;
+        let _: Option<PositionHolder> = self.bound.insert((kind, id), holder);
+        true
     }
 
     fn note_local(&mut self, holder: &PositionHolder, id: u32, committed: Option<u64>) -> bool {
@@ -271,13 +308,16 @@ impl GeoPositions {
                 entry.base = None;
             }
         }
-        let entry = self.entries.entry(holder.clone()).or_insert(GeoEntry {
-            position: GeoPosition {
-                reset: 0,
-                value: local,
-            },
-            bound: None,
-            base: committed,
+        let entry = self.entries.entry(holder.clone()).or_insert_with(|| {
+            self.counts[kind.index()] += 1;
+            GeoEntry {
+                position: GeoPosition {
+                    reset: 0,
+                    value: local,
+                },
+                bound: None,
+                base: committed,
+            }
         });
         match entry.bound {
             Some(bound) if bound == id => {
@@ -347,6 +387,7 @@ impl GeoPositions {
                 base: None,
             },
         );
+        self.counts[offset_kind(holder).index()] += 1;
         true
     }
 
@@ -358,9 +399,8 @@ impl GeoPositions {
     /// what the peers publish.
     #[must_use]
     pub fn refuses(&self, holder: &PositionHolder) -> bool {
-        self.entries.len() >= GEO_POSITIONS_PER_KIND_MAX
+        self.count(offset_kind(holder)) >= GEO_POSITIONS_PER_KIND_MAX
             && !self.entries.contains_key(holder)
-            && self.count(offset_kind(holder)) >= GEO_POSITIONS_PER_KIND_MAX
     }
 
     /// The kinds with [`GEO_POSITIONS_PER_KIND_MAX`] holders.
@@ -369,18 +409,23 @@ impl GeoPositions {
         self.kinds_from(GEO_POSITIONS_PER_KIND_MAX)
     }
 
+    /// The kinds with [`GEO_POSITIONS_CROWDED`] holders or more.
+    #[must_use]
+    pub fn crowded_kinds(&self) -> Vec<ConsumerKind> {
+        self.kinds_from(GEO_POSITIONS_CROWDED)
+    }
+
     fn kinds_from(&self, count: usize) -> Vec<ConsumerKind> {
-        if self.entries.len() < count {
-            return Vec::new();
-        }
         ConsumerKind::ALL
             .into_iter()
             .filter(|kind| self.count(*kind) >= count)
             .collect()
     }
 
-    fn count(&self, kind: ConsumerKind) -> usize {
-        count_kind(self.entries.keys(), kind)
+    /// Number of holders of `kind` currently in the machine.
+    #[must_use]
+    pub const fn count(&self, kind: ConsumerKind) -> usize {
+        self.counts[kind.index()]
     }
 
     /// The offset that the local reader `id` of `kind`, whose stored offset
@@ -403,16 +448,16 @@ impl GeoPositions {
         }
     }
 
-    fn rebuild_bound(&mut self) {
-        self.bound = self
-            .entries
-            .iter()
-            .filter_map(|(holder, entry)| {
-                entry
-                    .bound
-                    .map(|id| ((offset_kind(holder), id), holder.clone()))
-            })
-            .collect();
+    fn rebuild_indexes(&mut self) {
+        self.counts = [0; ConsumerKind::COUNT];
+        self.bound.clear();
+        for (holder, entry) in &self.entries {
+            let kind = offset_kind(holder);
+            self.counts[kind.index()] += 1;
+            if let Some(id) = entry.bound {
+                let _: Option<PositionHolder> = self.bound.insert((kind, id), holder.clone());
+            }
+        }
     }
 }
 
@@ -424,10 +469,6 @@ pub const fn offset_kind(holder: &PositionHolder) -> ConsumerKind {
         PositionHolder::ExternalGroup(_) => ConsumerKind::ExternalGroup,
         PositionHolder::Consumer(_) => ConsumerKind::Consumer,
     }
-}
-
-fn count_kind<'a>(holders: impl Iterator<Item = &'a PositionHolder>, kind: ConsumerKind) -> usize {
-    holders.filter(|holder| offset_kind(holder) == kind).count()
 }
 
 /// Whether `position` of `holder` ended: its group was deleted, or its
@@ -557,13 +598,14 @@ impl PartitionStateMachine for GeoPositions {
             return Err(refused);
         }
         self.entries = entries;
-        self.rebuild_bound();
+        self.rebuild_indexes();
         Ok(())
     }
 
     fn reset(&mut self) {
         self.entries.clear();
         self.bound.clear();
+        self.counts = [0; ConsumerKind::COUNT];
     }
 }
 
@@ -678,6 +720,78 @@ fn decode_adoptions(payload: &[u8]) -> Option<Vec<(PositionHolder, GeoPosition)>
     reader.0.is_empty().then_some(adoptions)
 }
 
+/// Scan an `ADOPT_GEO_POSITIONS` payload without allocating, stopping at the
+/// first row that names `(kind_tag, target_name)`.
+fn payload_adopts_named(payload: &[u8], kind_tag: u8, target_name: &str) -> bool {
+    let mut reader = Reader(payload);
+    let Some(count) = reader.u16() else {
+        return false;
+    };
+    for _ in 0..count {
+        let Some(tag) = reader.u8() else {
+            return false;
+        };
+        let matched = match tag {
+            HOLDER_GROUP | HOLDER_EXTERNAL_GROUP => {
+                let Some(name) = reader.name_bytes() else {
+                    return false;
+                };
+                tag == kind_tag && name == target_name.as_bytes()
+            }
+            HOLDER_CONSUMER => {
+                if reader.u32().is_none() {
+                    return false;
+                }
+                false
+            }
+            _ => return false,
+        };
+        if reader.position().is_none() {
+            return false;
+        }
+        if matched {
+            return true;
+        }
+    }
+    false
+}
+
+/// Scan an `ADOPT_GEO_POSITIONS` payload without allocating, stopping at the
+/// first row that names plain consumer `consumer_id`.
+fn payload_adopts_consumer(payload: &[u8], consumer_id: u32) -> bool {
+    let mut reader = Reader(payload);
+    let Some(count) = reader.u16() else {
+        return false;
+    };
+    for _ in 0..count {
+        let Some(tag) = reader.u8() else {
+            return false;
+        };
+        let matched = match tag {
+            HOLDER_GROUP | HOLDER_EXTERNAL_GROUP => {
+                if reader.name_bytes().is_none() {
+                    return false;
+                }
+                false
+            }
+            HOLDER_CONSUMER => {
+                let Some(id) = reader.u32() else {
+                    return false;
+                };
+                id == consumer_id
+            }
+            _ => return false,
+        };
+        if reader.position().is_none() {
+            return false;
+        }
+        if matched {
+            return true;
+        }
+    }
+    false
+}
+
 /// Callers keep group names within [`MAX_GROUP_NAME_LEN`] bytes.
 fn put_holder(out: &mut Vec<u8>, holder: &PositionHolder) {
     match holder {
@@ -740,13 +854,18 @@ impl Reader<'_> {
         self.take().map(u64::from_le_bytes)
     }
 
-    fn name(&mut self) -> Option<String> {
+    fn name_bytes(&mut self) -> Option<&[u8]> {
         let len = usize::from(self.u8()?);
         if len == 0 {
             return None;
         }
         let (name, left) = self.0.split_at_checked(len)?;
         self.0 = left;
+        Some(name)
+    }
+
+    fn name(&mut self) -> Option<String> {
+        let name = self.name_bytes()?;
         std::str::from_utf8(name).ok().map(str::to_owned)
     }
 
@@ -1011,9 +1130,10 @@ where
     /// of each holder that its nodes publish at several: the object of a
     /// former leader keeps what it held.
     ///
-    /// A peer confirms an entry when it publishes the holder nowhere below
-    /// the entry's position. One that does not publish the holder at all may
-    /// be about to, unless it is crowded too or publishes nothing here.
+    /// A peer confirms a dead entry only when it explicitly publishes the
+    /// holder at or above the entry's position and no node of the peer still
+    /// publishes an older position. An empty listing or absent holder proves
+    /// neither, because an older upload may still be in flight.
     #[must_use]
     pub fn geo_peer_view(
         &self,
@@ -1025,27 +1145,18 @@ where
         if crowded.is_empty() {
             return None;
         }
-        let crowded_there: Vec<ConsumerKind> = crowded
-            .iter()
-            .copied()
-            .filter(|kind| {
-                highest.is_empty() || count_kind(highest.keys(), *kind) >= GEO_POSITIONS_CROWDED
-            })
-            .collect();
         let confirmed = positions
             .entries()
             .iter()
             .filter(|(holder, entry)| {
-                let kind = offset_kind(holder);
-                crowded.contains(&kind)
+                crowded.contains(&offset_kind(holder))
                     && entry.is_dead(holder)
+                    && highest
+                        .get(*holder)
+                        .is_some_and(|published| *published >= entry.position)
                     && outdated
                         .get(*holder)
-                        .or_else(|| highest.get(*holder))
-                        .map_or_else(
-                            || crowded_there.contains(&kind),
-                            |published| *published >= entry.position,
-                        )
+                        .is_none_or(|older| *older >= entry.position)
             })
             .map(|(holder, entry)| (holder.clone(), entry.position))
             .collect();
@@ -1061,6 +1172,43 @@ where
             .map(|(holder, position)| (holder.clone(), *position))
             .collect();
         Some(GeoPeerView { confirmed, ended })
+    }
+
+    /// What this cluster's own positions objects in its bucket say about this
+    /// partition's crowded machine, `None` while no kind is crowded.
+    ///
+    /// A dead entry is confirmed locally only when no node's object in this
+    /// cluster's bucket still holds the holder below the entry's position, so
+    /// a former primary's stale object cannot resurrect a deleted offset on
+    /// origin recovery or at a peer.
+    #[must_use]
+    pub fn geo_own_view(
+        &self,
+        highest: &BTreeMap<PositionHolder, GeoPosition>,
+        outdated: &BTreeMap<PositionHolder, GeoPosition>,
+    ) -> Option<GeoPeerView> {
+        let positions = self.geo_positions()?;
+        let crowded = positions.kinds_from(GEO_POSITIONS_CROWDED);
+        if crowded.is_empty() {
+            return None;
+        }
+        let confirmed = positions
+            .entries()
+            .iter()
+            .filter(|(holder, entry)| {
+                crowded.contains(&offset_kind(holder))
+                    && entry.is_dead(holder)
+                    && outdated
+                        .get(*holder)
+                        .or_else(|| highest.get(*holder))
+                        .is_none_or(|published| *published >= entry.position)
+            })
+            .map(|(holder, entry)| (holder.clone(), entry.position))
+            .collect();
+        Some(GeoPeerView {
+            confirmed,
+            ended: BTreeMap::new(),
+        })
     }
 
     /// The entries to drop from the crowded kinds, down to
@@ -1232,36 +1380,122 @@ where
             .collect()
     }
 
-    /// The adoption that resets the position which the local reader `id` of
-    /// `kind` took from another datacenter and never committed itself. A
-    /// delete finds no offset of the reader to remove, so without it neither
-    /// this cluster nor the others would see a change. `None` when the reader
-    /// has an offset of its own, or no position to delete.
-    pub(crate) fn adopted_position_reset(
-        &self,
-        kind: ConsumerKind,
-        id: u32,
-    ) -> Option<(PositionHolder, GeoPosition)> {
-        if self.committed_offset(kind, id).is_some() {
-            return None;
+    /// Whether an uncommitted `ADOPT_GEO_POSITIONS` in the journal names
+    /// `holder`, stopping at the first match without collecting every row.
+    #[must_use]
+    pub fn geo_adoption_in_flight_for(&self, holder: &PositionHolder) -> bool {
+        self.any_in_flight_adoption(|payload| match holder {
+            PositionHolder::Group(name) => payload_adopts_named(payload, HOLDER_GROUP, name),
+            PositionHolder::ExternalGroup(name) => {
+                payload_adopts_named(payload, HOLDER_EXTERNAL_GROUP, name)
+            }
+            PositionHolder::Consumer(id) => payload_adopts_consumer(payload, *id),
+        })
+    }
+
+    /// Whether an uncommitted `ADOPT_GEO_POSITIONS` in the journal names the
+    /// external group `name`, without allocating a `PositionHolder`.
+    #[must_use]
+    pub fn geo_adoption_in_flight_for_external_group(&self, name: &str) -> bool {
+        self.any_in_flight_adoption(|payload| {
+            payload_adopts_named(payload, HOLDER_EXTERNAL_GROUP, name)
+        })
+    }
+
+    fn any_in_flight_adoption(&self, mut matches: impl FnMut(&[u8]) -> bool) -> bool {
+        let journal = &self.log.journal().inner;
+        for op in journal.command_ops_in(self.consensus().commit_min().saturating_add(1)..) {
+            let Some(prepare) = journal.repair_entry(op) else {
+                continue;
+            };
+            let Some(body) = prepare.as_slice().get(HEADER_SIZE..) else {
+                continue;
+            };
+            let Ok(command) = MachineCommand::decode(body) else {
+                continue;
+            };
+            if command.kind == ADOPT_GEO_POSITIONS && matches(command.payload) {
+                return true;
+            }
         }
-        let positions = self.geo_positions()?;
-        let (holder, entry) = match positions.bound_to(kind, id) {
-            Some(found) => found,
-            None if kind == ConsumerKind::Consumer => positions
-                .entries()
-                .get_key_value(&PositionHolder::Consumer(id))?,
-            None => return None,
+        false
+    }
+
+    /// Whether the local reader `id` of `kind` has an adopted offset in
+    /// `GeoPositions` that a `DeleteConsumerOffset` can reset even without a
+    /// local durable offset key.
+    pub(crate) fn has_adopted_position_offset(&self, kind: ConsumerKind, id: u32) -> bool {
+        let Some(positions) = self.geo_positions() else {
+            return false;
         };
-        (entry.base.is_none() && matches!(entry.position.value, PositionValue::Offset(_))).then(
-            || {
-                let reset = GeoPosition {
-                    reset: entry.position.reset.saturating_add(1),
-                    value: PositionValue::Unset,
-                };
-                (holder.clone(), reset)
-            },
-        )
+        let entry = match positions.bound_to(kind, id) {
+            Some((_, entry)) => Some(entry),
+            None if kind == ConsumerKind::Consumer => positions.get(&PositionHolder::Consumer(id)),
+            None => None,
+        };
+        entry.is_some_and(|entry| matches!(entry.position.value, PositionValue::Offset(_)))
+    }
+
+    /// Whether a `DeleteConsumerOffset` for `(kind, id)` will mutate
+    /// `GeoPositions` at commit, so even a single-replica `NoAck` delete must
+    /// go through VSR to keep `GeoPositions` deterministic across replay.
+    pub(crate) fn has_geo_delete_effect(&self, kind: ConsumerKind, id: u32) -> bool {
+        let Some(positions) = self.geo_positions() else {
+            return false;
+        };
+        let entry = match positions.bound_to(kind, id) {
+            Some((_, entry)) => Some(entry),
+            None if kind == ConsumerKind::Consumer => positions.get(&PositionHolder::Consumer(id)),
+            None => None,
+        };
+        entry.is_some_and(|entry| {
+            matches!(entry.position.value, PositionValue::Offset(_)) || entry.base.is_some()
+        })
+    }
+
+    /// Whether an uncommitted `ADOPT_GEO_POSITIONS` for the reader `(kind, id)`
+    /// is in flight, so a `DeleteConsumerOffset` must wait instead of running
+    /// ahead of the peer adoption's reset.
+    pub(crate) fn geo_delete_blocked_by_adoption(&self, kind: ConsumerKind, id: u32) -> bool {
+        let Some(positions) = self.geo_positions() else {
+            return false;
+        };
+        match positions.bound_to(kind, id) {
+            Some((holder, _)) => self.geo_adoption_in_flight_for(holder),
+            None if kind == ConsumerKind::Consumer => {
+                self.geo_adoption_in_flight_for(&PositionHolder::Consumer(id))
+            }
+            None => false,
+        }
+    }
+
+    /// Whether a `StoreConsumerOffset` for a plain consumer `id` must wait
+    /// because an adopted position for `Consumer(id)` is unbound or in flight.
+    pub(crate) fn geo_plain_consumer_store_blocked(&self, id: u32) -> bool {
+        let Some(positions) = self.geo_positions() else {
+            return false;
+        };
+        let holder = PositionHolder::Consumer(id);
+        (positions.bound_to(ConsumerKind::Consumer, id).is_none()
+            && positions.get(&holder).is_some())
+            || self.geo_adoption_in_flight_for(&holder)
+    }
+
+    /// Reset `GeoPositions` for `(kind, consumer_id)` when a replicated
+    /// `DeleteConsumerOffset` commits at `op`, atomically with the local
+    /// delete and client receipt.
+    pub(crate) fn apply_geo_delete(&mut self, op: u64, kind: ConsumerKind, consumer_id: u32) {
+        if op <= self.state_machines.applied_op() {
+            return;
+        }
+        let changed = self
+            .state_machines
+            .machine_mut::<GeoPositions>(GEO_POSITIONS_MACHINE)
+            .is_some_and(|positions| positions.delete_offset(kind, consumer_id));
+        if changed {
+            self.state_machines.advance_applied(op);
+            self.publish_poll_visibility();
+        }
     }
 
     /// The requests that commit `payloads` of `kind`, numbered from
@@ -1756,6 +1990,7 @@ mod tests {
             let mut copy = Self {
                 entries: self.entries.clone(),
                 bound: self.bound.clone(),
+                counts: self.counts,
             };
             copy.adopt(holder, position)
         }

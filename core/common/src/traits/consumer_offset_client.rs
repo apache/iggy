@@ -46,6 +46,9 @@ pub trait ConsumerOffsetClient {
     /// Returns [`IggyError::HistoryUnavailable`] (87) for a deleted or replaced incarnation,
     /// [`IggyError::ConsumerGroupPartitionNotOwned`] (5009) for a lost owner,
     /// or [`IggyError::TooManyConsumerOffsets`] (3024) at the new-key limit.
+    /// On a geo or shadow partition, 3024 is returned either before admission (no local commit)
+    /// when the fixed 4,096-per-kind position table has no reservable slot, or after a local
+    /// commit if the table filled before the committed offset folded.
     async fn store_consumer_position(
         &self,
         consumer: &Consumer,
@@ -58,6 +61,9 @@ pub trait ConsumerOffsetClient {
     ///
     /// Authentication is required, and the permission to poll the messages.
     /// A new key at the per-partition limit returns [`IggyError::TooManyConsumerOffsets`] (3024).
+    /// On a geo or shadow partition, 3024 is returned either before admission (no local commit)
+    /// when the fixed 4,096-per-kind position table has no reservable slot, or after a local
+    /// commit if the table filled before the committed offset folded.
     async fn store_consumer_offset(
         &self,
         consumer: &Consumer,
@@ -84,7 +90,9 @@ pub trait ConsumerOffsetClient {
     /// Delete the consumer offset for a specific consumer or consumer group for the given stream and topic by unique IDs or names.
     ///
     /// Authentication is required, and the permission to poll the messages.
-    /// A missing durable key returns [`IggyError::ConsumerOffsetNotFound`] (3021).
+    /// A missing durable key returns [`IggyError::ConsumerOffsetNotFound`] (3021), except on a
+    /// geo or shadow partition where the consumer holds an offset adopted from another datacenter,
+    /// in which case the delete resets that adopted position instead.
     /// Missing numeric and named groups return codes 5000 and 5003 respectively.
     /// A replica unable to admit the request returns [`IggyError::TransientNotAccepted`].
     /// Deletion does not allocate a new key and is allowed at the offset limit.
@@ -102,7 +110,9 @@ pub trait ConsumerOffsetClient {
     /// Authentication and permission to poll messages are required.
     /// Returns [`IggyError::HistoryUnavailable`] (87) for a deleted or replaced incarnation,
     /// [`IggyError::ConsumerGroupPartitionNotOwned`] (5009) for a lost owner,
-    /// or [`IggyError::ConsumerOffsetNotFound`] (3021) for a missing key.
+    /// or [`IggyError::ConsumerOffsetNotFound`] (3021) for a missing key (except on a geo or
+    /// shadow partition where the consumer holds an offset adopted from another datacenter, in
+    /// which case the delete resets that adopted position instead).
     /// HTTP cannot send a context with a delete, so there the server deletes the offset of
     /// the incarnation that it holds.
     async fn delete_consumer_position(

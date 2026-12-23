@@ -70,7 +70,7 @@ use partitions::TopicObjects;
 use server_common::Message;
 use server_common::sharding::IggyNamespace;
 
-use crate::geo_positions::{PartitionPositions, partition_log};
+use crate::geo_positions::{GeoSlotReservation, PartitionPositions, partition_log};
 use crate::shards_table::ShardsTable;
 use crate::{IggyShard, LifecycleFrame, Sender, ShardFrame, TaggedSender};
 
@@ -581,6 +581,8 @@ pub struct HeldReply {
     request: RoutedRequestHeader,
     committed: Message<GenericHeader>,
     reply: SubmitReply,
+    /// Keeps the holder's geo slot reserved until this commit is answered.
+    _slot_reservation: Option<GeoSlotReservation>,
 }
 
 impl HeldReply {
@@ -619,9 +621,17 @@ pub struct GeoCommitHold {
     created_revision: u64,
     request: RoutedRequestHeader,
     own: TaggedSender,
+    slot_reservation: Option<GeoSlotReservation>,
 }
 
 impl GeoCommitHold {
+    /// Attach the pre-admission geo slot reservation so it stays held until
+    /// this commit is answered.
+    pub(crate) fn with_reservation(mut self, reservation: Option<GeoSlotReservation>) -> Self {
+        self.slot_reservation = reservation;
+        self
+    }
+
     /// The partition whose log the store commits to.
     pub(crate) const fn namespace(&self) -> IggyNamespace {
         self.namespace
@@ -651,6 +661,7 @@ impl GeoCommitHold {
                 request: self.request,
                 committed: committed.into_generic(),
                 reply,
+                _slot_reservation: self.slot_reservation,
             },
         })));
         if self.own.try_send(frame).is_err() {
@@ -759,6 +770,7 @@ where
             created_revision,
             request: *header,
             own: self.senders.get(self.id as usize)?.clone(),
+            slot_reservation: None,
         })
     }
 

@@ -1482,8 +1482,9 @@ offsets.
 A shadow topic serves the messages that its origin published in long-term segments, and reads
 their bytes from the origin's bucket. A message that the origin committed and did not publish yet
 is not in the shadow topic: see [Delays](#delays). Every node of the cluster serves the same
-messages of a shadow partition, also after a restart. A consumer whose stored position is ahead
-of what the shadow partition serves waits until it gets there; its position is never moved back.
+messages of a shadow partition, also after a restart. A consumer whose stored position is ahead of what the shadow partition serves waits until it gets
+there; its position is never moved back except after the [recovery of an origin that lost its
+disks](#recover-an-origin-that-lost-its-disks), when the messages it passed are gone.
 
 The Rust SDK reads the topic and its shadow topics as one consumer. Add `with_shadows()` to the
 builder of a consumer group:
@@ -1613,7 +1614,10 @@ peer](#keep-a-copy-of-a-peer).
 - A poll that commits on read (`auto_commit`, `CommitPolicy::OnRead` in the Rust SDK) is
   committed by the server and answered at once. Its offset reaches the bucket with the next
   store of the node's positions, at most `[geo] positions_publish_interval` (1 s by default)
-  later. A failover can therefore read again what such a group consumed in that time.
+  later, so a failover can read again what such a group consumed in that time. If the
+  partition's position table is full and excludes the group, `auto_commit` still advances the
+  local offset without publishing it to the bucket, so a failover can replay more messages than
+  one publish interval.
 - Each cluster takes the positions that the other clusters store in their buckets when they are
   higher, within `[geo] positions_poll_interval` (1 s by default) of their store. A group that
   moves to another datacenter resumes from where it stopped: see [Failover and
@@ -1644,11 +1648,16 @@ peer](#keep-a-copy-of-a-peer).
 - Deleting a group in one cluster stores a tombstone for its name, which keeps its old position
   from coming back from the other clusters. The other clusters keep their groups of that name.
 - A partition holds the positions of up to 4,096 consumer groups, 4,096 external offsets and 4,096
-  plain consumers, those of the other datacenters included. From 4,032 of a kind on, it drops the
-  tombstones and the deleted offsets that no peer holds an older position for. While a kind is
-  full, an offset store of a new consumer that would wait for the bucket is answered with
-  `TooManyConsumerOffsets` (3024), and the node logs a warning once per partition. The consumers
-  that have a position go on.
+  plain consumers, those of the other datacenters included. Once a kind holds more than 4,032
+  entries, cleanup removes only the excess above the 4,032 floor, dropping tombstones and deleted
+  offsets only after both every object in this cluster's own bucket and every non-retired peer
+  confirm them: each peer must explicitly publish the holder at or above the ended position with
+  no node of that peer publishing an older one, and no local bucket object may still hold an older
+  one. An absent holder, an empty listing, or a peer with a short nonempty list that omits the
+  holder still blocks removal. While a kind is full, an offset store of a new consumer that would
+  wait for the bucket is answered with `TooManyConsumerOffsets` (3024), and the node logs one
+  warning per partition and consumer kind each time that kind becomes full (so two kinds filling
+  together warn twice). The consumers that have a position go on.
 - Membership, generations and partition assignments do not move. Consumers join and rebalance in
   the cluster they connect to.
 - A consumer that reads the topic with its shadow topics joins an ordinary group of its name on
@@ -2129,14 +2138,19 @@ so copy what it holds before you create topics there. When you delete a restored
 rebuilt cluster before a peer listed it there, that peer keeps its shadow topic the same way.
 
 The positions of the consumers of `geo` and `geo_tiered` topics come back with their partitions:
-those that the lost cluster's nodes stored in the bucket. A consumer can have read further than
+those that the lost cluster's nodes stored in the bucket. When the merged objects across nodes
+exceed 4,096 holders of one kind on a partition, recovery retains 4,096 by dropping ended entries
+(tombstones and deleted offsets) first and then the lowest live positions, so live consumers above
+them can be dropped if more than 4,096 live holders exist. A consumer can have read further than
 the messages that came back, and the rebuilt cluster gives those offsets to new messages. So a
-position past Q moves back to Q, one reset higher, and the peers that took the old position take
+native consumer or group at or past the cutover Q moves back to Q - 1 (or unset when Q is 0), one
+reset higher, while a Kafka external group (which stores the next offset to read) keeps Q itself
+and moves anything above Q back to Q, one reset higher. The peers that took the old position take
 this one. The consumer reads every message sent since the recovery. In a peer it can read some of
 them twice, those it consumed there before the peer took the move. `positions_moved_back` in the
-report counts these consumers. An object of positions that does not decode is left out, with a
-warning. The positions of `geo_link` topics are not in the bucket, so they come from the peers
-alone, and none moves back.
+report counts only the retained entries moved back. An object of positions that does not decode is
+left out, with a warning. The positions of `geo_link` topics are not in the bucket, so they come
+from the peers alone, and none moves back.
 
 Nothing else comes back from the bucket: consumer groups, users and permissions, normal topics
 with their consumer offsets, and the idempotent producer state of the published messages are not

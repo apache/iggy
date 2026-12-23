@@ -101,6 +101,17 @@ In a cluster, each shard counts what it receives as a backup to keep up with its
 | `partition_duplicate_prepare_bytes_received_total` | counter | Bytes of those duplicate prepares, by `delivery` |
 | `partition_state_transfer_bytes_received_total` | counter | Bytes of partition state transfer that the shard received, which replaces repair when the ops a backup lacks are no longer in the log |
 
+On nodes participating in geo topics, each shard exports consumer-position publishing and commit metrics:
+
+| Metric | Type | What it counts |
+|--------|------|----------------|
+| `geo_positions_stored_total` | counter | Positions objects stored in this node's object store |
+| `geo_positions_store_failures_total` | counter | Positions object puts that the store refused or that failed |
+| `geo_positions_commits_confirmed_total` | counter | Explicit offset stores on geo and shadow partitions answered once their positions reached the bucket |
+| `geo_positions_commits_uncertain_total` | counter | Held offset stores answered with `TransientNotCommitted` (57) after timing out or losing leadership |
+| `geo_positions_commits_refused_total` | counter | Held offset stores answered with `TooManyConsumerOffsets` (3024) because the partition's fixed 4,096-per-kind geo position table had no room |
+| `geo_positions_resume_waiting` | gauge | `1` while polls and offset reads on the shard wait for geo peers' positions after startup |
+
 ## Diagnose a busy replica
 
 Compare rates over the same interval on each shard. A node average can hide a single shard whose queue is growing.

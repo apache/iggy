@@ -718,13 +718,6 @@ enum Disposition {
         consumer_id: u32,
         offset: Option<u64>,
     },
-    /// The delete of a position that its reader took from another datacenter:
-    /// the command that resets the position, then the delete itself.
-    DeleteAdopted {
-        reset: Message<RoutedRequestHeader>,
-        delete: Message<RoutedRequestHeader>,
-        order: LocalRequestOrder,
-    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -834,7 +827,7 @@ struct PendingCommit {
     batch_stats: Vec<Option<CommittedBatchStats>>,
     retirements: Vec<(u64, RetireSessionsRequest)>,
     owner_install: Option<InstallConsumerGroupOwnerRequest>,
-    offset_effects: Vec<ConsumerOffsetEffect>,
+    offset_effects: Vec<(u64, ConsumerOffsetEffect)>,
     offset_batch: Vec<(usize, ConsumerOffsetPlan)>,
     /// The offset table's entry count and emptied-at op once the accepted
     /// effects publish.
