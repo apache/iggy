@@ -335,6 +335,24 @@ where
         self.notify_io();
     }
 
+    /// Both incoming votes and outgoing actions name members of the old epoch.
+    pub(crate) fn drop_old_epoch_views(&mut self) {
+        *self.pending_wire_actions.get_mut() = None;
+        self.deferred_views.clear();
+        if !matches!(
+            self.transition,
+            Some(PendingPartitionTransition::View { .. })
+        ) {
+            return;
+        }
+        if let Some(PendingPartitionTransition::View { drain }) = self.transition.take()
+            && let (Some(persistence), Some(drain)) = (&self.persistence, drain)
+        {
+            persistence.finish_drain(&drain);
+        }
+        self.notify_io();
+    }
+
     /// Keep the newest frame per phase and sender until history writes drain.
     pub fn defer_view_transition(&mut self, message: server_common::MessageBag) {
         let Some((view, phase, sender)) = deferred_view_order(&message) else {
@@ -536,8 +554,7 @@ where
         if has_pending_wire_actions && self.persist_superblock_if_needed().await {
             let pending = self.pending_wire_actions.borrow_mut().take();
             if let Some(pending) = pending
-                && pending.view == self.consensus.view()
-                && pending.log_view == self.consensus.log_view()
+                && pending.matches(&self.consensus)
             {
                 return Ok(crate::PartitionIoStep::WireActions(pending.actions));
             }

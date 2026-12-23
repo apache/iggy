@@ -66,6 +66,7 @@ use tokio::time::Instant;
 
 use crate::auth::{AuthenticatedPrincipal, TopicReads};
 use crate::bridge::BridgeError;
+use crate::coordinator::Coordination;
 use crate::error::{KafkaProtocolError, Result};
 use crate::protocol::api::{
     API_KEY_ALTER_CONFIGS, API_KEY_API_VERSIONS, API_KEY_CREATE_PARTITIONS, API_KEY_CREATE_TOPICS,
@@ -176,18 +177,41 @@ pub async fn dispatch(
     }
 }
 
-/// Whether another gateway that `brokers` lists is the controller. Kafka admin clients send
-/// `CreateTopics`, `DeleteTopics` and `CreatePartitions` to the controller, and retry on
-/// `NOT_CONTROLLER` after a Metadata refresh. One controller keeps two requests from adding
-/// partitions to one topic at once. While no gateway is known as controller, or the controller is
-/// not listed, each gateway serves the request: Metadata then names this gateway, and a client
-/// told to look elsewhere would come back here until it times out.
-pub(crate) fn another_controller(state: &GatewayState, brokers: &Brokers) -> bool {
-    state.coordination.as_ref().is_some_and(|coordination| {
-        coordination
-            .controller()
-            .is_some_and(|node_id| brokers.listed_or_own(node_id) != brokers.node_id)
-    })
+/// Whether this gateway is the controller for a listener that lists `brokers`, made sure of by
+/// `deadline`.
+///
+/// Only the controller serves `CreateTopics`, `DeleteTopics` and `CreatePartitions`: two gateways
+/// that add partitions to one topic at the same time can add them twice. The others answer
+/// `NOT_CONTROLLER`. A Kafka admin client then reads the Metadata again, and goes to the controller
+/// it names. While it names none, the client waits and asks again.
+pub(crate) async fn is_controller(
+    state: &GatewayState,
+    brokers: &Brokers,
+    deadline: Instant,
+) -> bool {
+    let Some(coordination) = shared_control(state, brokers) else {
+        return true;
+    };
+    let placement = coordination.placement();
+    let Some(controller) = brokers.controller(&placement) else {
+        if let Some(unlisted) = placement.controller() {
+            coordination.warn_unlisted(unlisted);
+        }
+        return false;
+    };
+    controller == brokers.node_id && coordination.is_controller(deadline).await
+}
+
+/// What decides which gateway of `brokers` is the controller. `None` when this one always is:
+/// without the coordinator log, or without another gateway in its list.
+pub(crate) fn shared_control<'a>(
+    state: &'a GatewayState,
+    brokers: &Brokers,
+) -> Option<&'a Arc<Coordination>> {
+    state
+        .coordination
+        .as_ref()
+        .filter(|_| !brokers.peers.is_empty())
 }
 
 /// Whether a request carries a transactional id, which this gateway never serves.

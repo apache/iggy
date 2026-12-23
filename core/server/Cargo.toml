@@ -17,7 +17,7 @@
 
 [package]
 name = "server"
-version = "0.10.1-edge.14"
+version = "0.10.1-edge.15"
 edition = "2024"
 license = "Apache-2.0"
 publish = false

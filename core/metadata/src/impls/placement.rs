@@ -36,6 +36,7 @@ use server_common::sharding::IggyNamespace;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
+use std::time::Instant;
 
 /// Summaries are only a cache. The live canonical pipeline decides which
 /// reservations count, so commit, rejection and log replacement need no undo.
@@ -57,6 +58,10 @@ pub(super) struct PlacementState {
     visible: Option<VisibleCounts>,
     reservations: AHashMap<(u64, u128), PlacementCounts>,
     eligible: Option<(u32, Vec<bool>)>,
+    /// When the oldest answer that makes a peer ready in `eligible` grows too
+    /// old to count, so `eligible` may no longer hold. `None` while no peer
+    /// is ready on an answer.
+    eligible_until: Option<Instant>,
     /// Voters known to be staying even though they decline new primaries.
     followers: u32,
     /// A remote refusal can also mean shutdown or incomplete recovery.
@@ -218,12 +223,20 @@ impl PlacementState {
         eligible: &[bool],
         followers: u32,
         unconfirmed: u32,
+        eligible_until: Option<Instant>,
     ) {
         self.readiness_reported = true;
-        self.eligible = (!eligible.is_empty()).then(|| (view, eligible.to_vec()));
+        let eligible = (!eligible.is_empty()).then(|| (view, eligible.to_vec()));
+        // The coordinator reports again for each newer answer. When that
+        // moves only `eligible_until`, which no scan reads, the last scan holds.
+        if (&eligible, followers, unconfirmed) != (&self.eligible, self.followers, self.unconfirmed)
+        {
+            self.last_scan = None;
+        }
+        self.eligible = eligible;
+        self.eligible_until = eligible_until;
         self.followers = followers;
         self.unconfirmed = unconfirmed;
-        self.last_scan = None;
     }
 
     pub(super) fn observe(&mut self, streams: &Streams, reports: &[PartitionPlacementView]) {
@@ -370,7 +383,8 @@ impl PlacementState {
     /// # Errors
     /// `InvalidReplicationFactor` for a factor of zero or above the node count,
     /// `TransientNotAccepted` when no node is ready to lead or, once a
-    /// coordinator reports, while it has no readiness for this view.
+    /// coordinator reports, while it has no readiness for this view that
+    /// still holds.
     #[cfg(test)]
     pub(super) fn select(
         &self,
@@ -378,7 +392,13 @@ impl PlacementState {
         view: u32,
         replication_factor: Option<u8>,
     ) -> Result<(Vec<u8>, u32), IggyError> {
-        self.select_with_racks(counts, view, replication_factor, &self.racks)
+        self.select_with_racks(
+            counts,
+            view,
+            replication_factor,
+            &self.racks,
+            Instant::now(),
+        )
     }
 
     pub(super) fn select_with_racks(
@@ -387,13 +407,16 @@ impl PlacementState {
         view: u32,
         replication_factor: Option<u8>,
         racks: &[Option<u32>],
+        now: Instant,
     ) -> Result<(Vec<u8>, u32), IggyError> {
         let nodes = counts.nodes();
         if replication_factor.is_some_and(|factor| factor == 0 || factor > nodes) {
             return Err(IggyError::InvalidReplicationFactor);
         }
         let eligible = self.eligible.as_ref().filter(|(observed_view, eligible)| {
-            *observed_view == view && eligible.len() == usize::from(nodes)
+            *observed_view == view
+                && eligible.len() == usize::from(nodes)
+                && self.eligible_until.is_none_or(|until| now <= until)
         });
         // The assignment never moves, so guessing would leave a failed node
         // holding the partition until it returns.

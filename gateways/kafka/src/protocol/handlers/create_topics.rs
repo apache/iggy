@@ -51,9 +51,9 @@ use crate::protocol::handlers::topic_config::{
     RequestedNames, log_compaction, log_retention_below_segment, plan_create, topic_cap_message,
 };
 use crate::protocol::handlers::{
-    another_controller, clamp_request_timeout, decode_guarded, encode_message,
-    handle_versioned_request, is_supported_version, log_undecoded_admin_request, may_manage_topics,
-    respond_or_close, unsupported_version_response,
+    clamp_request_timeout, decode_guarded, encode_message, handle_versioned_request, is_controller,
+    is_supported_version, log_undecoded_admin_request, may_manage_topics, respond_or_close,
+    unsupported_version_response,
 };
 
 pub(crate) const RANGE: ApiVersionRange = ApiVersionRange {
@@ -112,7 +112,8 @@ pub async fn handle(
             );
         }
     };
-    if another_controller(state, &connection.brokers) {
+    let deadline = Instant::now() + clamp_request_timeout(req.timeout_ms);
+    if !is_controller(state, &connection.brokers, deadline).await {
         return respond_or_close(
             encode_inner(api_version, &req.topics, ERROR_NOT_CONTROLLER),
             "CreateTopics",
@@ -153,7 +154,6 @@ pub async fn handle(
         return respond_or_close(encode_message(&resp, api_version, 256), "CreateTopics");
     }
 
-    let deadline = Instant::now() + clamp_request_timeout(req.timeout_ms);
     let request = TopicsRequest {
         api_version,
         validate_only: req.validate_only,

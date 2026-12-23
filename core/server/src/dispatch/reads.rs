@@ -27,7 +27,7 @@
 
 use crate::cluster_meta::ClusterRoster;
 use crate::dispatch::authz::{
-    authorize_attached, authorize_default_read, authorize_partition_read,
+    ServedReadEffect, authorize_attached, authorize_default_read, authorize_partition_read,
     authorize_served_partition_read, authorize_uid,
 };
 use crate::dispatch::cluster::{ClusterReadRule, cluster_read_reply};
@@ -1568,6 +1568,7 @@ where
         attachment,
         namespace,
         incarnation,
+        ServedReadEffect::ReadOnly,
         |permissioner, user_id, stream_id, topic_id| {
             permissioner
                 .append_messages(user_id, stream_id, topic_id)

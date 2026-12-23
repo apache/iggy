@@ -380,7 +380,7 @@ impl<B: MessageBus, SB: SuperblockStore> IggyPartition<B, SB> {
     pub(crate) fn import_fence_checkpoint_fits(&self) -> bool {
         let additional = STATE_BYTES + size_of::<u16>() + size_of::<u32>();
         self.import_fence().is_some()
-            || self.state_machines.snapshot_size() + additional <= SNAPSHOT_BYTES_MAX
+            || self.state_machines.snapshot_size_with_seal() + additional <= SNAPSHOT_BYTES_MAX
     }
 
     pub(crate) fn request_import_fence_checkpoint(&self) {

@@ -16,7 +16,7 @@
 // under the License.
 
 use super::*;
-use iggy_common::StorageIncarnation;
+use iggy_common::{IggyError, StorageIncarnation};
 use metadata::stm::activation::{ActivationBinding, ActivationGroupKey, ActivationRole};
 use metadata::stm::migration::{
     ExportPhase, ExportRecord, FrozenGroup, FrozenMetadata, MigrationOperation, MigrationRequest,
@@ -80,6 +80,102 @@ async fn given_a_seal_outside_the_frozen_inventory_when_a_backup_replicates_it_s
             .map(|seal| seal.target.operation_id),
         Some(EXPORT)
     );
+}
+
+#[compio::test]
+async fn given_an_evicted_abort_when_repairing_should_commit_the_seal_and_unseal() {
+    let namespace = IggyNamespace::new(0, 0, 0);
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let (owner, _sender) = test_owner_of_metadata(&bus, None, (None, None), |_| {});
+    let mut backup = repairing_backup(&bus, namespace, 0, 2);
+    backup
+        .register_builtin_state_machines()
+        .expect("backup machines");
+    let _index = owner.plane.partitions().insert(namespace, backup);
+    let (mut origin, _) = journaling_primary(&bus, namespace, 0, 1).await;
+    origin
+        .register_builtin_state_machines()
+        .expect("primary machines");
+    for (op, kind) in [(1, MIGRATION_SEAL), (2, MIGRATION_UNSEAL)] {
+        let prepare = migration_prepare(&mut origin, kind, EXPORT, op).await;
+        owner
+            .on_repair_prepare(as_repair_prepare(prepare.deep_copy()))
+            .await;
+        let partitions = owner.plane.partitions();
+        let partition = partitions.get_mut_by_ns(&namespace).expect("backup");
+        partition.commit_journal(partitions.config()).await;
+        assert_eq!(partition.consensus().commit_min(), op);
+        assert_eq!(
+            partition
+                .log
+                .journal()
+                .inner
+                .repair_entry(op)
+                .expect("repaired")
+                .as_slice(),
+            prepare.as_slice()
+        );
+        if kind == MIGRATION_SEAL {
+            assert_eq!(
+                partition
+                    .migration_seal()
+                    .expect("sealed")
+                    .target
+                    .operation_id,
+                EXPORT
+            );
+        } else {
+            assert!(partition.migration_seal().is_none());
+            assert_eq!(
+                partition
+                    .migration_unsealed()
+                    .expect("unsealed")
+                    .operation_id,
+                EXPORT
+            );
+        }
+    }
+}
+
+#[compio::test]
+async fn given_no_export_record_when_receiving_a_seal_should_require_committed_repair() {
+    let namespace = IggyNamespace::new(0, 0, 0);
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let (owner, _sender) = test_owner_of_metadata(&bus, None, (None, None), |_| {});
+    let mut backup = repairing_backup(&bus, namespace, 0, 1);
+    backup
+        .register_builtin_state_machines()
+        .expect("backup machines");
+    let _index = owner.plane.partitions().insert(namespace, backup);
+    let seal = seal_prepare(&bus, namespace, EXPORT).await;
+    owner.on_replicate(seal.deep_copy()).await;
+    let wrong_epoch = seal
+        .deep_copy()
+        .transmute_header(|old, new: &mut PrepareHeader| {
+            *new = old;
+            new.configuration_epoch += 1;
+            new.checksum = new.identity_checksum();
+        });
+    owner
+        .on_repair_prepare(as_repair_prepare(wrong_epoch))
+        .await;
+    let mut corrupt = seal.deep_copy();
+    corrupt.as_mut_slice()[HEADER_SIZE + MACHINE_COMMAND_HEADER_SIZE] ^= 1;
+    owner.on_repair_prepare(as_repair_prepare(corrupt)).await;
+    let partition = owner
+        .plane
+        .partitions()
+        .get_mut_by_ns(&namespace)
+        .expect("backup");
+    assert!(partition.log.journal().inner.repair_entry(1).is_none());
+    partition.repair_mut().expect("repair").commit_to_op = 0;
+    owner.on_repair_prepare(as_repair_prepare(seal)).await;
+    let partition = owner
+        .plane
+        .partitions()
+        .get_by_ns(&namespace)
+        .expect("backup");
+    assert!(partition.log.journal().inner.repair_entry(1).is_none());
 }
 
 #[compio::test]
@@ -147,18 +243,32 @@ async fn seal_prepare(
     origin
         .register_builtin_state_machines()
         .expect("register machines");
+    migration_prepare(&mut origin, MIGRATION_SEAL, operation_id, 1).await
+}
+
+async fn migration_prepare(
+    origin: &mut IggyPartition<Rc<IggyMessageBus>, HeldSuperblock>,
+    kind: CommandKind,
+    operation_id: u64,
+    op: u64,
+) -> Message<PrepareHeader> {
     let body = seal_command(
-        MIGRATION_SEAL,
+        kind,
         operation_id,
-        namespace.inner(),
+        origin.consensus().group(),
         origin.created_revision(),
         origin.consensus().configuration_epoch(),
     );
     let request = origin
-        .command_request(MIGRATION_SEAL, &body[MACHINE_COMMAND_HEADER_SIZE..], 1)
-        .expect("seal request");
+        .command_request(kind, &body[MACHINE_COMMAND_HEADER_SIZE..], op)
+        .expect("migration request");
     Box::pin(origin.on_request(request, None)).await;
-    let frozen = origin.log.journal().inner.repair_entry(1).unwrap();
+    let frozen = origin
+        .log
+        .journal()
+        .inner
+        .repair_entry(op)
+        .expect("primary prepare");
     let mut prepare = Message::<PrepareHeader>::new(frozen.len());
     prepare.as_mut_slice().copy_from_slice(frozen.as_slice());
     prepare
@@ -271,4 +381,50 @@ async fn given_an_abort_when_a_late_seal_arrives_should_admit_only_repairs() {
     };
     assert!(!admits(None));
     assert!(admits(Some(group.configuration_epoch)));
+}
+
+#[compio::test]
+async fn given_an_uncached_route_when_looking_up_a_migration_receipt_should_route_by_hash() {
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let namespace = IggyNamespace::new(0, 0, 0);
+    let (owner, _sender) = test_owner_of_metadata(&bus, None, (None, None), |_| {});
+    let with_incarnation = |request: Message<RoutedRequestHeader>| {
+        request.transmute_header(|mut header, next: &mut RoutedRequestHeader| {
+            header.partition_incarnation = 1;
+            *next = header;
+        })
+    };
+    let committed = with_incarnation(send_request(namespace, 7));
+    {
+        let partitions = owner.plane.partitions();
+        let partition = partitions.get_mut_by_ns(&namespace).expect("partition");
+        partition.set_created_revision(1);
+        Box::pin(partition.on_request(committed.deep_copy(), None)).await;
+    }
+    commit_through(&owner, namespace, 1).await;
+    let _ = owner.shards_table.remove(&namespace);
+    assert!(owner.shards_table.shard_for(namespace).is_none());
+
+    let run = |request| async {
+        let lookup = owner.migration_receipt(request, None, Duration::from_secs(1));
+        let serve = async {
+            let frame = owner.inbox.recv().await.expect("receipt frame");
+            let ShardFrame::Lifecycle(LifecycleFrame::MigrationReceipt(receipt)) = frame else {
+                panic!("expected MigrationReceipt frame");
+            };
+            let answer = owner
+                .on_migration_receipt(receipt.request, receipt.attachment)
+                .await;
+            receipt.reply.send(answer).expect("send reply");
+        };
+        let (result, ()) = futures::future::join(lookup, serve).await;
+        result
+    };
+
+    let reply = run(committed).await.expect("cached receipt");
+    assert_eq!(reply.header().status, 0);
+    assert_eq!(reply.header().request, 1);
+
+    let miss = run(with_incarnation(send_request(namespace, 8))).await;
+    assert!(matches!(miss, Err(IggyError::ClusterOperationActive)));
 }

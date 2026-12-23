@@ -139,6 +139,9 @@ type operationFrame struct {
 	// caller stops waiting: a fetch with auto-commit, because a cancel after
 	// its read drops what it stored.
 	uncancellable bool
+	// probe marks the ping of the heartbeat, which takes the probe slot of its
+	// link and none of the slots that requests share.
+	probe bool
 }
 
 func newOperationFrame(data []byte, reservation *frameReservation) *operationFrame {
